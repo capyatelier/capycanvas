@@ -25,6 +25,9 @@ pub use theme::{
 mod ui_boundary;
 
 #[cfg(test)]
+mod style_parity;
+
+#[cfg(test)]
 mod tests {
 
     use ctk::{

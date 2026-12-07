@@ -1,0 +1,170 @@
+adw::ActionRow	rows:form.row	
+adw::AlertDialog	rows:dialog.alert	
+adw::AnimationState	data	enum, controller, model or other non-visual type
+adw::Application	data	enum, controller, model or other non-visual type
+adw::ApplicationWindow	rows:palette.window	
+adw::ButtonRow	rows:widget.buttonrow	
+adw::CallbackAnimationTarget	data	enum, controller, model or other non-visual type
+adw::Clamp	container	layout container with no visual style of its own
+adw::ColorScheme	data	enum, controller, model or other non-visual type
+adw::ComboRow	rows:menu.popover	
+adw::Dialog	rows:dialog.modal	
+adw::DialogPresentationMode	data	enum, controller, model or other non-visual type
+adw::Easing	data	enum, controller, model or other non-visual type
+adw::EntryRow	rows:field.page	
+adw::ExpanderRow	rows:widget.expander	
+adw::HeaderBar	rows:form.dialog.header	
+adw::JustifyMode	data	enum, controller, model or other non-visual type
+adw::NavigationPage	container	layout container with no visual style of its own
+adw::NavigationSplitView	rows:form.nav	
+adw::NavigationView	container	layout container with no visual style of its own
+adw::PreferencesGroup	rows:form.list	
+adw::PreferencesPage	rows:form.page	
+adw::PreferencesRow	rows:form.row	
+adw::ResponseAppearance	rows:button.responsesuggested	
+adw::SidebarMode	data	enum, controller, model or other non-visual type
+adw::SpinRow	rows:field.spin	
+adw::StatusPage	rows:widget.statuspage	
+adw::StyleManager	data	enum, controller, model or other non-visual type
+adw::SwitchRow	rows:switch.row	
+adw::TimedAnimation	data	enum, controller, model or other non-visual type
+adw::Toggle	data	enum, controller, model or other non-visual type
+adw::ToggleGroup	rows:segmented.linked	
+adw::ToolbarView	container	layout container with no visual style of its own
+adw::ViewStack	container	layout container with no visual style of its own
+adw::ViewSwitcherSidebar	rows:form.nav	
+adw::WindowTitle	rows:type.header	
+adw::WrapBox	container	layout container with no visual style of its own
+adw::WrapPolicy	data	enum, controller, model or other non-visual type
+gtk::Accessible	data	enum, controller, model or other non-visual type
+gtk::AccessibleProperty	data	enum, controller, model or other non-visual type
+gtk::AccessibleRelation	data	enum, controller, model or other non-visual type
+gtk::AccessibleRole	data	enum, controller, model or other non-visual type
+gtk::AccessibleTristate	data	enum, controller, model or other non-visual type
+gtk::Actionable	data	enum, controller, model or other non-visual type
+gtk::Adjustment	data	enum, controller, model or other non-visual type
+gtk::Align	data	enum, controller, model or other non-visual type
+gtk::ApplicationWindow	rows:palette.window	
+gtk::ArrowType	data	enum, controller, model or other non-visual type
+gtk::AspectFrame	container	layout container with no visual style of its own
+gtk::BinLayout	data	enum, controller, model or other non-visual type
+gtk::Box	container	layout container with no visual style of its own
+gtk::Buildable	data	enum, controller, model or other non-visual type
+gtk::Button	rows:button.standard	
+gtk::CenterBox	container	layout container with no visual style of its own
+gtk::CheckButton	rows:check.panel	
+gtk::ConstraintTarget	data	enum, controller, model or other non-visual type
+gtk::ContentFit	data	enum, controller, model or other non-visual type
+gtk::CssProvider	data	enum, controller, model or other non-visual type
+gtk::DialogError	data	enum, controller, model or other non-visual type
+gtk::DirectionType	data	enum, controller, model or other non-visual type
+gtk::DragSource	data	enum, controller, model or other non-visual type
+gtk::DrawingArea	painted	custom painted on both hosts; see the Rust-painted site inventory
+gtk::DropDown	rows:palette.selector	
+gtk::DropTarget	data	enum, controller, model or other non-visual type
+gtk::Editable	data	enum, controller, model or other non-visual type
+gtk::Entry	rows:field.panel	
+gtk::EventController	data	enum, controller, model or other non-visual type
+gtk::EventControllerFocus	data	enum, controller, model or other non-visual type
+gtk::EventControllerKey	data	enum, controller, model or other non-visual type
+gtk::EventControllerLegacy	data	enum, controller, model or other non-visual type
+gtk::EventControllerMotion	data	enum, controller, model or other non-visual type
+gtk::EventControllerScroll	data	enum, controller, model or other non-visual type
+gtk::EventControllerScrollFlags	data	enum, controller, model or other non-visual type
+gtk::EventSequenceState	data	enum, controller, model or other non-visual type
+gtk::Expression	data	enum, controller, model or other non-visual type
+gtk::FileChooserDialog	native-dialog	system file chooser, drawn by the desktop portal
+gtk::FileDialog	native-dialog	system file chooser, drawn by the desktop portal
+gtk::FileFilter	data	enum, controller, model or other non-visual type
+gtk::FlowBox	rows:imagegrid	
+gtk::FlowBoxChild	rows:imagegrid	
+gtk::Gesture	data	enum, controller, model or other non-visual type
+gtk::GestureClick	data	enum, controller, model or other non-visual type
+gtk::GestureDrag	data	enum, controller, model or other non-visual type
+gtk::GestureLongPress	data	enum, controller, model or other non-visual type
+gtk::GestureStylus	data	enum, controller, model or other non-visual type
+gtk::GestureSwipe	data	enum, controller, model or other non-visual type
+gtk::Grid	container	layout container with no visual style of its own
+gtk::GridLayoutChild	data	enum, controller, model or other non-visual type
+gtk::INVALID_LIST_POSITION	data	enum, controller, model or other non-visual type
+gtk::IconTheme	data	enum, controller, model or other non-visual type
+gtk::Image	rows:header.icon	
+gtk::InterfaceContrast	data	enum, controller, model or other non-visual type
+gtk::Justification	data	enum, controller, model or other non-visual type
+gtk::Label	rows:type.body	
+gtk::LinkButton	rows:widget.link	
+gtk::ListBox	rows:form.list	
+gtk::ListBoxRow	rows:form.row	
+gtk::ListItem	data	enum, controller, model or other non-visual type
+gtk::ListScrollFlags	data	enum, controller, model or other non-visual type
+gtk::ListView	rows:layers.row	
+gtk::MenuButton	rows:palette.selector	
+gtk::NamedAction	data	enum, controller, model or other non-visual type
+gtk::Native	data	enum, controller, model or other non-visual type
+gtk::NaturalWrapMode	data	enum, controller, model or other non-visual type
+gtk::NoSelection	data	enum, controller, model or other non-visual type
+gtk::Ordering	data	enum, controller, model or other non-visual type
+gtk::Orientable	data	enum, controller, model or other non-visual type
+gtk::Orientation	data	enum, controller, model or other non-visual type
+gtk::Overflow	data	enum, controller, model or other non-visual type
+gtk::Overlay	container	layout container with no visual style of its own
+gtk::PackType	data	enum, controller, model or other non-visual type
+gtk::Paned	container	layout container with no visual style of its own
+gtk::PickFlags	data	enum, controller, model or other non-visual type
+gtk::Picture	painted	custom painted on both hosts; see the Rust-painted site inventory
+gtk::PolicyType	data	enum, controller, model or other non-visual type
+gtk::Popover	rows:menu.popover	
+gtk::PopoverMenu	rows:menu.row	
+gtk::PopoverMenuFlags	data	enum, controller, model or other non-visual type
+gtk::PositionType	data	enum, controller, model or other non-visual type
+gtk::ProgressBar	rows:progress	
+gtk::PropagationLimit	data	enum, controller, model or other non-visual type
+gtk::PropagationPhase	data	enum, controller, model or other non-visual type
+gtk::PropertyExpression	data	enum, controller, model or other non-visual type
+gtk::Range	data	enum, controller, model or other non-visual type
+gtk::ResponseType	data	enum, controller, model or other non-visual type
+gtk::Revealer	container	layout container with no visual style of its own
+gtk::RevealerTransitionType	data	enum, controller, model or other non-visual type
+gtk::Root	data	enum, controller, model or other non-visual type
+gtk::STYLE_PROVIDER_PRIORITY_APPLICATION	data	enum, controller, model or other non-visual type
+gtk::Scale	rows:number.slider	
+gtk::ScrollablePolicy	data	enum, controller, model or other non-visual type
+gtk::Scrollbar	rows:scrollbar	
+gtk::ScrolledWindow	rows:scrollbar	
+gtk::SearchBar	rows:widget.searchbar	
+gtk::SearchEntry	rows:field.search	
+gtk::SelectionMode	data	enum, controller, model or other non-visual type
+gtk::Separator	rows:separator	
+gtk::Settings	data	enum, controller, model or other non-visual type
+gtk::Shortcut	data	enum, controller, model or other non-visual type
+gtk::ShortcutController	data	enum, controller, model or other non-visual type
+gtk::ShortcutManager	data	enum, controller, model or other non-visual type
+gtk::ShortcutTrigger	data	enum, controller, model or other non-visual type
+gtk::SignalListItemFactory	data	enum, controller, model or other non-visual type
+gtk::SizeGroup	data	enum, controller, model or other non-visual type
+gtk::SizeGroupMode	data	enum, controller, model or other non-visual type
+gtk::SizeRequestMode	data	enum, controller, model or other non-visual type
+gtk::Snapshot	painted	custom painted on both hosts; see the Rust-painted site inventory
+gtk::SpinButton	rows:field.spin	
+gtk::SpinButtonUpdatePolicy	data	enum, controller, model or other non-visual type
+gtk::Spinner	rows:widget.spinner	
+gtk::Stack	container	layout container with no visual style of its own
+gtk::StackTransitionType	data	enum, controller, model or other non-visual type
+gtk::StateFlags	data	enum, controller, model or other non-visual type
+gtk::StringList	data	enum, controller, model or other non-visual type
+gtk::StringObject	data	enum, controller, model or other non-visual type
+gtk::Svg	painted	custom painted on both hosts; see the Rust-painted site inventory
+gtk::SvgFeatures	data	enum, controller, model or other non-visual type
+gtk::Switch	rows:switch.panel	
+gtk::Text	rows:field.panel	
+gtk::TextDirection	data	enum, controller, model or other non-visual type
+gtk::TextView	rows:widget.textview	
+gtk::TickCallbackId	data	enum, controller, model or other non-visual type
+gtk::ToggleButton	rows:button.standard	
+gtk::UriLauncher	data	enum, controller, model or other non-visual type
+gtk::Viewport	container	layout container with no visual style of its own
+gtk::Widget	container	layout container with no visual style of its own
+gtk::WidgetPaintable	painted	custom painted on both hosts; see the Rust-painted site inventory
+gtk::Window	rows:palette.window	
+gtk::WindowControls	rows:button.windowclose	
+gtk::WindowHandle	container	layout container with no visual style of its own

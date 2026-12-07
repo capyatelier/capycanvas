@@ -1,0 +1,365 @@
+badge	rows:chip.badge	app css and libadwaita
+battery-percent	rules	styled by style.css
+boxed-list	rows:form.list	app css and libadwaita
+brush-choice	rules	styled by style.css
+brush-pen-remove	rules	styled by style.css
+brush-preview	rules	styled by style.css
+brush-setting-changed	rules	styled by style.css
+brush-setting-dot	rules	styled by style.css
+brush-setting-dynamics	marker	no rule in style.css or libadwaita
+brush-setting-eye	rules	styled by style.css
+brush-setting-pen	rules	styled by style.css
+brush-setting-pen-add	rules	styled by style.css
+brush-setting-suffix	rules	styled by style.css
+brush-settings-chip	rules	styled by style.css
+brush-settings-chip-row	rules	styled by style.css
+brush-settings-eyebrow	rules	styled by style.css
+brush-settings-header	rules	styled by style.css
+brush-settings-header-button	rules	styled by style.css
+brush-settings-header-rule	rules	styled by style.css
+brush-settings-more-line	rules	styled by style.css
+brush-settings-name	rules	styled by style.css
+brush-settings-name-entry	rules	styled by style.css
+brush-settings-name-error	rules	styled by style.css
+brush-settings-pad	rules	styled by style.css
+brush-settings-panel	rules	styled by style.css
+brush-settings-phone	rules	styled by style.css
+brush-settings-rail	rules	styled by style.css
+brush-settings-type-label	rules	styled by style.css
+brush-slider	rules	styled by style.css
+brush-tip-order	rules	styled by style.css
+brush-tip-tile	rules	styled by style.css
+brush-track	rules	styled by style.css
+bubble-bead	rules	styled by style.css
+bubble-brush-name	rules	styled by style.css
+bubble-count	rules	styled by style.css
+bubble-half	rules	styled by style.css
+bubble-pill	rules	styled by style.css
+bubble-plate	marker	no rule in style.css or libadwaita
+bubble-readout	rules	styled by style.css
+bubble-tag	rules	styled by style.css
+bubble-thumbnail	rules	styled by style.css
+canvas-action-bar	rules	styled by style.css
+canvas-action-bar-label	rules	styled by style.css
+canvas-notice	rules	styled by style.css
+caption	rows:type.caption	app css and libadwaita
+capy-scroller	marker	no rule in style.css or libadwaita
+capy-workspace	rules	styled by style.css
+card	rows:form.list	app css and libadwaita
+catalog-add	marker	no rule in style.css or libadwaita
+charging	rules	styled by style.css
+choice-grid	rules	styled by style.css
+choice-well	rules	styled by style.css
+chrome-control	rules	styled by style.css
+circular	rows:widget.circular	adw button.circular
+collapsed-column	rules	styled by style.css
+collapsed-group	marker	no rule in style.css or libadwaita
+color-panel	rules	styled by style.css
+color-readout	rules	styled by style.css
+color-shape	rules	styled by style.css
+color-swap	rules	styled by style.css
+color-swatch	rules	styled by style.css
+color-utility	rules	styled by style.css
+column-divider	marker	no rule in style.css or libadwaita
+command-bar	rules	styled by style.css
+compact	rows:widget.statuspage.compact	statuspage.compact
+configuration-flush	rules	styled by style.css
+configuration-left	rules	styled by style.css
+content-drawer	rules	styled by style.css
+context-check	rules	styled by style.css
+curve-key-scope	marker	no rule in style.css or libadwaita
+customizable-target	marker	no rule in style.css or libadwaita
+destructive-action	rows:button.destructive	
+dialog-actions	rules	styled by style.css
+dialog-content	rules	styled by style.css
+dialog-footer	rules	styled by style.css
+dialog-page	rules	styled by style.css
+dialog-part-end	marker	no rule in style.css or libadwaita
+dialog-part-page	marker	no rule in style.css or libadwaita
+dialog-part-start	marker	no rule in style.css or libadwaita
+dim-label	rows:type.dim	
+dock-panel	rules	styled by style.css
+dock-tabs	rules	styled by style.css
+document-tab	rules	styled by style.css
+document-tab-close	rules	styled by style.css
+document-tab-select	rules	styled by style.css
+document-tabs	rules	styled by style.css
+document-title	rules	styled by style.css
+drag-hold	marker	no rule in style.css or libadwaita
+drag-immediate	marker	no rule in style.css or libadwaita
+drag-row	marker	no rule in style.css or libadwaita
+drawer-connection	rules	styled by style.css
+drawer-open	rules	styled by style.css
+drawer-shadow	rules	styled by style.css
+drawer-source	rules	styled by style.css
+edit-color-badge	rules	styled by style.css
+edit-color-copy	rules	styled by style.css
+edit-color-dialog	marker	no rule in style.css or libadwaita
+edit-color-format	rules	styled by style.css
+edit-color-hex	rules	styled by style.css
+edit-color-intensity-label	rules	styled by style.css
+edit-color-more	rules	styled by style.css
+edit-color-number	rules	styled by style.css
+edit-color-pair	rules	styled by style.css
+edit-color-pick	rules	styled by style.css
+edit-color-revert	rules	styled by style.css
+edit-color-rows	marker	no rule in style.css or libadwaita
+edit-color-sheet	rules	styled by style.css
+edit-color-sheet-body	rules	styled by style.css
+edit-color-strip	rules	styled by style.css
+edit-color-strip-hex	rules	styled by style.css
+editing-selection	rules	styled by style.css
+effect-properties	rules	styled by style.css
+error	rows:palette.error	app css and libadwaita
+expanded-panel	rules	styled by style.css
+filter-category	rules	styled by style.css
+filter-picker	rules	styled by style.css
+filter-picker-body	rules	styled by style.css
+filter-picker-header	rules	styled by style.css
+filter-picker-scroll	marker	no rule in style.css or libadwaita
+filter-row	rules	styled by style.css
+filter-types	rules	styled by style.css
+fixed-stack-divider	marker	no rule in style.css or libadwaita
+flat	rows:button.standard	app css and libadwaita
+floating-panel	marker	no rule in style.css or libadwaita
+full	rules	app css and libadwaita
+glass	rules	styled by style.css
+gpu-panel-surface	rules	styled by style.css
+gradient-editor	rules	styled by style.css
+hdr-color-scale	rules	styled by style.css
+header-bar	rules	styled by style.css
+header-clock	rules	styled by style.css
+header-component	rules	styled by style.css
+header-component-body	rules	styled by style.css
+header-component-grip	rules	styled by style.css
+header-editor	rules	styled by style.css
+header-editor-content	rules	styled by style.css
+header-grip	rules	styled by style.css
+header-item	rules	styled by style.css
+header-medium	rules	styled by style.css
+header-menu-labels	rules	styled by style.css
+header-readout	rules	styled by style.css
+header-text	rules	styled by style.css
+header-tool	rules	styled by style.css
+heading	rows:type.header	app css and libadwaita
+hovered	rules	styled by style.css
+icon-only-tab	rules	styled by style.css
+image-preference	rules	styled by style.css
+image-selector	rules	styled by style.css
+in-bar	rules	styled by style.css
+inline	rules	app css and libadwaita
+interval-handle	rules	styled by style.css
+labeled	rules	styled by style.css
+labeled-component	rules	styled by style.css
+launch-caption	marker	no rule in style.css or libadwaita
+launch-splash	rules	styled by style.css
+layer-column	rules	styled by style.css
+layer-connection-gutter	rules	styled by style.css
+layer-connections	rules	styled by style.css
+layer-drop-after	rules	styled by style.css
+layer-drop-attach	rules	styled by style.css
+layer-drop-before	rules	styled by style.css
+layer-drop-into	rules	styled by style.css
+layer-editing	rules	styled by style.css
+layer-effect	rules	styled by style.css
+layer-folder	rules	styled by style.css
+layer-footer	rules	styled by style.css
+layer-group-pass-through	marker	no rule in style.css or libadwaita
+layer-header	rules	styled by style.css
+layer-icon	rules	styled by style.css
+layer-link	rules	styled by style.css
+layer-list	rules	styled by style.css
+layer-meta	marker	no rule in style.css or libadwaita
+layer-name	marker	no rule in style.css or libadwaita
+layer-name-entry	rules	styled by style.css
+layer-preferences	rules	styled by style.css
+layer-properties-chevron	rules	styled by style.css
+layer-properties-disclosure	rules	styled by style.css
+layer-properties-footer	marker	no rule in style.css or libadwaita
+layer-reference	rules	styled by style.css
+layer-row	rules	styled by style.css
+layer-swipe-actions	rules	styled by style.css
+layer-thumbnail	rules	styled by style.css
+layer-type-symbol	rules	styled by style.css
+layers-panel	rules	styled by style.css
+light	rules	app css and libadwaita
+light-theme	marker	no rule in style.css or libadwaita
+linked	rows:segmented.linked	app css and libadwaita
+low	custom-painted	battery level glyph state
+menu	marker	added to the phone menu box; no adw rule matches a plain box
+menu-arrow	rules	styled by style.css
+menu-back-arrow	rules	styled by style.css
+menu-check	rules	styled by style.css
+menu-forward-arrow	rules	styled by style.css
+meter-row	rules	styled by style.css
+meter-section	marker	no rule in style.css or libadwaita
+meter-section-title	rules	styled by style.css
+mini	rules	styled by style.css
+mouse-scrollbars	marker	no rule in style.css or libadwaita
+native-canvas-background	rules	styled by style.css
+navigation-sidebar	rows:form.nav	app css and libadwaita
+navigator-controls	rules	styled by style.css
+navigator-overview	rules	styled by style.css
+new-drawing-actions	rules	styled by style.css
+new-drawing-affix	rules	styled by style.css
+new-drawing-combo	rules	styled by style.css
+new-drawing-dialog	rules	styled by style.css
+new-drawing-drawer-body	rules	styled by style.css
+new-drawing-drawer-head	rules	styled by style.css
+new-drawing-field	rules	styled by style.css
+new-drawing-icons	rules	styled by style.css
+new-drawing-joined	rules	styled by style.css
+new-drawing-link	rules	styled by style.css
+new-drawing-page	rules	styled by style.css
+new-drawing-paper-tile	rules	styled by style.css
+new-drawing-pill	rules	styled by style.css
+new-drawing-preset-frame	rules	styled by style.css
+new-drawing-preview	rules	styled by style.css
+new-drawing-sheet	rules	styled by style.css
+new-drawing-small	rules	styled by style.css
+new-drawing-summary-name	rules	styled by style.css
+new-drawing-up	rules	styled by style.css
+number-band	rules	styled by style.css
+number-banded	rules	styled by style.css
+number-compact	rules	styled by style.css
+number-control	rules	styled by style.css
+number-dial	rules	styled by style.css
+number-entry	rules	styled by style.css
+number-header	rules	styled by style.css
+number-inline	rules	styled by style.css
+number-labels	rules	styled by style.css
+number-panel	rules	styled by style.css
+number-preference	rules	styled by style.css
+number-readout	rules	styled by style.css
+number-step	rules	styled by style.css
+number-title	marker	no rule in style.css or libadwaita
+number-track	rules	styled by style.css
+number-unit	rules	styled by style.css
+number-value	rules	styled by style.css
+numeric	structure	tabular figures, font-variant-numeric
+open	rules	styled by style.css
+option-action	rules	styled by style.css
+option-check	marker	no rule in style.css or libadwaita
+option-icon	marker	no rule in style.css or libadwaita
+option-label	marker	no rule in style.css or libadwaita
+option-labeled-segments	rules	styled by style.css
+option-range	marker	no rule in style.css or libadwaita
+option-segments	rules	styled by style.css
+palette-add	rules	styled by style.css
+palette-cover	rules	styled by style.css
+palette-detail	rules	styled by style.css
+palette-drag-source	marker	no rule in style.css or libadwaita
+palette-empty	rules	styled by style.css
+palette-entry	rules	styled by style.css
+palette-footer	marker	no rule in style.css or libadwaita
+palette-icon	rules	styled by style.css
+palette-key-scope	marker	no rule in style.css or libadwaita
+palette-list	rules	styled by style.css
+palette-name	rules	styled by style.css
+palette-panel	rules	styled by style.css
+palette-preview-strip	rules	styled by style.css
+palette-selector	rules	styled by style.css
+palette-tile	rules	styled by style.css
+pane	rules	styled by style.css
+panel-body	rules	styled by style.css
+panel-choice	rules	styled by style.css
+panel-column-join	rules	styled by style.css
+panel-configuration	rules	styled by style.css
+panel-context-menu	rules	styled by style.css
+panel-control-row	rules	styled by style.css
+panel-footer	rules	styled by style.css
+panel-grip	rules	styled by style.css
+panel-icon-action	rules	styled by style.css
+panel-preview	rules	styled by style.css
+paper-preview	rules	styled by style.css
+parameter-arc-scale	rules	styled by style.css
+pen-tooltip	rules	styled by style.css
+phone-capy	rules	styled by style.css
+phone-controls	rules	styled by style.css
+phone-dialog-page	rules	styled by style.css
+phone-frame	rules	styled by style.css
+phone-menu-native	rules	styled by style.css
+picker-dialog	rules	styled by style.css
+pill	gtk-only	unsupported-session screen, not shown by ctk
+preference-entry	rules	styled by style.css
+properties-header	rules	styled by style.css
+property-actions	rules	styled by style.css
+property-section	rules	styled by style.css
+renderer-stats	rules	styled by style.css
+selected	rules	styled by style.css
+selected-tool	rules	styled by style.css
+selection-modes	rules	styled by style.css
+size-label	marker	no rule in style.css or libadwaita
+size-preset	rules	styled by style.css
+slider-cap	rules	styled by style.css
+slider-unit	rules	styled by style.css
+slider-value	rules	styled by style.css
+slider-value-title	rules	styled by style.css
+small-component	rules	styled by style.css
+squircle-bubble	rules	styled by style.css
+stacked	rules	styled by style.css
+status-bubble	rules	styled by style.css
+submenu-row	marker	no rule in style.css or libadwaita
+subtitle	rows:type.subtitle	app css and libadwaita
+suggested-action	rows:button.responsesuggested	
+swatch-selector	rules	styled by style.css
+system-battery	rules	styled by style.css
+system-status	rules	styled by style.css
+tab-strip-end	rules	styled by style.css
+tabbed	rules	styled by style.css
+text-only	rules	styled by style.css
+text-tile	rules	styled by style.css
+texture-grid	rules	styled by style.css
+texture-tile	rules	styled by style.css
+tile-button	rules	styled by style.css
+tip-figure	rules	styled by style.css
+tip-key	rules	styled by style.css
+title	rows:type.header	adw title label weight
+title-2	rows:type.title2	app css and libadwaita
+title-4	rows:type.title4	
+tool-caption-name	rules	styled by style.css
+tool-caption-surface	rules	styled by style.css
+tool-group	rules	styled by style.css
+tool-groups	rules	styled by style.css
+tool-icon-action	rules	styled by style.css
+tool-preview-choice	rules	styled by style.css
+tool-settings	rules	styled by style.css
+tool-strip	rules	styled by style.css
+toolbar-component	rules	styled by style.css
+toolbar-controls	rules	styled by style.css
+toolbar-divider	rules	styled by style.css
+toolbar-number	rules	styled by style.css
+touch-input	rules	styled by style.css
+transparency-choice	rules	styled by style.css
+transparency-preview	rules	styled by style.css
+unavailable-tool	rules	styled by style.css
+utility-close	rules	styled by style.css
+utility-header	rules	styled by style.css
+utility-panel	rules	styled by style.css
+utility-title	rules	styled by style.css
+vertical	rules	app css and libadwaita
+vertical-component	rules	styled by style.css
+warning	rows:widget.warning	adw warning colour
+window-bar	rules	styled by style.css
+workspace-drop-after	rules	styled by style.css
+workspace-drop-before	rules	styled by style.css
+workspace-list-actions	rules	styled by style.css
+workspace-manager	marker	no rule in style.css or libadwaita
+workspace-manager-footer	rules	styled by style.css
+workspace-manager-items	rules	styled by style.css
+workspace-manager-list	rules	styled by style.css
+workspace-manager-row	rules	styled by style.css
+workspace-name	rules	styled by style.css
+workspace-name-entry	rules	styled by style.css
+workspace-notice	rules	styled by style.css
+workspace-options	rules	styled by style.css
+workspace-pin	rules	styled by style.css
+workspace-reorder-handle	rules	styled by style.css
+workspace-row-content	rules	styled by style.css
+workspace-row-dragging	rules	styled by style.css
+workspace-save-status	rules	styled by style.css
+workspace-status	rules	styled by style.css
+workspace-switcher	rules	styled by style.css
+workspace-visibility-menu	rules	styled by style.css
+zen-capy	rules	styled by style.css
+zen-hidden	rules	styled by style.css

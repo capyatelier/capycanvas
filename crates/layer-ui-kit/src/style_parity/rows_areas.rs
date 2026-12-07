@@ -1,0 +1,161 @@
+use ctk::{ButtonCatalog, DialogCatalog, Interaction, MenuButtonCatalog, MenuCatalog, SurfaceTone, TextInputCatalog};
+use ctk::widget::TextFieldKind;
+use ctk_scene::Color;
+use layer_ui::CORNER_FIT;
+
+use super::{Ctx, Have, Row, c, fit, n};
+
+pub(super) fn all() -> Vec<Row> {
+    let mut rows = Vec::new();
+    rows.extend(editor_and_workspace());
+    rows.extend(colour_and_palette());
+    rows.extend(chips_and_tiles());
+    rows.extend(dialog_areas());
+    rows.extend(misc_widgets());
+    rows
+}
+
+fn editor_and_workspace() -> Vec<Row> {
+    const E: &str = "components/header/editor.rs";
+    vec![
+        src!("editor.fill", ".header-editor background var(--window-bg-color) = --capy-bg", |d| c(d.hex(d.pal.bg)), E, "radius(theme.metrics.radius.surface).fill(c.popup_surface)", |d| c(d.theme.palette.popup_surface)),
+        src!("editor.radius", ".header-editor border-radius var(--surface-radius) calc(18px*fit)", |_d| n(fit(18.0)), E, "radius(theme.metrics.radius.surface).fill(c.popup_surface)", |d| n(d.theme.metrics.radius.surface * CORNER_FIT)),
+        src!("editor.shadow.blur", ".header-editor box-shadow 0 3px 12px alpha(black,.18)", |_d| n(12.0), E, "radius(theme.metrics.radius.surface).fill(c.popup_surface).border(Border::new(c.popover_border, 1.0))", |_d| n(0.0)),
+        src!("editor.border", ".header-editor has no border", |_d| n(0.0), E, "radius(theme.metrics.radius.surface).fill(c.popup_surface).border(Border::new(c.popover_border, 1.0))", |_d| n(1.0)),
+        src!("editor.inset", ".header-editor-content padding 8px 12px", |_d| n(8.0), E, "const EDITOR_INSET: f32 = 6.0;", |_d| n(6.0)),
+        src!("editor.chip.fill", ".header-editor .header-component background alpha(window-fg,.06)", |d| c(d.fg(0.06)), E, "let fill = theme.state_tint(c.surface_subtle, state, 0.08, 0.16);", |d| c(d.theme.palette.surface_subtle)),
+        src!("editor.chip.radius", ".header-editor .header-component border-radius var(--control-radius)", |_d| n(fit(13.0)), E, "out.declare(rect).radius(rect.height * 0.5).fill(fill)", |_d| n(13.0)),
+        src!("editor.chip.border", ".header-editor .header-component has no border", |_d| n(0.0), E, "border(Border::new(c.popover_border, 1.0)).finish();", |_d| n(1.0)),
+        row!("workspace.list.radius", ".workspace-manager-list border-radius var(--control-radius)", |_d| n(fit(13.0)), |d| n(d.theme.metrics.form.list_radius)),
+        row!("workspace.row.height", ".workspace-row-content min-height var(--boxed-row-height) 56", |_d| n(56.0), |d| n(d.theme.metrics.boxed_list.row_height)),
+        row!("workspace.row.pad_x", ".workspace-row-content padding 0 12px", |_d| n(12.0), |d| n(d.theme.metrics.form.row_pad[0])),
+        row!("workspace.row.separator", ".workspace-manager-items > row + row box-shadow inset 0 1px var(--card-shade-color)", |d| c(d.glass(d.pal.lines.settings.card_shade)), |d| c(d.theme.palette.card_shade)),
+        row!("workspace.actions.size", ".workspace-list-actions button min 34x34", |_d| n(34.0), |d| n(d.theme.metrics.form.header_button)),
+        row!("workspace.actions.radius", ".workspace-list-actions button border-radius var(--control-radius)", |_d| n(fit(13.0)), |d| n(d.theme.metrics.form.field_radius)),
+        src!("workspace.state.drop.width", ".workspace-drop-before box-shadow inset 0 2px accent-bg", |_d| n(2.0), "theme.rs", "indicator_border: m.drop_hint_border", |d| n(d.theme.metrics.drop_hint_border)),
+        src!("workspace.state.drop.color", ".workspace-drop-before accent-bg-color", |d| c(d.hex(d.pal.accent)), "theme.rs", "indicator: c.drop_hint_border", |d| c(d.theme.palette.drop_hint_border)),
+        src!("workspace.state.drag.opacity", ".workspace-row-dragging opacity .45", |_d| n(0.45), "theme.rs", "ghost_fill: c.popup_surface.with_alpha(1.0)", |_d| n(1.0)),
+        src!("workspace.notice.pad_y", ".workspace-notice padding 6px 12px", |_d| n(6.0), "components/header.rs", "const NOTICE_PAD_Y: f32 = 8.0;", |_d| n(8.0)),
+        src!("workspace.notice.pad_x", ".workspace-notice padding 6px 12px", |_d| n(12.0), "components/header.rs", "const NOTICE_PAD_X: f32 = 12.0;", |_d| n(12.0)),
+        row!("workspace.notice.radius", ".workspace-notice border-radius var(--surface-radius)", |_d| n(fit(18.0)), |d| n(d.theme.metrics.radius.surface * CORNER_FIT)),
+        absent!("workspace.status.pad", ".workspace-status padding 0 4px / .workspace-save-status padding 6px 0", |_d| n(4.0), "status line is drawn by the window host in ctk; no kit style exists"),
+        absent!("workspace.handle.size", ".workspace-reorder-handle > button min-width 16px", |_d| n(16.0), "grip size is a form metric private to form.rs layout (no token)"),
+    ]
+}
+
+fn colour_and_palette() -> Vec<Row> {
+    const C: &str = "components/charts.rs";
+    vec![
+        src!("colour.utility.hover", ".color-panel .color-utility:hover background alpha(window-fg,.12)", |_d| n(0.12), C, "c.text.with_alpha(0.12)", |_d| n(0.12)),
+        src!("colour.utility.press", ".color-panel .color-utility:active background alpha(window-fg,.16)", |_d| n(0.16), C, "c.text.with_alpha(0.16)", |_d| n(0.16)),
+        src!("colour.flat.hover", "button.flat:hover color-mix(currentColor 7%)", |_d| n(0.07), C, "c.text.with_alpha(0.07)", |_d| n(0.07)),
+        src!("colour.flat.press", "button.flat:active color-mix(currentColor 16%)", |_d| n(0.16), C, "c.text.with_alpha(0.16)", |_d| n(0.16)),
+        src!("colour.swatch.rim.rest", ".swatch-selector button box-shadow inset 0 0 0 1px alpha(window-fg,.15)", |_d| n(0.15), C, "(c.text.with_alpha(0.25), 1.0)", |_d| n(0.25)),
+        src!("colour.swatch.rim.checked", ".swatch-selector button:checked outline 2px solid window-fg offset 2px", |_d| n(2.0), C, "(c.text, 2.0)", |_d| n(2.0)),
+        src!("palette.tile.inset", ".palette-panel button.palette-tile padding 3px", |_d| n(3.0), C, "pub const PALETTE_TILE_INSET: f32 = 3.0;", |_d| n(3.0)),
+        src!("palette.tile.radius", ".palette-tile > * border-radius var(--control-radius)", |_d| n(fit(13.0)), C, "pub const SWATCH_TILE_RADIUS: f32 = 4.0;", |_d| n(4.0)),
+        src!("palette.tile.selected.ring", ".palette-tile.selected outline 2px solid accent offset -2px", |_d| n(2.0), C, "(c.accent, 2.0, -2.0, StrokeAlign::Outside)", |_d| n(2.0)),
+        src!("palette.tile.hover", ".palette-panel button.palette-tile.hovered image(alpha(window-fg,.08)) fill", |_d| n(0.0), C, "(c.text.with_alpha(0.55), 1.5, 0.0, StrokeAlign::Inside)", |_d| n(1.5)),
+        src!("palette.empty.fill", ".palette-empty background alpha(currentColor,.05)", |_d| n(0.05), C, ".fill(c.text.with_alpha(0.05))", |_d| n(0.05)),
+        src!("palette.add.fill", ".palette-panel button.palette-add background var(--input-bg)", |d| c(d.hex(d.pal.input)), C, "        c.text_input_fill\n    };", |d| c(d.theme.palette.text_input_fill)),
+        src!("palette.add.hover", ".palette-panel button.palette-add.hovered image(alpha(window-fg,.08))", |d| c(d.over(d.hex(d.pal.input), d.fg(0.08))), C, "        c.control_hover\n", |d| c(d.theme.palette.control_hover)),
+        src!("palette.add.radius", ".palette-panel button.palette-add border-radius calc(var(--control-radius) + 3px)", |_d| n(fit(13.0) + 3.0), C, ".radius(m.radius.control)\n        .shape(ShapeKind::Squircle)", |d| n(d.theme.metrics.radius.control * CORNER_FIT)),
+        src!("palette.checker.border", ".edit-color-pair border 1px alpha(currentColor,.12)", |_d| n(0.12), C, "tile.border(Border::new(c.text.with_alpha(0.12), 1.0))", |_d| n(0.12)),
+    ]
+}
+
+fn chips_and_tiles() -> Vec<Row> {
+    const C: &str = "components/charts.rs";
+    vec![
+        src!("chip.badge.fill", "label.badge background alpha(currentColor,.1)", |_d| n(0.10), C, "c.text.with_alpha(0.10)", |_d| n(0.10)),
+        src!("chip.badge.alert.fill", "label.badge.alert background alpha(var(--capy-error),.16)", |_d| n(0.16), C, "c.error.with_alpha(0.20)", |_d| n(0.20)),
+        src!("chip.badge.radius", "label.badge border-radius 999px (pill)", |_d| n(0.5), C, ".radius(rect.height * 0.5)\n        .finish();\n    ctx.declare(rect.inset(Edges::all(2.0)))", |_d| n(0.5)),
+        src!("chip.badge.size", "label.badge font-size .85em", |_d| n(layer_ui::UI_TEXT_PX * 0.85), C, "theme.metrics.typography.caption, ink, TextAlign::Center", |d| n(d.theme.metrics.typography.caption.size)),
+        src!("chip.badge.weight", "label.badge font-weight 600", |_d| n(600.0), C, "theme.metrics.typography.caption, ink, TextAlign::Center", |d| n(d.theme.metrics.typography.caption.weight)),
+        src!("chip.badge.height", "label.badge font .85em line + padding 0 (adw label line-height)", |_d| n(16.0), C, "pub const STATS_CHIP_HEIGHT: f32 = 16.0;", |_d| n(16.0)),
+        src!("tile.preset.hover", ".dock-panel .size-preset:hover (flat 7%)", |_d| n(0.07), C, "c.text.with_alpha(0.06)", |_d| n(0.06)),
+        src!("tile.preset.press", ".dock-panel .size-preset:active (flat 16%)", |_d| n(0.16), C, "c.text.with_alpha(0.12)", |_d| n(0.12)),
+        src!("tile.preset.radius", ".dock-panel .size-preset border-radius calc(var(--tile-radius)*fit)", |_d| n(fit(18.0)), C, ".radius(m.radius.sm)", |d| n(d.theme.metrics.radius.sm * CORNER_FIT)),
+        row!("tile.preset.selected", ".choice-grid button:checked / .size-preset selected var(--glass-selection)", |d| c(d.glass(d.pal.glass.selection)), |d| c(d.theme.palette.selection)),
+        row!("tile.radius.small", ".toolbar-controls button.tile-button border-radius calc(var(--tile-radius)*fit) 18", |_d| n(fit(18.0)), |d| n(d.theme.metrics.tile_size * 0.5 * CORNER_FIT)),
+        row!("tile.size", ".collapsed-column .tile-button min-width 36px", |_d| n(36.0), |d| n(d.theme.metrics.tile_size)),
+        row!("tile.drawer.fill", ".toolbar-controls.drawer-source background var(--glass-source)", |d| c(d.glass(d.pal.glass.source)), |d| c(d.theme.palette.source_glass)),
+        row!("tile.opentile.fill", "window.glass .toolbar-controls button.drawer-open:not(.selected-tool) background var(--glass-open-tile)", |d| c(d.glass(d.pal.glass.open_tile)), |d| c(d.theme.palette.open_tile_glass)),
+        row!("tile.switcher.selection", "window.glass .workspace-switcher button:checked var(--glass-switcher-selection)", |d| c(d.glass(d.pal.glass.switcher_selection)), |d| c(d.theme.palette.switcher_selection_glass)),
+        row!("tile.strip.fill", "window.glass .tab-strip-end background var(--glass-strip)", |d| c(d.glass(d.pal.glass.strip)), |d| c(d.theme.palette.surface_strip)),
+        row!("dialog.dimming.workspace", "#workspace-layout-history dimming, #workspace-manager dimming background-color rgb(0 0 0 / 12%)", |_d| c(Color::rgba(0.0, 0.0, 0.0, 0.12)), |d| c(d.theme.palette.scrim)),
+    ]
+}
+
+fn chip(d: &Ctx, state: Interaction) -> ctk::style::ButtonStyle {
+    d.theme.button_style(crate::theme::CapyButton::PanelAction, SurfaceTone::Glass, state)
+}
+
+fn selector(d: &Ctx, state: Interaction) -> ctk::style::MenuButtonStyle {
+    d.theme.menu_button_style(crate::theme::CapyMenuButton::PaletteSelector, SurfaceTone::Glass, state)
+}
+
+fn dialog_areas() -> Vec<Row> {
+    const F: &str = "components/form.rs";
+    vec![
+        row!("chip.brush.rest.fill", ".brush-settings-chip background alpha(currentColor,.08)", |d| c(d.fg(0.08)), |d| c(chip(d, Interaction::NONE).fill)),
+        row!("chip.brush.selected.fill", ".brush-settings-chip.selected background var(--accent-bg-color)", |d| c(d.hex(d.pal.accent)), |d| c(chip(d, Interaction::SELECTED).fill)),
+        row!("chip.brush.selected.color", ".brush-settings-chip.selected color var(--accent-fg-color)", |d| c(d.hex(d.pal.accent_foreground)), |d| c(chip(d, Interaction::SELECTED).text_color)),
+        row!("chip.brush.radius", ".brush-settings-chip border-radius 999px", |_d| n(999.0), |d| n(chip(d, Interaction::NONE).radius * if chip(d, Interaction::NONE).shape == ctk_scene::ShapeKind::Squircle { CORNER_FIT } else { 1.0 })),
+        row!("chip.brush.height", ".brush-settings-chip min-height 24px", |_d| n(24.0), |d| n(d.theme.metrics.control_height)),
+        row!("chip.brush.pad_x", ".brush-settings-chip padding 0 10px", |_d| n(10.0), |d| n(chip(d, Interaction::NONE).pad_x)),
+        row!("chip.brush.weight", ".brush-settings-chip font-weight normal", |_d| n(400.0), |d| n(chip(d, Interaction::NONE).text.weight)),
+        row!("palette.selector.radius", ".palette-panel button.palette-selector border-radius var(--control-radius)", |_d| n(fit(13.0)), |d| n(selector(d, Interaction::NONE).radius * CORNER_FIT)),
+        row!("palette.selector.pad_x", ".palette-panel button.palette-selector padding 0 6px", |_d| n(6.0), |d| n(selector(d, Interaction::NONE).metrics.pad_x)),
+        row!("palette.selector.weight", ".palette-panel button.palette-selector font-weight 400", |_d| n(400.0), |d| n(selector(d, Interaction::NONE).text.weight)),
+        row!("palette.selector.rest.fill", ".palette-panel button.palette-selector (no bg rule; button.flat transparent)", |_d| c(Color::TRANSPARENT), |d| c(selector(d, Interaction::NONE).fill)),
+        row!("palette.selector.hover.fill", "button.flat:hover color-mix(currentColor 7%)", |d| c(d.fg(0.07)), |d| c(selector(d, Interaction::HOVER).fill)),
+        row!("palette.entry.height", ".palette-panel .palette-entry min-height var(--panel-control-height)", |_d| n(26.0), |d| n(d.theme.text_input_style(crate::theme::CapyTextInput::Field, TextFieldKind::Text, SurfaceTone::Glass, Interaction::NONE).height)),
+        row!("palette.detail.size", ".palette-panel .palette-detail font-size .9em", |_d| n(layer_ui::UI_TEXT_PX * 0.9), |d| n(d.theme.metrics.typography.caption.size)),
+        row!("command.bar.shadow.blur", ".command-bar box-shadow 0 8px 24px alpha(black,.2)", |_d| n(24.0), |d| n(d.theme.dialog_style(crate::theme::CapyDialog::Search, SurfaceTone::Glass, Interaction::NONE).shadows.iter().map(|s| s.blur).fold(0.0, f32::max))),
+        row!("command.bar.shadow.alpha", ".command-bar box-shadow 0 8px 24px alpha(black,.2)", |_d| n(0.2), |d| n(d.theme.dialog_style(crate::theme::CapyDialog::Search, SurfaceTone::Glass, Interaction::NONE).shadows.iter().map(|s| s.color.0[3]).fold(0.0, f32::max))),
+        row!("command.bar.entry.fill", ".command-bar entry background var(--input-bg)", |d| c(d.hex(d.pal.input)), |d| c(d.theme.text_input_style(crate::theme::CapyTextInput::Field, TextFieldKind::Search, SurfaceTone::Glass, Interaction::NONE).fill)),
+        row!("edit.entry.fill", ".edit-color-sheet entry background alpha(currentColor,.10)", |d| c(d.fg(0.10)), |d| c(d.theme.text_input_style(crate::theme::CapyTextInput::Alert, TextFieldKind::Text, SurfaceTone::Glass, Interaction::NONE).fill)),
+        row!("edit.entry.height", ".edit-color-sheet entry min-height var(--field-height) 34", |_d| n(34.0), |d| n(d.theme.text_input_style(crate::theme::CapyTextInput::Alert, TextFieldKind::Text, SurfaceTone::Glass, Interaction::NONE).height)),
+        row!("edit.number.height", ".picker-dialog button.number-value min-height 28px", |_d| n(28.0), |d| n(d.theme.metrics.form.field_height)),
+        row!("edit.number.fill", ".picker-dialog entry.number-entry background alpha(currentColor,.10)", |d| c(d.fg(0.10)), |d| c(d.theme.dialog_field_fill())),
+        row!("edit.hex.height", ".picker-dialog button.number-value.edit-color-hex min-height 40px", |_d| n(40.0), |d| n(d.theme.metrics.form.field_height)),
+        absent!("edit.pick.size", "button.edit-color-pick min 48x48 radius var(--control-radius)", |_d| n(48.0), "kit has no colour-pick button token; drawn at a layout-computed size"),
+        absent!("edit.copy.size", "button.edit-color-copy min 28x28", |_d| n(28.0), "kit has no copy button token"),
+        absent!("edit.more.size", "button.edit-color-more min 34x34", |_d| n(34.0), "kit has no disclosure button token"),
+        absent!("edit.badge.fill", ".edit-color-badge background alpha(currentColor,.08) padding 0 5 radius calc(8px*fit)", |d| c(d.fg(0.08)), "kit has no colour-format badge style"),
+        absent!("edit.strip.shadow", ".edit-color-strip box-shadow 0 2px 12px alpha(black,.25) padding 8px 12px radius var(--surface-radius)", |_d| n(12.0), "kit has no edit-colour strip"),
+        absent!("edit.hex.size", ".edit-color-hex label font-size calc(ui*1.6) weight 500", |_d| n(layer_ui::UI_TEXT_PX * 1.6), "kit has no hex readout type token"),
+        src!("newdrawing.sheet.shadow.near", ".new-drawing-sheet box-shadow 0 1px 2px alpha(black,.18)", |_d| n(0.18), F, "BoxShadow { color: c.card_shadow, offset: [0.0, 1.0], blur: 2.0, spread: 0.0 }", |d| n(d.theme.palette.card_shadow.0[3])),
+        src!("newdrawing.sheet.shadow.far", ".new-drawing-sheet box-shadow 0 4px 14px alpha(black,.14)", |_d| n(0.14), F, "BoxShadow { color: c.card_far_shadow, offset: [0.0, 4.0], blur: 14.0, spread: 0.0 }", |d| n(d.theme.palette.card_far_shadow.0[3])),
+        src!("newdrawing.small.size", ".new-drawing-small font-size .9em", |_d| n(layer_ui::UI_TEXT_PX * 0.9), F, "detail: m.typography.caption,", |d| n(d.theme.metrics.typography.caption.size)),
+        src!("newdrawing.affix.opacity", ".new-drawing-affix opacity .62", |_d| n(0.62), F, "const SUBTITLE_SCALE: f32 = 1.2;", |d| n(d.theme.metrics.form.dim_opacity)),
+        row!("newdrawing.paper.height", "button.new-drawing-paper-tile min-height 36px", |_d| n(36.0), |d| n(d.theme.metrics.form.tile_thumb)),
+        row!("newdrawing.paper.pad", "button.new-drawing-paper-tile padding 4px 12px 4px 4px", |_d| n(4.0), |d| n(d.theme.metrics.form.tile_pad[0])),
+        row!("newdrawing.combo.menu.size", ".new-drawing-combo menubutton > button min 26x26 radius calc(var(--control-radius) - 2px)", |_d| n(26.0), |d| n(d.theme.metrics.form.toggle_width)),
+        row!("utility.close.radius", ".utility-header button.utility-close border-radius var(--control-radius)", |_d| n(fit(13.0)), |d| n(d.theme.button_style(crate::theme::CapyButton::WindowClose, SurfaceTone::Glass, Interaction::NONE).radius)),
+        row!("utility.close.size", ".utility-header button.utility-close min 24x24", |_d| n(24.0), |d| n(d.theme.metrics.form.close_diameter)),
+        row!("phone.menu.arrow.alpha", ".phone-menu-native .menu-arrow opacity .3", |_d| n(0.3), |d| n(d.theme.menu_style(crate::theme::CapyMenu::Phone, SurfaceTone::Glass, Interaction::NONE).submenu_color.0[3] / d.native_fg().0[3])),
+        row!("phone.menu.icon.size", ".phone-menu-native .menu-arrow min 16px", |_d| n(16.0), |d| n(d.theme.menu_style(crate::theme::CapyMenu::Phone, SurfaceTone::Glass, Interaction::NONE).icon_size)),
+        row!("phone.dialog.fill", ".phone-dialog-page background-color var(--dialog-bg-color)", |d| c(d.hex(d.pal.settings)), |d| c(d.theme.palette.settings)),
+        row!("phone.sheet.radius", ".brush-settings-panel.brush-settings-phone border-radius 16px 16px 0 0", |_d| n(16.0), |d| n(d.theme.dialog_style(crate::theme::CapyDialog::Sheet, SurfaceTone::Glass, Interaction::NONE).radius)),
+        row!("brushsettings.panel.radius", ".brush-settings-panel border-radius 12px", |_d| n(12.0), |d| n(d.theme.dialog_style(crate::theme::CapyDialog::Floating, SurfaceTone::Glass, Interaction::NONE).radius)),
+        row!("brushsettings.dot.size", ".brush-setting-dot min 6px", |_d| n(6.0), |_d| n(crate::components::controls::BRUSH_SETTING_DOT_SIZE)),
+        row!("brushsettings.dot.color", ".brush-setting-dot background var(--accent-color)", |d| c(d.theme.palette.standalone_accent), |d| c(d.theme.palette.accent)),
+        row!("brushsettings.pad.fill", ".brush-settings-pad background-color #faf9f6", |_d| c(Color::rgba(250.0 / 255.0, 249.0 / 255.0, 246.0 / 255.0, 1.0)), |d| c(d.theme.palette.brush_pad_fill)),
+        row!("brushsettings.rail.fill", ".brush-settings-rail.pane background-color var(--sidebar-bg-color)", |d| c(d.hex(d.pal.sidebar)), |d| c(d.theme.palette.sidebar)),
+        row!("brushsettings.rail.row.radius", ".brush-settings-rail list.navigation-sidebar > row border-radius 6px", |_d| n(6.0), |d| n(d.theme.metrics.form.nav_row_radius)),
+        absent!("brushsettings.tip.radius", ".brush-settings-panel button.brush-tip-tile border-radius 6px", |_d| n(6.0), "tip tiles are generic FormBlock::Tiles with no per-class radius token"),
+        absent!("brushsettings.tip.size", ".brush-settings-panel button.brush-tip-tile min 42x42", |_d| n(42.0), "tip tile size comes from TileSize::min_width, not a style token"),
+    ]
+}
+
+fn misc_widgets() -> Vec<Row> {
+    use ctk::SeparatorCatalog;
+    vec![
+        row!("progress.track.height", "progressbar.horizontal > trough min-height 8px", |_d| n(8.0), |d| n(d.theme.progress_style(SurfaceTone::Opaque).track_height)),
+        row!("progress.fill", "progressbar > trough > progress background accent-bg-color", |d| c(d.hex(d.pal.accent)), |d| c(d.theme.progress_style(SurfaceTone::Opaque).fill)),
+        row!("separator.thickness", "separator min-width 1px", |_d| n(1.0), |d| n(d.theme.separator_style(crate::theme::CapySeparator::Border, SurfaceTone::Opaque).thickness)),
+        row!("separator.color", "separator background color-mix(currentColor var(--border-opacity)) panel scope", |d| c(d.glass(d.pal.lines.panel.border)), |d| c(d.theme.separator_style(crate::theme::CapySeparator::Border, SurfaceTone::Opaque).color)),
+    ]
+}
