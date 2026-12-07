@@ -89,7 +89,21 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
     })?;
     let owner = app.owner.clone();
     ctk_web::on_launch_files(move |files| owner.send(OwnerMsg::OpenFiles(files)));
+    while app.ui_presents() == 0 {
+        if let Some(failure) = app.startup_failure() {
+            return Err(JsValue::from_str(&failure));
+        }
+        next_task().await?;
+    }
     std::mem::forget(app);
     wasm_bindgen_futures::JsFuture::from(ctk_web::first_presented()).await?;
     Ok(())
+}
+
+async fn next_task() -> Result<(), JsValue> {
+    let window = web_sys::window().ok_or("The page has no window")?;
+    let timer = js_sys::Promise::new(&mut |resolve, _| {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 4);
+    });
+    wasm_bindgen_futures::JsFuture::from(timer).await.map(drop)
 }

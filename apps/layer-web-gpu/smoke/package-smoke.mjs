@@ -66,6 +66,7 @@ try {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
   await cdp.call('Page.enable');
+  await cdp.call('Emulation.setFocusEmulationEnabled', {enabled: true});
   const loaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;

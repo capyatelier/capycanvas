@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -178,6 +178,7 @@ export function packageWeb() {
 <meta name="apple-mobile-web-app-title" content="Capy Canvas">
 <link rel="license" href="./licenses.html">
 ${preloads}`],
+      ['<main id="launch">', `<main id="launch" data-wasm-bytes="${statSync(join(runtime, names["pkg/layer_web_gpu_bg.wasm"])).size}">`],
       ["</body>", `<script>addEventListener("load", () => { if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js", {updateViaCache: "none"}).catch(console.error); });</script>\n</body>`],
     ]) html = replaceRequired(html, from, to);
     for (const [, path] of html.matchAll(/\b(?:src|href)="(?![a-z][\w+.-]*:|#)([^"?#]+)/g))

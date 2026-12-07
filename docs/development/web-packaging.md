@@ -107,6 +107,16 @@ WebGPU API, an adapter or a device is missing, the launch screen keeps the app
 icon and shows one platform-specific message. There is no CPU renderer. It never
 blocks a browser by name; browser and platform hints only choose which help to show.
 
+While the page loads, the launch screen shows a thin bar below the icon, drawn
+like a slider trough. It fills by bytes while the Wasm downloads (the identity
+`Content-Length`, else the uncompressed size the package records as
+`data-wasm-bytes` on `#launch`), eases through compilation, and continues in the
+launch cover until the first frame; `start.js` wraps the response body in a
+counting stream so streaming compilation stays on. `start` resolves once the
+first UI frame is presented, and the page removes its launch screen then, so no
+blank frame separates the two. A page that never becomes visible keeps its
+launch screen.
+
 Troubleshooting a user's GPU report:
 
 - On Linux Chromium, relaunching with `--use-angle=vulkan` often enables WebGPU;

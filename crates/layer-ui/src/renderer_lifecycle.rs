@@ -12,8 +12,8 @@ pub const LAUNCH_BAR_WIDTH_RATIO: f32 = 0.5;
 pub const LAUNCH_BAR_HEIGHT: f32 = 4.0;
 pub const LAUNCH_TRACK_ALPHA: f32 = 0.12;
 pub const LAUNCH_FILL_ALPHA: f32 = 0.45;
-pub const LAUNCH_DOWNLOAD_END: f32 = 0.7;
-pub const LAUNCH_WASM_END: f32 = 0.85;
+pub const LAUNCH_DOWNLOAD_END: f32 = 0.5;
+pub const LAUNCH_WASM_END: f32 = 0.75;
 pub const LAUNCH_PROGRESS_CAP: f32 = 0.99;
 
 pub fn launch_bar_fraction(platform: crate::Platform, progress: f32) -> f32 {
