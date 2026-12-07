@@ -69,13 +69,10 @@ impl CanvasParent for MetalCanvasParent {
         let sink_clock = Arc::clone(&clock);
         let sink_pending = Arc::clone(&pending);
         let timing = Arc::clone(&self.timing);
-        self.presented.set_sink(Arc::new(move |tag, presented_ns| {
+        self.presented.set_sink(Arc::new(move |tag, presented_ns, observed_ns| {
             let Some(frame) = sink_pending.lock().unwrap().frames.remove(&tag) else { return };
             let clock = sink_clock.lock().unwrap().clone();
-            match presented_ns {
-                Some(time) => clock.presented(time, timing.period_ns(), &frame),
-                None => clock.discarded(&frame),
-            }
+            clock.reported(presented_ns, observed_ns, timing.period_ns(), &frame);
         }));
         let tick_clock = Arc::clone(&clock);
         self.timing.set_listener(Arc::new(move |target| {

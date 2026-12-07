@@ -8,12 +8,12 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
-pub type PresentedSink = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+pub type PresentedSink = Arc<dyn Fn(u64, u64, u64) + Send + Sync>;
 
 #[derive(Default)]
 struct DrawableFeedback {
     tag: Option<u64>,
-    presented: Option<Option<u64>>,
+    presented: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -37,16 +37,16 @@ impl PresentationFeedback {
             drawable.tag = Some(tag);
             drawable.presented
         };
-        if let Some(presented) = presented {
-            self.deliver(tag, presented);
+        if let Some((presented_ns, observed_ns)) = presented {
+            self.deliver(tag, presented_ns, observed_ns);
         }
         true
     }
 
-    fn deliver(&self, tag: u64, presented_ns: Option<u64>) {
+    fn deliver(&self, tag: u64, presented_ns: u64, observed_ns: u64) {
         let sink = self.sink.lock().unwrap().clone();
         if let Some(sink) = sink {
-            sink(tag, presented_ns);
+            sink(tag, presented_ns, observed_ns);
         }
     }
 
@@ -59,14 +59,14 @@ impl PresentationFeedback {
         let feedback = Arc::clone(self);
         let handler = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
             let time = unsafe { drawable.as_ref() }.presentedTime();
-            let presented = (time > 0.0).then(|| seconds_to_ns(time));
+            let presented = (if time > 0.0 { seconds_to_ns(time) } else { 0 }, crate::clock::uptime_ns());
             let tag = {
                 let mut slot = slot.lock().unwrap();
                 slot.presented = Some(presented);
                 slot.tag
             };
             if let Some(tag) = tag {
-                feedback.deliver(tag, presented);
+                feedback.deliver(tag, presented.0, presented.1);
             }
         });
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };

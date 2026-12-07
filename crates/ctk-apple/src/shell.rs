@@ -93,7 +93,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
         let [canvas_presented, chrome, menu, tooltip] = opened.feedback;
         for (feedback, popup) in [(&chrome, false), (&menu, true), (&tooltip, true)] {
             let vsync = Arc::clone(&vsync);
-            feedback.set_sink(Arc::new(move |seq, presented_ns| vsync.record_presented(seq, presented_ns, popup)));
+            feedback.set_sink(Arc::new(move |seq, presented_ns, _| vsync.record_presented(seq, (presented_ns > 0).then_some(presented_ns), popup)));
         }
         let compositor = Box::new(AppleCompositorPlatform {
             layers: opened.layers,

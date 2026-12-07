@@ -203,6 +203,14 @@ impl FrameClock {
         self.presented_frames.observe(time);
         self.inferred_presentation(time, refresh, frame);
     }
+    pub fn reported(&self, presented_ns: u64, observed_ns: u64, refresh: u64, frame: &FrameFeedback) {
+        if presented_ns > 0 {
+            self.presented(presented_ns, refresh, frame);
+        } else {
+            self.presented_frames.observe(observed_ns);
+            self.resolved(frame);
+        }
+    }
     pub fn inferred_presentation(&self, time: u64, refresh: u64, frame: &FrameFeedback) {
         self.observe(time, refresh);
         self.glass.lock().unwrap().presented(time, frame.target_ns);
@@ -336,6 +344,31 @@ mod clock_tests {
             clock.submitted(now);
         }
         assert_eq!(clock.frame_rate(3 * second), Some(FrameRate { fps: 120., source: FrameRateSource::Submitted }));
+    }
+    #[test]
+    fn frames_shown_without_a_display_time_count_as_presented_and_leave_pacing_and_glass_alone() {
+        let (mixed, timed) = (FrameClock::default(), FrameClock::default());
+        let period = 8_333_333;
+        let shown = |index: u64| index * 603 / 814 == (index + 1) * 603 / 814;
+        for clock in [&mixed, &timed] {
+            clock.set_present_timing(PresentTiming::for_surface(wgpu::PresentMode::Fifo, InkPresentation::Retained));
+            clock.observe(period, period);
+        }
+        for index in 0..814 {
+            let vblank = (index + 2) * period;
+            for clock in [&mixed, &timed] {
+                let lead = clock.stroke_lead(period);
+                let frame = FrameFeedback::new(FrameAim { target_ns: vblank, stroke: Some(StrokeTarget { presentation_ns: vblank, period_ns: period, start_ns: vblank - lead }) });
+                frame.stroke.as_ref().unwrap().ready_ns.store(vblank - lead + 2_000_000, Ordering::Release);
+                let displayed = vblank + period;
+                if shown(index) { clock.reported(displayed, displayed + 1_000_000, period, &frame) }
+                else if std::ptr::eq(clock, &mixed) { clock.reported(0, displayed + 1_000_000, period, &frame) }
+            }
+        }
+        assert_eq!((0..814).filter(|&index| !shown(index)).count(), 603);
+        let end = 816 * period + 2_000_000;
+        assert_eq!(mixed.frame_rate(end).map(|rate| (rate.fps.round(), rate.source)), Some((120., FrameRateSource::Presented)));
+        assert_eq!((mixed.stroke_lead(period), mixed.presentation(end)), (timed.stroke_lead(period), timed.presentation(end)));
     }
     #[test]
     fn a_learned_stroke_lead_lasts_through_idle_and_other_refresh_periods() {
