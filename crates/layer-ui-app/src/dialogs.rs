@@ -234,7 +234,7 @@ impl<'a> OpenDialog<'a> {
                 .chain(shortcuts::field_values(view))
                 .chain(view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).flat_map(|group| &group.rows)
                     .filter_map(|row| match &row.kind {
-                        PreferenceKind::Number { control, value } if row.visible && control.kind != NumericKind::Slider =>
+                        PreferenceKind::Number { control, value } if row.visible =>
                             Some((DialogItem::Preference(row.id), FormValue::Number(control, f64::from(*value)))),
                         PreferenceKind::Swatches { custom, editing: true, .. } if row.visible =>
                             Some((DialogItem::Preference(row.id), if view.custom_swatch == Some(row.id) { FormValue::Draft(custom) } else { FormValue::Text(custom) })),
@@ -1478,7 +1478,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                     FormControl::Value("")
                 }
                 PreferenceKind::Number { control, value } if control.kind == NumericKind::Slider =>
-                    FormControl::Slider { numeric: control, value: fields.slider_value(id, *value) },
+                    FormControl::Number { numeric: control, value: fields.slider_value(id, *value), field: fields.field(id) },
                 PreferenceKind::Number { control, .. } => FormControl::Field { field: fields.field(id), placeholder: "", unit: &control.unit, steps: true },
                 PreferenceKind::Info { value } => FormControl::Value(value),
                 PreferenceKind::Link { label, .. } => FormControl::Link(label),

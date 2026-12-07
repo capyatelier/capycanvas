@@ -320,7 +320,7 @@ SET-08|settings|swatch Custom button|tap|reveals the custom hex entry|swatch_sel
 SET-09|settings|Show Capy in Zen mode switch|tap|toggles the preference|preferences.rs:928|appearance|label:Show Capy in Zen mode|A:Preferences
 SET-10|settings|Capy pose radio (Facing forward)|tap|picks the pose|preferences.rs:834|appearance|label:Facing forward|*
 SET-11|settings|motion or contrast level button (Medium)|tap|sets the level|preferences.rs:834|appearance|label:Medium|*
-SET-12|settings|number preference field|drag:20,0|sets the number|preferences.rs:908|input|label:Prediction amount|A:Preferences
+SET-12|settings|number preference slider|drag:20,0|sets the number|preferences.rs:908|input|slider:Prediction amount|A:Preferences
 SET-13|settings|preference action button|tap|runs the action|preferences.rs:969|input|label:Adjust…|*
 SET-14|settings|colour profile Manage button|tap|opens the profile library|preferences.rs:654|color|label:Manage Profiles…|*
 SET-15|settings|preference number or text|secondary|opens the field menu|preferences.rs:225|input|slider:Prediction amount|M & O:id:menu-reset-to-default-16-ms

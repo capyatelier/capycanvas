@@ -62,6 +62,7 @@ pub enum FormControl<'a, I> {
     Link(&'a str),
     Grid { columns: usize, options: Vec<FormOption<'a>> },
     Slider { numeric: &'a NumericControl, value: f32 },
+    Number { numeric: &'a NumericControl, value: f32, field: Option<&'a TextField> },
     Color(FormSwatch),
     Next,
     Expander(bool),
@@ -475,6 +476,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Detail { value, next } => text(value) + if *next { m.f.suffix_gap + theme.metrics.icon.md } else { 0.0 },
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
             FormControl::Slider { .. } | FormControl::Button { .. } | FormControl::Card(_) => f32::MAX,
+            FormControl::Number { numeric, .. } => numeric.width_samples(false).iter().fold(text(SPIN_MIN_TEXT), |width, sample| width.max(text(sample))) + m.f.entry_pad * 2.0,
             FormControl::Color(_) => m.control * 2.0,
             FormControl::Next | FormControl::Expander(_) | FormControl::MenuBelow(_) => theme.metrics.icon.md,
             FormControl::Check(_) => m.check().1,
@@ -512,6 +514,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         if matches!(row.control, FormControl::Button { .. }) { return m.f.button_row_height; }
         if m.panel { return text.max(m.control_height(&row.control)) + m.gap * 2.0; }
         if m.stacked(&row.control) { return m.label.line_height * 2.0; }
+        if matches!(row.control, FormControl::Number { .. }) { return text.max(m.f.field_height) + m.f.number_track_top + m.f.field_height + m.f.number_pad[0] * 2.0; }
         if !m.boxed { return text.max(m.control_height(&row.control)); }
         (text.max(m.control_height(&row.control)) + m.f.row_pad[1] * 2.0).max(m.f.row_height)
     }
@@ -1091,7 +1094,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let subtitle = row.subtitle();
         let description = (!subtitle.is_empty()).then(|| ctx.measure_text(subtitle, m.subtitle, Some(label_width)).height);
         let text_height = m.label.line_height + description.map_or(0.0, |h| m.f.subtitle_gap + h);
-        let top = if m.panel { area.y + m.gap } else if stacked { area.y } else if beside_suffix { area.y + m.f.image_row_top } else { area.y + ((area.height - text_height) * 0.5).round() };
+        let number = matches!(row.control, FormControl::Number { .. });
+        let header = area.y + m.f.number_pad[0];
+        let top = if m.panel { area.y + m.gap } else if stacked { area.y } else if number { header + ((text_height.max(m.f.field_height) - text_height) * 0.5).round() }
+            else if beside_suffix { area.y + m.f.image_row_top } else { area.y + ((area.height - text_height) * 0.5).round() };
         let label = Rect::new(inner.x, top, label_width, m.label.line_height);
         ctx.declare(label).text(row.label, m.label, text_ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
         if reset.is_some() && row.enabled {
@@ -1104,6 +1110,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         }
         let control = if stacked {
             Rect::new(inner.x, label.max_y(), inner.width, (area.max_y() - label.max_y()).max(0.0))
+        } else if number {
+            Rect::new(inner.max_x() - control_width, header + ((text_height.max(m.f.field_height) - m.f.field_height) * 0.5).round(), control_width, m.f.field_height)
         } else {
             let control_height = m.control_height(&row.control);
             Rect::new(inner.max_x() - control_width, area.y + ((area.height - control_height) * 0.5).round(), control_width, control_height)
@@ -1402,6 +1410,43 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 let thumb_transform = (binding.thumb)(ctx, part(FormTarget::Slider), layout.track_rect.unwrap_or(layout.hit_rect), fill);
                 NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, thumb_transform }, slider: m.slider,
+                    row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme);
+            }
+            FormControl::Number { numeric, value, field } => {
+                let (fill, readout) = resolve_slider_fill_and_text(numeric, *value);
+                paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label, invalid: false, readout: Some(FormReadout { text: &readout, large: false }) },
+                    FieldSlot { placeholder: "", rect: control, enabled: row.enabled, class: m.input(), frame: None });
+                let side = m.f.field_height;
+                let track = Rect::new(area.x + m.f.number_pad[1], area.max_y() - m.f.number_pad[0] - side, area.width - m.f.number_pad[1] * 2.0, side);
+                for (index, (delta, icon)) in [(-1i8, "layer-minus-symbolic"), (1, "layer-plus-symbolic")].into_iter().enumerate() {
+                    let r = Rect::new(if index == 0 { track.x } else { track.max_x() - side }, track.y, side, side);
+                    let state = bind_control(ctx, binding, part(FormTarget::Step(delta)), r, row.enabled, MountedFocus::Button,
+                        |r| labeled_node(Role::Button, "", row.label, Some(r)));
+                    Button::new(CapyButton::Ghost, r).icon(icon).state(state).paint(ctx, theme);
+                }
+                let slider = Rect::new(track.x + side, track.y, (track.width - side * 2.0).max(0.0), side);
+                let (hit, node) = (binding.bind)(part(FormTarget::Slider), "");
+                let state = ctx.interaction_for_owned(&binding.owner, &hit, Some(node)).with(Interaction::DISABLED, !row.enabled);
+                if row.enabled {
+                    MountedControl { hit, spec: MountedFocus::Button.control(node, CursorIcon::Default), shape: MountedHitShape::Rect }
+                        .bind(ctx, binding.owner, slider, binding.clip);
+                }
+                if ctx.declares_a11y() {
+                    ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, slider, binding.clip, || {
+                        let mut declared = labeled_node(Role::Slider, "", row.label, Some(slider));
+                        declared.set_numeric_value(f64::from(*value));
+                        declared.set_min_numeric_value(numeric.min);
+                        declared.set_max_numeric_value(numeric.max);
+                        declared.set_value(readout.as_str());
+                        set_click_enabled(&mut declared, row.enabled);
+                        declared
+                    });
+                }
+                let pad = m.f.scale_pad;
+                let track = Rect::new(slider.x + pad, slider.y + (slider.height - 4.0) * 0.5, (slider.width - pad * 2.0).max(0.0), 4.0);
+                let layout = NumberRowLayout { hit_rect: slider, track_rect: Some(track), label_rect: Rect::ZERO, readout_rect: Rect::ZERO, dial_rect: None };
+                let thumb_transform = (binding.thumb)(ctx, part(FormTarget::Slider), layout.scale_travel(theme).unwrap_or(track), fill);
+                NumberRow { layout, label: "", readout: "", mode: NumberRowMode::Scale { fill, thumb_transform }, slider: m.slider,
                     row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme);
             }
             FormControl::Affixed { field, prefix, unit, menu, .. } => {

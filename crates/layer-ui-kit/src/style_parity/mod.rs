@@ -16,12 +16,6 @@ macro_rules! src {
     };
 }
 
-macro_rules! absent {
-    ($id:expr, $gtk:expr, |$w:ident| $want:expr, $reason:expr) => {
-        Row { id: $id, gtk: $gtk, want: |$w| $want, have: Have::Absent($reason) }
-    };
-}
-
 macro_rules! excluded {
     ($id:expr, $gtk:expr, |$w:ident| $want:expr, $reason:expr) => {
         Row { id: $id, gtk: $gtk, want: |$w| $want, have: Have::Excluded($reason) }
@@ -111,7 +105,6 @@ pub(super) fn c(v: Color) -> V { V::C(v.0) }
 pub(super) enum Have {
     Token(Get),
     Source { file: &'static str, needle: &'static str, value: Get },
-    Absent(&'static str),
     Excluded(&'static str),
 }
 
@@ -140,7 +133,6 @@ fn run() -> Vec<Outcome> {
                     assert!(text.contains(needle), "{}: {file} no longer contains {needle:?}", row.id);
                     (Some(value(&ctx)), "literal in component")
                 }
-                Have::Absent(reason) => (None, *reason),
                 Have::Excluded(reason) => (Some(want), *reason),
             };
             out.push(Outcome { id: row.id, theme: name, want, have, note });

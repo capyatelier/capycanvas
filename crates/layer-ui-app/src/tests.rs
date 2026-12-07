@@ -13953,6 +13953,13 @@ fn p3_p4_numeric_preferences_use_their_kind_and_show_their_unit() {
         let slider = dialog.node(dialog_node(D::Preference(id), T::Slider));
         assert_eq!((slider.role(), slider.value()), (accesskit::Role::Slider, Some(readout)), "{id:?} is a slider with its unit like GTK's NumberControl");
     }
+    let item = D::Preference(PreferenceId::PredictionHorizon);
+    node_center(&mut dialog.host, dialog_node(item, T::Slider));
+    let [minus, slider, plus] = [T::Step(-1), T::Slider, T::Step(1)].map(|target| node_bounds(&dialog.host, dialog_node(item, target)));
+    assert!(minus.max_x() <= slider.x && slider.max_x() <= plus.x && (minus.y - slider.y).abs() < 0.5 && (plus.y - slider.y).abs() < 0.5,
+        "the track holds minus, the slider and plus in one line: {minus:?} {slider:?} {plus:?}");
+    let tree = dialog.host.build_accessibility_tree();
+    assert!(tree.nodes.iter().any(|(id, _)| *id == dialog_node(item, T::Field)), "the value field heads the control like GTK's number-value button");
 }
 
 #[test]

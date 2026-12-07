@@ -854,7 +854,7 @@ fn gtk_control(kind: &layer_ui::PreferenceKind) -> (String, String) {
         K::Choice { presentation: C::Circles { .. }, options, .. } => ("TransparencyChoice".into(), format!("options({})", options.len())),
         K::Swatches { swatches, .. } => ("SwatchSelector".into(), format!("options({})", swatches.len())),
         K::Number { control, .. } if control.kind == NumericKind::Number => ("SpinRow".into(), "field".into()),
-        K::Number { .. } => ("NumberControl".into(), "slider".into()),
+        K::Number { .. } => ("NumberControl".into(), "number(slider, field, steps)".into()),
         K::Switch { .. } => ("SwitchRow".into(), "activate".into()),
         K::Info { .. } => ("ActionRow value".into(), "row".into()),
         K::Link { .. } => ("ActionRow LinkButton".into(), "activate".into()),
@@ -865,7 +865,9 @@ fn gtk_control(kind: &layer_ui::PreferenceKind) -> (String, String) {
 fn ctk_control(targets: &[layer_ui_kit::components::form::FormTarget]) -> String {
     use layer_ui_kit::components::form::FormTarget as T;
     let options = targets.iter().filter(|target| matches!(target, T::Option(_))).count();
-    if targets.iter().any(|target| matches!(target, T::Slider)) { "slider".into() }
+    let has = |wanted: fn(&T) -> bool| targets.iter().any(wanted);
+    if has(|t| matches!(t, T::Slider)) && has(|t| matches!(t, T::Field)) && has(|t| matches!(t, T::Step(_))) { "number(slider, field, steps)".into() }
+    else if has(|t| matches!(t, T::Slider)) { "slider".into() }
     else if targets.iter().any(|target| matches!(target, T::Field)) { "field".into() }
     else if options > 0 { format!("options({options})") }
     else if targets.iter().any(|target| matches!(target, T::Activate)) { "activate".into() }
