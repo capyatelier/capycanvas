@@ -376,7 +376,7 @@ fn resized_column(w: &Rc<Workspace>, device: &str) -> (f32, [f32; 2], [f32; 2]) 
     assert!(column_width(w) > initial + 30.);
     let divider = w.resolved().dividers.into_iter().find(|d| d.id == divider.id).unwrap();
     let reach = (1..=32).flat_map(|d| (0..60).map(move |i| [divider.bounds.x - d as f32, 120. + i as f32 * 12.]))
-        .find(|p| w.drag_target_at(*p).is_none() && w.edge_reset_contact(*p) == Some(EdgeContact::Free) && w.resolved().edge_reset_at(*p, kind(device)) == Some(divider.id))
+        .find(|p| w.drag_target_at(*p).is_none() && w.edge_reset_contact(*p) == Some(EdgeContact::Free) && w.resolved().edge_reset_at(*p, kind(device), EdgeContact::Free) == Some(divider.id))
         .unwrap_or_else(|| panic!("{device}: no double-press point in the column edge reach"));
     let direct = [divider.bounds.x + 0.5, reach[1]];
     assert!(matches!(w.drag_target_at(direct), Some(DragTarget::Divider(id)) if id == divider.id));
@@ -512,7 +512,7 @@ fn column_edge_scroll(w: &Rc<Workspace>, input: &mut RemoteInput, device: &str) 
     let point = (1..32).flat_map(|x| (0..(bounds.height() as usize / 4 - 25)).map(move |y| [bounds.x() + bounds.width() - x as f32, bounds.y() + bounds.height() - 20. - y as f32 * 4.]))
         .find(|p| w.drag_target_at(*p).is_none() && w.edge_reset_contact(*p) == Some(EdgeContact::Free)
             && w.resolved().edge_grab_at(*p, PointerKind::Touch, EdgeContact::Free).is_some_and(|grab| !grab.resizes(Axis::Vertical))
-            && w.resolved().edge_reset_at(*p, PointerKind::Touch).is_some()
+            && w.resolved().edge_reset_at(*p, PointerKind::Touch, EdgeContact::Free).is_some()
             && std::iter::successors(w.surface.pick(p[0] as f64, p[1] as f64, gtk::PickFlags::DEFAULT), |node| node.parent()).any(|node| node.is::<gtk::Viewport>()))
         .expect("scrollable free space in the column edge reach");
     let before = durable(w);

@@ -76,8 +76,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let UiInput::EdgeDoublePress { kind, contact, previous_position, position, viewport } = input {
             let layout = self.layout(viewport);
-            if contact == EdgeContact::Free && let Some(id) = layout.edge_reset_at(position, kind)
-                && previous_position.is_none_or(|point| layout.edge_reset_at(point, kind) == Some(id)) {
+            if let Some(id) = layout.edge_reset_at(position, kind, contact)
+                && previous_position.is_none_or(|point| layout.edge_reset_at(point, kind, contact) == Some(id)) {
                 reply.change = self.dispatch(UiAction::ResetColumnWidth { id, viewport })?;
                 reply.handled = true;
             }

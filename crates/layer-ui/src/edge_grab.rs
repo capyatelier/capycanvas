@@ -135,8 +135,9 @@ impl ResolvedLayout {
             .then_some(EdgeGrab { origin: point, edges, corner, claimed: None, heading: [0.; 2], caught: [false; 2] })
     }
 
-    pub fn edge_reset_at(&self, point: [f32; 2], kind: PointerKind) -> Option<u32> {
-        match self.edge_grab_at(point, kind, EdgeContact::Free)?.edges[0]?.target {
+    pub fn edge_reset_at(&self, point: [f32; 2], kind: PointerKind, contact: EdgeContact) -> Option<u32> {
+        if contact != EdgeContact::Free { return None; }
+        match self.edge_grab_at(point, kind, contact)?.edges[0]?.target {
             EdgeTarget::Divider { id, .. } => self.dividers.iter().any(|d| d.id == id && d.owner_side.is_some()).then_some(id),
             EdgeTarget::Floating { .. } => None,
         }

@@ -222,10 +222,10 @@ fn double_presses_reset_column_widths_from_the_whole_column_edge_reach() {
     let column = r.dividers.iter().find(|d| d.band && d.axis == Axis::Horizontal && r.open_column_at_divider(d.id).is_none() && d.bounds.x > 100.).unwrap();
     let line = column.bounds.x;
     let inside = body_point(&r, line - TILE_SIZE + 2.);
-    assert_eq!(r.edge_reset_at(inside, PointerKind::Mouse), Some(column.id));
-    assert_eq!(r.edge_reset_at(body_point(&r, line - TILE_SIZE - 2.), PointerKind::Mouse), None);
+    assert_eq!(r.edge_reset_at(inside, PointerKind::Mouse, EdgeContact::Free), Some(column.id));
+    assert_eq!(r.edge_reset_at(body_point(&r, line - TILE_SIZE - 2.), PointerKind::Mouse, EdgeContact::Free), None);
     let gap = r.dividers.iter().find(|d| d.axis == Axis::Vertical && open.bounds.contains(center(d.bounds)[0], center(d.bounds)[1])).unwrap();
-    assert_eq!(r.edge_reset_at([center(gap.bounds)[0], gap.bounds.y - 4.], PointerKind::Mouse), None, "group gaps have no width to reset");
+    assert_eq!(r.edge_reset_at([center(gap.bounds)[0], gap.bounds.y - 4.], PointerKind::Mouse, EdgeContact::Free), None, "group gaps have no width to reset");
 }
 
 #[test]

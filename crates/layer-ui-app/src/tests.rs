@@ -12620,7 +12620,8 @@ fn mounted_panel_controls_claim_only_their_own_drag_and_never_move_the_panel() {
                 .into_iter().enumerate().flat_map(|(step, (phase, [dx, dy]))|
                     host.touch_event(1, phase, [at[0] + dx, at[1] + dy], viewport, (step as u64 + 1) * 10_000_000).into_ui_actions().collect::<Vec<_>>())
                 .collect();
-            assert!(actions.is_empty(), "{preset:?} {panel:?} {kind} neither activates nor moves its panel: {actions:?}");
+            assert!(actions.iter().all(|a| matches!(a, UiAction::DragDivider { .. })),
+                "{preset:?} {panel:?} {kind} neither activates nor moves its panel; only a column edge in reach may take the drag, as in GTK: {actions:?}");
             if kind == "menu" {
                 let mut host = fresh();
                 host.touch_event(1, ContactPhase::Down, at, viewport, 10_000_000);
@@ -14024,7 +14025,7 @@ fn form_scene(scene: FormScene) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
 }
 
 #[derive(Debug, Default)]
-struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool }
+struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool, held_cursor: Option<ctk_scene::CursorIcon> }
 
 impl ClaimSeen {
     fn acted(&self, needle: &str) -> bool { self.actions.iter().any(|a| a.contains(needle)) }
@@ -14129,6 +14130,7 @@ impl ClaimRig {
                     record(&mut seen, out, false);
                 }
                 seen.dragging = host.has_active_drag();
+                seen.held_cursor = Some(host.desired_cursor());
                 seen.scrolled = host.live_scroll_offsets() != start;
                 let out = send(&mut host, ContactPhase::Up, [at[0] + delta[0], at[1] + delta[1]], t + 8_000_000);
                 record(&mut seen, out, false);
@@ -14532,6 +14534,68 @@ fn every_activatable_part_takes_a_tap_that_jitters_within_the_slop_and_drops_one
         if !covered.contains(want) { failures.push(format!("no {want} part activated on a still tap")); }
     }
     assert!(failures.is_empty(), "{} jittered tap failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+fn a_column_edge_takes_its_drag_resize_cursor_and_double_press_reset_over_one_zone_per_device() {
+    use ClaimDevice::{Finger, Mouse, Pen};
+    use crate::panels::PanelPart as PP;
+    use crate::workspace::WorkspacePart as W;
+    let viewport = [1440.0, 720.0];
+    let mut failures = Vec::new();
+    for scale in [1.0, 2.0] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
+        let snap = snap_with_n_layers(&apply_host_measurements(&mut session, viewport, scale, 1), 40);
+        let rig = ClaimRig { scenes: vec![(ClaimScene::Workspace, snap, viewport)], scale, policy: ctk::GesturePolicy::logical(1.) };
+        let probe = rig.host(ClaimScene::Workspace);
+        let edge = probe.target_rect(TargetQuery::RightColumnEdge).expect("a right column edge");
+        let centre = edge.x + edge.width * 0.5;
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let hover = |at: [f32; 2]| { let mut host = rig.host(ClaimScene::Workspace); let _ = host.pointer_hover_with(Some(at), Some(mouse), KeyModifiers::default(), 1_000_000_000); host.desired_cursor() };
+        let mid = edge.y + edge.height * 0.5;
+        if (hover([centre, mid]), hover([edge.max_x() + 1.0, mid])) != (ctk_scene::CursorIcon::ColResize, ctk_scene::CursorIcon::Default) {
+            failures.push(format!("at {scale}x a hovering mouse sees the resize cursor on the divider handle only, as GTK's handle widget shows it"));
+        }
+        let button = |at: [f32; 2]| probe.latest_layout().hits.routed_hit_scrolled(at, &[]).is_some_and(|(hit, _)|
+            matches!(probe.latest_layout().parts.panel(hit.target), Some((_, PP::Action { .. } | PP::CircleAction { .. } | PP::LocalButton { .. }
+                | PP::LayerBlendButton { .. } | PP::LayerFooterMore { .. } | PP::ProofMode { .. }))));
+        let picks_up = |at: [f32; 2]| button(at) || probe.latest_layout().hits.routed_hit_scrolled(at, &[]).is_some_and(|(hit, _)|
+            matches!(probe.latest_layout().parts.workspace(hit.target), Some(W::PanelTab { .. } | W::TabStripDrag { .. }))
+                || matches!(probe.latest_layout().parts.panel(hit.target), Some((_, PP::LayerRow { .. }))));
+        let reach = (edge.y as usize..edge.max_y() as usize).step_by(4).flat_map(|y| (1..20).map(move |dx| [edge.max_x() + dx as f32, y as f32]));
+        match reach.into_iter().find(|at| button(*at)) {
+            None => failures.push(format!("at {scale}x no plain button lies in the right column edge's reach")),
+            Some(at) => for device in [Mouse, Pen, Finger] {
+                let tap = rig.run(ClaimScene::Workspace, device, ClaimGesture::Tap, at);
+                let drag = rig.run(ClaimScene::Workspace, device, ClaimGesture::Drag([-30.0, 0.0]), at);
+                if !tap.released_once() || tap.acted("DragDivider") || !drag.acted("DragDivider") {
+                    failures.push(format!("{device:?} at {scale}x on a button at {at:?} in the edge reach: tap {:?}, drag {:?}", tap.actions, drag.actions));
+                }
+            },
+        }
+        for y in [edge.y + 20.0, edge.y + edge.height * 0.5, edge.max_y() - 20.0] {
+            for device in [Mouse, Pen, Finger] {
+                let drags = |x: f32| rig.run(ClaimScene::Workspace, device, ClaimGesture::Drag([-30.0, 0.0]), [x, y]).acted("DragDivider");
+                let held = |x: f32| rig.run(ClaimScene::Workspace, device, ClaimGesture::Drag([-30.0, 0.0]), [x, y]).held_cursor == Some(ctk_scene::CursorIcon::ColResize);
+                for side in [-1.0f32, 1.0] {
+                    let label = format!("{device:?} at {scale}x, y {y:.0}, {} side", if side < 0.0 { "canvas" } else { "panel" });
+                    let Some(inside) = (0..=48).map(|step| centre + side * step as f32).take_while(|x| drags(*x)).last() else {
+                        failures.push(format!("{label}: the divider itself takes no drag"));
+                        continue;
+                    };
+                    for (at, drag) in [([inside, y], true), ([inside + side, y], false)] {
+                        if drags(at[0]) != drag { failures.push(format!("{label}: drag at {:.0} changed between runs", at[0])); }
+                        let reset = rig.run(ClaimScene::Workspace, device, ClaimGesture::DoubleTap, at).acted("ResetColumnWidth");
+                        if reset != (drag && !picks_up(at)) { failures.push(format!("{label}: at {:.0} drag {drag}, double press reset {reset}", at[0])); }
+                        if device != Finger && held(at[0]) != drag {
+                            failures.push(format!("{label}: at {:.0} drag {drag}, but the held cursor disagrees", at[0]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} column edge disagreements:\n{}", failures.len(), failures.join("\n"));
 }
 
 #[test]

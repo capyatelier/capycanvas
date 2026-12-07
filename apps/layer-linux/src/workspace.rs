@@ -4518,8 +4518,8 @@ impl Workspace {
                 .borrow()
                 .panel_handle_target(item)
                 .map(|group| (DragTarget::Dock(DockItem::Group { group }), UiAction::DoubleClickPanelHandle { group, viewport })),
-            None if self.edge_reset_contact(point) == Some(EdgeContact::Free) => {
-                let id = self.resolved().edge_reset_at(point, kind)?;
+            None => {
+                let id = self.resolved().edge_reset_at(point, kind, self.edge_reset_contact(point)?)?;
                 Some((DragTarget::Divider(id), UiAction::ResetColumnWidth { id, viewport }))
             }
             _ => None,

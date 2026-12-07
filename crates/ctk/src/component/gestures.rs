@@ -239,7 +239,7 @@ impl<C: Component> Components<C> {
             if directional.is_none() && ordinary.is_none() { return self.route_pointer_with_hit_tracked(ctx, event, current); }
             let mut path = MountedContacts::<C>::path_at(ctx, hits, scrolls, &event);
             if ordinary.is_none() && let Some(first) = path.first_mut() { first.1 = GestureOffers::TAP | GestureOffers::DRAG; }
-            if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) &&
+            if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) && directional.is_none() &&
                 !path.iter().any(|(_, offers)| offers.competes_with_tap()) {
                 return self.route_pointer_with_hit_tracked(ctx, event, current);
             }

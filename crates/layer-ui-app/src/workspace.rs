@@ -270,24 +270,10 @@ impl WorkspaceController {
         let resolved = layout.resolved.as_ref()?;
         let snapshot = layout.snapshot.as_ref()?;
         let origin = ev.pos;
-        let kind = match ev.source {
-            ctk::PointerSource::Touch { .. } => PointerKind::Touch,
-            ctk::PointerSource::Pen { .. } => PointerKind::Pen,
-            ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary } => PointerKind::Mouse,
-            _ => return None,
-        };
         if !ctx.state().layout.parts.contains(leaf.target) || !ctx.state().snapshot.as_ref().is_some_and(|s| s.layout.workspace_id == snapshot.layout.workspace_id) { return None; }
         let ws = layout.parts.workspace(leaf.target);
-        let contact = match ws {
-            Some(W::GroupBody { .. } | W::CollapsedColumnBody { .. } | W::CollapsedColumnIcon { .. }) => EdgeContact::Free,
-            Some(W::PanelTab { .. } | W::TabStripDrag { .. }) => EdgeContact::Pickup,
-            None => layout.parts.with_panel(leaf.target, |_, part| match part {
-                crate::panels::PanelPart::ScrollArea { .. } => Some(EdgeContact::Free),
-                crate::panels::PanelPart::LayerRow { geometry, .. } if !geometry.at_hit(rect).grip.is_some_and(|r| r.contains(origin)) => Some(EdgeContact::Pickup),
-                _ => None,
-            })??,
-            _ => return None,
-        };
+        if matches!(ws, Some(W::Divider { .. } | W::FloatingResize { .. })) { return None; }
+        let (kind, contact) = (pointer_kind(ev.source)?, edge_contact(layout, leaf.target, rect, origin)?);
         let inward = if let Some(W::CollapsedColumnIcon { column, .. }) = ws && snapshot.layout.workspace.layout.column_stack(column).drawers {
             Some((resolved.work_area.x + resolved.work_area.width * 0.5 - origin[0]).signum())
         } else { None };
@@ -379,10 +365,6 @@ impl WorkspaceController {
         match ev.phase {
             PointerPhase::Down => match target {
                 Some(P::Divider { id, .. }) => {
-                    let resettable = layout.resolved.as_ref().is_some_and(|r| r.dividers.iter().any(|d| d.id == id && d.owner_side.is_some() && d.axis == Axis::Horizontal));
-                    if state.workspace.edge_drag.is_none() && resettable && state.workspace.last_click.record(CT::Divider(id), ev.pos, ev.now_ns) {
-                        return ui(UiAction::ResetColumnWidth { id, viewport: vp });
-                    }
                     let Some(original) = presented_resolver() else { return Update::consumed() };
                     let Ok(drag) = original.begin_divider_drag(id, pos, vp) else { return Update::consumed() };
                     if let Some(res) = layout.resolved.as_ref() {
@@ -544,6 +526,44 @@ impl WorkspaceController {
         drag.release(drag.origin, seq);
         Update::intent(intent.into()).with_release().with_rebuild()
     }
+}
+
+fn pointer_kind(source: ctk::PointerSource) -> Option<PointerKind> {
+    Some(match source.contact_device()? {
+        ctk::ContactDevice::Touch => PointerKind::Touch,
+        ctk::ContactDevice::Pen => PointerKind::Pen,
+        ctk::ContactDevice::Mouse => PointerKind::Mouse,
+    })
+}
+
+fn plain_button(layout: &crate::host::LayoutTree, target: LocalHit) -> bool {
+    use crate::panels::PanelPart as P;
+    layout.parts.with_panel(target, |_, part| matches!(part, P::Action { .. } | P::CircleAction { .. } | P::LocalButton { .. }
+        | P::LayerBlendButton { .. } | P::LayerFooterMore { .. } | P::ProofMode { .. })) == Some(true)
+}
+
+fn edge_contact(layout: &crate::host::LayoutTree, target: LocalHit, rect: Rect, point: [f32; 2]) -> Option<EdgeContact> {
+    use WorkspacePart as W;
+    if plain_button(layout, target) { return Some(EdgeContact::Free); }
+    match layout.parts.workspace(target) {
+        Some(W::Divider { .. } | W::FloatingResize { .. } | W::GroupBody { .. } | W::CollapsedColumnBody { .. } | W::CollapsedColumnIcon { .. }) => Some(EdgeContact::Free),
+        Some(W::PanelTab { .. } | W::TabStripDrag { .. }) => Some(EdgeContact::Pickup),
+        None => layout.parts.with_panel(target, |_, part| match part {
+            crate::panels::PanelPart::ScrollArea { .. } => Some(EdgeContact::Free),
+            crate::panels::PanelPart::LayerRow { geometry, .. } if !geometry.at_hit(rect).grip.is_some_and(|r| r.contains(point)) => Some(EdgeContact::Pickup),
+            _ => None,
+        })?,
+        _ => None,
+    }
+}
+
+pub(crate) fn edge_reset(state: &mut HostState, layout: &crate::host::LayoutTree, target: LocalHit, rect: Rect, ev: &PointerEvent) -> Option<UiAction> {
+    if matches!(layout.parts.workspace(target), Some(WorkspacePart::CollapsedColumnIcon { .. })) || plain_button(layout, target) { return None; }
+    let resolved = layout.resolved.as_ref()?;
+    let id = resolved.edge_reset_at(ev.pos, pointer_kind(ev.source)?, edge_contact(layout, target, rect, ev.pos)?)?;
+    let column = resolved.dividers.iter().any(|d| d.id == id && d.axis == Axis::Horizontal);
+    (column && state.workspace.edge_drag.is_none() && state.workspace.last_click.record(WorkspaceClickTarget::Divider(id), ev.pos, ev.now_ns))
+        .then_some(UiAction::ResetColumnWidth { id, viewport: ev.viewport })
 }
 
 fn presented_resolver(layout: &crate::host::LayoutTree) -> Option<Arc<LayoutResolveInput<'static>>> {

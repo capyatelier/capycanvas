@@ -1238,6 +1238,11 @@ impl WorkspaceHost {
                 if !matches!(hit.as_ref().and_then(|(r, _)| layout.parts.header(r.target)), Some(HeaderPart::DragRegion { .. })) {
                     state.window_chrome.clear_drag_click();
                 }
+                if let Some((routed, rect)) = hit && let Some(reset) = crate::workspace::edge_reset(state, &layout, routed.target, *rect, ev) {
+                    out.ops.push(ctk::UpdateOp::Intent(AppIntent::from(reset)));
+                    out.consumed = true;
+                    return true;
+                }
                 if ev.phase == PointerPhase::Down && let Some((routed, _)) = hit
                     && matches!(layout.parts.panel(routed.target), Some((_, PanelPart::ToolbarTile { .. })))
                     && state.panels.dismiss_toolbar_preview(routed.target.mount) {

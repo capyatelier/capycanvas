@@ -23,7 +23,19 @@ pub enum PointerSource {
     Pen { tool_id: u64 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContactDevice { Mouse, Pen, Touch }
+
 impl PointerSource {
+    pub const fn contact_device(self) -> Option<ContactDevice> {
+        match self {
+            Self::Mouse { button: MouseButton::Primary } => Some(ContactDevice::Mouse),
+            Self::Mouse { .. } => None,
+            Self::Pen { .. } => Some(ContactDevice::Pen),
+            Self::Touch { .. } => Some(ContactDevice::Touch),
+        }
+    }
+
     pub(crate) fn matches_continuation(self, other: Self) -> bool {
         match (self, other) {
             (Self::Mouse { button: a }, Self::Mouse { button: b }) => a == b,
