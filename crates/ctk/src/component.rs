@@ -306,6 +306,7 @@ pub struct Components<C: Component> {
     pruned_focus_owner: Option<(C::Key, NodeId)>,
     dispatcher: InputDispatcher<C::Key>,
     gestures: Option<gestures::MountedContacts<C>>,
+    deadlines: Vec<(u64, u64, Update<C::Msg>)>,
     interaction: InteractionState<C::Key, C::Target>,
     transitions: RefCell<ControlTransitions<C::Key>>,
     retired: Vec<crate::retained::RetiredSurface<C::Key>>,
@@ -323,7 +324,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gestures: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gestures: None, deadlines: Vec::new(), interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
         }
@@ -441,7 +442,18 @@ impl<C: Component> Components<C> {
     }
 
     pub fn next_timer_ns(&self) -> Option<u64> {
-        self.gestures.as_ref().and_then(|g| g.deadline())
+        self.gestures.as_ref().and_then(|g| g.deadline()).into_iter().chain(self.deadlines.iter().map(|(_, due, _)| *due)).min()
+    }
+
+    pub fn schedule(&mut self, key: u64, deadline: Option<(u64, Update<C::Msg>)>) {
+        self.deadlines.retain(|(scheduled, ..)| *scheduled != key);
+        self.deadlines.extend(deadline.map(|(due, update)| (key, due, update)));
+    }
+
+    pub(crate) fn take_due(&mut self, now_ns: u64) -> Update<C::Msg> {
+        let (due, pending) = std::mem::take(&mut self.deadlines).into_iter().partition::<Vec<_>, _>(|(_, due, _)| *due <= now_ns);
+        self.deadlines = pending;
+        due.into_iter().fold(Update::ignored(), |mut update, (.., fired)| { update.merge(fired); update })
     }
 
     pub fn reconcile_long_press_target(&mut self, hits: &OwnedHits<C::Target, C::Key>) -> bool

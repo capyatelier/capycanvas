@@ -835,6 +835,8 @@ where
     shell.apply_capture_transition(transition, None, &mut out);
     shell.invalidate_pointer_paint(components, &before, &mut out);
     shell.apply_update(components, upd, &mut out);
+    let due = components.take_due(now_ns);
+    shell.apply_update(components, due, &mut out);
     if shell.cursor_decision() != prev_cursor {
         out.cursor_changed = true;
     }
@@ -1011,17 +1013,17 @@ pub fn dispatch_wheel<C, S, PK, PM, G>(
     input: &crate::ScrollInput,
     scrolls: &[ScrollHitOffset],
     make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
-) -> Option<WindowOutcome<C::Msg>>
+) -> WindowOutcome<C::Msg>
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    let upd = components.route_wheel(&mut make_ctx(state, scrolls), hits, scrolls, input)?;
     let mut out = WindowOutcome::default();
-    state.as_mut().apply_update(components, upd, &mut out);
-    Some(out)
+    let routed = components.route_wheel(&mut make_ctx(state, scrolls), hits, scrolls, input);
+    if let Some(upd) = routed { state.as_mut().apply_update(components, upd, &mut out); }
+    out
 }
 
 pub fn dispatch_component_input<C, S, PK, PM, G>(

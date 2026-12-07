@@ -3795,3 +3795,33 @@ fn the_wheel_goes_to_the_innermost_wheel_control_that_takes_it_then_the_innermos
     assert_eq!(wheel(true, 100., 50.), Took::Area, "any other part scrolls its innermost area");
     assert_eq!(wheel(true, 0., 50.), Took::Nothing, "an area with nothing to scroll does not take the wheel");
 }
+
+#[test]
+fn a_scheduled_deadline_wakes_the_window_once_fires_its_update_and_a_key_holds_one_deadline() {
+    use crate::{Component, Components, WindowShell};
+    struct Quiet;
+    impl Component for Quiet {
+        type Key = u8;
+        type Target = u8;
+        type Msg = u8;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
+    }
+    let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+    let mut components = Components::new();
+    components.push(Quiet);
+    let style = crate::TooltipCatalog::tooltip_style(&crate::DefaultTheme::dark(), crate::DefaultClass, crate::SurfaceTone::Opaque);
+    components.schedule(7, Some((300, Update::intent(1))));
+    components.schedule(7, Some((200, Update::intent(2))));
+    components.schedule(8, Some((500, Update::intent(3))));
+    components.schedule(9, Some((100, Update::intent(4))));
+    components.schedule(9, None);
+    assert_eq!(components.next_timer_ns(), Some(200), "rescheduling a key replaces its deadline and None cancels it");
+    let fired = |out: crate::WindowOutcome<u8>| out.ops.into_iter().filter_map(|op| match op { crate::UpdateOp::Intent(i) => Some(i), _ => None }).collect::<Vec<_>>();
+    assert_eq!(fired(crate::dispatch_timers(&mut components, &mut shell, 199, &style, |_| ())), Vec::<u8>::new());
+    assert_eq!(fired(crate::dispatch_timers(&mut components, &mut shell, 200, &style, |_| ())), vec![2]);
+    assert_eq!(fired(crate::dispatch_timers(&mut components, &mut shell, 400, &style, |_| ())), Vec::<u8>::new(), "a deadline fires once");
+    assert_eq!(components.next_timer_ns(), Some(500));
+}

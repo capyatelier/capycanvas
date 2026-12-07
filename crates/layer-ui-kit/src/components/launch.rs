@@ -57,7 +57,6 @@ const MS: u64 = 1_000_000;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LaunchTimeline {
     started_ns: Option<u64>,
-    caption_ns: Option<u64>,
     reveal_ns: Option<u64>,
     fading: bool,
     done: bool,
@@ -90,20 +89,15 @@ impl LaunchTimeline {
 
     pub fn animating(&self) -> bool { self.covers() && self.fading }
 
-    pub fn caption_due(&self) -> Option<u64> {
-        self.started_ns.filter(|_| self.caption_ns.is_none() && self.covers()).map(|start| start + LAUNCH_CAPTION_DELAY_MS * MS)
-    }
-
-    pub fn tick(&mut self, now_ns: u64) -> bool {
-        let due = self.caption_due().is_some_and(|due| now_ns >= due);
-        if due { self.caption_ns = Some(now_ns); }
-        due
+    pub fn caption_due(&self, now_ns: u64) -> Option<u64> {
+        self.started_ns.map(|start| start + LAUNCH_CAPTION_DELAY_MS * MS).filter(|due| self.covers() && *due > now_ns)
     }
 
     pub fn frame(&mut self, motion: &MotionTokens, now_ns: u64, reduced: bool) -> Option<LaunchFrame> {
         self.started_ns.get_or_insert(now_ns);
         let reveal = progress(self.reveal_ns, LAUNCH_REVEAL_MS * MS, now_ns, reduced);
-        let caption = progress(self.caption_ns, motion.standard.as_nanos() as u64, now_ns, reduced);
+        let caption_ns = self.started_ns.map(|start| start + LAUNCH_CAPTION_DELAY_MS * MS).filter(|due| *due <= now_ns);
+        let caption = progress(caption_ns, motion.standard.as_nanos() as u64, now_ns, reduced);
         self.done |= reveal == Some(1.0);
         self.fading = reveal.is_some() || caption.is_some_and(|t| t < 1.0);
         self.covers().then(|| LaunchFrame {

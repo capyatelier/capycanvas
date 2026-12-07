@@ -129,6 +129,7 @@ impl LayoutTree {
         }, out);
     }
 }
+fn notice_timer(id: Option<u64>) -> u64 { ctk::hash_key(("notice", id)) }
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, CapyTheme);
 
 pub(crate) struct HostState {
@@ -155,8 +156,6 @@ pub(crate) struct HostState {
     pub(crate) system_status: SystemStatus,
     pub(crate) window_control_order: ctk::WindowControlOrder,
     pub(crate) reports: SessionReports,
-    canvas_bar_reveal: Option<(layer_ui::CanvasBarContext, u32, u64)>,
-    notice_deadline: Option<(u64, u64)>,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
 }
@@ -202,7 +201,7 @@ impl HostState {
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
-            reports: SessionReports::default(), canvas_bar_reveal: None, notice_deadline: None,
+            reports: SessionReports::default(),
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
         }
@@ -518,11 +517,7 @@ impl WorkspaceHost {
         self.state.set_canvas_cursor_hint(cursor)
     }
     pub fn next_timer_ns(&self) -> Option<u64> {
-        self.state.next_timer_ns(&self.components).into_iter()
-            .chain(self.state.canvas_bar_reveal.map(|(_, _, due)| due))
-            .chain(self.state.notice_deadline.map(|(_, due)| due))
-            .chain(self.state.launch.caption_due())
-            .chain(self.focused_held_key().and_then(ctk::HeldKey::deadline)).min()
+        self.state.next_timer_ns(&self.components).into_iter().chain(self.focused_held_key().and_then(ctk::HeldKey::deadline)).min()
     }
     pub fn retained_hover(&self) -> Option<([f32; 2], Option<PointerSource>, KeyModifiers)> { self.state.retained_hover() }
     pub fn platform(&self) -> Platform { self.state.platform }
@@ -799,19 +794,6 @@ impl WorkspaceHost {
             let repeat = self.dispatch_focused_input(&owner, ComponentInput::Key(&key, ctk::KeyPhase::Repeat), now_ns);
             win.merge_changes(&repeat);
             win.ops.extend(repeat.ops);
-        }
-        if let Some((context, hold, due)) = self.state.canvas_bar_reveal
-            && now_ns >= due
-        {
-            self.state.canvas_bar_reveal = None;
-            win.ops.push(UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::RevealCanvasBar { context, hold }))));
-        }
-        win.needs_rebuild |= self.state.launch.tick(now_ns);
-        if let Some((id, due)) = self.state.notice_deadline
-            && now_ns >= due
-        {
-            self.state.notice_deadline = None;
-            win.ops.push(UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::Notice { id, accept: false, action: None }))));
         }
         self.finish_outcome(win, now_ns)
     }
@@ -1181,22 +1163,25 @@ impl WorkspaceHost {
     fn route_scroll(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
         let Some(layout) = self.input_layout_at(scene_seq, captured) else { return UiEventOutcome::default(); };
         let (scroll, focused) = (ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers), self.components.focused_node());
-        ctk::dispatch_wheel(&mut self.components, &mut self.state, &layout.hits, &scroll, &self.scroll_offsets,
-            |s, offsets| CapyEventCtx::with_layout(s, layout.clone(), offsets, focused, now_ns))
-            .map_or_else(UiEventOutcome::default, |win| self.finish_outcome(win, now_ns))
+        let win = ctk::dispatch_wheel(&mut self.components, &mut self.state, &layout.hits, &scroll, &self.scroll_offsets,
+            |s, offsets| CapyEventCtx::with_layout(s, layout.clone(), offsets, focused, now_ns));
+        self.finish_outcome(win, now_ns)
     }
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
         ctk::style::text_measure::shared_resident_fonts().set_locale(next.settings.localization.language().tag());
         let notice_id = |snap: &UiSnapshot| snap.host.notice.as_ref().map(|notice| notice.id);
-        let notice = notice_id(&next);
-        if notice != self.state.snapshot.as_deref().and_then(notice_id) {
-            self.state.notice_deadline = notice.map(|id| (id, now_ns.saturating_add(crate::overlays::NOTICE_TIMEOUT_NS)));
+        let (notice, shown) = (notice_id(&next), self.state.snapshot.as_deref().and_then(notice_id));
+        if notice != shown {
+            self.components.schedule(notice_timer(shown), None);
+            self.components.schedule(notice_timer(notice), notice.map(|id| (now_ns.saturating_add(crate::overlays::NOTICE_TIMEOUT_NS),
+                ctk::Update::intent(AppIntent::from(UiAction::Notice { id, accept: false, action: None })))));
         }
         let previous = self.state.snapshot.as_ref().and_then(|s| s.workspace_update.canvas_bar);
         let current = next.workspace_update.canvas_bar;
         if current != previous {
-            self.state.canvas_bar_reveal = current.filter(|p| p.layout.is_none() && p.hold.is_multiple_of(2))
-                .map(|p| (p.context, p.hold, now_ns.saturating_add(u64::from(layer_ui::CANVAS_BAR_REAPPEAR_MS) * 1_000_000)));
+            self.components.schedule(ctk::hash_key("canvas-bar-reveal"), current.filter(|p| p.layout.is_none() && p.hold.is_multiple_of(2))
+                .map(|p| (now_ns.saturating_add(u64::from(layer_ui::CANVAS_BAR_REAPPEAR_MS) * 1_000_000),
+                    ctk::Update::intent(AppIntent::from(UiAction::RevealCanvasBar { context: p.context, hold: p.hold })))));
         }
         let workspace_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
@@ -1348,7 +1333,7 @@ impl WorkspaceHost {
                     AppIntent::Session(crate::SessionCommand::Ui(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id, close } })) =>
                         out.ops.push(AppOutputOp::Action(if close { SessionCommand::CloseDrawingTab(id.to_string()) } else { SessionCommand::SelectDrawingTab(id.to_string()) })),
                     AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::Notice { id, .. })) => {
-                        if self.state.notice_deadline.is_some_and(|(pending, _)| pending == id) { self.state.notice_deadline = None; }
+                        self.components.schedule(notice_timer(Some(id)), None);
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                     }
                     AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::PaletteCommand { request, command: layer_ui::PaletteCommand::RenameColor { id } })) => {
