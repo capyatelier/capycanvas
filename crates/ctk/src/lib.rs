@@ -22,6 +22,7 @@ pub mod placement;
 pub mod pointer;
 pub mod reorder;
 pub mod retained;
+pub mod settle;
 pub mod style;
 pub mod swipe;
 pub mod text_edit;
@@ -33,6 +34,7 @@ pub mod window_chrome;
 pub use a11y::{FocusPriority, TreeBuilder};
 pub use contact_gestures::{Axis as GestureAxis, Intent as GestureIntent, Policy as GesturePolicy};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
+pub use settle::{DragSettle, SettleSpec, SnapPoints};
 pub use component::{
     BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SliderController,
     SliderGroup, SliderHit, controls_revision,

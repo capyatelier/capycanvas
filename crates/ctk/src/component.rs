@@ -1554,7 +1554,17 @@ struct ThumbDragState {
     start_offset_y: f32,
 }
 
-const FLING_RELEASE_WINDOW_NS: u64 = 50_000_000;
+const SCROLL_SPRING: crate::SpringParams = crate::SpringParams::new(1.0, 0.5, 500.0);
+const SCROLL_DECELERATION: f32 = 4.2;
+const SCROLL_REACH: f32 = 400.0;
+
+pub fn scroll_settle_spec(max_scroll_y: f32, reach: f32) -> crate::SettleSpec {
+    let edge = crate::settle::Zone::Resist { max_travel: reach.max(1.0), stiffness: crate::settle::RUBBER_BAND };
+    crate::SettleSpec {
+        free: [0.0, max_scroll_y.max(0.0)], below: edge, above: edge, detents: Vec::new(), snaps: crate::SnapPoints::Range,
+        spring: SCROLL_SPRING, fling_velocity: 0.0, deceleration: SCROLL_DECELERATION,
+    }
+}
 
 #[derive(Clone, Debug)]
 struct ScrollDragState {
@@ -1562,10 +1572,8 @@ struct ScrollDragState {
     transform_id: Option<TransformId>,
     max_scroll_y: f32,
     origin_y: f32,
-    start_offset_y: f32,
-    last_y: f32,
-    last_ns: u64,
-    velocity_y: f32,
+    start_raw_y: f32,
+    settle: crate::DragSettle,
     moved: bool,
 }
 
@@ -1673,10 +1681,12 @@ impl ScrollView {
         }
     }
 
+    fn reach(&self) -> f32 { self.bound.map_or(SCROLL_REACH, |b| b.viewport_rect.height).max(1.0) }
+
     pub fn on_binding(&mut self, binding: ScrollBinding) {
         self.bound = Some(binding);
         let ScrollBinding { scroll_id, transform_id, max_scroll_y, built_offset_y, .. } = binding;
-        self.offset_y = self.offset_y.clamp(0.0, max_scroll_y.max(0.0));
+        if self.drag.is_none() { self.offset_y = self.offset_y.clamp(0.0, max_scroll_y.max(0.0)); }
         self.built_offset_y = built_offset_y.clamp(0.0, max_scroll_y.max(0.0));
         if let Some(drag) = self.drag.as_mut() {
             drag.scroll_id = scroll_id;
@@ -1697,28 +1707,22 @@ impl ScrollView {
         resp.rebuild |= needs_rebuild;
     }
 
-    pub fn maybe_start_fling<Msg>(
-        &self,
-        scroll_id: ScrollId,
-        transform_id: Option<TransformId>,
-        velocity_y: f32,
-        max_scroll_y: f32,
+    fn start_settle<Msg>(
+        &mut self,
+        drag: ScrollDragState,
+        release_ns: u64,
         now_ns: u64,
         resp: &mut Update<Msg>,
     ) {
-        if velocity_y.abs() >= 30.0
-            && max_scroll_y > 0.0
-            && let Some(tx) = transform_id
-        {
-            resp.push_effect(Effect::StartFling(ScrollFlingAnim {
-                key: self.key,
-                scroll_id,
-                transform: tx,
-                offset_y: self.offset_y,
-                velocity_y: velocity_y.clamp(-4000.0, 4000.0),
-                max_scroll_y,
-                last_ns: now_ns,
-            }));
+        let (reach, mut settle) = (self.reach(), drag.settle);
+        let velocity_y = settle.velocity(release_ns).clamp(-4000.0, 4000.0);
+        settle.settle_from(&scroll_settle_spec(drag.max_scroll_y, reach), self.offset_y, velocity_y, now_ns, false);
+        match drag.transform_id.filter(|_| settle.is_moving() && drag.max_scroll_y > 0.0) {
+            Some(transform) => resp.push_effect(Effect::StartFling(ScrollFlingAnim {
+                key: self.key, scroll_id: drag.scroll_id, transform, offset_y: self.offset_y, velocity_y,
+                max_scroll_y: drag.max_scroll_y, reach, settle, settled_max: drag.max_scroll_y,
+            })),
+            None => self.apply_offset(settle.target(), drag.max_scroll_y, resp),
         }
     }
 
@@ -1745,15 +1749,15 @@ impl ScrollView {
         pos: [f32; 2],
         device_ns: u64,
     ) -> Update<Msg> {
+        let mut settle = crate::DragSettle::at(self.offset_y);
+        settle.press(device_ns);
         self.drag = Some(ScrollDragState {
             scroll_id,
             transform_id,
             max_scroll_y,
             origin_y: pos[1],
-            start_offset_y: self.offset_y,
-            last_y: pos[1],
-            last_ns: device_ns,
-            velocity_y: 0.0,
+            start_raw_y: scroll_settle_spec(max_scroll_y, self.reach()).raw(self.offset_y),
+            settle,
             moved: false,
         });
         Update::consumed().with_scroll_capture(self.key)
@@ -1762,20 +1766,19 @@ impl ScrollView {
     pub(crate) fn move_drag<Msg>(&mut self, event: &PointerEvent) -> Update<Msg> {
         let (pos, device_ns) = (event.pos, event.device_ns);
         let mut resp = Update::ignored();
+        let reach = self.reach();
         let Some(drag) = self.drag.as_mut() else { return resp };
         resp.consumed = true;
         let dy_total = drag.origin_y - pos[1];
         if !drag.moved && dy_total.abs() < event.slop() { return resp; }
         drag.moved = true;
-        let dt_ns = device_ns.saturating_sub(drag.last_ns);
-        if dt_ns > 0 {
-            let inst_v = (drag.last_y - pos[1]) * 1_000_000_000.0 / dt_ns as f32;
-            drag.velocity_y = drag.velocity_y * 0.4 + inst_v * 0.6;
-            drag.last_y = pos[1];
-            drag.last_ns = device_ns;
-        }
-        let (next, max) = (drag.start_offset_y + dy_total, drag.max_scroll_y);
-        self.apply_offset(next, max, &mut resp);
+        let max = drag.max_scroll_y;
+        let shown = drag.settle.drag(&scroll_settle_spec(max, reach), drag.start_raw_y + dy_total, device_ns, false);
+        self.offset_y = shown;
+        let needs_rebuild = (shown - self.built_offset_y).abs() >= self.rebuild_threshold;
+        if needs_rebuild { self.revision = self.revision.wrapping_add(1); }
+        resp.push_effect(Effect::ScrollTo(self.key, shown));
+        resp.rebuild |= needs_rebuild;
         resp
     }
 
@@ -1790,15 +1793,7 @@ impl ScrollView {
         let mut resp = Update::consumed()
             .with_release();
         if drag.moved {
-            let stopped = release_ns.saturating_sub(drag.last_ns) > FLING_RELEASE_WINDOW_NS;
-            self.maybe_start_fling(
-                drag.scroll_id,
-                drag.transform_id,
-                if stopped { 0.0 } else { drag.velocity_y },
-                drag.max_scroll_y,
-                now_ns,
-                &mut resp,
-            );
+            self.start_settle(drag, release_ns, now_ns, &mut resp);
             self.revision = self.revision.wrapping_add(1);
             resp.rebuild = true;
         }

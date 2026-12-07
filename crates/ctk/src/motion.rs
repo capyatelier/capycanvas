@@ -16,8 +16,6 @@ pub struct DirectScrollTarget {
 }
 
 const SPRING_STEP_S: f32 = 1.0 / 240.0;
-const FLING_DECELERATION: f32 = 4.2;
-const FLING_STOP_VELOCITY: f32 = 8.0;
 
 /// Scene property node an [`Animation`] drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -156,25 +154,25 @@ pub struct ScrollFlingAnim {
     pub offset_y: f32,
     pub velocity_y: f32,
     pub max_scroll_y: f32,
-    pub last_ns: u64,
+    pub reach: f32,
+    pub settle: crate::DragSettle,
+    pub settled_max: f32,
 }
 
 impl ScrollFlingAnim {
-    fn step(&mut self, now_ns: u64) -> bool {
-        let dt = ((now_ns.saturating_sub(self.last_ns)) as f32 / 1_000_000_000.0).min(0.05);
-        self.last_ns = now_ns;
-        if dt <= 0.0 {
-            return self.velocity_y.abs() >= FLING_STOP_VELOCITY;
+    fn step(&mut self, now_ns: u64, reduced: bool) -> bool {
+        if (self.max_scroll_y - self.settled_max).abs() > 0.5 {
+            let (offset, velocity) = (self.settle.sample(now_ns), self.settle.motion_velocity(now_ns));
+            self.settle.fling(&crate::component::scroll_settle_spec(self.max_scroll_y, self.reach), offset, velocity, now_ns, reduced);
+            self.settled_max = self.max_scroll_y;
         }
-        let decay = (-FLING_DECELERATION * dt).exp();
-        let next_v = self.velocity_y * decay;
-        let avg_v = 0.5 * (self.velocity_y + next_v);
-        let next_y = (self.offset_y + avg_v * dt).clamp(0.0, self.max_scroll_y.max(0.0));
-        let hit_bound =
-            (next_y <= 0.0 && next_v < 0.0) || (next_y >= self.max_scroll_y && next_v > 0.0);
-        self.offset_y = next_y;
-        self.velocity_y = if hit_bound { 0.0 } else { next_v };
-        !hit_bound && self.velocity_y.abs() >= FLING_STOP_VELOCITY
+        self.offset_y = self.settle.sample(now_ns);
+        let active = self.settle.settling(now_ns);
+        if !active {
+            self.settle.finish(now_ns);
+            self.offset_y = self.settle.sample(now_ns);
+        }
+        active
     }
 }
 
@@ -310,8 +308,8 @@ impl CompositorMotionState {
     pub fn start_scroll_fling(&mut self, fling: ScrollFlingAnim) {
         self.scroll_offsets.remove(&fling.scroll_id);
         self.scroll_flings.retain(|f| f.key != fling.key);
-        if fling.velocity_y.abs() >= FLING_STOP_VELOCITY && fling.max_scroll_y > 0.0 {
-            self.scroll_flings.push(fling);
+        if fling.settle.is_moving() {
+            self.scroll_flings.push(ScrollFlingAnim { settle: if self.reduced_motion { fling.settle.reduced() } else { fling.settle }, ..fling });
         }
     }
 
@@ -331,7 +329,6 @@ impl CompositorMotionState {
                 fling.scroll_id = scroll_id;
                 fling.transform = transform;
                 fling.max_scroll_y = max_scroll_y;
-                fling.offset_y = fling.offset_y.clamp(0.0, max_scroll_y.max(0.0));
             }
         }
     }
@@ -422,7 +419,7 @@ impl CompositorMotionState {
 
         let mut remaining_flings = Vec::with_capacity(self.scroll_flings.len());
         for mut fling in self.scroll_flings.drain(..) {
-            let active = fling.step(now_ns);
+            let active = fling.step(now_ns, self.reduced_motion);
             if scene.transforms.get(fling.transform).is_some() {
                 let prev = self
                     .last_bounds
@@ -644,6 +641,79 @@ mod tests {
         }
     }
 
+    fn scroll_edge_run(start: f32, drag: &[(f32, u64)], frame_ns: u64, reduced: bool) -> (Vec<f32>, Vec<f32>, u64, f32) {
+        use crate::{PointerEvent, PointerPhase, component::ScrollView, dispatch::Effect};
+        let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 400.0), 1.0);
+        let tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let sid = scene.scrolls.push(ctk_scene::ScrollNode {
+            offset: ctk_scene::SyncedScrollOffset::default(), content_size: ctk_scene::Size::new(200.0, 1400.0),
+            viewport_size: ctk_scene::Size::new(200.0, 400.0), transform: tx,
+        });
+        let (max, ms) = (1000.0, 1_000_000u64);
+        let mut scroll = ScrollView::new(ScrollAreaKey(9));
+        scroll.sync_offset(start, Some(max));
+        let touch = |phase, y: f32, at: u64| PointerEvent::from_source(crate::PointerSource::Touch { id: 1 }, phase, [100.0, y], [200.0, 400.0], at).with_device_ns(at);
+        let mut shown = Vec::new();
+        let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Down, drag[0].0, drag[0].1 * ms), Some((sid, tx, max)));
+        for &(y, at) in &drag[1..] {
+            let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, y, at * ms), Some((sid, tx, max)));
+            shown.push(scroll.offset_y());
+        }
+        let release = drag.last().unwrap().1 * ms;
+        let up = scroll.handle_pointer::<()>(&touch(PointerPhase::Up, drag.last().unwrap().0, release), Some((sid, tx, max)));
+        let fling = up.effects_iter().find_map(|e| match e { Effect::StartFling(f) => Some(*f), _ => None }).expect("the release settles on the compositor");
+        let mut comp = CompositorMotionState::new();
+        comp.set_reduced_motion(reduced);
+        comp.start_scroll_fling(fling);
+        let (mut now, mut path) = (release, Vec::new());
+        loop {
+            now += frame_ns;
+            let out = comp.apply_and_step(now, &mut scene);
+            path.extend(out.scroll_updates.iter().map(|(_, y)| *y));
+            if !out.any_active || now > release + 5_000 * ms { break; }
+        }
+        let settle = fling.settle.target();
+        (shown, path, now - release, settle)
+    }
+
+    #[test]
+    fn scroll_edges_resist_an_overdrag_and_spring_back_within_the_analytic_time_at_60_and_120_hz() {
+        let drag: Vec<(f32, u64)> = (0..=12).map(|i| (100.0 + 40.0 * i as f32, 8 * i as u64)).collect();
+        let (shown, _, _, _) = scroll_edge_run(0.0, &drag, 16_666_667, false);
+        let over: Vec<f32> = shown.iter().map(|y| -y).collect();
+        assert!(over.windows(2).all(|pair| pair[1] > pair[0]), "an overdrag keeps following the finger: {over:?}");
+        assert!(over.last().unwrap() < &(40.0 * 12.0 - 1.0), "past the top edge the list moves less than the finger: {over:?}");
+        let steps: Vec<f32> = over.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(steps.windows(2).all(|pair| pair[1] < pair[0] + 1e-3), "each further pixel gives less: {steps:?}");
+        let still: Vec<(f32, u64)> = drag.iter().copied().chain([(580.0, 200)]).collect();
+        for frame in [16_666_667, 8_333_333] {
+            let (shown, path, took, target) = scroll_edge_run(0.0, &still, frame, false);
+            let from = *shown.last().unwrap();
+            let analytic = crate::component::scroll_settle_spec(1000.0, 400.0).spring.curve().spring_settle_from(from, 0.0, 0.25).unwrap();
+            assert_eq!((target, *path.last().unwrap()), (0.0, 0.0), "it springs back to the top edge");
+            assert!(took as f32 * 1e-9 <= analytic + frame as f32 * 1e-9, "settles within {analytic} s, took {took} ns at {frame} ns frames");
+            assert!(path.iter().all(|y| *y <= 0.25) && path.windows(2).all(|pair| pair[1] >= pair[0] - 1e-3), "critically damped: no bounce past the edge: {path:?}");
+        }
+    }
+
+    #[test]
+    fn a_fling_into_the_scroll_end_overshoots_with_its_speed_and_returns_without_oscillating_and_low_motion_stops_at_the_edge() {
+        let drag: Vec<(f32, u64)> = (0..=6).map(|i| (300.0 - 20.0 * i as f32, 8 * i as u64)).collect();
+        for frame in [16_666_667, 8_333_333] {
+            let (_, path, _, target) = scroll_edge_run(820.0, &drag, frame, false);
+            let peak = path.iter().copied().fold(f32::MIN, f32::max);
+            assert_eq!(target, 1000.0);
+            assert!(peak > 1000.0, "the fling's speed carries past the end: {peak}");
+            let after = path.iter().position(|y| *y == peak).unwrap();
+            assert!(path[after..].iter().all(|y| *y >= 1000.0 - 0.25) && *path.last().unwrap() == 1000.0, "it returns to the end without oscillating");
+        }
+        let (_, path, _, _) = scroll_edge_run(820.0, &drag, 16_666_667, true);
+        assert!(path.iter().all(|y| *y <= 1000.0) && *path.last().unwrap() == 1000.0, "low motion stops at the end without overshoot");
+        let still: Vec<(f32, u64)> = (0..=12).map(|i| (100.0 + 40.0 * i as f32, 8 * i as u64)).chain([(580.0, 200)]).collect();
+        let (_, path, _, _) = scroll_edge_run(0.0, &still, 16_666_667, true);
+        assert_eq!(path.first().copied(), Some(0.0), "low motion snaps an overdrag back to the edge at once");
+    }
+
     #[test]
     fn sync_from_preserves_running_progress_and_never_resurrects_settled_motion() {
         let mut scene = SceneTransaction::empty(ctk_scene::Size::new(400.0, 400.0), 1.0);
@@ -665,6 +735,8 @@ mod tests {
             [240.0, 180.0],
             1_000_000,
         );
+        let mut settle = crate::DragSettle::at(0.0);
+        settle.fling(&crate::component::scroll_settle_spec(200.0, 300.0), 0.0, 400.0, 1_000_000, false);
         let fling = ScrollFlingAnim {
             key: ScrollAreaKey(1),
             scroll_id,
@@ -672,7 +744,9 @@ mod tests {
             offset_y: 0.0,
             velocity_y: 400.0,
             max_scroll_y: 200.0,
-            last_ns: 1_000_000,
+            reach: 300.0,
+            settle,
+            settled_max: 200.0,
         };
 
         let mut ui = CompositorMotionState::new();

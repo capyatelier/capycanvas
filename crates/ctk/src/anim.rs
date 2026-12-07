@@ -35,27 +35,32 @@ impl Curve {
 
     pub const fn is_spring(self) -> bool { matches!(self, Self::Spring { .. }) }
 
-    pub fn spring_settle_seconds(self) -> Option<f32> {
+    pub fn spring_settle_seconds(self) -> Option<f32> { self.spring_settle_from(1.0, 0.0, SPRING_EPSILON) }
+
+    pub fn spring_settle_from(self, displacement: f32, velocity: f32, epsilon: f32) -> Option<f32> {
         let Self::Spring { stiffness, damping, mass } = self else { return None };
-        let (k, m) = (stiffness.max(1e-3), mass.max(1e-3));
+        let (k, m, d, v) = (stiffness.max(1e-3), mass.max(1e-3), displacement, velocity);
         let w = (k / m).sqrt();
         let z = damping.max(0.0) / (2.0 * (k * m).sqrt());
         let envelope = |t: f32| if (z - 1.0).abs() < 1e-3 {
-            (1.0 + w * t) * (-w * t).exp()
+            (d.abs() + (v + w * d).abs() * t) * (-w * t).exp()
         } else if z < 1.0 {
-            (-z * w * t).exp() / (1.0 - z * z).max(1e-6).sqrt()
+            let wd = w * (1.0 - z * z).max(1e-6).sqrt();
+            (d * d + ((v + z * w * d) / wd).powi(2)).sqrt() * (-z * w * t).exp()
         } else {
             let root = w * (z * z - 1.0).sqrt();
             let (r1, r2) = (-z * w + root, -z * w - root);
-            let c1 = -r2 / (r1 - r2);
-            c1.abs() * (r1 * t).exp() + (1.0 - c1).abs() * (r2 * t).exp()
+            let c1 = (v - r2 * d) / (r1 - r2);
+            c1.abs() * (r1 * t).exp() + (d - c1).abs() * (r2 * t).exp()
         };
         let mut high = 1.0 / w;
-        while envelope(high) > SPRING_EPSILON && high < 600.0 { high *= 2.0; }
-        let mut low = 0.0;
+        while envelope(high) > epsilon && high < 600.0 { high *= 2.0; }
+        let peak = (0..=64).map(|i| high * i as f32 / 64.0).fold(0.0f32, |best, t| if envelope(t) > envelope(best) { t } else { best });
+        if envelope(peak) <= epsilon { return Some(0.0); }
+        let mut low = peak;
         for _ in 0..48 {
             let mid = (low + high) * 0.5;
-            if envelope(mid) > SPRING_EPSILON { low = mid } else { high = mid }
+            if envelope(mid) > epsilon { low = mid } else { high = mid }
         }
         Some(high)
     }
