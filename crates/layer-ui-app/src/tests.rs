@@ -14036,7 +14036,7 @@ enum ClaimDevice { Mouse, Finger, Pen }
 enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]), Jitter([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings, Form(FormScene), Audit(&'static str), Inventory(usize) }
+enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings, Form(FormScene), Audit(&'static str) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FormScene { Preferences(layer_ui::SettingsPage), BrushSettings, Calibration }

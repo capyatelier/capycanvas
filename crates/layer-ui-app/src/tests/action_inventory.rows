@@ -1,130 +1,129 @@
 # id|area|element|gesture|gtk effect|sites|scene|locator|expect
-HDR-01|header|application menu button (File, Edit, Image, Layer, Select, Filter, View, Window)|tap|opens that menu below the button|workspace_header.rs:712|workspace|id:application-menu-file|M
-HDR-02|header|header item button (Settings)|tap|runs the item's action, which opens Preferences|workspace_header.rs:712|workspace|id:header-item-7|*
+HDR-01|header|application menu button (File, Edit, Image, Layer, Select, Filter, View, Window)|tap|opens that menu below the button|workspace_header.rs:712|workspace|id:application-menu-file|M & O:id:save_document
+HDR-02|header|header item button (Settings)|tap|runs the item's action, which opens Preferences|workspace_header.rs:712|workspace|id:header-item-7|O:label:Preferences
 HDR-03|header|header item button (Settings)|hold|touch or pen hold opens the item's own menu|workspace_customization.rs:1531/1565|workspace|id:header-item-7|M
-HDR-04|header|header background|secondary|opens the header context menu|workspace_header.rs:271|workspace|label:Application header+300,0|M
-HDR-05|header|header background|hold|touch or pen hold opens the header context menu|workspace_customization.rs:1531/1586|workspace|label:Application header+300,0|M
-HDR-06|header|header item in layout edit mode|tap|selects the item for editing|workspace_header.rs:239/1174|-|-|-
-HDR-07|header|header edit keys (arrows, Delete, Escape)|key:Escape|moves, removes or leaves header editing|workspace_header.rs:328|-|-|-
-HDR-08|header|header editor size buttons|tap|sets the header size|workspace_header_editor.rs:112|-|-|-
-HDR-09|header|header editor canvas info check|tap|shows or hides canvas info in the header|workspace_header_editor.rs:128|-|-|-
+HDR-04|header|header background|secondary|opens the header context menu|workspace_header.rs:271|workspace|id:title-bar+300,0|M
+HDR-05|header|header background|hold|touch or pen hold opens the header context menu|workspace_customization.rs:1531/1586|workspace|id:title-bar+300,0|M
+HDR-06|header|header item in layout edit mode|tap|selects the item for editing|workspace_header.rs:239/1174|-:header item selection is toolkit-local editor state with no action or node change to assert|-|-
+HDR-07|header|header edit keys (arrows, Delete, Escape)|key:Escape|moves, removes or leaves header editing|workspace_header.rs:328|customize|-|X:id:header-edit-done
+HDR-08|header|header editor size buttons|tap|sets the header size|workspace_header_editor.rs:112|customize|id:header-size-0|*
+HDR-09|header|header editor canvas info check|tap|shows or hides canvas info in the header|workspace_header_editor.rs:128|customize|id:header-canvas-info|*
 HDR-10|header|Zen capy button|tap|runs the capy action to enter Zen mode|workspace.rs:1553|workspace|id:zen-capy|*
-HDR-11|header|restart canvas button after a lost GPU|tap|restarts the GPU canvas|workspace.rs:1568|-|-|-
-DOC-01|documents|document tab|tap|selects the drawing|documents.rs:420|-|-|-
+HDR-11|header|restart canvas button after a lost GPU|tap|restarts the GPU canvas|workspace.rs:1568|-:needs a lost GPU device, which cannot occur with the dummy renderer|-|-
+DOC-01|documents|document tab|tap|selects the drawing|documents.rs:420|tabs|id:drawing-tab-tab-2|A:SelectDrawingTab
 DOC-02|documents|document tab close button|tap|closes the drawing|documents.rs:436|workspace|label:Close Untitled|*
 DOC-03|documents|document list popover row|tap|selects the drawing from the overflow list|documents.rs:487|-|-|-
 DOC-04|documents|document list popover close button|tap|closes the drawing from the overflow list|documents.rs:501|-|-|-
 DOC-05|documents|undo and redo tab reorder buttons|tap|undoes or redoes a tab reorder|documents.rs:525|-|-|-
-DOC-06|documents|document tab strip file drop|drag:0,0|opens dropped files in this window|documents.rs:259|-|-|-
+DOC-06|documents|document tab strip file drop|drag:0,0|opens dropped files in this window|documents.rs:259|-:needs host.file_drag with a presented scene handle, not synthesized by this harness|-|-
 DOC-07|documents|drawing selector row on the phone|tap|shows the selected drawing|workspace_phone.rs:321|-|-|-
-CAN-01|canvas|canvas pan and tool drag|drag:60,40|forwards pointer contacts to the tool or pans|input.rs:588/601/612|-|-|-
-CAN-02|canvas|canvas scroll wheel|drag:0,0|zooms or scrolls the view|input.rs:634|-|-|-
+CAN-01|canvas|canvas pan and tool drag|drag:60,40|forwards pointer contacts to the tool or pans|input.rs:588/601/612|-:a canvas stroke goes to the engine, not through UiActions or the presented scene; asserted by engine and journey tests|-|-
+CAN-02|canvas|canvas scroll wheel|scroll:0,-3|zooms or scrolls the view|input.rs:634|-:canvas wheel zoom is applied on the canvas event path outside the host, so this harness sees no action|-|-
 CAN-03|canvas|canvas touchpad pinch and rotate|drag:0,0|zooms and rotates the view|input.rs:512|-|-|-
-CAN-04|canvas|pen barrel buttons|tap|run the configured pen button action|input.rs:373|-|-|-
-CAN-06|canvas|tablet pad buttons|tap|run the configured pad action|input.rs:830|-|-|-
+CAN-04|canvas|pen barrel buttons|tap|run the configured pen button action|input.rs:373|-:pen barrel button events come from the stylus driver; the host test API has no barrel-button input|-|-
+CAN-06|canvas|tablet pad buttons|tap|run the configured pad action|input.rs:830|-:tablet pad buttons come from the tablet driver; the host test API has no pad input|-|-
 CAN-08|canvas|key press or release on the window|key:Return|runs the shortcut mapped to the key|input.rs:126/130/134/90;workspace.rs:1679/1727|-|-|-
 CAN-12|canvas|long press on the canvas|hold|touch hold starts the canvas long press action|workspace.rs:1876|-|-|-
 CAN-13|canvas|chrome click on a collapsed column icon|tap|opens the column drawer or selects the panel|workspace.rs:1781/1787|workspace|id:column-icon-layers|*
 CAN-14|canvas|chrome button press|tap|dispatches a chrome action|workspace.rs:1767|-|-|-
-CAN-15|canvas|divider and edge pointer press|drag:20,0|starts a workspace divider or edge drag|workspace.rs:4536/4569|-|-|-
+CAN-15|canvas|divider and edge pointer press|drag:20,0|starts a workspace divider or edge drag|workspace.rs:4536/4569|workspace|id:divider-*|A:DragDivider
 CAN-16|canvas|divider keyboard nudge|key:Return|moves a workspace divider by key|workspace.rs:3996|-|-|-
-CAN-17|canvas|dock item drop on the workspace|drag:0,0|drops a dragged panel group or tab|workspace.rs:3958|-|-|-
-CAN-25|canvas|image drop onto a layer row or canvas|drag:0,0|imports or places the dropped image|files/drop.rs:100/197|-|-|-
+CAN-17|canvas|dock item drop on the workspace|drag:0,0|drops a dragged panel group or tab|workspace.rs:3958|-:GTK native drag-and-drop of dock items has no ctk counterpart; ctk drags panels with DragWorkspace, asserted by PNL-02 and PNL-05|-|-
+CAN-25|canvas|image drop onto a layer row or canvas|drag:0,0|imports or places the dropped image|files/drop.rs:100/197|-:needs host.file_drag with a presented scene handle, not synthesized by this harness|-|-
 TLB-01|toolbar|tool tile (Pen, Pencil, Paint Brush, Eraser, Airbrush, Blend, Liquify, Clone Stamp)|tap|invokes the tool's command and selects the tool|toolbar_components.rs:611|workspace|id:tile-toolbar-34|*
 TLB-02|toolbar|tool tile (Lasso, Auto select, Fill, Gradient, Transform, Line, Straight, Hand, Zoom, Eyedropper)|tap|invokes the tool's command and selects the tool|toolbar_components.rs:611|workspace|id:tile-toolbar-43|*
-TLB-03|toolbar|toolbar toggle tile (checkable command)|tap|toggles the command|toolbar_components.rs:643|-|-|-
-TLB-04|toolbar|tool tile|hold|touch or pen hold opens the tile's tool menu|tool_panels.rs:133|workspace|id:tile-toolbar-34|M
-TLB-05|toolbar|tool tile|secondary|opens the tile's tool menu|tool_panels.rs:126|workspace|id:tile-toolbar-34|M
+TLB-03|toolbar|toolbar toggle tile (checkable command)|tap|toggles the command|toolbar_components.rs:643|-:the default toolbars hold no checkable command tile|-|-
+TLB-04|toolbar|tool tile|hold|touch or pen hold opens the tile's tool menu|tool_panels.rs:133|workspace|id:tile-toolbar-34|M & O:id:menu-monoline
+TLB-05|toolbar|tool tile|secondary|opens the tile's tool menu|tool_panels.rs:126|workspace|id:tile-toolbar-34|M & O:id:menu-monoline
 TLB-06|toolbar|Brush color tile|tap|selects the tool tile for the colour well|toolbar_components.rs:611|workspace|id:tile-toolbar-54|*
-TLB-07|toolbar|brush size slider tile bookmark button|tap|opens the slider's value preview|toolbar_components.rs:1262/1031|-|-|-
+TLB-07|toolbar|brush size slider tile bookmark button|tap|opens the slider's value preview|toolbar_components.rs:1262/1031|workspace|id:tile-toolbar:21-55|M
 TLB-08|toolbar|brush size toolbar slider|drag:30,0|sets the brush size by dragging|toolbar_components.rs:802/1196/1215/1232|workspace|id:toolbar-size-55-slider|*
-TLB-09|toolbar|slider value preview popover outside press|tap|dismisses the slider value preview|toolbar_components.rs:1130|-|-|-
-TLB-10|toolbar|compact number field reset (double click)|dtap|resets the tool setting to its default|toolbar_components.rs:1386/1380|-|-|-
-TLB-11|toolbar|compact number field (value, edit phase)|drag:20,0|sets the tool setting while scrubbing|toolbar_components.rs:1379/1395|-|-|-
-TLB-12|toolbar|toolbar choice dropdown|tap|selects an option and runs its action|toolbar_components.rs:1464|-|-|-
-TLB-13|toolbar|toolbar check button|tap|invokes the command|toolbar_components.rs:1478|-|-|-
-TLB-14|toolbar|source tile activate from phone bar|tap|activates the source panel tile|toolbar_components.rs:792|-|-|-
+TLB-09|toolbar|slider value preview popover outside press|tap|dismisses the slider value preview|toolbar_components.rs:1130|-:the slider value preview exists only in the phone toolbar, covered by TLB-10 and TLB-11|-|-
+TLB-10|toolbar|compact number field reset (double click)|dtap|resets the tool setting to its default|toolbar_components.rs:1386/1380|phone|id:phone-slider-0|A:ResetToolSetting
+TLB-11|toolbar|compact number field (value, edit phase)|fdrag:20,0|sets the tool setting while scrubbing|toolbar_components.rs:1379/1395|phone|id:phone-slider-0|A:SetToolSetting
+TLB-12|toolbar|toolbar choice dropdown|tap|selects an option and runs its action|toolbar_components.rs:1464|-:the default toolbars hold no dropdown control|-|-
+TLB-13|toolbar|toolbar check button|tap|invokes the command|toolbar_components.rs:1478|-:the default toolbars hold no check control|-|-
+TLB-14|toolbar|source tile activate from phone bar|tap|activates the source panel tile|toolbar_components.rs:792|phone|id:phone-tool-28|*
 TPL-01|tool panel|tool group tab (Pencil, Pastel)|tap|selects the tool group|tool_panels.rs:201|workspace|id:tool-group-1|*
 TPL-02|tool panel|subtool row (Pencil, Pointy Pencil, Shading Pencil)|tap|selects the subtool and activates the brush|tool_panels.rs:201|workspace|id:tool-subtool-1|*
 TPL-03|tool panel|subtool row|hold|touch or pen hold opens the brush menu|tool_panels.rs:133|workspace|id:tool-subtool-1|M
 TPL-04|tool panel|subtool row|secondary|opens the brush menu|tool_panels.rs:126|workspace|id:tool-subtool-1|M
 TPL-05|tool panel|Brush size slider|drag:30,0|sets the tool setting while dragging|tool_panels.rs:334/336|workspace|id:tool-setting-size-slider|A:ToolSetting
-TPL-06|tool panel|Brush size number field|tap|edits the value; Return applies it|number_control.rs:810/835/840;tool_panels.rs:866/869|-|-|-
-TPL-07|tool panel|Pressure input button (pen dynamics)|tap|opens the pen dynamics popover|tool_panels.rs:334|-|-|-
+TPL-06|tool panel|Brush size number field|type:40|edits the value; Return applies it|number_control.rs:810/835/840;tool_panels.rs:866/869|workspace|id:tool-setting-size|A:Set
 TPL-08|tool panel|tool setting reset (double click on the label)|dtap|resets the setting to its default|tool_panels.rs:335|workspace|label:Brush size|*
 TPL-09|tool panel|tool panel choice dropdown|tap|selects an option and dispatches it|tool_panels.rs:682|-|-|-
-TPL-10|tool panel|tool panel toggle button|tap|selects an option and dispatches it|tool_panels.rs:626|-|-|-
-TPL-11|tool panel|tool panel check button|tap|toggles the option|tool_panels.rs:728|-|-|-
+TPL-10|tool panel|tool panel toggle button|tap|selects an option and dispatches it|tool_panels.rs:626|workspace>tap@id:tile-toolbar-45|label:Exact|*
+TPL-11|tool panel|tool panel check button|tap|toggles the option|tool_panels.rs:728|workspace>tap@id:tile-toolbar-45|label:Smooth edges|*
 TPL-12|tool panel|tool extra check button|tap|toggles the scoped option|tool_extra.rs:37|-|-|-
 TPL-13|tool panel|tool extra choice dropdown|tap|selects the scoped option|tool_extra.rs:51|-|-|-
 TPL-14|tool panel|tool extra toggle button|tap|selects the option|tool_extra.rs:101|-|-|-
-TPL-15|tool panel|Edit Brush link|tap|opens Brush Settings|brush_settings.rs:882|workspace|label:Edit Brush…|*
+TPL-15|tool panel|Edit Brush link|tap|opens Brush Settings|brush_settings.rs:882|workspace|label:Edit Brush…|O:id:floating-panel
 TPL-16|tool panel|panel tool-group popover drag scrubbing|drag:20,0|moves a setting from a popover surface|tool_panels.rs:1247/1280/1298|-|-|-
 TPL-17|tool panel|panel event router (outside press closes popups)|tap|dismisses an open popover on an outside press|tool_panels.rs:1314|-|-|-
-BRS-01|brush list|brush preset row|tap|selects the brush preset|palette_drag.rs:161|-|-|-
-BRS-02|brush list|brush preset tile drag|drag:0,60|reorders the preset in its list|palette_drag.rs:161/207/265|-|-|-
+BRS-01|brush list|brush preset row|tap|selects the brush preset|palette_drag.rs:161|workspace>tap@id:panel-tab-palettes|label:Deep Water|*
+BRS-02|brush list|brush preset tile drag|drag:0,60|reorders the preset in its list|palette_drag.rs:161/207/265|workspace>tap@id:panel-tab-palettes|label:Deep Water|*
 BRS-03|brush list|preset drag cancel by Escape or window deactivation|key:Escape|cancels the reorder|palette_drag.rs:87/76|-|-|-
 BRS-04|brush list|reorder pointer observer|drag:0,0|tracks the pointer while reordering|palette_drag.rs:47|-|-|-
-LAY-01|layers|layer row visibility eye|tap|toggles the layer's visibility|layers.rs:664|workspace|id:layer-101-visibility|A:Visibility
-LAY-02|layers|layer row selection checkbox|tap|toggles the layer's membership in the selection|layers.rs:664|workspace|id:layer-101-selection|A:ToggleSelection
-LAY-03|layers|layer row thumbnail|tap|selects the layer's content for painting|layers.rs:664|workspace|id:layer-101-content|A:Select
-LAY-04|layers|layer row mask thumbnail|tap|selects the layer mask for painting|layers.rs:664|-|-|-
-LAY-05|layers|layer row mask link toggle|tap|links or unlinks the mask from the layer|layers.rs:664|-|-|-
-LAY-06|layers|layer row load-selection button (selection layer)|tap|loads the selection layer as the selection|layers.rs:664|-|-|-
-LAY-07|layers|layer row paper texture thumbnail|tap|selects the paper layer and opens the texture picker|layers.rs:587;paper_picker.rs:84|document|id:layer-2-paper|A:PaperPicker
+LAY-01|layers|layer row visibility eye|tap|toggles the layer's visibility|layers.rs:664|workspace|id:layer-4-visibility|A:Visibility
+LAY-02|layers|layer row selection checkbox|tap|toggles the layer's membership in the selection|layers.rs:664|workspace|id:layer-4-selection|A:ToggleSelection
+LAY-03|layers|layer row thumbnail|tap|selects the layer's content for painting|layers.rs:664|workspace|id:layer-4-content|A:Select
+LAY-04|layers|layer row mask thumbnail|tap|selects the layer mask for painting|layers.rs:664|masked|id:layer-3-mask|A:Select
+LAY-05|layers|layer row mask link toggle|tap|links or unlinks the mask from the layer|layers.rs:664|masked|id:layer-3-link|A:LinkMask
+LAY-06|layers|layer row load-selection button (selection layer)|tap|loads the selection layer as the selection|layers.rs:664|selectionlayer|id:layer-4-load|A:LoadLayer
+LAY-07|layers|layer row paper texture thumbnail|tap|selects the paper layer and opens the texture picker|layers.rs:587;paper_picker.rs:84|document|id:layer-2-paper|O:label:Use Texture
 LAY-08|layers|add paper row|tap|adds a paper layer through the layer tools action|layers.rs:195|-|-|-
-LAY-09|layers|layer row empty space|tap|selects the row (Shift range, Ctrl toggle)|layers.rs:683/695/710|workspace|id:layer-row-101|A:Select
-LAY-10|layers|layer row name|dtap|starts renaming in place|layers.rs:750|workspace|id:layer-101-name|*
-LAY-11|layers|layer rename field Return and Escape|key:Escape|commits or cancels the rename|layers.rs:759/782|-|-|-
-LAY-12|layers|layer row|secondary|opens the layer's own menu|layers.rs:824|workspace|id:layer-row-101|M
-LAY-13|layers|layer row|hold|touch hold opens the layer's own menu|layers.rs:883|workspace|id:layer-row-101|M
-LAY-14|layers|layer context menu release after hold|tap|keeps the menu open past the touch release|layers.rs:464;layers/touch.rs:9|-|-|-
-LAY-15|layers|layer row drop target|drag:0,80|reorders the layer where it is dropped|layers.rs:304/909;layers.rs:306|workspace|id:layer-row-101|*
-LAY-16|layers|layer list keyboard activate (Enter on a row)|key:Return|activates the row's primary control|layers.rs:1046|-|-|-
-LAY-17|layers|layer list scroll|drag:0,-60|redraws mask connection lines|layers.rs:1073|-|-|-
-LAY-18|layers|layer list context popover dismiss|tap|closes the layer menu or opacity popover|layers.rs:1192|-|-|-
+LAY-09|layers|layer row empty space|tap|selects the row (Shift range, Ctrl toggle)|layers.rs:683/695/710|workspace|id:layer-row-4|A:Select
+LAY-10|layers|layer row name|dtap|starts renaming in place|layers.rs:750|workspace|id:layer-4-name|*
+LAY-11|layers|layer rename field Return and Escape|type:Sky|commits or cancels the rename|layers.rs:759/782|selectionlayer|id:layer-4-rename|A:Layer
+LAY-12|layers|layer row|secondary|opens the layer's own menu|layers.rs:824|workspace|id:layer-row-4|M & O:id:menu-delete-layer
+LAY-13|layers|layer row|hold|touch hold opens the layer's own menu|layers.rs:883|workspace|id:layer-row-4|M & O:id:menu-delete-layer
+LAY-14|layers|layer context menu release after hold|hold|keeps the menu open past the touch release|layers.rs:464;layers/touch.rs:9|workspace|id:layer-row-4|M & O:id:menu-delete-layer
+LAY-15|layers|layer row drop target|drag:0,80|reorders the layer where it is dropped|layers.rs:304/909;layers.rs:306|workspace|id:layer-row-4|*
+LAY-16|layers|layer list keyboard activate (Enter on a row)|key:Return|activates the row's primary control|layers.rs:1046|workspace|id:layer-row-4|*
+LAY-17|layers|layer list scroll|drag:0,-60|redraws mask connection lines|layers.rs:1073|-:a list scroll emits no action; the scroll claims are asserted by the gesture claim table rows 6.1|-|-
+LAY-18|layers|layer list context popover dismiss|tap|closes the layer menu or opacity popover|layers.rs:1192|workspace>secondary@id:layer-row-4|id:title-bar+300,0|X:id:menu-delete-layer
 LAY-19|layers|layer opacity popover number|tap|sets the layer opacity from the popover|layers.rs:1176|-|-|-
 LAY-20|layers|layer panel action button (New layer, Duplicate, Merge, Group)|tap|runs the layer tool action|layers.rs:1225|workspace|label:New layer|*
-LAY-21|layers|layer panel New selection layer button|tap|invokes New Selection Layer|layers.rs:1234|-|-|-
-LAY-22|layers|layer panel Add mask button|tap|adds a layer mask|layers.rs:1270|-|-|-
-LAY-23|layers|layer panel Import image button|tap|invokes Import Image|layers.rs:1294|-|-|-
+LAY-21|layers|layer panel New selection layer button|tap|invokes New Selection Layer|layers.rs:1234|workspace|label:New selection layer|A:NewSelectionLayer
+LAY-22|layers|layer panel Add mask button|tap|adds a layer mask|layers.rs:1270|workspace|label:Add mask|A:AddMask
+LAY-23|layers|layer panel Import image button|tap|invokes Import Image|layers.rs:1294|workspace|label:Import image|A:ImportImage
 LAY-24|layers|layer panel Delete selected layers button|tap|deletes the selected layers|layers.rs:1305|workspace|id:layer-delete|*
-LAY-25|layers|layer panel More button|tap|opens the overflow menu of layer actions|layers.rs:1316|-|-|-
+LAY-25|layers|layer panel More button|tap|opens the overflow menu of layer actions|layers.rs:1316|workspace|label:More|M
 LAY-26|layers|layer panel opacity slider|drag:20,0|sets the layer opacity|layers.rs:1331|workspace|id:layer-opacity-slider|A:Opacity
 LAY-27|layers|layer panel Alpha lock toggle|tap|locks transparency|layers.rs:1350|workspace|id:layer-alpha-lock|A:AlphaLock
-LAY-28|layers|layer panel Clip to layer below toggle|tap|toggles the attachment command|layers.rs:1365|-|-|-
+LAY-28|layers|layer panel Clip to layer below toggle|tap|toggles the attachment command|layers.rs:1365|workspace|id:layer-attachment|*
 LAY-29|layers|layer panel Lock editing toggle|tap|locks the layer|layers.rs:1373|workspace|id:layer-edit-lock|A:Lock
 LAY-30|layers|layer panel Reference layers button|tap|marks the layer as reference selection source|layers.rs:1388|workspace|id:layer-reference|A:Reference
 LAY-31|layers|layer panel Blend mode button|tap|opens the blend mode menu|layers.rs:464|document|id:layer-blend|M
 LAY-32|layers|layer swipe action button (Delete)|tap|runs the revealed swipe action|swipe_row.rs:81|-|-|-
-LAY-33|layers|layer row swipe reveal|drag:-90,0|reveals the swipe actions|swipe_row.rs:93/108/122|-|-|-
+LAY-33|layers|layer row swipe reveal|fdrag:-90,0|reveals the swipe actions|swipe_row.rs:93/108/122|workspace|id:layer-row-4|S
 LAY-34|layers|layer row bubble New layer button|tap|adds a layer from the bubble|workspace_bubbles.rs:750|-|-|-
 COL-01|colour|foreground colour swatch|tap|selects the foreground slot|tool_panels.rs:1501|workspace|label:Foreground color|A:Color
 COL-02|colour|background colour swatch|tap|selects the background slot|tool_panels.rs:1501|workspace|label:Background color|A:Color
-COL-03|colour|foreground colour swatch|dtap|opens the colour editor|tool_panels.rs:1514|workspace|label:Foreground color|A:ColorEditor
-COL-04|colour|Edit Color button|tap|opens the colour editor|tool_panels.rs:1495|workspace|label:Edit Color|A:ColorEditor
+COL-03|colour|foreground colour swatch|dtap|opens the colour editor|tool_panels.rs:1514|workspace|label:Foreground color|O:id:page-dialog
+COL-04|colour|Edit Color button|tap|opens the colour editor|tool_panels.rs:1495|workspace|label:Edit Color|O:id:page-dialog
 COL-05|colour|swap foreground and background button|tap|swaps the two colours|tool_panels.rs:1553|workspace|label:Swap foreground and background|A:Color
 COL-06|colour|transparent paint button|tap|selects transparent paint|tool_panels.rs:1501|workspace|label:Transparent paint|A:Color
 COL-07|colour|colour shape buttons (HSV square, HLS triangle)|tap|switches the colour picker shape|tool_panels.rs:1524|workspace|label:Use HSV square|A:Color
 COL-08|colour|colour readout|tap|switches the colour readout model|tool_panels.rs:1537|workspace|id:color-readout|A:ToggleReadout
 COL-09|colour|colour wheel|tap|picks a colour from the wheel|hdr_color_scale.rs:200|workspace|label:Color wheel|A:Color
-COL-10|colour|HDR intensity scale|drag:20,0|sets the HDR intensity|tool_panels.rs:1487;hdr_color_scale.rs:217/220|-|-|-
-COL-11|colour|screen view chip|tap|shows screen details|screen_view.rs:91|-|-|-
-COL-12|colour|show clipped colours check|tap|marks clipped colours on the canvas|screen_view.rs:105|-|-|-
+COL-10|colour|HDR intensity scale|drag:20,0|sets the HDR intensity|tool_panels.rs:1487;hdr_color_scale.rs:217/220|-:the HDR intensity scale shows only for an HDR colour, which the test document is not|-|-
+COL-11|colour|screen view chip|tap|shows screen details|screen_view.rs:91|-:the screen details chip shows only on a wide-gamut or HDR display|-|-
+COL-12|colour|show clipped colours check|tap|marks clipped colours on the canvas|screen_view.rs:105|-:the clipped colours check shows only on a wide-gamut or HDR display|-|-
 COL-13|colour|colour picker dropdown|tap|chooses the picker target|color_picker.rs:31|-|-|-
 COL-14|colour|colour picker button press|tap|opens the picker as a drawer or popover|color_picker.rs:82/93|-|-|-
-COL-15|colour|colour slot menu from toolbar|hold|opens the colour slot menu|workspace_customization.rs:1531|-|-|-
-COL-16|colour|palette selector button|tap|opens the palette chooser|color_library.rs:253|-|-|-
-COL-17|colour|palette search field|key:Return|filters the palette list|color_library.rs:258|-|-|-
-COL-18|colour|palette list row|tap|opens the palette|color_library.rs:263|-|-|-
+COL-15|colour|colour slot menu from toolbar|hold|opens the colour slot menu|workspace_customization.rs:1531|workspace|label:Foreground color|M
+COL-16|colour|palette selector button|tap|opens the palette chooser|color_library.rs:253|workspace>tap@id:panel-tab-palettes|id:palette-chooser|O:id:palette-choice-2
+COL-17|colour|palette search field|type:Pixel|filters the palette list|color_library.rs:258|workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser|label:Find a palette|X:id:palette-choice-37
+COL-18|colour|palette list row|tap|opens the palette|color_library.rs:263|workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser|id:palette-choice-20|*
 COL-19|colour|palette name button|tap|starts renaming the palette|color_library.rs:281/304|-|-|-
-COL-20|colour|Add current colour to palette button|tap|adds the current colour|color_library.rs:286|-|-|-
-COL-21|colour|palette tile|tap|uses the colour|color_library.rs:547|-|-|-
-COL-22|colour|palette tile|secondary|opens the tile menu|color_library.rs:684|-|-|-
-COL-23|colour|palette tile|hold|opens the tile menu|color_library.rs:695/725|-|-|-
-COL-24|colour|palette tile menu item|tap|runs the menu command|color_library.rs:592|-|-|-
-COL-25|colour|palette keys (Menu, Escape)|key:Menu|opens the tile menu or cancels editing|color_library.rs:751/318|-|-|-
-COL-26|colour|palette history expander|tap|expands or collapses the history|color_library.rs:877|-|-|-
+COL-20|colour|Add current colour to palette button|tap|adds the current colour|color_library.rs:286|workspace>tap@id:panel-tab-palettes|label:Add current color to this palette|*
+COL-21|colour|palette tile|tap|uses the colour|color_library.rs:547|workspace>tap@id:panel-tab-palettes|label:Deep Water|*
+COL-22|colour|palette tile|secondary|opens the tile menu|color_library.rs:684|workspace>tap@id:panel-tab-palettes|label:Deep Water|M & O:id:menu-rename-color
+COL-23|colour|palette tile|hold|opens the tile menu|color_library.rs:695/725|workspace>tap@id:panel-tab-palettes|label:Deep Water|M & O:id:menu-rename-color
+COL-24|colour|palette tile menu item|tap|runs the menu command|color_library.rs:592|workspace>tap@id:panel-tab-palettes>secondary@label:Deep Water|id:menu-remove-color|*
+COL-25|colour|palette keys (Menu, Escape)|key:Menu|opens the tile menu or cancels editing|color_library.rs:751/318|workspace>tap@id:panel-tab-palettes|label:Deep Water|M & O:id:menu-rename-color
+COL-26|colour|palette history expander|tap|expands or collapses the history|color_library.rs:877|workspace>tap@id:panel-tab-palettes|label:Expand color history|X:label:Expand color history
 NAV-01|navigator|Zoom in button|tap|zooms in|navigator.rs:435|workspace|id:navigator-ZoomIn|A:Invoke
 NAV-02|navigator|Zoom out button|tap|zooms out|navigator.rs:435|workspace|id:navigator-ZoomOut|A:Invoke
 NAV-03|navigator|Rotate view left button|tap|rotates the view|navigator.rs:435|workspace|id:navigator-RotateLeft|A:Invoke
@@ -134,14 +133,14 @@ NAV-06|navigator|zoom readout button|tap|opens the zoom popover|zoom_readout.rs:
 NAV-07|navigator|zoom readout|secondary|opens the zoom popover|zoom_readout.rs:65|-|-|-
 NAV-08|navigator|zoom field|key:Return|sets the zoom|zoom_readout.rs:93|-|-|-
 NAV-09|navigator|rotation field|key:Return|sets the rotation|zoom_readout.rs:98|-|-|-
-NAV-10|navigator|histogram channel toggle|tap|switches the histogram channel|histogram.rs:28|-|-|-
-NAV-11|navigator|histogram source dropdown|tap|chooses the histogram source|histogram.rs:97|-|-|-
-NAV-12|navigator|histogram logarithmic check|tap|switches to a logarithmic scale|histogram.rs:104|-|-|-
-PRP-01|properties|Add Filter button|tap|opens the filter picker|effects.rs:413|workspace|label:Add Filter|*
+NAV-10|navigator|histogram channel toggle|tap|switches the histogram channel|histogram.rs:28|histogram|id:histogram-shadows|*
+NAV-11|navigator|histogram source dropdown|tap|chooses the histogram source|histogram.rs:97|histogram|label:RGB|M
+NAV-12|navigator|histogram logarithmic check|tap|switches to a logarithmic scale|histogram.rs:104|histogram|id:histogram-log|*
+PRP-01|properties|Add Filter button|tap|opens the filter picker|effects.rs:413|workspace|label:Add Filter|M & O:id:menu-tone
 PRP-02|properties|properties page dropdown|tap|chooses the properties page|effects.rs:344|-|-|-
 PRP-03|properties|Cancel filter button|tap|cancels the live filter|effects.rs:351|-|-|-
 PRP-04|properties|stroke recording button|tap|starts or stops the stroke recording|effects.rs:354|-|-|-
-PRP-05|properties|filter category dropdown|tap|filters the picker by category|effects.rs:386|-|-|-
+PRP-05|properties|filter category dropdown|tap|filters the picker by category|effects.rs:386|workspace|label:Add Filter|M & O:id:menu-tone
 PRP-06|properties|filter search field|key:Return|searches the filters|effects.rs:427|-|-|-
 PRP-07|properties|filter choice button|tap|adds the filter|effects.rs:594|-|-|-
 PRP-08|properties|property resource choice dropdown|tap|picks the resource|effects.rs:733|-|-|-
@@ -150,18 +149,18 @@ PRP-10|properties|property picker button|tap|opens the picker|effects.rs:768|-|-
 PRP-11|properties|effect number reset|dtap|resets the control|effects.rs:881|-|-|-
 PRP-12|properties|effect switch|tap|toggles the control|effects.rs:892|-|-|-
 PRP-13|properties|effect choice dropdown|tap|selects the option|effects.rs:909|-|-|-
-PRP-14|properties|gradient interpolation dropdown|tap|chooses the interpolation|gradient_editor.rs:56|-|-|-
-PRP-15|properties|gradient reverse button|tap|reverses the stops|gradient_editor.rs:60|-|-|-
-PRP-16|properties|gradient use-current-colour button|tap|sets the stop to the current colour|gradient_editor.rs:63|-|-|-
-PRP-17|properties|gradient bar|drag:30,0|moves or adds a stop|gradient_editor.rs:67/81|-|-|-
+PRP-14|properties|gradient interpolation dropdown|tap|chooses the interpolation|gradient_editor.rs:56|gradient|label:Oklab|M
+PRP-15|properties|gradient reverse button|tap|reverses the stops|gradient_editor.rs:60|gradient|id:gradient-reverse|*
+PRP-16|properties|gradient use-current-colour button|tap|sets the stop to the current colour|gradient_editor.rs:63|gradient|id:gradient-bucket|*
+PRP-17|properties|gradient bar|drag:30,0|moves or adds a stop|gradient_editor.rs:67/81|gradient|id:gradient-bar-*|*
 PRP-18|properties|gradient bar keys|key:Escape|edits stops by key|gradient_editor.rs:87/99|-|-|-
-PRP-19|properties|gradient stop colour button|tap|opens the colour editor for the stop|gradient_editor.rs:103|-|-|-
-PRP-20|properties|gradient remove stop button|tap|removes the stop|gradient_editor.rs:111|-|-|-
-PRP-21|properties|gradient reset button|tap|resets the gradient|gradient_editor.rs:112|-|-|-
-PRP-22|properties|curve editor graph|drag:20,-20|moves a curve point|curve_editor.rs:126/148|-|-|-
-PRP-23|properties|curve editor graph|dtap|adds or removes a curve point|curve_editor.rs:160|-|-|-
+PRP-19|properties|gradient stop colour button|tap|opens the colour editor for the stop|gradient_editor.rs:103|gradient|id:gradient-stop-color|*
+PRP-20|properties|gradient remove stop button|tap|removes the stop|gradient_editor.rs:111|gradient>tap@id:gradient-bar-*|id:gradient-remove|*
+PRP-21|properties|gradient reset button|tap|resets the gradient|gradient_editor.rs:112|gradient|id:gradient-reset|*
+PRP-22|properties|curve editor graph|drag:20,-20|moves a curve point|curve_editor.rs:126/148|calibration|label:Click to add*|A:CurveEditor
+PRP-23|properties|curve editor graph|dtap|adds or removes a curve point|curve_editor.rs:160|calibration|label:Click to add*|A:CurveEditor
 PRP-24|properties|curve editor keys|key:Escape|nudges or removes a point|curve_editor.rs:180/183|-|-|-
-PRP-25|properties|curve reset button|tap|resets the curve|curve_editor.rs:197|-|-|-
+PRP-25|properties|curve reset button|tap|resets the curve|curve_editor.rs:197|calibration|label:Reset|A:CurveEditor
 PRP-26|properties|proof dial|drag:20,0|sets SDR rendition values|proof_dial.rs:574/595/605/623/650|-|-|-
 PRP-27|properties|proof dial keys|key:Escape|nudges or cancels the dial|proof_dial.rs:664/695|-|-|-
 PRP-28|properties|proof dial arc scales|drag:20,0|sets the value of an arc|proof_dial.rs:419|-|-|-
@@ -180,12 +179,12 @@ PNL-05|panels|group grip (Move all tabs)|drag:120,40|moves or undocks the group|
 PNL-06|panels|group grip (Move all tabs)|secondary|opens the group's menu|workspace_customization.rs:1586|workspace|id:group-grip-6|M
 PNL-07|panels|group grip (Move all tabs)|hold|touch hold opens the group's menu|workspace_customization.rs:1531|workspace|id:group-grip-6|M
 PNL-08|panels|collapsed column icon|secondary|opens the column's menu|workspace_customization.rs:1586|workspace|id:column-icon-layers|M
-PNL-09|panels|menu key or Shift+F10 on a panel|key:Menu|opens the focused element's context menu|workspace_customization.rs:1606|-|-|-
-PNL-11|panels|context menu release after hold|tap|keeps the menu open past the touch release|workspace_customization.rs:1565|-|-|-
+PNL-09|panels|menu key or Shift+F10 on a panel|key:Menu|opens the focused element's context menu|workspace_customization.rs:1606|workspace|id:panel-tab-layers|M
+PNL-11|panels|context menu release after hold|hold|keeps the menu open past the touch release|workspace_customization.rs:1565|workspace|id:panel-tab-layers|M
 PNL-12|panels|margin double click on a customised control|dtap|toggles the control's customisation mode|workspace_customization.rs:66/78/84|-|-|-
 PNL-13|panels|toolbar choice button in customise mode|tap|picks the toolbar choice|workspace_customization.rs:144|-|-|-
-CUS-01|customise|Manage Toolbars list row|tap|selects the toolbar|workspace_customization.rs:264|-|-|-
-CUS-02|customise|Delete Toolbar button|tap|deletes the selected toolbar|workspace_customization.rs:282|-|-|-
+CUS-01|customise|Manage Toolbars list row|tap|selects the toolbar|workspace_customization.rs:264|managetoolbars|label:Tools|*
+CUS-02|customise|Delete Toolbar button|tap|deletes the selected toolbar|workspace_customization.rs:282|managetoolbars>tap@label:Tools|label:Delete Toolbar…|*
 CUS-03|customise|toolbar dialog Cancel or Confirm|tap|confirms or cancels the new toolbar|workspace_customization.rs:481/546|-|-|-
 CUS-04|customise|toolbar name field|key:Return|names the toolbar|workspace_customization.rs:500|-|-|-
 CUS-05|customise|tool picker name field|key:Return|names the tool picker draft|workspace_customization.rs:561|-|-|-
@@ -198,39 +197,39 @@ CUS-11|customise|opacity editor in the customise preview|key:Return|sets the bru
 CUS-12|customise|brush dropdown in the customise preview|tap|selects the brush|workspace_customization.rs:1421|-|-|-
 CUS-13|customise|layer dropdown in the customise preview|tap|selects the layer|workspace_customization.rs:1436|-|-|-
 CUS-14|customise|layer opacity editor in the customise preview|key:Return|sets the layer opacity|workspace_customization.rs:1460|-|-|-
-WSM-01|workspaces|workspace switcher row|tap|switches to the workspace|workspace_switcher.rs:370;workspace_switcher_dialog.rs:213/260|-|-|-
-WSM-02|workspaces|workspace switcher row|secondary|opens the row menu|workspace_switcher.rs:229;workspace_switcher_dialog.rs:111|-|-|-
-WSM-03|workspaces|workspace switcher row|hold|touch hold opens the row menu|workspace_switcher.rs:238;workspace_switcher_dialog.rs:315|-|-|-
-WSM-04|workspaces|workspace switcher keys|key:Menu|opens the row menu|workspace_switcher.rs:255;workspace_switcher_dialog.rs:125|-|-|-
-WSM-05|workspaces|workspace switcher row menu item|tap|runs the menu action|workspace_switcher_dialog.rs:51|-|-|-
-WSM-06|workspaces|workspace switcher row drag|drag:0,40|reorders the workspace|workspace_switcher_dialog.rs:178/193/397;workspace_switcher_dialog.rs:144|-|-|-
-WSM-07|workspaces|workspace menu release after hold|tap|keeps the menu open past the touch release|workspace_switcher.rs:247;workspace_switcher_dialog.rs:84|-|-|-
-WSM-08|workspaces|workspace manager Cancel button|tap|closes the manager|workspace_manager_dialog.rs:160|-|-|-
-WSM-09|workspaces|workspace manager Apply button|tap|applies the name and closes|workspace_manager_dialog.rs:252|-|-|-
-WSM-10|workspaces|workspace manager New button|tap|creates a workspace|workspace_manager_dialog.rs:261|-|-|-
-WSM-11|workspaces|workspace manager Delete button|tap|removes the workspace|workspace_manager_dialog.rs:275|-|-|-
-WSM-12|workspaces|workspace manager search field|key:Return|filters the workspaces|workspace_manager_dialog.rs:283|-|-|-
-WSM-13|workspaces|workspace manager row|tap|selects or opens the workspace|workspace_manager_dialog.rs:304/324|-|-|-
-WSM-14|workspaces|workspace manager tab buttons|tap|opens the page|workspace_manager_dialog.rs:463|-|-|-
-WSM-15|workspaces|workspace manager New toolbar button|tap|starts a new toolbar|workspace_manager_dialog.rs:476|-|-|-
-WSM-16|workspaces|workspace manager outside press|tap|finishes renaming|workspace_manager_dialog.rs:223|-|-|-
-WSM-17|workspaces|workspace manager Escape|key:Escape|closes or backs out|workspace_manager_dialog.rs:233;workspace_manager.rs:125|-|-|-
-WSM-18|workspaces|workspace manager name prompt|key:Return|confirms the prompt|workspace_manager_dialog.rs:663/743|-|-|-
-WSM-19|workspaces|workspace manager menu item|tap|runs the row action|workspace_manager_dialog.rs:849|-|-|-
-WSM-20|workspaces|workspace manager action button|tap|runs the page action|workspace_manager_dialog.rs:888|-|-|-
-WSM-21|workspaces|workspace row pin button|tap|pins the workspace|workspace_manager_row.rs:96|-|-|-
-WSM-22|workspaces|workspace row name field|key:Escape|commits or cancels the rename|workspace_manager_row.rs:143/152|-|-|-
-WSM-23|workspaces|workspace recovery button|tap|opens the recovery copy|workspace_manager.rs:159|-|-|-
-WSM-24|workspaces|workspace retry button|tap|retries the workspace store|workspace_manager.rs:168|-|-|-
-BUB-01|bubbles|bubble New layer button|tap|adds a layer|workspace_bubbles.rs:750|-|-|-
-BUB-02|bubbles|bubble layer properties disclosure|tap|opens the layer properties|workspace_bubbles.rs:767|-|-|-
-BUB-03|bubbles|bubble intensity scale|drag:20,0|sets the bubble intensity|workspace_bubbles.rs:865|-|-|-
-BUB-04|bubbles|bubble palette step button|tap|steps the palette|workspace_bubbles.rs:985|-|-|-
-BUB-05|bubbles|bubble palette choose button|tap|opens the palette menu|workspace_bubbles.rs:998|-|-|-
-BUB-06|bubbles|bubble|drag:60,40|moves the bubble|workspace_bubbles.rs:1374/1396/1439|-|-|-
-BUB-07|bubbles|bubble touch|hold|touch contacts on the bubble|workspace_bubbles.rs:1476|-|-|-
-PHN-01|phone|phone hold on the chrome|hold|touch hold on phone chrome|workspace_phone.rs:54/242|-|-|-
-PHN-02|phone|phone pointer press|tap|routes the contact to the phone bar|workspace_phone.rs:71/117|-|-|-
+WSM-01|workspaces|workspace switcher row|tap|switches to the workspace|workspace_switcher.rs:370;workspace_switcher_dialog.rs:213/260|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-02|workspaces|workspace switcher row|secondary|opens the row menu|workspace_switcher.rs:229;workspace_switcher_dialog.rs:111|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-03|workspaces|workspace switcher row|hold|touch hold opens the row menu|workspace_switcher.rs:238;workspace_switcher_dialog.rs:315|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-04|workspaces|workspace switcher keys|key:Menu|opens the row menu|workspace_switcher.rs:255;workspace_switcher_dialog.rs:125|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-05|workspaces|workspace switcher row menu item|tap|runs the menu action|workspace_switcher_dialog.rs:51|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-06|workspaces|workspace switcher row drag|drag:0,40|reorders the workspace|workspace_switcher_dialog.rs:178/193/397;workspace_switcher_dialog.rs:144|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-07|workspaces|workspace menu release after hold|tap|keeps the menu open past the touch release|workspace_switcher.rs:247;workspace_switcher_dialog.rs:84|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-08|workspaces|workspace manager Cancel button|tap|closes the manager|workspace_manager_dialog.rs:160|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-09|workspaces|workspace manager Apply button|tap|applies the name and closes|workspace_manager_dialog.rs:252|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-10|workspaces|workspace manager New button|tap|creates a workspace|workspace_manager_dialog.rs:261|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-11|workspaces|workspace manager Delete button|tap|removes the workspace|workspace_manager_dialog.rs:275|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-12|workspaces|workspace manager search field|key:Return|filters the workspaces|workspace_manager_dialog.rs:283|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-13|workspaces|workspace manager row|tap|selects or opens the workspace|workspace_manager_dialog.rs:304/324|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-14|workspaces|workspace manager tab buttons|tap|opens the page|workspace_manager_dialog.rs:463|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-15|workspaces|workspace manager New toolbar button|tap|starts a new toolbar|workspace_manager_dialog.rs:476|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-16|workspaces|workspace manager outside press|tap|finishes renaming|workspace_manager_dialog.rs:223|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-17|workspaces|workspace manager Escape|key:Escape|closes or backs out|workspace_manager_dialog.rs:233;workspace_manager.rs:125|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-18|workspaces|workspace manager name prompt|key:Return|confirms the prompt|workspace_manager_dialog.rs:663/743|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-19|workspaces|workspace manager menu item|tap|runs the row action|workspace_manager_dialog.rs:849|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-20|workspaces|workspace manager action button|tap|runs the page action|workspace_manager_dialog.rs:888|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-21|workspaces|workspace row pin button|tap|pins the workspace|workspace_manager_row.rs:96|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-22|workspaces|workspace row name field|key:Escape|commits or cancels the rename|workspace_manager_row.rs:143/152|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-23|workspaces|workspace recovery button|tap|opens the recovery copy|workspace_manager.rs:159|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+WSM-24|workspaces|workspace retry button|tap|retries the workspace store|workspace_manager.rs:168|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
+BUB-01|bubbles|bubble New layer button|tap|adds a layer|workspace_bubbles.rs:750|-:needs a layer bubble; the claim table builds only a brush preset bubble|-|-
+BUB-02|bubbles|bubble layer properties disclosure|tap|opens the layer properties|workspace_bubbles.rs:767|-:needs a layer bubble; the claim table builds only a brush preset bubble|-|-
+BUB-03|bubbles|bubble intensity scale|drag:20,0|sets the bubble intensity|workspace_bubbles.rs:865|-:needs a layer bubble; the claim table builds only a brush preset bubble|-|-
+BUB-04|bubbles|bubble palette step button|tap|steps the palette|workspace_bubbles.rs:985|-:needs a palette bubble; the claim table builds only a brush preset bubble|-|-
+BUB-05|bubbles|bubble palette choose button|tap|opens the palette menu|workspace_bubbles.rs:998|-:needs a palette bubble; the claim table builds only a brush preset bubble|-|-
+BUB-06|bubbles|bubble|drag:60,40|moves the bubble|workspace_bubbles.rs:1374/1396/1439|bubbles|id:bubble-25|A:Bubble
+BUB-07|bubbles|bubble touch|hold|touch contacts on the bubble|workspace_bubbles.rs:1476|bubbles|id:bubble-25|*
+PHN-01|phone|phone hold on the chrome|hold|touch hold on phone chrome|workspace_phone.rs:54/242|phone|id:phone-tool-22|M
+PHN-02|phone|phone pointer press|tap|routes the contact to the phone bar|workspace_phone.rs:71/117|phone|id:phone-tool-23|*
 PHN-03|phone|phone Escape or deactivate|key:Escape|cancels the pending phone contact|workspace_phone.rs:259/268|-|-|-
 PHN-04|phone|phone menu strip button|tap|opens the strip page or runs its action|workspace_phone_menu.rs:173|-|-|-
 PHN-05|phone|phone menu options button|tap|opens the workspace switcher options|workspace_phone_menu.rs:277|-|-|-
@@ -241,8 +240,8 @@ PHN-09|phone|phone menu pointer tracker|tap|tracks pointer versus touch|workspac
 PHN-10|phone|phone menu swipe|drag:-80,0|swipes between pages|phone_menu_swipe.rs:75/83/109|-|-|-
 PHN-11|phone|phone menu back key|key:Escape|navigates back|workspace_phone_menu.rs:418|-|-|-
 PHN-12|phone|phone menu vertical scroll|drag:0,-60|cancels a pending press|workspace_phone_menu.rs:168|-|-|-
-PPR-01|paper|paper layer Properties Color button|tap|opens the colour picker for the paper colour|effects.rs:768|document|label:Color|*
-PPR-02|paper|paper layer Properties Texture button|tap|opens the paper texture picker|effects.rs:768|document|label:Texture|A:PaperPicker
+PPR-01|paper|paper layer Properties Color button|tap|opens the colour picker for the paper colour|effects.rs:768|document|button:Color|O:id:page-dialog
+PPR-02|paper|paper layer Properties Texture button|tap|opens the paper texture picker|effects.rs:768|document|label:Texture|O:label:Use Texture
 PPR-03|paper|paper layer Properties Use selected color button|tap|sets the paper colour to the selected colour|effects.rs:768|document|label:Use selected color|A:Effect
 PPR-04|paper|paper texture picker tile (Cold press)|tap|picks the texture in the picker|paper_picker.rs:318|paper|label:Cold press|*
 PPR-05|paper|paper texture picker tile|secondary|opens the tile menu (rename, delete)|paper_picker.rs:318|paper|label:Cold press|M
@@ -254,65 +253,65 @@ PPR-10|paper|paper picker tile menu item|tap|runs the tile action|paper_picker.r
 PPR-11|paper|paper rename field|key:Return|renames the imported texture|files/paper.rs:165|-|-|-
 NDR-01|new drawing|Create button|tap|creates the drawing|new_drawing.rs:1281|newdrawing|label:Create|*
 NDR-02|new drawing|Cancel button|tap|closes the dialog|new_drawing.rs:1278/1307/1343/1354|newdrawing|label:Cancel|*
-NDR-03|new drawing|name field|key:Return|creates the drawing|new_drawing.rs:1254/1283|-|-|-
+NDR-03|new drawing|name field|type:Study|creates the drawing|new_drawing.rs:1254/1283|newdrawing|label:Name|A:NewDrawing
 NDR-04|new drawing|Link width and height toggle|tap|links the sides|new_drawing.rs:1256|newdrawing|label:Link width and height|*
 NDR-05|new drawing|Portrait and Landscape radios|tap|sets the orientation|new_drawing.rs:1019;new_drawing.rs:1259/1350|newdrawing|label:Landscape|*
 NDR-06|new drawing|unit, colour space, bit depth, blending dropdowns|tap|chooses the option|new_drawing.rs:1265|newdrawing|label:Color space|*
 NDR-07|new drawing|Resolution field and menu button|tap|opens the resolution menu|new_drawing.rs:853/921/1262|newdrawing|label:Resolution@1|*
-NDR-08|new drawing|Presets button|tap|opens the preset browser|new_drawing.rs:1287/1310/1314|newdrawing|label:Presets|*
-NDR-09|new drawing|preset row|secondary|opens the preset menu|new_drawing.rs:1059|-|-|-
-NDR-10|new drawing|preset row|hold|touch hold opens the preset menu|new_drawing.rs:1063|-|-|-
+NDR-08|new drawing|Presets button|tap|opens the preset browser|new_drawing.rs:1287/1310/1314|newdrawing|label:Presets|O:label:Select
+NDR-09|new drawing|preset row|secondary|opens the preset menu|new_drawing.rs:1059|newdrawing>tap@label:Presets|label:Sketchbook A5|M
+NDR-10|new drawing|preset row|hold|touch hold opens the preset menu|new_drawing.rs:1063|newdrawing>tap@label:Presets|label:Sketchbook A5|M
 NDR-11|new drawing|preset menu item|tap|runs the preset action|new_drawing.rs:1079|-|-|-
-NDR-12|new drawing|paper texture tile (Cold press)|tap|opens the paper texture picker|new_drawing.rs:1278|newdrawing|label:Cold press|A:NewDrawing { action: Paper }
-NDR-13|new drawing|paper colour tile (Natural white)|tap|opens the paper colour drawer|new_drawing.rs:1278/1152|newdrawing|label:Natural white|A:NewDrawing { action: PaperColor }
+NDR-12|new drawing|paper texture tile (Cold press)|tap|opens the paper texture picker|new_drawing.rs:1278|newdrawing|label:Cold press|O:label:Use Texture
+NDR-13|new drawing|paper colour tile (Natural white)|tap|opens the paper colour drawer|new_drawing.rs:1278/1152|newdrawing|label:Natural white|O:label:Use Color
 NDR-14|new drawing|paper colour swatch|secondary|opens the swatch menu|new_drawing.rs:1200|newdrawing|label:Natural white|M
 NDR-15|new drawing|paper colour swatch|hold|touch hold opens the swatch menu|new_drawing.rs:1204|newdrawing|label:Natural white|M
 NDR-16|new drawing|Add paper colour tile|tap|adds a paper colour|new_drawing.rs:1211|-|-|-
 NDR-17|new drawing|Delete paper colour menu item|tap|deletes the saved paper colour|new_drawing.rs:1224|-|-|-
-NDR-18|new drawing|paper relief scale|drag:20,0|sets the paper texture relief|new_drawing.rs:1341|-|-|-
-NDR-19|new drawing|Use paper button|tap|applies the paper choice|new_drawing.rs:1345|-|-|-
-NDR-20|new drawing|preset name field and save group|key:Return|names and groups the preset|new_drawing.rs:1310/1312/1314|-|-|-
+NDR-18|new drawing|paper relief scale|type:50|sets the paper texture relief|new_drawing.rs:1341|newdrawing>tap@label:Cold press|label:Texture visibility|A:NewDrawing
+NDR-19|new drawing|Use paper button|tap|applies the paper choice|new_drawing.rs:1345|newdrawing>tap@label:Cold press|label:Use Texture|A:NewDrawing
+NDR-20|new drawing|preset name field and save group|type:Study|names and groups the preset|new_drawing.rs:1310/1312/1314|newdrawing>tap@label:Presets>tap@label:Save As…|label:Preset name|A:NewDrawing
 NDR-21|new drawing|Escape|key:Escape|steps back or closes the dialog|new_drawing.rs:1360|newdrawing|-|*
 EXP-01|export|Cancel button|tap|closes the dialog|files/export/dialog.rs:171|export|label:Cancel|*
 EXP-02|export|Choose File… button|tap|opens the file chooser and exports|files/export/dialog.rs:170|export|label:Choose File…|*
 EXP-03|export|Format dropdown|tap|chooses the format|files/export/dialog.rs:135/141|export|label:Format|*
-EXP-04|export|Size page row|tap|opens the size page|files/export/dialog.rs:161|export|label:Size|A:ExportDialog
-EXP-05|export|Color and transparency page row|tap|opens the colour page|files/export/dialog.rs:161|export|label:Color & transparency|A:ExportDialog
-EXP-06|export|Preset page row|tap|opens the presets page|files/export/dialog.rs:161/148|export|label:Preset|A:ExportDialog
-EXP-07|export|range, depth, background, intent, resolution, metadata dropdowns|tap|chooses the option|files/export/dialog.rs:140/142/143/144/145/146|-|-|-
-EXP-08|export|fit size and preset dropdowns|tap|chooses the option|files/export/dialog.rs:147/148|-|-|-
-EXP-09|export|switch rows|tap|toggles the option|files/export/dialog.rs:152|-|-|-
+EXP-04|export|Size page row|tap|opens the size page|files/export/dialog.rs:161|export|label:Size|O:label:Back
+EXP-05|export|Color and transparency page row|tap|opens the colour page|files/export/dialog.rs:161|export|label:Color & transparency|O:label:Back
+EXP-06|export|Preset page row|tap|opens the presets page|files/export/dialog.rs:161/148|export|label:Preset|O:label:Back
+EXP-07|export|range, depth, background, intent, resolution, metadata dropdowns|tap|chooses the option|files/export/dialog.rs:140/142/143/144/145/146|export>tap@label:Color & transparency|label:Bit depth|M
+EXP-08|export|fit size and preset dropdowns|tap|chooses the option|files/export/dialog.rs:147/148|export>tap@label:Size|label:Size|M
+EXP-09|export|switch rows|tap|toggles the option|files/export/dialog.rs:152|export>tap@label:Color & transparency|label:Reduce banding|*
 EXP-10|export|bounds and PPI and quality fields|key:Return|sets the value|files/export/dialog.rs:154/155/156/157|-|-|-
-EXP-11|export|profile field|key:Return|sets the profile|files/export/dialog.rs:158|-|-|-
+EXP-11|export|profile field|tap|sets the profile|files/export/dialog.rs:158|export>tap@label:Color & transparency|label:Output profile|M
 EXP-12|export|Print row|tap|opens the print dialog|files/export/dialog.rs:172|-|-|-
 EXP-13|export|pointer press outside|tap|ends field editing|files/export/dialog.rs:169|-|-|-
-EXP-14|export|preset operation button row|tap|saves, renames or deletes a preset|files/export/presets.rs:54|-|-|-
+EXP-14|export|preset operation button row|tap|saves, renames or deletes a preset|files/export/presets.rs:54|export>tap@label:Preset|label:Save as new preset…|*
 EXP-15|export|preset name field|key:Return|names the preset|files/export/presets.rs:74|-|-|-
-EXP-16|export|banding switch and colour rows|tap|toggles dithering and refreshes|files/color.rs:313/318|-|-|-
-EXP-17|export|export progress dialog Cancel|tap|cancels the export job|files/export.rs:192|-|-|-
-EXP-18|export|preparing colours dialog Cancel|tap|cancels the preparation|files/color.rs:388|-|-|-
-EXP-19|export|opening files dialog Cancel|tap|cancels opening|files/open.rs:82|-|-|-
-EXP-20|export|open with profile chooser|tap|picks the profile for the opened file|files/open.rs:160|-|-|-
-EXP-21|export|place image dialog Cancel|tap|cancels placing|files/place.rs:149|-|-|-
-EXP-22|export|clipboard request dialog Cancel|tap|cancels the paste|files/clipboard.rs:36|-|-|-
-EXP-23|export|source profile chooser|tap|picks the correct source profile|files/source.rs:116|-|-|-
-SIZ-01|size|Image Size Apply button|tap|resizes the image|image_size.rs:138|-|-|-
+EXP-16|export|banding switch and colour rows|tap|toggles dithering and refreshes|files/color.rs:313/318|export>tap@label:Color & transparency|label:Color conversion|*
+EXP-17|export|export progress dialog Cancel|tap|cancels the export job|files/export.rs:192|-:progress and request dialogs come from owner jobs (export, open, place, clipboard, colour preparation, profile choosers) that the host session here does not run|-|-
+EXP-18|export|preparing colours dialog Cancel|tap|cancels the preparation|files/color.rs:388|-:progress and request dialogs come from owner jobs (export, open, place, clipboard, colour preparation, profile choosers) that the host session here does not run|-|-
+EXP-19|export|opening files dialog Cancel|tap|cancels opening|files/open.rs:82|-:progress and request dialogs come from owner jobs (export, open, place, clipboard, colour preparation, profile choosers) that the host session here does not run|-|-
+EXP-20|export|open with profile chooser|tap|picks the profile for the opened file|files/open.rs:160|-:progress and request dialogs come from owner jobs (export, open, place, clipboard, colour preparation, profile choosers) that the host session here does not run|-|-
+EXP-21|export|place image dialog Cancel|tap|cancels placing|files/place.rs:149|-:progress and request dialogs come from owner jobs (export, open, place, clipboard, colour preparation, profile choosers) that the host session here does not run|-|-
+EXP-22|export|clipboard request dialog Cancel|tap|cancels the paste|files/clipboard.rs:36|-:progress and request dialogs come from owner jobs (export, open, place, clipboard, colour preparation, profile choosers) that the host session here does not run|-|-
+EXP-23|export|source profile chooser|tap|picks the correct source profile|files/source.rs:116|-:progress and request dialogs come from owner jobs (export, open, place, clipboard, colour preparation, profile choosers) that the host session here does not run|-|-
+SIZ-01|size|Image Size Apply button|tap|resizes the image|image_size.rs:138|imagesize>type:300@label:Width|label:Apply|A:ImageSize
 SIZ-02|size|Image Size Cancel button|tap|closes the dialog|image_size.rs:138|imagesize|label:Cancel|*
 SIZ-03|size|Image Size unit dropdown|tap|chooses the unit|image_size.rs:108|imagesize|label:Unit|*
 SIZ-04|size|Image Size Constrain proportions check|tap|links width and height|image_size.rs:118|imagesize|label:Constrain proportions|*
 SIZ-05|size|Image Size Resample dropdown|tap|chooses the resample method|image_size.rs:127|imagesize|label:Resample|*
-SIZ-06|size|Image Size width, height, resolution fields|key:Return|sets the value|image_size.rs:164/171|-|-|-
-SIZ-07|size|Canvas Size Apply button|tap|resizes the canvas|canvas_size.rs:156|-|-|-
+SIZ-06|size|Image Size width, height, resolution fields|type:300|sets the value|image_size.rs:164/171|imagesize|label:Width|A:ImageSize
+SIZ-07|size|Canvas Size Apply button|tap|resizes the canvas|canvas_size.rs:156|canvassize>type:300@label:Width|label:Apply|A:CanvasSize
 SIZ-08|size|Canvas Size Cancel button|tap|closes the dialog|canvas_size.rs:156|canvassize|label:Cancel|*
 SIZ-09|size|Canvas Size unit dropdown|tap|chooses the unit|canvas_size.rs:124|canvassize|label:Unit|*
 SIZ-10|size|Canvas Size Relative check|tap|switches to relative sizes|canvas_size.rs:134|canvassize|label:Relative|*
 SIZ-11|size|Canvas Size anchor radios|tap|sets the anchor|canvas_size.rs:145|canvassize|label:Top left|*
-SIZ-12|size|Canvas Size width and height fields|key:Return|sets the value|canvas_size.rs:183/191|-|-|-
+SIZ-12|size|Canvas Size width and height fields|type:300|sets the value|canvas_size.rs:183/191|canvassize|label:Width|A:CanvasSize
 SIZ-13|size|preview dialog value field|key:Return|sets the preview value|preview_dialog.rs:85|-|-|-
 SIZ-14|size|preview dialog response|tap|applies or cancels the preview|preview_dialog.rs:57|-|-|-
-SET-01|settings|Preferences page tab (Color)|tap|opens that page|preferences.rs:570|appearance|label:Color|*
+SET-01|settings|Preferences page tab (Color)|tap|opens that page|preferences.rs:570|appearance|label:Color|O:label:Color theme
 SET-02|settings|Search preferences button|tap|opens the search field|preferences.rs:605|appearance|label:Search preferences|*
-SET-03|settings|search field|key:Return|filters the preferences|preferences.rs:595|-|-|-
+SET-03|settings|search field|type:touch|filters the preferences|preferences.rs:595|appearance>tap@label:Search preferences|label:Search preferences@1|A:Preferences
 SET-04|settings|search result row|tap|opens the matching preference|preferences.rs:1085|-|-|-
 SET-05|settings|Language dropdown|tap|chooses the language|preferences.rs:834|appearance|label:Language|*
 SET-06|settings|Color theme dropdown|tap|chooses light, dark or system|preferences.rs:834|appearance|label:Color theme|*
@@ -321,9 +320,9 @@ SET-08|settings|swatch Custom button|tap|opens the custom colour editor|swatch_s
 SET-09|settings|Show Capy in Zen mode switch|tap|toggles the preference|preferences.rs:928|appearance|label:Show Capy in Zen mode|A:Preferences
 SET-10|settings|Capy pose radio (Facing forward)|tap|picks the pose|preferences.rs:834|appearance|label:Facing forward|*
 SET-11|settings|motion or contrast level button (Medium)|tap|sets the level|preferences.rs:834|appearance|label:Medium|*
-SET-12|settings|number preference field|key:Return|sets the number|preferences.rs:908|-|-|-
-SET-13|settings|preference action button|tap|runs the action|preferences.rs:969|-|-|-
-SET-14|settings|colour profile Manage button|tap|opens the profile library|preferences.rs:654|-|-|-
+SET-12|settings|number preference field|drag:20,0|sets the number|preferences.rs:908|input|label:Prediction amount|A:Preferences
+SET-13|settings|preference action button|tap|runs the action|preferences.rs:969|input|label:Adjust…|*
+SET-14|settings|colour profile Manage button|tap|opens the profile library|preferences.rs:654|color|label:Manage Profiles…|*
 SET-15|settings|preference number or text|secondary|opens the field menu|preferences.rs:225|-|-|-
 SET-16|settings|preference number or text|hold|touch hold opens the field menu|preferences.rs:240|-|-|-
 SET-17|settings|preference field menu key|key:Menu|opens the field menu|preferences.rs:254|-|-|-
@@ -331,13 +330,13 @@ SET-18|settings|preference field menu items|tap|cut, copy, paste and reset the f
 SET-19|settings|dialog close and Escape|key:Escape|closes the dialog or steps back|page_dialog.rs:175/179/185;page_dialog_metadata.rs:70/119|appearance|-|*
 SET-20|settings|alert entry|key:Return|accepts the typed text|alert.rs:43|-|-|-
 SET-21|settings|alert response|tap|accepts or cancels the alert|alert.rs:55|-|-|-
-SET-22|settings|About page link|tap|opens the project link|unsupported_session.rs:64|-|-|-
-SET-23|settings|unsupported session Quit|tap|quits the app|unsupported_session.rs:69/23|-|-|-
+SET-22|settings|About page link|tap|opens the project link|unsupported_session.rs:64|about|label:capycanvas.art|*
+SET-23|settings|unsupported session Quit|tap|quits the app|unsupported_session.rs:69/23|-:the unsupported-session screen is a GTK start-up mode with no ctk counterpart|-|-
 SET-24|settings|calibration page toggle|tap|chooses the pressure or tilt axis|pressure_calibration.rs:101/109|-|-|-
-SET-25|settings|calibration Reset button|tap|resets the pressure curve|pressure_calibration.rs:104|-|-|-
-SET-26|settings|calibration curve|drag:20,-20|moves the curve point|pressure_calibration.rs:130/147|-|-|-
-SET-27|settings|HDR colour scale|drag:20,0|sets the HDR intensity|hdr_color_scale.rs:217/220|-|-|-
-SET-28|settings|tooltips window deactivation|tap|hides tooltips|tooltips.rs:130|-|-|-
+SET-25|settings|calibration Reset button|tap|resets the pressure curve|pressure_calibration.rs:104|calibration|label:Reset|A:CurveEditor
+SET-26|settings|calibration curve|drag:20,-20|moves the curve point|pressure_calibration.rs:130/147|calibration|label:Click to add*|A:CurveEditor
+SET-27|settings|HDR colour scale|drag:20,0|sets the HDR intensity|hdr_color_scale.rs:217/220|-:the HDR colour scale shows only for an HDR colour, which the test document is not|-|-
+SET-28|settings|tooltips window deactivation|tap|hides tooltips|tooltips.rs:130|-:tooltip hiding on window deactivation is toolkit plumbing with no element|-|-
 SET-29|settings|transparency choice button|tap|chooses the background|transparency_choice.rs:42|-|-|-
 SET-30|settings|image selector button|tap|chooses the image|image_selector.rs:43|-|-|-
 SET-31|settings|canvas notice action button|tap|runs the notice action|notice.rs:71|-|-|-
@@ -352,27 +351,27 @@ SHC-03|shortcuts|Preset dropdown|tap|chooses the keymap preset|shortcut_page.rs:
 SHC-04|shortcuts|Keymap options button|tap|opens the keymap options menu|shortcut_page.rs:710|shortcuts|label:Keymap options|M
 SHC-05|shortcuts|tool kind dropdown|tap|chooses the tool context|shortcut_page.rs:758|shortcuts|label:Show what shortcuts do with a kind of tool|*
 SHC-06|shortcuts|action list dropdown|tap|chooses which actions to list|shortcut_page.rs:771|shortcuts|label:Choose which actions to list|*
-SHC-07|shortcuts|shortcut search field|key:Return|searches shortcuts or records a key|shortcut_page.rs:797;preferences.rs:630|-|-|-
-SHC-08|shortcuts|shortcut row|tap|edits that shortcut|shortcut_page.rs:1103|-|-|-
+SHC-07|shortcuts|shortcut search field|type:brush|searches shortcuts or records a key|shortcut_page.rs:797;preferences.rs:630|shortcuts|label:Search or press a shortcut|A:Preferences
+SHC-08|shortcuts|shortcut row|tap|edits that shortcut|shortcut_page.rs:1103|shortcuts>tap@label:Modifier keys|label:Space|A:Preferences
 SHC-09|shortcuts|shortcut reset button|tap|resets the shortcut|shortcut_page.rs:236/1113/1174|-|-|-
-SHC-10|shortcuts|shortcut remove button|tap|removes the binding|shortcut_page.rs:1185|-|-|-
-SHC-11|shortcuts|per-tool switch|tap|toggles per-tool shortcuts|shortcut_page.rs:246|-|-|-
-SHC-12|shortcuts|action picker row|tap|chooses the action for a shortcut|shortcut_page.rs:263/1411|-|-|-
+SHC-10|shortcuts|shortcut remove button|tap|removes the binding|shortcut_page.rs:1185|shortcuts>tap@label:Modifier keys>tap@label:Space|label:Remove Modifier Key|A:Preferences
+SHC-11|shortcuts|per-tool switch|tap|toggles per-tool shortcuts|shortcut_page.rs:246|shortcuts>tap@label:Modifier keys>tap@label:Space|label:Same for every tool|A:Preferences
+SHC-12|shortcuts|action picker row|tap|chooses the action for a shortcut|shortcut_page.rs:263/1411|shortcuts>tap@label:Modifier keys>tap@label:Space|label:Action|*
 SHC-13|shortcuts|action picker search|key:Return|searches the actions|shortcut_page.rs:797|-|-|-
 SHC-14|shortcuts|action picker reset|tap|resets the picker trigger|shortcut_page.rs:812|-|-|-
 SHC-15|shortcuts|pen button row|tap|edits the pen button action|shortcut_page.rs:1355|-|-|-
 SHC-16|shortcuts|shortcut editor Cancel or Confirm|tap|cancels or confirms the new shortcut|shortcut_page.rs:435/444|-|-|-
-SHC-17|shortcuts|shortcut page Back button|tap|goes back one page|shortcut_page.rs:670|-|-|-
-SHC-18|shortcuts|button row|tap|activates the row action|shortcut_page.rs:422|-|-|-
+SHC-17|shortcuts|shortcut page Back button|tap|goes back one page|shortcut_page.rs:670|shortcuts>tap@label:Modifier keys|label:Back|A:Preferences
+SHC-18|shortcuts|button row|tap|activates the row action|shortcut_page.rs:422|shortcuts>tap@label:Modifier keys|label:Add Modifier Key|*
 SHC-19|shortcuts|key capture while recording|key:Return|records the pressed shortcut|shortcut_page.rs:729/855/868|-|-|-
 SHC-20|shortcuts|import keymap alert|tap|imports or cancels the keymap|shortcut_page.rs:1538|-|-|-
 SHC-21|shortcuts|page background press|tap|ends shortcut recording|shortcut_page.rs:55|-|-|-
 BSD-01|brush settings|section tab (Tip, Texture, Material, Color, Blending, Smoothing and taper, Pen)|tap|shows that section|brush_settings.rs:836/1193|brush|label:Texture|*
-BSD-02|brush settings|Close button|tap|closes Brush Settings|brush_settings.rs:832|-|-|-
+BSD-02|brush settings|Close button|tap|closes Brush Settings|brush_settings.rs:832|brush|id:floating-panel-close|A:BrushSettings
 BSD-03|brush settings|More button|tap|shows or hides the more settings|brush_settings.rs:843|brush|label:More|*
 BSD-04|brush settings|Undo and Redo brush change buttons|tap|undoes or redoes a brush change|brush_settings.rs:882|brush|label:Undo the last change to this brush|*
 BSD-05|brush settings|Type dropdown|tap|changes the brush type|brush_settings.rs:852|brush|label:Type|*
-BSD-06|brush settings|Search settings field|key:Return|filters the settings|brush_settings.rs:865|-|-|-
+BSD-06|brush settings|Search settings field|type:size|filters the settings|brush_settings.rs:865|brush|label:Search settings|A:BrushSettings
 BSD-07|brush settings|Find shortcut (Ctrl+F)|key:Return|focuses the search field|brush_settings.rs:873|-|-|-
 BSD-08|brush settings|kind reset dot|tap|resets the brush type|brush_settings.rs:860|-|-|-
 BSD-09|brush settings|setting reset dot|tap|resets that setting|brush_settings.rs:1403/1456/1469/1588/1632|-|-|-
@@ -380,29 +379,29 @@ BSD-10|brush settings|tip option toggle|tap|chooses the option|brush_settings.rs
 BSD-11|brush settings|remove-input button|tap|removes the pen dynamics input|brush_settings.rs:1532|-|-|-
 BSD-12|brush settings|add-input menu item|tap|adds a pen dynamics input|brush_settings.rs:1547|-|-|-
 BSD-13|brush settings|unused input button|tap|adds that input|brush_settings.rs:1576|-|-|-
-BSD-14|brush settings|Show in Tool Panel eye|tap|shows the setting in the Tool panel|brush_settings.rs:1649/1654|-|-|-
+BSD-14|brush settings|Show in Tool Panel eye|tap|shows the setting in the Tool panel|brush_settings.rs:1649/1654|brush|label:Always in the Tool panel|*
 BSD-15|brush settings|brush row menu item|tap|runs the brush action|brush_settings.rs:1684/1692|-|-|-
 BSD-16|brush settings|brush tip tile|tap|chooses the tip|brush_settings.rs:1791|-|-|-
 BSD-17|brush settings|add tip tile (+)|tap|adds a tip|brush_settings.rs:1802|-|-|-
 BSD-18|brush settings|tip tile|dtap|applies the tile action|brush_settings.rs:1832|-|-|-
 BSD-19|brush settings|tip tile|hold|touch hold opens the tile menu|brush_settings.rs:1845/1855|-|-|-
-BSD-20|brush settings|panel focus click|tap|focuses the panel|brush_settings.rs:698|-|-|-
-BSD-21|brush settings|floating panel header drag|drag:60,40|moves the panel|brush_settings.rs:725/735/759|-|-|-
+BSD-20|brush settings|panel focus click|tap|focuses the panel|brush_settings.rs:698|brush|label:Type|A:Focus
+BSD-21|brush settings|floating panel header drag|drag:60,40|moves the panel|brush_settings.rs:725/735/759|brush|id:floating-panel|*
 BSD-22|brush settings|brush name|tap|renames the brush in place|brush_settings.rs:791/799/805|-|-|-
 BSD-23|brush settings|Escape|key:Escape|closes the panel or cancels the rename|brush_settings.rs:815|-|-|-
-BSD-24|brush settings|Pen dynamics button|tap|opens the pen dynamics popover|brush_settings.rs:1547|brush|label:Pen dynamics|M
+BSD-24|brush settings|Pen dynamics button|tap|opens the pen dynamics popover|brush_settings.rs:1547|brush|label:Pen dynamics@1|M
 CED-01|colour editor|palette tile|tap|applies that palette colour|color_editor.rs:674|-|-|-
 CED-02|colour editor|HDR intensity scale|drag:20,0|sets the intensity|color_editor.rs:692|-|-|-
-CED-03|colour editor|colour space toggle|tap|chooses the colour model|color_editor.rs:700|-|-|-
-CED-04|colour editor|current colour swatch|tap|reverts to the current colour|color_editor.rs:707|-|-|-
-CED-05|colour editor|hex copy button|tap|copies the hex value|color_editor.rs:714|-|-|-
-CED-06|colour editor|row copy button|tap|copies that channel|color_editor.rs:718|-|-|-
+CED-03|colour editor|colour space toggle|tap|chooses the colour model|color_editor.rs:700|coloreditor|label:HSB@0|A:ColorEditor
+CED-04|colour editor|current colour swatch|tap|reverts to the current colour|color_editor.rs:707|coloreditor|label:Current|A:ColorEditor
+CED-05|colour editor|hex copy button|tap|copies the hex value|color_editor.rs:714|coloreditor|label:Copy|P:WriteClipboardText
+CED-06|colour editor|row copy button|tap|copies that channel|color_editor.rs:718|coloreditor|label:Copy@1|P:WriteClipboardText
 CED-07|colour editor|choice toggle|tap|chooses the option|color_editor.rs:723|-|-|-
-CED-08|colour editor|channel value|tap|begins editing the value|color_editor.rs:738|-|-|-
-CED-09|colour editor|channel field Return and Escape|key:Return|commits or cancels the edit|color_editor.rs:741/745|-|-|-
-CED-10|colour editor|channel Up and Down keys|key:Return|steps the channel|color_editor.rs:763|-|-|-
-CED-11|colour editor|channel scrub|drag:0,-20|scrubs the channel|color_editor.rs:774/775/785|-|-|-
-CED-12|colour editor|colour form change|tap|updates the draft colour|color_editor.rs:917|-|-|-
+CED-08|colour editor|channel value|tap|begins editing the value|color_editor.rs:738|-:editing starts with no action; CED-09 types into the same field|-|-
+CED-09|colour editor|channel field Return and Escape|type:128|commits or cancels the edit|color_editor.rs:741/745|coloreditor|label:Red|A:ColorEditor
+CED-10|colour editor|channel Up and Down keys|key:Up|steps the channel|color_editor.rs:763|coloreditor|label:Red|A:ColorEditor
+CED-11|colour editor|channel scrub|drag:0,-20|scrubs the channel|color_editor.rs:774/775/785|coloreditor|label:Red|A:ColorEditor
+CED-12|colour editor|colour form change|type:ff0000|updates the draft colour|color_editor.rs:917|coloreditor|label:Hex|A:ColorEditor
 CED-13|colour editor|add palette colour tile|tap|adds the colour to the palette|color_editor.rs:992|-|-|-
 CED-14|colour editor|eyedropper button|tap|starts picking from the canvas|color_editor.rs:1094|-|-|-
 CED-15|colour editor|swatches button|tap|opens the swatches sheet|color_editor.rs:1095|-|-|-
@@ -410,36 +409,35 @@ CED-16|colour editor|sheet close button|tap|closes the swatches sheet|color_edit
 CED-17|colour editor|swatch search|key:Return|searches the swatches|color_editor.rs:1099|-|-|-
 CED-18|colour editor|sheet Escape|key:Escape|closes the sheet|color_editor.rs:1110|-|-|-
 CED-19|colour editor|clipboard shortcuts|key:Return|copies or pastes a colour|color_editor.rs:1117|-|-|-
-CED-20|colour editor|Cancel button|tap|closes without applying|color_editor.rs:1140|-|-|-
-CED-21|colour editor|Apply button|tap|applies the colour|color_editor.rs:1141|-|-|-
+CED-20|colour editor|Cancel button|tap|closes without applying|color_editor.rs:1140|coloreditor|label:Cancel|X:id:page-dialog
+CED-21|colour editor|Apply button|tap|applies the colour|color_editor.rs:1141|coloreditor|label:Use Color|X:id:page-dialog
 CED-22|colour editor|colour well button|tap|opens the colour editor for the colour|color_editor.rs:1215/1368|-|-|-
-NUM-01|number field|spin input text|key:Return|commits the typed value|number_control.rs:685/695/835/840|-|-|-
+NUM-01|number field|spin input text|type:42|commits the typed value|number_control.rs:685/695/835/840|workspace|id:tool-setting-size|A:Set
 NUM-02|number field|number display button|tap|opens the inline editor or popover|number_control.rs:810|-|-|-
 NUM-03|number field|step buttons|tap|steps the value|number_control.rs:913|-|-|-
-NUM-04|number field|slider|drag:20,0|sets the value|number_control.rs:890/876/413|-|-|-
+NUM-04|number field|slider|drag:20,0|sets the value|number_control.rs:890/876/413|workspace|id:tool-setting-size-slider|A:ToolSetting
 NUM-05|number field|dial|drag:20,0|sets the value on the dial|number_control.rs:1000/1010|-|-|-
 NUM-06|number field|double click|dtap|resets the value or cancels editing|number_control.rs:434/1018|-|-|-
-NUM-07|number field|arrow keys|key:Return|steps the value|number_control.rs:1026/1478|-|-|-
-NUM-08|number field|wheel|drag:0,-20|steps the value|number_control.rs:1045/1161|-|-|-
+NUM-07|number field|arrow keys|key:Right|steps the value|number_control.rs:1026/1478|workspace|id:tool-setting-size-slider|A:ToolSetting
+NUM-08|number field|wheel|scroll:0,-3|steps the value|number_control.rs:1045/1161|workspace|id:tool-setting-size-slider|A:Set
 NUM-09|number field|label scrub|drag:0,-20|scrubs the value|number_control.rs:1087/1116/1136|-|-|-
 NUM-10|number field|scrub Escape|key:Escape|cancels the scrub|number_control.rs:1149|-|-|-
 NUM-11|number field|popover editor|key:Return|applies the value|number_control.rs:953/954|-|-|-
-NUM-12|number field|edit phase and change forwarding|drag:20,0|forwards the contact phases to the session|number_control.rs:1349/1353|-|-|-
+NUM-12|number field|edit phase and change forwarding|drag:20,0|forwards the contact phases to the session|number_control.rs:1349/1353|workspace|id:tool-setting-size-slider|A:ToolSettingContact
 NUM-13|number field|key composition capture|key:Return|tracks IME keys|number_control.rs:1462/1469|-|-|-
 NUM-14|number field|IME preedit|key:Return|tracks composing text|number_control.rs:1507|-|-|-
-NUM-15|number field|slider contact events|drag:20,0|routes slider touches|number_control.rs:1423|-|-|-
+NUM-15|number field|slider contact events|drag:20,0|routes slider touches|number_control.rs:1423|workspace|id:tool-setting-size-slider|A:ToolSettingContact
 NUM-16|number field|range control drag|drag:20,0|moves a range handle|range_control.rs:184/197/201|-|-|-
 NUM-17|number field|range control inputs and handles|key:Return|sets a range bound|range_control.rs:130/131|-|-|-
 NUM-18|number field|range control Escape|key:Escape|cancels the drag|range_control.rs:206|-|-|-
-NUM-19|number field|workspace brush size and opacity fields|key:Return|sets brush size or opacity|workspace.rs:1653/1661/1665|-|-|-
-WIN-01|window|window close button|tap|closes the window and asks about unsaved drawings|files.rs:33;files/launch.rs:163|-|-|-
+NUM-19|number field|workspace brush size and opacity fields|drag:30,0|sets brush size or opacity|workspace.rs:1653/1661/1665|workspace|id:toolbar-size-55-slider|A:Set
+WIN-01|window|window close button|tap|closes the window and asks about unsaved drawings|files.rs:33;files/launch.rs:163|-:the window close request comes from the compositor and needs the owner (unsaved-drawing prompt)|-|-
 CMD-01|command bar|command search Close button|tap|closes the command search|command_bar.rs:234|search|id:command-search-close|*
-CMD-02|command bar|command search field|key:Return|filters the commands; Return runs the first result|command_bar.rs:242/262/277/284/319|-|-|-
-CMD-03|command bar|command result row|tap|runs the command|command_bar.rs:269|search|id:command-result-1|*
+CMD-02|command bar|command search field|type:fit|filters the commands; Return runs the first result|command_bar.rs:242/262/277/284/319|search|id:command-search|A:CommandSearch
+CMD-03|command bar|command result row|tap|runs the command|command_bar.rs:269|search|id:command-result-1|X:id:command-search
 CAN-19|canvas|drawer outside press|tap|closes the open drawer|workspace_drawer.rs:114|-|-|-
 NDR-22|new drawing|paper import tile|tap|imports a paper texture file|new_drawing.rs:1335/1336|-|-|-
-PNL-10|panels|context menu item (all other menus: layer, panel, group, header, colour slot)|tap|runs the item action and closes the menu|workspace_customization.rs:1954/1899/1920|-|-|-
-MNU-01|menu bar|File menu item (Save)|tap|runs the command and closes the menu|workspace_customization.rs:1954|workspace>tap@id:application-menu-file|id:save_document|A:SaveDocument
+MNU-01|menu bar|File menu item (Save)|tap|runs the command and closes the menu|workspace_customization.rs:1954/1899/1920|workspace>tap@id:application-menu-file|id:save_document|A:SaveDocument
 MNU-02|menu bar|Edit menu item (Search Commands)|tap|runs the command and closes the menu|workspace_customization.rs:1954|workspace>tap@id:application-menu-edit|id:search_commands|A:SearchCommands
 MNU-03|menu bar|Image menu item (Image Size)|tap|runs the command and closes the menu|workspace_customization.rs:1954|workspace>tap@id:application-menu-image|id:image_size|A:ImageSize
 MNU-04|menu bar|Layer menu item (Merge Down)|tap|runs the command and closes the menu|workspace_customization.rs:1954|workspace>tap@id:application-menu-layer|id:merge_down|A:MergeDown

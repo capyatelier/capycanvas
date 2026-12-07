@@ -1,8 +1,10 @@
 use super::*;
 
+const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 15;
-const UNREACHED_ROWS: usize = 322;
+const FAILING_ROWS: usize = 25;
+const UNREACHED_ROWS: usize = 149;
+const EXCLUDED_ROWS: usize = 58;
 
 struct InventoryRow<'a> { id: &'a str, area: &'a str, element: &'a str, gesture: &'a str, sites: &'a str, scene: &'a str, locator: &'a str, expect: &'a str }
 
@@ -14,62 +16,297 @@ fn inventory_rows() -> Vec<InventoryRow<'static>> {
     }).collect()
 }
 
-fn inventory_scene(key: &str) -> Option<(Arc<UiSnapshot>, [f32; 2])> {
+struct Scene { session: UiSession<DummyRenderer>, viewport: [f32; 2], scale: f32, layers: Option<usize>, phone: bool, tabs: bool }
+
+fn inventory_scene(key: &str) -> Option<Scene> {
     use layer_ui::SettingsPage as Page;
-    let viewport = [1440.0, 900.0];
-    let open = |setup: &[UiAction]| {
-        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let desktop = |setup: &[UiAction], layers: Option<usize>| {
+        let mut session = test_session_with_preset(Platform::Gtk, DESKTOP, WorkspacePreset::Illustrator);
         for action in setup { session.dispatch(action.clone()).unwrap(); }
-        (apply_host_measurements(&mut session, viewport, 1., 1), viewport)
+        Scene { session, viewport: DESKTOP.map(|v| v as f32), scale: 1.0, layers, phone: false, tabs: false }
     };
     let invoke = |command| UiAction::Invoke { command };
     let settings = |page| UiAction::OpenSettings { page };
+    let paper_layer = |session: &mut UiSession<DummyRenderer>| {
+        let layer = layer_ui::occurrence_token(session.engine().document().bottom_paper().unwrap());
+        session.dispatch(UiAction::SelectLayer { id: layer }).unwrap();
+        layer
+    };
     Some(match key {
-        "workspace" => {
-            let (base, viewport) = open(&[]);
-            (snap_with_n_layers(&base, 8), viewport)
-        }
-        "appearance" => open(&[settings(Page::Appearance)]),
-        "color" => open(&[settings(Page::Color)]),
-        "touch" => open(&[settings(Page::Touch)]),
-        "input" => open(&[settings(Page::Input)]),
-        "shortcuts" => open(&[settings(Page::Shortcuts)]),
-        "about" => open(&[settings(Page::About)]),
-        "imagesize" => open(&[invoke(CommandId::ImageSize)]),
-        "canvassize" => open(&[invoke(CommandId::CanvasSize)]),
-        "search" => open(&[invoke(CommandId::SearchCommands)]),
-        "managetoolbars" => open(&[invoke(CommandId::ManageToolbars)]),
-        "newdrawing" => open(&[invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }]),
-        "brush" | "calibration" => {
-            let (_, snap, viewport) = form_scene(if key == "brush" { FormScene::BrushSettings } else { FormScene::Calibration });
-            (snap, viewport)
-        }
-        "paper" => {
-            let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
-            let layer = layer_ui::occurrence_token(session.engine().document().bottom_paper().unwrap());
-            session.dispatch(UiAction::SelectLayer { id: layer }).unwrap();
-            session.set_paper_library(Vec::new()).unwrap();
-            session.dispatch(UiAction::PaperPicker { action: layer_ui::PaperPickerAction::Open { layer } }).unwrap();
-            (apply_host_measurements(&mut session, viewport, 1., 1), viewport)
-        }
+        "workspace" => desktop(&[invoke(CommandId::AddLayer), invoke(CommandId::AddLayer), invoke(CommandId::AddLayer)], None),
         "document" => {
-            let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
-            let layer = layer_ui::occurrence_token(session.engine().document().bottom_paper().unwrap());
-            session.dispatch(UiAction::SelectLayer { id: layer }).unwrap();
-            (apply_host_measurements(&mut session, viewport, 1., 1), viewport)
+            let mut scene = desktop(&[], None);
+            paper_layer(&mut scene.session);
+            scene
         }
+        "appearance" => desktop(&[settings(Page::Appearance)], None),
+        "color" => desktop(&[settings(Page::Color)], None),
+        "touch" => desktop(&[settings(Page::Touch)], None),
+        "input" => desktop(&[settings(Page::Input)], None),
+        "shortcuts" => desktop(&[settings(Page::Shortcuts)], None),
+        "about" => desktop(&[settings(Page::About)], None),
+        "imagesize" => desktop(&[invoke(CommandId::ImageSize)], None),
+        "canvassize" => desktop(&[invoke(CommandId::CanvasSize)], None),
+        "search" => desktop(&[invoke(CommandId::SearchCommands)], None),
+        "managetoolbars" => desktop(&[invoke(CommandId::ManageToolbars)], None),
+        "newdrawing" => desktop(&[invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
+        "brush" => Scene { viewport: [1000 as f32, 500 as f32], ..desktop(&[invoke(CommandId::EditBrush)], None) },
+        "calibration" => Scene { viewport: [DESKTOP[0] as f32, 220 as f32], ..desktop(&[invoke(CommandId::PenPressure)], None) },
+        "paper" => {
+            let mut scene = desktop(&[], None);
+            let layer = paper_layer(&mut scene.session);
+            scene.session.set_paper_library(Vec::new()).unwrap();
+            scene.session.dispatch(UiAction::PaperPicker { action: layer_ui::PaperPickerAction::Open { layer } }).unwrap();
+            scene
+        }
+        "coloreditor" => desktop(&[UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false }], None),
+        "histogram" => desktop(&[invoke(CommandId::Histogram)], None),
+        "customize" => desktop(&[invoke(CommandId::CustomizeWorkspaceUi)], None),
+        "gradient" => desktop(&[invoke(CommandId::Gradient)], None),
+        "masked" => desktop(&[invoke(CommandId::AddLayer), UiAction::Layer { action: LayerAction::AddMask { id: 3, replace: false } }], None),
+        "selectionlayer" => desktop(&[invoke(CommandId::AddLayer), invoke(CommandId::NewSelectionLayer)], None),
+        "bubbles" => {
+            let mut scene = desktop(&[], None);
+            let viewport = scene.viewport;
+            let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: 1 } };
+            for (phase, position) in [(ContactPhase::Down, [120 as f32, 200 as f32]), (ContactPhase::Move, [700 as f32, 360 as f32]), (ContactPhase::Up, [700 as f32, 360 as f32])] {
+                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
+            }
+            scene
+        }
+        "phone" => {
+            let scale = 21 as f32 / 8 as f32;
+            let viewport = [1080 as f32 / scale, 2280 as f32 / scale];
+            let mut session = test_session_with_preset(Platform::Android, [1080, 2280], WorkspacePreset::Painter);
+            let _ = session.set_host_attention(true);
+            Scene { session, viewport, scale, layers: None, phone: true, tabs: false }
+        }
+        "tabs" => Scene { tabs: true, ..desktop(&[], None) },
         "export" => {
             use layer_ui::{ExportDialogCapabilities, ExportDialogContext, ExportFormat, ExportPresets};
-            let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
-            session.dispatch(invoke(CommandId::ExportDocument)).unwrap();
-            let id = session.state().requests.last().unwrap().id;
-            let source = session.capture_project_export(id).unwrap();
+            let mut scene = desktop(&[invoke(CommandId::ExportDocument)], None);
+            let id = scene.session.state().requests.last().unwrap().id;
+            let source = scene.session.capture_project_export(id).unwrap();
             let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Png, ExportFormat::Jpeg], profile_import: false };
-            session.begin_export_dialog(id, ExportDialogContext::new(source, capabilities, Vec::new()), ExportPresets::default()).unwrap();
-            (apply_host_measurements(&mut session, viewport, 1., 1), viewport)
+            scene.session.begin_export_dialog(id, ExportDialogContext::new(source, capabilities, Vec::new()), ExportPresets::default()).unwrap();
+            scene
         }
         _ => return None,
     })
+}
+
+struct LiveRig {
+    session: UiSession<DummyRenderer>,
+    host: WorkspaceHost,
+    real: Arc<UiSnapshot>,
+    viewport: [f32; 2],
+    scale: f32,
+    layers: Option<usize>,
+    tabs: bool,
+    finger: bool,
+    now: u64,
+    seq: u64,
+    actions: Vec<String>,
+    ops: Vec<String>,
+    handled: std::collections::HashSet<String>,
+}
+
+impl LiveRig {
+    fn new(scene: Scene) -> Self {
+        let Scene { mut session, viewport, scale, layers, phone, tabs } = scene;
+        let real = apply_host_measurements(&mut session, viewport, scale, 1);
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.set_gesture_policy(ctk::GesturePolicy::logical(scale));
+        let mut rig = Self { session, host, real, viewport, scale, layers, tabs, finger: phone, now: 0, seq: 2, actions: Vec::new(), ops: Vec::new(), handled: Default::default() };
+        rig.answer_requests();
+        rig.publish();
+        rig.settle();
+        rig
+    }
+
+    fn publish(&mut self) {
+        self.seq += 1;
+        self.real = snap_from(&mut self.session, Some(&self.real), self.seq);
+        let mut shown = match self.layers { Some(count) => snap_with_n_layers(&self.real, count), None => self.real.clone() };
+        if self.finger {
+            let loc = self.session.localization().clone();
+            let label = layer_ui::DocumentTabLabel::new(1, &self.session.state().document_file, &loc);
+            let selector = layer_ui::DrawingSelector::new(&[label], 1, &self.session.command(CommandId::NewDocument), &loc);
+            Arc::make_mut(&mut shown).phone_menu = self.session.phone_menu().filter(|_| self.session.state().phone.menu)
+                .map(|menu| Arc::new(menu.view(&selector, Platform::Gtk, &loc)));
+        }
+        if self.tabs {
+            let tab = |id: &str, active: bool| layer_ui::DocumentTab { id: id.into(), title: id.into(), active, modified: false, location: String::new(), width: 1000, height: 1000 };
+            Arc::make_mut(&mut Arc::make_mut(&mut shown).document).tabs = vec![tab("tab-1", true), tab("tab-2", false)];
+        }
+        self.host.update_snapshot(shown, self.now);
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..30 {
+            self.now += 20_000_000;
+            let actions = self.host.build_scene(self.viewport, self.scale, Some(true), self.now).actions;
+            if !actions.is_empty() {
+                for action in actions { let _ = self.session.dispatch(action); }
+                self.publish();
+            }
+        }
+    }
+
+    fn apply(&mut self, out: crate::UiEventOutcome) {
+        self.actions.extend(out.ui_actions().map(|a| format!("{a:?}").chars().take(2000).collect::<String>()));
+        for op in &out.ops {
+            let text = format!("{op:?}");
+            if text.starts_with("Action(Chrome") || text.starts_with("Action(Ui(") { continue; }
+            match op {
+                AppOutputOp::Action(command) if !format!("{command:?}").starts_with("Chrome") && !format!("{command:?}").starts_with("Ui(") => self.actions.push(format!("{command:?}")),
+                _ => self.ops.push(text.chars().take(80).collect()),
+            }
+        }
+        for action in out.into_ui_actions() { let _ = self.session.dispatch(action); }
+        self.answer_requests();
+        self.publish();
+        self.settle();
+    }
+
+    fn answer_requests(&mut self) {
+        use layer_ui::{DocumentRequest, HostRequestKind, PaletteCommand};
+        enum Answer { Color, Prompt, New }
+        loop {
+            let next = self.session.state().requests.iter().filter(|r| !self.handled.contains(&format!("{:?}", r.id))).find_map(|r| match &r.kind {
+                HostRequestKind::ColorSlot { .. } | HostRequestKind::PropertyColor { .. } | HostRequestKind::GradientColor { .. } => Some((r.id, Answer::Color)),
+                HostRequestKind::PaletteCommand { command } if !matches!(command, PaletteCommand::ImportPalette | PaletteCommand::ExportPalette { .. }) => Some((r.id, Answer::Prompt)),
+                HostRequestKind::Document { request: DocumentRequest::New } => Some((r.id, Answer::New)),
+                _ => None,
+            });
+            let Some((request, answer)) = next else { return };
+            self.handled.insert(format!("{request:?}"));
+            let action = match answer {
+                Answer::Color => UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request } },
+                Answer::Prompt => UiAction::PalettePrompt { action: layer_ui::PalettePromptAction::Open { request } },
+                Answer::New => UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } },
+            };
+            let _ = self.session.dispatch(action);
+        }
+    }
+
+    fn at(&self, locator: &str) -> Option<[f32; 2]> { locate(&self.host, locator) }
+
+    fn menu_open(&self) -> bool { self.host.active_menu_popup().is_some() }
+
+    fn click(&mut self, at: [f32; 2]) -> crate::UiEventOutcome {
+        self.now += 300_000_000;
+        match self.host.menu_placement().filter(|(_, menu)| menu.contains(at)) {
+            Some((_, menu)) => self.host.popup_pointer_click([at[0] - menu.x, at[1] - menu.y]),
+            None if self.finger => {
+                let mut down = self.press(ContactPhase::Down, at, true);
+                let up = self.host.touch_event(5, ContactPhase::Up, at, self.viewport, self.now + 40_000_000);
+                down.merge_changes(&up);
+                down.ops.extend(up.ops);
+                down
+            }
+            None => self.host.pointer_click(at, self.viewport, self.now),
+        }
+    }
+
+    fn press(&mut self, phase: ContactPhase, at: [f32; 2], finger: bool) -> crate::UiEventOutcome {
+        if phase == ContactPhase::Down {
+            let source = if finger { ctk::PointerSource::Touch { id: 5 } } else { ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary } };
+            let grant = ctk::PressGrant::from_native_boundary(ctk::PressAuthority::new(1, self.now).with_native_serial(0, self.now as u32));
+            return self.host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Down, at, self.viewport, self.now).with_press_grant(Some(grant)));
+        }
+        if finger { return self.host.touch_event(5, phase, at, self.viewport, self.now); }
+        self.host.pointer_event(phase, PointerButton::Primary, at, self.viewport, self.now)
+    }
+
+    fn gesture(&mut self, gesture: &str, at: [f32; 2]) {
+        let (name, argument) = gesture.split_once(':').unwrap_or((gesture, ""));
+        let vector = || {
+            let (x, y) = argument.split_once(',').unwrap();
+            [x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap()]
+        };
+        match name {
+            "tap" => { let out = self.click(at); self.apply(out); }
+            "dtap" => {
+                let first = self.click(at);
+                self.apply(first);
+                let second = self.click(at);
+                self.apply(second);
+            }
+            "hold" => {
+                self.now += 300_000_000;
+                let mut out = self.press(ContactPhase::Down, at, true);
+                let due = self.host.next_timer_ns().unwrap_or(self.now + 1_000_000_000).max(self.now + ctk::LONG_PRESS_NS);
+                let ticked = self.host.tick_timers(due);
+                out.merge_changes(&ticked);
+                out.ops.extend(ticked.ops);
+                self.now = due + 1;
+                let up = self.host.touch_event(5, ContactPhase::Up, at, self.viewport, self.now);
+                out.merge_changes(&up);
+                out.ops.extend(up.ops);
+                self.apply(out);
+            }
+            "secondary" => {
+                self.now += 300_000_000;
+                let out = self.host.secondary_click(at, self.now);
+                self.apply(out);
+            }
+            "drag" | "fdrag" => {
+                let finger = name == "fdrag" || self.finger;
+                let delta = vector();
+                self.now += 300_000_000;
+                let out = self.press(ContactPhase::Down, at, finger);
+                self.apply(out);
+                for step in 1..=12 {
+                    self.now += 8_000_000;
+                    let f = step as f32 / 12 as f32;
+                    let out = self.press(ContactPhase::Move, [at[0] + delta[0] * f, at[1] + delta[1] * f], finger);
+                    self.apply(out);
+                }
+                self.now += 8_000_000;
+                let out = self.press(ContactPhase::Up, [at[0] + delta[0], at[1] + delta[1]], finger);
+                self.apply(out);
+            }
+            "scroll" => {
+                self.now += 300_000_000;
+                let out = self.host.scroll_event(at, vector(), self.now);
+                self.apply(out);
+            }
+            "key" => self.key(argument),
+            "type" => {
+                let out = self.click(at);
+                self.apply(out);
+                for _ in 0..12 { self.key_press(ctk::text_edit::KEYSYM_BACKSPACE, ""); }
+                for ch in argument.chars() { self.key_press(ch as u32, &ch.to_string()); }
+                self.key("Return");
+            }
+            other => panic!("gesture {other}"),
+        }
+    }
+
+    fn key_press(&mut self, keysym: u32, utf8: &str) {
+        self.now += 50_000_000;
+        let out = self.host.key_event(&KeyPress { keysym, utf8: utf8.into(), modifiers: KeyModifiers::default() }, self.now);
+        self.apply(out);
+    }
+
+    fn key(&mut self, name: &str) {
+        use ctk::text_edit as k;
+        let keysym = match name {
+            "Escape" => k::KEYSYM_ESCAPE,
+            "Return" => k::KEYSYM_RETURN,
+            "Menu" => k::KEYSYM_MENU,
+            "Tab" => k::KEYSYM_TAB,
+            "Up" => k::KEYSYM_UP,
+            "Down" => k::KEYSYM_DOWN,
+            "Left" => k::KEYSYM_LEFT,
+            "Right" => k::KEYSYM_RIGHT,
+            "Delete" => k::KEYSYM_DELETE,
+            other => panic!("key {other}"),
+        };
+        self.key_press(keysym, "");
+    }
 }
 
 fn locate(host: &WorkspaceHost, locator: &str) -> Option<[f32; 2]> {
@@ -80,119 +317,82 @@ fn locate(host: &WorkspaceHost, locator: &str) -> Option<[f32; 2]> {
     });
     let (pattern, nth) = rest.split_once('@').map_or((rest, 0), |(p, n)| (p, n.parse::<usize>().unwrap()));
     let tree = host.build_accessibility_tree();
-    let matches = |value: Option<&str>| value.is_some_and(|v| match pattern.strip_suffix('*') { Some(prefix) => v.starts_with(prefix), None => v == pattern });
+    let matches = |value: Option<&str>| value.is_some_and(|v| glob(pattern, v));
+    let role = |node: &accesskit::Node| format!("{:?}", node.role());
+    let inert = |node: &accesskit::Node| matches!(role(node).as_str(), "Group" | "GenericContainer" | "TabList" | "Toolbar" | "Label" | "TextRun" | "Image");
     tree.nodes.iter().filter(|(_, node)| match kind {
         "id" => matches(node.author_id()),
-        _ => matches(node.label()),
+        "any" => matches(node.label()),
+        "button" => role(node) == "Button" && matches(node.label()),
+        _ => !inert(node) && matches(node.label()),
     }).nth(nth).and_then(|(_, node)| node.bounds()).map(|b| [((b.x0 + b.x1) * 0.5) as f32 + offset[0], ((b.y0 + b.y1) * 0.5) as f32 + offset[1]])
 }
 
-fn inventory_gesture(text: &str) -> (ClaimDevice, ClaimGesture) {
-    let (name, argument) = text.split_once(':').unwrap_or((text, ""));
-    let vector = || {
-        let (x, y) = argument.split_once(',').unwrap();
-        [x.parse().unwrap(), y.parse().unwrap()]
-    };
-    match name {
-        "tap" => (ClaimDevice::Mouse, ClaimGesture::Tap),
-        "dtap" => (ClaimDevice::Mouse, ClaimGesture::DoubleTap),
-        "hold" => (ClaimDevice::Finger, ClaimGesture::Hold),
-        "secondary" => (ClaimDevice::Mouse, ClaimGesture::Secondary),
-        "drag" => (ClaimDevice::Mouse, ClaimGesture::Drag(vector())),
-        other => panic!("gesture {other}"),
+fn glob(pattern: &str, value: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap();
+    if !value.starts_with(first) { return false; }
+    let mut rest = &value[first.len()..];
+    let tail: Vec<&str> = parts.collect();
+    let Some((last, middle)) = tail.split_last() else { return rest.is_empty() };
+    for part in middle {
+        let Some(found) = rest.find(part) else { return false };
+        rest = &rest[found + part.len()..];
     }
+    rest.ends_with(last)
 }
 
-fn run_through_popup(rig: &ClaimRig, scene: ClaimScene, steps: &[&str], locator: &str) -> Option<ClaimSeen> {
-    let viewport = rig.scene(scene).1;
-    let mut host = rig.host(scene);
-    host.set_accessibility_active(true);
-    let mut now = 700_000_000;
-    let settle = |host: &mut WorkspaceHost, now: &mut u64| for _ in 0..6 { *now += 50_000_000; let _ = host.build_scene(viewport, 1.0, Some(true), *now); };
-    settle(&mut host, &mut now);
-    for step in steps {
+fn expectation_met(expect: &str, rig: &LiveRig) -> Result<(), String> {
+    for clause in expect.split(" & ") {
+        let met = match clause.split_once(':') {
+            Some(("A", needle)) => rig.actions.iter().any(|a| a.contains(needle)),
+            Some(("O", locator)) => rig.at(locator).is_some(),
+            Some(("X", locator)) => rig.at(locator).is_none(),
+            Some(("P", needle)) => rig.ops.iter().any(|op| op.contains(needle)),
+            _ if clause == "S" => ClaimRig::swiped(&rig.host),
+            _ if clause == "M" => rig.menu_open() || rig.actions.iter().any(|a| a.contains("ContextMenu")),
+            _ => rig.actions.iter().any(|a| !a.starts_with("DragWorkspace")) || rig.menu_open(),
+        };
+        if !met { return Err(format!("no effect ({clause}), saw {:?} ops {:?} menu {}", rig.actions, rig.ops, rig.menu_open())); }
+    }
+    Ok(())
+}
+
+fn run_row(row: &InventoryRow, scene: Scene) -> Result<(), String> {
+    let mut rig = LiveRig::new(scene);
+    for step in row.scene.split('>').skip(1) {
         let (gesture, target) = step.split_once('@').unwrap();
-        let at = locate(&host, target)?;
-        now += 300_000_000;
-        match gesture {
-            "tap" => { host.pointer_click(at, viewport, now); }
-            "secondary" => { host.secondary_click(at, now); }
-            other => panic!("prelude gesture {other}"),
-        }
-        settle(&mut host, &mut now);
+        let at = rig.at(target).ok_or_else(|| format!("not mounted ({target}) before the step {gesture}"))?;
+        rig.gesture(gesture, at);
     }
-    let at = locate(&host, locator)?;
-    let out = match host.menu_placement() {
-        Some((_, menu)) => host.popup_pointer_click([at[0] - menu.x, at[1] - menu.y]),
-        None => host.pointer_click(at, viewport, now + 300_000_000),
-    };
-    Some(ClaimSeen { actions: out.ui_actions().map(|a| format!("{a:?}").chars().take(90).collect()).collect(), ..ClaimSeen::default() })
-}
-
-fn effect_met(expect: &str, seen: &ClaimSeen) -> bool {
-    match expect.split_once(':') {
-        Some(("A", needle)) => seen.acted(needle),
-        _ if expect == "M" => seen.menu_or_request(),
-        _ => seen.actions.iter().any(|a| !a.starts_with("DragWorkspace")) || seen.menu_or_request(),
+    rig.actions.clear();
+    let at = if row.locator == "-" { [0.0, 0.0] } else { rig.at(row.locator).ok_or_else(|| format!("not mounted ({})", row.locator))? };
+    if row.gesture.starts_with("key:") && row.locator != "-" {
+        rig.gesture("tap", at);
+        rig.actions.clear();
     }
-}
-
-fn key_for(name: &str) -> KeyPress {
-    let keysym = match name {
-        "Escape" => ctk::text_edit::KEYSYM_ESCAPE,
-        "Return" => ctk::text_edit::KEYSYM_RETURN,
-        "Menu" => ctk::text_edit::KEYSYM_MENU,
-        other => panic!("key {other}"),
-    };
-    KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::default() }
+    rig.gesture(row.gesture, at);
+    expectation_met(row.expect, &rig).map_err(|why| format!("{why}; tapped {at:?}, hit {:?}", rig.host.hit_probe(&[at]).first().cloned().flatten()))
 }
 
 #[test]
 fn every_gtk_interaction_handler_has_the_same_effect_in_the_ctk_app() {
+    std::thread::Builder::new().stack_size(256 << 20).spawn(audit_every_row).unwrap().join().unwrap();
+}
+
+fn audit_every_row() {
     ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
     let rows = inventory_rows();
-    let base = |scene: &'static str| scene.split('>').next().unwrap();
-    let mut keys: Vec<&str> = rows.iter().map(|r| base(r.scene)).filter(|s| *s != "-").collect();
-    keys.sort();
-    keys.dedup();
-    let scenes: Vec<(ClaimScene, Arc<UiSnapshot>, [f32; 2])> = keys.iter().enumerate()
-        .filter_map(|(i, key)| inventory_scene(key).map(|(snap, viewport)| (ClaimScene::Inventory(i), snap, viewport))).collect();
-    let rig = ClaimRig { scenes, scale: 1.0, policy: ctk::GesturePolicy::logical(1.) };
-    let mut failing = Vec::new();
-    let mut unreached = Vec::new();
+    let (mut failing, mut unreached, mut excluded) = (Vec::new(), Vec::new(), Vec::new());
     for row in &rows {
-        let Some(index) = keys.iter().position(|k| *k == base(row.scene)) else { unreached.push(format!("{} [{}] {}: {}", row.id, row.area, row.element, row.sites)); continue };
-        let scene = ClaimScene::Inventory(index);
-        let (snap, viewport) = rig.scene(scene);
-        let report = |why: &str| format!("{} [{}] {} ({}): {} at {}", row.id, row.area, row.element, row.gesture, why, row.sites);
-        if let Some(name) = row.gesture.strip_prefix("key:") {
-            let mut host = rig.host(scene);
-            let out = host.key_event(&key_for(name), 2_000_000_000);
-            let seen = ClaimSeen { actions: out.ui_actions().map(|a| format!("{a:?}").chars().take(90).collect()).collect(), ..ClaimSeen::default() };
-            if !effect_met(row.expect, &seen) { failing.push(report(&format!("no effect, saw {:?}", seen.actions))); }
-            continue;
-        }
-        if row.scene.contains('>') {
-            let steps: Vec<&str> = row.scene.split('>').skip(1).collect();
-            match run_through_popup(&rig, scene, &steps, row.locator) {
-                None => failing.push(report(&format!("not mounted ({})", row.locator))),
-                Some(seen) => if !effect_met(row.expect, &seen) { failing.push(report(&format!("no effect ({}), saw {:?}", row.expect, seen.actions))); },
-            }
-            continue;
-        }
-        let mut probe = WorkspaceHost::new();
-        probe.set_accessibility_active(true);
-        probe.set_gesture_policy(rig.policy);
-        probe.update_snapshot(snap, 0);
-        let _ = probe.build_scene(viewport, 1.0, Some(true), 1);
-        let _ = probe.build_scene(viewport, 1.0, Some(true), 600_000_000);
-        let Some(at) = locate(&probe, row.locator) else { failing.push(report(&format!("not mounted ({})", row.locator))); continue };
-        let (device, gesture) = inventory_gesture(row.gesture);
-        let seen = rig.run(scene, device, gesture, at);
-        if !effect_met(row.expect, &seen) { failing.push(report(&format!("no effect ({}), saw {:?} menu {}", row.expect, seen.actions, seen.menu))); }
+        let line = |why: &str| format!("{} [{}] {} ({}): {} at {}", row.id, row.area, row.element, row.gesture, why, row.sites);
+        if let Some(reason) = row.scene.strip_prefix("-:") { excluded.push(line(reason)); continue }
+        let Some(scene) = inventory_scene(row.scene.split('>').next().unwrap()) else { unreached.push(line("no scene")); continue };
+        if let Err(why) = run_row(row, scene) { failing.push(line(&why)); }
     }
-    println!("rows {} failing {} unreached {}", rows.len(), failing.len(), unreached.len());
+    println!("rows {} failing {} unreached {} excluded {}", rows.len(), failing.len(), unreached.len(), excluded.len());
     for line in &failing { println!("FAIL {line}"); }
     for line in &unreached { println!("UNREACHED {line}"); }
-    assert_eq!((failing.len(), unreached.len()), (FAILING_ROWS, UNREACHED_ROWS), "pinned counts may only shrink; lower them when rows land");
+    for line in &excluded { println!("EXCLUDED {line}"); }
+    assert_eq!((failing.len(), unreached.len(), excluded.len()), (FAILING_ROWS, UNREACHED_ROWS, EXCLUDED_ROWS), "pinned counts may only shrink; lower them when rows land");
 }
