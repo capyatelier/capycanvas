@@ -32,6 +32,7 @@ use layer_ui::{
 
 const ALERT_RADIUS: f32 = 18.0;
 const BODY_LINE_SCALE: f32 = 1.4;
+pub const FLAT_BUTTON_TINT: [f32; 2] = [0.07, 0.16];
 const NO_SHADOW: Shadow = Shadow { color: Color::TRANSPARENT, offset: [0.0, 0.0], blur_radius: 0.0 };
 
 pub const CAPY_ICONS: IconNames = IconNames {
@@ -459,7 +460,11 @@ pub struct FormMetrics {
     pub swatch_size: [f32; 2],
     pub swatch_gap: f32,
     pub icon_tile: [f32; 3],
+    pub image_choice_fill: f32,
+    pub image_choice_ring: f32,
+    pub image_choice_radius: f32,
     pub swatch_rows: [f32; 2],
+    pub image_row_top: f32,
     pub swatch_ring_opacity: f32,
     pub swatch_empty_opacity: f32,
     pub swatch_outline: [f32; 2],
@@ -532,7 +537,11 @@ impl FormMetrics {
         swatch_size: [28.0, 32.0],
         swatch_gap: 10.0,
         icon_tile: [64.0, 48.0, 6.0],
-        swatch_rows: [59.0, 53.0],
+        image_choice_fill: 0.04,
+        image_choice_ring: 2.0,
+        image_choice_radius: 32.0,
+        swatch_rows: [58.0, 52.0],
+        image_row_top: 12.0,
         swatch_ring_opacity: 0.15,
         swatch_empty_opacity: 0.1,
         swatch_outline: [2.0, 2.0],
@@ -750,6 +759,7 @@ pub enum CapyButton {
     Pill,
     Ghost,
     Tile,
+    ImageChoice,
     CircleIcon,
     ToggleChip,
     AccentToggle,
@@ -1034,6 +1044,11 @@ impl CapyTheme {
         })
     }
 
+    pub fn flat_tint(&self, state: Interaction) -> Color {
+        let [hover, press] = FLAT_BUTTON_TINT;
+        self.state_tint(Color::TRANSPARENT, state, hover, press)
+    }
+
     pub fn state_tint(&self, base: Color, state: Interaction, hover_alpha: f32, press_alpha: f32) -> Color {
         if state.contains(Interaction::DISABLED) {
             return base;
@@ -1126,6 +1141,12 @@ impl ButtonCatalog for CapyTheme {
                     set_fg(&mut s, c.accent);
                 }
                 s.text = t.label;
+            }
+            CapyButton::ImageChoice => {
+                let f = &m.form;
+                s.fill = if sel { c.selection } else { c.text.with_alpha(c.text.0[3] * f.image_choice_fill) };
+                if sel { s.border = Border::new(c.accent, f.image_choice_ring); }
+                s.radius = f.image_choice_radius;
             }
             CapyButton::Tile => {
                 if sel {

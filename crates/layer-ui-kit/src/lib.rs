@@ -104,6 +104,25 @@ mod tests {
     }
 
     #[test]
+    fn flat_readouts_hover_and_press_with_gtk_flat_button_tints() {
+        let theme = CapyTheme::light_default();
+        let over = |alpha: f32| theme.palette.text.with_alpha(theme.palette.text.0[3] * alpha);
+        assert_eq!(theme.flat_tint(Interaction::HOVER), theme.state_tint(Color::TRANSPARENT, Interaction::HOVER, 0.07, 0.16), "button.flat:hover is currentColor 7 %");
+        assert_eq!(theme.flat_tint(Interaction::PRESSED).0[3], over(0.16).0[3], "button.flat:active is currentColor 16 %");
+    }
+
+    #[test]
+    fn image_choices_are_gtk_image_selector_buttons_with_a_faint_fill_and_an_accent_ring_when_chosen() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let c = &theme.palette;
+            let rest = theme.button_style(CapyButton::ImageChoice, SurfaceTone::Opaque, Interaction::default());
+            let chosen = theme.button_style(CapyButton::ImageChoice, SurfaceTone::Opaque, Interaction::SELECTED);
+            assert_eq!(rest.fill, c.text.with_alpha(c.text.0[3] * 0.04), "alpha(window-fg, .04)");
+            assert_eq!((chosen.fill, chosen.border.color, chosen.border.width), (c.selection, c.accent, 2.0), "selection fill and a 2 px accent ring");
+        }
+    }
+
+    #[test]
     fn controls_resolve_the_theme_squircle_corner() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let corner = theme.metrics.radius.corner_shape;

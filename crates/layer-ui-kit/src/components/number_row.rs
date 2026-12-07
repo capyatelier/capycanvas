@@ -193,7 +193,7 @@ pub fn paint_numeric_readout<T, O>(
     let fill = if state.contains(Interaction::DISABLED) {
         Color::TRANSPARENT
     } else {
-        theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)
+        theme.flat_tint(state)
     };
     let focus_ring = state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
         color: if theme.high_contrast { c.text } else { c.accent },

@@ -13473,6 +13473,29 @@ fn p2_zen_icon_choices_are_icon_toggles() {
 }
 
 #[test]
+fn st_preference_rows_follow_gtk_titled_rows_and_the_sidebar_pill_spans_the_sidebar() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Appearance);
+    let form = layer_ui_kit::CapyTheme::light_default().metrics.form;
+    let rect = |dialog: &mut PrefsDialog, item, target| {
+        let layout = dialog.host.latest_layout();
+        let part = crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item, target });
+        layout.hits.iter().find_map(|(r, hit)| layout.parts.with_overlay(*hit, |p| (*p == part).then_some(*r)).flatten()).unwrap_or_else(|| panic!("{item:?} {target:?}"))
+    };
+    let title = rect(&mut dialog, D::Preference(PreferenceId::ZenIcon), T::Row);
+    let tile = rect(&mut dialog, D::Preference(PreferenceId::ZenIcon), T::Option(0));
+    assert_eq!(tile.y - title.y, form.image_row_top * 2.0 + layer_ui_kit::CAPY_METRICS.typography.body.line_height,
+        "GTK's titled row: 12 px padding, the title, then 12 px before the tiles");
+    let page = rect(&mut dialog, D::Pages, T::Option(0));
+    let layout = dialog.host.latest_layout();
+    let card = layout.hits.iter().find_map(|(r, hit)| layout.parts.with_overlay(*hit, |p| (*p == crate::overlays::OverlayPart::DialogCard).then_some(*r)).flatten()).unwrap();
+    assert_eq!([page.x - card.x, card.x + form.sidebar_width(card.width) - page.max_x()], [form.nav_row_margin; 2],
+        "the selected page pill spans the whole sidebar less its margins, as GTK's 6 px row margin does");
+}
+
+#[test]
 fn p3_p4_numeric_preferences_use_their_kind_and_show_their_unit() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{PreferenceId, SettingsPage};
