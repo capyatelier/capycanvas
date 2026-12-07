@@ -55,7 +55,10 @@ pub(crate) fn renderer(color: layer_core::color::DocumentColor, facts: layer_cor
     renderer_in_budget(color, facts, budget)
 }
 pub(crate) fn renderer_in_budget(color: layer_core::color::DocumentColor, facts: layer_core::DeviceMemoryFacts, budget: MemoryBudget) -> Result<WgpuRasterizer, GpuRasterError> {
-    WgpuRasterizer::new_native_headless_in(color, facts, budget).map(|renderer| *renderer)
+    WgpuRasterizer::new_native_headless_in(color, facts, budget).map(|mut renderer| {
+        renderer.set_gpu_clock(std::sync::Arc::new(|| 0));
+        *renderer
+    })
 }
 
 pub(crate) fn pin_every_free_byte(r: &mut WgpuRasterizer) -> Vec<crate::residency::Reservation> {

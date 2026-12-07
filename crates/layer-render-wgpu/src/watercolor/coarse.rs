@@ -1344,7 +1344,8 @@ impl CoarseState {
 
         let run_forces = |encoder: &mut CommandEncoder, uploads: &mut Uploads, params: &wgpu::Buffer,
                           entry: CoarseEntry, group: &wgpu::BindGroup, count: u32| -> Result<(), GpuRasterError> {
-            let width = (CommandEncoder::WASH_VISITS / count.max(1)).min(CommandEncoder::WASH_GROUPS) / 4;
+            let [group_limit, visit_limit] = encoder.wash_limit();
+            let width = ((visit_limit / count.max(1)).min(group_limit) / 4).max(1);
             for base in (0..coarse_count).step_by(width as usize) {
                 if base != 0 { uploads.write_at(encoder, params, 12 * 4, &base.to_le_bytes())?; }
                 let z = (coarse_count - base).min(width);

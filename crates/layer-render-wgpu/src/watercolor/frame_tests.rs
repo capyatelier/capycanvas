@@ -132,7 +132,7 @@ fn backed(layer: &Document) {
 
 fn reopened_in(layer: &Document, extent: [u32; 2]) -> WgpuRasterizer {
     backed(layer);
-    let mut fresh = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut fresh = pinned_renderer(Default::default()).unwrap();
     submit_ready(&mut fresh, packet(layer.scene(), extent)).unwrap();
     fresh
 }
@@ -169,7 +169,7 @@ fn wide_wash(r: &mut WgpuRasterizer, layer: &Document) -> (SourceTarget, Vec<lay
 
 #[test]
 fn a_wash_writes_its_layer_and_keeps_changing_it_after_pen_up() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "flowing wash");
     let contact = blue([200., 200.], 60.);
     held_mark(&mut r, &layer, EXTENT, contact, stroke_of(&layer, wash(), 1, &contact), true);
@@ -186,7 +186,7 @@ fn a_wash_writes_its_layer_and_keeps_changing_it_after_pen_up() {
 
 #[test]
 fn inked_tiles_are_written_in_their_frame_and_the_rest_catch_up_within_the_share() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(WIDE, "paced wash");
     let (target, dabs) = wide_wash(&mut r, &layer);
     let (tiles, budget) = (r.wet.target(target).unwrap().layer.tiles().count(), r.wet.budget());
@@ -228,7 +228,7 @@ fn the_write_budget_halves_after_a_slow_frame_and_recovers_one_tile_a_frame() {
     assert_eq!(slow, [6, 3, 2, 2], "a frame over 0.8 of the display period halves the budget, to no fewer than two");
     let fast: Vec<_> = (0..40).map(|_| { wet.timed(0, Gpu::Elapsed(period / 2)); wet.budget() }).collect();
     assert_eq!(fast, (3..=36).chain([36; 6]).collect::<Vec<_>>(), "each frame within its share adds one tile, to at most 36");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(WIDE, "timed wash");
     wide_wash(&mut r, &layer);
     until_in(&mut r, &layer, WIDE, "a flowing wash times its frames", |r| r.wet.budget() != 12);
@@ -236,7 +236,7 @@ fn the_write_budget_halves_after_a_slow_frame_and_recovers_one_tile_a_frame() {
 
 #[test]
 fn a_frame_is_timed_from_its_ready_turn_through_its_submission_and_not_while_parked() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "timed turns");
     idle(&mut r, &layer);
     let frame = FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) };
@@ -362,7 +362,7 @@ fn the_wash_steps_at_the_display_rate_and_one_rate_lower_under_load() {
     assert!(spare[..7].iter().all(|s| *s == 1) && spare[7] == 0, "eight frames with room restore full pace: {spare:?}");
     assert!(load(&mut wet, 30, 0.5, 1., 1.).iter().all(|s| *s == 0), "no load goes below zero strain");
     assert_eq!(load(&mut wet, 8, 0.5, 1., 9.5).last(), Some(&1), "render-thread time over 0.8 of the period also engages strain");
-    let mut attached = crate::AttachedRenderer(Some(Box::new(WgpuRasterizer::new_native_headless(Default::default()).unwrap())));
+    let mut attached = crate::AttachedRenderer(Some(Box::new(pinned_renderer(Default::default()).unwrap())));
     attached.set_display_rate(120);
     let r = attached.0.as_deref_mut().unwrap();
     assert_eq!(r.wet.display_rate(), 120, "the attached renderer forwards the display rate");
@@ -387,7 +387,7 @@ fn a_frame_is_judged_under_the_display_mode_it_was_submitted_in() {
 
 #[test]
 fn a_discarded_frame_keeps_the_rate_its_turn_chose() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "discarded frame");
     idle(&mut r, &layer);
     let period = 1_000_000_000 / 60;
@@ -425,7 +425,7 @@ fn a_mode_change_mid_flow_preserves_paper_time_and_growth_phase() {
 
 #[test]
 fn steady_flow_frames_create_no_bind_groups_or_textures() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "steady flow");
     let contact = blue([256., 256.], 60.);
     held_mark(&mut r, &layer, EXTENT, contact, stroke_of(&layer, wash(), 1, &contact), true);
@@ -443,7 +443,7 @@ fn steady_flow_frames_create_no_bind_groups_or_textures() {
 
 #[test]
 fn a_display_rate_switch_keeps_the_steps_bind_groups() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "rate switch");
     draw(&mut r, &mut layer, wash(), 1, blue([256., 256.], 60.), false);
     let target = target(&layer);
@@ -484,7 +484,7 @@ fn written(r: &WgpuRasterizer, target: SourceTarget, tile: [u32; 2]) -> bool { r
 
 #[test]
 fn a_tile_changed_below_epsilon_is_skipped_and_written_within_the_staleness_cap() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (layer, target) = settled_wash(&mut r, "sub-epsilon change", LayerColorMode::FullColor);
     let tile = [0, 0];
     step_with(&mut r, &layer, target, true, only(tile, EPSILON, 0));
@@ -495,7 +495,7 @@ fn a_tile_changed_below_epsilon_is_skipped_and_written_within_the_staleness_cap(
 
 #[test]
 fn a_narrow_contact_writes_changes_that_can_show_in_a_single_pixel() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "sub-cell change");
     draw(&mut r, &mut layer, drying(), 1, blue([200., 200.], 3.), false);
     let target = target(&layer);
@@ -506,7 +506,7 @@ fn a_narrow_contact_writes_changes_that_can_show_in_a_single_pixel() {
 
 #[test]
 fn a_faint_due_tile_is_written_eight_frames_after_it_falls_due_while_strong_tiles_fill_every_budget() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(WIDE, "faint tile");
     let points: Vec<_> = (0..40).map(|i| [128. + 256. * (i % 8) as f32, 128. + 256. * (i / 8) as f32]).collect();
     let (dabs, stroke) = trail(&layer, 1, &points, 60.);
@@ -528,7 +528,7 @@ fn a_faint_due_tile_is_written_eight_frames_after_it_falls_due_while_strong_tile
 
 #[test]
 fn a_change_at_a_tile_border_writes_the_neighbour_it_reaches() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (layer, target) = settled_wash(&mut r, "border change", LayerColorMode::FullColor);
     step_with(&mut r, &layer, target, true, |_| (EPSILON, 0));
     step_with(&mut r, &layer, target, true, only([0, 0], EPSILON, 1));
@@ -538,7 +538,7 @@ fn a_change_at_a_tile_border_writes_the_neighbour_it_reaches() {
 
 #[test]
 fn steps_not_yet_sampled_count_toward_a_tiles_change() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (layer, target) = settled_wash(&mut r, "unsampled steps", LayerColorMode::FullColor);
     let tile = [0, 0];
     step_with(&mut r, &layer, target, true, only(tile, EPSILON, 0));
@@ -550,7 +550,7 @@ fn steps_not_yet_sampled_count_toward_a_tiles_change() {
 
 #[test]
 fn a_capture_after_skipped_writes_saves_the_exact_projection() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (mut layer, target) = settled_wash(&mut r, "capture after skips", LayerColorMode::FullColor);
     step_with(&mut r, &layer, target, true, only([0, 0], EPSILON, 0));
     step_with(&mut r, &layer, target, true, only([0, 0], EPSILON / 64., 0));
@@ -564,7 +564,7 @@ fn a_capture_after_skipped_writes_saves_the_exact_projection() {
 
 #[test]
 fn a_two_tone_layer_writes_every_changed_tile() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (layer, target) = settled_wash(&mut r, "two-tone changes", LayerColorMode::TwoTone);
     for _ in 0..8 { r.wet.timed(1_000_000_000, Gpu::Missing); }
     let (budget, tiles) = (r.wet.budget() as u64, r.wet.target(target).unwrap().layer.tiles().count() as u64);
@@ -578,7 +578,7 @@ fn a_two_tone_layer_writes_every_changed_tile() {
 
 #[test]
 fn a_capture_writes_every_tile_before_it_reads_the_layer_and_later_steps_leave_its_root() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(WIDE, "captured wash");
     let (target, _) = wide_wash(&mut r, &layer);
     std::thread::sleep(Duration::from_millis(40));
@@ -603,7 +603,7 @@ fn a_lifted_wash_shows_its_capture_before_the_comparisons_read_back_and_save_and
     use crate::scene::scale::tests::display_pixels;
     let bits = |pixels: Vec<[f32; 4]>| pixels.into_iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>();
     let differing = |a: &[[u32; 4]], b: &[[u32; 4]]| a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(a, b)| a != b).count();
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "lifted wash");
     let before = layer.clone();
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
@@ -614,7 +614,7 @@ fn a_lifted_wash_shows_its_capture_before_the_comparisons_read_back_and_save_and
         "the capture's comparisons are still reading back");
     let shown = bits(display_pixels(&r));
     drop(reading);
-    let mut reopened = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut reopened = pinned_renderer(Default::default()).unwrap();
     let saved = crate::layer_tests::erase::saved(&layer).unwrap();
     crate::test_support::submit_settled(&mut reopened, packet(saved.scene(), EXTENT));
     assert_eq!(differing(&bits(display_pixels(&reopened)), &shown), 0, "the capture frame shows the pixels Save reopens");
@@ -627,7 +627,7 @@ fn a_lifted_wash_shows_its_capture_before_the_comparisons_read_back_and_save_and
 
 #[test]
 fn a_nonfinal_slice_injects_but_leaves_steps_and_the_capture_to_the_final_slice() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "sliced capture");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -644,7 +644,7 @@ fn a_nonfinal_slice_injects_but_leaves_steps_and_the_capture_to_the_final_slice(
 
 #[test]
 fn a_settlement_continuation_does_no_wet_work() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "settling");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -666,7 +666,7 @@ fn a_settlement_continuation_does_no_wet_work() {
 
 #[test]
 fn a_display_reset_keeps_the_wash_and_rewrites_it_in_the_reset_frame() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "reset wash");
     let target = target(&layer);
     let (first, later) = (blue([200., 200.], 60.), blue([410., 200.], 30.));
@@ -688,7 +688,7 @@ fn a_display_reset_keeps_the_wash_and_rewrites_it_in_the_reset_frame() {
 
 #[test]
 fn a_document_resize_rewrites_a_surviving_wash_in_its_frame() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "resized wash");
     let target = target(&layer);
     let contact = blue([200., 200.], 60.);
@@ -702,14 +702,14 @@ fn a_document_resize_rewrites_a_surviving_wash_in_its_frame() {
 
 #[test]
 fn an_explicit_restore_drops_the_wash_and_a_resubmitted_stroke_starts_a_new_one() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "restored wash");
     let target = target(&layer);
     let first = blue([200., 200.], 60.);
     let start = stroke_of(&layer, wash(), 1, &first);
     submit_ready(&mut r, FramePacket { dabs: &[first], dab_batches: std::slice::from_ref(&start), ..packet(layer.scene(), EXTENT) }).unwrap();
     let session = r.wet.target(target).unwrap().session;
-    let mut once = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut once = pinned_renderer(Default::default()).unwrap();
     submit_ready(&mut once, FramePacket { dabs: &[first], dab_batches: std::slice::from_ref(&start), ..packet(layer.scene(), EXTENT) }).unwrap();
     let single = wet_pixels(&once, target);
     let root = paint(&layer).raster.clone();
@@ -728,7 +728,7 @@ fn an_explicit_restore_drops_the_wash_and_a_resubmitted_stroke_starts_a_new_one(
 
 #[test]
 fn the_handoff_capture_ends_the_wash_and_a_later_writer_keeps_its_pixels() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "handed off");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -756,7 +756,7 @@ fn the_handoff_capture_ends_the_wash_and_a_later_writer_keeps_its_pixels() {
 
 #[test]
 fn foreign_writes_are_planned_as_backstops_before_they_write() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "backstop plan");
     let contact = blue([200., 200.], 60.);
     submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[stroke_of(&layer, wash(), 1, &contact)], ..packet(layer.scene(), EXTENT) }).unwrap();
@@ -784,7 +784,7 @@ fn foreign_writes_are_planned_as_backstops_before_they_write() {
 
 #[test]
 fn a_failed_handoff_capture_releases_its_ended_wash() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "failed handoff");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -802,7 +802,7 @@ fn a_failed_handoff_capture_releases_its_ended_wash() {
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "before its wash was handed off"))]
 fn an_unannounced_writer_flushes_drops_and_disowns_the_wash() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "backstop");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -822,7 +822,7 @@ fn an_unannounced_writer_flushes_drops_and_disowns_the_wash() {
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "before its wash was handed off"))]
 fn a_root_replaced_under_a_live_wash_disowns_it() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "replaced under a wash");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -864,7 +864,7 @@ fn watermarks_skip_replays_and_reject_gaps_extensions_after_an_end_and_older_str
 
 #[test]
 fn a_new_generation_takes_a_replay_from_zero_and_an_ended_wash_takes_no_extension() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "generations");
     let target = target(&layer);
     let contact = blue([200., 200.], 60.);
@@ -886,7 +886,7 @@ fn a_new_generation_takes_a_replay_from_zero_and_an_ended_wash_takes_no_extensio
 
 #[test]
 fn a_replay_with_nothing_new_neither_disowns_a_newer_wash_nor_closes_an_ended_one() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "empty replays");
     let target = target(&layer);
     let (old, new) = (blue([200., 200.], 60.), blue([300., 300.], 30.));
@@ -907,7 +907,7 @@ fn a_replay_with_nothing_new_neither_disowns_a_newer_wash_nor_closes_an_ended_on
 
 #[test]
 fn discarded_frames_leave_the_wash_its_writes_and_its_capture_as_they_were() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "discarded frames");
     let contact = blue([200., 200.], 60.);
     let stroke = stroke_of(&layer, wash(), 1, &contact);
@@ -917,7 +917,7 @@ fn discarded_frames_leave_the_wash_its_writes_and_its_capture_as_they_were() {
     let target = target(&layer);
     assert!(r.wet.targets().is_empty() && r.wet.watermark(target).is_none(), "a dropped frame starts no wash");
     submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&stroke), ..packet(layer.scene(), EXTENT) }).unwrap();
-    let mut once = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut once = pinned_renderer(Default::default()).unwrap();
     submit_ready(&mut once, FramePacket { dabs: &[contact], dab_batches: &[stroke], ..packet(layer.scene(), EXTENT) }).unwrap();
     assert!(wet_pixels(&r, target) == wet_pixels(&once, target), "the resubmitted stroke matches a single injection");
 
@@ -942,7 +942,7 @@ fn discarded_frames_leave_the_wash_its_writes_and_its_capture_as_they_were() {
 
 #[test]
 fn a_wash_pins_its_live_pages_after_its_capture_and_releases_them_when_dropped() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "pinned pages");
     draw(&mut r, &mut layer, drying(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -962,7 +962,7 @@ fn a_wash_pins_its_live_pages_after_its_capture_and_releases_them_when_dropped()
 
 #[test]
 fn a_leased_target_takes_no_paced_writes_and_fresh_ink_cancels_its_reader() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "leased wash");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -985,7 +985,7 @@ fn a_leased_target_takes_no_paced_writes_and_fresh_ink_cancels_its_reader() {
 
 #[test]
 fn a_frozen_wash_reports_quiet_and_drops_after_its_capture_and_a_thawed_one_is_kept() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "settling wash");
     draw(&mut r, &mut layer, drying(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -1022,7 +1022,7 @@ fn a_frozen_wash_reports_quiet_and_drops_after_its_capture_and_a_thawed_one_is_k
 
 #[test]
 fn a_wash_freezes_twenty_paper_seconds_after_its_last_dab() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "forced freeze");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -1044,7 +1044,7 @@ fn a_wash_freezes_twenty_paper_seconds_after_its_last_dab() {
 
 #[test]
 fn a_dry_stroke_is_the_base_of_a_wash_painted_after_it_in_the_same_packet() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "dry then wash");
     let (wet, red) = (blue([200., 200.], 60.), ink([230., 200.], 12., [1., 0., 0., 1.]));
     let batches = [stroke_of(&layer, dry(), 1, &red), DabBatch { first_dab: 1, ..stroke_of(&layer, wash(), 2, &wet) }];
@@ -1055,7 +1055,7 @@ fn a_dry_stroke_is_the_base_of_a_wash_painted_after_it_in_the_same_packet() {
 
 #[test]
 fn a_prediction_on_a_wet_layer_leaves_the_wash_flowing() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "predicted over wet");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -1071,7 +1071,7 @@ fn a_prediction_on_a_wet_layer_leaves_the_wash_flowing() {
 
 #[test]
 fn a_transform_after_its_handoff_moves_the_wash_as_stored_paint_and_cancel_restores_it() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "transformed wash");
     draw(&mut r, &mut layer, wash(), 1, blue([128., 128.], 60.), false);
     let target = target(&layer);
@@ -1100,7 +1100,7 @@ fn a_transform_after_its_handoff_moves_the_wash_as_stored_paint_and_cancel_resto
 
 #[test]
 fn a_transform_prepared_over_a_live_wash_is_not_adopted_before_the_wash_hands_off() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "prepared over a wash");
     draw(&mut r, &mut layer, wash(), 1, blue([128., 128.], 60.), false);
     let target = target(&layer);
@@ -1131,7 +1131,7 @@ fn a_transform_prepared_over_a_live_wash_is_not_adopted_before_the_wash_hands_of
 fn the_bake_keeps_alpha_lock_and_the_layer_colour_mode() {
     for (name, mode, locked, base) in [("transparent", LayerColorMode::FullColor, true, None), ("partly opaque", LayerColorMode::FullColor, true, Some(128)),
         ("grayscale", LayerColorMode::Grayscale, false, None), ("two-tone", LayerColorMode::TwoTone, false, None)] {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         let mut layer = paint_document(EXTENT, name);
         if let Some(alpha) = base { set_source(&mut layer, layer_core::color::source::rgba8_source(EXTENT, |_, _| [200, 200, 200, alpha])); }
         paint_mut(&mut layer).color_mode = mode;
@@ -1155,7 +1155,7 @@ fn the_bake_keeps_alpha_lock_and_the_layer_colour_mode() {
 
 #[test]
 fn a_selection_keeps_the_wash_inside_it() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "selected wash");
     let mut style = wash();
     style.selection = Some(std::sync::Arc::new(Selection::polygon(vec![Point { x: 0., y: 0. }, Point { x: 200., y: 0. }, Point { x: 200., y: 512. }, Point { x: 0., y: 512. }]).unwrap()));
@@ -1172,7 +1172,7 @@ fn a_selection_keeps_the_wash_inside_it() {
 
 #[test]
 fn cells_with_unselected_centres_still_exchange_water() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "selection off the cell grid");
     let mut style = wash();
     style.selection = Some(std::sync::Arc::new(Selection::polygon(vec![Point { x: 199., y: 0. }, Point { x: 202., y: 0. }, Point { x: 202., y: 512. }, Point { x: 199., y: 512. }]).unwrap()));
@@ -1198,7 +1198,7 @@ fn cells_with_unselected_centres_still_exchange_water() {
 
 #[test]
 fn a_first_watercolor_stroke_settles_saved_wetness_and_cancel_restores_it() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "saved wetness");
     let target = target(&layer);
     submit_ready(&mut r, packet(layer.scene(), EXTENT)).unwrap();
@@ -1227,7 +1227,7 @@ fn a_first_watercolor_stroke_settles_saved_wetness_and_cancel_restores_it() {
 
 #[test]
 fn a_discarded_settlement_keeps_the_saved_wetness_and_a_restore_with_the_first_dab_settles_it() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "discarded settlement");
     let target = target(&layer);
     submit_ready(&mut r, packet(layer.scene(), EXTENT)).unwrap();
@@ -1272,7 +1272,7 @@ fn a_discarded_settlement_keeps_the_saved_wetness_and_a_restore_with_the_first_d
 
 #[test]
 fn a_step_rewrites_the_allocated_neighbours_it_can_reach_before_any_readback() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "conservative pigment");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 40.), false);
     let target = target(&layer);
@@ -1286,7 +1286,7 @@ fn a_step_rewrites_the_allocated_neighbours_it_can_reach_before_any_readback() {
 
 #[test]
 fn a_restore_bringing_saved_wetness_to_a_dry_layer_plans_its_settlement_reads() {
-    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "cold saved wetness");
     let target = target(&layer);
     let watercolor = layer_core::raster::RasterWatercolor { wet_edge: 0.72, burnt_edge: 0.18, edge_width: 10. };
@@ -1305,7 +1305,7 @@ fn a_restore_bringing_saved_wetness_to_a_dry_layer_plans_its_settlement_reads() 
 
 #[test]
 fn a_watercolor_eraser_still_erases() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "erased under watercolor");
     draw(&mut r, &mut layer, dry(), 1, ink([200., 200.], 100., [1.; 4]), true);
     let alpha = |r: &mut WgpuRasterizer| r.readback_srgb_rgba8().unwrap()[(200 * EXTENT[0] as usize + 200) * 4 + 3];
@@ -1319,7 +1319,7 @@ fn a_watercolor_eraser_still_erases() {
 
 #[test]
 fn a_picker_and_a_region_request_lease_their_sources_until_their_results_arrive() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "read wash");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
@@ -1361,7 +1361,7 @@ fn fill_saved_tiles(layer: &mut Document, count: usize) -> layer_core::authored:
 
 #[test]
 fn growth_past_the_document_tile_limit_closes_its_link_and_keeps_the_wash() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "growth at the tile limit");
     draw(&mut r, &mut layer, wash(), 1, blue([100., 100.], 30.), false);
     let target = target(&layer);
@@ -1387,7 +1387,7 @@ fn growth_past_the_document_tile_limit_closes_its_link_and_keeps_the_wash() {
 #[test]
 fn growth_counts_the_native_bytes_of_every_wash_captured_with_it() {
     use layer_core::raster::{TileKey, MAX_PUBLICATION_BYTES};
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut artwork = layer_core::authored::Artwork::new(EXTENT).unwrap();
     let [(_, first), (_, second)] = ["first", "second"].map(|name| crate::test_support::add_paint(&mut artwork, name, EXTENT));
     let layer = Document::from_artwork(artwork).unwrap();
@@ -1409,7 +1409,7 @@ fn growth_counts_the_native_bytes_of_every_wash_captured_with_it() {
 #[test]
 fn growth_counts_the_native_bytes_of_every_output_its_frame_captures() {
     use layer_core::raster::{TileKey, MAX_PUBLICATION_BYTES};
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (mut layer, wet, other) = beside_the_wash(&mut r, "growth beside a stroke");
     let held: BTreeMap<_, std::collections::BTreeSet<_>> = [(wet, r.wet.target(wet).unwrap().layer.tiles().collect())].into();
     let SourceTarget::Paint(handle) = other else { unreachable!() };
@@ -1446,7 +1446,7 @@ fn fill_reading(layer: &Document, target: SourceTarget, read: SourceTarget) -> l
 
 #[test]
 fn a_region_request_leases_only_the_layers_its_sources_read() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (layer, wet, other) = beside_the_wash(&mut r, "region beside a wash");
     let request = layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None, enclosure: None,
         source: layer_render::RegionSource::Scene { snapshot: layer.snapshot(), scope: layer_core::SceneScope::Raw(other) },
@@ -1468,7 +1468,7 @@ fn a_region_request_leases_only_the_layers_its_sources_read() {
 
 #[test]
 fn an_idle_retouch_reference_cache_leaves_its_flowing_reference_its_paced_writes() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (layer, wet, other) = beside_the_wash(&mut r, "retouch over a wash");
     let retouch = layer_core::Retouch { source: layer_core::RetouchSource::References, references: Arc::new([layer.scene().source_owner(wet).unwrap()].into()),
         ..Default::default() };
@@ -1492,7 +1492,7 @@ fn an_idle_retouch_reference_cache_leaves_its_flowing_reference_its_paced_writes
 
 #[test]
 fn a_fill_preview_leases_the_layers_its_edges_read_and_its_preflight_no_others() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (mut layer, wet, other) = beside_the_wash(&mut r, "fill beside a wash");
     let lines = crate::layer_tests::placement::append_paint(&mut layer, "Lines", layer_core::authored::PaintSource { domain: EXTENT, color_mode: Default::default(),
         raster: Default::default(), base: None, operations: Default::default() }).1;
@@ -1508,7 +1508,7 @@ fn a_fill_preview_leases_the_layers_its_edges_read_and_its_preflight_no_others()
 
 #[test]
 fn a_handoff_root_requested_only_by_a_bake_is_owned_and_captured() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (mut layer, wet, other) = beside_the_wash(&mut r, "requested wash");
     let SourceTarget::Paint(washed) = wet else { unreachable!() };
     let request = |layer: &mut Document, root: &RasterRevision| {
@@ -1545,7 +1545,7 @@ fn a_handoff_root_requested_only_by_a_bake_is_owned_and_captured() {
 
 #[test]
 fn a_frame_owns_every_pending_root_of_a_layer_and_fails_those_it_cannot_capture() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (layer, wet, other) = beside_the_wash(&mut r, "two pending roots");
     let (SourceTarget::Paint(washed), SourceTarget::Paint(handle)) = (wet, other) else { unreachable!() };
     let requesting = |roots: &[RasterRevision]| {
@@ -1573,7 +1573,7 @@ fn a_frame_owns_every_pending_root_of_a_layer_and_fails_those_it_cannot_capture(
 
 #[test]
 fn a_fill_preview_whose_edges_take_fresh_ink_reads_them_again() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let (mut layer, wet, other) = beside_the_wash(&mut r, "fill re-read");
     r.set_fill_preview(Some(fill_reading(&layer, other, wet)));
     until(&mut r, &layer, "the preview is shown", |r| layer_render::CanvasRenderer::fill_preview_ready(r).is_some());
@@ -1618,7 +1618,7 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     assert!(!try_reserve(old), "one-tile admission must charge the tile and contact dispatch buffers");
     assert!(try_reserve(corrected), "one-tile admission must fit at the exact charge");
 
-    let mut tight = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut tight = pinned_renderer(Default::default()).unwrap();
     let available = tight.raster_tiers.raster.limit().saturating_sub(tight.raster_tiers.raster.used());
     let _hold = tight.raster_tiers.paint.charge(available.saturating_sub(corrected + super::wet::PAGE_BYTES));
     assert_eq!(tight.raster_tiers.raster.limit().saturating_sub(tight.raster_tiers.raster.used()), corrected + super::wet::PAGE_BYTES);
@@ -1663,7 +1663,7 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
 
 #[test]
 fn stationary_painted_neighbour_matches_forced_bake_after_border_strip_update() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "stationary neighbour freshness");
     let target = target(&layer);
     let style = drying();
@@ -1711,7 +1711,7 @@ fn stationary_painted_neighbour_matches_forced_bake_after_border_strip_update() 
 fn discarded_inject_and_step_frame_rolls_back_and_matches_clean_retry() {
     let extent = [256, 256];
     let run = |discard_second: bool| {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         let ready = Instant::now();
         let layer = paint_document(extent, "rollback retry");
         let target = target(&layer);
@@ -1778,7 +1778,7 @@ fn brush_record(r: &WgpuRasterizer, target: SourceTarget, slot: u32) -> [f32; su
 #[test]
 fn swept_film_opens_with_the_remaining_brush_load_even_without_a_paper_tick() {
     let extent = [256, 256];
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(extent, "brush opening");
     let target = target(&layer);
     let style = wash();
@@ -1810,9 +1810,9 @@ fn swept_film_opens_with_the_remaining_brush_load_even_without_a_paper_tick() {
 
 #[test]
 fn consecutive_same_style_watercolor_batches_coalesce_into_one_inject_and_match_split() {
-    let mut coalesced = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let mut grouped = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let mut split = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut coalesced = pinned_renderer(Default::default()).unwrap();
+    let mut grouped = pinned_renderer(Default::default()).unwrap();
+    let mut split = pinned_renderer(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "coalesced inject");
     let target = target(&layer);
     let style = wash();
@@ -1941,7 +1941,7 @@ fn slow_cpu_frame_with_missing_gpu_sample_revokes_catchup_headroom() {
 
 #[test]
 fn due_contact_tick_runs_coarse_before_inject_while_zero_tick_keeps_same_frame_contact() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let extent = [256, 256];
     let layer = paint_document(extent, "a1 frame order");
     let target = target(&layer);
@@ -2007,7 +2007,7 @@ fn sliding_forces_are_invariant_to_packet_partitioning_and_coalesced_up_closes_t
     let mut seed = blue([200., 256.], 80.);
     seed.flow = 1.0;
     let run_partition = |chunk_size: usize| {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         let seed_batch = stroke_of(&layer, style.clone(), 1, &seed);
         held_mark(&mut r, &layer, extent, seed, seed_batch, false);
         let mut sent = 0u64;
@@ -2062,7 +2062,7 @@ fn sliding_forces_are_invariant_to_packet_partitioning_and_coalesced_up_closes_t
             "packet grouping changed coarse velocity: {a:?}, {b:?}");
     }
 
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let append = DabBatch {
         stroke_id: StrokeId(7),
         first_dab: 0,
@@ -2240,7 +2240,7 @@ fn aba_packet_collects_due_forces_for_target_before_first_exchange() {
     };
     let run_order = |interleave_b: bool| {
         let (doc, ta, tb) = make_doc();
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         let style = wash();
         let mut seed = blue([256., 256.], 64.);
         seed.flow = 1.0;
@@ -2319,7 +2319,7 @@ fn early_coarse_flow_cost_is_included_in_catch_up_budget_decision() {
     let (_, ta) = crate::test_support::add_paint(&mut artwork, "A", extent);
     let (_, tb) = crate::test_support::add_paint(&mut artwork, "B", extent);
     let doc = Document::from_artwork(artwork).unwrap();
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     if !r.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) { return; }
     let style = wash();
     let mut seed_a = blue([256., 256.], 64.);
@@ -2592,7 +2592,7 @@ fn submit_wet_at(r: &mut WgpuRasterizer, frame: FramePacket<'_>, now: web_time::
 
 #[test]
 fn per_tile_cost_model_demotes_only_at_down_and_recovers_on_smaller_wash() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let extent = [256, 256];
     let layer = paint_document(extent, "per tile ladder");
     let t1 = target(&layer);
@@ -2637,7 +2637,7 @@ fn per_tile_cost_model_demotes_only_at_down_and_recovers_on_smaller_wash() {
     submit_wet_at(&mut r, FramePacket { dabs: &[d3], dab_batches: &[s4], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(34));
     assert!(!r.wet.target(t1).unwrap().state.momentum, "idle zero-tick frames alone must never promote");
 
-    let mut small = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut small = pinned_renderer(Default::default()).unwrap();
     let layer2 = paint_document(extent, "small wash after large");
     let t2 = target(&layer2);
     small.wet.set_display_rate(60);
@@ -2652,7 +2652,7 @@ fn per_tile_cost_model_demotes_only_at_down_and_recovers_on_smaller_wash() {
     drain_gpu(&mut small, layer2.scene(), extent);
     assert!(small.wet.target(t2).unwrap().state.momentum, "1-tile wash after 100-tile 20 ms wash predicts 0.2 ms and keeps full mode");
 
-    let mut promo = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut promo = pinned_renderer(Default::default()).unwrap();
     let layer3 = paint_document(extent, "30hz promote");
     let t3 = target(&layer3);
     let b_init = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: d1.bounds(), ..batch(t3) };
@@ -2676,7 +2676,7 @@ fn per_tile_cost_model_demotes_only_at_down_and_recovers_on_smaller_wash() {
 
 #[test]
 fn cost_ladder_gpu_skips_coarse_on_momentum_off_and_zeroes_velocity_on_resume() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let extent = [256, 256];
     let layer = paint_document(extent, "cost ladder gpu");
     let target = target(&layer);
@@ -2776,7 +2776,7 @@ fn abandoned_promotion_and_retry_match_clean_submission_including_capture_and_re
     let t0 = web_time::Instant::now() + Duration::from_secs(10);
 
     let setup = |name: &str| {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         let layer = paint_document(extent, name);
         let t = target(&layer);
         let seed = blue([96., 128.], 28.);
@@ -2897,7 +2897,7 @@ fn abandoned_promotion_and_retry_match_clean_submission_including_capture_and_re
 
 #[test]
 fn down_decides_level_and_due_count_together_before_early_coarse_and_finish() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let extent = [256, 256];
     let layer = paint_document(extent, "down boundary order");
     let t = target(&layer);
@@ -2989,7 +2989,7 @@ fn interleaved_aba_down_demotion_preserves_layer_a_forces_level_and_pixels() {
     };
 
     let run_case = |interleave_b: bool| {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         let (mut doc, ta, tb) = make_doc();
         r.wet.set_display_rate(60);
 
@@ -3061,7 +3061,7 @@ fn interleaved_aba_same_tick_packet_matches_across_b_positions() {
         let (_, ta) = crate::test_support::add_paint(&mut artwork, "Layer A", extent);
         let (_, tb) = crate::test_support::add_paint(&mut artwork, "Layer B", extent);
         let doc = Document::from_artwork(artwork).unwrap();
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
 
         let seed_a = blue([72., 128.], 24.);
         let seed_b = ink([180., 128.], 24., [0.8, 0.2, 0.2, 1.]);
@@ -3191,7 +3191,7 @@ fn renderer_without_timestamp_queries_demotes_under_sustained_late_gpu_completio
 
 #[test]
 fn budgeted_scheduler_skipped_tick_contact_frame_injects_and_displays_dabs() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let extent = [256, 256];
     let layer = paint_document(extent, "budgeted skip contact");
     let target = target(&layer);
@@ -3281,7 +3281,7 @@ fn spacing_invariant_coarse_force_and_stationary_stop_deceleration() {
     let style = wash();
 
     let run_flick = |substeps: usize, include_stop: bool| {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         let mut puddle = blue([256., 256.], 220.);
         puddle.flow = 1.0;
         puddle.previous_contact[0] = 1. / 240.;
@@ -3468,7 +3468,7 @@ fn bead_dwell_gate_separates_ease_off_from_50ms_hold_and_preserves_split_and_dup
     let run_seq = |dabs: &[layer_render::Dab], splits: &[usize], empty_up: bool, discard_up: bool, dup_up: bool| {
         let layer = paint_document(extent, "bead dwell");
         let target = target(&layer);
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         let mut pos = 0usize;
         for (si, &end) in splits.iter().enumerate() {
             r.wet.timeline_mut().stop();
@@ -3555,7 +3555,7 @@ fn separate_strokes_on_one_layer_preserve_first_wash_through_dry_regardless_of_s
     let run_pair = |second_preset: DefaultBrushPreset, wet_flow: f32, dry_flow: f32, distance: f32| {
         let layer = paint_document(extent, "two independent washes");
         let target = target(&layer);
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         let first_style = wash();
         let mut second_brush = layer_core::default_brush(second_preset);
         if let Some(t) = second_brush.transport.as_mut() {
@@ -3656,7 +3656,7 @@ fn new_second_wash_paper_clock_matches_whether_b_down_is_before_or_after_a() {
         let (_, ta) = crate::test_support::add_paint(&mut artwork, "Layer A", extent);
         let (_, tb) = crate::test_support::add_paint(&mut artwork, "Layer B", extent);
         let doc = Document::from_artwork(artwork).unwrap();
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
 
     let prep_b = ink([160., 128.], 4., [0.2, 0.2, 0.2, 1.0]);
         let seed_a = [blue([96., 128.], 24.); 4];
@@ -3767,7 +3767,7 @@ fn a_wide_rigger_matches_a_full_bake_across_the_seam_before_the_first_tick() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
 
     let extent = [1024, 512];
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let doc = paint_document(extent, "rigger seam");
     let target = target(&doc);
     let mut brush = layer_core::default_brush(DefaultBrushPreset::Rigger);
@@ -3845,7 +3845,7 @@ fn small_rounds_keep_a_loaded_mark_over_a_long_stroke() {
             instance.values[seed] = EffectValue::Number(7.);
         }
         doc.set_paper_texture(Some(paper));
-        let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let renderer = pinned_renderer(doc.composition().color).unwrap();
         let (mut input, consumer) = input_queue(1024);
         let mut engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
         let mut brush = layer_core::default_brush(preset);
@@ -3927,7 +3927,7 @@ fn history_fields(r: &WgpuRasterizer, target: SourceTarget) -> HistoryFields {
 fn native_wet_history_rewinds_two_captured_stroke_boundaries_and_refuses_optionally() {
     use layer_core::{Edit, Editor};
     let extent = EXTENT;
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut doc = paint_document(extent, "wet history");
     let a = target(&doc);
     let (_, b) = crate::layer_tests::placement::append_paint(&mut doc, "independent wash", layer_core::authored::PaintSource {
@@ -4059,7 +4059,7 @@ fn native_pen_down_captures_the_flow_before_the_next_contact_and_undo_restores_i
     let doc = paint_document(EXTENT, "pen history");
     let target = target(&doc);
     let owner = crate::layer_tests::placement::occurrence_id(&doc);
-    let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let renderer = pinned_renderer(doc.composition().color).unwrap();
     let (mut input, consumer) = input_queue(128);
     let mut engine = CanvasEngine::new(renderer, doc, consumer, view(EXTENT), ViewTransform::IDENTITY).unwrap();
     engine.set_active_layer(owner).unwrap();
@@ -4158,7 +4158,7 @@ fn native_pen_down_captures_the_flow_before_the_next_contact_and_undo_restores_i
 #[test]
 fn native_wet_history_restore_with_a_first_dab_matches_a_separate_restore_and_dab() {
     let extent = [1024, 512];
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let mut doc = paint_document(extent, "restore plus contact");
     let target = target(&doc);
     let seed = blue([90., 100.], 32.);
@@ -4255,7 +4255,7 @@ fn leaned_chisels_keep_authored_twist_and_turn_continuously() {
 }
 
 fn backlogged_512_pixel_wash() -> (WgpuRasterizer, Document, RasterRevision) {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let extent = [1792, 768];
     let mut layer = paint_document(extent, "backlogged wash");
     let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
@@ -4324,7 +4324,7 @@ fn a_retired_queue_between_wash_submissions_stops_the_pending_capture() {
 #[test]
 fn ordinary_wash_frames_share_the_budget_until_their_queue_receipts_complete() {
     use crate::submission::CommandEncoder;
-    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let r = pinned_renderer(Default::default()).unwrap();
     let mut flights = super::WashFlights::default();
     let half = [CommandEncoder::WASH_GROUPS / 2, CommandEncoder::WASH_VISITS / 2, CommandEncoder::WASH_PAGES / 2];
     let mut first = CommandEncoder::new(&r.device, &Default::default());
@@ -4343,7 +4343,7 @@ fn ordinary_wash_frames_share_the_budget_until_their_queue_receipts_complete() {
 }
 #[test]
 fn a_moving_wash_certifies_the_pixels_rebaked_on_both_sides_of_a_seam() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let doc = paint_document(EXTENT, "wash crossing a page corner");
     let target = target(&doc);
     let pages = [[0, 0], [1, 0], [0, 1], [1, 1]];
@@ -4390,7 +4390,7 @@ fn a_moving_wash_certifies_the_pixels_rebaked_on_both_sides_of_a_seam() {
 #[test]
 fn coarse_pitch_selection_strip_rebake_and_tapered_seam() {
     for pitch in [super::CellPitch::Fine, super::CellPitch::Coarse] {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut r = pinned_renderer(Default::default()).unwrap();
         r.wet = super::Wet::new(pitch);
         let mut layer = paint_document(EXTENT, "selection strip");
         set_source(&mut layer, layer_core::color::source::rgba8_source(EXTENT, |x, y| {
@@ -4425,7 +4425,7 @@ fn coarse_pitch_selection_strip_rebake_and_tapered_seam() {
         }
     }
     for y in [128.0f32, 132.0] {
-        let mut rt = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut rt = pinned_renderer(Default::default()).unwrap();
         rt.wet = super::Wet::new(super::CellPitch::Coarse);
         let doc = paint_document(EXTENT, "8px tapered 32px seam");
         let style = DabStyle::for_brush(&layer_core::default_brush(DefaultBrushPreset::WatercolorDetail), StrokeTool::Brush);
@@ -4442,7 +4442,7 @@ fn coarse_pitch_selection_strip_rebake_and_tapered_seam() {
             assert!(px.iter().flatten().all(|c| c.is_finite()) && px.iter().any(|c| c[3] > 0.05));
         }
     }
-    let mut rn = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut rn = pinned_renderer(Default::default()).unwrap();
     rn.wet = super::Wet::new(super::CellPitch::Coarse);
     let doc = paint_document(EXTENT, "8px neighbour reach margin");
     let tgt = target(&doc);
@@ -4484,7 +4484,7 @@ fn coarse_pitch_selection_strip_rebake_and_tapered_seam() {
 #[test]
 fn a_quiet_repeat_armed_on_the_runtime_clock_is_due_when_that_clock_alone_reaches_it() {
     use crate::frame_demand::{classify, Demand, DemandState, Outlook};
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let runtime = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000_000));
     let clock = runtime.clone();
     r.set_runtime_clock(Arc::new(move || clock.load(std::sync::atomic::Ordering::Acquire)));
@@ -4507,7 +4507,7 @@ fn a_quiet_repeat_armed_on_the_runtime_clock_is_due_when_that_clock_alone_reache
 #[test]
 fn an_elapsed_quiet_deadline_waits_for_the_wash_drain_its_report_needs_and_the_report_after_the_drain_rearms_it() {
     use crate::frame_demand::{classify, Deadline, Demand, DemandState, Input, Outlook};
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut r = pinned_renderer(Default::default()).unwrap();
     let origin = web_time::Instant::now();
     let runtime = move || 1_000_000_000_000 + origin.elapsed().as_nanos() as u64;
     r.set_runtime_clock(Arc::new(runtime));
@@ -4542,4 +4542,28 @@ fn an_elapsed_quiet_deadline_waits_for_the_wash_drain_its_report_needs_and_the_r
     }
     assert!(r.outlook(stamp()).quiet.is_none_or(|quiet| quiet.at > stamp().ns), "a consumed quiet deadline is re-armed in the future");
     assert!(!matches!(worker(quiet(&r)), Demand::Runnable), "and no longer runs the worker");
+}
+
+#[test]
+fn wash_chunks_hold_one_display_period_of_gpu_work_on_a_slow_queue_and_grow_back_on_a_fast_one() {
+    let period = 16_666_667u64;
+    let most = [crate::submission::CommandEncoder::WASH_GROUPS, crate::submission::CommandEncoder::WASH_VISITS];
+    for picos_per_visit in [5u64, 2_000, 2_000_000] {
+        let mut budget = super::WashBudget::new(Arc::new(|| 0));
+        let cost = |visits: u32| u64::from(visits) * picos_per_visit / 1000;
+        let small = most[1] / 10;
+        budget.observe(cost(small), f64::from(small) / f64::from(most[1]), false, period);
+        for chunk in 0..64 {
+            let visits = budget.limit()[1];
+            assert!(cost(visits) <= period, "{picos_per_visit} ps per visit: chunk {chunk} queues {} ns of GPU work ahead of the next frame", cost(visits));
+            budget.observe(cost(visits), f64::from(visits) / f64::from(most[1]), true, period);
+        }
+        if picos_per_visit == 5 { assert_eq!(budget.limit(), most, "a fast queue keeps the full wash load"); }
+    }
+}
+
+fn pinned_renderer(color: layer_core::color::DocumentColor) -> Result<WgpuRasterizer, crate::GpuRasterError> {
+    let mut renderer = WgpuRasterizer::new_native_headless(color)?;
+    renderer.set_gpu_clock(Arc::new(|| 0));
+    Ok(renderer)
 }

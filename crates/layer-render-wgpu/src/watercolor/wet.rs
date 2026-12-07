@@ -1199,6 +1199,7 @@ impl Wet {
     pub(crate) fn writes(&self) -> u64 { self.writes }
     pub(crate) fn frames(&self) -> u64 { self.frames }
     pub(crate) fn budget(&self) -> usize { self.budget }
+    pub(crate) fn period_ns(&self) -> u64 { period_ns(self.display_hz) }
     #[cfg(test)]
     pub(crate) fn display_rate(&self) -> u32 { self.display_hz }
     #[cfg(test)]

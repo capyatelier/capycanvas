@@ -1114,6 +1114,7 @@ pub struct WgpuRasterizer {
     background_refinement: bool,
     wash_work: Option<watercolor::WashWork>,
     wash_flights: watercolor::WashFlights,
+    wash_budget: watercolor::WashBudget,
     moving_pixels: Option<(SourceTarget, layer_core::Selection)>,
     moving_layer: Option<OccurrenceHandle>,
     #[cfg(test)]
@@ -1559,6 +1560,7 @@ impl WgpuRasterizer {
             background_refinement: false,
             wash_work: None,
             wash_flights: Default::default(),
+            wash_budget: watercolor::WashBudget::new(Arc::new(process_ns)),
             moving_pixels: None,
             moving_layer: None,
             #[cfg(test)]
@@ -3507,6 +3509,7 @@ impl WgpuRasterizer {
         Ok(&mut self.moving_decode.as_mut().unwrap().1)
     }
     pub fn set_runtime_clock(&mut self, runtime: Arc<dyn Fn() -> u64 + Send + Sync>) { self.runtime = runtime; }
+    pub fn set_gpu_clock(&mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) { self.wash_budget.set_clock(clock); }
     pub(crate) fn now_ns(&self) -> u64 { (self.runtime)() }
     pub fn set_preparation_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.compilation.set_wake(wake.clone());
@@ -3814,6 +3817,7 @@ impl CanvasRenderer for WgpuRasterizer {
         let previous_device:&wgpu::Device=&previous.device;
         if current_device!=previous_device || previous.device_lost {return;}
         self.wash_flights.adopt(&mut previous.wash_flights);
+        self.wash_budget.adopt(&previous.wash_budget);
         if !previous.background_refinement && !previous.background_ready.load(std::sync::atomic::Ordering::Acquire) {
             self.background_ready = previous.background_ready.clone();
             self.background_refinement = false;
@@ -4853,6 +4857,8 @@ impl WgpuRasterizer {
                 label: Some("layer incremental sparse frame"),
             },
         );
+        self.wash_budget.settle(self.wet.period_ns());
+        encoder.limit_wash(self.wash_budget.limit());
         self.source_tiles.get_mut().flush_retired(&mut encoder);
         let timed = self.telemetry.begin(&self.device, &self.queue, encoder.diagnostics(), self.metrics.submissions + 1);
         let moving_images_changed = self.prepare_moving_images(packet, &mut encoder, &mut work)?;
@@ -5284,7 +5290,10 @@ impl WgpuRasterizer {
             return self.advance_wash_work();
         }
 
-        if let Some(load) = encoder.ordinary_wash() { self.wash_flights.issued(encoder.submission(), load); }
+        if let Some(load) = encoder.ordinary_wash() {
+            self.wash_flights.issued(encoder.submission(), load);
+            self.wash_budget.time(&encoder, Some([load[0], load[1]]));
+        }
         let stamp_merging = self.stamp.merge_pending();
         if self.settling.is_some()
             && !stamp_merging

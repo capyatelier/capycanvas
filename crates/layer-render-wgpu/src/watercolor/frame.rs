@@ -62,6 +62,54 @@ impl WashFlights {
     }
 }
 
+pub(crate) struct WashBudget {
+    share: f64,
+    flights: std::collections::VecDeque<(u64, Arc<std::sync::OnceLock<u64>>, f64, bool)>,
+    last_done: Option<u64>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl WashBudget {
+    pub(crate) fn new(clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        Self { share: 1., flights: Default::default(), last_done: None, clock }
+    }
+    pub(crate) fn set_clock(&mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) { self.clock = clock; }
+}
+
+impl WashBudget {
+    const MOST: [u32; 2] = [CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS];
+    const LEAST: f64 = 1. / 1024.;
+
+    pub(crate) fn limit(&self) -> [u32; 2] { Self::MOST.map(|most| ((f64::from(most) * self.share) as u32).max(1)) }
+
+    fn share_of(load: [u32; 2]) -> f64 {
+        (f64::from(load[0]) / f64::from(Self::MOST[0])).max(f64::from(load[1]) / f64::from(Self::MOST[1]))
+    }
+
+    pub(crate) fn time(&mut self, encoder: &CommandEncoder, load: Option<[u32; 2]>) {
+        let done = Arc::new(std::sync::OnceLock::new());
+        let (stamp, clock) = (done.clone(), self.clock.clone());
+        encoder.on_submitted_work_done(move || { let _ = stamp.set(clock()); });
+        self.flights.push_back(((self.clock)(), done, Self::share_of(load.unwrap_or_else(|| self.limit())), load.is_none()));
+    }
+
+    pub(crate) fn settle(&mut self, period_ns: u64) {
+        while let Some(&done) = self.flights.front().and_then(|(_, done, ..)| done.get()) {
+            let (submitted, _, share, full) = self.flights.pop_front().unwrap();
+            let began = self.last_done.map_or(submitted, |last| last.max(submitted));
+            self.last_done = Some(done);
+            self.observe(done.saturating_sub(began), share, full, period_ns);
+        }
+    }
+
+    pub(crate) fn observe(&mut self, gpu_ns: u64, share: f64, full: bool, period_ns: u64) {
+        if gpu_ns > period_ns { self.share = self.share.min(share * period_ns as f64 / gpu_ns as f64).max(Self::LEAST); }
+        else if full && gpu_ns * 2 < period_ns { self.share = (self.share * 2.).min(1.); }
+    }
+
+    pub(crate) fn adopt(&mut self, previous: &Self) { (self.share, self.clock) = (previous.share, previous.clock.clone()); }
+}
+
 pub(crate) struct WashWork {
     encoder: CommandEncoder,
     begun: web_time::Instant,
@@ -103,10 +151,12 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn advance_wash_work(&mut self) -> Result<(), GpuRasterError> {
+        self.wash_budget.settle(self.wet.period_ns());
         if !self.wash_drain_ready() { return Ok(()); }
         let Some(mut work) = self.wash_work.take() else { return Ok(()) };
         if work.encoder.needs_wash_drain() && let Some(prefix) = work.encoder.take_prefix(&self.device) {
             self.hold_background(false, &prefix);
+            self.wash_budget.time(&prefix, None);
             self.last_submission = Some(prefix.submit(&self.queue)
                 .ok_or_else(|| self.retired_wash())?);
             self.wash_work = Some(work);
@@ -116,6 +166,7 @@ impl WgpuRasterizer {
                 [CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS, CommandEncoder::WASH_PAGES]
             };
             self.wash_flights.issued(work.encoder.submission(), load);
+            self.wash_budget.time(&work.encoder, Some([load[0], load[1]]));
             self.last_submission = Some(self.submit_observed(work.encoder, work.begun, work.timed).map_err(|_| self.retired_wash())?);
             self.drawn = work.drawn;
             self.accept_wet();

@@ -108,6 +108,7 @@ pub(crate) struct CommandEncoder {
     pub(crate) wash_dabs: u32,
     wash_chunks: usize,
     previous_wash: [u32; 3],
+    wash_limit: [u32; 2],
     resource_work: bool,
     completions: std::cell::RefCell<Vec<Box<dyn FnOnce()+Send>>>,
     latest: std::sync::Arc<std::sync::Mutex<LatestSubmission>>,
@@ -143,6 +144,7 @@ impl CommandEncoder {
             wash_dabs: 0,
             wash_chunks: 0,
             previous_wash: [0; 3],
+            wash_limit: [Self::WASH_GROUPS, Self::WASH_VISITS],
             resource_work: false,
             completions: Default::default(),
             latest: device.latest_submission.clone(),
@@ -197,7 +199,9 @@ impl CommandEncoder {
         let groups = dimensions.into_iter().product::<u32>();
         let visits = groups * visits_per_group.max(1);
         assert!(groups <= Self::WASH_GROUPS && visits <= Self::WASH_VISITS);
-        if self.wash_groups + groups > Self::WASH_GROUPS || self.wash_visits + visits > Self::WASH_VISITS
+        let [group_limit, visit_limit] = self.wash_limit;
+        if self.wash_groups != 0 && (self.wash_groups + groups > group_limit || self.wash_visits + visits > visit_limit)
+            || self.wash_groups + groups > Self::WASH_GROUPS || self.wash_visits + visits > Self::WASH_VISITS
             || bake && self.wash_pages == Self::WASH_PAGES {
             self.rotate();
         }
@@ -212,6 +216,9 @@ impl CommandEncoder {
         wash_observer::dispatch(self.current(), groups, visits, bake);
         self.compute.as_mut().unwrap()
     }
+
+    pub(crate) fn limit_wash(&mut self, limit: [u32; 2]) { self.wash_limit = limit; }
+    pub(crate) fn wash_limit(&self) -> [u32; 2] { self.wash_limit }
 
     pub(crate) fn ordinary_wash(&self) -> Option<[u32; 3]> {
         (self.wash_chunks == 1).then_some(if self.wash_groups == 0 { self.previous_wash }

@@ -13,7 +13,7 @@ mod frame_tests;
 mod tests;
 
 pub(crate) use coarse::CoarseForce;
-pub(crate) use frame::{Legacy, WashFlights, WashWork};
+pub(crate) use frame::{Legacy, WashBudget, WashFlights, WashWork};
 pub(crate) use timeline::{Tick, Timeline};
 pub(crate) use wet::{simulated, simulates, Lease, Op, Plan, Timing, Wet};
 
