@@ -1,8 +1,9 @@
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdtemp, realpath, rm} from 'node:fs/promises';
+import {mkdir, mkdtemp, realpath, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {chromeEnvironment, startPrivateDisplay} from './private-display.mjs';
 
 function client(send, {timeout = 30000, onEvent = () => {}} = {}) {
   const pending = new Map(), waiters = new Set(), errors = [];
@@ -182,10 +183,25 @@ export async function connectBrowser(endpoint, options) {
 }
 
 export async function launchChrome(args, {executable = process.env.CHROME || 'google-chrome', profile: kept, ...options} = {}) {
-  const profile = kept ?? await mkdtemp(join(await realpath(tmpdir()), 'capy-chrome-'));
-  const chrome = spawn(executable, ['--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run',
-    '--no-default-browser-check', '--password-store=basic', ...args, 'about:blank'],
-    {stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe']});
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'capy-chrome-'));
+  const profile = kept ?? join(directory, 'profile');
+  const headless = args.some(arg => arg.startsWith('--headless'));
+  let environment, closeDisplay, chrome;
+  try {
+    if (process.platform === 'linux') {
+      if (headless) environment = chromeEnvironment({directory});
+      else ({environment, close: closeDisplay} = await startPrivateDisplay(directory));
+      await mkdir(environment.HOME, {recursive: true});
+    }
+    chrome = spawn(executable, ['--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run',
+      '--no-default-browser-check', '--password-store=basic', '--disable-crash-reporter',
+      ...(closeDisplay ? ['--ozone-platform=wayland'] : []), ...args, 'about:blank'],
+      {stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: environment});
+  } catch (error) {
+    await closeDisplay?.();
+    await rm(directory, {recursive: true, force: true});
+    throw error;
+  }
   const cdp = client(message => chrome.stdio[3].write(JSON.stringify(message) + '\0'), options);
   let stderr = '', buffer = '';
   cdp.detail = () => stderr && `: ${stderr.slice(-2000)}`;
@@ -205,8 +221,8 @@ export async function launchChrome(args, {executable = process.env.CHROME || 'go
       await exited;
     }
     for (const stream of chrome.stdio) stream?.destroy();
-    if (!kept && await realpath(profile).catch(() => null) === profile)
-      await rm(profile, {recursive: true, force: true, maxRetries: 8, retryDelay: 250});
+    await closeDisplay?.();
+    await rm(directory, {recursive: true, force: true, maxRetries: 8, retryDelay: 250});
   };
   return cdp;
 }

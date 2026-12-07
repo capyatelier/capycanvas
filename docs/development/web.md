@@ -96,7 +96,7 @@ node apps/layer-web-gpu/restart-store.test.mjs
 node apps/layer-web-gpu/store-worker.test.mjs
 ```
 
-The smokes above need hardware WebGPU in headed Chromium. `python3
+The smokes above need hardware WebGPU in headed Chromium; `tools/cdp.mjs` runs it on its own headless Mutter on a `tools/gpu-pick` GPU, with a scratch home, and refuses the session's display. `python3
 tools/compat/run.py web` checks the released workspace stores through the app's
 Wasm module without a GPU.
 
