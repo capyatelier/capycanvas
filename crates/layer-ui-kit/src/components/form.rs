@@ -897,7 +897,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         if let Some(icon) = entry.icon {
                             let size = m.f.icon_tile[1];
                             let r = Rect::new(cell.x + (cell.width - size) * 0.5, cell.y + (cell.height - size) * 0.5, size, size);
-                            let ink = if !entry.enabled { m.muted } else if entry.selected { m.ink } else { m.ink.with_alpha(m.ink.0[3] * m.f.choice_icon_alpha) };
+                            let ink = if entry.enabled { m.ink } else { m.muted };
                             ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
                         }
                     }

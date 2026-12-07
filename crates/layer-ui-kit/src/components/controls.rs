@@ -720,7 +720,8 @@ pub fn paint_choice_grid_cell<T, O>(
     if !icon.is_empty() {
         let isz = m.icon.md.min(rect.width - 4.0).min(rect.height - 4.0).max(10.0);
         let ir = centered_square(rect, isz);
-        ctx.declare(ir).icon(icon, fg, None).finish();
+        let ink = if state.contains(Interaction::SELECTED) { fg } else { fg.with_alpha(fg.0[3] * m.form.choice_icon_alpha) };
+        ctx.declare(ir).icon(icon, ink, None).finish();
         (Some(ir), None)
     } else {
         let lh = m.typography.caption.line_height;
@@ -1735,6 +1736,14 @@ mod tests {
             _ => None,
         });
         assert_eq!(row_bg, Some(0.0));
+    }
+
+    #[test]
+    fn choice_grid_icons_dim_until_selected() {
+        let theme = CapyTheme::light_default();
+        let tint = |state| capture([60., 60.], |ctx| { paint_choice_grid_cell(ctx, &theme, Rect::new(0., 0., 26., 26.), "brush", "", state); })
+            .1.iter().find_map(|cmd| match cmd { DrawCmd::Icon { tint, .. } => Some(tint[3]), _ => None }).expect("grid icon");
+        assert_eq!((tint(Interaction::NONE), tint(Interaction::SELECTED)), (theme.palette.text.0[3] * theme.metrics.form.choice_icon_alpha, theme.palette.text.0[3]));
     }
 
     #[test]
