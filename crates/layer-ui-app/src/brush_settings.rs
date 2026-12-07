@@ -39,7 +39,6 @@ pub(crate) struct BrushSettingsHost {
     dynamics_anchor: Rect,
     dragging: bool,
     curve_points: usize,
-    label_taps: ctk::DoubleClickTracker<FormPart<DialogItem>>,
 }
 
 fn brush(action: BrushSettingsAction) -> UiAction { UiAction::BrushSettings { action } }
@@ -432,6 +431,10 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
         FormEvent::Escape(Some((DialogItem::Brush(BrushItem::Search), query))) if !query.is_empty() =>
             action(Some(brush(BrushSettingsAction::Search { query: String::new() }))),
         FormEvent::Escape(_) => action(Some(brush(BrushSettingsAction::Close))),
+        FormEvent::Reset(DialogItem::Brush(brush_item)) => match snap.as_deref().and_then(|snap| activate(snap, view, part(brush_item, FormTarget::Reset))) {
+            Some(Activation::Action(reset)) => action(Some(reset)),
+            _ => Update::consumed(),
+        },
         FormEvent::Press(node) => click(ctx, node).unwrap_or_else(Update::consumed),
         FormEvent::Contact { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } | FormEvent::Key { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } => {
             let Some(input) = pen_input(view, pen) else { return Update::consumed() };
@@ -518,14 +521,6 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     let mut update = form_update(ctx, field);
     if update.consumed || ev.phase != PointerPhase::Down { return update; }
     update.merge(match (pressed, hit) {
-        (Some(part), Some(hit)) if part.target == FormTarget::Label => {
-            let policy = ctx.state().window_chrome.chrome().double_click.for_source(ev.source);
-            if ctx.state_mut().brush_settings.label_taps.record_with(part, ev.pos, ev.now_ns, policy) {
-                part_update(ctx, FormPart { target: FormTarget::Reset, ..part }, hit)
-            } else {
-                Update::consumed()
-            }
-        }
         (Some(part), Some(hit)) if part.target != FormTarget::Field => part_update(ctx, part, hit),
         _ => Update::consumed(),
     });

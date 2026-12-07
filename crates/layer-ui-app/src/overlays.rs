@@ -207,6 +207,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
     let action = |action: Option<UiAction>| action.map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action)));
     update.flat_map(|event| match (event, &dialog) {
         (FormEvent::Press(node), _) => overlay_click(ctx, node).unwrap_or_else(Update::consumed),
+        (FormEvent::Reset(_), _) => Update::consumed(),
         (FormEvent::Escape(_), None) => overlay_click(ctx, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID).unwrap_or_else(Update::consumed),
         (_, None) => Update::consumed(),
         (FormEvent::Text(item, event), Some(dialog)) => action(dialog.commit(item, &event, &state.dialogs)),
@@ -307,23 +308,26 @@ fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) 
     }
 }
 
+fn overlay_hit(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<LocalHit> {
+    ctx.hits().iter().map(|(_, hit)| *hit).find(|hit| ctx.parts().with_overlay(*hit, |part| part.node() == Some(node)) == Some(true))
+}
+
 pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Update<AppIntent>> {
     let state = ctx.state();
-    ctx.hits().iter().find_map(|(_, hit)| ctx.parts().with_overlay(*hit, |part| (part.node() == Some(node)).then(|| {
-        match part {
-            OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas
-                | OverlayPart::WorkspaceStatusAction { .. } =>
-                canvas_part_intent(state, ctx.hits(), part, *hit).map_or_else(Update::consumed, Update::intent),
-            _ => popup_part_update(ctx, part, *hit),
-        }
-    })).flatten())
+    let hit = overlay_hit(ctx, node)?;
+    ctx.parts().with_overlay(hit, |part| match part {
+        OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas
+            | OverlayPart::WorkspaceStatusAction { .. } =>
+            canvas_part_intent(state, ctx.hits(), part, hit).map_or_else(Update::consumed, Update::intent),
+        _ => popup_part_update(ctx, part, hit),
+    })
 }
 
 fn modal_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Option<Update<AppIntent>> {
     if ctx.state().snapshot.as_deref().is_some_and(key_capture) { return Some(Update::ignored()); }
     let focused = ctx.focused();
     ctx.state().snapshot.as_deref().is_some_and(modal_open).then(|| {
-        if ctk::text_edit::context_menu_key(key) && let Some(update) = focused.and_then(|node| ctx.show_context_node(node)) { return update; }
+        if ctk::text_edit::context_menu_key(key) && let Some((node, hit)) = focused.and_then(|node| Some((node, overlay_hit(ctx, node)?))) && let Some(update) = ctx.show_context_hit(hit, node) { return update; }
         let surface = focused.and_then(|node| ctx.hits().iter().find_map(|(_, hit)| ctx.parts().with_overlay(*hit, |part| match part {
             OverlayPart::Form(form) if form.target == FormTarget::Surface && part.node() == Some(node) => Some(form.item),
             _ => None,

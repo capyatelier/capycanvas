@@ -372,14 +372,6 @@ impl<'a> CapyEventCtx<'a> {
         self.activate_panel_part(hit.mount, &part, rect)
     }
 
-    pub(crate) fn show_context_node(&mut self, node: NodeId) -> Option<ctk::Update<AppIntent>> {
-        let hit = self.hits().iter().map(|(_, hit)| *hit).find(|hit| {
-            self.parts().with_overlay(*hit, |part| part.node() == Some(node)) == Some(true)
-                || matches!(self.parts().workspace(*hit), Some(crate::workspace::WorkspacePart::PanelTab { group, panel, .. }) if crate::a11y::panel_tab_node_id(group, panel) == node)
-        })?;
-        self.show_context_hit(hit, node)
-    }
-
     pub(crate) fn show_context_hit(&mut self, hit: LocalHit, opener: NodeId) -> Option<ctk::Update<AppIntent>> {
         let anchor = self.layout.hits.visible_rect(self.scroll_offsets, |h| *h == hit)?;
         if let Some((_, part)) = self.parts().panel(hit) {
@@ -1048,15 +1040,6 @@ impl WorkspaceHost {
             let hit = LocalHit::probe(entry.mount, entry.part_key);
             let update = if context_menu { ctx.show_context_hit(hit, entry.node) } else { ctx.activate_panel_hit(hit) };
             if let Some(update) = update {
-                let mut win = WindowOutcome::default();
-                self.state.apply_update(&mut self.components, update, &mut win);
-                return self.finish_outcome(win, now_ns);
-            }
-        }
-        if context_menu && let Some(node) = self.components.focused_node() {
-            let layout = self.presented_input_layout();
-            let mut ctx = CapyEventCtx::with_layout(&mut self.state, layout, &self.scroll_offsets, Some(node), now_ns);
-            if let Some(update) = ctx.show_context_node(node) {
                 let mut win = WindowOutcome::default();
                 self.state.apply_update(&mut self.components, update, &mut win);
                 return self.finish_outcome(win, now_ns);

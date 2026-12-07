@@ -1884,6 +1884,7 @@ pub enum FormEvent<I> {
     Press(NodeId),
     Reorder { item: I, from: usize, to: usize },
     Contact { item: I, phase: PointerPhase, point: [f32; 2], start: [f32; 2], rect: Rect, secondary: bool, double: bool },
+    Reset(I),
     Scrub { item: I, phase: PointerPhase, pixels: f32, modifiers: KeyModifiers },
     Step { item: I, steps: f32, modifiers: KeyModifiers },
     Key { item: I, key: KeyPress },
@@ -2075,6 +2076,9 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             let secondary = matches!(event.source, PointerSource::Mouse { button: MouseButton::Secondary });
             let double = !secondary && self.clicks.record(part.item, event.pos, event.now_ns);
             return Update::intent(contact((part.item, rect, event.pos), secondary, double)).with_capture();
+        }
+        if let Some((part, _)) = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && part.target == FormTarget::Label) {
+            return if self.clicks.record(part.item, event.pos, event.now_ns) { Update::intent(FormEvent::Reset(part.item)) } else { Update::consumed() };
         }
         if let Some(update) = self.scrub(pressed, event, focused) { return update; }
         if let Some(held) = self.contact {
