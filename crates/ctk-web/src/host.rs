@@ -1,6 +1,6 @@
 use crate::clock::{WebClock, now_ns};
 use ctk_loop::{
-    AsyncJob, ExitNotice, FrameKind, FramePeriod, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock,
+    AsyncJob, Delivery, ExitNotice, FrameKind, FramePeriod, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock,
     ShellJoin, Trigger, WorkerLane,
 };
 use std::cell::{Cell, RefCell};
@@ -135,9 +135,9 @@ fn run_jobs() {
     }
 }
 
-fn finish_turn(posted: bool) {
+fn finish_turn(before: Delivery) {
     let pending = SCHEDULER.with(FrameScheduler::has_pending) || JOBS.with(|jobs| !jobs.borrow().is_empty());
-    run(DRIVER.with(|driver| driver.requests.borrow_mut().end_turn(posted, pending)));
+    run(DRIVER.with(|driver| driver.requests.borrow_mut().end_turn(before, pending)));
 }
 
 fn run(trigger: Option<Trigger>) {
@@ -245,28 +245,28 @@ fn driver_frame_reset() {
 }
 
 fn deliver() {
-    if handle_turn(None, false) {
+    if handle_turn(None, Delivery::Idle) {
         request_frame();
     }
 }
 
 fn wake_due() {
-    let (posted, due_by_ns) = DRIVER.with(|driver| {
+    let (before, due_by_ns) = DRIVER.with(|driver| {
         driver.timer.set(None);
         let mut requests = driver.requests.borrow_mut();
         requests.timer_fired();
         (requests.begin_turn(), requests.due_by(now_ns(), driver.period.borrow().period_ns()))
     });
-    handle_turn(Some(due_by_ns), posted);
+    handle_turn(Some(due_by_ns), before);
     request_frame();
 }
 
-fn handle_turn(due_by_ns: Option<u64>, posted: bool) -> bool {
+fn handle_turn(due_by_ns: Option<u64>, before: Delivery) -> bool {
     before_turn();
     let changed = SCHEDULER.with(|scheduler| due_by_ns.map_or_else(|| scheduler.deliver(), |due_by_ns| scheduler.handle_due(due_by_ns)));
     after_turn();
     run_jobs();
-    finish_turn(posted);
+    finish_turn(before);
     changed
 }
 
@@ -277,14 +277,17 @@ fn frame(time_ns: u64) {
         let period_ns = driver.period.borrow_mut().observe(time_ns);
         (period_ns, driver.requests.borrow().due_by(time_ns, period_ns).max(now_ns()))
     });
-    let posted = DRIVER.with(|driver| driver.requests.borrow_mut().begin_turn());
+    let before = DRIVER.with(|driver| driver.requests.borrow_mut().begin_turn());
     before_turn();
     if let Some(hook) = DRIVER.with(|driver| driver.before_frame.borrow().clone()) {
         hook();
     }
     let next = SCHEDULER.with(|scheduler| scheduler.frame(due_by_ns));
     after_turn();
-    finish_turn(posted);
+    if before == Delivery::Owed {
+        run_jobs();
+    }
+    finish_turn(before);
     schedule(next, due_by_ns, period_ns);
 }
 

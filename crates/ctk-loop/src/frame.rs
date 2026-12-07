@@ -85,35 +85,50 @@ pub enum Trigger {
     CancelTimer,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Delivery {
+    #[default]
+    Idle,
+    Posted,
+    Owed,
+}
+
 pub struct FrameRequests {
     visible: bool,
     pending: Option<FrameKind>,
-    delivering: bool,
+    delivery: Delivery,
     timer: Option<u64>,
 }
 
 impl Default for FrameRequests {
     fn default() -> Self {
-        Self { visible: true, pending: None, delivering: false, timer: None }
+        Self { visible: true, pending: None, delivery: Delivery::Idle, timer: None }
     }
 }
 
 impl FrameRequests {
     pub fn wake(&mut self) -> Option<Trigger> {
-        (!std::mem::replace(&mut self.delivering, true)).then_some(Trigger::Post)
+        match self.delivery {
+            Delivery::Idle => {
+                self.delivery = Delivery::Posted;
+                Some(Trigger::Post)
+            }
+            Delivery::Posted => None,
+            Delivery::Owed => self.request().map(Trigger::Frame),
+        }
     }
 
-    pub fn begin_turn(&mut self) -> bool {
-        std::mem::replace(&mut self.delivering, true)
+    pub fn begin_turn(&mut self) -> Delivery {
+        std::mem::replace(&mut self.delivery, Delivery::Posted)
     }
 
-    pub fn end_turn(&mut self, posted: bool, pending: bool) -> Option<Trigger> {
-        self.delivering = posted;
+    pub fn end_turn(&mut self, before: Delivery, pending: bool) -> Option<Trigger> {
+        self.delivery = if before == Delivery::Posted { Delivery::Posted } else { Delivery::Idle };
         if pending { self.wake() } else { None }
     }
 
     pub fn post_failed(&mut self) -> Option<Trigger> {
-        self.delivering = false;
+        self.delivery = Delivery::Owed;
         self.request().map(Trigger::Frame)
     }
 
@@ -717,8 +732,8 @@ mod tests {
         assert_eq!(requests.wake(), Some(Trigger::Post));
         assert_eq!(requests.wake(), None, "a second wake joins the posted delivery");
         assert_eq!(requests.wake(), None, "a wake from inside the delivery callback joins it too");
-        assert_eq!(requests.end_turn(false, true), Some(Trigger::Post), "work left after the callback posts exactly one delivery");
-        assert_eq!(requests.end_turn(false, false), None, "an idle callback posts nothing");
+        assert_eq!(requests.end_turn(Delivery::Idle, true), Some(Trigger::Post), "work left after the callback posts exactly one delivery");
+        assert_eq!(requests.end_turn(Delivery::Idle, false), None, "an idle callback posts nothing");
         let posted = requests.begin_turn();
         assert_eq!(requests.wake(), None, "a frame callback holds its own wakes");
         assert_eq!(requests.end_turn(posted, true), Some(Trigger::Post), "and posts once when it ends with work");
@@ -730,14 +745,39 @@ mod tests {
     fn t2_a_failed_post_or_frame_registration_falls_back_to_a_trigger_that_still_runs_the_turn() {
         let mut requests = FrameRequests::default();
         assert_eq!(requests.wake(), Some(Trigger::Post));
-        assert_eq!(requests.post_failed(), Some(Trigger::Frame(FrameKind::Animation)), "a lost post asks for a frame, which runs the handles");
-        assert_eq!(requests.wake(), Some(Trigger::Post), "and the next wake can post again");
+        assert_eq!(requests.post_failed(), Some(Trigger::Frame(FrameKind::Animation)), "a lost post owes its delivery to a frame");
+        assert_eq!(requests.wake(), None, "a wake while the delivery is owed joins that frame");
         assert_eq!(requests.frame_failed(FrameKind::Animation), Some(Trigger::Frame(FrameKind::Task)), "a refused animation frame becomes a task");
         assert_eq!(requests.frame_failed(FrameKind::Task), None);
-        assert_eq!(requests.request(), Some(FrameKind::Animation), "a frame refused twice leaves the next request free");
+        assert_eq!(requests.wake(), Some(Trigger::Frame(FrameKind::Animation)), "a frame refused twice leaves the owed delivery to the next wake's frame");
         requests.settle();
+        let before = requests.begin_turn();
+        assert_eq!(before, Delivery::Owed, "that frame owes the delivery");
+        assert_eq!(requests.end_turn(before, false), None);
+        assert_eq!(requests.wake(), Some(Trigger::Post), "and once it delivers, the next wake posts again");
         assert_eq!(requests.arm(Some(10_000), 1_000, 100), vec![Trigger::Timer(9_900)]);
         assert_eq!(requests.timer_failed(), Some(Trigger::Frame(FrameKind::Animation)), "a refused timer runs the turn in a frame instead");
+    }
+
+    #[test]
+    fn t2_a_job_whose_posts_all_fail_runs_in_the_fallback_frame_and_the_frames_stop() {
+        let mut requests = FrameRequests::default();
+        let mut jobs = 1;
+        let mut trigger = requests.wake();
+        for _ in 0..64 {
+            trigger = match trigger {
+                Some(Trigger::Post) => requests.post_failed(),
+                Some(Trigger::Frame(_)) => {
+                    requests.settle();
+                    let before = requests.begin_turn();
+                    if before == Delivery::Owed { jobs = 0; }
+                    requests.end_turn(before, jobs > 0)
+                }
+                None => break,
+                Some(other) => panic!("no timer is armed, so {other:?} is not expected"),
+            };
+        }
+        assert_eq!((jobs, trigger), (0, None), "the frame a failed post falls back to runs the job, and no further frame follows");
     }
 
     #[test]
