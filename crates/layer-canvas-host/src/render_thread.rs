@@ -3157,6 +3157,9 @@ impl Worker {
                 Command::Park(reply) => { park = Some(reply); break; },
             }
         }
+        let undrawn = pending_frames.len() + std::iter::from_fn(|| receiver.try_recv().ok()).chain(deferred)
+            .filter(|command| matches!(command, Command::Frame(..))).count();
+        self.wake.canvas_frames_submitted(undrawn);
         report.final_context.complete(Ok(self.renderer.evaluation_context()));
         if let Some(reply) = park {
             if let Some(transition) = self.transition.take() {

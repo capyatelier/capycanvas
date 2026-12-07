@@ -2529,6 +2529,42 @@ fn every_queued_canvas_frame_is_reported_submitted_once_the_worker_has_drawn_it(
 }
 
 #[test]
+fn a_stopped_worker_reports_its_undrawn_frames_so_the_ui_stops_yielding_to_them() {
+    struct Recorded(Arc<std::sync::Mutex<Vec<isize>>>);
+    impl WakeHost for Recorded {
+        fn wake_canvas(&self) {}
+        fn chrome_ready(&self, _: u64) {}
+        fn brush_stamp(&self, _: u64) {}
+        fn request_parent_commit(&self) {}
+        fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+        fn canvas_frame_queued(&self) { self.0.lock().unwrap().push(1); }
+        fn canvas_frames_submitted(&self, frames: usize) { self.0.lock().unwrap().push(-(frames as isize)); }
+    }
+    let document = layer_core::Document::new(layer_core::authored::PortableId::random(), 64, 64,
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+    let platform = CanvasPlatform::test();
+    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
+        platform, QuietParent(mpsc::channel().0, Arc::default(), Arc::default(), true, Arc::default()), None, Arc::new(Recorded(reports.clone())),
+        document.composition().color, layer_ui::Localizer::shared(layer_ui::UiLanguage::English), None).unwrap();
+    worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+    let view = ViewState { width_px: 64, height_px: 64, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    worker.submit(FramePacket {
+        time_seconds: 0., view, document_extent: [64, 64], scene: document.scene(), inspect_mask: None, selection_overlays: None,
+        dabs: &[], dab_batches: &[], restore_rasters: &[], stamp_publication: None, reset_layers: true, commit_rasters: true,
+        composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    drop(worker.stop());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while reports.lock().unwrap().iter().all(|&report| report > 0) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reports = reports.lock().unwrap().clone();
+    assert_eq!(reports.iter().filter(|&&report| report == 1).count(), 1, "the frame reached the worker's queue: {reports:?}");
+    assert_eq!(reports.iter().sum::<isize>(), 0, "a frame the stopped worker never drew no longer counts as due: {reports:?}");
+}
+
+#[test]
 fn diagnostics_publish_timings_while_a_held_present_keeps_the_next_frame_queued() {
     let mut harness = QuietWorker::start([256, 256], false);
     harness.worker.set_telemetry_enabled(true);
