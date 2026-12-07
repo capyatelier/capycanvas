@@ -41,7 +41,7 @@ fn option_width(option: &FormOption<'_>, labeled: f32, icon: f32, theme: &CapyTh
     match option.face { OptionFace::Label => labeled, OptionFace::Icon(_) => icon, OptionFace::IconLabel(_) => labeled + theme.metrics.icon.md + 4.0 }
 }
 
-pub struct FormAction<'a> { pub label: &'a str, pub icon: &'static str, pub text: bool, pub enabled: bool }
+pub struct FormAction<'a> { pub label: &'a str, pub icon: &'static str, pub text: bool, pub flat: bool, pub enabled: bool }
 
 pub enum FormControl<'a, I> {
     Switch(bool),
@@ -1252,7 +1252,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let cell = Rect::new(control.x + index as f32 * (width + m.gap), control.y, width, control.height);
                     let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && action.enabled, MountedFocus::Button,
                         |r| labeled_node(Role::Button, "", action.label, Some(r)));
-                    let button = Button::new(CapyButton::Standard, cell).icon(action.icon).state(state);
+                    let button = Button::new(if action.flat { CapyButton::Ghost } else { CapyButton::Standard }, cell).icon(action.icon).state(state);
                     if action.text { button.label(action.label) } else { button }.paint(ctx, theme);
                 }
             }
@@ -2323,6 +2323,36 @@ mod tests {
         assert_eq!((layout.slots[4].area.x, layout.slots[4].area.width), (0.0, 400.0), "a choice list fills its card");
         assert!(layout.slots[4].area.height >= f.row_height * 3.0, "each choice is an action row: {:?}", layout.slots[4]);
         assert!(layout.slots[2].area.height >= f.row_height * 2.0, "each check is an action row: {:?}", layout.slots[2]);
+    }
+
+    #[test]
+    fn a_flat_actions_row_sits_on_the_sheet_without_a_card() {
+        let theme = CapyTheme::light_default();
+        let action = |icon| FormAction { label: "Add", icon, text: false, flat: true, enabled: true };
+        let actions = |flat: bool| {
+            let row = FormRow { id: 1u8, label: "", description: "", control: FormControl::Actions(vec![action("list-add-symbolic")]), enabled: true };
+            Form { blocks: vec![if flat { FormBlock::Flat(row) } else { FormBlock::Row(row) }] }
+        };
+        struct Probe<'a>(Form<'a, u8>, Option<FormLayout>);
+        impl Component for Probe<'_> {
+            type Key = u8;
+            type BuildCtx<'a> = CapyTheme;
+            type EventCtx<'a> = ();
+            type Target = ();
+            type Msg = ();
+            fn key(&self) -> u8 { 0 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
+                self.1 = Some(self.0.layout(out, inputs.current_frame(), 400.0, FormStyle::Sheet));
+            }
+        }
+        let cards = |flat: bool| {
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0);
+            let mut comps = Components::new();
+            comps.push(Probe(actions(flat), None));
+            comps.build_scene(&theme, [800.0, 600.0], 1.0, &mut assembly.splice_target());
+            comps.get(&0).and_then(|probe| probe.1.clone()).expect("probe built").cards.len()
+        };
+        assert_eq!((cards(false), cards(true)), (1, 0));
     }
 
     #[test]

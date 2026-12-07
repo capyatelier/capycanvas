@@ -126,10 +126,10 @@ pub(super) fn footer(view: &WorkspaceView) -> bool { view.page.is_some_and(|page
 pub(super) fn footer_lead(view: &WorkspaceView) -> Form<'_, D> {
     let copy = &view.copy;
     let actions = vec![
-        FormAction { label: &copy.new_workspace, icon: "list-add-symbolic", text: false, enabled: true },
-        FormAction { label: &copy.delete, icon: "layer-delete-symbolic", text: false, enabled: selected_delete(view).is_some() },
+        FormAction { label: &copy.new_workspace, icon: "list-add-symbolic", text: false, flat: true, enabled: true },
+        FormAction { label: &copy.delete, icon: "layer-delete-symbolic", text: false, flat: true, enabled: selected_delete(view).is_some() },
     ];
-    Form { blocks: (view.page == Some(ManagerPage::Workspaces)).then(|| row(D::WorkspaceActions, "", FormControl::Actions(actions))).into_iter().collect() }
+    Form { blocks: (view.page == Some(ManagerPage::Workspaces)).then_some(FormBlock::Flat(FormRow { id: D::WorkspaceActions, label: "", description: "", control: FormControl::Actions(actions), enabled: true })).into_iter().collect() }
 }
 
 pub(super) fn header_label<'a>(view: &'a WorkspaceView, action: DialogHeaderAction, back: &'a str) -> (&'a str, bool, CapyButton) {
@@ -371,6 +371,15 @@ mod tests {
             UiAction::WorkspaceManager { command: WorkspaceCommand::Input { input } } => Some(input),
             _ => None,
         }).collect()
+    }
+
+    #[test]
+    fn wm2_the_footer_actions_are_flat_buttons_not_a_card() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let view = manager(&loc);
+        let lead = footer_lead(&view);
+        let [FormBlock::Flat(FormRow { control: FormControl::Actions(actions), .. })] = lead.blocks.as_slice() else { panic!("the footer lead is one flat actions row") };
+        assert!(actions.iter().all(|action| action.flat && !action.text));
     }
 
     #[test]

@@ -1233,7 +1233,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
 
 fn color_editor_footer(view: &ColorEditorDialogView) -> PageFooter<'_, DialogItem> {
     let shown = view.sheet.is_none() || view.editor.route != ColorEditorRoute::Swatches;
-    let toggle = FormAction { label: &view.copy.all_swatches, icon: "layer-pan-up-symbolic", text: false, enabled: true };
+    let toggle = FormAction { label: &view.copy.all_swatches, icon: "layer-pan-up-symbolic", text: false, flat: false, enabled: true };
     PageFooter { lead: Form { blocks: shown.then(|| cells(vec![cell(DialogItem::ColorRecent, "", FormControl::Value(""), Caption::Hidden, 1.0),
         cell(DialogItem::ColorSwatches, &view.copy.all_swatches, FormControl::Actions(vec![toggle]), Caption::Hidden, 0.0)])).into_iter().collect() }, buttons: Vec::new() }
 }

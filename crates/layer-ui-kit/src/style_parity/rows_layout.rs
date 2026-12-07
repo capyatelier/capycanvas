@@ -13,7 +13,7 @@ pub(super) fn all() -> Vec<Row> {
         excluded!("layout.header.tabselect.height", ".document-tab button.document-tab-select min-height 26px", |_d| n(26.0), "min-height is a lower bound: ctk tabs take the height of the header item, which is a full header tile (layer-ui header.rs HeaderSize::tile)"),
         src!("layout.header.tabselect.pad", ".document-tab button.document-tab-select padding 0 4px", |_d| n(4.0), "components/header.rs", "- 2.0 * m.header_tab_select_pad", |d| n(d.theme.metrics.header_tab_select_pad)),
         row!("layout.well.item.height", ".choice-well button min-height 26px", |_d| n(26.0), |d| n(d.theme.metrics.control_height)),
-        absent!("layout.context.check.height", ".context-check min-height 30px", |_d| n(30.0), "header layout (components/header.rs) places the tile; no padding or minimum size is exposed"),
+        row!("layout.context.check.height", ".context-check min-height 30px", |_d| n(30.0), |d| n(d.theme.popup_menu_style(crate::theme::CapyMenu::Context, None).row_height)),
         row!("layout.divider.thickness", ".toolbar-divider separator min-width/min-height 1px", |_d| n(1.0), |d| n(d.theme.metrics.spacing.separator)),
         src!("layout.editor.button.height", ".header-editor button min-height 24px", |_d| n(24.0), "components/header/editor.rs", "let height = he::CHIP_HEIGHT;", |_d| n(crate::metrics::header_editor::CHIP_HEIGHT)),
         src!("layout.editor.body.height", ".header-editor .header-component-body min-height 24px", |_d| n(24.0), "components/header/editor.rs", "let height = he::CHIP_HEIGHT;", |_d| n(crate::metrics::header_editor::CHIP_HEIGHT)),
@@ -90,7 +90,7 @@ pub(super) fn all() -> Vec<Row> {
         row!("layout.menu.visibility.margin", ".workspace-visibility-menu modelbutton label margin 18px", |_d| n(18.0), |d| { let m = d.theme.popup_menu_style(crate::theme::CapyMenu::Context, None); n(m.icon_size + 6.0) }),
         src!("layout.edit.copy.margin", "button.edit-color-copy margin-right -6px", |_d| n(-6.0), "components/form.rs", "- m.f.copy_button - m.f.copy_margin", |d| n(d.theme.metrics.form.copy_margin)),
         row!("layout.phone.arrow.margin", ".phone-menu-native .menu-check / arrows margin -2px", |_d| n(-2.0), |d| n(-d.theme.popup_menu_style(crate::theme::CapyMenu::Phone, None).arrow_outset)),
-        absent!("layout.workspace.actions.pad", ".workspace-list-actions padding 6px 0 0", |_d| n(6.0), "the workspace manager footer is generic form layout (components/form.rs); no padding is exposed"),
+        excluded!("layout.workspace.actions.pad", ".workspace-list-actions padding 6px 0 0", |_d| n(6.0), "GTK places the list actions under the workspace list; ctk puts them in the page footer lead (layer-ui-app dialogs/workspace.rs footer_lead), so the gap above them does not exist"),
         row!("layout.palette.selector.height", ".palette-panel button.palette-selector min-height var(--panel-control-height)", |_d| n(26.0), |d| n(d.theme.metrics.control_height)),
     ]
 }

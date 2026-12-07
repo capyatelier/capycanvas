@@ -80,7 +80,7 @@ fn form<'a>(calibration: Calibration<'a>) -> Form<'a, DialogItem> {
     let panel = calibration.panel();
     let tilt = calibration.tilt();
     let sensitivity = [(&panel.firmer, "layer-minus-symbolic", panel.firmer_enabled), (&panel.lighter, "layer-plus-symbolic", panel.lighter_enabled)]
-        .map(|(label, icon, enabled)| FormAction { label, icon, text: tilt.is_none(), enabled }).into();
+        .map(|(label, icon, enabled)| FormAction { label, icon, text: tilt.is_none(), flat: false, enabled }).into();
     let (caption, grow) = if tilt.is_some() { (Caption::Before, 0.0) } else { (Caption::Hidden, 1.0) };
     let mut controls = vec![cell(item(CalibrationItem::Sensitivity), tilt.map_or("", |tilt| &tilt.sensitivity), FormControl::Actions(sensitivity), caption, grow)];
     if let Some(tilt) = tilt {
