@@ -83,6 +83,15 @@ pub enum WorkerReply {
     Stopped(String),
 }
 
+impl WorkerReply {
+    pub fn answer(id: Option<f64>, outcome: Outcome<Vec<u8>>) -> Self {
+        match id.filter(|id| id.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(id)) {
+            Some(id) => Self::Answer(id as u32, outcome),
+            None => Self::Unreadable("The worker sent a reply without its job".into()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PendingJobs {
     pending: std::collections::BTreeMap<u32, WorkerDone>,
@@ -187,6 +196,21 @@ mod tests {
             assert_eq!(log.lock().unwrap().len(), 2);
             jobs.settle(WorkerReply::Answer(first, Outcome::Done(vec![1]))).deliver();
             assert_eq!(log.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn t6_a_reply_whose_job_id_is_not_a_whole_u32_settles_no_job_by_a_cast_and_fails_every_awaited_job() {
+        for id in [0.5, -1., f64::NAN, f64::INFINITY, 4_294_967_296.] {
+            let log = Arc::default();
+            let mut jobs = PendingJobs::default();
+            jobs.issue(recorder(&log, 0));
+            jobs.issue(recorder(&log, 1));
+            let settled = jobs.settle(WorkerReply::answer(Some(id), Outcome::Done(vec![9])));
+            assert!(settled.stopped, "the reply with id {id} cannot be matched to its job");
+            settled.deliver();
+            assert!(jobs.is_empty());
+            assert!(log.lock().unwrap().iter().all(|(_, outcome)| matches!(outcome, Outcome::Failed(_))), "no job takes the reply with id {id}");
         }
     }
 

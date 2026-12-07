@@ -125,11 +125,7 @@ fn receive(lane: u32, data: JsValue) {
         Some(output) => Outcome::Done(output.to_vec()),
         None => Outcome::Failed(get(&data, "error").as_string().unwrap_or_else(|| "The worker job failed".into())),
     };
-    let reply = match get(&data, "id").as_f64() {
-        Some(id) => WorkerReply::Answer(id as u32, outcome),
-        None => WorkerReply::Unreadable("The worker sent a reply without its job".into()),
-    };
-    settle(lane, reply);
+    settle(lane, WorkerReply::answer(get(&data, "id").as_f64(), outcome));
     if get(&data, "fatal").is_truthy() {
         settle(lane, WorkerReply::Stopped("The worker stopped".into()));
     }
