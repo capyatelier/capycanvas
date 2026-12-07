@@ -13,6 +13,7 @@
     {"id": "draw.tilt-pencil", "do": "stroke", "preset": 2, "size": 30, "zoom": 1.0, "contacts": 4, "path": "zigzag", "tilt": [45, 30]},
     {"id": "draw.gpen", "do": "stroke", "preset": 1, "size": "guarantee", "zoom": "fit", "contacts": 1, "path": "ellipse"},
     {"id": "draw.ui-pencil", "do": "stroke", "preset": 2, "size": 30, "zoom": 1.0, "contacts": 4, "path": "zigzag", "ui_change": "color"},
+    {"id": "draw.theme-pencil", "do": "stroke", "preset": 2, "size": 30, "zoom": 1.0, "contacts": 4, "path": "zigzag", "ui_change": "theme"},
     {"id": "draw.ui-gpen", "do": "stroke", "preset": 1, "size": "guarantee", "zoom": "fit", "contacts": 1, "path": "ellipse", "ui_change": "color"},
     {"id": "draw.paintbrush", "do": "stroke", "preset": 4, "size": 1024, "zoom": "fit", "contacts": 1, "path": "ellipse"},
     {"id": "draw.wet", "do": "stroke", "preset": 11, "size": 512, "zoom": "fit", "contacts": 1, "path": "ellipse", "duration_ms": 1000, "catch_up_cap_ms": 10000},

@@ -10,6 +10,21 @@ const PHOTO_WORKSPACE: &str = "builtin:workspace:photographer";
 const UI_CHANGE_MS: u64 = 50;
 const UI_CHANGE_COLORS: [[f32; 4]; 2] = [[0.08, 0.08, 0.1, 1.], [0.1, 0.06, 0.06, 1.]];
 
+fn ui_change(kind: &str, change: u64) -> Option<UiAction> {
+    match kind {
+        "color" => Some(UiAction::SetColor { rgba: UI_CHANGE_COLORS[change as usize % 2] }),
+        "theme" => Some(UiAction::SetTheme { theme: Some([layer_ui::Theme::Light, layer_ui::Theme::Dark][change as usize % 2]) }),
+        _ => None,
+    }
+}
+
+fn ui_change_reset(kind: &str) -> UiAction {
+    match kind {
+        "theme" => UiAction::SetTheme { theme: None },
+        _ => UiAction::SetColor { rgba: UI_CHANGE_COLORS[0] },
+    }
+}
+
 fn now() -> u64 {
     glib::monotonic_time() as u64 * 1000
 }
@@ -577,7 +592,7 @@ impl Bench {
         });
         if let Some((source, changes)) = ui_change {
             source.remove();
-            self.w()?.dispatch(UiAction::SetColor { rgba: UI_CHANGE_COLORS[0] });
+            self.w()?.dispatch(ui_change_reset(step["ui_change"].as_str().unwrap_or_default()));
             self.extra().insert("ui_changes".into(), json!(changes.get()));
         }
         let settled = self.wait_until(step["catch_up_cap_ms"].as_u64().unwrap_or(3000), |_| Ok(true))?;
@@ -594,21 +609,22 @@ impl Bench {
         Ok(())
     }
     fn start_ui_change(&self, step: &Value) -> Outcome<Option<(glib::SourceId, Rc<std::cell::Cell<u64>>)>> {
-        match step["ui_change"].as_str() {
-            None => Ok(None),
-            Some("color") => {
-                let w = self.w()?;
-                let changes = Rc::new(std::cell::Cell::new(0u64));
-                let counted = changes.clone();
-                let source = glib::timeout_add_local(std::time::Duration::from_millis(UI_CHANGE_MS), move || {
-                    counted.set(counted.get() + 1);
-                    w.dispatch(UiAction::SetColor { rgba: UI_CHANGE_COLORS[counted.get() as usize % 2] });
-                    glib::ControlFlow::Continue
-                });
-                Ok(Some((source, changes)))
-            }
-            Some(other) => skip(format!("unknown UI change {other}")),
+        let Some(kind) = step["ui_change"].as_str() else { return Ok(None) };
+        if ui_change(kind, 0).is_none() {
+            return skip(format!("unknown UI change {kind}"));
         }
+        let w = self.w()?;
+        let changes = Rc::new(std::cell::Cell::new(0u64));
+        let counted = changes.clone();
+        let changing = kind.to_owned();
+        let source = glib::timeout_add_local(std::time::Duration::from_millis(UI_CHANGE_MS), move || {
+            counted.set(counted.get() + 1);
+            if let Some(action) = ui_change(&changing, counted.get()) {
+                w.dispatch(action);
+            }
+            glib::ControlFlow::Continue
+        });
+        Ok(Some((source, changes)))
     }
     fn command_selected(&self, name: &str) -> Outcome<bool> {
         Ok(self.snapshot()?["commands"].as_array().into_iter().flatten()

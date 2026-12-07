@@ -44,41 +44,57 @@ fn alias(name: &str) -> &str {
 const UI_CHANGE_MS: u64 = 50;
 const UI_CHANGE_COLORS: [[f32; 4]; 2] = [[0.08, 0.08, 0.1, 1.0], [0.1, 0.06, 0.06, 1.0]];
 
+fn ui_change(kind: &str, change: u64) -> Option<UiAction> {
+    match kind {
+        "color" => Some(UiAction::SetColor { rgba: UI_CHANGE_COLORS[change as usize % 2] }),
+        "theme" => Some(UiAction::SetTheme { theme: Some([layer_ui::Theme::Light, layer_ui::Theme::Dark][change as usize % 2]) }),
+        _ => None,
+    }
+}
+
+fn ui_change_reset(kind: &str) -> UiAction {
+    match kind {
+        "theme" => UiAction::SetTheme { theme: None },
+        _ => UiAction::SetColor { rgba: UI_CHANGE_COLORS[0] },
+    }
+}
+
 struct UiChange {
+    kind: String,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: std::thread::JoinHandle<u64>,
 }
 
 impl UiChange {
     fn start(app: &GpuApp, step: &Value) -> Outcome<Option<Self>> {
-        match step["ui_change"].as_str() {
-            None => Ok(None),
-            Some("color") => {
-                let owner = app.owner.clone();
-                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let stopped = Arc::clone(&stop);
-                let thread = std::thread::spawn(move || {
-                    let mut changes = 0u64;
-                    while !stopped.load(std::sync::atomic::Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(UI_CHANGE_MS));
-                        changes += 1;
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let rgba = UI_CHANGE_COLORS[changes as usize % 2];
-                        owner.send(layer_ui_owner::owner_state::OwnerMsg::Dispatch(UiAction::SetColor { rgba }, tx));
-                        let _ = rx.recv();
-                    }
-                    changes
-                });
-                Ok(Some(Self { stop, thread }))
-            }
-            Some(other) => skip(format!("unknown UI change {other}")),
+        let Some(kind) = step["ui_change"].as_str() else { return Ok(None) };
+        if ui_change(kind, 0).is_none() {
+            return skip(format!("unknown UI change {kind}"));
         }
+        let owner = app.owner.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let changing = kind.to_owned();
+        let thread = std::thread::spawn(move || {
+            let mut changes = 0u64;
+            while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(UI_CHANGE_MS));
+                changes += 1;
+                let (tx, rx) = std::sync::mpsc::channel();
+                if let Some(action) = ui_change(&changing, changes) {
+                    owner.send(layer_ui_owner::owner_state::OwnerMsg::Dispatch(action, tx));
+                    let _ = rx.recv();
+                }
+            }
+            changes
+        });
+        Ok(Some(Self { kind: kind.to_owned(), stop, thread }))
     }
 
     fn finish(self, app: &GpuApp) -> Outcome<u64> {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         let changes = self.thread.join().map_err(|_| Stop::Fail("the UI change thread panicked".into()))?;
-        app.dispatch(UiAction::SetColor { rgba: UI_CHANGE_COLORS[0] }).map_err(Stop::Fail)?;
+        app.dispatch(ui_change_reset(&self.kind)).map_err(Stop::Fail)?;
         Ok(changes)
     }
 }
