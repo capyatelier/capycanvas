@@ -1,8 +1,8 @@
 use crate::canvas::{AndroidCanvasParent, platform};
 use ctk_android::{AndroidEmbeddedSurface, AndroidRuntimePlatform};
 use ctk_runtime::router::InputDevice;
-use jni::JNIEnv;
-use jni::objects::{JClass, JString};
+use jni::{JNIEnv, JavaVM};
+use jni::objects::{GlobalRef, JClass, JObject, JString};
 use layer_canvas_host::platform::CanvasPlatform;
 use layer_host::StorageRoots;
 use layer_ui::PenDeviceInfo;
@@ -19,6 +19,7 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 struct AndroidHostServices {
     roots: StorageRoots,
+    earlier_settings: Option<String>,
 }
 
 impl HostServices for AndroidHostServices {
@@ -46,7 +47,7 @@ impl HostServices for AndroidHostServices {
     }
 
     fn settings_store(&self) -> Result<Option<layer_ui_owner::SettingsStore>, String> {
-        Ok(Some(layer_ui_owner::SettingsStore::file(self.roots.settings())))
+        Ok(Some(layer_ui_owner::SettingsStore::file_or_earlier(self.roots.settings(), self.earlier_settings.clone())))
     }
 }
 
@@ -59,11 +60,23 @@ fn pen_device_info(descriptor: &InputDevice) -> Arc<PenDeviceInfo> {
     })
 }
 
-fn run(roots: StorageRoots) {
+fn saved_preference(vm: &JavaVM, preferences: &GlobalRef, key: &str) -> Option<String> {
+    let mut env = vm.attach_current_thread().ok()?;
+    let key = env.new_string(key).ok()?;
+    let value = env.call_method(preferences, "getString", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", &[(&key).into(), (&JObject::null()).into()]);
+    let value = JString::from(value.ok()?.l().ok()?);
+    if value.is_null() {
+        return None;
+    }
+    env.get_string(&value).ok().map(String::from)
+}
+
+fn run(roots: StorageRoots, vm: JavaVM, preferences: GlobalRef) {
+    let earlier_settings = saved_preference(&vm, &preferences, "settings");
     let launched = GpuApp::launch_with_platform(
         APP_ID,
         INITIAL_LOGICAL_SIZE,
-        Arc::new(AndroidHostServices { roots }),
+        Arc::new(AndroidHostServices { roots, earlier_settings }),
         Box::new(AndroidRuntimePlatform),
         |embedded: AndroidEmbeddedSurface| {
             Ok(CanvasHostInit {
@@ -105,6 +118,7 @@ pub extern "system" fn Java_art_capycanvas_gpu_GpuActivity_launch<'local>(
     files: JString<'local>,
     no_backup: JString<'local>,
     cache: JString<'local>,
+    preferences: JObject<'local>,
 ) {
     ctk_android::jni_entry((), || {
         static LOGCAT: std::sync::Once = std::sync::Once::new();
@@ -113,7 +127,9 @@ pub extern "system" fn Java_art_capycanvas_gpu_GpuActivity_launch<'local>(
             return;
         }
         let launched = storage_roots(&mut env, &files, &no_backup, &cache).and_then(|roots| {
-            std::thread::Builder::new().name("capy-gpu-app".into()).spawn(move || run(roots)).map(drop).map_err(|error| error.to_string())
+            let vm = env.get_java_vm().map_err(|error| error.to_string())?;
+            let preferences = env.new_global_ref(&preferences).map_err(|error| error.to_string())?;
+            std::thread::Builder::new().name("capy-gpu-app".into()).spawn(move || run(roots, vm, preferences)).map(drop).map_err(|error| error.to_string())
         });
         if let Err(cause) = launched {
             RUNNING.store(false, Ordering::Release);

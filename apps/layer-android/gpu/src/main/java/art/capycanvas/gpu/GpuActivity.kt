@@ -2,6 +2,7 @@ package art.capycanvas.gpu
 
 import android.app.Activity
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.os.Bundle
 import art.capycanvas.ctk.CtkShell
@@ -10,7 +11,7 @@ class GpuActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         System.loadLibrary("layer_android_gpu")
-        CtkShell.attach(this) { launch(filesDir.path, noBackupFilesDir.path, cacheDir.path) }
+        CtkShell.attach(this) { launch(filesDir.path, noBackupFilesDir.path, cacheDir.path, getSharedPreferences("capy-canvas", MODE_PRIVATE)) }
         if (savedInstanceState == null) CtkShell.openIntent(this, intent)
     }
 
@@ -59,6 +60,6 @@ class GpuActivity : Activity() {
     }
 
     private companion object {
-        @JvmStatic external fun launch(files: String, noBackup: String, cache: String)
+        @JvmStatic external fun launch(files: String, noBackup: String, cache: String, preferences: SharedPreferences)
     }
 }

@@ -190,7 +190,7 @@ shared checker directly on a copy with
 without a configured Linux/KVM pool it prints `SKIP`. The manual Compatibility
 workflow accepts comma-separated `releases` and `modes` (both default to `all`),
 keeps each mode's report and logs, and calls Windows readiness on hosted WARP.
-Android remains a local `AndroidSavedStateTest` journey on a
+Android remains a local `:gpu-test` `SavedStateTest` journey on a
 reserved tablet; there is no Android compatibility job in GitHub Actions.
 
 `release_fixtures_load_without_loss` in `layer-workspace` (with `--features native`),

@@ -132,6 +132,12 @@ type gets the Play ID `art.capycanvas.editor`, the localized app name, the four
 launcher aliases the Jetpack app shipped, notices and upload signing from
 `CAPY_UPLOAD_KEYSTORE`. Its `versionCode` follows the release scheme, and
 `preReleaseBuild` refuses one that does not exceed the last Jetpack release's.
+Until it saves its own `settings.json`, it reads the settings the Jetpack app
+kept in `SharedPreferences` `capy-canvas`.
+
+`:gpu-test` holds `SavedStateTest`, which installs released stores the way the
+Jetpack app left them and cold-starts the `:gpu` app under your ID, which it
+clears: `./gradlew :gpu-test:connectedDebugAndroidTest "-PcapyApplicationId=…"`.
 
 ### Isolated installs
 
