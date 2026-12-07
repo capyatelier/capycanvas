@@ -64,7 +64,7 @@ jobs:
         run: node --test apps/layer-web-gpu/{package,gpu,file-handles,store-sources,store-worker-client,workspace-client}.test.mjs 2>&1 | tee artifacts/release-tests/web.log
       - name: Packaging, capture and report unit tests
         if: ${{ !cancelled() }}
-        run: node --test apps/layer-linux/bench/window-capture.test.mjs tools/build/*.test.mjs tools/cdp.test.mjs 2>&1 | tee artifacts/release-tests/node.log
+        run: node --test apps/layer-linux-gpu/bench/window-capture.test.mjs tools/build/*.test.mjs tools/cdp.test.mjs 2>&1 | tee artifacts/release-tests/node.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -219,21 +219,10 @@ jobs:
       - run: pacman -Syu --noconfirm git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash tools/build/arch-setup.sh --noconfirm
-      - run: python3 -m unittest discover -s apps/layer-linux/bench -p 'test_*.py'
+      - run: python3 -m unittest discover -s apps/layer-linux-gpu/bench -p 'test_*.py'
       - run: |
-          python3 -c 'import gi; gi.require_version("Xmlb", "2.0")'
-          node --test apps/layer-linux/package.test.mjs
-      - run: python3 tools/build/gtk-runtime/test-environment.py
-      - run: python3 tools/build/gtk-runtime/test-configure.py
-      - run: apps/layer-linux/run.sh --help
-      - run: python3 tools/build/gtk-runtime/test-runtime.py target/gtk-runtime/prefix target/gtk-runtime/gtk-4.24.1/subprojects
-      - run: python3 tools/build/gtk-runtime/test-tablet-entry.py target/gtk-runtime/gtk-4.24.1
-      - run: python3 tools/build/gtk-runtime/test-pad-focus.py target/gtk-runtime/gtk-4.24.1
-      - run: python3 tools/build/gtk-runtime/test-vulkan-memory.py target/gtk-runtime/gtk-4.24.1
-      - run: |
-          export LD_LIBRARY_PATH="$PWD/target/gtk-runtime/prefix/lib"
           cargo build --locked -p layer-linux-common --bin capy-photo-reader
-          cargo test --locked -p layer-linux --lib --test command_line -- --skip render_thread::tests::gpu_worker_first_preview_stroke
+          cargo test --locked -p layer-linux-common
       - name: Independent ICC and JPEG references
         env:
           LAYER_TEST_WORKING_PROFILES: /usr/share/color/icc/colord
@@ -273,7 +262,6 @@ jobs:
             photo::jpeg_tests::external_progressive_and_oriented_jpeg_match_reference_samples_and_budget \
             --ignored --nocapture 2>&1 | tee artifacts/release-tests/color/color.log
           python3 tools/validation/jpeg_interchange.py verify "$LAYER_TEST_JPEG_FIXTURES"
-      - run: CARGO_NET_OFFLINE=true apps/layer-linux/run.sh --help
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

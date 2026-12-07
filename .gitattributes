@@ -14,4 +14,3 @@ vendor/wgpu-webgpu-async-pipelines.patch -whitespace
 vendor/wgpu-dx12-allocation-report.patch -whitespace
 vendor/wgpu-android-command-memory.patch -whitespace
 vendor/wgpu-android-pool-retirement.patch -whitespace
-tools/build/gtk-runtime/*.patch -whitespace

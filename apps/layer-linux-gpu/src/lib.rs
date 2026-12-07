@@ -169,7 +169,7 @@ mod bench_chain_tests {
     use layer_ui_driver::bench_chain;
 
     #[test]
-    #[ignore = "bench_gtk.py --host=gpu-wayland: private 120 Hz Wayland display and hardware GPU"]
+    #[ignore = "bench_gtk.py: private 120 Hz Wayland display and hardware GPU"]
     fn native_bench_chain() {
         bench_chain::run_native_bench_chain(layer_linux_common::storage::APP_ID, crate::launch_app);
     }

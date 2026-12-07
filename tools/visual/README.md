@@ -11,7 +11,6 @@ theme, document and workspace.
 | `check_icon_paints.py`, `check_control_colors.py` | Flat-fill checks for icon and control-color fixtures. |
 | `tool_action_fixture.py` | Builds the tool-action fixture from an inventory. |
 | `mac-capture.swift` | Captures the frontmost Mac editor window. |
-| `ui_motion.py` | Summarizes GTK compositor recordings: where pixels change more than once. |
 
 Set up the Python environment once, and check the comparator after changing it:
 
@@ -20,24 +19,6 @@ python3 -m venv artifacts/ui/parity/python-env
 artifacts/ui/parity/python-env/bin/pip install -r tools/visual/requirements.txt
 artifacts/ui/parity/python-env/bin/python -m unittest discover -s tools/visual
 ```
-
-## GTK motion recordings
-
-`native_ui_motion_recording` paints stripes behind the panels, then records
-every composited frame while it switches Sketch, Paint and Photo, opens and
-closes Paint's right column and selects a tab. `record_start` and
-`record_stop` events in `native-input.js` drive the recording.
-
-```sh
-LAYER_NATIVE_CAPTURE_DIR=$PWD/artifacts/ui-motion/run CAPY_NATIVE_TEST_THEME=light \
-  bash tools/performance/workspace-motion.sh gtk --native-test=native_ui_motion_recording --native-storage
-python3 tools/visual/ui_motion.py artifacts/ui-motion/run artifacts/ui-motion/report
-```
-
-Each recording gets a contact sheet, a heatmap of pixels that changed once
-(green), twice (yellow) or more (red), and `report.json` with frame times from
-the pointer release. A layout change should appear in one frame; repeated
-changes are expected only for the pressed control, tooltips and live data.
 
 ## Comparing images
 
@@ -53,9 +34,8 @@ equal pixel size, and compares every pixel. It writes the raw difference, an
 amplified heatmap, a 50% overlay and JSON statistics, and exits with status 1 on
 failure. It never rescales, crops or masks.
 
-GTK window captures record negotiated `colorimetry` (primaries, transfer,
+Native window captures record negotiated `colorimetry` (primaries, transfer,
 matrix and range as GStreamer enum values) in their existing same-stem JSON.
-Set `LAYER_NATIVE_CAPTURE_SDR=1` for GTK comparisons through `workspace-motion.sh`: it disables GTK color management and declares `pixel_encoding: gamma22-on-srgb`, whose SDR output mapping the comparator inverts, while retaining negotiated stream colorimetry and leaving performance runs unchanged.
 For BT.709/gamma2.2 RGB
 captures with full or unspecified range, the comparator verifies the paired
 ICC profile's three single-gamma TRCs and D50-adapted sRGB colorants before
@@ -99,11 +79,6 @@ are never excluded.
 - Keep each platform's pair separate: an iPad comparison says nothing about Mac.
 
 ## Full editor captures
-
-- **GTK store images.** The [native capture helper](../../docs/development/store-screenshots.md)
-  reads website-owned scene recipes and captures a real window in an isolated
-  Wayland session, including the GPU canvas, native shadow and transparency.
-  It supports both themes and every registered app language.
 
 - **Mac.** Open the built app and capture its frontmost editor window, including
   the composited Metal canvas. It needs Screen Recording permission. Use the
