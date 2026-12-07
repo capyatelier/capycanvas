@@ -43,6 +43,19 @@ const DAB_PACKET_TILE_BYTES: u64 = 4;
 const CONTACT_META_STRIDE: u64 = 256;
 const CONTACT_META_SLOTS: usize = 512;
 const CONTACT_META_BYTES: u64 = CONTACT_META_SLOTS as u64 * CONTACT_META_STRIDE;
+const RIBBON_MAX_CELLS: usize = 1536;
+const RIBBON_MAX_GEOM: usize = 4096;
+const RIBBON_MAX_SPANS: usize = 48;
+const RIBBON_MAX_TILES: usize = 16;
+const RIBBON_MIN_SPANS: usize = 2;
+const RIBBON_CELLS_BYTES: u64 = 153_824;
+const RIBBON_GEOM_BYTES: u64 = (RIBBON_MAX_GEOM + RIBBON_MAX_SPANS) as u64 * 48;
+const RIBBON_TMP_BYTES: u64 = RIBBON_MAX_CELLS as u64 * 64;
+const RIBBON_META_SIZE: u64 = 8_576;
+const RIBBON_META_STRIDE: u64 = 8_704;
+const RIBBON_META_SLOTS: usize = 32;
+const RIBBON_META_BYTES: u64 = RIBBON_META_SLOTS as u64 * RIBBON_META_STRIDE;
+const RIBBON_FIXED_BYTES: u64 = RIBBON_CELLS_BYTES + RIBBON_GEOM_BYTES + RIBBON_TMP_BYTES + RIBBON_META_BYTES;
 const BRUSH_SLOTS: u32 = 8;
 pub(crate) const BRUSH_RECORD_STRIDE: u64 = 288;
 const BRUSH_DELTA_STRIDE: u64 = 13 * 10 * 4;
@@ -96,7 +109,7 @@ impl CellPitch {
     }
     const fn fine_fixed_bytes(self) -> u64 {
         BRUSH_RECORD_BYTES + BRUSH_DELTA_BYTES + BEAD_RESULT_BYTES + DISP_LISTS_BYTES
-            + REL_MAX_BYTES + DAB_PACKET_FIXED_BYTES + CONTACT_META_BYTES
+            + REL_MAX_BYTES + DAB_PACKET_FIXED_BYTES + CONTACT_META_BYTES + RIBBON_FIXED_BYTES
             + self.reach_h_bytes() + self.bake_prep_bytes() + REACH_SLOTS_BYTES + SAMPLES as u64 * coarse::STATE_FLAGS_BYTES
     }
     pub(crate) fn shader_header(self) -> String {
@@ -263,13 +276,14 @@ enum Entry {
     ReachH, ReachV, ClearReachDirty, BakePrep, BakePrepCoarse, BakeSubcells, BakeSample, BakeSamplePacked,
     BorderValues, HaloValues, BorderWords, HaloWords, BorderLinks, HaloLinks, BorderScalar, HaloScalar, ClearHold,
     MidpointRelMax, MidpointInject,
+    RibbonGather, RibbonPrecomputeContact, RibbonCausalPlain, RibbonCausalWithShear, RibbonScatterFields, RibbonScatterAux,
 }
 const REL_MAX: (&str, &[Binding], bool) = ("dab_rel_max", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link,
         Binding::PopsOut, Binding::WordsOut, Binding::Dabs, Binding::BrushRecords, Binding::DabMeta, Binding::RelMaxRw], true);
 const INJECT: (&str, &[Binding], bool) = ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit,
         Binding::Words, Binding::Link, Binding::StateOut, Binding::DepositOut, Binding::Dabs, Binding::FluxBOut, Binding::DryCov, Binding::Hold,
         Binding::BrushRecords, Binding::BrushDelta, Binding::DabMeta], true);
-const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = [
+const ENTRIES: [(&str, &[Binding], bool); Entry::RibbonScatterAux as usize + 1] = [
     ("fill_paper", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::PaperOut, Binding::PaperSource, Binding::PaperSampler], false),
     ("links", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::Paper, Binding::LinkOut, Binding::PaperSource, Binding::PaperSampler], true),
     ("topo_update", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Words, Binding::Link, Binding::LinkOut, Binding::TileFlagsRo], false),
@@ -346,6 +360,13 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = 
     ("clear_hold", &[Binding::Dispatch, Binding::HoldOut], false),
     REL_MAX,
     INJECT,
+    ("ribbon_gather", &[Binding::Params, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words, Binding::Link,
+        Binding::TileFlagsRo, Binding::DryCov, Binding::Hold, Binding::BrushRecords, Binding::RibbonCellsRw, Binding::RibbonMeta], true),
+    ("ribbon_precompute_contact", &[Binding::Params, Binding::BrushRecords, Binding::RibbonCellsRo, Binding::RibbonGeomRw, Binding::RibbonMeta], true),
+    ("ribbon_causal_plain", &[Binding::BrushRecordsRw, Binding::RibbonCellsRw, Binding::RibbonGeomRo, Binding::RibbonTmpRw, Binding::RibbonMeta], false),
+    ("ribbon_causal_with_shear", &[Binding::Params, Binding::BrushRecordsRw, Binding::RibbonCellsRw, Binding::RibbonGeomRo, Binding::RibbonTmpRw, Binding::RibbonMeta], false),
+    ("ribbon_scatter_fields", &[Binding::Slots, Binding::StateOut, Binding::PopsOut, Binding::DepositOut, Binding::WordsOut, Binding::RibbonCellsRo, Binding::RibbonMeta], false),
+    ("ribbon_scatter_aux", &[Binding::Slots, Binding::TileFlags, Binding::StepParity, Binding::DryCovOut, Binding::HoldOut, Binding::RibbonCellsRo, Binding::RibbonMeta], false),
 ];
 const PAGE: [Binding; 3] = [Binding::Base, Binding::PaintOut, Binding::Baked];
 
@@ -358,6 +379,7 @@ enum Binding {
     DryCov, Hold, DryCovOut, HoldOut, BrushRecords, BrushRecordsRw, BrushDelta, DabMeta, BeadParams, BeadResultRo, BeadResultRw,
     ShearSumsRo, ShearSumsRw, DepSpareIn, DabsRw, RelMaxRw, ContactGroups, PrepR, PrepSub, PrepROut, PrepSubOut,
     DispStateRw, DispMaskRo, SelectMeta,
+    RibbonCellsRw, RibbonCellsRo, RibbonGeomRw, RibbonGeomRo, RibbonTmpRw, RibbonMeta,
 }
 impl Binding {
     fn entry(self) -> wgpu::BindGroupLayoutEntry {
@@ -366,7 +388,8 @@ impl Binding {
         let n = self as u32;
         let write = |format| storage_texture(n, stage, format, wgpu::StorageTextureAccess::WriteOnly);
         match self {
-            Binding::Slots | Binding::Dabs | Binding::TileFlagsRo | Binding::BeadResultRo | Binding::ShearSumsRo | Binding::DispMaskRo => {
+            Binding::Slots | Binding::Dabs | Binding::TileFlagsRo | Binding::BeadResultRo | Binding::ShearSumsRo | Binding::DispMaskRo
+            | Binding::RibbonCellsRo | Binding::RibbonGeomRo => {
                 buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: true }, false, None)
             }
             Binding::Dispatch | Binding::Params | Binding::Baked | Binding::StepParity | Binding::BrushRecords | Binding::BeadParams => {
@@ -374,10 +397,12 @@ impl Binding {
             }
             Binding::DabMeta => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(16)),
             Binding::SelectMeta => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(128)),
+            Binding::RibbonMeta => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(RIBBON_META_SIZE)),
             Binding::BakeBatch => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(BAKE_META_SIZE)),
             Binding::BatchIndex => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(16)),
             Binding::Activity | Binding::TileFlags | Binding::BrushRecordsRw | Binding::BrushDelta | Binding::BeadResultRw | Binding::ShearSumsRw
-            | Binding::DabsRw | Binding::RelMaxRw | Binding::ContactGroups | Binding::DispStateRw => {
+            | Binding::DabsRw | Binding::RelMaxRw | Binding::ContactGroups | Binding::DispStateRw
+            | Binding::RibbonCellsRw | Binding::RibbonGeomRw | Binding::RibbonTmpRw => {
                 buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: false }, false, None)
             }
             Binding::State | Binding::Pops | Binding::Deposit | Binding::Paper | Binding::Base | Binding::Reach | Binding::Hold | Binding::DepSpareIn => {
@@ -422,7 +447,7 @@ impl Pipelines {
     fn with_sim(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str, pitch: CellPitch) -> Self {
         let header = pitch.shader_header();
         let source = crate::compose_wgsl(&[&header, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
-            include_str!("../native_tiles/color_mode.wgsl"), sim]);
+            include_str!("../native_tiles/color_mode.wgsl"), sim, include_str!("ribbon.wgsl")]);
         let module = Deferred::wgsl(device, "Watercolor simulation", source);
         let selection_entry = crate::bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None);
         let selection = crate::bindings::layout(device, "Watercolor selection", &[selection_entry]);
@@ -683,6 +708,15 @@ impl DispatchList {
     }
 }
 
+struct RibbonSpanSpec {
+    body: Option<[i32; 4]>,
+    rw: Option<[i32; 4]>,
+    support_tiles: Vec<[u32; 2]>,
+    ridge: bool,
+    shear: bool,
+    eligible: bool,
+}
+
 #[derive(Clone)]
 struct Growing { list: DispatchList, receipt: Option<Submission>, slots: Vec<u32>, count: usize }
 
@@ -696,6 +730,15 @@ impl Growing {
     }
     #[cfg(test)]
     fn listed(&self) -> &[u32] { &self.slots[..self.count] }
+}
+
+struct OrderedSlice<'a> {
+    slot: u32,
+    dabs: &'a [Dab],
+    dab_flags: &'a [(bool, bool)],
+    margin_cells: f32,
+    any_shear: bool,
+    touched: Option<Vec<u32>>,
 }
 
 struct DabContact<'a> {
@@ -773,6 +816,13 @@ pub(crate) struct WetLayer {
     contact_meta_receipt: Option<Submission>,
     contact_meta_cursor: usize,
     contact_meta_wrapped: bool,
+    ribbon_cells: wgpu::Buffer,
+    ribbon_geom: wgpu::Buffer,
+    ribbon_tmp: wgpu::Buffer,
+    ribbon_meta: wgpu::Buffer,
+    ribbon_meta_receipt: Option<Submission>,
+    ribbon_meta_cursor: usize,
+    ribbon_meta_wrapped: bool,
     brush_shear_k: [f32; BRUSH_SLOTS as usize],
     brush_ridge_k: [f32; BRUSH_SLOTS as usize],
     inject_receipt: Option<Submission>,
@@ -888,6 +938,25 @@ impl WetLayer {
             contact_meta_receipt: None,
             contact_meta_cursor: 0,
             contact_meta_wrapped: false,
+            ribbon_cells: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Watercolor ribbon cells"), size: RIBBON_CELLS_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+            }),
+            ribbon_geom: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Watercolor ribbon geom"), size: RIBBON_GEOM_BYTES,
+                usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+            }),
+            ribbon_tmp: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Watercolor ribbon tmp"), size: RIBBON_TMP_BYTES,
+                usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+            }),
+            ribbon_meta: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Watercolor ribbon meta"), size: RIBBON_META_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            }),
+            ribbon_meta_receipt: None,
+            ribbon_meta_cursor: 0,
+            ribbon_meta_wrapped: false,
             brush_shear_k: [0.0; BRUSH_SLOTS as usize],
             brush_ridge_k: [0.0; BRUSH_SLOTS as usize],
             inject_receipt: None,
@@ -1004,6 +1073,7 @@ impl WetLayer {
             + self.activity.size() + self.readbacks.iter().map(wgpu::Buffer::size).sum::<u64>()
             + self.slots.size() + self.tile_flags.size() + self.disp_state.size()
             + self.dab_packet_buf.size() + self.rel_max_buf.size() + self.contact_meta.size()
+            + self.ribbon_cells.size() + self.ribbon_geom.size() + self.ribbon_tmp.size() + self.ribbon_meta.size()
             + self.resident.bytes() + self.growing.list.bytes() + self.inject_list.bytes() + self.contact_groups.len() as u64 * CONTACT_BYTES
             + self.brush_record.size() + self.brush_delta.size() + self.bead_result.size()
             + crate::texture_bytes(&self.reach_h.texture)
@@ -1341,7 +1411,8 @@ impl WetLayer {
     }
     fn run_grid(&self, encoder: &mut CommandEncoder, entry: Entry, groups: &[&wgpu::BindGroup], offsets: &[u32], workgroups: [u32; 3], indirect: Option<(&wgpu::Buffer, u64)>) {
         let contacts = matches!(entry, Entry::DabFields | Entry::DabRelMax | Entry::MidpointRelMax
-            | Entry::DabBellyDemand | Entry::Inject | Entry::MidpointInject | Entry::DabTip);
+            | Entry::DabBellyDemand | Entry::Inject | Entry::MidpointInject | Entry::DabTip
+            | Entry::RibbonCausalPlain | Entry::RibbonCausalWithShear);
         let visits = if entry == Entry::SelectDabGroups { CONTACT_TILES as u32 } else if contacts { encoder.wash_dabs } else if entry == Entry::ShearScales {
             self.tiles.len().div_ceil(64) as u32
         } else { 1 };
@@ -1380,6 +1451,30 @@ impl WetLayer {
             offset: 0,
             size: wgpu::BufferSize::new(size),
         })
+    }
+
+    fn ribbon_meta_binding(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.ribbon_meta,
+            offset: 0,
+            size: wgpu::BufferSize::new(RIBBON_META_SIZE),
+        })
+    }
+
+    fn reserve_ribbon_meta(&mut self, encoder: &mut CommandEncoder) -> (u64, bool) {
+        let receipt = encoder.submission();
+        if !self.ribbon_meta_receipt.as_ref().is_some_and(|held| held.same(&receipt)) {
+            self.ribbon_meta_receipt = Some(receipt);
+            self.ribbon_meta_cursor = 0;
+            self.ribbon_meta_wrapped = false;
+        }
+        if self.ribbon_meta_cursor >= RIBBON_META_SLOTS {
+            self.ribbon_meta_cursor = 0;
+            self.ribbon_meta_wrapped = true;
+        }
+        let offset = self.ribbon_meta_cursor as u64 * RIBBON_META_STRIDE;
+        self.ribbon_meta_cursor += 1;
+        (offset, !self.ribbon_meta_wrapped)
     }
 
     fn disp_mask_ro(&self) -> wgpu::BindingResource<'_> {
@@ -1582,6 +1677,306 @@ impl WetLayer {
             self.dryness.mirrored[tile_slot as usize] = false;
         }
         self.hold_dirty = true;
+        if dabs.len() < RIBBON_MIN_SPANS {
+            self.inject_ordered_slice(encoder, uploads, OrderedSlice {
+                slot,
+                dabs,
+                dab_flags: &dab_flags,
+                margin_cells,
+                any_shear,
+                touched: Some(touched),
+            })?;
+        } else {
+            let side = pitch.slot_cells() as i32;
+            let specs = self.build_ribbon_specs(dabs, &dab_flags, shear_k, margin_cells, pitch);
+            let mut pos = 0usize;
+            while pos < dabs.len() {
+                let (end, bbox) = Self::pack_ribbon_packet(&specs[pos..], side);
+                if end >= RIBBON_MIN_SPANS && let Some(bbox) = bbox {
+                    self.run_ribbon_packet(encoder, uploads, slot, &dabs[pos..pos + end], &specs[pos..pos + end], bbox)?;
+                    pos += end;
+                    continue;
+                }
+                let mut fb_end = pos + 1;
+                while fb_end < dabs.len() {
+                    let (next_len, next_bbox) = Self::pack_ribbon_packet(&specs[fb_end..], side);
+                    if next_len >= RIBBON_MIN_SPANS && next_bbox.is_some() { break; }
+                    fb_end += 1;
+                }
+                let slice_touched = if pos == 0 && fb_end == dabs.len() { Some(touched.clone()) } else { None };
+                let slice_shear = dab_flags[pos..fb_end].iter().any(|&(_, s)| s);
+                self.inject_ordered_slice(encoder, uploads, OrderedSlice {
+                    slot,
+                    dabs: &dabs[pos..fb_end],
+                    dab_flags: &dab_flags[pos..fb_end],
+                    margin_cells,
+                    any_shear: slice_shear,
+                    touched: slice_touched,
+                })?;
+                pos = fb_end;
+            }
+        }
+        self.brush_dirty_mask |= 1u8 << slot;
+        self.reach_needs_water = true;
+        Ok(())
+    }
+
+    fn build_ribbon_specs(
+        &self,
+        dabs: &[Dab],
+        dab_flags: &[(bool, bool)],
+        shear_k: f32,
+        margin_cells: f32,
+        pitch: CellPitch,
+    ) -> Vec<RibbonSpanSpec> {
+        let doc_max_x = self.extent[0].div_ceil(pitch.cell_pixels()).max(1) as i32 - 1;
+        let doc_max_y = self.extent[1].div_ceil(pitch.cell_pixels()).max(1) as i32 - 1;
+        let tile_grid_extent = wet::tile_grid(self.extent);
+        let scale = pitch.scale_f32();
+        let mut specs = Vec::with_capacity(dabs.len());
+        for (dab, &(ridge, shear)) in dabs.iter().zip(dab_flags) {
+            if dab.exchange_rate <= 0.0 {
+                specs.push(RibbonSpanSpec { body: None, rw: None, support_tiles: Vec::new(), ridge: false, shear: false, eligible: true });
+                continue;
+            }
+            let max_d_shear = if shear {
+                let raw = (0.35 / scale) * shear_k * (4.0 * dab.speed).min(3.0)
+                    * dab.exposure.abs() * dab.move_dir[0].hypot(dab.move_dir[1]);
+                raw.min(16.0 / scale)
+            } else {
+                0.0
+            };
+            let p0 = dab.centre;
+            let p1 = [p0[0] - dab.sweep[0], p0[1] - dab.sweep[1]];
+            let seg_x0 = p0[0].min(p1[0]);
+            let seg_x1 = p0[0].max(p1[0]);
+            let seg_y0 = p0[1].min(p1[1]);
+            let seg_y1 = p0[1].max(p1[1]);
+            let bx0 = ((seg_x0 - dab.contact_reach_cells).floor() as i32).max(0);
+            let by0 = ((seg_y0 - dab.contact_reach_cells).floor() as i32).max(0);
+            let bx1 = ((seg_x1 + dab.contact_reach_cells).ceil() as i32).min(doc_max_x);
+            let by1 = ((seg_y1 + dab.contact_reach_cells).ceil() as i32).min(doc_max_y);
+            let body = (bx0 <= bx1 && by0 <= by1).then_some([bx0, by0, bx1, by1]);
+            let pad = if shear { max_d_shear.ceil() + 2.0 } else if ridge { 2.0 } else { 0.0 };
+            let rx0 = ((seg_x0 - dab.contact_reach_cells - pad).floor() as i32)
+                .min((p0[0] - dab.reach_cells).floor() as i32).max(0);
+            let ry0 = ((seg_y0 - dab.contact_reach_cells - pad).floor() as i32)
+                .min((p0[1] - dab.reach_cells).floor() as i32).max(0);
+            let rx1 = ((seg_x1 + dab.contact_reach_cells + pad).ceil() as i32)
+                .max((p0[0] + dab.reach_cells).ceil() as i32).min(doc_max_x);
+            let ry1 = ((seg_y1 + dab.contact_reach_cells + pad).ceil() as i32)
+                .max((p0[1] + dab.reach_cells).ceil() as i32).min(doc_max_y);
+            let rw = (rx0 <= rx1 && ry0 <= ry1).then_some([rx0, ry0, rx1, ry1]);
+            let support_tiles: Vec<[u32; 2]> = if shear {
+                wet::dab_support_tiles(std::slice::from_ref(dab), margin_cells, 0.0, true, tile_grid_extent)
+                    .into_iter().filter(|t| self.slot(*t).is_some()).collect()
+            } else {
+                Vec::new()
+            };
+            let eligible = max_d_shear <= 2.0 && support_tiles.len() <= 4;
+            specs.push(RibbonSpanSpec { body, rw, support_tiles, ridge, shear, eligible });
+        }
+        specs
+    }
+
+    fn union_rect(a: Option<[i32; 4]>, b: Option<[i32; 4]>) -> Option<[i32; 4]> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    fn pack_ribbon_packet(specs: &[RibbonSpanSpec], side: i32) -> (usize, Option<[i32; 4]>) {
+        let mut bbox: Option<[i32; 4]> = None;
+        let mut geom_cells = 0usize;
+        let mut count = 0usize;
+        let limit = specs.len().min(RIBBON_MAX_SPANS);
+        for spec in &specs[..limit] {
+            if !spec.eligible { break; }
+            let body_area = spec.body.map_or(0, |[x0, y0, x1, y1]| ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize);
+            if geom_cells + body_area > RIBBON_MAX_GEOM { break; }
+            let cand_bbox = Self::union_rect(bbox, spec.rw);
+            if let Some([x0, y0, x1, y1]) = cand_bbox {
+                let cells = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
+                let blocks = (((x1 >> 3) - (x0 >> 3) + 1) * ((y1 >> 3) - (y0 >> 3) + 1)) as usize;
+                let tiles = (((x1 / side) - (x0 / side) + 1) * ((y1 / side) - (y0 / side) + 1)) as usize;
+                if cells > RIBBON_MAX_CELLS || blocks > 64 || tiles > RIBBON_MAX_TILES { break; }
+            }
+            bbox = cand_bbox;
+            geom_cells += body_area;
+            count += 1;
+        }
+        (count, bbox)
+    }
+
+    fn ribbon_causal_visits(specs: &[RibbonSpanSpec], packet_blocks: u32) -> (u32, u32) {
+        let plain_walks = |s: &RibbonSpanSpec| 5 + u32::from(s.ridge || s.shear) + 2 * u32::from(s.ridge);
+        let plain_visits = (specs.iter().map(plain_walks).sum::<u32>() * packet_blocks).max(1);
+        let tail_visits = specs.iter().position(|s| s.shear).map_or(0, |first| {
+            specs[first..].iter().map(|s| {
+                let mut visits = plain_walks(s) * packet_blocks;
+                if s.shear {
+                    visits += 3 * packet_blocks + packet_blocks.max(s.support_tiles.len() as u32) + 1;
+                }
+                visits
+            }).sum::<u32>().max(1)
+        });
+        (plain_visits, tail_visits)
+    }
+
+    fn run_ribbon_packet(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        uploads: &mut Uploads,
+        slot: u32,
+        dabs: &[Dab],
+        specs: &[RibbonSpanSpec],
+        bbox: [i32; 4],
+    ) -> Result<(), GpuRasterError> {
+        let side = self.pitch().slot_cells() as i32;
+        let [bx0, by0, bx1, by1] = bbox;
+        let bw = bx1 - bx0 + 1;
+        let bh = by1 - by0 + 1;
+        let blk_x0 = bx0 >> 3;
+        let blk_y0 = by0 >> 3;
+        let blk_w = (bx1 >> 3) - blk_x0 + 1;
+        let blk_h = (by1 >> 3) - blk_y0 + 1;
+        let tx0 = bx0 / side;
+        let ty0 = by0 / side;
+        let tx1 = bx1 / side;
+        let ty1 = by1 / side;
+        let tw = tx1 - tx0 + 1;
+        let th = ty1 - ty0 + 1;
+        let mut tile_slots = [MISSING; RIBBON_MAX_TILES];
+        for ty in 0..th {
+            for tx in 0..tw {
+                tile_slots[(ty * tw + tx) as usize] = self.slot([(tx0 + tx) as u32, (ty0 + ty) as u32]).unwrap_or(MISSING);
+            }
+        }
+        let span_count = dabs.len();
+        let mut max_body_w = 1u32;
+        let mut max_body_h = 1u32;
+        let mut any_shear = false;
+        let mut geom_offset = 0u32;
+        let mut span_words = [0u32; RIBBON_MAX_SPANS * 16];
+        let mut dab_words = [0u32; RIBBON_MAX_SPANS * 28];
+        for (k, (dab, spec)) in dabs.iter().zip(specs).enumerate() {
+            any_shear |= spec.shear;
+            let ridge_cap = 0.15 * (dab.exposure / 4.0).clamp(0.0, 1.0);
+            let n_tiles = spec.support_tiles.len() as u32;
+            let flags = u32::from(spec.shear)
+                | (u32::from(spec.ridge) << 1)
+                | (u32::from(dab.uses_cell_midpoint()) << 2)
+                | (n_tiles << 8);
+            let body_box = if let Some([sx0, sy0, sx1, sy1]) = spec.body {
+                let w = sx1 - sx0 + 1;
+                let h = sy1 - sy0 + 1;
+                let off = geom_offset;
+                geom_offset += (w * h) as u32;
+                max_body_w = max_body_w.max(w as u32);
+                max_body_h = max_body_h.max(h as u32);
+                (off, [sx0 - bx0, sy0 - by0, w, h])
+            } else {
+                (geom_offset, [0, 0, 0, 0])
+            };
+            let block_box = if let Some([rx0, ry0, rx1, ry1]) = spec.rw {
+                [(rx0 >> 3) - blk_x0, (ry0 >> 3) - blk_y0, (rx1 >> 3) - blk_x0, (ry1 >> 3) - blk_y0]
+            } else {
+                [0, 0, -1, -1]
+            };
+            let mut stiles = [0xffu32; 4];
+            for (ti, &[tx, ty]) in spec.support_tiles.iter().enumerate() {
+                let (itx, ity) = (tx as i32, ty as i32);
+                if itx >= tx0 && itx <= tx1 && ity >= ty0 && ity <= ty1 {
+                    stiles[ti] = ((ity - ty0) * tw + (itx - tx0)) as u32;
+                }
+            }
+            let base = k * 16;
+            span_words[base..base + 4].copy_from_slice(&[body_box.0, ridge_cap.to_bits(), flags, k as u32]);
+            span_words[base + 4..base + 8].copy_from_slice(&body_box.1.map(|v| v as u32));
+            span_words[base + 8..base + 12].copy_from_slice(&block_box.map(|v| v as u32));
+            span_words[base + 12..base + 16].copy_from_slice(&stiles);
+            let dbase = k * 28;
+            for (dst, word) in dab_words[dbase..dbase + 28].iter_mut().zip(dab.words()) {
+                *dst = word.to_bits();
+            }
+        }
+        let (meta_off, prologue) = self.reserve_ribbon_meta(encoder);
+        let commands = if prologue { encoder.prologue() } else { &mut **encoder };
+        uploads.write_mapped(commands, &self.ribbon_meta, meta_off, RIBBON_META_SIZE, |mapped| {
+            let header = [
+                slot, span_count as u32, 0, 0,
+                bx0 as u32, by0 as u32, bw as u32, bh as u32,
+                blk_x0 as u32, blk_y0 as u32, blk_w as u32, blk_h as u32,
+                tx0 as u32, ty0 as u32, tw as u32, th as u32,
+            ];
+            let words = header.into_iter()
+                .chain(tile_slots)
+                .chain(span_words)
+                .chain(dab_words);
+            crate::vector::fill_words(mapped, 0, words);
+        })?;
+        let off = meta_off as u32;
+        let bbox_grid = [(bw as u32).div_ceil(8), (bh as u32).div_ceil(8), 1];
+        let pre_grid = [max_body_w.div_ceil(8), max_body_h.div_ceil(8), span_count as u32];
+        let gather_g = self.cached(Entry::RibbonGather, 0, |l| {
+            let current = &l.atlas.fields[l.parity];
+            let words_cur = &l.atlas.fields[l.word_parity].words;
+            l.bound(Entry::RibbonGather, &[
+                l.step_params.as_entire_binding(), current.state.resource(), current.pops.resource(), current.deposit.resource(),
+                words_cur.resource(), l.atlas.link.resource(), l.tile_flags.as_entire_binding(), l.atlas.dry_cov.resource(),
+                l.atlas.hold.resource(), l.brush_record.as_entire_binding(), l.ribbon_cells.as_entire_binding(), l.ribbon_meta_binding(),
+            ])
+        });
+        self.run_entry(encoder, Entry::RibbonGather, &gather_g, &[off], bbox_grid, None);
+        let pre_g = self.cached(Entry::RibbonPrecomputeContact, 0, |l| l.bound(Entry::RibbonPrecomputeContact, &[
+            l.step_params.as_entire_binding(), l.brush_record.as_entire_binding(), l.ribbon_cells.as_entire_binding(),
+            l.ribbon_geom.as_entire_binding(), l.ribbon_meta_binding(),
+        ]));
+        self.run_entry(encoder, Entry::RibbonPrecomputeContact, &pre_g, &[off], pre_grid, None);
+        let (plain_visits, tail_visits) = Self::ribbon_causal_visits(specs, (blk_w * blk_h) as u32);
+        encoder.wash_dabs = plain_visits;
+        let plain_g = self.cached(Entry::RibbonCausalPlain, 0, |l| l.bound(Entry::RibbonCausalPlain, &[
+            l.brush_record.as_entire_binding(), l.ribbon_cells.as_entire_binding(), l.ribbon_geom.as_entire_binding(),
+            l.ribbon_tmp.as_entire_binding(), l.ribbon_meta_binding(),
+        ]));
+        self.run_entry(encoder, Entry::RibbonCausalPlain, &plain_g, &[off], [1, 1, 1], None);
+        if any_shear {
+            encoder.wash_dabs = tail_visits;
+            let shear_g = self.cached(Entry::RibbonCausalWithShear, 0, |l| l.bound(Entry::RibbonCausalWithShear, &[
+                l.step_params.as_entire_binding(), l.brush_record.as_entire_binding(), l.ribbon_cells.as_entire_binding(),
+                l.ribbon_geom.as_entire_binding(), l.ribbon_tmp.as_entire_binding(), l.ribbon_meta_binding(),
+            ]));
+            self.run_entry(encoder, Entry::RibbonCausalWithShear, &shear_g, &[off], [1, 1, 1], None);
+        }
+        encoder.wash_dabs = 1;
+        let scatter_f = self.cached(Entry::RibbonScatterFields, 0, |l| {
+            let current = &l.atlas.fields[l.parity];
+            let words_cur = &l.atlas.fields[l.word_parity].words;
+            l.bound(Entry::RibbonScatterFields, &[
+                l.slots.as_entire_binding(), current.state.resource(), current.pops.resource(), current.deposit.resource(),
+                words_cur.resource(), l.ribbon_cells.as_entire_binding(), l.ribbon_meta_binding(),
+            ])
+        });
+        self.run_entry(encoder, Entry::RibbonScatterFields, &scatter_f, &[off], bbox_grid, None);
+        let scatter_a = self.cached(Entry::RibbonScatterAux, 0, |l| l.bound(Entry::RibbonScatterAux, &[
+            l.slots.as_entire_binding(), l.tile_flags.as_entire_binding(), l.pipelines.parity[l.parity].as_entire_binding(),
+            l.atlas.dry_cov.resource(), l.atlas.hold.resource(), l.ribbon_cells.as_entire_binding(), l.ribbon_meta_binding(),
+        ]));
+        self.run_entry(encoder, Entry::RibbonScatterAux, &scatter_a, &[off], bbox_grid, None);
+        Ok(())
+    }
+
+    fn inject_ordered_slice(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        uploads: &mut Uploads,
+        slice: OrderedSlice<'_>,
+    ) -> Result<(), GpuRasterError> {
+        let OrderedSlice { slot, dabs, dab_flags, margin_cells, any_shear, touched } = slice;
+        let touched = touched.unwrap_or_else(|| self.touched(dabs, margin_cells));
+        if touched.is_empty() { return Ok(()); }
         self.write_dab_packet(encoder, uploads, dabs, &touched)?;
         self.write_inject_list(encoder, uploads, &touched)?;
         let mut support = touched;
@@ -1724,8 +2119,6 @@ impl WetLayer {
                 if dab_shear && !support.is_empty() { self.displace_hair(encoder, uploads, support.len() as u32)?; }
             }
         }
-        self.brush_dirty_mask |= 1u8 << slot;
-        self.reach_needs_water = true;
         Ok(())
     }
 

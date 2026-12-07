@@ -2277,6 +2277,19 @@ the fast Detail Round's contact GPU time per span fell 30% and CPU paint per dra
 | Detail Round 32 px, R5 scene strokes | 74.6 → 89.0 |
 | Detail Round 20 px, ten-second tier stroke | 1.90 → 2.60 |
 
+### Small Watercolor spans solved per frame
+
+Measured 2026-12-07 with three quiet trials per row against `822bfe015d`, using the same
+completed-update count. Small spans that fit a bounded packet now advance in order inside
+one solver pass per frame, instead of about 18 dispatches per span. Contact on the fast
+Detail Round is still 1.9× its 60 Hz budget on TCL TAB 11 Gen 2.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U4b/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Detail Round 32 px, R5 scene strokes | 88.7 → 99.2 |
+| Detail Round 20 px, ten-second tier stroke | 2.60 → 8.80 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on TCL TAB 11 Gen 2, 4248 × 2832. One

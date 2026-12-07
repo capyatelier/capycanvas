@@ -6786,13 +6786,20 @@ fn tight_body_culling_covers_all_tip_shapes_both_pitches_and_inner_suction_ring(
             }
             let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &raw[0], &style, pitch);
             let gpu: Vec<_> = raw.iter().filter_map(|d| rec.advance(d, &style).map(|(g, _)| g)).collect();
+            let mut ordered_layer = h.layer_at_pitch(pitch, &tiles, extent);
+            ordered_layer.select(Some(&sel_buf));
             h.run_with_uploads(|enc, uploads| {
                 layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
                 layer.inject_stroke(enc, uploads, 0, &gpu, true, true).unwrap();
+                ordered_layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+                for dab in &gpu {
+                    ordered_layer.inject_stroke(enc, uploads, 0, std::slice::from_ref(dab), true, true).unwrap();
+                }
             });
+            assert_all_eight_outputs_bit_exact(&h, &layer, &ordered_layer, &tiles, 0, &format!("tight_body {preset:?} {pitch:?}"));
             let corner_water: f32 = tiles.iter().map(|&t| h.tile_rgba(&layer, 0, t).iter().map(|c| c[0]).sum::<f32>()).sum();
             assert!(corner_water > 1.0, "{preset:?} {pitch:?} deposited water across corner");
-            let counts = layer.contact_list_counts(&h.r.device, &h.r.queue);
+            let counts = ordered_layer.contact_list_counts(&h.r.device, &h.r.queue);
             assert!(counts[1] > 0 && counts[1] <= counts[0], "{preset:?} {pitch:?} body={} contact={}", counts[1], counts[0]);
             if matches!(preset, DefaultBrushPreset::FlatWash | DefaultBrushPreset::WatercolorWash) {
                 assert!(counts[1] < counts[0], "{preset:?} {pitch:?} tight body must cull blocks: body={} contact={}", counts[1], counts[0]);
@@ -7539,9 +7546,12 @@ fn moving_same_support_dabs_keep_single_compute_pass_and_exact_disp_lists() {
         assert_eq!(dabs.len(), 8);
 
         let mut layer = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut ordered = h.layer_at_pitch(pitch, &tiles, extent);
         h.run_with_uploads(|enc, uploads| {
             layer.prepare(enc, uploads).unwrap();
             layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+            ordered.prepare(enc, uploads).unwrap();
+            ordered.open_brush(enc, uploads, 0, &init, tip).unwrap();
         });
         let mut passes = 0u64;
         h.run_with_uploads(|enc, uploads| {
@@ -7550,7 +7560,13 @@ fn moving_same_support_dabs_keep_single_compute_pass_and_exact_disp_lists() {
             passes = enc.pass_count() - before;
         });
         assert_eq!(passes, 1, "{pitch:?}: 8 same-support moving dabs must stay inside 1 shared compute pass, got {passes}");
-        let counts = layer.contact_list_counts(&h.r.device, &h.r.queue);
+        h.run_with_uploads(|enc, uploads| {
+            for dab in &dabs {
+                ordered.inject_stroke(enc, uploads, 0, std::slice::from_ref(dab), true, true).unwrap();
+            }
+        });
+        assert_all_eight_outputs_bit_exact(&h, &layer, &ordered, &tiles, 0, &format!("moving_same_support {pitch:?}"));
+        let counts = ordered.contact_list_counts(&h.r.device, &h.r.queue);
         assert_eq!(counts[4], 0, "{pitch:?}: fresh loaded stroke must emit 0 ridge workgroups, got {}", counts[4]);
         assert!(counts[5] > 0, "{pitch:?}: overlapping wet moving dabs must emit shear workgroups");
     }
@@ -7951,4 +7967,1002 @@ fn cached_contact_pipeline_reuses_bindings_and_skips_zero_shear_exact() {
         read_brush_record(&h, &one_sub, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         read_brush_record(&h, &per_sub, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
     );
+}
+
+fn read_tile_flags_all(h: &Harness, layer: &WetLayer) -> Vec<u32> {
+    let bytes = layer.tile_flags.size();
+    let rb = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: bytes, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    });
+    h.run(|enc| enc.copy_buffer_to_buffer(&layer.tile_flags, 0, &rb, 0, bytes));
+    h.mapped(&rb).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+}
+
+fn read_padded_plane(h: &Harness, layer: &WetLayer, texture: &wgpu::Texture, tile: [u32; 2]) -> Vec<u8> {
+    let slot = layer.slot(tile).unwrap();
+    let pitch = layer.pitch();
+    let side = pitch.pitch();
+    let src = slot_copy(texture, slot, pitch);
+    let origin = wgpu::Origin3d { x: src.origin.x - 1, y: src.origin.y - 1, z: 0 };
+    h.read_region(wgpu::TexelCopyTextureInfo { origin, ..src }, wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 })
+}
+
+fn assert_all_eight_outputs_bit_exact(h: &Harness, a: &WetLayer, b: &WetLayer, tiles: &[[u32; 2]], slot: u32, label: &str) {
+    let br_a: Vec<u32> = read_brush_record(h, a, slot).into_iter().map(f32::to_bits).collect();
+    let br_b: Vec<u32> = read_brush_record(h, b, slot).into_iter().map(f32::to_bits).collect();
+    assert_eq!(br_a, br_b, "{label}: brush_record mismatch");
+    for &t in tiles {
+        let cur_a = &a.atlas.fields[a.parity];
+        let cur_b = &b.atlas.fields[b.parity];
+        let w_a = &a.atlas.fields[a.word_parity].words;
+        let w_b = &b.atlas.fields[b.word_parity].words;
+        for (name, ta, tb) in [
+            ("state", &cur_a.state.texture, &cur_b.state.texture),
+            ("pops", &cur_a.pops.texture, &cur_b.pops.texture),
+            ("deposit", &cur_a.deposit.texture, &cur_b.deposit.texture),
+            ("words", &w_a.texture, &w_b.texture),
+            ("dry_cov", &a.atlas.dry_cov.texture, &b.atlas.dry_cov.texture),
+            ("hold", &a.atlas.hold.texture, &b.atlas.hold.texture),
+        ] {
+            let pa = read_padded_plane(h, a, ta, t);
+            let pb = read_padded_plane(h, b, tb, t);
+            if pa != pb {
+                let first = pa.iter().zip(&pb).position(|(x, y)| x != y).unwrap();
+                panic!("{label}: tile {t:?} {name} mismatch at byte {first}: ribbon={:?} ordered={:?}",
+                    &pa[first..pa.len().min(first + 16)], &pb[first..pb.len().min(first + 16)]);
+            }
+        }
+    }
+    assert_eq!(read_tile_flags_all(h, a), read_tile_flags_all(h, b), "{label}: tile_flags mismatch");
+}
+
+fn read_ribbon_resume_span(h: &Harness, layer: &WetLayer) -> u32 {
+    let rb = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 4, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    });
+    h.run(|enc| enc.copy_buffer_to_buffer(&layer.ribbon_cells, 0, &rb, 0, 4));
+    u32::from_le_bytes(h.mapped(&rb).try_into().unwrap())
+}
+
+fn assert_post_tick_and_bake_bit_exact(h: &Harness, a: &mut WetLayer, b: &mut WetLayer, tiles: &[[u32; 2]], slot: u32, label: &str) {
+    h.run(|enc| {
+        a.settle_brushes(enc, 1u8 << slot).unwrap();
+        b.settle_brushes(enc, 1u8 << slot).unwrap();
+    });
+    h.steps(a, 0..4, Look::default());
+    h.steps(b, 0..4, Look::default());
+    assert_all_eight_outputs_bit_exact(h, a, b, tiles, slot, &format!("{label} post-tick"));
+    let full = crate::PixelRect::full([PAGE_SIZE; 2]);
+    let out_a = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+    let out_b = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+    h.run_with_uploads(|enc, u| {
+        a.prepare_bake(enc, u, tiles, Finish::default(), |_| full).unwrap();
+        b.prepare_bake(enc, u, tiles, Finish::default(), |_| full).unwrap();
+    });
+    for &t in tiles {
+        h.run(|enc| {
+            a.bake_region(enc, t, None, &out_a.create_view(&Default::default()), Finish::default(), full).unwrap();
+            b.bake_region(enc, t, None, &out_b.create_view(&Default::default()), Finish::default(), full).unwrap();
+        });
+        let pa: Vec<[u32; 4]> = float_pixels(&h.r, &out_a).into_iter().map(|p| p.map(f32::to_bits)).collect();
+        let pb: Vec<[u32; 4]> = float_pixels(&h.r, &out_b).into_iter().map(|p| p.map(f32::to_bits)).collect();
+        assert_eq!(pa, pb, "{label} post-bake tile {t:?} mismatch");
+    }
+}
+
+fn assert_ribbon_admits(layer: &WetLayer, slot: u32, dabs: &[Dab], run_ridge: bool, run_shear: bool, label: &str) {
+    let pitch = layer.pitch();
+    let ridge_k = layer.brush_ridge_k[slot as usize];
+    let shear_k = layer.brush_shear_k[slot as usize];
+    let flags: Vec<_> = dabs.iter().map(|d| (run_ridge && ridge_k > 0.0 && d.speed > 1e-3, run_shear && WetLayer::dab_can_shear(d, shear_k, pitch))).collect();
+    let any_shear = flags.iter().any(|&(_, s)| s);
+    let any_ridge = flags.iter().any(|&(r, _)| r);
+    let margin = if any_shear { 18.0 / pitch.scale_f32() } else if any_ridge { 2.0 } else { 0.0 };
+    let specs = layer.build_ribbon_specs(dabs, &flags, shear_k, margin, pitch);
+    let (count, bbox) = WetLayer::pack_ribbon_packet(&specs, pitch.slot_cells() as i32);
+    assert!(count >= RIBBON_MIN_SPANS && bbox.is_some(), "{label}: expected ribbon admission, got count={count} bbox={bbox:?}");
+}
+
+#[test]
+fn ribbon_thirsty_wet_recross_and_water_mask_growth_bit_exact() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let extent = [512, 256];
+    let tiles = [[0, 0], [1, 0]];
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let cells = pitch.slot_cells();
+        let px = pitch.cell_pixels() as f32;
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+        brush.diameter = 24.0;
+        brush.transport.as_mut().unwrap().water_load = 0.12;
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let mut dabs = Vec::new();
+        let mut first = crate::tests::test_dab([80.0, 128.0], [0.15, 0.25, 0.85, 1.0], 0.9);
+        first.radii = [12.0, 12.0];
+        first.contact = [0.9, 0.0, 1.0, 0.0];
+        first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+        for step in 0..8 {
+            let mut d = first;
+            d.center.x = 80.0 + step as f32 * 14.0;
+            d.motion = if step == 0 { [0.0, 0.0] } else { [14.0, 0.0] };
+            if let Some((gd, _)) = rec.advance(&d, &style) { dabs.push(gd); }
+        }
+        assert_eq!(dabs.len(), 8);
+
+        let seed = |layer: &WetLayer| {
+            for &t in &tiles {
+                h.set_tile(layer, t, |[gx, gy]| {
+                    let wx = (gx as f32 + 0.5) * px;
+                    let wy = (gy as f32 + 0.5) * px;
+                    if (96.0..144.0).contains(&wx) && (96.0..160.0).contains(&wy) {
+                        Cell { state: [0.65, 0.18, 0.04, 0.02], pops: [0.08; 4], deposit: [0.02, 0.01, 0.0, 0.65], word: u32::MAX }
+                    } else if (144.0..208.0).contains(&wx) && (96.0..160.0).contains(&wy) {
+                        Cell { state: [1.35, 0.12, 0.28, 0.05], pops: [0.18; 4], deposit: [0.01, 0.04, 0.01, 1.35], word: u32::MAX }
+                    } else {
+                        Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 }
+                    }
+                });
+            }
+            let cap = layer.atlas.capacity() as usize;
+            let mut flags = vec![0u32; cap * TILE_FLAGS_PLANES as usize];
+            for &t in &tiles {
+                let s = layer.slot(t).unwrap() as usize;
+                let data = h.tile_rgba(layer, 0, t);
+                let mut free_lo = 0u32;
+                let mut free_hi = 0u32;
+                let mut any_lo = 0u32;
+                let mut any_hi = 0u32;
+                for ly in 0..cells {
+                    for lx in 0..cells {
+                        let w = data[(ly * cells + lx) as usize][0];
+                        let blk = ((ly / 8) << 3) | (lx / 8);
+                        if w > 0.7 {
+                            if blk < 32 { free_lo |= 1u32 << blk; } else { free_hi |= 1u32 << (blk - 32); }
+                        }
+                        if w > 0.0 {
+                            if blk < 32 { any_lo |= 1u32 << blk; } else { any_hi |= 1u32 << (blk - 32); }
+                        }
+                    }
+                }
+                flags[4 * cap + s] = free_lo;
+                flags[5 * cap + s] = free_hi;
+                flags[6 * cap + s] = any_lo;
+                flags[7 * cap + s] = any_hi;
+            }
+            let bytes: Vec<u8> = flags.into_iter().flat_map(u32::to_le_bytes).collect();
+            h.r.queue.write_buffer(&layer.tile_flags, 0, &bytes);
+        };
+
+        for k in 2..=dabs.len() {
+            let mut rib = h.layer_at_pitch(pitch, &tiles, extent);
+            let mut ord = h.layer_at_pitch(pitch, &tiles, extent);
+            seed(&rib);
+            seed(&ord);
+            h.run_with_uploads(|enc, u| {
+                rib.open_brush(enc, u, 0, &init, tip).unwrap();
+                ord.open_brush(enc, u, 0, &init, tip).unwrap();
+            });
+            if k == dabs.len() { assert_ribbon_admits(&rib, 0, &dabs, true, true, &format!("thirsty {pitch:?}")); }
+            h.run_with_uploads(|enc, u| {
+                rib.inject_stroke(enc, u, 0, &dabs[..k], true, true).unwrap();
+                for dab in &dabs[..k] {
+                    ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, true).unwrap();
+                }
+            });
+            assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("thirsty {pitch:?} k={k}"));
+            if k == dabs.len() {
+                assert_post_tick_and_bake_bit_exact(&h, &mut rib, &mut ord, &tiles, 0, &format!("thirsty {pitch:?}"));
+            }
+        }
+
+        let mut wet_brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+        wet_brush.diameter = 24.0;
+        wet_brush.transport.as_mut().unwrap().water_load = 1.0;
+        let wet_style = DabStyle::for_brush(&wet_brush, StrokeTool::Brush);
+        let (mut wrec, winit, wtip) = super::wet::StrokeRecord::open(0, &first, &wet_style, pitch);
+        let mut grow_dabs = Vec::new();
+        for step in 0..8 {
+            let mut d = first;
+            d.center.x = if step < 4 { 100.0 + step as f32 * 8.0 } else { 124.0 - (step - 4) as f32 * 8.0 };
+            d.motion = if step == 0 { [0.0, 0.0] } else if step < 4 { [8.0, 0.0] } else { [-8.0, 0.0] };
+            if let Some((gd, _)) = wrec.advance(&d, &wet_style) { grow_dabs.push(gd); }
+        }
+        let mut rib = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut ord = h.layer_at_pitch(pitch, &tiles, extent);
+        h.run_with_uploads(|enc, u| {
+            rib.open_brush(enc, u, 0, &winit, wtip).unwrap();
+            ord.open_brush(enc, u, 0, &winit, wtip).unwrap();
+        });
+        assert_ribbon_admits(&rib, 0, &grow_dabs, true, true, &format!("mask_growth {pitch:?}"));
+        h.run_with_uploads(|enc, u| {
+            rib.inject_stroke(enc, u, 0, &grow_dabs, true, true).unwrap();
+            for dab in &grow_dabs {
+                ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, true).unwrap();
+            }
+        });
+        assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("mask_growth {pitch:?}"));
+        assert_post_tick_and_bake_bit_exact(&h, &mut rib, &mut ord, &tiles, 0, &format!("mask_growth {pitch:?}"));
+    }
+}
+
+#[test]
+fn ribbon_fast_loaded_detail_round_tooth_counterexample_and_w11_admission() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    for tooth_byte in [0u8, 255u8] {
+        let h = Harness::with_paper([64, 64], |_, _| tooth_byte);
+        let extent = [512, 256];
+        let tiles = [[0, 0], [1, 0]];
+        for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+            let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+            brush.diameter = 20.0;
+            brush.transport.as_mut().unwrap().water_load = 1.0;
+            let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+            let mut first = crate::tests::test_dab([100.0, 128.0], [0.05, 0.15, 0.85, 1.0], 0.9);
+            first.radii = [10.0, 10.0];
+            first.contact = [0.9, 0.0, 1.0, 0.0];
+            first.previous_contact = [1.0 / 240.0, 0.9, 0.0, 0.0];
+            let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+            let mut dabs = Vec::new();
+            for step in 0..6 {
+                let mut d = first;
+                d.center.x = 100.0 + step as f32 * 18.0;
+                d.motion = if step == 0 { [0.0, 0.0] } else { [18.0, 0.0] };
+                if let Some((mut gd, _)) = rec.advance(&d, &style) {
+                    gd.release_exposure = 4.0;
+                    gd.exposure = 0.5;
+                    gd.speed = 2.0;
+                    dabs.push(gd);
+                }
+            }
+            for k in 2..=dabs.len() {
+                let mut rib = h.layer_at_pitch(pitch, &tiles, extent);
+                let mut ord = h.layer_at_pitch(pitch, &tiles, extent);
+                for l in [&rib, &ord] {
+                    for &t in &tiles {
+                        h.set_tile(l, t, |_| Cell { state: [0.2, 0.02, 0.04, 0.06], pops: [0.02; 4], deposit: [0.0; 4], word: u32::MAX });
+                    }
+                }
+                h.run_with_uploads(|enc, u| {
+                    rib.open_brush(enc, u, 0, &init, tip).unwrap();
+                    ord.open_brush(enc, u, 0, &init, tip).unwrap();
+                });
+                if k == dabs.len() {
+                    assert_ribbon_admits(&rib, 0, &dabs, true, true, &format!("tooth={tooth_byte} {pitch:?}"));
+                }
+                h.run_with_uploads(|enc, u| {
+                    rib.inject_stroke(enc, u, 0, &dabs[..k], true, true).unwrap();
+                    for dab in &dabs[..k] {
+                        ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, true).unwrap();
+                    }
+                });
+                assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("tooth={tooth_byte} {pitch:?} k={k}"));
+                if k == dabs.len() {
+                    assert_post_tick_and_bake_bit_exact(&h, &mut rib, &mut ord, &tiles, 0, &format!("tooth={tooth_byte} {pitch:?}"));
+                }
+            }
+        }
+    }
+
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0]];
+    let mut w11_brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+    w11_brush.diameter = 44.0;
+    let w11_style = DabStyle::for_brush(&w11_brush, StrokeTool::Brush);
+    let mut first = crate::tests::test_dab([120.0, 128.0], [0.2, 0.3, 0.8, 1.0], 0.9);
+    first.radii = [22.0, 22.0];
+    first.contact = [0.9, 0.0, 1.0, 0.0];
+    first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &w11_style, CellPitch::Coarse);
+    let mut w11_dabs = Vec::new();
+    for step in 0..8 {
+        let mut d = first;
+        d.center.x = 120.0 + step as f32 * 10.0;
+        d.motion = if step == 0 { [0.0, 0.0] } else { [10.0, 0.0] };
+        if let Some((gd, _)) = rec.advance(&d, &w11_style) { w11_dabs.push(gd); }
+    }
+    assert!((w11_dabs[1].rb - 2.75).abs() < 0.25, "W11 rb near 2.75: {}", w11_dabs[1].rb);
+    let mut rib = h.layer_at_pitch(CellPitch::Coarse, &tiles, [512, 256]);
+    let mut ord = h.layer_at_pitch(CellPitch::Coarse, &tiles, [512, 256]);
+    h.run_with_uploads(|enc, u| {
+        rib.open_brush(enc, u, 0, &init, tip).unwrap();
+        ord.open_brush(enc, u, 0, &init, tip).unwrap();
+    });
+    assert_ribbon_admits(&rib, 0, &w11_dabs, true, true, "W11 rb=2.75 Coarse");
+    h.run_with_uploads(|enc, u| {
+        rib.inject_stroke(enc, u, 0, &w11_dabs, true, true).unwrap();
+        for dab in &w11_dabs {
+            ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, true).unwrap();
+        }
+    });
+    assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, "W11 rb=2.75 Coarse");
+}
+
+#[test]
+fn ribbon_trace_pickup_and_receding_ridge_post_tip_flux_before_publish() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let extent = [512, 256];
+    let tiles = [[0, 0], [1, 0]];
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let px = pitch.cell_pixels() as f32;
+        let mut clean_brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+        clean_brush.diameter = 24.0;
+        clean_brush.transport.as_mut().unwrap().water_load = 0.6;
+        let clean_style = DabStyle::for_brush(&clean_brush, StrokeTool::Brush);
+        let mut first = crate::tests::test_dab([180.0, 128.0], [1e-5, 0.0, 0.0, 1.0], 0.9);
+        first.radii = [12.0, 12.0];
+        first.contact = [0.9, 0.0, 1.0, 0.0];
+        first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &clean_style, pitch);
+        let mut pickup_dabs = Vec::new();
+        for step in 0..8 {
+            let mut d = first;
+            d.center.x = 180.0 + step as f32 * 16.0;
+            d.motion = if step == 0 { [0.0, 0.0] } else { [16.0, 0.0] };
+            if let Some((gd, _)) = rec.advance(&d, &clean_style) { pickup_dabs.push(gd); }
+        }
+        let seed_strips = |l: &WetLayer| {
+            for &t in &tiles {
+                h.set_tile(l, t, |[gx, _]| {
+                    let wx = (gx as f32 + 0.5) * px;
+                    if wx < 220.0 {
+                        Cell { state: [1.3, 0.45, 0.02, 0.01], pops: [0.16; 4], deposit: [0.05, 0.0, 0.0, 1.3], word: u32::MAX }
+                    } else if wx < 280.0 {
+                        Cell { state: [1.3, 0.01, 0.42, 0.03], pops: [0.16; 4], deposit: [0.0, 0.05, 0.0, 1.3], word: u32::MAX }
+                    } else {
+                        Cell { state: [1.3, 0.02, 0.01, 0.44], pops: [0.16; 4], deposit: [0.0, 0.0, 0.05, 1.3], word: u32::MAX }
+                    }
+                });
+            }
+        };
+        for k in 2..=pickup_dabs.len() {
+            let mut rib = h.layer_at_pitch(pitch, &tiles, extent);
+            let mut ord = h.layer_at_pitch(pitch, &tiles, extent);
+            seed_strips(&rib);
+            seed_strips(&ord);
+            h.run_with_uploads(|enc, u| {
+                rib.open_brush(enc, u, 0, &init, tip).unwrap();
+                ord.open_brush(enc, u, 0, &init, tip).unwrap();
+            });
+            if k == pickup_dabs.len() { assert_ribbon_admits(&rib, 0, &pickup_dabs, true, true, &format!("pickup {pitch:?}")); }
+            h.run_with_uploads(|enc, u| {
+                rib.inject_stroke(enc, u, 0, &pickup_dabs[..k], true, true).unwrap();
+                for dab in &pickup_dabs[..k] {
+                    ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, true).unwrap();
+                }
+            });
+            assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("pickup {pitch:?} k={k}"));
+            if k == pickup_dabs.len() {
+                assert_post_tick_and_bake_bit_exact(&h, &mut rib, &mut ord, &tiles, 0, &format!("pickup {pitch:?}"));
+            }
+        }
+
+        let mut ridge_brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+        ridge_brush.diameter = 28.0;
+        ridge_brush.transport.as_mut().unwrap().water_load = 1.0;
+        let ridge_style = DabStyle::for_brush(&ridge_brush, StrokeTool::Brush);
+        let mut rfirst = crate::tests::test_dab([224.0, 128.0], [0.85, 0.12, 0.05, 1.0], 0.9);
+        rfirst.radii = [14.0, 14.0];
+        rfirst.contact = [1.0, 0.0, 1.0, 0.0];
+        rfirst.previous_contact = [1.0 / 60.0, 1.0, 0.0, 0.0];
+        let (mut rrec, rinit, rtip) = super::wet::StrokeRecord::open(0, &rfirst, &ridge_style, pitch);
+        assert!(rrec.ridge_k > 0.0);
+        let mut ridge_dabs = Vec::new();
+        for step in 0..6 {
+            let mut d = rfirst;
+            d.center.x = 224.0 + step as f32 * 12.0;
+            d.motion = [12.0, 0.0];
+            if let Some((mut gd, _)) = rrec.advance(&d, &ridge_style) {
+                gd.speed = 1.8;
+                gd.exposure = 1.0;
+                gd.release_exposure = 1.0;
+                ridge_dabs.push(gd);
+            }
+        }
+        let seed_receding = |l: &WetLayer| {
+            for &t in &tiles {
+                h.set_tile(l, t, |[gx, gy]| {
+                    let g = (gx as f32 * 0.03 + gy as f32 * 0.02).sin().abs();
+                    Cell {
+                        state: [0.82, 0.10 + 0.15 * g, 0.25, 0.35 - 0.1 * g],
+                        pops: [0.12; 4],
+                        deposit: [0.04, 0.08, 0.12, 1.85],
+                        word: u32::MAX,
+                    }
+                });
+            }
+        };
+        for k in 2..=ridge_dabs.len() {
+            let mut rib = h.layer_at_pitch(pitch, &tiles, extent);
+            let mut ord = h.layer_at_pitch(pitch, &tiles, extent);
+            seed_receding(&rib);
+            seed_receding(&ord);
+            h.run_with_uploads(|enc, u| {
+                rib.open_brush(enc, u, 0, &rinit, rtip).unwrap();
+                ord.open_brush(enc, u, 0, &rinit, rtip).unwrap();
+            });
+            if k == ridge_dabs.len() { assert_ribbon_admits(&rib, 0, &ridge_dabs, true, false, &format!("ridge {pitch:?}")); }
+            h.run_with_uploads(|enc, u| {
+                rib.inject_stroke(enc, u, 0, &ridge_dabs[..k], true, false).unwrap();
+                for dab in &ridge_dabs[..k] {
+                    ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, false).unwrap();
+                }
+            });
+            assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("ridge {pitch:?} k={k}"));
+            if k == ridge_dabs.len() {
+                assert_post_tick_and_bake_bit_exact(&h, &mut rib, &mut ord, &tiles, 0, &format!("ridge {pitch:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn ribbon_shear_seam_selection_wall_and_gpu_handoffs_k0_mid_last_plus_reuse() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let extent = [512, 256];
+    let tiles = [[0, 0], [1, 0]];
+    let mut sel_mask = vec![255u8; 512 * 256];
+    for y in 0..256 {
+        for x in 252..260 {
+            if y < 120 {
+                sel_mask[y * 512 + x] = 0;
+            }
+        }
+    }
+    let sbytes: Vec<u8> = [0u32, 0, 512, 256, 0, 2, 0, 0].into_iter().flat_map(u32::to_le_bytes).chain(sel_mask).collect();
+    let sel_buf = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, contents: &sbytes, usage: wgpu::BufferUsages::STORAGE,
+    });
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let px = pitch.cell_pixels() as f32;
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+        brush.diameter = 24.0;
+        brush.transport.as_mut().unwrap().water_load = 0.85;
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let mut first = crate::tests::test_dab([180.0, 128.0], [0.8, 0.15, 0.05, 1.0], 0.9);
+        first.radii = [12.0, 12.0];
+        first.contact = [0.9, 0.0, 1.0, 0.0];
+        first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+        let mut dabs = Vec::new();
+        for step in 0..6 {
+            let mut d = first;
+            d.center.x = 200.0 + step as f32 * 16.0;
+            d.motion = [16.0, 0.0];
+            if let Some((mut gd, _)) = rec.advance(&d, &style) {
+                gd.speed = 1.6;
+                gd.exposure = 0.7;
+                gd.release_exposure = 0.7;
+                dabs.push(gd);
+            }
+        }
+        assert_eq!(dabs.len(), 6);
+
+        for (case_name, wet_x_min, expected_resume) in [
+            ("k=0", 0.0f32, 0u32),
+            ("k=mid", 244.0f32, 3u32),
+            ("k=last", 278.0f32, 5u32),
+        ] {
+            let seed = |l: &WetLayer| {
+                for &t in &tiles {
+                    h.set_tile(l, t, |[gx, gy]| {
+                        let wx = (gx as f32 + 0.5) * px;
+                        let wy = (gy as f32 + 0.5) * px;
+                        if wx >= wet_x_min {
+                            let g = ((wx - wet_x_min) * 0.02 + wy * 0.015).sin().abs();
+                            Cell {
+                                state: [1.1, 0.05 + 0.4 * g, 0.35 * (1.0 - g), 0.25],
+                                pops: [0.14; 4],
+                                deposit: [0.02, 0.03, 0.04, 1.6],
+                                word: u32::MAX,
+                            }
+                        } else {
+                            Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 }
+                        }
+                    });
+                }
+            };
+
+            let mut plain_probe = h.layer_at_pitch(pitch, &tiles, extent);
+            plain_probe.select(Some(&sel_buf));
+            seed(&plain_probe);
+            h.run_with_uploads(|enc, u| {
+                plain_probe.open_brush(enc, u, 0, &init, tip).unwrap();
+                plain_probe.prepare(enc, u).unwrap();
+            });
+            assert_ribbon_admits(&plain_probe, 0, &dabs, true, true, &format!("shear {case_name} {pitch:?}"));
+            let shear_k = plain_probe.brush_shear_k[0];
+            let ridge_k = plain_probe.brush_ridge_k[0];
+            let dflags: Vec<_> = dabs.iter().map(|d| (ridge_k > 0.0 && d.speed > 1e-3, WetLayer::dab_can_shear(d, shear_k, pitch))).collect();
+            let specs = plain_probe.build_ribbon_specs(&dabs, &dflags, shear_k, 18.0 / pitch.scale_f32(), pitch);
+            let (cnt, bbox_opt) = WetLayer::pack_ribbon_packet(&specs, pitch.slot_cells() as i32);
+            assert_eq!(cnt, dabs.len(), "shear {case_name} {pitch:?} must fit in one packet");
+            let bbox = bbox_opt.unwrap();
+            h.run_with_uploads(|enc, u| {
+                let side = pitch.slot_cells() as i32;
+                let [bx0, by0, bx1, by1] = bbox;
+                let bw = bx1 - bx0 + 1;
+                let bh = by1 - by0 + 1;
+                let blk_x0 = bx0 >> 3;
+                let blk_y0 = by0 >> 3;
+                let blk_w = (bx1 >> 3) - blk_x0 + 1;
+                let blk_h = (by1 >> 3) - blk_y0 + 1;
+                let tx0 = bx0 / side;
+                let ty0 = by0 / side;
+                let tx1 = bx1 / side;
+                let ty1 = by1 / side;
+                let tw = tx1 - tx0 + 1;
+                let th = ty1 - ty0 + 1;
+                let mut tile_slots = [MISSING; RIBBON_MAX_TILES];
+                for ty in 0..th {
+                    for tx in 0..tw {
+                        tile_slots[(ty * tw + tx) as usize] = plain_probe.slot([(tx0 + tx) as u32, (ty0 + ty) as u32]).unwrap_or(MISSING);
+                    }
+                }
+                let mut max_bw = 1u32;
+                let mut max_bh = 1u32;
+                let mut geom_off = 0u32;
+                let mut span_words = [0u32; RIBBON_MAX_SPANS * 16];
+                let mut dab_words = [0u32; RIBBON_MAX_SPANS * 28];
+                for (k, (dab, spec)) in dabs.iter().zip(&specs).enumerate() {
+                    let ridge_cap = 0.15 * (dab.exposure / 4.0).clamp(0.0, 1.0);
+                    let flags = u32::from(spec.shear) | (u32::from(spec.ridge) << 1)
+                        | (u32::from(dab.uses_cell_midpoint()) << 2) | ((spec.support_tiles.len() as u32) << 8);
+                    let body_box = if let Some([sx0, sy0, sx1, sy1]) = spec.body {
+                        let (w, hh) = (sx1 - sx0 + 1, sy1 - sy0 + 1);
+                        let o = geom_off;
+                        geom_off += (w * hh) as u32;
+                        max_bw = max_bw.max(w as u32);
+                        max_bh = max_bh.max(hh as u32);
+                        (o, [sx0 - bx0, sy0 - by0, w, hh])
+                    } else { (geom_off, [0, 0, 0, 0]) };
+                    let block_box = spec.rw.map_or([0, 0, -1, -1], |[rx0, ry0, rx1, ry1]| [(rx0 >> 3) - blk_x0, (ry0 >> 3) - blk_y0, (rx1 >> 3) - blk_x0, (ry1 >> 3) - blk_y0]);
+                    let mut stiles = [0xffu32; 4];
+                    for (ti, &[tx, ty]) in spec.support_tiles.iter().enumerate() {
+                        let (itx, ity) = (tx as i32, ty as i32);
+                        if itx >= tx0 && itx <= tx1 && ity >= ty0 && ity <= ty1 {
+                            stiles[ti] = ((ity - ty0) * tw + (itx - tx0)) as u32;
+                        }
+                    }
+                    let base = k * 16;
+                    span_words[base..base + 4].copy_from_slice(&[body_box.0, ridge_cap.to_bits(), flags, k as u32]);
+                    span_words[base + 4..base + 8].copy_from_slice(&body_box.1.map(|v| v as u32));
+                    span_words[base + 8..base + 12].copy_from_slice(&block_box.map(|v| v as u32));
+                    span_words[base + 12..base + 16].copy_from_slice(&stiles);
+                    let dbase = k * 28;
+                    for (dst, w) in dab_words[dbase..dbase + 28].iter_mut().zip(dab.words()) { *dst = w.to_bits(); }
+                }
+                let (meta_off, prologue) = plain_probe.reserve_ribbon_meta(enc);
+                let cmds = if prologue { enc.prologue() } else { &mut **enc };
+                u.write_mapped(cmds, &plain_probe.ribbon_meta, meta_off, RIBBON_META_SIZE, |mapped| {
+                    let header = [
+                        0, dabs.len() as u32, 0, 0,
+                        bx0 as u32, by0 as u32, bw as u32, bh as u32,
+                        blk_x0 as u32, blk_y0 as u32, blk_w as u32, blk_h as u32,
+                        tx0 as u32, ty0 as u32, tw as u32, th as u32,
+                    ];
+                    crate::vector::fill_words(mapped, 0, header.into_iter().chain(tile_slots).chain(span_words).chain(dab_words));
+                }).unwrap();
+                let off = meta_off as u32;
+                let bgrid = [(bw as u32).div_ceil(8), (bh as u32).div_ceil(8), 1];
+                let pgrid = [max_bw.div_ceil(8), max_bh.div_ceil(8), dabs.len() as u32];
+                let gg = plain_probe.cached(Entry::RibbonGather, 0, |l| {
+                    let cur = &l.atlas.fields[l.parity];
+                    let wc = &l.atlas.fields[l.word_parity].words;
+                    l.bound(Entry::RibbonGather, &[
+                        l.step_params.as_entire_binding(), cur.state.resource(), cur.pops.resource(), cur.deposit.resource(),
+                        wc.resource(), l.atlas.link.resource(), l.tile_flags.as_entire_binding(), l.atlas.dry_cov.resource(),
+                        l.atlas.hold.resource(), l.brush_record.as_entire_binding(), l.ribbon_cells.as_entire_binding(), l.ribbon_meta_binding(),
+                    ])
+                });
+                plain_probe.run_entry(enc, Entry::RibbonGather, &gg, &[off], bgrid, None);
+                let pg = plain_probe.cached(Entry::RibbonPrecomputeContact, 0, |l| l.bound(Entry::RibbonPrecomputeContact, &[
+                    l.step_params.as_entire_binding(), l.brush_record.as_entire_binding(), l.ribbon_cells.as_entire_binding(),
+                    l.ribbon_geom.as_entire_binding(), l.ribbon_meta_binding(),
+                ]));
+                plain_probe.run_entry(enc, Entry::RibbonPrecomputeContact, &pg, &[off], pgrid, None);
+                let plg = plain_probe.cached(Entry::RibbonCausalPlain, 0, |l| l.bound(Entry::RibbonCausalPlain, &[
+                    l.brush_record.as_entire_binding(), l.ribbon_cells.as_entire_binding(), l.ribbon_geom.as_entire_binding(),
+                    l.ribbon_tmp.as_entire_binding(), l.ribbon_meta_binding(),
+                ]));
+                plain_probe.run_entry(enc, Entry::RibbonCausalPlain, &plg, &[off], [1, 1, 1], None);
+            });
+            let actual_resume = read_ribbon_resume_span(&h, &plain_probe);
+            assert_eq!(actual_resume, expected_resume, "shear handoff {case_name} {pitch:?}: expected resume_span={expected_resume}, got {actual_resume}");
+
+            let mut rib = h.layer_at_pitch(pitch, &tiles, extent);
+            let mut ord = h.layer_at_pitch(pitch, &tiles, extent);
+            rib.select(Some(&sel_buf));
+            ord.select(Some(&sel_buf));
+            seed(&rib);
+            seed(&ord);
+            h.run_with_uploads(|enc, u| {
+                rib.open_brush(enc, u, 0, &init, tip).unwrap();
+                ord.open_brush(enc, u, 0, &init, tip).unwrap();
+                rib.inject_stroke(enc, u, 0, &dabs, true, true).unwrap();
+                for dab in &dabs {
+                    ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, true).unwrap();
+                }
+            });
+            assert_eq!(read_ribbon_resume_span(&h, &rib), dabs.len() as u32, "shear {case_name} {pitch:?} must finish all spans");
+            assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("shear {case_name} {pitch:?}"));
+
+            let mut plain_dabs = dabs[..4].to_vec();
+            for d in &mut plain_dabs {
+                d.speed = 0.0;
+                d.sweep = [0.0, 0.0];
+                d.centre[1] += 8.0 / pitch.scale_f32();
+            }
+            h.run_with_uploads(|enc, u| {
+                rib.inject_stroke(enc, u, 0, &plain_dabs, false, false).unwrap();
+                for dab in &plain_dabs {
+                    ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), false, false).unwrap();
+                }
+            });
+            assert_eq!(read_ribbon_resume_span(&h, &rib), plain_dabs.len() as u32, "shear-free reuse {case_name} {pitch:?}");
+            assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("shear-free reuse {case_name} {pitch:?}"));
+            assert_post_tick_and_bake_bit_exact(&h, &mut rib, &mut ord, &tiles, 0, &format!("shear+reuse {case_name} {pitch:?}"));
+        }
+    }
+}
+
+#[test]
+fn ribbon_signed_tie_backlog_1024_fallback_and_packet_boundaries() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let extent = [512, 256];
+    let tiles = [[0, 0], [1, 0]];
+    let pitch = CellPitch::Coarse;
+
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+    brush.diameter = 20.0;
+    brush.transport.as_mut().unwrap().water_load = 0.35;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut first = crate::tests::test_dab([120.0, 128.0], [0.4, 0.2, 0.7, 1.0], 0.9);
+    first.radii = [10.0, 10.0];
+    first.contact = [0.9, 0.0, 1.0, 0.0];
+    first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+    let mut mixed = Vec::new();
+    for step in 0..8 {
+        let mut d = first;
+        d.center.x = 120.0 + (step % 4) as f32 * 16.0;
+        d.center.y = 120.0 + (step / 4) as f32 * 16.0;
+        d.motion = [4.0, 0.0];
+        if let Some((mut gd, _)) = rec.advance(&d, &style) {
+            gd.speed = 1.0;
+            gd.exposure = 0.5;
+            gd.release_exposure = 0.5;
+            mixed.push(gd);
+        }
+    }
+    let mut high_shear = mixed[3];
+    high_shear.speed = 3.0;
+    high_shear.exposure = 10.0;
+    high_shear.release_exposure = 10.0;
+    let mut with_fallback = Vec::new();
+    with_fallback.extend_from_slice(&mixed[..4]);
+    with_fallback.push(high_shear);
+    with_fallback.extend_from_slice(&mixed[4..]);
+
+    let seed_checker = |l: &WetLayer| {
+        for &t in &tiles {
+            h.set_tile(l, t, |[gx, gy]| {
+                if (gx + gy) % 2 == 0 {
+                    Cell { state: [1.8, 0.5, 0.1, 0.2], pops: [0.22; 4], deposit: [0.05, 0.02, 0.03, 1.8], word: u32::MAX }
+                } else {
+                    Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 }
+                }
+            });
+        }
+    };
+
+    let mut rib = h.layer_at_pitch(pitch, &tiles, extent);
+    let mut ord = h.layer_at_pitch(pitch, &tiles, extent);
+    seed_checker(&rib);
+    seed_checker(&ord);
+    h.run_with_uploads(|enc, u| {
+        rib.open_brush(enc, u, 0, &init, tip).unwrap();
+        ord.open_brush(enc, u, 0, &init, tip).unwrap();
+    });
+    let side = pitch.slot_cells() as i32;
+    let fb_flags: Vec<(bool, bool)> = with_fallback.iter()
+        .map(|d| (rib.brush_ridge_k[0] > 0.0 && d.speed > 1e-3, WetLayer::dab_can_shear(d, rib.brush_shear_k[0], pitch)))
+        .collect();
+    let fb_specs = rib.build_ribbon_specs(&with_fallback, &fb_flags, rib.brush_shear_k[0], 18.0 / pitch.scale_f32(), pitch);
+    assert_eq!(fb_specs.len(), 9);
+    assert!(fb_specs[..4].iter().all(|s| s.eligible), "prefix spans must be ribbon-eligible");
+    assert!(!fb_specs[4].eligible, "high-shear span must exceed the 2-cell limit and reject to ordered fallback");
+    assert!(fb_specs[5..].iter().all(|s| s.eligible), "suffix spans must be ribbon-eligible");
+    assert_eq!(WetLayer::pack_ribbon_packet(&fb_specs[..], side).0, 4, "prefix must pack 4 spans");
+    assert_eq!(WetLayer::pack_ribbon_packet(&fb_specs[4..], side).0, 0, "rejected span must fall back to ordered");
+    assert_eq!(WetLayer::pack_ribbon_packet(&fb_specs[5..], side).0, 4, "suffix must readmit 4 spans");
+    h.run_with_uploads(|enc, u| {
+        rib.inject_stroke(enc, u, 0, &with_fallback, true, true).unwrap();
+        for dab in &with_fallback {
+            ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, true).unwrap();
+        }
+    });
+    assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, "signed_tie + mid-interval shear fallback");
+
+    let mut b1_init = init;
+    b1_init.wp = [init.wp[0] * 1.4, 0.0, 0.0, 0.0];
+    let bead = wet::LastPatch {
+        centre: mixed[0].centre,
+        axis: mixed[0].axis,
+        width: mixed[0].rb,
+        length: mixed[0].lp,
+        elong: mixed[0].elong_s,
+        reach: mixed[0].reach_cells,
+        bend: [0.2, -0.1],
+        speed: 0.5,
+        pressure: 0.8,
+        absorbance: mixed[0].absorbance,
+        pitch,
+    };
+    h.run_with_uploads(|enc, u| {
+        rib.refresh_brush_opening(enc, 1u8 << 0).unwrap();
+        ord.refresh_brush_opening(enc, 1u8 << 0).unwrap();
+        rib.inject_stroke(enc, u, 0, &mixed[..4], true, true).unwrap();
+        for dab in &mixed[..4] { ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, true).unwrap(); }
+        rib.open_brush(enc, u, 1, &b1_init, tip).unwrap();
+        ord.open_brush(enc, u, 1, &b1_init, tip).unwrap();
+        rib.inject_stroke(enc, u, 1, &mixed[4..], true, false).unwrap();
+        for dab in &mixed[4..] { ord.inject_stroke(enc, u, 1, std::slice::from_ref(dab), true, false).unwrap(); }
+        rib.apply_bead(enc, u, &bead, 0.5, 0).unwrap();
+        ord.apply_bead(enc, u, &bead, 0.5, 0).unwrap();
+    });
+    assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, "packet boundaries slot 0");
+    assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 1, "packet boundaries slot 1");
+    assert_post_tick_and_bake_bit_exact(&h, &mut rib, &mut ord, &tiles, 0, "packet boundaries");
+
+    let mut backlog = Vec::with_capacity(1024);
+    for k in 0..1024 {
+        let mut d = mixed[k % mixed.len()];
+        d.centre = [16.0 + (k % 16) as f32 * 0.5, 16.0 + ((k / 16) % 16) as f32 * 0.5];
+        d.speed = 0.0;
+        d.sweep = [0.0, 0.0];
+        d.exposure = 0.05;
+        d.release_exposure = 0.05;
+        backlog.push(d);
+    }
+    let mut b_rib = h.layer_at_pitch(pitch, &tiles, extent);
+    let mut b_ord = h.layer_at_pitch(pitch, &tiles, extent);
+    h.run_with_uploads(|enc, u| {
+        b_rib.open_brush(enc, u, 0, &init, tip).unwrap();
+        b_rib.inject_stroke(enc, u, 0, &backlog, false, false).unwrap();
+    });
+    h.run_with_uploads(|enc, u| {
+        b_ord.open_brush(enc, u, 0, &init, tip).unwrap();
+    });
+    for chunk in backlog.chunks(64) {
+        h.run_with_uploads(|enc, u| {
+            for dab in chunk {
+                b_ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), false, false).unwrap();
+            }
+        });
+    }
+    assert_all_eight_outputs_bit_exact(&h, &b_rib, &b_ord, &tiles, 0, "1024-span backlog split");
+}
+
+#[test]
+fn ribbon_visit_charging_wet_ridge_and_active_shear_tail_rotation() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let extent = [256, 256];
+    let tiles = [[0, 0]];
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let px = pitch.cell_pixels() as f32;
+        let side = pitch.slot_cells() as i32;
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+        brush.diameter = 4.0;
+        brush.transport.as_mut().unwrap().water_load = 0.85;
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let mut first = crate::tests::test_dab([11.5 * px, 11.5 * px], [0.7, 0.2, 0.1, 1.0], 0.9);
+        first.radii = [2.0, 2.0];
+        first.contact = [0.9, 0.0, 1.0, 0.0];
+        first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+        let mut ridge_dabs = Vec::new();
+        for step in 0..6 {
+            let mut d = first;
+            d.center.x = (11.5 + (step as f32 - 2.5) * 0.02) * px;
+            d.motion = [0.1 * px, 0.0];
+            if let Some((mut gd, _)) = rec.advance(&d, &style) {
+                gd.centre = [11.5, 11.5];
+                gd.sweep = [0.1, 0.0];
+                gd.contact_reach_cells = 1.2;
+                gd.reach_cells = 2.5;
+                gd.speed = 1.6;
+                gd.exposure = 0.8;
+                gd.release_exposure = 0.8;
+                ridge_dabs.push(gd);
+            }
+        }
+        assert_eq!(ridge_dabs.len(), 6);
+
+        let seed_wet_ridge = |l: &WetLayer| {
+            h.set_tile(l, [0, 0], |[gx, gy]| {
+                let g = (gx as f32 * 0.07 + gy as f32 * 0.05).sin().abs();
+                Cell { state: [0.82, 0.15 + 0.1 * g, 0.25, 0.30], pops: [0.12; 4], deposit: [0.04, 0.08, 0.12, 1.85], word: u32::MAX }
+            });
+        };
+
+        let mut rib = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut ord = h.layer_at_pitch(pitch, &tiles, extent);
+        seed_wet_ridge(&rib);
+        seed_wet_ridge(&ord);
+        h.run_with_uploads(|enc, u| {
+            rib.open_brush(enc, u, 0, &init, tip).unwrap();
+            ord.open_brush(enc, u, 0, &init, tip).unwrap();
+        });
+        let ridge_flags: Vec<(bool, bool)> = ridge_dabs.iter().map(|_| (true, false)).collect();
+        let ridge_specs = rib.build_ribbon_specs(&ridge_dabs, &ridge_flags, rib.brush_shear_k[0], 2.0, pitch);
+        let (packed, bbox) = WetLayer::pack_ribbon_packet(&ridge_specs, side);
+        assert_eq!(packed, 6, "6-span wet-ridge fixture must pack in one packet ({pitch:?})");
+        let [bx0, by0, bx1, by1] = bbox.unwrap();
+        let packet_blocks = (((bx1 >> 3) - (bx0 >> 3) + 1) * ((by1 >> 3) - (by0 >> 3) + 1)) as u32;
+        assert_eq!(packet_blocks, 1, "6-span wet-ridge fixture must occupy one 8x8 block ({pitch:?})");
+        let (plain_visits, tail_visits) = WetLayer::ribbon_causal_visits(&ridge_specs, packet_blocks);
+        assert_eq!((plain_visits, tail_visits), (48, 0), "6 spans x 8 walks x 1 block must charge 48 plain visits ({pitch:?})");
+
+        crate::submission::wash_observer::start();
+        h.run_with_uploads(|enc, u| {
+            rib.inject_stroke(enc, u, 0, &ridge_dabs, true, false).unwrap();
+        });
+        let ridge_chunks = crate::submission::wash_observer::finish();
+        assert_eq!(ridge_chunks.len(), 1);
+        let gather_g = ((bx1 - bx0 + 1) as u32).div_ceil(8) * ((by1 - by0 + 1) as u32).div_ceil(8);
+        let pre_g = ridge_specs.iter().filter_map(|s| s.body).map(|[x0, _, x1, _]| (x1 - x0 + 1) as u32).max().unwrap_or(1).div_ceil(8)
+            * ridge_specs.iter().filter_map(|s| s.body).map(|[_, y0, _, y1]| (y1 - y0 + 1) as u32).max().unwrap_or(1).div_ceil(8)
+            * 6;
+        assert_eq!(ridge_chunks[0][1], u64::from(gather_g + pre_g + 48 + gather_g + gather_g));
+        h.run_with_uploads(|enc, u| {
+            for dab in &ridge_dabs {
+                ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, false).unwrap();
+            }
+        });
+        assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("wet ridge 48-visit {pitch:?}"));
+
+        let mut s_brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+        s_brush.diameter = 20.0;
+        s_brush.transport.as_mut().unwrap().water_load = 0.85;
+        let s_style = DabStyle::for_brush(&s_brush, StrokeTool::Brush);
+        let mut s_first = crate::tests::test_dab([100.0, 100.0], [0.8, 0.15, 0.05, 1.0], 0.9);
+        s_first.radii = [10.0, 10.0];
+        s_first.contact = [0.9, 0.0, 1.0, 0.0];
+        s_first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+        let (mut s_rec, s_init, s_tip) = super::wet::StrokeRecord::open(0, &s_first, &s_style, pitch);
+        let mut shear_dabs = Vec::new();
+        for step in 0..6 {
+            let mut d = s_first;
+            d.center.x = 100.0 + step as f32 * 8.0;
+            d.motion = [8.0, 0.0];
+            if let Some((mut gd, _)) = s_rec.advance(&d, &s_style) {
+                gd.speed = 1.6;
+                gd.exposure = 0.7;
+                gd.release_exposure = 0.7;
+                shear_dabs.push(gd);
+            }
+        }
+        let mut s_rib = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut s_ord = h.layer_at_pitch(pitch, &tiles, extent);
+        for l in [&s_rib, &s_ord] {
+            h.set_tile(l, [0, 0], |[gx, _]| {
+                Cell { state: [1.35, 0.45, 0.08 + (gx as f32 * 0.01), 0.12], pops: [0.16; 4], deposit: [0.02, 0.04, 0.06, 1.85], word: u32::MAX }
+            });
+        }
+        h.run_with_uploads(|enc, u| {
+            s_rib.open_brush(enc, u, 0, &s_init, s_tip).unwrap();
+            s_ord.open_brush(enc, u, 0, &s_init, s_tip).unwrap();
+        });
+        let s_flags: Vec<(bool, bool)> = shear_dabs.iter().map(|_| (true, true)).collect();
+        let s_specs = s_rib.build_ribbon_specs(&shear_dabs, &s_flags, s_rib.brush_shear_k[0], 18.0 / pitch.scale_f32(), pitch);
+        let (s_packed, s_bbox) = WetLayer::pack_ribbon_packet(&s_specs, side);
+        assert_eq!(s_packed, 6, "active-shear tail fixture must pack 6 spans ({pitch:?})");
+        let [sbx0, sby0, sbx1, sby1] = s_bbox.unwrap();
+        let s_blocks = (((sbx1 >> 3) - (sbx0 >> 3) + 1) * ((sby1 >> 3) - (sby0 >> 3) + 1)) as u32;
+        let (s_plain, s_tail) = WetLayer::ribbon_causal_visits(&s_specs, s_blocks);
+        assert_eq!(s_plain, 6 * 8 * s_blocks);
+        assert!(s_tail >= 6 * (12 * s_blocks + 1), "tail must charge >= 12 walks/span + scales ({s_tail} vs blocks={s_blocks})");
+        let s_gather = ((sbx1 - sbx0 + 1) as u32).div_ceil(8) * ((sby1 - sby0 + 1) as u32).div_ceil(8);
+        let visit_limit = s_tail + 2 * s_gather;
+        let clock: crate::submission::WashClock = std::sync::Arc::new(|| 0);
+
+        crate::submission::wash_observer::start();
+        h.run_with_uploads(|enc, u| {
+            enc.limit_wash([CommandEncoder::WASH_GROUPS, visit_limit], clock.clone());
+            s_rib.inject_stroke(enc, u, 0, &shear_dabs, true, true).unwrap();
+        });
+        let shear_chunks = crate::submission::wash_observer::finish();
+        assert_eq!(shear_chunks.len(), 2, "tight visit limit must rotate between plain and shear tail ({pitch:?}): {shear_chunks:?}");
+        assert!(shear_chunks[0][1] <= u64::from(visit_limit) && shear_chunks[0][1] >= u64::from(s_plain));
+        assert_eq!(shear_chunks[1][1], u64::from(s_tail + 2 * s_gather));
+        assert_eq!(read_ribbon_resume_span(&h, &s_rib), 6);
+        h.run_with_uploads(|enc, u| {
+            for dab in &shear_dabs {
+                s_ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), true, true).unwrap();
+            }
+        });
+        assert_all_eight_outputs_bit_exact(&h, &s_rib, &s_ord, &tiles, 0, &format!("active shear tail rotation {pitch:?}"));
+    }
+}
+
+#[test]
+fn ribbon_thirsty_suction_cell_outside_geom_rect_in_body_block() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let extent = [256, 256];
+    let tiles = [[0, 0]];
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let px = pitch.cell_pixels() as f32;
+        let side = pitch.slot_cells() as i32;
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+        brush.diameter = 24.0;
+        brush.transport.as_mut().unwrap().water_load = 0.12;
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let mut first = crate::tests::test_dab([10.0 * px, 11.0 * px], [0.2, 0.3, 0.7, 1.0], 0.9);
+        first.radii = [12.0, 12.0];
+        first.contact = [0.9, 0.0, 1.0, 0.0];
+        first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+        let mut dabs = Vec::new();
+        for _ in 0..4 {
+            let mut d = first;
+            d.motion = [0.0, 0.0];
+            if let Some((mut gd, _)) = rec.advance(&d, &style) {
+                gd.centre = [10.0, 11.0];
+                gd.sweep = [0.0, 0.0];
+                gd.contact_reach_cells = 3.77;
+                gd.reach_cells = 6.99;
+                dabs.push(gd);
+            }
+        }
+        assert_eq!(dabs.len(), 4);
+
+        let mut rib = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut ord = h.layer_at_pitch(pitch, &tiles, extent);
+        for l in [&rib, &ord] {
+            h.set_tile(l, [0, 0], |[gx, gy]| {
+                if gx < 24 && gy < 24 {
+                    Cell { state: [1.35, 0.25, 0.18, 0.09], pops: [0.16; 4], deposit: [0.03, 0.02, 0.01, 1.35], word: u32::MAX }
+                } else {
+                    Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 }
+                }
+            });
+        }
+        h.run_with_uploads(|enc, u| {
+            rib.open_brush(enc, u, 0, &init, tip).unwrap();
+            ord.open_brush(enc, u, 0, &init, tip).unwrap();
+        });
+        let flags: Vec<(bool, bool)> = dabs.iter().map(|_| (false, false)).collect();
+        let specs = rib.build_ribbon_specs(&dabs, &flags, rib.brush_shear_k[0], 0.0, pitch);
+        let [bx0, _by0, bx1, _by1] = specs[0].body.unwrap();
+        assert!(bx0 <= 10 && bx1 == 14, "cell (15,11) must lie outside body rect [{bx0}..={bx1}] in block (1,1)");
+        assert_eq!(WetLayer::pack_ribbon_packet(&specs, side).0, 4);
+        h.run_with_uploads(|enc, u| {
+            rib.inject_stroke(enc, u, 0, &dabs, false, false).unwrap();
+            for dab in &dabs {
+                ord.inject_stroke(enc, u, 0, std::slice::from_ref(dab), false, false).unwrap();
+            }
+        });
+        assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("suction outside body rect {pitch:?}"));
+    }
 }

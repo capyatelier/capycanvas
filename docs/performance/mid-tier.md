@@ -1335,6 +1335,18 @@ trial per row and the same completed-update count.
 | Detail Round 32 px, R5 scene strokes | 139.9 → 147.2 |
 | Detail Round 20 px, ten-second tier stroke | 2.60 → 3.70 |
 
+### Small Watercolor spans solved per frame
+
+Measured 2026-12-07 on MovinkPad 11 against `822bfe015d`, with one paired quiet trial per row
+and the same completed-update count, on the solver before its uniformity fixes. Those fixes
+cost about 1% on TCL TAB 11 Gen 2.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U4b/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Detail Round 32 px, R5 scene strokes | 146.7 → 147.5 |
+| Detail Round 20 px, ten-second tier stroke | 3.60 → 8.30 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on MovinkPad 11, 6000 × 4000. One
