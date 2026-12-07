@@ -200,7 +200,8 @@ Verify Android's downloaded APK without Google services and Play internal
 installation separately ([Android checks](#android-apk)). On macOS check the
 downloaded DMG's signature and Gatekeeper acceptance; on Windows check signatures
 of the executables inside the ZIP and of the installer, plus installation/update
-journeys under [Windows packaging](windows.md#package). Test the Web ZIP's offline
+journeys under [Windows packaging](windows.md#package), and run
+`tools/windows-vm/windows-vm.py fixtures smoke ctk-saved-data` on the release commit. Test the Web ZIP's offline
 and update journeys under [Web packaging](web-packaging.md#preview-and-test). Verify the
 TestFlight build number derived from this version on a reserved iPad.
 

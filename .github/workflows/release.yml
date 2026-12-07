@@ -234,9 +234,9 @@ jobs:
           ./apps/layer-windows-gpu/packaging/test-msix.ps1 -ResultFile $msix
           if ('${{ matrix.architecture }}' -eq 'x64') {
             $unpacked = (Get-Content (Get-Item artifacts/windows/msix-review/*/result.json).FullName -Raw | ConvertFrom-Json).unpacked
-            ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable (Join-Path $unpacked CapyCanvas.exe)
+            ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable (Join-Path $unpacked CapyCanvas.exe) -WithoutGpu
             Expand-Archive (Get-Content $portable -Raw | ConvertFrom-Json).archive artifacts/windows/portable-review
-            ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable (Get-ChildItem artifacts/windows/portable-review -Recurse -Filter CapyCanvas.exe).FullName
+            ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable (Get-ChildItem artifacts/windows/portable-review -Recurse -Filter CapyCanvas.exe).FullName -WithoutGpu
           }
           ./apps/layer-windows-gpu/packaging/package-installer.ps1 -PortableResultFile $portable @sign
           $setup = (Get-ChildItem artifacts/windows/installer -Recurse -Filter result.json).FullName

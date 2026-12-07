@@ -333,11 +333,13 @@ from an STA PowerShell session (Windows PowerShell 5.1 or PowerShell 7):
 ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable '<unpacked>\CapyCanvas.exe'
 ```
 
-`test-launch.ps1` starts an app with a private profile, waits until its drawing
-workspace is ready or the canvas shows its GPU message, then closes it and
-requires exit code 0. The release workflow runs it on the unpacked x64 MSIX and
-the extracted x64 ZIP. Hosted runners have no hardware GPU, so the check proves
-the package starts, not that it paints. ARM64 packages are cross-built on the x64
+`test-launch.ps1` starts an app with a private profile, waits for its window,
+workspace store and canvas, then closes it and requires exit code 0. With
+`-WithoutGpu` it instead requires the shared GPU notice (`common-gpu-unsupported`)
+in a native message box and exit code 3 after it is dismissed. The release
+workflow runs `-WithoutGpu` on the unpacked x64 MSIX and the extracted x64 ZIP,
+because hosted runners have no hardware GPU; the `ctk-smoke` fixture covers the
+hardware launch before a release. ARM64 packages are cross-built on the x64
 runner and can't run there; the release smoke launches them on an ARM64 device.
 
 The app runs as a `packagedClassicApp` at `mediumIL` with `runFullTrust` and
