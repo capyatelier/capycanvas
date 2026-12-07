@@ -2,8 +2,8 @@
 HDR-01|header|application menu button (File, Edit, Image, Layer, Select, Filter, View, Window)|tap|opens that menu below the button|workspace_header.rs:712|workspace|id:application-menu-file|M & O:id:save_document
 HDR-02|header|header item button (Settings)|tap|runs the item's action, which opens Preferences|workspace_header.rs:712|workspace|id:header-item-7|O:label:Preferences
 HDR-03|header|header item button (Settings)|hold|touch or pen hold opens the item's own menu|workspace_customization.rs:1531/1565|workspace|id:header-item-7|M
-HDR-04|header|header background|secondary|opens the header context menu|workspace_header.rs:271|workspace|id:title-bar+300,0|M
-HDR-05|header|header background|hold|touch or pen hold opens the header context menu|workspace_customization.rs:1531/1586|workspace|id:title-bar+300,0|M
+HDR-04|header|header background|secondary|opens the header context menu while the title bar is edited|workspace_header.rs:271|editingheader|id:title-bar+300,0|M
+HDR-05|header|header background|hold|touch or pen hold opens the header context menu|workspace_customization.rs:1531/1586|-:GTK binds the bar background menu to button 3 only and installs no hold there (workspace_header.rs:268)|-|-
 HDR-06|header|header item in layout edit mode|tap|selects the item for editing|workspace_header.rs:239/1174|-:header item selection is toolkit-local editor state with no action or node change to assert|-|-
 HDR-07|header|header edit keys (arrows, Delete, Escape)|key:Escape|moves, removes or leaves header editing|workspace_header.rs:328|customize|-|X:id:header-edit-done
 HDR-08|header|header editor size buttons|tap|sets the header size|workspace_header_editor.rs:112|customize|id:header-size-0|*
@@ -11,7 +11,7 @@ HDR-09|header|header editor canvas info check|tap|shows or hides canvas info in 
 HDR-10|header|Zen capy button|tap|runs the capy action to enter Zen mode|workspace.rs:1553|workspace|id:zen-capy|*
 HDR-11|header|restart canvas button after a lost GPU|tap|restarts the GPU canvas|workspace.rs:1568|-:needs a lost GPU device, which cannot occur with the dummy renderer|-|-
 DOC-01|documents|document tab|tap|selects the drawing|documents.rs:420|tabs|id:drawing-tab-tab-2|A:SelectDrawingTab
-DOC-02|documents|document tab close button|tap|closes the drawing|documents.rs:436|workspace|label:Close Untitled|*
+DOC-02|documents|document tab close button|tap|closes the drawing|documents.rs:436|tabs|label:Close tab-2|A:CloseDrawingTab
 DOC-03|documents|document list popover row|tap|selects the drawing from the overflow list|documents.rs:487|-|-|-
 DOC-04|documents|document list popover close button|tap|closes the drawing from the overflow list|documents.rs:501|-|-|-
 DOC-05|documents|undo and redo tab reorder buttons|tap|undoes or redoes a tab reorder|documents.rs:525|-|-|-
@@ -244,8 +244,8 @@ PPR-01|paper|paper layer Properties Color button|tap|opens the colour picker for
 PPR-02|paper|paper layer Properties Texture button|tap|opens the paper texture picker|effects.rs:768|document|label:Texture|O:label:Use Texture
 PPR-03|paper|paper layer Properties Use selected color button|tap|sets the paper colour to the selected colour|effects.rs:768|document|label:Use selected color|A:Effect
 PPR-04|paper|paper texture picker tile (Cold press)|tap|picks the texture in the picker|paper_picker.rs:318|paper|label:Cold press|*
-PPR-05|paper|paper texture picker tile|secondary|opens the tile menu (rename, delete)|paper_picker.rs:318|paper|label:Cold press|M
-PPR-06|paper|paper texture picker tile|hold|touch hold opens the tile menu|paper_picker.rs:321|paper|label:Cold press|M
+PPR-05|paper|paper texture picker tile|secondary|opens the tile menu (rename, delete)|paper_picker.rs:318|paper>scroll:0,3000@label:Cold press|label:Scan|M
+PPR-06|paper|paper texture picker tile|hold|touch hold opens the tile menu|paper_picker.rs:321|paper>scroll:0,3000@label:Cold press|label:Scan|M
 PPR-07|paper|paper picker Import button|tap|requests a texture import|paper_picker.rs:238|paper|label:Import…|*
 PPR-08|paper|paper picker Cancel button|tap|closes the picker|paper_picker.rs:244|paper|label:Cancel|*
 PPR-09|paper|paper picker Use Texture button|tap|applies the picked texture and closes|paper_picker.rs:245|paper|label:Use Texture|*
@@ -259,13 +259,13 @@ NDR-05|new drawing|Portrait and Landscape radios|tap|sets the orientation|new_dr
 NDR-06|new drawing|unit, colour space, bit depth, blending dropdowns|tap|chooses the option|new_drawing.rs:1265|newdrawing|label:Color space|*
 NDR-07|new drawing|Resolution field and menu button|tap|opens the resolution menu|new_drawing.rs:853/921/1262|newdrawing|label:Resolution@1|*
 NDR-08|new drawing|Presets button|tap|opens the preset browser|new_drawing.rs:1287/1310/1314|newdrawing|label:Presets|O:label:Select
-NDR-09|new drawing|preset row|secondary|opens the preset menu|new_drawing.rs:1059|newdrawing>tap@label:Presets|label:Sketchbook A5|M
-NDR-10|new drawing|preset row|hold|touch hold opens the preset menu|new_drawing.rs:1063|newdrawing>tap@label:Presets|label:Sketchbook A5|M
+NDR-09|new drawing|preset row|secondary|opens the preset menu|new_drawing.rs:1059|newdrawingown>tap@label:Presets|label:Studio|M
+NDR-10|new drawing|preset row|hold|touch hold opens the preset menu|new_drawing.rs:1063|newdrawingown>tap@label:Presets|label:Studio|M
 NDR-11|new drawing|preset menu item|tap|runs the preset action|new_drawing.rs:1079|-|-|-
 NDR-12|new drawing|paper texture tile (Cold press)|tap|opens the paper texture picker|new_drawing.rs:1278|newdrawing|label:Cold press|O:label:Use Texture
 NDR-13|new drawing|paper colour tile (Natural white)|tap|opens the paper colour drawer|new_drawing.rs:1278/1152|newdrawing|label:Natural white|O:label:Use Color
-NDR-14|new drawing|paper colour swatch|secondary|opens the swatch menu|new_drawing.rs:1200|newdrawing|label:Natural white|M
-NDR-15|new drawing|paper colour swatch|hold|touch hold opens the swatch menu|new_drawing.rs:1204|newdrawing|label:Natural white|M
+NDR-14|new drawing|paper colour swatch|secondary|opens the swatch menu|new_drawing.rs:1200|newdrawing>tap@label:Natural white|label:Natural white|M
+NDR-15|new drawing|paper colour swatch|hold|touch hold opens the swatch menu|new_drawing.rs:1204|newdrawing>tap@label:Natural white|label:Natural white|M
 NDR-16|new drawing|Add paper colour tile|tap|adds a paper colour|new_drawing.rs:1211|-|-|-
 NDR-17|new drawing|Delete paper colour menu item|tap|deletes the saved paper colour|new_drawing.rs:1224|-|-|-
 NDR-18|new drawing|paper relief scale|type:50|sets the paper texture relief|new_drawing.rs:1341|newdrawing>tap@label:Cold press|label:Texture visibility|A:NewDrawing
@@ -367,7 +367,7 @@ SHC-19|shortcuts|key capture while recording|key:Return|records the pressed shor
 SHC-20|shortcuts|import keymap alert|tap|imports or cancels the keymap|shortcut_page.rs:1538|-|-|-
 SHC-21|shortcuts|page background press|tap|ends shortcut recording|shortcut_page.rs:55|-|-|-
 BSD-01|brush settings|section tab (Tip, Texture, Material, Color, Blending, Smoothing and taper, Pen)|tap|shows that section|brush_settings.rs:836/1193|brush|label:Texture|*
-BSD-02|brush settings|Close button|tap|closes Brush Settings|brush_settings.rs:832|brush|id:floating-panel-close|A:BrushSettings
+BSD-02|brush settings|Close button|tap|closes Brush Settings|brush_settings.rs:832|brush|button:Close@1|A:BrushSettings
 BSD-03|brush settings|More button|tap|shows or hides the more settings|brush_settings.rs:843|brush|label:More|*
 BSD-04|brush settings|Undo and Redo brush change buttons|tap|undoes or redoes a brush change|brush_settings.rs:882|brush|label:Undo the last change to this brush|*
 BSD-05|brush settings|Type dropdown|tap|changes the brush type|brush_settings.rs:852|brush|label:Type|*

@@ -428,6 +428,7 @@ fn menu_is_live(
             opener_live(&|p: &H| matches!(p, H::WorkspaceCompact)),
         AppPopupKey::WorkspaceOptions => snap.workspace_switcher_options.is_some() &&
             opener_live(&|p: &H| matches!(p, H::WorkspaceOptions)),
+        AppPopupKey::WorkspaceOptionsAt => snap.workspace_switcher_options.is_some(),
         AppPopupKey::DrawingSelector => snap.drawing_selector_menu.is_some() &&
             opener_live(&|p: &H| matches!(p, H::DrawingTabCompact { .. })),
         AppPopupKey::HeaderOverflow { zone } => opener_live(&|p: &H| matches!(p, H::Overflow { zone: z } if z == zone)),
@@ -477,7 +478,7 @@ pub(crate) fn open_menu(
     if !menu_is_live(state, components.mounts(), snap, key, opener, matches!(key, AppPopupKey::LayerBlend { .. })) { return false; }
     let sections = menu_sections(&model, snap.settings.platform, &snap.settings.localization);
     let style = menu_style_for_state(state, Some(key));
-    let pages = matches!(key, AppPopupKey::WorkspaceSwitcher | AppPopupKey::WorkspaceOptions);
+    let pages = matches!(key, AppPopupKey::WorkspaceSwitcher | AppPopupKey::WorkspaceOptions | AppPopupKey::WorkspaceOptionsAt);
     let opened = open_menu_popup(
         components, state, key.clone(), model.title.clone(), sections,
         anchor, &style, input_ns, opener, out, empty_event_ctx,

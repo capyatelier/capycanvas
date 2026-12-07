@@ -2,9 +2,9 @@ use super::*;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 25;
+const FAILING_ROWS: usize = 14;
 const UNREACHED_ROWS: usize = 149;
-const EXCLUDED_ROWS: usize = 58;
+const EXCLUDED_ROWS: usize = 59;
 
 struct InventoryRow<'a> { id: &'a str, area: &'a str, element: &'a str, gesture: &'a str, sites: &'a str, scene: &'a str, locator: &'a str, expect: &'a str }
 
@@ -50,12 +50,15 @@ fn inventory_scene(key: &str) -> Option<Scene> {
         "search" => desktop(&[invoke(CommandId::SearchCommands)], None),
         "managetoolbars" => desktop(&[invoke(CommandId::ManageToolbars)], None),
         "newdrawing" => desktop(&[invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
+        "newdrawingown" => desktop(&[UiAction::NewDocumentPreferences { action: layer_ui::NewDocumentAction::SaveSetup { name: "Studio".into(), group: layer_ui::PresetGroup::Yours, setup: layer_ui::default_setup() } },
+            invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
         "brush" => Scene { viewport: [1000 as f32, 500 as f32], ..desktop(&[invoke(CommandId::EditBrush)], None) },
         "calibration" => Scene { viewport: [DESKTOP[0] as f32, 220 as f32], ..desktop(&[invoke(CommandId::PenPressure)], None) },
         "paper" => {
             let mut scene = desktop(&[], None);
             let layer = paper_layer(&mut scene.session);
-            scene.session.set_paper_library(Vec::new()).unwrap();
+            let preview: std::sync::Arc<[u8]> = vec![128; layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE].into();
+            scene.session.set_paper_library(vec![layer_ui::paper_library::PaperEntry { id: "0123456789abcdef".repeat(4), name: "Scan".into(), bytes: 1, preview }]).unwrap();
             scene.session.dispatch(UiAction::PaperPicker { action: layer_ui::PaperPickerAction::Open { layer } }).unwrap();
             scene
         }
@@ -82,6 +85,7 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             Scene { session, viewport, scale, layers: None, phone: true, tabs: false }
         }
         "tabs" => Scene { tabs: true, ..desktop(&[], None) },
+        "editingheader" => desktop(&[layer_ui::HeaderAction::Edit { editing: true }.action()], None),
         "export" => {
             use layer_ui::{ExportDialogCapabilities, ExportDialogContext, ExportFormat, ExportPresets};
             let mut scene = desktop(&[invoke(CommandId::ExportDocument)], None);

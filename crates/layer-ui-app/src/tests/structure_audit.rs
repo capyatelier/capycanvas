@@ -9,7 +9,7 @@ use crate::workspace::WorkspacePart as W;
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, ContextTarget};
 
-const MENU_PINS: [usize; 2] = [8, 6];
+const MENU_PINS: [usize; 2] = [0, 6];
 const DIALOG_PINS: [usize; 2] = [0, 13];
 const PREFERENCE_PINS: [usize; 2] = [0, 0];
 const PANEL_PINS: [usize; 2] = [0, 0];

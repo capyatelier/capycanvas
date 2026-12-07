@@ -476,18 +476,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn brush_menu(&self, id: u32) -> Result<crate::ContextMenu, String> {
         let localization = &self.state.localization;
         let title = self.tools.label(id, localization).ok_or("Unknown brush")?;
-        let (own, changed) = (self.tools.brushes.contains_key(&id), self.tools.has_changes(id));
-        let item = |label: std::sync::Arc<str>, action| crate::ContextMenuItem::command(label.to_string(), UiAction::BrushSettings { action: BrushSettingsAction::Menu { id, action } });
-        let text = |message| localization.text(message);
-        use brush_settings::BrushMenuAction as A;
-        let sections = [
-            vec![Some(item(CommandId::EditBrush.localized_label(localization), A::Edit))],
-            vec![Some(item(text(MessageId::BRUSH_MENU_DUPLICATE), A::Duplicate)),
-                changed.then(|| item(text(MessageId::BRUSH_SETTINGS_SAVE_AS_NEW), A::SaveAsNew)),
-                own.then(|| item(text(MessageId::BRUSH_MENU_RENAME), A::Rename))],
-            vec![changed.then(|| item(text(MessageId::BRUSH_SETTINGS_RESET), A::Reset)), own.then(|| item(text(MessageId::BRUSH_MENU_DELETE), A::Delete))],
-        ].into_iter().map(|items| items.into_iter().flatten().collect::<Vec<_>>()).filter(|items| !items.is_empty()).collect();
-        Ok(crate::ContextMenu { title: title.to_string(), sections })
+        Ok(crate::brush_menu(id, &title, self.tools.brushes.contains_key(&id), self.tools.has_changes(id), localization))
     }
 
     fn delete_brush(&mut self, id: u32) -> Result<(), String> {

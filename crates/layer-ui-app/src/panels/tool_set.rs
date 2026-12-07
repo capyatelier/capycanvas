@@ -4,8 +4,9 @@ use ctk::{
     PointerPhase, ScrollAreaKey, ScrollView, Update,
 };
 use ctk_scene::{CursorIcon, Rect};
+use std::sync::Arc;
 use layer_ui::{
-    BubbleGrab, Panel, ToolSetView, UiSnapshot,
+    BubbleGrab, Panel, ToolSetView, ToolVariant, UiAction, UiSnapshot,
 };
 use layer_ui_kit::CapySeparator;
 use layer_ui_kit::components::controls::{ToolSetChoice, ToolSetMounted, ToolSetPart};
@@ -15,9 +16,10 @@ use crate::bubbles::BubblePull;
 use crate::hit::{ComponentKey, PanelSlot};
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, PanelEvent, PanelModule, PanelPart, PanelPartKey,
+    AppIntent, PanelEvent, PanelEventCtx, PanelModule, PanelPart, PanelPartKey,
     dispatch_standard_panel_event,
 };
+use crate::popup::{AppPopupKey, MenuSource, PanelMenuKey};
 use crate::targets::A11yBinding;
 
 pub struct ToolSetPanel {
@@ -104,9 +106,43 @@ impl PanelModule for ToolSetPanel {
                 if let Some(action) = click.and_then(PanelPart::button_action) { update.push_intent(AppIntent::from(action.clone())); }
                 update
             }
+            PanelEvent::SecondaryClick { event, part, hit_rect, ctx } => match brush_row_menu(brush_row_at(ctx, event.pos), ctx, Some(event.pos)) {
+                Some(update) => update,
+                None => dispatch_standard_panel_event(Some(scroll), None, PanelEvent::SecondaryClick { event, part, hit_rect, ctx }),
+            },
+            PanelEvent::LongPress { event, part, hit_rect, ctx } => match brush_row_menu(brush_row_at(ctx, event.pos), ctx, Some(event.pos)) {
+                Some(update) => {
+                    self.press = None;
+                    update.with_release()
+                }
+                None => dispatch_standard_panel_event(Some(scroll), None, PanelEvent::LongPress { event, part, hit_rect, ctx }),
+            },
+            PanelEvent::ContextMenu { part, anchor, opener, ctx } => match brush_row_menu(Some((part.clone(), anchor)), ctx, None) {
+                Some(update) => update,
+                None => dispatch_standard_panel_event(Some(scroll), None, PanelEvent::ContextMenu { part, anchor, opener, ctx }),
+            },
             other => dispatch_standard_panel_event(Some(scroll), None, other),
         }
     }
+}
+
+fn brush_row_at(ctx: &PanelEventCtx<'_>, pos: [f32; 2]) -> Option<(PanelPart, Rect)> {
+    ctx.hits.hit_path(pos, ctx.scroll_offsets).find_map(|(routed, bounds)| {
+        ctx.parts.panel_for_mount(ctx.panel_mount, routed.target).filter(|part| matches!(part, PanelPart::ToolChoice { .. })).map(|part| (part, bounds))
+    })
+}
+
+fn brush_row_menu(row: Option<(PanelPart, Rect)>, ctx: &PanelEventCtx<'_>, point: Option<[f32; 2]>) -> Option<Update<AppIntent>> {
+    let (PanelPart::ToolChoice { grab: BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } }, .. }, bounds) = row? else { return None };
+    let snapshot = ctx.snapshot?;
+    let panel = ctx.parts.mounted_panel(ctx.panel_mount)?;
+    let view = ToolSetPanel::view(panel, snapshot);
+    view.edit.as_ref()?;
+    let menu = view.subtools.iter().find(|item| item.action == UiAction::SelectBrush { id })?.brush_menu(&snapshot.settings.localization)?;
+    let key = PanelMenuKey::new(ctk::hash_key(("brush-row", id)), panel, snapshot);
+    let anchor = point.map_or(bounds, ctk::overlay::pointer_anchor);
+    let source = MenuSource::Frozen(AppPopupKey::PanelContext(key), Arc::new(menu));
+    Some(Update::intent(source.open(anchor, Some((ctx.panel_mount, None)))))
 }
 
 fn tool_node(ctx: &PanelContentContext<'_>, base: NodeId) -> NodeId {

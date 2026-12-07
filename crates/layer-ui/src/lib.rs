@@ -143,7 +143,7 @@ pub use tool_settings::{
 };
 pub use tools::{
     Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog,
-    brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST,
+    brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST, brush_menu,
 };
 mod cursor;
 mod customization;

@@ -408,6 +408,19 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             rect, glyph: ControlGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None,
         }));
     }
+    if let Some(bounds) = geom.recovery {
+        let rect = bounds_to_rect(bounds);
+        if !rect.is_empty() {
+            let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, glass);
+            let (icon, _, selected, ..) = header_tool_state(I::Menu, None, fullscreen, content.settings_open, false, open_menu);
+            let st = controls.bind_header(out, P::MenuButton(AM::Primary), rect, (!zen).then_some(true), ch, || popup_button(
+                MENU_IDS[menu_idx(AM::Primary)], loc.text(MessageId::NATIVE_HEADER_RECOVERY_HELP).as_ref(), rect))
+                .with(Interaction::SELECTED, selected);
+            out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
+                rect, glyph: ControlGlyph::Symbol(icon), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None,
+            }));
+        }
+    }
     if geom.capy_item.is_none() {
         let zr = bounds_to_rect(geom.zen_button);
         if !zr.is_empty() { paint_zen(out, controls, &mut union_bounds, ch, zr, GlassState::STILL); }

@@ -74,7 +74,9 @@ impl Component for CapyComponent {
     }
     fn holds_for_context(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();
-        layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
+        layout.parts.opens_workspace_options(*hit)
+            || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::dialogs::OpenDialog::of(snap).is_some_and(|dialog| dialog.context_menu(part).is_some()))
+            || layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
     }
     fn holds_from_mouse(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         ctx.layout().parts.with_panel(*hit, |_, part| matches!(part, crate::panels::PanelPart::LayerRow { .. })) == Some(true)

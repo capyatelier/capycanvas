@@ -55,10 +55,16 @@ impl HeaderSize {
         });
         let mut insets = control_widths.map(|w| if w > 0. { w + self.item_gap() } else { 0. });
         let recovery = recovery.then(|| {
-            insets[1] += self.tile() + self.item_gap();
-            Bounds { x: width - insets[1], y: self.item_gap(), width: self.tile(), height: self.tile() }
+            insets[1] += self.recovery_inset();
+            self.recovery_bounds(width, insets[1])
         });
         HeaderNativeGeometry { controls, insets, recovery }
+    }
+    pub fn recovery_inset(self) -> f32 {
+        self.tile() + self.item_gap()
+    }
+    pub fn recovery_bounds(self, width: f32, trailing_inset: f32) -> Bounds {
+        Bounds { x: width - trailing_inset, y: self.item_gap(), width: self.tile(), height: self.tile() }
     }
     /// Space between joined tiles and drawing tabs, matching toolbar tiles.
     pub fn gap(self) -> f32 {
@@ -635,6 +641,8 @@ pub struct HeaderGeometry {
     pub bars: Vec<HeaderBar>,
     pub native_drag_regions: Vec<Bounds>,
     pub roles: Vec<HeaderItemRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Bounds>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HeaderBar {
@@ -909,6 +917,9 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
     }
 }
 impl HeaderLayout {
+    pub fn needs_recovery(&self, editing: bool) -> bool {
+        !editing && !self.entries().any(|entry| matches!(entry.item, HeaderItem::Menu | HeaderItem::Capy | HeaderItem::Workspaces | HeaderItem::MenuLabels))
+    }
     /// Drawing tabs consume the remaining title interval on every host. The
     /// single-title and customization presentations keep their normal geometry.
     pub fn resolve_documents(

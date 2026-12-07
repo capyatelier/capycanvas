@@ -876,7 +876,7 @@ impl WorkspaceHost {
         let scrollbar_changed = self.state.shell.observe_input_device(event.source);
         let mut win = dispatch_secondary_click(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
-            |_, h| matches!(layout.parts.header(*h), Some(HeaderPart::DragRegion { .. })),
+            |state, h| matches!(layout.parts.header(*h), Some(HeaderPart::DragRegion { .. })) && !state.snapshot.as_deref().is_some_and(|snap| snap.customization.header_editing),
             |s, sc| CapyEventCtx::with_layout(s, ctx_layout, sc, focused, now_ns),
         );
         win.needs_rebuild |= scrollbar_changed;

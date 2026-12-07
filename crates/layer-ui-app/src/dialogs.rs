@@ -373,6 +373,33 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
+    pub(crate) fn context_menu(&self, part: FormPart<DialogItem>) -> Option<ContextMenu> {
+        use DialogItem as D;
+        use FormTarget as T;
+        let command = |label: &str, action| ContextMenuItem::command(label.to_owned(), action);
+        match (self, part.item, part.target) {
+            (Self::PaperPicker(view), D::PaperChoices, T::Option(index)) => {
+                let tile = view.picker.tiles.get(index).filter(|tile| !tile.actions.is_empty())?;
+                let items = tile.actions.iter().enumerate().map(|(action, item)| command(&item.label, paper(PaperPickerAction::Tile { index, action }))).collect();
+                Some(ContextMenu { title: tile.label.to_string(), sections: vec![items] })
+            }
+            (Self::NewDrawing(view), D::PresetTiles, T::Option(index)) => {
+                let Some(NewDrawingDrawerView::Presets(browser)) = &view.drawer else { return None };
+                let tile = browser.tiles.get(index).filter(|tile| tile.own)?;
+                Some(ContextMenu { title: tile.name.clone(), sections: vec![vec![
+                    command(&view.copy.rename, new_drawing(NewDrawingAction::RenamePreset { index })),
+                    command(&view.copy.delete, new_drawing(NewDrawingAction::DeletePreset { index })),
+                ]] })
+            }
+            (Self::NewDrawing(view), D::PaperColors, T::Option(index)) => {
+                let Some(NewDrawingDrawerView::PaperColor(drawer)) = &view.drawer else { return None };
+                let choice = drawer.palette.get(index)?;
+                Some(ContextMenu { title: choice.name.to_string(), sections: vec![vec![command(&view.copy.delete, new_drawing(NewDrawingAction::RemovePaperColor { index }))]] })
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn activate(&self, part: FormPart<DialogItem>, single_pane: bool, fields: &FormHost<DialogItem>, library: Library<'_>) -> Option<Activation> {
         use DialogItem as D;
         use FormTarget as T;

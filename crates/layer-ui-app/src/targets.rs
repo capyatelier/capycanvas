@@ -127,6 +127,12 @@ impl ScenePartTables {
             _ => None,
         }
     }
+    pub(crate) fn form_part(&self, hit: LocalHit) -> Option<FormPart<DialogItem>> {
+        match self.resolve(hit)? { Part::Overlay(OverlayPart::Form(part)) => Some(*part), _ => None }
+    }
+    pub(crate) fn opens_workspace_options(&self, hit: LocalHit) -> bool {
+        matches!(self.resolve(hit), Some(Part::Header(HeaderPart::WorkspaceSwitch { .. } | HeaderPart::WorkspaceCompact | HeaderPart::WorkspaceOptions)))
+    }
     pub(crate) fn context_target(&self, hit: LocalHit, snap: &layer_ui::UiSnapshot) -> Option<(ContextTarget, bool)> {
         use {ContextTarget as C, PanelPart as P, WorkspacePart as W};
         let body = |panel: Panel| if panel.kind() == layer_ui::PanelKind::Tiles { C::Ribbon { panel } } else { C::Panel { panel } };
@@ -143,6 +149,7 @@ impl ScenePartTables {
             Part::Header(HeaderPart::MenuButton(_)) => (C::Header { id: Some(entry(|i| matches!(i, HeaderItem::Menu | HeaderItem::MenuLabels))?) }, false),
             Part::Header(HeaderPart::DrawingTab { .. } | HeaderPart::DrawingTabCompact { .. }) =>
                 (C::Header { id: Some(entry(|i| matches!(i, HeaderItem::DocumentTitle))?) }, false),
+            Part::Header(HeaderPart::DragRegion { .. }) if snap.customization.header_editing => (C::Header { id: None }, false),
             Part::Header(HeaderPart::ZenButton) => (C::ZenMode, true),
             Part::Bubble(BubblePart::PaletteStep { .. } | BubblePart::PaletteMenu { .. }) => return None,
             Part::Bubble(part) => (C::Bubble { id: part.id() }, true),
@@ -195,6 +202,9 @@ impl ScenePartTables {
     }
     pub(crate) fn panel(&self, hit: LocalHit) -> Option<(Panel, PanelPart)> {
         self.with_panel(hit, |p, part| (p, part.clone()))
+    }
+    pub(crate) fn mounted_panel(&self, mount: MountId) -> Option<Panel> {
+        match self.0.get(&mount)?.as_ref() { MountedParts::Panel(panel, _) => Some(*panel), _ => None }
     }
     pub(crate) fn panel_hit(&self, mount: MountId, key: &PanelPartKey) -> Option<LocalHit> {
         match self.0.get(&mount)?.as_ref() {

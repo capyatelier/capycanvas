@@ -64,7 +64,9 @@ impl HeaderModel<'_> {
         status: Option<&SystemStatus>, order: WindowControlOrder,
     ) -> HeaderGeometry {
         let (projected, item_metrics, insets) = self.measured(chrome, m, status, order);
-        projected.resolve_documents(viewport_width, insets, &item_metrics, self.editing, self.tabs.len().max(1))
+        let mut geometry = projected.resolve_documents(viewport_width, insets, &item_metrics, self.editing, self.tabs.len().max(1));
+        geometry.recovery = projected.needs_recovery(self.editing).then(|| projected.size.recovery_bounds(viewport_width, insets[1]));
+        geometry
     }
 
     pub fn editor_layout(&self, viewport_width: f32, m: &CapyMetrics) -> Option<editor::HeaderEditorLayout> {
@@ -101,7 +103,9 @@ impl HeaderModel<'_> {
         }).collect();
         let native = window_control_metrics(size).insets_for(chrome, order);
         let safe_area = [chrome.insets.safe_area.left, chrome.insets.safe_area.right];
-        (projected, item_metrics, std::array::from_fn(|i| self.insets[i].max(native[i]).max(safe_area[i])))
+        let mut insets: [f32; 2] = std::array::from_fn(|i| self.insets[i].max(native[i]).max(safe_area[i]));
+        if projected.needs_recovery(editing) { insets[1] += size.recovery_inset(); }
+        (projected, item_metrics, insets)
     }
 }
 

@@ -9,6 +9,7 @@ pub enum AppPopupKey {
     Context { workspace: Option<String>, target: layer_ui::ContextTarget },
     WorkspaceSwitcher,
     WorkspaceOptions,
+    WorkspaceOptionsAt,
     DrawingSelector,
     HeaderOverflow { zone: usize },
     CanvasBarMenu { context: layer_ui::CanvasBarContext, id: layer_ui::CanvasBarMenuId },
@@ -35,6 +36,7 @@ impl AppPopupKey {
         Some(match self {
             Self::Application(_) | Self::LayerBlend { .. } | Self::WorkspaceSwitcher | Self::WorkspaceOptions
                 | Self::DrawingSelector | Self::HeaderOverflow { .. } => MenuTarget::Button,
+            Self::WorkspaceOptionsAt => MenuTarget::WorkspaceOptions,
             Self::CanvasBarMenu { .. } => MenuTarget::CanvasBar,
             Self::ColorContext { target, .. } | Self::Context { target, .. } => MenuTarget::Customization { target: *target },
             Self::LayerContext { .. } => MenuTarget::LayerRow,
@@ -47,7 +49,7 @@ impl AppPopupKey {
             Self::Application(menu) => snap.application_menu(*menu)
                 .or_else(|| snap.application_menu(ApplicationMenu::File)).or_else(|| snap.application_menu(ApplicationMenu::Primary)),
             Self::WorkspaceSwitcher => snap.workspace_switcher_menu.as_deref(),
-            Self::WorkspaceOptions => snap.workspace_switcher_options.as_deref(),
+            Self::WorkspaceOptions | Self::WorkspaceOptionsAt => snap.workspace_switcher_options.as_deref(),
             Self::DrawingSelector => snap.drawing_selector_menu.as_deref(),
             Self::CanvasBarMenu { context, id } => snap.canvas_bar_menu(*context, *id),
             Self::LayerBlend { document_id, layer_id, .. } => {
@@ -114,6 +116,15 @@ pub(crate) fn open_context_menu(
     long_press: bool, opener: Option<accesskit::NodeId>,
 ) -> Option<ctk::Update<crate::panels::AppIntent>> {
     let snap = ctx.layout().snapshot.as_deref()?;
+    if let Some(part) = ctx.parts().form_part(hit) && let Some(menu) = crate::dialogs::OpenDialog::of(snap).and_then(|dialog| dialog.context_menu(part)) {
+        let anchor = contact.map_or(widget, ctk::overlay::pointer_anchor);
+        let node = crate::overlays::OverlayPart::Form(part).node();
+        return Some(ctk::Update::intent(MenuSource::Frozen(AppPopupKey::Dialog(part.item), Arc::new(menu)).open(anchor, Some((hit.mount, node)))));
+    }
+    if ctx.parts().opens_workspace_options(hit) {
+        let anchor = layer_ui_kit::components::menu::menu_anchor(MenuTarget::WorkspaceOptions.presentation(), widget, contact);
+        return Some(ctk::Update::intent(MenuSource::Published(AppPopupKey::WorkspaceOptionsAt).open(anchor, Some((hit.mount, opener)))));
+    }
     let (target, hold) = ctx.parts().context_target(hit, snap)?;
     if long_press && !hold { return None; }
     target_menu(snap, target, widget, contact, (hit.mount, opener)).map(ctk::Update::intent)

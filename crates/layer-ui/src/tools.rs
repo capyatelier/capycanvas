@@ -485,6 +485,24 @@ impl ToolSetItem {
     pub fn tap_action(&self) -> &UiAction {
         self.tap_action.as_ref().unwrap_or(&self.action)
     }
+    pub fn brush_menu(&self, localization: &Localizer) -> Option<crate::ContextMenu> {
+        let UiAction::SelectBrush { id } = self.action else { return None };
+        Some(brush_menu(id, &self.label, id >= OWN_BRUSH_FIRST, self.changed, localization))
+    }
+}
+
+pub fn brush_menu(id: u32, title: &str, own: bool, changed: bool, localization: &Localizer) -> crate::ContextMenu {
+    use crate::brush_settings::BrushMenuAction as A;
+    let item = |label: Arc<str>, action| crate::ContextMenuItem::command(label.to_string(), UiAction::BrushSettings { action: crate::BrushSettingsAction::Menu { id, action } });
+    let text = |message| localization.text(message);
+    let sections = [
+        vec![Some(item(CommandId::EditBrush.localized_label(localization), A::Edit))],
+        vec![Some(item(text(MessageId::BRUSH_MENU_DUPLICATE), A::Duplicate)),
+            changed.then(|| item(text(MessageId::BRUSH_SETTINGS_SAVE_AS_NEW), A::SaveAsNew)),
+            own.then(|| item(text(MessageId::BRUSH_MENU_RENAME), A::Rename))],
+        vec![changed.then(|| item(text(MessageId::BRUSH_SETTINGS_RESET), A::Reset)), own.then(|| item(text(MessageId::BRUSH_MENU_DELETE), A::Delete))],
+    ].into_iter().map(|items| items.into_iter().flatten().collect::<Vec<_>>()).filter(|items| !items.is_empty()).collect();
+    crate::ContextMenu { title: title.to_owned(), sections }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ToolSetView {

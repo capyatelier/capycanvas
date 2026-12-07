@@ -946,17 +946,7 @@ impl Header {
                 0.
             }
         });
-        let recovery = !self.editing.get()
-            && !model.entries().any(|e| {
-                matches!(
-                    e.item,
-                    HeaderItem::Menu
-                        | HeaderItem::Capy
-                        | HeaderItem::Workspaces
-                        | HeaderItem::MenuLabels
-                )
-            });
-        let native = model.size.native_geometry(width, control_widths, recovery);
+        let native = model.size.native_geometry(width, control_widths, model.needs_recovery(self.editing.get()));
         for (c, bounds) in self.native.iter().zip(native.controls) {
             if c.is_visible() {
                 allocate_at(c.upcast_ref(), bounds);
