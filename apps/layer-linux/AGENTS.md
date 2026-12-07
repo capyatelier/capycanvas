@@ -1,7 +1,10 @@
-# GTK client
+# GTK parity reference
 
-Start with the [Linux guide](../../docs/development/linux.md). GTK is the reference
-client: new UI is built and validated here first.
+Start with the [Linux guide](../../docs/development/linux.md#gtk-parity-reference).
+This client is kept only so the [parity audits](../../docs/ui/toolkit.md#parity-audits)
+can read it, and is deleted once they pass. Don't add features or UI here; build
+them in the ctk crates ([toolkit](../../docs/ui/toolkit.md)), which
+`apps/layer-linux-gpu` runs.
 
 - Native tests need a Wayland session and a hardware GPU. Run them one per process
   through `tools/performance/workspace-motion.sh gtk --native-test=<name>`, which

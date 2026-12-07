@@ -2,67 +2,64 @@
 
 [Technical documentation](../README.md) · [Architecture](../architecture.md)
 
-A platform client provides widgets, input, a GPU surface and operating-system
-services around the shared editor. Every client uses the same document, brush
-and canvas-rendering implementation. Sharing that code does not eliminate native
-integration work or guarantee that every frontend exposes the same features yet.
-
-## Development workflow
-
-New editor features are developed first on Linux with Wayland. Coding agents
-adapt the GTK interface to DOM controls in the web client, using the shared Rust
-core compiled to WebAssembly. Further agents use the web implementation as a
-reference when adapting the interface to Android, Apple and Windows toolkits.
-Native clients compile the shared core for their own targets; they do not run the
-WebAssembly build or embed the browser interface.
-
-The web client provides a reference on each target platform through a browser
-with hardware WebGPU. Compare it with GTK on Linux, then compare each native
-client with that reference. Use the same document, workspace state, theme and
-viewport dimensions for screenshots,
-and repeat the same commands and interactions to check behavior. This supports
-detailed UI parity checks at each porting step. Pen input, window lifecycle and
-other OS integration still need tests on the actual host.
+A platform shell connects the [GPU UI toolkit](../ui/toolkit.md) to an operating
+system: a window, input, a GPU surface and system services. An app crate under
+`apps/` starts the Capy application on one shell. Every client draws its
+interface and canvas with the same Rust code, so a screen or behaviour written
+once appears on every client. What differs is the operating-system integration
+and how much of it each shell has been qualified on.
 
 ## Clients
 
-| Client | UI and canvas integration | Setup |
-| --- | --- | --- |
-| Linux | GTK4/libadwaita; Vulkan on an app-owned Wayland subsurface, with a dedicated render worker. | [Linux](../development/linux.md) |
-| Web | DOM controls; Rust/WebAssembly and WebGPU on the browser event loop. | [Web](../development/web.md) |
-| Android | The ctk GPU UI in a `ctk-android` activity shell; Vulkan in `SurfaceView`s. | [Android](../development/android.md) |
-| macOS | AppKit and shared Swift components; `NativeHost` and Metal in a `CAMetalLayer`. | [Apple](../development/apple.md) |
-| iPadOS | UIKit and shared Swift components; the same Rust Metal bridge, with Pencil-specific input handling. | [Apple](../development/apple.md) |
-| Windows | GPU UI on `ctk-win32`; the owner runtime and D3D12 through wgpu. | [Windows](../development/windows.md) |
+| Client | Shell | App | Surfaces and services | Setup |
+| --- | --- | --- | --- | --- |
+| Linux | `ctk-wayland` | `apps/layer-linux-gpu` | Wayland and Vulkan; portals for pickers and settings. | [Linux](../development/linux.md) |
+| Windows | `ctk-win32` | `apps/layer-windows-gpu` | Win32 windows with DirectComposition; D3D12 through wgpu. | [Windows](../development/windows.md) |
+| Android | `ctk-android` | `apps/layer-android-gpu`, with the Kotlin activity in `apps/layer-android/gpu` | Vulkan in `SurfaceView`s. | [Android](../development/android.md) |
+| Web | `ctk-web` | `apps/layer-web-gpu` | WebAssembly and WebGPU in a canvas. | [Web](../development/web.md) |
+| macOS and iPadOS | `ctk-apple` | `apps/layer-apple-gpu` | AppKit and UIKit windows; Metal in a `CAMetalLayer`. | [Apple](../development/apple.md) |
 
-GTK and web use `UiSession` directly. Apple and Windows share additional
-session and renderer integration through `layer-host`, with JNI or C bindings in
-their app directories.
+`apps/layer-linux` (GTK) remains only as the parity reference for the
+[audits](../ui/toolkit.md#parity-audits) and is deleted once they pass. The
+SwiftUI app in `apps/layer-apple` is the released Apple client until the Apple
+release switches to `apps/layer-apple-gpu`.
 
-## Input and UI ownership
+## Shell and shared code
 
-Adapters collect native samples promptly, normalize their units and timestamps,
-preserve chronological history, and identify predictions or corrections. The
-shared engine owns pressure response, stroke placement and prediction policy.
-[Input and stroke feedback](../internals/input.md) explains that boundary.
+A shell owns what only the operating system can do:
 
-Rust supplies typed commands, availability and semantic layouts. The host creates
-widgets and handles focus, accessibility, text editing and native allocation.
-Controls should update from the shared changed-state notifications rather than
-reconstructing the entire workspace for every pointer sample.
+- windows, surface creation, resize, scale, lifecycle and presentation timing;
+- native input: it collects samples promptly, normalizes their units and
+  timestamps, preserves chronological history and marks predictions and
+  corrections ([input and stroke feedback](../internals/input.md));
+- text input, clipboard, drag and drop, file pickers, system settings and the
+  accessibility transport, through the `ctk-runtime` traits (`RuntimePlatform`,
+  `CompositorPlatform`, `PlatformServices`, `AccessibilityPlatform`).
+
+Layout, hit testing, focus, gesture claims, command availability, copy and
+every other policy live in `ctk`, `layer-ui-kit`, `layer-ui-app` and `layer-ui`,
+so no shell implements them. A shell never names the app; the app crate passes
+its policy in. The layering test enforces this
+([guards](../ui/toolkit.md#guards)).
+
+A defect that one shell reveals is fixed where it lives, with a window-free test
+on `ctk-headless` or `layer-ui-driver`. A shell change is limited to the native
+facts: pen, touch, IME, lifecycle, surface loss and the operating system's own
+dialogs, which need a check on the real host
+([testing](../development/testing.md#ui-and-input)).
 
 ## Surfaces and timing
 
-Each platform owns surface creation, resize, scale, lifecycle and presentation.
+Each shell owns surface creation, resize, scale, lifecycle and presentation.
 The shared renderer draws the canvas using the device selected for that surface.
-Native GPU waits must stay off the UI input path. On the web, work follows browser
+GPU waits stay off the UI and input threads. On the web, work follows browser
 animation callbacks and cannot assume blocking waits or a separate thread.
 
-Linux currently requires Wayland, Vulkan mailbox presentation and premultiplied
-alpha. Android must handle `SurfaceView` recreation and application suspension;
-see [Android presentation](#android-presentation).
-Apple uses its native display callbacks and Metal-layer lifecycle.
-Browser GPU availability and event delivery depend on the browser and device.
+Linux requires Wayland, Vulkan mailbox presentation and premultiplied alpha.
+Android must handle `SurfaceView` recreation and application suspension; see
+[Android presentation](#android-presentation). Apple uses its native display
+callbacks and Metal-layer lifecycle. Browser GPU availability and event delivery
+depend on the browser and device.
 
 The shared renderer has no software-painting fallback. Use the [performance guide](../development/testing.md#performance) to check frame
 pacing on the target hardware.
@@ -70,26 +67,20 @@ pacing on the target hardware.
 Native canvas devices come from `layer_host::request_device`, which installs a
 `DeviceWatch` before any renderer object exists, so a wgpu validation, memory or
 device-loss error is recorded for the host's existing GPU failure path instead
-of panicking on whichever thread raised it. A render owner registers its wake
-with the watch of the device it installs, through `NativeHost::watch_device` or
-`DeviceWatch::wake_on_failure`. The first failure wakes each owner once, so an
-idle canvas reports a stopped GPU without waiting for a frame. Android, Apple
-and Windows enter shared Rust through `layer_host::contain`: a panic becomes an
-error, and the host refuses further calls with that cause rather than
-continuing on torn state or aborting the process. Android wraps every JNI
-function with `jni_entry!`.
+of panicking on whichever thread raised it. The render thread registers its wake
+with the watch of the device it installs through `DeviceWatch::wake_on_failure`.
+The first failure wakes each owner once, so an idle canvas reports a stopped GPU
+without waiting for a frame. Android wraps every JNI entry in
+`ctk_android::jni_entry`, which turns a panic into the entry's fallback value
+instead of unwinding into Java.
 
 ## Storage and feature coverage
 
 The shared session defines preferences, workspace serialization, project requests
-and save/close policy. Hosts perform storage, native pickers and other services.
+and save/close policy. Shells perform storage, native pickers and other services.
 Local files, Android document-provider URIs and browser APIs have different access
-and replacement guarantees.
-
-GTK, Android, Apple and Windows have native project workflows. The web client
-connects the shared `.capy` workflow to browser file access and download handling.
-UI coverage and hardware validation still vary independently of shared tool
-implementation.
+and replacement guarantees. The browser client connects the shared `.capy`
+workflow to browser file access and download handling.
 
 ## Android presentation
 
@@ -117,15 +108,7 @@ one frame later than shared ink and cannot tear.
 The swapchain is pre-rotated to the display's native orientation, and the
 changes to wgpu's HAL are listed in [vendor/README.md](../../vendor/README.md).
 
-The `capy-canvas` thread owns the Rust session, the wgpu device and the
-swapchain; Compose stays on the main thread. Actions and models cross JNI as
-JSON, and `Native.modelUpdate` sends only changed paths
-([model_update.rs](../../crates/layer-host/src/model_update.rs)).
-`Native.snapshot` reads a complete snapshot through `NativeHost::snapshot_bytes`
-without acknowledging that publication stream, replacing its model baseline or
-changing its prepared geometry. Read-only consumers cannot steal updates from
-the native UI. The system bars
-stay hidden, and the workspace reserves only display cutouts, so bar animations
-never resize the Vulkan buffer. An opaque cover hides the `SurfaceView` until
-the first frame of each surface generation completes. Surface loss keeps the
-session and document.
+`GpuActivity` hosts the surfaces and forwards lifecycle and input to
+`ctk-android`; the Rust app runs on the `capy-gpu-app` thread. The system bars
+stay hidden, so their animations never resize the Vulkan buffer, and
+`surfaceDestroyed` returns only after the last present in flight has finished.

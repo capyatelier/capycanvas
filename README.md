@@ -169,8 +169,9 @@ for those areas. This matters when the same engine has to fit on a tablet.
 
 We also want a brush or effect someone builds on Linux to work on the other
 platforms. The [shared engine is written in Rust](docs/engineering.md#native-apps-and-shared-core)
-and compiles for all of them, including the browser. Each native app uses its
-platform's own controls around that engine.
+and compiles for all of them, including the browser. The interface is part of
+that shared code too: one GPU-drawn toolkit, with a thin layer per platform for
+windows and input.
 
 There is still performance work to do. The [measurements](docs/PERFORMANCE_TARGETS.md#where-we-stand)
 show where we meet the targets and where we don't. The
@@ -204,7 +205,7 @@ checks to run when making changes.
 <details>
 <summary>Shared Rust crates and platform clients</summary>
 
-Shared code lives in `crates/`, native clients and the browser app in `apps/`.
+Shared code lives in `crates/`, the apps for each platform in `apps/`.
 
 | Package | Responsibility |
 | --- | --- |
@@ -215,8 +216,12 @@ Shared code lives in `crates/`, native clients and the browser app in `apps/`.
 | [`layer-color`](crates/layer-color) | Color profiles and photo codecs. |
 | [`layer-render`](crates/layer-render/README.md) | Engine-to-renderer contract. |
 | [`layer-render-wgpu`](crates/layer-render-wgpu/README.md) | GPU painting, effects and composition. |
-| [`layer-host`](crates/layer-host/README.md) | Shared native integration. |
+| [`layer-host`](crates/layer-host/README.md) | Storage, photo decoding and other platform services. |
+| [`ctk`](crates/ctk) | The GPU UI toolkit: components, layout, input and accessibility, with `ctk-scene`, `ctk-render`, `ctk-runtime` and `ctk-loop` beneath it. |
+| [`layer-ui-kit`](crates/layer-ui-kit), [`layer-ui-app`](crates/layer-ui-app), [`layer-ui-owner`](crates/layer-ui-owner) | Capy's components, its screens, and the loop that runs the editor behind them. |
+| `ctk-wayland`, `ctk-win32`, `ctk-android`, `ctk-apple`, `ctk-web` | One shell per platform: windows, native input and system services. |
 | [`layer-bench`](crates/layer-bench/README.md) | GPU benchmarks and brush previews. |
+| [`apps/`](apps) | `layer-linux-gpu`, `layer-windows-gpu`, `layer-android`, `layer-apple-gpu` and `layer-web-gpu` start the app on each shell. `layer-linux` (GTK) and `layer-apple` (SwiftUI) remain until the GTK parity audits pass and the Apple release switches. |
 
 </details>
 

@@ -2,15 +2,16 @@
 
 [macOS and iPadOS development](../../docs/development/apple.md)
 
-One app family with two native hosts: AppKit on macOS and UIKit on iPadOS. Both
-present the shared Rust editor through one SwiftUI editor and one Rust bridge,
-`layer-apple`, which wraps the `layer-host` session facade that Android also
-uses. The document, engine, UI policy, catalog and rendering stay in shared Rust.
-The full-window Metal canvas sits behind the editor controls and header.
+The released Apple client, kept until the Apple release switches to the GPU UI
+app in [`apps/layer-apple-gpu`](../layer-apple-gpu). One app family with two native
+hosts: AppKit on macOS and UIKit on iPadOS. Both present the shared Rust editor
+through one SwiftUI editor and one Rust bridge, `layer-apple`, which wraps the
+`layer-host` session facade. The document, engine, UI policy, catalog and
+rendering stay in shared Rust. The full-window Metal canvas sits behind the
+editor controls and header.
 
 Setup, build, run and test commands are in the
-[development guide](../../docs/development/apple.md); porting rules are in the
-[Apple porting guide](../../docs/APPLE_PORTING_GUIDE.md).
+[development guide](../../docs/development/apple.md).
 
 ## Layout
 

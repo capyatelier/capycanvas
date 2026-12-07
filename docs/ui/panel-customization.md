@@ -108,12 +108,10 @@ filter row compression and expansion. `--native-test=native_tool_caption_hover_i
 checks frame-by-frame row/caption colors, palette roles, opacity, settled pixels
 and moving presentation feedback through hover, press and reversal in both
 themes and every panel transparency level. `--tooltips` checks captions across the whole row.
-Web uses `workspace-motion.sh web --tool-variations`, and Apple runs
+Apple runs
 `EditorLaunchTests/testToolGroups` and `testToolGroupsDark`. Run
 native popup journeys without `--tablet`, whose synthetic pen serials cannot
-authorize popup grabs. Windows uses `exercise-tool-variations.ps1`, including the
-title-bar overflow, `exercise-tools.ps1` for the Tool Set divider and
-`exercise-expansion.ps1` for the Brush Sizes grid.
+authorize popup grabs.
 
 ## Interaction contract
 
@@ -489,8 +487,6 @@ the status display.
 cargo test --locked -p layer-ui --lib edge_grab
 bash tools/performance/workspace-motion.sh gtk --native-test=native_edge_grab_columns_input --tablet
 bash tools/performance/workspace-motion.sh gtk --native-test=native_edge_grab_panels_input --tablet
-bash tools/performance/workspace-motion.sh web --edge-reach
-tools/windows-vm/windows-vm.py fixtures edge-reach edge-reach:pen edge-reach:touch
 cargo test -p layer-linux native_group_tab_styles -- --ignored --test-threads=1
 cargo test --release -p layer-linux native_panel_customization -- --ignored --test-threads=1
 cargo test --release -p layer-linux native_panel_expansion -- --ignored --test-threads=1
@@ -499,15 +495,7 @@ cargo test --release -p layer-linux native_web_parity_reference -- --ignored --t
 ```
 
 GTK tests are thread-affine and need an isolated `CAPY_STORAGE_DIR` and a
-Wayland/Vulkan display. Against a served web client (`LAYER_WEB_URL`, or
-`--package` for the static build), run `node apps/layer-web/test.mjs` with
-`--customization`, `--tab-styles`, `--workspace`, `--toolbar-manager` and
-`--parity`. `--parity` compares the `WorkspaceState::default()` fixture at
-1200×900 with the `native_web_parity_reference` JSON and PNGs; run it headed,
-because its pixel checks sample the presented canvas and glass. Android runs
-`apps/layer-android/run.sh test`; `AndroidHostTest` covers the same contracts
-with native Compose input, including `toolbarManagerSelectsConfirmsDeletesAndRestores`,
-and `AndroidInteractionTest.edgeReachGrabsColumnAndGroupEdges` covers edge reach.
+Wayland/Vulkan display.
 
 ## Collapsed columns
 
@@ -583,49 +571,11 @@ tab on release (`edge_select_on_release`), or to capture the contact and show a
 resize pointer (`edge_cursor`); the session then drives the handle's drag and
 advances the catch-up in `frame`. Replies also say whether the contact is
 still pending (`edge_pending`), so a host can stop forwarding it. A native
-double press in the reach sends `UiInput::EdgeDoublePress`. GTK, Web, Android
-and Windows implement this. Web treats text fields,
-layer rows, held tiles and `touch-action: none` controls as inputs, and
-immediate drag sources, sideways swipe owners and horizontal scrollers as
-pickups. Panel surfaces use `touch-action: pan-y` so horizontal touch reaches
-the session, and Web cancels `touchmove` while the session holds or owns the
-contact. Android classifies from Compose's own hit test: group and closed-strip
-surfaces (`edgeSurface`) and swipe controls (`edgeControl`) mark the press, and
-the workspace reads the marks at the press's final pass. Its session runs on
-the native owner thread, so that thread also decides when a pressed tab is
-selected; the workspace withholds or consumes motion from the latest reply.
-Windows classifies like Web, reading `ManipulationMode::None` and controls that
-capture their press as inputs, and tags panel frames, closed strips, tabs,
-grips and layer rows. Horizontal scrollers retain sideways swipes; vertical-only
-scrollers leave their free surfaces available for horizontal edge resizing.
-No chrome scroller under the Windows workspace root accepts native touch or pen
-scrolling. Vertical chrome uses `panelScrolling` directional rails so shared
-edge arbitration can withhold or claim the contact, including over gaps and
-empty closed-strip space. Tab strips reserve touch and pen for dragging;
-wheel scrolling and saved offsets remain available. Native text editors keep
-their own gestures, and traces list their template scrollers separately.
-Pending edges also observe the island's pointer stream while native manipulation
-owns the routed events. Both streams forward to the same shared gesture.
-Its session runs on the render thread, so replies arrive
-through the ordered command queue. A press asks `capy_edge_reach`
-synchronously whether it lies in an edge's reach and may resize vertically, so
-a touch or pen scroller that must not or cannot scroll keeps the contact and a
-pressed tab waits for its click. Canvas touches reach the session from
-`capy_pointer`, which cancels the stroke when the edge claims the contact.
-Windows uses shared column ownership to enable double-click and double-tap
-reset on both outer and nested column resize handles.
-Chrome double presses use the reset admission mode of `capy_edge_reach` before
-claiming the native event and canceling its pending resize contact.
-Canvas touch uses native double-tap timing and distance, forwarding the reset
-to the same shared action. Cancellation and intervening chrome contacts retire
-its tap candidate. Escape and blur retire pending and captured edge gestures.
+double press in the reach sends `UiInput::EdgeDoublePress`. GTK implements this, and the ctk app's [claim table](toolkit.md#parity-audits)
+checks the same claims. Cancellation and intervening chrome contacts retire
+a pending double-tap candidate. Escape and blur retire pending and captured edge gestures.
 Cancellation releases child captures so canceled presses cannot activate controls.
 Cancellation from a retired child cannot end the workspace's current capture.
-When resizing removes the original native panel or closed strip, Windows keeps
-its controls and their owners attached until the contact ends. Only their
-composition visuals are hidden; changing XAML visibility or opacity can retire
-the native contact. A temporary focus surface keeps the hidden controls out of
-navigation. Release, cancellation and unload remove these retained controls.
 Layer rows wait for the asynchronous edge decision before their own scrolling,
 swipe or reorder can claim the contact; an admitted row hold retires the pending
 edge first. Held tiles use the shared `tears_bubble` flag to retain immediate

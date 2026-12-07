@@ -33,8 +33,6 @@ No host can blur the canvas with its toolkit:
 
 - On GTK the canvas is an app-owned Vulkan subsurface below the GTK window. GTK
   never has those pixels, and Mutter implements no compositor blur protocol.
-- On Android the canvas is a `SurfaceView` beneath Compose; `RenderEffect`
-  cannot sample it.
 - On Web a CSS `backdrop-filter` over the continuously repainting WebGPU canvas
   makes the browser compositor re-blur every canvas frame.
 - On macOS and iPadOS a SwiftUI material over the continuously presenting
@@ -65,14 +63,6 @@ radii. The shared `ViewportPresenter` blurs its own artwork beneath them:
   revision, so panels, blur and the Navigator image change in the same
   compositor frame. After 100 ms without a report GTK presents its newest
   composition.
-- Web: `glass.js` measures the translucent DOM surfaces and their CSS radii in
-  the canvas frame, and `set_glass` scales them to device pixels. Each region
-  carries its corner shape: workspace surfaces are squircles where the browser
-  supports `corner-shape`, while the command bar dialog is circular. Layout,
-  theme and Zen changes, and the command bar opening, resizing or closing,
-  queue a new measurement for the next canvas frame. Tool bubbles publish
-  rounded boxes and arc bands with their current fade strength; their animation
-  keeps the stationary toolbar measurements and updates only bubble regions.
 - Android: `Modifier.glass(shape, color)` draws the fill and registers its
   surface-pixel bounds and radii. `CanvasHost` sends all regions once per layout
   pass through `Native.glassRegions`.
@@ -81,21 +71,6 @@ radii. The shared `ViewportPresenter` blurs its own artwork beneath them:
   editor-workspace space. One `GlassRegistry` per window sends them, once per
   run-loop turn, through `capy_apple_glass_regions`; the render owner scales
   them to surface pixels each frame, so display changes need no republication.
-- Windows: `WorkspaceView` measures panel groups, collapsed columns, drawers,
-  the zoom readout, the canvas action bar and the open command bar. `HeaderView` walks its tree for backgrounds painted
-  with a glass brush and skips their contents. After each workspace or header
-  layout pass, `CanvasWindow` sends the regions and drawer connections through
-  `capy_glass`, and the host scales them to physical pixels. Bubble frames add
-  rounded boxes and round-capped arc bands with their current fade strength.
-  The native glass layout accepts optional box strength and separate arc
-  geometry; scaling applies to positions and lengths once, not angles or
-  strength. Movement and strength changes redraw without publishing a full UI
-  model; a changed region count still publishes the glass diagnostics.
-  Collapsed columns retain GPU tint with or without bridges; new receiver controls
-  appear after their GPU tint is acknowledged. Joined panels retain GPU tint during
-  in-app drags. During native window sizing, native contours draw tint over GPU blur and shadows; GPU tint stays
-  until XAML has rendered the native tint, and returns after the
-  final tinted GPU revision is presented.
 - Drawer and column connectors add their rectangle and concave feet from the
   shared `DrawerConnection::glass` geometry.
 
@@ -233,8 +208,6 @@ tables, such as [low tier](../performance/low-tier.md).
   surface never shows its own shadow; drawer and column shadows are also cut
   beneath their connectors. Neither platform's Reduce Transparency setting is
   applied yet; Off is the opaque mode, as on the other hosts.
-- Windows sends glass after XAML layout, so a moving panel's blur can trail
-  the panel by a frame, as on GTK.
 
 ## Validation
 
@@ -248,11 +221,9 @@ LAYER_PACING_TRANSPARENCY=medium \
   bash tools/performance/workspace-motion.sh gtk --native-test=native_frame_pacing
 node apps/layer-linux/bench/summarize.mjs /tmp/layer-wayland-pacing.json
 LAYER_MOTION_TRANSPARENCY=medium bash tools/performance/workspace-motion.sh gtk --workspace-motion
-bash tools/performance/workspace-motion.sh web --preferences
 ```
 
-`native_command_bar_glass` (see [command search](command-search.md)) and the
-Web `--command-bar` test check the command bar at each level in both themes.
+`native_command_bar_glass` (see [command search](command-search.md)) checks the command bar at each level in both themes.
 Inside the bar, stripes painted behind it must be blurred and tinted; after the
 bar shrinks or closes, the freed area must show them sharp again.
 
@@ -268,27 +239,6 @@ Off to Low to High, and that the active tab matches its panel body in both
 themes at every level. `CAPY_WORKLOAD_TRANSPARENCY=off|low|medium|high` selects the
 level for the Apple drawing workloads.
 
-On Windows, `exercise-transparency.ps1` (the VM fixture `transparency`) also
-compares each active tab with its panel body, over the surround and over paper,
-in both themes at every level.
-`exercise-panel-bridge-layout.ps1` checks continuing GPU owners during divider
-drags and native tint owners with retained glass regions during window sizing.
-
 On GTK, `native_active_tab_matches_panel` compares each active tab with its
-panel body in compositor captures, in both themes at every level. On Android,
-`AndroidHostTest#activeTabsMatchTheirPanelsAtEveryTransparency` does the same
-for every docked group.
+panel body in compositor captures, in both themes at every level. 
 
-On Web, `--workspace-rendering` compares each active tab with its panel body,
-over the surround and over stripes painted on paper, in both themes at every
-level and while a selected tab slides. A tab strip over a uniform backdrop must
-be one even surface.
-
-For tablet pen timing, `LAYER_PEN_TRANSPARENCY=off|low|medium|high` selects the
-level in the Web pen harness (`tools/performance/web-pen.mjs`), and each run
-reports recomputed and reused glass frames. The Android viewport benchmark
-(`AndroidViewportBenchmarkTest`) takes `-e transparency low`, `-e zoomSteps 2`
-and `-e strokeOffset 0.25` (a fraction of the work area toward the right-hand
-panels); `-e motion pan` or `-e motion pinch` replaces the stroke with two
-injected fingers. `tools/performance/android-viewport-report.py` reports `completion_ms` and
-`input_to_completion_ms`, from each frame's newest input to its GPU completion.

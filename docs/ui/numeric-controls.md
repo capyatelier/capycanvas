@@ -227,13 +227,9 @@ or document are ignored. Cancelling a contact or live edit does not make the
 graph's queued input stale, so a double-tap whose second contact is cancelled
 still removes its point.
 
-GTK, Web, Android, Windows, macOS and iPadOS present the same shared page
-selector, graph axes and point fields. Native controls retain unfinished text while the model refreshes; page,
-layer and document changes retire the old contact. Android keeps numeric values
-as doubles through JNI so HDR coordinates retain the shared field's precision.
-Its native numeric draft, selection and edit focus use Compose saved state across
-Activity recreation; an in-progress IME composition is still owned by the input
-method.
+Every client presents the same shared page selector, graph axes and point fields.
+Unfinished text survives a model refresh; page, layer and document changes
+retire the old contact.
 
 Hue / Saturation uses Master and six hue-range pages. Colorize keeps the same
 Hue, Saturation and Lightness positions, replacing the first two with its stored
@@ -317,24 +313,10 @@ drags in both themes, integer and fractional readouts, native cancellation and p
 step buttons using native preedit signals; actual IME journeys remain separate.
 `native_numeric_size_apply_refuses_uncommitted_text` checks Canvas Size and Image
 Size Apply in both themes, including refusal without document edits.
-Web's `--pointwise-effects` journey checks compact panel geometry, editor
-clearance, value scrubbing and label reset. Its `--curves` journey covers graph
-contacts, page changes, exact readouts and
-numeric cancellation. Android's
-`AndroidHostTest#curvesPagesNativeContactsAndExactCoordinates` exercises native
-contacts and history; `AndroidTextCompositionTest#curveCoordinatesKeepNativeCompositionAndUnchangedPrecision`
-checks InputConnection composition and unchanged commits. Windows
-`exercise-effects.ps1` covers mouse, pen and touch contacts, double-click
-insertion and removal, held arrows, Delete, exact and unchanged Output text,
-Log HDR readouts in a float drawing and one Undo per property slider scrub.
-Its `-PropertyLayout` check also covers editor clearance, mouse,
-pen and touch value drags in both themes, settled release, Escape cancellation,
-label reset after an invalid draft and one Undo per scrub.
 On macOS and iPadOS, `EditorLaunchTests/testFilterArtworkAndHistory` covers
 page changes, contacts, point selection, drags and double-click removal with
 history, and the `tests/property-slider-input.swift` fixture removes a selected
 point with the native Delete key.
 
 References: [GTK Scale](https://docs.gtk.org/gtk4/class.Scale.html),
-[Adwaita SpinRow](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.SpinRow.html),
-[Compose Slider](https://developer.android.com/develop/ui/compose/components/slider).
+[Adwaita SpinRow](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.SpinRow.html).

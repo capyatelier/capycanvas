@@ -21,11 +21,12 @@ implementation details when they become relevant.
 | [Documents and edits](internals/documents.md) | Layers, strokes, undo, editable projects and file-operation ownership. |
 | [Session recovery](internals/session-recovery.md) | Automatic restart, private history, crash-safe publication and bounded cleanup. |
 | [Workspace and UI](ui/README.md) | The editor session, commands, configurable panels, docking and Zen mode. |
+| [GPU UI toolkit](ui/toolkit.md) | The `ctk` crates, Capy's components and screens, the layering guards and the parity audits. |
 | [Settings and persistence](ui/settings.md) | Shared defaults and validation, shortcuts, saved preferences and workspace state. |
 | [Rendering and composition](internals/rendering.md) | GPU storage, incremental updates, masks, filters and readback. |
 | [Brushes](internals/brushes.md) | Brush definitions, input dynamics, dab placement and different GPU execution paths. |
 | [Input and stroke feedback](internals/input.md) | Pen history, coordinate transforms, prediction and estimated-sample corrections. |
-| [Platform integration](platforms/README.md) | Native toolkits, graphics backends, host responsibilities and port differences. |
+| [Platform integration](platforms/README.md) | Platform shells, graphics backends and what a shell owns. |
 
 ## Build and contribute
 
@@ -34,9 +35,7 @@ implementation details when they become relevant.
 [environment](development/environment.md) and [test devices](development/devices.md),
 [testing](development/testing.md), [writing docs](development/writing.md) and
 [publication](development/publication.md). The [commit guide](COMMIT_GUIDE.md)
-covers commits and pushing. The [Apple](APPLE_PORTING_GUIDE.md) and
-[Windows](WINDOWS_PORTING_GUIDE.md) porting guides describe how features that land
-on GTK, Web and Android reach the other clients.
+covers commits and pushing.
 
 ## Detailed references
 

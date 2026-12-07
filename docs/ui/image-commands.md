@@ -134,14 +134,6 @@ place.
   `canvas_size.rs` hold the dialog models, and hosts only present them.
 - **Hosts:** each host presents Image Size beside Canvas Size.
   - GTK: `apps/layer-linux/src/image_size.rs` and `canvas_size.rs`.
-  - Web: `apps/layer-web/image-size.js` and `canvas-size.js`, modal dialogs built
-    from the parts in `size-dialog.js`. A dialog opens with its title focused, so
-    no field takes the keyboard until tapped; typed text reaches the draft before
-    any other choice, and Apply stays disabled while the view can't apply.
-  - Android: `ImageSize.kt` and `CanvasSize.kt`, panels built from `SizePanel.kt`.
-    A panel sits over the undimmed canvas at the top of the work area and above the
-    keyboard, takes window focus only while a number field is edited, and opens
-    Resample as a windowless menu. Back cancels it.
   - Windows: `SizeDialog.cpp`, one content dialog for both, built from the
     published view. A field is rebuilt only when its numeric spec changes, and
     sends from a replaced field are ignored; typed text reaches the draft before
@@ -158,11 +150,3 @@ place.
     `native_reveal_all_after_a_crop`, `native_crop_fit_content_from_the_bar` and
     `native_trim_to_the_visible_pixels`, plus the benchmark
     `native_image_size_timing_on_a_24_mp_photo`;
-  - Web: `node --test apps/layer-web/size-dialog.test.mjs` for both dialogs, and
-    `node apps/layer-web/test.mjs --headless --image-commands` (or
-    `device.test.mjs --image-commands` on a tablet) with mouse, touch and pen: Image
-    Size to 50% with Constrain proportions then Ctrl+Z, Rotate Image 90° Right on a
-    non-square canvas, a crop then Reveal All, Trim, and Fit Content on the crop
-    bar, plus a bounds scan that finishes over several frames;
-  - Android: `AndroidInteractionTest#imageCommandsAcrossDevices`, the same journeys
-    with mouse, finger and stylus.

@@ -447,24 +447,8 @@ layer, and checks that Paint's Brush tile explains itself, that a dimmed pen's t
 why, that greyed Scale/rotate names the lock, and that each notice keeps the
 canvas bar's height and controls. Each checks presented pixels. Run them with `--tablet` once per theme through
 `CAPY_NATIVE_TEST_THEME` ([Linux](../development/linux.md)); each writes its
-captures to the run's `input` directory. On a tablet,
-`AndroidVectorLayerTest#gPenLinesDrawMoveAndUndoOnVectorLayers` draws, drags and
-undoes a G-Pen line with stylus events in both themes and checks the screen, and
-`vectorToolsDrawEditRestyleScaleAndErase` walks the same tools as
-`native_vector_tools`, and `vectorMilestoneDiscoverColorEraseAndMerge` walks the
-footer button, the refusal actions, coloring, Erase up to intersection and the
-merge notice, and `vectorSketchExplainsDimmedToolsAndNoticesKeepTheBarShape`
-chooses a dimmed pen in Sketch, follows the Fill notice and a locked layer's
-greyed Scale/rotate, and checks each notice's bar shape in both themes
-([Android](../development/android.md#device-tests)). On
-Web, `tools/performance/workspace-motion.sh web --vector-tools` walks them with
-pen events in both themes and checks presented pixels, and `--vector-milestone`
-walks the same discovery, coloring, erasing and merge steps as Android, plus
-Sketch's path tools, a dimmed pen that stays choosable, the reasons on greyed
-tiles of a locked layer and the Fill notice's Back action, as do
-the Apple `EditorLaunchTests/testVectorLayers` and `testVectorLayersDark`
-([Apple](../development/apple.md)); headless Chrome omits
-WebGPU pixels from screenshots, so run it headed ([Web](../development/web.md)).
+captures to the run's `input` directory. The Apple `EditorLaunchTests/testVectorLayers` and `testVectorLayersDark`
+([Apple](../development/apple.md)) walk the same steps.
 
 The edge journeys walk what painters do around these tools. On GTK,
 `native_vector_input_kinds` (`--tablet`) draws with pen and mouse, checks that one

@@ -42,11 +42,6 @@ one luminance bin. All these paths remain shared by native and Web hosts.
   `cargo ndk -t arm64-v8a --platform 29 test --locked --release -p layer-render-wgpu --lib --no-run`,
   push it to `/data/local/tmp`, and run `tonal_61mp_performance --ignored
   --nocapture --test-threads=1`.
-- Native application: build/install a separate `capyApplicationId`, then run
-  `AndroidRasterTest#tonal61MpRecoveryAndInteraction` and
-  `AndroidRasterTest#tonalHdrCoverageAndSamplingOnDevice`. The 61 MP test exercises
-  recovery publication/reopening, Quick Mask and undo/redo. Its report stays in
-  that isolated app's external files directory.
 - [Tonal selection checks](../ui/tonal-selection.md#checks) cover GTK, browser and
   Android panel/toolbar interaction. Use Huion Chrome for hardware browser
   presentation; desktop headless Chrome/NVIDIA did not render the screenshot

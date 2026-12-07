@@ -471,22 +471,8 @@ bash tools/performance/workspace-motion.sh gtk --workspace-menus
 bash tools/performance/workspace-motion.sh gtk --native-test=native_paint_fitted_columns
 bash tools/performance/workspace-motion.sh gtk --native-test=native_brush_drawer_input
 bash tools/performance/workspace-motion.sh gtk --native-test=native_unreadable_workspace_storage_input --native-storage
-node apps/layer-web/test.mjs --workspace-switcher
-node apps/layer-web/test.mjs --workspace-grips
-node apps/layer-web/test.mjs --workspace-held-name
-node apps/layer-web/test.mjs --workspace-options
-node apps/layer-web/test.mjs --workspace-options-refresh
-node apps/layer-web/device.test.mjs --workspace-options
-node apps/layer-web/device.test.mjs --compact-workspaces
-node apps/layer-web/test.mjs --headless --stale-storage
-node apps/layer-web/device.test.mjs --paint-columns
 ```
 
-The browser store contract first needs its fixture:
-`CAPY_STORE_CONTRACT_FIXTURE=/tmp/capy-workspace-store-contract.json cargo test --locked -p layer-workspace --features native browser_transactions_match_sqlite_contract`,
-then `bash tools/performance/workspace-motion.sh web --workspace-store`. Android
-covers header behavior in `AndroidTitleBarTest` and switcher visibility,
-persistence and pending-save menus in `AndroidWorkspaceSwitcherTest`. These
-tests use isolated stores and never touch the normal app workspaces.
+These tests use isolated stores and never touch the normal app workspaces.
 
 

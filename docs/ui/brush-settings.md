@@ -156,9 +156,7 @@ sheet with drawable canvas above (`--native-storage`,
 menu and Tool Set menu, checks name rules, renames in place, paints, deletes and
 undoes; `native_own_brushes_restart` (`--native-storage`) checks persistence of
 own brushes, settings, Tool panel rows and floating panel position across
-restart. On Web, `workspace-motion.sh web --brush-settings` runs the matching
-desktop, narrow and phone journeys in light and dark themes; on Android,
-`AndroidBrushSettingsTest` runs the tablet and phone journeys on hardware.
+restart.
 In `layer-ui`,
 `update_default_makes_an_own_brush_keep_its_changes_and_undo_returns_them`,
 `reset_brush_ends_the_tool_panel_and_resets_with_brush_settings_closed`,

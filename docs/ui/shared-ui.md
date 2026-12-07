@@ -4,27 +4,29 @@
 
 ## Boundary
 
-`layer-ui` owns application behavior and semantic workspace layout. Native
-frontends own widgets, focus, accessibility, styling, event collection, and
-surface lifecycle. Web controls use the DOM. Rust does not describe a generic
-widget tree or render toolbars, dialogs, or text.
+`layer-ui` owns application behavior and semantic workspace layout. The
+[GPU UI toolkit](toolkit.md) draws every control: `layer-ui-kit` supplies
+Capy's components and `layer-ui-app` declares the screens from the session's
+state. Platform shells own the window, event collection and surface lifecycle
+([platform integration](../platforms/README.md)). `layer-ui` describes no widget
+tree and renders no toolbars, dialogs or text.
 
 One synchronous `UiSession<R: CanvasRenderer>` owns the canvas engine and UI
 state. It calls the existing engine directly; there is no second document
-model or command/feedback relay. GTK uses it directly. The web app wraps the
-same session with `wasm-bindgen`, alongside its WebGPU surface.
+model or command/feedback relay. The owner loop in `layer-ui-owner` runs it;
+GTK, the parity reference, uses it directly.
 
 ```text
-native widgets / DOM ── UiAction / UiInput ──► UiSession
-        ▲                                  │
-        └── changed regions + UiState ──────┤
-                                           ▼
-native pen history ── PenEvent ──► CanvasEngine ──► GPU renderer
+ctk components ── UiAction / UiInput ──► UiSession
+      ▲                                  │
+      └── changed regions + UiState ─────┤
+                                         ▼
+shell pen history ── PenEvent ──► CanvasEngine ──► GPU renderer
 ```
 
 The session has one owner and creates no threads, runtime, blocking waits, or
-UI callbacks. A host may run it on its event loop or move the whole session to
-a worker and transport actions/snapshots at that boundary. Threading does not
+UI callbacks. The owner loop runs it on its own thread and transports
+actions and snapshots to the UI at that boundary. Threading does not
 change application semantics. No UI binding serializes canvas pixels.
 
 Canvas idle guards inspect queued pen samples, active strokes and tool contacts.
@@ -64,9 +66,9 @@ Tool groups declare their engine, label and medium icon together; their getters
 expand to constant matches.
 
 `ui_catalog()` describes built-in panels, tool and layer commands,
-brush categories/presets, and [numeric input kind, limits, mapping, units and precision](numeric-controls.md). GTK consumes
-the same typed constants exposed to DOM through the Wasm catalog; hosts supply
-widgets/icons, not separate command lists or numeric rules. The ribbon allocator
+brush categories/presets, and [numeric input kind, limits, mapping, units and precision](numeric-controls.md). The ctk components and GTK
+read the same typed constants and supply widgets and icons, not separate
+command lists or numeric rules. The ribbon allocator
 derives its item count from each toolbar's saved panel configuration.
 `TOOLBAR_CONTROLS` supplies the original defaults. Context menus, pickers and
 expanded panels are described in [panel customization](panel-customization.md). `SetLayerOpacity` may omit `id` to
@@ -210,7 +212,7 @@ accepts host measurements and derives physical fitting bounds from the shared
 layout. It fits the first measured viewport once; later dock changes update
 fitting bounds without moving the camera or issuing GPU work. Explicit Fit Canvas
 uses the latest bounds. Hosts do not set work areas or decide initial fitting.
-Resolved groups include tab visibility and tool-tile rectangles; DOM does not
+Resolved groups include tab visibility and tool-tile rectangles; the UI does not
 recalculate content height or tool count. Native tiles use the same allocator
 with their measured widget size.
 
@@ -228,7 +230,7 @@ auto-expand their group. Standalone ribbons have a centered grip
 at the trailing edge (right horizontally, bottom vertically), with the same
 20×24px footprint and dot inset as the tab-bar grip (transposed vertically).
 Tabbed ribbons have no additional grip. Color and opacity
-tiles open native/DOM popovers rather than embedding wide controls in the ribbon.
+tiles open popovers rather than embedding wide controls in the ribbon.
 
 Both hosts render one `DropHint` from shared hit testing, supplying measured tab
 rectangles. Headers prioritize tab insertion slots. The upper 20% of a body with
@@ -300,8 +302,7 @@ or theme-colored strips hide any canvas area. GTK's window content always spans
 the whole surface, with a transparent node where nothing is drawn. With
 color management on, GTK 4.22's GPU renderers convert each damaged rectangle
 separately and skip any that lie outside the root node, so a panel that moved
-away over bare canvas stayed on screen. DOM elements do the equivalent
-in the browser, without fake operating-system window buttons. No custom chrome
+away over bare canvas stayed on screen. No custom chrome
 compositor or full-window drag gesture is required. The optional
 [panel transparency](panel-transparency.md) blurs behind panels inside the
 canvas renderer rather than in a compositor.
@@ -701,9 +702,6 @@ choosing an item preserves canvas keyboard focus; typing borrows it:
   presses that would move focus. Escape closes it and returns focus.
 - Android opens a windowless dropdown that becomes focusable only while the
   field is being typed in.
-- Windows opens a transient flyout whose readout and rows cannot take focus;
-  Escape and a second press close it. `exercise-zoom-readout.ps1` covers the menu,
-  both fields and locks in either theme.
 
 The camera works in physical pixels. Web uses the fractional
 `devicePixelRatio` and Android physical pixels, so 100% is 1:1 there. GTK
@@ -868,32 +866,17 @@ Shortcuts and About. `Platform` selects native-window commands, predicted-sample
 controls and renderer information. Core validation checks field availability,
 dependencies, value ranges, shortcut collisions and persisted versions.
 GTK uses libadwaita 1.9's `AdwViewSwitcherSidebar`/`AdwNavigationSplitView`, in
-an in-window page for the shared phone layout and `AdwDialog` otherwise; web uses
-native DOM controls in an adaptive modal.
-Android uses a full-screen, top-sliding Settings overlay without a global header.
-A full-height sidebar starts with a persistent search field; the main pane has
-its own title and filled Done button. Setting rows render the core name and
-description on the left and the value/control on the right. Numeric rows share
-one slider/text renderer; `Slide` delegates step snapping to Rust. These panes
-adapt to list/page navigation on narrow screens.
+an in-window page for the shared phone layout and `AdwDialog` otherwise.
 Printable keys outside editable controls start preferences search through the
 shared input router; the view's transient `search_focus` revision asks each host
 to reveal and focus its search field. Native text editing and shortcut recording
-keep ownership of their input. GTK's floating dialog and the web dialog target
+keep ownership of their input. GTK's floating dialog targets
 1000 × 744 logical pixels and shrink to fit smaller windows. They have no footer
 or Done button: × or Escape closes them, following libadwaita, without custom
 outside-click dismissal. GTK's phone page fills the safe area with its dialog
 surface and close in the header. Settings has no primary action. Pane allocation
 uses measured minimum widths to choose sidebar or list/page navigation. Errors
 appear below the header only while present.
-Android renders simple choices as native anchored dropdowns, with options,
-icons and the selected value supplied by Rust. Selection submits `Edit` without
-navigating. `ImageTiles` renders centered selectable previews instead; both
-presentations share the same choice editing/reset actions. Detailed editors that use a modal on GTK/web, such as the shared
-shortcut editor, slide in from the right with a pane-local Back arrow. Numeric
-input, shortcut recording, conflicts and validation errors remain inline;
-settings never open another Android dialog.
-
 The single keymap routes commands, brush/size presets and registered parameterized
 `UiAction`s. Hosts do not resolve shortcuts. Explicit conflict replacement only
 removes the colliding alternative; Clear, Reset and Reset All apply atomically.
@@ -955,12 +938,10 @@ canvas readback. Native GPU segments and web SVG use the same thin contrasting d
 
 ## Binding portability
 
-The Wasm wrapper uses typed scalar input and owned JavaScript records, not JSON
-per pointer sample. `u64` identities/revisions cross as JavaScript `bigint`.
-Actions use explicit tagged variants; native GTK calls those Rust variants
-directly. Android, Apple and Windows reach the same finite, synchronous facade
-through [`layer-host`](../../crates/layer-host/src/lib.rs) and their native
-bridges. No frontend duplicates validation, command availability, or document
+Actions use explicit tagged variants; the ctk app and GTK call those Rust
+variants directly, and the SwiftUI app reaches the same finite, synchronous
+facade through [`layer-host`](../../crates/layer-host/src/lib.rs) and its native
+bridge. No frontend duplicates validation, command availability, or document
 behavior. Shared tests cover state and input semantics; frontend tests and
 screenshots must additionally prove widget wiring, docking, presentation, and
 drawing in both themes.
@@ -987,10 +968,7 @@ At most two paint frames are in flight; when busy, pen records remain queued.
 The GPU worker sleeps when idle. No GPU wait, image import or canvas pixel copy
 runs on GTK's drawing/input hot path. The shared cursor geometry is drawn in the
 same GPU viewport pass; the browser uses its equivalent SVG paths.
-The web has the equivalent native DOM host in `app.js` and a small Wasm bridge
-in `src/lib.rs`. Its GPU help (`gpu.js`) picks guidance by platform hint only
-and never blocks a browser. There is no cross-toolkit widget framework or second action
-dispatcher.
+There is no second widget framework or action dispatcher.
 
 Navigator camera/drag geometry and preview scheduling live in the shared UI core.
 The GPU renderer downsamples the existing document composition into a persistent

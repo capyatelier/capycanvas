@@ -256,17 +256,15 @@ The bar stacks on narrow side toolbars and moves into overflow as a whole.
   its synchronous value-change signal can dispatch an edit and refresh the component.
   Options retain each schema, editor and row together. Refresh owns these records
   while updating widgets, and previews use owned handles across native callbacks.
-- Web `toolbar-components.js`, Android `ToolbarComponents.kt` and Apple
-  `ToolbarComponents.swift` render the same owned component projection in ordinary
+- Apple `ToolbarComponents.swift` renders the same owned component projection in ordinary
   toolbars and retained drawers. `toolbar_transport.rs` exposes stateless fitting,
-  numeric metadata and formatting queries to Wasm, JNI and `capy_apple_toolbar_ui`;
+  numeric metadata and formatting queries to `capy_apple_toolbar_ui`;
   pointer timing/capture and font measurement stay native.
   `slider_layout` receives the tile and slider styles and returns `cap`, `track`
   and `show_value`; `slider_readout` publishes
   the formatted value, unit, spacing and unit placement. Every host measures its
   native font, keeps the standard size when it fits, and shrinks the value and
-  unit together inside the shared content insets. Windows uses the same queries
-  through `ToolbarComponents.cpp`. Toolbar structure caches include each copy's
+  unit together inside the shared content insets. Toolbar structure caches include each copy's
   display preferences.
   The `choice_style` query resolves labeled choices to the shared Small tile
   metrics, independently of the surrounding toolbar style. GTK calls the same
@@ -325,19 +323,9 @@ private Mutter display with `--native-test=` and one of these tests from
   toolbar details; `LAYER_TEST_ARTIFACTS` selects the output directory.
 
 Set `LAYER_NATIVE_TEST_EXECUTABLE` to the release test binary when iterating.
-Web runs `tools/performance/workspace-motion.sh web --toolbar-components`, including
-the slider display matrix and inline transform completion in both themes, or
-`apps/layer-web/device.test.mjs --toolbar-components` on a tablet. Android runs
-`AndroidInteractionTest#toolbarComponentsAcrossDevicesAndLayouts` and
-`#toolbarEditorsAndOverflow` and `#toolbarSliderReadoutsAndTabletPaint`. The latter
-checks the default tablet Paint stack and value/unit margins at all five tile
-styles, both orientations and both themes. Apple runs the `toolbar_component` tests in
+Apple runs the `toolbar_component` tests in
 `cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib` and the
 `testToolbarComponents` journey on macOS and iPad.
-On Windows, the `toolbar-components` fixture measures each painted divider line
-against its slot in a wrapped Paint Tools toolbar, in both themes; Android's
-`toolbarSliderReadoutsAndTabletPaint` does the same for tablet Paint, and Web's
-`--drawer-style` for a toolbar in a drawer.
 
 Windows exposes the preview frame with the shared tile label, so accessibility
 clients can identify its bounds and bookmark button.

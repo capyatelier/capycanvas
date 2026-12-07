@@ -70,7 +70,7 @@ previews; export evaluates their native pixels.
 
 The [adjustment mathematics](photo-adjustments.md#hue-ranges-and-selective-color)
 defines the equations and bounds. All controls, validation, history and saved
-values use the existing runtime schema on GTK, Web, Android and Windows.
+values use the existing runtime schema on every client.
 
 ## Shadows/Highlights and Clarity
 
@@ -79,7 +79,7 @@ up to two stops. Clarity changes local contrast by up to two stops. Both preserv
 alpha and hue ratios; zero amounts bypass exactly. They use the same bounded
 local-illumination analysis as the HDR viewing pipeline, without applying HDR
 viewing tone compression to document artwork. Their controls use the ordinary
-Properties schema on GTK, Web and Android.
+Properties schema on every client.
 
 `auxiliary: {"kind":"analysis","analysis":"local_illumination"}` requests the
 renderer-owned guide at group 2, binding 1. Only adjustments can request it.
@@ -143,7 +143,7 @@ resource admission as local illumination. Its declaration is
 refined dark-channel values, atmospheric color and coverage; it is not an
 illumination guide. Amount `[-100,100]%` removes haze at positive values and adds
 haze at negative values. Zero returns the input exactly. The ordinary Amount
-control is shared by GTK, Web and Android.
+control is shared by every client.
 
 Preparation reduces linear-sRGB input to a 768-pixel edge, then computes a
 15-pixel separable dark-channel minimum, deterministic top-.1% atmospheric
@@ -240,7 +240,7 @@ scalar strengths. They are not rescaled as pixel lengths.
 | `layer-ui/filter_loading.rs` | Catalog publication and preview revisions; existing artwork stays unchanged |
 | `layer-render-wgpu/effect_validation.rs` | Per-program interface checks and device compilation |
 | `layer-render-wgpu/effects.rs`, `effect_preparation.rs` | Shared storage, compilation reuse, ordered preparation/render work |
-| GTK, web, Android, Windows hosts | Obtain bytes and render the shared schema |
+| Every client | Obtains bytes and renders the shared schema |
 
 A package has `format: 2`, `categories` and `filters`. Other package versions are
 rejected; there is no compatibility reader. Each filter contains a
@@ -548,23 +548,6 @@ Compilation is cold work, not a 120 Hz operation. Authored WGSL is executable
 content: bounded storage and interface validation do not prove termination,
 safety from GPU watchdog resets, or a particular execution time.
 
-## Windows file transport
-
-Windows uses the embedded catalog and does not stage a duplicate resource copy.
-`CAPY_FILTERS_DIR` and `CAPY_FILTERS_MODE` select a startup custom package. The
-render-owner API `capy_load_filter_directory` accepts an optional directory and
-installation mode. Loading updates the catalog for future insertions and
-preserves embedded document programs.
-An owned background worker reads only manifest-approved flat module names before
-passing bytes to the shared loader. `windows_filter_load` adds transport progress
-and errors to the native snapshot. There is no filter-import or shader-editor UI.
-
-The native UI fixture validates edited WGSL and metadata without rebuilding, retained document
-values, updated picker previews and recovery from missing/invalid files. A separate
-hardware D3D12 full-image test verifies atomic catalog replacement/rejection and
-catalog refresh without altering the current document. These scoped checks do not
-resolve the strict v4 reference discrepancy recorded below or establish performance.
-
 ## Persistent GPU preparation
 
 `EffectLookup` declares WGSL, entry, named parameter dependencies, fixed output
@@ -646,9 +629,9 @@ apply to final output, not independently to every intermediate pass.
 - The native packager ships editable resources in
   `dist/capycanvas-linux/share/capycanvas/filters`; custom packages can be added without rebuilding.
   Shipped built-in resources must match the executable.
-- Web, Android and Apple use the shared embedded catalog, without duplicate
-  filter manifests or shaders in their host asset trees. Runtime packages load
-  on GTK and Windows (`CAPY_FILTERS_DIR`).
+- Every other client uses the shared embedded catalog, without duplicate
+  filter manifests or shaders in its host asset tree. Only the GTK reference app
+  loads runtime packages (`CAPY_FILTERS_DIR`).
 
 See [the Tent Blur package](../../examples/filters/tent-blur/README.md) and
 [web packaging](../development/web-packaging.md). All shaders added here are original code;

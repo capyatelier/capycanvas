@@ -397,10 +397,6 @@ platform, including cancellation and tiles pulled from column drawers.
 `native_bubble_edge_dismissal` checks all four window edges, retained contact
 capture, cancellation and layout history in both themes, at wide and narrow widths.
 
-Web captures pointer events before canvas input and retains DOM widgets for the
-wheel, swatches and Layers inspector. Mouse resets use the browser's native
-double-click event. Browsers expose no system hold or double-tap thresholds;
-Web uses a 500 ms hold (1000 ms on the wheel) and a 400 ms, 8 px double tap.
 Web, Android and Windows forward ordered `Wheel` actions; captured color,
 restoration and context validation stay in Rust. Android uses its native hold
 and double-tap timing and distance, captures at the workspace, and lets the
@@ -542,8 +538,7 @@ panels are absent from the dock.
   and checks it after putting back and dragging out again, with mouse and touch
   in both themes.
 - Layers backgrounds: GTK `native_layers_bubble_background` and
-  `native_layers_bubble_background_pen` (with `--tablet`), and Android
-  `AndroidToolBubblesTest#layersBubbleBackgroundAcrossThemesAndDevices` check
+  `native_layers_bubble_background_pen` (with `--tablet`) check
   unused list space in Simple and Full, both themes, and matching header insets.
 - Pickup before release: GTK `native_bubble_pickup_before_release` and Web
   `--bubble-pickup` check that native bubble surfaces appear while the source
@@ -575,20 +570,6 @@ panels are absent from the dock.
   reports presentation rate, frame gaps and canvas GPU time for steady motion;
   it fails if steady motion refreshes any UI model. Compare it with
   `--workspace-motion` on the same machine.
-- Web: `bash tools/performance/workspace-motion.sh web --tool-bubbles` runs
-  mouse, touch and pen journeys in both themes. The same flag in
-  `apps/layer-web/device.test.mjs` exercises tablet Chrome. The journey covers
-  shared hit regions, source scrolling and tear-out, cancellation, ring reset,
-  chooser selection, color, two-finger motion, Layers, glass fade, Zen, layout
-  history and window edges. `tools/performance/web-bubbles.mjs` drives three
-  six-second touch drags through four neighbours on a prepared tier photo;
-  pair its changing DOM positions with native presentation measurements.
-- **Rendered geometry:** the Web journey compares actual DOM/SVG bounds with
-  shared placements, arc points, chooser bounds and text measurements, including
-  multi-digit badges. Android's `AndroidToolBubblesTest` checks the same origin
-  for faces and arc icons, swapped controls, a narrow viewport, intrinsic
-  readouts and count badges in both themes. These assertions supplement input
-  journeys: hitting a wide arc alone does not establish visual alignment.
 - Apple: the mounted `tests/tool-bubbles.swift` fixture checks retained models,
   contact rollback, pinch, menus, Layers, glass strength, fades and idle work in
   both themes and Apple policies. The native XCTest journeys run separately on

@@ -177,12 +177,6 @@ that does not fit is refused before allocation (`CanvasRenderer::region_fits`).
 - GPU tests compare disconnected color islands, Boolean selection modes,
   anti-aliasing, and Gaussian feathering against independent pixel oracles,
   including transformed masks and brush/fill coverage.
-- Web: run `node apps/layer-web/device.test.mjs --selection-tools` with
-  `LAYER_DEVICE_CDP` and `LAYER_WEB_URL` pointing at a forwarded tablet Chrome
-  endpoint and dedicated test origin. The desktop runner supports the same flag.
-- Android: run `AndroidTitleBarTest#selectionDrawerToolsModesAndRememberedIcons`
-  and `AndroidRasterTest#selectionToolsRenderAndCombineOnDevice`. They cover
-  native mouse/touch/stylus UI contacts and actual Vulkan selection/fill pixels.
 - macOS and iPadOS: `cargo test --locked -p layer-apple --target aarch64-apple-darwin
   --lib selection -- --test-threads=1` drives both Apple policies through the
   pointer ABI and Metal (modifier latching, Grow/Shrink, Quick Mask rows, mask
@@ -336,14 +330,6 @@ Additional reproducible checks:
   physical pen sensor. Keep the tablet awake before starting the harness; it
   holds a screen wake lock during this suite and preserves recovery prompts
   using Keep for Later.
-- Android `AndroidRasterTest#paintableSelectionsOnDevice` tests Paint selection
-  GPU history, native stylus Quick Mask contacts, normal thumbnails, double-tap
-  rename, Grow, independent colors, compact Load icons and artwork export isolation.
-  Light/dark captures are written to the app’s external files directory. Run alongside
-  `AndroidRasterTest#selectionToolsRenderAndCombineOnDevice` and
-  `AndroidTitleBarTest#selectionDrawerToolsModesAndRememberedIcons`. Huion tests
-  use the actual Vulkan device and Android input dispatcher with injected stylus
-  events; they do not establish physical pressure/tilt feel.
 - Run `native_quick_mask_input` through the native GTK harness above. It checks
   coverage and tint pixels, saves/edits/loads a mask, and captures both themes.
 - `cargo test --locked -p layer-render-wgpu selection_resize_latency --lib --
@@ -365,10 +351,7 @@ colors. Wheel edits continue on that independent paint until a remembered slot
 is selected. The extra paint and its SDR/HDR picker coordinates survive
 workspace saves.
 
-Regression checks for these controls include `device.test.mjs --color-panel`
-and `--selection-tools` against Huion Chrome, and Android's
-`compactGeometryAndRastersInBothThemes` and `paintableSelectionsOnDevice`.
-The native GTK color-panel, HDR-picker, and Quick Mask input tests cover the
+Regression checks for these controls include the native GTK color-panel, HDR-picker, and Quick Mask input tests cover the
 same shared model. Color-panel fixtures retain recoverable drawings and use
 isolated workspaces. Compact hosts fit the full footer, with the HDR readout in
 its own row below the swatches. Web caches the fitted geometry across color

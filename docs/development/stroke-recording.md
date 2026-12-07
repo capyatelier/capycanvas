@@ -191,10 +191,6 @@ capture naming, hash-bound baselines and adding recordings from other tablets.
 
 - GTK: `native_stroke_recording` and `native_prediction_settings`, run using
   `tools/performance/gtk-raster.sh` with isolated settings and Wayland display.
-- Android: `AndroidHostTest#strokeRecordingSavesRawStylusInput` exercises stylus
-  input, the real system save dialog, cancellation and retry.
-- Web: desktop and device harnesses accept `--stroke-recording`; this covers
-  browser pen delivery, cancellation, provider failure, retry and binary export.
 - Shared: `cargo test -p layer-engine --features prediction-bench --lib`,
   `cargo test -p layer-ui --lib`, and
   `python3 -m unittest discover -s tools/prediction -p 'test_*.py'`.

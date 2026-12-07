@@ -1,6 +1,6 @@
 # Apple Diagnostics memory handoff
 
-[Apple development](apple.md) · [Apple porting guide](../APPLE_PORTING_GUIDE.md)
+[Apple development](apple.md)
 
 Check Diagnostics on an Apple Silicon Mac and a reserved physical iPad, in light
 and dark. Delete this handoff once both hosts pass the checks below.

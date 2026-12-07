@@ -71,7 +71,7 @@ input latency or qualifies moving frames. Idle samples expire without waking the
 canvas. Panels retain their existing 200 ms refresh, skip unchanged values and
 charts, and use bounded atomic storage without per-frame UI work or owner locks.
 Replacing a surface retires its observer so late callbacks cannot affect the new
-canvas. Web's focused check is `node apps/layer-web/test.mjs --headless --fps`.
+canvas.
 
 **The target document.**
 
@@ -383,8 +383,8 @@ Graphics row; macOS reports none. `--trace-steps STEPS` saves each pass's
 Chrome trace of those steps as `trace-STEP.json`, with any `--trace-categories`
 added; the extra categories slow those steps.
 
-**GTK host.** `python3 tools/performance/bench_gtk.py --versions v1.0.15,origin/main`
-builds each version's release test executable in a detached tree under
+**Linux host.** `python3 tools/performance/bench_gtk.py --versions v1.0.15,origin/main`
+(`--host=gtk,gpu-wayland` selects the GTK parity reference and the ctk app) builds each version's release test executable in a detached tree under
 `/mnt/localssd/capy-bench/gtk`, with the current
 [`bench_chain_tests.rs`](../../apps/layer-linux/src/bench_chain_tests.rs) journey
 and any `bench-patches/<label>-gtk.patch`. Each pass runs `native_bench_chain`
@@ -603,7 +603,7 @@ completion, including warm-up, pen-up, undo and deferred captures.
   manifest and ART profile identical. Build each native library from its exact
   source checkpoint, then verify that only the intended library payload differs
   after packaging. Preserve native compression, page alignment and signing.
-  Separate clean and incremental Compose builds can generate different class
+  Separate clean and incremental Android builds can generate different class
   bytes from identical Kotlin sources, so source hashes alone do not establish
   this control.
 - The brush runner's `-e mode pinch` does the same on the photo.

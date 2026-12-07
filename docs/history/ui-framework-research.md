@@ -2,7 +2,7 @@
 
 [Design history](README.md)
 
-Source-backed research supporting [Shared GPU UI framework plan](../development/ui-framework-plan.md), written on 2026-11-29 against Capy Canvas `b2e95db87`. Unmarked claims are verified directly in read source code or measurements. Claims that depend on driver, hardware or future implementation are marked `conditional`; items not directly measured are marked `unverified`.
+Source-backed research supporting [Shared GPU UI framework plan](ui-framework-plan.md), written on 2026-11-29 against Capy Canvas `b2e95db87`. Unmarked claims are verified directly in read source code or measurements. Claims that depend on driver, hardware or future implementation are marked `conditional`; items not directly measured are marked `unverified`.
 
 ## Upstream repositories audited
 

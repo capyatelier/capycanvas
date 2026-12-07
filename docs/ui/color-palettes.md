@@ -204,18 +204,11 @@ checked in those applications.
 
 ## Host notes
 
-Web and Android consume the shared view, menus, reorder previews and codecs;
-their files are read and encoded off the UI thread. Web tiles use Pointer
-Events with pointer capture, CSS transforms with a 140 ms ease-out transition
-(none under `prefers-reduced-motion`) and a fixed-position ghost; its file
-chooser and download or `showSaveFilePicker` handle files. Android uses Compose
-pointer input with the actual tool type, animates neighbors with the system
-animator scale, draws the lifted tile in the workspace overlay, and uses the
-Storage Access Framework. Both hosts measure automatic tab names at the current
-font and call the shared `TabStyle::automatic_names`. A touch or pen opener
-focuses the active chooser row, so the soft keyboard stays closed until search
-is tapped; a keyboard (or, on Web, a mouse) opener focuses search as GTK does.
-Web chooser buttons keep search focused during a mouse press: hiding the soft
+Palette files are read and encoded off the UI thread. Automatic tab names are
+measured at the current font and call the shared `TabStyle::automatic_names`. A
+touch or pen opener focuses the active chooser row, so the soft keyboard stays
+closed until search is tapped; a keyboard opener focuses search as GTK does.
+Chooser buttons keep search focused during a mouse press: hiding the soft
 keyboard would move the visual viewport between press and release.
 
 Apple hosts render the shared view in SwiftUI and reach the menus, reorder
@@ -247,14 +240,10 @@ bash tools/performance/workspace-motion.sh gtk --native-test=native_palette_reor
 bash tools/performance/workspace-motion.sh gtk --native-test=native_palette_reorder_pen_input --tablet
 bash tools/performance/workspace-motion.sh gtk --native-test=native_palette_context_input
 bash tools/performance/workspace-motion.sh gtk --native-test=native_palette_context_pen_input --tablet
-node apps/layer-web/test.mjs --headless --palettes   # LAYER_PALETTE_SAMPLES=<dir> adds real files
-node apps/layer-web/device.test.mjs --palettes
 cargo test --locked -p layer-apple palette
 ```
 
-Android runs `art.capycanvas.AndroidPaletteTest`; `-e paletteBenchmark true`
-records frames during a steady stylus drag and `-e paletteDirectory <device dir>`
-imports every pushed sample file. Mac runs `EditorLaunchTests/testPalettes`.
+Mac runs `EditorLaunchTests/testPalettes`.
 Injected tablet input does not qualify physical stylus popups or holds.
 
 Generated palette and color names use the active interface language when they are created. Saved names, imported names and names you edit stay as written. Starter palettes replace only the untouched fresh palette; restoring a workspace preserves every saved palette, even one named “My colors”.

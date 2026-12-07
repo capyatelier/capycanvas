@@ -45,6 +45,8 @@ Progress notes, validation reports and other work records are not committed
   that keep large vector layers fast on the tier devices, with its
   [source reports](vector-performance-research).
 - [Layers: illustration workflows and panel design](layers-research.md).
+- [Shared GPU UI framework plan](ui-framework-plan.md) and the [Linux GPU UI migration plan](ui-linux-migration-plan.md): the staged plan that
+  replaced the per-platform UIs with `ctk`, with its gates and predictions as written.
 - [GPU UI framework research](ui-framework-research.md): how GTK, Chromium,
   Flutter, HWUI and Core Animation keep UI motion fast, the Rust UI libraries
   compared, and the `wgpu` changes a shared GPU UI needs.

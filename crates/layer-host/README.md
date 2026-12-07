@@ -2,10 +2,14 @@
 
 [Package overview](../../README.md#package-layout) · [Architecture](../../docs/architecture.md)
 
-`layer-host` shares session and renderer integration between the Android, Apple
-and Windows clients. It combines [`layer-ui`](../layer-ui/README.md) with the
+`layer-host` holds the native services every client shares: storage roots and
+stores, photo decoding, GPU device creation with failure watching, export and
+recovery. It also holds `NativeHost`, the session facade the SwiftUI app
+(`apps/layer-apple`) uses until the Apple release switches to the GPU UI app. The
+ctk clients run the session on the owner loop in [`layer-ui-owner`](../layer-ui-owner).
+`NativeHost` combines [`layer-ui`](../layer-ui/README.md) with the
 [`wgpu renderer`](../layer-render-wgpu/README.md), handling common input transport,
-startup state and UI snapshots. GTK and web integrate the shared session directly.
+startup state and UI snapshots.
 
 ## NativeHost and the attached renderer
 

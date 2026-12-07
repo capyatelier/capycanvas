@@ -790,7 +790,7 @@ wait for slow work first:
 | Windows | Waits until the outgoing drawing is idle; an unfinished spill refuses the switch | Keeps the device, drops the outgoing renderer and builds a fresh one on a worker (`crates/layer-host/src/window.rs`) |
 | Android | Blocks input; waits for the recovery capture | As Windows, then waits for spill writes before input resumes |
 | Apple | Waits for the recovery flush | Spills parked drawings, then drops and rebuilds the renderer |
-| Web | Blocks input; waits for spill writes, then for every tile of the incoming drawing to load from OPFS (`apps/layer-web/app.js`) | Drops the renderer and builds a fresh one on the same device |
+| Web | Blocks input; waits for spill writes, then for every tile of the incoming drawing to load from OPFS | Drops the renderer and builds a fresh one on the same device |
 
 The incoming drawing then restores its rasters, builds mips from every level-0
 tile and composes its display before its first artwork frame, and brush

@@ -144,8 +144,8 @@ unavailable, busy, owned, failed and full storage never reach `SetAside`;
 set-aside install. The SQLite cases
 `sqlite_startup_opens_unreadable_workspaces_without_rewriting_them` and
 `sqlite_startup_keeps_a_newer_store_and_runs_in_memory` cover the rest. The same
-journey runs on real storage with
-`node apps/layer-web/test.mjs --headless --stale-storage` and
+journey
+runs on real storage with
 `bash tools/performance/workspace-motion.sh gtk
 --native-test=native_unreadable_workspace_storage_input --native-storage`.
 
@@ -158,8 +158,3 @@ contract also checks duplicate delivery through SQLite and IndexedDB.
 switch/focus/reclaim journey in the private compositor with disposable storage.
 No acceptance on Linux implies Windows, Apple or physical-tablet GUI testing.
 
-`node apps/layer-web/test.mjs --headless --workspace-windows` navigates a window
-away and back three times within the lease and requires the same workspace
-without a copy, then checks two live windows, independent saved Zen state,
-reload identity and takeover. Drawing checkpoints finish before navigation so
-this journey tests workspace ownership independently of interrupted recovery.

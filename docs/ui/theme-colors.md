@@ -8,7 +8,7 @@ stored in lowercase. Editing commits on Enter/Done or leaving the field. Rust
 rejects invalid input without changing the accepted setting or saving it.
 System/Light/Dark selection remains independent of both colors.
 
-GTK, Web, Android, Windows, macOS and iPadOS show each base color inline on its title
+Every client shows each base color inline on its title
 row as four grey circles and a Custom circle that reveals a hex entry beside them: dark
 `#1f1f1f`, `#292929`, `#333333`, `#3d3d3d`; light `#a4a4a4`, `#b8b8b8`,
 `#cccccc`, `#dedede`.
@@ -41,9 +41,9 @@ in the table is transformed per channel using the same rule as a grey.
 | Android settings sidebar | Tab bar | Panel body | Reuse palette roles |
 | GTK/web settings cards | White at 8% in GTK; text at 8% in web, over the settings surface | White | Existing compositing already follows the new surface; white stays white |
 | Android settings cards | `#414141`, same as panel | White | Reuse panel / keep white |
-| Slider thumb | `#d3d3d3` = mix(B,W,160/204) in web/Android | `#fafafa` = mix(B,W,66/71) | Regenerate; GTK numeric slider uses this role too |
+| Slider thumb | `#d3d3d3` = mix(B,W,160/204) | `#fafafa` = mix(B,W,66/71) | Regenerate; GTK numeric slider uses this role too |
 | Transparency checkerboard (`checker_light`, `checker_dark`) | `#ffffff` / `#cccccc` in 5px cells | Same | Fixed in both modes and every transparency backdrop; GPU and managed previews decode sRGB before linear-light compositing |
-| Compact grey slider fill | mix(panel,text,50%) | mix(panel,text,50%) | Recomputed from panel; CSS sRGB, native Compose interpolation retained |
+| Compact grey slider fill | mix(panel,text,50%) | mix(panel,text,50%) | Recomputed from panel; sRGB interpolation retained |
 | Main text and monochrome icons | `#fafafb` | `#2e2e32` | Fixed per mode |
 | Secondary text, headings, shortcut hints | Main text at 55–65% opacity | Same | Keep opacity; effective pixel color changes with the surface |
 | Android settings secondary text | `#bcbcbc` | `#666666` | Fixed per mode |
@@ -221,8 +221,7 @@ hex value.
 - `layer-ui::Settings` owns the two validated base colors, the optional accent
   and their preference schemas. `theme.rs` is the only source of surface, line and
   accent-tint calibration.
-- `UiState.palette` contains resolved colors. Hosts bind them to GTK variables,
-  DOM variables, or Compose colors, with no copies of the transformation.
+- `UiState.palette` contains resolved colors. The ctk theme and GTK variables read them, with no copies of the transformation.
 - The GPU surround uses the same base converted with the complete sRGB transfer
   function, including its near-black linear segment. Conversion is prepared
   with the palette, not repeated per drawing frame.

@@ -1,7 +1,8 @@
 # Capy Canvas agent guide
 
-Capy Canvas is a painting and photo editor with a shared Rust core (`crates/`) and
-native clients (`apps/`) for GTK, Web, Android, Apple and Windows. Read
+Capy Canvas is a painting and photo editor with a shared Rust core (`crates/`),
+one Rust GPU UI toolkit (`ctk`) and apps (`apps/`) for Linux, Windows, Android,
+Apple and Web, each on a thin platform shell. Read
 [architecture](docs/architecture.md) before your first change. The rules below
 apply to every task; the [map](#where-to-find-the-rest) points to the guides for
 specific tasks.
@@ -11,10 +12,11 @@ specific tasks.
 ### Architecture
 
 - Business rules, state, validation, undo history and UI text live in shared
-  Rust. Hosts present that state and forward native input; native timing and
-  input capture stay in the host. Never implement a policy once per host.
-- Fix a bug that one host reveals in shared Rust, with a test that runs without
-  a window, not with a host workaround.
+  Rust. The ctk UI presents that state and platform shells forward native
+  input; native timing and input capture stay in the shell. Never implement a
+  policy once per platform.
+- Fix a bug that one platform reveals in shared Rust, with a test that runs
+  without a window, not with a shell workaround.
 - Never wait on the GPU, block on I/O, decode images or copy pixels on a UI or
   input thread. Painting requires a hardware GPU; there is no CPU fallback.
 
@@ -80,16 +82,18 @@ These rules cover tests, benchmark harnesses and tools as much as production cod
 - Plans, handoffs and history docs are not evidence that something works. Check
   the code. When you steer or review another agent, review its diffs, not only
   its results.
-- Choose Windows fixtures by affected consumers: shared UI, layout and host
-  changes run `smoke` plus affected families. Startup, registry, discovery,
-  shared fixture helpers and runner changes require the full matrix before
-  pushing; follow the [Windows validation scope](docs/development/testing.md#windows-validation-scope).
+- Choose Windows fixtures by affected consumers: shared UI, layout and shell
+  changes run `ctk-smoke`. Startup, storage, saved-data, exit and close changes
+  also run `ctk-saved-data`. Fixture helper and runner changes require every
+  fixture before pushing; follow the [Windows validation scope](docs/development/testing.md#windows-validation-scope).
   Fix or report failures already on `main` with their reproduction and evidence;
   never silently push past them.
 
 ### Working alongside other sessions
 
 - Run Windows fixtures with `windows-vm.py fixtures`, which shares GPU VM sessions fairly between agents. Use `--warp` or `--runners N` when a change needs WARP, within the CPU pool budget, and release runners when done.
+- Run GPU tests and benches through `tools/gpu-pick`, which takes a per-GPU lock
+  and keeps them off the display GPU ([environment](docs/development/environment.md#test-state-and-processes)).
 - Other people and agents commit, build and use devices on this machine and push
   to `origin/main` while you work. Use the worktree named by the user or task.
   Create another only when none is assigned or the user asks, under `/home`,
@@ -123,7 +127,9 @@ These rules cover tests, benchmark harnesses and tools as much as production cod
   `art.capycanvas` or `art.capycanvas.editor`, or touch another session's
   installs, ports or browser tabs.
 - Never run tests against real user settings, documents or profiles, and inject
-  input only into the private test display. Close only processes you started.
+  input only into the private test display; browser tests run in the private
+  headless Mutter that `tools/private-display.sh` starts. Close only processes
+  you started.
 
 ### Docs and text
 
@@ -147,12 +153,12 @@ These rules cover tests, benchmark harnesses and tools as much as production cod
 | Start a task | [Developer guide](docs/development/README.md), [environment](docs/development/environment.md) |
 | Build, run or test a client | [Linux](docs/development/linux.md), [Web](docs/development/web.md), [Android](docs/development/android.md), [Apple](docs/development/apple.md), [Windows](docs/development/windows.md), [Windows VM](docs/development/windows-vm.md) |
 | Reserve or test a Windows VM or GPU | [Windows VM skill](skills/windows-vm/SKILL.md) |
-| Choose the checks for a change | [Testing](docs/development/testing.md) |
+| Choose the checks for a change | [Testing](docs/development/testing.md), [guards and audits](docs/ui/toolkit.md#guards) |
 | Use a tablet, VM, Mac or iPad | [Devices](docs/development/devices.md) |
 | Review a diff, commit or push | [Commit guide](docs/COMMIT_GUIDE.md) |
 | Touch brushes, shaders or anything that moves on screen | [Performance targets](docs/PERFORMANCE_TARGETS.md), [measuring](docs/performance/measuring.md) |
-| Change UI | [Workspace and UI](docs/ui/README.md); draggable UI must follow the [drag convention](docs/ui/drag-and-reorder.md) |
-| Port a feature to Apple or Windows | [Apple porting](docs/APPLE_PORTING_GUIDE.md), [Windows porting](docs/WINDOWS_PORTING_GUIDE.md) |
+| Change UI | [Workspace and UI](docs/ui/README.md), [GPU UI toolkit](docs/ui/toolkit.md); draggable UI must follow the [drag convention](docs/ui/drag-and-reorder.md) |
+| Change a platform shell | [Platform integration](docs/platforms/README.md) |
 | Write docs, UI text or a handoff | [Writing](docs/development/writing.md) |
 | Understand a subsystem | [Technical documentation](docs/README.md) |
 | Change the version or release packages | [Releasing](docs/development/releasing.md) |

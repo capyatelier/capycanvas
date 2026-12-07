@@ -387,7 +387,7 @@ does.
 
 | Target | Reach | With finger drawing |
 | --- | --- | --- |
-| Docked band and split dividers | The 6 px strip on the canvas side (`layout.rs`, band dividers); Android widens it to about 16 dp (`Workspace.kt`) | A stroke starting there resizes the column, and on a collapsed column expands it |
+| Docked band and split dividers | The 6 px strip on the canvas side (`layout.rs`, band dividers) | A stroke starting there resizes the column, and on a collapsed column expands it |
 | Floating panel resize | 6 px outside each edge and corner; Android adds 6 dp | A stroke starting there resizes the panel |
 | Open drawers, column drawers, expanded panels, Zen reveal | The first contact outside them closes them and is consumed | The first finger after opening a drawer only closes it, as a pen does today |
 | Zen edge peek | Within 24 px of an edge, moving 40 px inward (`zen_peek.rs`) | Peeks the docked toolbars instead of painting. The phone layout has no edge peek; Capy brings the bars back |
@@ -406,18 +406,12 @@ iOS defers the edges the bars occupy.
   finger-paints predicate beside `transform_contact`, the provisional stroke and the
   pen-wins rule; `color_picker_session.rs` (hold acceptance, Eyedropper taps);
   `clone_source.rs` (a finger sets the source); `settings.rs` (the new fields).
-- Hosts: Web sends fingers as Finger rather than Mouse (`app.js`, `queuePen`; wasm
-  `pen()`); Android and Windows send full pressure for fingers; GTK and Web honor
-  `cancel_paint` on pointer replies, not only on blur; the iPad's resting-finger
-  rejection moves to Rust.
 - Docs that state today's rule: `docs/ui/shared-ui.md`, `docs/internals/brushes.md`
   and `docs/ui/vector-layers.md`.
 - Tests that assert fingers never paint keep passing under Off and gain On and Auto
   cases: Rust (`vector_edge_tests.rs`, `gesture_tests.rs`, `color_picker_tests.rs`,
-  `clone_source_tests.rs`, `navigation_tests.rs`, `crop_tests.rs`), GTK, Android
-  (`AndroidInteractionTest`, `AndroidHostTest`), Web (`pointer.test.mjs` and the
-  touch journeys), Apple (`canvas-modifiers.swift`) and Windows
-  (`exercise-canvas-touch.ps1`).
+  `clone_source_tests.rs`, `navigation_tests.rs`, `crop_tests.rs`), GTK and Apple
+  (`canvas-modifiers.swift`).
 
 ## Dialogs
 

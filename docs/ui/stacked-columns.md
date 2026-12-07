@@ -63,21 +63,9 @@ input targets, hover feedback and tab-bar content clip. The tab bar keeps its
 own rounded upper outline. Corner backing belongs to an actual GPU attachment;
 an unconnected native tab bar only clips its content and adds no corner filler.
 
-Windows measures its retained native groups, strip viewport and tiles in logical
-points and resolves them through the same shared bridge projection. The existing
-chrome transport carries receiver IDs, document dimensions, glass regions
-and native tab bounds to the render worker. It applies the surface offset and display
-scale once, prepares the existing GPU chrome pipelines, and acknowledges the revision
-when the submission that drew it completes.
 Collapsed columns keep GPU tint with or without bridges. New receiver controls remain
 hidden until their GPU surface is acknowledged, and retiring elements wait for an acknowledged
-exclusion. Navigator images retain their own composition surfaces with their native panel bodies;
-XAML clips and scales them in the panel's layout pass, and rendering refines their resolution at rest.
-Controls, focus, scrolling and input targets remain native. During native window sizing,
-native contours draw the translucent tint while GPU surfaces retain blur and
-shadows. GPU tint remains until XAML has rendered the native tint;
-`WM_EXITSIZEMOVE` returns tint ownership through the matching presented-revision
-handshake. Title-bar movement and single-step window sizing retain the usual GPU path.
+exclusion. 
 Retired allocation IDs are ignored; duplicate, nonfinite or negative measurements
 are rejected. Missing current allocations clear the join. Ordinary individual
 panel drawers retain their shared drawer connection.
@@ -319,15 +307,9 @@ LAYER_TEST_ARTIFACTS=artifacts/ui/column-bridge-transitions LAYER_NATIVE_CAPTURE
 bash tools/performance/workspace-motion.sh gtk --native-test=native_stack_member_drop_input
 bash tools/performance/workspace-motion.sh gtk --native-test=native_column_group_append_input
 bash tools/performance/workspace-motion.sh gtk --native-test=native_layout_drop_input
-bash tools/performance/workspace-motion.sh web --column-stacks
 bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stacks.swift
 bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stack-persistence.swift
 ```
-
-The Windows journey covers both themes, native panel/tile bounds, all four
-receiver radii and the presented GPU bridge revision, plus the existing drag,
-resize, Undo/Redo, persistence and Zen checks. Repeat with `-Device pen` and
-`-Device touch`; inspect the captured joined surfaces in both themes.
 
 The panel-bridge journey checks GPU background pixels, partial curves, gap caps,
 first/last physical tile rows, selected-tile seam pixels, tab-bar corner colors
@@ -351,12 +333,5 @@ entire measured contact changes geometry; see the
 The focused timing diagnostic runs the light-theme left column and exports
 existing owner, worker, GPU and presentation counters after each contact.
 
-Repeat the Windows run with `-Device pen` and `-Device touch`, serially on an
-unlocked desktop; the pointer leaves the strip before the Zen assertion because
-hovering visible chrome reveals it. `node apps/layer-web/test.mjs --headless --column-stacks`
-runs against a development server where headless WebGPU works, and
-`--column-drops` checks adjacent tile and divider boundaries. Android runs
-`AndroidInteractionTest#stackedColumnsOpenAndResizeOrdinaryGroups` and
-`#stackedColumnDropsKeepFooterAppendTargets`; Apple runs `testColumnStacks` and
-`testColumnStacksDark`. Injected pen and touch do not establish physical-device
+Apple runs `testColumnStacks` and `testColumnStacksDark`. Injected pen and touch do not establish physical-device
 acceptance.

@@ -220,9 +220,7 @@ Pen-up/cancel discards the history; no inferred lift alters document input.
 
 These are conservative heuristics, not a calibrated lift detector. Shared tests
 cover varying frame rates/zoom, jitter, stops/reversals, pressure curves and replay
-identity. `AndroidPredictionTest` checks device capability and actual Compose
-controls and pen rendering; `node apps/layer-web/test.mjs --package --prediction` checks
-browser controls and native sample ingress. Physical pen feel still needs device
+identity. Physical pen feel still needs device
 assessment; synthetic traces cannot establish that subjective result.
 
 ## Platform input mapping

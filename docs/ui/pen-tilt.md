@@ -144,12 +144,7 @@ to their shared widgets. Set `LAYER_TILT_MOTION=1` and `LAYER_NATIVE_EVENT_MS=8`
 for three five-second frame and curve drags with native presentation timestamps.
 These desktop diagnostics do not qualify reference-tablet painting performance.
 
-Web's `--tilt-calibration` journey checks both themes, native browser pointer
-input, identification over the utility, independent direction controls, matched
-pressure geometry, stacking, window dragging and settings across reload.
-Android's `AndroidHostTest` contains separate light and dark tilt journeys;
 Apple's `testTiltCalibrationLight` and `testTiltCalibrationDark` exercise the
-shared SwiftUI utility on macOS and iPadOS. Windows uses
-`exercise-tilt.ps1 -Theme light|dark`. Native Apple UI checks require Xcode;
-Windows VM checks do not establish physical pen or GPU performance. See each
+shared SwiftUI utility on macOS and iPadOS. Native Apple UI checks require Xcode and
+do not establish physical pen or GPU performance. See each
 [platform guide](../platforms/README.md) for the host test commands.

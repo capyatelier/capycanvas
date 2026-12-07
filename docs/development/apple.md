@@ -2,12 +2,14 @@
 
 [Developer guide](README.md) · [Platform integration](../platforms/README.md)
 
-The Apple clients use AppKit on macOS and UIKit on iPadOS. They share Swift
-editor components and the `layer-apple` Rust bridge built around `NativeHost`.
-Metal renders the canvas through a `CAMetalLayer` behind native controls. The
-[package README](../../apps/layer-apple/README.md) describes the source layout,
-and the [Apple porting guide](../APPLE_PORTING_GUIDE.md) defines the audit,
-cleanup and validation workflow. Features usually land on GTK, Web and Android first.
+The Apple client is the ctk GPU UI app, `apps/layer-apple-gpu`, on the
+`crates/ctk-apple` AppKit and UIKit shell; Metal draws the canvas and the
+interface in `CAMetalLayer`s ([GPU UI toolkit](../ui/toolkit.md)). [GPU UI
+app](#gpu-ui-app) covers building it. The SwiftUI app in `apps/layer-apple`, with
+its `layer-apple` Rust bridge around `NativeHost`, is the released client until
+the Apple release switches to the ctk app; the Xcode project, editor
+integration, Swift fixture and XCTest sections below describe it, and its
+[package README](../../apps/layer-apple/README.md) describes the source layout.
 [Apple persistence](../../apps/layer-apple/PERSISTENCE.md),
 [Apple input](../../apps/layer-apple/INPUT.md) and
 [Apple performance](../../apps/layer-apple/PERFORMANCE.md) describe files and

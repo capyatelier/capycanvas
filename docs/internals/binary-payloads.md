@@ -57,26 +57,15 @@ cargo test --locked -p layer-core -p layer-ui -p layer-workspace \
 cargo run --locked --release -p layer-color --example proof_profiles -- \
   artifacts/binary-transfer/profiles
 cargo run --locked --release -p layer-core --example binary_transfer -- \
-  apps/layer-web/pkg/binary-transfer-fixture.capy artifacts/binary-transfer/profiles/srgb.icc
-bash apps/layer-web/build.sh
-LAYER_DEVICE_CDP=http://127.0.0.1:9239 LAYER_WEB_URL=http://127.0.0.1:4215/ \
-  LAYER_BINARY_FIXTURE_URL=/pkg/binary-transfer-fixture.capy \
-  node apps/layer-web/device.test.mjs --binary-transfer
+  artifacts/binary-transfer/binary-transfer-fixture.capy artifacts/binary-transfer/profiles/srgb.icc
 ```
 
-Serve `apps/layer-web` and forward the test port and Chrome debugging socket to
-the device. The fixture contains a generated 9504 × 6336 saved selection and a
+The fixture contains a generated 9504 × 6336 saved selection and a
 full-size layer mask, plus a valid 2 MiB RGB ICC profile shared by
 proof and retained original samples. Its private data tag keeps the payload large
 while shared color validation still accepts the profile. The generator writes
-`binary-transfer-fixture.capy.icc` beside the package; serve both files. The
-journey compares every ICC byte with that companion and checks exact archive
-bytes and shared resource identities. It leaves the editor's open drawing
-untouched.
-Use the workspace store contract test for IndexedDB parity. Native Android
-`profileLibraryKeepsExactCopiesAndPresetOwnership` and
-`exportPresetsPersistAndRestoreEveryDeliveryChoice` cover real CMM-validated
-profiles and preset persistence. GTK's
+`binary-transfer-fixture.capy.icc` beside the package.
+GTK's
 `native_export_presets_save_update_remove_reset_and_remember_after_delivery`
 checks the same delivery flow through its native controls; run it through
 `tools/performance/workspace-motion.sh gtk --native-test=<name>`.

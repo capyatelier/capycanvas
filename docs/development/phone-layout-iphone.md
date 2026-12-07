@@ -1,6 +1,6 @@
 # iPhone phone layout
 
-[Developer guide](README.md) · [Phone layout](phone-layout.md) · [Apple development](apple.md) · [Apple porting guide](../APPLE_PORTING_GUIDE.md)
+[Developer guide](README.md) · [Phone layout](phone-layout.md) · [Apple development](apple.md)
 
 This plan covers the iPhone part of [phone layout](phone-layout.md) milestone 4:
 the Apple client presents the shared phone layout on iPhone, and in narrow iPad

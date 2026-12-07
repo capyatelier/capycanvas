@@ -570,6 +570,8 @@ the same scripts developers run and the Rust version pinned in the workflow:
 
 The Apple jobs run on GitHub's `xcode-27` image: from April 2027, App Store
 Connect accepts only iOS and iPadOS builds made with the iOS 27 SDK or later.
+They still build the SwiftUI app in `apps/layer-apple`; the ctk Apple app in
+`apps/layer-apple-gpu` is not released yet.
 
 Manual dispatch always validates and builds unsigned packages for every platform.
 Only a version-tag push enables signing and publishing. CI checks that the tag

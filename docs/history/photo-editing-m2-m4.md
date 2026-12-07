@@ -9,7 +9,7 @@ This plan turns milestones M2, M3 and M4 of the [research record's sequencing](p
 - the decisions the research left open;
 - the steps, their tests and each milestone's exit test.
 
-Hosts in scope are GTK, Web and Android. Apple and Windows follow later through the [Apple](../APPLE_PORTING_GUIDE.md) and [Windows](../WINDOWS_PORTING_GUIDE.md) porting guides; the [photo editing roadmap](../development/photo-editing-roadmap.md#apple-and-windows-follow-up) lists what each step leaves for them.
+Hosts in scope are GTK, Web and Android. Apple and Windows follow later through the Apple and Windows porting guides, since removed; the [photo editing roadmap](../development/photo-editing-roadmap.md#apple-and-windows-follow-up) lists what each step leaves for them.
 
 Follow [AGENTS.md](../../AGENTS.md) and the [commit guide](../COMMIT_GUIDE.md) throughout:
 - Keep rules, validation and history in shared Rust.

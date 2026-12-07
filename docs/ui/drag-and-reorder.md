@@ -132,8 +132,7 @@ create tool bubbles.
 
 ## Scrolling, menus, and cancellation
 
-- Pen drags scroll lists like touch on every host (GTK's shared pen scroller,
-  Web `pen-scroll.js`, Android Compose); mouse drags never pan lists.
+- Pen drags scroll lists like touch; mouse drags never pan lists.
 - Panel scrollbars appear for mouse interaction. Pen and touch hide them and
   leave the panel edge available to grab handles. Switching devices preserves
   the scroll position and viewport size.
@@ -157,9 +156,8 @@ create tool bubbles.
   existing swipe transform, using native animation or compositor transitions.
   Release and close settle over 150 ms; disabled animations go directly to the
   target without leaving a displaced input surface.
-  Web matches its opacity and transform transitions; Compose reads the animated
-  shift in `graphicsLayer`; SwiftUI uses the offset's animation transaction.
-  GTK updates native opacity beside its existing swipe transform.
+  SwiftUI uses the offset's animation transaction; GTK updates native opacity
+  beside its existing swipe transform.
 - Group rows use the same right swipe to toggle Pass Through, whether the
   folder is expanded or collapsed. Returning to isolation makes the group Normal.
   Locked groups and groups needed by clipping or attached effects
@@ -285,27 +283,15 @@ steady motion separately from the intentional pickup delay and preserve retained
 controls and display-paced rendering.
 
 Layer swipe checks: `workspace-motion.sh gtk --native-test=native_layer_swipe_alpha_lock --tablet`
-and `--native-test=native_layer_swipe_mouse` (without `--tablet`), Web
-`test.mjs --layer-swipes` or `device.test.mjs --layer-swipes`, and Android
-`AndroidTitleBarTest#layerSwipeAlphaLock`. The Android motion measurement is
-`AndroidTitleBarTest#layerSwipeFrameTiming` with `-e layerSwipeBenchmark true`
-and `-e photo <device-path>` pointing to the mid-tier photo; it writes
-`layer-swipe-1.json` through `layer-swipe-3.json` in the test app's external files.
+and `--native-test=native_layer_swipe_mouse` (without `--tablet`).
 GTK's additional actions run `--native-test=native_sketch_layer_swipe_actions`
 and `--native-test=native_sketch_layer_swipe_actions_pen --tablet`, in both themes.
 `--native-test=native_sketch_layer_swipe_motion` records three sustained native
 touch gestures per theme, counting presentations while the row moves.
-The combined drawer runs GTK `--native-test=native_layer_drawer_any_toolbar`, Web
-`--layer-properties-drawer`, and Android
-`AndroidTitleBarTest#layerPropertiesDrawerUsesNativeSizingAndActions` in both themes.
-Android `#layerSwipeFrameTiming` uses `-e layerPropertiesBenchmark true` for drawer transitions;
-the existing swipe benchmark accepts `-e layerSwipeDirection left` for the action strip.
-Android `#layerInputOwnership` and `#layerScrollbarsFollowNativePointer`, Web `--layer-hold`, Apple
-`tests/layer-row-input.swift` and Windows `exercise-layer-pickup.ps1` cover
+The combined drawer runs GTK `--native-test=native_layer_drawer_any_toolbar` in both themes.
+Apple `tests/layer-row-input.swift` covers
 mouse body pickup, direct-contact handle pickup, stationary body menus,
 displaced handles, cancellation and Undo in both themes.
-Web `--layer-swipes` also closes and reopens a collapsed panel during a swipe
-return and checks that its resting rows can be picked up again.
 GTK `--native-test=native_layer_relationship_review` covers group-mode
 swipes, clipped owners, effect thumbnail drops, normalized gap feedback and
 relationship geometry in both themes at narrow and wide panel widths.

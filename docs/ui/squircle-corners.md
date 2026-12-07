@@ -43,9 +43,8 @@ divider lines grow across their allocated slot with the shared end insets.
   the outline rather than growing from zero. Its outer extent follows the
   same 38px-to-32px transition. The 1px base edge remains visible. Hosts respect
   the system's reduced-motion or animation-duration setting. Timing belongs
-  to GTK/CSS transitions, Compose, SwiftUI and Windows Storyboards. Android,
-  Apple and Windows retain the squircle contours during the transition;
-  Android isolates the changing outline in its own graphics layer so animation
+  to the ctk motion tokens, GTK/CSS transitions and SwiftUI. Apple
+  retains the squircle contours during the transition; animation
   frames do not rerecord the unchanged thumbnail and surrounding drawing.
   Windows animates only compositor-supported visual scale and opacity.
 - Checkboxes, slider thumbs and other small details
@@ -166,10 +165,6 @@ receiving panels, bridges, glass and shadow. Native controls retain their clips,
 and the tab bar retains its own rounded upper outline over the joined backing.
 See [stacked columns](stacked-columns.md).
 
-Android uses `SquircleShape`, a Compose `CornerBasedShape`, through
-`TileShape`, `SurfaceShape` and `ControlShape`; custom paths share
-`squircleCorner`. Compose pointer input already uses whole bounds.
-
 macOS and iPadOS use `SquircleShape`, an `InsettableShape` with `.tile`,
 `.surface` and `.control` tokens and per-corner radii; tab, expanded-panel and
 drawer-bridge paths share `Path.squircle`. SwiftUI's continuous rounded
@@ -206,13 +201,7 @@ same corners as `DrawerPlacement::source_corners`.
   path), plus `--drawer-style` and `--drag-pickup`.
   Window-free `squircle::tests` covers wrapper parameters, both mask/transition
   children, changing corner radii, scale changes and retained converted nodes.
-- Web: `apps/layer-web/test.mjs` with `--drawer-style`, `--toolbar-components`,
-  `--compact-workspaces`, `--tab-styles` and `--title-bar-state`.
 - Apple: `bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/squircle-geometry.swift`
   checks the corner formula, clamping and source-corner flattening; the
   `testToolbarComponents`, `testColumnStacks`, `testTitleBarToolDrawers` and
   `testColorPicker` journeys attach captures.
-- Android: `AndroidInteractionTest` `drawerButtonsAndBridgesKeepTheirColors`,
-  `drawerTabsKeepActiveColorsAndPadding`,
-  `collapsedIconsKeepTheirSourceWhenDrawerTabsAreVisible` and
-  `toolbarComponentsAcrossDevicesAndLayouts`, plus `AndroidTitleBarTest`.

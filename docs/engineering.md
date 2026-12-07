@@ -170,9 +170,10 @@ boundaries. [Editable projects](internals/documents.md#editable-projects) and th
 
 We wanted the same brush to behave the same way on every platform, without
 reimplementing it for each one. The editor's tools, document rules, undo history
-and UI behavior live in shared Rust. A client supplies native controls, input
-capture, window management and file access. In the browser, the core compiles to
-WebAssembly.
+and UI behavior live in shared Rust, and so do the controls: one GPU UI toolkit
+draws the interface on every platform. A platform shell supplies input capture,
+window management and file access. In the browser, the core and the interface
+compile to WebAssembly.
 
 ```mermaid
 flowchart TD
@@ -182,24 +183,26 @@ flowchart TD
     R --> G[Vulkan / Metal / Direct3D 12 / WebGPU]
     G --> V[Platform surface]
     S --> U[Changed UI state]
-    U --> W[Native widgets or browser controls]
+    U --> W[GPU UI components]
 ```
 
-`wgpu` provides the common GPU interface. Each native client keeps its own UI
-toolkit:
+`wgpu` provides the common GPU interface, and each platform has one shell
+around the toolkit:
 
-| Client | Controls | Canvas |
+| Client | Shell | Canvas |
 | --- | --- | --- |
-| Linux | GTK4 and libadwaita | Vulkan, presented in a Wayland subsurface |
-| Windows | GPU UI (`ctk-win32`) | Direct3D 12 through a DXGI swap chain |
-| Android | Jetpack Compose | Vulkan |
-| macOS | AppKit | Metal through CAMetalLayer |
-| iPadOS | UIKit | Metal through CAMetalLayer |
-| Web | DOM | WebGPU |
+| Linux | `ctk-wayland` | Vulkan on Wayland |
+| Windows | `ctk-win32` | Direct3D 12 through a DXGI swap chain |
+| Android | `ctk-android` | Vulkan |
+| macOS and iPadOS | `ctk-apple` | Metal through CAMetalLayer |
+| Web | `ctk-web` | WebGPU |
 
-Native input and controls must keep running while rendering is busy. Native
-hosts use ordered queues and render workers, and file encoding or image decoding
-runs off the input path. The web client schedules interactive rendering through
+The released Apple apps keep a SwiftUI interface until their release switches to
+`ctk-apple`.
+
+Input and the interface must keep running while rendering is busy. Native
+shells use ordered queues and render threads, and file encoding or image
+decoding runs off the input path. The web client schedules interactive rendering through
 browser animation callbacks. It shares the engine, but its event-loop scheduling
 is different.
 
@@ -209,13 +212,15 @@ doesn't remove those platform differences. Nor does it prove identical latency.
 We measure that on the device.
 
 The shared UI session applies commands and reports which parts of the interface
-changed. Those notifications let hosts update existing controls while preserving
-active edits. Workspace changes have separate undo history from artwork. Native
-focus, accessibility and widget lifetimes stay with the host.
+changed. Those notifications let the toolkit update existing components while
+preserving active edits. Workspace changes have separate undo history from
+artwork. Focus and the accessibility tree belong to the toolkit; the shell hands
+them to the operating system.
 
 The [architecture guide](architecture.md) follows an input event through the
-main types. [Platform integration](platforms/README.md) covers host differences
-and the [workspace guide](ui/README.md) explains shared UI behavior.
+main types. [Platform integration](platforms/README.md) covers shell differences,
+the [GPU UI toolkit](ui/toolkit.md) lists its crates and the
+[workspace guide](ui/README.md) explains shared UI behavior.
 
 ## Extending the engine
 
@@ -226,9 +231,8 @@ the weights and apply the blur. This kind of effect can be added without writing
 a Rust kernel or registering a new built-in filter ID.
 
 The loader validates a candidate package and its GPU resources before replacing
-the published catalog. GTK and Windows can load custom packages through
-`CAPY_FILTERS_DIR`; Apple uses bundle resources. Web and Android use the embedded
-catalog. There isn't an in-app shader editor, and adding a new brush engine is
+the published catalog. The GTK reference app loads custom packages through
+`CAPY_FILTERS_DIR`; every other client uses the embedded catalog. There isn't an in-app shader editor, and adding a new brush engine is
 source work in `layer-engine` and `layer-render-wgpu`.
 
 Some filters need specialized controls and parameter preparation. Curves and
@@ -244,7 +248,7 @@ The [package map](../README.md#package-layout) links to the source entry points.
 ## Measuring the result
 
 Fast shader execution alone doesn't tell us what drawing feels like. Input can
-wait in a queue, a native control can block, or completed canvas updates can
+wait in a queue, a UI update can block, or completed canvas updates can
 arrive unevenly. We measure moving frames, completion gaps and input response on
 reference hardware, alongside GPU cost.
 

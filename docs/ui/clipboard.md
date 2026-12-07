@@ -187,16 +187,6 @@ paste and Cut), `crates/layer-render-wgpu/src/snapshot/clip.rs` with
   a focused text field, copied file URIs and new-image tabs; run without
   `--tablet`, whose proxy does not forward clipboard requests) and
   `native_clipboard_copy_latency_24mp`.
-- Web: `node apps/layer-web/test.mjs --headless --clipboard` with pen, touch and mouse, including internal and external new-image tabs, selected-layer regions and focused masks. `color-controls-copy.test.mjs` checks denied or unavailable writes, late cancellation, stale ownership, mixed clipboard items and native paste events.
-- Android: `AndroidInteractionTest#clipboardCopyPasteAcrossDevices` (another app
-  reads the URI, mixed external items and external/internal new-image tabs with
-  immediate Copy; the foreground test receiver reads with automatic URI grants
-  under a separate application ID; run with `-e theme light` and `-e theme dark`),
-  `AndroidInteractionTest#clipboardSelectedGroupAndFocusedMask` (regional group
-  Copy/Cut/Paste and focused-mask clipboard round trips, including another app),
-  `AndroidColorPanelTest#clipboardKeyboardKeepsColorAndTextFocusAcrossWindows`
-  (both themes, color/text focus, native Dialog and windowless presentation), and
-  `AndroidRasterTest#clipboardCopyLatency24mp`.
 - macOS and iPadOS: `EditorLaunchTests/testPixelClipboard` and
   `testPixelClipboardDark` check merged pixels, editable layer Copy/Cut/Paste,
   exact Undo/Redo, Paste as New Image and preservation of the source drawing.

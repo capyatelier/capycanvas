@@ -2,18 +2,19 @@
 
 [Technical documentation](../README.md) · [Architecture](../architecture.md)
 
-The UI is shared at the level of behavior and layout, rather than as a collection
-of rendered widgets. Rust describes the editor state and the controls it needs;
-each frontend presents them using its native toolkit or the browser DOM.
+One Rust GPU UI toolkit, [`ctk`](toolkit.md), draws the interface on every client.
+`layer-ui` describes the editor state, commands and layout; `layer-ui-kit` and
+`layer-ui-app` turn them into components and screens. Platform shells supply the
+window, input and system services.
 
-This lets tool commands, numeric rules and workspace configuration stay consistent
-while file dialogs, focus and accessibility follow the platform.
+This keeps tool commands, numeric rules, workspace configuration, focus order and
+accessibility the same on every client.
 
 ## Rules for UI changes
 
-- Build and validate a UI change on GTK first, then get the user's approval
-  before porting it. Web follows GTK, and the native ports follow Web; see the
-  [platform guide](../platforms/README.md).
+- Write a UI change once, in the ctk crates ([toolkit](toolkit.md)), and check it
+  on each affected client. GTK is only the parity reference until the
+  [audits](toolkit.md#parity-audits) pass.
 - Follow the layouts and conventions artists already know, and ship no inert
   buttons or placeholder menu items; see the
   [design criteria](default-workspaces.md#design-criteria).
@@ -24,11 +25,13 @@ while file dialogs, focus and accessibility follow the platform.
 - Check every change in both the light and the dark theme.
 - Write UI text by the [UI text rules](../development/writing.md#ui-text).
 - Draggable controls follow the [drag and reorder convention](drag-and-reorder.md).
-- Hosts never reproduce shared logic. Menu copy, command availability, numeric
+- Shells never reproduce shared logic. Menu copy, command availability, numeric
   formatting and layout decisions belong to Rust; see [shared UI](shared-ui.md).
 
 ## Guides
 
+- [GPU UI toolkit](toolkit.md): the `ctk` crates, Capy's components and screens,
+  the layering guards and the parity audits.
 - [Localization](localization.md): shared Fluent catalogs, message identities and
   translation checks.
 - [Shared UI](shared-ui.md): the Rust/host boundary, docking, window chrome,

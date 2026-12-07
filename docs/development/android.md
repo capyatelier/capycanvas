@@ -152,8 +152,10 @@ most magnified transform pose.
 
 ## Benchmarks
 
-These benchmarks instrument the Jetpack app. Run them from a `release/1.1`
-checkout, or through `tools/performance/bench_builds.py` for released tags.
+These benchmarks instrument the Jetpack app, which `main` no longer builds: it
+has no `:app` module, benchmark build type or instrumentation. Run them from a
+`release/1.1` checkout, or through `tools/performance/bench_builds.py` for
+released tags.
 
 The `benchmark` build type inherits `release`, is not debuggable, uses the
 development application ID and is signed with the debug key. `-PcapyBenchmark`

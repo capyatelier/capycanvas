@@ -347,7 +347,6 @@ For Chrome, serve the 9504×6336 photo at `/pkg/proof-photo61mp.jpg` (or set
 
 ```sh
 adb forward tcp:9228 localabstract:chrome_devtools_remote
-node apps/layer-web/device.test.mjs --proof-performance
 ```
 
 The harness opens the photo, requests fullscreen, uses ordinary app frame

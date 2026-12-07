@@ -253,14 +253,7 @@ for the sole live, unclaimed navigation contact. Touch release/cancellation
 always retires navigation state, including during tool or workspace transitions.
 Consumed contacts are identified by pointer kind and ID together; a touch must
 not capture a mouse or pen that has the same numeric ID.
-Android retains native contact identities until release: Compose may synthesize
-an empty cancellation event, which ends those contacts without inventing a pen.
 Focus loss and surface teardown also cancel captured native contacts.
-Windows cancels every contact its core has seen begin on blur, renderer suspension
-and surface replacement. The lift or cancellation of such a contact still reaches
-Rust while workspace input is blocked; a new press with a reused ID starts fresh.
-Its hold uses a native `GestureRecognizer` on the canvas input thread, and the
-lift offset is 10 mm at the monitor's raw DPI, clamped to 36–64 logical pixels.
 
 The loupe has a 2× interior, a tiny central cross, and a 14-logical-pixel split ring with the
 candidate on top and the original selected color below. Fine edge reflections
@@ -377,9 +370,7 @@ LAYER_NATIVE_EVENT_MS=8 tools/performance/workspace-motion.sh gtk --native-test=
 LAYER_NATIVE_EVENT_MS=60 tools/performance/workspace-motion.sh gtk --native-test=native_color_picker_input --tablet
 LAYER_NATIVE_EVENT_MS=8 LAYER_MOTION_VIEWPORT=4800x3000 LAYER_MOTION_SCALE=3 \
   tools/performance/workspace-motion.sh gtk --native-test=native_color_picker_preview_pacing
-tools/performance/workspace-motion.sh gtk --color-panel      # or web
-node apps/layer-web/test.mjs --color-picker                   # device.test.mjs --color-picker on a tablet
-tools/windows-vm/windows-vm.py fixtures compact-color:dark compact-color:light
+tools/performance/workspace-motion.sh gtk --color-panel
 ```
 
 - `native_color_swatch_overlap_input` checks circle borders, overlap ownership,
@@ -394,15 +385,7 @@ tools/windows-vm/windows-vm.py fixtures compact-color:dark compact-color:light
   not detect lag. Use `3200x2000` and scale `2` for the 2× check.
   `native_solid_colors_match_tagged_textures` compares native fills with managed
   textures.
-- Windows `compact-color:dark` and `compact-color:light` check composed overlap
-  and rim pixels, native mouse/pen/touch selection, mouse/pen hover, transparent
-  memory and retained keyboard focus. WARP results do not establish physical pen
-  or hardware timing.
-- Android `AndroidColorPanelTest#selectedSwatchOwnsOverlapAndKeepsItsRim` checks
-  both themes, overlap pixels and contacts, circular clipping and hover transfer.
-  Android also runs `AndroidColorPanelTest#glassPickerInputAndSettings`,
-  `#pickerWheelPreviewPerformance` and `#pickerRetiresRestingContactsAndPendingHolds`
-  with `-e systemInput true`. Apple runs the `picker` tests in
+- Apple runs the `picker` tests in
   `cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib` and the
   `testColorPicker` journey; `testPhotoScopes` covers the calibration menu.
 - Edit Color: `native_color_editor_rows_sheet_and_canvas_pick` (GTK, real
@@ -410,13 +393,7 @@ tools/windows-vm/windows-vm.py fixtures compact-color:dark compact-color:light
   languages, SDR and HDR, large text), `native_color_editor_visual_audit`
   (captures every format, shape, editing, error, sheet, narrow, German and SDR
   state, keeps the page one size across formats and shapes, and checks the
-  Current/New seam; run it also with `LAYER_MOTION_SCALE=1.25`), `test.mjs --color-editor` and
-  `--live-language-color` (Web), `node --test apps/layer-web/color-controls-copy.test.mjs`
-  and `color-button-lifecycle.test.mjs`, Android
-  `AndroidColorPanelTest#editColorRowsSheetAndCanvasPick`, and Windows
-  `exercise-color-editor.ps1 -Theme dark|light` (rows, paste and copy, formats,
-  typing and refusal, scrubbing, the sheet, memory, canvas picking and the Paper
-  thumbnail). Each runs in both themes.
+  Current/New seam; run it also with `LAYER_MOTION_SCALE=1.25`). Each runs in both themes.
 - Web pen timing uses `tools/performance/web-pen.mjs --os-input --picker`
   (`LAYER_PICKER_SAMPLE_SIZE=101` for the largest sample); see
   [measuring](../performance/measuring.md). Large-area averaging still costs

@@ -1,7 +1,6 @@
 # Apple edge reach handoff
 
-[Apple development](apple.md) · [Apple porting guide](../APPLE_PORTING_GUIDE.md) ·
-[Edge reach](../ui/panel-customization.md#edge-reach)
+[Apple development](apple.md) · [Edge reach](../ui/panel-customization.md#edge-reach)
 
 Validate edge reach on a physical iPad. AppKit and UIKit now forward contacts
 through the shared owner; Mac and Simulator resize/reset journeys cover both

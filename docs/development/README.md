@@ -29,10 +29,10 @@ Run commands from the repository root unless a guide says otherwise. Use Rust
 
 | Platform | Guide |
 | --- | --- |
-| Linux | [GTK4/libadwaita, Wayland and Vulkan](linux.md). The primary UI development client. |
-| Web | [WebAssembly, DOM and WebGPU](web.md), with [static/PWA packaging](web-packaging.md). |
-| Android | [Kotlin/Compose, Android SDK/NDK and Rust JNI](android.md). |
-| macOS and iPadOS | [Xcode, AppKit/UIKit, Swift and the Rust Metal bridge](apple.md). |
+| Linux | [The ctk app on Wayland and Vulkan](linux.md). The primary UI development client. |
+| Web | [WebAssembly and WebGPU](web.md), with [static/PWA packaging](web-packaging.md). |
+| Android | [Android SDK/NDK, a Kotlin activity and Rust](android.md). |
+| macOS and iPadOS | [Xcode, the ctk app and the SwiftUI app kept until the Apple release](apple.md). |
 | Windows | `cargo run --locked --profile dev-perf -p layer-windows-gpu` builds and runs the client. See [Windows setup](windows.md), or [a VM from Linux](windows-vm.md). |
 
 Painting requires a hardware GPU. Building code or running model tests does not
@@ -46,16 +46,16 @@ substitute for the platform build scripts.
 | Layer semantics, edit history or saved drawing data | [Documents and edits](../internals/documents.md), [session recovery](../internals/session-recovery.md), then `layer-core`. |
 | Stroke placement, pressure or brush dynamics | [Brushes](../internals/brushes.md), then `layer-engine`. |
 | Pixel operations, blend behaviour or GPU performance | [Rendering](../internals/rendering.md), then `layer-render-wgpu`. |
-| Tools, commands, docking or customization | [Workspace and UI](../ui/README.md), then `layer-ui` and the affected client. |
+| Tools, commands, docking or customization | [Workspace and UI](../ui/README.md), then `layer-ui`, `layer-ui-app` and `layer-ui-kit`. |
 | UI languages or message catalogs | [Localization](../ui/localization.md), then `layer-ui`. |
 | Preferences or shortcut rules | [Settings](../ui/settings.md), then the shared definitions. |
-| Native widgets, input collection, surfaces or file pickers | [Platform integration](../platforms/README.md), then the client under `apps/`. |
+| A control, its states or its motion | The [GPU UI toolkit](../ui/toolkit.md), then `ctk` and `layer-ui-kit`. |
+| Input collection, surfaces, file pickers or other operating-system services | [Platform integration](../platforms/README.md), then the `ctk-*` shell. |
 | A runtime filter | The [JSON/WGSL contract](../reference/runtime-filters.md) and the [Tent Blur example](../../examples/filters/tent-blur). |
-| Porting a feature to Apple or Windows | The [Apple](../APPLE_PORTING_GUIDE.md) and [Windows](../WINDOWS_PORTING_GUIDE.md) porting guides. |
 
-New UI is built on GTK first, then Web, then the native clients; the
-[platform guide](../platforms/README.md#development-workflow) explains the order
-and how parity is checked.
+New UI is written once, in the ctk crates, and appears on every client. GTK
+(`apps/layer-linux`) stays only as the parity reference for the
+[audits](../ui/toolkit.md#parity-audits) and is deleted once they pass.
 
 ## Work in progress
 
@@ -66,8 +66,7 @@ and how parity is checked.
   filter gaps, artist controls, researched GPU approaches, package extensions and
   coordination with the object-layer design.
 - [Paper](paper.md) defines the Paper layer, the drawing resolution model, how
-  brushes read paper, the paper library and saved data. It is built on GTK and
-  awaits review before the other hosts.
+  brushes read paper, the paper library and saved data.
 - [Texture programs](texture-programs.md) defines the WGSL language for paper
   surfaces, its bake and the programs behind the built-in papers.
 - [Saved-state rules](../ui/settings.md#saving-and-loading),
@@ -82,12 +81,6 @@ and how parity is checked.
   to the view instead of the document: one process-wide memory budget with a
   Memory limit setting, a disk-backed session store, edit-ready residency, a
   per-frame work arbiter and composition pivoted on the edit target.
-- [Shared GPU UI framework plan](ui-framework-plan.md) replaces every native
-  client UI with one retained Rust GPU UI, starting with Linux, so every motion
-  can hold its tier's rate on every host.
-- [Linux GPU UI migration plan](ui-linux-migration-plan.md) replaces GTK in
-  stages, proving every hard interaction beats GTK before the rest of the UI
-  moves.
 - [Photo editing roadmap](photo-editing-roadmap.md) collects deferred inspection,
   presets, export, masking, retouching and host qualification work. Current
   measurements and remaining targets belong in the

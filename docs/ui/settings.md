@@ -454,9 +454,6 @@ export presets) drops only the entries it cannot read:
 - Artwork is never replaced automatically. A recovery copy this build cannot
   open is still offered, with Discard.
 
-`node apps/layer-web/test.mjs --headless --stale-storage` writes stale data into
-every web store, reloads, and requires a clean start and a working Export dialog.
-
 Only shortcut overrides are stored, so an unmodified default can evolve with the
 app. New settings define their default and validation in Rust before a host adds
 a control.

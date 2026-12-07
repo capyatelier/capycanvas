@@ -133,27 +133,12 @@ See [photographic-size performance](../internals/tonal-performance.md) for memor
   the injected Wayland pen fixture; numeric editing uses the unproxied journey.
 - `native_tonal_selection_pen_input --tablet` checks injected Wayland pen sampling
   in Quick Mask; this is not a physical-device test.
-- `apps/layer-web/device.test.mjs --tonal-selection` runs against an isolated
-  browser origin through `LAYER_DEVICE_CDP` and `LAYER_WEB_URL`. It checks both
-  presentations, mouse/touch/pen endpoints, compact numeric edits, cancellation,
-  Quick Mask pixels, saved masks, sampling and the HDR preset. The desktop Web
-  harness accepts the same flag.
-- Android `AndroidInteractionTest#tonalRangePanelsAndToolbarAcrossDevices`
-  checks compact panel/toolbar geometry, both endpoints with mouse, finger and
-  stylus, keyboard/numeric edits, cancellation, Quick Mask pixels and saved masks.
-  Pass `-e systemInput true` to replay through Android's OS input dispatcher.
-  `AndroidRasterTest#tonalHdrCoverageAndSamplingOnDevice` checks actual Vulkan
-  mask coverage above reference white and sampling through the overlay.
-  Build/install with a separate `capyApplicationId` to isolate device tests.
 - Apple: `cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib tonal
   -- --test-threads=1` runs both Apple policies through the C ABI and Metal: presets,
   one-step refinement history, clamped Custom ranges, stale toolbar contexts and
   artwork sampling inside Quick Mask. `EditorLaunchTests/testTonalSelection` on
   macOS and iPad covers the tone bar, a range handle drag, typed endpoints, the
   compact drawer form and removal when leaving the tool.
-- Windows: `exercise-selection.ps1` drags the compact panel range and the Tool
-  Options range with the synthetic pointer driver and checks the shared
-  endpoints; physical pen acceptance remains open.
 
 Host tests replay input events on the device; they do not verify physical pen
 pressure or the feel of moving the attached pen by hand.

@@ -91,18 +91,7 @@ typing. `COMMAND_SEARCH` changes leave workspace model/content revisions alone.
 GTK updates an in-window native card for these changes. The card and its glass
 share the retained workspace chrome node. Closing keeps native input ownership
 until the closing node paints and outside contacts end; Tab stays within the
-card, and native text input owns composition keys. Web uses a search-only Wasm publication
-and retains workspace DOM controls. Its native modal dialog supports IME,
-combobox/listbox accessibility, reduced motion and visual-viewport sizing.
-Outside-dismissal contacts must not reach the canvas. Closing restores the
-origin focus, falling back to the canvas if the original element cannot take focus.
-
-Android uses a Compose dialog with native text/IME, 48dp targets and the same
-palette, typography, spacing and immersive-window policy as the editor. The
-native window stays fixed while Compose sizes the visible card, avoiding a
-WindowManager resize when the result count changes. IME insets constrain the
-scrolling results while the entry and selected-result explanation stay visible.
-The entrance uses the native animation duration scale.
+card, and native text input owns composition keys. Outside-dismissal contacts must not reach the canvas.
 
 macOS and iPadOS present a SwiftUI card above the editor with the shared
 width, inset, gap, radius and row height; iPadOS rows are at least 48pt. It
@@ -164,12 +153,10 @@ bash tools/performance/workspace-motion.sh gtk --native-test=native_command_bar_
 bash tools/performance/workspace-motion.sh gtk --native-test=native_command_bar_capture --native-storage
 LAYER_NATIVE_CAPTURE_DIR=/tmp/command-bar-glass \
   bash tools/performance/workspace-motion.sh gtk --native-test=native_command_bar_glass --native-storage
-LAYER_TEST_ARTIFACTS=/tmp/command-search bash tools/performance/workspace-motion.sh web --command-bar
 ```
 
 `native_command_bar_glass` paints sharp stripes behind the bar at Medium and
 Off in both themes: inside the bar they must be blurred and
 tinted, Off must be opaque, and where a shrinking or closed bar used to be they
-must be sharp again. Android runs `art.capycanvas.AndroidCommandSearchTest`
-(see [Android development](../development/android.md)); macOS and iPad run
+must be sharp again. macOS and iPad run
 `EditorLaunchTests/testCommandSearch`.

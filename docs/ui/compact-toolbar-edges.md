@@ -55,8 +55,5 @@ GTK native tests through `tools/performance/workspace-motion.sh gtk --native-tes
 `native_compact_toolbar_edges_input` (mouse and touch docking, previews,
 stacking and one-step undo), `native_compact_toolbar_edges_pen_input --tablet`,
 and `native_compact_toolbar_presentation_input` (Sketch's Medium toolbar
-shrinking to one Small column at 960×600 and returning). The Web
-`--toolbar-components` journey and Android
-`AndroidInteractionTest#toolbarComponentsAcrossDevicesAndLayouts` drag real
-handles into every edge target with mouse, touch and pen; see
+shrinking to one Small column at 960×600 and returning); see
 [toolbar checks](toolbar-components.md#checks).

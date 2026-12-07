@@ -28,8 +28,9 @@ packages automatically on Fedora, Ubuntu/Debian and Arch.
 tools/windows-vm/windows-vm.py setup     # packages, KVM access, ISO download
 tools/windows-vm/windows-vm.py create    # unattended Windows and toolchain install
 tools/windows-vm/windows-vm.py check     # sync, build and run GPU-free tests
-tools/windows-vm/windows-vm.py fixtures --warp  # sync, build and run the UI fixtures on WARP
 ```
+
+`fixtures` needs a hardware GPU; see [shared GPU sessions](#shared-gpu-sessions).
 
 `setup` downloads the evaluation ISO into your downloads folder unless it is
 already there; `--iso` uses an existing file. `create` installs Windows, OpenSSH,
@@ -43,9 +44,8 @@ Every other command acts on one VM made from the base image. `--vm NAME` or
 worktree has its own VM and its own `C:\capycanvas`. The first `start` creates the
 VM as a copy-on-write disk over the base image and prepares it with
 [`prepare.ps1`](../../tools/windows-vm/prepare.ps1): PowerShell 7 if the base lacks
-it, Japanese Basic input (the `ime` fixture adds the Microsoft Japanese IME only
-while it runs), a 2560 × 1600 display at 150 % scale, the dark theme the
-fixtures were written against, and one restart. This takes a few
+it, Japanese Basic input, a 2560 × 1600 display at 150 % scale, the dark theme
+the fixtures were written against, and one restart. This takes a few
 minutes; later starts take under a minute. Several VMs can run at once, each with
 its own disk, TPM, SSH port and desktop session.
 Startup keeps local test passwords from expiring and repairs an expired autologon
@@ -120,12 +120,12 @@ Then `fixtures` needs no reservation, from any worktree and any number of agents
 at once:
 
 ```sh
-tools/windows-vm/windows-vm.py fixtures smoke navigator
-tools/windows-vm/windows-vm.py fixtures --workers 4 layers
+tools/windows-vm/windows-vm.py fixtures ctk-smoke ctk-saved-data
+tools/windows-vm/windows-vm.py fixtures --workers 4 ctk-smoke
 tools/windows-vm/windows-vm.py sessions
 ```
 
-The worktree's own VM builds the hardware app and any control fixtures. The VMs
+The worktree's own VM builds the hardware app. The VMs
 `shared-gpu-1` and `shared-gpu-2` then run the fixtures, one Remote Desktop session
 per fixture at a time. Each VM runs Windows Server 2025 and holds one whole pool
 card and eight CPU slots (32 vCPU / 64 GiB), so both leave eight WARP runners in a
@@ -164,19 +164,18 @@ both VMs, then run `destroy --server` and `create --server`.
 
 ## CPU runner pool
 
-Use pooled CPU runners for WARP fixture lists with more than a few selectors:
+Pooled CPU runners run the WARP part of a fixture list. Every GPU UI fixture is
+marked for a hardware GPU, so `fixtures --warp` and `fixtures --runners N` send
+`ctk-smoke` and `ctk-saved-data` to one GPU VM and no current fixture runs on a
+runner.
 
 ```sh
 tools/windows-vm/windows-vm.py runners
-tools/windows-vm/windows-vm.py fixtures --runners 3 button-feedback:default navigator:default popup:default
-tools/windows-vm/windows-vm.py fixtures --runners 6 --no-build layers palettes proof header selection editor
 ```
 
-The primary VM builds each required software or hardware app once, with only the
-Feedback, Popup or LayerDrop controls needed by that mode's planned selectors. The helper ships their runtime files, assets and build record to owned
-`<primary>-r1` … runner VMs, validates every recorded hash, and runs fixtures in parallel.
-Idle VMs claim remaining selectors once, longest recorded duration first. Bare
-names and `:default` keep the same selection rules as ordinary `fixtures`.
+The primary VM builds each required app once and ships its runtime files, assets
+and build record to owned `<primary>-r1` … runner VMs, which validate every
+recorded hash.
 
 `cpu-pool.json` in the VM state directory sets `vcpu_budget`,
 `memory_budget_gib`, `runner_cpus`, `runner_memory_gib` and `per_owner_limit`.
@@ -214,9 +213,8 @@ memory of VMs being started plus 40 GiB. The card and both slots are always
 released, even with `--keep-runners`.
 If no card is free, the run stops before any fixture starts; check `gpus`.
 
-CPU runners use WARP and cannot claim GPUs. They check UI structure, shared state
-and injected input; hardware rendering and performance still need the checks
-below.
+CPU runners use WARP and cannot claim GPUs; hardware rendering and performance
+need the checks below.
 
 ## Hardware GPU pool
 
@@ -233,7 +231,7 @@ tools/windows-vm/windows-vm.py --vm renderer-review start --gpu
 tools/windows-vm/windows-vm.py --vm renderer-review sync
 tools/windows-vm/windows-vm.py --vm renderer-review ssh 'Get-PnpDevice -Class Display'
 tools/windows-vm/windows-vm.py --vm renderer-review gpu-check
-tools/windows-vm/windows-vm.py --vm renderer-review fixtures --hardware-gpu canvas-editing documents:default layers:default
+tools/windows-vm/windows-vm.py --vm renderer-review fixtures --hardware-gpu ctk-smoke
 tools/windows-vm/windows-vm.py --vm renderer-review stop
 ```
 

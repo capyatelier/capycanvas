@@ -1,0 +1,74 @@
+# GPU UI toolkit
+
+[Workspace and UI](README.md) · [Architecture](../architecture.md)
+
+Every client draws its interface with one Rust toolkit, `ctk`, on the shared
+`wgpu` device. A platform shell supplies a window, input, surfaces and
+operating-system services and creates no widgets
+([platform integration](../platforms/README.md)). The toolkit crates know
+nothing about Capy Canvas; Capy's components and screens are separate crates on
+top of them.
+
+## Crates
+
+| Layer | Crate | Responsibility |
+| --- | --- | --- |
+| Toolkit | `ctk` | Components, layout, hit testing, focus, the accessibility tree, animation, overlays, text editing, pointer and gesture dispatch. Forbids `unsafe`. |
+| | `ctk-scene` | Windowless scene model: geometry, properties, damage and cursors. |
+| | `ctk-render` | The `wgpu` renderer for scenes: compositor, layer cache, text, icons and path masks. |
+| | `ctk-runtime` | The traits a shell implements, the input router, lifecycle, frame pacing, IME and platform services. |
+| | `ctk-loop` | The frame loop, stepped clock and worker. |
+| | `ctk-headless` | A windowless platform for tests and the driver. |
+| Shells | `ctk-wayland`, `ctk-win32`, `ctk-android`, `ctk-apple`, `ctk-web` | One per operating system. |
+| Capy | `layer-ui-kit` | Capy's components, theme, icons and metrics. |
+| | `layer-ui-app` | Capy's declarations: workspace, header, panels, dialogs, bubbles, phone layout and accessibility. |
+| | `layer-ui-owner` | The owner loop that holds `UiSession` and the canvas renderer, and the Capy application that joins it to the toolkit. |
+| | `layer-ui` | Shared policy: sessions, commands, state, settings and UI text. |
+| | `layer-ui-driver` | Headless journeys, golden captures and UI benchmarks. |
+
+`apps/layer-linux-gpu`, `layer-windows-gpu`, `layer-android` (with
+`layer-android-gpu`), `layer-apple-gpu` and `layer-web-gpu` start the Capy
+application on one shell each.
+
+## Where a change goes
+
+- **Behaviour, state, validation and text:** `layer-ui`, then a headless test.
+- **A control that other screens could use, its states and motion:** `ctk`, with
+  its theme tokens in `layer-ui-kit`.
+- **What a screen contains and how it reacts:** `layer-ui-app`.
+- **Pointer, touch and pen routing and gesture claims:** `ctk` and
+  `ctk-runtime`, never a per-screen branch on the device or phase.
+- **Windows, surfaces, native input, clipboard, drag and drop, pickers,
+  accessibility transport:** the shell.
+
+Fix a defect in the layer that allows it, so the same mistake cannot be written
+again: change the API instead of patching a caller.
+
+## Guards
+
+Window-free tests keep the layers apart. Run them with the crate you changed.
+
+| Test | Checks |
+| --- | --- |
+| `cargo test --locked -p ctk --test pattern_guards` | Only the resolver writes cursors, interaction state is derived instead of stored, phase and device branches live in ctk claims, and screens declare no thresholds, deadlines, tweens or double-click timing. Each rule lists its allowed sites. |
+| `cargo test --locked -p layer-ui-app --lib l0_workspace_crates_keep_ctk_shells_and_shared_policy_apart` | Shells never name the app, and timer, node-ID and reported-state sites stay within their allowance tables. |
+| `cargo test --locked -p layer-ui-kit --lib ui_boundary` and `cargo test --locked -p layer-ui-app --lib layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds` | Components take colours, radii and metrics from tokens, and screens draw through components. |
+
+An allowance table only shrinks: delete an entry when its site is fixed, and
+don't add one to pass a guard.
+
+## Parity audits
+
+`apps/layer-linux` (GTK) remains in the tree only as the parity reference and is
+deleted once these audits pass. They read its sources, so each leaves with it.
+Counts they pin only shrink; lower the pin in the change that fixes a row.
+
+| Audit | Run | Covers |
+| --- | --- | --- |
+| Style rows | `cargo test --locked -p layer-ui-kit --lib style_parity` | Every GTK stylesheet rule, style class and painted colour against the ctk theme, in light and dark. |
+| Action inventory | `cargo test --locked -p layer-ui-app --lib every_gtk_interaction_handler_has_the_same_effect_in_the_ctk_app` | Every GTK interaction handler, replayed in the ctk app through `action_inventory.rows`. |
+| Structure | `cargo test --locked -p layer-ui-app --lib structure_audit` | Every GTK menu, dialog, preference, panel and toolbar item exists in ctk and acts the same. |
+| Claim table | `cargo test --locked -p layer-ui-app --lib every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives` | Which part claims a tap, drag, hold, double tap or secondary press from a mouse, pen or finger in each container region. |
+
+The [testing guide](../development/testing.md#ui-and-input) covers journeys and
+pixel comparisons.

@@ -227,22 +227,12 @@ bash tools/performance/workspace-motion.sh gtk --native-test=native_header_manag
 bash tools/performance/workspace-motion.sh gtk --native-test=native_header_spacing_visual --native-storage
 LAYER_MOTION_VIEWPORT=640x600 bash tools/performance/workspace-motion.sh gtk --native-test=native_header_overflow_input
 LAYER_MOTION_VIEWPORT=640x600 bash tools/performance/workspace-motion.sh gtk --native-test=native_header_overflow_opens_while_a_photo_import_prepares
-bash tools/performance/workspace-motion.sh web --tool-picker
 ```
 
-Web runs `tools/performance/workspace-motion.sh web` with `--title-bar`,
-`--title-bar-state`, `--title-bar-feedback`, `--title-bar-overflow`,
-`--menu-labels`, `--compact-workspaces` and `--header-controls`.
-The Zen geometry checks are GTK's `native_zen_behaviors`, Web's `--zen`,
-Android's `AndroidTitleBarTest#zenCapyKeepsNativeButtonAndGlyphBoundsAcrossWorkspaces`
-and Windows' `tools/windows-vm/windows-vm.py fixtures header:zen`. They compare
+The Zen geometry checks are GTK's `native_zen_behaviors`. They compare
 the button and icon rectangles through entry and exit in each starting workspace
 and header size, in both themes. Customized regions, absent or overflowed Capy,
-native-control clearance and right-to-left GTK/Web layouts have separate cases.
-Windows' `tools/windows-vm/windows-vm.py fixtures window` drags the window with the
-mouse from Settings and an inactive drawing tab, samples its position every
-millisecond, and fails on any backward swing or overshoot. Touch and pen drags on
-Settings must leave the window in place.
+native-control clearance and right-to-left GTK layouts have separate cases.
 
 Other cases in `apps/layer-linux/src/workspace_header_tests.rs` cover editor
 controls, keyboard editing, the 640×480 minimum window, spacing in both themes,

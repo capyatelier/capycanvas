@@ -1,7 +1,8 @@
 # Apple clients
 
-Start with the [Apple guide](../../docs/development/apple.md) and the
-[porting guide](../../docs/APPLE_PORTING_GUIDE.md).
+Start with the [Apple guide](../../docs/development/apple.md). This SwiftUI app is
+the released Apple client until the release switches to `apps/layer-apple-gpu`;
+new UI work goes to the [GPU UI toolkit](../../docs/ui/toolkit.md).
 
 - `CapyCanvas.xcodeproj` is generated: edit `scripts/project.py`, rerun it and
   commit the result.

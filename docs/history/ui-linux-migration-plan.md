@@ -1,6 +1,6 @@
 # Linux GPU UI migration plan
 
-[Developer guide](README.md)
+[Design history](README.md)
 
 Replace GTK4 and libadwaita in `apps/layer-linux` with `layer-ui-scene`, `layer-ui-gpu` and `layer-ui-widgets` from [Shared GPU UI framework plan](ui-framework-plan.md) plus a thin Wayland shell, proving Linux beats GTK at 120 Hz before porting to other OSes. Unmarked claims come from code or baselines; predictions and gate outcomes are `conditional` or `unverified`.
 

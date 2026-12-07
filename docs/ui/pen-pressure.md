@@ -122,12 +122,7 @@ Set `LAYER_NATIVE_CAPTURE_DIR` to capture the default panel and live pen marker
 from the compositor. Keep active-contact captures on this path: the toolkit
 snapshot helper replaces the canvas paintable while taking its screenshot.
 
-Web's `--pressure-calibration` journey checks both themes, mouse, touch and pen
-contacts, canvas painting, the live marker and saving across reload. Android's
-`AndroidHostTest#penPressureCalibrationUsesNativeCurveAndPersistsAppliedResponse`
-checks the same controls and native input paths on a reserved tablet. Apple's
+Apple's
 `testPressureCalibrationLight` and `testPressureCalibrationDark` cover native
 controls on macOS and iPadOS and canvas painting on macOS; they require Xcode and
-a supported GPU. Check physical Pencil input separately on an iPad. Windows uses
-`exercise-pressure.ps1 -Theme light|dark`; the VM
-can check control behavior, while physical GPU and pen performance need hardware.
+a supported GPU. Check physical Pencil input separately on an iPad.

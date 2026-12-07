@@ -3,9 +3,10 @@
 [Technical documentation](README.md)
 
 Capy Canvas separates what a drawing means from how it is displayed. Shared Rust
-code owns the document, tools and editor state. A platform client owns native
-controls and operating-system services. One GPU renderer implements painting and
-composition for every client.
+code owns the document, tools, editor state and the interface itself: one Rust
+GPU UI toolkit, `ctk`, draws the controls on every client. A platform shell owns
+the window, native input and operating-system services. One GPU renderer
+implements painting and composition for every client.
 
 This separation lets a new client reuse drawing behavior without recreating the
 brush engine, layer rules or preference validation. It also lets the shared code
@@ -68,8 +69,9 @@ properties such as size or opacity.
 
 `UiSession`, in `layer-ui`, coordinates the engine with application behavior. It
 owns the active tools, camera, workspace, command availability, preferences and
-file-operation state. A frontend sends typed actions and renders the resulting
-views. It keeps native widget objects, focus and accessibility outside the session.
+file-operation state. The UI sends typed actions and renders the resulting
+state. Component state, focus and the accessibility tree belong to the toolkit,
+outside the session.
 Settings restoration owns its full payload separately, keeping shared input
 actions small as preferences grow.
 
@@ -101,9 +103,17 @@ Undo and Redo without waiting for raster capture themselves.
 An accepted ready raster replacement updates any queued history restore for its
 target. Pending raster operations retain the earlier revision they need to replay.
 
-Apple and Windows use `NativeHost`, in `layer-host`, to share session and
-renderer integration. GTK and web integrate `UiSession` directly. On Linux, `layer-canvas-host` and `layer-linux-common` share the Wayland canvas render thread and platform services between GTK (`layer-linux`) and the GPU UI client (`layer-linux-gpu`), which layers Capy's workspace (`layer-ui-app`, `layer-ui-owner`) on the reusable `ctk-*` UI toolkit (`ctk-scene`, `ctk-render`, `ctk`, `ctk-runtime`, `ctk-wayland`, `ctk-headless`). The host layer
-is not another document model and does not own native surfaces or widgets.
+Every client runs `UiSession` and the canvas renderer on the owner loop in
+`layer-ui-owner`. The UI, built from `ctk` components in `layer-ui-kit` and
+`layer-ui-app`, and the compositor exchange messages with that loop; a shell
+(`ctk-wayland`, `ctk-win32`, `ctk-android`, `ctk-apple` or `ctk-web`) connects
+them to the operating system ([GPU UI toolkit](ui/toolkit.md), [platform
+integration](platforms/README.md)). `layer-canvas-host` runs the canvas render
+thread; `layer-host`, `layer-linux-common`, `layer-windows-common` and
+`layer-web-store` hold storage, photo decoding and the other platform services.
+`NativeHost`, in `layer-host`, serves only the SwiftUI app until the Apple
+release switches. None of these is another document model, and none owns
+widgets or native surfaces.
 The shared native GPU factory keeps renderers on the heap during construction
 and transfer to their owning sessions, leaving room on native thread stacks.
 Retained scene caches stay on the heap through frame encoding and capture too.
@@ -153,8 +163,8 @@ The CPU performs ordered, comparatively small operations: input interpretation,
 brush dynamics, document edits, layout, dependency tracking and command encoding.
 The GPU evaluates canvas pixels, including brush coverage, blending, masks,
 filters, selection masks, fills, gradients, transforms and composition; the CPU
-never processes canvas pixels. Native widgets are drawn by their own toolkit; the
-canvas renderer does not draw the application's controls.
+never processes canvas pixels. `ctk-render` draws the application's controls; the
+canvas renderer does not.
 
 `wgpu` provides access to Vulkan, Metal, D3D12 and browser WebGPU. The renderer
 requires a hardware GPU and has no CPU painting fallback. Imported image and
@@ -167,10 +177,10 @@ and the explicit export, thumbnail and color-sampling readbacks.
 ## Scheduling and responsiveness
 
 Each session has one ordered owner for engine and renderer mutations. Native
-hosts use queues and render workers to keep input collection and native UI work
-independent of GPU waits. The web host runs synchronously on the browser event
-loop, using animation callbacks to schedule updates; shared code does not require
-threads or shared memory.
+shells use queues and render threads to keep input collection and UI work
+independent of GPU waits. The web client runs on the browser event loop, using
+animation callbacks to schedule updates and worker lanes for byte jobs; shared
+code does not require threads or shared memory.
 
 Frame work is incremental. New samples produce new contacts, unchanged layer
 results can be reused, and camera movement can redraw the viewport without
@@ -234,8 +244,8 @@ Android and Apple keep the local decoder inside the app sandbox. App-owned store
 caches and bundled assets keep their local readers.
 Native workspace storage builds its bundled SQLite; it does not require system
 SQLite development packages. Apple builds link the SQLite that ships with macOS
-and iPadOS instead, so its file-system checks stay inside Apple's library. Toolkit dependencies belong to the Linux client,
-and GPU drivers and platform APIs remain host requirements.
+and iPadOS instead, so its file-system checks stay inside Apple's library. GPU drivers and platform
+APIs remain host requirements.
 
 Shared code defines file requests, save checkpoints and close decisions. The host
 opens pickers, reads or writes bytes and reports completion. Package decoding and
@@ -248,7 +258,7 @@ client implements the corresponding UI or provides the same storage guarantees.
 
 ## Where to read next
 
-- [Workspace and UI](ui/README.md) follows a command from a widget to shared state.
+- [Workspace and UI](ui/README.md) follows a command from a control to shared state; the [GPU UI toolkit](ui/toolkit.md) lists the crates.
 - [Brushes](internals/brushes.md) follows pen samples through stroke generation.
 - [Platform integration](platforms/README.md) describes the native boundaries.
 - The [package table](../README.md#package-layout) links to each crate's entry point.
