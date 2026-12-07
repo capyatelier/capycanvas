@@ -1,5 +1,5 @@
 use ctk_apple::{MenuBarItem, MenuBarSource, MenuKey, MenuRole};
-use layer_ui::{ApplicationMenu, ContextMenuItem, Localizer, MessageId, NativeKeyBinding, UiAction, UiLanguage, UiSnapshot};
+use layer_ui::{ApplicationMenu, CommandId, ContextMenuItem, Localizer, MessageId, NativeKeyBinding, UiAction, UiLanguage, UiSnapshot};
 use layer_ui_owner::{CapySharedState, OwnerMsg, OwnerSender};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -49,12 +49,17 @@ fn key_equivalent(binding: &NativeKeyBinding) -> Option<MenuKey> {
     })
 }
 
+fn system_key(action: Option<&UiAction>) -> Option<MenuKey> {
+    matches!(action, Some(UiAction::Invoke { command: CommandId::Fullscreen }))
+        .then(|| MenuKey { key: "f".into(), command: true, control: true, ..MenuKey::default() })
+}
+
 fn convert(sections: &[Vec<ContextMenuItem>], menu: usize, actions: &mut Vec<UiAction>) -> Vec<Vec<MenuBarItem>> {
     sections.iter().map(|section| section.iter().map(|item| MenuBarItem {
         label: item.label.clone(),
         enabled: item.enabled,
         checked: item.selected,
-        key: item.bindings.first().and_then(key_equivalent),
+        key: system_key(item.action.as_ref()).or_else(|| item.bindings.first().and_then(key_equivalent)),
         action: item.action.clone().map(|action| {
             actions.push(action);
             (menu as u64) << 32 | (actions.len() - 1) as u64
@@ -138,5 +143,24 @@ impl MenuBarSource for ApplicationMenuBar {
             let (reply, _) = mpsc::channel();
             self.owner.send(OwnerMsg::Dispatch(chosen, reply));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_screen_takes_the_macos_control_command_f_key_equivalent() {
+        let item = |command, key: &str| ContextMenuItem {
+            bindings: vec![NativeKeyBinding { chord: layer_ui::KeyChord { key: key.into(), command: false, shift: false, alt: false }, control: false }],
+            ..ContextMenuItem::command(String::new(), UiAction::Invoke { command })
+        };
+        let sections = convert(&[vec![item(CommandId::Fullscreen, "f11"), item(CommandId::ZenMode, "tab")]], 3, &mut Vec::new());
+        let keys: Vec<_> = sections[0].iter().map(|item| item.key.clone()).collect();
+        assert_eq!(keys, [
+            Some(MenuKey { key: "f".into(), command: true, control: true, ..MenuKey::default() }),
+            Some(MenuKey { key: "\t".into(), ..MenuKey::default() }),
+        ]);
     }
 }
