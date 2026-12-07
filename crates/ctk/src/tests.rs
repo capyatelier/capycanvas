@@ -2040,6 +2040,7 @@ fn a5_text_field_exposes_its_caret_selection_and_character_geometry() {
     let node = accesskit::NodeId(7);
     let run_id = crate::a11y::text_run_id(node);
     let bounds = Rect::new(10., 0., 200., 28.);
+    crate::style::text_measure::shared_resident_fonts().wait_until_ready();
     let mut field = crate::TextField::default();
     field.set_node(node);
     field.place(Some(bounds));
