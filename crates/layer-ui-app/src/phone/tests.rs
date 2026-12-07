@@ -754,3 +754,30 @@ fn inp_r6_a_short_back_flick_whose_moves_arrive_in_one_ui_tick_goes_back_by_its_
     swiped.extend(phone.deliver(out));
     assert_eq!(swiped, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "a fifth-of-a-page flick at five pages a second goes back");
 }
+
+#[test]
+fn inp_r6_the_phone_colour_drawer_sizes_its_wheel_by_the_shared_colour_fit() {
+    let cases = [
+        (Platform::Android, 2.625, [1080. / 2.625, 2280. / 2.625], 351.05),
+        (Platform::Android, 2., [360., 800.], 300.),
+        (Platform::Ios, 3., [390., 844.], 330.),
+    ];
+    for (platform, scale, viewport, ring) in cases {
+        let mut phone = Phone::on(platform, scale, viewport, ctk::WindowInsets::default());
+        let layout = phone.layout();
+        let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
+        let index = tiles.iter().position(|t| matches!(t.control, layer_ui::ToolbarControl::Color | layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Color }))
+            .expect("the phone toolbar has a colour tile");
+        let actions = phone.tap(center(layout.tools[index]));
+        phone.apply(actions);
+        phone.now += 1_000_000_000;
+        phone.host.build_scene(viewport, scale, Some(false), phone.now);
+        let tree = phone.host.latest_layout();
+        let stage = tree.hits.iter().find_map(|(rect, hit)| match tree.parts.panel(*hit) {
+            Some((layer_ui::Panel::Color, crate::panels::PanelPart::ColorWheelStage { wheel, .. })) => Some((*rect, wheel)),
+            _ => None,
+        });
+        let (rect, wheel) = stage.unwrap_or_else(|| panic!("{viewport:?}: the colour drawer presents its wheel"));
+        assert!((wheel.width - ring).abs() < 1.5, "{viewport:?} at {scale}x: ring {} dp in a {} dp stage, the shared fit gives {ring} dp", wheel.width, rect.width);
+    }
+}

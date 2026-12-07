@@ -117,7 +117,7 @@ pub struct DrawerFrameQuery {
     pub color: Option<DrawerColorMeasure>,
     pub menu: Option<DrawerMenuMeasurement>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 pub struct DrawerColorMeasure { pub fixed_height: f32, pub hdr: bool }
 #[derive(Deserialize)]
 pub struct DrawerMenuMeasurement { pub width: f32, pub height: f32, pub row_height: f32 }
@@ -673,8 +673,13 @@ impl ContentDrawer {
         self.place(layout, viewport, heights, None)
     }
 
-    pub fn placement_in(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2], heights: &[f32]) -> Option<DrawerPlacement> {
-        self.measure(input, viewport, None, input.phone_presentation(viewport))?.placement(heights)
+    pub fn placement_in(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2], heights: &[f32], color: Option<&DrawerColorMeasure>) -> Option<DrawerPlacement> {
+        let measure = self.measure(input, viewport, None, input.phone_presentation(viewport))?;
+        let mut heights = heights.to_vec();
+        if let (Some(color), Some(column)) = (color, self.columns.iter().position(|panels| panels.contains(&Panel::Color))) {
+            measure.fit_color(&mut heights, column, color.fixed_height, color.hdr);
+        }
+        measure.placement(&heights)
     }
 
     fn place(&self, layout: &DockLayout, viewport: [f32; 2], heights: &[f32], measured_tile: Option<Bounds>) -> Option<DrawerPlacement> {
