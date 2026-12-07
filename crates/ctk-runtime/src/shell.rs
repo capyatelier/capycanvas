@@ -319,11 +319,11 @@ impl InWindowShell {
         self.route(RouterInput::TouchFrame)
     }
 
-    pub fn mouse_move(&mut self, position: [f32; 2], scale: f32, modifiers: KeyModifiers, time_ns: u64) -> Vec<PopupSlot> {
+    pub fn mouse_move(&mut self, position: [f32; 2], scale: f32, modifiers: KeyModifiers, buttons: Option<crate::router::MouseButtons>, time_ns: u64) -> Vec<PopupSlot> {
         let mut closed = self.touch_frame();
         closed.extend(match self.popup_hover(position) {
             Some(hover) => hover,
-            None => self.route(RouterInput::PointerMove { position_logical: position, scale, modifiers, time: InputTimestamp::same(time_ns) }),
+            None => self.route(RouterInput::PointerMove { buttons, position_logical: position, scale, modifiers, time: InputTimestamp::same(time_ns) }),
         });
         closed
     }
@@ -346,7 +346,7 @@ impl InWindowShell {
             });
         }
         let press_grant = (pressed && button == MouseButton::Primary).then(|| self.grants.issue(MOUSE_CONTACT));
-        let mut closed = self.route(RouterInput::PointerMove { position_logical: position, scale, modifiers, time });
+        let mut closed = self.route(RouterInput::PointerMove { buttons: None, position_logical: position, scale, modifiers, time });
         if pressed && button == MouseButton::Secondary && self.router.pointer_surface().is_none() {
             let mut dismissed = Vec::new();
             let sink = self.link.sink();

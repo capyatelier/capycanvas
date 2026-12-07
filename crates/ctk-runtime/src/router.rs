@@ -126,6 +126,20 @@ enum CaptureTarget {
     PopupDismissal,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseButtons(pub u8);
+
+impl MouseButtons {
+    pub fn holds(self, button: MouseButton) -> bool {
+        self.0 & match button {
+            MouseButton::Primary => 0b1,
+            MouseButton::Secondary => 0b10,
+            MouseButton::Middle => 0b100,
+            MouseButton::Other => 0b11000,
+        } != 0
+    }
+}
+
 #[derive(Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum RouterInput {
@@ -139,6 +153,7 @@ pub enum RouterInput {
         position_logical: [f32; 2],
     },
     PointerMove {
+        buttons: Option<MouseButtons>,
         position_logical: [f32; 2],
         scale: f32,
         modifiers: KeyModifiers,
@@ -795,6 +810,21 @@ impl InputRouter {
         }
     }
 
+    fn release_unheld_button(
+        &mut self,
+        buttons: Option<MouseButtons>,
+        scale: f32,
+        modifiers: KeyModifiers,
+        time: InputTimestamp,
+        emit: &mut dyn FnMut(RouterAction),
+    ) {
+        if let (Some((_, held)), Some(buttons)) = (self.pointer_capture, buttons)
+            && !buttons.holds(held)
+        {
+            self.dispatch(RouterInput::PointerButton { button: held, pressed: false, scale, modifiers, press_grant: None, time }, emit);
+        }
+    }
+
     fn flush_touch(&mut self, emit: &mut dyn FnMut(RouterAction)) {
         if let Some(frame) = RouterInput::touch_frame(self.pending_touch_scale, std::mem::take(&mut self.pending_touch)) {
             self.dispatch(frame, emit);
@@ -821,11 +851,13 @@ impl InputRouter {
                 }
             }
             RouterInput::PointerMove {
+                buttons,
                 position_logical,
                 scale,
                 modifiers,
                 time,
             } => {
+                self.release_unheld_button(buttons, scale, modifiers, time, &mut emit);
                 self.pointer_logical = position_logical;
                 if let Some((CaptureTarget::Popup(ps), _)) = self.pointer_capture {
                     if self.pointer_surface == Some(ps) {
@@ -1757,7 +1789,7 @@ mod tests {
         let modifiers = KeyModifiers { shift: true, ..Default::default() };
         let source = PointerSource::Mouse { button: MouseButton::Primary };
         let pos = [500., 300.];
-        f.send(RouterInput::PointerMove { position_logical: pos, scale: 1., modifiers, time: InputTimestamp::same(1) });
+        f.send(RouterInput::PointerMove { buttons: None, position_logical: pos, scale: 1., modifiers, time: InputTimestamp::same(1) });
         assert_eq!(f.shared.shell.hover_sample(), Some(PointerHoverSample { pos, source, modifiers }));
         assert!(f.ui_rx.try_recv().is_err(), "quiet canvas hover retains input without UI work");
         let button = |pressed, now_ns| RouterInput::PointerButton {
@@ -1767,7 +1799,7 @@ mod tests {
         assert!(matches!(f.send(button(true, 2)).as_slice(), [RouterAction::ContentPointer { phase: PointerPhase::Down, .. }]));
         assert!(f.shared.shell.hover_sample().is_none());
         for i in 3..=20 {
-            f.send(RouterInput::PointerMove { position_logical: [100., 100.], scale: 1., modifiers, time: InputTimestamp::same(i) });
+            f.send(RouterInput::PointerMove { buttons: None, position_logical: [100., 100.], scale: 1., modifiers, time: InputTimestamp::same(i) });
             assert!(f.shared.shell.hover_sample().is_none());
             assert!(f.ui_rx.try_recv().is_err(), "canvas capture must not synthesize hover");
         }
@@ -1785,7 +1817,7 @@ mod tests {
     fn native_leave_only_withdraws_its_current_content_hover() {
         let mut f = RouterFixture::new();
         let canvas = [500.,300.];
-        let mouse = |pos| RouterInput::PointerMove { position_logical: pos, scale: 1., modifiers: KeyModifiers::default(), time: InputTimestamp::same(10) };
+        let mouse = |pos| RouterInput::PointerMove { buttons: None, position_logical: pos, scale: 1., modifiers: KeyModifiers::default(), time: InputTimestamp::same(10) };
         let leave_pen = |f: &mut RouterFixture, tool| {
             let mut actions = Vec::new();
             f.router.pen_leave(tool, 20, |action| actions.push(action));
@@ -1847,7 +1879,7 @@ mod tests {
         for (chrome, at) in [("canvas", [500.0, 400.0]), ("chrome", [100.0, 400.0])] {
             let mut f = RouterFixture::new();
             let sample = |f: &RouterFixture| f.shared.shell.hover_sample().map(|sample| (sample.source, sample.pos));
-            f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: time(1) });
+            f.send(RouterInput::PointerMove { buttons: None, position_logical: at, scale: 1.0, modifiers, time: time(1) });
             assert_eq!(sample(&f), Some((mouse, at)), "{chrome}: the mouse hovers where it moved");
             f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 2 });
             assert_eq!(sample(&f), None, "{chrome}: the mouse sample ends at leave");
@@ -1855,7 +1887,7 @@ mod tests {
             assert_eq!(sample(&f), Some((pen, at)), "{chrome}: a hovering pen has a sample");
             f.send(RouterInput::ContactLeave { contact: 7, time_ns: 4 });
             assert_eq!(sample(&f), None, "{chrome}: the pen sample ends at proximity-out");
-            f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: time(5) });
+            f.send(RouterInput::PointerMove { buttons: None, position_logical: at, scale: 1.0, modifiers, time: time(5) });
             for phase in [PointerPhase::Down, PointerPhase::Up] {
                 f.send(touch(phase, 6));
                 f.send(RouterInput::TouchFrame);
@@ -1872,7 +1904,7 @@ mod tests {
             let button = |pressed, ns| RouterInput::PointerButton {
                 button: MouseButton::Primary, pressed, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(ns),
             };
-            f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
+            f.send(RouterInput::PointerMove { buttons: None, position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
             f.send(button(true, 20));
             f.ui_rx.try_iter().for_each(drop);
             let left = f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 30 });
@@ -1901,7 +1933,7 @@ mod tests {
             let button = |pressed, ns| RouterInput::PointerButton {
                 button: MouseButton::Primary, pressed, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(ns),
             };
-            f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
+            f.send(RouterInput::PointerMove { buttons: None, position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
             f.send(button(true, 20));
             f.ui_rx.try_iter().for_each(drop);
             let again = f.send(button(true, 40));
@@ -1949,7 +1981,7 @@ mod tests {
             for at in [[100.0, 400.0], [500.0, 400.0]] {
                 let mut f = RouterFixture::new();
                 f.router.set_popup_generation(PopupSlot::Menu, Some(9));
-                f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
+                f.send(RouterInput::PointerMove { buttons: None, position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
                 assert!(f.shared.shell.hover_sample().is_some());
                 f.send(onto_popup());
                 assert!(f.shared.shell.hover_sample().is_none(), "{shell} from {at:?}: the window keeps no hover sample under the popup");
@@ -1963,7 +1995,7 @@ mod tests {
         let modifiers = KeyModifiers::default();
         let mut f = RouterFixture::new();
         f.router.set_popup_generation(PopupSlot::Menu, Some(9));
-        f.send(RouterInput::PointerMove { position_logical: [100.0, 20.0], scale: 1.0, modifiers, time: InputTimestamp::same(10) });
+        f.send(RouterInput::PointerMove { buttons: None, position_logical: [100.0, 20.0], scale: 1.0, modifiers, time: InputTimestamp::same(10) });
         f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(20) });
         f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 30 });
         f.send(RouterInput::PointerEnter { surface: Some(PopupSurface { slot: PopupSlot::Menu, generation: 9 }), position_logical: [5.0, 5.0] });
@@ -1999,10 +2031,35 @@ mod tests {
     }
 
     #[test]
+    fn a_move_without_the_held_button_ends_the_contact_where_it_last_was() {
+        let mut f = RouterFixture::new();
+        let (canvas, modifiers) = ([500.0, 500.0], KeyModifiers::default());
+        let held = Some(MouseButtons(0b1));
+        let pointer = |actions: &[RouterAction]| actions.iter().filter_map(|action| match action {
+            RouterAction::ContentPointer { phase, position_physical, .. } => Some((*phase, *position_physical)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        f.send(RouterInput::PointerMove { buttons: None, position_logical: canvas, scale: 1.0, modifiers, time: InputTimestamp::same(5) });
+        let press = f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(10),
+        });
+        assert_eq!(pointer(&press), [(PointerPhase::Down, canvas)]);
+        let drag = f.send(RouterInput::PointerMove { buttons: held, position_logical: [510.0, 500.0], scale: 1.0, modifiers, time: InputTimestamp::same(20) });
+        assert_eq!(pointer(&drag), [(PointerPhase::Move, [510.0, 500.0])]);
+        let lost_release = f.send(RouterInput::PointerMove {
+            buttons: Some(MouseButtons(0)), position_logical: [1400.0, 20.0], scale: 1.0, modifiers, time: InputTimestamp::same(30),
+        });
+        assert_eq!(pointer(&lost_release), [(PointerPhase::Up, [510.0, 500.0])], "the contact ends at its last position and never samples the far one");
+        assert!(!f.router.has_pointer_capture());
+        let later = f.send(RouterInput::PointerMove { buttons: Some(MouseButtons(0)), position_logical: canvas, scale: 1.0, modifiers, time: InputTimestamp::same(40) });
+        assert!(pointer(&later).is_empty(), "a hover is not a contact");
+    }
+
+    #[test]
     fn a_buffered_touch_frame_routes_before_a_later_input_from_another_source() {
         let mut f = RouterFixture::new();
         let (canvas, modifiers) = ([500.0, 500.0], KeyModifiers::default());
-        f.send(RouterInput::PointerMove { position_logical: canvas, scale: 1.0, modifiers, time: InputTimestamp::same(5) });
+        f.send(RouterInput::PointerMove { buttons: None, position_logical: canvas, scale: 1.0, modifiers, time: InputTimestamp::same(5) });
         f.router.set_popup_generation(PopupSlot::Menu, Some(9));
         let down = TouchInput { slot: 1, surface: None, phase: PointerPhase::Down, position_logical: Some(canvas), press_grant: None, time: InputTimestamp::same(10) };
         assert!(f.send(RouterInput::TouchSample { scale: 1.0, contact: down }).is_empty(), "a touch sample waits for its frame");
@@ -2042,7 +2099,7 @@ mod tests {
         ];
         for (name, input) in held {
             let mut f = RouterFixture::new();
-            f.send(RouterInput::PointerMove { position_logical: [500.0, 500.0], scale: 1.0, modifiers, time });
+            f.send(RouterInput::PointerMove { buttons: None, position_logical: [500.0, 500.0], scale: 1.0, modifiers, time });
             f.send(button(MouseButton::Primary, true));
             let down = TouchInput { slot: 1, surface: None, phase: PointerPhase::Down, position_logical: Some([400.0, 500.0]), press_grant: None, time: InputTimestamp::same(10) };
             f.send(RouterInput::TouchSample { scale: 1.0, contact: down });
@@ -2058,7 +2115,7 @@ mod tests {
             ("pen leave", false, RouterInput::ContactLeave { contact: 9, time_ns: 30 }, false),
             ("pointer enter", false, RouterInput::PointerEnter { surface: None, position_logical: [500.0, 500.0] }, false),
             ("pointer enter on a live menu", true, RouterInput::PointerEnter { surface: Some(menu), position_logical: [5.0, 5.0] }, true),
-            ("pointer motion", false, RouterInput::PointerMove { position_logical: [500.0, 500.0], scale: 1.0, modifiers, time }, true),
+            ("pointer motion", false, RouterInput::PointerMove { buttons: None, position_logical: [500.0, 500.0], scale: 1.0, modifiers, time }, true),
             ("pointer leave", false, RouterInput::PointerLeave { scale: 1.0, time_ns: 30 }, false),
             ("pointer cancel", false, RouterInput::PointerCancel { scale: 1.0, time }, false),
             ("pointer button", false, RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time }, true),
@@ -2107,6 +2164,7 @@ mod tests {
         let mut f = RouterFixture::new();
         let modifiers = KeyModifiers::default();
         f.send(RouterInput::PointerMove {
+            buttons: None,
             position_logical: [100.0, 100.0], scale: 1.0, modifiers, time: InputTimestamp::same(10),
         });
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
@@ -2123,6 +2181,7 @@ mod tests {
         }));
         for i in 1..=10 {
             let moves = f.send(RouterInput::PointerMove {
+                buttons: None,
                 position_logical: [100.0 + i as f32, 100.0], scale: 1.0, modifiers, time: InputTimestamp::same(20 + i),
             });
             assert!(matches!(moves.as_slice(), [RouterAction::ContentPointer { phase: PointerPhase::Move, .. }]));
@@ -2178,6 +2237,7 @@ mod tests {
 
         assert!(
             f.send(RouterInput::PointerMove {
+                buttons: None,
                 position_logical: [100.0, 100.0],
                 scale: 2.0,
                 modifiers: mods,
@@ -2230,6 +2290,7 @@ mod tests {
 
         assert!(
             f.send(RouterInput::PointerMove {
+                buttons: None,
                 position_logical: [500.0, 400.0],
                 scale: 2.0,
                 modifiers: mods,
@@ -2294,6 +2355,7 @@ mod tests {
             position_logical: None, source: Some(PointerSource::Mouse { .. }), input_ns: 50, ..
         }));
         let actions = f.send(RouterInput::PointerMove {
+            buttons: None,
             position_logical: [40.0, 40.0],
             scale: 2.0,
             modifiers: mods,
@@ -2504,7 +2566,7 @@ mod tests {
     #[test]
     fn captured_ui_drag_delivers_one_terminal_and_allocates_nothing_on_steady_motion() {
         let mut f = RouterFixture::new();
-        let motion = |x, t| RouterInput::PointerMove { position_logical: [x, 200.0], scale: 1.0,
+        let motion = |x, t| RouterInput::PointerMove { buttons: None, position_logical: [x, 200.0], scale: 1.0,
             modifiers: KeyModifiers::default(), time: InputTimestamp::same(t) };
         let button = |pressed, t| RouterInput::PointerButton { button: MouseButton::Primary, pressed, scale: 1.0,
             modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(t) };
@@ -2686,6 +2748,7 @@ mod tests {
 
         f.router.set_popup_generation(PopupSlot::Tooltip, Some(10));
         let actions = f.send(RouterInput::PointerMove {
+            buttons: None,
             position_logical: [500.0, 300.0],
             scale: 1.0,
             modifiers: mods,
@@ -2838,6 +2901,7 @@ mod tests {
         assert!(f.ui_rx.try_recv().is_err());
         assert!(
             f.send(RouterInput::PointerMove {
+                buttons: None,
                 position_logical: [460.0, 85.0],
                 scale: 1.0,
                 modifiers: mods,
@@ -3041,6 +3105,7 @@ mod tests {
         assert!(f.router.hits_ui(center));
 
         f.send(RouterInput::PointerMove {
+            buttons: None,
             position_logical: corner,
             scale: 1.0,
             modifiers: mods,
@@ -3074,6 +3139,7 @@ mod tests {
         });
 
         f.send(RouterInput::PointerMove {
+            buttons: None,
             position_logical: center,
             scale: 1.0,
             modifiers: mods,
@@ -3124,6 +3190,7 @@ mod tests {
         let mods = KeyModifiers::default();
 
         let _ = f.send(RouterInput::PointerMove {
+            buttons: None,
             position_logical: [50.0, 50.0],
             scale: 1.0,
             modifiers: mods,
@@ -3150,6 +3217,7 @@ mod tests {
         ));
 
         let _ = f.send(RouterInput::PointerMove {
+            buttons: None,
             position_logical: [500.0, 50.0],
             scale: 1.0,
             modifiers: mods,

@@ -1663,6 +1663,7 @@ impl ShellState {
         self.mouse_client_input();
         if self.route_popup_hover(pos_logical) { return; }
         self.route_input(RouterInput::PointerMove {
+            buttons: None,
             position_logical: pos_logical,
             scale,
             modifiers,
@@ -1719,6 +1720,7 @@ impl ShellState {
             }
         }
         self.route_input(RouterInput::PointerMove {
+            buttons: None,
             position_logical: pos_logical,
             scale,
             modifiers,

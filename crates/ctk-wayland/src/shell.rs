@@ -3407,6 +3407,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 let modifiers = state.current_modifiers();
                 state.route_input(
                     RouterInput::PointerMove {
+                        buttons: None,
                         position_logical,
                         scale,
                         modifiers,

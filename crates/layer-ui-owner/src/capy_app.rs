@@ -1761,7 +1761,7 @@ mod tests {
         let mods = KeyModifiers::default();
         let (_, label_m, val_m) = &blend_choices[0];
         router.handle(
-            RouterInput::PointerMove { position_logical: bc, scale: 1.0, modifiers: mods, time: InputTimestamp::same(10) },
+            RouterInput::PointerMove { buttons: None, position_logical: bc, scale: 1.0, modifiers: mods, time: InputTimestamp::same(10) },
             |_| {},
         );
         router.handle(
@@ -1908,6 +1908,7 @@ mod tests {
         let mut outside_actions = Vec::new();
         router.handle(
             RouterInput::PointerMove {
+                buttons: None,
                 position_logical: [800.0, 500.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(300),
             },
             |_| {},
@@ -2465,7 +2466,7 @@ mod tests {
             let t = base + t;
             let mut out = Vec::new();
             router.handle(
-                RouterInput::PointerMove { position_logical: pt, scale: 1.0, modifiers: mods, time: InputTimestamp::same(t) },
+                RouterInput::PointerMove { buttons: None, position_logical: pt, scale: 1.0, modifiers: mods, time: InputTimestamp::same(t) },
                 |a| out.push(a),
             );
             router.handle(
@@ -2551,7 +2552,7 @@ mod tests {
             hit.is_some_and(|h| h.contains("ToolbarSize(")).then_some(pos)
         ).expect("real mounted brush wedge hit");
         let mut content = Vec::new();
-        router.handle(RouterInput::PointerMove { position_logical: wedge, scale: 1.0, modifiers: mods, time: InputTimestamp::same(500) },
+        router.handle(RouterInput::PointerMove { buttons: None, position_logical: wedge, scale: 1.0, modifiers: mods, time: InputTimestamp::same(500) },
             |a| content.push(a));
         router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0,
             modifiers: mods, press_grant: None, time: InputTimestamp::same(505) }, |a| content.push(a));
@@ -2566,7 +2567,7 @@ mod tests {
         sync_only();
 
         content.clear();
-        router.handle(RouterInput::PointerMove { position_logical: canvas, scale: 1.0, modifiers: mods, time: InputTimestamp::same(515) },
+        router.handle(RouterInput::PointerMove { buttons: None, position_logical: canvas, scale: 1.0, modifiers: mods, time: InputTimestamp::same(515) },
             |a| content.push(a));
         router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0,
             modifiers: mods, press_grant: None, time: InputTimestamp::same(520) }, |a| content.push(a));
@@ -2580,7 +2581,7 @@ mod tests {
         assert_eq!(ui_receipt, 520, "only the outside Down delivers a transient dismissal");
         let before = content.len();
         for i in 0..8 {
-            router.handle(RouterInput::PointerMove { position_logical: [wedge[0], wedge[1] + i as f32],
+            router.handle(RouterInput::PointerMove { buttons: None, position_logical: [wedge[0], wedge[1] + i as f32],
                 scale: 1.0, modifiers: mods, time: InputTimestamp::same(530 + i) }, |a| content.push(a));
         }
         router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0,
@@ -2658,7 +2659,7 @@ mod tests {
         assert!(hi > lo, "old row A and new row B overlap at scroll sample: {a:?} {b:?}");
         let pos = [a.x + a.width * 0.5, (hi + lo) * 0.5];
         let mods = KeyModifiers::default();
-        router.handle(RouterInput::PointerMove { position_logical: pos, scale: 1., modifiers: mods, time: InputTimestamp::same(10) }, |_| {});
+        router.handle(RouterInput::PointerMove { buttons: None, position_logical: pos, scale: 1., modifiers: mods, time: InputTimestamp::same(10) }, |_| {});
         for msg in staged_rx.try_iter() { ui_tx.send(UiMsg::from(msg)).unwrap(); }
         sync();
         let _ = action_rx.try_iter().count();
@@ -2794,7 +2795,7 @@ mod tests {
         let mut stage_click = |pt: [f32; 2], t: u64| -> Vec<RouterAction> {
             let mut out = Vec::new();
             router.handle(
-                RouterInput::PointerMove { position_logical: pt, scale: 1.0, modifiers: mods, time: InputTimestamp::same(t) },
+                RouterInput::PointerMove { buttons: None, position_logical: pt, scale: 1.0, modifiers: mods, time: InputTimestamp::same(t) },
                 |a| out.push(a),
             );
             router.handle(

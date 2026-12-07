@@ -531,7 +531,7 @@ impl ShellState {
             self.route_input(RouterInput::PointerLeave { scale, time_ns: sample.time_ns });
             return;
         }
-        self.route_input(RouterInput::PointerMove { position_logical, scale, modifiers, time });
+        self.route_input(RouterInput::PointerMove { buttons: None, position_logical, scale, modifiers, time });
         for (button, pressed) in motion::button_changes(std::mem::replace(&mut self.mouse_buttons, buttons), buttons) {
             if pressed && button == MouseButton::Primary && let Some((popup, local)) = self.popup_hit(position_logical) {
                 self.route_input(RouterInput::PopupPointerClick {

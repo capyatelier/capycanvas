@@ -546,7 +546,7 @@ impl WebShell {
         let position = logical(event);
         let (scale, modifiers, time_ns) = (self.scale as f32, modifiers(event), event_ns(event.time_stamp()));
         let closed = match kind {
-            "pointermove" => self.input.mouse_move(position, scale, modifiers, time_ns),
+            "pointermove" => self.input.mouse_move(position, scale, modifiers, Some(ctk_runtime::router::MouseButtons(event.buttons() as u8)), time_ns),
             "pointerdown" | "pointerup" => {
                 let pressed = kind == "pointerdown";
                 if pressed {

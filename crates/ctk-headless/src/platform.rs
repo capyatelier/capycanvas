@@ -895,6 +895,7 @@ impl ShellBridge {
         match event {
             HeadlessEvent::PointerMove { position_logical } => {
                 self.route_input(RouterInput::PointerMove {
+                    buttons: None,
                     position_logical,
                     scale,
                     modifiers: self.modifiers,

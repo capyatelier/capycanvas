@@ -646,7 +646,7 @@ impl ShellState {
             return;
         }
         let scale = self.scale();
-        self.route(RouterInput::PointerMove { position_logical: position, scale, modifiers, time: InputTimestamp::new(time_ns, uptime_ns()) });
+        self.route(RouterInput::PointerMove { buttons: None, position_logical: position, scale, modifiers, time: InputTimestamp::new(time_ns, uptime_ns()) });
     }
 
     pub(crate) fn pointer_leave(&mut self, time_ns: u64) {
@@ -681,7 +681,7 @@ impl ShellState {
                 self.presses.remove(&MOUSE_CONTACT);
             }
         }
-        self.route(RouterInput::PointerMove { position_logical: position, scale, modifiers, time });
+        self.route(RouterInput::PointerMove { buttons: None, position_logical: position, scale, modifiers, time });
         if pressed && button == ctk::MouseButton::Secondary && self.router.pointer_surface().is_none() {
             let mut actions = Vec::new();
             let handled = self.router.try_secondary_click(
