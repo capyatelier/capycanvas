@@ -172,8 +172,7 @@ const SUM_LIMBS: u32 = 10u;
 @group(0) @binding(55) var<storage, read_write> shear_sums_rw: array<vec4<f32>>;
 @group(0) @binding(56) var dep_spare_in: texture_2d<f32>;
 @group(0) @binding(57) var<storage, read_write> dabs_rw: DabInput;
-@group(0) @binding(58) var<storage, read> rel_max_ro: array<u32>;
-@group(0) @binding(59) var<storage, read_write> rel_max_rw: array<atomic<u32>>;
+@group(0) @binding(58) var<storage, read_write> rel_max_rw: array<atomic<u32>>;
 struct ContactList {
     keys: array<u32, 4096>,
     dimensions: vec4<u32>,
@@ -186,7 +185,15 @@ struct DispList {
     dim_y: u32,
     dim_z: atomic<u32>,
     dim_pad: u32,
-    pad: array<vec4<u32>, 15>,
+    scales_dim_x: u32,
+    scales_dim_y: u32,
+    scales_dim_z: atomic<u32>,
+    scales_pad: u32,
+    sum_dim_x: u32,
+    sum_dim_y: u32,
+    sum_dim_z: atomic<u32>,
+    sum_pad: u32,
+    pad: array<vec4<u32>, 13>,
 }
 struct DispState {
     shear: DispList,
@@ -197,14 +204,14 @@ struct SelectMeta {
     info: vec4<u32>,
     dab: Dab,
 }
-@group(0) @binding(60) var<storage, read_write> contact_groups: ContactGroups;
-@group(0) @binding(61) var prep_r_in: texture_2d<f32>;
-@group(0) @binding(62) var prep_sub_in: texture_2d<f32>;
-@group(0) @binding(63) var prep_r_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(64) var prep_sub_out: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(65) var<storage, read_write> disp_state: DispState;
-@group(0) @binding(66) var<storage, read> disp_mask_ro: array<u32>;
-@group(0) @binding(67) var<uniform> select_meta: SelectMeta;
+@group(0) @binding(59) var<storage, read_write> contact_groups: ContactGroups;
+@group(0) @binding(60) var prep_r_in: texture_2d<f32>;
+@group(0) @binding(61) var prep_sub_in: texture_2d<f32>;
+@group(0) @binding(62) var prep_r_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(63) var prep_sub_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(64) var<storage, read_write> disp_state: DispState;
+@group(0) @binding(65) var<storage, read> disp_mask_ro: array<u32>;
+@group(0) @binding(66) var<uniform> select_meta: SelectMeta;
 var<workgroup> contact_offsets: array<u32, 256>;
 
 fn dab_at(i: u32) -> Dab {
@@ -475,6 +482,14 @@ fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
             disp_state.shear.dim_y = 1u;
             atomicStore(&disp_state.shear.dim_z, 0u);
             disp_state.shear.dim_pad = 0u;
+            disp_state.shear.scales_dim_x = 1u;
+            disp_state.shear.scales_dim_y = 1u;
+            atomicStore(&disp_state.shear.scales_dim_z, 0u);
+            disp_state.shear.scales_pad = 0u;
+            disp_state.shear.sum_dim_x = 1u;
+            disp_state.shear.sum_dim_y = 1u;
+            atomicStore(&disp_state.shear.sum_dim_z, 0u);
+            disp_state.shear.sum_pad = 0u;
             disp_state.ridge.dim_x = 1u;
             disp_state.ridge.dim_y = 1u;
             atomicStore(&disp_state.ridge.dim_z, 0u);
@@ -1383,7 +1398,10 @@ fn add_brush_sum(entry: u32, value: f32) {
 fn take_brush_sum(entry: u32) -> f32 {
     var words: array<u32, SUM_LIMBS>;
     for (var i = 0u; i < SUM_LIMBS; i += 1u) {
-        words[i] = atomicExchange(&brush_delta[entry * SUM_LIMBS + i], 0u);
+        let at = entry * SUM_LIMBS + i;
+        let raw = atomicLoad(&brush_delta[at]);
+        words[i] = raw;
+        if raw != 0u { atomicStore(&brush_delta[at], 0u); }
     }
     let sign = words[SUM_LIMBS - 1u] & 0x80000000u;
     var lower_nonzero = false;
@@ -1724,6 +1742,8 @@ fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
         let append = (select_meta.info.z & 8u) != 0u;
         if (mask & 1u) != 0u {
             atomicOr(&disp_state.mask[base + word], bit);
+            atomicStore(&disp_state.shear.scales_dim_z, 1u);
+            atomicStore(&disp_state.shear.sum_dim_z, select_meta.info.z >> 4u);
             if append {
                 let dst = atomicAdd(&disp_state.shear.dim_z, 1u);
                 disp_state.shear.keys[dst] = (index << 6u) | blk;
@@ -1903,7 +1923,12 @@ fn swept_shape(bslot: u32, i: u32, pixel: vec2<f32>, bump: f32, sweep: vec2<f32>
     return vec3<f32>(sum * (step / distance), peak);
 }
 
-fn dab_contact(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f32, water: f32) -> Contact {
+struct ContactPair {
+    contact: Contact,
+    rel_peak: f32,
+}
+
+fn dab_contact_pair(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f32, w_sim: f32) -> ContactPair {
     let opening = brush_records[bslot].open_wp;
     let press = dab_at(i).geom.w;
     let bump = 0.15 * (height_of(lword) - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * press) * (blot - 0.5);
@@ -1914,17 +1939,29 @@ fn dab_contact(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f32, w
     let thin_contact = 1.0 - smoothstep(1.5, 2.0, 2.0 * half_width);
     let native_weight = min(sample_weight, max(compact_tip, thin_contact));
     var shape = swept_shape(bslot, i, cell_pos, bump, sweep, half_width, false).xy;
-    if sample_weight == 0.0 && all(shape == vec2<f32>(0.0)) { return Contact(vec3<f32>(0.0), 0u); }
+    if sample_weight == 0.0 && all(shape == vec2<f32>(0.0)) {
+        return ContactPair(Contact(vec3<f32>(0.0), 0u), 0.0);
+    }
     var pixels = 0u;
     let load = opening.x / max(brush_records[bslot].tip_cap.w, 1e-6);
     let fast = 1.0 - min(1.0, dab_at(i).rate.w / max(abs(dab_at(i).rate.x), 1e-9));
+    let has_ink = dot(brush_records[bslot].open_stock.xyz * dab_at(i).abs_col.xyz + opening.yzw, vec3<f32>(1.0)) > 1e-9;
+    let loaded = load >= 0.4;
     var tooth_mask = 1.0;
     var tooth_coverage = 0.0;
-    if water <= WET && (load < 0.4 || fast > 0.0) && dot(brush_records[bslot].open_stock.xyz * dab_at(i).abs_col.xyz + opening.yzw, vec3<f32>(1.0)) > 1e-9 {
-        let dry = 1.0 - smoothstep(0.15, 0.4, load);
-        let tooth = eval_dry_tooth(bslot, i, cell_pos, lword, dry);
-        tooth_mask = 1.0 - max(dry, 0.2 * fast) * (1.0 - tooth.transfer);
-        tooth_coverage = select(0.0, tooth.coverage, load < 0.4);
+    var rel_tooth_mask = 1.0;
+    if has_ink && (load < 0.4 || fast > 0.0) {
+        let need_real = w_sim <= WET;
+        if loaded || need_real {
+            let dry = 1.0 - smoothstep(0.15, 0.4, load);
+            let tooth = eval_dry_tooth(bslot, i, cell_pos, lword, dry);
+            let mask = 1.0 - max(dry, 0.2 * fast) * (1.0 - tooth.transfer);
+            rel_tooth_mask = mask;
+            if need_real {
+                tooth_mask = mask;
+                tooth_coverage = select(0.0, tooth.coverage, load < 0.4);
+            }
+        }
     }
     if sample_weight > 0.0 && tooth_mask > 0.0 {
         let unselected = brush_selection.info.y == 0u;
@@ -1949,7 +1986,7 @@ fn dab_contact(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f32, w
         }
         shape = mix(shape, sum / max(selected, 1.0), sample_weight);
     }
-    return Contact(vec3<f32>(shape * tooth_mask, shape.x * tooth_coverage), pixels);
+    return ContactPair(Contact(vec3<f32>(shape * tooth_mask, shape.x * tooth_coverage), pixels), (shape * rel_tooth_mask).y);
 }
 
 fn exchange_fraction(rate: f32, exposure: f32) -> f32 {
@@ -2009,18 +2046,18 @@ fn dab_rel_max(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
     if (lword & LINK_ADMITTED) == 0u || eval_sel_frac(global) <= 0.0 || !within_dab(i, pos, false) { return; }
     let bxy = (pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
     let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
-    let loaded = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) >= 0.4;
-    var water = 0.0;
-    if !loaded { water = textureLoad(state_in, at, 0).x; }
-    let shape = dab_contact(bslot, i, pos, lword, blot, water).shape.xy;
-    let peak = bitcast<u32>(shape.y);
+    let w_sim = textureLoad(state_in, at, 0).x;
+    let pair = dab_contact_pair(bslot, i, pos, lword, blot, w_sim);
+    textureStore(pops_out, at, vec4<f32>(pair.contact.shape, blot));
+    if !CELL_MIDPOINT { textureStore(words_out, at, vec4<u32>(pair.contact.pixels, 0u, 0u, 0u)); }
+    let peak = bitcast<u32>(pair.rel_peak);
     if peak > atomicLoad(&rel_max_rw[i]) { atomicMax(&rel_max_rw[i], peak); }
 }
 
 @compute @workgroup_size(1)
 fn dab_patch_rel_max() {
     let i = dab_meta.w;
-    dabs_rw.words[7u * i + 5u].w = bitcast<f32>(rel_max_ro[i]);
+    dabs_rw.words[7u * i + 5u].w = bitcast<f32>(atomicExchange(&rel_max_rw[i], 0u));
 }
 
 @compute @workgroup_size(8, 8)
@@ -2047,15 +2084,20 @@ fn dab_belly_demand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workg
                 let p_cell = height_of(lword);
                 let c_h = capacity(p_cell);
                 let w_sim = textureLoad(state_in, at, 0).x;
-                if is_body || (w_sim > c_h && exchange_suction(bslot)) {
+                let in_body = is_body && within_dab(i, cell_pos, false);
+                if in_body || (w_sim > c_h && exchange_suction(bslot)) {
                     let wb = brush_records[bslot].open_wp.x;
-                    let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
-                    let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
+                    var blot = 0.0;
                     var contact = vec2<f32>(0.0);
                     var profile = 0.0;
-                    if is_body {
-                        contact = dab_contact(bslot, i, cell_pos, lword, blot, w_sim).shape.xy;
+                    if in_body {
+                        let cached = textureLoad(pops_in, at, 0);
+                        contact = cached.xy;
+                        blot = cached.w;
                         profile = clamp(contact.y / max(dab_at(i).chisel.w, 1e-9), 0.0, 1.0);
+                    } else {
+                        let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
+                        blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
                     }
                     let q = dab_water_exchange(bslot, i, cell_pos, p_cell, blot, w_sim, c_h, sel_frac, contact, profile);
                     let q_out = max(q, 0.0);
@@ -2092,13 +2134,18 @@ fn source_allowance(available: vec3<f32>, demand: vec3<f32>) -> vec3<f32> {
     return select(vec3<f32>(1.0), min(available, demand) / divisor, demand > available);
 }
 
-@compute @workgroup_size(1)
-fn dab_belly_budget() {
+@compute @workgroup_size(4)
+fn dab_belly_budget(@builtin(local_invocation_index) lane: u32) {
     let bslot = dab_meta.x;
     let base = bslot * BRUSH_SUMS;
-    let tot_w_out = take_brush_sum(base + 0u);
-    let tot_w_in = take_brush_sum(base + 1u);
-    let tot_alpha_q = take_brush_sum(base + 2u);
+    if lane < 3u {
+        wg_dw[lane] = take_brush_sum(base + lane);
+    }
+    workgroupBarrier();
+    if lane != 0u { return; }
+    let tot_w_out = wg_dw[0];
+    let tot_w_in = wg_dw[1];
+    let tot_alpha_q = wg_dw[2];
     let wp = brush_records_rw[bslot].wp;
     let cap = max(brush_records_rw[bslot].tip_cap.w, 1e-6);
     let sb = max(brush_records_rw[bslot].stock.xyz, vec3<f32>(0.0));
@@ -2151,17 +2198,20 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
                 let w_sim = st_init.x;
                 let wb = brush_records[bslot].open_wp.x;
                 let c_h = capacity(p_cell);
-                let need_exchange = is_body || (w_sim > c_h && exchange_suction(bslot));
+                let in_body = is_body && within_dab(i, cell_pos, false);
+                let need_exchange = in_body || (w_sim > c_h && exchange_suction(bslot));
                 var blot = 0.0;
-                if need_exchange {
+                var contact = vec3<f32>(0.0);
+                var sample_pixels = 0u;
+                if in_body {
+                    let cached = textureLoad(pops_in, at0, 0);
+                    contact = cached.xyz;
+                    blot = cached.w;
+                    if !CELL_MIDPOINT { sample_pixels = textureLoad(words_in, at0, 0).x; }
+                } else if need_exchange {
                     let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
                     blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
                 }
-                var sample = Contact(vec3<f32>(0.0), 0u);
-                if is_body {
-                    sample = dab_contact(bslot, i, cell_pos, lword, blot, w_sim);
-                }
-                let contact = sample.shape;
                 let profile = clamp(contact.y / max(dab_at(i).chisel.w, 1e-9), 0.0, 1.0);
                 var q = 0.0;
                 if need_exchange {
@@ -2184,7 +2234,7 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
                 let q_film_app = min(q_in_app, film_cur);
                 let frac_app = min((q_film_app + 0.4 * (q_in_app - q_film_app)) / max(w_cur, 1e-9), 0.95);
                 wg_dpt[lane].y *= (1.0 - min(0.35 * q_in_app / max(w_cur, 1e-9), 0.95));
-                if q_out_app > 0.0 { pixels = raise_word(pixels, sample.pixels); }
+                if q_out_app > 0.0 { pixels = raise_word(pixels, sample_pixels); }
                 if q_out_app > 1e-6 && tooth > dry_cov {
                     dry_cov = tooth;
                 }
@@ -2321,20 +2371,17 @@ fn demand_tip(index: u32, local: vec2<i32>, lane: u32, st: vec4<f32>) {
     }
 }
 
-@compute @workgroup_size(1)
-fn dab_tip_budget() {
+@compute @workgroup_size(8)
+fn dab_tip_budget(@builtin(local_invocation_index) lane: u32) {
     let bslot = dab_meta.x;
     let base = bslot * BRUSH_SUMS;
-    let tot_ts = vec3<f32>(
-        take_brush_sum(base + 7u),
-        take_brush_sum(base + 8u),
-        take_brush_sum(base + 9u),
-    );
-    let tot_ptp = vec3<f32>(
-        take_brush_sum(base + 10u),
-        take_brush_sum(base + 11u),
-        take_brush_sum(base + 12u),
-    );
+    if lane < 6u {
+        wg_dw[lane] = take_brush_sum(base + 7u + lane);
+    }
+    workgroupBarrier();
+    if lane != 0u { return; }
+    let tot_ts = vec3<f32>(wg_dw[0], wg_dw[1], wg_dw[2]);
+    let tot_ptp = vec3<f32>(wg_dw[3], wg_dw[4], wg_dw[5]);
     let ts = max(brush_records_rw[bslot].tip_stock.xyz, vec3<f32>(0.0));
     let ptp = max(brush_records_rw[bslot].tip_cap.xyz, vec3<f32>(0.0));
     brush_records_rw[bslot].stock_budget = vec4<f32>(source_allowance(ts, tot_ts), 0.0);
@@ -2469,31 +2516,20 @@ fn dab_sync(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
     }
 }
 
-@compute @workgroup_size(1)
-fn dab_commit_brush() {
+@compute @workgroup_size(16)
+fn dab_commit_brush(@builtin(local_invocation_index) lane: u32) {
     let s = dab_meta.x;
     let base = s * BRUSH_SUMS;
-    let dw = take_brush_sum(base + 0u);
-    let d_pb_pick = vec3<f32>(
-        take_brush_sum(base + 1u),
-        take_brush_sum(base + 2u),
-        take_brush_sum(base + 3u),
-    );
-    let d_stock = vec3<f32>(
-        take_brush_sum(base + 4u),
-        take_brush_sum(base + 5u),
-        take_brush_sum(base + 6u),
-    );
-    let d_tip_stock = vec3<f32>(
-        take_brush_sum(base + 7u),
-        take_brush_sum(base + 8u),
-        take_brush_sum(base + 9u),
-    );
-    let d_pt_pick = vec3<f32>(
-        take_brush_sum(base + 10u),
-        take_brush_sum(base + 11u),
-        take_brush_sum(base + 12u),
-    );
+    if lane < 13u {
+        wg_dw[lane] = take_brush_sum(base + lane);
+    }
+    workgroupBarrier();
+    if lane != 0u { return; }
+    let dw = wg_dw[0];
+    let d_pb_pick = vec3<f32>(wg_dw[1], wg_dw[2], wg_dw[3]);
+    let d_stock = vec3<f32>(wg_dw[4], wg_dw[5], wg_dw[6]);
+    let d_tip_stock = vec3<f32>(wg_dw[7], wg_dw[8], wg_dw[9]);
+    let d_pt_pick = vec3<f32>(wg_dw[10], wg_dw[11], wg_dw[12]);
     let wp0 = brush_records_rw[s].wp;
     let tc0 = brush_records_rw[s].tip_cap;
     let cap = max(tc0.w, 1e-6);

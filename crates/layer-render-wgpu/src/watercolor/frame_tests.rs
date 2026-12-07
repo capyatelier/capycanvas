@@ -1652,13 +1652,23 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     };
     let row_bytes = super::WetLayer::row_bytes(fine);
     let extra: Vec<[u32; 2]> = (1..=32u32).map(|x| [x, 0]).collect();
-    assert_eq!(wet.layer.growth_bytes(&extra), 2 * row_bytes + carry_bytes(2) + super::coarse::STATE_FLAGS_BYTES);
+    let growth = wet.layer.growth_bytes(&extra);
+    assert_eq!(growth, 2 * row_bytes + carry_bytes(2) + super::DAB_PACKET_FIXED_BYTES + super::coarse::STATE_FLAGS_BYTES);
     let many_lo = vec![[0, 0]; super::DISPATCH_SLOTS];
     let many_hi = vec![[0, 0]; super::DISPATCH_SLOTS + 1];
     let chunk_jump = super::WetLayer::atlas_bytes(single, &many_hi, fine) - super::WetLayer::atlas_bytes(single, &many_lo, fine);
     assert_eq!(chunk_jump, 128 * row_bytes + (carry_bytes(256) - carry_bytes(128))
         + (2 + super::DISPATCH_SLOTS / super::CONTACT_TILES) as u64 * super::DISPATCH_BYTES as u64
         + (super::DISPATCH_SLOTS / super::CONTACT_TILES) as u64 * super::CONTACT_BYTES);
+    let before_packet = wet.layer.dab_packet_buf.size();
+    let base_growth_without_packet = 2 * (row_bytes - super::ATLAS_SLOTS as u64 * super::DAB_PACKET_TILE_BYTES)
+        + carry_bytes(2) + super::coarse::STATE_FLAGS_BYTES;
+    let mut grow_enc = crate::submission::CommandEncoder::new(&tight.device, &Default::default());
+    assert_eq!(tight.wet.target_mut(target).unwrap().layer.allocate_batch(&mut grow_enc, &extra), Some(true));
+    let replacement_packet = tight.wet.target(target).unwrap().layer.dab_packet_buf.size();
+    assert_eq!(replacement_packet, super::DAB_PACKET_FIXED_BYTES + 64 * super::DAB_PACKET_TILE_BYTES);
+    assert!(replacement_packet > before_packet);
+    assert_eq!(growth - base_growth_without_packet, replacement_packet);
 }
 
 #[test]

@@ -2425,6 +2425,20 @@ where presents stayed at 59.25/s.
 | Detail Round 32 px, R5 scene strokes | 76.0 → 73.2 |
 | Detail Round 20 px, ten-second tier stroke | 1.90 → 1.90 |
 
+### Watercolor spans without per-span allocation
+
+Measured 2026-12-07 with three quiet trials per row against the culled contact above, using
+the same completed-update count. Each span evaluates its contact once. The exact brush
+sums run across lanes. Buffers and bind groups are reused across spans. On TCL TAB 11 Gen 2
+the fast Detail Round's contact GPU time per span fell 30% and CPU paint per draw 86%.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U4a/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Round Wash 512 px, ten-second tier stroke | 4.00 → 4.30 |
+| Detail Round 32 px, R5 scene strokes | 74.6 → 89.0 |
+| Detail Round 20 px, ten-second tier stroke | 1.90 → 2.60 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on TCL TAB 11 Gen 2, 4248 × 2832. One

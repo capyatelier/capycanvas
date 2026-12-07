@@ -33,8 +33,16 @@ const LIST_DEMAND: u64 = 2;
 const LIST_FIELDS: u64 = 3;
 const DISP_SHEAR_LIST: u64 = 0;
 const DISP_RIDGE_LIST: u64 = 1;
+const DISP_SHEAR_SCALES_OFFSET: u64 = DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64 + 16;
+const DISP_SHEAR_SUM_OFFSET: u64 = DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64 + 32;
 const DISP_LISTS_BYTES: u64 = 2 * CONTACT_LIST_STRIDE;
 const DISPATCH_BYTES: usize = DISPATCH_SLOTS * 4;
+const REL_MAX_BYTES: u64 = 4 * layer_render::MAX_WATERCOLOR_INTERVAL_DABS as u64;
+const DAB_PACKET_FIXED_BYTES: u64 = 16 + 112 * layer_render::MAX_WATERCOLOR_INTERVAL_DABS as u64;
+const DAB_PACKET_TILE_BYTES: u64 = 4;
+const CONTACT_META_STRIDE: u64 = 256;
+const CONTACT_META_SLOTS: usize = 512;
+const CONTACT_META_BYTES: u64 = CONTACT_META_SLOTS as u64 * CONTACT_META_STRIDE;
 const BRUSH_SLOTS: u32 = 8;
 pub(crate) const BRUSH_RECORD_STRIDE: u64 = 288;
 const BRUSH_DELTA_STRIDE: u64 = 13 * 10 * 4;
@@ -88,6 +96,7 @@ impl CellPitch {
     }
     const fn fine_fixed_bytes(self) -> u64 {
         BRUSH_RECORD_BYTES + BRUSH_DELTA_BYTES + BEAD_RESULT_BYTES + DISP_LISTS_BYTES
+            + REL_MAX_BYTES + DAB_PACKET_FIXED_BYTES + CONTACT_META_BYTES
             + self.reach_h_bytes() + self.bake_prep_bytes() + REACH_SLOTS_BYTES + SAMPLES as u64 * coarse::STATE_FLAGS_BYTES
     }
     pub(crate) fn shader_header(self) -> String {
@@ -253,12 +262,13 @@ enum Entry {
     BeadSamples, BeadSolve, BeadWeights, BeadBisect, BeadApply, BeadDebit,
     ReachH, ReachV, ClearReachDirty, BakePrep, BakePrepCoarse, BakeSubcells, BakeSample, BakeSamplePacked,
     BorderValues, HaloValues, BorderWords, HaloWords, BorderLinks, HaloLinks, BorderScalar, HaloScalar, ClearHold,
-    MidpointBellyDemand, MidpointInject,
+    MidpointRelMax, MidpointInject,
 }
-const BELLY_DEMAND: (&str, &[Binding], bool) = ("dab_belly_demand", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::Dabs, Binding::BrushRecords,
-        Binding::BrushDelta, Binding::DabMeta], true);
-const INJECT: (&str, &[Binding], bool) = ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::StateOut, Binding::DepositOut,
-        Binding::Dabs, Binding::FluxBOut, Binding::DryCov, Binding::Hold, Binding::BrushRecords, Binding::BrushDelta, Binding::DabMeta], true);
+const REL_MAX: (&str, &[Binding], bool) = ("dab_rel_max", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link,
+        Binding::PopsOut, Binding::WordsOut, Binding::Dabs, Binding::BrushRecords, Binding::DabMeta, Binding::RelMaxRw], true);
+const INJECT: (&str, &[Binding], bool) = ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit,
+        Binding::Words, Binding::Link, Binding::StateOut, Binding::DepositOut, Binding::Dabs, Binding::FluxBOut, Binding::DryCov, Binding::Hold,
+        Binding::BrushRecords, Binding::BrushDelta, Binding::DabMeta], true);
 const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = [
     ("fill_paper", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::PaperOut, Binding::PaperSource, Binding::PaperSampler], false),
     ("links", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::Paper, Binding::LinkOut, Binding::PaperSource, Binding::PaperSampler], true),
@@ -278,10 +288,10 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = 
         Binding::FluxAOut, Binding::ActR32Out, Binding::BrushRecords, Binding::SelectMeta,
         Binding::DispStateRw], true),
     ("compact_disp_chunk", &[Binding::Dispatch, Binding::DabMeta, Binding::DispStateRw], false),
-    ("dab_rel_max", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::Dabs, Binding::BrushRecords,
-        Binding::DabMeta, Binding::RelMaxRw], true),
-    ("dab_patch_rel_max", &[Binding::DabsRw, Binding::RelMaxRo, Binding::DabMeta], false),
-    BELLY_DEMAND,
+    REL_MAX,
+    ("dab_patch_rel_max", &[Binding::DabsRw, Binding::RelMaxRw, Binding::DabMeta], false),
+    ("dab_belly_demand", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Link,
+        Binding::Dabs, Binding::BrushRecords, Binding::BrushDelta, Binding::DabMeta], true),
     ("dab_belly_budget", &[Binding::BrushRecordsRw, Binding::BrushDelta, Binding::DabMeta], false),
     INJECT,
     ("dab_tip_budget", &[Binding::BrushRecordsRw, Binding::BrushDelta, Binding::DabMeta], false),
@@ -334,7 +344,7 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = 
     ("border_scalar", &[Binding::Slots, Binding::Dispatch, Binding::Hold, Binding::HoldOut], false),
     ("halo_scalar", &[Binding::Dispatch, Binding::Hold, Binding::HoldOut], false),
     ("clear_hold", &[Binding::Dispatch, Binding::HoldOut], false),
-    BELLY_DEMAND,
+    REL_MAX,
     INJECT,
 ];
 const PAGE: [Binding; 3] = [Binding::Base, Binding::PaintOut, Binding::Baked];
@@ -346,7 +356,7 @@ enum Binding {
     TileFlags, TileFlagsRo, FluxA, FluxB, FluxAOut, FluxBOut, ActR32, ActR32Out, PrepA, PrepB, PrepAOut, PrepBOut,
     LinearClamp, StepParity, BatchIndex,
     DryCov, Hold, DryCovOut, HoldOut, BrushRecords, BrushRecordsRw, BrushDelta, DabMeta, BeadParams, BeadResultRo, BeadResultRw,
-    ShearSumsRo, ShearSumsRw, DepSpareIn, DabsRw, RelMaxRo, RelMaxRw, ContactGroups, PrepR, PrepSub, PrepROut, PrepSubOut,
+    ShearSumsRo, ShearSumsRw, DepSpareIn, DabsRw, RelMaxRw, ContactGroups, PrepR, PrepSub, PrepROut, PrepSubOut,
     DispStateRw, DispMaskRo, SelectMeta,
 }
 impl Binding {
@@ -356,12 +366,14 @@ impl Binding {
         let n = self as u32;
         let write = |format| storage_texture(n, stage, format, wgpu::StorageTextureAccess::WriteOnly);
         match self {
-            Binding::Slots | Binding::Dabs | Binding::TileFlagsRo | Binding::BeadResultRo | Binding::ShearSumsRo | Binding::RelMaxRo | Binding::DispMaskRo => {
+            Binding::Slots | Binding::Dabs | Binding::TileFlagsRo | Binding::BeadResultRo | Binding::ShearSumsRo | Binding::DispMaskRo => {
                 buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: true }, false, None)
             }
-            Binding::Dispatch | Binding::Params | Binding::Baked | Binding::StepParity | Binding::BrushRecords | Binding::DabMeta | Binding::BeadParams | Binding::SelectMeta => {
+            Binding::Dispatch | Binding::Params | Binding::Baked | Binding::StepParity | Binding::BrushRecords | Binding::BeadParams => {
                 buffer(n, stage, wgpu::BufferBindingType::Uniform, false, None)
             }
+            Binding::DabMeta => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(16)),
+            Binding::SelectMeta => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(128)),
             Binding::BakeBatch => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(BAKE_META_SIZE)),
             Binding::BatchIndex => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(16)),
             Binding::Activity | Binding::TileFlags | Binding::BrushRecordsRw | Binding::BrushDelta | Binding::BeadResultRw | Binding::ShearSumsRw
@@ -423,7 +435,7 @@ impl Pipelines {
             let groups = [Some(&layout), second];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name),
                 bind_group_layouts: &groups[..1 + usize::from(second.is_some())], immediate_size: 0 });
-            let constants = if index == Entry::MidpointBellyDemand as usize || index == Entry::MidpointInject as usize {
+            let constants = if index == Entry::MidpointRelMax as usize || index == Entry::MidpointInject as usize {
                 vec![("CELL_MIDPOINT", 1.0)]
             } else {
                 Vec::new()
@@ -736,6 +748,15 @@ pub(crate) struct WetLayer {
     inject_list: DispatchList,
     contact_groups: Vec<wgpu::Buffer>,
     disp_state: wgpu::Buffer,
+    dab_packet_buf: wgpu::Buffer,
+    dab_packet_receipt: Option<Submission>,
+    rel_max_buf: wgpu::Buffer,
+    contact_meta: wgpu::Buffer,
+    contact_meta_receipt: Option<Submission>,
+    contact_meta_cursor: usize,
+    contact_meta_wrapped: bool,
+    brush_shear_k: [f32; BRUSH_SLOTS as usize],
+    brush_ridge_k: [f32; BRUSH_SLOTS as usize],
     inject_receipt: Option<Submission>,
     dryness: Dryness,
     step_params: wgpu::Buffer,
@@ -836,6 +857,21 @@ impl WetLayer {
             inject_list: DispatchList::new(device, "Watercolor inject", capacity as usize, CONTACT_TILES),
             contact_groups: Self::new_contact_groups(device, 0, capacity),
             disp_state: Self::disp_state_buffer(device, capacity),
+            dab_packet_buf: Self::dab_packet_buffer(device, capacity),
+            dab_packet_receipt: None,
+            rel_max_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Watercolor dab rel max"), size: REL_MAX_BYTES,
+                usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+            }),
+            contact_meta: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Watercolor contact meta"), size: CONTACT_META_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            }),
+            contact_meta_receipt: None,
+            contact_meta_cursor: 0,
+            contact_meta_wrapped: false,
+            brush_shear_k: [0.0; BRUSH_SLOTS as usize],
+            brush_ridge_k: [0.0; BRUSH_SLOTS as usize],
             inject_receipt: None,
             dryness,
             step_params: crate::initialized_buffer(device, &wgpu::util::BufferInitDescriptor { label: Some("Watercolor step parameters"),
@@ -921,7 +957,7 @@ impl WetLayer {
             + u64::from(ATLAS_SLOTS * s * s * 4)
             + u64::from(pitch.paper_width() * s * 4)
             + u64::from(ATLAS_SLOTS * pitch.ring()) * 32
-            + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES * (1 + SAMPLES as u64) + SLOT_BYTES as u64 + TILE_FLAGS_BYTES + DISP_MASK_BYTES)
+            + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES * (1 + SAMPLES as u64) + SLOT_BYTES as u64 + TILE_FLAGS_BYTES + DISP_MASK_BYTES + DAB_PACKET_TILE_BYTES)
             + coarse::FINE_WORK_ROW_BYTES
     }
     fn carry_f16_bytes(rows: u32, pitch: CellPitch) -> u64 {
@@ -949,6 +985,7 @@ impl WetLayer {
         self.atlas.planes().map(|plane| crate::texture_bytes(&plane.texture)).sum::<u64>()
             + self.activity.size() + self.readbacks.iter().map(wgpu::Buffer::size).sum::<u64>()
             + self.slots.size() + self.tile_flags.size() + self.disp_state.size()
+            + self.dab_packet_buf.size() + self.rel_max_buf.size() + self.contact_meta.size()
             + self.resident.bytes() + self.growing.list.bytes() + self.inject_list.bytes() + self.contact_groups.len() as u64 * CONTACT_BYTES
             + self.brush_record.size() + self.brush_delta.size() + self.bead_result.size()
             + crate::texture_bytes(&self.reach_h.texture)
@@ -969,7 +1006,7 @@ impl WetLayer {
         let dispatch = self.resident.bytes() + self.growing.list.bytes() + self.inject_list.bytes() + self.contact_groups.len() as u64 * CONTACT_BYTES;
         let row_bytes = (self.bytes() - Self::carry_f16_bytes(self.atlas.rows, pitch) - self.coarse.fixed_and_coarse_bytes() - pitch.fine_fixed_bytes() - dispatch) / u64::from(self.atlas.rows);
         row_bytes * u64::from(next) + Self::carry_f16_bytes(next, pitch) + Self::dispatch_bytes(next).saturating_sub(dispatch)
-            + coarse::STATE_FLAGS_BYTES + coarse_growth
+            + DAB_PACKET_FIXED_BYTES + coarse::STATE_FLAGS_BYTES + coarse_growth
     }
     fn slot_buffer(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor slots"), size: u64::from(capacity) * SLOT_BYTES as u64,
@@ -990,6 +1027,14 @@ impl WetLayer {
             label: Some("Watercolor displacement state"), size: DISP_LISTS_BYTES + u64::from(capacity) * DISP_MASK_BYTES, mapped_at_creation: false,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        })
+    }
+    fn dab_packet_buffer(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Watercolor dabs and contact groups"),
+            size: DAB_PACKET_FIXED_BYTES + u64::from(capacity) * DAB_PACKET_TILE_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         })
     }
     pub(super) fn mark_water_masks_high(&self, encoder: &mut CommandEncoder) {
@@ -1131,6 +1176,8 @@ impl WetLayer {
         self.activity = activity;
         self.tile_flags = tile_flags;
         self.disp_state = Self::disp_state_buffer(&self.device, capacity);
+        self.dab_packet_buf = Self::dab_packet_buffer(&self.device, capacity);
+        self.dab_packet_receipt = None;
         self.readbacks = Self::readback_ring(&self.device, capacity);
         self.slots = Self::slot_buffer(&self.device, capacity);
         self.occupants.resize(capacity as usize, None);
@@ -1275,8 +1322,8 @@ impl WetLayer {
         self.run_grid(encoder, entry, groups, offsets, workgroups, None);
     }
     fn run_grid(&self, encoder: &mut CommandEncoder, entry: Entry, groups: &[&wgpu::BindGroup], offsets: &[u32], workgroups: [u32; 3], indirect: Option<(&wgpu::Buffer, u64)>) {
-        let contacts = matches!(entry, Entry::DabFields | Entry::DabRelMax | Entry::DabBellyDemand
-            | Entry::MidpointBellyDemand | Entry::Inject | Entry::MidpointInject | Entry::DabTip);
+        let contacts = matches!(entry, Entry::DabFields | Entry::DabRelMax | Entry::MidpointRelMax
+            | Entry::DabBellyDemand | Entry::Inject | Entry::MidpointInject | Entry::DabTip);
         let visits = if entry == Entry::SelectDabGroups { CONTACT_TILES as u32 } else if contacts { encoder.wash_dabs } else if entry == Entry::ShearScales {
             self.tiles.len().div_ceil(64) as u32
         } else { 1 };
@@ -1286,6 +1333,9 @@ impl WetLayer {
         if let Some((buffer, offset)) = indirect { pass.dispatch_workgroups_indirect(buffer, offset); }
         else { pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]); }
     }
+    fn run_entry(&self, encoder: &mut CommandEncoder, entry: Entry, group: &wgpu::BindGroup, offsets: &[u32], workgroups: [u32; 3], indirect: Option<(&wgpu::Buffer, u64)>) {
+        self.run_grid(encoder, entry, &[group, &self.selection][..1 + usize::from(ENTRIES[entry as usize].2)], offsets, workgroups, indirect);
+    }
     fn run(&self, encoder: &mut CommandEncoder, entry: Entry, groups: &[&wgpu::BindGroup], workgroups: [u32; 3]) {
         self.run_offset(encoder, entry, groups, &[], workgroups);
     }
@@ -1293,15 +1343,9 @@ impl WetLayer {
     fn dispatch(&self, encoder: &mut CommandEncoder, entry: Entry, resources: &[wgpu::BindingResource<'_>], groups: [u32; 3]) {
         if groups[2] == 0 { return; }
         let group = self.bound(entry, resources);
-        self.run(encoder, entry, &[&group, &self.selection][..1 + usize::from(ENTRIES[entry as usize].2)], groups);
-    }
-
-    fn dispatch_contact(&self, encoder: &mut CommandEncoder, entry: Entry, resources: &[wgpu::BindingResource<'_>], count: u32, list: &wgpu::Buffer, list_index: u64) {
-        if count == 0 { return; }
-        let side = self.pitch().slot_cells();
-        let group = self.bound(entry, resources);
-        let offset = list_index * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
-        self.run_grid(encoder, entry, &[&group, &self.selection][..1 + usize::from(ENTRIES[entry as usize].2)], &[], [side / 8, side / 8, count], Some((list, offset)));
+        let dynamic = ENTRIES[entry as usize].1.iter().any(|b| matches!(b, Binding::DabMeta | Binding::SelectMeta));
+        let offsets: &[u32] = if dynamic { &[0] } else { &[] };
+        self.run_entry(encoder, entry, &group, offsets, groups, None);
     }
 
     fn contact_keys(list: &wgpu::Buffer, list_index: u64) -> wgpu::BindingResource<'_> {
@@ -1309,6 +1353,14 @@ impl WetLayer {
             buffer: list,
             offset: list_index * CONTACT_LIST_STRIDE,
             size: wgpu::BufferSize::new(DISPATCH_BYTES as u64),
+        })
+    }
+
+    fn contact_meta_binding(&self, size: u64) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.contact_meta,
+            offset: 0,
+            size: wgpu::BufferSize::new(size),
         })
     }
 
@@ -1325,65 +1377,110 @@ impl WetLayer {
         total_tiles.saturating_mul(blocks_per_tile) <= DISPATCH_SLOTS as u32
     }
 
-    fn compact_disp_chunk(&self, encoder: &mut CommandEncoder, tiles: &wgpu::Buffer, count: u32, is_ridge: bool) -> Result<(), GpuRasterError> {
-        let meta = self.dab_meta([count, u32::from(is_ridge), 0, 0])?;
-        self.dispatch(encoder, Entry::CompactDispChunk, &[
-            tiles.as_entire_binding(), meta.as_entire_binding(), self.disp_state.as_entire_binding(),
-        ], [1, 1, 1]);
-        Ok(())
+    fn dab_can_shear(dab: &Dab, shear_k: f32, pitch: CellPitch) -> bool {
+        if shear_k <= 0.0 || dab.speed <= 1e-3 || dab.exposure == 0.0 { return false; }
+        let move_len = dab.move_dir[0].hypot(dab.move_dir[1]);
+        (0.35 / pitch.scale_f32()) * shear_k * (4.0 * dab.speed).min(3.0) * dab.exposure.abs() * move_len > 0.0199
+    }
+
+    fn reserve_contact_meta(&mut self, encoder: &mut CommandEncoder, slots: usize) -> (u64, bool) {
+        debug_assert!(slots <= CONTACT_META_SLOTS);
+        let receipt = encoder.submission();
+        if !self.contact_meta_receipt.as_ref().is_some_and(|held| held.same(&receipt)) {
+            self.contact_meta_receipt = Some(receipt);
+            self.contact_meta_cursor = 0;
+            self.contact_meta_wrapped = false;
+        }
+        if self.contact_meta_cursor + slots > CONTACT_META_SLOTS {
+            self.contact_meta_cursor = 0;
+            self.contact_meta_wrapped = true;
+        }
+        let offset = self.contact_meta_cursor as u64 * CONTACT_META_STRIDE;
+        self.contact_meta_cursor += slots;
+        (offset, !self.contact_meta_wrapped)
+    }
+
+    fn meta_words_bytes(words: [u32; 4]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *chunk = word.to_le_bytes();
+        }
+        out
+    }
+
+    fn select_meta_bytes(words: [u32; 4], dab: &Dab) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        out[..16].copy_from_slice(&Self::meta_words_bytes(words));
+        for (chunk, word) in out[16..128].as_chunks_mut::<4>().0.iter_mut().zip(dab.words()) {
+            *chunk = word.to_le_bytes();
+        }
+        out
+    }
+
+    fn write_meta_slot(mapped: &mut wgpu::BufferViewMut, slot: usize, words: [u32; 4]) {
+        let at = slot * CONTACT_META_STRIDE as usize;
+        mapped.slice(at..at + 16).copy_from_slice(&Self::meta_words_bytes(words));
+    }
+
+    fn write_select_slot(mapped: &mut wgpu::BufferViewMut, slot: usize, words: [u32; 4], dab: &Dab) {
+        let at = slot * CONTACT_META_STRIDE as usize;
+        mapped.slice(at..at + 128).copy_from_slice(&Self::select_meta_bytes(words, dab));
+    }
+
+    fn write_contact_meta_words(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, words: [u32; 4]) -> Result<u32, GpuRasterError> {
+        let (offset, prologue) = self.reserve_contact_meta(encoder, 1);
+        let commands = if prologue { encoder.prologue() } else { &mut **encoder };
+        uploads.write_mapped(commands, &self.contact_meta, offset, 16, |mapped| mapped.copy_from_slice(&Self::meta_words_bytes(words)))?;
+        Ok(offset as u32)
+    }
+
+    fn compact_disp_chunk(&mut self, encoder: &mut CommandEncoder, chunk: usize, meta_offset: u32) {
+        let group = self.cached(Entry::CompactDispChunk, chunk, |l| l.bound(Entry::CompactDispChunk, &[
+            l.inject_list.buffers[chunk].as_entire_binding(), l.contact_meta_binding(16), l.disp_state.as_entire_binding(),
+        ]));
+        self.run_entry(encoder, Entry::CompactDispChunk, &group, &[meta_offset], [1, 1, 1], None);
     }
 
     fn dab_meta(&self, words: [u32; 4]) -> Result<wgpu::Buffer, GpuRasterError> {
         crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor {
             label: Some("Watercolor dab meta"),
-            contents: &words.map(u32::to_le_bytes).concat(),
+            contents: &Self::meta_words_bytes(words),
             usage: wgpu::BufferUsages::UNIFORM,
         })
     }
 
+    #[cfg(test)]
     fn select_meta(&self, words: [u32; 4], dab: &Dab) -> Result<wgpu::Buffer, GpuRasterError> {
-        let mut bytes = [0u8; 128];
-        for (dst, word) in bytes[..16].as_chunks_mut::<4>().0.iter_mut().zip(words) {
-            *dst = word.to_le_bytes();
-        }
-        for (dst, word) in bytes[16..].as_chunks_mut::<4>().0.iter_mut().zip(dab.words()) {
-            *dst = word.to_le_bytes();
-        }
         crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor {
             label: Some("Watercolor select meta"),
-            contents: &bytes,
+            contents: &Self::select_meta_bytes(words, dab),
             usage: wgpu::BufferUsages::UNIFORM,
         })
     }
 
-    fn dab_packet(&self, dabs: &[Dab], slots: &[u32]) -> Result<wgpu::Buffer, GpuRasterError> {
+    fn write_dab_packet(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, dabs: &[Dab], slots: &[u32]) -> Result<(), GpuRasterError> {
         let start = 7 * dabs.len() as u64;
         let slot_words = slots.iter().max().map_or(0, |&slot| u64::from(slot) + 1);
         let bounds = start + slot_words.div_ceil(4);
         let required = 16 * (1 + bounds);
         let limit = self.device.limits().max_storage_buffer_binding_size;
         if required > limit { return Err(GpuRasterError::UploadLimit { required, limit }); }
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Watercolor dabs and contact groups"), size: required, usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: true,
-        });
-        {
-            let mut mapped = buffer.get_mapped_range_mut(..).map_err(|e| GpuRasterError::MapFailed(e.to_string()))?;
-            let mut prefix = Vec::new();
-            let size = 16 * (1 + bounds as usize);
-            prefix.try_reserve_exact(size).map_err(|_| GpuRasterError::UploadAllocationFailed)?;
-            prefix.extend([dabs.len() as u32, start as u32, bounds as u32, 0].into_iter().flat_map(u32::to_le_bytes));
-            prefix.extend(dabs.iter().flat_map(Dab::words).flat_map(f32::to_le_bytes));
-            let map = prefix.len();
-            prefix.resize(size, 0);
+        let receipt = encoder.submission();
+        let first = !self.dab_packet_receipt.as_ref().is_some_and(|held| held.same(&receipt));
+        self.dab_packet_receipt = Some(receipt);
+        let commands = if first { encoder.prologue() } else { &mut **encoder };
+        uploads.write_mapped(commands, &self.dab_packet_buf, 0, required, |mapped| {
+            let map_len = (required - 16 * (1 + start)) as usize;
+            let mut tile_map = vec![0u32; map_len / 4];
             for (i, &slot) in slots.iter().enumerate() {
-                let at = map + 4 * slot as usize;
-                prefix[at..at + 4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+                tile_map[slot as usize] = i as u32 + 1;
             }
-            mapped.slice(..size).copy_from_slice(&prefix);
-        }
-        buffer.unmap();
-        Ok(buffer)
+            let header = [dabs.len() as u32, start as u32, bounds as u32, 0];
+            let words = header.into_iter()
+                .chain(dabs.iter().flat_map(|dab| dab.words().into_iter().map(f32::to_bits)))
+                .chain(tile_map);
+            crate::vector::fill_words(mapped, 0, words);
+        })
     }
 
     fn write_inject_list(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, slots: &[u32]) -> Result<(), GpuRasterError> {
@@ -1404,6 +1501,8 @@ impl WetLayer {
         tip_cell: [f32; 2],
     ) -> Result<(), GpuRasterError> {
         self.prepare(encoder, uploads)?;
+        self.brush_ridge_k[slot as usize] = init.dyn_p[0];
+        self.brush_shear_k[slot as usize] = init.dyn_p[1];
         let offset = u64::from(slot) * BRUSH_RECORD_STRIDE;
         uploads.write_at(encoder, &self.brush_record, offset, &init.bytes())?;
         encoder.clear_buffer(&self.brush_delta, u64::from(slot) * BRUSH_DELTA_STRIDE, Some(BRUSH_DELTA_STRIDE));
@@ -1415,11 +1514,14 @@ impl WetLayer {
         let gx = (tip_cell[0].round() as i64).clamp(0, i64::from(doc_w - 1)) as u32;
         let gy = (tip_cell[1].round() as i64).clamp(0, i64::from(doc_h - 1)) as u32;
         let tile_slot = self.slot([gx / side, gy / side]).unwrap_or(MISSING);
-        let meta = self.dab_meta([tile_slot, gx % side, gy % side, slot])?;
-        let current = &self.atlas.fields[self.parity];
-        self.dispatch(encoder, Entry::SampleStartWet, &[
-            current.state.resource(), self.atlas.link.resource(), self.brush_record.as_entire_binding(), meta.as_entire_binding(),
-        ], [1, 1, 1]);
+        let meta_offset = self.write_contact_meta_words(encoder, uploads, [tile_slot, gx % side, gy % side, slot])?;
+        let group = self.cached(Entry::SampleStartWet, 0, |l| {
+            let current = &l.atlas.fields[l.parity];
+            l.bound(Entry::SampleStartWet, &[
+                current.state.resource(), l.atlas.link.resource(), l.brush_record.as_entire_binding(), l.contact_meta_binding(16),
+            ])
+        });
+        self.run_entry(encoder, Entry::SampleStartWet, &group, &[meta_offset], [1, 1, 1], None);
         Ok(())
     }
 
@@ -1441,7 +1543,19 @@ impl WetLayer {
         encoder.wash_dabs = dabs.len() as u32;
         self.prepare(encoder, uploads)?;
         let pitch = self.pitch();
-        let margin_cells = if run_shear { 18.0 / pitch.scale_f32() } else if run_ridge { 2.0 } else { 0.0 };
+        let ridge_k = self.brush_ridge_k[slot as usize];
+        let shear_k = self.brush_shear_k[slot as usize];
+        let mut dab_flags = Vec::with_capacity(dabs.len());
+        let mut any_ridge = false;
+        let mut any_shear = false;
+        for dab in dabs {
+            let ridge = run_ridge && ridge_k > 0.0 && dab.speed > 1e-3;
+            let shear = run_shear && Self::dab_can_shear(dab, shear_k, pitch);
+            any_ridge |= ridge;
+            any_shear |= shear;
+            dab_flags.push((ridge, shear));
+        }
+        let margin_cells = if any_shear { 18.0 / pitch.scale_f32() } else if any_ridge { 2.0 } else { 0.0 };
         let touched = self.touched(dabs, margin_cells);
         if touched.is_empty() { return Ok(()); }
         for &tile_slot in &touched {
@@ -1450,217 +1564,486 @@ impl WetLayer {
             self.dryness.mirrored[tile_slot as usize] = false;
         }
         self.hold_dirty = true;
-        let buffer = self.dab_packet(dabs, &touched)?;
+        self.write_dab_packet(encoder, uploads, dabs, &touched)?;
         self.write_inject_list(encoder, uploads, &touched)?;
-        let rel_max_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Watercolor dab rel max"),
-            size: 4 * dabs.len() as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
         let mut support = touched;
         encoder.wash_dabs = 1;
-        for (i, dab) in dabs.iter().enumerate() {
-            if run_shear && dabs.len() > 1 {
-                let next = self.touched(std::slice::from_ref(dab), margin_cells);
-                if next != support {
-                    self.write_inject_list(encoder, uploads, &next)?;
-                    support = next;
-                }
-            }
-            let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
-            let (words_cur, words_spare) = (&self.atlas.fields[self.word_parity].words, &self.atlas.fields[1 - self.word_parity].words);
-            let ridge_cap = 0.15 * (dab.exposure / 4.0).clamp(0.0, 1.0);
-            let run_ridge = run_ridge && dab.speed > 1e-3;
-            let run_shear = run_shear && dab.speed > 1e-3;
-            let flags = u32::from(run_shear) | (u32::from(run_ridge) << 1);
-            let clear_disp = u32::from(flags != 0) << 2;
-            let append_disp = u32::from(flags != 0 && self.span_wide_disp(support.len() as u32)) << 3;
-            let first_count = self.inject_list.counts.first().copied().unwrap_or(0);
-            let meta = self.select_meta([slot, ridge_cap.to_bits(), flags | clear_disp | append_disp | (first_count << 4), i as u32], dab)?;
-            for (chunk_idx, ((tiles, count), groups)) in self.inject_list.chunks().zip(&self.contact_groups).enumerate() {
-                let tail;
-                let chunk_meta = if chunk_idx == 0 {
-                    &meta
-                } else {
-                    tail = self.select_meta([slot, ridge_cap.to_bits(), flags | append_disp | (count << 4), i as u32], dab)?;
-                    &tail
-                };
-                self.dispatch(encoder, Entry::SelectDabGroups, &[
-                    self.slots.as_entire_binding(), tiles.as_entire_binding(),
-                    self.brush_record.as_entire_binding(), chunk_meta.as_entire_binding(), groups.as_entire_binding(),
-                    self.tile_flags.as_entire_binding(), self.disp_state.as_entire_binding(),
-                ], [1, 1, 1]);
-            }
-            if run_shear || run_ridge {
-                for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
-                    self.dispatch_contact(encoder, Entry::DabFields, &[
-                        self.slots.as_entire_binding(), Self::contact_keys(list, LIST_FIELDS), self.step_params.as_entire_binding(),
-                        current.state.resource(), current.deposit.resource(), self.atlas.link.resource(),
-                        self.atlas.flux_a.resource(), self.atlas.act_r32.resource(), self.brush_record.as_entire_binding(), meta.as_entire_binding(),
-                        self.disp_state.as_entire_binding(),
-                    ], count, list, LIST_FIELDS);
-                }
-            }
-            let (belly, inject) = if dab.uses_cell_midpoint() {
-                (Entry::MidpointBellyDemand, Entry::MidpointInject)
+        if support.len() <= CONTACT_TILES {
+            let per_dab_support = any_shear && dabs.len() > 1;
+            let supports: Vec<Vec<u32>> = if per_dab_support {
+                dabs.iter().map(|dab| self.touched(std::slice::from_ref(dab), margin_cells)).collect()
             } else {
-                (Entry::DabBellyDemand, Entry::Inject)
+                Vec::new()
             };
-            for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
-                self.dispatch_contact(encoder, Entry::DabRelMax, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(list, LIST_BODY), self.step_params.as_entire_binding(),
-                    current.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
-                    self.brush_record.as_entire_binding(), meta.as_entire_binding(), rel_max_buf.as_entire_binding(),
-                ], count, list, LIST_BODY);
+            let mut batch_start = 0usize;
+            while batch_start < dabs.len() {
+                let mut batch_slots = 0usize;
+                let mut batch_end = batch_start;
+                while batch_end < dabs.len() {
+                    let count = if per_dab_support { supports[batch_end].len() } else { support.len() };
+                    let need = 1 + usize::from(dab_flags[batch_end].1 && count > 0);
+                    if batch_slots + need > CONTACT_META_SLOTS { break; }
+                    batch_slots += need;
+                    batch_end += 1;
+                }
+                let (base_offset, prologue) = self.reserve_contact_meta(encoder, batch_slots);
+                let commands = if prologue { encoder.prologue() } else { &mut **encoder };
+                let mut meta_offsets = Vec::with_capacity(batch_end - batch_start);
+                uploads.write_mapped(commands, &self.contact_meta, base_offset, batch_slots as u64 * CONTACT_META_STRIDE, |mapped| {
+                    let mut cursor = 0usize;
+                    for i in batch_start..batch_end {
+                        let dab = &dabs[i];
+                        let (dab_ridge, dab_shear) = dab_flags[i];
+                        let count = (if per_dab_support { supports[i].len() } else { support.len() }) as u32;
+                        let ridge_cap = 0.15 * (dab.exposure / 4.0).clamp(0.0, 1.0);
+                        let flags = u32::from(dab_shear) | (u32::from(dab_ridge) << 1);
+                        let clear_disp = u32::from(flags != 0) << 2;
+                        let append_disp = u32::from(flags != 0 && self.span_wide_disp(count)) << 3;
+                        let m_off = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
+                        Self::write_select_slot(mapped, cursor, [slot, ridge_cap.to_bits(), flags | clear_disp | append_disp | (count << 4), i as u32], dab);
+                        cursor += 1;
+                        let s_off = if dab_shear && count > 0 {
+                            let off = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
+                            Self::write_meta_slot(mapped, cursor, [0, count, 0, 0]);
+                            cursor += 1;
+                            Some(off)
+                        } else {
+                            None
+                        };
+                        meta_offsets.push((m_off, s_off));
+                    }
+                })?;
+                for (local_i, i) in (batch_start..batch_end).enumerate() {
+                    if per_dab_support && supports[i] != support {
+                        self.write_inject_list(encoder, uploads, &supports[i])?;
+                        support.clone_from(&supports[i]);
+                    }
+                    let (dab_ridge, dab_shear) = dab_flags[i];
+                    let (meta_offset, shear_offset) = meta_offsets[local_i];
+                    self.run_dab_contact(encoder, &dabs[i], dab_ridge, dab_shear, meta_offset, None, None);
+                    if dab_ridge { self.displace_ridge_with(encoder, meta_offset, None)?; }
+                    if let Some(s_off) = shear_offset { self.displace_hair_single(encoder, support.len() as u32, s_off); }
+                }
+                batch_start = batch_end;
             }
-            self.dispatch(encoder, Entry::DabPatchRelMax, &[
-                buffer.as_entire_binding(), rel_max_buf.as_entire_binding(), meta.as_entire_binding(),
-            ], [1, 1, 1]);
-            for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
-                self.dispatch_contact(encoder, belly, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(list, LIST_DEMAND), self.step_params.as_entire_binding(),
-                    current.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
-                    self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-                ], count, list, LIST_DEMAND);
+        } else {
+            for (i, dab) in dabs.iter().enumerate() {
+                if any_shear && dabs.len() > 1 {
+                    let next = self.touched(std::slice::from_ref(dab), margin_cells);
+                    if next != support {
+                        self.write_inject_list(encoder, uploads, &next)?;
+                        support = next;
+                    }
+                }
+                let (dab_ridge, dab_shear) = dab_flags[i];
+                let ridge_cap = 0.15 * (dab.exposure / 4.0).clamp(0.0, 1.0);
+                let flags = u32::from(dab_shear) | (u32::from(dab_ridge) << 1);
+                let clear_disp = u32::from(flags != 0) << 2;
+                let span_wide = self.span_wide_disp(support.len() as u32);
+                let append_disp = u32::from(flags != 0 && span_wide) << 3;
+                let chunks = self.inject_list.counts.len();
+                let first_count = self.inject_list.counts.first().copied().unwrap_or(0);
+                let last_count = self.inject_list.counts.last().copied().unwrap_or(0);
+                let need_mid = chunks > 2;
+                let need_last = chunks > 1;
+                let need_ridge_compact = dab_ridge && !span_wide && chunks > 0;
+                let slots = 1 + usize::from(need_mid) + usize::from(need_last)
+                    + if need_ridge_compact { 1 + usize::from(chunks > 1) } else { 0 };
+                let (base_offset, prologue) = self.reserve_contact_meta(encoder, slots);
+                let commands = if prologue { encoder.prologue() } else { &mut **encoder };
+                let mut mid_off = None;
+                let mut last_off = None;
+                let mut ridge_compact = None;
+                uploads.write_mapped(commands, &self.contact_meta, base_offset, slots as u64 * CONTACT_META_STRIDE, |mapped| {
+                    let mut cursor = 0usize;
+                    Self::write_select_slot(mapped, cursor,
+                        [slot, ridge_cap.to_bits(), flags | clear_disp | append_disp | (first_count << 4), i as u32], dab);
+                    cursor += 1;
+                    if need_mid {
+                        mid_off = Some((base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32);
+                        Self::write_select_slot(mapped, cursor,
+                            [slot, ridge_cap.to_bits(), flags | append_disp | ((CONTACT_TILES as u32) << 4), i as u32], dab);
+                        cursor += 1;
+                    }
+                    if need_last {
+                        last_off = Some((base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32);
+                        Self::write_select_slot(mapped, cursor,
+                            [slot, ridge_cap.to_bits(), flags | append_disp | (last_count << 4), i as u32], dab);
+                        cursor += 1;
+                    }
+                    if need_ridge_compact {
+                        let first_c = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
+                        let full_count = if chunks > 1 { CONTACT_TILES as u32 } else { last_count };
+                        Self::write_meta_slot(mapped, cursor, [full_count, 1, 0, 0]);
+                        cursor += 1;
+                        let last_c = if chunks > 1 {
+                            let off = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
+                            Self::write_meta_slot(mapped, cursor, [last_count, 1, 0, 0]);
+                            off
+                        } else {
+                            first_c
+                        };
+                        ridge_compact = Some((first_c, last_c));
+                    }
+                })?;
+                let meta_offset = base_offset as u32;
+                self.run_dab_contact(encoder, dab, dab_ridge, dab_shear, meta_offset, mid_off, last_off);
+                if dab_ridge { self.displace_ridge_with(encoder, meta_offset, ridge_compact)?; }
+                if dab_shear && !support.is_empty() { self.displace_hair(encoder, uploads, support.len() as u32)?; }
             }
-            self.dispatch(encoder, Entry::DabBellyBudget, &[
-                self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-            ], [1, 1, 1]);
-            for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
-                self.dispatch_contact(encoder, inject, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(list, LIST_CONTACT), self.step_params.as_entire_binding(),
-                    current.state.resource(), current.deposit.resource(), self.atlas.link.resource(),
-                    spare.state.resource(), spare.deposit.resource(), buffer.as_entire_binding(),
-                    self.atlas.flux_b.resource(), self.atlas.dry_cov.resource(), self.atlas.hold.resource(),
-                    self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-                ], count, list, LIST_CONTACT);
-            }
-            for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
-                self.dispatch_contact(encoder, Entry::DabSync, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(list, LIST_CONTACT), self.step_params.as_entire_binding(),
-                    spare.state.resource(), current.pops.resource(), spare.deposit.resource(), words_cur.resource(),
-                    self.atlas.link.resource(), spare.pops.resource(), words_spare.resource(), self.tile_flags.as_entire_binding(),
-                    self.atlas.flux_b.resource(), self.pipelines.parity[self.parity].as_entire_binding(),
-                    self.atlas.dry_cov.resource(), self.atlas.hold.resource(), current.deposit.resource(),
-                ], count, list, LIST_CONTACT);
-            }
-            self.dispatch(encoder, Entry::DabTipBudget, &[
-                self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-            ], [1, 1, 1]);
-            for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
-                self.dispatch_contact(encoder, Entry::DabTip, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(list, LIST_CONTACT), self.step_params.as_entire_binding(),
-                    spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), words_spare.resource(), self.atlas.link.resource(),
-                    current.state.resource(), current.pops.resource(), current.deposit.resource(), words_cur.resource(),
-                    buffer.as_entire_binding(), self.atlas.flux_b.resource(), self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-                ], count, list, LIST_CONTACT);
-            }
-            self.dispatch(encoder, Entry::DabCommitBrush, &[
-                self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-            ], [1, 1, 1]);
-            if run_ridge { self.displace_ridge(encoder, &buffer, &meta)?; }
-            if run_shear && !support.is_empty() { self.displace_hair(encoder, support.len() as u32)?; }
         }
         self.brush_dirty_mask |= 1u8 << slot;
         self.reach_needs_water = true;
         Ok(())
     }
 
-    fn displace_hair(&self, encoder: &mut CommandEncoder, total_touched: u32) -> Result<(), GpuRasterError> {
-        let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
-        if self.span_wide_disp(total_touched) {
-            self.dispatch_contact(encoder, Entry::ShearFwd, &[
-                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), self.step_params.as_entire_binding(),
-                current.state.resource(), self.atlas.link.resource(), spare.state.resource(), self.atlas.flux_a.resource(),
-                self.disp_mask_ro(),
-            ], total_touched, &self.disp_state, DISP_SHEAR_LIST);
-            self.dispatch_contact(encoder, Entry::ShearMc, &[
-                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), self.step_params.as_entire_binding(),
-                current.state.resource(), spare.state.resource(), self.atlas.link.resource(),
-                self.atlas.flux_a.resource(), self.atlas.flux_b.resource(), self.disp_mask_ro(),
-            ], total_touched, &self.disp_state, DISP_SHEAR_LIST);
-        } else {
-            for (tiles, count) in self.inject_list.chunks() {
-                self.compact_disp_chunk(encoder, tiles, count, false)?;
-                self.dispatch_contact(encoder, Entry::ShearFwd, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), self.step_params.as_entire_binding(),
-                    current.state.resource(), self.atlas.link.resource(), spare.state.resource(), self.atlas.flux_a.resource(),
-                    self.disp_mask_ro(),
-                ], count, &self.disp_state, DISP_SHEAR_LIST);
-            }
-            for (tiles, count) in self.inject_list.chunks() {
-                self.compact_disp_chunk(encoder, tiles, count, false)?;
-                self.dispatch_contact(encoder, Entry::ShearMc, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), self.step_params.as_entire_binding(),
-                    current.state.resource(), spare.state.resource(), self.atlas.link.resource(),
-                    self.atlas.flux_a.resource(), self.atlas.flux_b.resource(), self.disp_mask_ro(),
-                ], count, &self.disp_state, DISP_SHEAR_LIST);
+    fn run_dab_contact(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        dab: &Dab,
+        run_ridge: bool,
+        run_shear: bool,
+        meta_offset: u32,
+        mid_offset: Option<u32>,
+        last_offset: Option<u32>,
+    ) {
+        let side = self.pitch().slot_cells();
+        let chunks = self.inject_list.counts.len();
+        for chunk in 0..chunks {
+            if self.inject_list.counts[chunk] == 0 { continue; }
+            let chunk_meta = if chunk == 0 {
+                meta_offset
+            } else if chunk + 1 == chunks {
+                last_offset.unwrap_or(meta_offset)
+            } else {
+                mid_offset.unwrap_or(meta_offset)
+            };
+            let group = self.cached(Entry::SelectDabGroups, chunk, |l| l.bound(Entry::SelectDabGroups, &[
+                l.slots.as_entire_binding(), l.inject_list.buffers[chunk].as_entire_binding(),
+                l.brush_record.as_entire_binding(), l.contact_meta_binding(128), l.contact_groups[chunk].as_entire_binding(),
+                l.tile_flags.as_entire_binding(), l.disp_state.as_entire_binding(),
+            ]));
+            self.run_entry(encoder, Entry::SelectDabGroups, &group, &[chunk_meta], [1, 1, 1], None);
+        }
+        if run_shear || run_ridge {
+            let offset = LIST_FIELDS * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
+            for chunk in 0..chunks {
+                let count = self.inject_list.counts[chunk];
+                if count == 0 { continue; }
+                let group = self.cached(Entry::DabFields, chunk, |l| {
+                    let current = &l.atlas.fields[l.parity];
+                    l.bound(Entry::DabFields, &[
+                        l.slots.as_entire_binding(), Self::contact_keys(&l.contact_groups[chunk], LIST_FIELDS), l.step_params.as_entire_binding(),
+                        current.state.resource(), current.deposit.resource(), l.atlas.link.resource(),
+                        l.atlas.flux_a.resource(), l.atlas.act_r32.resource(), l.brush_record.as_entire_binding(), l.contact_meta_binding(128),
+                        l.disp_state.as_entire_binding(),
+                    ])
+                });
+                self.run_entry(encoder, Entry::DabFields, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], offset)));
             }
         }
-        let mut offset = 0u32;
-        for (list, count) in self.inject_list.chunks() {
-            let sum_meta = self.dab_meta([offset, total_touched, 0, 0])?;
-            self.dispatch(encoder, Entry::ShearSumTiles, &[
-                list.as_entire_binding(), current.state.resource(), spare.state.resource(), self.atlas.flux_b.resource(),
-                sum_meta.as_entire_binding(), self.coarse.tile_sums().as_entire_binding(),
-                self.disp_mask_ro(),
-            ], [1, 1, count]);
-            offset += count;
-        }
-        let scale_meta = self.dab_meta([0, total_touched, 0, 0])?;
-        self.dispatch(encoder, Entry::ShearScales, &[
-            scale_meta.as_entire_binding(), self.coarse.tile_sums().as_entire_binding(),
-        ], [1, 1, 1]);
-        if self.span_wide_disp(total_touched) {
-            self.dispatch_contact(encoder, Entry::ShearApply, &[
-                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), spare.state.resource(),
-                current.state.resource(), self.atlas.flux_b.resource(), self.coarse.tile_sums().as_entire_binding(),
-            ], total_touched, &self.disp_state, DISP_SHEAR_LIST);
+        let (rel_max_entry, inject_entry) = if dab.uses_cell_midpoint() {
+            (Entry::MidpointRelMax, Entry::MidpointInject)
         } else {
-            for (tiles, count) in self.inject_list.chunks() {
-                self.compact_disp_chunk(encoder, tiles, count, false)?;
-                self.dispatch_contact(encoder, Entry::ShearApply, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), spare.state.resource(),
-                    current.state.resource(), self.atlas.flux_b.resource(), self.coarse.tile_sums().as_entire_binding(),
-                ], count, &self.disp_state, DISP_SHEAR_LIST);
+            (Entry::DabRelMax, Entry::Inject)
+        };
+        let body_off = LIST_BODY * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
+        for chunk in 0..chunks {
+            let count = self.inject_list.counts[chunk];
+            if count == 0 { continue; }
+            let group = self.cached(rel_max_entry, chunk, |l| {
+                let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+                let words_spare = &l.atlas.fields[1 - l.word_parity].words;
+                l.bound(rel_max_entry, &[
+                    l.slots.as_entire_binding(), Self::contact_keys(&l.contact_groups[chunk], LIST_BODY), l.step_params.as_entire_binding(),
+                    current.state.resource(), l.atlas.link.resource(), spare.pops.resource(), words_spare.resource(),
+                    l.dab_packet_buf.as_entire_binding(), l.brush_record.as_entire_binding(), l.contact_meta_binding(16),
+                    l.rel_max_buf.as_entire_binding(),
+                ])
+            });
+            self.run_entry(encoder, rel_max_entry, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], body_off)));
+        }
+        let patch_g = self.cached(Entry::DabPatchRelMax, 0, |l| l.bound(Entry::DabPatchRelMax, &[
+            l.dab_packet_buf.as_entire_binding(), l.rel_max_buf.as_entire_binding(), l.contact_meta_binding(16),
+        ]));
+        self.run_entry(encoder, Entry::DabPatchRelMax, &patch_g, &[meta_offset], [1, 1, 1], None);
+        let demand_off = LIST_DEMAND * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
+        for chunk in 0..chunks {
+            let count = self.inject_list.counts[chunk];
+            if count == 0 { continue; }
+            let group = self.cached(Entry::DabBellyDemand, chunk, |l| {
+                let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+                l.bound(Entry::DabBellyDemand, &[
+                    l.slots.as_entire_binding(), Self::contact_keys(&l.contact_groups[chunk], LIST_DEMAND), l.step_params.as_entire_binding(),
+                    current.state.resource(), spare.pops.resource(), l.atlas.link.resource(), l.dab_packet_buf.as_entire_binding(),
+                    l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
+                ])
+            });
+            self.run_entry(encoder, Entry::DabBellyDemand, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], demand_off)));
+        }
+        let belly_budget_g = self.cached(Entry::DabBellyBudget, 0, |l| l.bound(Entry::DabBellyBudget, &[
+            l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
+        ]));
+        self.run_entry(encoder, Entry::DabBellyBudget, &belly_budget_g, &[meta_offset], [1, 1, 1], None);
+        let contact_off = LIST_CONTACT * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
+        for chunk in 0..chunks {
+            let count = self.inject_list.counts[chunk];
+            if count == 0 { continue; }
+            let group = self.cached(inject_entry, chunk, |l| {
+                let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+                let words_spare = &l.atlas.fields[1 - l.word_parity].words;
+                l.bound(inject_entry, &[
+                    l.slots.as_entire_binding(), Self::contact_keys(&l.contact_groups[chunk], LIST_CONTACT), l.step_params.as_entire_binding(),
+                    current.state.resource(), spare.pops.resource(), current.deposit.resource(), words_spare.resource(), l.atlas.link.resource(),
+                    spare.state.resource(), spare.deposit.resource(), l.dab_packet_buf.as_entire_binding(),
+                    l.atlas.flux_b.resource(), l.atlas.dry_cov.resource(), l.atlas.hold.resource(),
+                    l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
+                ])
+            });
+            self.run_entry(encoder, inject_entry, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], contact_off)));
+        }
+        for chunk in 0..chunks {
+            let count = self.inject_list.counts[chunk];
+            if count == 0 { continue; }
+            let group = self.cached(Entry::DabSync, chunk, |l| {
+                let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+                let (words_cur, words_spare) = (&l.atlas.fields[l.word_parity].words, &l.atlas.fields[1 - l.word_parity].words);
+                l.bound(Entry::DabSync, &[
+                    l.slots.as_entire_binding(), Self::contact_keys(&l.contact_groups[chunk], LIST_CONTACT), l.step_params.as_entire_binding(),
+                    spare.state.resource(), current.pops.resource(), spare.deposit.resource(), words_cur.resource(),
+                    l.atlas.link.resource(), spare.pops.resource(), words_spare.resource(), l.tile_flags.as_entire_binding(),
+                    l.atlas.flux_b.resource(), l.pipelines.parity[l.parity].as_entire_binding(),
+                    l.atlas.dry_cov.resource(), l.atlas.hold.resource(), current.deposit.resource(),
+                ])
+            });
+            self.run_entry(encoder, Entry::DabSync, &group, &[], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], contact_off)));
+        }
+        let tip_budget_g = self.cached(Entry::DabTipBudget, 0, |l| l.bound(Entry::DabTipBudget, &[
+            l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
+        ]));
+        self.run_entry(encoder, Entry::DabTipBudget, &tip_budget_g, &[meta_offset], [1, 1, 1], None);
+        for chunk in 0..chunks {
+            let count = self.inject_list.counts[chunk];
+            if count == 0 { continue; }
+            let group = self.cached(Entry::DabTip, chunk, |l| {
+                let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+                let (words_cur, words_spare) = (&l.atlas.fields[l.word_parity].words, &l.atlas.fields[1 - l.word_parity].words);
+                l.bound(Entry::DabTip, &[
+                    l.slots.as_entire_binding(), Self::contact_keys(&l.contact_groups[chunk], LIST_CONTACT), l.step_params.as_entire_binding(),
+                    spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), words_spare.resource(), l.atlas.link.resource(),
+                    current.state.resource(), current.pops.resource(), current.deposit.resource(), words_cur.resource(),
+                    l.dab_packet_buf.as_entire_binding(), l.atlas.flux_b.resource(), l.brush_record.as_entire_binding(),
+                    l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
+                ])
+            });
+            self.run_entry(encoder, Entry::DabTip, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], contact_off)));
+        }
+        let commit_g = self.cached(Entry::DabCommitBrush, 0, |l| l.bound(Entry::DabCommitBrush, &[
+            l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
+        ]));
+        self.run_entry(encoder, Entry::DabCommitBrush, &commit_g, &[meta_offset], [1, 1, 1], None);
+    }
+
+    fn shear_fwd_group(&mut self) -> wgpu::BindGroup {
+        self.cached(Entry::ShearFwd, 0, |l| {
+            let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+            l.bound(Entry::ShearFwd, &[
+                l.slots.as_entire_binding(), Self::contact_keys(&l.disp_state, DISP_SHEAR_LIST), l.step_params.as_entire_binding(),
+                current.state.resource(), l.atlas.link.resource(), spare.state.resource(), l.atlas.flux_a.resource(),
+                l.disp_mask_ro(),
+            ])
+        })
+    }
+
+    fn shear_mc_group(&mut self) -> wgpu::BindGroup {
+        self.cached(Entry::ShearMc, 0, |l| {
+            let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+            l.bound(Entry::ShearMc, &[
+                l.slots.as_entire_binding(), Self::contact_keys(&l.disp_state, DISP_SHEAR_LIST), l.step_params.as_entire_binding(),
+                current.state.resource(), spare.state.resource(), l.atlas.link.resource(),
+                l.atlas.flux_a.resource(), l.atlas.flux_b.resource(), l.disp_mask_ro(),
+            ])
+        })
+    }
+
+    fn shear_sum_group(&mut self, chunk: usize) -> wgpu::BindGroup {
+        self.cached(Entry::ShearSumTiles, chunk, |l| {
+            let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+            l.bound(Entry::ShearSumTiles, &[
+                l.inject_list.buffers[chunk].as_entire_binding(), current.state.resource(), spare.state.resource(), l.atlas.flux_b.resource(),
+                l.contact_meta_binding(16), l.coarse.tile_sums().as_entire_binding(), l.disp_mask_ro(),
+            ])
+        })
+    }
+
+    fn shear_scales_group(&mut self) -> wgpu::BindGroup {
+        self.cached(Entry::ShearScales, 0, |l| l.bound(Entry::ShearScales, &[
+            l.contact_meta_binding(16), l.coarse.tile_sums().as_entire_binding(),
+        ]))
+    }
+
+    fn shear_apply_group(&mut self) -> wgpu::BindGroup {
+        self.cached(Entry::ShearApply, 0, |l| {
+            let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+            l.bound(Entry::ShearApply, &[
+                l.slots.as_entire_binding(), Self::contact_keys(&l.disp_state, DISP_SHEAR_LIST), spare.state.resource(),
+                current.state.resource(), l.atlas.flux_b.resource(), l.coarse.tile_sums().as_entire_binding(),
+            ])
+        })
+    }
+
+    fn displace_hair_single(&mut self, encoder: &mut CommandEncoder, total_touched: u32, meta_offset: u32) {
+        let side = self.pitch().slot_cells();
+        let shear_off = DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
+        let fwd_g = self.shear_fwd_group();
+        self.run_entry(encoder, Entry::ShearFwd, &fwd_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+        let mc_g = self.shear_mc_group();
+        self.run_entry(encoder, Entry::ShearMc, &mc_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+        let sum_g = self.shear_sum_group(0);
+        self.run_entry(encoder, Entry::ShearSumTiles, &sum_g, &[meta_offset], [1, 1, total_touched], Some((&self.disp_state, DISP_SHEAR_SUM_OFFSET)));
+        let scale_g = self.shear_scales_group();
+        self.run_entry(encoder, Entry::ShearScales, &scale_g, &[meta_offset], [1, 1, 1], Some((&self.disp_state, DISP_SHEAR_SCALES_OFFSET)));
+        let apply_g = self.shear_apply_group();
+        self.run_entry(encoder, Entry::ShearApply, &apply_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+    }
+
+    fn displace_hair(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, total_touched: u32) -> Result<(), GpuRasterError> {
+        let side = self.pitch().slot_cells();
+        let shear_off = DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
+        let chunks = self.inject_list.counts.len();
+        let span_wide = self.span_wide_disp(total_touched);
+        let need_compact = !span_wide && chunks > 0;
+        let compact_slots = if need_compact { 1 + usize::from(chunks > 1) } else { 0 };
+        let sum_slots = if chunks == 1 { 1 } else { chunks + 1 };
+        let total_slots = compact_slots + sum_slots;
+        let (base_offset, prologue) = self.reserve_contact_meta(encoder, total_slots);
+        let commands = if prologue { encoder.prologue() } else { &mut **encoder };
+        let last_count = self.inject_list.counts.last().copied().unwrap_or(0);
+        let mut compact_offs = (0u32, 0u32);
+        let mut sum_base = base_offset as u32;
+        let mut scale_off = base_offset as u32;
+        uploads.write_mapped(commands, &self.contact_meta, base_offset, total_slots as u64 * CONTACT_META_STRIDE, |mapped| {
+            let mut cursor = 0usize;
+            if need_compact {
+                let first_c = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
+                let full_count = if chunks > 1 { CONTACT_TILES as u32 } else { last_count };
+                Self::write_meta_slot(mapped, cursor, [full_count, 0, 0, 0]);
+                cursor += 1;
+                let last_c = if chunks > 1 {
+                    let off = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
+                    Self::write_meta_slot(mapped, cursor, [last_count, 0, 0, 0]);
+                    cursor += 1;
+                    off
+                } else {
+                    first_c
+                };
+                compact_offs = (first_c, last_c);
+            }
+            sum_base = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
+            if chunks == 1 {
+                Self::write_meta_slot(mapped, cursor, [0, total_touched, 0, 0]);
+                scale_off = sum_base;
+            } else {
+                let mut tile_offset = 0u32;
+                for &count in &self.inject_list.counts {
+                    Self::write_meta_slot(mapped, cursor, [tile_offset, total_touched, 0, 0]);
+                    cursor += 1;
+                    tile_offset += count;
+                }
+                scale_off = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
+                Self::write_meta_slot(mapped, cursor, [0, total_touched, 0, 0]);
+            }
+        })?;
+        let fwd_g = self.shear_fwd_group();
+        let mc_g = self.shear_mc_group();
+        if span_wide {
+            self.run_entry(encoder, Entry::ShearFwd, &fwd_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+            self.run_entry(encoder, Entry::ShearMc, &mc_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+        } else {
+            for chunk in 0..chunks {
+                let count = self.inject_list.counts[chunk];
+                if count == 0 { continue; }
+                let c_off = if chunk + 1 == chunks { compact_offs.1 } else { compact_offs.0 };
+                self.compact_disp_chunk(encoder, chunk, c_off);
+                self.run_entry(encoder, Entry::ShearFwd, &fwd_g, &[], [side / 8, side / 8, count], Some((&self.disp_state, shear_off)));
+            }
+            for chunk in 0..chunks {
+                let count = self.inject_list.counts[chunk];
+                if count == 0 { continue; }
+                let c_off = if chunk + 1 == chunks { compact_offs.1 } else { compact_offs.0 };
+                self.compact_disp_chunk(encoder, chunk, c_off);
+                self.run_entry(encoder, Entry::ShearMc, &mc_g, &[], [side / 8, side / 8, count], Some((&self.disp_state, shear_off)));
+            }
+        }
+        if chunks == 1 {
+            let sum_g = self.shear_sum_group(0);
+            self.run_entry(encoder, Entry::ShearSumTiles, &sum_g, &[sum_base], [1, 1, total_touched], Some((&self.disp_state, DISP_SHEAR_SUM_OFFSET)));
+        } else {
+            for chunk in 0..chunks {
+                let count = self.inject_list.counts[chunk];
+                if count == 0 { continue; }
+                let sum_g = self.shear_sum_group(chunk);
+                let off = sum_base + chunk as u32 * CONTACT_META_STRIDE as u32;
+                self.run_entry(encoder, Entry::ShearSumTiles, &sum_g, &[off], [1, 1, count], None);
+            }
+        }
+        let scale_g = self.shear_scales_group();
+        self.run_entry(encoder, Entry::ShearScales, &scale_g, &[scale_off], [1, 1, 1], Some((&self.disp_state, DISP_SHEAR_SCALES_OFFSET)));
+        let apply_g = self.shear_apply_group();
+        if span_wide {
+            self.run_entry(encoder, Entry::ShearApply, &apply_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+        } else {
+            for chunk in 0..chunks {
+                let count = self.inject_list.counts[chunk];
+                if count == 0 { continue; }
+                let c_off = if chunk + 1 == chunks { compact_offs.1 } else { compact_offs.0 };
+                self.compact_disp_chunk(encoder, chunk, c_off);
+                self.run_entry(encoder, Entry::ShearApply, &apply_g, &[], [side / 8, side / 8, count], Some((&self.disp_state, shear_off)));
             }
         }
         Ok(())
     }
 
-    fn displace_ridge(&self, encoder: &mut CommandEncoder, dabs: &wgpu::Buffer, meta: &wgpu::Buffer) -> Result<(), GpuRasterError> {
+    fn displace_ridge_with(&mut self, encoder: &mut CommandEncoder, meta_offset: u32, compact_offs: Option<(u32, u32)>) -> Result<(), GpuRasterError> {
         let total_touched: u32 = self.inject_list.counts.iter().sum();
-        let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
+        let side = self.pitch().slot_cells();
+        let ridge_off = DISP_RIDGE_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
+        let ridge_g = self.cached(Entry::DabRidge, 0, |l| {
+            let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+            l.bound(Entry::DabRidge, &[
+                l.slots.as_entire_binding(), Self::contact_keys(&l.disp_state, DISP_RIDGE_LIST), current.state.resource(), current.pops.resource(),
+                current.deposit.resource(), l.atlas.link.resource(), l.atlas.act_r32.resource(),
+                l.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(), l.tile_flags.as_entire_binding(),
+                l.dab_packet_buf.as_entire_binding(), l.contact_meta_binding(16), l.disp_mask_ro(),
+            ])
+        });
+        let publish_g = self.cached(Entry::PublishRidge, 0, |l| {
+            let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
+            l.bound(Entry::PublishRidge, &[
+                l.slots.as_entire_binding(), Self::contact_keys(&l.disp_state, DISP_RIDGE_LIST), l.atlas.flux_b.resource(),
+                spare.pops.resource(), spare.deposit.resource(), current.state.resource(), current.pops.resource(), current.deposit.resource(),
+            ])
+        });
         if self.span_wide_disp(total_touched) {
-            self.dispatch_contact(encoder, Entry::DabRidge, &[
-                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_RIDGE_LIST), current.state.resource(), current.pops.resource(),
-                current.deposit.resource(), self.atlas.link.resource(), self.atlas.act_r32.resource(),
-                self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(), self.tile_flags.as_entire_binding(),
-                dabs.as_entire_binding(), meta.as_entire_binding(),
-                self.disp_mask_ro(),
-            ], total_touched, &self.disp_state, DISP_RIDGE_LIST);
-            self.dispatch_contact(encoder, Entry::PublishRidge, &[
-                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_RIDGE_LIST), self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(),
-                current.state.resource(), current.pops.resource(), current.deposit.resource(),
-            ], total_touched, &self.disp_state, DISP_RIDGE_LIST);
+            if total_touched == 0 { return Ok(()); }
+            self.run_entry(encoder, Entry::DabRidge, &ridge_g, &[meta_offset], [side / 8, side / 8, total_touched], Some((&self.disp_state, ridge_off)));
+            self.run_entry(encoder, Entry::PublishRidge, &publish_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, ridge_off)));
         } else {
-            for (tiles, count) in self.inject_list.chunks() {
-                self.compact_disp_chunk(encoder, tiles, count, true)?;
-                self.dispatch_contact(encoder, Entry::DabRidge, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_RIDGE_LIST), current.state.resource(), current.pops.resource(),
-                    current.deposit.resource(), self.atlas.link.resource(), self.atlas.act_r32.resource(),
-                    self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(), self.tile_flags.as_entire_binding(),
-                    dabs.as_entire_binding(), meta.as_entire_binding(),
-                    self.disp_mask_ro(),
-                ], count, &self.disp_state, DISP_RIDGE_LIST);
+            let (first_c, last_c) = compact_offs.unwrap();
+            let chunks = self.inject_list.counts.len();
+            for chunk in 0..chunks {
+                let count = self.inject_list.counts[chunk];
+                if count == 0 { continue; }
+                let c_off = if chunk + 1 == chunks { last_c } else { first_c };
+                self.compact_disp_chunk(encoder, chunk, c_off);
+                self.run_entry(encoder, Entry::DabRidge, &ridge_g, &[meta_offset], [side / 8, side / 8, count], Some((&self.disp_state, ridge_off)));
             }
-            for (tiles, count) in self.inject_list.chunks() {
-                self.compact_disp_chunk(encoder, tiles, count, true)?;
-                self.dispatch_contact(encoder, Entry::PublishRidge, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_RIDGE_LIST), self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(),
-                    current.state.resource(), current.pops.resource(), current.deposit.resource(),
-                ], count, &self.disp_state, DISP_RIDGE_LIST);
+            for chunk in 0..chunks {
+                let count = self.inject_list.counts[chunk];
+                if count == 0 { continue; }
+                let c_off = if chunk + 1 == chunks { last_c } else { first_c };
+                self.compact_disp_chunk(encoder, chunk, c_off);
+                self.run_entry(encoder, Entry::PublishRidge, &publish_g, &[], [side / 8, side / 8, count], Some((&self.disp_state, ridge_off)));
             }
         }
         Ok(())
@@ -1697,7 +2080,7 @@ impl WetLayer {
             self.groups.insert(key, created.clone());
             created
         };
-        self.run(encoder, Entry::SettleBrush, &[&group], [1, 1, 1]);
+        self.run_offset(encoder, Entry::SettleBrush, &[&group], &[0], [1, 1, 1]);
         if feed { self.brush_dirty_mask &= !active; }
         Ok(())
     }
@@ -1783,7 +2166,7 @@ impl WetLayer {
         let bead_buf = crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor {
             label: Some("Watercolor bead params"), contents: &bead_bytes, usage: wgpu::BufferUsages::UNIFORM,
         })?;
-        let meta = self.dab_meta([brush_slot, 0, 0, 0])?;
+        let meta_offset = self.write_contact_meta_words(encoder, uploads, [brush_slot, 0, 0, 0])?;
         self.write_inject_list(encoder, uploads, &tile_slots)?;
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
         let list = &self.inject_list.buffers[0];
@@ -1817,9 +2200,10 @@ impl WetLayer {
             bead_buf.as_entire_binding(), self.bead_result.as_entire_binding(),
         ], [side / 8, side / 8, count]);
         self.publish_contact(encoder);
-        self.dispatch(encoder, Entry::BeadDebit, &[
-            self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-        ], [1, 1, 1]);
+        let debit_g = self.cached(Entry::BeadDebit, 0, |l| l.bound(Entry::BeadDebit, &[
+            l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
+        ]));
+        self.run_entry(encoder, Entry::BeadDebit, &debit_g, &[meta_offset], [1, 1, 1], None);
         self.reach_needs_water = true;
         Ok(())
     }
@@ -2310,8 +2694,9 @@ impl WetLayer {
             let bytes: Vec<u8> = shear_keys.iter().flat_map(|k| k.to_le_bytes()).collect();
             queue.write_buffer(&self.disp_state, DISP_SHEAR_LIST * CONTACT_LIST_STRIDE, &bytes);
         }
+        let shear_any = u32::from(!shear_keys.is_empty());
         queue.write_buffer(&self.disp_state, DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64,
-            &[1u32, 1, shear_keys.len() as u32, 0].map(u32::to_le_bytes).concat());
+            &[1u32, 1, shear_keys.len() as u32, 0, 1, 1, shear_any, 0, 1, 1, shear_any, 0].map(u32::to_le_bytes).concat());
         let ridge_keys: Vec<u32> = ridge_blocks.iter().map(|&[bx, by]| (slot << 6) | (by << 3) | bx).collect();
         if !ridge_keys.is_empty() {
             let bytes: Vec<u8> = ridge_keys.iter().flat_map(|k| k.to_le_bytes()).collect();
@@ -2351,6 +2736,24 @@ impl WetLayer {
     }
 
     #[cfg(test)]
+    fn shear_indirect_dims(&self, device: &PipelineDevice, queue: &wgpu::Queue) -> [u32; 2] {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 32, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.disp_state, DISP_SHEAR_SCALES_OFFSET, &staging, 0, 32);
+        queue.submit([enc.finish()]);
+        staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        crate::test_support::complete_device(device);
+        let data = staging.slice(..).get_mapped_range().unwrap();
+        let scales = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        let sum = u32::from_le_bytes(data[24..28].try_into().unwrap());
+        drop(data);
+        staging.unmap();
+        [scales, sum]
+    }
+
+    #[cfg(test)]
     fn consumed_disp_keys(&self, device: &PipelineDevice, queue: &wgpu::Queue, is_ridge: bool) -> Vec<u32> {
         let list_idx = if is_ridge { 4 } else { 5 };
         let total: u32 = self.inject_list.counts.iter().sum();
@@ -2360,7 +2763,10 @@ impl WetLayer {
         let mut keys = Vec::new();
         for (tiles, count) in self.inject_list.chunks() {
             let mut enc = CommandEncoder::new(device, &wgpu::CommandEncoderDescriptor::default());
-            self.compact_disp_chunk(&mut enc, tiles, count, is_ridge).unwrap();
+            let meta = self.dab_meta([count, u32::from(is_ridge), 0, 0]).unwrap();
+            self.dispatch(&mut enc, Entry::CompactDispChunk, &[
+                tiles.as_entire_binding(), meta.as_entire_binding(), self.disp_state.as_entire_binding(),
+            ], [1, 1, 1]);
             let _ = enc.submit(queue);
             crate::test_support::complete_device(device);
             let chunk_keys = self.contact_list_keys(device, queue, list_idx);

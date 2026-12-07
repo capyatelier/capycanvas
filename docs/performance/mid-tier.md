@@ -1497,6 +1497,17 @@ blocks without free water skip the exchange, and displacement runs over compact 
 | Owner scrub 396 px | 8.25 → 12.74 |
 | Detail Round 32 px, R5 scene strokes | 139.1 → 140.1 |
 
+### Watercolor spans without per-span allocation
+
+Measured 2026-12-07 on MovinkPad 11 against the culled contact above, with one paired quiet
+trial per row and the same completed-update count.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U4a/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Detail Round 32 px, R5 scene strokes | 139.9 → 147.2 |
+| Detail Round 20 px, ten-second tier stroke | 2.60 → 3.70 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on MovinkPad 11, 6000 × 4000. One
