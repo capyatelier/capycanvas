@@ -1,7 +1,7 @@
 //! One cancellable color candidate, prepared on the existing GPU owner/device.
 use super::*;
 use layer_core::{BrushSnapshot, Document, color::DocumentColor};
-use web_time::Instant;
+const PREPARATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(any(test, feature = "test-support"))]
 static COLOR_PROVIDER_HOOK: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
@@ -146,7 +146,7 @@ impl RenderWorker {
 
 pub(super) struct Preparation {
     request: Request,
-    deadline: Instant,
+    deadline: u64,
     renderer: Box<WgpuRasterizer>,
     presenter: Option<ViewportPresenter>,
     stage: Stage,
@@ -164,10 +164,14 @@ impl Worker {
         }
         match self.begin_color(&request) {
             Ok(renderer) => self.color_preparation = Some(Preparation {
-                request, deadline: Instant::now() + Duration::from_secs(60), renderer, presenter: None, stage: Stage::Startup,
+                request, deadline: self.stamp().after(PREPARATION_TIMEOUT), renderer, presenter: None, stage: Stage::Startup,
             }),
             Err(failure) => self.finish_color(request, Err(failure)),
         }
+    }
+
+    pub(super) fn color_deadline(&self) -> Option<u64> {
+        self.color_preparation.as_ref().map(|preparation| preparation.deadline)
     }
 
     pub(super) fn advance_color(&mut self) {
@@ -208,7 +212,7 @@ impl Worker {
             if preparation.request.cancelled.load(Ordering::Acquire) {
                 return Err("Color preparation cancelled".into());
             }
-            if Instant::now() >= preparation.deadline {
+            if self.runtime.now_ns() >= preparation.deadline {
                 return Err("Color renderer preparation timed out".into());
             }
             match preparation.stage.clone() {

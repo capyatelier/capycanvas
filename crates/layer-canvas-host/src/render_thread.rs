@@ -2795,9 +2795,6 @@ impl Worker {
                     let now = stamp.ns;
                     let quiet = last_canvas_frame.saturating_add(CANVAS_QUIET.as_nanos() as u64);
                     let optional = (!pending_thumbnails.is_empty() && !frame_admissible || self.renderer.filter_previews_pending()) && quiet > now;
-                    let screen = if self.hdr_encoding.is_some() { Some(stamp.after(Duration::from_millis(100))) }
-                        else if self.child.watching_display() || self.screen_check.is_some() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
-                        else { None };
                     let facts = WorkerFacts {
                         work: reserve || matches!(idle, PreparationCommand::Ready)
                             || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty(),
@@ -2807,7 +2804,7 @@ impl Worker {
                         presenting: self.pending_present || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
                             || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted
                             || self.presenter.screen_check_busy(),
-                        polls: [optional.then_some(quiet), screen],
+                        polls: [optional.then_some(quiet), self.revisit(stamp)],
                     };
                     demand = layer_render_wgpu::classify(&DemandState::worker(now, outlook, facts));
                     command_streak = 0;
@@ -3332,6 +3329,12 @@ impl Worker {
     /// idle canvas when it newly does. A retouching stroke that missed its
     /// source is kept for the session to replay.
     fn stamp(&self) -> Stamp { Stamp::at(self.runtime.now_ns()) }
+    fn revisit(&self, stamp: Stamp) -> Option<u64> {
+        let screen = if self.hdr_encoding.is_some() { Some(stamp.after(Duration::from_millis(100))) }
+            else if self.child.watching_display() || self.screen_check.is_some() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
+            else { None };
+        screen.into_iter().chain(self.color_deadline()).min()
+    }
     fn report_frame(&mut self, report: &FrameReport) -> Outlook {
         let showing = self.renderer.showing_drawing();
         let navigator = self.renderer.showing_navigator();

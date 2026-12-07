@@ -2989,9 +2989,13 @@ fn a_color_candidate_prepares_beside_the_inbox_while_a_capture_is_served() {
 }
 
 fn bound_worker(color: layer_core::color::DocumentColor) -> (Worker, Arc<PreparationSignal>) {
+    clocked_worker(color, Arc::new(crate::platform::test_now_ns as fn() -> u64))
+}
+
+fn clocked_worker(color: layer_core::color::DocumentColor, runtime: Arc<dyn RuntimeClock>) -> (Worker, Arc<PreparationSignal>) {
     let (presented, _) = mpsc::channel();
     let parent = QuietParent(presented, Arc::default(), Arc::default(), true, Arc::default());
-    let host = WorkerHost { platform: CanvasPlatform::test(), parent: Box::new(parent), transition: None, runtime: Arc::new(crate::platform::test_now_ns as fn() -> u64) };
+    let host = WorkerHost { platform: CanvasPlatform::test(), parent: Box::new(parent), transition: None, runtime };
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let mut worker = pollster::block_on(Worker::new(host, Arc::new(NoopWake), Arc::default(), Arc::new(ChromeStatus::new(0)), (Arc::default(), Arc::default()), color, &localization)).unwrap();
     let preparation = Arc::new(PreparationSignal::new(test_waker()));
@@ -3040,4 +3044,26 @@ fn astra8_a_head_held_on_its_compile_is_not_retried_by_unrelated_wakes_and_enter
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(pending.is_empty(), "the head enters once its pipelines compile");
+}
+
+struct SetClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl RuntimeClock for SetClock {
+    fn now_ns(&self) -> u64 { self.0.load(Ordering::Acquire) }
+}
+
+#[test]
+fn an_idle_sdr_worker_holding_a_color_candidate_past_its_timeout_wakes_on_the_deadline_alone_and_fails_the_request() {
+    let runtime = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000_000));
+    let (mut worker, _preparation) = clocked_worker(Default::default(), Arc::new(SetClock(runtime.clone())));
+    let (mut owner, commands, _chrome, _reply) = channels(Default::default());
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let view = ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    owner.prepare_color(document, EvaluationContext::default(), layer_core::BrushSnapshot::default(), view).unwrap();
+    let Ok(Command::PrepareColor(request)) = commands.try_recv() else { panic!("the owner sends its color request") };
+    worker.prepare_color(*request, false);
+    assert_eq!(worker.revisit(worker.stamp()), Some(61_000_000_000), "an otherwise idle SDR worker revisits at the candidate's timeout on its runtime clock");
+    runtime.store(61_000_000_000, Ordering::Release);
+    worker.advance_color();
+    assert_eq!(owner.poll_prepared_color(), Some(Err("Color renderer preparation timed out".into())), "the deadline's wake alone fails the request");
 }
