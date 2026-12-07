@@ -48,8 +48,8 @@ def verify_apk(apk, version, build_tools, package=PACKAGE, certificate=SIGNING_C
     identity = f"package: name='{package}' versionCode='{version_code(version)}' versionName='{version}'"
     if not badging.startswith(identity + " ") and not badging.startswith(identity + "\n"):
         raise ValueError("APK package or version does not match the release")
-    if "minSdkVersion:'29'\n" not in badging or "maxSdkVersion:" in badging:
-        raise ValueError("APK does not cover the supported Android versions (API 29 and later)")
+    if "minSdkVersion:'31'\n" not in badging or "maxSdkVersion:" in badging:
+        raise ValueError("APK does not cover the supported Android versions (API 31 and later)")
     if (re.search(r"\bsplit=", badging.splitlines()[0]) or "uses-split" in manifest
             or re.search(r"isSplitRequired[^\n]*=true", manifest)):
         raise ValueError("APK requires additional split APKs")
@@ -59,7 +59,7 @@ def verify_apk(apk, version, build_tools, package=PACKAGE, certificate=SIGNING_C
         raise ValueError("APK does not contain the release arm64-v8a and x86_64 libraries")
     with zipfile.ZipFile(apk) as archive:
         for abi in abis:
-            if f"lib/{abi}/liblayer_android.so" not in archive.namelist():
+            if f"lib/{abi}/liblayer_android_gpu.so" not in archive.namelist():
                 raise ValueError(f"APK is missing the Android renderer for {abi}")
         if "classes.dex" not in archive.namelist():
             raise ValueError("APK is missing the Android application")
@@ -72,7 +72,7 @@ def verify_apk(apk, version, build_tools, package=PACKAGE, certificate=SIGNING_C
                 for descriptor in GOOGLE_TYPES:
                     if descriptor in dex:
                         raise ValueError(f"APK contains Google service classes: {descriptor.decode()}")
-    signatures = run("apksigner", "verify", "--min-sdk-version", "29", "--max-sdk-version", "29",
+    signatures = run("apksigner", "verify", "--min-sdk-version", "31", "--max-sdk-version", "31",
                      "--print-certs", apk)
     signers = re.findall(r"^(?!Source Stamp)[^\n]*certificate SHA-256 digest: ([0-9a-f]{64})$",
                          signatures, re.MULTILINE)

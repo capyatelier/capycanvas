@@ -13,14 +13,14 @@ import android_apk
 
 VERSION = "1.0.9"
 BADGING = """package: name='art.capycanvas.editor' versionCode='1000009' versionName='1.0.9' platformBuildVersionName='17'
-minSdkVersion:'29'
+minSdkVersion:'31'
 targetSdkVersion:'37'
 native-code: 'arm64-v8a' 'x86_64'
 """
 MANIFEST = """E: manifest
   E: application
     E: activity
-      A: android:name="art.capycanvas.MainActivity"
+      A: android:name="art.capycanvas.gpu.GpuActivity"
     E: meta-data
       A: android:name="com.android.vending.derived.apk.id"
     E: meta-data
@@ -37,12 +37,12 @@ METADATA = {"generatedApks": [{
 }]}
 
 
-def apk_bytes(dex=b"Lart/capycanvas/MainActivity;", abis=("arm64-v8a", "x86_64")):
+def apk_bytes(dex=b"Lart.capycanvas.gpu.GpuActivity;", abis=("arm64-v8a", "x86_64")):
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
         archive.writestr("classes.dex", dex)
         for abi in abis:
-            archive.writestr(f"lib/{abi}/liblayer_android.so", b"renderer")
+            archive.writestr(f"lib/{abi}/liblayer_android_gpu.so", b"renderer")
     return data.getvalue()
 
 
@@ -93,8 +93,8 @@ class AndroidApkTests(unittest.TestCase):
         self.apk.write_bytes(apk_bytes(b"com.google.android.gms.provider.action.PICK_IMAGES\0"
                                       b"com.google.android.gms.provider.extra.PICK_IMAGES_MAX"))
         self.verify()
-        self.assertIn([str(self.tools / "apksigner"), "verify", "--min-sdk-version", "29",
-                       "--max-sdk-version", "29", "--print-certs", str(self.apk)], self.commands)
+        self.assertIn([str(self.tools / "apksigner"), "verify", "--min-sdk-version", "31",
+                       "--max-sdk-version", "31", "--print-certs", str(self.apk)], self.commands)
         self.assertIn([str(self.tools / "apksigner"), "verify", str(self.apk)], self.commands)
 
     def test_rejects_injected_application_and_license_permission(self):
@@ -117,7 +117,7 @@ class AndroidApkTests(unittest.TestCase):
     def test_rejects_wrong_version_package_or_device_coverage(self):
         for badging in (BADGING.replace("1000009", "1000008"), BADGING.replace("1.0.9", "1.0.8"),
                         BADGING.replace("art.capycanvas.editor", "art.capycanvas.dev"),
-                        BADGING.replace("minSdkVersion:'29'", "minSdkVersion:'37'"),
+                        BADGING.replace("minSdkVersion:'31'", "minSdkVersion:'37'"),
                         BADGING + "maxSdkVersion:'36'\n"):
             with self.subTest(badging=badging):
                 self.badging = badging

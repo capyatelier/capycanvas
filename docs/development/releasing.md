@@ -566,7 +566,7 @@ the same scripts developers run and the Rust version pinned in the workflow:
 | --- | --- | --- |
 | Linux | `packaging/flatpak/build.sh` and `packaging/flatpak/export.sh` with GNOME Platform and SDK 51 | `capycanvas-<version>-linux-x86_64.flatpak`; on a tag also `capycanvas.flatpakref` and `capycanvas-<version>-flatpak-repository.tar.zst` |
 | Web | `node apps/layer-web/package.mjs` | `capycanvas-<version>-web.zip` |
-| Android | `./gradlew :app:bundleRelease -PcapyAbi=arm64-v8a,x86_64` | `capycanvas-<version>-android.aab`; on a tag also a Play-signed `capycanvas-<version>-android.apk` without Play licensing checks |
+| Android | `./gradlew :gpu:bundleRelease -PcapyAbi=arm64-v8a,x86_64 -PcapyReleaseIdentity` | `capycanvas-<version>-android.aab`; on a tag also a Play-signed `capycanvas-<version>-android.apk` without Play licensing checks |
 | Windows x64 and ARM64 | `package.ps1 -Architecture x64` / `-Architecture arm64`, `package-msix.ps1`, `test-msix.ps1` and `package-installer.ps1` | Separate `capycanvas-<version>-windows-<architecture>.zip`, `-setup.exe` and `.msix` |
 | macOS, iPadOS | `apps/layer-apple/scripts/release.sh mac`, `mac-store` and `ipad` | `capycanvas-<version>-macos-arm64.dmg`; private `mac-store-archive` and `ipad-archive`, uploaded separately on tag pushes |
 

@@ -133,7 +133,7 @@ launcher aliases the Jetpack app shipped, notices and upload signing from
 `CAPY_UPLOAD_KEYSTORE`. Its `versionCode` follows the release scheme, and
 `preReleaseBuild` refuses one that does not exceed the last Jetpack release's.
 Until it saves its own `settings.json`, it reads the settings the Jetpack app
-kept in `SharedPreferences` `capy-canvas`.
+kept in `SharedPreferences` `capy-canvas`. The release job builds this module.
 
 `:gpu-test` holds `SavedStateTest`, which installs released stores the way the
 Jetpack app left them and cold-starts the `:gpu` app under your ID, which it
@@ -679,7 +679,7 @@ protection adds an installer and licence check that prevents this use.
 [unprotected standalone APKs](https://developers.google.com/android-publisher/api-ref/rest/v3/generatedapks/list)
 provided by Play. When protection is disabled, it can use the universal APK.
 It checks the actual manifest and DEX for Play licensing and Google service code,
-rejects split APKs, checks the package, version, Android 10 minimum and both
+rejects split APKs, checks the package, version, Android 12 minimum and both
 64-bit renderers (ARM64 and x86-64), and verifies the signature before
 publishing the download. The public signing certificate in the script matches
 existing Android installations; an upload-key signature is not a substitute.

@@ -18,10 +18,10 @@ const publicRelease = release.match(/^  CAPY_PUBLIC_RELEASE: (.+)$/m)?.[1];
 const platforms = ["web", "flatpak", "android", "windows", "apple"];
 const publishers = ["android-publish", "apple-publish", "release"];
 
-test("Android release bundles build both 64-bit ABIs", () => {
+test("Android release bundles build the ctk app under the released identity for both 64-bit ABIs", () => {
   const android = job(release, "android");
   assert.match(android, /rustup toolchain install .* --target aarch64-linux-android --target x86_64-linux-android\n/);
-  assert.match(android, /:app:bundleRelease -PcapyAbi=arm64-v8a,x86_64\n/);
+  assert.match(android, /:gpu:bundleRelease -PcapyAbi=arm64-v8a,x86_64 -PcapyReleaseIdentity\n/);
 });
 
 test("only a tag push enables signing, publication and the public About version", () => {
