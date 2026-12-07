@@ -946,7 +946,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 self.observe(session, now);
                 change = self.dismiss(session);
                 self.suspended = true;
-                session.set_workspace_read_only(true);
+                merge(&mut change, session.set_workspace_read_only(true));
                 self.close_after_task = true;
             }
             WorkspaceInput::Resume => {
@@ -959,7 +959,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     session.reset_document_close();
                 }
                 self.suspended = false;
-                session.set_workspace_read_only(true);
+                merge(&mut change, session.set_workspace_read_only(true));
                 self.close_after_task = false;
                 self.last_renew = 0;
                 self.refresh_preferences = true;
@@ -1574,7 +1574,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         let mut change = std::mem::take(&mut self.routed);
         let mut presentation_changed = false;
         if !self.view.ready {
-            session.set_workspace_read_only(true);
+            merge(&mut change, session.set_workspace_read_only(true));
         }
         // App preferences run independently of layout previews and workspace
         // publication. Their acknowledgement must not select/reload a row.
@@ -1657,7 +1657,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             self.close_after_task = false;
                             if self.terminating {
                                 self.view.closed = true;
-                                session.set_workspace_read_only(true);
+                                merge(&mut change, session.set_workspace_read_only(true));
                             }
                         }
                         Outcome::Install(install) => self.install = Some(install),
@@ -1867,7 +1867,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     self.view.query.clear();
                     self.close_prompt();
                     self.generation = session.workspace_layout_generation();
-                    session.set_workspace_read_only(self.suspended);
+                    merge(&mut change, session.set_workspace_read_only(self.suspended));
                     self.end_transition(session);
                     if keep_manager && let Err(error) = self.start_transition(session) { self.set_error(error); }
                     self.pending_binding = self.manager.binding();
@@ -1917,7 +1917,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 Ok(interrupted) => {
                     self.interrupted = interrupted;
                     self.view.owner_lost = false;
-                    session.set_workspace_read_only(self.suspended);
+                    merge(&mut change, session.set_workspace_read_only(self.suspended));
                     if let Some(error) = self.renew_error.take()
                         && self.error.as_ref() == Some(&error)
                     {
@@ -1929,7 +1929,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         || !self.manager.lease_valid(now)
                     {
                         self.view.owner_lost = true;
-                        session.set_workspace_read_only(true);
+                        merge(&mut change, session.set_workspace_read_only(true));
                     }
                     self.renew_error = Some(e.clone());
                     self.set_error(e);
@@ -1947,7 +1947,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             let m = self.manager.clone();
             if !m.lease_valid(now) {
                 self.view.owner_lost = true;
-                session.set_workspace_read_only(true);
+                merge(&mut change, session.set_workspace_read_only(true));
             }
             self.renew = self.spawn(async move {
                 m.revalidate_owner(now).await?;

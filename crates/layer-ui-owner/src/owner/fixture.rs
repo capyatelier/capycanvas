@@ -133,7 +133,11 @@ impl OwnerFixture {
     }
 
     pub(super) fn released(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
-        Self::start([1200, 800], Some(storage), Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(platform))
+        Self::released_with(platform, storage, Arc::new(ctk_runtime::services::UnsupportedServices::default()))
+    }
+
+    pub(super) fn released_with(platform: layer_ui::Platform, storage: layer_host::StorageRoots, services: Arc<dyn PlatformServices>) -> Self {
+        Self::start([1200, 800], Some(storage), services, Some(platform))
     }
 
     pub(super) fn with_platform(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform: Arc<dyn PlatformServices>) -> Self {

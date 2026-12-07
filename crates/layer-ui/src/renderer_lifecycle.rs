@@ -579,7 +579,7 @@ mod tests {
             let mut app = launching();
             let mut readiness = LAUNCH_READY;
             match missing {
-                0 => app.set_workspace_read_only(true),
+                0 => { app.set_workspace_read_only(true); }
                 1 => readiness.canvas = false,
                 2 => readiness.brush = false,
                 _ => readiness.chrome = false,

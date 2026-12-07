@@ -225,12 +225,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.workspace_transition = true;
         Ok(())
     }
-    pub fn set_workspace_read_only(&mut self, read_only: bool) {
-        if self.workspace_read_only != read_only {
-            self.workspace_read_only = read_only;
-            self.refresh_commands();
-            self.changed(regions::COMMANDS, false);
+    pub fn set_workspace_read_only(&mut self, read_only: bool) -> UiChange {
+        if self.workspace_read_only == read_only {
+            return UiChange::default();
         }
+        self.workspace_read_only = read_only;
+        self.refresh_commands();
+        self.changed(regions::COMMANDS, false)
     }
     /// Whether canvas contacts are refused, as while a stored workspace loads.
     pub fn workspace_read_only(&self) -> bool {

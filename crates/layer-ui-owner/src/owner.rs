@@ -5567,6 +5567,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    struct HeldChooser {
+        inner: ctk_runtime::services::UnsupportedServices,
+        held: Mutex<Vec<ctk_runtime::services::Completion<ctk_runtime::services::FileChoice>>>,
+    }
+
+    impl ctk_runtime::services::PlatformServices for HeldChooser {
+        fn choose_files(&self, _: ctk_runtime::services::FileChooserRequest, done: ctk_runtime::services::Completion<ctk_runtime::services::FileChoice>) -> ctk_runtime::services::Pending {
+            self.held.lock().unwrap().push(done);
+            ctk_runtime::services::Pending::done()
+        }
+        fn clipboard_kinds(&self, source: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds { self.inner.clipboard_kinds(source) }
+        fn read_clipboard(&self, source: ctk_runtime::services::ClipboardSource, accept: ctk_runtime::services::DataKinds, done: ctk_runtime::services::Completion<Option<ctk_runtime::services::DataPayload>>) -> ctk_runtime::services::Pending {
+            self.inner.read_clipboard(source, accept, done)
+        }
+        fn write_clipboard(&self, source: ctk_runtime::services::ClipboardSource, payload: ctk_runtime::services::DataPayload, done: ctk_runtime::services::Completion<()>) {
+            self.inner.write_clipboard(source, payload, done);
+        }
+        fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource { self.inner.system_settings() }
+    }
+
+    fn published_enabled(owner: &super::fixture::OwnerFixture, command: layer_ui::CommandId) -> Option<bool> {
+        let snapshot = owner.runtime().shared.model.snapshot.load_full();
+        snapshot.as_ref().as_ref()?.commands.iter().find(|state| state.id == command).map(|state| state.enabled)
+    }
+
+    #[test]
+    fn a_chooser_cancelled_while_the_window_is_hidden_leaves_the_published_drawing_tools_enabled_on_return() {
+        use ctk_runtime::lifecycle::Lifecycle;
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-owner-chooser-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chooser = Arc::new(HeldChooser { inner: Default::default(), held: Mutex::default() });
+        let mut owner = super::fixture::OwnerFixture::released_with(Platform::Android, layer_host::StorageRoots::within(&dir), chooser.clone());
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().session.workspace_read_only() && published_enabled(owner, CommandId::Pencil) == Some(true)),
+            "the drawing tools start enabled");
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_until(&mut owner, |_| !chooser.held.lock().unwrap().is_empty()), "the chooser is requested");
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden)));
+        owner.turn();
+        let cancel = chooser.held.lock().unwrap().remove(0);
+        cancel(Ok(ctk_runtime::services::FileChoice::Cancelled));
+        owner.turn();
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Active)));
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().session.workspace_read_only() && owner.pending_requests() == 0),
+            "the window returns with the chooser answered");
+        for _ in 0..4 { owner.turn(); }
+        assert_eq!(published_enabled(&owner, CommandId::Pencil), Some(true));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn settings_fixture() -> (std::path::PathBuf, layer_host::StorageRoots, super::fixture::OwnerFixture) {
         let dir = std::env::temp_dir().join(format!("capy-owner-settings-{}", layer_core::PortableId::random()));
         let roots = layer_host::StorageRoots::within(&dir);
