@@ -16,6 +16,11 @@ pub const NAVIGATOR_OVERVIEW_NODE_ID: NodeId = NodeId(22); pub const LAYER_NEW_N
 pub const LAYER_DELETE_NODE_ID: NodeId = NodeId(24); pub const TOOL_DRAWER_NODE_ID: NodeId = NodeId(25);
 pub const LAYER_BLEND_NODE_ID: NodeId = NodeId(26);
 
+pub fn divider_node_id(id: u32) -> NodeId { NodeId(DIVIDER_BASE + u64::from(id)) }
+pub(crate) fn divider_of(node: NodeId) -> Option<u32> {
+    (DIVIDER_BASE..COLUMN_DRAWER_BASE).contains(&node.0).then(|| (node.0 - DIVIDER_BASE) as u32)
+}
+
 pub const PANEL_GROUP_BASE: u64 = 1_000;
 pub const GROUP_GRIP_BASE: u64 = 5_000; pub const PANEL_TABLIST_OFFSET: u64 = 10_000;
 pub const DIVIDER_BASE: u64 = 15_000; pub const COLUMN_DRAWER_BASE: u64 = 18_000;

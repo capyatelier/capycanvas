@@ -494,6 +494,7 @@ impl WorkspaceHost {
         self.components.set_accessibility_active(active)
     }
     pub fn focused_a11y_node(&self) -> Option<NodeId> { self.components.focused_node() }
+    pub fn focused_divider(&self) -> Option<u32> { self.components.focused_node().and_then(a11y::divider_of) }
     pub fn set_focused_a11y_node_keyboard(&mut self, node: Option<NodeId>) {
         self.components.set_focus_with_modality(node, true);
     }

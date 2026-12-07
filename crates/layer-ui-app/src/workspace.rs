@@ -874,9 +874,11 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
         if !zen_mode {
             let part = WorkspacePart::Divider { id, band, axis };
             let columns = axis == Axis::Horizontal;
-            out.hit_unconditional_cursor(bounds, ctk::CursorRole::Divider { columns }.icon(), reg(&mut table, mount, part));
+            let hit = reg(&mut table, mount, part);
+            out.hit_unconditional_cursor(bounds, ctk::CursorRole::Divider { columns }.icon(), hit);
+            ctk::paint::MountedFocus::Numeric.register(out, ComponentKey::Workspace, hit, a11y::divider_node_id(id));
             out.a11y(
-                Some(a11y::WORKSPACE_CONTAINER_NODE_ID), NodeId(a11y::DIVIDER_BASE + u64::from(id)),
+                Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::divider_node_id(id),
                 || splitter_node(format!("divider-{id}"), bounds, columns),
             );
         }

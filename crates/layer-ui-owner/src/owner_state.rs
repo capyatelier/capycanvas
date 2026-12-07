@@ -164,6 +164,7 @@ pub enum OwnerMsg {
         key: ctk::KeyPress,
         pressed: bool,
         input_ns: u64,
+        divider: Option<u32>,
     },
     ReleaseKeys,
     ShowDrawings,

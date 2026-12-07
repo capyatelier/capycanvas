@@ -14001,13 +14001,15 @@ fn form_scene(scene: FormScene) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
 }
 
 #[derive(Debug, Default)]
-struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool }
+struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool }
 
 impl ClaimSeen {
     fn acted(&self, needle: &str) -> bool { self.actions.iter().any(|a| a.contains(needle)) }
     fn moved_panel(&self) -> bool { self.actions.iter().any(|a| a.contains("DragWorkspace") && a.contains("phase: Move")) }
     fn reordered(&self) -> bool { self.acted("MoveLayer") || self.acted("Layer { action: Drop") || self.acted("LayerDropPreview") }
     fn menu_or_request(&self) -> bool { self.menu || self.acted("ContextMenu") }
+    fn layer_menu(&self) -> bool { self.acted("LayerContextMenu") && !self.menu_key.contains("Context { workspace") }
+    fn context_menu(&self, target: &str) -> bool { self.menu_key.contains("Context { workspace") && self.menu_key.contains(target) }
     fn still(&self) -> bool { !self.moved_panel() && !self.window_move && !self.scrolled }
     fn released_once(&self) -> bool {
         let activation = |a: &&String| !a.starts_with("DragWorkspace");
@@ -14086,6 +14088,7 @@ impl ClaimRig {
                 let out = host.tick_timers(due);
                 record(&mut seen, out, false);
                 seen.menu |= host.active_menu_popup().is_some();
+                if let Some(popup) = host.active_menu_popup() { seen.menu_key = format!("{:?}", popup.kind); }
                 let out = send(&mut host, ContactPhase::Up, at, due + 1);
                 record(&mut seen, out, false);
             }
@@ -14111,6 +14114,7 @@ impl ClaimRig {
             }
         }
         seen.menu |= host.active_menu_popup().is_some();
+        if let Some(popup) = host.active_menu_popup() { seen.menu_key = format!("{:?}", popup.kind); }
         let end = host.live_scroll_offsets();
         seen.scrolled |= end != start;
         seen.scroll_travel = end.iter().zip(&start).map(|(a, b)| (a - b).abs()).sum();
@@ -14278,10 +14282,34 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             vec![Mouse], Drag([-90.0, 0.0]), Box::new(|s| !s.swipe && !s.scrolled)),
         ("6.1 layer row finger and pen horizontal drag reveals swipe actions", "swipe_row.rs:121", Workspace, Box::new(layer_row),
             vec![Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| s.swipe && !s.scrolled && !s.reordered())),
-        ("6.1 layer row long press opens its context menu", "layers.rs:907", Workspace, Box::new(layer_row),
-            vec![Mouse, Finger, Pen], Hold, Box::new(|s| s.menu_or_request())),
-        ("6.1 layer row secondary click opens its context menu", "layers.rs:849", Workspace, Box::new(layer_row),
-            vec![Mouse], Secondary, Box::new(|s| s.menu_or_request())),
+        ("6.1 layer row long press opens the layer's own menu, never its panel's or column's", "layers.rs:907", Workspace, Box::new(layer_row),
+            vec![Mouse, Finger, Pen], Hold, Box::new(|s| s.layer_menu())),
+        ("6.1 layer row secondary click opens the layer's own menu, never its panel's or column's", "layers.rs:849", Workspace, Box::new(layer_row),
+            vec![Mouse], Secondary, Box::new(|s| s.layer_menu())),
+        ("6.1 panel tab secondary click opens the panel's menu", "workspace_customization.rs:1580", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
+            vec![Mouse], Secondary, Box::new(|s| s.context_menu("Panel { panel: Palettes"))),
+        ("6.1 panel tab long press opens the panel's menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
+            vec![Finger, Pen], Hold, Box::new(|s| s.context_menu("Panel { panel: Palettes"))),
+        ("6.1 panel tab mouse hold opens no menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
+            vec![Mouse], Hold, Box::new(|s| !s.menu_or_request())),
+        ("6.1 group grip secondary click opens the group's menu", "workspace.rs:3611", Workspace, Box::new(query(TargetQuery::GroupGrip(Panel::Layers))),
+            vec![Mouse], Secondary, Box::new(|s| s.context_menu("Group {"))),
+        ("6.1 header item long press opens its menu", "workspace_customization.rs:1537", Workspace, Box::new(settings_item),
+            vec![Finger, Pen], Hold, Box::new(|s| s.context_menu("Header {"))),
+        ("6.1 header item mouse hold opens no menu", "workspace_customization.rs:1537", Workspace, Box::new(settings_item),
+            vec![Mouse], Hold, Box::new(|s| !s.menu_or_request())),
+        ("6.1 collapsed column icon secondary click opens its panel's menu", "workspace_customization.rs:1580", Workspace,
+            Box::new(|h: &WorkspaceHost| workspace_rect(h, |p| matches!(p, crate::workspace::WorkspacePart::CollapsedColumnIcon { .. }))),
+            vec![Mouse], Secondary, Box::new(|s| s.context_menu("Panel {"))),
+        ("6.1 collapsed column icon long press opens its panel's menu", "workspace_customization.rs:1537", Workspace,
+            Box::new(|h: &WorkspaceHost| workspace_rect(h, |p| matches!(p, crate::workspace::WorkspacePart::CollapsedColumnIcon { .. }))),
+            vec![Finger, Pen], Hold, Box::new(|s| s.context_menu("Panel {"))),
+        ("6.1 tool setting label double press resets the setting", "toolbar_components.rs:1378", Workspace,
+            Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::NumericLabel { id: crate::property_nodes::SliderId::ToolSetting(_), .. }))),
+            vec![Mouse, Finger, Pen], DoubleTap, Box::new(|s| s.acted("ResetToolSetting") || s.acted("SetToolSetting"))),
+        ("6.1 palette swatch drag reorders the palette, never scrolls or moves the panel", "palette_drag.rs:139", PalettesRoomy,
+            Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::PaletteSwatch { .. }))),
+            vec![Mouse, Pen], Drag([90.0, 0.0]), Box::new(|s| s.acted("Reorder") && !s.scrolled && !s.moved_panel())),
         ("6.1 toolbar tile activates on release", "workspace_customization.rs:72", Workspace, Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::ToolbarTile { .. }))),
             vec![Mouse, Finger, Pen], Tap, Box::new(|s| s.released_once())),
         ("6.1 column edge drag resizes the column", "edge_grab.rs:130", Workspace, Box::new(query(TargetQuery::RightColumnEdge)),

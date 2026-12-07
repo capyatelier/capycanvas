@@ -248,7 +248,7 @@ impl OwnerFixture {
 
     pub(super) fn key(&mut self, keysym: u32, utf8: &str, pressed: bool) {
         let key = ctk::KeyPress { keysym, utf8: utf8.into(), modifiers: Default::default() };
-        self.owner.send(OwnerMsg::Key { key, pressed, input_ns: self.clock.now_ns() });
+        self.owner.send(OwnerMsg::Key { key, pressed, input_ns: self.clock.now_ns(), divider: None });
     }
 
     pub(super) fn notice(&self) -> Option<String> {

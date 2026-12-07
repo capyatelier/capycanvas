@@ -1056,9 +1056,9 @@ fn sync_shell_fullscreen<R: CanvasRenderer>(session: &mut UiSession<R>, layout: 
 }
 
 fn dispatch_session_key<R: CanvasRenderer>(
-    session: &mut UiSession<R>, key: &ctk::KeyPress, pressed: bool, platform: layer_ui::Platform,
+    session: &mut UiSession<R>, key: &ctk::KeyPress, pressed: bool, platform: layer_ui::Platform, divider: Option<u32>,
 ) -> Option<(UiChange, bool)> {
-    let input = key_press_to_ui_input(key, pressed, key_modifiers_for_platform(key.modifiers, platform))?;
+    let input = key_press_to_ui_input(key, pressed, key_modifiers_for_platform(key.modifiers, platform), divider)?;
     let reply = session.input(input).ok()?;
     Some((reply.change, reply.handled))
 }
@@ -2498,8 +2498,8 @@ impl OwnerRuntime {
         }
     }
 
-    fn handle_key(&mut self, key: &ctk::KeyPress, pressed: bool) -> bool {
-        let Some((mut change, handled)) = dispatch_session_key(&mut self.session, key, pressed, self.services.platform()) else {
+    fn handle_key(&mut self, key: &ctk::KeyPress, pressed: bool, divider: Option<u32>) -> bool {
+        let Some((mut change, handled)) = dispatch_session_key(&mut self.session, key, pressed, self.services.platform(), divider) else {
             return false;
         };
         if change.regions == 0 && !change.needs_present() {
@@ -3669,8 +3669,8 @@ impl OwnerLoopState {
             OwnerMsg::CancelRequest(job) => {
                 self.rt.requests.cancel(job);
             }
-            OwnerMsg::Key { key, pressed, input_ns: _ } => {
-                if self.rt.handle_key(&key, pressed) {
+            OwnerMsg::Key { key, pressed, input_ns: _, divider } => {
+                if self.rt.handle_key(&key, pressed, divider) {
                     *immediate_expedite = true;
                 }
             }
@@ -5239,10 +5239,10 @@ mod tests {
                 }).collect();
                 assert_eq!(forwarded.iter().map(|(_, pressed)| *pressed).collect::<Vec<_>>(), [true, false],
                     "F11 and its release are forwarded through the real app action sink");
-                let (change, handled) = dispatch_session_key(session, &forwarded[0].0, true, platform).unwrap();
+                let (change, handled) = dispatch_session_key(session, &forwarded[0].0, true, platform, None).unwrap();
                 assert!(handled);
                 assert_ne!(change.regions & layer_ui::regions::HOST, 0);
-                dispatch_session_key(session, &forwarded[1].0, false, platform).unwrap();
+                dispatch_session_key(session, &forwarded[1].0, false, platform, None).unwrap();
             };
             assert!(!selected(&session));
             press(&mut session);
@@ -5280,7 +5280,7 @@ mod tests {
         let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
         let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
         let key = ctk::KeyPress { keysym: 'W' as u32, utf8: "W".into(), modifiers: ctk::KeyModifiers { ctrl: true, shift: true, ..Default::default() } };
-        assert!(dispatch_session_key(&mut session, &key, true, Platform::Gtk).unwrap().1);
+        assert!(dispatch_session_key(&mut session, &key, true, Platform::Gtk, None).unwrap().1);
         assert!(session.state().requests.iter().any(|r| matches!(r.kind, layer_ui::HostRequestKind::CloseWindow)));
         service_window_requests(&mut session, &NoShell, &layer_ui::DocumentTabs::default(), &owner).unwrap();
         assert!(session.state().requests.is_empty());
@@ -5371,8 +5371,8 @@ mod tests {
                     OwnerMsg::Key { key, .. } => Some(key),
                     _ => None,
                 }).expect("Tab with canvas focus is forwarded to the shared shortcut map");
-                assert!(dispatch_session_key(&mut session, &forwarded, true, platform).unwrap().1);
-                dispatch_session_key(&mut session, &forwarded, false, platform).unwrap();
+                assert!(dispatch_session_key(&mut session, &forwarded, true, platform, None).unwrap().1);
+                dispatch_session_key(&mut session, &forwarded, false, platform, None).unwrap();
                 assert_eq!(zen(&session), expected, "{platform:?}");
             }
         }
@@ -5396,8 +5396,8 @@ mod tests {
                 modifiers: mods,
             };
             let ui_mods = key_modifiers_for_platform(mods, Platform::Windows);
-            let down = key_press_to_ui_input(&press, true, ui_mods).unwrap();
-            let up = key_press_to_ui_input(&press, false, layer_ui::Modifiers::default()).unwrap();
+            let down = key_press_to_ui_input(&press, true, ui_mods, None).unwrap();
+            let up = key_press_to_ui_input(&press, false, layer_ui::Modifiers::default(), None).unwrap();
             let _ = session.input(down).unwrap();
             let _ = session.input(up).unwrap();
         };
@@ -5502,7 +5502,7 @@ mod tests {
         let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: Default::default() };
         session.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
         session.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: CommandId::Undo.shortcut_id() } }).unwrap();
-        dispatch_session_key(&mut session, &key(0x1008ff14), true, Platform::Gtk).expect("the play key reaches the session");
+        dispatch_session_key(&mut session, &key(0x1008ff14), true, Platform::Gtk, None).expect("the play key reaches the session");
         session.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
         session.dispatch(UiAction::CloseSettings).unwrap();
         assert!(session.state().settings.shortcuts[&CommandId::Undo.shortcut_id()].iter().any(|chord| chord.key == "mediaplaypause"));
@@ -5510,12 +5510,12 @@ mod tests {
         assert!(session.command(CommandId::Undo).enabled && !session.command(CommandId::Redo).enabled);
         for keysym in [0x1008ff14, 0x1008ff31] {
             for pressed in [true, false] {
-                dispatch_session_key(&mut session, &key(keysym), pressed, Platform::Gtk).expect("play and pause reach the session");
+                dispatch_session_key(&mut session, &key(keysym), pressed, Platform::Gtk, None).expect("play and pause reach the session");
             }
         }
         assert!(session.command(CommandId::Redo).enabled, "a remote's play key undoes");
         for keysym in [0x1008ff11, 0x1008ff12, 0x1008ff13, 0x1008ff16, 0x1008ff17] {
-            let Some(layer_ui::UiInput::Key { key, .. }) = key_press_to_ui_input(&key(keysym), true, Default::default()) else { panic!("{keysym:#x} is dropped") };
+            let Some(layer_ui::UiInput::Key { key, .. }) = key_press_to_ui_input(&key(keysym), true, Default::default(), None) else { panic!("{keysym:#x} is dropped") };
             assert!(layer_ui::KeyChord::new(&key, Default::default()).validate().is_ok(), "{keysym:#x} -> {key}");
         }
     }

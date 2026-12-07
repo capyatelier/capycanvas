@@ -510,6 +510,7 @@ pub(crate) fn key_press_to_ui_input(
     key: &KeyPress,
     pressed: bool,
     modifiers: layer_ui::Modifiers,
+    divider: Option<u32>,
 ) -> Option<layer_ui::UiInput> {
     let ctk::KeyName { name, latin } = key.name()?;
     Some(layer_ui::UiInput::Key {
@@ -519,7 +520,7 @@ pub(crate) fn key_press_to_ui_input(
         repeat: false,
         modifiers,
         editing: false,
-        divider: None,
+        divider,
     })
 }
 
@@ -534,7 +535,7 @@ pub(crate) fn undo_redo_shortcut(
 ) -> Option<bool> {
     let modifiers = key_modifiers_for_platform(key.modifiers, platform);
     let Some(layer_ui::UiInput::Key { key: name, latin, .. }) =
-        key_press_to_ui_input(key, true, modifiers)
+        key_press_to_ui_input(key, true, modifiers, None)
     else {
         return None;
     };
@@ -722,7 +723,7 @@ impl CapyCtkApp {
             ctk::KeyEnd::Released(keysym) => {
                 if let Some(index) = self.owner_keys.iter().position(|key| key.keysym == keysym) {
                     let key = KeyPress { modifiers: self.key_modifiers, ..self.owner_keys.swap_remove(index) };
-                    outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: false, input_ns }));
+                    outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: false, input_ns, divider: None }));
                 }
             }
             ctk::KeyEnd::Cancel => {
@@ -913,7 +914,7 @@ impl CtkApp for CapyCtkApp {
                     } else {
                         if !self.owner_keys.iter().any(|held| held.keysym == key.keysym) { self.owner_keys.push(key.clone()); }
                         if let ctk::KeyPhase::Down(repeat) = phase { self.owner_repeat = repeat.map(|repeat| ctk::HeldKey::new(&key, Some(repeat), now_ns)); }
-                        outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: true, input_ns }));
+                        outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: true, input_ns, divider: self.host.focused_divider() }));
                     }
                 }
                 outcome
@@ -1003,7 +1004,7 @@ impl CtkApp for CapyCtkApp {
                 if let Some(held) = self.owner_repeat.as_mut().filter(|held| held.deadline().is_some_and(|due| now_ns >= due)) {
                     held.advance(now_ns);
                     let key = KeyPress { modifiers: self.key_modifiers, ..held.press.clone() };
-                    outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: true, input_ns: now_ns }));
+                    outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: true, input_ns: now_ns, divider: self.host.focused_divider() }));
                 }
                 outcome
             }
@@ -1480,7 +1481,7 @@ mod tests {
                 modifiers: mods,
             };
             let mapped_mods = key_modifiers_for_platform(mods, layer_ui::Platform::Windows);
-            let input = key_press_to_ui_input(&press, true, mapped_mods).unwrap();
+            let input = key_press_to_ui_input(&press, true, mapped_mods, None).unwrap();
             match input {
                 layer_ui::UiInput::Key {
                     key,
@@ -1505,7 +1506,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        assert!(matches!(key_press_to_ui_input(&shift_only, true, layer_ui::Modifiers::default()),
+        assert!(matches!(key_press_to_ui_input(&shift_only, true, layer_ui::Modifiers::default(), None),
             Some(layer_ui::UiInput::Key { key, .. }) if key == "Shift_L"));
     }
 
@@ -3016,6 +3017,73 @@ mod tests {
             assert!(overview.is_none() && chrome.latest().revision == revision && !rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)),
                 "moving the Navigator must neither wait on a canvas frame nor re-render its overview (step {step})");
         }
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_canvas_imports_at_the_drop_point() {
+        use ctk_runtime::services::{DataPayload, DropFeedback, FileHandle};
+        let vp = [1600., 1000.];
+        let (_session, snap, _) = measured_preset(vp, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), 1.);
+        let (owner, rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let sink = CapyActionSink::new(owner.clone());
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 1 });
+        app.build_scene(vp, 1., 1);
+        let work = app.host.resolved_layout().unwrap().work_area;
+        let at = [work.x + work.width * 0.5, work.y + work.height * 0.5];
+        let file = FileHandle::local("/nonexistent/photo.png");
+        rx.try_iter().for_each(drop);
+        let mut accepted = Vec::new();
+        for (t, phase) in [DropPhase::Enter, DropPhase::Move, DropPhase::Drop].into_iter().enumerate() {
+            let feedback = DropFeedback::default();
+            let payload = (phase == DropPhase::Drop).then(|| DataPayload { files: vec![file.clone()], ..Default::default() });
+            let input = DropInput { phase, surface: None, position_logical: at, kinds: DataKinds::FILES, payload, feedback: feedback.clone(), time_ns: t as u64 };
+            for op in app.handle_input(AppInput::Drop { input, presentation: None, now_ns: 2 + t as u64 }).ops {
+                if let OutcomeOp::Action(action) = op { ctk_runtime::state::ActionSink::send_action(&sink, action); }
+            }
+            accepted.push(feedback.accepts());
+        }
+        assert_eq!(accepted[..2], [Some(true), Some(true)], "hovering files over the canvas accepts them");
+        let drops: Vec<_> = rx.try_iter().filter_map(|m| match m { OwnerMsg::FileDrop { target, position_logical, files } => Some((target, position_logical, files.len())), _ => None }).collect();
+        assert_eq!(drops, [(layer_ui::FileDropTarget::Canvas, at, 1)], "the drop opens the file on the canvas at the drop point");
+    }
+
+    #[test]
+    fn arrow_keys_on_a_focused_column_divider_nudge_it_as_gtk_divider_handles_do() {
+        let vp = [1600., 1000.];
+        let (mut session, snap, _) = measured_preset(vp, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), 1.);
+        session.set_viewport(vp, [1600, 1000]).unwrap();
+        let (owner, rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 1 });
+        app.build_scene(vp, 1., 1);
+        let layout = app.host.resolved_layout().unwrap();
+        let divider = layout.dividers.iter().find(|d| d.band && !d.fixed && d.axis == layer_ui::Axis::Horizontal).unwrap().id;
+        let width = |session: &layer_ui::UiSession<TestDummyRenderer>| session.layout(vp).work_area.width;
+        let before = width(&session);
+        let right = KeyPress { keysym: 0xff53, utf8: String::new(), modifiers: Default::default() };
+        let tab = KeyPress { keysym: 0xff09, utf8: String::new(), modifiers: Default::default() };
+        for (step, expect) in [None, Some(divider)].into_iter().enumerate() {
+            if step == 1 {
+                app.host.set_focused_a11y_node_keyboard(Some(layer_ui_app::ZEN_NODE_ID));
+                for _ in 0..400 {
+                    if app.host.focused_divider() == Some(divider) { break; }
+                    let _ = app.handle_input(AppInput::Key { key: ctk::KeyEvent::Press { key: tab.clone(), phase: ctk::KeyPhase::Down(None) }, input_ns: 2, now_ns: 2 });
+                    let _ = app.handle_input(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(tab.keysym)), input_ns: 2, now_ns: 2 });
+                    app.build_scene(vp, 1., 2);
+                }
+                assert_eq!(app.host.focused_divider(), Some(divider), "Tab reaches the column divider");
+            }
+            rx.try_iter().for_each(drop);
+            for op in app.handle_input(AppInput::Key { key: ctk::KeyEvent::Press { key: right.clone(), phase: ctk::KeyPhase::Down(None) }, input_ns: 2, now_ns: 2 }).ops {
+                let OutcomeOp::Action(CapyAction(OwnerMsg::Key { key, pressed, divider, .. })) = op else { continue };
+                assert_eq!(divider, expect, "the key carries the focused divider");
+                let input = key_press_to_ui_input(&key, pressed, Default::default(), divider).unwrap();
+                session.input(input).unwrap();
+            }
+            let _ = app.handle_input(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(right.keysym)), input_ns: 3, now_ns: 3 });
+        }
+        assert_ne!(width(&session), before, "Right on the focused divider moves it");
     }
 
     #[test]
