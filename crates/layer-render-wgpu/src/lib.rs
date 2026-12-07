@@ -1133,6 +1133,7 @@ pub struct WgpuRasterizer {
     composite_revision: u64,
     presentable_revision: u64,
     presentation_released: Option<web_time::Instant>,
+    runtime: Arc<dyn Fn() -> u64 + Send + Sync>,
     background_frame: bool,
     presentation: DrawingPresentation,
     canvas_transition: layer_render::CanvasFade,
@@ -1591,6 +1592,7 @@ impl WgpuRasterizer {
             composite_revision: 0,
             presentable_revision: 0,
             presentation_released: None,
+            runtime: Arc::new(process_ns),
             background_frame: false,
             presentation: DrawingPresentation::default(),
             canvas_transition: Default::default(),
@@ -3504,6 +3506,8 @@ impl WgpuRasterizer {
         }
         Ok(&mut self.moving_decode.as_mut().unwrap().1)
     }
+    pub fn set_runtime_clock(&mut self, runtime: Arc<dyn Fn() -> u64 + Send + Sync>) { self.runtime = runtime; }
+    pub(crate) fn now_ns(&self) -> u64 { (self.runtime)() }
     pub fn set_preparation_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.compilation.set_wake(wake.clone());
         #[cfg(not(target_arch = "wasm32"))]
@@ -3789,10 +3793,15 @@ impl WgpuRasterizer {
         encoder.hold(CompletionFlag(self.background_ready.clone()));
     }
 }
+fn process_ns() -> u64 {
+    static ORIGIN: std::sync::OnceLock<web_time::Instant> = std::sync::OnceLock::new();
+    (ORIGIN.get_or_init(web_time::Instant::now).elapsed().as_nanos().min(u128::from(u64::MAX / 4)) as u64).saturating_add(u64::MAX / 4)
+}
+
 impl CanvasRenderer for WgpuRasterizer {
     fn discard_wash(&mut self, target: SourceTarget) { self.finish_wash_at(target, None); }
     fn wet_status(&mut self) -> layer_render::WetStatus {
-        if self.wet_reports() { self.wet.status() } else { self.wet.pending_status() }
+        if self.wet_reports() { let now = self.now_ns(); self.wet.status(now) } else { self.wet.pending_status() }
     }
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.finish_wash_at(target, Some(pending)); }
     fn set_display_rate(&mut self, hertz: u32) { self.wet.set_display_rate(hertz); }
@@ -3818,6 +3827,7 @@ impl CanvasRenderer for WgpuRasterizer {
         self.composite_damage=previous.composite_damage;
         self.presentable_revision=previous.presentable_revision;
         self.presentation_released=previous.presentation_released;
+        self.runtime=previous.runtime.clone();
         self.presentation=previous.presentation;
         self.navigator=std::mem::take(&mut previous.navigator);
         if self.document_color==previous.document_color {

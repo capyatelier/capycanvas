@@ -9,7 +9,7 @@ const SETTLE: f32 = 0.05;
 const SETTLED_PAPER: u64 = 180;
 const FORCED_PAPER: u64 = 20 * 360;
 const LOOKAHEAD_NS: u64 = 4_000_000;
-const QUIET_REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const QUIET_REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
 const BORDERS: [[i64; 2]; 8] = [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [-1, -1], [1, -1]];
 pub(crate) const EPSILON: f32 = 1. / 512.;
 pub(crate) const STALEST: u64 = 8;
@@ -952,7 +952,7 @@ pub(crate) struct Wet {
     dropped: Vec<(SourceTarget, StrokeId)>,
     unowned: Vec<SourceTarget>,
     restored: Vec<layer_render::WetRestore>,
-    quiet: BTreeMap<SourceTarget, (u64, web_time::Instant)>,
+    quiet: BTreeMap<SourceTarget, (u64, u64)>,
     leases: std::sync::Mutex<Vec<Weak<LeaseState>>>,
     writes: u64,
     frames: u64,
@@ -1037,8 +1037,9 @@ impl Wet {
     fn still(&self) -> impl Iterator<Item = (SourceTarget, u64)> + '_ {
         self.state.targets.iter().filter(|(_, wet)| wet.frozen && !wet.ended).map(|(&target, wet)| (target, wet.freeze)).filter(|(target, _)| !self.capturing(*target))
     }
-    pub(crate) fn quiet_due(&self) -> Option<web_time::Instant> {
-        self.still().filter_map(|(target, freeze)| self.quiet.get(&target).filter(|(quiet, _)| *quiet == freeze).map(|(_, at)| *at + QUIET_REPEAT)).min()
+    pub(crate) fn quiet_due(&self) -> Option<u64> {
+        self.still().filter_map(|(target, freeze)| self.quiet.get(&target).filter(|(quiet, _)| *quiet == freeze)
+            .map(|(_, at)| at.saturating_add(QUIET_REPEAT.as_nanos() as u64))).min()
     }
     fn capturing(&self, target: SourceTarget) -> bool { self.state.captures.iter().any(|capture| capture.target == target) }
     pub(crate) fn marked(&self) -> impl Iterator<Item = SourceTarget> + '_ { self.state.ordinals.keys().copied() }
@@ -2277,10 +2278,9 @@ impl Wet {
         }
     }
 
-    pub(crate) fn status(&mut self) -> WetStatus {
-        let now = web_time::Instant::now();
+    pub(crate) fn status(&mut self, now: u64) -> WetStatus {
         let quiet: Vec<_> = self.still()
-            .filter(|(target, freeze)| self.quiet.get(target).is_none_or(|(quiet, at)| quiet != freeze || now.saturating_duration_since(*at) >= QUIET_REPEAT))
+            .filter(|(target, freeze)| self.quiet.get(target).is_none_or(|(quiet, at)| quiet != freeze || now.saturating_sub(*at) >= QUIET_REPEAT.as_nanos() as u64))
             .collect();
         for &(target, freeze) in &quiet { self.quiet.insert(target, (freeze, now)); }
         let targets = &self.state.targets;

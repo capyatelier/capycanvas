@@ -11,7 +11,6 @@ pub enum Demand { Runnable, Blocked(Input), Due(u64), Idle }
 pub struct Stamp { pub ns: u64, pub instant: web_time::Instant }
 impl Stamp {
     pub fn at(ns: u64) -> Self { Self { ns, instant: web_time::Instant::now() } }
-    fn local() -> Self { Self::at(u64::MAX / 2) }
     pub fn ns(&self, at: web_time::Instant) -> u64 {
         let nanos = |span: std::time::Duration| span.as_nanos().min(u128::from(u64::MAX)) as u64;
         match at.checked_duration_since(self.instant) {
@@ -404,7 +403,7 @@ impl WgpuRasterizer {
         let mut outlook = Outlook {
             slot_blocked,
             presentation: self.presentation_due().map(|at| Deadline { at: stamp.ns(at), need: slot_blocked.then_some(Input::FrameSlot) }),
-            quiet: self.wet.quiet_due().map(|at| Deadline { at: stamp.ns(at), need: (!self.wet_reports()).then_some(Input::Gpu) }),
+            quiet: self.wet.quiet_due().map(|at| Deadline { at, need: (!self.wet_reports()).then_some(Input::Gpu) }),
             ..Default::default()
         };
         self.visit_outstanding(|term, state| {
@@ -437,7 +436,8 @@ impl WgpuRasterizer {
         });
         terms
     }
-    pub(crate) fn frame_work(&self) -> bool { self.terms_outlook(true, Stamp::local()).host() }
+    pub(crate) fn frame_work(&self) -> bool { self.terms_outlook(true, self.stamp()).host() }
+    pub fn stamp(&self) -> Stamp { Stamp::at(self.now_ns()) }
     pub fn completion_edge(&self) -> bool {
         let Some(wake) = self.preparation_wake.as_ref().filter(|_| self.gpu_results_pending()) else { return false; };
         self.device.on_next_completion(wake) != self.observed_completions.load(std::sync::atomic::Ordering::Acquire) && self.frame_results_ready()
@@ -447,7 +447,7 @@ impl WgpuRasterizer {
             || self.filter_previews_ready() || self.effect_validation_pending() || self.brush_stamp_ready()
     }
     fn demand_with(&self, worker: bool) -> FrameDemand {
-        let stamp = Stamp::local();
+        let stamp = self.stamp();
         stamp.frame_demand(classify(&DemandState::host(stamp.ns, self.outlook_with(worker, worker, stamp))))
     }
     pub(crate) fn frame_demand(&self) -> FrameDemand { self.demand_with(true) }
@@ -648,7 +648,7 @@ mod tests {
         r.set_preparation_wake(Arc::new(move || { counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel); let _ = signal.send(()); }));
         let packet = crate::test_support::packet(document.scene(), [512; 2]);
         let paused = r.compilation.batch();
-        let stamp = Stamp::local();
+        let stamp = r.stamp();
         let worker = |r: &WgpuRasterizer, hold: &HeadHold| classify(&DemandState::worker(stamp.ns, r.outlook(stamp),
             WorkerFacts { head: Head::of(r.can_submit(), true, hold.input(notices.load(std::sync::atomic::Ordering::Acquire))), ..Default::default() }));
         let mut hold = HeadHold::default();

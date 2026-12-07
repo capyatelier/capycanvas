@@ -1326,6 +1326,8 @@ impl RenderWorker {
                 let mut worker = Worker::new(WorkerHost { platform, parent, transition, runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization).await?;
                 worker.probe_info = worker_probe_info;
                 worker.latency_trace = worker_latency_trace;
+                let runtime = worker_wait.clock.clone();
+                worker.renderer.set_runtime_clock(Arc::new(move || runtime.now_ns()));
                 let signal = preparation.clone();
                 let wake=layer_host::PreparationWake::new(Arc::new(move ||signal.notify()));
                 wake.install(&mut worker.renderer);
