@@ -548,6 +548,16 @@ pub struct ShortcutCapture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShortcutCaptureIcon { Information, Keyboard, Warning }
+
+impl ShortcutCaptureIcon {
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            Self::Information => "dialog-information-symbolic",
+            Self::Keyboard => "input-keyboard-symbolic",
+            Self::Warning => "dialog-warning-symbolic",
+        }
+    }
+}
 impl ShortcutCapture {
     pub fn confirm_message(&self) -> crate::MessageId {
         match (self.existing, self.conflict.is_some()) {

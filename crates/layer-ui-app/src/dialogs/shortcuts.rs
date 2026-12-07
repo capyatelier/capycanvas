@@ -204,7 +204,7 @@ pub(super) fn sheet<'a>(
         else if details(view) { (view.keymap.dialog, details_form(view)) }
         else {
             let capture = modifier_capture(view)?;
-            let mut blocks = vec![FormBlock::Note(&view.shortcut_copy.press_hold_key)];
+            let mut blocks = vec![FormBlock::Lead(&view.shortcut_copy.press_hold_key)];
             capture_blocks(view, capture, &mut blocks);
             (view.dialog, Form { blocks })
         };
@@ -254,7 +254,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
     } else if page.category.as_deref() == Some(MODIFIER_SECTION) {
         blocks.push(FormBlock::Note(&copy.hold_key_help));
         blocks.extend(modifier_list(view));
-        blocks.push(row(D::AddModifier, "", FormControl::Action(&copy.add_modifier)));
+        blocks.push(row(D::AddModifier, "", add_button(&copy.add_modifier)));
     } else if page.category.is_some() || page.filtering {
         if page.filtering && visible_modifiers(view).next().is_some() {
             blocks.extend(page.categories.iter().find(|c| c.id == MODIFIER_SECTION).map(|c| FormBlock::Heading(&c.label)));
@@ -272,7 +272,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
             })));
         }
     } else {
-        blocks.push(FormBlock::List { id: D::ShortcutCategories, entries: page.categories.iter().map(|category| FormEntry {
+        blocks.push(FormBlock::Links { id: D::ShortcutCategories, entries: page.categories.iter().map(|category| FormEntry {
             detail: &category.count_label, ..entry(&category.label)
         }).collect() });
     }
@@ -310,36 +310,39 @@ fn modifier_list(view: &PreferencesView) -> impl Iterator<Item = FormBlock<'_, D
     }))
 }
 
+fn add_button(label: &str) -> FormControl<'_, D> { FormControl::Button { label, icon: Some("list-add-symbolic"), destructive: false, tip: "" } }
+
 fn caption<'a>(id: D, text: &'a str, modified: bool, copy: &'a layer_ui::ShortcutCopy) -> FormBlock<'a, D> {
     if modified { FormBlock::Caption { id, text, reset: &copy.reset_default } } else { FormBlock::Note(text) }
 }
 
 fn editor_form<'a>(view: &'a PreferencesView, editor: &'a ShortcutEditor) -> Form<'a, D> {
     let copy = &view.shortcut_copy;
-    let mut blocks = vec![FormBlock::Note(&editor.description), caption(D::ResetShortcut, &editor.caption, editor.modified, copy)];
+    let mut blocks = vec![FormBlock::Lead(&editor.description), caption(D::ResetShortcut, &editor.caption, editor.modified, copy)];
     for (index, binding) in editor.bindings.iter().enumerate() {
-        blocks.push(row(D::ShortcutBinding(index as u8), binding, FormControl::Action(&copy.remove_shortcut)));
+        blocks.push(row(D::ShortcutBinding(index as u8), binding, FormControl::Icon { icon: "user-trash-symbolic", label: &copy.remove_shortcut }));
     }
     match view.capture.as_ref().filter(|capture| capture.id == editor.id) {
         Some(capture) => capture_blocks(view, capture, &mut blocks),
         None => {
-            if editor.can_add { blocks.push(row(D::AddShortcut, "", FormControl::Action(&copy.add_shortcut))); }
+            if editor.can_add { blocks.push(row(D::AddShortcut, "", add_button(&copy.add_shortcut))); }
             blocks.extend(view.error.as_deref().map(FormBlock::Error));
         }
     }
     if !editor.gestures.is_empty() {
         blocks.push(FormBlock::Heading(&copy.pen_touch));
         blocks.push(FormBlock::Note(&copy.pen_page_help));
-        blocks.extend(editor.gestures.iter().map(|gesture| FormBlock::Note(gesture)));
+        blocks.push(FormBlock::Choices { id: D::EditorGestures, entries: editor.gestures.iter().map(|gesture| entry(gesture)).collect() });
     }
     Form { blocks }
 }
 
 fn capture_blocks<'a>(view: &'a PreferencesView, capture: &'a ShortcutCapture, blocks: &mut Vec<FormBlock<'a, D>>) {
     let copy = &view.shortcut_copy;
-    blocks.push(FormBlock::Row(FormRow { id: D::CaptureShortcut, label: &capture.shortcut, description: &capture.notice, control: FormControl::Value(""), enabled: true }));
-    let confirm = cell(D::ConfirmCapture, copy.confirm(capture), FormControl::Action(copy.confirm(capture)), Caption::Hidden, 0.0);
-    blocks.push(cells(vec![cell(D::CancelCapture, &copy.cancel, FormControl::Action(&copy.cancel), Caption::Hidden, 0.0),
+    let prompt = FormEntry { detail: &capture.notice, icon: view.capture_icon.map(layer_ui::ShortcutCaptureIcon::icon_name), ..entry(&capture.shortcut) };
+    let confirm = cell(D::ConfirmCapture, copy.confirm(capture), FormControl::Accent(copy.confirm(capture)), Caption::Hidden, 0.0);
+    blocks.push(cells(vec![cell(D::CaptureShortcut, "", FormControl::Card(prompt), Caption::Hidden, 1.0),
+        cell(D::CancelCapture, &copy.cancel, FormControl::Action(&copy.cancel), Caption::Hidden, 0.0),
         layer_ui_kit::components::form::FormCell { row: FormRow { enabled: capture.chord.is_some() && capture.error.is_none(), ..confirm.row }, ..confirm }]));
 }
 
@@ -350,9 +353,9 @@ fn details_form(view: &PreferencesView) -> Form<'_, D> {
         id: D::KeymapLink(index as u8), label: &link.label, description: "", control: FormControl::Next, enabled: true,
     })));
     blocks.push(if keymap.differences.is_empty() {
-        FormBlock::List { id: D::KeymapDifferences, entries: vec![FormEntry { detail: &copy.defaults_help, ..entry(&copy.no_differences) }] }
+        FormBlock::Choices { id: D::KeymapDifferences, entries: vec![FormEntry { detail: &copy.defaults_help, ..entry(&copy.no_differences) }] }
     } else {
-        FormBlock::List { id: D::KeymapDifferences, entries: keymap.differences.iter().map(|difference| FormEntry {
+        FormBlock::Choices { id: D::KeymapDifferences, entries: keymap.differences.iter().map(|difference| FormEntry {
             detail: &difference.note, ..entry(&difference.trigger)
         }).collect() }
     });
@@ -362,17 +365,18 @@ fn details_form(view: &PreferencesView) -> Form<'_, D> {
 fn modifier_form<'a>(view: &'a PreferencesView, editor: &'a ModifierKeyEditor) -> Form<'a, D> {
     let copy = &view.shortcut_copy;
     let mut blocks = vec![caption(D::ResetModifier, &editor.summary, editor.modified, copy), row(D::ModifierSame, &copy.same_all_tools, FormControl::Switch(!editor.per_tool))];
-    blocks.push(FormBlock::List { id: D::ModifierActions, entries: editor.actions.iter().map(|action| FormEntry {
+    blocks.push(FormBlock::Links { id: D::ModifierActions, entries: editor.actions.iter().map(|action| FormEntry {
         detail: &action.action, ..entry(&action.label)
     }).collect() });
-    blocks.push(row(D::RemoveModifier, "", FormControl::Action(&copy.remove_modifier)));
+    blocks.push(FormBlock::Break);
+    blocks.push(row(D::RemoveModifier, "", FormControl::Button { label: &copy.remove_modifier, icon: Some("user-trash-symbolic"), destructive: true, tip: "" }));
     Form { blocks }
 }
 
 fn pen_form<'a>(view: &'a PreferencesView, editor: &'a PenButtonEditor) -> Form<'a, D> {
     let copy = &view.shortcut_copy;
     let mut blocks = vec![caption(D::ResetPen, &copy.pen_action_help, editor.modified, copy), row(D::PenSame, &copy.same_all_tools, FormControl::Switch(!editor.per_tool))];
-    blocks.push(FormBlock::List { id: D::PenActions, entries: editor.actions.iter().map(|action| FormEntry {
+    blocks.push(FormBlock::Links { id: D::PenActions, entries: editor.actions.iter().map(|action| FormEntry {
         detail: &action.action, ..entry(&action.label)
     }).collect() });
     Form { blocks }
@@ -380,13 +384,12 @@ fn pen_form<'a>(view: &'a PreferencesView, editor: &'a PenButtonEditor) -> Form<
 
 fn picker_form<'a>(view: &'a PreferencesView, picker: &'a ActionPickerView, fields: &'a FormHost<D>) -> Form<'a, D> {
     let copy = &view.shortcut_copy;
-    let mut blocks = vec![
-        FormBlock::Note(&picker.description),
-        row(D::PickerSearch, "", FormControl::Field { field: fields.field(D::PickerSearch), placeholder: &copy.search_actions, unit: "", steps: false }),
-    ];
-    if picker.modified { blocks.push(row(D::PickerReset, "", FormControl::Action(&copy.reset_default))); }
+    let search = cell(D::PickerSearch, "", FormControl::Field { field: fields.field(D::PickerSearch), placeholder: &copy.search_actions, unit: "", steps: false },
+        Caption::Hidden, 1.0);
+    let reset = picker.modified.then(|| cell(D::PickerReset, "", FormControl::Icon { icon: "edit-undo-symbolic", label: &copy.reset_default }, Caption::Hidden, 0.0));
+    let mut blocks = vec![FormBlock::Lead(&picker.description), cells(std::iter::once(search).chain(reset).collect())];
     if picker.nothing_visible {
-        blocks.push(FormBlock::List { id: D::PickerNothing, entries: vec![FormEntry { selected: picker.nothing, ..entry(&picker.nothing_label) }] });
+        blocks.push(FormBlock::Picks { id: D::PickerNothing, entries: vec![FormEntry { selected: picker.nothing, ..entry(&picker.nothing_label) }] });
     }
     if picker.is_empty() {
         blocks.push(FormBlock::Heading(&copy.no_results));
@@ -394,7 +397,7 @@ fn picker_form<'a>(view: &'a PreferencesView, picker: &'a ActionPickerView, fiel
     }
     for (index, section) in picker.sections.iter().enumerate() {
         blocks.push(FormBlock::Heading(&section.title));
-        blocks.push(FormBlock::List { id: D::PickerSection(index as u16), entries: section.actions.iter().map(|action| FormEntry {
+        blocks.push(FormBlock::Picks { id: D::PickerSection(index as u16), entries: section.actions.iter().map(|action| FormEntry {
             detail: &action.detail, selected: action.selected, ..entry(&action.label)
         }).collect() });
     }
@@ -759,10 +762,38 @@ mod tests {
         let view = m.view();
         let capture = view.capture.as_ref().unwrap();
         let form = editor_form(&view, view.shortcut_editor.as_ref().unwrap());
-        assert!(form.blocks.iter().any(|block| matches!(block, FormBlock::Row(FormRow { id: D::CaptureShortcut, label, description, .. })
-            if *label == capture.shortcut && *description == capture.notice)), "the recording row shows the shortcut and its notice");
+        let icon = view.capture_icon.map(layer_ui::ShortcutCaptureIcon::icon_name);
+        assert!(icon.is_some());
         assert!(form.blocks.iter().any(|block| matches!(block, FormBlock::Inline { cells, .. }
-            if cells.iter().map(|cell| cell.row.id).collect::<Vec<_>>() == [D::CancelCapture, D::ConfirmCapture])), "Cancel and Confirm share a line");
+            if cells.iter().map(|cell| cell.row.id).collect::<Vec<_>>() == [D::CaptureShortcut, D::CancelCapture, D::ConfirmCapture]
+                && matches!(cells[0].row.control, FormControl::Card(FormEntry { label, detail, icon: shown, .. })
+                    if label == capture.shortcut && detail == capture.notice && shown == icon)
+                && matches!(cells[2].row.control, FormControl::Accent(_)))),
+            "the recorder card shows the shared capture icon, the shortcut and its notice, with Cancel and an accent Add on its line");
+    }
+
+    #[test]
+    fn d1_categories_are_a_boxed_list_with_the_count_beside_a_chevron() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let view = m.view();
+        let category = &view.shortcut_page.categories[1];
+        let fields = FormHost::default();
+        let form = page_form(&view, &fields);
+        assert!(form.blocks.iter().any(|block| matches!(block, FormBlock::Links { id: D::ShortcutCategories, entries }
+            if entries[1].label == category.label && entries[1].detail == category.count_label)));
+        let row = m.hit(D::ShortcutCategories, FormTarget::Option(1)).expect("category row");
+        m.t += 2_000_000_000;
+        m.host.update_snapshot(Arc::new(snapshot_of(&mut m.session)), m.t);
+        let built = m.host.build_scene(m.viewport, 1.0, Some(true), m.t);
+        let run = |text: &str| built.scene.text_runs_in_view().find(|(run, rect)| *run.text == *text && rect.y >= row.y && rect.y < row.max_y())
+            .map(|(_, rect)| [rect.x, rect.y, rect.width, rect.height]).unwrap_or_else(|| panic!("{text} painted in its row"));
+        let (label, count) = (run(&category.label), run(&category.count_label));
+        let theme = layer_ui_kit::CapyTheme::light_default();
+        let f = theme.metrics.form;
+        assert_eq!(row.height, f.row_height, "a category is one boxed row with its count beside the label line");
+        assert_eq!(label[0], row.x + f.row_pad[0]);
+        assert_eq!(count[0] + count[2], row.max_x() - f.row_pad[0] - theme.metrics.icon.md - f.suffix_gap, "the count sits right, before the chevron");
+        assert_eq!(label[1], count[1]);
     }
 
     #[test]

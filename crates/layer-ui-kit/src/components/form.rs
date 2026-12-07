@@ -48,7 +48,9 @@ pub enum FormControl<'a, I> {
     Options(Vec<FormOption<'a>>),
     Menu(&'a str),
     Action(&'a str),
-    Button { label: &'a str, destructive: bool, tip: &'a str },
+    Accent(&'a str),
+    Icon { icon: &'static str, label: &'a str },
+    Button { label: &'a str, icon: Option<&'static str>, destructive: bool, tip: &'a str },
     Actions(Vec<FormAction<'a>>),
     Field { field: Option<&'a TextField>, placeholder: &'a str, unit: &'a str, steps: bool },
     Fields(Vec<FormField<'a, I>>, Option<FormIcon<'a>>),
@@ -68,6 +70,7 @@ pub enum FormControl<'a, I> {
     Tile(FormEntry<'a>),
     Pair { swatches: [FormSwatch; 2], captions: [&'a str; 2] },
     Summary(FormEntry<'a>),
+    Card(FormEntry<'a>),
 }
 
 pub struct FormSetting<'a, I> {
@@ -175,6 +178,7 @@ impl TileSize {
 
 pub enum FormBlock<'a, I> {
     Heading(&'a str),
+    Lead(&'a str),
     Note(&'a str),
     Caption { id: I, text: &'a str, reset: &'a str },
     Error(&'a str),
@@ -185,6 +189,8 @@ pub enum FormBlock<'a, I> {
     List { id: I, entries: Vec<FormEntry<'a>> },
     Checks { id: I, entries: Vec<FormEntry<'a>> },
     Choices { id: I, entries: Vec<FormEntry<'a>> },
+    Links { id: I, entries: Vec<FormEntry<'a>> },
+    Picks { id: I, entries: Vec<FormEntry<'a>> },
     Ordered { id: I, rows: Vec<FormOrdered<'a, I>>, drag: Option<OrderedDrag> },
     Chips { id: I, entries: Vec<FormEntry<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
@@ -202,9 +208,9 @@ impl<I: Hash> FormBlock<'_, I> {
     fn key(&self, index: usize) -> u64 {
         let kind = std::mem::discriminant(self);
         match self {
-            Self::Heading(text) | Self::Note(text) | Self::Error(text) => hash_key((kind, text)),
+            Self::Heading(text) | Self::Lead(text) | Self::Note(text) | Self::Error(text) => hash_key((kind, text)),
             Self::Row(row) | Self::Flat(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
-            Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Tiles { id, .. }
+            Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Tiles { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
             Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
             Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } | Self::Break => hash_key((kind, index)),
@@ -278,6 +284,7 @@ impl Metrics {
             FormControl::Switch(_) => self.f.switch_size[1],
             FormControl::Check(_) => self.label.line_height.max(self.check().1),
             FormControl::Tile(_) | FormControl::Summary(_) => self.f.tile_thumb + self.f.tile_pad[0] * 2.0,
+            FormControl::Card(entry) => self.boxed_entry_height(entry),
             FormControl::Status { .. } => self.detail.line_height,
             FormControl::Pair { .. } => self.f.pair_patch[1] + self.f.subtitle_gap + self.detail.line_height,
             _ => self.f.field_height,
@@ -411,6 +418,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Menu(label) => text(label) + m.f.suffix_gap + theme.metrics.icon.md,
             FormControl::Action(label) => theme.button_natural_width(m.raised(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
+            FormControl::Accent(label) => theme.button_natural_width(CapyButton::Suggested, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
+            FormControl::Icon { .. } => m.control,
             FormControl::Field { .. } | FormControl::Actions(_) if row.label.is_empty() => f32::MAX,
             FormControl::Actions(actions) => actions.iter().map(|a| if a.text { text(a.label) + m.pad * 2.0 + m.control } else { m.control } + m.gap).sum::<f32>() - m.gap,
             FormControl::Field { field, steps: true, .. } if m.spin() => m.spin_width(text(field.map_or("", |f| f.text())).max(text(SPIN_MIN_TEXT))),
@@ -420,7 +429,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Value(value) | FormControl::Link(value) => text(value),
             FormControl::Detail { value, next } => text(value) + if *next { m.f.suffix_gap + theme.metrics.icon.md } else { 0.0 },
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
-            FormControl::Slider { .. } | FormControl::Button { .. } => f32::MAX,
+            FormControl::Slider { .. } | FormControl::Button { .. } | FormControl::Card(_) => f32::MAX,
             FormControl::Color(_) => m.control * 2.0,
             FormControl::Next | FormControl::Expander(_) | FormControl::MenuBelow(_) => theme.metrics.icon.md,
             FormControl::Check(_) => m.check().1,
@@ -473,7 +482,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         };
         for (index, block) in self.blocks.iter().enumerate() {
             let boxed = m.boxed && match block {
-                FormBlock::Row(_) | FormBlock::Setting(_) | FormBlock::Checks { .. } | FormBlock::Choices { .. } => true,
+                FormBlock::Row(_) | FormBlock::Setting(_) | FormBlock::Checks { .. } | FormBlock::Choices { .. } | FormBlock::Links { .. } | FormBlock::Picks { .. } => true,
                 FormBlock::Tiles { .. } | FormBlock::Swatches { layout: SwatchLayout::Inline | SwatchLayout::Below, .. } =>
                     matches!(index.checked_sub(1).map(|i| &self.blocks[i]), Some(FormBlock::Row(_))) && open.is_some(),
                 _ => false,
@@ -486,7 +495,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Break => 0.0,
                 _ if !m.boxed => m.group_gap,
                 FormBlock::Flat(_) => m.f.sheet_gap,
-                FormBlock::Note(_) | FormBlock::Error(_) | FormBlock::Caption { .. } => m.note_gap,
+                FormBlock::Lead(_) | FormBlock::Note(_) | FormBlock::Error(_) | FormBlock::Caption { .. } => m.note_gap,
                 FormBlock::Heading(_) => m.group_gap,
                 _ if after_card || boxed && open.is_none() || matches!(block, FormBlock::Comparison { .. } | FormBlock::Image { .. } | FormBlock::Inline { .. }) => m.group_gap,
                 _ => 0.0,
@@ -528,8 +537,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Heading(_) if !m.boxed => m.heading.line_height + m.f.group_header_gap,
                 FormBlock::Heading(_) => m.f.group_header + m.f.group_header_gap,
                 FormBlock::Note(text) | FormBlock::Error(text) if m.panel => ctx.measure_text(text, m.detail, Some(width)).height + m.gap,
-                FormBlock::Note(text) | FormBlock::Error(text) => ctx.measure_text(text, m.subtitle, Some(width)).height,
-                FormBlock::Caption { text, .. } => ctx.measure_text(text, m.subtitle, Some((width - m.control - m.gap).max(0.0))).height.max(m.control),
+                FormBlock::Lead(text) | FormBlock::Note(text) | FormBlock::Error(text) => ctx.measure_text(text, m.label, Some(width)).height,
+                FormBlock::Caption { text, .. } => ctx.measure_text(text, m.label, Some((width - m.control - m.gap).max(0.0))).height.max(m.control),
                 FormBlock::Row(row) => self.row_height(ctx, theme, &m, row, width),
                 FormBlock::Flat(row) => self.row_height(ctx, theme, &m.flat(), row, width),
                 FormBlock::Break => 0.0,
@@ -538,7 +547,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Curve { curve, square, readouts, .. } => curve.height(width, *square) + m.gap + m.control + m.gap
                     + if readouts.is_some() { m.control + m.gap } else { 0.0 },
                 FormBlock::List { entries, .. } => m.nav_height(entries.len()),
-                FormBlock::Checks { entries, .. } | FormBlock::Choices { entries, .. } => entries.iter().map(|e| m.boxed_entry_height(e)).sum(),
+                FormBlock::Checks { entries, .. } | FormBlock::Choices { entries, .. } | FormBlock::Picks { entries, .. } => entries.iter().map(|e| m.boxed_entry_height(e)).sum(),
+                FormBlock::Links { entries, .. } => entries.iter().map(|e| m.boxed_entry_height(&FormEntry { detail: "", ..*e })).sum(),
                 FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.ordered_height(&row.entry)).sum(),
                 FormBlock::Tiles { entries, size, .. } => m.tiles_height(w, entries.len(), *size) + if boxed { m.f.row_pad[1] } else { 0.0 },
                 FormBlock::Comparison { .. } => m.comparison_cells(width)[1].max_y(),
@@ -648,12 +658,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         for card in &layout.cards {
             let card = card.translate(rect.x, rect.y);
             if card.intersect(visible.expand(radius)).is_empty() { continue; }
-            ctx.box_shadows(card, Radii::uniform(radius), ShapeKind::Circle, &[
-                BoxShadow { color: c.card_ring, offset: [0.0; 2], blur: 0.0, spread: 1.0 },
-                BoxShadow { color: c.card_shadow, offset: [0.0, 1.0], blur: 3.0, spread: 1.0 },
-                BoxShadow { color: c.card_far_shadow, offset: [0.0, 2.0], blur: 6.0, spread: 2.0 },
-            ]);
-            ctx.declare(card).radius(radius).shape(ShapeKind::Circle).fill(c.card).finish();
+            paint_card(ctx, theme, card, radius);
         }
         let rows = binding.rows.map(|(list, motion)| {
             ListRows::animate(ctx, list, self.blocks.iter().enumerate().map(|(index, block)| block.key(index)), 0..self.blocks.len(), motion, 0.0)
@@ -675,13 +680,16 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let line = Rect::new(area.x, top, area.width, m.heading.line_height);
                     ctx.declare(line).text(*text, m.heading, m.ink, TextAlign::Start).max_lines(Some(1)).finish();
                 }
+                FormBlock::Lead(text) => {
+                    ctx.declare(area).text(*text, m.label, m.dim, TextAlign::Center).max_lines(None).finish();
+                }
                 FormBlock::Note(text) => {
-                    ctx.declare(area).text(*text, m.subtitle, m.muted, TextAlign::Start).max_lines(None).finish();
+                    ctx.declare(area).text(*text, m.label, m.muted, TextAlign::Start).max_lines(None).finish();
                 }
                 FormBlock::Caption { id, text, reset } => {
                     let button = Rect::new(area.max_x() - m.control, area.y, m.control, m.control);
                     let text_area = Rect::new(area.x, area.y, (area.width - m.control - m.gap).max(0.0), area.height);
-                    ctx.declare(text_area).text(*text, m.subtitle, m.muted, TextAlign::Start).max_lines(None).finish();
+                    ctx.declare(text_area).text(*text, m.label, m.muted, TextAlign::Start).max_lines(None).finish();
                     let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Reset }, button, true, MountedFocus::Button, reset,
                         |r| labeled_node(Role::Button, "", *reset, Some(r)));
                     let ink = super::charts::paint_flat_button_background(ctx, theme, button, state);
@@ -690,7 +698,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         .icon_id(ctk_scene::IconId::intern("edit-undo-symbolic"), ink, Some(icon)).finish();
                 }
                 FormBlock::Error(text) => {
-                    ctx.declare(area).text(*text, m.subtitle, c.error, TextAlign::Start).max_lines(None).finish();
+                    ctx.declare(area).text(*text, m.label, c.error, TextAlign::Start).max_lines(None).finish();
                 }
                 FormBlock::Inline { cells, spacing } => self.paint_inline(ctx, theme, &m, cells, *spacing, area, binding),
                 FormBlock::Panes { lead, main, minimum } => {
@@ -721,7 +729,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Setting(setting) => {
                     let radii = Radii::new(if slot.edges[0] { radius } else { 0.0 }, if slot.edges[0] { radius } else { 0.0 },
                         if slot.edges[1] { radius } else { 0.0 }, if slot.edges[1] { radius } else { 0.0 });
-                    let pad = if m.boxed { m.f.row_pad[0] } else { 0.0 };
+                    let pad = if m.boxed && !setting.toggles.is_empty() { m.f.row_pad[0] } else { 0.0 };
                     let row = Rect::new(area.x, area.y, area.width - m.trailing(setting) - pad, area.height);
                     self.paint_row(ctx, theme, &m, &setting.row, setting.reset, row, radii, binding);
                     for (index, toggle) in setting.toggles.iter().enumerate() {
@@ -732,6 +740,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 FormBlock::Checks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Check),
                 FormBlock::Choices { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Reserve(0.0)),
+                FormBlock::Links { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Next),
+                FormBlock::Picks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Mark),
                 FormBlock::Ordered { id, rows, drag } => {
                     let mut top = area.y;
                     let mut cells = Vec::with_capacity(rows.len());
@@ -934,7 +944,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             let rect = rect.translate(area.x, area.y);
             let ink = if cell.row.enabled { m.fg } else { m.off };
             let control = match cell.caption {
-                Caption::Hidden => rect,
+                Caption::Hidden => {
+                    let height = self.cell_height(ctx, m, cell, rect.width).min(rect.height);
+                    Rect::new(rect.x, rect.y + ((rect.height - height) * 0.5).round(), rect.width, height)
+                }
                 Caption::Before => {
                     let width = ctx.measure_text(cell.row.label, m.label, None).width.ceil();
                     let label = Rect::new(rect.x, rect.y + ((rect.height - m.label.line_height) * 0.5).round(), width, m.label.line_height);
@@ -1104,19 +1117,41 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     .icon_id(ctk_scene::IconId::intern("layer-chevron-down-symbolic"), text_ink, Some(size))
                     .atlas_rotation(if *open { 180. } else { 0. }).finish();
             }
-            FormControl::Button { label, destructive, tip } => {
+            FormControl::Button { label, icon, destructive, tip } => {
                 let state = bind_tipped_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, tip,
                     |r| labeled_node(Role::Button, "", *label, Some(r)));
                 let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
                 if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).shape(ShapeKind::Circle).fill(tint).finish(); }
                 let ink = if !row.enabled { m.off } else if *destructive { theme.palette.error } else { m.fg };
-                let line = Rect::new(area.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), area.width, m.label.line_height);
-                ctx.declare(line).text(*label, m.label, ink, TextAlign::Center).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+                let style = TypeStyle { weight: m.heading.weight, ..m.label };
+                let size = theme.metrics.icon.md;
+                let text = ctx.measure_text(label, style, None).width.ceil().min(area.width);
+                let lead = if icon.is_some() { size + m.f.suffix_gap } else { 0.0 };
+                let x = area.x + ((area.width - text - lead) * 0.5).round().max(0.0);
+                if let Some(icon) = icon {
+                    ctx.declare(Rect::new(x, area.y + ((area.height - size) * 0.5).round(), size, size)).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
+                }
+                let line = Rect::new(x + lead, area.y + ((area.height - style.line_height) * 0.5).round(), text, style.line_height);
+                ctx.declare(line).text(*label, style, ink, TextAlign::Center).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
             }
             FormControl::Action(label) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
                     |r| labeled_node(Role::Button, "", *label, Some(r)));
                 Button::new(if m.panel { CapyButton::Standard } else { m.raised() }, control).label(label).state(state).paint(ctx, theme);
+            }
+            FormControl::Accent(label) => {
+                let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
+                    |r| labeled_node(Role::Button, "", *label, Some(r)));
+                Button::new(CapyButton::Suggested, control).label(label).state(state).paint(ctx, theme);
+            }
+            FormControl::Icon { icon, label } => {
+                let button = Rect::new(control.x, control.y + ((control.height - m.control) * 0.5).round(), m.control, m.control);
+                let state = bind_tipped_control(ctx, binding, part(FormTarget::Activate), button, row.enabled, MountedFocus::Button, label,
+                    |r| labeled_node(Role::Button, "", *label, Some(r)));
+                let ink = super::charts::paint_flat_button_background(ctx, theme, button, state);
+                let size = theme.metrics.icon.md;
+                ctx.declare(Rect::new(button.x + (m.control - size) * 0.5, button.y + (m.control - size) * 0.5, size, size))
+                    .icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
             }
             FormControl::Actions(actions) => {
                 let width = if actions.iter().any(|a| a.text) { (control.width - m.gap * actions.len().saturating_sub(1) as f32) / actions.len().max(1) as f32 } else { m.control };
@@ -1296,6 +1331,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let tile = Rect::new(control.x, control.y + ((control.height - m.control_height(&row.control)) * 0.5).round(), control.width, m.control_height(&row.control));
                 paint_tile_content(ctx, theme, m, entry, tile, text_ink);
             }
+            FormControl::Card(entry) => {
+                let card = Rect::new(control.x, control.y + ((control.height - m.control_height(&row.control)) * 0.5).round(), control.width, m.control_height(&row.control));
+                let state = bind_control(ctx, binding, part(FormTarget::Activate), card, row.enabled, MountedFocus::Button, |r| choice_node(Role::ListItem, entry, r));
+                paint_card(ctx, theme, card, m.f.list_radius);
+                paint_entry(ctx, theme, m, entry, card, state, Trailing::Reserve(0.0), Some(Radii::uniform(m.f.list_radius)));
+            }
         }
     }
 }
@@ -1466,8 +1507,8 @@ fn selection(theme: &CapyTheme, selected: bool, state: Interaction) -> (Color, B
     (theme.state_tint(base, state, 0.08, 0.16), border)
 }
 
-#[derive(Clone, Copy)]
-enum Trailing { Check, Reserve(f32) }
+#[derive(Clone, Copy, PartialEq)]
+enum Trailing { Check, Reserve(f32), Next, Mark }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy>(
@@ -1477,11 +1518,17 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy>(
     let mut top = area.y;
     let last = entries.len().saturating_sub(1);
     for (index, entry) in entries.iter().enumerate() {
-        let cell = Rect::new(area.x, top, area.width, m.boxed_entry_height(entry));
+        let height = if trailing == Trailing::Next { m.boxed_entry_height(&FormEntry { detail: "", ..*entry }) } else { m.boxed_entry_height(entry) };
+        let cell = Rect::new(area.x, top, area.width, height);
         top = cell.max_y();
         if m.boxed && index > 0 { ctx.declare(Rect::new(cell.x, cell.y, cell.width, 1.0)).fill(theme.palette.card_shade).finish(); }
         let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, cell, entry.enabled, MountedFocus::Button,
-            |r| match trailing { Trailing::Check => check_node(entry, r), Trailing::Reserve(_) => choice_node(Role::ListItem, entry, r) });
+            |r| match trailing {
+                Trailing::Check => check_node(entry, r),
+                Trailing::Reserve(_) => choice_node(Role::ListItem, entry, r),
+                Trailing::Next => choice_node(Role::Button, entry, r),
+                Trailing::Mark => { let mut node = choice_node(Role::RadioButton, entry, r); node.set_toggled(toggled(entry.selected)); node }
+            });
         let corner = |edge: bool| if edge { m.f.list_radius } else { 0.0 };
         let [top_edge, bottom_edge] = [edges[0] && index == 0, edges[1] && index == last];
         let boxed = m.boxed.then(|| Radii::new(corner(top_edge), corner(top_edge), corner(bottom_edge), corner(bottom_edge)));
@@ -1492,9 +1539,10 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy>(
 #[allow(clippy::too_many_arguments)]
 fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction, trailing: Trailing,
     boxed: Option<Radii>) {
-    let (check, reserved) = match trailing { Trailing::Check => (true, 0.0), Trailing::Reserve(width) => (false, width) };
-    let (fill, border) = selection(theme, entry.selected && !check, state);
-    let border = if entry.selected && !check && !m.panel && boxed.is_none() { Border::new(theme.palette.accent, m.list.separator) } else { border };
+    let (check, reserved) = match trailing { Trailing::Check => (true, 0.0), Trailing::Reserve(width) => (false, width), Trailing::Next | Trailing::Mark => (false, 0.0) };
+    let highlight = entry.selected && matches!(trailing, Trailing::Reserve(_));
+    let (fill, border) = selection(theme, highlight, state);
+    let border = if highlight && !m.panel && boxed.is_none() { Border::new(theme.palette.accent, m.list.separator) } else { border };
     ctx.declare(cell).radii(boxed.unwrap_or(Radii::uniform(theme.metrics.radius.control))).fill(fill).border(border).finish();
     let ink = if entry.enabled { m.ink } else { m.muted };
     let pad = if boxed.is_some() { m.f.row_pad[0] } else { m.pad };
@@ -1508,6 +1556,20 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
         right -= m.gap;
     }
     let size = theme.metrics.icon.md;
+    let icon_at = |right: f32| Rect::new(right - size, cell.y + ((cell.height - size) * 0.5).round(), size, size);
+    if trailing == Trailing::Next {
+        ctx.declare(icon_at(right)).icon(theme.metrics.icons.submenu_arrow, ink, Some(size)).finish();
+        right -= size + m.f.suffix_gap;
+        let value = ctx.measure_text(entry.detail, m.label, None).width.ceil().min((right - x).max(0.0));
+        right -= value;
+        ctx.declare(Rect::new(right, cell.y + ((cell.height - m.label.line_height) * 0.5).round(), value, m.label.line_height))
+            .text(entry.detail, m.label, if entry.enabled { m.dim } else { m.off }, TextAlign::End).max_lines(Some(1)).finish();
+        right -= m.f.row_spacing;
+    }
+    if trailing == Trailing::Mark {
+        if entry.selected { ctx.declare(icon_at(right)).icon_id(ctk_scene::IconId::intern("object-select-symbolic"), ink, Some(size)).finish(); }
+        right -= size + m.f.suffix_gap;
+    }
     if let Some(icon) = entry.icon {
         ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
         x += size + m.gap;
@@ -1525,6 +1587,7 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
         right -= m.gap;
     }
     let (detail, gap) = if boxed.is_some() { (m.subtitle, m.f.subtitle_gap) } else { (m.detail, 0.0) };
+    let entry = &if trailing == Trailing::Next { FormEntry { detail: "", ..*entry } } else { *entry };
     let lines = m.label.line_height + if entry.detail.is_empty() { 0.0 } else { gap + detail.line_height };
     let top = cell.y + (cell.height - lines) * 0.5;
     let width = (right - x).max(0.0);
@@ -1532,6 +1595,16 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
     if !entry.detail.is_empty() {
         ctx.declare(Rect::new(x, top + m.label.line_height + gap, width, detail.line_height)).text(entry.detail, detail, m.muted, TextAlign::Start).max_lines(Some(1)).finish();
     }
+}
+
+fn paint_card<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, card: Rect, radius: f32) {
+    let c = &theme.palette;
+    ctx.box_shadows(card, Radii::uniform(radius), ShapeKind::Circle, &[
+        BoxShadow { color: c.card_ring, offset: [0.0; 2], blur: 0.0, spread: 1.0 },
+        BoxShadow { color: c.card_shadow, offset: [0.0, 1.0], blur: 3.0, spread: 1.0 },
+        BoxShadow { color: c.card_far_shadow, offset: [0.0, 2.0], blur: 6.0, spread: 2.0 },
+    ]);
+    ctx.declare(card).radius(radius).shape(ShapeKind::Circle).fill(c.card).finish();
 }
 
 fn paint_chip<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, chip: &FormChip<'_>, cell: Rect, state: Interaction, layout: SwatchLayout) {
@@ -2010,7 +2083,7 @@ mod tests {
             FormBlock::Flat(inline(13, "Quality", FormControl::Value("90"))),
             FormBlock::Break,
             row(14, "Clip HDR", FormControl::Switch(false)),
-            FormBlock::Row(inline(15, "", FormControl::Button { label: "Remove", destructive: true, tip: "" })),
+            FormBlock::Row(inline(15, "", FormControl::Button { label: "Remove", icon: None, destructive: true, tip: "" })),
         ] };
         comps.push(Probe(vec![(form, FormStyle::Preferences, 567.0), (export, FormStyle::Sheet, 444.0), (compact, FormStyle::Compact, 252.0),
             (swatches, FormStyle::Preferences, 567.0), (groups, FormStyle::Preferences, 567.0)], Vec::new()));
@@ -2078,6 +2151,40 @@ mod tests {
         assert_eq!((layout.slots[4].area.x, layout.slots[4].area.width), (0.0, 400.0), "a choice list fills its card");
         assert!(layout.slots[4].area.height >= f.row_height * 3.0, "each choice is an action row: {:?}", layout.slots[4]);
         assert!(layout.slots[2].area.height >= f.row_height * 2.0, "each check is an action row: {:?}", layout.slots[2]);
+    }
+
+    #[test]
+    fn d1_link_lists_are_boxed_rows_with_the_count_on_the_label_line() {
+        let theme = CapyTheme::light_default();
+        let f = theme.metrics.form;
+        let entry = |label, detail| FormEntry { label, detail, icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false };
+        let form = Form { blocks: vec![
+            FormBlock::Heading("Keyboard Shortcuts"),
+            FormBlock::Links { id: 1u8, entries: vec![entry("Modifier keys", "6"), entry("Tools", "41"), entry("Painting", "31")] },
+            FormBlock::Heading("Tools"),
+            FormBlock::Picks { id: 2, entries: vec![entry("Pen / Pencil", "P"), entry("Paint tools", "B")] },
+        ] };
+        struct Probe<'a>(Form<'a, u8>, Option<FormLayout>);
+        impl Component for Probe<'_> {
+            type Key = u8;
+            type BuildCtx<'a> = CapyTheme;
+            type EventCtx<'a> = ();
+            type Target = ();
+            type Msg = ();
+            fn key(&self) -> u8 { 0 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
+                self.1 = Some(self.0.layout(out, inputs.current_frame(), 567.0, FormStyle::Preferences));
+            }
+        }
+        let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0);
+        let mut comps = Components::new();
+        comps.push(Probe(form, None));
+        comps.build_scene(&theme, [800.0, 600.0], 1.0, &mut assembly.splice_target());
+        let layout = comps.get(&0).and_then(|probe| probe.1.clone()).expect("probe built");
+        assert_eq!(layout.cards.len(), 2, "each list is its own boxed card: {:?}", layout.cards);
+        assert_eq!((layout.slots[1].card, layout.slots[1].area.x, layout.slots[1].area.width), (Some(0), 0.0, 567.0), "category rows fill their card");
+        assert_eq!(layout.slots[1].area.height, f.row_height * 3.0, "a count sits on the label line, so each category is one GTK row");
+        assert_eq!(layout.slots[3].area.height, f.row_height * 2.0, "a picked action keeps its key as a subtitle inside its row");
     }
 
     #[test]

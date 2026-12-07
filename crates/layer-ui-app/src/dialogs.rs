@@ -41,7 +41,7 @@ pub enum DialogItem {
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, Shortcut(u16, u16), ShortcutModifier(u16),
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
     KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
-    KeymapLink(u8), ShortcutSheetClose, ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture,
+    KeymapLink(u8), ShortcutSheetClose, ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture, EditorGestures,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
@@ -1073,7 +1073,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             let tips = [&copy.save_preset_help, &copy.update_preset_help, &copy.remove_preset_help, &copy.reset_preset_help];
             let operations = view.preset_labels.iter().zip(shown_operations).zip(tips).enumerate().filter(|(_, ((_, shown), _))| *shown)
                 .map(|(index, ((label, _), tip))| Some(FormBlock::Row(FormRow { id: D::ExportPresetOperation(index as u8), label: "", description: "",
-                    control: FormControl::Button { label, destructive: PRESET_OPERATIONS[index] == ExportDialogPresetOperation::Remove, tip },
+                    control: FormControl::Button { label, icon: None, destructive: PRESET_OPERATIONS[index] == ExportDialogPresetOperation::Remove, tip },
                     enabled: !view.preset_busy })));
             let status = view.preset_status.as_deref().map(|status| FormBlock::Row(FormRow { id: D::ExportPresetStatus, label: status, description: "",
                 control: FormControl::Status { text: "", problem: view.preset_error }, enabled: true }));

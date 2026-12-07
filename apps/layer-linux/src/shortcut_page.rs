@@ -477,11 +477,7 @@ fn refresh_recording(recording: &Recording, capture: &ShortcutCapture, localizat
             button.set_sensitive(capture.chord.is_some() && capture.error.is_none());
         },
         "shortcut-recording-icon" => if let Some(icon) = widget.downcast_ref::<gtk::Image>() {
-            icon.set_icon_name(Some(match capture.icon() {
-                ShortcutCaptureIcon::Information => "dialog-information-symbolic",
-                ShortcutCaptureIcon::Keyboard => "input-keyboard-symbolic",
-                ShortcutCaptureIcon::Warning => "dialog-warning-symbolic",
-            }));
+            icon.set_icon_name(Some(capture.icon().icon_name()));
             if capture.icon() == ShortcutCaptureIcon::Warning { icon.add_css_class("warning"); }
             else { icon.remove_css_class("warning"); }
         },

@@ -10,6 +10,10 @@ fn resolve_icon_alias(name: &str) -> &str {
         "folder-new-symbolic" | "folder-symbolic" => "folder",
         "insert-image-symbolic" => "image",
         "user-trash-symbolic" => "delete",
+        "input-keyboard-symbolic" => "keyboard",
+        "dialog-information-symbolic" => "info",
+        "dialog-warning-symbolic" => "warning",
+        "object-select-symbolic" => "check",
         "system-search-symbolic" => "search",
         "edit-undo-symbolic" => "undo",
         "pan-down-symbolic" => "chevron-down",
@@ -84,7 +88,8 @@ mod tests {
     #[test]
     fn capy_icons_resolve_toolkit_and_gnome_names() {
         let icons = capy_icons();
-        for name in ["window-close", "go-next-symbolic", "pan-down-symbolic", "list-add-symbolic"] {
+        for name in ["window-close", "go-next-symbolic", "pan-down-symbolic", "list-add-symbolic", "input-keyboard-symbolic", "dialog-information-symbolic",
+            "dialog-warning-symbolic", "object-select-symbolic", "user-trash-symbolic"] {
             assert!(icons.svg(name).is_some(), "{name} missing");
         }
         assert_eq!(icons.svg("pan-down-symbolic"), icons.svg("chevron-down"));
