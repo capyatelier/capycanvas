@@ -565,22 +565,38 @@ pub struct SharedTelemetry {
 
 #[derive(Default)]
 pub struct PresentCount {
-    count: Mutex<u64>,
+    state: Mutex<Presents>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct Presents {
+    count: u64,
+    startup_failure: Option<String>,
 }
 
 impl PresentCount {
     pub(crate) fn record(&self) {
-        *self.count.lock().unwrap() += 1;
+        self.state.lock().unwrap().count += 1;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn fail_startup(&self, error: String) {
+        self.state.lock().unwrap().startup_failure.get_or_insert(error);
         self.changed.notify_all();
     }
 
     pub fn get(&self) -> u64 {
-        *self.count.lock().unwrap()
+        self.state.lock().unwrap().count
+    }
+
+    pub fn startup_failure(&self) -> Option<String> {
+        self.state.lock().unwrap().startup_failure.clone()
     }
 
     pub fn wait_first(&self, timeout: std::time::Duration) -> bool {
-        *self.changed.wait_timeout_while(self.count.lock().unwrap(), timeout, |count| *count == 0).unwrap().0 > 0
+        let state = self.changed.wait_timeout_while(self.state.lock().unwrap(), timeout, |state| state.count == 0 && state.startup_failure.is_none()).unwrap().0;
+        state.count > 0
     }
 }
 
@@ -1813,5 +1829,18 @@ mod present_count_tests {
         presents.record();
         assert!(waiter.join().unwrap(), "the first present wakes the waiter");
         assert_eq!(presents.get(), 1);
+    }
+
+    #[test]
+    fn a_startup_failure_wakes_the_first_present_waiter_with_its_message() {
+        let presents = Arc::new(PresentCount::default());
+        let waiter = std::thread::spawn({
+            let presents = Arc::clone(&presents);
+            move || presents.wait_first(std::time::Duration::from_secs(30))
+        });
+        presents.fail_startup("No GPU".into());
+        presents.fail_startup("Later failure".into());
+        assert!(!waiter.join().unwrap(), "a failed startup never presents");
+        assert_eq!(presents.startup_failure().as_deref(), Some("No GPU"), "the first failure is kept");
     }
 }

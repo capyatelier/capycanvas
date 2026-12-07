@@ -952,10 +952,12 @@ pub(crate) fn start_compositor_loop<App: CtkApp>(
     rx: mpsc::Receiver<CompMsg>,
 ) -> Result<Box<dyn ShellJoin>, String> {
     let pipelines = PipelineHost::new(pipeline_compiler, prewarm.clone(), Some(slot.waker.clone()));
+    let startup = Arc::clone(&shared);
     slot.start(Box::new(move || match CompositorLoop::<App>::new(prewarm, pipelines, platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
         Ok(body) => Some(Box::new(body) as Box<dyn LoopBody>),
         Err(err) => {
             ctk_loop::report_error(format_args!("ctk-comp error: {err}"));
+            startup.telemetry.ui_presents.fail_startup(err);
             None
         }
     }))

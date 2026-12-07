@@ -236,8 +236,12 @@ impl<App: CtkApp> CtkAppHost<App> {
         if self.shared.telemetry.ui_presents.wait_first(timeout) && self.layout().configured {
             Ok(())
         } else {
-            Err("Timed out waiting for initial window presentation".into())
+            Err(self.startup_failure().unwrap_or_else(|| "Timed out waiting for initial window presentation".into()))
         }
+    }
+
+    pub fn startup_failure(&self) -> Option<String> {
+        self.shared.telemetry.ui_presents.startup_failure()
     }
 
     pub fn teardown(&mut self) -> Teardown {

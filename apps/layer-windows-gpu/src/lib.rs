@@ -23,6 +23,7 @@ mod host {
 
     pub const APP_ID: &str = "art.capycanvas.gpu.win";
     pub const DEFAULT_INITIAL_SIZE: [u32; 2] = [1440, 960];
+    pub const STARTUP_FAILURE_EXIT: i32 = 3;
 
     struct Win32HostServices {
         window_id: Arc<AtomicU64>,
@@ -132,8 +133,8 @@ mod host {
         initial_size: [u32; 2],
         instance: SingleInstance,
         on_open_file: OpenFileHandler,
+        window_id: Arc<AtomicU64>,
     ) -> Result<GpuApp, String> {
-        let window_id = Arc::new(AtomicU64::new(0));
         let services = Arc::new(Win32HostServices {
             window_id: Arc::clone(&window_id),
             latency_trace: storage::latency_trace_enabled(),
@@ -159,6 +160,16 @@ mod host {
         )
     }
 
+    fn show_startup_failure(window: u64, message: &str) {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{GetWindowTextW, MB_ICONERROR, MB_OK, MessageBoxW}};
+        use windows::core::HSTRING;
+        let owner = HWND(window as _);
+        let mut title = [0u16; 256];
+        let length = if window == 0 { 0 } else { unsafe { GetWindowTextW(owner, &mut title) }.max(0) as usize };
+        let caption = HSTRING::from_wide(&title[..length]);
+        unsafe { MessageBoxW((window != 0).then_some(owner), &HSTRING::from(message), &caption, MB_OK | MB_ICONERROR) };
+    }
+
     pub fn run() -> Result<(), String> {
         let Some(launch) = layer_ui_owner::launch_args(std::env::args().skip(1)) else { std::process::exit(1) };
         let cli_paths = launch.files;
@@ -173,8 +184,14 @@ mod host {
         let opens = layer_ui_owner::ForwardedOpens::default();
         let forward = opens.clone();
         let open_handler = Arc::new(move |paths| forward.open(paths));
-        let app = launch_app_with_options(APP_ID, launch.window_size.unwrap_or(DEFAULT_INITIAL_SIZE), instance, open_handler)?;
-        let _ = app.wait_configured(Duration::from_secs(10));
+        let window_id = Arc::new(AtomicU64::new(0));
+        let app = launch_app_with_options(APP_ID, launch.window_size.unwrap_or(DEFAULT_INITIAL_SIZE), instance, open_handler, Arc::clone(&window_id))?;
+        if app.wait_configured(Duration::from_secs(10)).is_err()
+            && let Some(failure) = app.startup_failure()
+        {
+            show_startup_failure(window_id.load(Ordering::Acquire), &failure);
+            std::process::exit(STARTUP_FAILURE_EXIT);
+        }
         app.open_files(cli_paths);
         app.run_until_closed(Some(&opens));
         Ok(())

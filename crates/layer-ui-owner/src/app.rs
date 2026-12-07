@@ -378,6 +378,10 @@ impl GpuApp {
         self.host.wait_configured(timeout)
     }
 
+    pub fn startup_failure(&self) -> Option<String> {
+        self.host.startup_failure()
+    }
+
     pub fn close(mut self) {
         self.shutdown_inner();
     }
