@@ -625,7 +625,7 @@ fn spawn_loop(name: &'static str, start: LoopStart, waker: Arc<dyn LoopWaker>) -
     Ok(Box::new(thread))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::time::Duration;
