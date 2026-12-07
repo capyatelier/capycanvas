@@ -98,7 +98,8 @@ pub(super) fn all() -> Vec<Row> {
         src!("layout.edit.copy.margin", "button.edit-color-copy margin-right -6px", |_d| n(-6.0), "components/form.rs", "- m.f.copy_button - m.f.copy_margin", |d| n(d.theme.metrics.form.copy_margin)),
         row!("layout.phone.arrow.margin", ".phone-menu-native .menu-check / arrows margin -2px", |_d| n(-2.0), |d| n(-d.theme.popup_menu_style(crate::theme::CapyMenu::Phone, None).arrow_outset)),
         excluded!("layout.workspace.actions.pad", ".workspace-list-actions padding 6px 0 0", |_d| n(6.0), "GTK places the list actions under the workspace list; ctk puts them in the page footer lead (layer-ui-app dialogs/workspace.rs footer_lead), so the gap above them does not exist"),
-        absent!("layout.configuration.join", ".panel-column-join: an 8 px concave foot (workspace.rs concave_foot) joins the first active tab to a configuration column on its left", |_d| n(8.0), "the ctk expanded panel paints no concave join between the tab strip and the configuration column"),
+        src!("layout.configuration.join", ".panel-column-join: an 8 px concave foot (workspace.rs concave_foot) joins the first active tab to a configuration column on its left", |_d| n(8.0), "components/panel_configuration.rs", "ConcaveFillet { rect: Rect::new(x, configuration.y - JOIN, JOIN, JOIN), radii, fill: theme.palette.panel_opaque }", |_d| n(crate::metrics::configuration::JOIN)),
+        src!("layout.configuration.join.fill", ".panel-column-join color var(--panel-bg)", |d| c(d.hex(d.pal.panel)), "components/panel_configuration.rs", "fill: theme.palette.panel_opaque }", |d| c(d.theme.palette.panel_opaque)),
         row!("layout.palette.selector.height", ".palette-panel button.palette-selector min-height var(--panel-control-height)", |_d| n(26.0), |d| n(d.theme.metrics.control_height)),
     ]
 }

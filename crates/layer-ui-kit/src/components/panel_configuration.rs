@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use ctk::{AnimProp, Button, Checkbox, Interaction, LocalHit, PaintCtx, StyleTweens, Transition, TypeStyle};
-use ctk_scene::{Rect, TextAlign, TextMeasureRequest};
+use ctk_scene::{Radii, Rect, TextAlign, TextMeasureRequest};
 use layer_ui::{DockLayout, Panel, PanelExpansion, PanelView};
 
 use super::controls::{TextRole, paint_text_styled};
 use super::form::paint_card;
-use crate::metrics::configuration::{BUTTON_ROW_HEIGHT, CHECK_MARGIN, GAP, MARGIN, ROW_SPACING};
+use crate::metrics::configuration::{BUTTON_ROW_HEIGHT, CHECK_MARGIN, GAP, JOIN, MARGIN, ROW_SPACING};
 use crate::{CAPY_METRICS, CapyButton, CapyCheckbox, CapyTheme};
 
 pub struct ConfigurationOption<'a> {
@@ -125,6 +125,12 @@ impl<'a> PanelConfiguration<'a> {
         paint_text_styled(ctx, line, option.label, body, ink, TextAlign::Start, Some(1));
         paint_text_styled(ctx, line, option.hint, body, dim, TextAlign::End, Some(1));
     }
+}
+
+pub fn paint_join<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, preview: Rect, configuration: Rect) {
+    let left = configuration.x < preview.x;
+    let (x, radii) = if left { (preview.x - JOIN, Radii::new(JOIN, 0.0, 0.0, 0.0)) } else { (preview.max_x(), Radii::new(0.0, JOIN, 0.0, 0.0)) };
+    ctk::glass::ConcaveFillet { rect: Rect::new(x, configuration.y - JOIN, JOIN, JOIN), radii, fill: theme.palette.panel_opaque }.draw(ctx);
 }
 
 pub type PresentedExpansion = (PanelExpansion, Arc<PanelView>);

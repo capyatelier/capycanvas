@@ -883,8 +883,9 @@ impl MountedDockSurface {
         let cutouts = f.bridges.group_cutouts(gid);
         compose_surface(out, s, ComponentKey::Group(gid), PropertyTarget::Group(gid), effect, |out, surface| {
             let body = dock_panel_shell(out, theme, cls, (rect, radii), glass, g.tabs_visible, &cutouts);
-            if let Some((config, config_radii, ..)) = joined {
+            if let Some((config, config_radii, (expansion, _), _)) = joined {
                 dock_panel_shell(out, theme, cls, (config, config_radii), glass, false, &[]);
+                if expansion.concave_join { layer_ui_kit::components::panel_configuration::paint_join(out, theme, rect, config); }
             }
             let body = Rect::new(content.x, body.y, content.width, body.height);
             let body_hit = surface.bind_body(out, outer, if joined.is_some() { Radii::ZERO } else { radii }, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {

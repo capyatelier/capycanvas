@@ -15237,3 +15237,27 @@ fn keyboard_focus_reaches_dock_tabs_whose_menu_key_opens_the_panel_menu_and_ente
         assert!(out.ui_actions().any(|action| *action == UiAction::SelectPanelTab { group, panel: other }), "Enter selects the focused tab");
     }
 }
+
+#[test]
+fn configuring_the_first_tab_of_a_right_column_joins_it_to_the_configuration_column_with_a_concave_foot() {
+    let viewport = [1440.0_f32, 900.0_f32];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::ShowAllControls { panel: Panel::Navigator } }).unwrap();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.set_reduced_motion(true);
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let frame = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+    let (expansion, _) = host.latest_layout().expansion.clone().expect("the Navigator configuration is open");
+    assert!(expansion.concave_join, "the Navigator is the first active tab of a right column");
+    let join = layer_ui_kit::metrics::configuration::JOIN;
+    let at = [expansion.bounds.x + expansion.preview.x - join, expansion.bounds.y + expansion.configuration.y - join];
+    let panels = [layer_ui_kit::CapyTheme::light_default(), layer_ui_kit::CapyTheme::dark_default()].map(|theme| theme.palette.panel_opaque.0);
+    let feet: Vec<_> = frame.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        ctk_scene::DrawCmd::ConcaveFillet { rect, fill, .. } if (rect.width - join).abs() < 0.5 => Some((*rect, *fill)),
+        _ => None,
+    }).collect();
+    assert!(feet.iter().any(|(rect, fill)| (rect.x - at[0]).abs() < 1.0 && (rect.y - at[1]).abs() < 1.0 && panels.contains(fill)),
+        "an {join} px concave foot in the panel colour joins the tab to the column at {at:?}: {feet:?}");
+}

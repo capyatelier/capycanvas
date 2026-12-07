@@ -12,6 +12,7 @@ pub mod configuration {
     pub const ROW_SPACING: f32 = 6.0;
     pub const CHECK_MARGIN: f32 = 9.0;
     pub const BUTTON_ROW_HEIGHT: f32 = 34.0;
+    pub const JOIN: f32 = 8.0;
 }
 
 pub mod adjustments {
