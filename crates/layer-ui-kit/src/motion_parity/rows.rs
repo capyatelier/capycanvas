@@ -130,7 +130,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "tab.reorder", gtk: "workspace_tab_drag.rs:72,85 (120 ms)", trigger: "drag a panel tab along its strip", want: want(timed(120.0, EASE_OUT_CUBIC), T::Position),
             ctk: C::Ctk("ctk TabSlideTracker via MotionTokens::tab_slide", tab_slide) },
         Row { id: "header.reorder", gtk: "workspace_header_drag.rs:217,40 (120 ms)", trigger: "drag a header item while editing the header", want: want(timed(120.0, EASE_OUT_CUBIC), T::Position),
-            ctk: C::Missing("the header editor moves neighbours without motion") },
+            ctk: C::Ctk("layer-ui-kit header/mounted.rs item neighbours, MotionTokens::tab_slide", tab_slide) },
         Row { id: "bubble.unfold", gtk: "workspace_bubbles.rs:14,471 (200 ms, 1 - (1 - t)^3)", trigger: "open a tool bubble", want: want(timed(200.0, EASE_OUT_CUBIC), T::Opacity),
             ctk: C::Ctk("layer-ui-kit bubble/motion.rs UNFOLD_MS", || bubble("UNFOLD_MS")) },
         Row { id: "bubble.fold", gtk: "workspace_bubbles.rs:20 (150 ms)", trigger: "close a tool bubble", want: want(timed(150.0, EASE_OUT_CUBIC), T::Opacity),

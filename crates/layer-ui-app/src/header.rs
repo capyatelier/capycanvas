@@ -535,6 +535,48 @@ mod tests {
     }
 
     #[test]
+    fn dragging_a_header_item_slides_the_neighbours_over_the_tab_slide_token() {
+        use layer_ui::{ContactPhase, HeaderAction, PointerButton};
+        let vp = [1400.0, 800.0];
+        let mut session = make_session();
+        session.dispatch(HeaderAction::Edit { editing: true }.action()).unwrap();
+        let mut host = crate::host::WorkspaceHost::new();
+        let mut snap = Arc::new(snapshot_of(&mut session));
+        host.update_snapshot(Arc::clone(&snap), 0);
+        for action in host.build_scene(vp, 1.0, Some(true), 1_000).actions {
+            let change = session.dispatch(action).unwrap();
+            snap = Arc::new(snap.publish_session(&mut session, change, 1));
+        }
+        host.update_snapshot(Arc::clone(&snap), 2_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 2_000);
+        let items = |host: &crate::host::WorkspaceHost| -> Vec<(u32, Rect)> {
+            let layout = host.latest_layout();
+            layout.hits.iter().filter_map(|(r, h)| match layout.parts.header(*h) { Some(HeaderPart::Item { id, .. }) => Some((id, *r)), _ => None }).collect()
+        };
+        let before = items(&host);
+        let (held, grabbed) = before.iter().copied().min_by(|a, b| a.1.x.total_cmp(&b.1.x)).expect("a placed title-bar item");
+        let bar = host.latest_layout().header_geometry.as_ref().unwrap().zones[2];
+        let start = [grabbed.x + grabbed.width * 0.5, grabbed.y + grabbed.height * 0.5];
+        let target = [bar.x + bar.width - 4.0, start[1]];
+        let slide_ns = ctk::MotionTokens::DEFAULT.tab_slide().duration.as_nanos() as u64;
+        let t0 = 10_000_000;
+        assert!(host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, t0).consumed);
+        let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [start[0] + 30.0, start[1]], vp, t0 + 1_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), t0 + 1_500_000);
+        let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, target, vp, t0 + 2_000_000);
+        let [first, mid, end] = [t0 + 2_000_000, t0 + 2_000_000 + slide_ns / 2, t0 + 2_000_000 + slide_ns + 1_000_000]
+            .map(|now| { let _ = host.build_scene(vp, 1.0, Some(true), now); items(&host) });
+        let settled = |neighbour: u32| end.iter().find(|(id, _)| *id == neighbour).unwrap().1;
+        let (neighbour, moved) = before.iter().filter(|(id, _)| *id != held)
+            .find_map(|(id, rect)| (settled(*id) != *rect).then_some((*id, *rect))).expect("a neighbour whose slot changes");
+        let at = |frame: &[(u32, Rect)]| frame.iter().find(|(id, _)| *id == neighbour).unwrap().1;
+        let [from, between, to] = [at(&first), at(&mid), at(&end)].map(|rect| rect.x);
+        assert_eq!(from, moved.x, "the neighbour starts from its old slot");
+        let (low, high) = (from.min(to), from.max(to));
+        assert!(between > low + 0.5 && between < high - 0.5, "and is part way after half the slide: {from} {between} {to}");
+    }
+
+    #[test]
     fn dragging_a_bank_component_into_the_title_bar_adds_it_once_and_done_persists_it() {
         use crate::tests::OutcomeActions;
         use layer_ui::{HeaderAction, HeaderDragSource};

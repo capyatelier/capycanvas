@@ -263,8 +263,13 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         layer_ui::HeaderDragSource::Item(id) => Some((id, bounds_to_rect(preview.held), preview.detached)),
         _ => None,
     });
-    let placed = geom.items.iter().filter(|p| held_item.is_none_or(|(id, ..)| p.id != id)).map(|p| (p.id, bounds_to_rect(p.bounds)))
-        .chain(held_item.map(|(id, rect, _)| (id, rect)));
+    let slide = m.motion.tab_slide();
+    let neighbours: Vec<_> = geom.items.iter().filter(|p| held_item.is_none_or(|(id, ..)| p.id != id)).map(|p| (p.id, bounds_to_rect(p.bounds)))
+        .map(|(id, rect)| if held.is_none() { (id, rect) } else {
+            let mut axis = |part: u8, value: f32| out.transition_value(("header-item", id, part), value, Some(slide));
+            (id, Rect::new(axis(0, rect.x), axis(1, rect.y), axis(2, rect.width), axis(3, rect.height)))
+        }).collect();
+    let placed = neighbours.into_iter().chain(held_item.map(|(id, rect, _)| (id, rect)));
     for (id, rect) in placed {
         let Ok(entry) = model.header.entry(id) else { continue };
         let item = entry.item;
