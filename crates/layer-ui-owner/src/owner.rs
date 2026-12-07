@@ -4536,6 +4536,24 @@ mod tests {
         assert_eq!(owner_spawns(&owner), before + 1, "the failure wake alone respawns the canvas once");
     }
 
+    #[test]
+    fn a_held_picture_deadline_the_worker_publishes_brings_the_owner_frame_that_releases_it() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.take_frames();
+        let due = web_time::Instant::now() + Duration::from_millis(40);
+        owner.worker.hold_picture_until(due);
+        owner.deliver();
+        assert!(matches!(owner.frame_demand(), Demand::WaitUntil(_)), "the owner keeps the held picture's deadline: {:?}", owner.frame_demand());
+        owner.turn();
+        assert_eq!(owner.worker.take_frames(), 0, "no frame is sent before the deadline");
+        let turns = (1..=16).find(|_| { owner.turn(); owner.worker.take_frames() != 0 });
+        assert!(turns.is_some(), "the deadline alone brings the frame that releases the held picture");
+    }
+
     fn owner_spawns(owner: &super::fixture::OwnerFixture) -> usize { owner.runtime().all_stats.lock().unwrap().len() }
 
     #[test]

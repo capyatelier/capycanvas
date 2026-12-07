@@ -4480,3 +4480,39 @@ fn coarse_pitch_selection_strip_rebake_and_tapered_seam() {
     assert_eq!(after_west, forced(&rn, [0, 0]), "page [0, 0] matches full bake");
     assert_eq!(after_east, forced(&rn, [1, 0]), "page [1, 0] matches full bake");
 }
+
+#[test]
+fn an_elapsed_quiet_deadline_waits_for_the_wash_drain_its_report_needs_and_the_report_after_the_drain_rearms_it() {
+    use crate::frame_demand::{classify, Deadline, Demand, DemandState, Input, Outlook};
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut artwork = layer_core::authored::Artwork::new(EXTENT).unwrap();
+    let (_, still) = crate::test_support::add_paint(&mut artwork, "still", EXTENT);
+    let layer = Document::from_artwork(artwork).unwrap();
+    let contact = blue([200., 200.], 60.);
+    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[DabBatch { target: still, ..stroke_of(&layer, drying(), 1, &contact) }], ..packet(layer.scene(), EXTENT) }).unwrap();
+    until(&mut r, &layer, "the first wash freezes and stops asking for frames", |r| frozen(r, still) && !r.outstanding_terms().iter().any(|(term, _)| *term == "watercolor"));
+    assert_eq!(r.wet_status().quiet.iter().map(|(target, _)| *target).collect::<Vec<_>>(), vec![still], "the still wash reports quiet once");
+    let quiet = |r: &WgpuRasterizer| Outlook { quiet: r.outlook().quiet, ..Default::default() };
+    let worker = |outlook: Outlook| classify(&DemandState::worker(web_time::Instant::now(), outlook, Default::default()));
+    std::thread::sleep(Duration::from_millis(2100));
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.background_ready = gate.clone();
+    r.wash_work = Some(super::WashWork::new(crate::submission::CommandEncoder::new(&r.device, &Default::default()), web_time::Instant::now(), None, r.drawn, packet(layer.scene(), EXTENT)));
+    assert!(!r.wash_drain_ready(), "the staged wash work waits for its drain gate");
+    let due = r.outlook().quiet.expect("the still wash's quiet repeat is due");
+    assert!(due.at <= web_time::Instant::now());
+    assert_eq!(due.need, Some(Input::Gpu), "while wash work is staged the wet report cannot advance quiet, so the deadline waits for the drain");
+    assert_eq!(worker(quiet(&r)), Demand::Blocked(Input::Gpu), "an elapsed quiet deadline the worker cannot act on parks it on the drain");
+    assert!(r.wet_status().quiet.is_empty(), "the report taken while wash work is staged consumes no quiet");
+    assert_eq!(r.outlook().quiet, Some(due), "so the deadline is unchanged and still waits for the drain");
+    gate.store(true, std::sync::atomic::Ordering::Release);
+    drop(r.wash_work.take());
+    let ready = r.outlook().quiet.filter(|quiet| quiet.at <= web_time::Instant::now());
+    if let Some(Deadline { need, .. }) = ready {
+        assert_eq!(need, None, "after the drain the report can act on the deadline");
+        assert_eq!(worker(quiet(&r)), Demand::Runnable);
+        assert_eq!(r.wet_status().quiet.iter().map(|(target, _)| *target).collect::<Vec<_>>(), vec![still], "the report consumes the deadline");
+    }
+    assert!(r.outlook().quiet.is_none_or(|quiet| quiet.at > web_time::Instant::now()), "a consumed quiet deadline is re-armed in the future");
+    assert!(!matches!(worker(quiet(&r)), Demand::Runnable), "and no longer runs the worker");
+}

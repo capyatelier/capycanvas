@@ -3524,6 +3524,7 @@ impl WgpuRasterizer {
         self.memory.watch(self.factory.memory_budget(),Arc::new(move||edge.signal_release()));
     }
     pub fn preparation_progress(&self) -> u64 { self.preparation_progress }
+    fn wet_reports(&self) -> bool { self.wash_work.is_none() }
     fn settle_device_loss(&mut self) {
         let Some(loss) = self.device.loss().error().filter(|_| !self.device_lost).cloned() else { return; };
         self.device_lost = true;
@@ -3791,8 +3792,7 @@ impl WgpuRasterizer {
 impl CanvasRenderer for WgpuRasterizer {
     fn discard_wash(&mut self, target: SourceTarget) { self.finish_wash_at(target, None); }
     fn wet_status(&mut self) -> layer_render::WetStatus {
-        if self.wash_work.is_some() { self.wet.pending_status() }
-        else { self.wet.status() }
+        if self.wet_reports() { self.wet.status() } else { self.wet.pending_status() }
     }
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.finish_wash_at(target, Some(pending)); }
     fn set_display_rate(&mut self, hertz: u32) { self.wet.set_display_rate(hertz); }

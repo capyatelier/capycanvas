@@ -303,8 +303,11 @@ fn preparation_command(receiver: &CommandInbox, ready: bool, report: &FrameRepor
         Err(mpsc::TryRecvError::Disconnected) => PreparationCommand::Closed,
     }
 }
-fn update_pending_work(report: &FrameReport, pending: bool, wake: &Arc<dyn WakeHost>, chrome: &Arc<ChromeStatus>) -> bool {
-    let changed = report.pending_work.swap(pending, Ordering::AcqRel) != pending;
+fn publish_host_demand(report: &FrameReport, demand: FrameDemand, wake: &Arc<dyn WakeHost>, chrome: &Arc<ChromeStatus>) -> bool {
+    let pending = demand == FrameDemand::Work;
+    let due = match demand { FrameDemand::WaitUntil(at) => Some(at), _ => None };
+    let moved = std::mem::replace(&mut *report.due.lock().unwrap_or_else(std::sync::PoisonError::into_inner), due) != due;
+    let changed = report.pending_work.swap(pending, Ordering::AcqRel) != pending || moved;
     if changed {
         wake_canvas(wake, chrome);
     }
@@ -912,6 +915,7 @@ struct FrameReport {
     context: std::sync::RwLock<EvaluationContext>,
     final_context: Arc<ContextSlot>,
     pending_work: AtomicBool,
+    due: std::sync::Mutex<Option<web_time::Instant>>,
     settling: AtomicBool,
     settled: AtomicBool,
     retouch_miss: std::sync::atomic::AtomicU64,
@@ -1337,7 +1341,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false,
+            startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false, frames: 0,
         };
         (worker, detached)
     }
@@ -1809,7 +1813,7 @@ impl CanvasRenderer for RenderWorker {
         {
             FrameDemand::Work
         } else {
-            FrameDemand::Wait
+            self.report.due.lock().unwrap_or_else(std::sync::PoisonError::into_inner).map_or(FrameDemand::Wait, FrameDemand::WaitUntil)
         }
     }
     fn set_transform_preview(
@@ -2230,6 +2234,7 @@ pub struct DetachedWorker {
     launch_requests: Vec<Option<u64>>,
     hdr_views: Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
     hidden: bool,
+    frames: usize,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2242,6 +2247,7 @@ impl DetachedWorker {
                 Command::Frame(..) => {
                     self.in_flight.fetch_sub(1, Ordering::AcqRel);
                     self.wake.canvas_frames_submitted(1);
+                    self.frames += 1;
                 }
                 Command::HdrView(rendition, preview_sdr) => self.hdr_views.push((rendition, preview_sdr)),
                 Command::Hidden(hidden) => self.hidden = hidden,
@@ -2260,6 +2266,10 @@ impl DetachedWorker {
     pub fn show_drawing(&self) {
         self.report.showing_drawing.store(true, Ordering::Release);
     }
+    pub fn hold_picture_until(&self, due: web_time::Instant) {
+        publish_host_demand(&self.report, FrameDemand::WaitUntil(due), &self.wake, &Arc::new(ChromeStatus::new(0)));
+    }
+    pub fn take_frames(&mut self) -> usize { std::mem::take(&mut self.frames) }
     pub fn take_launch_requests(&mut self) -> Vec<Option<u64>> {
         std::mem::take(&mut self.launch_requests)
     }
@@ -2732,7 +2742,7 @@ impl Worker {
                     }
                     self.clock.expire_presentations((self.platform.monotonic_ns)());
                     let mut outlook = self.publish_demand(report);
-                    if outlook.quiet.is_some_and(|at| at <= web_time::Instant::now()) { outlook = self.report_frame(report); }
+                    if outlook.quiet.is_some_and(|quiet| quiet.need.is_none() && quiet.at <= web_time::Instant::now()) { outlook = self.report_frame(report); }
                     let now = web_time::Instant::now();
                     let quiet = last_canvas_frame + Duration::from_millis(50);
                     let optional = (!pending_thumbnails.is_empty() && !frame_admissible || self.renderer.filter_previews_pending()) && quiet > now;
@@ -3302,15 +3312,15 @@ impl Worker {
         let settling = self.renderer.has_pending_submission();
         report.settling.store(settling, Ordering::Release);
         let outlook = self.renderer.outlook();
-        let pending = WgpuRasterizer::host_demand(outlook) == FrameDemand::Work;
-        let settled = !pending
+        let demand = WgpuRasterizer::host_demand(outlook);
+        let settled = demand != FrameDemand::Work
             && !settling
             && self.renderer.settled()
             && (self.hidden || !self.pending_present && !self.chrome.changed() && self.geometry_hold.is_none());
         report.settled.store(settled, Ordering::Release);
         report.region_cache_prepared.store(self.renderer.region_cache_prepared(), Ordering::Release);
         report.compiling_shaders.store(self.renderer.compiling_shaders(), Ordering::Release);
-        update_pending_work(report, pending, &self.wake, &self.presented_chrome);
+        publish_host_demand(report, demand, &self.wake, &self.presented_chrome);
         outlook
     }
     fn release_frames(&self, count: &Arc<AtomicUsize>, admitted: usize) {

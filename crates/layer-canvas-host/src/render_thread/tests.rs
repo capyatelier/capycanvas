@@ -292,8 +292,10 @@ fn an_overdue_picture_behind_a_blocked_frame_slot_parks_the_worker_until_the_slo
     let inbox = Rc::new(inbox);
     let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
     let now = web_time::Instant::now();
-    let held = Outlook { frame: true, slot_blocked: true, presentation: Some(now - Duration::from_millis(50)), ..Default::default() };
-    let state = move |slot_free: bool| DemandState::worker(now, Outlook { slot_blocked: !slot_free, ..held },
+    let overdue = now - Duration::from_millis(50);
+    let held = Outlook { frame: true, slot_blocked: true, ..Default::default() };
+    let state = move |slot_free: bool| DemandState::worker(now, Outlook { slot_blocked: !slot_free,
+        presentation: Some(layer_render_wgpu::Deadline { at: overdue, need: (!slot_free).then_some(Input::FrameSlot) }), ..held },
         WorkerFacts { head: Head::of(slot_free, true, None), ..Default::default() });
     let (iterations, finished) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(None)));
     let (counted, waiting, receiver, done) = (iterations.clone(), wait.clone(), inbox.clone(), finished.clone());
@@ -2577,19 +2579,21 @@ fn worker_completes_thumbnail_while_frame_in_flight_with_no_admissible_frame() {
 }
 
 #[test]
-fn update_pending_work_wakes_host_when_work_settles_to_idle() {
-    let report = FrameReport::default();
-    let chrome = Arc::new(ChromeStatus::new(0));
+fn the_host_demand_reaches_the_owner_with_its_deadline_and_every_change_wakes_it() {
+    let (worker, _commands, _chrome, _reply) = channels(Default::default());
     let wake: Arc<dyn WakeHost> = Arc::new(NoopWake);
-    let initial = chrome.wakes();
-    assert!(update_pending_work(&report, true, &wake, &chrome));
-    assert_eq!(chrome.wakes(), initial + 1);
-    assert!(!update_pending_work(&report, true, &wake, &chrome));
-    assert_eq!(chrome.wakes(), initial + 1);
-    assert!(update_pending_work(&report, false, &wake, &chrome));
-    assert_eq!(chrome.wakes(), initial + 2);
-    assert!(!update_pending_work(&report, false, &wake, &chrome));
-    assert_eq!(chrome.wakes(), initial + 2);
+    let status = worker.presented_chrome.clone();
+    let at = web_time::Instant::now() + Duration::from_millis(50);
+    let initial = status.wakes();
+    for (step, (demand, changed)) in [(FrameDemand::Work, true), (FrameDemand::Work, false), (FrameDemand::WaitUntil(at), true),
+        (FrameDemand::WaitUntil(at), false), (FrameDemand::WaitUntil(at + Duration::from_millis(1)), true), (FrameDemand::Wait, true), (FrameDemand::Wait, false)]
+        .into_iter().enumerate() {
+        let before = status.wakes();
+        assert_eq!(publish_host_demand(&worker.report, demand, &wake, &status), changed, "step {step}: {demand:?}");
+        assert_eq!(status.wakes(), before + u64::from(changed), "step {step}: a change wakes the owner once");
+        assert_eq!(worker.next_frame(), demand, "step {step}: the owner sees the worker's demand, deadline included");
+    }
+    assert_eq!(status.wakes(), initial + 4);
 }
 
 #[test]

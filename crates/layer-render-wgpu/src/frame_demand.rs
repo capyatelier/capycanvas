@@ -35,8 +35,8 @@ pub struct Outlook {
     pub worker: bool,
     pub blocked: Option<Input>,
     pub slot_blocked: bool,
-    pub presentation: Option<web_time::Instant>,
-    pub quiet: Option<web_time::Instant>,
+    pub presentation: Option<Deadline>,
+    pub quiet: Option<Deadline>,
 }
 impl Outlook {
     fn host(&self) -> bool { self.local || self.frame && !self.slot_blocked }
@@ -69,10 +69,9 @@ pub struct DemandState {
 }
 impl DemandState {
     pub fn host(now: web_time::Instant, outlook: Outlook) -> Self {
-        let need = outlook.slot_blocked.then_some(Input::FrameSlot);
-        let deadline = |at| Deadline { at, need };
+        let frame = |deadline: Deadline| Deadline { need: deadline.need.or(outlook.slot_blocked.then_some(Input::FrameSlot)), ..deadline };
         Self { consumer: Consumer::Host, now, outlook, work: false, submission: false, head: Head::Drawable,
-            deadlines: [outlook.presentation.map(deadline), outlook.quiet.map(deadline), None, None, None] }
+            deadlines: [outlook.presentation.map(frame), outlook.quiet.map(frame), None, None, None] }
     }
     pub fn worker(now: web_time::Instant, outlook: Outlook, facts: WorkerFacts) -> Self {
         let frame = match facts.head {
@@ -84,8 +83,8 @@ impl DemandState {
         let poll = |at| Deadline { at, need: None };
         Self { consumer: Consumer::Worker, now, outlook, work: facts.work, submission: facts.submission, head: facts.head,
             deadlines: [
-                outlook.presentation.map(|at| Deadline { at, need: frame }),
-                outlook.quiet.map(poll),
+                outlook.presentation.map(|deadline| Deadline { need: deadline.need.or(frame), ..deadline }),
+                outlook.quiet,
                 (facts.visible && facts.presenting).then(|| poll(now + DISPLAY_POLL)),
                 facts.polls[0].map(poll),
                 facts.polls[1].map(poll),
@@ -375,7 +374,13 @@ impl WgpuRasterizer {
         }
     }
     fn terms_outlook(&self, decodes: bool) -> Outlook {
-        let mut outlook = Outlook { slot_blocked: self.frame_slot_blocked(), presentation: self.presentation_due(), quiet: self.wet.quiet_due(), ..Default::default() };
+        let slot_blocked = self.frame_slot_blocked();
+        let mut outlook = Outlook {
+            slot_blocked,
+            presentation: self.presentation_due().map(|at| Deadline { at, need: slot_blocked.then_some(Input::FrameSlot) }),
+            quiet: self.wet.quiet_due().map(|at| Deadline { at, need: (!self.wet_reports()).then_some(Input::Gpu) }),
+            ..Default::default()
+        };
         self.visit_outstanding(|term, state| {
             if self.term_counts(decodes, term) { self.record(&mut outlook, term, state); }
             if outlook.host() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
@@ -470,58 +475,69 @@ mod tests {
         let now = web_time::Instant::now();
         let ms = std::time::Duration::from_millis(5);
         let times = [None, Some(now - ms), Some(now), Some(now + ms)];
+        let flags = |bits: u32, n: u32| (bits >> n) & 1 == 1;
         let mut cases = 0;
-        for used in 0..=2u8 { for queued in [None, Some(None), Some(Some(Input::Decode))] { for presentation in times { for quiet in times {
-        for eligible in [true, false] { for edge in [false, true] { for visible in [false, true] { for frame in [false, true] {
-        for blocked in [None, Some(Input::Compile)] {
+        for queued in 0..=2u8 { for held in [None, Some(Input::Decode)] { for presentation in times { for quiet in times { for bits in 0..1u32 << 13 {
+            let [slot_blocked, canvas, brush, dabs, wash, edge, work, submission, local, frame, blocked, visible, presenting] = std::array::from_fn(|n| flags(bits, n as u32));
             cases += 1;
-            let slot_blocked = used == 2;
-            let outlook = Outlook { frame, worker: edge, blocked, slot_blocked, presentation, quiet, ..Default::default() };
-            let head = queued.map_or(Head::Absent, |held| Head::of(!slot_blocked, eligible, held));
-            let state = DemandState::worker(now, outlook, WorkerFacts { head, visible, presenting: true, ..Default::default() });
+            let blocked = blocked.then_some(Input::Compile);
+            let outlook = Outlook { local, frame, worker: edge, blocked, slot_blocked,
+                presentation: presentation.map(|at| Deadline { at, need: slot_blocked.then_some(Input::FrameSlot) }),
+                quiet: quiet.map(|at| Deadline { at, need: wash.then_some(Input::Gpu) }) };
+            let eligible = canvas && (!dabs || brush);
+            let head = if queued == 0 { Head::Absent } else { Head::of(!slot_blocked, eligible, held) };
+            let state = DemandState::worker(now, outlook, WorkerFacts { work, submission, head, visible, presenting, polls: [None; 2] });
             let demand = classify(&state);
-            let context = format!("used={used} head={head:?} presentation={presentation:?} quiet={quiet:?} eligible={eligible} edge={edge} visible={visible} frame={frame} blocked={blocked:?} -> {demand:?}");
-            assert_eq!(classify(&state), demand, "classification is a pure function of the state: {context}");
-            let quiet_due = quiet.is_some_and(|at| at <= now);
-            let drawable = head == Head::Drawable && frame;
+            let context = || format!("queued={queued} held={held:?} presentation={presentation:?} quiet={quiet:?} slot_blocked={slot_blocked} canvas={canvas} brush={brush} dabs={dabs} wash={wash} edge={edge} work={work} submission={submission} local={local} frame={frame} blocked={blocked:?} visible={visible} presenting={presenting} -> {demand:?}");
+            assert_eq!(classify(&state), demand, "classification is a pure function of the state: {}", context());
+            let host_work = local || frame && !slot_blocked;
+            let drawable = head == Head::Drawable;
+            let quiet_ready = quiet.is_some_and(|at| at <= now) && !wash;
+            let reason = work || edge || host_work && (submission || drawable) || quiet_ready;
+            assert_eq!(demand == Demand::Runnable, reason, "a step runs exactly when an action's prerequisites hold, and no expired deadline it can act on escapes: {}", context());
+            let host = FrameDemand::from(classify(&DemandState::host(now, Outlook { worker: false, ..outlook })));
+            let owner_acts = matches!(host, FrameDemand::Work | FrameDemand::WaitUntil(_));
+            match (presentation, slot_blocked) {
+                (Some(at), false) => assert!(host == FrameDemand::Work || matches!(host, FrameDemand::WaitUntil(due) if due <= at),
+                    "the owner is handed a held picture's deadline, so its frame arrives: {}", context()),
+                (Some(_), true) => assert!(host != FrameDemand::Work && !matches!(host, FrameDemand::WaitUntil(due) if due <= now) || local,
+                    "a picture behind a blocked slot hands the owner neither work nor an expired timer: {}", context()),
+                (None, _) => {},
+            }
             match demand {
-                Demand::Runnable => assert!(edge || quiet_due || drawable, "a step runs only an action whose prerequisites hold: {context}"),
+                Demand::Runnable => {},
                 Demand::Due(at) => {
-                    assert!(at > now, "an expired timer never escapes as a wait: {context}");
-                    assert!(!(edge || quiet_due || drawable), "a timer never masks runnable work: {context}");
-                    let polls = [visible.then(|| now + DISPLAY_POLL), quiet];
-                    assert_eq!(Some(at), polls.into_iter().flatten().filter(|at| *at > now).min(), "the earliest actionable deadline wakes the worker: {context}");
+                    let polls = [(visible && presenting).then(|| now + DISPLAY_POLL), quiet.filter(|_| !wash)];
+                    assert_eq!(Some(at), polls.into_iter().flatten().filter(|at| *at > now).min(), "the earliest deadline the worker can act on wakes it: {}", context());
                 },
                 Demand::Blocked(input) => {
-                    assert!(!(edge || quiet_due || drawable || visible), "a blocked producer never masks runnable work or a live poll: {context}");
-                    let live = head == Head::Held(input) || blocked == Some(input)
-                        || input == Input::FrameSlot && slot_blocked && frame
-                        || input == Input::Owner && (head == Head::Absent || head == Head::Drawable);
-                    assert!(live, "a parked worker names a producer the state still waits on: {context}");
-                    if slot_blocked && queued.is_some() {
-                        assert_eq!(input, Input::FrameSlot, "a frame behind a blocked slot, overdue picture or not, waits for the slot's completion: {context}");
+                    assert!(!(visible && presenting), "a parked worker masks no live poll: {}", context());
+                    let live = head == Head::Held(input) || blocked == Some(input) || match input {
+                        Input::FrameSlot => slot_blocked && (queued > 0 || frame || presentation.is_some()),
+                        Input::Gpu => wash && quiet.is_some(),
+                        Input::Owner => owner_acts || drawable,
+                        Input::Compile | Input::Decode | Input::Name | Input::Residency => false,
+                    };
+                    assert!(live, "a parked worker names a producer that still owes it a wake: {}", context());
+                    if slot_blocked && queued > 0 {
+                        assert_eq!(input, Input::FrameSlot, "a frame behind a blocked slot waits for the slot's completion: {}", context());
                     }
                 },
-                Demand::Idle => assert!(queued.is_none() && !frame && !edge && blocked.is_none() && !visible && quiet.is_none() && presentation.is_none(),
-                    "only a worker with nothing outstanding is idle: {context}"),
+                Demand::Idle => assert!(queued == 0 && !frame && !local && !edge && blocked.is_none() && !(visible && presenting) && quiet.is_none() && presentation.is_none(),
+                    "only a worker with nothing outstanding is idle: {}", context()),
             }
-            let host = FrameDemand::from(classify(&DemandState::host(now, Outlook { worker: false, ..outlook })));
-            if slot_blocked && presentation.is_some_and(|at| at <= now) {
-                assert_ne!(host, FrameDemand::Work, "the host is not asked for a frame the blocked slot cannot take: {context}");
-                assert!(!matches!(host, FrameDemand::WaitUntil(at) if at <= now), "an overdue picture behind a blocked slot is no wake for the host: {context}");
-            }
-        }}}}}}}}}
-        assert_eq!(cases, 3 * 3 * 4 * 4 * 2 * 2 * 2 * 2 * 2);
+        }}}}}
+        assert_eq!(cases, 3 * 2 * 4 * 4 * (1 << 13));
     }
     #[test]
     fn the_tablet_freeze_state_parks_on_the_frame_slot_and_its_completion_makes_the_held_frame_runnable() {
         let now = web_time::Instant::now();
         let overdue = Some(now - std::time::Duration::from_secs(3));
-        let held = Outlook { frame: true, slot_blocked: true, presentation: overdue, ..Default::default() };
+        let held = Outlook { frame: true, slot_blocked: true, presentation: overdue.map(|at| Deadline { at, need: Some(Input::FrameSlot) }), ..Default::default() };
         let facts = |slot_free| WorkerFacts { head: Head::of(slot_free, true, None), ..Default::default() };
         assert_eq!(classify(&DemandState::worker(now, held, facts(false))), Demand::Blocked(Input::FrameSlot));
         assert_eq!(FrameDemand::from(classify(&DemandState::host(now, held))), FrameDemand::Wait);
-        let released = Outlook { slot_blocked: false, ..held };
+        let released = Outlook { slot_blocked: false, presentation: overdue.map(|at| Deadline { at, need: None }), ..held };
         assert_eq!(classify(&DemandState::worker(now, released, facts(true))), Demand::Runnable, "the slot's completion lets the held frame submit");
         assert_eq!(FrameDemand::from(classify(&DemandState::host(now, released))), FrameDemand::Work, "an open slot asks the host for the frame its work needs");
         let picture = Outlook { frame: false, ..released };
