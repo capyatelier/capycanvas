@@ -6,7 +6,7 @@ use layer_ui::{
     UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::curve::{CurveDirections, CurveEditor, curve_form_actions};
-use layer_ui_kit::components::form::{Caption, CellSpacing, Form, FormAction, FormBlock, FormControl, FormEvent, FormHost, FormOption, FormPart, OptionFace, FormTarget};
+use layer_ui_kit::components::form::{Caption, CellSpacing, Form, FormAction, FormBlock, FormControl, FormEvent, FormHost, FormOption, FormPart, FormPress, OptionFace, FormTarget};
 use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPanel, PageButton, PageButtonKind, PanelFooter, mount_floating_panel}};
 use layer_ui_kit::CapyButton;
 
@@ -215,7 +215,9 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
         return match phase { ContactPhase::Down => update.with_capture(), ContactPhase::Move => update, _ => update.with_release() };
     }
     let focused = ctx.focused();
-    let contact = ctx.state_mut().calibration.form.pointer(pressed, ev, focused);
+    let state = ctx.state_mut();
+    let (form, shell) = (&mut state.calibration.form, &mut state.shell);
+    let contact = form.input(pressed.map(|(part, rect)| FormPress { part, rect, slider: None, reorder: None }), ev, focused, || shell.next_action_seq());
     let mut update = form_update(ctx, contact);
     if update.consumed || ev.phase != PointerPhase::Down { return update; }
     update.merge(match pressed {

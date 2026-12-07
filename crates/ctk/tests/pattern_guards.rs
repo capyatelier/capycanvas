@@ -42,6 +42,75 @@ const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 20] = [
     ("layer-ui-owner/src/owner_state.rs", 1, "input, not state: OwnerMsg::Key carries whether the key is pressed"),
 ];
 
+const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 26] = [
+    ("layer-ui-app/src/brush_settings.rs", 8, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/bubbles.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/calibration.rs", 7, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/dialogs.rs", 4, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/header.rs", 11, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/host.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/overlays.rs", 3, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/color.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/gradient.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/layers.rs", 9, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/mod.rs", 4, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/navigator.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/palettes.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/proof.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/properties.rs", 6, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/tool_set.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/tool_settings.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/toolbar.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/phone.rs", 12, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/scene.rs", 6, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/workspace.rs", 15, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/zoom.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-kit/src/components/bubble/contact.rs", 10, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-kit/src/components/curve.rs", 6, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-kit/src/components/form.rs", 18, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-kit/src/components/header/overlays.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+];
+
+const APP_THRESHOLD_ALLOW: [(&str, usize, &str); 2] = [
+    ("layer-ui-app/src/host.rs", 1, "audit 2b/5: the notice timeout and canvas-bar delay move into shared policy"),
+    ("layer-ui-app/src/overlays.rs", 1, "audit 2b/5: the notice timeout and canvas-bar delay move into shared policy"),
+];
+
+const CLICK_TRACKER_ALLOW: [(&str, usize, &str); 5] = [
+    ("layer-ui-app/src/panels/color.rs", 5, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+    ("layer-ui-app/src/panels/layers.rs", 4, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+    ("layer-ui-app/src/panels/proof.rs", 4, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+    ("layer-ui-app/src/panels/properties.rs", 2, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+    ("layer-ui-app/src/workspace.rs", 5, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+];
+
+const RECT_LOOKUP_ALLOW: [(&str, usize, &str); 8] = [
+    ("layer-ui-app/src/a11y/canvas.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
+    ("layer-ui-app/src/a11y/panels.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
+    ("layer-ui-app/src/brush_settings.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
+    ("layer-ui-app/src/calibration.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
+    ("layer-ui-app/src/header.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
+    ("layer-ui-app/src/host.rs", 2, "audit 7: rect lookups use the scroll-aware rect_of"),
+    ("layer-ui-app/src/overlays.rs", 6, "audit 7: rect lookups use the scroll-aware rect_of"),
+    ("layer-ui-app/src/workspace.rs", 2, "audit 7: rect lookups use the scroll-aware rect_of"),
+];
+
+const APP_DEADLINE_ALLOW: [(&str, usize, &str); 1] = [
+    ("layer-ui-app/src/host.rs", 6, "audit 5: held-key repeat moves onto ctk deadlines"),
+];
+
+const APP_TWEEN_ALLOW: [(&str, usize, &str); 3] = [
+    ("layer-ui-app/src/drawers.rs", 8, "audit 6: drawer and progress tweens move onto ctk Transition"),
+    ("layer-ui-app/src/scene.rs", 2, "audit 6: drawer and progress tweens move onto ctk Transition"),
+    ("layer-ui-app/src/workspace.rs", 2, "audit 6: drawer and progress tweens move onto ctk Transition"),
+];
+
+const ESTIMATED_WIDTH_ALLOW: [(&str, usize, &str); 1] = [
+    ("layer-ui-kit/src/components/charts.rs", 1, "audit 8a: label widths come from measured text"),
+];
+
+const APP_AND_KIT: [&str; 2] = ["layer-ui-app", "layer-ui-kit"];
+
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         let path = entry.path();
@@ -65,10 +134,12 @@ fn production_lines(path: &Path) -> Vec<String> {
     lines
 }
 
-fn scan(matches: impl Fn(&str) -> usize) -> BTreeMap<String, usize> {
+fn scan(matches: impl Fn(&str) -> usize) -> BTreeMap<String, usize> { scan_in(&SCOPE, matches) }
+
+fn scan_in(scope: &[&str], matches: impl Fn(&str) -> usize) -> BTreeMap<String, usize> {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut found = BTreeMap::new();
-    for krate in SCOPE {
+    for krate in scope {
         let mut files = Vec::new();
         sources(&workspace.join(krate).join("src"), &mut files);
         for file in files {
@@ -105,4 +176,52 @@ fn g2a_interaction_state_is_derived_not_stored_in_fields() {
         usize::from(field && !ty.starts_with("Color") && name.split('_').any(|word| STORED_INTERACTION.contains(&word)))
     });
     assert_allowed("G2a stored interaction fields", found, &STORED_INTERACTION_ALLOW);
+}
+
+fn count(line: &str, patterns: &[&str]) -> usize { patterns.iter().map(|pattern| line.matches(pattern).count()).sum() }
+
+#[test]
+fn g3_phase_and_device_branches_live_in_ctk_claims() {
+    let found = scan_in(&APP_AND_KIT, |line| count(line, &["PointerPhase::", "PointerSource::", ".is_touch()", ".is_pen()"]));
+    assert_allowed("G3 per-phase and per-device branches", found, &PHASE_AND_DEVICE_ALLOW);
+}
+
+#[test]
+fn g4_the_app_declares_no_thresholds_or_delays() {
+    let found = scan_in(&APP_AND_KIT[..1], |line| {
+        let declared = line.trim_start_matches("pub(crate) ").trim_start_matches("pub ").strip_prefix("const ").and_then(|rest| rest.split_once(':'));
+        usize::from(declared.is_some_and(|(name, _)| ["SLOP", "THRESHOLD", "_NS"].iter().any(|word| name.contains(word))))
+    });
+    assert_allowed("G4 app thresholds and delays", found, &APP_THRESHOLD_ALLOW);
+}
+
+#[test]
+fn g5_double_clicks_come_from_ctk() {
+    let found = scan_in(&APP_AND_KIT[..1], |line| count(line, &["DoubleClickTracker"]) + if line.to_lowercase().contains("click") { count(line, &[".record("]) } else { 0 });
+    assert_allowed("G5 app click trackers", found, &CLICK_TRACKER_ALLOW);
+}
+
+#[test]
+fn g6_rect_lookups_use_rect_of() {
+    let found = scan_in(&APP_AND_KIT[..1], |line| count(line, &["hits().iter()", ".hits.iter()", ".iter().find_map(|(rect"]));
+    assert_allowed("G6 rect lookups that ignore scrolling; use rect_of", found, &RECT_LOOKUP_ALLOW);
+}
+
+#[test]
+fn g7_deadlines_are_scheduled_through_ctk() {
+    let found = scan_in(&APP_AND_KIT[..1], |line| count(line, &["now_ns >=", "deadline", "next_timer_ns"])
+        + usize::from(line.contains("saturating_add(") && line.contains("_000_000")));
+    assert_allowed("G7 app deadlines", found, &APP_DEADLINE_ALLOW);
+}
+
+#[test]
+fn g8_animation_progress_comes_from_ctk_transitions() {
+    let found = scan_in(&APP_AND_KIT[..1], |line| count(line, &["elapsed", "start_ns", ".sample("]));
+    assert_allowed("G8 app animation progress", found, &APP_TWEEN_ALLOW);
+}
+
+#[test]
+fn g9_label_widths_are_measured() {
+    let found = scan_in(&APP_AND_KIT[1..], |line| count(line, &[".chars().count() as f32 *"]));
+    assert_allowed("G9 estimated label widths", found, &ESTIMATED_WIDTH_ALLOW);
 }

@@ -6,7 +6,7 @@ use layer_ui::{
     ContextMenu, ContextMenuItem, PenInput, ToolOption, ToolbarContext, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
-    Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, OptionFace, FormPart, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue,
+    Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue,
     TileSize,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions};
@@ -495,20 +495,15 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         let update = Update::intent(AppIntent::from(brush(BrushSettingsAction::Drag { phase, position: ev.pos, viewport })));
         return match phase { ContactPhase::Down => update.with_capture(), ContactPhase::Move => update, _ => update.with_release() };
     }
-    let track = pressed.zip(hit).and_then(|(part, hit)| {
-        let rect = ctx.rect_of(hit)?;
-        let DialogItem::Brush(brush_item) = part.item else { return None };
-        let (numeric, value) = slider(view(ctx.state().snapshot.as_deref())?, brush_item)?;
-        Some((part, rect, numeric.clone(), value))
+    let press = pressed.zip(hit).and_then(|(part, hit)| {
+        let slider = match part.item { DialogItem::Brush(brush_item) => slider(view(ctx.state().snapshot.as_deref())?, brush_item), _ => None };
+        Some((part, ctx.rect_of(hit)?, slider.map(|(numeric, value)| (numeric.clone(), value))))
     });
+    let focused = ctx.focused();
     let state = ctx.state_mut();
     let (form, shell) = (&mut state.brush_settings.form, &mut state.shell);
-    let slide = form.slide(track.as_ref().map(|(part, rect, numeric, value)| (*part, *rect, numeric, *value)), ev, || shell.next_action_seq());
-    if let Some(slide) = slide { return form_update(ctx, slide); }
-    let pressed_rect = track.as_ref().map(|(part, rect, ..)| (*part, *rect)).or_else(|| pressed.zip(hit).and_then(|(part, hit)|
-        Some((part, ctx.rect_of(hit)?))));
-    let focused = ctx.focused();
-    let field = ctx.state_mut().brush_settings.form.pointer(pressed_rect, ev, focused);
+    let field = form.input(press.as_ref().map(|(part, rect, slider)| FormPress { part: *part, rect: *rect,
+        slider: slider.as_ref().map(|(numeric, value)| (numeric, *value)), reorder: None }), ev, focused, || shell.next_action_seq());
     let mut update = form_update(ctx, field);
     if update.consumed || ev.phase != PointerPhase::Down { return update; }
     update.merge(match (pressed, hit) {

@@ -7,7 +7,7 @@ use ctk::{
 use ctk_scene::Rect;
 use layer_ui::{Bounds, WorkspaceInput, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, DialogEscape,
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
-use layer_ui_kit::components::form::{FormEvent, FormPart, FormTarget};
+use layer_ui_kit::components::form::{FormEvent, FormPart, FormPress, FormTarget};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
 use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, DialogView, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::components::surface::GlassState;
@@ -172,22 +172,17 @@ pub(crate) fn handle_popups_pointer(
         && hit.and_then(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::CommandSearchInput))).unwrap_or(false);
     let selection = ctx.state_mut().command_search.field_mut().pointer(ev, over_input).flat_map(|_| Update::ignored());
     if selection.consumed { return selection; }
-    if let Some(drag) = ctx.state_mut().dialogs.drag(ev) { return form_update(ctx, drag); }
-    let pressed = hit.and_then(|h| {
+    let press = hit.and_then(|h| {
         let part = ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten()?;
-        Some((part, ctx.rect_of(h)?))
+        let dialog = ctx.state().snapshot.as_deref().and_then(OpenDialog::of);
+        let slider = dialog.and_then(|dialog| dialog.slider(part.item)).map(|(numeric, value)| (numeric.clone(), value));
+        Some((part, ctx.rect_of(h)?, slider, reorder_rows(ctx, part)))
     });
-    if let Some(lift) = pressed.and_then(|(part, _)| lift_row(ctx, part, ev)) { return form_update(ctx, lift); }
-    let track = pressed.and_then(|(part, rect)| {
-        let (numeric, value) = ctx.state().snapshot.as_deref().and_then(OpenDialog::of)?.slider(part.item)?;
-        Some((part, rect, numeric.clone(), value))
-    });
+    let focused = ctx.focused();
     let state = ctx.state_mut();
     let (dialogs, shell) = (&mut state.dialogs, &mut state.shell);
-    let slide = dialogs.slide(track.as_ref().map(|(part, rect, numeric, value)| (*part, *rect, numeric, *value)), ev, || shell.next_action_seq());
-    if let Some(slide) = slide { return form_update(ctx, slide); }
-    let focused = ctx.focused();
-    let form = ctx.state_mut().dialogs.pointer(pressed, ev, focused);
+    let form = dialogs.input(press.as_ref().map(|(part, rect, slider, reorder)| FormPress { part: *part, rect: *rect,
+        slider: slider.as_ref().map(|(numeric, value)| (numeric, *value)), reorder: reorder.clone() }), ev, focused, || shell.next_action_seq());
     let update = form_update(ctx, form);
     let Some(part) = pressed_part.filter(|_| !update.consumed) else { return update };
     let activation = || ctx.parts().with_overlay(part, |p| popup_part_update(ctx, p, part)).unwrap_or_else(Update::ignored);
@@ -195,12 +190,7 @@ pub(crate) fn handle_popups_pointer(
     ctk::button_pointer_update(ev, activation)
 }
 
-fn lift_row(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent) -> Option<Update<FormEvent<DialogItem>>> {
-    let from = match part.target {
-        FormTarget::Grip(row) if ctk::Pickup::Immediate.lifts(ev) => row,
-        FormTarget::Option(row) if ctk::Pickup::Hold.lifts(ev) => row,
-        _ => return None,
-    };
+fn reorder_rows(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>) -> Option<(Vec<(usize, Rect)>, usize)> {
     let count = ctx.state().snapshot.as_deref().and_then(OpenDialog::of)?.reorderable(part.item)?;
     let mut rows: Vec<_> = ctx.hits().iter().filter_map(|(rect, hit)| ctx.parts().with_overlay(*hit, |p| match p {
         OverlayPart::Form(FormPart { item, target: FormTarget::Option(row) }) if *item == part.item => Some((*row, *rect)),
@@ -208,7 +198,7 @@ fn lift_row(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &Pointer
     }).flatten()).collect();
     rows.sort_by_key(|(row, _)| *row);
     rows.dedup_by_key(|(row, _)| *row);
-    ctx.state_mut().dialogs.lift(part.item, from, rows, count, ev)
+    Some((rows, count))
 }
 
 pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {

@@ -5,7 +5,7 @@ use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
-use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DoubleClickTracker, Interaction, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
+use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DoubleClickTracker, Interaction, Pickup, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
     PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
     TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
 use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
@@ -1763,6 +1763,28 @@ impl<I> FormDrag<I> {
     }
 }
 
+pub struct FormPress<'a, I> {
+    pub part: FormPart<I>,
+    pub rect: Rect,
+    pub slider: Option<(&'a NumericControl, f32)>,
+    pub reorder: Option<(Vec<(usize, Rect)>, usize)>,
+}
+
+/// ```compile_fail,E0624
+/// let mut host = layer_ui_kit::components::form::FormHost::<u8>::default();
+/// let event = ctk::PointerEvent::touch(1, ctk::PointerPhase::Move, [4.0; 2], [10.0; 2], 0);
+/// let _ = host.drag(&event);
+/// ```
+/// ```compile_fail,E0624
+/// let mut host = layer_ui_kit::components::form::FormHost::<u8>::default();
+/// let event = ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, [4.0; 2], [10.0; 2], 0);
+/// let _ = host.slide(None, &event, || 0);
+/// ```
+/// ```
+/// let mut host = layer_ui_kit::components::form::FormHost::<u8>::default();
+/// let event = ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, [4.0; 2], [10.0; 2], 0);
+/// assert!(!host.input(None, &event, None, || 0).consumed);
+/// ```
 pub struct FormHost<I: Eq + Hash> {
     fields: HashMap<I, TextField>,
     numbers: Numbers<I>,
@@ -1855,7 +1877,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
 
     pub fn acknowledge(&mut self, acked_action_seq: u64) -> bool { self.sliders.reconcile(acked_action_seq) }
 
-    pub fn slide(&mut self, pressed: Option<(FormPart<I>, Rect, &NumericControl, f32)>, event: &PointerEvent, release_seq: impl FnOnce() -> u64)
+    fn slide(&mut self, pressed: Option<(FormPart<I>, Rect, &NumericControl, f32)>, event: &PointerEvent, release_seq: impl FnOnce() -> u64)
         -> Option<Update<FormEvent<I>>> {
         let hit = pressed.filter(|(part, ..)| part.target == FormTarget::Slider)
             .map(|(part, track, meta, value)| (part.item, track, meta.clone(), value));
@@ -1892,7 +1914,20 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         }
     }
 
-    pub fn pointer(&mut self, pressed: Option<(FormPart<I>, Rect)>, event: &PointerEvent, focused: Option<NodeId>) -> Update<FormEvent<I>> {
+    pub fn input(&mut self, pressed: Option<FormPress<'_, I>>, event: &PointerEvent, focused: Option<NodeId>, seq: impl FnOnce() -> u64) -> Update<FormEvent<I>> {
+        if let Some(drag) = self.drag(event) { return drag; }
+        let lift = pressed.as_ref().and_then(|press| match press.part.target {
+            FormTarget::Grip(row) if Pickup::Immediate.lifts(event) => Some(row),
+            FormTarget::Option(row) if Pickup::Hold.lifts(event) => Some(row),
+            _ => None,
+        }.zip(press.reorder.clone()).map(|(from, (rows, count))| (press.part.item, from, rows, count)));
+        if let Some(lift) = lift.and_then(|(item, from, rows, count)| self.lift(item, from, rows, count, event)) { return lift; }
+        let slider = pressed.as_ref().and_then(|press| press.slider.map(|(numeric, value)| (press.part, press.rect, numeric, value)));
+        if let Some(slide) = self.slide(slider, event, seq) { return slide; }
+        self.pointer(pressed.map(|press| (press.part, press.rect)), event, focused)
+    }
+
+    fn pointer(&mut self, pressed: Option<(FormPart<I>, Rect)>, event: &PointerEvent, focused: Option<NodeId>) -> Update<FormEvent<I>> {
         let contact = |(item, rect, start), secondary, double| FormEvent::Contact { item, phase: event.phase, point: event.pos, start, rect, secondary, double };
         if let Some((part, rect)) = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && part.target == FormTarget::Surface) {
             self.contact = Some((part.item, rect, event.pos));
@@ -1985,13 +2020,13 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         focused_in(&mut self.fields, Some(node)).map(|(item, field)| events(&self.numbers, item, field.set_text(text)))
     }
 
-    pub fn lift(&mut self, item: I, from: usize, rows: Vec<(usize, Rect)>, count: usize, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
+    fn lift(&mut self, item: I, from: usize, rows: Vec<(usize, Rect)>, count: usize, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
         let grab = rows.iter().find(|(index, _)| *index == from)?.1;
         self.drag = Some(FormDrag { item, reorder: ReorderDrag::pickup(from, event, grab), rows, count, to: from });
         Some(Update::consumed().with_capture().with_rebuild())
     }
 
-    pub fn drag(&mut self, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
+    fn drag(&mut self, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
         let drag = self.drag.as_mut()?;
         let tracked = drag.reorder.track(event, || 0);
         let step = tracked.intents_iter().next().copied();
