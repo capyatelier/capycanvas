@@ -11680,40 +11680,52 @@ fn dialogs_spring_in_with_live_input_then_settle_and_neither_scale_nor_move_unde
 }
 
 #[test]
-fn dialog_pages_slide_in_from_their_navigation_direction_and_switch_instantly_under_reduced_motion() {
+fn new_drawing_drawers_rise_over_the_page_and_sink_back_on_250_ms_ease_out_cubic_and_switch_instantly_under_reduced_motion() {
     use crate::property_nodes::PropertyTarget;
     use layer_ui::NewDrawingAction;
     use layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID;
-    let (motion, viewport) = (layer_ui_kit::CAPY_METRICS.motion, [1200.0, 900.0]);
+    let (motion, viewport, ms) = (layer_ui_kit::CAPY_METRICS.motion, [1200.0, 900.0], 1_000_000);
+    let curve = ctk::StackTransition::Sheet.progress(&motion);
+    assert_eq!((curve.duration.as_millis(), curve.curve), (250, motion.ease_out));
     let mut session = test_session();
     session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
     session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
     let mut host = WorkspaceHost::new();
     let mut snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
-    let opening = host.build_scene(viewport, 1.0, Some(true), 0);
-    let (dialog, page) = (PropertyTarget::Surface(PAGE_DIALOG_NODE_ID), PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID));
-    assert!(surface_motion(&host, &opening, &dialog).is_some());
-    assert_eq!(surface_motion(&host, &opening, &page), None, "the first page enters with its dialog");
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let stack = ctk::hash_key(("page-dialog", PAGE_DIALOG_NODE_ID.0));
+    let offset = |host: &mut WorkspaceHost, t: u64, role: &str| {
+        let built = host.build_scene(viewport, 1.0, Some(true), t);
+        built.scene.transforms.world_offset(host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, role)))))
+    };
     let mut navigate = |host: &mut WorkspaceHost, action, t| {
         session.dispatch(UiAction::NewDrawing { action }).unwrap();
         publish_dialog(host, &mut session, crate::UiEventOutcome::default(), &mut snap, t);
-        host.build_scene(viewport, 1.0, Some(true), t)
     };
-    let (opened, standard) = (dialog_spring_ns(true), motion.standard.as_nanos() as u64);
-    host.build_scene(viewport, 1.0, Some(true), opened);
-    let forward = navigate(&mut host, NewDrawingAction::Presets, opened);
-    assert_eq!(surface_motion(&host, &forward, &page), Some((0.0, 1.0, [motion.enter_offset, 0.0])));
-    assert_eq!(surface_motion(&host, &forward, &dialog), None);
-    assert_eq!(surface_motion_at(&mut host, opened + standard, &page), None);
-    let back = navigate(&mut host, NewDrawingAction::Back, opened + 2 * standard);
-    assert_eq!(surface_motion(&host, &back, &page), Some((0.0, 1.0, [-motion.enter_offset, 0.0])));
-    let (opacity, _, [offset, _]) = surface_motion_at(&mut host, opened + 2 * standard + standard / 2, &page).unwrap();
-    assert!(opacity > 0.5 && opacity < 1.0 && offset < 0.0 && offset > -motion.enter_offset, "{opacity} {offset}");
-    assert_eq!(surface_motion_at(&mut host, opened + 3 * standard, &page), None);
+    let opened = dialog_spring_ns(true);
+    assert_eq!(offset(&mut host, opened, "layer"), [0.0; 2], "the first page enters with its dialog");
+    navigate(&mut host, NewDrawingAction::Presets, opened);
+    let extent = offset(&mut host, opened, "layer")[1];
+    assert!(extent > 200.0, "the drawer starts a dialog height below: {extent}");
+    assert_eq!(offset(&mut host, opened, "below"), [0.0; 2], "over a page that stays still");
+    for sampled in [30, 80, 150, 220] {
+        let at = offset(&mut host, opened + sampled * ms, "layer");
+        let expected = extent * (1.0 - curve.progress(sampled * ms).unwrap());
+        assert!(at[0] == 0.0 && (at[1] - expected).abs() < extent * 0.03, "the drawer is {at:?} at {sampled} ms, not {expected}");
+    }
+    assert_eq!(offset(&mut host, opened + 300 * ms, "layer"), [0.0; 2], "and rests after 250 ms");
+    let closing = opened + 600 * ms;
+    navigate(&mut host, NewDrawingAction::Back, closing);
+    assert_eq!(offset(&mut host, closing, "leaving"), [0.0; 2]);
+    for sampled in [30, 80, 150, 220] {
+        let at = offset(&mut host, closing + sampled * ms, "leaving");
+        let expected = extent * curve.progress(sampled * ms).unwrap();
+        assert!(at[0] == 0.0 && (at[1] - expected).abs() < extent * 0.03, "the drawer is {at:?} at {sampled} ms, not {expected}");
+    }
     host.set_reduced_motion(true);
-    let reduced = navigate(&mut host, NewDrawingAction::Presets, opened + 4 * standard);
-    assert_eq!(surface_motion(&host, &reduced, &page), None);
+    navigate(&mut host, NewDrawingAction::Presets, opened + 1200 * ms);
+    assert_eq!(offset(&mut host, opened + 1200 * ms, "layer"), [0.0; 2]);
 }
 
 fn node_bounds(host: &WorkspaceHost, node: accesskit::NodeId) -> ctk_scene::Rect {

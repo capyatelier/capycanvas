@@ -161,7 +161,7 @@ impl IconNames {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionTokens {
-    pub fast: Duration, pub standard: Duration, pub emphasized: Duration, pub row_shift: Duration, pub tab_slide: Duration, pub reveal: Duration,
+    pub fast: Duration, pub standard: Duration, pub emphasized: Duration, pub slide_sheet: Duration, pub row_shift: Duration, pub tab_slide: Duration, pub reveal: Duration,
     pub ease_out: Curve, pub ease_out_quad: Curve, pub fast_out_slow_in: Curve, pub css_ease_out: Curve, pub css_ease_in_out: Curve,
     pub floating_sheet: SpringParams, pub floating_sheet_scale: f32, pub bottom_sheet: SpringParams, pub menu_switch: SpringParams, pub navigation: SpringParams,
     pub enter_scale: f32, pub enter_offset: f32,
@@ -171,7 +171,7 @@ const fn millis(ms: u64) -> Duration { Duration::from_millis(ms) }
 
 impl MotionTokens {
     pub const DEFAULT: Self = Self {
-        fast: millis(100), standard: millis(150), emphasized: millis(200),
+        fast: millis(100), standard: millis(150), emphasized: millis(200), slide_sheet: millis(250),
         row_shift: millis(140), tab_slide: millis(120), reveal: millis(250),
         ease_out: Curve::EASE_OUT_CUBIC, ease_out_quad: Curve::EASE_OUT_QUAD, fast_out_slow_in: Curve::FAST_OUT_SLOW_IN,
         css_ease_out: Curve::CSS_EASE_OUT, css_ease_in_out: Curve::CSS_EASE_IN_OUT,

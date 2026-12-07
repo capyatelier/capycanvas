@@ -825,7 +825,11 @@ impl<'a> OpenDialog<'a> {
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::Dialog.key()), slider_key: PropertyTarget::FormSlider,
             scrollbars,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
-            swipe: matches!(self, Self::Preferences(_) | Self::Export(_) | Self::Workspace(_) | Self::Refine(_) | Self::Separation(_)).then(|| fields.page_swipe()),
+            stack: match self {
+                Self::Preferences(_) | Self::Export(_) | Self::Workspace(_) | Self::Refine(_) | Self::Separation(_) => Some(ctk::StackTransition::Over),
+                Self::NewDrawing(..) | Self::ColorEditor(..) => Some(ctk::StackTransition::Sheet),
+                _ => None,
+            }.map(|transition| (transition, fields.page_swipe())),
         })
     }
 
@@ -1163,7 +1167,7 @@ fn export_preset_prompt<'a>(
         footer: PageFooter::default(), side: None, form, style: FormStyle::Compact,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::PresetPrompt.key()), slider_key: PropertyTarget::FormSlider,
         scrollbars, page: ctk::DialogPage { key: ctk::hash_key(("export-preset", export.id)), direction: std::cmp::Ordering::Equal,
-            transform: pool.id_for(PropertyTarget::DialogPage(layer)) }, swipe: None,
+            transform: pool.id_for(PropertyTarget::DialogPage(layer)) }, stack: None,
     })
 }
 

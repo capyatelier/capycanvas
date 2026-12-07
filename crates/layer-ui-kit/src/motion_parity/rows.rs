@@ -54,7 +54,7 @@ fn sheet_drag() -> super::Have {
     let spec = ctk::SwipeSpec::new(100.0, CAPY_METRICS.motion.bottom_sheet).overshooting();
     super::Have { overshoot: spec.before != ctk::settle::Zone::Locked, ..bottom_sheet() }
 }
-fn page() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Offset(CAPY_METRICS.motion.enter_offset)) }
+fn slide_sheet() -> super::Have { let t = ctk::StackTransition::Sheet.progress(&CAPY_METRICS.motion); have(tween(t.curve, t.duration), T::FullSlide) }
 fn stack_slide() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::FullSlide) }
 fn page_fade() -> super::Have { let t = CAPY_METRICS.motion.page(std::cmp::Ordering::Equal).enter; have(tween(t.curve, t.duration), T::Opacity) }
 fn swipe_back() -> super::Have { super::Have { pivot: Pivot::Edge, ..have(spring(CAPY_METRICS.motion.navigation), T::FullSlide) } }
@@ -109,11 +109,11 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "page.crossfade", gtk: "color_editor.rs:833, new_drawing.rs:614 (Stack Crossfade, 200 ms default, gtkstack.c:2925)", trigger: "switch the colour editor or New Drawing action rows",
             want: STACK_FADE, ctk: C::Ctk("ctk MotionTokens::page(Equal)", page_fade) },
         Row { id: "page.slide_sheet", gtk: "slide_sheet.rs:25-29 (250 ms ease-out cubic slide from the bottom)", trigger: "open the colour editor swatch sheet or a New Drawing drawer",
-            want: want(timed(250.0, EASE_OUT_CUBIC), T::FullSlide), ctk: C::Ctk("ctk DialogPage::paint, MotionTokens::page(Greater)", page) },
+            want: want(timed(250.0, EASE_OUT_CUBIC), T::FullSlide), ctk: C::Ctk("ctk PageStack StackTransition::Sheet in the New Drawing and colour editor dialogs", slide_sheet) },
         Row { id: "page.swatch_editor", gtk: "swatch_selector.rs:63-69 (Revealer SlideLeft or SlideDown, 250 ms default, gtkrevealer.c:764)", trigger: "choose Custom in a Preferences swatch row",
             want: want(timed(250.0, EASE_OUT_CUBIC), T::Size), ctk: C::Ctk("layer-ui-kit form swatch editor, ctk MotionTokens::reveal", swatch_reveal) },
         Row { id: "phone.menu.page", gtk: "workspace_phone_menu.rs:370 (Stack SlideLeftRight 200 ms)", trigger: "open or leave a phone menu page by tap", want: STACK_SLIDE,
-            ctk: C::Missing("phone menu pages switch without motion") },
+            ctk: C::Ctk("ctk PageStack StackTransition::Slide in mount_phone_menu", stack_slide) },
         Row { id: "phone.menu.swipe", gtk: "phone_menu_swipe.rs:118 (150 ms ease-out cubic settle, layer-ui phone.rs:920)", trigger: "release a phone menu swipe back",
             want: want(timed(150.0, EASE_OUT_CUBIC), T::FullSlide), ctk: C::Deliberate(OWNER_SPRINGS, || navigation_settle(T::FullSlide)) },
         Row { id: "drawer.slide", gtk: "workspace_drawer.rs:1053 (PANEL_EXPANSION_MS 200 ms ease-out cubic)", trigger: "tap a drawer tile", want: want(timed(200.0, EASE_OUT_CUBIC), T::Size),

@@ -145,6 +145,9 @@ pub struct PhoneMenuContent<'a, K> {
     pub view: &'a PhoneMenuView,
     pub frame: &'a PhoneMenuFrame,
     pub route: &'a PhoneMenuRoute,
+    pub page: ctk::DialogPage,
+    pub page_swipe: ctk::PageSwipe,
+    pub page_key: fn(u64) -> K,
     pub parent: Option<&'a PhoneMenuRoute>,
     pub reveal: f32,
     pub close_width: f32,
@@ -205,7 +208,11 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
         });
         let area = DialogScrollArea { pool: content.pool, key: content.scroll_key.clone(), class: crate::CapyClass, viewport: list,
             content_height: menu.size.height + 2. * style.pad_y, scrollbars: content.scrollbars };
-        PageReveal { progress: content.reveal, rtl: false }.paint(out, list,
+        let stack = ctk::PageStack {
+            stack: hash_key("phone-menu-pages"), page: content.page, swipe: content.page_swipe, transition: ctk::StackTransition::Slide { vertical: false },
+            look: ctk::StackLook { dim: ctk_scene::Color::TRANSPARENT, radius: 0. }, pool: content.pool, key: content.page_key,
+        };
+        stack.paint(out, &theme.metrics.motion, list, |out, _| PageReveal { progress: content.reveal, rtl: false }.paint(out, list,
             |out| if let Some(parent) = &parent { parent.paint(out, theme, CapyMenu::Phone, &style, [0., 0.], |_| Interaction::NONE) },
             |out, offset| content.scroll.paint(out, theme, area, page_hit, |out, _| {
                 let mut states = vec![Interaction::NONE; menu.rows.iter().map(|row| row.index + 1).max().unwrap_or(0)];
@@ -240,7 +247,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                 if let (Some(switcher), Some(row)) = (&content.view.switcher, &switcher_row) {
                     paint_menu_switcher(out, theme, &mut controls, owner, &mut children, switcher, row.rect.translate(offset[0], offset[1]), glass, !swiping);
                 }
-            }));
+            })));
     });
     });
     if out.declares_a11y() && !children.is_empty() {

@@ -131,7 +131,19 @@ impl DialogPage {
 pub enum PageSwipe { Rest, Held(f32), Home, Back { left: bool } }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum StackTransition { Over, Slide { vertical: bool } }
+pub enum StackTransition { Over, Sheet, Slide { vertical: bool } }
+
+impl StackTransition {
+    fn vertical(self) -> bool { matches!(self, Self::Sheet | Self::Slide { vertical: true }) }
+
+    pub fn progress(self, motion: &crate::MotionTokens) -> crate::Transition {
+        match self {
+            Self::Over => crate::Transition::spring(crate::AnimProp::Opacity, motion.navigation.curve()),
+            Self::Sheet => crate::Transition::new(crate::AnimProp::Opacity, motion.ease_out, motion.slide_sheet),
+            Self::Slide { .. } => crate::Transition::new(crate::AnimProp::Opacity, motion.ease_out, motion.emphasized),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StackLook { pub dim: ctk_scene::Color, pub radius: f32 }
@@ -170,11 +182,11 @@ impl<K: Eq + Hash> PageStack<'_, K> {
     }
 
     fn extent(&self, pane: Rect) -> f32 {
-        (if self.transition == (StackTransition::Slide { vertical: true }) { pane.height } else { pane.width }).max(1.0)
+        (if self.transition.vertical() { pane.height } else { pane.width }).max(1.0)
     }
 
     fn along(&self, offset: f32) -> [f32; 2] {
-        if self.transition == (StackTransition::Slide { vertical: true }) { [0.0, offset] } else { [offset, 0.0] }
+        if self.transition.vertical() { [0.0, offset] } else { [offset, 0.0] }
     }
 
     fn layer<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, role: &str, offset: f32) -> TransformId {
@@ -196,23 +208,21 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         let memory = ctx.page_stack(self.stack, self.page.key, self.page.direction);
         let extent = self.extent(pane);
         let page_motion = match (self.transition, self.swipe) {
-            (StackTransition::Over, PageSwipe::Rest) | (StackTransition::Slide { .. }, _) => {
-                let curve = match self.transition {
-                    StackTransition::Over => crate::Transition::spring(crate::AnimProp::Opacity, motion.navigation.curve()),
-                    StackTransition::Slide { .. } => crate::Transition::new(crate::AnimProp::Opacity, motion.ease_out, motion.emphasized),
-                };
+            (StackTransition::Slide { .. }, PageSwipe::Back { .. }) => PageMotion::Rest,
+            (StackTransition::Over | StackTransition::Sheet, PageSwipe::Rest) | (StackTransition::Slide { .. }, _) => {
+                let curve = self.transition.progress(motion);
                 let key = (self.stack, "pages");
                 let progress = if memory.changed { ctx.restart_value(key, 0.0, 1.0, Some(curve)) } else { ctx.transition_value(key, 1.0, Some(curve)) };
                 match (self.transition, memory.direction) {
                     _ if progress >= 1.0 => PageMotion::Rest,
-                    (StackTransition::Over, None | Some(std::cmp::Ordering::Equal)) | (_, None) => PageMotion::Rest,
-                    (StackTransition::Over, Some(std::cmp::Ordering::Greater)) => PageMotion::Cover(progress),
-                    (StackTransition::Over, Some(_)) => PageMotion::Uncover(progress),
+                    (StackTransition::Over | StackTransition::Sheet, None | Some(std::cmp::Ordering::Equal)) | (_, None) => PageMotion::Rest,
+                    (StackTransition::Over | StackTransition::Sheet, Some(std::cmp::Ordering::Greater)) => PageMotion::Cover(progress),
+                    (StackTransition::Over | StackTransition::Sheet, Some(_)) => PageMotion::Uncover(progress),
                     (StackTransition::Slide { .. }, Some(std::cmp::Ordering::Equal)) => PageMotion::Slide(self.page.key.cmp(&memory.previous), progress),
                     (StackTransition::Slide { .. }, Some(direction)) => PageMotion::Slide(direction, progress),
                 }
             }
-            (StackTransition::Over, swipe) => {
+            (StackTransition::Over | StackTransition::Sheet, swipe) => {
                 let target = match swipe { PageSwipe::Rest | PageSwipe::Home => 0.0, PageSwipe::Held(offset) => offset, PageSwipe::Back { .. } => extent };
                 let offset = ctx.settle_value((self.stack, "swipe"), target, matches!(swipe, PageSwipe::Held(_)), motion.navigation);
                 let covered = 1.0 - offset / extent;
@@ -953,6 +963,24 @@ mod tests {
         let popped: Vec<_> = (0..40).map(|step| frame(&over, StackTransition::Over, 1, std::cmp::Ordering::Less, 2000 * MS + step * 10 * MS)).collect();
         let leaving: Vec<f32> = popped.iter().map_while(|(_, _, leaving)| leaving.map(|offset| offset[0])).collect();
         assert!(leaving.len() > 5 && leaving[0] == 0.0 && leaving.windows(2).all(|pair| pair[1] > pair[0]), "a popped page slides off over the live parent: {leaving:?}");
+        let sheet = RefCell::new(ControlTransitions::<u8>::new());
+        let sheet_curve = StackTransition::Sheet.progress(&motion);
+        assert_eq!((sheet_curve.duration, sheet_curve.curve), (std::time::Duration::from_millis(250), motion.ease_out));
+        frame(&sheet, StackTransition::Sheet, 1, std::cmp::Ordering::Equal, 0);
+        let opened: Vec<_> = (0..30).map(|step| frame(&sheet, StackTransition::Sheet, 2, std::cmp::Ordering::Greater, 1000 * MS + step * 10 * MS)).collect();
+        for (step, (layer, below, _)) in opened.iter().enumerate().take(24) {
+            let progress = sheet_curve.progress(step as u64 * 10 * MS).unwrap_or(1.0);
+            let (layer, below) = (layer.expect("the sheet moves"), below.expect("over the remembered page"));
+            assert!((layer[1] - 300.0 * (1.0 - progress)).abs() < 0.5 && layer[0] == 0.0 && below == [0.0; 2],
+                "a sheet rises from the bottom edge over a still page on 250 ms ease-out cubic at {step}: {layer:?} {below:?}");
+        }
+        assert!(opened.last().is_some_and(|(layer, below, _)| layer.is_none() && below.is_none()), "and settles after 250 ms");
+        let closed: Vec<_> = (0..30).map(|step| frame(&sheet, StackTransition::Sheet, 1, std::cmp::Ordering::Less, 2000 * MS + step * 10 * MS)).collect();
+        for (step, (_, _, leaving)) in closed.iter().enumerate().take(24) {
+            let progress = sheet_curve.progress(step as u64 * 10 * MS).unwrap_or(1.0);
+            let leaving = leaving.expect("the sheet leaves over the live page");
+            assert!((leaving[1] - 300.0 * progress).abs() < 0.5 && leaving[0] == 0.0, "a closing sheet sinks the same way at {step}: {leaving:?}");
+        }
         let slide = RefCell::new(ControlTransitions::<u8>::new());
         frame(&slide, StackTransition::Slide { vertical: true }, 1, std::cmp::Ordering::Equal, 0);
         let up: Vec<_> = (0..25).map(|step| frame(&slide, StackTransition::Slide { vertical: true }, 2, std::cmp::Ordering::Greater, 1000 * MS + step * 10 * MS)).collect();

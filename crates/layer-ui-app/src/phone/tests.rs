@@ -958,3 +958,67 @@ fn the_phone_preferences_page_list_shows_no_selected_page_as_gtks_sidebar_page_m
     let pages: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.role() == accesskit::Role::Tab).map(|(_, node)| (node.label().unwrap_or_default().to_owned(), node.is_selected())).collect();
     assert!(pages.len() >= 5 && pages.iter().all(|(_, selected)| *selected != Some(true)), "preferences.rs:521 sets SidebarMode::Page in one pane: {pages:?}");
 }
+
+#[test]
+fn phone_menu_pages_slide_beside_each_other_on_the_stack_curve_except_after_a_swipe_that_already_carried_the_page() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    use crate::property_nodes::PropertyTarget;
+    const MS: u64 = 1_000_000;
+    let mut phone = Phone::note10();
+    let opened = phone.tap(center(phone.layout().capy));
+    phone.apply(opened);
+    let view = phone.snap.phone_menu.clone().expect("Capy opens its menu");
+    let target = view.pages.iter().find(|page| page.parent.is_none()).unwrap().sections.iter().flatten()
+        .find_map(|row| row.target.clone()).expect("the main page opens a submenu");
+    let layer = PropertyTarget::PageLayer(ctk::hash_key((ctk::hash_key("phone-menu-pages"), "layer")));
+    let slide = ctk::StackTransition::Slide { vertical: false }.progress(&layer_ui_kit::CAPY_METRICS.motion);
+    assert_eq!((slide.duration.as_millis(), slide.curve), (200, layer_ui_kit::CAPY_METRICS.motion.ease_out));
+    let offset = |phone: &mut Phone, at: u64| {
+        let built = phone.host.build_scene(phone.viewport, phone.scale, Some(false), at);
+        built.scene.transforms.world_offset(phone.host.surface_transform(layer.clone()))[0]
+    };
+    let navigate = |phone: &mut Phone, action: PhoneAction| {
+        phone.session.dispatch(UiAction::Phone { action }).unwrap();
+        phone.publish();
+        phone.now + MS
+    };
+    let sampled = |phone: &mut Phone, start: u64, sign: f32| {
+        let extent = sign * offset(phone, start).abs();
+        assert!(extent.abs() > 100.0, "the new page starts a full page away: {extent}");
+        for ms in [20, 60, 100, 140, 180] {
+            let expected = extent * (1.0 - slide.progress(ms * MS).unwrap());
+            let actual = offset(phone, start + ms * MS);
+            assert!((actual - expected).abs() < extent.abs() * 0.03, "the page is {actual} at {ms} ms, not {expected}");
+        }
+        assert!(offset(phone, start + 300 * MS).abs() < 0.5, "and rests after 200 ms");
+    };
+    let start = navigate(&mut phone, PhoneAction::MenuSelect { route: target.clone() });
+    assert!(offset(&mut phone, start) > 0.0, "a deeper page enters from the end");
+    sampled(&mut phone, start, 1.0);
+    let start = navigate(&mut phone, PhoneAction::MenuBack { route: target.clone() });
+    assert!(offset(&mut phone, start) < 0.0, "going back enters from the start");
+    sampled(&mut phone, start, -1.0);
+    let start = navigate(&mut phone, PhoneAction::MenuSelect { route: target.clone() });
+    phone.now = start + 300 * MS;
+    phone.settle();
+    let back = menu_rect(&phone, M::Back).expect("a subpage has a Back row");
+    let page = menu_rect(&phone, M::Page).expect("the submenu page is presented");
+    let first = [back.x + 8., back.y + back.height * 2.5];
+    let mut swiped: Vec<UiAction> = Vec::new();
+    phone.now += MS;
+    let out = phone.host.touch_event(2, ContactPhase::Down, first, phone.viewport, phone.now);
+    swiped.extend(phone.deliver(out));
+    for step in 1..=6 {
+        phone.now += 16 * MS;
+        let out = phone.host.touch_event(2, ContactPhase::Move, [first[0] + page.width * 0.08 * step as f32, first[1]], phone.viewport, phone.now);
+        swiped.extend(phone.deliver(out));
+    }
+    phone.now += 16 * MS;
+    let out = phone.host.touch_event(2, ContactPhase::Up, [first[0] + page.width * 0.48, first[1]], phone.viewport, phone.now);
+    swiped.extend(phone.deliver(out));
+    assert_eq!(swiped, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "a swipe goes back a page");
+    for action in swiped { phone.session.dispatch(action).unwrap(); }
+    phone.publish();
+    let start = phone.now + MS;
+    assert!([0, 20, 60, 140].into_iter().all(|ms| offset(&mut phone, start + ms * MS).abs() < 0.5), "the parent page does not slide again after the finger carried it");
+}

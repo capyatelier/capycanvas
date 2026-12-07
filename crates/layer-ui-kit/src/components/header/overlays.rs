@@ -390,7 +390,7 @@ pub struct PageDialog<'a, I, K> {
     pub slider_key: fn(u64) -> K,
     pub scrollbars: &'a ctk::ScrollbarReveal,
     pub page: DialogPage,
-    pub swipe: Option<ctk::PageSwipe>,
+    pub stack: Option<(ctk::StackTransition, ctk::PageSwipe)>,
 }
 
 pub struct FloatingPanel<'a, I, K> {
@@ -739,7 +739,7 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
     if sheet && presentation == DialogPresentation::Floating { frame.align = ctk::DialogAlign::Bottom; }
     let layout = frame.layout(heights(frame.content_width()));
     let travel = (viewport[1] - layout.card.y).max(1.0);
-    let pull = page.swipe.filter(|_| sheet).and_then(|swipe| {
+    let pull = page.stack.map(|(_, swipe)| swipe).filter(|_| sheet).and_then(|swipe| {
         let target = match swipe { ctk::PageSwipe::Rest => return None, ctk::PageSwipe::Held(offset) => offset, ctk::PageSwipe::Home => 0.0, ctk::PageSwipe::Back { .. } => travel };
         let offset = out.settle_value(("sheet-pull", dialog.0), target, matches!(swipe, ctk::PageSwipe::Held(_)), theme.metrics.motion.bottom_sheet);
         Some((page.pool.id_for((page.slider_key)(hash_key(("sheet-pull", dialog.0)))), offset))
@@ -914,10 +914,11 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             ctx.with_clip(Rect::new(body.x, body.y, body.width, theme.metrics.spacing.sm), Radii::ZERO, |ctx| ctx.box_shadows(bar, Radii::ZERO, style.shape, &raised));
         }
     };
-    match page.swipe {
-        Some(swipe) => ctk::PageStack {
-            stack: hash_key(("page-dialog", dialog.0)), page: page.page, swipe, transition: ctk::StackTransition::Over,
-            look: ctk::StackLook { dim: style.scrim, radius: style.radius }, pool: page.pool, key: page.slider_key,
+    match page.stack {
+        Some((transition, swipe)) => ctk::PageStack {
+            stack: hash_key(("page-dialog", dialog.0)), page: page.page, swipe, transition,
+            look: ctk::StackLook { dim: if transition == ctk::StackTransition::Over { style.scrim } else { ctk_scene::Color::TRANSPARENT }, radius: style.radius },
+            pool: page.pool, key: page.slider_key,
         }.paint(ctx, &style.motion, pane, |ctx, _| paint_pane(ctx, true)),
         None => paint_pane(ctx, false),
     }

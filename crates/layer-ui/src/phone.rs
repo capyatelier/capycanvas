@@ -838,6 +838,7 @@ impl PhoneMenuNavigation {
     pub fn parent(&self) -> Option<PhoneMenuRoute> { (!self.stack.is_empty()).then(|| self.stack.iter().rev().nth(1).cloned().unwrap_or_default()) }
     pub(crate) fn clear(&mut self) { self.stack.clear(); }
     pub fn is_root(&self) -> bool { self.stack.is_empty() }
+    pub fn depth(&self) -> usize { self.stack.len() }
     fn pages(menu: &crate::ContextMenu) -> Vec<PhoneMenuPage> {
         fn visit(menu: crate::ContextMenu, route: PhoneMenuRoute, parent: Option<PhoneMenuRoute>, out: &mut Vec<PhoneMenuPage>) {
             out.push(PhoneMenuPage { route: route.clone(), parent, menu: menu.clone() });

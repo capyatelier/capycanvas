@@ -294,10 +294,16 @@ fn activate(ctx: &mut CapyEventCtx<'_>, part: PhonePart, hit: LocalHit, rect: Re
 pub(crate) struct PhoneMenuComponent {
     contact: PhoneMenuContact,
     nav: ctk::InlineMenuNav<PhoneMenuPart>,
+    page: (u64, usize),
+    direction: std::cmp::Ordering,
+    swiped: bool,
+    carried: bool,
 }
 
 impl Default for PhoneMenuComponent {
-    fn default() -> Self { Self { contact: PhoneMenuContact::default(), nav: ctk::InlineMenuNav::new(OverlayScroll::PhoneMenu.key()) } }
+    fn default() -> Self {
+        Self { contact: PhoneMenuContact::default(), nav: ctk::InlineMenuNav::new(OverlayScroll::PhoneMenu.key()), page: (0, 0), direction: std::cmp::Ordering::Equal, swiped: false, carried: false }
+    }
 }
 
 fn menu_open(snap: &UiSnapshot) -> bool { snap.layout.phone.menu && snap.phone_menu.is_some() }
@@ -329,11 +335,18 @@ impl PhoneMenuComponent {
         let surface = ctx.state().allocator.id_for(PropertyTarget::Surface(PHONE_MENU_NODE_ID));
         let navigation = &snap.layout.phone.menu_navigation;
         let (route, parent) = (navigation.current(), navigation.parent());
-        self.nav.show_page(ctk::hash_key(route.name()));
+        let page = (ctk::hash_key(route.name()), navigation.depth());
+        self.nav.show_page(page.0);
+        if page != self.page {
+            (self.direction, self.carried, self.swiped) = (page.1.cmp(&self.page.1), self.swiped, false);
+            self.page = page;
+        }
         let width = frame.geometry.list.width.max(1.);
         let reveal = out.settle_value(("phone-menu-reveal", route.name()), self.nav.reveal() * width, self.nav.tracking(), f.theme.metrics.motion.navigation) / width;
         let content = PhoneMenuContent {
             view, frame: &frame, route: &route, parent: parent.as_ref(), reveal, close_width: view.close_width,
+            page: ctk::DialogPage { key: page.0, direction: self.direction, transform: ctk_scene::TransformId::ROOT },
+            page_swipe: if self.carried { ctk::PageSwipe::Back { left: true } } else { ctk::PageSwipe::Rest }, page_key: PropertyTarget::PageLayer,
             viewport: f.viewport, capy_hit: bounds_to_rect(layout.capy_target), scroll: self.nav.scroll(), scrollbars: f.scrollbars, pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::PhoneMenu.key()),
         };
         let (mode, backdrop) = ctx.state().glass.surface_state(GlassSurfaceId::Header, false);
@@ -377,8 +390,10 @@ impl PhoneMenuComponent {
                 let settle = self.contact.release_swipe(&route, time, width, false);
                 let update = Update::consumed().with_release().with_rebuild();
                 let part = match release {
-                    ctk::InlineMenuRelease::Revealed => return settle.action
-                        .map_or(update, |action| Update::intent(AppIntent::from(UiAction::Phone { action })).with_release().with_rebuild()),
+                    ctk::InlineMenuRelease::Revealed => {
+                        self.swiped = settle.action.is_some();
+                        return settle.action.map_or(update, |action| Update::intent(AppIntent::from(UiAction::Phone { action })).with_release().with_rebuild());
+                    }
                     ctk::InlineMenuRelease::Released(part) => part,
                 };
                 let accepted = part.hit().is_some_and(|hit| self.contact.release(&route, &hit, interaction.is_hovered()));
