@@ -62,6 +62,7 @@ fn control_state() -> super::Have { let t = CAPY_METRICS.motion.control_state();
 fn tint() -> super::Have { let t = CAPY_METRICS.motion.tint(); have(tween(t.curve, t.duration), T::Color) }
 fn tab_state() -> super::Have { let t = CAPY_METRICS.motion.tab_state(); have(tween(t.curve, t.duration), T::Color) }
 fn swatch_reveal() -> super::Have { let t = CAPY_METRICS.motion.reveal(); have(tween(t.curve, t.duration), T::Size) }
+fn expander_arrow() -> super::Have { let t = CAPY_METRICS.motion.rotation(); have(tween(t.curve, t.duration), T::Position) }
 fn toggle() -> super::Have { let t = CAPY_METRICS.motion.toggle(); have(tween(t.curve, t.duration), T::Position) }
 fn dock() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::Size) }
 fn navigation_settle(travel: T) -> super::Have { have(spring(CAPY_METRICS.motion.navigation), travel) }
@@ -177,7 +178,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "toggle.group", gtk: "_toggle-group.scss:5,142 ($toggle_transition colour, background and shadow 200 ms ease-out-quad; separator opacity 200 ms)", trigger: "choose a segment",
             want: BUTTON, ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
         Row { id: "expander.arrow", gtk: "_lists.scss:386-392 (AdwExpanderRow arrow rotates over 200 ms ease-out-quad)", trigger: "open or close an expander row",
-            want: want(timed(200.0, EASE_OUT_QUAD), T::Position), ctk: C::Missing("the expander arrow flips without motion") },
+            want: want(timed(200.0, EASE_OUT_QUAD), T::Position), ctk: C::Ctk("layer-ui-kit form.rs FormControl::Expander, MotionTokens::rotation", expander_arrow) },
         Row { id: "switch.slider", gtk: "gtkswitch.c:186,202,209 (100 ms ease-out cubic)", trigger: "toggle a switch", want: want(timed(100.0, EASE_OUT_CUBIC), T::Position),
             ctk: C::Ctk("ctk MotionTokens::toggle", toggle) },
         Row { id: "app.tile_state", gtk: "style.css:184 (dock tabs, tiles, toolbar buttons: opacity and outline on libadwaita's 200 ms ease-out-quad)", trigger: "hover or select a tile or tab",

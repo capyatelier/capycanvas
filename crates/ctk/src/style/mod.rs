@@ -189,6 +189,8 @@ impl MotionTokens {
 
     pub const fn control_state(self) -> Transition { Transition::new(AnimProp::Opacity, self.ease_out_quad, self.emphasized) }
 
+    pub const fn rotation(self) -> Transition { Transition::new(AnimProp::Scale, self.ease_out_quad, self.emphasized) }
+
     pub const fn tint(self) -> Transition { Transition::new(AnimProp::Opacity, self.css_ease_out, self.emphasized) }
 
     pub const fn tab_state(self) -> Transition { Transition::new(AnimProp::Opacity, self.css_ease_in_out, self.standard) }

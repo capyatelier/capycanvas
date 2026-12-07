@@ -1238,9 +1238,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
                 if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).shape(ShapeKind::Circle).fill(tint).finish(); }
                 let size = control.width;
+                let turn = ctx.transition_control_value("arrow", f32::from(u8::from(*open)), Some(theme.metrics.motion.rotation()));
                 ctx.declare(Rect::new(control.x, area.y + ((area.height - size) * 0.5).round(), size, size))
                     .icon_id(ctk_scene::IconId::intern("layer-chevron-down-symbolic"), text_ink, Some(size))
-                    .atlas_rotation(if *open { 180. } else { 0. }).finish();
+                    .atlas_rotation(180. * turn).finish();
             }
             FormControl::Button { label, icon, destructive, tip } => {
                 let state = bind_tipped_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, tip,

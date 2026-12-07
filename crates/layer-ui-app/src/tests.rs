@@ -14204,6 +14204,22 @@ fn ex6_conversion_is_a_collapsed_expander_row_that_reveals_the_intent() {
     assert!(shown(&host, D::ExportConversion) && !shown(&host, D::ExportIntent), "Conversion starts collapsed with Intent inside");
     click_dialog(&mut host, &mut session, dialog_node(D::ExportConversion, T::Activate), &mut snap, 1_000_000_000);
     assert!(session.export_dialog().unwrap().view.conversion_open);
+    let arrow = |host: &mut WorkspaceHost, t: u64| {
+        let chevron = ctk_scene::IconId::intern("layer-chevron-down-symbolic");
+        let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+        let turns = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::Icon { icon, rotation, .. } if *icon == chevron => { let [cos, sin] = rotation.shader_basis(); Some(sin.atan2(cos + 1.0).to_degrees().abs()) }
+            _ => None,
+        });
+        turns.into_iter().fold(0.0, f32::max)
+    };
+    let rotation = layer_ui_kit::CAPY_METRICS.motion.rotation();
+    assert_eq!((rotation.duration.as_millis(), rotation.curve), (200, layer_ui_kit::CAPY_METRICS.motion.ease_out_quad));
+    for ms in [0u64, 40, 100, 160, 200, 400] {
+        let expected = 180.0 * rotation.progress(ms * 1_000_000).unwrap_or(1.0);
+        let turned = arrow(&mut host, 1_000_000_000 + ms * 1_000_000);
+        assert!((turned - expected).abs() < 1.0, "the arrow is turned {turned} degrees at {ms} ms, not {expected}");
+    }
     bottom(&mut host, 2_000_000_000);
     assert!(shown(&host, D::ExportIntent), "expanding Conversion shows the intent row");
 }
