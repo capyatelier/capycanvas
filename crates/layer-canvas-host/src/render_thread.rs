@@ -811,8 +811,8 @@ impl CanvasTransition {
         if extent == self.extent || self.invalidated.swap(true, Ordering::AcqRel) { return; }
         let transition = self.clone();
         ctk_loop::run_detached("capy-transition-drop", move || {
-            let native = transition.state.lock().unwrap().value.take();
-            drop(native);
+            let held = transition.state.lock().unwrap().value.as_mut().and_then(|native| native.held.take());
+            drop(held);
         });
     }
     fn listen(&self, commands: ChannelSender<Command>) {
@@ -825,7 +825,9 @@ impl CanvasTransition {
         state.ready.then(|| self.take_value(&mut state))
     }
     fn take_value(&self, state: &mut TransitionState) -> Option<NativeTransition> {
-        if self.invalidated.load(Ordering::Acquire) { None } else { state.value.take() }
+        let mut native = state.value.take()?;
+        if self.invalidated.load(Ordering::Acquire) { native.held = None; }
+        Some(native)
     }
 }
 impl TransitionReply {
@@ -834,9 +836,9 @@ impl TransitionReply {
         let mut state = self.0.state.lock().unwrap();
         if state.ready { return; }
         if let Some(native) = &mut value && let Some(parent) = self.1.take() { native.parents.push(parent); }
-        if value.as_ref().is_some_and(|native| self.0.invalidated.load(Ordering::Acquire) || native.extent != self.0.extent) {
-            let native = value.take().unwrap();
-            drop_transition_off_thread(native);
+        if let Some(native) = value.as_mut().filter(|native| self.0.invalidated.load(Ordering::Acquire) || native.extent != self.0.extent)
+            && let Some(held) = native.held.take() {
+            ctk_loop::run_detached("capy-transition-drop", move || drop(held));
         }
         state.ready = true;
         if let Some(forward) = state.forward.take() { drop(state); forward.finish(value); return; }
@@ -1318,10 +1320,9 @@ impl RenderWorker {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                let mut worker = Worker::new(WorkerHost { platform, parent }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization)?;
+                let mut worker = Worker::new(WorkerHost { platform, parent, transition }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization)?;
                 worker.probe_info = worker_probe_info;
                 worker.latency_trace = worker_latency_trace;
-                worker.transition = transition;
                 let signal = preparation.clone();
                 let wake=layer_host::PreparationWake::new(Arc::new(move ||signal.notify()));
                 wake.install(&mut worker.renderer);
@@ -2340,6 +2341,7 @@ impl LaunchFrame {
 struct WorkerHost {
     platform: CanvasPlatform,
     parent: Box<dyn CanvasParent>,
+    transition: Option<CanvasTransition>,
 }
 
 struct Worker {
@@ -3122,7 +3124,7 @@ impl Worker {
         Ok(())
     }
     fn new(
-        WorkerHost { platform, parent }: WorkerHost,
+        WorkerHost { platform, parent, transition }: WorkerHost,
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
@@ -3130,7 +3132,14 @@ impl Worker {
         color: layer_core::color::DocumentColor,
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
-        let mut child = parent.create_surface(clock.clone())?;
+        let (mut child, inherited, held, transition) = match transition.as_ref().map(CanvasTransition::take) {
+            Some(Some(Some(NativeTransition { surface, mut child, held, .. }))) => {
+                child.set_clock(clock.clone());
+                (child, Some(surface), held, None)
+            }
+            Some(None) => (parent.create_surface(clock.clone())?, None, None, transition),
+            Some(Some(None)) | None => (parent.create_surface(clock.clone())?, None, None, None),
+        };
         let compositor_gpu = child.compositor_gpu()?;
         let launcher_chose_gpu = layer_host::gpu::launcher_chose_gpu(|name| std::env::var_os(name));
         let instance = platform.create_instance();
@@ -3168,7 +3177,10 @@ impl Worker {
                     false,
                 )
             } else {
-                let surface = unsafe { instance.create_surface_unsafe(child.target()) }.map_err(error)?;
+                let surface = match inherited {
+                    Some(WorkerSurface::Surface(surface)) => surface,
+                    _ => unsafe { instance.create_surface_unsafe(child.target()) }.map_err(error)?,
+                };
                 let preferred = |adapter: &wgpu::Adapter| layer_host::gpu::prefers_compositor_adapter(
                     &adapter.get_info(), compositor_gpu.as_deref(), launcher_chose_gpu);
                 let gpu = pollster::block_on(layer_host::gpu::process_gpu(&instance, &surface, localization,
@@ -3220,11 +3232,12 @@ impl Worker {
         let mut renderer = *gpu.factory.rasterizer(color).map_err(error)?;
         renderer.drive_shader_compilation();
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
-        let presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
+        let mut presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
+        presenter.adopt_held(held);
         clock.set_present_timing(PresentTiming::for_surface(config.present_mode, platform.ink));
         Ok(Self {
             clock,
-            transition: None,
+            transition,
             watch: gpu.watch,
             device_failure: None,
             preparation:None,preparation_wake:None,
@@ -4030,7 +4043,7 @@ pub mod test_worker {
             color: layer_core::color::DocumentColor,
             localization: &layer_ui::Localizer,
         ) -> Result<Self, String> {
-            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent) }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization)?))
+            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent), transition: None }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization)?))
         }
         pub fn set_display_headroom(&mut self, headroom: f32) { self.0.display_headroom = headroom; }
         pub fn update_hdr_view(&mut self) -> Result<(), String> { self.0.update_hdr_view() }

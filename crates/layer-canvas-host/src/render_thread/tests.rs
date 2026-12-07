@@ -1965,6 +1965,99 @@ fn async_region_reply_demands_frame_work_until_consumed() {
     assert_eq!(worker.next_frame(), FrameDemand::Wait);
 }
 
+struct QuietSurface {
+    presented: mpsc::Sender<()>,
+    pause_before_sleep: Arc<AtomicUsize>,
+    present_ms: Arc<AtomicU64>,
+    initial_applied: bool,
+    native_initial_callback: bool,
+}
+impl CanvasSurface for QuietSurface {
+    fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
+        Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+    }
+    fn on_offscreen_present(&mut self, _: [u32; 2]) {
+        std::thread::sleep(Duration::from_millis(self.present_ms.load(Ordering::Acquire)));
+        if std::mem::take(&mut self.native_initial_callback) {
+            self.initial_applied = true;
+        }
+        let _ = self.presented.send(());
+    }
+    fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
+    fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
+    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { Ok(None) }
+    fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
+    fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Ok(crate::display_color::ViewColor::Srgb) }
+    fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
+    fn take_initial_commit(&mut self) -> bool { std::mem::take(&mut self.initial_applied) }
+    fn synchronize(&mut self, _: bool) -> Result<(), String> { Ok(()) }
+    fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { (0, Default::default()) }
+    fn feedback_pending(&self) -> bool {
+        let remaining = self.pause_before_sleep.load(Ordering::Acquire);
+        if remaining > 0 && self.pause_before_sleep.compare_exchange(remaining, remaining - 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+    fn watching_display(&self) -> bool { false }
+    fn observe_draw_work(&self, _: u64) {}
+    fn set_clock(&mut self, _: Arc<FrameClock>) {}
+    fn has_viewport(&self) -> bool { true }
+    fn geometry(&mut self, _: Geometry) -> bool { false }
+    fn initial_commit(&self) {}
+    fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
+    fn feedback(&mut self, _: u64, _: FrameFeedback) {}
+    fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
+}
+struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>, Arc<AtomicU64>, bool, Arc<AtomicUsize>);
+impl CanvasParent for QuietParent {
+    fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+        self.4.fetch_add(1, Ordering::AcqRel);
+        Ok(Box::new(QuietSurface {
+            presented: self.0.clone(),
+            pause_before_sleep: self.1.clone(),
+            present_ms: self.2.clone(),
+            initial_applied: false,
+            native_initial_callback: self.3,
+        }))
+    }
+}
+
+#[test]
+fn inp_r6_a_switch_hands_the_parked_canvas_surface_to_the_incoming_worker() {
+    struct LocalWake(mpsc::Sender<Box<dyn FnOnce() + Send>>, mpsc::Sender<()>);
+    impl WakeHost for LocalWake {
+        fn wake_canvas(&self) { let _ = self.1.send(()); }
+        fn chrome_ready(&self, _: u64) { let _ = self.1.send(()); }
+        fn brush_stamp(&self, _: u64) {}
+        fn request_parent_commit(&self) {}
+        fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { let _ = self.0.send(work); }
+    }
+    let wait = Duration::from_secs(30);
+    let (presented, _) = mpsc::channel();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let parent: Arc<dyn CanvasParent> = Arc::new(QuietParent(presented, Arc::default(), Arc::default(), false, opened.clone()));
+    let (local, local_work) = mpsc::channel();
+    let (woke, woken) = mpsc::channel();
+    let wake: Arc<dyn WakeHost> = Arc::new(LocalWake(local, woke));
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let start = |transition| {
+        let platform = CanvasPlatform::test();
+        let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
+            platform, parent.clone(), None, wake.clone(), Default::default(), localization.clone(), transition).unwrap();
+        while !worker.ready().unwrap() { woken.recv_timeout(wait).unwrap(); }
+        worker
+    };
+    let mut parked = start(None);
+    let transition = CanvasTransition::new([1, 1]);
+    let retired = Rc::new(Cell::new(false));
+    parked.stop_for_switch(transition.clone()).on_complete({ let retired = retired.clone(); move || retired.set(true) });
+    while !retired.get() { local_work.recv_timeout(wait).unwrap()(); }
+    let mut incoming = start(Some(transition));
+    assert_eq!(opened.load(Ordering::Acquire), 1, "the incoming worker reuses the parked canvas surface instead of opening a second one on its window");
+    drop(incoming.stop());
+}
+
 struct QuietWorker {
     worker: RenderWorker,
     document: layer_core::Document,
@@ -1993,62 +2086,6 @@ impl QuietWorker {
 
     fn start_with_first_present(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform,
         epoch: u64, on_first_present: impl FnOnce(&mut Self)) -> Self {
-        struct QuietSurface {
-            presented: mpsc::Sender<()>,
-            pause_before_sleep: Arc<AtomicUsize>,
-            present_ms: Arc<AtomicU64>,
-            initial_applied: bool,
-            native_initial_callback: bool,
-        }
-        impl CanvasSurface for QuietSurface {
-            fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
-                Some(wgpu::TextureFormat::Rgba8UnormSrgb)
-            }
-            fn on_offscreen_present(&mut self, _: [u32; 2]) {
-                std::thread::sleep(Duration::from_millis(self.present_ms.load(Ordering::Acquire)));
-                if std::mem::take(&mut self.native_initial_callback) {
-                    self.initial_applied = true;
-                }
-                let _ = self.presented.send(());
-            }
-            fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
-            fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
-            fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { Ok(None) }
-            fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
-            fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Ok(crate::display_color::ViewColor::Srgb) }
-            fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
-            fn take_initial_commit(&mut self) -> bool { std::mem::take(&mut self.initial_applied) }
-            fn synchronize(&mut self, _: bool) -> Result<(), String> { Ok(()) }
-            fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { (0, Default::default()) }
-            fn feedback_pending(&self) -> bool {
-                let remaining = self.pause_before_sleep.load(Ordering::Acquire);
-                if remaining > 0 && self.pause_before_sleep.compare_exchange(remaining, remaining - 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                false
-            }
-            fn watching_display(&self) -> bool { false }
-            fn observe_draw_work(&self, _: u64) {}
-            fn set_clock(&mut self, _: Arc<FrameClock>) {}
-            fn has_viewport(&self) -> bool { true }
-            fn geometry(&mut self, _: Geometry) -> bool { false }
-            fn initial_commit(&self) {}
-            fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
-            fn feedback(&mut self, _: u64, _: FrameFeedback) {}
-            fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
-        }
-        struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>, Arc<AtomicU64>, bool);
-        impl CanvasParent for QuietParent {
-            fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
-                Ok(Box::new(QuietSurface {
-                    presented: self.0.clone(),
-                    pause_before_sleep: self.1.clone(),
-                    present_ms: self.2.clone(),
-                    initial_applied: false,
-                    native_initial_callback: self.3,
-                }))
-            }
-        }
         struct SignalWake(mpsc::Sender<()>, Arc<std::sync::Mutex<Vec<isize>>>);
         impl WakeHost for SignalWake {
             fn wake_canvas(&self) { let _ = self.0.send(()); }
@@ -2087,7 +2124,7 @@ impl QuietWorker {
             &ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)),
             ctk_loop::LoopStage(0),
             platform,
-            QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0),
+            QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0, Arc::default()),
             None,
             Arc::new(SignalWake(woke_tx, canvas_frames.clone())),
             color,
