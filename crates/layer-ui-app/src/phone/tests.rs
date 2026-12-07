@@ -781,3 +781,39 @@ fn inp_r6_the_phone_colour_drawer_sizes_its_wheel_by_the_shared_colour_fit() {
         assert!((wheel.width - ring).abs() < 1.5, "{viewport:?} at {scale}x: ring {} dp in a {} dp stage, the shared fit gives {ring} dp", wheel.width, rect.width);
     }
 }
+
+#[test]
+fn inp_r6_phone_pages_without_a_primary_end_with_a_filled_done_and_no_start_close() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{CommandId, DialogHeaderAction as H, DocumentRequest, HostRequestKind};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let header = |phone: &mut Phone| {
+        phone.now += 1_000_000_000;
+        phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+        let tree = phone.host.build_accessibility_tree();
+        let find = |node| tree.nodes.iter().find(|(id, _)| *id == node).map(|(_, n)| (n.label().unwrap_or_default().to_owned(), n.bounds().unwrap().x0 as f32));
+        (find(crate::tests::dialog_node(D::Header(H::Close), T::Activate)), find(crate::tests::dialog_node(D::PropertiesAppearance, T::Activate)))
+    };
+    let done = phone_done_label();
+    let mut phone = Phone::note10();
+    phone.host.set_accessibility_active(true);
+    phone.apply([UiAction::Invoke { command: CommandId::Settings }]);
+    let (close, _) = header(&mut phone);
+    let (label, x) = close.expect("Preferences has a header Done");
+    assert_eq!(label, done, "Preferences ends with Done, not a close icon");
+    assert!(x > phone.viewport[0] * 0.5, "Done sits at the end: {x}");
+    let mut phone = Phone::note10();
+    phone.host.set_accessibility_active(true);
+    phone.apply([UiAction::Invoke { command: CommandId::DocumentProperties }]);
+    let id = phone.session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Properties })).unwrap().id;
+    let info = layer_ui::DocumentInfo::capture(&phone.session.document_snapshot().unwrap()).inspect().unwrap();
+    phone.session.show_document_properties(id, info).unwrap();
+    phone.apply(Vec::new());
+    let (close, proof) = header(&mut phone);
+    let (label, x) = close.expect("Document Properties has a header Done");
+    assert_eq!(label, done);
+    assert!(x > phone.viewport[0] * 0.5, "Document Properties puts Done at the end, not the start: {x}");
+    assert!(proof.is_some(), "Proof stays reachable in the page body");
+}
+
+fn phone_done_label() -> String { layer_ui::Localizer::shared(layer_ui::UiLanguage::English).text(layer_ui::MessageId::COMMON_DONE).to_string() }

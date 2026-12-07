@@ -11341,7 +11341,7 @@ fn mounted_g_pen_taper_segments_follow_all_four_modes_in_both_themes() {
     }
 }
 
-fn dialog_node(item: crate::dialogs::DialogItem, target: layer_ui_kit::components::form::FormTarget) -> accesskit::NodeId {
+pub(super) fn dialog_node(item: crate::dialogs::DialogItem, target: layer_ui_kit::components::form::FormTarget) -> accesskit::NodeId {
     crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item, target }).node().unwrap()
 }
 

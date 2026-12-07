@@ -635,7 +635,7 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn page(
-        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str), presentation: DialogPresentation,
+        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str, &'a str), presentation: DialogPresentation,
         pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
     ) -> Option<PageDialog<'a, DialogItem, PropertyTarget>> {
         let single_pane = presentation.single_pane();
@@ -711,16 +711,18 @@ impl<'a> OpenDialog<'a> {
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && export.view.page != ExportDialogPage::Root { header.end = Some(DialogHeaderAction::Close); }
+        let done = |action| single_pane && action == DialogHeaderAction::Close && intent.primary == Some(layer_ui::DialogPrimary::Close);
         let button = |action: DialogHeaderAction| {
             let item = FormPart { item: DialogItem::Header(action), target: FormTarget::Activate };
             let (label, enabled, class) = match self {
+                _ if done(action) => (labels.3, true, CapyButton::Accent),
                 Self::Workspace(view) => workspace::header_label(view, action, labels.0),
-                _ => self.header_label(action, labels),
+                _ => self.header_label(action, (labels.0, labels.1, labels.2)),
             };
             let kind = match action {
                 DialogHeaderAction::Back => PageButtonKind::Back,
-                DialogHeaderAction::Close => PageButtonKind::Close,
-                DialogHeaderAction::Cancel | DialogHeaderAction::Primary => PageButtonKind::Text,
+                DialogHeaderAction::Close if !done(action) => PageButtonKind::Close,
+                DialogHeaderAction::Close | DialogHeaderAction::Cancel | DialogHeaderAction::Primary => PageButtonKind::Text,
             };
             PageButton { item, label, icon: None, kind, class, enabled }
         };
@@ -729,11 +731,13 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(_) | Self::ColorEditor(..) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
+        let proof = |properties: &'a DocumentPropertiesPublished| PageButton {
+            item: FormPart { item: DialogItem::PropertiesAppearance, target: FormTarget::Activate }, label: &properties.view.proof,
+            icon: None, kind: PageButtonKind::Text, class: CapyButton::Standard, enabled: true,
+        };
         let (start, end) = match self {
-            Self::Properties(properties) => (Some(button(DialogHeaderAction::Close)), Some(PageButton {
-                item: FormPart { item: DialogItem::PropertiesAppearance, target: FormTarget::Activate }, label: &properties.view.proof,
-                icon: None, kind: PageButtonKind::Text, class: CapyButton::Standard, enabled: true,
-            })),
+            Self::Properties(_) if single_pane => (None, Some(button(DialogHeaderAction::Close))),
+            Self::Properties(properties) => (Some(button(DialogHeaderAction::Close)), Some(proof(properties))),
             Self::Preferences(view) if single_pane && !self.subpage(single_pane) => (Some(search_toggle(view)), header.end.map(button)),
             _ => (header.start.map(button), header.end.map(button)),
         };
@@ -741,6 +745,7 @@ impl<'a> OpenDialog<'a> {
             Self::Workspace(view) if workspace::footer(view) => (None, Some(button(DialogHeaderAction::Close)),
                 PageFooter { lead: workspace::footer_lead(view), buttons: [start, end].into_iter().flatten().collect() }),
             Self::NewDrawing(view) => (start, end, new_drawing_footer(view, fields)),
+            Self::Properties(properties) if single_pane => (start, end, PageFooter { lead: Form { blocks: Vec::new() }, buttons: vec![proof(properties)] }),
             Self::ColorEditor(view, _) => (start, end, color_editor_footer(view)),
             Self::ImportPrompt(ImportPromptView::Package { summary, .. }) => {
                 let response = |item, label| PageButton { item: FormPart { item, target: FormTarget::Activate }, label, icon: None, kind: PageButtonKind::Text,
@@ -772,7 +777,7 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn pages(
-        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str), presentation: DialogPresentation,
+        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str, &'a str), presentation: DialogPresentation,
         pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
     ) -> Vec<PageDialog<'a, DialogItem, PropertyTarget>> {
         let prompt = match self {
