@@ -97,7 +97,7 @@ LAY-30|layers|layer panel Reference layers button|tap|marks the layer as referen
 LAY-31|layers|layer panel Blend mode button|tap|opens the blend mode menu|layers.rs:464|document|id:layer-blend|M
 LAY-32|layers|layer swipe action button (Delete)|tap|runs the revealed swipe action|swipe_row.rs:81|workspace>fdrag:-120,0@id:layer-row-4|button:Delete|A:Delete
 LAY-33|layers|layer row swipe reveal|fdrag:-90,0|reveals the swipe actions|swipe_row.rs:93/108/122|workspace|id:layer-row-4|S
-LAY-34|layers|layer row bubble New layer button|tap|adds a layer from the bubble|workspace_bubbles.rs:750|-|-|-
+LAY-34|layers|layer row bubble New layer button|tap|adds a layer from the bubble|workspace_bubbles.rs:750|layerbubble|id:bubble-new-layer|A:action: New
 COL-01|colour|foreground colour swatch|tap|selects the foreground slot|tool_panels.rs:1501|workspace|label:Foreground color|A:Color
 COL-02|colour|background colour swatch|tap|selects the background slot|tool_panels.rs:1501|workspace|label:Background color|A:Color
 COL-03|colour|foreground colour swatch|dtap|opens the colour editor|tool_panels.rs:1514|workspace|label:Foreground color|O:id:page-dialog
@@ -221,8 +221,8 @@ WSM-21|workspaces|workspace row pin button|tap|pins the workspace|workspace_mana
 WSM-22|workspaces|workspace row name field|key:Escape|commits or cancels the rename|workspace_manager_row.rs:143/152|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
 WSM-23|workspaces|workspace recovery button|tap|opens the recovery copy|workspace_manager.rs:159|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
 WSM-24|workspaces|workspace retry button|tap|retries the workspace store|workspace_manager.rs:168|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
-BUB-01|bubbles|bubble New layer button|tap|adds a layer|workspace_bubbles.rs:750|-:needs a layer bubble; the claim table builds only a brush preset bubble|-|-
-BUB-02|bubbles|bubble layer properties disclosure|tap|opens the layer properties|workspace_bubbles.rs:767|-:needs a layer bubble; the claim table builds only a brush preset bubble|-|-
+BUB-01|bubbles|bubble New layer button|tap|adds a layer|workspace_bubbles.rs:750|layerbubble|id:bubble-new-layer|A:action: New
+BUB-02|bubbles|bubble layer properties disclosure|tap|opens the layer properties|workspace_bubbles.rs:767|layerbubble|id:bubble-layer-properties|A:Properties
 BUB-03|bubbles|bubble intensity scale|drag:20,0|sets the bubble intensity|workspace_bubbles.rs:865|-:needs a layer bubble; the claim table builds only a brush preset bubble|-|-
 BUB-04|bubbles|bubble palette step button|tap|steps the palette|workspace_bubbles.rs:985|-:needs a palette bubble; the claim table builds only a brush preset bubble|-|-
 BUB-05|bubbles|bubble palette choose button|tap|opens the palette menu|workspace_bubbles.rs:998|-:needs a palette bubble; the claim table builds only a brush preset bubble|-|-

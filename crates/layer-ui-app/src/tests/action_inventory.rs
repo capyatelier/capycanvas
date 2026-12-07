@@ -3,8 +3,8 @@ use super::*;
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
 const FAILING_ROWS: usize = 23;
-const UNREACHED_ROWS: usize = 1;
-const EXCLUDED_ROWS: usize = 69;
+const UNREACHED_ROWS: usize = 0;
+const EXCLUDED_ROWS: usize = 67;
 
 struct InventoryRow<'a> { id: &'a str, area: &'a str, element: &'a str, gesture: &'a str, sites: &'a str, scene: &'a str, locator: &'a str, expect: &'a str }
 
@@ -106,6 +106,23 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             let viewport = scene.viewport;
             let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: 1 } };
             for (phase, position) in [(ContactPhase::Down, [120.0, 200.0]), (ContactPhase::Move, [700.0, 360.0]), (ContactPhase::Up, [700.0, 360.0])] {
+                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
+            }
+            scene
+        }
+        "layerbubble" => {
+            let control = layer_ui::ToolbarControl::Panel { panel: Panel::Layers };
+            let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+            layout.insert_tools(Panel::Toolbar, None, &[control]).unwrap();
+            let grab = layout.panels.iter().find_map(|cfg| {
+                let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+                tiles.iter().find(|tile| tile.control == control).map(|tile| layer_ui::BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+            }).unwrap();
+            let mut scene = desktop(&[invoke(CommandId::AddLayer), invoke(CommandId::AddLayer)], None);
+            scene.session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+            let _ = scene.session.finish_workspace_startup();
+            let viewport = scene.viewport;
+            for (phase, position) in [(ContactPhase::Down, [120.0, 200.0]), (ContactPhase::Move, [720.0, 450.0]), (ContactPhase::Up, [720.0, 450.0])] {
                 scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
             }
             scene
