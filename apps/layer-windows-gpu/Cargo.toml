@@ -18,7 +18,6 @@ layer-ui = { path = "../../crates/layer-ui" }
 layer-canvas-host = { path = "../../crates/layer-canvas-host" }
 layer-ui-owner = { path = "../../crates/layer-ui-owner" }
 wgpu.workspace = true
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
