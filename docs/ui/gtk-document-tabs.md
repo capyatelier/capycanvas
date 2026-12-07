@@ -84,10 +84,7 @@ fallback; successful updates or canvas restart restore the live drawing view.
 
 The GTK frame owns the client-side outline on every Wayland desktop. Desktop
 names do not select a radius. Compositor effects can apply additional rounding;
-those effects remain compositor-owned. `native_window_corner_geometry` checks
-live frame changes, fractional radii, shadowless outlines and window states in
-both themes. `native_canvas_background_during_startup_and_tab_switch` checks the
-composed corners through startup, tab changes and renderer restart at 1x and 2x.
+those effects remain compositor-owned.
 
 Keep one Workspace/native window and its retained controls. Store the active
 GpuCanvas in its existing slot and inactive GpuCanvas sessions in a tab owner.
@@ -101,8 +98,7 @@ per tab and switches with its session. Ordinary checkpoints capture every tab,
 including parked sessions and their stopped renderer's final evaluation context.
 Async writers retain immutable captures from those owners. Activation requests a
 checkpoint without awaiting recovery writes, inactive spills or render-thread
-cleanup. `native_document_tabs_blocked_writer_keeps_canvas_live` checks incoming
-painting while the outgoing recovery writer is blocked.
+cleanup.
 
 Window settings, workspace layout/history/manager ownership, fullscreen, and
 native chrome remain window-owned. Copy that window state to the incoming

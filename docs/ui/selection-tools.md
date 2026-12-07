@@ -160,8 +160,7 @@ that does not fit is refused before allocation (`CanvasRenderer::region_fits`).
 
 ## Verification
 
-- M5 gestures: shared `fill_` tests, GTK `native_enclose_fill_pointer_workflow`
-  and Web `--enclose-fill` cover press, both sliders, drag-through and undo.
+- M5 gestures: shared `fill_` tests and Web `--enclose-fill` cover press, both sliders, drag-through and undo.
 - Enclosure tests: shared `enclose_fill_checks` covers source defaults, geometry,
   selection clipping, cancellation and history. GPU `layer_tests::enclose_fill`
   compares complete masks with independent geometry oracles, including partial
@@ -183,20 +182,6 @@ that does not fit is refused before allocation (`CanvasRenderer::region_fits`).
   colors, thumbnails and saved layers). `EditorLaunchTests/testSelectionMasks`
   runs the native journey on each target. Command-click a layer thumbnail to load
   it (Shift adds, Option subtracts); Control-click stays the context menu.
-- `native_selection_options_input` exercises mode controls on every tool,
-  feather-radius entry, selection combinations, and single-step undo/redo.
-- `native_selection_tools_input` exercises GTK mouse/touch tool selection,
-  retained two-panel drawers, numeric inputs, canvas gestures, polygon keyboard
-  editing, GPU masks, undo/redo, Photo selection slots, and light/dark captures.
-- `native_selection_pen_input` exercises published drawer choices and selection
-  tools through native Wayland tablet events. These are injected pen events,
-  not physical-device testing. It is separate from numeric-entry testing because
-  the test tablet proxy fails its display connection when GTK opens that editor.
-
-Run the native tests through `tools/performance/workspace-motion.sh gtk
---native-test=native_selection_tools_input`, and the pen test with
-`--native-test=native_selection_pen_input --tablet`. Review captures are in
-`artifacts/selection-gtk/`.
 
 Run `cargo test --locked -p layer-core -p layer-ui --lib` for shared behavior.
 Hardware checks live in `layer_tests::selection_options`,
@@ -330,8 +315,6 @@ Additional reproducible checks:
   physical pen sensor. Keep the tablet awake before starting the harness; it
   holds a screen wake lock during this suite and preserves recovery prompts
   using Keep for Later.
-- Run `native_quick_mask_input` through the native GTK harness above. It checks
-  coverage and tint pixels, saves/edits/loads a mask, and captures both themes.
 - `cargo test --locked -p layer-render-wgpu selection_resize_latency --lib --
   --ignored --nocapture --test-threads=1` measures a 2048² soft mask with no
   binary early-outs. On the workstation above, GPU completion plus capture took

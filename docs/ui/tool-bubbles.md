@@ -318,8 +318,7 @@ hidden. Starting or dismissing a peek publishes a layout change.
 ## Host contract
 
 Everything a port needs from shared Rust is on `UiSession` and in `bubbles.rs`;
-a host only presents it and captures native input. GTK
-(`apps/layer-linux/src/workspace_bubbles.rs`) is the reference.
+a host only presents it and captures native input.
 
 ### Shared API
 
@@ -343,7 +342,7 @@ a host only presents it and captures native input. GTK
   `palette_pill`, `RingArc::{point, fraction, icon_point, covers}` and the
   constants (`TOOL_BUBBLE`, `HISTORY_BUBBLE`, `HALO_BANDS`, `RING_ICON`,
   `RING_TRACK`, `RING_RIM`, `CHOOSER_ITEM`, `CHOOSER_TAG`, `BRUSH_PILL`,
-  `PALETTE_PILL`, `FADED_BUBBLE`, `SECOND_FINGER_REACH`, `STROKE_FADE`).
+  `PALETTE_PILL`, `FADED_BUBBLE`, `STROKE_FADE`).
   Every part uses the placement's center, including the always-visible Controls
   arcs when `halo` is absent. Native layout wrappers may exceed the viewport;
   constraining those wrappers must not recenter their contents. Hosts measure
@@ -385,17 +384,8 @@ A hold or second touch restores the color and
 intensity from before the contact. Shared Rust rejects stale contacts after a
 document, paint slot or mask changes.
 
-`native_hdr_color_bubble` checks all three sizes, optional bead groups, both
-themes, mouse and touch intensity edits, reset, keyboard input, cancellation,
-pinching and mask transitions. `native_hdr_color_bubble_motion` measures three
-warmed six-second drags and intensity gestures per input type. Run both on the
-private display; capture the first with `LAYER_NATIVE_CAPTURE_DIR`, and run the
-second with `LAYER_NATIVE_EVENT_MS=4` and `LAYER_TEST_ARTIFACTS`.
-`native_bubble_pickup_closes_drawers` checks drawer dismissal during pickup and
-continued mouse/touch dragging in both themes. Shared pickup tests cover every
-platform, including cancellation and tiles pulled from column drawers.
-`native_bubble_edge_dismissal` checks all four window edges, retained contact
-capture, cancellation and layout history in both themes, at wide and narrow widths.
+Shared pickup tests cover every platform, including cancellation and tiles
+pulled from column drawers.
 
 Web, Android and Windows forward ordered `Wheel` actions; captured color,
 restoration and context validation stay in Rust. Android uses its native hold
@@ -424,8 +414,8 @@ panels are absent from the dock.
 
 - **Targets:** a point belongs to a bubble only when `hit` returns a part;
   everything else goes to the canvas. While a contact or finger is down on a
-  bubble, the bubble also takes points within `reach() +
-  SECOND_FINGER_REACH` so a second finger can land.
+  bubble, the bubble also takes points within `reach()` plus 90 logical
+  pixels so a second finger can land.
 - **Press and hold:** track the first contact (mouse button, pen or finger) in
   a capture phase. A hold needs a hit, not a layer row or card control, and
   the platform's long-press delay, doubled on the wheel's ring and disc. Moving
@@ -529,47 +519,12 @@ panels are absent from the dock.
 
 ## Validation
 
-- Material spacing: `bash tools/performance/workspace-motion.sh gtk --native-test=native_watercolor_chooser_spacing`
-  checks Watercolor's pills at the center and a window corner, including clicking
-  the material face beside a pill, with mouse and touch in both themes.
-- Chooser picks: `bash tools/performance/workspace-motion.sh gtk --native-test=native_bubble_chooser_sliders`
-  selects group and medium bubbles with one click, picks their brushes, then
-  adjusts their newly shown sliders, toggles **Show Sliders** in the hold menu
-  and checks it after putting back and dragging out again, with mouse and touch
-  in both themes.
-- Layers backgrounds: GTK `native_layers_bubble_background` and
-  `native_layers_bubble_background_pen` (with `--tablet`) check
-  unused list space in Simple and Full, both themes, and matching header insets.
-- Pickup before release: GTK `native_bubble_pickup_before_release` and Web
-  `--bubble-pickup` check that native bubble surfaces appear while the source
+- Pickup before release: Web `--bubble-pickup` checks that native bubble surfaces appear while the source
   contact is still held, then follow that contact and retain one layout undo step.
 - Shared: `cargo test --locked -p layer-ui bubble`, which covers geometry,
   pushing, tear-off and put back, tap states, halos, the chooser and its slides,
   beads, the card, stroke fading, menus, history and workspace round trips
   without a window.
-- GTK: `LAYER_NATIVE_TEST_TIMEOUT_MS=420000 bash tools/performance/workspace-motion.sh gtk --native-test=native_tool_bubbles`,
-  with `LAYER_NATIVE_CAPTURE_DIR` for compositor screenshots. With mouse and
-  touch in both themes it takes a title-bar tool, walks the taps, adjusts a halo
-  arc, paints under it, chooses a medium and slides to a brush, pushes one
-  bubble with another, opens the hold menu, drags the color picker out and sets
-  Size and Strength on its arcs with the dab under the contact while the gaps
-  around them stay canvas, double-clicks Size back to its default, undoes and redoes from the bubble taken from Redo and
-  then Undo, takes the Layers card open, taps and holds inside it for the menu
-  and its heading, opens its properties, adds a layer from its footer, folds it
-  and closes it from the menu, picks on the wheel and
-  moves the ring by its rim while the space around the plate stays canvas,
-  holds it for its menu, uses the color beads and
-  palette pill, drags out of the wheel, pinches the ring with fingers starting
-  on the wheel, moves a dial with two fingers, checks Zen mode and puts
-  everything back.
-- Frames: `LAYER_NATIVE_CAPTURE_DIR=... bash tools/performance/workspace-motion.sh gtk --native-test=native_tool_bubble_frames`
-  records tearing out, pinching and putting back the ring in both themes and
-  fails on dark pixels outside the ring in any frame.
-- Motion: `LAYER_NATIVE_EVENT_MS=4 bash tools/performance/workspace-motion.sh gtk --native-test=native_tool_bubble_motion`
-  drags one bubble through four others with 250 Hz mouse and touch input and
-  reports presentation rate, frame gaps and canvas GPU time for steady motion;
-  it fails if steady motion refreshes any UI model. Compare it with
-  `--workspace-motion` on the same machine.
 - Apple: the mounted `tests/tool-bubbles.swift` fixture checks retained models,
   contact rollback, pinch, menus, Layers, glass strength, fades and idle work in
   both themes and Apple policies. The native XCTest journeys run separately on

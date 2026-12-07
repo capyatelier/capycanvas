@@ -4,10 +4,7 @@
 
 Linux with Wayland is the primary development target. The client is the ctk GPU
 UI app, `apps/layer-linux-gpu`, on the `ctk-wayland` shell and the shared wgpu
-renderer through Vulkan ([GPU UI toolkit](../ui/toolkit.md)). The GTK4 client in
-`apps/layer-linux` stays in the tree only as the parity reference for the
-[audits](../ui/toolkit.md#parity-audits) and is deleted once they pass; see
-[GTK parity reference](#gtk-parity-reference).
+renderer through Vulkan ([GPU UI toolkit](../ui/toolkit.md)).
 
 For the Flatpak runtime, signed downloads and update repository, see
 [Linux Flatpak](releasing.md#linux-flatpak).
@@ -201,46 +198,3 @@ mount. Repair the shared service only when other sessions' Flatpak applications
 are closed and the shared-machine rules allow it:
 `systemctl --user restart xdg-document-portal.service`. Reopen applications so
 their sandboxes receive the restored mount.
-
-## GTK parity reference
-
-`apps/layer-linux` is the GTK4 and libadwaita client. It is not a supported host:
-it exists so the [parity audits](../ui/toolkit.md#parity-audits) can compare the
-ctk app with it, and it is deleted once they pass. Don't add features to it.
-
-Building it needs the GTK 4.22+, libadwaita 1.9 and Wayland development
-packages. The launcher builds its own
-[GTK 4.24.1, GLib 2.90.1 and Pango 1.58.2 runtime](../../tools/build/gtk-runtime/README.md)
-(Meson 1.8+, Ninja, `patchelf`, `glslc`, `xz`, Wayland's scanner and protocol
-files, the X11 client libraries and DRM headers).
-`python3 tools/build/gtk-runtime/check-env.py` checks the prerequisites without
-building. On Fedora:
-
-```bash
-sudo dnf install gcc gcc-c++ pkgconf-pkg-config python3 curl patch tar \
-  gtk4-devel libadwaita-devel wayland-devel libpng-devel zlib-devel \
-  libffi-devel libmount-devel pcre2-devel cairo-devel fontconfig-devel freetype-devel \
-  harfbuzz-devel fribidi-devel libthai-devel \
-  meson ninja-build patchelf glslc xz wayland-protocols-devel libdrm-devel vulkan-headers \
-  libX11-devel libXext-devel libXi-devel libXrandr-devel libXrender-devel libXcursor-devel \
-  libXdamage-devel libXfixes-devel libXinerama-devel
-```
-
-Build, run and test it:
-
-```bash
-./apps/layer-linux/run.sh
-cargo test --locked -p layer-linux
-bash tools/performance/workspace-motion.sh gtk --native-test=native_canvas_bar_modes
-```
-
-`run.sh` runs the `dev-perf` profile (`CAPY_RUST_PROFILE=release` for release
-comparisons) and accepts `--window-size=412x891`. Add `--tablet` for pen
-journeys. Its native journeys are in
-[`apps/layer-linux/src`](../../apps/layer-linux/src), its tablet proxy tests run
-with `python3 -m unittest discover -s apps/layer-linux/bench -p 'test_*.py'`, and
-`node apps/layer-linux/package.mjs` stages it with the
-[patched GTK runtime](../../tools/build/gtk-runtime/README.md).
-`GTK_A11Y=test` starts its accessibility test backend for journeys that assert
-accessible names. Journeys that need other settings are named in their
-`#[ignore]` reasons.

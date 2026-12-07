@@ -18,7 +18,7 @@ simulated coalesced pen samples.
 Names, feature labels, groups, underpaint and strokes are defined together in
 `SCENARIOS` in [`layer-bench`](../../crates/layer-bench/src/main.rs).
 
-The current diagnostic factory uses GTK's native integer-backed SDR renderer
+The current diagnostic factory uses the native integer-backed SDR renderer
 with Float32 working tiles. Select `--space srgb|p3|adobe-rgb|prophoto`,
 `--depth 8|16` and the document's Blending with `--blending linear|perceptual`;
 defaults are sRGB8 in linear light. Generated reports identify the mode. Reports
@@ -149,7 +149,7 @@ size. CSV rows include camera scale/angle, frame CPU time, total CPU time throug
 presentation submission, completed queue time, recomposited pixels, source misses
 and display storage. It waits for the presenter's submission too; waiting only
 for the engine would omit presentation work. This remains an offscreen workload,
-so native GTK frame delivery must be measured separately. Every frame preserves
+so native frame delivery must be measured separately. Every frame preserves
 artwork revision, and the run verifies unchanged native paint/mask roots. The
 first navigation frame and cache misses stay in the results. `multiple` uses the
 existing `--photo` worker fixture instead.
@@ -160,72 +160,6 @@ scene has been published. Every navigation sample requires a presentable frame
 and preserves both authored document and renderer composition revisions; an
 empty presentation submission cannot count as fast navigation. This setup does
 not warm the navigation trajectory or discard its first-frame cost.
-
-The native counterpart is the ignored GTK test
-`workspace::tests::native_navigation::native_large_photo_navigation`. Build the
-release test executable first, then run it alone with `gtk-raster.sh` and
-`LAYER_NAVIGATION_PHOTO=24mp`, `45mp`, `60mp` or `61mp` (9504×6336). It maximizes the editor on the
-private 1600×1000@120 display and records the actual canvas viewport. It generates
-960 camera requests on an absolute 120 Hz schedule through the shared gesture
-API and GTK change/wake path, without waiting for each render. This measures
-software camera-request-to-presentation, not physical input delivery. The native
-source has five pointwise adjustments and 32 paint layers; unlike the offscreen
-fixture it has no painted stroke or adjustment mask. `LAYER_NAVIGATION_LAYERS`
-replaces them with the `blended` or `pass_through` layers of `native_frame_pacing`
-below.
-
-`workspace::tests::native_frame_pacing` with `LAYER_PACING_WORKSPACE=photo24`
-opens a 24 MP photo and runs the brush, Pan, Hand, Transform and Crop scenarios;
-`LAYER_PACING_BRUSH` selects one. `LAYER_PACING_PHOTO_LAYERS=photo` keeps only the
-photo, `layered` puts it between painted strokes and a second photo, and
-`blended` also makes the strokes Screen and adds a Color copy of them and a Soft
-Light copy of the second photo above the photo, so strokes on the photo
-recompose through three non-Normal layers. `pass_through` puts those three layers
-and a Hue/Saturation adjustment in a Pass Through group, so the adjustment and
-the modes act on the photos below the group. The photo blends in linear light;
-`LAYER_PHOTO_BLENDING=perceptual` makes it a Perceptual document, here and in
-`native_large_photo_navigation`.
-
-For the high-DPI large-photo case, set `LAYER_TEST_MONITOR=3840x2160@120` and
-`LAYER_TEST_SCALE=2`. The harness applies and verifies the private Mutter monitor's
-scale; `GDK_SCALE` alone is insufficient on Wayland. Set
-`LAYER_NAVIGATION_MAXIMIZE=0` for a 1200×900 logical window (2400×1800 physical at
-scale 2). `LAYER_NAVIGATION_PHYSICAL=1` adds a Gaussian blur evaluated at native
-photo resolution before display reduction. `LAYER_NAVIGATION_COMPLETE=1`
-additionally requires zero recomposited pixels and zero source-tile misses in
-camera frames, qualifying the complete
-display-pyramid path on devices with sufficient reported memory headroom. The
-fixture fails if any gesture is rejected or the GPU worker stops. Reports include
-actual monitor scale, viewport, per-frame composition counters and display bytes.
-The fifth `camera_work` column counts source misses within the timed canvas frame;
-the fourth retains cumulative misses, including separately scheduled thumbnail
-work. Presentation timing includes any interference from those background jobs.
-
-`tools/performance/photo-navigation-report.py REPORT.json` counts distinct
-Wayland presentation timestamps inside the recorded motion interval, including
-cached canvas publications whose frame ID is zero. It reports full-contact
-rate, refresh-slot gaps and cadence separately from worker CPU/GPU and GTK
-frame-handler time. Cached publications have no camera attribution.
-`instrumented_camera` matches exact matrices and nonzero worker frame IDs to
-feedback, retaining unmatched requests by phase, discarded feedback,
-request-to-enqueue, enqueue-to-present and first attributed response. These
-metrics cover instrumented frames, not every camera publication or the first
-actual navigation response. Repeated poses count once for input attribution
-while distinct publications remain in cadence. Do not infer input latency from
-cadence alone. Keep builds and other performance workloads out of the interval.
-Inspect distinct attributed requests alongside refresh cadence. Optional
-`LAYER_NAVIGATION_SETTLE_MS` separates a ready-window run from the default cold
-first interaction; retain both, including first response and lost requests.
-The first-response measurement includes initial coalesced requests; the ordinary
-request-latency distribution can only contain requests matched to presentation.
-
-For scheduling investigations, `LAYER_NAVIGATION_PHASE_NS` selects the first
-request's offset from the current display-clock prediction. The clock continues
-to update from feedback; this is an initial offset, not a phase lock. Release
-**test executables only** accept `LAYER_PACING_LEAD_NS` to override the lead before
-predicted presentation. Production retains its three-quarter-refresh drawing deadline; unchanged-camera
-bursts use the separately qualified input/presentation phase policy.
-These controls compare scheduling without changing source pixels or rendering.
 
 | Scenario | Workload |
 | --- | --- |
@@ -295,28 +229,6 @@ The generated contact sheet provides a compact montage. Use
 512 px over opaque and translucent multicolor underpaint on the same layer.
 Its PNG checks the resulting paint; completion timing includes retained
 stroke-start pages and exposure state, as well as the color-selection kernel.
-
-### GTK native pen-up and following strokes
-
-The ignored `workspace::tests::native_penup::native_penup_and_following_strokes`
-benchmark uses a validated 4096² ProPhoto U16 project with 32 paint layers and a
-720 px palette knife. It warms and undoes one contact, then draws twelve 800 ms
-contacts by default (`LAYER_PENUP_STROKES=4..100`). Run a captured release test
-executable with `tools/performance/gtk-raster.sh` on its private 120 Hz compositor.
-Build separately from measurement and compare variants at one staged executable
-pathname. The fixture validates its project before opening, so autosave/recovery
-exercise a legal allocator and document.
-
-The JSON records pen-up event timestamps, corresponding native-publication frame
-IDs, worker elapsed/thread CPU and GPU timestamps, actual child-surface
-presentation feedback, and the first observation of each host-backed revision.
-Host backing is observed at approximately 2 ms event-loop intervals; this is an
-upper-bound observation of completion, not a precise compression service time.
-A missing/discarded presentation must remain visible in the report, rather than
-being silently excluded from the pen-up denominator. Subsequent strokes begin
-as soon as the preceding stroke is admitted and can overlap its backing work.
-Queued-frame-to-present timing for movement excludes input-to-queue delay;
-pen-up event-to-present includes that delay. Keep these boundaries distinct.
 
 ### Web and Android tablet photo navigation
 

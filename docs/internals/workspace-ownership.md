@@ -143,18 +143,9 @@ unavailable, busy, owned, failed and full storage never reach `SetAside`;
 `a_damaged_native_store_installs_its_newest_readable_copy_once` check the
 set-aside install. The SQLite cases
 `sqlite_startup_opens_unreadable_workspaces_without_rewriting_them` and
-`sqlite_startup_keeps_a_newer_store_and_runs_in_memory` cover the rest. The same
-journey
-runs on real storage with
-`bash tools/performance/workspace-motion.sh gtk
---native-test=native_unreadable_workspace_storage_input --native-storage`.
+`sqlite_startup_keeps_a_newer_store_and_runs_in_memory` cover the rest.
 
 `editing_saves_from_two_windows_keep_both_changes` covers independent editing
 fields, repeated saves and later writes to the same field; the shared store
 contract also checks duplicate delivery through SQLite and IndexedDB.
-
-`bash tools/performance/workspace-motion.sh gtk
---native-test=native_workspace_ownership_input --native-storage` runs the GTK
-switch/focus/reclaim journey in the private compositor with disposable storage.
-No acceptance on Linux implies Windows, Apple or physical-tablet GUI testing.
 

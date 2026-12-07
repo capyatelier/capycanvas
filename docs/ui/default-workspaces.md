@@ -450,29 +450,3 @@ Included workspaces are not repaired one at a time. If startup cannot read the
 stored workspaces, it replaces the whole store, seeds fresh included workspaces
 and shows a notice; see
 [workspace startup](../internals/workspace-ownership.md#startup-always-adopts-a-workspace).
-
-## Checks
-
-```sh
-bash tools/performance/workspace-motion.sh gtk --workspace-switcher
-bash tools/performance/workspace-motion.sh gtk --native-test=native_workspace_grip_menus --native-storage
-bash tools/performance/workspace-motion.sh gtk --native-test=native_workspace_inline_name_geometry --native-storage
-bash tools/performance/workspace-motion.sh gtk --native-test=native_workspace_rename_pin_capture --native-storage
-bash tools/performance/workspace-motion.sh gtk --native-test=native_workspace_swipe_dismissal --native-storage
-bash tools/performance/workspace-motion.sh gtk --native-test=native_workspace_inline_actions --native-storage
-bash tools/performance/workspace-motion.sh gtk --native-test=native_workspace_rename_apply_capture --native-storage
-bash tools/performance/workspace-motion.sh gtk --native-test=native_workspace_switcher_options
-GTK_A11Y=test bash tools/performance/workspace-motion.sh gtk --native-test=native_workspace_switcher_pending_menu
-bash tools/performance/workspace-motion.sh gtk --native-test=native_header_compact_switcher_input
-bash tools/performance/workspace-motion.sh gtk --native-test=native_sketch_layer_drawer_immediate_audit
-bash tools/performance/workspace-motion.sh gtk --native-test=native_sketch_layer_drawer_viewport_input
-bash tools/performance/workspace-motion.sh gtk --native-test=native_sketch_layer_properties_transition
-bash tools/performance/workspace-motion.sh gtk --workspace-menus
-bash tools/performance/workspace-motion.sh gtk --native-test=native_paint_fitted_columns
-bash tools/performance/workspace-motion.sh gtk --native-test=native_brush_drawer_input
-bash tools/performance/workspace-motion.sh gtk --native-test=native_unreadable_workspace_storage_input --native-storage
-```
-
-These tests use isolated stores and never touch the normal app workspaces.
-
-

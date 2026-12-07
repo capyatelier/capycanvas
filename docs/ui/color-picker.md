@@ -63,12 +63,8 @@ The HDR intensity ramp also retains its color texture during resize, draws its
 marker and caption at the current geometry, and prepares committed and preview
 rasters on its worker. Release and cancellation prepare the final physical
 rasters. The ring texture includes its antialiased silhouette; the circle
-field uses GTK's rounded clip. Shared adaptive hue stops retain display precision
+field uses a rounded clip. Shared adaptive hue stops retain display precision
 without evaluating the hue conversion at every pixel.
-`native_color_wheel_resize_input` and `native_hdr_color_wheel_resize_input`
-exercise sustained mouse and touch resizing, compare control pixels before and
-after release, and check retained rasters, final sizes and workspace undo/redo
-on the private display. Run them in both themes and at 1× and 2× scale.
 
 Web also prepares committed and preview fields on its existing Wasm worker,
 retaining and scaling compatible completed fields while newer sizes are pending.
@@ -365,34 +361,8 @@ library access.
 
 ## Checks
 
-```sh
-LAYER_NATIVE_EVENT_MS=8 tools/performance/workspace-motion.sh gtk --native-test=native_color_swatch_overlap_input --tablet
-LAYER_NATIVE_EVENT_MS=60 tools/performance/workspace-motion.sh gtk --native-test=native_color_picker_input --tablet
-LAYER_NATIVE_EVENT_MS=8 LAYER_MOTION_VIEWPORT=4800x3000 LAYER_MOTION_SCALE=3 \
-  tools/performance/workspace-motion.sh gtk --native-test=native_color_picker_preview_pacing
-tools/performance/workspace-motion.sh gtk --color-panel
-```
-
-- `native_color_swatch_overlap_input` checks circle borders, overlap ownership,
-  selection and hover with mouse, pen and touch in both themes. The regular
-  `--color-panel` journey also checks rim hit areas at five panel widths.
-- `native_color_picker_input` drives mouse, pen and touch in both themes. Popup
-  checks run before synthetic tablet injection, whose serials cannot authorize
-  compositor popup grabs.
-- `native_color_picker_preview_pacing` moves across painted hues with the wheel
-  hidden and shown, in SDR and Float16 documents, and records compositor
-  presentation intervals and GTK paint time; counting field rebuilds alone does
-  not detect lag. Use `3200x2000` and scale `2` for the 2× check.
-  `native_solid_colors_match_tagged_textures` compares native fills with managed
-  textures.
 - Apple runs the `picker` tests in
   `cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib` and the
   `testColorPicker` journey; `testPhotoScopes` covers the calibration menu.
-- Edit Color: `native_color_editor_rows_sheet_and_canvas_pick` (GTK, real
-  pointer drags and canvas picks), `native_color_editor_live_language` (all
-  languages, SDR and HDR, large text), `native_color_editor_visual_audit`
-  (captures every format, shape, editing, error, sheet, narrow, German and SDR
-  state, keeps the page one size across formats and shapes, and checks the
-  Current/New seam; run it also with `LAYER_MOTION_SCALE=1.25`). Each runs in both themes.
 - Large-area averaging costs throughput on tablets, so the Web port keeps
   display-paced updates.

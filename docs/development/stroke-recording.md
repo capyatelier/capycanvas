@@ -1,7 +1,7 @@
 # Stroke recording and prediction datasets
 
 Open **Diagnostics → Start stroke recording**, draw normally, then choose
-**Stop stroke recording**. GTK, Android, Windows, macOS and iPadOS open the system save
+**Stop stroke recording**. Linux, Android, Windows, macOS and iPadOS open the system save
 dialog. Web uses
 the system file picker when available, with a system share sheet or download UI
 as the fallback. Cancelling or failing a save retains the recording;
@@ -64,7 +64,7 @@ Capture allocates its bounded byte buffer when started, appends binary records
 and performs no compression in input callbacks. Estimated-pressure metadata
 is bounded to 8,192 pending tokens. Clients that compress outside Rust receive
 the format header in the shared recording status.
-GTK, Android and Windows compress on a worker when saving. Web uses asynchronous browser
+Linux, Android and Windows compress on a worker when saving. Web uses asynchronous browser
 gzip compression.
 Once a successful save is acknowledged, the buffer is released.
 
@@ -189,8 +189,6 @@ capture naming, hash-bound baselines and adding recordings from other tablets.
 
 ## Host regression checks
 
-- GTK: `native_stroke_recording` and `native_prediction_settings`, run using
-  `tools/performance/gtk-raster.sh` with isolated settings and Wayland display.
 - Shared: `cargo test -p layer-engine --features prediction-bench --lib`,
   `cargo test -p layer-ui --lib`, and
   `python3 -m unittest discover -s tools/prediction -p 'test_*.py'`.

@@ -99,15 +99,6 @@ also have a dedicated command button. The initial groups are fixed definitions;
 there is no separate group editor. Opening an existing workspace preserves its
 layout. Fresh workspaces and Restore Starting Layout use the current defaults.
 
-GTK coverage is `workspace-motion.sh gtk --native-test=native_toolbar_variations_input`;
-`--native-test=native_paint_toolbar_variations_input` checks Paint's grouped
-blenders, retouch presets, Crop and Tonal range in both themes;
-`--native-test=native_toolbar_variations_overflow_input` focuses on title-bar
-sizes and overflow. `--native-test=native_panel_preview_input` checks tool and
-filter row compression and expansion. `--native-test=native_tool_caption_hover_input`
-checks frame-by-frame row/caption colors, palette roles, opacity, settled pixels
-and moving presentation feedback through hover, press and reversal in both
-themes and every panel transparency level. `--tooltips` checks captions across the whole row.
 Apple runs
 `EditorLaunchTests/testToolGroups` and `testToolGroupsDark`. Run
 native popup journeys without `--tablet`, whose synthetic pen serials cannot
@@ -485,17 +476,7 @@ the status display.
 
 ```sh
 cargo test --locked -p layer-ui --lib edge_grab
-bash tools/performance/workspace-motion.sh gtk --native-test=native_edge_grab_columns_input --tablet
-bash tools/performance/workspace-motion.sh gtk --native-test=native_edge_grab_panels_input --tablet
-cargo test -p layer-linux native_group_tab_styles -- --ignored --test-threads=1
-cargo test --release -p layer-linux native_panel_customization -- --ignored --test-threads=1
-cargo test --release -p layer-linux native_panel_expansion -- --ignored --test-threads=1
-cargo test --release -p layer-linux native_toolbar_manager -- --ignored --test-threads=1
-cargo test --release -p layer-linux native_web_parity_reference -- --ignored --test-threads=1
 ```
-
-GTK tests are thread-affine and need an isolated `CAPY_STORAGE_DIR` and a
-Wayland/Vulkan display.
 
 ## Collapsed columns
 

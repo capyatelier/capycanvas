@@ -180,13 +180,6 @@ paste and Cut), `crates/layer-render-wgpu/src/snapshot/clip.rs` with
   and the GPU round trips in `crates/layer-host/src/clipboard.rs` and its
   `clipboard/tests/regions.rs` module, including off-canvas groups, separate regional
   layers, mask transparency and colour conversion, and immediate Undo/Paste.
-- GTK: `native_clipboard_copy_paste_round_trips` in
-  `apps/layer-linux/src/clipboard_tests.rs` (keyboard, Copy ▾ with mouse and
-  touch, another app reading and writing through `wl-paste` and `wl-copy`,
-  another drawing, Paste Into, Cut, selected-layer regions, focused masks,
-  a focused text field, copied file URIs and new-image tabs; run without
-  `--tablet`, whose proxy does not forward clipboard requests) and
-  `native_clipboard_copy_latency_24mp`.
 - macOS and iPadOS: `EditorLaunchTests/testPixelClipboard` and
   `testPixelClipboardDark` check merged pixels, editable layer Copy/Cut/Paste,
   exact Undo/Redo, Paste as New Image and preservation of the source drawing.

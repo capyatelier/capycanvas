@@ -219,7 +219,7 @@ control run proves otherwise.
 
 - The normal Rust suites: `cargo test --locked -p layer-ui -p layer-host`.
 - The Apple build and tests in [Apple development](apple.md).
-- The Web normal Node batches and build, plus `cargo check -p layer-linux --tests`,
+- The Web normal Node batches and build, plus `cargo check -p layer-linux-gpu --tests`,
   whenever shared Rust changes.
 - The Windows `smoke` family for shared host or UI changes, following
   [testing](testing.md#windows-validation-scope). Attribute failures against

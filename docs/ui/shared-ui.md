@@ -13,8 +13,7 @@ tree and renders no toolbars, dialogs or text.
 
 One synchronous `UiSession<R: CanvasRenderer>` owns the canvas engine and UI
 state. It calls the existing engine directly; there is no second document
-model or command/feedback relay. The owner loop in `layer-ui-owner` runs it;
-GTK, the parity reference, uses it directly.
+model or command/feedback relay. The owner loop in `layer-ui-owner` runs it.
 
 ```text
 ctk components ── UiAction / UiInput ──► UiSession
@@ -925,7 +924,7 @@ editor text size and 4px below-center placement (flip/slide at screen edges).
 Both wait 500ms, dismiss on contact/exit/cancellation, and preserve shared shortcut
 text. Tooltip
 controllers never consume touch holds or request model refreshes.
-`tools/performance/workspace-motion.sh gtk --tooltips` (or `web`) checks them.
+Web `--tooltips` checks them.
 
 Applied settings emit a durable `HostRequest::SaveSettings`; GTK writes atomically
 on GIO's I/O pool and web uses localStorage. Completion/error returns through

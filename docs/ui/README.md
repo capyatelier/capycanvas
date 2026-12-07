@@ -13,8 +13,8 @@ accessibility the same on every client.
 ## Rules for UI changes
 
 - Write a UI change once, in the ctk crates ([toolkit](toolkit.md)), and check it
-  on each affected client. GTK is only the parity reference until the
-  [audits](toolkit.md#parity-audits) pass.
+  on each affected client. The [parity audits](toolkit.md#parity-audits) stay
+  at or below their pins.
 - Follow the layouts and conventions artists already know, and ship no inert
   buttons or placeholder menu items; see the
   [design criteria](default-workspaces.md#design-criteria).

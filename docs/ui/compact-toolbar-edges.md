@@ -48,12 +48,3 @@ standalone toolbar nodes joined along the edge axis. They use the normal dock
 identity, detach, validation, and workspace history paths. Rust owns target
 selection, stacking order, alignment, sizing and layout publication. GTK, Web,
 Android, macOS, iPadOS and Windows use their existing native handles and drag capture.
-
-## Checks
-
-GTK native tests through `tools/performance/workspace-motion.sh gtk --native-test=`:
-`native_compact_toolbar_edges_input` (mouse and touch docking, previews,
-stacking and one-step undo), `native_compact_toolbar_edges_pen_input --tablet`,
-and `native_compact_toolbar_presentation_input` (Sketch's Medium toolbar
-shrinking to one Small column at 960×600 and returning); see
-[toolbar checks](toolbar-components.md#checks).

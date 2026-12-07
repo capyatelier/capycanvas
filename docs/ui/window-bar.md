@@ -216,30 +216,6 @@ visible. Verify the same widget, parent, style, hover, focus and glass identity
 through mouse-up, native activation and deferred retirement. Bounds and glyph
 opacity alone do not establish paint continuity.
 
-Run native input in a private compositor, never on the user's desktop:
-
-```bash
-bash tools/performance/workspace-motion.sh gtk --native-test=native_header_menu_hover_input
-bash tools/performance/workspace-motion.sh gtk --native-test=native_header_picker_journey
-bash tools/performance/workspace-motion.sh gtk --native-test=native_header_drag_only_bank_input
-bash tools/performance/workspace-motion.sh gtk --native-test=native_header_catalog_preview_input
-bash tools/performance/workspace-motion.sh gtk --native-test=native_header_managed_input --native-storage
-bash tools/performance/workspace-motion.sh gtk --native-test=native_header_spacing_visual --native-storage
-LAYER_MOTION_VIEWPORT=640x600 bash tools/performance/workspace-motion.sh gtk --native-test=native_header_overflow_input
-LAYER_MOTION_VIEWPORT=640x600 bash tools/performance/workspace-motion.sh gtk --native-test=native_header_overflow_opens_while_a_photo_import_prepares
-```
-
-The Zen geometry checks are GTK's `native_zen_behaviors`. They compare
-the button and icon rectangles through entry and exit in each starting workspace
-and header size, in both themes. Customized regions, absent or overflowed Capy,
-native-control clearance and right-to-left GTK layouts have separate cases.
-
-Other cases in `apps/layer-linux/src/workspace_header_tests.rs` cover editor
-controls, keyboard editing, the 640×480 minimum window, spacing in both themes,
-hold menus, caption cancellation, drawer dismissal, slide-to-remove (run at 1×
-and 2×), overflow drags, the empty center target and window actions. Inspect
-their screenshots as well as their assertions.
-
 Shared header and menu projections use the session’s launch language. Hosts use
 the retained header-item label and toolbar tile choice for presented captions;
 component and zone identities stay independent of their translated labels.

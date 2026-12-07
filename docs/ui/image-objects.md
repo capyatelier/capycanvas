@@ -70,6 +70,5 @@ and [package contract](../reference/capy-package.md).
 Shared `object_editing_tests` (including
 `choosing_a_brush_on_an_image_layer_explains_at_once`), `image_object_edit_tests`,
 conversion and clipboard tests cover insertion, selection, transforms, masks, cancellation and undo.
-Native journeys are GTK's `native_image_object_rows_picking_and_transforms` and
-conversion/clipboard tests, and Apple's `EditorLaunchTests/testImageObjects` and
+Native journeys are Apple's `EditorLaunchTests/testImageObjects` and
 `testImageObjectsDark`. Run UI journeys in both themes.

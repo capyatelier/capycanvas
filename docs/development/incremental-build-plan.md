@@ -23,10 +23,6 @@ preserving application behavior and runtime performance.
 
 The primary workload is an exact warmed-parent → changed-source transition:
 
-```text
-cargo build --offline --locked --profile dev-perf -p layer-linux --timings
-```
-
 Acceptance compares fresh, matched baseline/candidate runs of the 16-change
 [reference workload](#reference-workload). Historical local timings motivate the
 plan; they are not an acceptance baseline for a later compiler, machine or source
@@ -395,7 +391,7 @@ context is empty; those cannot replace the worker's mailbox/context behavior.
 Gate the adapter on direct-versus-wrapped protocol tests for backpressure,
 pending/multi-step frames, evaluation context, cancellation and one-shot results.
 Cover the behavior of [AttachedRenderer](../../crates/layer-render-wgpu/src/attached.rs)
-and [RenderWorker](../../apps/layer-linux/src/render_thread.rs), and review forwarding
+and RenderWorker, and review forwarding
 again if the trait grows. Avoid backend downcasts, new hot-path locks, per-input
 allocations and pixel copies as shortcuts.
 
@@ -433,7 +429,7 @@ Source gates: [engine](../../crates/layer-engine/src/canvas.rs),
 
 For one selected feature, identify contracts, localization, shared controls,
 action sink, view snapshots, preview transport and exact state owners. GTK
-[effects](../../apps/layer-linux/src/effects.rs) currently takes `Workspace`/`UiState`
+effects currently takes `Workspace`/`UiState`
 and several controls also need the full workspace. Keeping those imports creates
 a back-edge; moving every shared widget into the feature merely hides one.
 A presenter should receive concrete/dynamically dispatched action/view services,

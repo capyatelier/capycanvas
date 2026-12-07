@@ -154,7 +154,6 @@ records directly; a flattened copy contains one paint occurrence.
 
 ```bash
 cargo test --locked --release -p layer-color
-cargo check --locked -p layer-linux --tests
 cargo build --locked --release -p layer-color --example portable_smoke --target wasm32-unknown-unknown
 node -e 'WebAssembly.instantiate(require("fs").readFileSync("target/wasm32-unknown-unknown/release/examples/portable_smoke.wasm"), {}).then(({instance}) => { if (instance.exports.portable_smoke() !== 1) process.exit(1); console.log("WASM color and JPEG checks passed"); })'
 ```

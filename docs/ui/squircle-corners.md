@@ -184,22 +184,11 @@ same corners as `DrawerPlacement::source_corners`.
 
 ## Checks
 
-- Fractional scales: GTK `native_fractional_chrome_seams` finds one-pixel alpha
-  dips between chrome surfaces in a floating window.
-- Panel tabs: GTK `native_panel_tab_lower_contours` at 1x/2x, Web `--tab-styles`,
-  and Android `panelHoverCornersFollowEveryActiveTab` in both themes cover
-  inactive neighbours, active neighbours and strip ends. GTK and Web also
-  compare clipped viewports; Web checks the circular browser fallback.
-- GTK layer thumbnails: `tools/performance/workspace-motion.sh gtk --native-test=native_layer_thumbnail_squircles`
-  checks preview clipping, outer borders, corner clicks and drag previews in both themes.
+- Panel tabs: Web `--tab-styles` and Android `panelHoverCornersFollowEveryActiveTab` in both themes cover
+  inactive neighbours, active neighbours and strip ends. Web also
+  compares clipped viewports and checks the circular browser fallback.
 - Web `--layer-hold` also checks intermediate selection outlines, rapid retargeting
   and reduced motion.
-- GTK: `tools/performance/workspace-motion.sh gtk --native-test=native_squircle_corners`
-  (corner picks reach tiles, masked and unmasked shadows with changing corner
-  radii stay finite; add `GDK_DEBUG=color-mgmt MUTTER_DEBUG_FORCE_HDR=1` for the HDR
-  path), plus `--drawer-style` and `--drag-pickup`.
-  Window-free `squircle::tests` covers wrapper parameters, both mask/transition
-  children, changing corner radii, scale changes and retained converted nodes.
 - Apple: `bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/squircle-geometry.swift`
   checks the corner formula, clamping and source-corner flattening; the
   `testToolbarComponents`, `testColumnStacks`, `testTitleBarToolDrawers` and

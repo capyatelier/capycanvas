@@ -524,14 +524,12 @@ install and run.
 | Scripts | Python tests under build, Git, devices, Windows VM, visual and performance tools, prediction and Apple resources; the explicit Web Node unit suites, packaging/capture/report tests and isolated headless Chrome CDP tests |
 | Renderer | CPU renderer models, shader and workgroup contracts, Apple bridge and paper-library models, Android bridge tests, command inventory regressions and Windows bridge lint |
 | Prediction | Prediction benchmark tests, optimized replay tools and the complete recorded stroke bank's analysis checks |
-| Arch | Fresh package dependencies, native packaging and Wayland protocol tests, patched GTK/GLib/Pango runtime, codec and Wayland callback regressions, GTK model tests and offline launcher build |
+| Arch | Fresh package dependencies, the native input harness tests, the photo decoder and `layer-linux-common` tests, and independent ICC and JPEG references |
 | Windows x64 and ARM64 | Packaging and native-process script tests, the GPU UI Release build with the `ctk-win32`, `layer-windows-gpu` and `layer-windows-common` tests, and their Clippy lint |
 | Apple | Simulator app and XCTest bundle build; Swift state/input/persistence, offscreen SwiftUI workspace and header geometry, appearance, window state and sandbox fixtures that do not attach Metal surfaces |
 
 The Arch job builds the photo decoder in the library tests' profile so their
 executable-relative helper lookup uses the matching binary.
-It excludes only `gpu_worker_first_preview_stroke_*`, which require hardware
-Vulkan and run in the ordinary native GTK test suite.
 
 The Android package job also builds its debug app and instrumentation APK and
 runs debug/release lint. The instrumentation APK is retained but not executed:
@@ -690,7 +688,7 @@ out of public test reports.
 
 `packaging/flatpak/build.sh` builds against `org.gnome.Platform//51` and
 `org.gnome.Sdk//51` with `apps/layer-linux-gpu/package.mjs`, which packages the
-GPU UI client; the GTK client is not released. `packaging/flatpak/export.sh` exports `art.capycanvas.CapyCanvas` on the
+GPU UI client. `packaging/flatpak/export.sh` exports `art.capycanvas.CapyCanvas` on the
 `stable` branch. Tagged CI builds sign the application commits and repository
 summary with the release key and add the reference and repository archive; the
 key's public half is `packaging/flatpak/release-key.asc`.
@@ -707,7 +705,7 @@ public key so Flatpak can verify repository signatures. Software manages later
 updates according to its update settings; the command-line equivalent is
 `flatpak update`.
 
-Generate store images with the [GTK capture helper](store-screenshots.md).
+Generate store images with the [native capture helpers](store-screenshots.md).
 Artwork, recipes and published images belong in `capycanvas-web`; AppStream
 references their public HTTPS URLs.
 

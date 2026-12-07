@@ -65,7 +65,3 @@ full-size layer mask, plus a valid 2 MiB RGB ICC profile shared by
 proof and retained original samples. Its private data tag keeps the payload large
 while shared color validation still accepts the profile. The generator writes
 `binary-transfer-fixture.capy.icc` beside the package.
-GTK's
-`native_export_presets_save_update_remove_reset_and_remember_after_delivery`
-checks the same delivery flow through its native controls; run it through
-`tools/performance/workspace-motion.sh gtk --native-test=<name>`.

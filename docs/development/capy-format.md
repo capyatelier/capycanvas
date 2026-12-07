@@ -291,7 +291,7 @@ candidate without installing its pipelines/state.
 
 [`FramePacket`](../../crates/layer-render/src/lib.rs) borrows a typed `SceneView`,
 explicit source targets, batches and dabs. The GTK
-[`Frame`](../../apps/layer-linux/src/render_thread.rs) retains an
+`Frame` retains an
 `Arc<SceneSnapshot>`, shared working visibility overrides and bounded transient
 records in its mailbox. Queries retain immutable scene snapshots and explicit
 scopes. Authored stores and large payloads share unchanged owners; no host rebuilds
@@ -504,7 +504,7 @@ pixels as an editable document. Cancellation and stale preparation do not publis
 a package view or replace the incumbent editor.
 
 GTK and Apple file workers call the shared reader/writer through
-[`files.rs`](../../apps/layer-linux/src/files.rs) and
+`files.rs` and
 [`project.rs`](../../apps/layer-apple/native/src/project.rs). Keep snapshots,
 source capture, cancellation, recovery and durable-save acknowledgement in shared
 policy. Host publication guarantees still differ. ZIP local headers contain known

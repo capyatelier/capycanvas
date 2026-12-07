@@ -115,8 +115,7 @@ iPadOS report pixels without a known PPI. The shared constructor applies the
 Android forwards both Escape and the native dialog's Back callback to the shared
 `Back` action.
 
-GTK is the reference presentation: [`new_drawing.rs`](../../apps/layer-linux/src/new_drawing.rs)
-and its `.new-drawing-*` styles. Drawers slide up over the page; inputs are
+Drawers slide up over the page; inputs are
 34 px high with 6 px between controls, 10 px between rows and 14 px between
 sections.
 When the controls narrow, units and orientation wrap below the dimensions;
@@ -130,9 +129,6 @@ each other.
 
 - `cargo test --locked -p layer-ui new_drawing` covers presets, units, limits,
   the dialog's actions and the Create order without a window.
-- `native_startup_canvas_uses_current_monitor` checks the startup sheet, Pencil
-  and drawing color on the private GTK display in both themes.
-- `native_new_drawing_dialog_review` walks the GTK dialog in both themes.
 - Web's `--new-drawing` and Android's
   `startupCanvasUsesCurrentDisplayInBothThemes` check startup display dimensions,
   Pencil size and drawing color; their New drawing journeys cover both themes.

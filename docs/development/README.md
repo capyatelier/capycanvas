@@ -53,9 +53,9 @@ substitute for the platform build scripts.
 | Input collection, surfaces, file pickers or other operating-system services | [Platform integration](../platforms/README.md), then the `ctk-*` shell. |
 | A built-in filter | The [JSON/WGSL contract](../reference/runtime-filters.md). |
 
-New UI is written once, in the ctk crates, and appears on every client. GTK
-(`apps/layer-linux`) stays only as the parity reference for the
-[audits](../ui/toolkit.md#parity-audits) and is deleted once they pass.
+New UI is written once, in the ctk crates, and appears on every client. The
+[parity audits](../ui/toolkit.md#parity-audits) pin it to the GTK app it
+replaced.
 
 ## Work in progress
 

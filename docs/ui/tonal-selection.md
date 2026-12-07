@@ -116,23 +116,6 @@ See [photographic-size performance](../internals/tonal-performance.md) for memor
   controls and workspace compatibility.
 - `cargo test --locked -p layer-render-wgpu tonal_` needs a hardware GPU and checks
   HDR/SDR coverage, composites, transparent samples and percentiles.
-- `tools/performance/workspace-motion.sh gtk --native-test=native_tonal_selection_input`
-  checks the single-row preset bar, its height, ordering and range tooltips,
-  native numeric edits, automatic updates,
-  actual outline/shading pixels, both mask destinations, sampling and undo/redo.
-- `native_tonal_toolbar_input` checks horizontal and vertical Tool Options and
-  the same segmented bar and numeric form in overflow.
-- `native_tonal_toolbar_range_input` checks the inline interval's mouse/touch
-  handles, keyboard and numeric edits, Quick Mask context, narrow-bar overflow,
-  and retirement on tool changes. `native_tonal_toolbar_range_pen_input --tablet`
-  checks immediate pen adjustment of both inline ends.
-- `native_tonal_range_input` checks both slider ends with mouse and touch,
-  keyboard adjustment, drag cancellation, typed
-  bounds outside the usual track domain, coincident handles and one-step history.
-- `native_tonal_range_pen_input --tablet` separately checks both ends through
-  the injected Wayland pen fixture; numeric editing uses the unproxied journey.
-- `native_tonal_selection_pen_input --tablet` checks injected Wayland pen sampling
-  in Quick Mask; this is not a physical-device test.
 - Apple: `cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib tonal
   -- --test-threads=1` runs both Apple policies through the C ABI and Metal: presets,
   one-step refinement history, clamped Custom ranges, stale toolbar contexts and

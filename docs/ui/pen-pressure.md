@@ -98,11 +98,7 @@ algorithm or own document history and calibration transactions.
 
 Shared regressions cover quadratic segments and joins, constraints, the default,
 steep and vertical responses, settings transactions, contact snapshots and
-recording metadata. Run `native_pressure_calibration` through the private GTK compositor
-with `--tablet`, in light and dark themes. It checks mouse, touch and pen graph
-and frame input, axis label placement, title and Close geometry, painting while
-open, launching from Preferences, drag-out removal, live pressure, Apply, Cancel, Close, Reset and Escape. Also run the tonal Curves
-journey after changing the shared widget.
+recording metadata.
 Both calibration journeys open over an expanded collapsed column, check the
 default clear-canvas placement, then drag across it and verify native clicks and
 opaque pixels above the column and its connector.

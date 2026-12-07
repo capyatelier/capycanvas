@@ -55,7 +55,7 @@ names from the catalogs. Android and Apple builds generate their resources.
 Linux summaries, descriptions, screenshot captions and search keywords come
 from each language's `store.ftl`; these exported messages must be literal
 one-line text. Regenerate tracked Linux metadata with
-`python3 tools/build/app_names.py linux apps/layer-linux` after changing a name
+`python3 tools/build/app_names.py linux apps/layer-linux-gpu` after changing a name
 or store message. The Flatpak build lists shipped languages as fully translated
 in the composed AppStream catalog. Shared catalog checks require complete
 Fluent translations; no gettext or Qt translation domain is declared.

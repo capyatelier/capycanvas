@@ -59,9 +59,10 @@ don't add one to pass a guard.
 
 ## Parity audits
 
-`apps/layer-linux` (GTK) remains in the tree only as the parity reference and is
-deleted once these audits pass. They read its sources, so each leaves with it.
-Counts they pin only shrink; lower the pin in the change that fixes a row.
+These audits pin the ctk app to the GTK app it replaced, as regression tests.
+Their rows and inventories hold the values GTK had when it was deleted; GTK
+source names in them are plain-text citations of that removed code. Counts they
+pin only shrink; lower the pin in the change that fixes a row.
 
 | Audit | Run | Covers |
 | --- | --- | --- |

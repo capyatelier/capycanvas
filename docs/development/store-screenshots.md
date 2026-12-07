@@ -3,9 +3,9 @@
 [Developer guide](README.md) · [Linux](linux.md) · [Releasing](releasing.md)
 
 `capycanvas-web` owns showcase artwork, scene recipes, the generation script and
-published images. This repository supplies native capture helpers. The GTK helper runs
-locally on a hardware Vulkan GPU when refreshing the images; release runners do
-not need to render or download them.
+published images. This repository supplies native capture helpers, which run
+locally when refreshing the images; release runners do not need to render or
+download them.
 
 Store metadata generation, Windows CSV imports, Play listing uploads and Apple
 preparation live beside the Flatpak orchestration in
@@ -54,58 +54,6 @@ path produces a Developer ID DMG, and its `publish` action accepts only `ipad`.
 Keep that packaging work in this repository and qualify it on a Mac before
 selecting processed production builds in App Store Connect.
 
-## GTK captures
-
-The helper starts one scene in a fresh private home, application storage, D-Bus
-session and headless Mutter display. It imports through the native file-launch
-path and applies shared editor actions. It waits for document admission, shader
-startup, visible thumbnails, canvas presentation and GTK frames. Missing glyphs,
-an unexpected window size, application errors, clipped Histogram or Waveform
-content and clipped shadows fail the run.
-Mutter captures the actual window and GPU subsurface. PNG output preserves its
-native corners and shadow with transparent padding; no replacement corners or
-background are drawn.
-
-## Run a capture
-
-Use the [Linux build prerequisites](linux.md#prerequisites), plus `bwrap`,
-`dbus-run-session`, Mutter, GJS, PipeWire, WirePlumber and GStreamer with its
-PipeWire, video conversion and app-sink plugins. GJS needs the GstApp, GstVideo
-and GdkPixbuf introspection libraries. Install system fonts covering the app's
-languages, including CJK and Thai. User font and settings directories are hidden
-from the capture session.
-
-From this checkout, obtain the language tags from the compiled app:
-
-```bash
-python3 tools/visual/gtk-store-capture.py --list-languages \
-  --output artifacts/store-capture/capabilities
-```
-
-The command prints JSON with `languages` and `themes`. The default capture is
-English, light theme, a 1200 × 800 logical window and a real 2× Wayland monitor.
-Choose a recipe and variant explicitly:
-
-```bash
-python3 tools/visual/gtk-store-capture.py \
-  --recipe /path/to/recipe.json --scene painting \
-  --language en --theme dark --width 1200 --height 800 --scale 2 \
-  --output artifacts/store-capture/painting-en-dark
-```
-
-Every output directory must be new or empty. The helper builds the release test
-executable automatically. `--executable /path/to/layer_linux-test-binary` reuses
-an existing build; use it only while its sources remain unchanged. The manifest
-records the checkout revision, tracked dirty state, exact executable SHA-256 and
-whether the executable was supplied. The checkout revision alone does not prove
-the provenance of an executable supplied by the caller.
-
-The website's generator enumerates the app's reported languages, both themes
-and each scene, invoking the helper with a separate output directory for every
-combination. Fresh storage prevents saved brushes, layouts and localized default
-names from leaking between captures. Do not change the desktop user's settings
-or use their running application to generate images.
-
 ## Recipe format
 
 Recipes are JSON with a `scenes` array. `--scene` selects one entry and is optional
@@ -143,7 +91,7 @@ For example, an effect step can use
 `{"type":"effect","effect":"vibrance","parameters":{"vibrance":{"kind":"number","value":35}}}`.
 Use the current shared action and effect definitions; do not reproduce editor
 rules in the website script. Keep the canonical artwork and scene values in the
-website repository, with adapters for its Web and GTK captures as needed.
+website repository, with adapters for its Web and native captures as needed.
 
 ## Outputs and publication
 
@@ -176,8 +124,6 @@ and [Flathub screenshot guidance](https://docs.flathub.org/docs/for-app-authors/
 
 ```bash
 python3 -m unittest discover -s tools/visual -p 'test_*store_capture.py'
-node apps/layer-linux/bench/window-capture.test.mjs
-cargo test --locked -p layer-linux
 ```
 
 Walk actual captures for every scene in both themes. Check every supported

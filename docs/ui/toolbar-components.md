@@ -291,38 +291,6 @@ then shrink to the available edge.
 
 ## Checks
 
-GTK native input runs through `tools/performance/workspace-motion.sh gtk` on a
-private Mutter display with `--native-test=` and one of these tests from
-`apps/layer-linux/src/toolbar_component_tests.rs`:
-
-- `native_paint_toolbar_dividers_input`: Paint tool order, growing and shrinking
-  divider paint, orientation changes, retained widgets, input and drop bounds
-  in both themes.
-- `native_toolbar_components_input`: editing, hold-to-reorder caps, stamp
-  previews and bookmarks, inline transform completion, context changes,
-  placement and both themes. The
-  `native_toolbar_components_pen_input` variant adds `--tablet`; its synthetic
-  serials cannot authorize popup grabs, so popups are covered by mouse and touch.
-- `native_toolbar_added_sliders_input`: Add Tools in Paint, then tap and drag
-  the added Size and Strength sliders with mouse and touch in both themes.
-- `native_toolbar_components_narrow_input` with `LAYER_MOTION_VIEWPORT=680x500`:
-  overflow and full options at small widths.
-- `native_toolbar_components_drawer_input`, `native_toolbar_options_presentation_input`,
-  `native_toolbar_visual_audit_input`, `native_toolbar_value_controls_input`,
-  `native_toolbar_rows_input`.
-- `native_toolbar_slider_display_input`: secondary track menus, held cap menus,
-  saved display choices, equal-height side-by-side sliders, live numeric readouts,
-  mouse/touch input and unavailable tools in both themes. The
-  `native_toolbar_slider_display_pen_input` variant uses `--tablet`. Set
-  `LAYER_SLIDER_DISPLAY_MOTION=1 LAYER_NATIVE_EVENT_MS=4` on the mouse/touch journey for three sustained
-  presentation measurements per slider and theme. Reference-tier measurements
-  remain required before claiming the frame-rate targets.
-- `native_toolbar_slider_design_gallery`: both orientations in Small, Medium,
-  Large and both labeled styles, light/dark themes, red/blue/white/black paint,
-  and minimum/maximum sizes. It captures the whole workspace and individual
-  toolbar details; `LAYER_TEST_ARTIFACTS` selects the output directory.
-
-Set `LAYER_NATIVE_TEST_EXECUTABLE` to the release test binary when iterating.
 Apple runs the `toolbar_component` tests in
 `cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib` and the
 `testToolbarComponents` journey on macOS and iPad.

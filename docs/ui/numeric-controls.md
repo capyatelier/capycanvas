@@ -277,29 +277,6 @@ statistics; changes below the adjustment update them.
 
 ## Checks
 
-`native_number_controls` (an ignored Wayland widget test) writes a dark/light
-review sheet to `artifacts/ui/numeric/`. `native_slider_feedback` sweeps brush
-size forward and back through the GTK session: model refreshes do not emit
-edits, and deferred GTK range changes compare values at the core's numeric
-fine resolution in Rust before slider snapping, avoiding f64/f32 rounding loops and
-preserving fractional text/scrub values and values beyond the soft bounds.
-`native_panel_slider_input` checks
-native drags along both vertical edges of the panel slider hit area, value
-editing with fractions above the pixel threshold, whole-pixel slider snapping
-and label double-click reset in both themes, with workspace captures
-in `artifacts/ui/panel-sliders/`. `native_panel_value_scrub_input` checks mouse
-and touch value scrubs in both themes, whole steps without Shift and tenths
-with it, integer and fractional readouts during motion and after release,
-precise Escape cancellation, click editing, Properties
-label reset and one Undo per
-scrub. Select one device with `LAYER_PANEL_CONTACT=mouse`, `touch` or `pen`;
-add `--tablet` for pen contacts. The virtual tablet serials cannot authorize
-native clipboard selection.
-`native_panel_slider_motion` records moving GTK presentation rates and
-p99 gaps for three sustained slider and value scrubs each of size, opacity
-and flow. Run it through the private-display runner with
-`LAYER_NATIVE_EVENT_MS=4`, setting `CAPY_NATIVE_TEST_THEME=light` or `dark`.
-Its desktop fixture is a diagnostic, not reference-tablet qualification.
 Shared numeric tests cover the 32 px transition, five-point percentage edges,
 degree scaling, fine edits and readout formatting. Selection tests also apply
 resolved slider, scrub and expression values to whole-pixel region/refinement
@@ -309,10 +286,6 @@ native editing, expression evaluation, slider geometry and settings input
 isolation. `panelValuesScrubFineAndCancelAcrossContacts` and
 `propertyValueScrubsHaveOneUndoAcrossContacts` cover mouse, touch and pen value
 drags in both themes, integer and fractional readouts, native cancellation and property history.
-`native_numeric_preedit_guard` covers both GTK widget branches and
-step buttons using native preedit signals; actual IME journeys remain separate.
-`native_numeric_size_apply_refuses_uncommitted_text` checks Canvas Size and Image
-Size Apply in both themes, including refusal without document edits.
 On macOS and iPadOS, `EditorLaunchTests/testFilterArtworkAndHistory` covers
 page changes, contacts, point selection, drags and double-click removal with
 history, and the `tests/property-slider-input.swift` fixture removes a selected

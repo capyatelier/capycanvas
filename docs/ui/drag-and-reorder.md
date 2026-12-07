@@ -212,8 +212,7 @@ gap immediately above the column prepends a group, with a blue preview on the
 column's top edge, while its first group remains unscrolled. This target takes
 priority over title-bar stacking for panels and groups; whole columns retain
 their stack targets. Only dividers between groups are painted.
-GTK and Web regression:
-`tools/performance/workspace-motion.sh gtk --column-drops` (or `web`).
+Web regression: `--column-drops`.
 
 Toolbar dividers use the same one-third-tile target along the toolbar's flow
 axis, scaling with its tile size. Dropping a tool there makes it a separate group,
@@ -282,25 +281,9 @@ for the hold timeout. Measure
 steady motion separately from the intentional pickup delay and preserve retained
 controls and display-paced rendering.
 
-Layer swipe checks: `workspace-motion.sh gtk --native-test=native_layer_swipe_alpha_lock --tablet`
-and `--native-test=native_layer_swipe_mouse` (without `--tablet`).
-GTK's additional actions run `--native-test=native_sketch_layer_swipe_actions`
-and `--native-test=native_sketch_layer_swipe_actions_pen --tablet`, in both themes.
-`--native-test=native_sketch_layer_swipe_motion` records three sustained native
-touch gestures per theme, counting presentations while the row moves.
-The combined drawer runs GTK `--native-test=native_layer_drawer_any_toolbar` in both themes.
 Apple `tests/layer-row-input.swift` covers
 mouse body pickup, direct-contact handle pickup, stationary body menus,
 displaced handles, cancellation and Undo in both themes.
-GTK `--native-test=native_layer_relationship_review` covers group-mode
-swipes, clipped owners, effect thumbnail drops, normalized gap feedback and
-relationship geometry in both themes at narrow and wide panel widths.
-Run this journey with `--native-recovery`. It also
-checks outer and inner chain drops and automatic recovery while Motion Blur is
-attached, after its removal, and through undo/redo.
-Run its pen branch with `LAYER_RELATIONSHIP_PEN=1` and `--tablet`; the tablet
-proxy checks pen hold, swipe and cancellation but cannot authorize compositor
-drag-and-drop with its synthetic serials.
 
 ## Known gaps
 

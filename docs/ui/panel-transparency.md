@@ -215,22 +215,7 @@ tables, such as [low tier](../performance/low-tier.md).
 cargo test --locked -p layer-ui glass
 cargo test --locked --release -p layer-render-wgpu backdrop_blur -- --test-threads=1
 cargo test --locked --release -p layer-render-wgpu backdrop_blur_cost -- --ignored --nocapture
-LAYER_NATIVE_CAPTURE_DIR="$PWD/artifacts/glass" LAYER_GLASS_LEVEL=medium \
-  bash tools/performance/workspace-motion.sh gtk --native-test=native_backdrop_blur_capture
-LAYER_PACING_TRANSPARENCY=medium \
-  bash tools/performance/workspace-motion.sh gtk --native-test=native_frame_pacing
-node apps/layer-linux/bench/summarize.mjs /tmp/layer-wayland-pacing.json
-LAYER_MOTION_TRANSPARENCY=medium bash tools/performance/workspace-motion.sh gtk --workspace-motion
 ```
-
-`native_command_bar_glass` (see [command search](command-search.md)) checks the command bar at each level in both themes.
-Inside the bar, stripes painted behind it must be blurred and tinted; after the
-bar shrinks or closes, the freed area must show them sharp again.
-
-The capture test paints bands across the window and captures the Paint, Sketch
-(header drawer) and Photo (column drawer) workspaces and Preferences.
-`LAYER_GLASS_THEME=light` and `LAYER_GLASS_LEVEL=off|low|medium|high` select
-the variant.
 
 On macOS and iPadOS, `cargo test --locked -p layer-apple glass` checks region
 validation, display scaling and connector feet, and the `testPanelTransparency`
@@ -238,7 +223,4 @@ journey checks the Settings circles, that panels over paper brighten from
 Off to Low to High, and that the active tab matches its panel body in both
 themes at every level. `CAPY_WORKLOAD_TRANSPARENCY=off|low|medium|high` selects the
 level for the Apple drawing workloads.
-
-On GTK, `native_active_tab_matches_panel` compares each active tab with its
-panel body in compositor captures, in both themes at every level. 
 

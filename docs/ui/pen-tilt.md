@@ -125,24 +125,7 @@ intact.
 ## Validation
 
 Run the core tilt tests, engine tests and UI tilt, pressure calibration, held
-contact and localization tests. Run `native_tilt_calibration` through
-`tools/performance/workspace-motion.sh gtk --native-test=native_tilt_calibration --tablet`
-in both themes. Run `native_short_tilt_calibration` with
-`LAYER_MOTION_VIEWPORT=640x480` through the same harness to check the compact
-layout and pen controls on a short screen. The full journey covers Preferences,
-mouse/touch/pen controls, native tilt
-metadata, editing before first pen input, hover with a hidden cursor, retained
-window geometry on first input with Lasso, Pencil and Hand, cancelled unbound
-curve gestures, deferred identification during a curve drag, preview-only input
-over the dialog and circle, native measurement recovery, retained
-drafts, independent icon toggles, tooltips, matched square plots, header alignment,
-footer geometry, clear-canvas placement, stacking and opaque pixels above an
-expanded column and connector, live arrows, graph and
-window dragging, canvas painting, Apply, Reset,
-Cancel, Close and Escape. Run the pressure and tonal Curves journeys after changes
-to their shared widgets. Set `LAYER_TILT_MOTION=1` and `LAYER_NATIVE_EVENT_MS=8`
-for three five-second frame and curve drags with native presentation timestamps.
-These desktop diagnostics do not qualify reference-tablet painting performance.
+contact and localization tests.
 
 Apple's `testTiltCalibrationLight` and `testTiltCalibrationDark` exercise the
 shared SwiftUI utility on macOS and iPadOS. Native Apple UI checks require Xcode and

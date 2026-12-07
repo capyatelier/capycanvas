@@ -218,7 +218,7 @@ Shared code lives in `crates/`, the apps for each platform in `apps/`.
 | [`layer-ui-kit`](crates/layer-ui-kit), [`layer-ui-app`](crates/layer-ui-app), [`layer-ui-owner`](crates/layer-ui-owner) | Capy's components, its screens, and the loop that runs the editor behind them. |
 | `ctk-wayland`, `ctk-win32`, `ctk-android`, `ctk-apple`, `ctk-web` | One shell per platform: windows, native input and system services. |
 | [`layer-bench`](crates/layer-bench/README.md) | GPU benchmarks and brush previews. |
-| [`apps/`](apps) | `layer-linux-gpu`, `layer-windows-gpu`, `layer-android`, `layer-apple-gpu` and `layer-web-gpu` start the app on each shell. `layer-linux` (GTK) and `layer-apple` (SwiftUI) remain until the GTK parity audits pass and the Apple release switches. |
+| [`apps/`](apps) | `layer-linux-gpu`, `layer-windows-gpu`, `layer-android`, `layer-apple-gpu` and `layer-web-gpu` start the app on each shell. `layer-apple` (SwiftUI) remains until the Apple release switches. |
 
 </details>
 

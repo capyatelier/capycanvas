@@ -133,7 +133,6 @@ place.
   frame; paint transforms use measured coverage. `image_size.rs` and
   `canvas_size.rs` hold the dialog models, and hosts only present them.
 - **Hosts:** each host presents Image Size beside Canvas Size.
-  - GTK: `apps/layer-linux/src/image_size.rs` and `canvas_size.rs`.
   - Windows: `SizeDialog.cpp`, one content dialog for both, built from the
     published view. A field is rebuilt only when its numeric spec changes, and
     sends from a replaced field are ignored; typed text reaches the draft before
@@ -143,10 +142,4 @@ place.
     Image Size, resolution, tile predictions);
     `crates/layer-ui/src/image_size_tests.rs` and `image_geometry_tests.rs`; the
     pixels in `crates/layer-render-wgpu/tests/canvas_geometry.rs` and
-    `crates/layer-render-wgpu/src/content_bounds_tests.rs`;
-  - GTK native, in `apps/layer-linux/src/image_tests.rs`:
-    `native_image_size_down_with_constrain_then_undo`,
-    `native_rotate_image_right_on_a_non_square_canvas`,
-    `native_reveal_all_after_a_crop`, `native_crop_fit_content_from_the_bar` and
-    `native_trim_to_the_visible_pixels`, plus the benchmark
-    `native_image_size_timing_on_a_24_mp_photo`;
+    `crates/layer-render-wgpu/src/content_bounds_tests.rs`.

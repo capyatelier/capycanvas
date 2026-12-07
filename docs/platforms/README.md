@@ -19,9 +19,7 @@ and how much of it each shell has been qualified on.
 | Web | `ctk-web` | `apps/layer-web-gpu` | WebAssembly and WebGPU in a canvas. | [Web](../development/web.md) |
 | macOS and iPadOS | `ctk-apple` | `apps/layer-apple-gpu` | AppKit and UIKit windows; Metal in a `CAMetalLayer`. | [Apple](../development/apple.md) |
 
-`apps/layer-linux` (GTK) remains only as the parity reference for the
-[audits](../ui/toolkit.md#parity-audits) and is deleted once they pass. The
-SwiftUI app in `apps/layer-apple` is the released Apple client until the Apple
+The SwiftUI app in `apps/layer-apple` is the released Apple client until the Apple
 release switches to `apps/layer-apple-gpu`.
 
 ## Shell and shared code

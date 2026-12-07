@@ -149,14 +149,6 @@ Scoped bindings and held tool overrides are described in
 
 ```sh
 cargo test --locked -p layer-ui -p layer-host
-bash tools/performance/workspace-motion.sh gtk --native-test=native_command_bar_input --native-storage
-bash tools/performance/workspace-motion.sh gtk --native-test=native_command_bar_capture --native-storage
-LAYER_NATIVE_CAPTURE_DIR=/tmp/command-bar-glass \
-  bash tools/performance/workspace-motion.sh gtk --native-test=native_command_bar_glass --native-storage
 ```
 
-`native_command_bar_glass` paints sharp stripes behind the bar at Medium and
-Off in both themes: inside the bar they must be blurred and
-tinted, Off must be opaque, and where a shrinking or closed bar used to be they
-must be sharp again. macOS and iPad run
-`EditorLaunchTests/testCommandSearch`.
+macOS and iPad run `EditorLaunchTests/testCommandSearch`.

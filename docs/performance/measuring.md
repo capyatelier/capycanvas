@@ -62,7 +62,7 @@ content-surface cadence without camera-to-presentation attribution and renderer
 submissions remain diagnostics, not acceptance evidence.
 
 **Live FPS.** Diagnostics counts canvas frames over the last second, including
-cached pan and zoom. GTK and physical Apple drawables report **FPS** from actual
+cached pan and zoom. Linux and physical Apple drawables report **FPS** from actual
 presentation feedback. Web, Android, Windows and Apple without drawable feedback
 report **Submitted FPS** from successful main-canvas publications; this cannot
 establish the display rate or account for dropped frames. Neither value measures
@@ -350,16 +350,13 @@ both write the same run layout for `analyze`.
 a short pen, pan, hover, menu and resize pass of Windows builds over ssh on a private
 desktop and records displayed frames with PresentMon, not the chain.
 
-**Linux host.** `python3 tools/performance/bench_gtk.py --versions v1.0.15,origin/main`
-(`--host=gtk,gpu-wayland` selects the GTK parity reference and the ctk app) builds each version's release test executable in a detached tree under
-`/mnt/localssd/capy-bench/gtk`, with the current
-[`bench_chain_tests.rs`](../../apps/layer-linux/src/bench_chain_tests.rs) journey
-and any `bench-patches/<label>-gtk.patch`. Each pass runs `native_bench_chain`
+**Linux host.** `python3 tools/performance/bench_gtk.py --versions WORKTREE,origin/main`
+builds each version's `layer-linux-gpu` release test executable in a detached
+tree under `/mnt/localssd/capy-bench/gtk`. Each pass runs `native_bench_chain`
 through `workspace-motion.sh` on a private 120 Hz headless Mutter display: the
 production application setup, driven by tablet-proxy pen with pressure, touch
 and keys. Passes get fresh app storage; warm passes reuse the version's shader
-caches. Frames are Wayland presentation feedback for the canvas and GTK frame
-clock presentations for the window; memory is `/proc` RSS and `nvidia-smi`
+caches. Frames are Wayland presentation feedback for the window; memory is `/proc` RSS and `nvidia-smi`
 per-process GPU memory each second. Passes hold the GPU validation lock
 exclusively, or with `--gpu` the pinned GPU's own lock; `--shared-lock` is for smoke runs that do not qualify timing.
 `--tier` picks the photo and fixtures (default top); `--viewport` and `--scale`

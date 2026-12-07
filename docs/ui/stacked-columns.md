@@ -298,15 +298,6 @@ qualify a target. The low-tier results record the
 investigations.
 
 ```sh
-cargo test --locked --release -p layer-linux --lib workspace::allocation_tests
-LAYER_TEST_ARTIFACTS=artifacts/ui/column-panel-bridges bash tools/performance/workspace-motion.sh gtk --native-test=native_column_panel_bridge_input --tablet
-LAYER_TEST_ARTIFACTS=artifacts/ui/column-panel-configuration bash tools/performance/workspace-motion.sh gtk --native-test=native_column_panel_bridge_configuration
-LAYER_TEST_ARTIFACTS=artifacts/ui/column-panel-bridges-motion bash tools/performance/workspace-motion.sh gtk --native-test=native_column_panel_bridge_motion
-LAYER_TEST_ARTIFACTS=artifacts/ui/column-panel-bridge-timings bash tools/performance/workspace-motion.sh gtk --native-test=native_column_panel_bridge_motion_diagnostic
-LAYER_TEST_ARTIFACTS=artifacts/ui/column-bridge-transitions LAYER_NATIVE_CAPTURE_DIR="$CAPY_BRIDGE_CAPTURE_DIR" bash tools/performance/workspace-motion.sh gtk --native-test=native_column_panel_bridge_transitions
-bash tools/performance/workspace-motion.sh gtk --native-test=native_stack_member_drop_input
-bash tools/performance/workspace-motion.sh gtk --native-test=native_column_group_append_input
-bash tools/performance/workspace-motion.sh gtk --native-test=native_layout_drop_input
 bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stacks.swift
 bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stack-persistence.swift
 ```

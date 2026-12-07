@@ -140,23 +140,6 @@ Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
   setting changes. It tints with the brush colour, or neutral ink for brushes
   that only shape or move paint.
 
-`native_brush_settings_editor` walks opening by tapping the selected brush,
-floating placement and painting while open, header dragging and position
-persistence, stable header slots across brush and change states, focus-routed
-Undo/Redo/Esc/F5, the 64 px preview strip, Size and Strength leading Tip, the
-form grid and row pitch, tooltips on every control, page switching, the More
-row, the texture well, tip images and their order, a Pen curve edit and More
-inputs, the second colour, Type with its notice and Undo, pen dynamics, a change
-and its reset, the Tool Set dot, the row menu, the Pen page's remove buttons,
-the Tool panel glyphs, pen pop-up, eye and footer mark, Blending's choices,
-search, the narrow chip row, non-brush collapse and closing, in light and dark
-themes; `native_brush_settings_phone` opens Edit Brush as a 45% phone bottom
-sheet with drawable canvas above (`--native-storage`,
-`LAYER_MOTION_VIEWPORT=412x891`); `native_own_brushes` duplicates from the ⋮
-menu and Tool Set menu, checks name rules, renames in place, paints, deletes and
-undoes; `native_own_brushes_restart` (`--native-storage`) checks persistence of
-own brushes, settings, Tool panel rows and floating panel position across
-restart.
 In `layer-ui`,
 `update_default_makes_an_own_brush_keep_its_changes_and_undo_returns_them`,
 `reset_brush_ends_the_tool_panel_and_resets_with_brush_settings_closed`,

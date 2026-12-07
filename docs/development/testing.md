@@ -29,7 +29,7 @@ crates that a given machine may not be able to run.
 | Shared Rust (`layer-core`, `-engine`, `-ui`, `-workspace`, `-color`, `-render`) | `cargo test --locked -p <crate>` for each changed crate, then `cargo check --locked -p layer-linux-gpu --tests` and `cargo check --locked -p layer-web-gpu --target wasm32-unknown-unknown` for the consumers. |
 | Renderer, shaders or runtime filters | `cargo test --locked -p layer-render-wgpu <filter>` and `-p layer-host` on a hardware GPU. Frame-path changes need [measurements](#performance). |
 | Pen prediction or stroke placement | `cargo test --locked -p layer-engine --features prediction-bench`, then `cargo build --locked -p layer-engine --release --features prediction-bench --examples` and `python3 tools/prediction/replay-bank.py --output artifacts/strokes/bank --analyze --check`. |
-| GTK (parity reference) | `cargo test --locked -p layer-linux` (includes the confined `photo_reader` integration test) for the model tests, then each affected journey on the private display: `bash tools/performance/workspace-motion.sh gtk --native-test=<name>`, adding `--tablet` for pen journeys ([Linux](linux.md#tests)). |
+| Linux | `cargo test --locked -p layer-linux-gpu` and `-p layer-linux-common` (includes the confined `photo_reader` integration test), then each affected journey on the private display: `bash tools/performance/workspace-motion.sh gpu-wayland --native-test=<name>`, adding `--tablet` for pen journeys ([Linux](linux.md#tests)). |
 | ctk, `layer-ui-kit`, `layer-ui-app` or `layer-ui-owner` | `cargo test --locked -p <crate>` for each changed crate: `ctk` runs `pattern_guards`, `layer-ui-kit` the style rows and boundary guard, `layer-ui-app` the action inventory, structure audit, claim table and layering guard ([guards and audits](../ui/toolkit.md#guards)). Pinned audit counts only shrink. |
 | GPU UI journeys | `cargo test --locked --release -p layer-ui-driver --test headless_journeys`. On NVIDIA a run can print its summary and then hang or crash at exit: the driver's EGL exit handler waits on, or races, the driver's own background shader compile (stacks in `artifacts/gpu-ui/journey-flakes/exit-hang-stacks-*.txt`); count such a run as passed. |
 | Web | The [unit tests](web.md#tests), the ctk smokes in [Web](web.md#build-and-run) affected by the change (headed, hardware WebGPU), and `python3 tools/compat/run.py web` for workspace storage. Packaging changes: `node --test apps/layer-web-gpu/package.test.mjs` and `node apps/layer-web-gpu/smoke/package-smoke.mjs` ([packaging](web-packaging.md#preview-and-test)). |
@@ -37,7 +37,6 @@ crates that a given machine may not be able to run.
 | Android distribution | `python3 -m unittest discover -s tools/build -p 'test_android_*.py'`, then the [APK release checks](releasing.md#android-apk) on devices with and without Google services. A local build does not verify the APK that Play processes. |
 | Apple | Anywhere: `cargo test --locked -p layer-apple --lib -- --test-threads=1` and `python3 apps/layer-apple/tests/test_icon_assets.py`. On a Mac: the Swift fixtures, the command audit, and the XCTest journeys in the [Apple guide](apple.md#tests); for the ctk app, `apps/layer-apple-gpu/simulator-smoke.sh` and the `native_journey` example. The iOS simulator renders the canvas through the Float32 texel fallback; hardware filtering, Pencil and timing need a physical iPad. |
 | Windows | From any OS: `cargo test --locked -p layer-host -p layer-ui -p layer-workspace -p layer-windows-gpu --lib`. From Linux, `tools/windows-vm/windows-vm.py check` and `fixtures <name>`, which runs in [shared GPU sessions](windows-vm.md#shared-gpu-sessions); a configured [VM GPU pool](windows-vm.md#hardware-gpu-pool) also supports `gpu-check` and `fixtures --hardware-gpu <name>`. HDR output, physical input and performance targets require the corresponding reference hardware ([Windows](windows.md#test)). |
-| GTK runtime recipe or SDK setup | The source regressions in the [runtime guide](../../tools/build/gtk-runtime/README.md#build-and-validate) and the release workflow's Arch job; GPU journeys still run on the private display on hardware. |
 | Image codecs or color references | The affected Rust suites, the reference generators in `tools/validation/` as the Arch job in `.github/workflows/release-checks.yml` builds and runs them, and the [fuzz targets](#fuzzing-untrusted-input). The remaining ignored color tests need the pinned libavif 1.3.0 qualification SDK or external HEIF references. |
 | Dependencies or `Cargo.lock` | `cargo deny --locked check advisories licenses sources` ([publication](publication.md)). |
 | Scripts under `tools/` | `python3 -m unittest discover -s tools/<dir> -p 'test_*.py'`, or `node --test` on the script's `.test.mjs`. |
@@ -66,79 +65,48 @@ original assertion passes with the fix. Follow the
 
 The table names the tests for areas whose coverage is not obvious from the
 module layout. Run them with the row for the crate above; GPU tests need a
-hardware GPU, and Web, Android, GTK and Windows names are journeys run as their
+hardware GPU, and Web, Android, Linux and Windows names are journeys run as their
 host guide describes.
 
 | Area | Checks |
 | --- | --- |
 | Session persistence | Core `package::session`, `package::session_transfer`, `package::session_store` and `persistence_tests`; UI `session_recovery` and `recovery`; affected native restore/close fixtures; `node apps/layer-web-gpu/restart-store.test.mjs`, `node apps/layer-web-gpu/smoke/recovery-smoke.mjs` and `leave-smoke.mjs`. Keep the [regression checks](../internals/session-recovery.md#regression-checks). |
-| Memory diagnostics | UI `stats::tests`, `readout::tests` and `localization_catalog_tests`; renderer `memory_sample::tests` and `display_memory::tests`; GTK `native_diagnostics_and_gpu_failure_recovery`. |
+| Memory diagnostics | UI `stats::tests`, `readout::tests` and `localization_catalog_tests`; renderer `memory_sample::tests` and `display_memory::tests`. |
 | Workspace layout history | `layer-workspace` `history_tests` (SQLite and browser stores) and UI `workspace::tests`. |
 | Workspace version copies | Native `sqlite::snapshots::tests` and shared `snapshots::tests` cover version changes, failed copies, legacy preservation, retention and transaction aborts. |
-| Workspace startup | `workspace_controls_become_ready_with_the_restored_layout_on_every_platform`, UI `renderer_lifecycle::tests::launch_` and `notices_raised_under_the_launch_cover_wait_for_its_reveal`, GTK `native_launch_splash_timing_and_bypass`, `native_launch_cover_yields_to_host_alerts` and `native_startup_latency` (cold painted-editor reveal); Apple `startup-owner` launch cover checks and bridge `apple_snapshot_republishes_the_bootstrap_when_the_capy_changes`. |
+| Workspace startup | `workspace_controls_become_ready_with_the_restored_layout_on_every_platform`, UI `renderer_lifecycle::tests::launch_` and `notices_raised_under_the_launch_cover_wait_for_its_reveal`; Apple `startup-owner` launch cover checks and bridge `apple_snapshot_republishes_the_bootstrap_when_the_capy_changes`. |
 | Artwork, filters and file format | Core `package::effect_records`, `package::codec` and `package::session` with the fixed [`builtin-contracts.json`](../../crates/layer-core/src/package/codec/fixtures/builtin-contracts.json) and [`authored-filters.capy`](../../crates/layer-core/src/package/codec/fixtures/authored-filters.capy); on hardware, `saved_artwork_render_contracts` and `saved_angular_filter_render_contracts` with `-- --nocapture`. |
 | Vector layers | `vector::tests`; on hardware, `saved_vector_render_contract`. |
-| Vector face Fill | Core `authored::vector`, UI `vector_line_tests`; GTK `native_vector_fill_between_open_strokes` and `native_vector_gap_fill_and_everywhere`. Release `vector_face_busy_page` measures the 2,002-path Off, Auto and search-miss gates, and `vector_fill_busy_page_timings` measures press/lift dispatch and each fixed-reach slot; renderer `vector_reference_line_middle_tracks_pressure_stroke_centrelines` checks raster fill against pressure-stroke centre lines. |
-| Vector mask tracing and enclosure | Core `authored::vector::trace` and `selection_coverage_samples`; engine `vector_stroke`; UI `vector_line_tests` and `enclose_fill_checks`; GTK `native_vector_trace_raster_and_enclose`. Release `trace_and_fit_large_region_budgeted` measures the TCL 8 ms per-call trace/fitting budget. |
+| Vector face Fill | Core `authored::vector`, UI `vector_line_tests`. Release `vector_face_busy_page` measures the 2,002-path Off, Auto and search-miss gates, and `vector_fill_busy_page_timings` measures press/lift dispatch and each fixed-reach slot; renderer `vector_reference_line_middle_tracks_pressure_stroke_centrelines` checks raster fill against pressure-stroke centre lines. |
+| Vector mask tracing and enclosure | Core `authored::vector::trace` and `selection_coverage_samples`; engine `vector_stroke`; UI `vector_line_tests` and `enclose_fill_checks`. Release `trace_and_fit_large_region_budgeted` measures the TCL 8 ms per-call trace/fitting budget. |
 | Pointwise color adjustments | Core `color_adjustment_schema_tests`; UI Colorize and Threshold Properties tests; renderer `native_effects::color`, `scale::tests::color_effects` and `filter_weights_preserve_exact_original_and_signed_output_endpoints`. |
 | Spatial filters | `scene::scale::tests::effects::gaussian`. |
-| Shadows/Highlights, Clarity, Dehaze | UI `effect_analysis_tests`; renderer `snapshot::tests::local_adjustments`, `effect_analysis_lease_tests` and `local_tone`; GTK `native_diagnostics_and_gpu_failure_recovery` and `native_document_tab_input`. |
-| Color Lookup | `lut3d_tests` in `layer-core`, `layer-ui` and `layer-render-wgpu`; GTK `native_color_lookup_import_replace_and_persistence`. |
-| Levels, Curves and scopes | `artwork_statistics_tests`, `levels_statistics_tests` and `curves_calibration_tests`; the [tonal journeys](#tonal-journeys). |
-| Fill line geometry | Renderer `enclose_fill_geometry*`, including CPU `enclose_fill_geometry_known_misses_only_shrink`; remove fixed cases from `KNOWN_MISSES`. GTK `native_fill_scribble_geometry --tablet`, using `tools/fixtures/fill-scribble.json`. |
-| Fill anti-aliased edges | Renderer `enclose_fill::edges`; GTK `native_fill_antialiased_edge_plates` uses `tools/fixtures/fill-edges.json`. |
-| Fill cache | Renderer `region_cache_`, `background_cache_prepares_query_recipes_before_becoming_idle`, `end_storage_scales_with_canvas_area_and_fits_61mp`, `native_stroke_publication_keeps_prepared_reference_pages_and_matches_fresh_masks` and `command_mask_reuse_preserves_fractional_coverage_and_placement`; layer-host `fill_drag_stop_at_colors_keeps_the_press_region_under_its_own_preview`; GTK `native_enclose_fill_pointer_workflow`. |
-| Fill areas and Paint unfilled | Renderer `enclose_fill::fill_areas`, shared UI `enclose_fill_checks`; GTK `native_fill_areas_and_paint_unfilled`. |
-| Flat All Areas | Renderer `flat_areas_tests` (24/61 MP rows use `--ignored`); UI `flat_all_areas`; GTK `native_flat_all_areas_scribbles`. |
-| Fill texture | `native_fill_texture_matches_contact_and_flat_pixels_through_history`; GTK `native_fill_texture_controls_and_papers`. |
-| Gradients | Core `gradient`; UI `shared_gradient`; GTK `native_gradient_editor_modes_contacts_and_archive` and `native_gradient_tool_editor_shapes_and_reverse`. |
-| Layer color modes and Add Filter | Core `saved_reduced_color_layers_keep_modes_channel_counts_and_samples`; color `fixed_reduced_color_layers_preserve_modes_and_alpha_through_document_depth_changes`; renderer `layer_color_modes` and `reduced_color`; UI `filter_drawer_tests`; GTK `native_layer_color_modes_and_add_filter`. |
-| Dither Spread, Scatter, Crystallize | UI `artistic_cell_contract`; GTK `native_artistic_cell_filters`. |
-| Export Again | UI `export_again_tests`; GTK `native_export_again_retains_recipe_and_current_pixels_per_document`. |
+| Shadows/Highlights, Clarity, Dehaze | UI `effect_analysis_tests`; renderer `snapshot::tests::local_adjustments`, `effect_analysis_lease_tests` and `local_tone`. |
+| Color Lookup | `lut3d_tests` in `layer-core`, `layer-ui` and `layer-render-wgpu`. |
+| Levels, Curves and scopes | `artwork_statistics_tests`, `levels_statistics_tests` and `curves_calibration_tests`. |
+| Fill line geometry | Renderer `enclose_fill_geometry*`, including CPU `enclose_fill_geometry_known_misses_only_shrink`; remove fixed cases from `KNOWN_MISSES`. |
+| Fill anti-aliased edges | Renderer `enclose_fill::edges`. |
+| Fill cache | Renderer `region_cache_`, `background_cache_prepares_query_recipes_before_becoming_idle`, `end_storage_scales_with_canvas_area_and_fits_61mp`, `native_stroke_publication_keeps_prepared_reference_pages_and_matches_fresh_masks` and `command_mask_reuse_preserves_fractional_coverage_and_placement`; layer-host `fill_drag_stop_at_colors_keeps_the_press_region_under_its_own_preview`. |
+| Fill areas and Paint unfilled | Renderer `enclose_fill::fill_areas`, shared UI `enclose_fill_checks`. |
+| Flat All Areas | Renderer `flat_areas_tests` (24/61 MP rows use `--ignored`); UI `flat_all_areas`. |
+| Fill texture | `native_fill_texture_matches_contact_and_flat_pixels_through_history`. |
+| Gradients | Core `gradient`; UI `shared_gradient`. |
+| Layer color modes and Add Filter | Core `saved_reduced_color_layers_keep_modes_channel_counts_and_samples`; color `fixed_reduced_color_layers_preserve_modes_and_alpha_through_document_depth_changes`; renderer `layer_color_modes` and `reduced_color`; UI `filter_drawer_tests`. |
+| Dither Spread, Scatter, Crystallize | UI `artistic_cell_contract`. |
+| Export Again | UI `export_again_tests`. |
 | Paper | UI `a_late_library_read_cannot_replace_a_newer_paper_choice` and `scaling_paper_preserves_the_pending_library_choice`; host `changing_paper_texture_holds_early_strokes_until_the_new_binding_is_ready`; Apple headless app and project fixtures. |
-| Liquify | Renderer Liquify tests; GTK `native_liquify_pinch_stroke_on_a_pattern` with `--tablet`. |
-| Transforms and capture | Renderer `pixel_transform::program_tests`, `scene::capture_readiness_tests`, `captures_release_the_source_pages_of_finished_regions_under_a_tight_shared_ledger`, `staged_off_canvas_captures_prepare_constant_paper_and_keep_its_frame_extent`, `scene::scale::tests::source_progress` and `correction_gather_`; `transforms_the_shared_page_check_admits_always_plan`; GTK `native_photo_transform_reference_pivot_snap_and_nudge` and `native_distort_near_collinear_corner_recovery`. |
+| Liquify | Renderer Liquify tests. |
+| Transforms and capture | Renderer `pixel_transform::program_tests`, `scene::capture_readiness_tests`, `captures_release_the_source_pages_of_finished_regions_under_a_tight_shared_ledger`, `staged_off_canvas_captures_prepare_constant_paper_and_keep_its_frame_extent`, `scene::scale::tests::source_progress` and `correction_gather_`; `transforms_the_shared_page_check_admits_always_plan`. |
 | Merge across raster pages | `merging_trimmed_crossings_preserves_ink_across_raster_pages` on hardware and the Windows software adapter. |
-| Pipeline and shader preparation | Renderer `startup::platform::tests` (compiler scheduling), `dry_material::tests`, `shader_limits::tests` and `reduction_samplers_live_with_records_not_page_views`; host `dry_brushes_never_compile_while_painting_any_pose` in a debug build; GTK `native_dry_brush_preparation` (with `__GL_SHADER_DISK_CACHE=0` for a cold NVIDIA driver) and `native_late_shader_failure_after_startup`. |
+| Pipeline and shader preparation | Renderer `startup::platform::tests` (compiler scheduling), `dry_material::tests`, `shader_limits::tests` and `reduction_samplers_live_with_records_not_page_views`; host `dry_brushes_never_compile_while_painting_any_pose` in a debug build. |
 | GPU limits and native writeback | `upload_capacity_tests` and `levels_statistics_tests`. |
 | Saved watercolor and direct paint | `erase_tests`, `placement_material_tests` and `page_zero_copies_reclear_both_formats_and_reduced_extents`; `direct_contact_paint_and_erase_match_destination_deposition` with `--ignored` on hardware float32 blending. |
 | Display caches, previews and contacts | Renderer `scene::scale::tests::display_oracle`: seeded host packet streams whose presented frames must match a level-0 reference render, or sit in a pending cell repaired within eight frames after any injected fault clears that never shows an older accepted state than it already showed, and whose renderer never waits with nothing outstanding while it differs; a case's `Fault` holds a compile, evicts sources, refuses cells, drops an encoder or moves the view at a seeded frame. Add a brush as one `Brush` constant and one case. |
 | Presentation and submission | The vendored wgpu-core surface tests with `RUSTFLAGS='--cfg wgpu_validate_locks'`, with and without the `trace` feature ([vendored crates](../../vendor/README.md)); renderer `submission::tests`. Measure navigation and brush rows separately. |
-| Pen tilt | Engine `projected_tilt` and `dry_pose_keys_use_physical_inclination_independent_of_azimuth`; GTK `native_contact_brushes`. |
-| Panels, bridges and squircles | Shared `panel_bridges::tests` and `divider_geometry_`; renderer `panel_surface::tests` and `panel_geometry::tests`; GTK `panel_tabs::tests`, `workspace::allocation_tests`, `squircle::tests`, `render_thread::tests::chrome_`, ignored `render_thread::tests::workspace_presenter_prepares_chrome_before_first_panel_parameters`, `native_squircle_corners`, `native_panel_tab_alpha_pixels`, `native_compact_shadow_pixels`, `native_window_scene_pixels` and `native_fractional_chrome_seams`. |
-
-GTK `native_document_tabs_cold_store_motion` checks cold pan and ordered paint/undo after real pressure parking.
+| Pen tilt | Engine `projected_tilt` and `dry_pose_keys_use_physical_inclination_independent_of_azimuth`. |
+| Panels, bridges and squircles | Shared `panel_bridges::tests` and `divider_geometry_`; renderer `panel_surface::tests` and `panel_geometry::tests`. |
 
 Tab sizing: `cargo test --locked -p layer-ui tab_measurement_tests`.
-
-Pending transform cancellation: GTK `native_transform_escape` at 412×891 and 1600×1000 in light and dark checks one physical Escape, drawer closure and unchanged artwork history.
-
-New drawing spacing: GTK `native_new_drawing_preview_spacing` checks stacked preview height and the wide two-pane layout in light and dark.
-
-Filter categories: GTK `native_filter_category_footer` checks initial clipping and scrolls the last row above Cancel at 412×891 and 280×560.
-
-Tool lists: GTK `native_tool_list_alignment` compares Select and Healing rows at 412×891 and 1600×1000 in light and dark.
-
-Export layout: GTK `native_export_narrow_bounds` checks the previews, fields and header actions at 280, 320 and 412 px in light and dark.
-
-Preferences layout: GTK `native_preferences_inline_controls_fit` checks 280/320 px pages; `native_zen_icons` checks image choice selection and Reset in both themes.
-
-### Tonal journeys
-
-The GTK journeys are `native_composite_histogram_updates_without_changing_the_drawing`,
-`native_curves_histogram_preserves_numeric_focus`,
-`native_levels_auto_and_calibration_atomic_history`,
-`native_curves_calibration_atomic_history`,
-`native_targeted_curves_rgb_contacts_and_cancel`,
-`native_targeted_curves_red_contacts_and_cancel`,
-`native_compact_graphs_photo_review` and
-`native_waveform_photo_sources_channels_and_layout`. Run the calibration and
-targeted journeys with `--tablet`, at narrow and wide widths in both themes.
-Calibration defaults to the mouse matrix; set `LAYER_TONAL_CONTACT=pen` or
-`touch`, `LAYER_TONAL_ROLE=Black`, `Gray` or `White`, and `LAYER_TONAL_THEME=Light`
-or `Dark` for one contact per process. `native_targeted_curves_motion_and_latency`
-with `LAYER_NATIVE_INPUT_TRACE=1` records input, curve adoption and presentation
-times on the private 120 Hz display.
 
 ### Saved data compatibility
 
@@ -148,8 +116,8 @@ times on the private 120 Hz display.
 tags and defaults to every stable tag from v1.0.15 onward. `--work` holds private
 storage and builds; reports and check logs remain there, while `--keep` also
 retains generated inputs and build scratch. Upgrade and downgrade run only the
-four CPU Cargo generators and print `SKIP` for the GTK preview generator;
-committed app-rendered preview fixtures are covered by `rust`. Releases without
+four CPU Cargo generators; committed app-rendered preview fixtures are covered
+by `rust`. Releases without
 generators or external-input tests print their skip reasons. The normal
 `external_compat_inputs_load` tests accept `CAPY_COMPAT_IN` without comparing
 expectations. `web` serves a minimal Wasm/IndexedDB page in headless Chrome with
@@ -279,9 +247,8 @@ window-free tests format every message directly, so errors surface before the
 runtime English fallback can hide them.
 
 Live language changes run `cargo test --locked -p layer-ui language_` and the
-full changed-crate suites, then the host journeys in both themes:
-`workspace-motion.sh gtk --native-test=native_live_language_switching`. Run the affected dialog and
-composition suites too. Synthetic composition and InputConnection coverage do
+full changed-crate suites, then the affected host journeys in both themes. Run
+the affected dialog and composition suites too. Synthetic composition and InputConnection coverage do
 not establish genuine CJK IME behavior.
 
 For an advertised language, walk every affected host in both themes, including
@@ -317,17 +284,14 @@ changing a decoder, a vendored codec patch or a reader of outside files.
 - **Drags.** Reorder gestures follow the [drag convention](../ui/drag-and-reorder.md)
   and its [validation matrix](../ui/drag-and-reorder.md#required-validation-when-implementing).
   Assert that movement before a hold does not reorder where a hold is required.
-- **Popups on GTK.** Run popup and menu checks without `--tablet`: the tablet
+- **Popups on Linux.** Run popup and menu checks without `--tablet`: the tablet
   proxy's synthetic serials cannot take compositor popup grabs.
-- **Composed pixels.** GTK's bridge journeys capture the GPU background with the
-  native controls; rendering a GTK widget alone omits the GPU underlay. For
-  scaled-display edge checks, render in physical pixels and round the cropped
+- **Composed pixels.** For scaled-display edge checks, render in physical pixels and round the cropped
   viewport outward to that grid, since a fractional crop origin adds edge
   coverage absent from the displayed frame. Compare suspected flashes or seams
   with a real compositor recording.
-- **Parity.** The ctk app is compared with GTK at the same document, workspace,
-  theme, viewport and scale by the [audits](../ui/toolkit.md#parity-audits) and
-  the [visual tools](../../tools/visual/README.md); never rescale or crop a
+- **Parity.** The [parity audits](../ui/toolkit.md#parity-audits) hold the
+  values of the GTK app that the ctk app replaced. Never rescale or crop a
   capture to hide a difference.
 - **GPUs and displays.** Run GPU tests and benches through `tools/gpu-pick`: it
   takes a per-GPU lock and keeps them off the display GPU
@@ -338,26 +302,18 @@ changing a decoder, a vendored codec patch or a reader of outside files.
 
 | Area | Checks |
 | --- | --- |
-| GTK chrome ordering | `native_chrome_during_filter_preparation`, `native_diagnostics_and_gpu_failure_recovery`, `native_document_tab_input` and `native_canvas_background_during_startup_and_tab_switch`; cold startup: `native_startup_latency` with `__GL_SHADER_DISK_CACHE=0`. |
-| Waiting canvas and tab transitions | Renderer `waiting_drawing_shows_surround_until_full_composition_and_keeps_transparency_after_edits`, `persistent_presenter_holds_the_previous_artwork_then_fades_below_chrome` and `navigator_transition_holds_fades_and_clips_in_surface_and_standalone`; GTK `native_document_tabs_canvas_transition` checks independent artwork and Navigator holds and fades in both themes. |
-| GTK and GPU drawing-workspace parity | `python3 tools/visual/parity.py --out /mnt/localssd/<fresh-directory>` captures Paint, Sketch and Photo in both themes at 1×. Read the ranked element crops in `report.md`. Exit 0 means parity passed, 1 means differences, and 2 means the evidence is incomplete. |
-| Dock sizing during native window resize | Add `--window-sizes cold` for fresh windows or `--window-sizes live` for the same window growing and shrinking. Read the GTK/GPU bounds and return-to-size comparisons in `window-sizes-report.json`. |
+| Waiting canvas and tab transitions | Renderer `waiting_drawing_shows_surround_until_full_composition_and_keeps_transparency_after_edits`, `persistent_presenter_holds_the_previous_artwork_then_fades_below_chrome` and `navigator_transition_holds_fades_and_clips_in_surface_and_standalone`. |
 | GPU finger delivery (run before handing a Linux GPU build to the owner) | `bash tools/performance/workspace-motion.sh gpu-wayland --native-test=native_touch_delivery` taps and drags with Mutter's virtual touchscreen and the mouse on a private display and requires a canvas stroke, View menu rows, the header's workspace choices, workspace options and menu titles (open, close on the owner, close outside, switch), a panel button, a bubble menu row and two-finger bubble drags to land with no further input. Its build replaces `target/release/layer-linux-gpu` with a test build, so build the owner's binary after it. |
 | Delivered binary (required before handing a Linux GPU build to the owner) | `bash tools/performance/delivered-binary-smoke.sh target/release/layer-linux-gpu` runs the exact binary you hand over on a private display with throwaway home folders and requires its workspaces store, sessions folder and shader cache to appear within 40 s. |
 | Taps and drag slop | `cargo test -p layer-ui-app --lib every_activatable_part_takes_a_tap` taps every release-activated part by mouse, pen and finger at 1×, 2× and 3×, moving one logical pixel inside and outside the platform slop. |
 | Header popups and segmented controls | `cargo test -p layer-ui-app --lib every_header_popup_trigger` opens, switches, selects and closes every header menu, the workspace switcher and the drawing menu by mouse and finger. |
 | GPU collapsed-column drawer | `bash tools/performance/workspace-motion.sh gpu-wayland --native-test=native_collapsed_rail_drawer --native-storage` checks the context-menu selection, first rail click and Escape on a private Wayland display. Set `CAPY_NATIVE_TEST_THEME=dark` for Dark. |
-| GTK drawer snapshot | `drawer_glass_uses_the_allocated_frame_until_the_next_allocation`, `native_column_drawer_snapshot_purity` and matched `native_column_drawer_snapshot_motion`; native checks cover light/dark and Off/Medium. |
-| Drags and reorder | GTK `workspace-motion.sh gtk --drag-pickup` and `--column-drops`. |
-| Cursor ownership | GTK `native_palette_reorder_input` and `native_palette_reorder_pen`. |
 | Workspace background and header menus | Apple `workspace-native-input.swift`. Check popup bounds against off-center contacts in both orientations. |
-| Blender controls | Shared `blender_profiles_` and `blender_hidden_pickup_`; GTK `native_blender_control_profiles`. |
-| Tool bubbles | Shared `serialized_bubble_hit_geometry_preserves_native_contact_regions` and `restoring_workspace_cancels_bubble_contacts_before_reusing_their_ids`; host `outside_bubble_contact_publishes_retained_model_without_painting`; GTK `native_tool_bubbles`. Include painting through gaps and waiting for the fade return before editing an arc. |
-| Layer thumbnails | GTK `native_layer_thumbnail_squircles` at scales 1 and 2. |
-| Icons | `workspace-motion.sh gtk --icons` at scale 1 and with `LAYER_MOTION_SCALE=2`; `python3 apps/layer-apple/tests/test_icon_assets.py`. |
-| Live paint pairs | GTK `native_color_pair_updates`, which covers opaque paints only. Static icon captures do not exercise these updates. |
-| Brush slider previews | Shared `slider_stamp` and `taper_arc`; renderer `brush_stamp`; host `a_brush_stamp_`; GTK `native_toolbar_strength_preview_input`. |
-| Pen response calibration | Pressure and tilt calibration, held-contact admission, engine and localization catalog tests; GTK `native_pressure_calibration` and `native_tilt_calibration` with `--tablet`; the [tonal journeys](#tonal-journeys) when changing `CurveEditor`. The [tilt guide](../ui/pen-tilt.md) covers device profiles and rotation. |
+| Blender controls | Shared `blender_profiles_` and `blender_hidden_pickup_`. |
+| Tool bubbles | Shared `serialized_bubble_hit_geometry_preserves_native_contact_regions` and `restoring_workspace_cancels_bubble_contacts_before_reusing_their_ids`; host `outside_bubble_contact_publishes_retained_model_without_painting`. Include painting through gaps and waiting for the fade return before editing an arc. |
+| Icons | `python3 apps/layer-apple/tests/test_icon_assets.py`. |
+| Brush slider previews | Shared `slider_stamp` and `taper_arc`; renderer `brush_stamp`; host `a_brush_stamp_`. |
+| Pen response calibration | Pressure and tilt calibration, held-contact admission, engine and localization catalog tests. The [tilt guide](../ui/pen-tilt.md) covers device profiles and rotation. |
 
 ## Performance
 
@@ -373,8 +329,8 @@ Regenerate bundled brush previews with
 `cargo run --locked --release -p layer-bench -- --brush-previews [dir]` and
 bundled filter previews with
 `cargo test --locked -p layer-render-wgpu --features bake write_bundled_filter_previews -- --ignored`.
-Both write lossy WebP through `layer_render_wgpu::bundled_preview_webp`; GTK
-embeds them and the other hosts package or serve the same files.
+Both write lossy WebP through `layer_render_wgpu::bundled_preview_webp`; every
+host packages or serves the same files.
 `every_built_in_filter_has_a_bundled_preview` checks catalog coverage. Regenerate
 the affected swatches when a preset's rendered behavior changes.
 `cargo run --locked --release -p layer-bench -- --blend-study <dir>` paints every
@@ -396,16 +352,9 @@ when you fix it. A commit names an unmodified build that reproduces the failure.
   first stops at the accepted-texture identity check. Recording the preceding
   checks lets the original count run and shows 95–99 updates. The unchanged
   test at `df6507015` reaches the cap directly and reports 42 updates.
-- GTK (`0e049b338`): `native_toolbar_strength_preview_input` finds more Pencil
-  settings than its expected list, including Roundness and color jitter.
-- GTK (`0e049b338`): `native_tool_controls_compact` measures a 36 px brush
-  size row for G Pen in the Tool panel. Its expected height is 26 px.
 - Metal, M2 Pro Mac mini (`17a4da321`): `dehaze_constant_area_means_keep_exact_airlight_coordinate_ties` reads `0.24999997` against `0.25`.
 - Metal, M2 Pro Mac mini (`17a4da321`): `painterly_blends_high_contrast_hdr_without_a_variance_ceiling` reports an HDR scale mismatch at pixel `8272`.
 - Intel Iris Xe D3D12 (`8f7a9c77`): `saved_artwork_render_contracts` drifts beyond 0.0002 on `domain_warp/F32`.
 - Intel Iris Xe D3D12 (`8f7a9c77`): `native_publication_pipelines_follow_canvas_and_gate_brush` and `idle_filter_preview_requests_refresh_completed_startup_work` exceed their 30-second catalogue deadlines.
 - Intel Iris Xe D3D12 (`8f7a9c77`): `layer-host` `a_contact_begun_as_a_transform_opens_is_replayed_whole_once_it_is_prepared`, `a_stroke_once_painting_is_reported_ready_paints_before_catalog_admission`, `canvas_bar_queries_answer_for_the_current_bar`, `thumbnail_work_left_for_canvas_frames_wakes_the_host` and `warp_opens_over_a_large_filled_selection` exceed the 60-second startup wait.
-- GTK `native_panel_value_scrub_input` (`fa32b31db`): the touch pass stops receiving value-drag updates after 8 px.
-- GTK `native_selection_pen_input`, `native_toolbar_components_narrow_input`, `native_workspace_motion_input` and `native_workspace_switcher_input`: intermittent.
-- GTK `native_workspace_resize_input`: presents below its rate threshold under the runner's `color-mgmt`.
 - iPad XCTest `testCompactMenuShortcutAcrossPages` and `testSettingsTextSelectionShortcut`: XCTest keys don't reach UIKit key commands.

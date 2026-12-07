@@ -427,48 +427,14 @@ the path commands' geometry and width profiles, including
 `replacing_paths_in_place_matches_a_full_replace_and_needs_no_revalidation`;
 `deleting_anchors_keeps_the_widths_and_closing_of_untouched_parts` in
 [`points.rs`](../../crates/layer-core/src/authored/vector/points.rs) covers
-deleting anchors. The GTK journey `native_vector_draw_move_and_delete` draws two
-G-Pen lines with tablet input, drags one, undoes, selects the other with a
-marquee and deletes it. `native_vector_tools` draws a Figure rectangle and a
-Path, drags an anchor with Edit Points, restyles the path, scales the rectangle
-with the Move frame and cuts a G-Pen line with the eraser.
-`native_vector_discover_and_wrong_brush` makes a vector layer from the Layers
-footer, checks the badge and the switch to G-Pen, inks a line, then answers the
-vector refusal with Use G-Pen and New Paint Layer. `native_vector_color_and_canvas_changes`
-fills inside an ellipse outline and outside it on a new paint layer below, then
-rotates the canvas. `native_vector_select_erase_mask_and_merge` selects all paths
-with Ctrl+A, flips them, clears the selection with Escape, erases up to
-intersection from the eraser's drawer, hides part of a line by erasing the
-layer's mask, and merges the layer into paint through the notice with that part
-still hidden. `native_vector_sketch_paths_and_explanations` picks a line in Sketch
-through Scale/rotate and through Select paths in the Select drawer, answers the
-notice Sculpt shows at once, follows a fill outside the line back to the vector
-layer, and checks that Paint's Brush tile explains itself, that a dimmed pen's tooltip says
-why, that greyed Scale/rotate names the lock, and that each notice keeps the
-canvas bar's height and controls. Each checks presented pixels. Run them with `--tablet` once per theme through
-`CAPY_NATIVE_TEST_THEME` ([Linux](../development/linux.md)); each writes its
-captures to the run's `input` directory. The Apple `EditorLaunchTests/testVectorLayers` and `testVectorLayersDark`
-([Apple](../development/apple.md)) walk the same steps.
+deleting anchors.
+The Apple `EditorLaunchTests/testVectorLayers` and `testVectorLayersDark`
+([Apple](../development/apple.md)) draw, move, select and delete vector paths.
 
-The edge journeys walk what painters do around these tools. On GTK,
-`native_vector_input_kinds` (`--tablet`) draws with pen and mouse, checks that one
-finger neither draws nor pans with One-finger drag Off, cuts lines with the pen's eraser end, checks every
-tool's refusal cursor by pen and mouse, and moves paths by pen, mouse and touch,
-with two fingers landing mid-stroke and mid-drag.
-`native_finger_drawing` and `native_finger_pen_priority` cover explicit On and
-provisional cancellation in the phone layout. Shared tests also preserve open
-path drafts and defer path closing and double-tap anchor edits until release.
-`native_vector_keys_and_touch_points` (`--tablet`) covers Ctrl+A, Escape, Enter,
-Delete, Ctrl+E and Ctrl+Z, including Escape and Ctrl+Z during a drag or stroke,
-and Edit Points by touch. `native_vector_notices_and_german_labels` switches to
-German and checks the Layers footer, the refusal notice across a theme switch, a
-stale notice action and the eraser modes in drawers and docked panels; run it at
-the default size and with `LAYER_MOTION_VIEWPORT=1280x900` and `640x900`.
-`native_vector_layer_rows` renames, duplicates, hides, locks, reorders and deletes
-a vector layer from its row and menu, and `native_vector_save_reopen_and_resize`
-(`--native-storage`) drags a path across a window resize, then saves, reopens and
-restarts with the eraser mode kept. On Web, `--vector-edges` and `--vector-files`
-cover the same ground at 1440, 1280 and 640 px, including the footer's actions
+Shared tests preserve open path drafts and defer path closing and double-tap
+anchor edits until release. On Web, `--vector-edges` and `--vector-files`
+cover pen, mouse and touch input, keys, notices, layer rows and files at 1440,
+1280 and 640 px, including the footer's actions
 menu, and check that each notice keeps the canvas bar's shape. On Android, `vectorEdgeInputCursorsGesturesAndBackground`,
 `vectorEdgeKeysTouchPointsNoticesAndGermanLabels` and
 `vectorEdgeRowsFilesAndRecreate` do so in landscape and portrait, place their

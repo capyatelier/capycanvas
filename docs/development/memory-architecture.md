@@ -786,7 +786,7 @@ wait for slow work first:
 
 | Host | Before the switch | At the switch |
 | --- | --- | --- |
-| Linux | Blocks input; waits until the outgoing drawing is idle, for every pending tile capture including undo and redo, and for the recovery writer (`apps/layer-linux/src/documents.rs`) | Stops and joins the outgoing render thread on the UI thread, creates a new render worker with a new GPU device, so every shader recipe, the decoded-tile cache, scene, mips and display levels start empty (`apps/layer-linux/src/canvas.rs`, `apps/layer-linux/src/render_thread.rs`); waits for parked-tab spill writes before input resumes |
+| Linux | Blocks input; waits until the outgoing drawing is idle, for every pending tile capture including undo and redo, and for the recovery writer | Stops and joins the outgoing render thread on the UI thread, creates a new render worker with a new GPU device, so every shader recipe, the decoded-tile cache, scene, mips and display levels start empty; waits for parked-tab spill writes before input resumes |
 | Windows | Waits until the outgoing drawing is idle; an unfinished spill refuses the switch | Keeps the device, drops the outgoing renderer and builds a fresh one on a worker (`crates/layer-host/src/window.rs`) |
 | Android | Blocks input; waits for the recovery capture | As Windows, then waits for spill writes before input resumes |
 | Apple | Waits for the recovery flush | Spills parked drawings, then drops and rebuilds the renderer |

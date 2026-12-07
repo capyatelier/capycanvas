@@ -396,7 +396,6 @@ behavior.
 ```sh
 cargo test --locked -p layer-render-wgpu --test dry_media -- --test-threads=1
 cargo test --locked -p layer-render-wgpu --test project -- --test-threads=1
-bash tools/performance/workspace-motion.sh gtk --native-test=native_contact_brushes
 CAPY_CONTACT_PREVIEWS_ONLY=1 cargo run --locked --release -p layer-bench -- --brush-previews
 ```
 
