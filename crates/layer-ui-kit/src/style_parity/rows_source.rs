@@ -218,7 +218,7 @@ fn typography() -> Vec<Row> {
         row!("type.brushname.size", ".brush-settings-name font-size 14px bold", |_d| n(14.0), |d| n(d.theme.metrics.display.brush_name.size)),
         absent!("type.brushtype.size", ".brush-settings-type-label font-size 12.5px", |_d| n(12.5), "no kit type token at 12.5"),
         row!("type.eyebrow.size", ".brush-settings-eyebrow font-size 10.5px", |_d| n(10.5), |d| n(d.theme.metrics.display.eyebrow.size)),
-        absent!("type.hex.size", ".edit-color-hex label font-size calc(ui*1.6)", |_d| n(UI_TEXT_PX * 1.6), "no kit type token for the colour hex readout"),
+        row!("type.hex.size", ".edit-color-hex label font-size calc(ui*1.6)", |_d| n(UI_TEXT_PX * 1.6), |d| n(d.theme.metrics.typography.body.size * d.theme.metrics.form.large_readout[0])),
         row!("type.battery.size", ".battery-percent font-family Capy Battery Numerals 11px bold", |_d| n(11.0), |d| n(d.theme.metrics.display.battery.size)),
     ]
 }

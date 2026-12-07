@@ -275,7 +275,7 @@ impl Metrics {
         };
         Self { narrow: false, control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: body, detail: m.typography.caption,
             heading: m.typography.header, subtitle, group_gap, note_gap,
-            slider: match style { FormStyle::Preferences => CapySlider::Preference, FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => CapySlider::Dialog, FormStyle::Panel => CapySlider::BrushSettings }, ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: style == FormStyle::Panel, panel_check: m.histogram_checkbox_size, picker: style == FormStyle::Picker, f: if style == FormStyle::Picker { FormMetrics { field_height: m.picker.field_height, spin_pad: m.picker.spin_pad, ..m.form } } else { m.form }, list: m.boxed_list }
+            slider: match style { FormStyle::Preferences => CapySlider::Preference, FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => CapySlider::Dialog, FormStyle::Panel => CapySlider::BrushSettings }, ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: style == FormStyle::Panel, panel_check: m.histogram_checkbox_size, picker: style == FormStyle::Picker, f: if style == FormStyle::Picker { FormMetrics { field_height: m.form.readout_height[0], spin_pad: m.picker.spin_pad, ..m.form } } else { m.form }, list: m.boxed_list }
     }
     fn grid(&self, columns: usize, count: usize) -> [f32; 2] {
         let columns = columns.max(1);
@@ -1341,7 +1341,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             }
             FormControl::Badge(text) if !text.is_empty() => {
                 let [pad, fill, radius] = m.f.badge;
-                let ink = if row.enabled { m.fg } else { m.off };
+                let ink = if row.enabled { m.ink } else { m.off };
                 let pill = Rect::new(control.x, control.y + ((control.height - m.detail.line_height) * 0.5).round(), control.width, m.detail.line_height);
                 ctx.declare(pill).radius(radius).fill(ink.with_alpha(ink.0[3] * fill)).finish();
                 let r = Rect::new(pill.x + pad, pill.y, (pill.width - pad * 2.0).max(0.0), pill.height);

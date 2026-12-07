@@ -1,7 +1,7 @@
 use ctk::{ButtonCatalog, CheckboxCatalog, DialogCatalog, Interaction, MenuCatalog, SegmentedCatalog, SurfaceCatalog, SurfaceTone, TabBarCatalog, TextInputCatalog, ToggleCatalog, TooltipCatalog};
 use ctk::style::ButtonStyle;
 use ctk::widget::TextFieldKind;
-use ctk_scene::ShapeKind;
+use ctk_scene::{Color, ShapeKind};
 use layer_ui::{CORNER_FIT, UI_TEXT_PX};
 
 use super::{Ctx, Have, Row, c, eff, n};
@@ -14,7 +14,7 @@ const SEL: Interaction = Interaction::SELECTED;
 const DIS: Interaction = Interaction::DISABLED;
 const FOCUS: Interaction = Interaction::FOCUSED;
 
-pub(super) const PINNED: &[(&str, usize)] = &[("brushsettings", 9), ("button", 2), ("colour", 1), ("dialog", 1), ("edit", 7), ("editor", 1), ("imagegrid", 8), ("layout", 57), ("newdrawing", 2), ("painted", 13), ("palette", 1), ("phone", 1), ("type", 4), ("utility", 1), ("widget", 10), ("workspace", 4)];
+pub(super) const PINNED: &[(&str, usize)] = &[("brushsettings", 9), ("colour", 1), ("dialog", 1), ("edit", 4), ("editor", 1), ("imagegrid", 8), ("layout", 55), ("newdrawing", 2), ("painted", 13), ("palette", 1), ("phone", 1), ("type", 3), ("utility", 1), ("widget", 10), ("workspace", 4)];
 
 fn btn(d: &Ctx, class: CapyButton, state: Interaction) -> ButtonStyle {
     d.theme.button_style(class, SurfaceTone::Opaque, state)
@@ -59,8 +59,8 @@ fn buttons() -> Vec<Row> {
         row!("button.destructive.border", "button.destructive-action has no border", |_d| n(0.0), |d| n(btn(d, CapyButton::Destructive, REST).border.width)),
         row!("button.destructive.color", "button.destructive-action color destructive-color", |d| c(d.theme.palette.destructive), |d| c(btn(d, CapyButton::Destructive, REST).text_color)),
         row!("button.raised.rest.fill", ".dialog-footer > button rendered fill (GTK capture 216,216,219 light / 65,65,65 dark) = shared control fill over dialog bg", |d| c(d.over(d.hex(d.pal.settings), d.glass(d.pal.control_fill))), |d| c(btn(d, CapyButton::Raised, REST).fill)),
-        row!("button.raised.hover.fill", ".dialog-footer > button:hover adw 15%", |d| c(d.over(d.hex(d.pal.settings), d.fg(0.15))), |d| c(btn(d, CapyButton::Raised, HOVER).fill)),
-        row!("button.raised.active.fill", ".dialog-footer > button:active adw 30%", |d| c(d.over(d.hex(d.pal.settings), d.fg(0.30))), |d| c(btn(d, CapyButton::Raised, PRESS).fill)),
+        row!("button.raised.hover.fill", ".dialog-footer > button:hover rendered fill (GTK capture 202,202,204 light / 71,71,71 dark; token values allow the ctk renderer offset)", |d| c(Color::from_rgb_u8(if d.dark { [69, 69, 69] } else { [204, 204, 205] }, 1.0)), |d| c(btn(d, CapyButton::Raised, HOVER).fill)),
+        row!("button.raised.active.fill", ".dialog-footer > button:active rendered fill (GTK capture 162,162,165 light / 91,91,91 dark; token values allow the ctk renderer offset)", |d| c(Color::from_rgb_u8(if d.dark { [89, 89, 89] } else { [164, 164, 167] }, 1.0)), |d| c(btn(d, CapyButton::Raised, PRESS).fill)),
         row!("button.raised.radius", ".dialog-footer > button border-radius var(--control-radius) 13*0.54", |_d| n(13.0 * CORNER_FIT), |d| n(eff(btn(d, CapyButton::Raised, REST).radius, btn(d, CapyButton::Raised, REST).shape))),
         row!("button.raised.pad_x", ".dialog-footer > button padding 0 16px", |_d| n(16.0), |d| n(btn(d, CapyButton::Raised, REST).pad_x)),
         row!("button.raised.weight", ".dialog-footer > button font-weight 500", |_d| n(500.0), |d| n(btn(d, CapyButton::Raised, REST).text.weight)),

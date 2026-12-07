@@ -36,6 +36,7 @@ pub const FLAT_BUTTON_TINT: [f32; 2] = [0.07, 0.16];
 pub const LIST_ROW_TINT: [f32; 2] = [0.04, 0.08];
 const ADW_WINDOW_BG: [Color; 2] = [Color::rgba(0xfa as f32 / 255.0, 0xfa as f32 / 255.0, 0xfb as f32 / 255.0, 1.0), Color::rgba(0x22 as f32 / 255.0, 0x22 as f32 / 255.0, 0x26 as f32 / 255.0, 1.0)];
 const PILL_RADIUS: f32 = 999.0;
+const RAISED_FILL_ALPHA: [[f32; 2]; 2] = [[0.2255, 0.4216], [0.0905, 0.1910]];
 const FLOATING_PANEL_RADIUS: f32 = 12.0;
 const BRUSH_SETTINGS_TROUGH_ALPHA: f32 = 0.12;
 const BRUSH_SETTINGS_HIGHLIGHT_ALPHA: f32 = 0.45;
@@ -627,13 +628,12 @@ impl FormMetrics {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PickerMetrics {
-    pub field_height: f32,
     pub spin_pad: f32,
     pub fill_opacity: f32,
 }
 
 impl PickerMetrics {
-    pub const DEFAULT: Self = Self { field_height: 28.0, spin_pad: 4.0, fill_opacity: 0.10 };
+    pub const DEFAULT: Self = Self { spin_pad: 4.0, fill_opacity: 0.10 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1134,6 +1134,11 @@ impl CapyTheme {
         text.with_alpha(text.0[3] * self.metrics.picker.fill_opacity)
     }
 
+    fn raised_fill(&self, step: usize) -> Color {
+        let c = &self.palette;
+        alpha_over(c.settings, c.text, RAISED_FILL_ALPHA[usize::from(c.dark)][step])
+    }
+
     pub fn dialog_field_fill(&self) -> Color {
         let text = self.palette.text;
         text.with_alpha(text.0[3] * self.metrics.field.fill_opacity)
@@ -1321,6 +1326,8 @@ impl ButtonCatalog for CapyTheme {
             CapyButton::Raised | CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response => {
                 s.fill = match class {
                     CapyButton::Raised if sel => c.control_active,
+                    CapyButton::Raised if pre => self.raised_fill(1),
+                    CapyButton::Raised if hov => self.raised_fill(0),
                     CapyButton::Raised => self.page_control_fill(),
                     CapyButton::WindowClose if sel || pre => c.control_active,
                     CapyButton::WindowClose if hov => c.control_hover,
@@ -1357,7 +1364,7 @@ impl ButtonCatalog for CapyTheme {
             } else if hov {
                 s.fill = alpha_over(s.fill, c.accent_fg, ACCENT_BUTTON_HOVER_ALPHA);
             }
-        } else if class != CapyButton::Destructive && (sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response)) {
+        } else if class != CapyButton::Destructive && (sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response | CapyButton::Raised)) {
             if pre {
                 s.fill = alpha_over(s.fill, c.text, press_a);
             } else if hov && !(class == CapyButton::Pill && sel) {
