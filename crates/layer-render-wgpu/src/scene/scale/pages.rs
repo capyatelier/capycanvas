@@ -2769,10 +2769,13 @@ pub(super) mod query_tests {
         assert!(r.outstanding_terms().is_empty(),"parked optional work is not outstanding: {:?}",r.outstanding_terms());
         assert_eq!(r.next_frame(),layer_render::FrameDemand::Wait,"an idle renderer with parked refinement requests no frame");
         assert!(r.settled(),"parked optional work does not hold settledness");
+        let worker=|r:&WgpuRasterizer|crate::classify(&crate::DemandState::worker(web_time::Instant::now(),r.outlook(),Default::default()));
+        assert_eq!(worker(&r),crate::Demand::Idle,"a worker whose refinement waits on room another holder keeps parks until that holder releases it");
         while woken.try_recv().is_ok() {}
         drop(held);
         woken.recv_timeout(std::time::Duration::from_secs(1)).expect("the release wakes the parked refinement");
         assert_eq!(r.next_frame(),layer_render::FrameDemand::Work,"released room resumes the parked refinement");
+        assert_eq!(worker(&r),crate::Demand::Blocked(crate::Input::Owner),"the woken worker asks its owner for the frame that resumes the refinement");
         crate::test_support::submit_settled(&mut r,frame);
         let main=r.scale_display.as_ref().unwrap();
         assert!(std::iter::once(main).chain(main.overview.as_deref()).all(|cache|table(cache).cells.iter().all(|cell|!cell.pending())),"the resumed refinement completes every cell");
