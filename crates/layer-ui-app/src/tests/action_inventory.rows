@@ -340,7 +340,7 @@ SET-28|settings|tooltips window deactivation|tap|hides tooltips|tooltips.rs:130|
 SET-29|settings|transparency choice button|tap|chooses the background|transparency_choice.rs:42|appearance|button:#3d3d3d|A:Preferences
 SET-30|settings|image selector button|tap|chooses the image|image_selector.rs:43|appearance|radio:Sleeping|A:Preferences
 SET-31|settings|canvas notice action button|tap|runs the notice action|notice.rs:71|-:notice actions come from refused canvas strokes, which are engine events this harness does not produce (see CAN-01)|-|-
-SET-32|settings|profile library Done button|tap|closes the library|files/profile/library/manager.rs:336|color>tap@button:Manage Profiles…|button:Done|X:button:Add Profile
+SET-32|settings|profile library Done button|tap|closes the library|files/profile/library/manager.rs:336|color>tap@button:Manage Profiles…|any:Manage Color Profiles+217,-227|X:button:Add Profile
 SET-33|settings|profile library Add button|tap|adds a profile|files/profile/library/manager.rs:383|color>tap@button:Manage Profiles…|button:Add Profile|A:SavedProfile
 SET-34|settings|profile library search|key:Return|filters the profiles|files/profile/library/manager.rs:388|-:profile library rows exist only after the host imports an ICC file through its file chooser, which this harness cannot answer|-|-
 SET-35|settings|profile library row menu item|tap|hides or removes the profile|files/profile/library/manager.rs:94|-:profile library rows exist only after the host imports an ICC file through its file chooser, which this harness cannot answer|-|-

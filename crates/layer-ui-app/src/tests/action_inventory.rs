@@ -2,7 +2,7 @@ use super::*;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 9;
+const FAILING_ROWS: usize = 7;
 const UNREACHED_ROWS: usize = 0;
 const EXCLUDED_ROWS: usize = 67;
 
@@ -268,6 +268,9 @@ impl LiveRig {
     fn answer_requests(&mut self) {
         use layer_ui::{DocumentRequest, HostRequestKind, PaletteCommand};
         enum Answer { Color, Prompt, New }
+        for request in self.session.take_saved_profile_requests() {
+            if matches!(request, layer_ui::saved_profiles::SavedProfileRequest::List) { self.session.set_saved_profiles(Arc::from([]), None); }
+        }
         loop {
             let next = self.session.state().requests.iter().filter(|r| !self.handled.contains(&format!("{:?}", r.id))).find_map(|r| match &r.kind {
                 HostRequestKind::ColorSlot { .. } | HostRequestKind::PropertyColor { .. } | HostRequestKind::GradientColor { .. } => Some((r.id, Answer::Color)),
