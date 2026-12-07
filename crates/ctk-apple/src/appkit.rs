@@ -920,6 +920,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsy
 
 pub fn run_app(launch: impl FnOnce() + Send + 'static) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("The AppKit shell must start on the main thread")?;
+    crate::errors::report_to_unified_log();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let delegate = AppDelegate::new(mtm);

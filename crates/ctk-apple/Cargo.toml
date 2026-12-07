@@ -13,6 +13,7 @@ ctk-runtime = { path = "../ctk-runtime" }
 percent-encoding = "2"
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
+ctk-loop = { path = "../ctk-loop" }
 ctk-scene = { path = "../ctk-scene" }
 wgpu.workspace = true
 libc = "0.2"

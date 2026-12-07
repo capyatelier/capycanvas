@@ -1261,6 +1261,7 @@ define_class!(
 
 pub fn run_app(launch: impl FnOnce() + Send + 'static) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("The UIKit shell must start on the main thread")?;
+    crate::errors::report_to_unified_log();
     *LAUNCH.lock().unwrap() = Some(Box::new(launch));
     let _ = SceneDelegate::class();
     UIApplication::main(None, Some(&NSString::from_class(AppDelegate::class())), mtm)

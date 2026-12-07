@@ -4,6 +4,8 @@ mod a11y;
 mod appkit;
 #[cfg(target_vendor = "apple")]
 mod clock;
+#[cfg(target_vendor = "apple")]
+mod errors;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod display;
 mod drop;
