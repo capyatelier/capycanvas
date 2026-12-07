@@ -176,7 +176,7 @@ class Runner:
                    "saved_documents_tolerate_missing_and_unknown_fields"], self.root)
 
     def skip_preview(self, mode):
-        self.record("SKIP", f"{mode}.gtk-preview", "GTK native_write_compat_fixtures needs a GPU; "
+        self.record("SKIP", f"{mode}.app-preview", "layer-host write_app_preview_fixture needs a GPU; "
                     "committed app-rendered preview fixtures are covered in rust")
 
     def upgrade(self):

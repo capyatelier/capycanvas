@@ -429,7 +429,7 @@ for crate in layer-core layer-ui layer-host; do
     cargo test --locked -p "$crate" write_compat_fixtures -- --ignored
 done
 CAPY_COMPAT_OUT="$PWD/crates/layer-core/tests/compat/$CAPY_RELEASE_VERSION" \
-  bash tools/performance/workspace-motion.sh gtk --native-test=native_write_compat_fixtures --native-storage
+  cargo test --locked -p layer-host write_app_preview_fixture -- --ignored
 CAPY_BLESS=1 cargo test --locked -p layer-workspace --features native release_fixtures_load_without_loss
 CAPY_BLESS=1 cargo test --locked -p layer-core -p layer-ui -p layer-host release_fixtures_load_without_loss
 ```

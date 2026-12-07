@@ -15465,5 +15465,3 @@ fn native_genuine_language_composition() {
 mod smoothing_tests;
 #[path = "snapshot_audit_tests.rs"]
 pub(super) mod snapshot_audit;
-#[path = "compat_fixture_tests.rs"]
-mod compat_fixtures;

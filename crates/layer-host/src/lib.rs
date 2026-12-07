@@ -1337,6 +1337,8 @@ impl NativeHost {
 #[cfg(all(test,not(target_arch="wasm32")))]
 mod test_storage;
 #[cfg(all(test,not(target_arch="wasm32")))]
+mod app_preview_compat;
+#[cfg(all(test,not(target_arch="wasm32")))]
 mod tests {
     use super::*;
 
