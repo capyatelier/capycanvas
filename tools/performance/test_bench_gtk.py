@@ -90,6 +90,9 @@ class StepMapping(unittest.TestCase):
         self.assertEqual((env["LAYER_PACING_GPU_TIMESTAMPS"], env["LAYER_NATIVE_TEST_TIMEOUT_MS"]), ("0", "600000"))
         with patch.dict(bench_gtk.os.environ, {}, clear=True):
             self.assertNotIn("CAPY_BENCH_STEPS", bench_gtk.pass_environment(build, {}, Path("/p"), Path("/s"), Path("/o"), inputs, None, "1600x1000", 1, 60))
+            self.assertNotIn("CAPY_BENCH_GPU", bench_gtk.pass_environment(build, {}, Path("/p"), Path("/s"), Path("/o"), inputs, None, "1600x1000", 1, 60))
+            pinned = bench_gtk.pass_environment(build, {}, Path("/p"), Path("/s"), Path("/o"), inputs, None, "1600x1000", 1, 60, gpu=bench_gtk.gpu_pin.Gpu("c1:00.0", "G", 0, 0, 2, False))
+            self.assertEqual(pinned["CAPY_BENCH_GPU"], "c1:00.0")
 
 
 class Cleanup(unittest.TestCase):

@@ -395,7 +395,7 @@ and keys. Passes get fresh app storage; warm passes reuse the version's shader
 caches. Frames are Wayland presentation feedback for the canvas and GTK frame
 clock presentations for the window; memory is `/proc` RSS and `nvidia-smi`
 per-process GPU memory each second. Passes hold the GPU validation lock
-exclusively; `--shared-lock` is for smoke runs that do not qualify timing.
+exclusively, or with `--gpu` the pinned GPU's own lock; `--shared-lock` is for smoke runs that do not qualify timing.
 `--tier` picks the photo and fixtures (default top); `--viewport` and `--scale`
 set the private monitor. Launch latency starts at application setup, not exec.
 

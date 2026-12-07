@@ -1,0 +1,74 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import gpu_pin
+
+
+def gpus(directory):
+    with patch.object(gpu_pin, "LOCK_DIR", Path(directory)):
+        return [gpu_pin.Gpu("21:00.0", "A", 5, 100, 1, False), gpu_pin.Gpu("c1:00.0", "A", 0, 100, 2, False),
+                gpu_pin.Gpu("f1:00.0", "A", 0, 100, 0, True)]
+
+
+class Picker(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.gpus = gpus(self.directory.name)
+        self.held = []
+
+    def hold(self, bus, kind):
+        gpu = next(gpu for gpu in self.gpus if gpu.bus == bus)
+        self.held.append(gpu_pin.try_lock(gpu, kind))
+
+    def tearDown(self):
+        for descriptor in self.held:
+            os.close(descriptor)
+
+    def buses(self, kind):
+        return [gpu.bus for gpu in gpu_pin.preference(kind, self.gpus)]
+
+    def test_bus_names_are_normalized(self):
+        for text in ("c1:00.0", "c1:00", "0000:C1:00.0", "00000000:C1:00.0"):
+            self.assertEqual(gpu_pin.short_bus(text), "c1:00.0")
+        with self.assertRaises(SystemExit):
+            gpu_pin.short_bus("renderD129")
+
+    def test_benches_never_default_to_the_display_gpu_and_tests_overflow_to_it(self):
+        self.assertEqual(self.buses("bench"), ["c1:00.0", "21:00.0"])
+        self.assertEqual(self.buses("test"), ["c1:00.0", "21:00.0", "f1:00.0"])
+
+    def test_the_least_busy_gpu_comes_first(self):
+        self.hold("c1:00.0", "test")
+        self.assertEqual(self.buses("test")[:2], ["21:00.0", "c1:00.0"])
+
+    def test_a_bench_excludes_tests_and_other_benches_on_its_gpu_only(self):
+        self.hold("c1:00.0", "bench")
+        with patch.object(gpu_pin, "gpus", lambda: self.gpus):
+            self.assertEqual(gpu_pin.pick("bench", "auto").bus, "21:00.0")
+            self.assertEqual(gpu_pin.pick("test", "auto").bus, "21:00.0")
+            self.hold("21:00.0", "bench")
+            self.assertEqual(gpu_pin.pick("test", "auto").bus, "f1:00.0")
+
+    def test_shared_holders_share_a_gpu_and_block_a_bench(self):
+        self.hold("c1:00.0", "test")
+        self.hold("c1:00.0", "test")
+        self.assertEqual(self.gpus[1].holders(), 2)
+        self.assertIsNone(gpu_pin.try_lock(self.gpus[1], "bench"))
+
+    def test_a_named_gpu_is_found_by_index_or_address(self):
+        self.assertEqual(gpu_pin.named("2", self.gpus).bus, "c1:00.0")
+        self.assertEqual(gpu_pin.named("f1:00", self.gpus).index, 0)
+
+    def test_a_lock_already_held_by_the_launching_pick_is_not_taken_again(self):
+        self.hold("c1:00.0", "bench")
+        with patch.dict(os.environ, {gpu_pin.LOCKED: "c1:00.0"}):
+            with gpu_pin.GpuLock(self.gpus[1], "bench", timeout=0):
+                pass
+
+
+if __name__ == "__main__":
+    unittest.main()

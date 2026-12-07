@@ -31,6 +31,7 @@ from bench import PASS_MINUTES, pass_order, step_closure
 from bench_analyze import analyze_run, format_table
 from bench_android import CANVAS, documents
 from bench_builds import resolve, sha256
+import gpu_pin
 import nav_metrics
 import pen_metrics
 
@@ -127,7 +128,7 @@ def build(version, host="gtk"):
                 patch_sha256=sha256(PATCHES / f"{target['label']}-gtk.patch") if (PATCHES / f"{target['label']}-gtk.patch").exists() else None, rustc=rustc)
 
 
-def pass_environment(build, entry, profile, scratch, out, inputs, steps, viewport, scale, timeout_s, stress=None):
+def pass_environment(build, entry, profile, scratch, out, inputs, steps, viewport, scale, timeout_s, stress=None, gpu=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith(("CAPY_", "LAYER_", "WAYLAND_", "XDG_"))}
     env.update(TMPDIR=str(scratch), XDG_RUNTIME_DIR=str(scratch / "run"), GVFS_DISABLE_FUSE="1", LAYER_NATIVE_TEST_EXECUTABLE=build["executable"], LAYER_NATIVE_EVENT_MS=str(EVENT_MS),
                LAYER_NATIVE_INPUT_TRACE="1", LAYER_NATIVE_TEST_TIMEOUT_MS=str(timeout_s * 1000), LAYER_MOTION_VIEWPORT=viewport,
@@ -141,6 +142,8 @@ def pass_environment(build, entry, profile, scratch, out, inputs, steps, viewpor
         env["CAPY_BENCH_STEPS"] = ",".join(steps)
     if stress:
         env.update(stress)
+    if gpu:
+        env["CAPY_BENCH_GPU"] = gpu.bus
     return env
 
 
@@ -253,6 +256,14 @@ def wait_for_group(group, seconds=30):
     return False
 
 
+def hold_gpu(args):
+    if args.pinned:
+        return gpu_pin.GpuLock(args.pinned, "test" if args.shared_lock else "bench")
+    lock = GPU_LOCK.open("a")
+    fcntl.flock(lock, fcntl.LOCK_SH if args.shared_lock else fcntl.LOCK_EX)
+    return lock
+
+
 def run_pass(build, entry, run_dir, inputs, args, steps):
     label, number = build["label"], entry["pass"]
     directory = run_dir / DEVICE / label / f"pass-{number}"
@@ -283,7 +294,7 @@ def run_pass(build, entry, run_dir, inputs, args, steps):
         stress["CAPY_STRESS_GLASS_CAPTURE"] = "1"
         stress["LAYER_NATIVE_CAPTURE_DIR"] = str(directory / "glass-capture")
         (directory / "glass-capture").mkdir(parents=True, exist_ok=True)
-    env = pass_environment(build, entry, profile, scratch, out, pass_inputs, steps, args.viewport, args.scale, args.timeout * 60, stress=stress)
+    env = pass_environment(build, entry, profile, scratch, out, pass_inputs, steps, args.viewport, args.scale, args.timeout * 60, stress=stress, gpu=args.pinned)
     host = build.get("host", "gtk")
     command = ["bash", str(ROOT / "tools/performance/workspace-motion.sh"), host, f"--native-test={TEST}",
                "--tablet", "--native-storage", "--native-recovery"]
@@ -294,8 +305,7 @@ def run_pass(build, entry, run_dir, inputs, args, steps):
     sampler = threading.Thread(target=sample_memory, args=(out, rows, done), daemon=True)
     started = time.monotonic()
     print(f"{label} pass {number} ({'cold' if entry['cold'] else 'warm'})", flush=True)
-    with GPU_LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH if args.shared_lock else fcntl.LOCK_EX)
+    with hold_gpu(args):
         sampler.start()
         with (directory / "runner.log").open("w") as log:
             process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -339,6 +349,7 @@ def gpu_name():
 
 
 def run(args):
+    args.pinned = gpu_pin.pick("test" if args.shared_lock else "bench", args.gpu) if args.gpu else None
     chain = json.loads(Path(args.chain).read_text())
     steps = step_closure(chain["steps"], [s.strip() for s in args.steps.split(",") if s.strip()]) if args.steps else None
     hosts = [h.strip() for h in args.host.split(",") if h.strip()]
@@ -366,7 +377,8 @@ def run(args):
               "versions": list(dict.fromkeys([*existing.get("versions", []), *builds])), "chain_sha256": sha256(args.chain),
               "builds": {**existing.get("builds", {}), **builds},
               "devices": {**existing.get("devices", {}), DEVICE: {"host": "gtk", "tier": args.tier, "refresh_hz": 120, "canvas": [width, height],
-                                                                  "viewport": args.viewport, "scale": args.scale, "gpu": gpu_name(),
+                                                                  "viewport": args.viewport, "scale": args.scale, "gpu": args.pinned.name if args.pinned else gpu_name(),
+                                                                  "gpu_bus": args.pinned.bus if args.pinned else None,
                                                                   "steps": steps, "order": order, "passes": []}}}
     (run_dir / "run.json").write_text(json.dumps(record, indent=2) + "\n")
     print(f"{run_dir}: {len(order)} passes, about {len(order) * PASS_MINUTES} min", flush=True)
@@ -396,6 +408,8 @@ def parse(argv=None):
     parser.add_argument("--scale", type=int, default=1, help="private monitor scale (default 1)")
     parser.add_argument("--run-id", default=time.strftime("%Y%m%d-%H%M%S"))
     parser.add_argument("--timeout", type=int, default=40, help="minutes allowed for each pass (default 40)")
+    parser.add_argument("--gpu", default=os.environ.get("CAPY_BENCH_GPU"),
+                        help="pin the private Mutter, the app and the lock to one GPU: auto, a LAYER_GPU_INDEX or a PCI address (default $CAPY_BENCH_GPU; unset keeps the global lock)")
     parser.add_argument("--shared-lock", action="store_true", help="hold the GPU lock shared; such passes do not qualify timing")
     parser.add_argument("--stress-active-brush", action="store_true", help="keep a live brush stroke active during UI motion steps")
     parser.add_argument("--stress-owner-stall-ms", type=int, default=0, help="inject periodic owner thread stalls of N ms during UI motion")

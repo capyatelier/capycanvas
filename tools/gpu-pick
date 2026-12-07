@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec python3 "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/performance/gpu_pin.py" "$@"

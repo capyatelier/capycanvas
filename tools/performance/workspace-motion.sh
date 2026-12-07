@@ -9,6 +9,18 @@ fi
 shift
 motion_platform=${1:-gtk}
 shift || true
+motion_gpu=${CAPY_BENCH_GPU:-}
+if [[ "$motion_platform" != command ]]; then
+    motion_rest=()
+    while (($#)); do
+        case "$1" in
+            --gpu) motion_gpu=${2:?--gpu needs a GPU}; shift 2 ;;
+            --gpu=*) motion_gpu=${1#--gpu=}; shift ;;
+            *) motion_rest+=("$1"); shift ;;
+        esac
+    done
+    set -- ${motion_rest[@]+"${motion_rest[@]}"}
+fi
 if [[ $# -eq 0 ]]; then set -- --workspace-motion; fi
 case "$motion_platform" in
     gtk)
@@ -63,7 +75,14 @@ export CAPY_STORAGE_DIR="$motion_run_dir/storage"
 mkdir "$LAYER_NATIVE_INPUT_DIR" "$CAPY_STORAGE_DIR"
 unset DISPLAY
 printf 'Workspace test logs: %s\n' "$motion_run_dir"
-env -u G_DEBUG mutter --headless --wayland --no-x11 \
+motion_pin=()
+if [[ -n $motion_gpu ]]; then
+    motion_gpu=$(python3 tools/performance/gpu_pin.py resolve "$motion_gpu")
+    mapfile -t motion_pin < <(python3 tools/performance/gpu_pin.py bwrap-args "$motion_gpu" "$motion_run_dir/udev")
+    motion_pin=(bwrap --die-with-parent --dev-bind / / "${motion_pin[@]}" --)
+    printf 'Workspace test GPU: %s\n' "$motion_gpu"
+fi
+env -u G_DEBUG ${motion_pin[@]+"${motion_pin[@]}"} mutter --headless --wayland --no-x11 \
     --virtual-monitor="${LAYER_MOTION_VIEWPORT:-1600x1000}@${LAYER_MOTION_REFRESH:-120}" \
     --wayland-display="$WAYLAND_DISPLAY" >"$motion_run_dir/mutter.log" 2>&1 &
 motion_compositor_pid=$!

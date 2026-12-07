@@ -90,6 +90,9 @@ generated code; qualify frame performance before changing the launcher default.
 - Close only processes you started. Match them by something unique to your run,
   such as your worktree path, never by a bare program name that also matches
   other sessions' apps.
+- Pin GPU work to one GPU under its own lock with `tools/gpu-pick run bench|test -- COMMAND`, or `--gpu` on
+  `workspace-motion.sh` and `bench_gtk.py` and `LAYER_GPU_INDEX` for headless tests: benches take 21:00 or c1:00
+  exclusively, tests share any GPU, and the display GPU f1:00 is only a test overflow; unpinned work keeps the global lock.
 - `RUST_TEST_THREADS` defaults to 4 in [`.cargo/config.toml`](../../.cargo/config.toml)
   because renderer tests create a GPU device each; see [testing](testing.md#shared-rust).
 
