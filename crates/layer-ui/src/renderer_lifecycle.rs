@@ -17,7 +17,7 @@ pub const LAUNCH_WASM_END: f32 = 0.75;
 pub const LAUNCH_PROGRESS_CAP: f32 = 0.99;
 
 pub fn launch_bar_fraction(platform: crate::Platform, progress: f32) -> f32 {
-    let floor = if platform == crate::Platform::Web { LAUNCH_WASM_END } else { 0.0 };
+    let floor = if platform.web() { LAUNCH_WASM_END } else { 0.0 };
     floor + (1.0 - floor) * progress.clamp(0.0, 1.0)
 }
 

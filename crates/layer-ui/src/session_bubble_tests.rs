@@ -362,7 +362,7 @@ fn hdr_bubble_layout_only_appears_on_hosts_with_the_intensity_control() {
         let mut s = hdr_desk(depth, platform);
         let id = take_ring(&mut s, FAR);
         let layout = view(&s, id).color.unwrap();
-        let enabled = matches!(platform, Platform::Gtk | Platform::Web | Platform::Android | Platform::Windows | Platform::Mac | Platform::Ios);
+        let enabled = matches!(platform, Platform::Gtk | Platform::Web | Platform::WebApple | Platform::Android | Platform::Windows | Platform::Mac | Platform::Ios);
         assert_eq!(layout.intensity.is_some(), enabled, "{platform:?}");
         assert_eq!(act(&mut s, BubbleAction::SetIntensity { id, stops: 1. }).is_ok(), enabled, "{platform:?}");
         if !enabled { assert_eq!(layout.bounds().height, layout.diameter); }

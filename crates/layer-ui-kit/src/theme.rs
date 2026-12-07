@@ -93,7 +93,7 @@ pub const fn default_platform() -> Platform {
 pub fn platform_tag(platform: Platform) -> &'static str {
     match platform {
         Platform::Gtk => "gtk",
-        Platform::Web => "web",
+        Platform::Web | Platform::WebApple => "web",
         Platform::Windows => "windows",
         Platform::Mac => "mac",
         Platform::Ios => "ios",

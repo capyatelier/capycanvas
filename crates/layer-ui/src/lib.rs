@@ -804,7 +804,7 @@ command_ids! {
 impl CommandId {
     pub fn available_on(self, platform: Platform) -> bool {
         match self {
-            Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Web | Platform::Mac | Platform::Windows),
+            Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Mac | Platform::Windows) || platform.web(),
             Self::NewWindow | Self::CloseWindow => platform.native_windows(),
             Self::OneFingerDrag => platform.touch_gestures(),
             _ => true,

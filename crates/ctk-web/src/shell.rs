@@ -132,6 +132,8 @@ struct WebShell {
     pen: Arc<InputDevice>,
     cursors: ctk::CursorDecision,
     cursor_device: ctk::CursorDevice,
+    keyboard: crate::browser::KeyboardPlatform,
+    control_click: bool,
     text: web_sys::HtmlTextAreaElement,
     ime: ImeComposer,
     services: Arc<crate::services::WebServices>,
@@ -195,6 +197,8 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             pen,
             cursors: ctk::CursorDecision::uniform(ctk_scene::CursorIcon::Default),
             cursor_device: ctk::CursorDevice::Pointer,
+            keyboard: crate::browser::browser_keyboard_platform(),
+            control_click: false,
             services: services.clone(),
             drag: None,
             gesture_rotation: 0.0,
@@ -229,7 +233,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
                 shell: Arc::new(WebShellHandle(waker)),
                 services,
                 initial_scale: scale,
-                form_factor: crate::form_factor::browser_form_factor(),
+                form_factor: crate::browser::browser_form_factor(),
             },
             bind,
             Box::new(WebShellExit),
@@ -547,18 +551,23 @@ impl WebShell {
         let position = logical(event);
         let (scale, modifiers, time_ns) = (self.scale as f32, modifiers(event), event_ns(event.time_stamp()));
         let closed = match kind {
-            "pointermove" => self.input.mouse_move(position, scale, modifiers, Some(ctk_runtime::router::MouseButtons(event.buttons() as u8)), time_ns),
+            "pointermove" => self.input.mouse_move(position, scale, modifiers, Some(ctk_runtime::router::MouseButtons(crate::browser::held_mouse_buttons(event.buttons(), self.control_click))), time_ns),
             "pointerdown" | "pointerup" => {
                 let pressed = kind == "pointerdown";
                 if pressed {
                     let _ = self.root.set_pointer_capture(event.pointer_id());
+                    self.control_click = crate::browser::control_click_is_secondary(self.keyboard, event.button(), event.ctrl_key());
                 }
                 let button = match event.button() {
                     1 => MouseButton::Middle,
                     2 => MouseButton::Secondary,
+                    0 if self.control_click => MouseButton::Secondary,
                     0 => MouseButton::Primary,
                     _ => MouseButton::Other,
                 };
+                if !pressed {
+                    self.control_click = false;
+                }
                 self.input.mouse_button(button, pressed, position, scale, modifiers, time_ns)
             }
             "pointerleave" => self.input.route(RouterInput::PointerLeave { scale, time_ns }),

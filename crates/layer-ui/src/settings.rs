@@ -13,26 +13,28 @@ pub use color::{MissingProfilePolicy, PhotoOpenPolicy};
 pub enum Platform {
     Gtk,
     Web,
+    WebApple,
     Windows,
     Mac,
     Ios,
     Android,
 }
 impl Platform {
-    pub const ALL: [Self; 6] = [Self::Gtk, Self::Web, Self::Windows, Self::Mac, Self::Ios, Self::Android];
-    pub const fn presents_phone_layout(self) -> bool { matches!(self, Self::Gtk | Self::Web | Self::Android | Self::Ios) }
+    pub const ALL: [Self; 7] = [Self::Gtk, Self::Web, Self::WebApple, Self::Windows, Self::Mac, Self::Ios, Self::Android];
+    pub const fn web(self) -> bool { matches!(self, Self::Web | Self::WebApple) }
+    pub const fn presents_phone_layout(self) -> bool { matches!(self, Self::Gtk | Self::Android | Self::Ios) || self.web() }
     pub fn apple(self) -> bool {
-        matches!(self, Self::Mac | Self::Ios)
+        matches!(self, Self::Mac | Self::Ios | Self::WebApple)
     }
     pub fn native_windows(self) -> bool {
         // The iOS host is an iPad app with independent native editor scenes.
         matches!(self, Self::Gtk | Self::Windows | Self::Mac | Self::Ios)
     }
     pub fn touch_gestures(self) -> bool {
-        matches!(self, Self::Gtk | Self::Web | Self::Windows | Self::Android | Self::Ios)
+        matches!(self, Self::Gtk | Self::Windows | Self::Android | Self::Ios) || self.web()
     }
     pub fn pen_buttons(self) -> bool {
-        matches!(self, Self::Gtk | Self::Web | Self::Windows | Self::Android | Self::Mac)
+        matches!(self, Self::Gtk | Self::Windows | Self::Android | Self::Mac) || self.web()
     }
     pub fn touch_primary(self) -> bool {
         matches!(self, Self::Ios | Self::Android)
@@ -262,7 +264,7 @@ impl EraserEnd {
 impl Settings {
     pub const MAX_FILE_BYTES: usize = 1024 * 1024;
     pub fn defaults_for(platform: Platform) -> Self {
-        Self { platform_prediction: platform != Platform::Web, ..Self::default() }
+        Self { platform_prediction: !platform.web(), ..Self::default() }
     }
     pub fn language_preference(saved: &str) -> crate::LanguagePreference {
         if saved.len() > Self::MAX_FILE_BYTES { return Default::default(); }
@@ -1216,7 +1218,7 @@ impl Settings {
                 &localizer.text(match platform {
                     Platform::Android => MessageId::SETTINGS_USE_ANDROID_STROKE_PREDICTION,
                     Platform::Ios => MessageId::SETTINGS_USE_IPADOS_STROKE_PREDICTION,
-                    Platform::Web => MessageId::SETTINGS_USE_BROWSER_STROKE_PREDICTION,
+                    Platform::Web | Platform::WebApple => MessageId::SETTINGS_USE_BROWSER_STROKE_PREDICTION,
                     Platform::Windows => MessageId::SETTINGS_USE_WINDOWS_STROKE_PREDICTION,
                     Platform::Mac => MessageId::SETTINGS_USE_MACOS_STROKE_PREDICTION,
                     Platform::Gtk => MessageId::SETTINGS_USE_LINUX_STROKE_PREDICTION,
@@ -1418,7 +1420,7 @@ impl Settings {
                         PreferenceKind::Info {
                             value: localizer.text(match platform {
                                 Platform::Gtk => MessageId::SETTINGS_VULKAN_WAYLAND,
-                                Platform::Web => MessageId::SETTINGS_WEBGPU,
+                                Platform::Web | Platform::WebApple => MessageId::SETTINGS_WEBGPU,
                                 Platform::Windows => MessageId::SETTINGS_DIRECT3D_12,
                                 _ => MessageId::SETTINGS_NATIVE_GPU,
                 })
@@ -3057,7 +3059,7 @@ mod restore_tests {
     #[test]
     fn only_the_browser_starts_without_its_own_stroke_prediction() {
         for platform in Platform::ALL {
-            let expected = Settings { platform_prediction: platform != Platform::Web, ..Default::default() };
+            let expected = Settings { platform_prediction: !platform.web(), ..Default::default() };
             assert_eq!(Settings::defaults_for(platform), expected, "{platform:?}");
             for saved in ["", "{}", r#"{"theme":"dark"}"#] {
                 let restored = Settings::restore_for(platform, saved, &Localizer::shared(UiLanguage::English));
@@ -3081,10 +3083,10 @@ mod restore_tests {
     fn resetting_stroke_prediction_returns_the_platform_default() {
         let english = Localizer::shared(UiLanguage::English);
         for platform in Platform::ALL {
-            let mut settings = Settings { platform_prediction: platform == Platform::Web, ..Default::default() };
+            let mut settings = Settings { platform_prediction: platform.web(), ..Default::default() };
             let mut state = PreferencesState::default();
             state.edit(&mut settings, PreferenceAction::Reset { id: PreferenceId::PlatformPrediction }, platform, &english);
-            assert_eq!(settings.platform_prediction, platform != Platform::Web, "{platform:?}");
+            assert_eq!(settings.platform_prediction, !platform.web(), "{platform:?}");
         }
     }
 

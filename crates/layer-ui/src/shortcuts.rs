@@ -264,7 +264,7 @@ impl KeyChord {
         )
     }
     pub fn available(&self, platform: Platform) -> bool {
-        !(platform == Platform::Web
+        !(platform.web()
             && (matches!(self.key.as_str(), "f5" | "f11" | "f12")
                 || self.command
                     && !self.alt
@@ -1046,7 +1046,7 @@ impl Settings {
     }
     pub(crate) fn scope_of(&self, id: &str) -> BindingScope {
         static DEFAULTS: std::sync::LazyLock<std::collections::HashMap<String, BindingScope>> = std::sync::LazyLock::new(|| {
-            [Platform::Gtk, Platform::Web, Platform::Android, Platform::Windows, Platform::Mac, Platform::Ios]
+            Platform::ALL
                 .into_iter()
                 .flat_map(definitions)
                 .map(|(definition, _)| (definition.id.clone(), definition.scope.clone()))
@@ -1364,6 +1364,25 @@ mod tests {
             let backspace = KeyChord { key: "backspace".into(), ..chord };
             assert_eq!(backspace.label(platform), "Shift+Ctrl+Alt+Backspace");
         }
+    }
+
+    #[test]
+    fn apple_browsers_label_and_tooltip_shortcuts_like_the_apple_hosts() {
+        let undo = UiAction::Invoke { command: CommandId::Undo };
+        let redo = KeyChord { key: "z".into(), command: true, shift: true, alt: false };
+        let settings = Settings::default();
+        for (platform, undo_label, redo_label) in [
+            (Platform::Web, "Ctrl+Z", "Shift+Ctrl+Z"),
+            (Platform::WebApple, "⌘+Z", "⌘+Shift+Z"),
+            (Platform::Mac, "⌘+Z", "⌘+Shift+Z"),
+        ] {
+            assert_eq!(settings.action_shortcut(&undo, platform), undo_label, "{platform:?}");
+            assert_eq!(redo.label(platform), redo_label, "{platform:?}");
+            assert!(settings.action_tooltip_english("Undo", &undo, platform).ends_with(&format!("({undo_label})")), "{platform:?}");
+        }
+        assert!(Platform::WebApple.web() && Platform::WebApple.apple() && !Platform::Web.apple());
+        let reserved = KeyChord { key: "w".into(), command: true, shift: false, alt: false };
+        assert!(!reserved.available(Platform::Web) && !reserved.available(Platform::WebApple) && reserved.available(Platform::Mac));
     }
 
     #[test]

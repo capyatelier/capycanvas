@@ -21,7 +21,7 @@ impl SessionLayout {
             layer_ui::Platform::Windows => Some(Self::WINDOWS),
             layer_ui::Platform::Mac | layer_ui::Platform::Ios => Some(Self::APPLE),
             layer_ui::Platform::Android => Some(Self::ANDROID),
-            layer_ui::Platform::Web => Some(Self::WEB),
+            layer_ui::Platform::Web | layer_ui::Platform::WebApple => Some(Self::WEB),
         }
     }
 

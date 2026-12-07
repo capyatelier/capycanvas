@@ -5556,6 +5556,31 @@ mod tests {
     }
 
     #[test]
+    fn browser_shortcuts_follow_the_keyboard_platform() {
+        let ctrl = ctk::KeyModifiers { ctrl: true, ..Default::default() };
+        let meta = ctk::KeyModifiers { logo: true, ..Default::default() };
+        for (platform, primary, other) in [(Platform::Web, ctrl, meta), (Platform::WebApple, meta, ctrl)] {
+            let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], platform, Localizer::shared(UiLanguage::English)).unwrap();
+            let layers = |session: &UiSession<DummyRenderer>| session.state().layers.len();
+            let initial = layers(&session);
+            session.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap();
+            assert_eq!(layers(&session), initial + 1, "{platform:?}");
+            let press = |session: &mut UiSession<DummyRenderer>, key: char, modifiers| {
+                let press = ctk::KeyPress { keysym: key as u32, utf8: String::new(), modifiers };
+                let handled = dispatch_session_key(session, &press, true, platform, None).unwrap().1;
+                dispatch_session_key(session, &press, false, platform, None).unwrap();
+                handled
+            };
+            press(&mut session, 'z', other);
+            assert_eq!(layers(&session), initial + 1, "{platform:?}");
+            assert!(press(&mut session, 'z', primary), "{platform:?}");
+            assert_eq!(layers(&session), initial, "{platform:?}");
+            assert!(press(&mut session, 'y', primary), "{platform:?}");
+            assert_eq!(layers(&session), initial + 1, "{platform:?}");
+        }
+    }
+
+    #[test]
     fn windows_shortcuts_execute_through_shared_session_without_sticky_modifiers() {
         let localization = Localizer::shared(UiLanguage::English);
         let mut session = UiSession::blank_localized(

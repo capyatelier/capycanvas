@@ -127,7 +127,7 @@ impl HeaderItem {
     /// Native hosts retain their OS/menu fullscreen actions, not a title-bar tile.
     pub fn available_on(self, platform: Platform) -> bool {
         match self {
-            Self::Fullscreen => platform == Platform::Web,
+            Self::Fullscreen => platform.web(),
             Self::Menu | Self::MenuLabels => platform != Platform::Mac,
             _ => true,
         }
@@ -320,7 +320,7 @@ impl HeaderLayout {
     }
 
     fn with_platform_controls(mut self, platform: Platform) -> Self {
-        if platform == Platform::Web {
+        if platform.web() {
             let settings = self.zones[2]
                 .iter()
                 .find(|entry| entry.item == HeaderItem::Settings)

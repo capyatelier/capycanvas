@@ -1251,9 +1251,9 @@ fn phone_presentation_waits_for_each_hosts_capability() {
             s.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
             let input = s.layout_resolve_input();
             let resolved = input.resolve(viewport);
-            assert_eq!(resolved.phone.is_some(), matches!(platform, Platform::Gtk | Platform::Web | Platform::Android | Platform::Ios));
-            assert_eq!(s.phone_layout().is_some(), matches!(platform, Platform::Gtk | Platform::Web | Platform::Android | Platform::Ios));
-            if !matches!(platform, Platform::Gtk | Platform::Web | Platform::Android | Platform::Ios) {
+            assert_eq!(resolved.phone.is_some(), matches!(platform, Platform::Gtk | Platform::Web | Platform::WebApple | Platform::Android | Platform::Ios));
+            assert_eq!(s.phone_layout().is_some(), matches!(platform, Platform::Gtk | Platform::Web | Platform::WebApple | Platform::Android | Platform::Ios));
+            if !matches!(platform, Platform::Gtk | Platform::Web | Platform::WebApple | Platform::Android | Platform::Ios) {
                 let desktop = s.state.workspace.layout.resolved(viewport);
                 assert_eq!(resolved.work_area, desktop.work_area);
                 assert_eq!(resolved.groups.len(), desktop.groups.len());

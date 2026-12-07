@@ -849,7 +849,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn platform_prediction_available(&self) -> bool {
         match self.state.platform {
             Platform::Ios => self.platform_prediction_available.unwrap_or(true),
-            Platform::Android | Platform::Web | Platform::Windows => {
+            Platform::Android | Platform::Web | Platform::WebApple | Platform::Windows => {
                 self.platform_prediction_available.unwrap_or(false)
             }
             _ => false,
@@ -1164,7 +1164,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             layer_engine::ToolKind::Finger => true,
             layer_engine::ToolKind::Mouse => false,
             _ if event.flags.contains(layer_engine::SampleFlags::INDIRECT_POINTER) => false,
-            _ => self.finger.device != DeviceClass::Desktop || !matches!(self.state.platform, Platform::Mac | Platform::Web),
+            _ => self.finger.device != DeviceClass::Desktop || !matches!(self.state.platform, Platform::Mac | Platform::Web | Platform::WebApple),
         }
     }
     pub(crate) fn switches_toolbar_drawer(&self, anchor: TileAnchor) -> bool {

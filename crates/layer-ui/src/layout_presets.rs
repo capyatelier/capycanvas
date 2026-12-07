@@ -33,7 +33,7 @@ impl WorkspacePreset {
 
     pub fn initial(platform: crate::Platform, mobile_browser: bool) -> Self {
         if matches!(platform, crate::Platform::Android | crate::Platform::Ios)
-            || (platform == crate::Platform::Web && mobile_browser)
+            || (platform.web() && mobile_browser)
         { Self::Painter } else { Self::Illustrator }
     }
 
@@ -469,7 +469,7 @@ mod tests {
                 assert!(items.iter().all(|item| item.available_on(platform)));
                 assert_eq!(
                     items.contains(&HeaderItem::Fullscreen),
-                    platform == Platform::Web
+                    platform.web()
                 );
                 assert!(
                     items.contains(&HeaderItem::Capy) && items.contains(&HeaderItem::Workspaces)
@@ -481,7 +481,7 @@ mod tests {
                     last,
                     if !minimal {
                         HeaderItem::Settings
-                    } else if platform == Platform::Web {
+                    } else if platform.web() {
                         HeaderItem::Fullscreen
                     } else {
                         HeaderItem::Tool { control: ToolbarControl::Color }

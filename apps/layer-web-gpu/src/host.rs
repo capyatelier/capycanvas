@@ -1,7 +1,7 @@
 use crate::canvas::{WebCanvasParent, install_raster_workers, platform};
 use ctk_loop::LoopHost;
 use ctk_runtime::router::InputDevice;
-use ctk_web::{FrameLoopHost, WebEmbedded, WebPlatform};
+use ctk_web::{FrameLoopHost, KeyboardPlatform, WebEmbedded, WebPlatform};
 use layer_ui::PenDeviceInfo;
 use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, HostStore, OwnerMsg, SettingsStore};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ const ROOT_ID: &str = "capy";
 
 struct WebHostServices {
     workspaces: JsValue,
+    platform: layer_ui::Platform,
 }
 
 impl WebHostServices {
@@ -23,7 +24,7 @@ impl WebHostServices {
 
 impl HostServices for WebHostServices {
     fn platform(&self) -> layer_ui::Platform {
-        layer_ui::Platform::Web
+        self.platform
     }
 
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
@@ -70,7 +71,11 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
     ctk_web::report_panics();
     ctk_web::set_glue_url(&glue);
     layer_host::browser_memory::seed_process_budget();
-    let services = WebHostServices { workspaces };
+    let ui_platform = match ctk_web::browser_keyboard_platform() {
+        KeyboardPlatform::Apple => layer_ui::Platform::WebApple,
+        KeyboardPlatform::Other => layer_ui::Platform::Web,
+    };
+    let services = WebHostServices { workspaces, platform: ui_platform };
     if let Some(initialize) = services.client_method("initialize") {
         initialize.call1(&services.workspaces, &wasm_bindgen::module())?;
     }

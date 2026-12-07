@@ -1,12 +1,12 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 mod a11y;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod browser;
 #[cfg(target_arch = "wasm32")]
 mod clock;
 #[cfg(target_arch = "wasm32")]
 mod files;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod form_factor;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod formats;
 #[cfg(target_arch = "wasm32")]
@@ -25,6 +25,8 @@ mod shell;
 #[cfg(target_arch = "wasm32")]
 mod workers;
 
+#[cfg(target_arch = "wasm32")]
+pub use browser::{KeyboardPlatform, browser_keyboard_platform};
 #[cfg(target_arch = "wasm32")]
 pub use clock::{WebClock, event_ns, now_ns};
 #[cfg(target_arch = "wasm32")]
