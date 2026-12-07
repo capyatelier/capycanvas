@@ -69,7 +69,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         let area = frame.resolved.map_or(Rect::new(0.0, 0.0, frame.viewport[0], frame.viewport[1]), |r| bounds_to_rect(r.work_area));
         let scale = state.last_scale.max(0.5);
         let avoid: Vec<[f32; 2]> = frame.snapshot.map(|s| [s.brush.color_picker.sample_point, s.brush.color_picker.loupe_point]).into_iter().flatten().flatten()
-            .map(|p| p.map(|v| v / scale)).collect();
+            .map(|p| p.map(|v| v / scale)).chain(state.retained_hover().map(|(pointer, ..)| pointer)).collect();
         (area, avoid, state.strip_corner.get())
     }));
     let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), workspace: workspace.as_ref(),

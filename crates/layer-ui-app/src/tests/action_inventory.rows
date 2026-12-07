@@ -414,6 +414,7 @@ CED-19|colour editor|clipboard shortcuts|key:Ctrl+C|copies or pastes a colour|co
 CED-20|colour editor|Cancel button|tap|closes without applying|color_editor.rs:1140|coloreditor|label:Cancel|X:id:page-dialog
 CED-21|colour editor|Apply button|tap|applies the colour|color_editor.rs:1141|coloreditor|label:Use Color|X:id:page-dialog
 CED-22|colour editor|colour well button|tap|opens the colour editor for the colour|color_editor.rs:1215/1368|fx:color/photo-filter|button:Color|O:id:page-dialog
+CED-23|colour editor|pick strip|hover|moves the strip to a free corner|color_editor.rs:1220-1227/1243-1259|coloreditor>tap@button:Pick from the canvas|id:edit-color-strip|V:id:edit-color-strip
 NUM-01|number field|spin input text|type:42|commits the typed value|number_control.rs:685/695/835/840|workspace|id:tool-setting-size|A:Set
 NUM-02|number field|number display button|tap|opens the inline editor or popover|number_control.rs:810|workspace|id:tool-setting-size|F:id:tool-setting-size
 NUM-03|number field|step buttons|tap|steps the value|number_control.rs:913|imagesize|button:Width@1|A:ImageSize

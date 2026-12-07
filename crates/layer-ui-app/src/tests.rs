@@ -12226,7 +12226,16 @@ fn ce_5_eyedropper_hides_the_color_editor_behind_a_pick_strip_that_ends_the_pick
     let area = snap.layout_input.resolve([1200.0, 900.0]).work_area;
     let placed = node_bounds(&host, *strip_node);
     assert!((placed.max_x() - (area.x + area.width - 12.0)).abs() < 1.0 && (placed.y - (area.y + 12.0)).abs() < 1.0, "the strip opens in the top right corner of {area:?}: {placed:?}");
-    let actions = click_actions(&mut host, *strip_node, 2_000_000_000);
+    let strip_node = *strip_node;
+    let hovered = [placed.x + placed.width * 0.5, placed.y + placed.height * 0.5];
+    let _ = host.pointer_hover_with(Some(hovered), Some(ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }), KeyModifiers::default(), 1_500_000_000);
+    for t in 0..4 { host.build_scene([1200.0, 900.0], 1.0, Some(true), 1_500_000_000 + t * 20_000_000); }
+    let fled = node_bounds(&host, strip_node);
+    assert!(!fled.contains(hovered) && (fled.y - placed.y).abs() < 1.0, "the strip leaves a hovering pointer for the next free corner: {placed:?} -> {fled:?}");
+    let _ = host.pointer_hover_with(Some([area.x + area.width * 0.5, area.y + area.height * 0.5]), Some(ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }), KeyModifiers::default(), 1_600_000_000);
+    for t in 0..4 { host.build_scene([1200.0, 900.0], 1.0, Some(true), 1_600_000_000 + t * 20_000_000); }
+    assert_eq!(node_bounds(&host, strip_node), fled, "the strip keeps its new corner after the pointer leaves");
+    let actions = click_actions(&mut host, strip_node, 2_000_000_000);
     assert!(actions.contains(&UiAction::ColorPicker { action: ColorPickerAction::Toggle }), "{actions:?}");
     for action in actions { session.dispatch(action).unwrap(); }
     snap = snap_from(&mut session, Some(&snap), 3);

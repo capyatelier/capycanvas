@@ -187,6 +187,7 @@ struct LiveRig {
     seq: u64,
     frames: u64,
     open_press: Option<[f32; 2]>,
+    gestured: [f32; 2],
     actions: Vec<String>,
     ops: Vec<String>,
     handled: std::collections::HashSet<String>,
@@ -199,7 +200,7 @@ impl LiveRig {
         let mut host = WorkspaceHost::new();
         host.set_accessibility_active(true);
         host.set_gesture_policy(ctk::GesturePolicy::logical(scale));
-        let mut rig = Self { session, host, real, viewport, scale, layers, tabs, float, print: Default::default(), finger: phone, now: 0, seq: 2, frames: 0, open_press: None, actions: Vec::new(), ops: Vec::new(), handled: Default::default() };
+        let mut rig = Self { session, host, real, viewport, scale, layers, tabs, float, print: Default::default(), finger: phone, now: 0, seq: 2, frames: 0, open_press: None, gestured: [0.0; 2], actions: Vec::new(), ops: Vec::new(), handled: Default::default() };
         rig.answer_requests();
         rig.publish();
         rig.settle();
@@ -353,8 +354,14 @@ impl LiveRig {
             let (x, y) = argument.split_once(',').unwrap();
             [x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap()]
         };
+        self.gestured = at;
         match name {
             "tap" => { let out = self.click(at); self.apply(out); }
+            "hover" => {
+                self.now += 300_000_000;
+                let out = self.host.pointer_hover_with(Some(at), Some(ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }), KeyModifiers::default(), self.now);
+                self.apply(out);
+            }
             "dtap" => {
                 let first = self.click(at);
                 self.apply_with(first, |_| {});
@@ -516,6 +523,13 @@ fn locate_node(host: &WorkspaceHost, locator: &str) -> Option<(accesskit::NodeId
     }).nth(nth).and_then(|(id, node)| node.bounds().map(|b| (*id, [((b.x0 + b.x1) * 0.5) as f32 + offset[0], ((b.y0 + b.y1) * 0.5) as f32 + offset[1]])))
 }
 
+fn locate_bounds(host: &WorkspaceHost, locator: &str) -> Option<ctk_scene::Rect> {
+    let (node, _) = locate_node(host, locator)?;
+    let tree = host.build_accessibility_tree();
+    let b = tree.nodes.iter().find(|(id, _)| *id == node)?.1.bounds()?;
+    Some(ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+}
+
 fn glob(pattern: &str, value: &str) -> bool {
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap();
@@ -536,6 +550,7 @@ fn expectation_met(expect: &str, rig: &LiveRig) -> Result<(), String> {
             Some(("A", needle)) => rig.actions.iter().any(|a| a.contains(needle)),
             Some(("O", locator)) => rig.at(locator).is_some(),
             Some(("X", locator)) => rig.at(locator).is_none(),
+            Some(("V", locator)) => locate_bounds(&rig.host, locator).is_some_and(|bounds| !bounds.contains(rig.gestured)),
             Some(("Z", needle)) => !rig.actions.iter().any(|a| a.contains(needle)),
             Some(("F", locator)) => locate_node(&rig.host, locator).map(|(node, _)| node) == rig.focused_node(),
             Some(("P", needle)) => rig.ops.iter().any(|op| op.contains(needle)),
