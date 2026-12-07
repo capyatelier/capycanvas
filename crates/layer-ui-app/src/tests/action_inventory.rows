@@ -181,7 +181,7 @@ PNL-07|panels|group grip (Move all tabs)|hold|touch hold opens the group's menu|
 PNL-08|panels|collapsed column icon|secondary|opens the column's menu|workspace_customization.rs:1586|workspace|id:column-icon-layers|M
 PNL-09|panels|menu key or Shift+F10 on a panel|key:Menu|opens the focused element's context menu|workspace_customization.rs:1606|workspace>focus@id:panel-tab-layers|id:panel-tab-layers|M
 PNL-11|panels|context menu release after hold|hold|keeps the menu open past the touch release|workspace_customization.rs:1565|workspace|id:panel-tab-layers|M
-PNL-12|panels|margin double click on a customised control|dtap|toggles the control's customisation mode|workspace_customization.rs:66/78/84|workspace|id:tile-toolbar-34|A:DoubleClickTool
+PNL-12|panels|margin double click on a Hand, Zoom or Rotate control|dtap|runs the control's double click command|workspace_customization.rs:66/78/84|workspace|id:tile-toolbar-51|A:DoubleClickTool
 PNL-13|panels|toolbar choice button in customise mode|tap|picks the toolbar choice|workspace_customization.rs:144|workspace|id:tile-toolbar-35|A:ActivateTile
 CUS-01|customise|Manage Toolbars list row|tap|selects the toolbar|workspace_customization.rs:264|managetoolbars|label:Tools|*
 CUS-02|customise|Delete Toolbar button|tap|deletes the selected toolbar|workspace_customization.rs:282|managetoolbars>tap@label:Tools|label:Delete Toolbar…|*
