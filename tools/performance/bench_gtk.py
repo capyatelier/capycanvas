@@ -112,7 +112,8 @@ def build(version, host="gtk"):
     else:
         helper_src = cargo / "release" / HELPER
         if not helper_src.exists():
-            subprocess.run(["cargo", "build", "--locked", "--release", "-p", "layer-linux", "--bin", HELPER],
+            owner = "layer-linux-common" if (tree / "crates/layer-linux-common/src/bin" / f"{HELPER}.rs").exists() else "layer-linux"
+            subprocess.run(["cargo", "build", "--locked", "--release", "-p", owner, "--bin", HELPER],
                            cwd=tree, env=dict(os.environ, CARGO_TARGET_DIR=str(cargo)), check=True)
         helper = Path(executable).with_name(HELPER)
         helper.unlink(missing_ok=True)
