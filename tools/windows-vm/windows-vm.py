@@ -935,7 +935,7 @@ $identity=@{{process_id=$PID;process_start_utc=(Get-Process -Id $PID).StartTime.
 [IO.File]::WriteAllText('{output}\\started.tmp',($identity|ConvertTo-Json))
 [IO.File]::Move('{output}\\started.tmp','{output}\\started.json')
 $ErrorActionPreference='Continue'
-& '{GUEST_PWSH}' -NoProfile -File '{GUEST_REPO}\\apps\\layer-windows\\scripts\\test-without-gpu.ps1' -Configuration {configuration} 1> '{output}\\stdout.log' 2> '{output}\\stderr.log'
+& '{GUEST_PWSH}' -NoProfile -File '{GUEST_REPO}\\tools\\windows-vm\\test-without-gpu.ps1' -Configuration {configuration} 1> '{output}\\stdout.log' 2> '{output}\\stderr.log'
 $code=$LASTEXITCODE
 $ErrorActionPreference='Stop'
 if($null -eq $code){{throw 'The Windows check process has no exit status.'}}
@@ -1020,22 +1020,21 @@ Start-ScheduledTask {task}
 
 
 def build_inputs(hashes):
-    scripts = {"apps/layer-windows/scripts/build.ps1", "apps/layer-windows/scripts/stage-assets.ps1",
-               "tools/windows-vm/WindowsArchitecture.ps1"}
+    scripts = {"tools/windows-vm/build.ps1", "tools/windows-vm/WindowsArchitecture.ps1",
+               "apps/layer-windows-gpu/packaging/packages.config"}
     return {name: digest for name, digest in hashes.items()
             if name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") or name in scripts
             or name.startswith(("crates/", "vendor/", ".cargo/")) and not name.endswith(".md")
             or name.startswith(("assets/icons/", "assets/brush-previews/",
                                 "assets/filter-previews/", "assets/locales/"))
-            or name.startswith("apps/layer-windows/") and not name.endswith((".md", ".ps1"))
-            and not name.startswith("apps/layer-windows/scripts/")}
+            or name.startswith("apps/layer-windows-gpu/") and not name.endswith((".md", ".ps1"))
+            and not name.startswith("apps/layer-windows-gpu/packaging/")}
 
 
 def build_files(machine, directory=SOFTWARE_BUILD):
     result = guest(machine, f"$ErrorActionPreference='Stop'; $build='{directory}'; "
                    "ConvertTo-Json -Compress -InputObject @(Get-ChildItem $build -Recurse -File | "
-                   "Where-Object { $_.Extension -In '.exe','.dll','.pri','.winmd','.manifest','.xbf','.mui','.xml','.dat' "
-                   "-or $_.Name -match '\\.(deps|runtimeconfig)\\.json$' -or $_.FullName.StartsWith($build+'\\Assets\\') } | "
+                   "Where-Object { $_.Extension -In '.exe','.dll' } | "
                    "ForEach-Object { @{name=$_.FullName.Substring($build.Length+1);"
                    "sha256=(Get-FileHash -LiteralPath $_.FullName).Hash} })",
                    capture_output=True, text=True, timeout=60)
@@ -1082,7 +1081,6 @@ def fixture_build(machine, hashes, no_build, hardware, profile="release", contro
     prepare_rust(machine)
     inputs = build_inputs(hashes)
     directory = fixture_directory(hardware, profile)
-    intermediate = (HARDWARE_BUILD if hardware else SOFTWARE_BUILD) + ".obj"
     build_record = build_record_path(machine, hardware, profile)
     if no_build:
         record = json.loads(build_record.read_text()) if build_record.exists() else None
@@ -1091,18 +1089,13 @@ def fixture_build(machine, hashes, no_build, hardware, profile="release", contro
             validate_controls(machine, directory, record, hardware, controls)
     else:
         build_record.unlink(missing_ok=True)
-        feature = "" if hardware else "-SoftwareAdapterTests "
-        guest(machine, f"& '{GUEST_PWSH}' -NoProfile -File '{GUEST_REPO}\\apps\\layer-windows\\scripts\\build.ps1' -Configuration Release "
-                       f"-RustProfile {profile} {feature}-OutputDirectory '{directory}' -IntermediateDirectory '{intermediate}'")
+        guest(machine, f"& '{GUEST_PWSH}' -NoProfile -File '{GUEST_REPO}\\tools\\windows-vm\\build.ps1' "
+                       f"-RustProfile {profile} -OutputDirectory '{directory}'")
         record = {"profile": profile, "inputs": inputs, "files": build_files(machine, directory)}
         if controls is not None:
+            if controls:
+                raise ValueError(f"The GPU UI build has no control fixtures: {', '.join(controls)}")
             record.update(controls={}, hardware_gpu=hardware)
-            for kind in controls:
-                target = directory + "-" + kind
-                guest(machine, f"& '{GUEST_PWSH}' -NoProfile -File '{GUEST_REPO}\\apps\\layer-windows\\scripts\\build.ps1' "
-                      f"-Configuration Release -RustProfile {profile} {feature}-SkipRust -SkipRestore -ControlFixture {kind} "
-                      f"-OutputDirectory '{target}' -IntermediateDirectory '{intermediate}'")
-                record["controls"][kind] = build_files(machine, target)
         build_record.write_text(json.dumps(record))
     if controls is not None:
         record = dict(record, controls={kind: record["controls"][kind] for kind in controls})

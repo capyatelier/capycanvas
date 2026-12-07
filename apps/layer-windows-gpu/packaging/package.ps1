@@ -29,24 +29,11 @@ try {
     $run=Join-Path $OutputRoot ([Guid]::NewGuid().ToString('N'))
     $payload=Join-Path $run 'CapyCanvas'
     [IO.Directory]::CreateDirectory($payload)|Out-Null
-    $installation=Enter-WindowsDeveloperShell $buildArchitecture
     $packages=Join-Path $repo 'artifacts/windows/packages'
-    if(!$SkipRestore){
-        $nuget=Get-Command nuget -ErrorAction SilentlyContinue
-        $nugetPath=if($nuget){$nuget.Source}else{Join-Path $env:USERPROFILE '.local/tools/nuget/nuget.exe'}
-        if(!(Test-Path -LiteralPath $nugetPath)){throw 'nuget.exe is required; install the official CLI under ~/.local/tools/nuget or on PATH.'}
-        & $nugetPath restore (Join-Path $PSScriptRoot 'packages.config') -PackagesDirectory $packages -NonInteractive *> (Join-Path $run 'restore.log')
-        if($LASTEXITCODE -ne 0){throw "NuGet restore failed; inspect $run/restore.log"}
-    }
-    & cargo build --locked --release --target $buildArchitecture.target -p layer-windows-gpu -p layer-windows-common --bins --features layer-windows-gpu/release-identity *> (Join-Path $run 'build.log')
-    if($LASTEXITCODE -ne 0){throw "Package build failed; inspect $run/build.log"}
-    $metadata=& cargo metadata --locked --no-deps --format-version 1|ConvertFrom-Json
-    $rust=Join-Path $metadata.target_directory "$($buildArchitecture.target)/release"
-    Copy-Item -LiteralPath (Join-Path $rust 'layer-windows-gpu.exe') -Destination (Join-Path $payload 'CapyCanvas.exe')
-    Copy-Item -LiteralPath (Join-Path $rust 'capy-photo-reader.exe') -Destination $payload
+    & (Join-Path $repo 'tools/windows-vm/build.ps1') -Architecture $Architecture -RustProfile release -ReleaseIdentity -OutputDirectory $payload -PackagesDirectory $packages -SkipRestore:$SkipRestore *> (Join-Path $run 'build.log')
+    if(!$?){throw "Package build failed; inspect $run/build.log"}
+    $installation=Enter-WindowsDeveloperShell $buildArchitecture
     [xml]$config=Get-Content (Join-Path $PSScriptRoot 'packages.config') -Raw
-    $dxc=@($config.packages.package|Where-Object id -eq 'Microsoft.Direct3D.DXC')[0]
-    Copy-Item -LiteralPath (Join-Path $packages "$($dxc.id).$($dxc.version)/build/native/bin/$Architecture/dxcompiler.dll") -Destination $payload
     $redistRoot=$env:VCToolsRedistDir
     if(!$redistRoot){throw 'The selected build toolchain did not identify its redistributable runtime.'}
     $crt=@(Get-ChildItem -LiteralPath (Join-Path $redistRoot $Architecture) -Directory|Where-Object Name -Match '^Microsoft\.VC\d+\.CRT$')

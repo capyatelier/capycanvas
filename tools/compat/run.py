@@ -247,8 +247,8 @@ class Runner:
         state = Path(self.env.get("CAPYCANVAS_VM_DIR") or
                      Path(self.env.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "capycanvas/windows-vm")
         if sys.platform != "linux" or not os.access("/dev/kvm", os.R_OK | os.W_OK) or not (state / "base/disk.qcow2").is_file():
-            self.record("SKIP", "windows.saved-data", "local Windows CPU pool needs Linux/KVM and a configured base; "
-                        "Actions uses windows-readiness.yml")
+            self.record("SKIP", "windows.saved-data", "the Windows GPU UI fixture needs Linux/KVM, a configured base "
+                        "and the shared GPU VMs")
             return
         name = self.env.get("CAPYCANVAS_VM") or re.sub(r"[^a-z0-9]+", "-", self.root.name.lower()).strip("-")[:32] or "default"
         helper = [sys.executable, "tools/windows-vm/windows-vm.py", "--vm", name]
@@ -257,7 +257,7 @@ class Runner:
         running = any(line.startswith(name + "\trunning") for line in listing.splitlines())
         output = self.output_root("windows")
         try:
-            self.check("windows.saved-data", [*helper, "fixtures", "--runners", "1", "saved-data"], self.root,
+            self.check("windows.saved-data", [*helper, "fixtures", "ctk-saved-data"], self.root,
                        dict(CAPYCANVAS_VM_ARTIFACTS=str(output)))
         finally:
             if not running:

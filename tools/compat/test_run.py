@@ -140,7 +140,7 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("Linux/KVM", runner.checks[0]["reason"])
         self.assertEqual(runner.finish(), 0)
 
-    def test_windows_uses_one_cpu_runner_and_stops_only_the_primary_it_started(self):
+    def test_windows_uses_shared_gpu_sessions_and_stops_only_the_primary_it_started(self):
         for running in [False, True]:
             with self.subTest(running=running):
                 runner = run.Runner(self.args)
@@ -155,7 +155,7 @@ class RunnerTest(unittest.TestCase):
                      patch.object(run.subprocess, "run", side_effect=responses) as command:
                     runner.windows()
                 fixture = command.call_args_list[1]
-                self.assertEqual(fixture.args[0][-4:], ["fixtures", "--runners", "1", "saved-data"])
+                self.assertEqual(fixture.args[0][-2:], ["fixtures", "ctk-saved-data"])
                 self.assertEqual(fixture.args[0][2:4], ["--vm", "compat-test"])
                 self.assertEqual(fixture.kwargs["env"]["CAPYCANVAS_VM_ARTIFACTS"], str(runner.work / "windows"))
                 self.assertEqual(command.call_count, 2 if running else 3)

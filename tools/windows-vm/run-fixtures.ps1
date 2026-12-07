@@ -168,21 +168,18 @@ function Restore-FixtureLocalDumps($Saved){
     }
 }
 $Executable = if($List){[IO.Path]::GetFullPath($Executable)}else{(Resolve-Path -LiteralPath $Executable).Path}
-$editorExecutable=$Executable
 $buildManifest=if($BuildRecord){Get-Content -LiteralPath $BuildRecord -Raw|ConvertFrom-Json}else{$null}
 if($buildManifest -and ($buildManifest.profile -ne $RustProfile -or [bool]$buildManifest.hardware_gpu -ne [bool]$HardwareGpu)){throw 'The fixture build record has a different profile or adapter mode'}
-$controlBuilds=@{}
-$scripts = (Resolve-Path (Join-Path $PSScriptRoot '../../apps/layer-windows/scripts')).Path
+$scripts = Join-Path $PSScriptRoot 'fixtures'
 . (Join-Path $PSScriptRoot 'CapyEnvironment.ps1')
 . (Join-Path $PSScriptRoot 'test-hardware-traces.ps1')
-function Get-FixtureVariantArguments([string]$Fixture,[string]$Option,[string]$Choice){
-    if($Fixture -eq 'switcher-drag' -and $Option -eq 'ContextEnding'){'-ContextHoldOnly'}
+function Get-FixtureVariantArguments([string]$Option,[string]$Choice){
     "-$Option";if($Choice){$Choice}
 }
 function ConvertTo-FixtureCommandLine([string[]]$Arguments){
     (@($Arguments|ForEach-Object {'"'+($_ -replace '(\\*)"','$1$1\"' -replace '(\\+)$','$1$1')+'"'}) -join ' ')
 }
-$runs = [ordered]@{ shortcuts = @{arguments=$null;hardware_gpu=$false} }
+$runs = [ordered]@{}
 $debuggable = @()
 foreach ($script in Get-ChildItem (Join-Path $scripts 'exercise-*.ps1')) {
     $fixture = $script.BaseName -replace '^exercise-'
@@ -192,69 +189,20 @@ foreach ($script in Get-ChildItem (Join-Path $scripts 'exercise-*.ps1')) {
     $runs[$fixture] = @{arguments=@();hardware_gpu=$false}
     foreach ($parameter in $parameters) {
         $option = $parameter.Name.VariablePath.UserPath
-        if ($parameter.StaticType -eq [switch]) { $runs["${fixture}:$option"] = @{arguments=@(Get-FixtureVariantArguments $fixture $option $null);hardware_gpu=$false} }
+        if ($parameter.StaticType -eq [switch]) { $runs["${fixture}:$option"] = @{arguments=@(Get-FixtureVariantArguments $option $null);hardware_gpu=$false} }
         $choices = ($parameter.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' }).PositionalArguments.Value
-        foreach ($choice in $choices | Where-Object { $null -ne $_ -and $_ -ne $parameter.DefaultValue.Value }) { $runs["${fixture}:$choice"] = @{arguments=@(Get-FixtureVariantArguments $fixture $option $choice);hardware_gpu=$false} }
-    }
-    if($fixture -eq 'popup'){
-        $runs.Remove('popup');$runs.Remove('popup:light')
-        foreach($group in 'controls','text-layout'){
-            $runs["popup:${group}-light"]=@{arguments=@('-Group',$group,'-Theme','light');hardware_gpu=$false}
-        }
+        foreach ($choice in $choices | Where-Object { $null -ne $_ -and $_ -ne $parameter.DefaultValue.Value }) { $runs["${fixture}:$choice"] = @{arguments=@(Get-FixtureVariantArguments $option $choice);hardware_gpu=$false} }
     }
 }
-$runs.Remove('tool-bubbles:HdrOnly')
-$runs.Remove('edge-reach:SweepOnly')
-foreach($scenario in 'photo','photo-open','photo-collapsed','paint'){
-    $runs.Remove("edge-reach:$scenario")
-    foreach($theme in 'dark','light'){
-        $runs["edge-reach:sweep-$scenario-$theme"]=@{arguments=@('-SweepOnly','-SweepScenario',$scenario,'-Theme',$theme);hardware_gpu=$false}
-    }
-}
-foreach($hardwareSelector in @('drawers','drawers:light','toolbars:light','idle-brush','idle-brush:light','touch-gestures','touch-gestures:Simple','touch-gestures:SimpleLight','touch-gestures:ThreeFinger','touch-gestures:layers','localization:ColorOnly','tool-variations:sketch','tool-variations:sketch-light','color-picker:light','tool-bubbles:EraserOnly','tool-bubbles:EraserLightOnly','tool-bubbles:blenders-dark','tool-bubbles:blenders-light','tool-bubbles:BlendersOnly','tool-bubbles:sliders-dark','tool-bubbles:sliders-light','tool-bubbles:SlidersOnly','lifecycle:RecoverGpu','multiwindow:RecoverGpu')){
+foreach($hardwareSelector in @('ctk-smoke','ctk-saved-data')){
     if(!$runs.Contains($hardwareSelector)){throw "Unknown hardware fixture: $hardwareSelector"}
     $runs[$hardwareSelector].hardware_gpu=$true
-}
-foreach($unrendered in @('tool-bubbles:ObserverOnly')){
-    if(!$runs.Contains($unrendered)){throw "Unknown unrendered fixture: $unrendered"}
-    $runs[$unrendered].renders=$false
-}
-function Get-FixtureProcessArguments([string]$Fixture,[string[]]$Arguments){
-    if($Fixture -cne 'snap'){return $Arguments}
-    $parameters=@()
-    for($i=2;$i -lt $Arguments.Count;$i++){
-        $name=$Arguments[$i].TrimStart('-').Replace("'","''");$value='$true'
-        if($i+1 -lt $Arguments.Count -and !$Arguments[$i+1].StartsWith('-')){$i++;$value="'"+$Arguments[$i].Replace("'","''")+"'"}
-        $parameters+="'$name'=$value"
-    }
-    '-Command';"& '"+(Join-Path $PSScriptRoot 'test-desktop.ps1').Replace("'","''")+"' -Desktop Default -Script '"+$Arguments[1].Replace("'","''")+"' -Parameters @{"+($parameters -join ';')+"} -TimeoutSeconds "+($TimeoutMinutes*60)
 }
 function Select-Fixtures([string[]]$Available,[string[]]$Requested) {
     if($null -eq $Requested -or !$Requested.Count){return $Available}
     $Requested=@($Requested|ForEach-Object {
         switch($_){
-            'tool-bubbles:HdrOnly'{'tool-bubbles:hdr-dark';'tool-bubbles:hdr-light'}
-            'header-settings'{'header:catalog-only';'header:catalog-only-light'}
-            'edge-reach:SweepOnly'{foreach($scenario in 'photo','photo-open','photo-collapsed','paint'){foreach($theme in 'dark','light'){"edge-reach:sweep-$scenario-$theme"}}}
-            'smoke'{
-                'activation:default','canvas-editing:smoke','canvas-editing:smoke-light','clipboard:default',
-                'color-editor:light','column-stacks:touch','documents:new-drawing','documents:native-writeback-light',
-                'drawers:default','drawers:light','editor:default','effects:light',
-                'header:default','header:light','image-rows:default','layer-pickup:default',
-                'layers:default','layers:PaperLight','localization-smoke:light','navigator:default',
-                'navigator:light','persistence:default','popup:default','popup:light',
-                'saved-data:light','scopes:default','selection:light','startup-close:default',
-                'switcher-drag:mouse','switcher:default','tab-drag:default','tab-drag:light',
-                'tool-bubbles:light-pen','toolbar-components:default','window:default','window:light',
-                'workspace-layout:default','workspace-layout:light','workspace-pickup:default','zoom-readout:touch'
-            }
-            default{$_}
-        }
-    })
-    $Requested=@($Requested|ForEach-Object {
-        switch($_){
-            'popup:default'{foreach($group in 'controls','text-layout'){"popup:$group"}}
-            'popup:light'{foreach($group in 'controls','text-layout'){"popup:${group}-light"}}
+            'smoke'{'ctk-smoke'}
             default{$_}
         }
     })
@@ -277,24 +225,15 @@ function Get-NextFixture([string[]]$Planned,$Queue,[Collections.Generic.List[str
     $Claimed.Add($next)
     $next
 }
-function Control-Fixture([string]$Fixture,[string[]]$Arguments=@()){
-    if($Fixture -eq 'layer-pickup' -and '-PendingDropOnly' -in $Arguments){return 'LayerDrop'}
-    switch($Fixture){'button-feedback'{'Feedback'} 'sdk-feedback'{'Feedback'} 'scroll-indicators'{'Feedback'} 'navigator-allocation'{'Feedback'} 'popup'{'Popup'} default{$null}}
-}
-function Get-FixtureCompanionArguments([string]$Fixture,[string[]]$Arguments,[scriptblock]$BuildControl){
-    if($Fixture -eq 'layer-pickup' -and '-PendingDropOnly' -notin $Arguments -and '-ClippedEdgesOnly' -notin $Arguments -and '-HandoffOnly' -notin $Arguments){'-DropFixture';& $BuildControl 'LayerDrop'}
-}
 $selected = if ($Name) { $Name -split ',' } else { @() }
 $planned = @(Select-Fixtures $runs.Keys $selected)
 if (!$planned.Count) { throw 'No fixtures selected.' }
 if($List){
     $requirements=[ordered]@{}
     foreach($name in $planned){
-        $fixture=($name -split ':')[0];$arguments=$runs[$name].arguments
-        $controls=@(@(Control-Fixture $fixture $arguments;Get-FixtureCompanionArguments $fixture $arguments {param($kind)$kind}|Where-Object {$_ -notlike '-*'})|Where-Object {$_}|Sort-Object -Unique)
-        $requirements[$name]=@{hardware_gpu=$runs[$name].hardware_gpu;controls=$controls}
+        $requirements[$name]=@{hardware_gpu=$runs[$name].hardware_gpu;controls=@()}
     }
-    $controls=@($requirements.Values|ForEach-Object {$_.controls}|Sort-Object -Unique)
+    $controls=@()
     @{runs=$planned;controls=$controls;requirements=$requirements}|ConvertTo-Json -Depth 5 -Compress;exit
 }
 function Get-FixtureTimeoutSeconds([int]$Count,[int]$Minutes){
@@ -417,7 +356,7 @@ function Wait-FixtureReviews([string]$Log) {
     }finally{foreach($process in $owned){$process.Dispose()}}
 }
 function Save-Evidence([string]$Log,[bool]$Renders=$true,[switch]$PreserveReviews) {
-    $rendered = $Renders -and $HardwareGpu -and !$controlFixture
+    $rendered = $Renders -and $HardwareGpu
     $evidence = "$Log-evidence"
     $desktopRuns=@(if(Test-Path -LiteralPath "$Log.log"){Get-Content -LiteralPath "$Log.log"|ForEach-Object {if($_ -cmatch '^Private desktop artifacts: (.+)$'){$Matches[1]}}})|Select-Object -Unique
     foreach($recorded in $desktopRuns){
@@ -448,61 +387,7 @@ function Save-Evidence([string]$Log,[bool]$Renders=$true,[switch]$PreserveReview
         & robocopy.exe $context.run $evidence /E /R:0 /W:0 /NFL /NDL /NJH /NJS | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "Could not preserve fixture evidence: $($context.run)" }
     }
-    if($rendered){
-        $scales=@(Get-ChildItem -LiteralPath $evidence -Filter 'ui-state-*.json'|ForEach-Object {
-            $snapshot=Get-Content -LiteralPath $_.FullName -Raw|ConvertFrom-Json
-            if($null -ne $snapshot.model.layout_input.cache.context){@{file=$_.Name;process_id=$snapshot.process_id;window_id=$snapshot.window_id;scale=$snapshot.model.layout_input.cache.context.scale}}
-        })
-        @{context_scales=$scales;expected_scale=$buildManifest.fixture_scale}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath "$Log-display.json"
-        if($buildManifest.fixture_scale -and (!$scales.Count -or @($scales|Where-Object {$_.scale -ne $buildManifest.fixture_scale}).Count)){throw 'Hardware fixture runtime scale differs from the round display'}
-        Assert-HardwareTraces -Directory $evidence -Output "$Log-adapters.json"
-    }
-}
-
-function Start-Shortcuts {
-    . (Join-Path $scripts 'CapyUia.ps1')
-    $saved = @{}
-    foreach ($variable in 'CAPY_SMOKE_TEST', 'CAPY_TRACE_UI', 'CAPY_STORAGE_DIR') { $saved[$variable] = [Environment]::GetEnvironmentVariable($variable) }
-    $env:CAPY_SMOKE_TEST = '1'
-    $env:CAPY_TRACE_UI = '1'
-    $env:CAPY_STORAGE_DIR = Join-Path $Output 'shortcuts-profile'
-    try { $review = Start-Process $Executable -WorkingDirectory (Split-Path $Executable) -PassThru } finally { foreach ($entry in $saved.GetEnumerator()) { Restore-CapyEnvironmentValue $entry.Key $entry.Value } }
-    $directory = Split-Path $Executable
-    @{process_id=$review.Id;process_start_utc=$review.StartTime.ToUniversalTime().ToString('o');trace_directory=$directory;profile=(Join-Path $Output 'shortcuts-profile')} | ConvertTo-Json | Set-Content -LiteralPath $env:CAPY_FIXTURE_CONTEXT
-    $deadline = (Get-Date).AddMinutes(2)
-    while ($true) {
-        $review.Refresh()
-        $drawing = Owned-DrawingWindow $review -TraceDirectory $directory
-        $state = if ($drawing) { Get-Item -LiteralPath (Join-Path $directory "ui-state-$($review.Id)-$($drawing.Handle.ToInt64()).json") -ErrorAction SilentlyContinue }
-        if ($state -and $state.LastWriteTimeUtc -ge $review.StartTime.ToUniversalTime()) { break }
-        if ((Get-Date) -gt $deadline) { throw 'The shortcuts review did not publish its UI state.' }
-        Start-Sleep -Milliseconds 250
-    }
-    @('-File', (Join-Path $scripts 'exercise-shortcuts.ps1'), '-ProcessId', $review.Id, '-StateFile', $state.FullName)
-}
-
-function Assert-FixtureFiles([string]$Directory,$Files){
-    if(!$Files -or !$Files.'CapyCanvas.exe' -or !$Files.'layer_windows.dll'){throw 'The control fixture has no complete build record'}
-    foreach($entry in $Files.PSObject.Properties){
-        $path=Join-Path $Directory $entry.Name
-        if(!(Test-Path -LiteralPath $path) -or (Get-FileHash -LiteralPath $path).Hash -cne $entry.Value){throw "Control fixture binary differs from its build record: $($entry.Name)"}
-    }
-}
-function Build-ControlFixture([string]$controlFixture){
-    if(!$controlBuilds.ContainsKey($controlFixture)){
-        $directory=(Split-Path $editorExecutable)+'-'+$controlFixture
-        if($buildManifest){Assert-FixtureFiles $directory $buildManifest.controls.$controlFixture}
-        else{
-            $intermediate=(Split-Path $editorExecutable) -replace '-dev-perf$',''
-            & (Join-Path $scripts 'build.ps1') -Configuration Release -RustProfile $RustProfile -ControlFixture $controlFixture -SoftwareAdapterTests:(!$HardwareGpu) -SkipRust -SkipRestore -OutputDirectory $directory -IntermediateDirectory ($intermediate+'.obj') *> (Join-Path $Output ('build-'+$controlFixture+'.log'))
-        }
-        $controlBuilds[$controlFixture]=Join-Path $directory 'CapyCanvas.exe'
-        @($controlBuilds.GetEnumerator()|ForEach-Object {
-            $binaryDirectory=Split-Path $_.Value
-            @{fixture=$_.Key;profile=$RustProfile;hardware_gpu=[bool]$HardwareGpu;source_provenance='provenance.json';files=@('CapyCanvas.exe','layer_windows.dll'|ForEach-Object {@{name=$_;sha256=(Get-FileHash -LiteralPath (Join-Path $binaryDirectory $_)).Hash}})}
-        })|ConvertTo-Json -Depth 5|Set-Content (Join-Path $Output 'control-builds.json')
-    }
-    $controlBuilds[$controlFixture]
+    if($rendered){Assert-HardwareTraces -Directory $evidence -Output "$Log-adapters.json"}
 }
 
 New-Item -ItemType Directory -Force $Output | Out-Null
@@ -537,16 +422,9 @@ while($null -ne ($name=Get-NextFixture $planned $queue $claimed)){
     try {
       try {
         Wait-FixtureTextScale $textScale 'setup'
-        $controlFixture=Control-Fixture $fixture $run.Value
-        $Executable=$editorExecutable
-        if($controlFixture){
-            $Executable=Build-ControlFixture $controlFixture
-        }
         if ($DebuggerPath -and $fixture -notin $debuggable) { throw "Fixture $fixture does not support console debugging." }
-        $arguments = if ($null -eq $run.Value) { Start-Shortcuts } else { @('-File', (Join-Path $scripts "exercise-$fixture.ps1"), '-Executable', $Executable) + $run.Value }
-        $arguments += @(Get-FixtureCompanionArguments $fixture $run.Value ${function:Build-ControlFixture})
+        $arguments = @('-File', (Join-Path $scripts "exercise-$fixture.ps1"), '-Executable', $Executable) + $run.Value
         if ($DebuggerPath) { $arguments += @('-DebuggerPath', $DebuggerPath) }
-        $arguments=@(Get-FixtureProcessArguments $fixture $arguments)
         $process = Start-Process (Get-Process -Id $PID).Path -ArgumentList (ConvertTo-FixtureCommandLine (@('-NoProfile', '-Sta') + $arguments)) -NoNewWindow -PassThru -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
         $null = $process.Handle
         $process.PriorityClass='High'

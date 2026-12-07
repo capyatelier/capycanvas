@@ -3,24 +3,9 @@ $ErrorActionPreference='Stop'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'run-fixtures.ps1'),[ref]$tokens,[ref]$errors)
 if(@($errors).Count){throw ($errors|Out-String)}
-foreach($name in 'Get-FixtureGraphicsFailure','Write-FixtureSessionRecord','Write-FixtureGraphicsWithdrawal','Wait-FixtureGraphicsEvidence','Get-FixtureProcessArguments','Write-FixturePlan','Get-NextFixture','Select-Fixtures','Control-Fixture','Reviews','Get-FixtureTimeoutSeconds','Get-FixtureVariantArguments','Get-FixtureCompanionArguments','Write-FixtureResult','ConvertTo-FixtureCommandLine','Save-Evidence','Assert-FixtureFiles','Build-ControlFixture'){
+foreach($name in 'Get-FixtureGraphicsFailure','Write-FixtureSessionRecord','Write-FixtureGraphicsWithdrawal','Wait-FixtureGraphicsEvidence','Write-FixturePlan','Get-NextFixture','Select-Fixtures','Reviews','Get-FixtureTimeoutSeconds','Get-FixtureVariantArguments','Write-FixtureResult','ConvertTo-FixtureCommandLine','Save-Evidence'){
     $function=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$false)
     . ([scriptblock]::Create($function.Extent.Text))
-}
-& {
-    $scripts="C:\owned fixture's scripts";$TimeoutMinutes=7
-    $arguments=@('-File',"C:\owned fixture's scripts\exercise-snap.ps1",'-Executable',"C:\owned app's directory\CapyCanvas.exe")
-    foreach($fixture in @('drawers','color-picker','shortcuts','snapshot','Snap')){if(((Get-FixtureProcessArguments $fixture $arguments) -join [char]0) -cne ($arguments -join [char]0)){throw 'An ordinary fixture changed its process arguments'}}
-    $routed=@(Get-FixtureProcessArguments 'snap' $arguments)
-    if($routed.Count -ne 2 -or $routed[0] -ne '-Command'){throw 'Snap did not use a desktop helper command'}
-    function Join-Path($Path,$ChildPath){'Capture-Desktop'}
-    function Capture-Desktop($Desktop,$Script,$Parameters,$TimeoutSeconds){
-        if($Desktop -cne 'Default' -or $Script -cne $arguments[1] -or $Parameters.Executable -cne $arguments[3] -or $Parameters.Count -ne 1 -or $TimeoutSeconds -ne 420){throw 'Snap desktop routing lost its desktop, script, arguments or timeout'}
-    }
-    $routed=@(Get-FixtureProcessArguments 'snap' $arguments)
-    Invoke-Expression $routed[1]
-    $launch=$ast.Find({param($node)$node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$arguments' -and $node.Right.Extent.Text -like '*Get-FixtureProcessArguments*'},$true)
-    if(!$launch){throw 'Fixture launch bypasses desktop routing'}
 }
 & {
     foreach($value in 'MILERR_NO_HARDWARE_DEVICE','0x8898008D','2291662989','-2003304307'){
@@ -215,285 +200,26 @@ foreach($name in 'Get-FixtureGraphicsFailure','Write-FixtureSessionRecord','Writ
     $failure=$null;try{Get-NextFixture $planned $queue $claimed|Out-Null}catch{$failure=$_.Exception.Message}
     if($failure -ne 'The fixture queue request failed.' -or $script:requests -ne $before+1){throw 'Failed queue request was replayed or leaked transport details'}
 }
-foreach($ending in 'drag','cancel','escape'){if(((Get-FixtureVariantArguments 'switcher-drag' 'ContextEnding' $ending) -join ',') -ne "-ContextHoldOnly,-ContextEnding,$ending"){throw 'Context ending selection lost its required journey scope'}}
-if(((Get-FixtureVariantArguments 'popup' 'Theme' 'light') -join ',') -ne '-Theme,light'){throw 'Ordinary fixture variant arguments changed'}
-$edgeSource=Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/exercise-edge-reach.ps1'
-$edgeAst=[Management.Automation.Language.Parser]::ParseFile($edgeSource,[ref]$tokens,[ref]$errors)
-if(@($errors).Count){throw ($errors|Out-String)}
-$edgeRuns=& {
-    $scripts=(Resolve-Path (Join-Path $PSScriptRoot '../../apps/layer-windows/scripts')).Path
+if(((Get-FixtureVariantArguments 'Theme' 'light') -join ',') -ne '-Theme,light'){throw 'Ordinary fixture variant arguments changed'}
+$fixtureRuns=& {
+    $scripts=(Resolve-Path (Join-Path $PSScriptRoot 'fixtures')).Path
     $runs=[ordered]@{};$debuggable=@()
     $statements=@($ast.EndBlock.Statements)
-    $discovery=$statements|Where-Object {$_ -is [Management.Automation.Language.ForEachStatementAst] -and $_.Extent.Text -like 'foreach ($script in Get-ChildItem*'}
-    $hardware=$statements|Where-Object {$_ -is [Management.Automation.Language.ForEachStatementAst] -and $_.Variable.VariablePath.UserPath -eq 'hardwareSelector'}
-    $first=[array]::IndexOf($statements,$discovery);$last=[array]::IndexOf($statements,$hardware)
+    $discovery=$statements|Where-Object {$_ -is [Management.Automation.Language.ForEachStatementAst] -and $_.Extent.Text.Contains("Get-ChildItem (Join-Path `$scripts 'exercise-*.ps1')")}
+    $selection=$statements|Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Select-Fixtures'}
+    $first=[array]::IndexOf($statements,$discovery);$last=[array]::IndexOf($statements,$selection)
     if($first -lt 0 -or $last -le $first){throw 'Missing actual fixture discovery/registration boundary'}
     . ([scriptblock]::Create(($statements[$first..($last-1)]|ForEach-Object {$_.Extent.Text}) -join "`n"))
     $runs
 }
-& {
-    $expected=@('tool-bubbles:hdr-dark','tool-bubbles:hdr-light')
-    $leaves=@($edgeRuns.Keys|Where-Object {$_ -in $expected})
-    if($leaves.Count -ne 2 -or $edgeRuns.Contains('tool-bubbles:HdrOnly')){throw 'HDR matrix must split the two full themes without an aggregate duplicate'}
-    $selected=@(Select-Fixtures @($edgeRuns.Keys) @('tool-bubbles:HdrOnly'))
-    $deduplicated=@(Select-Fixtures @($edgeRuns.Keys) (@('tool-bubbles:HdrOnly')+$expected))
-    if(($selected -join ',') -cne ($expected -join ',') -or ($selected -join ',') -cne ($deduplicated -join ',')){throw 'HDR legacy selector lost or duplicated a theme'}
-    $hdrAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/exercise-tool-bubbles.ps1'),[ref]$tokens,[ref]$errors)
-    if(@($errors).Count){throw ($errors|Out-String)}
-    $prefix=@();foreach($statement in $hdrAst.EndBlock.Statements){if($statement.Extent.Text.StartsWith('. (Join-Path')){break};$prefix+=$statement.Extent.Text}
-    $probe=[scriptblock]::Create($hdrAst.ParamBlock.Extent.Text+"`n"+'$PSCommandPath="Invoke-HdrTheme"'+"`n"+($prefix -join "`n")+"`n"+'[pscustomobject]@{variant=$Variant;hdr=[bool]$HdrOnly;preview=[bool]$HdrPreviewOnly;retirement=[bool]$HdrRetirementOnly;contacts=[bool]$HdrContactsOnly;depth=$HdrDepth}')
-    function Invoke-HdrTheme($Executable,$Variant,[switch]$HdrOnly,[switch]$HdrRetirementOnly,[switch]$HdrPreviewOnly,[switch]$HdrContactsOnly,$HdrDepth){
-        [pscustomobject]@{variant=$Variant;hdr=[bool]$HdrOnly;preview=[bool]$HdrPreviewOnly;retirement=[bool]$HdrRetirementOnly;contacts=[bool]$HdrContactsOnly;depth=$HdrDepth}
-    }
-    $direct=@(& $probe -Executable 'C:\owned\CapyCanvas.exe' -HdrOnly)
-    $split=@(foreach($name in $expected){
-        $arguments=@($edgeRuns[$name].arguments)
-        if(($arguments -join ',') -cne ('-Variant,'+($name -replace '^tool-bubbles:',''))){throw 'HDR leaf lost its exact theme argument'}
-        & $probe -Executable 'C:\owned\CapyCanvas.exe' -Variant $arguments[1]
-    })
-    if($direct.Count -ne 2 -or $split.Count -ne 2 -or ($direct|ConvertTo-Json -Compress) -cne ($split|ConvertTo-Json -Compress)){throw 'HDR leaves changed the direct HdrOnly theme/check/depth union'}
-    $selection=@($ast.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$selected','$planned'})
-    $list=$ast.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$List'}
-    $listBody=@($list.Clauses[0].Item2.Statements|Where-Object {$_ -isnot [Management.Automation.Language.ExitStatementAst]})
-    $listCode=(($selection+$listBody)|ForEach-Object {$_.Extent.Text}) -join "`n"
-    foreach($request in @($null,'tool-bubbles:HdrOnly')){
-        $plan=& {$runs=$edgeRuns;$Name=$request;. ([scriptblock]::Create($listCode))}|ConvertFrom-Json
-        $names=@($plan.runs|Where-Object {$_ -in $expected})
-        if($names.Count -ne 2 -or @($plan.runs|Where-Object {$_ -ceq 'tool-bubbles:HdrOnly'}).Count){throw 'Actual List lost a full HDR leaf or retained the aggregate'}
-        if($request -and @($plan.runs).Count -ne 2){throw 'Legacy HDR selector expanded beyond the two full themes'}
-    }
-}
-foreach($case in @(@{option='CanvasResetOnly';journey='Check-CanvasReset'},@{option='CancelOnly';journey='Check-NativeEdgeCancel'})){
-    $journey=$edgeAst.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $case.journey},$false)
-    $defaults=$edgeAst.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.IfStatementAst] -and $_.Extent.Text.Contains("PSBoundParameters.ContainsKey('Device')")}
-    $probe=[scriptblock]::Create($edgeAst.ParamBlock.Extent.Text+"`n"+$defaults.Extent.Text+"`n"+$journey.Body.EndBlock.Statements[0].Extent.Text+"`n"+'$Device')
-    $arguments=@($edgeRuns[('edge-reach:'+$case.option)].arguments)
-    if(($arguments -join ',') -ne ('-'+$case.option)){throw 'Generated native edge variants must leave the script device default intact'}
-    $bound=@{Executable='C:\owned\CapyCanvas.exe'}
-    for($i=0;$i -lt $arguments.Count;$i++){
-        $name=$arguments[$i].TrimStart('-')
-        if($name -eq 'Device'){$i++;$bound[$name]=$arguments[$i]}else{$bound[$name]=$true}
-    }
-    if((& $probe @bound) -ne 'touch'){throw 'Generated native edge variant lost its required touch device'}
-    $bound.Device='touch';if((& $probe @bound) -ne 'touch'){throw 'Explicit touch input changed'}
-    $bound.Device='mouse';$failure=$null
-    try{& $probe @bound|Out-Null}catch{$failure=$_.Exception.Message}
-    if(!$failure -or $failure -notlike ($case.option+' requires *')){throw 'Explicit mouse must retain the native edge guard'}
-    if($case.option -eq 'CancelOnly'){$bound.Device='pen';if((& $probe @bound) -ne 'pen'){throw 'Explicit pen cancellation changed'}}
-}
-& {
-    $scenarios=@('photo','photo-open','photo-collapsed','paint');$themes=@('dark','light')
-    $leaves=@($edgeRuns.Keys|Where-Object {$_ -like 'edge-reach:sweep-*'})
-    if($leaves.Count -ne 8){throw 'Sweep matrix must contain exactly eight scenario/theme leaves'}
-    $expected=@(foreach($scenario in $scenarios){foreach($theme in $themes){"edge-reach:sweep-$scenario-$theme"}})
-    if((($leaves|Sort-Object) -join ',') -cne (($expected|Sort-Object) -join ',')){throw 'Sweep matrix changed its exact scenario/theme pairs'}
-    $scoped=@($edgeRuns.Keys|Where-Object {'-SweepOnly' -in $edgeRuns[$_].arguments -or '-SweepScenario' -in $edgeRuns[$_].arguments})
-    if($scoped.Count -ne 8 -or (($scoped|Sort-Object) -join ',') -cne (($expected|Sort-Object) -join ',')){throw 'Sweep matrix retained an aggregate or raw scenario duplicate'}
-    foreach($name in @('edge-reach:SweepOnly')+@($scenarios|ForEach-Object {"edge-reach:$_"})){if($edgeRuns.Contains($name)){throw 'Sweep matrix retained a generic aggregate or raw scenario leaf'}}
-    foreach($scenario in $scenarios){foreach($theme in $themes){
-        $arguments=@($edgeRuns["edge-reach:sweep-$scenario-$theme"].arguments)
-        if(($arguments -join ',') -cne "-SweepOnly,-SweepScenario,$scenario,-Theme,$theme"){throw 'Sweep leaf lost its exact scenario/theme arguments or changed device routing'}
-    }}
-    $selection=@($ast.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$selected','$planned'})
-    $list=@($ast.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$List'})
-    if($selection.Count -ne 2 -or $list.Count -ne 1){throw 'Missing actual fixture selection/List path'}
-    $listBody=@($list[0].Clauses[0].Item2.Statements|Where-Object {$_ -isnot [Management.Automation.Language.ExitStatementAst]})
-    $listCode=(($selection+$listBody)|ForEach-Object {$_.Extent.Text}) -join "`n"
-    foreach($request in @($null,'edge-reach:SweepOnly','edge-reach:SweepOnly,edge-reach:sweep-photo-dark,edge-reach:SweepOnly')){
-        $plan=& {$runs=$edgeRuns;$Name=$request;$List=$true;. ([scriptblock]::Create($listCode))}|ConvertFrom-Json
-        $plannedLeaves=@($plan.runs|Where-Object {$_ -like 'edge-reach:sweep-*'})
-        if($plannedLeaves.Count -ne 8 -or (($plannedLeaves|Sort-Object) -join ',') -cne (($expected|Sort-Object) -join ',')){throw 'Actual List plan lost or duplicated a sweep scenario/theme pair'}
-        if($request -and @($plan.runs).Count -ne 8){throw 'Legacy SweepOnly alias expanded beyond the exact eight leaves'}
-        foreach($name in $expected){if($null -eq $plan.requirements.$name){throw 'Actual List omitted a sweep requirement entry'}}
-    }
-    $selected=@(Select-Fixtures @($edgeRuns.Keys) @('edge-reach:SweepOnly'))
-    $deduplicated=@(Select-Fixtures @($edgeRuns.Keys) (@('edge-reach:SweepOnly')+$expected+@('edge-reach:SweepOnly')))
-    if(($selected -join ',') -cne ($deduplicated -join ',')){throw 'Legacy SweepOnly alias and explicit leaves did not deduplicate in inventory order'}
-    $scenarioParameter=@($edgeAst.ParamBlock.Parameters|Where-Object {$_.Name.VariablePath.UserPath -eq 'SweepScenario'})
-    $choices=@($scenarioParameter.Attributes|Where-Object {$_.TypeName.Name -eq 'ValidateSet'}|ForEach-Object {$_.PositionalArguments.Value})
-    if($scenarioParameter.Count -ne 1 -or ($choices -join ',') -cne ($scenarios -join ',')){throw 'SweepScenario must retain its four actual validated choices'}
-    $normalizers=@($edgeAst.EndBlock.Statements|Where-Object {
-        $_ -is [Management.Automation.Language.IfStatementAst] -and @($_.FindAll({param($n)$n -is [Management.Automation.Language.VariableExpressionAst] -and $n.VariablePath.UserPath -in 'SweepScenario','Device'},$true)).Count
-    })
-    $sweep=$edgeAst.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Check-ReachSweep'},$false)
-    $scenarioInit=@($sweep.Body.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$scenarios'})
-    $themeInit=@($edgeAst.FindAll({param($n)$n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$themes'},$true))
-    if($scenarioInit.Count -ne 1 -or $themeInit.Count -ne 1){throw 'Missing actual sweep scenario/theme initializer'}
-    $probeStatements=@($normalizers)+@($scenarioInit)+@($themeInit)
-    $probe=[scriptblock]::Create($edgeAst.ParamBlock.Extent.Text+"`n"+(($probeStatements|ForEach-Object {$_.Extent.Text}) -join "`n")+"`n"+'[pscustomobject]@{sweep=[bool]$SweepOnly;device=$Device;scenarios=@($scenarios);themes=@($themes)}')
-    $direct=& $probe -Executable 'C:\owned\CapyCanvas.exe' -SweepOnly
-    if(!$direct.sweep -or $direct.device -cne 'mouse' -or ($direct.scenarios -join ',') -cne ($scenarios -join ',') -or ($direct.themes -join ',') -cne ($themes -join ',')){throw 'Direct SweepOnly lost its original four scenarios/two-theme order or device default'}
-    foreach($scenario in $scenarios){
-        $implied=& $probe -Executable 'C:\owned\CapyCanvas.exe' -SweepScenario $scenario
-        if(!$implied.sweep -or ($implied.scenarios -join ',') -cne $scenario -or ($implied.themes -join ',') -cne ($themes -join ',')){throw 'Binding SweepScenario did not imply one-scenario SweepOnly with original default themes'}
-    }
-    $rejected=$false;try{& $probe -Executable 'C:\owned\CapyCanvas.exe' -SweepScenario 'unknown'|Out-Null}catch{$rejected=$true}
-    if(!$rejected){throw 'SweepScenario accepted an unregistered scenario'}
-    $reach=$edgeAst.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Reach-Samples'},$false)
-    if(!$reach){throw 'Missing actual Reach-Samples helper'}
-    . ([scriptblock]::Create($reach.Extent.Text))
-    function Layout{$coverageLayout}
-    $layouts=@{};$index=0
-    foreach($scenario in $scenarios){foreach($theme in $themes){
-        $offset=$index*3;$left=if($index -eq 0){18}else{42};$id=100+$index*10
-        $layouts["$theme/$scenario"]=[pscustomobject]@{viewport=@((300+$offset),200);dividers=@(
-            [pscustomobject]@{id=$id;axis='horizontal';owner_side='left';fixed=$false;bounds=@{x=$left;y=20;width=6;height=120}},
-            [pscustomobject]@{id=($id+1);axis='horizontal';owner_side='right';fixed=$false;bounds=@{x=(200+$offset);y=20;width=6;height=72}},
-            [pscustomobject]@{id=($id+2);axis='vertical';owner_side='top';fixed=$false;bounds=@{x=(12+$offset);y=40;width=120;height=6}},
-            [pscustomobject]@{id=($id+3);axis='horizontal';owner_side='left';fixed=$true;bounds=@{x=80;y=0;width=6;height=100}},
-            [pscustomobject]@{id=($id+4);axis='vertical';owner_side=$null;fixed=$false;bounds=@{x=0;y=80;width=120;height=6}}
-        )};$index++
-    }}
-    $legacy=@{};$legacyUnion=[Collections.Generic.List[string]]::new()
-    foreach($theme in $direct.themes){foreach($scenario in $direct.scenarios){
-        $key="$theme/$scenario";$coverageLayout=$layouts[$key]
-        $legacy[$key]=@(Reach-Samples|ForEach-Object {@($_.divider,$_.axis,$_.depth,$_.x,$_.y,$_.dx,$_.dy) -join '|'})
-        if($legacy[$key].Count -ne $(if($key -eq 'dark/photo'){21}else{27})){throw 'Synthetic sweep layout lost viewport-edge, axis, fixed or owner filtering coverage'}
-        foreach($tuple in $legacy[$key]){$legacyUnion.Add($key+'|'+$tuple)}
-    }}
-    $actualUnion=[Collections.Generic.List[string]]::new();$visited=[Collections.Generic.List[string]]::new()
-    foreach($name in $selected){
-        $bound=@{Executable='C:\owned\CapyCanvas.exe'};$arguments=@($edgeRuns[$name].arguments)
-        for($i=0;$i -lt $arguments.Count;$i++){
-            $parameter=$arguments[$i].TrimStart('-')
-            if($i+1 -lt $arguments.Count -and !$arguments[$i+1].StartsWith('-')){$i++;$bound[$parameter]=$arguments[$i]}else{$bound[$parameter]=$true}
-        }
-        $case=& $probe @bound
-        if(!$case.sweep -or $case.device -cne 'mouse' -or $case.scenarios.Count -ne 1 -or $case.themes.Count -ne 1){throw 'Registered sweep arguments did not bind exactly one original case'}
-        foreach($theme in $case.themes){foreach($scenario in $case.scenarios){
-            $key="$theme/$scenario"
-            if(!$legacy.ContainsKey($key) -or $visited.Contains($key)){throw 'Registered sweep path repeated or invented a scenario/theme case'}
-            $visited.Add($key);$coverageLayout=$layouts[$key]
-            $actual=@(Reach-Samples|ForEach-Object {@($_.divider,$_.axis,$_.depth,$_.x,$_.y,$_.dx,$_.dy) -join '|'})
-            if($actual.Count -ne $legacy[$key].Count -or ($actual -join "`n") -cne ($legacy[$key] -join "`n")){throw 'Registered sweep changed sample tuple order or multiplicity within a case'}
-            foreach($tuple in $actual){$actualUnion.Add($key+'|'+$tuple)}
-        }}
-    }
-    if($visited.Count -ne 8 -or $actualUnion.Count -ne $legacyUnion.Count -or (($actualUnion|Sort-Object) -join "`n") -cne (($legacyUnion|Sort-Object) -join "`n")){throw 'Sweep leaf union lost or repeated original theme/scenario sample identities'}
-    if(@($actualUnion|Select-Object -Unique).Count -ne $actualUnion.Count){throw 'Sweep leaf union duplicated a generated sample identity within one case'}
-    'Sweep leaves preserve exact eight-case routing, List/alias selection, manual defaults and actual generated sample coverage.'
-}
-& {
-    $popupPath=Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/exercise-popup.ps1'
-    $popup=[Management.Automation.Language.Parser]::ParseFile($popupPath,[ref]$tokens,[ref]$errors)
-    if(@($errors).Count){throw ($errors|Out-String)}
-    $groups=@('controls','text-layout');$dark=@($groups|ForEach-Object {'popup:'+$_});$light=@($dark|ForEach-Object {$_+'-light'});$leaves=$dark+$light
-    $actual=@($edgeRuns.Keys|Where-Object {($_ -split ':')[0] -eq 'popup'})
-    if(($actual -join ',') -cne ($leaves -join ',')){throw 'Popup matrix must contain only its exact four group/theme leaves'}
-    foreach($group in $groups){
-        if(($edgeRuns[('popup:'+$group)].arguments -join ',') -cne "-Group,$group" -or ($edgeRuns[('popup:'+$group+'-light')].arguments -join ',') -cne "-Group,$group,-Theme,light"){throw 'Popup leaf changed its group/theme arguments'}
-    }
-    $deduplicated=@(Select-Fixtures @($edgeRuns.Keys) (@('popup:default','popup:light')+$leaves+@('popup:default')))
-    if(($deduplicated -join ',') -cne ($leaves -join ',')){throw 'Popup parent aliases and explicit leaves repeated or lost a group/theme pair'}
-    $expected=@($popup.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$expected'})
-    $aggregate=@($popup.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '!$Group'})
-    $driver=@($popup.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.TryStatementAst]})
-    if($expected.Count -ne 1 -or $aggregate.Count -ne 1 -or $driver.Count -ne 1){throw 'Popup split lost its actual group counts, direct invocation or child lifecycle'}
-    $validation=@($driver[0].Body.Statements|Where-Object {$_ -is [Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -like '*$result.exit_code*'})
-    if($validation.Count -ne 1){throw 'Popup child lost its native result validation'}
-    $probe=[scriptblock]::Create($popup.ParamBlock.Extent.Text+"`n"+$expected[0].Extent.Text+"`n"+'[pscustomobject]@{group=$Group;theme=$Theme;counts=$expected}')
-    $counts=@{controls=@(19,0);'text-layout'=@(7,16)};$popupTotal=0;$imeTotal=0
-    foreach($group in $groups){
-        $bound=& $probe -Executable 'C:\owned\Popup.exe' -Group $group
-        if(($bound.counts -join ',') -cne ($counts[$group] -join ',')){throw 'Popup group no longer requires its exact original assertion counts'}
-        $popupTotal+=$bound.counts[0];$imeTotal+=$bound.counts[1]
-        foreach($fault in 'none','group','popup','ime','exit'){
-            $result=[pscustomobject]@{group=$group;passed=$counts[$group][0];ime_passed=$counts[$group][1];exit_code=0};$expected=$counts[$group];$Group=$group;$run='owned-test'
-            switch($fault){'group'{$result.group='wrong'} 'popup'{$result.passed--} 'ime'{$result.ime_passed--} 'exit'{$result.exit_code=1}}
-            $failed=$false;try{. ([scriptblock]::Create($validation[0].Extent.Text))}catch{$failed=$true}
-            if($failed -ne ($fault -ne 'none')){throw 'Popup native result accepted another group or incomplete counts, or rejected its exact result'}
-        }
-    }
-    if($popupTotal -ne 26 -or $imeTotal -ne 16){throw 'Popup split lost the 26 popup and 16 IME assertion union'}
-    $manual=Join-Path ([IO.Path]::GetTempPath()) ('capy-popup-groups-'+[guid]::NewGuid().ToString('N')+'.ps1')
-    try{
-        'param([string]$Executable,[string]$Theme,[string]$Group);[pscustomobject]@{executable=$Executable;theme=$Theme;group=$Group}'|Set-Content -LiteralPath $manual
-        $dispatch=@($aggregate[0].Clauses[0].Item2.Statements|Where-Object {$_ -isnot [Management.Automation.Language.ReturnStatementAst]})
-        foreach($theme in 'dark','light'){
-            $command=($dispatch.Extent.Text -join "`n").Replace('$PSCommandPath',("'"+$manual.Replace("'","''")+"'"))
-            $visited=@(& {$Executable='C:\owned\Popup.exe';$Theme=$theme;. ([scriptblock]::Create($command))})
-            if(($visited.group -join ',') -cne ($groups -join ',') -or @($visited|Where-Object {$_.theme -cne $theme -or $_.executable -cne 'C:\owned\Popup.exe'}).Count){throw 'Direct Popup invocation must visit each original group exactly once with its chosen theme and executable'}
-        }
-    }finally{Remove-Item -LiteralPath $manual}
-    . (Join-Path $PSScriptRoot 'CapyEnvironment.ps1')
-    $before=@($popup.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$beforeTrace','$beforePath','$beforeTheme','$beforeGroup','$process'})
-    if($before.Count -ne 5 -or @($driver[0].Finally.Statements|Where-Object {$_.Extent.Text -like "Restore-CapyEnvironmentValue 'CAPY_POPUP_GROUP'*"}).Count -ne 1){throw 'Popup child must save and restore its group environment through the existing helper'}
-    & {
-        . ([scriptblock]::Create(($before.Extent.Text -join "`n")))
-        try{$env:CAPY_TRACE_UI='child';$env:CAPY_POPUP_FIXTURE='child';$env:CAPY_POPUP_THEME='child';$env:CAPY_POPUP_GROUP='child'}
-        finally{. ([scriptblock]::Create(($driver[0].Finally.Statements.Extent.Text -join "`n")))}
-        foreach($entry in @(@('CAPY_TRACE_UI',$beforeTrace),@('CAPY_POPUP_FIXTURE',$beforePath),@('CAPY_POPUP_THEME',$beforeTheme),@('CAPY_POPUP_GROUP',$beforeGroup))){
-            if([Environment]::GetEnvironmentVariable($entry[0]) -cne $entry[1]){throw 'Popup child environment escaped its finally restoration'}
-        }
-    }
-    'Popup leaves preserve exact counts, aliases, direct invocation and environment restoration.'
-}
-& {
-    $localization=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/exercise-localization.ps1'),[ref]$tokens,[ref]$errors)
-    if(@($errors).Count){throw ($errors|Out-String)}
-    $aliases=@($localization.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -match '^if\(\$Theme.StartsWith\('})
-    $partition=$localization.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Journey-Languages'},$false)
-    $probe=[scriptblock]::Create($localization.ParamBlock.Extent.Text+"`n"+($aliases.Extent.Text -join "`n")+"`n"+$partition.Extent.Text+"`n"+'[pscustomobject]@{theme=$Theme;large=[bool]$LargeText;part=$JourneyPart;tags=@(Journey-Languages @(1..15) $JourneyPart)}')
-    foreach($case in @(
-        @{selectors=@('JourneyOnly','journey-2-dark','journey-3-dark','journey-4-dark');theme='dark';large=$false},
-        @{selectors=@('journey-light','journey-2-light','journey-3-light','journey-4-light');theme='light';large=$false},
-        @{selectors=@('journey-dark-large','journey-2-dark-large','journey-3-dark-large','journey-4-dark-large');theme='dark';large=$true},
-        @{selectors=@('journey-light-large','journey-2-light-large','journey-3-light-large','journey-4-light-large');theme='light';large=$true}
-    )){
-        $parts=@(foreach($selector in $case.selectors){
-            $arguments=@($edgeRuns[('localization:'+$selector)].arguments)
-            if(!$arguments.Count){throw "Missing generated Journey selector: $selector"}
-            $bound=@{Executable='C:\owned\CapyCanvas.exe'}
-            for($i=0;$i -lt $arguments.Count;$i++){
-                $name=$arguments[$i].TrimStart('-')
-                if($name -eq 'Theme'){$i++;$bound[$name]=$arguments[$i]}else{$bound[$name]=$true}
-            }
-            & $probe @bound
-        })
-        $expected=@('1,2,3,4','5,6,7,8','9,10,11,12','13,14,15')
-        for($i=0;$i -lt 4;$i++){
-            if($parts[$i].part -ne $i+1 -or ($parts[$i].tags -join ',') -cne $expected[$i]){throw 'Generated Journey selectors repeated or lost a language quarter'}
-            if($parts[$i].theme -cne $case.theme -or $parts[$i].large -ne $case.large){throw 'Journey partition changed theme or text scale'}
-        }
-        $tags=@($parts|ForEach-Object {$_.tags})
-        if(($tags -join ',') -cne ((1..15) -join ',') -or @($tags|Select-Object -Unique).Count -ne 15){throw 'Generated Journey selectors did not cover every tag exactly once'}
-    }
-}
-if(($edgeRuns['edge-reach:pen'].arguments -join ',') -ne '-Device,pen' -or ($edgeRuns['edge-reach:ColumnResetOnly'].arguments -join ',') -ne '-ColumnResetOnly'){throw 'Native edge routing changed unrelated variants'}
-$smoke=@(
-    'activation','canvas-editing:smoke','canvas-editing:smoke-light','clipboard',
-    'color-editor:light','column-stacks:touch','documents:new-drawing','documents:native-writeback-light',
-    'drawers','drawers:light','editor','effects:light',
-    'header','header:light','image-rows','layer-pickup',
-    'layers','layers:PaperLight','localization-smoke:light','navigator',
-    'navigator:light','persistence','popup:controls','popup:text-layout',
-    'popup:controls-light','popup:text-layout-light',
-    'saved-data:light','scopes','selection:light','startup-close',
-    'switcher-drag:mouse','switcher','tab-drag','tab-drag:light',
-    'tool-bubbles:light-pen','toolbar-components','window','window:light',
-    'workspace-layout','workspace-layout:light','workspace-pickup','zoom-readout:touch'
-)
-$smokePlan=@(Select-Fixtures @($edgeRuns.Keys) @('smoke'))
-if($smokePlan.Count -ne 42 -or ($smokePlan -join ',') -ne ($smoke -join ',')){throw 'Smoke must select its exact forty-two inventory entries'}
-if(((Select-Fixtures @($edgeRuns.Keys) @('smoke','popup:default')) -join ',') -ne ($smoke -join ',')){throw 'An explicit smoke entry must not duplicate or expand variants'}
-$smokeExtended=@($edgeRuns.Keys|Where-Object {$_ -in $smoke -or $_ -eq 'navigator:PixelsOnly'})
-if(((Select-Fixtures @($edgeRuns.Keys) @('smoke','navigator:PixelsOnly')) -join ',') -ne ($smokeExtended -join ',')){throw 'Smoke must preserve an explicitly requested extra variant'}
-$popupDark=@('popup:controls','popup:text-layout');$popupLight=@($popupDark|ForEach-Object {$_+'-light'});$popupLeaves=$popupDark+$popupLight
-$available=@('header','header:catalog-only','header:catalog-only-light')+$popupLeaves+@('effects')
+if((@($fixtureRuns.Keys) -join ',') -cne 'ctk-saved-data,ctk-smoke'){throw "GPU UI fixture discovery changed: $(@($fixtureRuns.Keys) -join ',')"}
+if(@($fixtureRuns.Values|Where-Object {!$_.hardware_gpu}).Count){throw 'Every GPU UI fixture must require a hardware GPU'}
+if(((Select-Fixtures @($fixtureRuns.Keys) @('smoke')) -join ',') -cne 'ctk-smoke'){throw 'Smoke must select the GPU UI smoke family'}
+$available=@('header','header:catalog-only','header:catalog-only-light','effects')
 if(((Select-Fixtures $available @()) -join ',') -ne ($available -join ',')){throw 'An empty fixture request must select every available selector'}
 if(((Select-Fixtures $available $null) -join ',') -ne ($available -join ',')){throw 'A null fixture request must select every available selector'}
-if(((Select-Fixtures $available @('header-settings')) -join ',') -ne 'header:catalog-only,header:catalog-only-light'){throw 'Header settings must exercise both catalog themes'}
-if(((Select-Fixtures $available @('popup:default')) -join ',') -cne ($popupDark -join ',')){throw 'Popup default alias lost its two dark leaves'}
-if(((Select-Fixtures $available @('popup:light')) -join ',') -cne ($popupLight -join ',')){throw 'Popup light alias lost its two light leaves'}
-if(((Select-Fixtures $available @('popup')) -join ',') -cne ($popupLeaves -join ',')){throw 'Popup family selection lost its four group/theme leaves'}
-foreach($name in 'button-feedback','sdk-feedback','scroll-indicators','navigator-allocation'){if((Control-Fixture $name) -ne 'Feedback'){throw "Wrong feedback entry point: $name"}}
-if((Control-Fixture 'popup') -ne 'Popup' -or $null -ne (Control-Fixture 'effects') -or $null -ne (Control-Fixture 'compact-color')){throw 'Control routing changed the editor entry point'}
-if((Control-Fixture 'layer-pickup' @('-PendingDropOnly')) -ne 'LayerDrop' -or $null -ne (Control-Fixture 'layer-pickup') -or $null -ne (Control-Fixture 'layer-pickup' @('-ClippedEdgesOnly'))){throw 'Layer drop overlap must use its separate control executable'}
-$companion={param($name) if($name -ne 'LayerDrop'){throw 'Unexpected companion fixture'};'C:\owned\LayerDrop.exe'}
-if(((Get-FixtureCompanionArguments 'layer-pickup' @('-Theme','light') $companion) -join ',') -ne '-DropFixture,C:\owned\LayerDrop.exe'){throw 'Layer pickup lost its deterministic final-drop companion'}
-foreach($case in @(@{fixture='layer-pickup';arguments=@('-PendingDropOnly')},@{fixture='layer-pickup';arguments=@('-ClippedEdgesOnly')},@{fixture='effects';arguments=@()})){
-    if(@(Get-FixtureCompanionArguments $case.fixture $case.arguments {throw 'Unneeded companion build'}).Count){throw 'Companion fixture changed an unrelated journey'}
-}
+if(((Select-Fixtures $available @('header')) -join ',') -ne 'header,header:catalog-only,header:catalog-only-light'){throw 'A family request must select its variants'}
+if(((Select-Fixtures $available @('header:default')) -join ',') -ne 'header'){throw 'A default request must select only the family row'}
 $rejected=$false
 try{Select-Fixtures $available @('unknown')}catch{$rejected=$true}
 if(!$rejected){throw 'Unknown fixture silently skipped'}
@@ -524,7 +250,7 @@ param([string]$Executable,[string]$StateFile,[string]$DebuggerPath,[string]$Drop
 }finally{Remove-Item -LiteralPath $argumentsRun -Recurse -Force}
 $Output=Join-Path ([IO.Path]::GetTempPath()) ('capy-fixture-owners-'+[guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($Output)|Out-Null
-$runnerStarted=Get-Date;$editorExecutable='C:\owned\CapyCanvas.exe';$controlBuilds=@{}
+$runnerStarted=Get-Date;$editorExecutable='C:\owned\CapyCanvas.exe'
 $script:queried=[Collections.Generic.List[int]]::new()
 $script:ownershipSnapshotQueries=0
 function Get-CimInstance{
@@ -589,49 +315,18 @@ try{
 $cacheRun=Join-Path ([IO.Path]::GetTempPath()) ('capy-fixture-cache-'+[guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($cacheRun)|Out-Null
 try{
-    $Output=$cacheRun;$scripts=$cacheRun;$editorExecutable=Join-Path $cacheRun 'editor/CapyCanvas.exe'
-    $directory=(Split-Path $editorExecutable)+'-Feedback'
-    [IO.Directory]::CreateDirectory($directory)|Out-Null
-    'throw "A shipped control fixture must never rebuild"'|Set-Content (Join-Path $scripts 'build.ps1')
-    $files=@{}
-    foreach($name in 'CapyCanvas.exe','layer_windows.dll','resources.pri'){
-        $file=Join-Path $directory $name;$name|Set-Content -LiteralPath $file
-        $files[$name]=(Get-FileHash -LiteralPath $file).Hash
-    }
-    $buildManifest=@{controls=@{Feedback=$files}}|ConvertTo-Json -Depth 5|ConvertFrom-Json
-    $controlBuilds=@{};$RustProfile='dev-perf';$HardwareGpu=$false
-    $first=Build-ControlFixture 'Feedback';$second=Build-ControlFixture 'Feedback'
-    if($first -ne (Join-Path $directory 'CapyCanvas.exe') -or $second -ne $first){throw 'Shipped control fixture did not reuse its executable'}
-    'stale'|Set-Content (Join-Path $directory 'resources.pri');$controlBuilds=@{};$rejected=$false
-    try{Build-ControlFixture 'Feedback'}catch{if($_.Exception.Message -notlike 'Control fixture binary differs*'){throw};$rejected=$true}
-    if(!$rejected){throw 'A stale shipped resource silently rebuilt or passed'}
     $priorityAssignments=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -like '*PriorityClass'},$true))
     if($priorityAssignments.Count -ne 1 -or $priorityAssignments[0].Left.Extent.Text -ne '$process.PriorityClass'){throw 'Only the fixture input driver process should receive High priority'}
-    $all=@('shortcuts')+@($edgeRuns.Keys)
-    foreach($case in @(@{names=$null;controls='Feedback,LayerDrop,Popup'},@{names='navigator:default';controls='';runs=@('navigator')},@{names='popup:default';controls='Popup';runs=$popupDark},@{names='popup:light';controls='Popup';runs=$popupLight},@{names='popup';controls='Popup';runs=$popupLeaves},@{names='button-feedback:default,popup:default';controls='Feedback,Popup'},@{names='layer-pickup:default';controls='LayerDrop'},@{names='smoke';controls='LayerDrop,Popup';runs=$smoke},@{names='smoke,popup:default';controls='LayerDrop,Popup';runs=$smoke},@{names='smoke,navigator:PixelsOnly';controls='LayerDrop,Popup';runs=$smokeExtended})){
+    foreach($case in @(@{names=$null;runs=@($fixtureRuns.Keys)},@{names='smoke';runs=@('ctk-smoke')},@{names='ctk-saved-data:default';runs=@('ctk-saved-data')})){
         $selection=@{};if($case.names){$selection.Name=$case.names}
         $json=& (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $PSScriptRoot 'run-fixtures.ps1') -Executable 'C:\not-built\CapyCanvas.exe' -Output $cacheRun @selection -List
-        if($LASTEXITCODE){throw 'Listing fixture controls required a build or desktop'}
+        if($LASTEXITCODE){throw 'Listing fixtures required a build or desktop'}
         $plan=$json|ConvertFrom-Json
-        if(($plan.controls -join ',') -ne $case.controls -or !$plan.runs.Count){throw "Fixture plan selected unnecessary controls or lost its selectors: requested=$($case.names); controls=$($plan.controls -join ','); expected=$($case.controls); runs=$($plan.runs.Count)"}
-        if($case.runs -and ($plan.runs.Count -ne $case.runs.Count -or ($plan.runs -join ',') -ne ($case.runs -join ','))){throw 'Listed smoke selectors differ from the exact requested inventory'}
-        if(!$case.names -and ($plan.runs -join ',') -ne ($all -join ',')){throw 'Listing without names must return every available selector'}
+        if(@($plan.controls).Count -or ($plan.runs -join ',') -ne ($case.runs -join ',')){throw "Fixture plan changed: requested=$($case.names); runs=$($plan.runs -join ',')"}
         if(@($plan.requirements.PSObject.Properties).Count -ne $plan.runs.Count){throw 'Fixture requirements lost selected rows'}
         foreach($name in $plan.runs){
             $requirement=$plan.requirements.$name
-            if($requirement.hardware_gpu -isnot [bool] -or $null -eq $requirement.controls){throw 'A fixture did not declare a Boolean hardware requirement with its control inventory'}
-        }
-        if($case.names -like 'smoke*'){
-            $hardware=@($plan.requirements.PSObject.Properties|Where-Object {$_.Value.hardware_gpu}|ForEach-Object {$_.Name}|Sort-Object)
-            if(($hardware -join ',') -ne 'drawers,drawers:light'){throw 'Smoke must require exactly its two approved hardware rows'}
-        }
-        if(!$case.names){
-            if(@($plan.requirements.PSObject.Properties|Where-Object {$_.Value.hardware_gpu}).Count -ne 24){throw 'Hardware registry membership differs from the approved inventory'}
-            foreach($family in 'lifecycle','multiwindow'){
-                $marked=@($plan.requirements.PSObject.Properties|Where-Object {($_.Name -split ':')[0] -eq $family -and $_.Value.hardware_gpu}|ForEach-Object {$_.Name})
-                if(($marked -join ',') -cne "${family}:RecoverGpu"){throw "Only the bounded device-loss hook row requires hardware in ${family}"}
-            }
-            if(!$plan.requirements.drawers.hardware_gpu -or !$plan.requirements.'drawers:light'.hardware_gpu -or !$plan.requirements.'toolbars:light'.hardware_gpu -or $plan.requirements.toolbars.hardware_gpu -or $plan.requirements.'toolbars:dark'.hardware_gpu -or !$plan.requirements.'tool-variations:sketch'.hardware_gpu -or !$plan.requirements.'tool-variations:sketch-light'.hardware_gpu -or $plan.requirements.'localization:journey-dark-large'.hardware_gpu -or $plan.requirements.navigator.hardware_gpu){throw 'Hardware requirements did not preserve exact row membership and CPU defaults'}
+            if($requirement.hardware_gpu -isnot [bool] -or !$requirement.hardware_gpu -or @($requirement.controls).Count){throw 'A GPU UI fixture did not declare its hardware requirement'}
         }
     }
     $process=[Diagnostics.Process]::GetCurrentProcess();$previous=$process.PriorityClass
@@ -674,8 +369,6 @@ try{
     function Stop-Review{}
     function Remove-FixtureJapaneseInput{}
     function Wait-FixtureReviews{}
-    function Control-Fixture{}
-    function Get-FixtureCompanionArguments{}
     function Get-Process{[pscustomobject]@{Path='powershell.exe'}}
     function Start-Process{
         $script:events.Add('child')
@@ -838,42 +531,6 @@ try{
             if($script:claims -ne 2 -or $script:events[-1] -ne 'claim'){throw 'The next fixture was claimed before its predecessor completed cleanup'}
         }
     }
-    & {
-        $script:scale=[pscustomobject]@{exists=$false;kind=$null;value=$null};$script:runtimeScale=1.0
-        $script:mode='unchanged';$script:restoreFails=$false;$script:readFails=$false;$script:pendingReads=0
-        $script:events=[Collections.Generic.List[string]]::new();$script:claims=0;$script:reads=0
-        $script:rowResults=[Collections.Generic.List[object]]::new();$script:scaleEvidence=[Collections.Generic.List[object]]::new()
-        $runs=@{first=@{arguments=@();hardware_gpu=$true};second=@{arguments=@();hardware_gpu=$true}}
-        $HardwareGpu=$true;$buildManifest=@{fixture_scale=1.5};$Executable=$editorExecutable
-        $definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Save-Evidence'},$false)
-        . ([scriptblock]::Create($definition.Extent.Text))
-        function Control-Fixture{}
-        function Assert-HardwareTraces{}
-        function Get-NextFixture($Planned,$Queue,$Claimed){
-            $script:claims++
-            if($script:claims -le 2){@('first','second')[$script:claims-1]}
-        }
-        function Reviews{}
-        function Get-ChildItem($LiteralPath,$Filter,[switch]$File,[switch]$Recurse){
-            if($Filter){[pscustomobject]@{Name='ui-state-123.json';FullName='ui-state-123.json'}}
-        }
-        function Get-Content($LiteralPath,[switch]$Raw){
-            if($LiteralPath -like '*-context.json'){'{"process_id":123}'}
-            elseif($LiteralPath -eq 'ui-state-123.json'){
-                @{process_id=123;window_id=1;model=@{windows_adapter='Fixture GPU (DiscreteGpu)';layout_input=@{cache=@{context=@{scale=$(if(!$script:scaleEvidence.Count){1.25}else{1.5})}}}}}|ConvertTo-Json -Depth 8 -Compress
-            }
-        }
-        function Set-Content($LiteralPath,[Parameter(ValueFromPipeline)]$Value){
-            process{if($LiteralPath -like '*-display.json'){$script:scaleEvidence.Add(@{path=$LiteralPath;receipt=($Value|ConvertFrom-Json)})}}
-        }
-        function Write-FixtureResult($Path,$Json){$script:rowResults.Add(($Json|ConvertFrom-Json))}
-        & $execute
-        if($script:rowResults.Count -ne 2 -or $script:rowResults[0].name -ne 'first' -or $script:rowResults[0].exit -ne 'evidence' -or $script:rowResults[0].message.Trim() -ne 'Hardware fixture runtime scale differs from the round display'){
-            throw 'A hardware scale mismatch lost its failing fixture result'
-        }
-        if($script:rowResults[1].name -ne 'second' -or $script:rowResults[1].exit -ne 0 -or $script:claims -ne 3 -or $script:scaleEvidence.Count -ne 2){throw 'A hardware scale mismatch stopped the fixture queue or skipped scale evidence'}
-        if($script:scaleEvidence[0].path -notlike '*first-display.json' -or $script:scaleEvidence[0].receipt.context_scales[0].scale -ne 1.25 -or $script:scaleEvidence[1].receipt.context_scales[0].scale -ne 1.5){throw 'Hardware scale evidence did not retain each row actual scale'}
-    }
     if(@($baseline).Count -ne 1 -or $startup.Count -ne 2){throw 'Runner default text-scale setup was not performed once outside the child loop'}
     foreach($phase in 'startup','setup','restoration'){
         $script:scale=[pscustomobject]@{exists=$false;kind=$null;value=$null};$script:runtimeScale=1.0
@@ -1002,31 +659,25 @@ namespace CapyLocalDumpsTest {
     . ([scriptblock]::Create($definition.Extent.Text))
     function Stop-Review{}
     function Reviews{}
-    $HardwareGpu=$true;$buildManifest=@{fixture_scale=1.5}
-    $directory=Join-Path ([IO.Path]::GetTempPath()) ('capy-feedback-evidence-'+[guid]::NewGuid().ToString('N'))
+    $HardwareGpu=$true
+    $directory=Join-Path ([IO.Path]::GetTempPath()) ('capy-rendered-evidence-'+[guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($directory)|Out-Null
     try{
         $Executable=Join-Path $directory 'CapyCanvas.exe';$log=Join-Path $directory 'row'
-        foreach($kind in 'Feedback','Popup','LayerDrop'){$controlFixture=$kind;Save-Evidence $log}
-        @{process_id=7;trace_directory=$directory}|ConvertTo-Json|Set-Content -LiteralPath ($log+'-context.json')
-        foreach($kind in 'Feedback','Popup','LayerDrop'){$controlFixture=$kind;Save-Evidence $log}
-        $controlFixture=$null;$failure=$null
-        try{Save-Evidence $log}catch{$failure=$_.Exception.Message}
-        if($failure -ne 'Hardware fixture runtime scale differs from the round display'){throw "A rendered row without scale evidence passed: $failure"}
-        Remove-Item -LiteralPath ($log+'-context.json')
-        $controlFixture=$null;$failure=$null
+        $failure=$null
         try{Save-Evidence $log}catch{$failure=$_.Exception.Message}
         if($failure -notlike 'Missing fixture context*'){throw 'A rendered row without its context passed'}
         Save-Evidence $log $false
         $trace=Join-Path $directory 'closed-window';[IO.Directory]::CreateDirectory($trace)|Out-Null
-        [IO.File]::WriteAllText((Join-Path $trace 'ui-state-90-3.json'),'{"process_id":90}')
+        [IO.File]::WriteAllText((Join-Path $trace 'latency-90-3.csv'),'frame,latency')
         @{windows=@(@{process_id=90;trace_directory=$trace})}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath ($log+'-context.json')
-        function Assert-HardwareTraces{}
-        $buildManifest=@{}
+        $script:adapterChecks=0
+        function Assert-HardwareTraces{$script:adapterChecks++}
         Save-Evidence $log
-        if(!(Test-Path -LiteralPath ($log+'-evidence\ui-state-90-3.json'))){throw 'Evidence lost the trace of a recorded window whose app already exited'}
+        if($script:adapterChecks -ne 1){throw 'A rendered row skipped its hardware adapter evidence'}
+        if(!(Test-Path -LiteralPath ($log+'-evidence\latency-90-3.csv'))){throw 'Evidence lost the trace of a recorded window whose app already exited'}
     }finally{Remove-Item -LiteralPath $directory -Recurse -Force}
-    'Control and registered unrendered rows skip app adapter evidence; rendered rows require context and scale and keep traces of exited windows'
+    'Unrendered rows skip hardware evidence; rendered rows require context and hardware evidence and keep traces of exited windows'
 }
 
 & {
@@ -1034,7 +685,7 @@ namespace CapyLocalDumpsTest {
     [IO.Directory]::CreateDirectory($directory)|Out-Null
     $desktopRoot=Join-Path $directory 'test-desktop';$trace=Join-Path $directory 'trace'
     [IO.Directory]::CreateDirectory($trace)|Out-Null
-    $HardwareGpu=$false;$controlFixture=$null;$Executable=Join-Path $trace 'CapyCanvas.exe'
+    $HardwareGpu=$false;$Executable=Join-Path $trace 'CapyCanvas.exe'
     $nativeExit=$global:LASTEXITCODE;$robocopy=Join-Path $env:WINDIR 'System32/robocopy.exe'
     function Reviews{}
     function Stop-Review{}
@@ -1242,276 +893,3 @@ namespace CapyLocalDumpsTest {
     foreach($case in 'gone-before-snapshot','snapshot-open-exit','foreign-reuse','birth-reuse','live-match','live-denied','same-us-alias','missing-birth','malformed-birth','bad-json','empty','wait-lingering'){Test-SnapshotCase 'wait' $case}
     'Atomic snapshots classify owners before one pinned handle; exact creation, all-owner cleanup and bounded row-only waits remain strict'
 }
-
-& {
-    foreach($name in 'Reviews','Stop-Review','Wait-FixtureReviews'){
-        $node=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$false)
-        . ([scriptblock]::Create($node.Extent.Text))
-    }
-    $helper=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/CapyUia.ps1'),[ref]$tokens,[ref]$errors)
-    if($errors.Count){throw 'Fixture context helper did not parse'}
-    foreach($name in 'Read-Snapshot','Read-CapyFixtureContext','Update-CapyFixtureContext','Record-CapyFixtureClose'){
-        $node=$helper.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$false)
-        if(!$node){throw "Missing actual fixture context helper: $name"}
-        . ([scriptblock]::Create($node.Extent.Text))
-    }
-    Add-Type -TypeDefinition @'
-using System;using System.ComponentModel;using System.Runtime.InteropServices;using System.Security.AccessControl;
-public static class CapyReviewOwnershipTest {
- [StructLayout(LayoutKind.Sequential)] struct Luid {public uint Low;public int High;}
- [StructLayout(LayoutKind.Sequential)] struct Privilege {public Luid Id;public uint Attributes;}
- [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
- [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
- [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
- [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool LookupPrivilegeValue(string system,string name,out Luid id);
- [DllImport("advapi32.dll",SetLastError=true)] static extern bool CreateRestrictedToken(IntPtr token,uint flags,uint disableCount,IntPtr disable,uint deleteCount,ref Privilege delete,uint restrictCount,IntPtr restrict,out IntPtr result);
- [DllImport("advapi32.dll",SetLastError=true)] static extern bool ImpersonateLoggedOnUser(IntPtr token);
- [DllImport("advapi32.dll",SetLastError=true)] static extern bool RevertToSelf();
- [DllImport("advapi32.dll",SetLastError=true)] static extern bool SetKernelObjectSecurity(IntPtr process,uint information,byte[] descriptor);
- public static void Restrict(IntPtr process,uint access){
-  var descriptor=new RawSecurityDescriptor("D:(A;;0x"+access.ToString("x")+";;;WD)");var bytes=new byte[descriptor.BinaryLength];descriptor.GetBinaryForm(bytes,0);
-  if(!SetKernelObjectSecurity(process,4,bytes))throw new Win32Exception(Marshal.GetLastWin32Error());
- }
- public static IntPtr WithoutDebug(){
-  IntPtr original,restricted;var privilege=new Privilege();
-  if(!OpenProcessToken(GetCurrentProcess(),10,out original))throw new Win32Exception(Marshal.GetLastWin32Error());
-  try{if(!LookupPrivilegeValue(null,"SeDebugPrivilege",out privilege.Id))throw new Win32Exception(Marshal.GetLastWin32Error());
-   if(!CreateRestrictedToken(original,0,0,IntPtr.Zero,1,ref privilege,0,IntPtr.Zero,out restricted))throw new Win32Exception(Marshal.GetLastWin32Error());
-  }finally{CloseHandle(original);}
-  if(!ImpersonateLoggedOnUser(restricted)){var error=Marshal.GetLastWin32Error();CloseHandle(restricted);throw new Win32Exception(error);}
-  return restricted;
- }
- public static void Restore(IntPtr token){try{if(!RevertToSelf())throw new Win32Exception(Marshal.GetLastWin32Error());}finally{CloseHandle(token);}}
-}
-'@
-    $directory=Join-Path ([IO.Path]::GetTempPath()) ('capy-review-close-'+[guid]::NewGuid().ToString('N'))
-    [IO.Directory]::CreateDirectory($directory)|Out-Null
-    $Output=$directory;$log=Join-Path $directory 'row';$priorContext=$env:CAPY_FIXTURE_CONTEXT
-    $owned=[Collections.Generic.List[object]]::new();$engine=(Get-Process -Id $PID).Path
-    function New-OwnershipChild {
-        $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$engine
-        $info.Arguments='-NoProfile -NonInteractive -Command "[Console]::In.ReadLine()|Out-Null"'
-        $info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
-        $child=[Diagnostics.Process]::Start($info);$null=$child.Handle
-        $entry=@{process=$child;id=$child.Id;start=$child.StartTime.ToUniversalTime()};$owned.Add($entry);$entry
-    }
-    function Finish-OwnershipChild($Entry){
-        if(!$Entry.process.HasExited){$Entry.process.StandardInput.WriteLine('exit');$Entry.process.StandardInput.Flush();if(!$Entry.process.WaitForExit(30000)){throw 'The owned process identity child did not exit'}}
-    }
-    try{
-        & {
-            $entry=New-OwnershipChild;$subject=[Diagnostics.Process]::GetProcessById($entry.id)
-            try{
-                @{process_id=$entry.id;process_start_utc=$entry.start.ToString('o');windows=@();closes=@()}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath ($log+'-context.json')
-                Finish-OwnershipChild $entry
-                $script:realSnapshotCalls=0;$script:realOpenCalls=0
-                function Get-CimInstance{
-                    [CmdletBinding()]param($ClassName,$Filter,$Property)
-                    $script:realSnapshotCalls++
-                    CimCmdlets\Get-CimInstance Win32_Process -Filter ("ProcessId="+$entry.id) -Property ProcessId,SessionId,CreationDate -ErrorAction Stop
-                }
-                function Get-Process([int]$Id){if($Id -ne $entry.id){throw 'Retired child lookup escaped its exact PID'};$script:realOpenCalls++;$subject}
-                if(@(Reviews ($log+'-context.json')).Count -or $script:realSnapshotCalls -ne 1 -or $script:realOpenCalls){throw 'A real retired ID-only subject was opened after its absent atomic snapshot'}
-                if(!$entry.process.HasExited -or $entry.process.ExitCode -ne 0){throw 'The real retired child did not finish normally'}
-            }finally{$subject.Dispose()}
-        }
-        & {
-            $entry=New-OwnershipChild;$subject=Microsoft.PowerShell.Management\Get-Process -Id $entry.id -ErrorAction Stop
-            try{
-                if($subject.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId){throw 'The real open-race subject lost its original session'}
-                @{process_id=$entry.id;process_start_utc=$entry.start.ToString('o');windows=@();closes=@()}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath ($log+'-context.json')
-                $script:realSnapshotCalls=0;$script:realOpenCalls=0
-                $script:realOpenRaceRows=@(CimCmdlets\Get-CimInstance Win32_Process -Filter ("ProcessId="+$entry.id) -Property ProcessId,SessionId,CreationDate -ErrorAction Stop)
-                if($script:realOpenRaceRows.Count -ne 1){throw 'The real live child was absent before the open race'}
-                function Get-CimInstance{
-                    [CmdletBinding()]param($ClassName,$Filter,$Property)
-                    $script:realSnapshotCalls++
-                    if($script:realSnapshotCalls -eq 1){Finish-OwnershipChild $entry}
-                    $script:realOpenRaceRows
-                }
-                function Get-Process([int]$Id){if($Id -ne $entry.id){throw 'Open-race lookup escaped its exact child'};$script:realOpenCalls++;$subject}
-                if(@(Reviews ($log+'-context.json')).Count -or $script:realSnapshotCalls -ne 1 -or $script:realOpenCalls -ne 1){throw 'A real kernel-confirmed retired subject required fresh CIM absence or remained owned'}
-                if(!$entry.process.HasExited -or $entry.process.ExitCode -ne 0){throw 'The real open-race child did not finish normally'}
-            }finally{$subject.Dispose()}
-        }
-        & {
-            function Get-CimInstance{
-                [CmdletBinding()]param($ClassName,$Filter,$Property)
-                if($Filter -and $Filter -cne ("ProcessId="+$entry.id)){throw 'The native rights fixture snapshot escaped its child'}
-                $script:ownershipRow
-            }
-        foreach($case in 'closed','newer-owner','window-only','failed-close','missing-close-start','query-denied'){
-            $entry=New-OwnershipChild;$old=$entry.start.AddSeconds(-1)
-            $ownerStart=if($case -eq 'closed'){$old}else{$entry.start}
-            $closeStart=if($case -in 'closed','newer-owner'){$old}else{$entry.start}
-            $close=@{process_id=$entry.id;process_start_utc=$closeStart.ToString('o');window_only=($case -eq 'window-only');result=$(if($case -in 'failed-close','query-denied'){'fail'}else{'pass'})}
-            if($case -eq 'missing-close-start'){$close.Remove('process_start_utc')}
-            @{process_id=$entry.id;process_start_utc=$ownerStart.ToString('o');windows=@(@{process_id=$entry.id;process_start_utc=$ownerStart.ToString('o')});closes=@($close)}|ConvertTo-Json -Depth 6|Set-Content -LiteralPath ($log+'-context.json')
-            $script:ownershipRow=@(CimCmdlets\Get-CimInstance Win32_Process -Filter ("ProcessId="+$entry.id) -Property ProcessId,SessionId,CreationDate -ErrorAction Stop)
-            if($script:ownershipRow.Count -ne 1 -or $script:ownershipRow[0].CreationDate -isnot [DateTime] -or $script:ownershipRow[0].CreationDate.ToUniversalTime().Ticks -ne $entry.start.Ticks-($entry.start.Ticks%10L)){throw 'The native live child lost its exact microsecond atomic identity'}
-            [CapyReviewOwnershipTest]::Restrict($entry.process.Handle,$(if($case -eq 'query-denied'){0x100000}else{0x101400}))
-            $token=[CapyReviewOwnershipTest]::WithoutDebug();$failure=$null
-            try{
-                try{
-                    $snapshot=Microsoft.PowerShell.Management\Get-Process -Id $entry.id -ErrorAction Stop
-                    try{
-                        if($snapshot.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId){throw 'Restricted process snapshot lost the child session without opening a handle'}
-                        if($case -eq 'query-denied'){
-                            $deniedBirth=$null;try{$null=$snapshot.get_StartTime()}catch{$deniedBirth=$_.Exception.GetBaseException()}
-                            if($deniedBirth -isnot [ComponentModel.Win32Exception] -or $deniedBirth.NativeErrorCode -ne 5){throw 'The sync-only child no longer denies process-time queries'}
-                        }elseif($case -ne 'closed'){
-                            $denied=$null;try{$null=$snapshot.get_Handle()}catch{$denied=$_.Exception.GetBaseException()}
-                            if($denied -isnot [ComponentModel.Win32Exception] -or $denied.NativeErrorCode -ne 5){throw 'The live query-readable fixture did not deny full handle access'}
-                            $readableStart=$snapshot.StartTime;$readableExit=$snapshot.HasExited
-                            if($null -eq $readableStart -or $readableStart.ToUniversalTime() -ne $entry.start -or $readableExit -isnot [bool] -or $readableExit){throw 'The live denied-ALL fixture lost its readable birth or exit state'}
-                        }
-                    }finally{$snapshot.Dispose()}
-                    if($case -eq 'closed'){
-                        if(@(Reviews ($log+'-context.json')).Count){throw 'A terminal closed identity remained owned'}
-                        Wait-FixtureReviews $log
-                    }
-                    Stop-Review
-                }catch{$failure=$_}
-            }finally{[CapyReviewOwnershipTest]::Restore($token)}
-            if($entry.process.HasExited){throw 'Cleanup stopped a newer process with a recycled recorded PID'}
-            if($case -eq 'closed'){
-                if($failure){throw $failure}
-            }elseif(!$failure -or $failure.Exception.Message -notlike 'Fixture review * process handle is unavailable'){throw "An unreadable pending owner lost its identity failure: $case ($failure)"}
-            Finish-OwnershipChild $entry
-        }
-        }
-        $entry=New-OwnershipChild;$env:CAPY_FIXTURE_CONTEXT=$log+'-context.json'
-        @{windows=@();closes=@()}|ConvertTo-Json|Set-Content -LiteralPath $env:CAPY_FIXTURE_CONTEXT
-        Finish-OwnershipChild $entry
-        Record-CapyFixtureClose $entry.id 7 $false -ProcessStartUtc $entry.start
-        $close=(Read-CapyFixtureContext).closes[0]
-        if($close.process_id -ne $entry.id -or ([DateTime]$close.process_start_utc).ToUniversalTime() -ne $entry.start -or $close.window_only -ne $false -or $close.result -cne 'pass'){throw 'Terminal close receipt lost the original process creation identity'}
-        & {
-            $Output=Join-Path $directory 'natural-exit';[IO.Directory]::CreateDirectory($Output)|Out-Null
-            $entry=New-OwnershipChild
-            @{process_id=$entry.id;process_start_utc=$entry.start.ToString('o')}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Output 'row-context.json')
-            $node=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Reviews'},$false)
-            . ([scriptblock]::Create($node.Extent.Text.Replace('function Reviews(','function Find-NaturalReview(')))
-            $node=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Stop-Review'},$false)
-            . ([scriptblock]::Create($node.Extent.Text))
-            function Reviews([string]$ContextPath,[Collections.Generic.List[object]]$Failures){
-                $matched=@(Find-NaturalReview -ContextPath $ContextPath -Failures $Failures)
-                if($matched.Count -ne 1 -or $matched[0].Id -ne $entry.id){throw 'Natural exit control lost its exact matched child'}
-                Finish-OwnershipChild $entry
-                $matched
-            }
-            Stop-Review
-            if(!$entry.process.HasExited -or $entry.process.ExitCode -ne 0){throw 'Natural exit of a retained owner became a stop fault'}
-        }
-        foreach($file in 'exercise-window.ps1','exercise-image-rows.ps1'){
-            $caller=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot ('../../apps/layer-windows/scripts/'+$file)),[ref]$tokens,[ref]$errors)
-            if($errors.Count){throw 'Close identity caller did not parse'}
-            $capture=@($caller.FindAll({param($n)$n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$processStart'},$true))
-            $closes=@($caller.FindAll({param($n)$n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Record-CapyFixtureClose'},$true))
-            $begin=if($file -eq 'exercise-window.ps1'){$caller.Find({param($n)$n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Value -eq 'PostMessage'},$true)}else{$caller.Find({param($n)$n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Invoke-Id' -and $n.Extent.Text -eq "Invoke-Id 'close_document'"},$true)}
-            if($capture.Count -ne 1 -or !$begin -or $capture[0].Extent.EndOffset -ge $begin.Extent.StartOffset -or $closes.Count -ne $(if($file -eq 'exercise-window.ps1'){2}else{1})){throw 'Close creation identity was not captured before closing began'}
-            foreach($close in $closes){if($close.Extent.Text -notlike '*-ProcessStartUtc $processStart*'){throw 'A close consumer omitted its original process creation identity'}}
-        }
-    }finally{
-        $env:CAPY_FIXTURE_CONTEXT=$priorContext
-        foreach($entry in $owned){try{if(!$entry.process.HasExited){$entry.process.Kill();$null=$entry.process.WaitForExit(5000)}}finally{$entry.process.Dispose()}}
-        Remove-Item -LiteralPath $directory -Recurse -Force
-    }
-    'Terminal close receipts discharge only their exact creation identities; unreadable pending owners fail closed'
-}
-
-& {
-    $HardwareGpu=$true;$controlFixture=$null;$buildManifest=@{fixture_scale=1.5}
-    function Stop-Review{}
-    function Reviews{}
-    function Assert-HardwareTraces{}
-    $directory=Join-Path ([IO.Path]::GetTempPath()) ('capy-editor-scale-'+[guid]::NewGuid().ToString('N'))
-    [IO.Directory]::CreateDirectory($directory)|Out-Null
-    try{
-        $Executable=Join-Path $directory 'CapyCanvas.exe';$log=Join-Path $directory 'row'
-        @{process_id=7;trace_directory=$directory;windows=@(@{process_id=8;trace_directory=$directory})}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath ($log+'-context.json')
-        @{process_id=8;window_id=2;model=@{}}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $directory 'ui-state-8-2.json')
-        $cases=@(
-            @{name='valid';layout=@{cache=@{context=@{scale=1.5}}};scale=1.5;passes=$true},
-            @{name='wrong';layout=@{cache=@{context=@{scale=1.0}}};scale=1.0},
-            @{name='null';layout=@{cache=@{context=@{scale=$null}}};scale=$null},
-            @{name='missing-scale';layout=@{cache=@{context=@{}}};scale=$null},
-            @{name='missing-context';layout=@{cache=@{}};scale=$null;unmeasured=$true},
-            @{name='missing-cache';layout=@{};scale=$null;unmeasured=$true},
-            @{name='malformed-scale';layout=@{cache=@{context=@{scale='not-a-scale'}}};scale='not-a-scale'},
-            @{name='malformed-context';layout=@{cache=@{context='not-a-context'}};scale=$null}
-        )
-        foreach($case in $cases){
-            $scale=$case.scale
-            @{process_id=7;window_id=1;model=@{layout_input=$case.layout}}|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $directory 'ui-state-7-1.json')
-            $failure=$null
-            try{Save-Evidence $log}catch{$failure=$_.Exception.Message}
-            if($case.passes){
-                if($failure){throw "A helper snapshot without layout_input rejected the editor scale: $failure"}
-            }elseif($failure -ne 'Hardware fixture runtime scale differs from the round display'){throw "An editor with incorrect or absent scale passed: $($case.name)"}
-            $display=Get-Content -LiteralPath ($log+'-display.json') -Raw|ConvertFrom-Json
-            $expectedCount=if($case.unmeasured){0}else{1}
-            if(@($display.context_scales).Count -ne $expectedCount -or ($expectedCount -and ($display.context_scales[0].process_id -ne 7 -or $display.context_scales[0].window_id -ne 1 -or $display.context_scales[0].scale -ne $scale))){throw 'Editor scale evidence included a helper or lost editor identity or scale'}
-        }
-        @{process_id=7;window_id=1;model=@{layout_input=@{cache=@{context=@{scale=1.5}}}}}|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $directory 'ui-state-7-1.json')
-        @{process_id=9;window_id=1;model=@{layout_input=@{cache=@{context=$null}}}}|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $directory 'ui-state-9-1.json')
-        @{process_id=7;trace_directory=$directory;windows=@(@{process_id=8;trace_directory=$directory},@{process_id=9;trace_directory=$directory})}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath ($log+'-context.json')
-        $failure=$null
-        try{Save-Evidence $log}catch{$failure=$_.Exception.Message}
-        if($failure){throw "A valid laid-out editor plus a never-laid-out window rejected the editor scale: $failure"}
-        $display=Get-Content -LiteralPath ($log+'-display.json') -Raw|ConvertFrom-Json
-        if(@($display.context_scales).Count -ne 1 -or $display.context_scales[0].process_id -ne 7 -or $display.context_scales[0].scale -ne 1.5){throw 'Scale evidence included a null-context window or lost the laid-out editor'}
-        Remove-Item -LiteralPath (Join-Path $directory 'ui-state-7-1.json'),(Join-Path $directory 'row-evidence/ui-state-7-1.json')
-        $failure=$null
-        try{Save-Evidence $log}catch{$failure=$_.Exception.Message}
-        if($failure -ne 'Hardware fixture runtime scale differs from the round display'){throw 'A helper-only row supplied editor scale evidence'}
-    }finally{Remove-Item -LiteralPath $directory -Recurse -Force}
-}
-
-& {
-    $fixture=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/exercise-multiwindow.ps1'),[ref]$tokens,[ref]$errors)
-    if($errors.Count){throw ($errors|Out-String)}
-    $node=$fixture.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Wait-Reopened'},$false)
-    if(!$node){throw 'Missing actual multiwindow reopen path'}
-    . ([scriptblock]::Create($node.Extent.Text))
-    $helper=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/CapyUia.ps1'),[ref]$tokens,[ref]$errors)
-    if($errors.Count){throw ($errors|Out-String)}
-    foreach($name in 'Read-Snapshot','Read-CapyFixtureContext','Update-CapyFixtureContext','Exit-CapyEnvironment'){
-        $node=$helper.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$false)
-        if(!$node){throw "Missing actual fixture context helper: $name"}
-        . ([scriptblock]::Create($node.Extent.Text))
-    }
-    $directory=Join-Path ([IO.Path]::GetTempPath()) ('capy-reopened-identity-'+[guid]::NewGuid().ToString('N'))
-    [IO.Directory]::CreateDirectory($directory)|Out-Null
-    $prior=$env:CAPY_FIXTURE_CONTEXT;$priorEnvironment=$script:CapyEnvironment;$run=$directory;$script:CapyEnvironment=@{CAPY_STORAGE_DIR=$null}
-    function Restore-CapyEnvironmentValue($Name,$Value){if($Name -cne 'CAPY_STORAGE_DIR' -or $null -ne $Value){throw 'Unexpected reopen environment restoration'}}
-    function Windows{$reopenedWindows}
-    function Model($Window){@{windows_recovery=@{busy=$false;restoring=$false};state=@{document_file=@{modified=$true}}}}
-    function Review-Ready($Model,$Window){$true}
-    function Wait-Until($Condition,$Message,$Seconds){if($Seconds -ne 60 -or !(& $Condition)){throw $Message}}
-    function Wait-Canvas($Condition,$Message,$Seconds){Wait-Until @PSBoundParameters}
-    function Register-CapyFixtureWindow($Process,$WindowHandle,$TraceDirectory){
-        if($Process.HasExited -or $TraceDirectory -cne $directory -or $WindowHandle -notin @($reopenedWindows.hwnd)){throw 'Reopened census did not receive its live owned window'}
-        $entry=@{process_id=$Process.Id;process_start_utc=$Process.StartTime.ToUniversalTime().ToString('o');hwnd=$WindowHandle}
-        Update-CapyFixtureContext {param($context);$context.windows=@($context.windows)+@($entry)}
-    }
-    try{
-        $env:CAPY_FIXTURE_CONTEXT=Join-Path $directory 'row-context.json'
-        Update-CapyFixtureContext {param($context);$context.windows=@(@{process_id=31;process_start_utc='2026-11-15T10:00:00.0000000Z';hwnd=310})}
-        foreach($generation in 1,2){
-            $review=[pscustomobject]@{Id=70+$generation;HasExited=$false;StartTime=[DateTime]::Parse('2026-11-15T10:01:00.1234567Z').AddMinutes($generation)}
-            $reopenedWindows=@(foreach($index in 1..(3-$generation)){@{id=$index;hwnd=$review.Id*10+$index}})
-            $expectedBirth=$review.StartTime.ToUniversalTime().ToString('o')
-            Wait-Reopened (3-$generation) 'Reopened drawing did not become ready'
-            $review.HasExited=$true
-        }
-        Exit-CapyEnvironment
-        $context=Read-CapyFixtureContext
-        if($context.process_id -ne 72 -or ([DateTimeOffset]$context.process_start_utc).UtcDateTime.ToString('o') -cne $expectedBirth){throw 'Final reopened review lost its recorded start time'}
-        $actual=@($context.windows|Where-Object process_id -eq 72)
-        if($actual.Count -ne 1 -or $actual[0].hwnd -ne 721 -or ([DateTimeOffset]$actual[0].process_start_utc).UtcDateTime.ToString('o') -cne $expectedBirth -or @($context.windows|Where-Object process_id -eq 71).Count -ne 2 -or @($context.windows|Where-Object process_id -eq 31).Count -ne 1){throw 'Reopened census lost an actual window or an earlier review identity'}
-    }finally{if($null -eq $prior){Remove-Item Env:CAPY_FIXTURE_CONTEXT -ErrorAction SilentlyContinue}else{$env:CAPY_FIXTURE_CONTEXT=$prior};$script:CapyEnvironment=$priorEnvironment;Remove-Item -LiteralPath $directory -Recurse -Force}
-    'Every reopened review records its live window identity before the final clean exit'
-}
-
-& (Join-Path $PSScriptRoot 'test-session-graphics.ps1')

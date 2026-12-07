@@ -94,11 +94,11 @@ $sids=@(1..15|ForEach-Object {[Security.Principal.SecurityIdentifier]::new($pref
 $completed=$false
 try{
  [IO.Directory]::CreateDirectory($root)|Out-Null
- foreach($name in 'CapyCanvas.exe','layer_windows.dll','CapyCanvas.pri'){$files[$name]=Write-ViewTestFile (Join-Path $build $name) ('immutable-'+$name)}
+ foreach($name in 'CapyCanvas.exe','capy-photo-reader.exe','dxcompiler.dll'){$files[$name]=Write-ViewTestFile (Join-Path $build $name) ('immutable-'+$name)}
  foreach($i in 1..1446){$name='data/file-'+$i+'.bin';$files[$name]=Write-ViewTestFile (Join-Path $build $name) ('immutable-'+$i)}
  foreach($kind in 'Feedback','LayerDrop','Popup'){
   $map=[ordered]@{}
-  foreach($name in 'CapyCanvas.exe','layer_windows.dll'){$map[$name]=Write-ViewTestFile (Join-Path ($build+'-'+$kind) $name) ($kind+'-'+$name)}
+  foreach($name in 'CapyCanvas.exe','capy-photo-reader.exe'){$map[$name]=Write-ViewTestFile (Join-Path ($build+'-'+$kind) $name) ($kind+'-'+$name)}
   $controls[$kind]=$map
  }
  $null=Write-ViewTestFile (Join-Path $payload 'tools/windows-vm/session-worker.ps1') 'private source copy'
@@ -143,7 +143,7 @@ try{
   $violations=[Collections.Generic.List[string]]::new()
   foreach($i in 0..14){
    $viewBuild=Join-Path $views[$i] 'artifacts/windows/Release'
-   $paths=@((Join-Path $build 'CapyCanvas.exe'),(Join-Path $build 'layer_windows.dll'),(Join-Path $viewBuild 'CapyCanvas.exe'),(Join-Path $viewBuild 'layer_windows.dll'))
+   $paths=@((Join-Path $build 'CapyCanvas.exe'),(Join-Path $build 'capy-photo-reader.exe'),(Join-Path $viewBuild 'CapyCanvas.exe'),(Join-Path $viewBuild 'capy-photo-reader.exe'))
    foreach($kind in $controls.Keys){$paths+=@((Join-Path ($build+'-'+$kind) 'CapyCanvas.exe'),(Join-Path ($viewBuild+'-'+$kind) 'CapyCanvas.exe'))}
    $token=[CapySessionViewTest]::Restrict([string[]]@($sids[$i].Value,'S-1-5-32-555'))
    try{foreach($message in [CapySessionViewTest]::CheckRights($token,$paths,(Join-Path $viewBuild ('ui-state-'+$i+'.json')))){$violations.Add($message)}}finally{[CapySessionViewTest]::CloseToken($token)}
@@ -166,11 +166,11 @@ try{
    if([IO.File]::ReadAllText($private) -cne 'lease-private' -or (Test-Path -LiteralPath (Join-Path $build ('ui-state-'+$i+'.json')))){throw 'Lease output escaped its private directory'}
    foreach($other in @(0..14|Where-Object {$_ -ne $i})){if(Test-Path -LiteralPath (Join-Path $views[$other] ('artifacts/windows/Release/ui-state-'+$i+'.json'))){throw 'Lease outputs share writable state'}}
   }
-  $alias=Join-Path $views[14] 'artifacts/windows/Release/layer_windows.dll';$token=[CapySessionViewTest]::Restrict([string[]]@($sids[14].Value,'S-1-5-32-555'))
+  $alias=Join-Path $views[14] 'artifacts/windows/Release/capy-photo-reader.exe';$token=[CapySessionViewTest]::Restrict([string[]]@($sids[14].Value,'S-1-5-32-555'))
   try{[CapySessionViewTest]::Unlink($token,$alias)}finally{[CapySessionViewTest]::CloseToken($token)}
   if(Test-Path -LiteralPath $alias){throw 'Lease alias did not unlink'}
-  if((Get-FileHash -LiteralPath (Join-Path $build 'layer_windows.dll')).Hash -cne $files['layer_windows.dll']){throw 'Unlink changed the canonical file'}
-  foreach($view in $views[0..13]){if((Get-FileHash -LiteralPath (Join-Path $view 'artifacts/windows/Release/layer_windows.dll')).Hash -cne $files['layer_windows.dll']){throw 'Unlink changed a sibling view'}}
+  if((Get-FileHash -LiteralPath (Join-Path $build 'capy-photo-reader.exe')).Hash -cne $files['capy-photo-reader.exe']){throw 'Unlink changed the canonical file'}
+  foreach($view in $views[0..13]){if((Get-FileHash -LiteralPath (Join-Path $view 'artifacts/windows/Release/capy-photo-reader.exe')).Hash -cne $files['capy-photo-reader.exe']){throw 'Unlink changed a sibling view'}}
  }
  Test-ViewCase 'whole-run-delete' {
   Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop

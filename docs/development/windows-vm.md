@@ -11,15 +11,13 @@ that each own one pool card. Choose a fixture mode by what you need to test:
 | Mode | Command | Use it for |
 | --- | --- | --- |
 | Shared GPU sessions (default) | `fixtures [names]` | UI structure, shared state, injected input and rendered journeys, from one row to the full matrix |
-| WARP CPU runners | `fixtures --warp [names]`, `fixtures --runners N [names]` | Shader and frame-path changes that must complete on WARP, the 8 GiB memory limit of a runner, or selections without marked rows when no card is free |
 | Exclusive GPU VM | `fixtures --hardware-gpu [names]`, `gpu-check` | The renderer suite, Windows 11, a real console desktop or a whole card |
 
 The table below describes what the worktree's own VM can run without a GPU:
 
 | Runs in a VM | Needs a hardware GPU |
 | --- | --- |
-| `check`: the build, native input tests and Rust unit tests, including the GPU-backed `layer-host` tests and the D3D12 document, tab and filter-package tests | `layer-render-wgpu` unit tests, which time out and exceed pixel tolerances on WARP |
-| `fixtures --warp`: native UI fixtures except marked registry rows | ignored `layer-windows` tests that remove devices, the HDR document test and the color import/export round trip |
+| `check`: the optimized build and the `ctk-win32`, `layer-windows-gpu` and `layer-windows-common` tests | `fixtures`: the GPU UI fixtures, `layer-render-wgpu` unit tests and `gpu-check` |
 | | `tools/performance` scripts, PresentMon, physical pens and touch screens, HDR output, multiple displays and visual parity captures |
 
 Requirements: x86_64 Linux with KVM, Python 3, about 150 GB of free disk space for
@@ -60,11 +58,10 @@ tools/windows-vm/windows-vm.py list
 
 `check` boots the VM when needed, copies the working tree, including uncommitted
 and untracked files, to `C:\capycanvas`, and runs
-[`test-without-gpu.ps1`](../../apps/layer-windows/scripts/test-without-gpu.ps1):
-the optimized Release build (`--debug` for Debug), the native input tests, and the
-shared and Windows Rust unit tests, with the `layer-host` GPU tests and the
-ignored `d3d12_` document tests on WARP. Builds and tests use the selected
-configuration and the [pinned test-only WARP runtime](windows.md#test).
+[`test-without-gpu.ps1`](../../tools/windows-vm/test-without-gpu.ps1):
+the optimized Release build (`--debug` for Debug) with
+[`build.ps1`](../../tools/windows-vm/build.ps1), then the `ctk-win32`,
+`layer-windows-gpu` and `layer-windows-common` tests.
 Each check uses a fresh
 `CAPY_STORAGE_DIR` under `artifacts/windows/test-storage`; keep it isolated across runs.
 Build outputs persist between syncs;
@@ -76,7 +73,7 @@ workspace's `rust-version`, then verify it before running Cargo.
 VMs. Run other commands from the synced tree, for example strict Clippy:
 
 ```sh
-tools/windows-vm/windows-vm.py ssh 'cd C:\capycanvas; cargo clippy --locked -p layer-windows --all-targets -- -D warnings'
+tools/windows-vm/windows-vm.py ssh 'cd C:\capycanvas; cargo clippy --locked -p layer-windows-gpu -p ctk-win32 --all-targets -- -D warnings'
 ```
 
 | Command | Effect |
@@ -309,9 +306,8 @@ Cross-adapter presentation through the emulated output can dominate buffer
 acquisition. Verify the monitor containing the app before interpreting window
 motion rates.
 
-Run `apps/layer-windows/scripts/probe-displays.ps1` in the guest's interactive test
-desktop to verify the adapter, primary flag, coordinates, resolution and refresh.
-Check the app is wholly on that GPU's monitor. QEMU screenshots still show the
+Check in the guest's interactive test desktop that the app is wholly on that GPU's
+monitor. QEMU screenshots still show the
 emulated output; use the owned app's composed capture on the hardware monitor.
 Do not enable `-ConfigureVmDisplay` when it would replace the selected GPU mode
 with the ordinary fixture mode.
@@ -388,99 +384,23 @@ another directory for small PID/socket files. Keep runtime paths short enough
 for Unix sockets. Images, build caches, captures and test logs belong on disk,
 not a RAM-backed `/tmp`.
 
-## UI fixtures on the software adapter
+## UI fixtures
 
-For CPU rows, `fixtures --warp` syncs and builds Release with `build.ps1 -SoftwareAdapterTests` into
-`artifacts\windows\SoftwareAdapter`, and runs
-[`run-fixtures.ps1`](../../tools/windows-vm/run-fixtures.ps1) in the VM's desktop
-session through a scheduled task, because SSH sessions cannot use UI Automation
-or inject input. The runner works like a contributor at an unlocked desktop: one
-fixture at a time, from a visible console that gives each fixture foreground
-rights. It stops only CapyCanvas processes launched during that run from the
-selected executable and records each exit code, duration and final error. It
-sets `CAPY_WAIT_SCALE=3`, which lengthens every `CapyUia.ps1` wait for the slower
-adapter. The document fixture uses that bound for process cleanup and checks that
-the window continues answering native messages while the GPU queue drains.
-Software-adapter shutdown timing does not establish hardware performance.
-
-For repeated code edits, `fixtures --profile dev-perf` selects optimized
-incremental Rust compilation. Its first build prepares a separate Cargo cache.
-App outputs and build records are separate for each profile and adapter mode;
-`--no-build` validates the selected profile as well as source and binary hashes.
-Control fixtures reuse the same build record and validate runtime resources as
-well as their executables; shipped builds never invoke a control rebuild.
-The per-VM lock serializes profile switches, which reuse the same adapter mode's
-native Release intermediates. Ordinary `fixtures`, `check` and `gpu-check` retain
-their Release defaults.
+`fixtures` builds the GPU UI app with [`build.ps1`](../../tools/windows-vm/build.ps1)
+and runs [`run-fixtures.ps1`](../../tools/windows-vm/run-fixtures.ps1) with the
+families in [`tools/windows-vm/fixtures`](../../tools/windows-vm/fixtures) in a
+desktop session through a scheduled task, because SSH sessions cannot use UI
+Automation or inject input. The runner runs one fixture at a time, stops only
+processes launched during that run, and records each exit code, duration and
+final error. `smoke` selects `ctk-smoke`. The GPU UI needs a hardware GPU, so its
+fixtures don't run on WARP runners.
 
 ```sh
-tools/windows-vm/windows-vm.py fixtures --profile dev-perf --hardware-gpu canvas-editing:smoke canvas-editing:smoke-light
+tools/windows-vm/windows-vm.py fixtures smoke ctk-saved-data
+tools/windows-vm/windows-vm.py fixtures --hardware-gpu --no-build ctk-smoke
 ```
 
-Focused canvas selections are `smoke`, `preview` and `controls`, each with a
-`-light` variant. Use `canvas-editing:default canvas-editing:light` for just the
-full dark/light pair. A bare `canvas-editing` includes the focused variants too.
-
-Name fixtures (`layers`) or single variants (`header:pen`). A bare name includes all its variants;
-`localization:default` selects only the default dark, normal-text run. Split long
-WARP matrices with `fixtures --runners N` within the [CPU pool](#cpu-runner-pool) budget.
-On `--warp`, the registry marks hardware rows under the [validation rule](testing.md#windows-validation-scope); new rows default to CPU there. With no names it runs `shortcuts`
-and every fixture that launches its own app, once with its defaults and once for
-each switch and each other `ValidateSet` choice, including document GPU recovery
-and exhausted recovery. The isolated removal hook drains rendering and
-presentation before removing the real device; raw in-flight GPU loss remains
-a hardware check. `--no-build` verifies the synced build inputs, including embedded Fluent catalogs,
-and executable/DLL hashes before reusing a build. Fixture-only changes can reuse it; changes to Rust, native code
-or build scripts require rebuilding.
-
-Each run writes its expected variants to `plan.json`. Empty selections, missing
-results, a stopped runner process (recorded in `runner.json`) and startup or
-fixture deadlines fail the run.
-The shared fixture reader uses bounded retries for brief trace-file I/O locks;
-malformed snapshots still fail immediately.
-Restore changed Windows user settings from the runner, with forced-termination
-coverage in `test-fixture-routing.ps1`.
-
-Follow the [Windows validation scope](testing.md#windows-validation-scope).
-The `smoke` alias selects 40 fixed variants; add affected families in the same
-command. With `--warp` or `--runners`, its `drawers` and `drawers:light` rows
-require one free exclusive pool card and two CPU slots. If no card is free, the
-run stops before any fixture input. Plain `fixtures` uses shared GPU sessions.
-The runner removes duplicate selections. For the full matrix, omit all fixture
-names:
-
-```sh
-tools/windows-vm/windows-vm.py fixtures smoke navigator
-tools/windows-vm/windows-vm.py fixtures
-```
-
-Check that the merged results cover every
-selector in `plan.json`, and keep first-attempt failures even when a diagnostic
-rerun passes.
-
-Results, logs, desktop failure screenshots and per-fixture evidence are copied to
-`artifacts/windows-vm/<vm>/<run>/`. Evidence includes the disposable profile,
-fixture captures and owned process traces. `provenance.json` records the source
-revision, synced file hashes and binary hashes. Preserve both desktop and
-fixture captures when diagnosing a rendering failure; they may use different
-capture APIs.
-
-Each fixture has a 20-minute deadline. For longer language matrices, pass
-`fixtures localization --timeout-minutes 90`; the accepted range is 1–1440
-minutes. `layers:Paper` walks both themes and needs `--timeout-minutes 60` on
-the software renderer. `plan.json` records that deadline and the monitor uses it for each
-expected result. Input waits and assertions keep their existing limits.
-
-Only builds with the `software-adapter-tests` feature of `layer-windows` accept a
-software adapter, and only while `LAYER_TEST_SOFTWARE_GPU` is set. Shipped builds
-never enable the feature and still refuse CPU adapters with the shared
-unsupported-GPU message, which names the software renderer. UI traces name the adapter in `windows_adapter`, for example
-`Microsoft Basic Render Driver (Cpu)`.
-
-A WARP pass shows that the UI structure, shared state, injected mouse, pen and
-touch routing, persistence, windows and device-loss handling behave as the
-fixture expects. It does not validate hardware drivers, frame pacing or latency,
-physical pens and touch screens, HDR output, or mixed-DPI and multiple displays.
-WARP timings mean nothing; run `tools/performance` scripts and PresentMon captures
-on hardware. `exercise-package.ps1` is not run because the VM copy has no Git
-metadata for `package.ps1`.
+Each run writes its expected variants to `plan.json`. Results, logs, failure
+screenshots and per-fixture evidence are copied to the artifacts directory under
+the VM's name. `--no-build` reuses binaries only when their inputs and hashes
+match. Follow the [Windows validation scope](testing.md#windows-validation-scope).

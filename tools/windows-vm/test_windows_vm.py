@@ -879,25 +879,23 @@ class FixtureBuildTests(unittest.TestCase):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.machine = SimpleNamespace(directory=Path(self.directory.name))
-        self.hashes = {"apps/layer-windows/CanvasWindow.cpp": "native", "Cargo.lock": "rust"}
-        self.files = {"CapyCanvas.exe": "executable", "layer_windows.dll": "core"}
+        self.hashes = {"apps/layer-windows-gpu/src/lib.rs": "app", "Cargo.lock": "rust"}
+        self.files = {"CapyCanvas.exe": "executable", "capy-photo-reader.exe": "reader"}
 
     def test_build_modes_keep_separate_outputs_and_provenance(self):
         for profile in ("release", "dev-perf"):
             suffix = "" if profile == "release" else f"-{profile}"
             for hardware, output, mode in ((False, vm.SOFTWARE_BUILD, "software"),
                                            (True, vm.HARDWARE_BUILD, "hardware")):
-                intermediate = output + ".obj"
                 output += suffix
                 with self.subTest(hardware=hardware, profile=profile), patch.object(vm, "guest") as guest, \
                         patch.object(vm, "build_files", return_value=self.files) as files:
                     directory, record = vm.fixture_build(self.machine, self.hashes, False, hardware, profile)
                 self.assertEqual(directory, output)
                 command = guest.call_args.args[1]
-                self.assertIn(f"-Configuration Release -RustProfile {profile}", command)
+                self.assertIn("tools\\windows-vm\\build.ps1", command)
+                self.assertIn(f"-RustProfile {profile}", command)
                 self.assertIn(f"-OutputDirectory '{output}'", command)
-                self.assertIn(f"-IntermediateDirectory '{intermediate}'", command)
-                self.assertEqual("-SoftwareAdapterTests" in command, not hardware)
                 self.assertEqual(record, {"profile": profile, "inputs": self.hashes, "files": self.files})
                 self.assertEqual(json.loads((self.machine.directory / f"{mode}-build{suffix}.json").read_text()), record)
                 files.assert_called_once_with(self.machine, output)
@@ -931,7 +929,7 @@ class FixtureBuildTests(unittest.TestCase):
             self.assertEqual(vm.fixture_build(self.machine, self.hashes, True, True), (vm.HARDWARE_BUILD, record))
             with self.assertRaises(SystemExit):
                 vm.fixture_build(self.machine, {**self.hashes, "Cargo.lock": "changed"}, True, True)
-        with patch.object(vm, "guest") as guest, patch.object(vm, "build_files", return_value={**self.files, "layer_windows.dll": "stale"}), \
+        with patch.object(vm, "guest") as guest, patch.object(vm, "build_files", return_value={**self.files, "capy-photo-reader.exe": "stale"}), \
                 self.assertRaises(SystemExit):
             vm.fixture_build(self.machine, self.hashes, True, True)
         guest.assert_not_called()
@@ -1033,14 +1031,14 @@ class FixtureRunnerTests(unittest.TestCase):
             fixtures.assert_not_called()
 
     def test_no_build_rejects_changed_sources_and_binaries(self):
-        inputs = vm.build_inputs({"apps/layer-windows/CanvasWindow.cpp": "original",
+        inputs = vm.build_inputs({"apps/layer-windows-gpu/src/lib.rs": "original",
                                   "assets/locales/ja/commands.ftl": "original-catalog"})
-        files = {"CapyCanvas.exe": "exe", "layer_windows.dll": "rust"}
+        files = {"CapyCanvas.exe": "exe", "capy-photo-reader.exe": "reader"}
         record = {"profile": "release", "inputs": inputs, "files": files}
         vm.validate_build(record, inputs, files)
         for candidate, artifacts in (({**inputs, "Cargo.lock": "new"}, files),
                                      (vm.build_inputs({**inputs, "assets/locales/ja/commands.ftl": "edited-catalog"}), files),
-                                     (inputs, {**files, "layer_windows.dll": "changed"})):
+                                     (inputs, {**files, "capy-photo-reader.exe": "changed"})):
             with self.assertRaises(SystemExit):
                 vm.validate_build(record, candidate, artifacts)
         with self.assertRaises(SystemExit):
@@ -1048,16 +1046,16 @@ class FixtureRunnerTests(unittest.TestCase):
 
     def test_fixture_only_edits_can_reuse_builds(self):
         source = {"Cargo.lock": "lock", "crates/layer-ui/src/lib.rs": "rust",
-                  "apps/layer-windows/UiControls.h": "header",
-                  "apps/layer-windows/scripts/build.ps1": "build",
-                  "apps/layer-windows/scripts/stage-assets.ps1": "staging",
+                  "apps/layer-windows-gpu/src/lib.rs": "app",
+                  "tools/windows-vm/build.ps1": "build",
+                  "apps/layer-windows-gpu/packaging/packages.config": "runtime",
                   "assets/icons/layer-select-symbolic.svg": "icon",
                   "assets/filter-previews/curves.png": "preview",
                   "assets/locales/en/commands.ftl": "catalog",
-                  "apps/layer-windows/scripts/exercise-layers.ps1": "fixture"}
-        changed = {**source, "apps/layer-windows/scripts/exercise-layers.ps1": "fixed",
-                   "apps/layer-windows/scripts/CapyUia.ps1": "helper",
-                   "apps/layer-windows/scripts/CanvasTouchDriver.cs": "input"}
+                  "tools/windows-vm/fixtures/exercise-ctk-smoke.ps1": "fixture"}
+        changed = {**source, "tools/windows-vm/fixtures/exercise-ctk-smoke.ps1": "fixed",
+                   "tools/windows-vm/fixtures/CtkFixture.ps1": "helper",
+                   "apps/layer-windows-gpu/packaging/package.ps1": "packager"}
         self.assertEqual(vm.build_inputs(source), vm.build_inputs(changed))
         for name in list(source)[:-1]:
             self.assertNotEqual(vm.build_inputs(source), vm.build_inputs({**source, name: "changed"}))

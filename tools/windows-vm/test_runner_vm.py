@@ -91,26 +91,16 @@ class RunnerVmTests(unittest.TestCase):
         remove.assert_not_called()
 
     def build_record(self):
-        files = {"CapyCanvas.exe": "exe", "layer_windows.dll": "rust", "Assets/icon.svg": "svg",
-                 "resources.pri": "pri", "app.runtimeconfig.json": "config"}
+        files = {"CapyCanvas.exe": "exe", "capy-photo-reader.exe": "reader", "dxcompiler.dll": "dxc"}
         return {"profile": "dev-perf", "hardware_gpu": False, "inputs": {"Cargo.lock": "lock"},
                 "files": files, "controls": {kind: files for kind in ("Feedback", "Popup", "LayerDrop")}}
 
-    def test_control_fixtures_build_once_and_no_build_checks_each_hash(self):
+    def test_gpu_ui_build_refuses_control_fixtures(self):
         self.primary.directory.mkdir()
-        files = self.build_record()["files"]
-        with patch.object(vm, "guest") as guest, patch.object(vm, "publish_build_record") as publish, \
-                patch.object(vm, "build_files", return_value=files):
-            directory, record = vm.fixture_build(self.primary, {"Cargo.lock": "lock"}, False, False, "dev-perf", ("Feedback", "Popup", "LayerDrop"))
-            self.assertEqual(guest.call_count, 4)
-            self.assertEqual(set(record["controls"]), set(("Feedback", "Popup", "LayerDrop")))
-            publish.assert_called_once_with(self.primary, directory, record)
-            guest.reset_mock()
-            self.assertEqual(vm.fixture_build(self.primary, {"Cargo.lock": "lock"}, True, False, "dev-perf", ("Feedback", "Popup", "LayerDrop")), (directory, record))
-            guest.assert_not_called()
-        with patch.object(vm, "build_files", side_effect=[files, files, {**files, "resources.pri": "stale"}]), \
-                self.assertRaisesRegex(SystemExit, "Popup control fixture"):
-            vm.fixture_build(self.primary, {"Cargo.lock": "lock"}, True, False, "dev-perf", ("Feedback", "Popup", "LayerDrop"))
+        with patch.object(vm, "guest"), patch.object(vm, "publish_build_record"), \
+                patch.object(vm, "build_files", return_value=self.build_record()["files"]), \
+                self.assertRaisesRegex(ValueError, "no control fixtures"):
+            vm.fixture_build(self.primary, {"Cargo.lock": "lock"}, False, False, "dev-perf", ("Popup",))
 
     def test_whole_build_directories_are_shipped(self):
         self.primary.runtime.mkdir(parents=True)

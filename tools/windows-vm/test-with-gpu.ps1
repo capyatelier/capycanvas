@@ -77,7 +77,7 @@ try {
     $env:WGPU_ADAPTER_NAME = $Matches[2]
     @{adapter=$hardware[0];index=$env:LAYER_GPU_INDEX;name=$env:WGPU_ADAPTER_NAME;software_features=$false} |
         ConvertTo-Json | Set-Content (Join-Path $Output 'hardware.json')
-    $artifacts = @(& cargo test --locked --target $build.target @cargoProfileArgs -p layer-render-wgpu -p layer-windows --lib --no-run --message-format=json)
+    $artifacts = @(& cargo test --locked --target $build.target @cargoProfileArgs -p layer-render-wgpu -p layer-windows-gpu --lib --no-run --message-format=json)
     if ($LASTEXITCODE -ne 0) { throw 'Hardware test compilation failed' }
     $artifacts | Set-Content (Join-Path $Output 'test-artifacts.jsonl')
     $binaries = @{}
@@ -91,7 +91,7 @@ try {
             $testDirectories[$artifact.executable] = Split-Path -Parent $artifact.manifest_path
         }
     }
-    if (!$binaries.layer_render_wgpu -or !$binaries.layer_windows) { throw 'Missing hardware test binaries' }
+    if (!$binaries.layer_render_wgpu -or !$binaries.layer_windows_gpu) { throw 'Missing hardware test binaries' }
     @($binaries.Keys | Sort-Object | ForEach-Object {
         @{name=$_;path=$binaries[$_];working_directory=$testDirectories[$binaries[$_]];sha256=(Get-FileHash -LiteralPath $binaries[$_]).Hash}
     }) | ConvertTo-Json | Set-Content (Join-Path $Output 'test-binaries.json')
@@ -110,8 +110,7 @@ try {
     Run-Tests 'direct-contact' $binaries.layer_render_wgpu @('direct_contact_paint_and_erase_match_destination_deposition','--ignored','--test-threads=1','--nocapture')
     Run-Tests 'fine-aggregate' $binaries.layer_render_wgpu @('fine_aggregate_pencil_color_pipeline_prepares_on_hardware','--ignored','--test-threads=1','--nocapture')
     Run-Tests 'renderer-d3d12' $binaries.layer_render_wgpu @('d3d12_','--ignored','--test-threads=1','--nocapture')
-    $env:LAYER_GPU_INDEX = $null
-    Run-Tests 'documents-d3d12' $binaries.layer_windows @('d3d12_','--ignored','--test-threads=1','--nocapture')
+    Run-Tests 'gpu-ui' $binaries.layer_windows_gpu @('--test-threads=1','--nocapture')
     if (@($results | Where-Object { $_.exit -ne 0 }).Count) { throw 'Hardware GPU tests failed; see results.json and suite logs' }
 } finally {
     @{results=$results;limitations=@('HDR output requires a physical HDR display','Physical pen, touch, mixed-DPI and multiple-display checks require physical devices','No performance target is established by this suite')} |

@@ -35,7 +35,7 @@ crates that a given machine may not be able to run.
 | Android | Without a device: `./gradlew :gpu:assembleDebug :gpu-test:assembleDebug -PcapyAbi=arm64-v8a` in `apps/layer-android` and `cargo ndk -t arm64-v8a clippy --locked -p ctk-android -p layer-android-gpu`. On a reserved tablet, through `tools/devices/devices.py run`: `./gradlew :gpu-test:connectedDebugAndroidTest "-PcapyApplicationId=$CAPY_APPLICATION_ID"`. Read `OK` or `FAILURES!!!`, not the exit status ([Android](android.md#device-tests)). |
 | Android distribution | `python3 -m unittest discover -s tools/build -p 'test_android_*.py'`, then the [APK release checks](releasing.md#android-apk) on devices with and without Google services. A local build does not verify the APK that Play processes. |
 | Apple | Anywhere: `cargo test --locked -p layer-apple --lib -- --test-threads=1` and `python3 apps/layer-apple/tests/test_icon_assets.py`. On a Mac: the Swift fixtures, the command audit, and the XCTest journeys in the [Apple guide](apple.md#tests). The iOS simulator renders the canvas through the Float32 texel fallback; hardware filtering, Pencil and timing need a physical iPad. |
-| Windows | From any OS: `cargo test --locked -p layer-host -p layer-ui -p layer-workspace -p layer-windows --lib` and `cargo clippy --locked -p layer-windows --all-targets -- -D warnings`. On Windows: `apps/layer-windows/scripts/test-without-gpu.ps1`, then the `exercise-*.ps1` fixtures for the changed area; from Linux, `tools/windows-vm/windows-vm.py check` and `fixtures <name>`, which runs in [shared GPU sessions](windows-vm.md#shared-gpu-sessions); `fixtures --warp <names>` or `--runners N` runs on the [CPU pool](windows-vm.md#cpu-runner-pool). A configured [VM GPU pool](windows-vm.md#hardware-gpu-pool) also supports `gpu-check` and `fixtures --hardware-gpu <name>`. HDR output, physical input and performance targets require the corresponding reference hardware ([Windows](windows.md#test)). |
+| Windows | From any OS: `cargo test --locked -p layer-host -p layer-ui -p layer-workspace -p layer-windows-gpu --lib`. From Linux, `tools/windows-vm/windows-vm.py check` and `fixtures <name>`, which runs in [shared GPU sessions](windows-vm.md#shared-gpu-sessions); a configured [VM GPU pool](windows-vm.md#hardware-gpu-pool) also supports `gpu-check` and `fixtures --hardware-gpu <name>`. HDR output, physical input and performance targets require the corresponding reference hardware ([Windows](windows.md#test)). |
 | GTK runtime recipe or SDK setup | The source regressions in the [runtime guide](../../tools/build/gtk-runtime/README.md#build-and-validate) and the release workflow's Arch job; GPU journeys still run on the private display on hardware. |
 | Image codecs or color references | The affected Rust suites, the reference generators in `tools/validation/` as the Arch job in `.github/workflows/release-checks.yml` builds and runs them, and the [fuzz targets](#fuzzing-untrusted-input). The remaining ignored color tests need the pinned libavif 1.3.0 qualification SDK or external HEIF references. |
 | Dependencies or `Cargo.lock` | `cargo deny --locked check advisories licenses sources` ([publication](publication.md)). |
@@ -46,49 +46,20 @@ crates that a given machine may not be able to run.
 
 Direct Windows library tests on Linux require a fresh absolute `CAPY_STORAGE_DIR` and `-- --test-threads=1`; `test-without-gpu.ps1` supplies these for Windows runs.
 
-Select fixtures by the behavior and consumers a change affects, including callers
-outside the edited feature. Run every affected variant, with both themes and
-each affected input device. A single passing variant does not cover its family.
-Brush, blender and frame-path shader changes must complete a fine default Pencil stroke on a WARP CPU runner before pushing; use `fixtures --warp layers:default` and its painted-thumbnail check.
-
-UI fixtures run in shared GPU sessions by default. On `--warp`, the fixture registry
-marks rows whose WARP first-dispatch or first-stroke submission
-stall exceeds the fixture bound; production refuses software adapters. The runner
-routes those rows to one pool GPU VM at the CPU runners' 150% scale. New rows
-run on CPU runners there. A hardware annotation requires recorded WARP-only stall
-evidence and hardware clearance of that stage, and hardware must reach at least
-as far as the row's furthest recorded WARP stage. Keep later failures as failures;
-never move a row to hardware to avoid a check that passes on WARP.
+The GPU UI fixtures live in `tools/windows-vm/fixtures` and need a hardware GPU,
+so they run in shared GPU sessions or with `--hardware-gpu`, never on WARP.
 
 | Change | Windows fixtures before pushing |
 | --- | --- |
-| Shared UI state, layout, Windows host Rust or shared native controls, input and presentation | `smoke` plus every affected selector family and dependent journey. |
-| Startup, process exit, close, window registry, automation discovery, shared fixture helpers or runner | Full default matrix. |
-| Local controls and individual fixture scripts | Complete affected selector families and dependent journeys. |
-
-`smoke` is the single named selector list in `run-fixtures.ps1`; use the alias
-without hand-picking a subset. With `--warp` or `--runners`, smoke includes the
-marked `drawers` and `drawers:light` rows: reserve one free exclusive pool card
-and two CPU slots; no free card stops all fixture input. Follow the
-[VM matrix commands](windows-vm.md#ui-fixtures-on-the-software-adapter), plus
-the windowless checks above. Fixture routing changes also run
-`tools/windows-vm/test-fixture-routing.ps1` on PowerShell 7 and Windows PowerShell
-5.1 and the Python suite in `tools/windows-vm`.
-Changes to scripts that fixtures or tests dot-source, AST-import or mock (for example,
-`CapyUia.ps1`, `CapyEnvironment.ps1` or `run-fixtures.ps1`) run the full normal
-suite with `tools/windows-vm/windows-vm.py check`, not only the edited scripts.
-
-Changes to model fields or helpers read by shared fixture helpers (such as
-Diagnostics statistics read by `Idle-Fps`) also run that suite, whose owned-search tests mock the helpers.
-
-Changes to headers or types included by `apps/layer-windows/tests/*Fixture.cpp` run at least one row per affected fixture app (for example `popup:controls`); `check` does not build every control fixture.
-Search tests for native includes as well as AST imports when choosing affected fixtures.
+| Shared UI state, layout, Windows shell or host Rust, input and presentation | `smoke` (`ctk-smoke`). |
+| Startup, storage, saved data, process exit or close | `ctk-smoke` and `ctk-saved-data`. |
+| Fixture scripts, `CtkFixture.ps1` or the runner | Every fixture, `tools/windows-vm/test-fixture-routing.ps1` on PowerShell 7 and Windows PowerShell 5.1, and the Python suite in `tools/windows-vm`. |
 
 Record first-attempt failures with the selector, exact error and evidence path;
 a retry is diagnostic evidence, not a passing result. Fix or report failures
 already on `main` before pushing. Do not remove a known failure until its
 original assertion passes with the fix. Follow the
-[fixture authoring rules](windows.md#ui-fixtures) for geometry, DPI and identity.
+[Windows fixture notes](windows.md#test).
 
 ## Shared Rust
 
