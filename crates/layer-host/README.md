@@ -76,8 +76,7 @@ storage only after commit, and destroy returned renderers and owners on workers.
   startup coordination and snapshots.
 - [`AttachedRenderer`](../layer-render-wgpu/src/attached.rs) forwards the rendering
   contract to the attached `WgpuRasterizer`.
-- The [Android bridge](../../apps/layer-android/native),
-  [Apple bridge](../../apps/layer-apple/native) and
+- The [Apple bridge](../../apps/layer-apple/native) and
   [Windows bridge](../../apps/layer-windows/native) show how hosts use this crate.
 
 Read [platform integration](../../docs/platforms/README.md) for the shared/native

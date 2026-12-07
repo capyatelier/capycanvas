@@ -320,7 +320,8 @@ pen-up event-to-present includes that delay. Keep these boundaries distinct.
 
 ### Web and Android tablet photo navigation
 
-Use an isolated release benchmark package, preserving normal application data.
+From a `release/1.1` checkout, use an isolated release benchmark package,
+preserving normal application data.
 `BrushBenchmarkInstrumentation -e mode pinch` sends real two-finger OS touch
 input over the 9504×6336 Sony JPEG:
 

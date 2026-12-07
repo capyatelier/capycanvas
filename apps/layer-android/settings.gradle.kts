@@ -6,4 +6,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "Capy Canvas"
-include(":app", ":gpu", ":gpu-test")
+include(":gpu", ":gpu-test")

@@ -503,9 +503,8 @@ a preserved/recovered/failure package outcome; `PackageView` never adopts previe
 pixels as an editable document. Cancellation and stale preparation do not publish
 a package view or replace the incumbent editor.
 
-GTK, Android, Apple and Windows file workers call the shared reader/writer through
+GTK, Apple and Windows file workers call the shared reader/writer through
 [`files.rs`](../../apps/layer-linux/src/files.rs),
-[`documents.rs`](../../apps/layer-android/native/src/documents.rs),
 [`project.rs`](../../apps/layer-apple/native/src/project.rs) and
 [`documents.rs`](../../apps/layer-windows/native/src/documents.rs). Keep snapshots,
 source capture, cancellation, recovery and durable-save acknowledgement in shared

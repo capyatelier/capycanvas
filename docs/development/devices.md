@@ -77,10 +77,8 @@ apps alone, and requires no reservation because it only reads shared files.
 
 - Install experiments and test builds under your own application ID:
   `-PcapyApplicationId=$(tools/devices/devices.py appid) -PcapyAppLabel=<label>`.
-  The test package is `<id>.test`, and `devices.py run` exports the same ID as
-  `$CAPY_APPLICATION_ID`. `apps/layer-android/run.sh` installs `art.capycanvas.dev`
-  and is for single-user work on an emulator or your own device; `run.sh test`
-  uses your own ID.
+  `devices.py run` exports the same ID as `$CAPY_APPLICATION_ID`, and
+  `apps/layer-android/run.sh` uses it.
 - Never uninstall `art.capycanvas` or `art.capycanvas.editor` or clear their
   data; they hold an artist's drawings. Never touch another session's application IDs.
 - A `connectedDebugAndroidTest` run uninstalls the tested app afterwards,

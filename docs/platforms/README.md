@@ -30,12 +30,12 @@ other OS integration still need tests on the actual host.
 | --- | --- | --- |
 | Linux | GTK4/libadwaita; Vulkan on an app-owned Wayland subsurface, with a dedicated render worker. | [Linux](../development/linux.md) |
 | Web | DOM controls; Rust/WebAssembly and WebGPU on the browser event loop. | [Web](../development/web.md) |
-| Android | Kotlin/Compose; JNI and `NativeHost`; Vulkan in a `SurfaceView`. | [Android](../development/android.md) |
+| Android | The ctk GPU UI in a `ctk-android` activity shell; Vulkan in `SurfaceView`s. | [Android](../development/android.md) |
 | macOS | AppKit and shared Swift components; `NativeHost` and Metal in a `CAMetalLayer`. | [Apple](../development/apple.md) |
 | iPadOS | UIKit and shared Swift components; the same Rust Metal bridge, with Pencil-specific input handling. | [Apple](../development/apple.md) |
 | Windows | C++/WinRT and WinUI 3; `NativeHost` and D3D12 in a `SwapChainPanel`. | [Windows](../development/windows.md) |
 
-GTK and web use `UiSession` directly. Android, Apple and Windows share additional
+GTK and web use `UiSession` directly. Apple and Windows share additional
 session and renderer integration through `layer-host`, with JNI or C bindings in
 their app directories.
 

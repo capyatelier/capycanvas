@@ -101,7 +101,7 @@ Undo and Redo without waiting for raster capture themselves.
 An accepted ready raster replacement updates any queued history restore for its
 target. Pending raster operations retain the earlier revision they need to replay.
 
-Android, Apple and Windows use `NativeHost`, in `layer-host`, to share session and
+Apple and Windows use `NativeHost`, in `layer-host`, to share session and
 renderer integration. GTK and web integrate `UiSession` directly. On Linux, `layer-canvas-host` and `layer-linux-common` share the Wayland canvas render thread and platform services between GTK (`layer-linux`) and the GPU UI client (`layer-linux-gpu`), which layers Capy's workspace (`layer-ui-app`, `layer-ui-owner`) on the reusable `ctk-*` UI toolkit (`ctk-scene`, `ctk-render`, `ctk`, `ctk-runtime`, `ctk-wayland`, `ctk-headless`). The host layer
 is not another document model and does not own native surfaces or widgets.
 The shared native GPU factory keeps renderers on the heap during construction
@@ -214,7 +214,7 @@ cost and input-to-display latency on the target device.
 Shared document compression and photo codecs use Rust implementations, including
 the explicitly selected Rust deflate backend. ICC transforms use Rust too.
 External photos opened, placed, pasted or imported as paper are decoded outside
-the app process on Linux, Windows and Android. `layer_host::photo_reader` copies
+the app process on Linux and Windows. `layer_host::photo_reader` copies
 the input to an anonymous file, hands the confined decoder that file plus output
 and diagnostic files, and accepts only a package the existing foreign-package
 reader validates; it extracts the photo samples and metadata and applies shared
@@ -229,10 +229,8 @@ photo policy again. Each host only starts and confines the decoder:
   AppContainer with no capabilities, inheriting only the three files. The parent
   grants that AppContainer read and execute on the helper and its adjacent VC
   runtime; installed packages already allow every AppContainer to run them.
-- Android runs `PhotoReaderService` in an isolated process, which has no
-  permissions, storage or network, and passes it the three descriptors.
 
-Apple keeps its local decoder inside the app sandbox. App-owned stores, generated
+Android and Apple keep the local decoder inside the app sandbox. App-owned stores, generated
 caches and bundled assets keep their local readers.
 Native workspace storage builds its bundled SQLite; it does not require system
 SQLite development packages. Apple builds link the SQLite that ships with macOS

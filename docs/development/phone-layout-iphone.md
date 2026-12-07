@@ -52,7 +52,7 @@ process and pitfalls that kept the Web and Android ports correct.
 | Capture visitor | `phone_tests.rs`, `page_dialog_tests.rs` | `phone-audit.mjs` (`--phone-*` journeys) | `AndroidPhoneAuditTest.kt`, `tools/devices/android-emulators.py` |
 
 GTK paths are under `apps/layer-linux/src/`, Web under `apps/layer-web/` and
-Android under `apps/layer-android/app/src/`.
+Android under `apps/layer-android/app/src/` on `release/1.1`.
 
 ## References and how to compare
 

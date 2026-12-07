@@ -823,7 +823,7 @@ from the navigation report. Raw visual review remains required.
 
 `tools/performance/android-vector-benchmark.py` drives the vector workloads
 through the brush benchmark instrumentation's `vector` mode
-([`VectorBenchmark.kt`](../../apps/layer-android/app/src/benchmark/java/art/capycanvas/VectorBenchmark.kt)).
+(`VectorBenchmark.kt`).
 Build the optimized benchmark APK under your own application ID as for
 brushes, generate a fixture at the tier canvas with equal path density, and
 push it under `/data/local/tmp`:

@@ -2106,28 +2106,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "layer-android"
-version = "1.1.0"
-dependencies = [
- "jni",
- "layer-color",
- "layer-core",
- "layer-engine",
- "layer-host",
- "layer-render",
- "layer-render-wgpu",
- "layer-ui",
- "layer-workspace",
- "libc",
- "ndk-sys",
- "pollster",
- "raw-window-handle",
- "serde",
- "serde_json",
- "wgpu",
-]
-
-[[package]]
 name = "layer-android-gpu"
 version = "1.1.0"
 dependencies = [
@@ -2143,13 +2121,6 @@ dependencies = [
  "layer-ui-owner",
  "libc",
  "wgpu",
-]
-
-[[package]]
-name = "layer-android-link"
-version = "1.1.0"
-dependencies = [
- "layer-android",
 ]
 
 [[package]]

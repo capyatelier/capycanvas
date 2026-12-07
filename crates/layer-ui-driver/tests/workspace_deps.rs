@@ -97,7 +97,6 @@ fn old_hosts_do_not_depend_on_ctk_or_layer_ui_crates() {
     let old_hosts = [
         "layer-linux",
         "layer-windows",
-        "layer-android",
         "layer-apple",
         "layer-web",
     ];

@@ -6,5 +6,5 @@ Start with the [Android guide](../../docs/development/android.md).
   ([devices](../../docs/development/devices.md)).
 - Install under your own `-PcapyApplicationId` (`tools/devices/devices.py appid`);
   never uninstall or clear `art.capycanvas` or `art.capycanvas.editor`. `run.sh`
-  installs `art.capycanvas.dev`; `run.sh test` uses your own ID.
+  and `run.sh test` use your own ID.
 - An instrumentation run's exit status proves nothing; read `OK` or `FAILURES`.

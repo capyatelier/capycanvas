@@ -137,7 +137,7 @@ publisher, which flushes a private sibling before replacing the destination.
 
 | Kind | Linux | Windows installer | Windows Store | Android | macOS and iPadOS | Web |
 | --- | --- | --- | --- | --- | --- | --- |
-| Config | `$XDG_CONFIG_HOME/capycanvas` | `%APPDATA%\CapyAtelier\CapyCanvas` | Package `LocalState` | `filesDir`; settings in `SharedPreferences` | `Application Support/<bundle id>` | `localStorage` (preferences) and IndexedDB `capy-color-preferences` |
+| Config | `$XDG_CONFIG_HOME/capycanvas` | `%APPDATA%\CapyAtelier\CapyCanvas` | Package `LocalState` | `filesDir`; settings the Jetpack app saved are read from `SharedPreferences` | `Application Support/<bundle id>` | `localStorage` (preferences) and IndexedDB `capy-color-preferences` |
 | Data | `$XDG_DATA_HOME/capycanvas` | `%LOCALAPPDATA%\CapyAtelier\CapyCanvas` | Package `LocalState` | `filesDir` | `Application Support/<bundle id>` | IndexedDB `capycanvas.workspaces`, `capy-color-preferences` |
 | State | `$XDG_STATE_HOME/capycanvas` | `%LOCALAPPDATA%\CapyAtelier\CapyCanvas` | Package `LocalState` | `noBackupFilesDir` | `Application Support/<bundle id>/State`, excluded from backup | IndexedDB `capy-session-restart` |
 | Cache | `$XDG_CACHE_HOME/capycanvas` | `%LOCALAPPDATA%\CapyAtelier\CapyCanvas\Cache` | Package `LocalCache` | `cacheDir` | `Caches/<bundle id>` | Service worker cache |
@@ -163,7 +163,7 @@ its own, so it never opens an installed app's files or windows:
 | --- | --- | --- |
 | Linux | `art.capycanvas.CapyCanvas`, folders `capycanvas` | `art.capycanvas.CapyCanvas.Devel`, folders `capycanvas-devel` |
 | Windows | `CapyCanvas` folders, or the Store package | `CapyCanvas-Dev` folders |
-| Android | `art.capycanvas.editor` | `art.capycanvas.dev` |
+| Android | `art.capycanvas.editor` | `art.capycanvas.gpu` |
 | macOS and iPadOS | `art.capycanvas.CapyCanvas` | `art.capycanvas.CapyCanvas.dev` |
 
 The Linux and Windows host crates select the release identity with their

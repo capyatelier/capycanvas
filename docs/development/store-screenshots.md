@@ -14,37 +14,6 @@ AppStream remains the shared source of translated listing text. Store overrides
 live in that repository's `store/locales.json`. Keep native capture code here;
 keep artwork and scene values in the website's showcase recipe.
 
-## Android captures
-
-Stage the native assets with the website's `native.mjs prepare` command. Reserve
-the device under [Test devices](devices.md), then build both APKs with that owner's
-application ID. The optional init script adds the staged artwork to the test APK:
-
-```bash
-CAPY_CAPTURE_ID=$(python3 tools/devices/devices.py appid)
-apps/layer-android/gradlew -p apps/layer-android \
-  -I "$PWD/tools/visual/android-store.init.gradle" \
-  -PcapyStoreAssets=/path/to/staged-assets -PcapyAbi=arm64-v8a \
-  -PcapyApplicationId="$CAPY_CAPTURE_ID" \
-  :app:assembleDebug :app:assembleDebugAndroidTest
-python3 tools/visual/android-store-capture.py \
-  --device RESERVED_DEVICE --application-id "$CAPY_CAPTURE_ID" \
-  --build-tools "$ANDROID_HOME/build-tools/37.0.0" \
-  --apk apps/layer-android/app/build/outputs/apk/debug/app-debug.apk \
-  --test-apk apps/layer-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk \
-  --kind tablet --languages ja,fr --output artifacts/store/android
-```
-
-`-PcapyStoreBuild=/path/to/owned-build` moves the Gradle output tree. The runner
-checks both APK identities before installation and requires instrumentation's
-`OK (1 test)` result. `AndroidStoreShowcaseTest` consumes the staged scene actions,
-checks native previews, exact scopes and font coverage, and captures the native
-display in both themes with private application storage. `--kind phone` uses
-portrait orientation and the native Layers or Properties drawer. For tall phone
-displays, `--size 1080x2160` sets a viewport within Play's 2:1 image limit. The
-runner restores the original display override even when a capture fails. This
-qualifies that viewport, not another physical device. Remove only your own test installs and release the device when finished.
-
 ## Windows captures
 
 Build with `apps/layer-windows/scripts/build.ps1`, stage the same website recipe

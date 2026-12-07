@@ -2,51 +2,40 @@
 
 [Developer guide](README.md) · [Platform integration](../platforms/README.md)
 
-The Android client uses Kotlin and Jetpack Compose for the editor UI. A Rust JNI
-bridge connects it to `NativeHost`, and the shared Vulkan renderer presents into
-a `SurfaceView`. Ink uses Vulkan shared-demand presentation when the driver has
-swapchain-maintenance present fences, and buffered FIFO presentation otherwise
-([Android presentation](../platforms/README.md#android-presentation)).
+The Android app is the ctk GPU UI: `crates/ctk-android` hosts it in a native
+activity shell, `apps/layer-android-gpu` launches the shared app, and the shared
+Vulkan renderer presents into `SurfaceView`s
+([Android presentation](../platforms/README.md#android-presentation)). Rust
+output reaches logcat under the `CapyGpu` tag.
 
 The app uses no Google Play services. Distribution APKs must also omit Play's
 injected installer and licence checks; the [release workflow](releasing.md#android-apk)
 verifies this while retaining the signing identity for updates.
 
-The native Gradle build tracks shared Rust, filter assets and Fluent catalogs as
-inputs. Catalog-only changes rebuild the embedded native UI text.
-
-Use `CoreTextField` for `String` and `TextFieldValue` inputs; both overloads guard native composition, IME actions and containing-window keys.
+The Gradle build tracks shared Rust, assets and Fluent catalogs as inputs.
 
 ## Storage
 
-External photos decode in `PhotoReaderService`, an isolated process with no
-storage, network or permissions. `PhotoReader` binds it from the import worker
-thread and passes descriptors for an input copy, the output package and
-diagnostics; a disconnected or failed service fails the import.
-
-`AppStorage` passes the platform folders to shared Rust, and
+`GpuActivity` passes the platform folders to shared Rust, and
 `layer_host::StorageRoots` names each store within them:
 
 | Kind | Folder | Contents |
 | --- | --- | --- |
-| Settings | `SharedPreferences` `capy-canvas` | the shared settings |
-| Config | `filesDir` | `export-presets` |
-| Data | `filesDir` | `workspaces/` with palettes, `color-profiles/` |
+| Config | `filesDir` | `settings.json`, `export-presets` |
+| Data | `filesDir` | `workspaces/` with palettes, `color-profiles/`, `papers/` |
 | State | `noBackupFilesDir` | `sessions/` |
-| Cache | `cacheDir` | `shaders/` |
-| Temp | `cacheDir/temp` | package spools, parked tile spills, staged saves and imports, `clipboard/` |
+| Cache | `cacheDir` | `shaders/`, `clipboard/` |
+| Temp | `cacheDir/temp` | package spools, parked tile spills, staged saves and imports |
 
-The canvas worker resolves the folders before the native session starts. The
-first resolution in a process empties `temp`; Android runs one process per app.
-Rust temporary files have no name once open, and Kotlin staging files are deleted
-when their job ends. The latest copied image keeps its name in `temp/clipboard`
-so other apps can paste it until Capy Canvas starts again.
+The released Jetpack app kept its settings in `SharedPreferences` `capy-canvas`.
+Until the app saves its own `settings.json`, it reads them from there; reading
+never writes either copy. The first resolution in a process empties `temp`;
+Android runs one process per app.
 
-Auto Backup and device transfer copy the settings and `filesDir`, except the
-workspace database's `-shm` index and `-locks` folder and the
-`capy-launch-splash` record of which capy the system splash shows. Android never backs up
-`noBackupFilesDir` or `cacheDir`, so sessions, caches and temporary files stay on
-the device. `hasFragileUserData` lets the user keep the data when uninstalling.
+Auto Backup and device transfer copy `filesDir` and the shared preferences.
+Android never backs up `noBackupFilesDir` or `cacheDir`, so sessions, caches and
+temporary files stay on the device. `hasFragileUserData` lets the user keep the
+data when uninstalling.
 
 ## Prerequisites
 
@@ -58,7 +47,7 @@ and these SDK packages:
 - The Android Emulator and a tablet system image if testing without a device.
 
 The exact versions are set in
-[`app/build.gradle.kts`](../../apps/layer-android/app/build.gradle.kts). Install
+[`gpu/build.gradle.kts`](../../apps/layer-android/gpu/build.gradle.kts). Install
 these through Android Studio's SDK Manager. Set `ANDROID_HOME` if the SDK is not
 at `$HOME/Android/Sdk`; the launcher and the Rust build use that path by default.
 For command-line installation, the API 37 platform package ID is
@@ -80,7 +69,7 @@ or helper executable is required.
 
 For emulator use, create a tablet AVD named `medium_tablet` in Device Manager,
 or select another existing name with `CAPY_ANDROID_AVD`. Enable hardware graphics.
-The app's minimum Android API is 29; the compile SDK and emulator OS need not have
+The app's minimum Android API is 31; the compile SDK and emulator OS need not have
 the same version.
 
 ## Build and run
@@ -90,239 +79,64 @@ bash apps/layer-android/run.sh
 ```
 
 The launcher starts the configured emulator if no device is connected, builds
-the debug APK for the device's ABI, installs it with `adb install -r` and opens
-the app. It targets `CAPY_ANDROID_SERIAL`, default `emulator-5554`.
-`run.sh headless` starts the emulator without a window. `run.sh` and
-`run.sh headless` install the development application ID `art.capycanvas.dev`.
+the debug APK for the device's ABI under your own application ID
+(`$CAPY_APPLICATION_ID`, otherwise `tools/devices/devices.py appid`), installs it
+with `adb install -r` and opens it. It targets `CAPY_ANDROID_SERIAL`, default
+`emulator-5554`. `run.sh headless` starts the emulator without a window, and
+`run.sh test` runs the device tests.
 
 The recorded phone launcher `tools/devices/android-emulators.py configure` selects and verifies navigation with `--navigation gestural` (default) or `--navigation threebutton`.
 
-`run.sh test` runs every instrumented test through
-`:app:connectedDebugAndroidTest`. Gradle uninstalls the app and its test APK
-after the run, so `run.sh test` builds them under an
-[isolated application ID](#isolated-installs): `$CAPY_APPLICATION_ID` when set,
-otherwise `tools/devices/devices.py appid`. It never installs or removes
-`art.capycanvas` or `art.capycanvas.dev`.
-
 The Gradle wrapper supplies Gradle and builds the Rust library through
 `cargo-ndk`. Direct Gradle builds default to both ABIs; use
-`-PcapyAbi=arm64-v8a` or `-PcapyAbi=x86_64` for one device.
-
-Debug APKs use the `dev-perf` Rust profile: release optimization level 3,
-incremental compilation, 16 codegen units and line tables for source-level
-profiling. Release and benchmark APKs use `release`. Set `CAPY_RUST_PROFILE`
-or pass `-PcapyRustProfile=release` to Gradle to override the selection; the Gradle
-property takes precedence. Each variant has its own JNI output directory, and
-profile/ABI changes invalidate its Rust task.
-
-### GPU UI shell
-
-The `:gpu` module builds the ctk GPU UI as its own app, labelled Capy GPU
-Android, from `crates/ctk-android` and `apps/layer-android-gpu`. It needs
-API 31, and Rust output reaches logcat under the `CapyGpu` tag. Install it
-only under your own application ID:
+`-PcapyAbi=arm64-v8a` or `-PcapyAbi=x86_64` for one device:
 
 ```bash
 (cd apps/layer-android && ./gradlew :gpu:assembleDebug -PcapyAbi=arm64-v8a \
   "-PcapyApplicationId=$(python3 ../../tools/devices/devices.py appid)")
 ```
 
-`-PcapyReleaseIdentity` builds it under the released identity: the release build
-type gets the Play ID `art.capycanvas.editor`, the localized app name, the four
-launcher aliases the Jetpack app shipped, notices and upload signing from
+Debug APKs use the `dev-perf` Rust profile: release optimization level 3,
+incremental compilation, 16 codegen units and line tables for source-level
+profiling. Release APKs use `release`. Set `CAPY_RUST_PROFILE` or pass
+`-PcapyRustProfile=release` to Gradle to override the selection; the Gradle
+property takes precedence.
+
+### Release identity
+
+`-PcapyReleaseIdentity` builds the app under the released identity: the release
+build type gets the Play ID `art.capycanvas.editor`, the localized app name, the
+four launcher aliases the Jetpack app shipped, notices and upload signing from
 `CAPY_UPLOAD_KEYSTORE`. Its `versionCode` follows the release scheme, and
 `preReleaseBuild` refuses one that does not exceed the last Jetpack release's.
-Until it saves its own `settings.json`, it reads the settings the Jetpack app
-kept in `SharedPreferences` `capy-canvas`. The release job builds this module.
-
-`:gpu-test` holds `SavedStateTest`, which installs released stores the way the
-Jetpack app left them and cold-starts the `:gpu` app under your ID, which it
-clears: `./gradlew :gpu-test:connectedDebugAndroidTest "-PcapyApplicationId=…"`.
+The release job builds this module.
 
 ### Isolated installs
 
-Release builds use the Google Play application ID `art.capycanvas.editor`.
-Debug and benchmark builds use `art.capycanvas.dev`, so a development build never
-replaces the release app or reads its data. `-PcapyApplicationId=<id>` sets the ID of every
-build type, and `-PcapyAppLabel=<label>` gives it its own launcher name. Its
-instrumentation package is `<id>.test`. On a shared tablet use your own ID:
-`tools/devices/devices.py appid` prints it, and [`devices.py run`](devices.md)
-exports it as `$CAPY_APPLICATION_ID`. The commands below write
-`art.capycanvas.dev` for the single-user case.
-
-### Changing the host
-
-- **Pointer icons.** Register Compose text editors with `Modifier.textCursorRegion()`; `CanvasContent` resolves other workspace cursors from the gesture hit maps.
-- **Canvas input.** `CanvasSurfaceView` gets input through Compose's view interop, which stops delivering to the view after a consumed change until every pointer lifts. Workspace modifiers must not consume hover; `CanvasSurfaceView` skips canvas hover under a bubble instead.
-- **JNI results.** `or_throw` in `native/src/android.rs` reports
-  `IllegalStateException` and keeps the return sentinel; `argb_array` packs RGBA
-  pixels for Kotlin. Every JNI export uses `jni_entry!`; VM loading returns
-  `JNI_ERR` on failure, and the photo service writes failures to its error pipe.
-- **JNI handles.** JNI `Long` handles are typed generational tokens from
-  `layer_host::handles`. Apps stay in the creating render thread's table, and
-  worker operations hold a task lease for the whole call. Malformed, stale,
-  wrong-kind and busy handles report ordinary JNI errors.
-- **File work.** Run file and conversion jobs through `inspection::on_worker`
-  from an IO worker; it names the thread and gives it an 8 MiB stack. JNI file,
-  image-import and clipboard tasks look up their pending request with
-  `UiSession::document_request` before validating its kind. A prepared
-  drawing-close job stays allocated until `documentReleasePreparedClose`, which
-  the controller calls in its non-cancellable cleanup.
-- **Launcher entries.** Each Zen pose has a `.Launcher<Pose>` alias of the
-  invisible `LauncherActivity`, which opens `MainActivity` in its own task;
-  `HomeScreenIcon` enables the chosen alias. Never root a task at an alias:
-  disabling it removes the task.
-- **Languages.** `res/xml/locales_config.xml` advertises only the shared shipped
-  languages; `native/src/launch_tests.rs` fails when they drift. Follow the
-  [localization guide](../ui/localization.md) to add one.
+Without `-PcapyReleaseIdentity`, builds use `art.capycanvas.gpu`, so a
+development build never replaces the release app or reads its data.
+`-PcapyApplicationId=<id>` sets the ID of every build type, and
+`-PcapyAppLabel=<label>` gives it its own launcher name. On a shared tablet use
+your own ID: `tools/devices/devices.py appid` prints it, and
+[`devices.py run`](devices.md) exports it as `$CAPY_APPLICATION_ID`.
 
 ## Device tests
 
-Without a device, build both APKs and run lint:
+`:gpu-test` holds `SavedStateTest`, which installs released stores the way the
+Jetpack app left them and cold-starts the `:gpu` app under your ID, which it
+clears. Run it on a reserved tablet through `tools/devices/devices.py run`:
 
 ```bash
-(cd apps/layer-android && ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug -PcapyAbi=arm64-v8a)
+(cd apps/layer-android && ./gradlew :gpu-test:connectedDebugAndroidTest \
+  -PcapyAbi=arm64-v8a "-PcapyApplicationId=$CAPY_APPLICATION_ID")
 ```
 
-On a device, run from the repository root with the SDK's `platform-tools` on
-`PATH`, USB debugging enabled and the computer authorized. On a shared tablet,
-reserve it and run each device command through `tools/devices/devices.py run`
-([Devices](devices.md)). Select the device, then build and install without
-clearing data:
-
-```bash
-adb devices -l
-export CAPY_ANDROID_SERIAL=DEVICE_SERIAL
-CAPY_TEST_ABI=$(adb -s "$CAPY_ANDROID_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')
-(cd apps/layer-android && ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest "-PcapyAbi=$CAPY_TEST_ABI")
-adb -s "$CAPY_ANDROID_SERIAL" install -r apps/layer-android/app/build/outputs/apk/debug/app-debug.apk
-adb -s "$CAPY_ANDROID_SERIAL" install -r apps/layer-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-adb -s "$CAPY_ANDROID_SERIAL" shell am instrument -w -e class art.capycanvas.AndroidWorkspaceSwitcherTest art.capycanvas.dev.test/androidx.test.runner.AndroidJUnitRunner
-```
-
-`DEVICE_SERIAL` is the value shown by `adb devices`. Use
-`ClassName#methodName` in the fully qualified selector for one test, and pass
-test arguments with `-e name value`. Gradle can run the same selection with
-`:app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=...`
-and `ANDROID_SERIAL` set, but it uninstalls the APKs afterwards, so combine it
-with an isolated application ID on a tablet.
-
-Run `AndroidDrawerCompositionTest` with `-e theme light` and `-e theme dark`.
-
-Read the instrumentation result: `OK (N tests)` or `FAILURES!!!`. `am instrument`
-can exit 0 when tests fail, so the exit status proves nothing. Opt-in tests skip
-through JUnit assumptions when their `-e` argument is missing, so confirm that
-the test ran. [Testing](testing.md#known-failures-on-main) lists the tests that
-fail on `main`.
-
-Emulator runs check logic and layout. Physical stylus accuracy, thermal
-behavior and high-refresh presentation need a real tablet.
-
-### Where to start
-
-Test classes live in `app/src/androidTest/java/art/capycanvas/` and are named
-for their area, such as `AndroidColorPanelTest` or `AndroidVectorLayerTest`.
-The broad ones:
-
-| Class | Covers |
-| --- | --- |
-| `AndroidHostTest` | Panels and tabs, Properties pages, gradients, pen calibration, multi-finger gestures |
-| `AndroidInteractionTest` | Drawers, drag geometry, the canvas action bar, notices, the zoom readout, effects and retouching, each with mouse, finger and stylus |
-| `AndroidTitleBarTest` | The title-bar editor, compact menus, keyboard focus, Sketch drawers, the Layers/Properties drawer |
-| `AndroidRasterTest` | Document, file and GPU lifecycle: saving, recovery, image objects, presentation modes, HDR, filters |
-| `AndroidToolBubblesTest` | Tool bubbles with native mouse, touch and stylus; run it on both reference tablets after changing the presenter or capture path |
-| `AndroidWorkspaceManagerTest`, `AndroidWorkspaceSwitcherTest`, `AndroidWorkspaceOwnershipTest` | Workspace persistence, menus, switching and window ownership |
-| `AndroidLanguageTest`, `AndroidTextCompositionTest` | Language changes and native text composition |
-| `AndroidFeatureParityTest`, `AndroidPortParityTest` | Features shared with the other hosts |
-| `AndroidNativeHandlesTest` | JNI handle validation, without a GPU surface |
-
-`AndroidHostTest`, `AndroidRasterTest` and `AndroidTextCompositionTest` accept
-`-e presentationNarrow true` (portrait, at most 640 dp) or
-`-e presentationWide true` (landscape); run layout-dependent tests in both.
-These tests need other arguments:
-
-| Test | Arguments |
-| --- | --- |
-| `AndroidFirstUiTest#unsupportedGpuExplainsTheDeviceInTheCanvasArea` | `-e unsupportedGpu true`, on an emulator started with `-gpu host -feature -Vulkan` |
-| `AndroidPhoneAuditTest#admission` / `#frame` | `-e case NAME -e size WxH -e density DPI -e theme light\|dark`, optionally `-e fontScale -e cutout corner -e textSize`; frame accepts `-e states LIST`; admission uses a recorded emulator, and visitors pin only their fixture Activity to the requested viewport orientation (reserved phones are supported) |
-| `AndroidPhoneAuditTest#phoneDrawerFieldsAndPaletteResultsStayAboveTheKeyboard` | All three phone rotations and both themes; `-e phoneRotation portrait\|landscape\|reverse-landscape` selects one rotation |
-| `AndroidToolBubblesTest#sketchEraserBubbleKeepsItsHaloChooserAndSettingsAcrossThemesAndDevices` | `-e bubbleTheme light\|dark -e bubbleInput mouse\|touch\|pen` for one variant |
-| `AndroidInteractionTest`, `AndroidColorPanelTest` | `-e systemInput true` uses OS input injection where the device allows it |
-| `AndroidFeatureParityTest#paperLibraryImportsRenamesAndDeletesWithoutChangingTheDrawing` | `-e theme light` or `dark` |
-| `AndroidSavedStateTest#releasedWorkspacesOpenWithoutAsking`, `#damagedWorkspaceStoreInstallsItsNewestCopy` | `-e theme light` or `dark` |
-| `AndroidRasterTest#sharedImageObjectsKeepPosePixelsAndIdentityAcrossFilesAndRecovery` | `-e objectArchive /data/local/tmp/capy-object-ga-functional.capy`, made from a small photo by `object_fixture` ([brush benchmark](#brush-workload-benchmark)); `-e theme light` and `dark` |
-| `AndroidRasterTest#hdrDisplayNegotiation` | `-e hdrFile <device path of a PQ PNG>`; `-e requireHdr true` fails instead of passing on an SDR-only display |
-| `AndroidRasterTest#portablePhotoGainmapDelivery` | `-e photoDirectory /data/local/tmp/capy-portable-photo`, holding the shared `p3-grid-8bit.heic`, `p3-gray-10bit.heic` and `p3-12bit.avif` fixtures and the `web-hdr.jpg` and `web-hdr.avif` that Web's `--portable-photo` test produces |
-| `AndroidRasterTest#largePhotoFilterPreviews`, `#largePhotoFilterPreviewDrawing` | `-e filterPhoto true` or `-e filterDrawing true`; they read the app's private `files/filter-memory-test.jpg` and write reports to its external-files directory |
-| `AndroidRasterTest#spatialFilterWindowsKeepPaintAndHistory` | `-e spatialPhoto /data/local/tmp/capy-tier-24mp.jpg` |
-
-`AndroidSessionRestartTest` kills its own process. Run
-`#processRestartRetainsSavedAndUnsavedHistory` or
-`#processRestartRetainsImageObjectsAndHistory` first with
-`-e restartPhase prepare -e restartFixture UNIQUE -e theme light|dark`, which
-reports `Process crashed`, then with `-e restartPhase verify -e restartFixture UNIQUE`,
-which must report `OK (1 test)`. Only that named test directory survives between
-the two runs; verification removes it.
-
-`AndroidLanguageTest#genuineKeyboardCompositionDefersLanguagePublication` takes
-`-e genuineIme true` and needs an installed keyboard that produces actual
-preedit. Set `genuineImeKeys`, `genuineImePreedit` and `genuineImeCandidate` to
-the engine's key sequence, composing text and visible candidate; for Japanese
-Gboard QWERTY, use `nihonn`, `にほん` and `日本`. Missing preedit fails the
-prerequisite. Record and restore the keyboard languages, layout and selected
-system subtype after device setup.
-
-### Test data
-
-`CapyDeviceRule` sets `AppStorage.directoryForTest`, which gives a test its own
-settings, workspaces, color stores and sessions under the app cache, and restores
-the user's preferences afterwards. Tests share the shader cache and temporary
-folder. Tests without the rule can edit the live document and settings, so save
-work before running them. Never uninstall the app or clear its storage to reset a
-test; use an isolated application ID instead.
-
-Tests that produce captures write them to the app's external
-`files/validation/` directory. `AndroidHostTest` and `AndroidShortcutsTest`
-also save images under `Pictures/` through MediaStore.
-
-### Writing device tests
-
-- **Poll for conditions.** Use `CanvasHost.awaitMain`, which checks a condition
-  in `runOnMainSync` until a timeout (10 s by default), and `CanvasHost.drain`,
-  which waits for native publication. Pass the test's Compose rule when it owns
-  the frame clock. Global idle waits can hang while a gesture is held. A cold
-  shader cache on a slow tablet can outlast the default timeout; see
-  [Devices](devices.md).
-- **Copy snapshots.** Copy retained `CanvasHost.snapshot` JSON on the main thread
-  before reading or editing it; native publication updates those objects in place.
-- **Wait for the work you started.** Drawing checks wait for shared canvas/brush
-  readiness and no `Native.renderingPending` work, including queued surface
-  presentation. `Native.frame` can still request optional shader warmup after the
-  drawing is complete. Keep separate completion checks for asynchronous UI
-  operations, statistics, readbacks, file workers and recovery. History
-  restoration can finish after a command publication fence; wait for the
-  expected published document state before asserting Undo or Redo.
-- **Settle focus and windows.** Between consecutive popup or held-contact
-  journeys, wait for native window focus to settle. Popup contacts choose the
-  topmost touchable window containing the screen point, send outside contacts in
-  that window's coordinates, and keep the chosen window through release.
-  Tooltips can coexist with the active menu.
-- **Use real focus and keys.** Test focus loss with a real window. Send keyboard
-  events through system dispatch so Android leaves touch mode correctly.
-- **Read canvas pixels directly.** `PixelCopy` cannot read the canvas: its shared
-  front-buffer image stays acquired. Debug and benchmark builds give the
-  swapchain copy usage, so tests read the retained image directly or take a
-  compositor screenshot. Release builds cannot be read back.
-- **Create drawings with the shared actions.** `CanvasHost.createDrawing` in
-  `CapyDeviceTest.kt` (with `orderDrawing`) makes a pixel-sized drawing through
-  the shared [New drawing](../ui/new-drawing.md) actions and waits for its New
-  request to finish. Use it when a journey only needs a canvas;
-  `newDrawingDialogJourneyInBothThemes` walks the dialog itself.
+Read `OK` or `FAILURES!!!`, not the exit status.
 
 ### Rust GPU tests on a device
 
 To isolate a driver shader-compiler failure, build the renderer's
-`shader_compile` example with `cargo ndk -t arm64-v8a --platform 29 build
+`shader_compile` example with `cargo ndk -t arm64-v8a --platform 31 build
 --locked --release -p layer-render-wgpu --example shader_compile`. Copy the executable
 and the complete WGSL module to the reserved device through the device wrapper.
 Run `shader_compile FILE ENTRY...` to compile named compute entry points without
@@ -330,13 +144,16 @@ starting the renderer or its background shader catalog. Each entry logs its
 start and successful completion separately.
 
 The shared renderer's Rust GPU tests can also be cross-built with `cargo ndk
--t arm64-v8a --platform 29 test --locked --release -p layer-render-wgpu --lib --no-run`
+-t arm64-v8a --platform 31 test --locked --release -p layer-render-wgpu --lib --no-run`
 and run on the reserved device. Headless renderers compile deferred pipelines
 as their workload needs them. Timing harnesses must prime each workload over
 the full measured motion range before measuring steady motion, including the
 most magnified transform pose.
 
 ## Benchmarks
+
+These benchmarks instrument the Jetpack app. Run them from a `release/1.1`
+checkout, or through `tools/performance/bench_builds.py` for released tags.
 
 The `benchmark` build type inherits `release`, is not debuggable, uses the
 development application ID and is signed with the debug key. `-PcapyBenchmark`
@@ -607,60 +424,11 @@ the same space with `--blending linear` or `--blending perceptual`.
 mkdir -p artifacts/android
 adb -s "$CAPY_ANDROID_SERIAL" logcat -d -v threadtime > artifacts/android/logcat.txt
 adb -s "$CAPY_ANDROID_SERIAL" exec-out screencap -p > artifacts/android/screen.png
-adb -s "$CAPY_ANDROID_SERIAL" pull /sdcard/Android/data/art.capycanvas.dev/files/validation artifacts/android/
-adb -s "$CAPY_ANDROID_SERIAL" shell am start -n art.capycanvas.dev/art.capycanvas.MainActivity
 ```
 
-Where to look:
-
-- Input: [`CanvasSurfaceView.kt`](../../apps/layer-android/app/src/main/java/art/capycanvas/CanvasSurfaceView.kt)
-  for the canvas, [`WorkspaceInput.kt`](../../apps/layer-android/app/src/main/java/art/capycanvas/WorkspaceInput.kt)
-  and [`WorkspaceRows.kt`](../../apps/layer-android/app/src/main/java/art/capycanvas/WorkspaceRows.kt)
-  for chrome drags. Shared drag/drop policy and history live in `crates/layer-ui`.
-- Publication: [`CanvasHost.kt`](../../apps/layer-android/app/src/main/java/art/capycanvas/CanvasHost.kt)
-  runs the native session on its `capy-canvas` thread and applies model updates
-  into [`ObservedModel`](../../apps/layer-android/app/src/main/java/art/capycanvas/ObservedModel.kt).
-  Brush fields and tool-panel fields retain their observed objects, so a size
-  change invalidates size readers without rebuilding opacity or group readers.
-  Add nested observation only for objects whose consumers read their fields;
-  consumers that remember a whole JSON object need its replacement identity.
-  Each action publishes before the owner's next task, except moving gestures
-  (`dispatch(action, moving = true)`): their moves render every frame and
-  publish at most every 33 ms, always after the last move, so publication does
-  not starve the canvas. `CanvasHost.actionError` holds the open error dialog's
-  text or the refusal being shown; tests check it.
-- Presentation: [`native/src/android.rs`](../../apps/layer-android/native/src/android.rs)
-  owns the Vulkan surface and its present-mode switches. `Native.displayStatus`
-  reports the present mode, frame latency, surface format and color space, and
-  submitted and completed frames. A submitted frame is not proof that Android
-  displayed it.
-- Files: [`Documents.kt`](../../apps/layer-android/app/src/main/java/art/capycanvas/Documents.kt)
-  uses the Storage Access Framework. Providers control their own destination
-  behavior, so atomic replacement cannot be assumed for every URI; saves finish
-  the private package and checkpoint before opening the destination.
-  [`Recovery.kt`](../../apps/layer-android/app/src/main/java/art/capycanvas/Recovery.kt)
-  owns native timing, window leases and provider access; shared Rust validates
-  the window manifest, restore tickets and resource stores.
-- Workspaces: `crates/layer-workspace` stores them. Android takes the
-  workspace liveness lock with Bionic `flock`, because `std::fs::File::try_lock`
-  is unsupported on this target.
-- Tool bubbles: [`WorkspaceBubbles.kt`](../../apps/layer-android/app/src/main/java/art/capycanvas/WorkspaceBubbles.kt)
-  retains the shared presentations and animates native layers;
-  [`BubbleInput.kt`](../../apps/layer-android/app/src/main/java/art/capycanvas/BubbleInput.kt)
-  captures contacts at the workspace and calls the stateless Rust hit test.
-  Placement frames read only `bubble_motion`; source eligibility, values,
-  options, collisions and history remain in Rust. See the
-  [host contract](../ui/tool-bubbles.md#host-contract).
-- Layers: `Layers.kt` draws the shared clipping rails and FX connections.
-  `LayerThumbnails` owns one request queue per canvas host, shared by lists and
-  bubble faces, and decodes off the UI thread. Native row hit testing feeds the
-  shared `layer_drop` query, whose target drives drop feedback.
-- Panel rendering: `panelSurface` in [`PanelShadow.kt`](../../apps/layer-android/app/src/main/java/art/capycanvas/PanelShadow.kt).
-  Column bridges come from shared Rust: `Native.modelUpdate` publishes receiver
-  IDs and the following `Native.panelVectors` call copies their packed commands.
-  `PanelVectors.kt` prepares the merged native paths on the canvas owner before
-  the matching UI snapshot applies; the input and UI threads never rasterize or
-  copy shadow pixels.
+Workspaces are stored by `crates/layer-workspace`. Android takes the workspace
+liveness lock with Bionic `flock`, because `std::fs::File::try_lock` is
+unsupported on this target.
 
 If the canvas stops updating while menus still respond, keep the app running.
 Record a Perfetto trace with the SurfaceFlinger frame timeline during the

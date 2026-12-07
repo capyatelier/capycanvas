@@ -400,14 +400,10 @@ derived file's copyright header.
 
 ## Dependencies and binary releases
 
-The Android frontend uses AndroidX/Jetpack Compose and
-[AndroidSVG 1.4](https://github.com/BigBadaboom/androidsvg), under Apache-2.0.
-AndroidSVG (copyright Paul LeBeau, Cave Rock Software Ltd.) renders the existing
-project-owned UI icons; no external brush artwork or icon set is imported.
 The generated Gradle wrapper is provided by Gradle under Apache-2.0. Android SDK,
 NDK and emulator packages are development tools installed separately, not vendored
 or included as source assets. Android binary releases must collect notices for
-their exact Maven and native dependencies as well as the notices below.
+their exact native dependencies as well as the notices below.
 
 The published wgpu 30.0.1 `wgpu`, `wgpu-hal` and `wgpu-types` crates are included
 under [vendor](vendor/README.md) with a local Vulkan color pass-through patch.

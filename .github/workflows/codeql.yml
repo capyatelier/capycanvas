@@ -60,7 +60,7 @@ jobs:
       - name: Compile Android source
         if: matrix.language == 'java-kotlin'
         working-directory: apps/layer-android
-        run: ./gradlew :app:compileDebugKotlin :app:compileDebugJavaWithJavac -PcapyAbi=arm64-v8a -Pkotlin.compiler.execution.strategy=in-process --no-daemon --no-build-cache --rerun-tasks
+        run: ./gradlew :gpu:compileDebugKotlin :gpu-test:compileDebugKotlin -PcapyAbi=arm64-v8a -Pkotlin.compiler.execution.strategy=in-process --no-daemon --no-build-cache --rerun-tasks
       - name: Build Mac and iPad source
         if: matrix.language == 'swift'
         run: |
