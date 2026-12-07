@@ -77,18 +77,78 @@ pub enum NextTurn {
     Timer(u64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Post,
+    Frame(FrameKind),
+    Timer(u64),
+    CancelTimer,
+}
+
 pub struct FrameRequests {
     visible: bool,
     pending: Option<FrameKind>,
+    delivering: bool,
+    timer: Option<u64>,
 }
 
 impl Default for FrameRequests {
     fn default() -> Self {
-        Self { visible: true, pending: None }
+        Self { visible: true, pending: None, delivering: false, timer: None }
     }
 }
 
 impl FrameRequests {
+    pub fn wake(&mut self) -> Option<Trigger> {
+        (!std::mem::replace(&mut self.delivering, true)).then_some(Trigger::Post)
+    }
+
+    pub fn begin_turn(&mut self) -> bool {
+        std::mem::replace(&mut self.delivering, true)
+    }
+
+    pub fn end_turn(&mut self, posted: bool, pending: bool) -> Option<Trigger> {
+        self.delivering = posted;
+        if pending { self.wake() } else { None }
+    }
+
+    pub fn post_failed(&mut self) -> Option<Trigger> {
+        self.delivering = false;
+        self.request().map(Trigger::Frame)
+    }
+
+    pub fn frame_failed(&mut self, kind: FrameKind) -> Option<Trigger> {
+        self.pending = None;
+        (kind == FrameKind::Animation).then(|| {
+            self.pending = Some(FrameKind::Task);
+            Trigger::Frame(FrameKind::Task)
+        })
+    }
+
+    pub fn timer_fired(&mut self) {
+        self.timer = None;
+    }
+
+    pub fn timer_failed(&mut self) -> Option<Trigger> {
+        self.timer = None;
+        self.request().map(Trigger::Frame)
+    }
+
+    pub fn arm(&mut self, next: Option<u64>, due_by_ns: u64, period_ns: u64) -> Vec<Trigger> {
+        let wanted = next.map(|deadline| self.next_turn(deadline, due_by_ns, period_ns));
+        let timer = match wanted { Some(NextTurn::Timer(at)) => Some(at), None => self.timer, Some(NextTurn::Frame) => None };
+        let mut triggers = Vec::new();
+        if self.timer != timer {
+            if self.timer.take().is_some() { triggers.push(Trigger::CancelTimer); }
+            if let Some(at) = timer {
+                self.timer = Some(at);
+                triggers.push(Trigger::Timer(at));
+            }
+        }
+        if wanted == Some(NextTurn::Frame) { triggers.extend(self.request().map(Trigger::Frame)); }
+        triggers
+    }
+
     pub fn request(&mut self) -> Option<FrameKind> {
         if self.pending.is_some() {
             return None;
@@ -649,6 +709,52 @@ mod tests {
         assert_eq!(period.observe(1_500_000_000), 15_625_000);
         assert_eq!(period.observe(1_508_333_333), 14_713_541);
         assert_eq!(period.period_ns(), 14_713_541);
+    }
+
+    #[test]
+    fn t2_wakes_inside_and_after_a_callback_settle_to_one_delivery() {
+        let mut requests = FrameRequests::default();
+        assert_eq!(requests.wake(), Some(Trigger::Post));
+        assert_eq!(requests.wake(), None, "a second wake joins the posted delivery");
+        assert_eq!(requests.wake(), None, "a wake from inside the delivery callback joins it too");
+        assert_eq!(requests.end_turn(false, true), Some(Trigger::Post), "work left after the callback posts exactly one delivery");
+        assert_eq!(requests.end_turn(false, false), None, "an idle callback posts nothing");
+        let posted = requests.begin_turn();
+        assert_eq!(requests.wake(), None, "a frame callback holds its own wakes");
+        assert_eq!(requests.end_turn(posted, true), Some(Trigger::Post), "and posts once when it ends with work");
+        let posted = requests.begin_turn();
+        assert_eq!(requests.end_turn(posted, true), None, "a delivery still posted from before the callback carries the work");
+    }
+
+    #[test]
+    fn t2_a_failed_post_or_frame_registration_falls_back_to_a_trigger_that_still_runs_the_turn() {
+        let mut requests = FrameRequests::default();
+        assert_eq!(requests.wake(), Some(Trigger::Post));
+        assert_eq!(requests.post_failed(), Some(Trigger::Frame(FrameKind::Animation)), "a lost post asks for a frame, which runs the handles");
+        assert_eq!(requests.wake(), Some(Trigger::Post), "and the next wake can post again");
+        assert_eq!(requests.frame_failed(FrameKind::Animation), Some(Trigger::Frame(FrameKind::Task)), "a refused animation frame becomes a task");
+        assert_eq!(requests.frame_failed(FrameKind::Task), None);
+        assert_eq!(requests.request(), Some(FrameKind::Animation), "a frame refused twice leaves the next request free");
+        requests.settle();
+        assert_eq!(requests.arm(Some(10_000), 1_000, 100), vec![Trigger::Timer(9_900)]);
+        assert_eq!(requests.timer_failed(), Some(Trigger::Frame(FrameKind::Animation)), "a refused timer runs the turn in a frame instead");
+    }
+
+    #[test]
+    fn t2_a_timer_is_armed_once_for_the_current_deadline_and_replaced_when_it_moves() {
+        let mut requests = FrameRequests::default();
+        assert_eq!(requests.arm(Some(10_000), 1_000, 100), vec![Trigger::Timer(9_900)]);
+        assert_eq!(requests.arm(Some(10_000), 1_100, 100), Vec::new(), "the same deadline keeps its armed timer");
+        assert_eq!(requests.arm(Some(20_000), 1_200, 100), vec![Trigger::CancelTimer, Trigger::Timer(19_900)], "a moved deadline replaces the timer");
+        assert_eq!(requests.arm(None, 1_300, 100), Vec::new(), "an idle turn keeps the armed timer: at worst one surplus wake, never a lost one");
+        assert_eq!(requests.arm(Some(30_000), 1_500, 100), vec![Trigger::CancelTimer, Trigger::Timer(29_900)], "the next deadline replaces it");
+        assert_eq!(requests.arm(Some(1_650), 1_600, 100), vec![Trigger::CancelTimer, Trigger::Frame(FrameKind::Animation)],
+            "a deadline within the next frame cancels the timer and asks for the frame");
+        assert_eq!(requests.arm(Some(1_650), 1_600, 100), Vec::new(), "the pending frame is not requested twice");
+        requests.settle();
+        assert_eq!(requests.arm(Some(40_000), 1_700, 100), vec![Trigger::Timer(39_900)]);
+        requests.timer_fired();
+        assert_eq!(requests.arm(Some(40_000), 39_900, 100), vec![Trigger::Frame(FrameKind::Animation)], "a fired timer is not cancelled again");
     }
 
     #[test]

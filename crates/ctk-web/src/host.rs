@@ -1,7 +1,7 @@
 use crate::clock::{WebClock, now_ns};
 use ctk_loop::{
-    AsyncJob, ExitNotice, FrameKind, FramePeriod, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, NextTurn, RuntimeClock,
-    ShellJoin, WorkerLane,
+    AsyncJob, ExitNotice, FrameKind, FramePeriod, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock,
+    ShellJoin, Trigger, WorkerLane,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -17,7 +17,6 @@ type FrameHook = Rc<dyn Fn()>;
 type TurnHook = Rc<dyn Fn()>;
 
 struct Driver {
-    delivery_posted: Cell<bool>,
     requests: RefCell<FrameRequests>,
     frame_handle: Cell<Option<i32>>,
     timer: Cell<Option<i32>>,
@@ -40,7 +39,6 @@ impl Driver {
             channel.port1()
         });
         Self {
-            delivery_posted: Cell::new(false),
             requests: RefCell::default(),
             frame_handle: Cell::new(None),
             timer: Cell::new(None),
@@ -138,10 +136,44 @@ fn run_jobs() {
 }
 
 fn finish_turn(posted: bool) {
-    DRIVER.with(|driver| driver.delivery_posted.set(posted));
-    if SCHEDULER.with(FrameScheduler::has_pending) || JOBS.with(|jobs| !jobs.borrow().is_empty()) {
-        wake();
-    }
+    let pending = SCHEDULER.with(FrameScheduler::has_pending) || JOBS.with(|jobs| !jobs.borrow().is_empty());
+    run(DRIVER.with(|driver| driver.requests.borrow_mut().end_turn(posted, pending)));
+}
+
+fn run(trigger: Option<Trigger>) {
+    let Some(trigger) = trigger else { return };
+    let fallback = DRIVER.with(|driver| {
+        let window = web_sys::window();
+        match trigger {
+            Trigger::Post => {
+                let posted = driver.port.as_ref().is_some_and(|port| port.post_message(&wasm_bindgen::JsValue::UNDEFINED).is_ok());
+                if posted { None } else { driver.requests.borrow_mut().post_failed() }
+            }
+            Trigger::Frame(kind) => {
+                let handle = window.and_then(|window| match kind {
+                    FrameKind::Animation => window.request_animation_frame(driver.on_frame.as_ref().unchecked_ref()).ok(),
+                    FrameKind::Task => window
+                        .set_timeout_with_callback_and_timeout_and_arguments_0(driver.on_hidden_frame.as_ref().unchecked_ref(), 0)
+                        .ok(),
+                });
+                driver.frame_handle.set(handle);
+                if handle.is_some() { None } else { driver.requests.borrow_mut().frame_failed(kind) }
+            }
+            Trigger::Timer(wake_ns) => {
+                let delay_ms = (wake_ns.saturating_sub(now_ns()) / 1_000_000).min(i32::MAX as u64) as i32;
+                let handle = window.and_then(|window| {
+                    window.set_timeout_with_callback_and_timeout_and_arguments_0(driver.on_timer.as_ref().unchecked_ref(), delay_ms).ok()
+                });
+                driver.timer.set(handle);
+                if handle.is_some() { None } else { driver.requests.borrow_mut().timer_failed() }
+            }
+            Trigger::CancelTimer => {
+                if let (Some(window), Some(timer)) = (window, driver.timer.take()) { window.clear_timeout_with_handle(timer); }
+                None
+            }
+        }
+    });
+    run(fallback);
 }
 
 pub(crate) struct Detached;
@@ -180,7 +212,7 @@ pub(crate) fn set_visible(visible: bool) {
     let swap = DRIVER.with(|driver| driver.requests.borrow_mut().set_visible(visible));
     if let Some((cancelled, scheduled)) = swap {
         DRIVER.with(|driver| cancel_frame(driver, cancelled));
-        schedule_frame(scheduled);
+        run(Some(Trigger::Frame(scheduled)));
     }
     if visible {
         driver_frame_reset();
@@ -193,34 +225,11 @@ pub(crate) fn period_ns() -> u64 {
 }
 
 pub fn wake() {
-    DRIVER.with(|driver| {
-        if !driver.delivery_posted.replace(true)
-            && let Some(port) = &driver.port
-        {
-            let _ = port.post_message(&wasm_bindgen::JsValue::UNDEFINED);
-        }
-    });
+    run(DRIVER.with(|driver| driver.requests.borrow_mut().wake()));
 }
 
 pub(crate) fn request_frame() {
-    if let Some(kind) = DRIVER.with(|driver| driver.requests.borrow_mut().request()) {
-        schedule_frame(kind);
-    }
-}
-
-fn schedule_frame(kind: FrameKind) {
-    DRIVER.with(|driver| {
-        let handle = web_sys::window().and_then(|window| match kind {
-            FrameKind::Animation => window.request_animation_frame(driver.on_frame.as_ref().unchecked_ref()).ok(),
-            FrameKind::Task => window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(driver.on_hidden_frame.as_ref().unchecked_ref(), 0)
-                .ok(),
-        });
-        driver.frame_handle.set(handle);
-        if handle.is_none() {
-            driver.requests.borrow_mut().settle();
-        }
-    });
+    run(DRIVER.with(|driver| driver.requests.borrow_mut().request()).map(Trigger::Frame));
 }
 
 fn cancel_frame(driver: &Driver, kind: FrameKind) {
@@ -244,7 +253,9 @@ fn deliver() {
 fn wake_due() {
     let (posted, due_by_ns) = DRIVER.with(|driver| {
         driver.timer.set(None);
-        (driver.delivery_posted.replace(true), driver.requests.borrow().due_by(now_ns(), driver.period.borrow().period_ns()))
+        let mut requests = driver.requests.borrow_mut();
+        requests.timer_fired();
+        (requests.begin_turn(), requests.due_by(now_ns(), driver.period.borrow().period_ns()))
     });
     handle_turn(Some(due_by_ns), posted);
     request_frame();
@@ -266,7 +277,7 @@ fn frame(time_ns: u64) {
         let period_ns = driver.period.borrow_mut().observe(time_ns);
         (period_ns, driver.requests.borrow().due_by(time_ns, period_ns).max(now_ns()))
     });
-    let posted = DRIVER.with(|driver| driver.delivery_posted.replace(true));
+    let posted = DRIVER.with(|driver| driver.requests.borrow_mut().begin_turn());
     before_turn();
     if let Some(hook) = DRIVER.with(|driver| driver.before_frame.borrow().clone()) {
         hook();
@@ -290,21 +301,7 @@ fn after_turn() {
 }
 
 fn schedule(next: Option<u64>, due_by_ns: u64, period_ns: u64) {
-    let Some(deadline) = next else { return };
-    let NextTurn::Timer(wake_ns) = DRIVER.with(|driver| driver.requests.borrow().next_turn(deadline, due_by_ns, period_ns)) else {
-        request_frame();
-        return;
-    };
-    DRIVER.with(|driver| {
-        let Some(window) = web_sys::window() else { return };
-        if let Some(timer) = driver.timer.take() {
-            window.clear_timeout_with_handle(timer);
-        }
-        let delay_ms = (wake_ns.saturating_sub(now_ns()) / 1_000_000).min(i32::MAX as u64) as i32;
-        driver.timer.set(
-            window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(driver.on_timer.as_ref().unchecked_ref(), delay_ms)
-                .ok(),
-        );
-    });
+    for trigger in DRIVER.with(|driver| driver.requests.borrow_mut().arm(next, due_by_ns, period_ns)) {
+        run(Some(trigger));
+    }
 }

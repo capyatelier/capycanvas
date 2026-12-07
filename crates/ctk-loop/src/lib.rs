@@ -3,7 +3,7 @@ mod frame;
 mod stepped;
 mod worker;
 
-pub use frame::{FrameKind, FramePeriod, FrameRequests, FrameScheduler, NextTurn, TurnRequest};
+pub use frame::{FrameKind, FramePeriod, FrameRequests, FrameScheduler, NextTurn, Trigger, TurnRequest};
 #[cfg(not(target_arch = "wasm32"))]
 pub use stepped::SteppedLoopHost;
 pub use worker::{WorkerCall, WorkerDone, WorkerJob, WorkerLane, WorkerRunner, lane_workers};
