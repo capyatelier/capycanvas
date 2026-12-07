@@ -438,6 +438,11 @@ it exposes layout, brush controls, layers, document tabs, command availability,
 settings/view state, Zen mode, and camera. Foreign bridges return owned snapshots only when
 UI state changes; the host redraws the affected regions.
 
+`UiChange` is `#[must_use]`: a session method that changes published state
+returns its change, and the caller merges it with `UiChange::merged` into what
+it publishes, or hands it to `defer_publication` when a later change publishes
+it. `crates/layer-ui/tests/change_guards.rs` rejects `let _ =` on those methods.
+
 `CommandId` is the common identity for buttons, menus, keyboard shortcuts, and
 accessibility actions. Shared command state supplies labels, availability, and
 selection and formatted shortcut hints. Typed actions carry values for brush size/opacity/color, layer

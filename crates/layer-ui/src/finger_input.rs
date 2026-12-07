@@ -1,6 +1,5 @@
 use super::*;
 use std::collections::BTreeSet;
-use super::held_actions::merge_change;
 
 struct Draft {
     working: layer_core::WorkingState,
@@ -94,7 +93,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_document();
         self.refresh_tools();
         self.refresh_commands();
-        reply.change = merge_change(reply.change, self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CAMERA, true));
+        reply.change = reply.change.merged(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::CAMERA, true));
         Ok(())
     }
     pub(super) fn finger_input(&mut self, input: &UiInput, reply: &mut InputReply) -> Result<bool, String> {

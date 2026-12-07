@@ -891,13 +891,14 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         let color = incoming.engine().document().composition().color;
         let prepared = (|| {
             let renderer = make_renderer(active, color)?;
-            incoming.replace_renderer(renderer)?;
+            let (_, replaced) = incoming.replace_renderer(renderer)?;
+            incoming.defer_publication(replaced);
             configure(&mut incoming, active)
         })();
         if let Err(error) = prepared {
-            if !incoming.rendering_suspended() { let _ = incoming.suspend_renderer(); }
+            if !incoming.rendering_suspended() && let Ok(suspended) = incoming.suspend_renderer() { incoming.defer_publication(suspended); }
             slot.parked = Some(incoming);
-            if !active.rendering_suspended() { let _ = active.suspend_renderer(); }
+            if !active.rendering_suspended() && let Ok(suspended) = active.suspend_renderer() { active.defer_publication(suspended); }
             active.set_host_error_copy(Some(layer_ui::DocumentHostErrorCopy::Document(layer_ui::DocumentHostError::CanvasStopped)));
             return Err(error);
         }
@@ -1111,7 +1112,8 @@ fn configure_incoming_session(
 ) -> Result<(), String> {
     let result = (|| {
         incoming.renderer_mut().finish_startup_catalog()?;
-        let _ = incoming.inherit_window_state(previous)?;
+        let inherited = incoming.inherit_window_state(previous)?;
+        incoming.defer_publication(inherited);
         incoming.renderer_mut().geometry = Some(geometry);
         incoming.renderer_mut().present_frames = true;
         Ok(())
@@ -1584,7 +1586,7 @@ impl OwnerRuntime {
         }
         let headroom = self.session.renderer_mut().display_headroom;
         let view = self.session.sync_hdr_view(headroom);
-        if view.availability_changed { change.regions |= layer_ui::regions::COMMANDS | layer_ui::regions::BRUSH; }
+        change = change.merged(view.change);
         if let Err(error) = self.session.renderer_mut().set_hdr_view(view.rendition, view.preview_sdr) { eprintln!("HDR viewing: {error}"); }
         let headroom_changed = (self.snapshot.display_headroom - headroom).abs() > 1e-4;
         if change.regions == 0 && !force_notify_ui && !headroom_changed {
@@ -2149,6 +2151,12 @@ impl OwnerRuntime {
 
     fn has_queued_requests(&self) -> bool { self.window_close_queued || !self.queued_opens.is_empty() }
 
+    fn publish_document_close_reset(&mut self) {
+        let reset = self.session.reset_document_close();
+        self.action_seq += 1;
+        self.publish_snapshot(reset, SnapshotSource::Action);
+    }
+
     fn service_document_close(&mut self) {
         if self.close_state != WindowCloseState::Open
             || !self.session.state().document_file.close_ready
@@ -2157,7 +2165,7 @@ impl OwnerRuntime {
         }
         if self.drawing_tabs.order().len() > 1 {
             if let Err(error) = self.close_active_tab() {
-                self.session.reset_document_close();
+                self.publish_document_close_reset();
                 self.report_tab_switch_failure(error);
             }
             return;
@@ -2172,12 +2180,12 @@ impl OwnerRuntime {
             Ok(doc) => match self.adopt_project(doc, None, true) {
                 Ok(_) => self.take_recovered_tab(closing, false),
                 Err(error) => {
-                    self.session.reset_document_close();
+                    self.publish_document_close_reset();
                     self.surface_host_error(error);
                 }
             },
             Err(error) => {
-                self.session.reset_document_close();
+                self.publish_document_close_reset();
                 self.surface_host_error(error);
             }
         }
@@ -2239,14 +2247,9 @@ impl OwnerRuntime {
             self.workspace_input(WorkspaceInput::DiscardClose, now);
             self.advance_window_close();
         } else {
-            self.session.reset_document_close();
+            let reset = self.session.reset_document_close();
             self.close_state = WindowCloseState::Open;
             self.workspace_input(WorkspaceInput::Resume, now);
-            let reset = UiChange {
-                revision: self.session.state().revision,
-                regions: layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS,
-                ..Default::default()
-            };
             self.action_seq += 1;
             self.publish_snapshot(reset, SnapshotSource::Action);
         }
@@ -2616,10 +2619,9 @@ impl OwnerRuntime {
         self.brush_preview.invalidate();
         self.brush_pad.invalidate();
         self.brush_textures.reset_renderer();
-        let _ = self.session.set_viewport(
-            self.logical_viewport(),
-            self.physical_extent(),
-        );
+        if let Ok(resized) = self.session.set_viewport(self.logical_viewport(), self.physical_extent()) {
+            self.session.defer_publication(resized);
+        }
         self.thumbnails.clear();
         self.last_panel_batch = None;
         self.deferred_ui_snapshot = false;
@@ -2683,7 +2685,8 @@ impl OwnerRuntime {
             session.mark_startup_drawing();
         }
         session.renderer_mut().finish_startup_catalog()?;
-        let _ = session.inherit_window_state(&self.session)?;
+        let inherited = session.inherit_window_state(&self.session)?;
+        session.defer_publication(inherited);
         session.renderer_mut().geometry = Some(self.geometry());
         session.renderer_mut().present_frames = true;
 
@@ -2758,7 +2761,8 @@ impl OwnerRuntime {
         let color = self.session.engine().document().composition().color;
         let retired = self.retire_for_switch();
         let renderer = self.spawn_worker_for_color(color, retired)?;
-        self.session.replace_renderer(renderer)?;
+        let (_, replaced) = self.session.replace_renderer(renderer)?;
+        self.session.defer_publication(replaced);
         self.canvas_stopped = false;
         self.session.renderer_mut().finish_startup_catalog()?;
         self.session.renderer_mut().geometry = Some(self.geometry());
@@ -3038,17 +3042,22 @@ impl OwnerRuntime {
             renderer, startup_doc, None, physical, platform, localization.clone(),
         )?;
         session.mark_startup_drawing();
-        let _ = session.set_device_class(device_class(init.form_factor));
+        let classified = session.set_device_class(device_class(init.form_factor));
+        session.defer_publication(classified);
         if let Some(saved) = saved_settings {
             let restored = layer_ui::Settings::restore_for(platform, &saved, &localization);
-            let _ = session.dispatch(UiAction::RestoreSettings {
+            if let Ok(restored) = session.dispatch(UiAction::RestoreSettings {
                 settings: Box::new(restored),
-            });
+            }) {
+                session.defer_publication(restored);
+            }
         }
         follow_system_settings(&init.platform, owner_tx.clone());
         let _ = ui_tx.send(UiMsg::App(gesture_policy(&init.platform.system_settings().current()), Delivery::BeforeRender));
         for action in system_settings_actions(&init.platform.system_settings().current()) {
-            let _ = session.dispatch(action);
+            if let Ok(applied) = session.dispatch(action) {
+                session.defer_publication(applied);
+            }
         }
         session.renderer_mut().finish_startup_catalog()?;
         let workspaces = init
@@ -3063,7 +3072,8 @@ impl OwnerRuntime {
                 )
             });
         if workspaces.is_none() {
-            finish_startup_without_workspaces(&mut session, platform)?;
+            let started = finish_startup_without_workspaces(&mut session, platform)?;
+            session.defer_publication(started);
         }
         let initial_corner_radius = shared.shell.layout.load().outer_corner_radius();
         shared.canvas_geometry.register_owner(session.renderer_mut().chrome_status().owner());
@@ -3231,7 +3241,8 @@ impl OwnerLoopState {
         self.rt.session.register_pen_device(info);
         if batch.kind == content_input::BatchKind::Real { self.rt.sync_pen_side_button(batch.button); }
         if batch.device.features.contains(content_input::DeviceFeatures::PREDICTION) {
-            self.rt.session.set_platform_prediction_available(true);
+            let predicted = self.rt.session.set_platform_prediction_available(true);
+            self.rt.session.defer_publication(predicted);
         }
         let view_revision = self.rt.session.state().camera.revision;
         for sample in batch.samples.as_slice() {

@@ -717,21 +717,21 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn set_document_replacement(&mut self, enabled: bool) {
         self.files.replace_in_place = enabled;
     }
-    pub(super) fn request_document_open(&mut self, opening: bool) -> Result<(), String> {
+    pub(super) fn request_document_open(&mut self, opening: bool) -> Result<UiChange, String> {
         if self.files.replace_in_place {
             self.require_document_idle()?;
             if self.files.pending.is_some() {
                 return Err(FileFailure::Busy.message(self.localization()));
             }
             self.files.replace_after = Some(opening);
-            self.request_document_close()?;
-            Ok(())
+            self.request_document_close()
         } else {
             self.request_document(if opening {
                 DocumentRequest::Open
             } else {
                 DocumentRequest::New
-            })
+            })?;
+            Ok(UiChange::default())
         }
     }
     fn finish_close_or_replace(&mut self) -> Result<(), String> {
@@ -747,13 +747,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     /// A cancelled application termination can keep an already approved window.
-    pub fn reset_document_close(&mut self) {
+    pub fn reset_document_close(&mut self) -> UiChange {
         self.finish_closing_capture();
         self.state.document_file.close_ready = false;
         self.files.close_after = false;
         self.files.replace_after = None;
         self.refresh_commands();
-        self.changed(regions::DOCUMENT | regions::COMMANDS, false);
+        self.changed(regions::DOCUMENT | regions::COMMANDS, false)
     }
     /// Export pickers may select a location only after the archive is ready.
     pub fn retarget_project_save(

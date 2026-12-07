@@ -283,7 +283,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return Err("Wait for drawing capture before switching drawings".into());
         }
-        self.input(UiInput::Blur)?;
+        let blurred = self.input(UiInput::Blur)?;
+        self.defer_publication(blurred.change);
         self.end_color_contact();
         self.return_to_artwork()?;
         self.finish_parking_capture();
@@ -358,7 +359,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         // View orientation/zoom belongs to this drawing; display size and scale
         // belong to the window and may have changed while this editor slept.
         if let Some(logical) = previous.logical_viewport {
-            self.set_viewport(logical, previous.state.camera.viewport)?;
+            let resized = self.set_viewport(logical, previous.state.camera.viewport)?;
+            self.defer_publication(resized);
         }
         self.sync_work_area();
         if let Some(camera)=camera.filter(|c|(c.viewport,c.work_area)!=(self.state.camera.viewport,self.state.camera.work_area)) {
@@ -374,15 +376,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_layer_presentation();
         self.refresh_commands();
         self.drawing_switch_pending = true;
-        self.begin_canvas_transition();
+        let transition = self.begin_canvas_transition();
         self.adopt_switch_contacts(previous);
-        Ok(self.changed(regions::ALL, true))
+        Ok(transition.merged(self.changed(regions::ALL, true)))
     }
 
     pub fn inherit_restored_window_state(&mut self, previous: &Self) -> Result<UiChange, String> {
         self.papers.inherit(&previous.papers);
-        self.restore_editing(previous.editing_state())?;
-        let change = self.inherit_window_state(previous)?;
+        let editing = self.restore_editing(previous.editing_state())?;
+        let change = editing.merged(self.inherit_window_state(previous)?);
         self.switch_contacts = Default::default();
         Ok(change)
     }
@@ -566,9 +568,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             pending.validated = false;
         }
         self.refresh_commands();
-        self.begin_canvas_transition();
+        let transition = self.begin_canvas_transition();
         self.preparation_context = None;
-        let change = self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS, true);
+        let change = transition.merged(self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS, true));
         Ok((previous, change))
     }
 }

@@ -1,6 +1,7 @@
 //! Apple host ABI. The same library serves UIKit and AppKit. Rust owns the
 //! shared session; Swift owns UI, frame scheduling and serial execution.
 #![recursion_limit = "256"]
+#![cfg_attr(test, allow(unused_must_use))]
 mod termination;
 pub use termination::*;
 mod handles;
@@ -625,7 +626,9 @@ pub unsafe extern "C" fn capy_apple_request(
                     let capable = headroom.map(|h| h > 1.);
                     let report = ScreenReport::managed(name, Chromaticities::of(gamut), capable == Some(true),
                         headroom.map(|h| h * REFERENCE_WHITE_NITS), capable);
-                    if a.host.session.set_screen_report(report) {
+                    let reported = a.host.session.set_screen_report(report);
+                    if reported.regions != 0 {
+                        a.host.publish_change(reported);
                         a.host.dirty = true;
                         a.host.invalidate_snapshot();
                     }

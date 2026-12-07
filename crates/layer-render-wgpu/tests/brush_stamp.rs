@@ -1,3 +1,4 @@
+#![allow(unused_must_use)]
 mod support;
 use layer_core::*;
 use layer_core::authored::{PaintHandle,SourceTarget};

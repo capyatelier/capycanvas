@@ -40,7 +40,7 @@ mod navigation;
 mod held_actions;
 #[path = "color_history_session.rs"]
 mod color_history_session;
-use held_actions::{ERASER_END, merge_change};
+use held_actions::ERASER_END;
 #[path = "canvas_transition.rs"]
 mod canvas_transition;
 use canvas_transition::CanvasTransition;
@@ -310,6 +310,7 @@ pub struct UiSession<R: CanvasRenderer> {
     finger: finger_input::FingerInput,
     input_pending: bool,
     host_requests_changed: bool,
+    deferred_change: UiChange,
     pen_contact: bool,
     discarded_contacts: Vec<u64>,
     rendering_suspended: bool,
@@ -475,7 +476,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn blank_with_settings(renderer: R, viewport: [u32; 2], platform: Platform, localization: std::sync::Arc<Localizer>,
         settings: Settings, screen: Option<ScreenInfo>) -> Result<Self, String> {
         let mut session = Self::blank_on_screen(renderer, viewport, platform, localization, screen)?;
-        session.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) })?;
+        let restored = session.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) })?;
+        session.defer_publication(restored);
         Ok(session)
     }
 
@@ -608,6 +610,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             pen,
             input_pending: false,
             host_requests_changed: false,
+            deferred_change: UiChange::default(),
             pen_contact: false,
             pen_input: Default::default(),
             finger: finger_input::FingerInput::new(platform),
@@ -1219,10 +1222,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(reply) => reply,
             None => self.route_input(input)?,
         };
-        reply.change = merge_change(held, reply.change);
+        reply.change = held.merged(reply.change);
         if !self.touch.contacts.active() { self.finger.withdrawn = false; }
         if self.canvas_bar_presentation().map(|value| value.hold) != self.state.canvas_bar.as_ref().map(|_| self.canvas_bar_hold()) {
-            reply.change = merge_change(reply.change, self.changed(0, false));
+            reply.change = reply.change.merged(self.changed(0, false));
         }
         self.refresh_chrome();
         Ok(InputReply {
@@ -1244,7 +1247,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(input, UiInput::Blur) {
             self.layer_interaction.touches = Default::default();
             self.forget_color_touches();
-            self.cancel_edge_contact()?;
+            let cancelled = self.cancel_edge_contact()?;
+            self.defer_publication(cancelled);
         }
         if let UiInput::Pointer {id,kind,phase,position,..}=&mut input
             && !position.iter().all(|v|v.is_finite()) {
@@ -1425,13 +1429,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let ChromeEvent::Contact { position, .. } = event
                     && self.end_zen_peek(position)
                 {
-                    reply.change = merge_change(reply.change, self.changed(regions::LAYOUT, false));
+                    reply.change = reply.change.merged(self.changed(regions::LAYOUT, false));
                 }
                 if let ChromeEvent::Contact { position, .. } = event
                     && !facts.popup_open
                     && self.dismiss_bubble_parts(position)
                 {
-                    reply.change = merge_change(reply.change, self.changed(regions::BUBBLES, false));
+                    reply.change = reply.change.merged(self.changed(regions::BUBBLES, false));
                 }
                 if let ChromeEvent::Contact { position, canvas } = event
                     && let Some(drawer) = &self.state.customization.drawer
@@ -1483,7 +1487,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         && !switches_phone
                         && !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor))
                     {
-                        reply.change = merge_change(reply.change, self.dispatch(UiAction::Customize {
+                        reply.change = reply.change.merged(self.dispatch(UiAction::Customize {
                             action: CustomizationAction::CloseExpanded,
                         })?);
                         // Canvas contact only dismisses; native chrome must keep
@@ -1501,7 +1505,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         e.contains(position) && (!e.header_contains(position) || tab)
                     })
                 {
-                    reply.change = merge_change(reply.change, self.dispatch(UiAction::Customize {
+                    reply.change = reply.change.merged(self.dispatch(UiAction::Customize {
                         action: CustomizationAction::CloseExpanded,
                     })?);
                     reply.handled = true;
@@ -1547,7 +1551,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || self.update_transform_drag()?
                     || self.update_crop_drag()
                 {
-                    reply.change = merge_change(reply.change, self.changed(regions::DOCUMENT | regions::BRUSH, true));
+                    reply.change = reply.change.merged(self.changed(regions::DOCUMENT | regions::BRUSH, true));
                 }
                 // Native editors/IMEs own their text. Elsewhere in settings,
                 // printable keys start search with the original case intact.
@@ -1557,7 +1561,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.state.preferences.capture.is_some() || self.state.preferences.editing_shortcut.is_some())
                 {
                     let query = format!("{}{key}", self.state.preferences.query);
-                    reply.change = merge_change(reply.change, self.dispatch(UiAction::Preferences {
+                    reply.change = reply.change.merged(self.dispatch(UiAction::Preferences {
                         action: PreferenceAction::Search { query },
                     })?);
                     self.state.preferences.search_focus += 1;
@@ -1575,10 +1579,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.interaction.pressed.push(name.clone());
                 } else if !pressed {
                     self.interaction.pressed.retain(|k| *k != name);
-                    reply.change = merge_change(reply.change, self.release_navigation(&name)?);
-                    reply.change = merge_change(reply.change, self.release_spring(&name));
+                    reply.change = reply.change.merged(self.release_navigation(&name)?);
+                    reply.change = reply.change.merged(self.release_spring(&name));
                     let (change, changed) = self.sync_modifier_keys(hold_allowed)?;
-                    reply.change = merge_change(reply.change, change);
+                    reply.change = reply.change.merged(change);
                     reply.handled |= changed;
                 }
                 if hold_allowed && self.navigation_key(&key, pressed, &mut reply)? { return Ok(reply); }
@@ -1586,7 +1590,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || self.vector_nudge(&key, pressed, hold_allowed && self.state.preferences.capture.is_none(), modifiers)?
                     || self.transform_nudge(&key, pressed, hold_allowed && self.state.preferences.capture.is_none(), modifiers)? {
                     self.refresh_commands();
-                    reply.change = merge_change(reply.change, self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
+                    reply.change = reply.change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
                     reply.handled = true;
                     return Ok(reply);
                 }
@@ -1606,7 +1610,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             .find(|(command, _, _)| self.state.settings.action_keys(&UiAction::Invoke { command: *command }, self.state.platform).contains(&chord));
                         if let Some((_, action, redo)) = step {
                             if self.brush_settings.as_ref().is_some_and(|session| session.history.can(redo)) {
-                                reply.change = merge_change(reply.change, self.dispatch(UiAction::BrushSettings { action })?);
+                                reply.change = reply.change.merged(self.dispatch(UiAction::BrushSettings { action })?);
                             }
                             reply.handled = true;
                             return Ok(reply);
@@ -1614,13 +1618,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
                 if pressed && !editing && key == "escape" && self.cancel_warp_split() {
-                    reply.change = merge_change(reply.change, self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
+                    reply.change = reply.change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
                     reply.handled = true;
                     return Ok(reply);
                 }
                 if pressed && !editing && self.state.preferences.capture.is_none() && (self.selection_key(&key)? || self.vector_path_key(&key)?) {
                     self.refresh_commands();
-                    reply.change = merge_change(reply.change, self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
+                    reply.change = reply.change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
                     reply.handled = true;
                     return Ok(reply);
                 }
@@ -1634,7 +1638,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 &self.state.localization,
                             );
                         }
-                        reply.change = merge_change(reply.change, self.changed(regions::SETTINGS, false));
+                        reply.change = reply.change.merged(self.changed(regions::SETTINGS, false));
                         reply.handled = true;
                         return Ok(reply);
                     }
@@ -1643,11 +1647,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     {
                         if let Some((input, epoch)) = self.brush_settings.as_ref().and_then(|session| session.curve_drag.as_ref().map(|drag| (drag.input, session.curve_epoch))) {
                             self.brush_input_curve_action(input, CurveEditorAction::Key { epoch, key_event: "Escape".into(), pressed: true, repeat: false, modifiers })?;
-                            reply.change = merge_change(reply.change, self.changed(regions::BRUSH, false));
+                            reply.change = reply.change.merged(self.changed(regions::BRUSH, false));
                         } else if self.brush_settings.as_ref().is_some_and(|session| session.naming) {
-                            reply.change = merge_change(reply.change, self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename })?);
+                            reply.change = reply.change.merged(self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename })?);
                         } else {
-                            reply.change = merge_change(reply.change, self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close })?);
+                            reply.change = reply.change.merged(self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close })?);
                         }
                         reply.handled = true;
                         return Ok(reply);
@@ -1655,12 +1659,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if key == "escape" && !editing && self.canvas_idle() && !self.interaction.facts.popup_open && self.state.tilt_calibration.is_some() {
                         let epoch=self.state.tilt_calibration.as_ref().unwrap().panel.editor.controls.epoch;
                         self.tilt_curve_action(CurveEditorAction::Key{epoch,key_event:"Escape".into(),pressed:true,repeat:false,modifiers});
-                        reply.change=merge_change(reply.change,self.changed(regions::TILT_CALIBRATION,false));reply.handled=true;return Ok(reply);
+                        reply.change=reply.change.merged(self.changed(regions::TILT_CALIBRATION,false));reply.handled=true;return Ok(reply);
                     }
                     if key == "escape" && !editing && self.canvas_idle() && !self.interaction.facts.popup_open && self.state.pressure_calibration.is_some() {
                         let epoch=self.state.pressure_calibration.as_ref().unwrap().editor.controls.epoch;
                         self.pressure_curve_action(CurveEditorAction::Key {epoch,key_event:"Escape".into(),pressed:true,repeat:false,modifiers});
-                        reply.change = merge_change(reply.change, self.changed(regions::PRESSURE_CALIBRATION, false));
+                        reply.change = reply.change.merged(self.changed(regions::PRESSURE_CALIBRATION, false));
                         reply.handled = true; return Ok(reply);
                     }
                     if key == "escape" && !editing {
@@ -1674,8 +1678,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                             if cancelled {
                                 self.interaction.pointer = None;
                                 reply.cancel_paint = true;
-                                reply.change = merge_change(reply.change, self.changed(regions::DOCUMENT, true));
-                                reply.change = merge_change(reply.change, self.dispatch(UiAction::Customize {
+                                reply.change = reply.change.merged(self.changed(regions::DOCUMENT, true));
+                                reply.change = reply.change.merged(self.dispatch(UiAction::Customize {
                                     action: CustomizationAction::CloseExpanded,
                                 })?);
                             }
@@ -1684,7 +1688,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         reply.dismiss_popups = true;
                         if let Some(change) = self.escape_one(modifiers)? {
-                            reply.change = merge_change(reply.change, change);
+                            reply.change = reply.change.merged(change);
                             reply.handled = true;
                             return Ok(reply);
                         }
@@ -1699,7 +1703,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     {
                         if !repeat {
                             self.set_command_focus(CommandFocus::Text);
-                            reply.change = merge_change(reply.change, self.dispatch(UiAction::Invoke { command: CommandId::SearchCommands })?);
+                            reply.change = reply.change.merged(self.dispatch(UiAction::Invoke { command: CommandId::SearchCommands })?);
                         }
                         reply.handled = true;
                         return Ok(reply);
@@ -1715,7 +1719,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 .logical_viewport
                                 .or(self.interaction.viewport)
                                 .ok_or("Workspace has no viewport")?;
-                            reply.change = merge_change(reply.change, self.dispatch(UiAction::NudgeDivider {
+                            reply.change = reply.change.merged(self.dispatch(UiAction::NudgeDivider {
                                 id,
                                 forward: matches!(key.as_str(), "arrowright" | "arrowdown"),
                                 viewport,
@@ -1723,7 +1727,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                         } else if hold_allowed && {
                             let (change, _) = self.sync_modifier_keys(true)?;
-                            reply.change = merge_change(reply.change, change);
+                            reply.change = reply.change.merged(change);
                             self.in_modifier_hold(&name)
                         } {
                             reply.handled = true;
@@ -1736,14 +1740,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 && divider.is_none() && self.canvas_idle()
                                 && self.state.workspace.zen_mode && self.command_flags(CommandId::ZenMode).0
                             {
-                                reply.change = merge_change(reply.change, self.dispatch(UiAction::Invoke { command: CommandId::ZenMode })?);
+                                reply.change = reply.change.merged(self.dispatch(UiAction::Invoke { command: CommandId::ZenMode })?);
                                 reply.handled = true;
                             }
                             reply.handled |= matched;
                             if let Some(ShortcutDefinition { action: ShortcutAction::Action { action }, repeat: repeats, .. }) = binding
                                 && (!repeat || repeats)
                             {
-                                reply.change = merge_change(reply.change, self.dispatch_spring(name.clone(), *action, repeat)?);
+                                reply.change = reply.change.merged(self.dispatch_spring(name.clone(), *action, repeat)?);
                             }
                         }
                     }
@@ -1860,7 +1864,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 reply.cancel_paint |= self.interaction.pointer.take().is_some_and(|p| p.paint)
                     || self.input_pending
                     || self.engine.has_active_stroke();
-                reply.change = merge_change(reply.change, self.release_keys()?);
+                reply.change = reply.change.merged(self.release_keys()?);
                 self.interaction.navigation = None;
                 self.interaction.holds.clear();
                 let released: Vec<_> = self.interaction.momentary.drain(..).map(|(_, restore)| restore).collect();
@@ -1891,7 +1895,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         reply.change.canvas_wake |= self.touch_repeat_pending();
         self.settle_holds_into(&mut reply)?;
         if self.notices.publishing() {
-            reply.change = merge_change(reply.change, self.changed(0, false));
+            reply.change = reply.change.merged(self.changed(0, false));
         }
         self.refresh_chrome();
         if let Some((was_hidden, popup_open)) = contact {
@@ -2386,7 +2390,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.interaction.keep_chrome_until_contact = false;
         }
         let Some(grab) = torn else { return Ok(false) };
-        for phase in [ContactPhase::Down, ContactPhase::Up] { self.drag_bubble(grab, phase, position, viewport)?; }
+        for phase in [ContactPhase::Down, ContactPhase::Up] {
+            let dragged = self.drag_bubble(grab, phase, position, viewport)?;
+            self.defer_publication(dragged);
+        }
         Ok(true)
     }
 
@@ -2678,7 +2685,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .filter(|column| self.escape_closes_column(*column))
                 .collect();
             for column in columns {
-                self.dispatch(UiAction::Customize { action: CustomizationAction::CloseColumn { column } })?;
+                let closed = self.dispatch(UiAction::Customize { action: CustomizationAction::CloseColumn { column } })?;
+                self.defer_publication(closed);
             }
             return self.dispatch(UiAction::Customize { action: CustomizationAction::CloseExpanded }).map(Some);
         }
@@ -2692,16 +2700,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|s| s.open_column.is_some() && self.escape_closes_column(s.column))
             .map(|s| s.column)
             .collect();
-        let mut change = None;
+        let mut change: Option<UiChange> = None;
         for column in columns {
-            change = Some(self.dispatch(UiAction::Customize { action: CustomizationAction::CloseColumn { column } })?);
+            change = Some(change.unwrap_or_default().merged(self.dispatch(UiAction::Customize { action: CustomizationAction::CloseColumn { column } })?));
         }
         Ok(change)
     }
     fn cancel_phone_slider(&mut self) -> Result<(), String> {
         if let Some((control, value, context)) = self.state.phone.slider.take()
             && context == self.state.toolbar_context() {
-            self.dispatch(control.slider().ok_or("Not a slider")?.action(value))?;
+            let restored = self.dispatch(control.slider().ok_or("Not a slider")?.action(value))?;
+            self.defer_publication(restored);
         }
         Ok(())
     }
@@ -3178,7 +3187,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if route.page == Some(MenuPageId::OneFingerDrag)
                 && matches!(*action, UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, .. } }) {
                 let change = self.dispatch(*action)?;
-                return Ok(merge_change(change, self.dispatch(UiAction::Phone { action: PhoneAction::MenuBack { route } })?));
+                return Ok(change.merged(self.dispatch(UiAction::Phone { action: PhoneAction::MenuBack { route } })?));
             }
             let keep_open = crate::customization::menu_keeps_open(&action)
                 || matches!(*action, UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { .. } });
@@ -3830,16 +3839,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let follow = self.color_editor_action(action)?;
                 if follow.is_empty() { (HOST, false) } else {
                     let mut change = UiChange { regions: HOST, ..UiChange::default() };
-                    for action in follow { change = merge_change(change, self.dispatch(action)?); }
+                    for action in follow { change = change.merged(self.dispatch(action)?); }
                     return Ok(change);
                 }
             }
             UiAction::PaperPicker { action } => match self.paper_picker_action(action)? {
-                Some(action) => return Ok(merge_change(UiChange { regions: HOST, ..UiChange::default() }, self.dispatch(action)?)),
+                Some(action) => return Ok(UiChange { regions: HOST, ..UiChange::default() }.merged(self.dispatch(action)?)),
                 None => (HOST, false),
             },
             UiAction::PalettePrompt { action } => match self.palette_prompt_action(action)? {
-                Some(action) => return Ok(merge_change(UiChange { regions: HOST, ..UiChange::default() }, self.dispatch(action)?)),
+                Some(action) => return Ok(UiChange { regions: HOST, ..UiChange::default() }.merged(self.dispatch(action)?)),
                 None => (HOST, false),
             },
             UiAction::NewDrawing { action } => {
@@ -4085,7 +4094,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some(command) = control.double_click_command() else { return Ok(UiChange::default()); };
                 let mut change = self.dispatch(control.action().unwrap())?;
                 self.state.customization.drawer = None;
-                change = merge_change(change, self.dispatch(UiAction::Invoke { command })?);
+                change = change.merged(self.dispatch(UiAction::Invoke { command })?);
                 change.regions |= CUSTOMIZATION;
                 return Ok(change);
             }
@@ -5088,7 +5097,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if event.phase == PenPhase::Hover {
                 self.cursor_input(Some(event));
             } else {
-                let _ = self.color_picker_input(&UiInput::Pointer {
+                if let Ok(Some(picked)) = self.color_picker_input(&UiInput::Pointer {
                     id: event.device_id, phase: match event.phase {
                         PenPhase::Down => ContactPhase::Down, PenPhase::Up => ContactPhase::Up,
                         PenPhase::Cancel => ContactPhase::Cancel, _ => ContactPhase::Move,
@@ -5096,7 +5105,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     button: PointerButton::Primary,
                     position: [event.surface_position.x, event.surface_position.y],
                     time_ns: event.timestamp_ns,
-                });
+                }) {
+                    self.defer_publication(picked);
+                }
             }
             return Ok(());
         }
@@ -5411,6 +5422,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.conversion_busy()
             || self.notices.publishing()
     }
+    pub fn frame_deferring_publication(&mut self, now_ns: u64, presentation_ns: u64) -> Result<(), String> {
+        let change = self.frame(now_ns, presentation_ns)?;
+        self.defer_publication(change);
+        Ok(())
+    }
     pub fn frame(&mut self, now_ns: u64, presentation_ns: u64) -> Result<UiChange, String> {
         self.frame_clock = Some((now_ns, web_time::Instant::now()));
         self.release_switch_contacts();
@@ -5588,7 +5604,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             changed |= regions::COMMANDS;
         }
         self.frame_commands_pending = false;
-        let mut change = merge_change(settled, self.changed(
+        let mut change = settled.merged(self.changed(
             changed,
             analyses_changed != 0 || tonal_changed || self.engine.document().working.generation != working_generation
                 || matches!(self.frame_demand(), FrameDemand::Animate | FrameDemand::Work),
@@ -5743,8 +5759,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((HOST, false))
             }
             CommandId::NewDocument | CommandId::OpenDocument => {
-                self.request_document_open(command == CommandId::OpenDocument)?;
-                Ok((DOCUMENT | HOST, false))
+                let opening = self.request_document_open(command == CommandId::OpenDocument)?;
+                Ok((DOCUMENT | HOST | opening.regions, opening.canvas_wake))
             }
             CommandId::SaveDocument | CommandId::SaveDocumentAs => {
                 self.request_save(command == CommandId::SaveDocumentAs)?;
@@ -5761,8 +5777,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((DOCUMENT | HOST, false))
             }
             CommandId::CloseDocument => {
-                self.request_document_close()?;
-                Ok((DOCUMENT | HOST, false))
+                let closing = self.request_document_close()?;
+                Ok((DOCUMENT | HOST | closing.regions, closing.canvas_wake))
             }
             CommandId::TransformAgain => { self.transform_again()?; Ok((BRUSH | DOCUMENT | COMMANDS, true)) }
             CommandId::TransformSnapping => {
@@ -6469,12 +6485,11 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// Retry the current preferences through the ordinary host request path.
     /// Native close recovery can call this without changing a preference value.
-    pub fn retry_settings_save(&mut self) -> Result<(), String> {
+    pub fn retry_settings_save(&mut self) -> Result<UiChange, String> {
         self.request(HostRequestKind::SaveSettings {
             settings: Box::new(self.state.settings.clone()),
         })?;
-        self.changed(crate::regions::HOST, false);
-        Ok(())
+        Ok(self.changed(crate::regions::HOST, false))
     }
 
     fn reserve_request_id(&mut self) -> Result<u32, String> {
@@ -7086,14 +7101,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.toolbar_brushes = self.visible_toolbar_brushes();
         }
         self.prepare_shader_context();
-        UiChange {
+        std::mem::take(&mut self.deferred_change).merged(UiChange {
             revision: self.state.revision,
             regions,
             canvas_wake: canvas_wake || self.engine.backend().shaders_need_update(
                 self.engine.document(), self.engine.brush(), self.engine.transform_preview().is_some()),
             presentation_wake,
             cancel_finger: None,
-        }
+        })
+    }
+    pub fn defer_publication(&mut self, change: UiChange) {
+        self.deferred_change = self.deferred_change.merged(change);
     }
     pub(crate) fn prepare_shader_context(&mut self) {
         let filters = self.filter_previews.visible.as_slice();
@@ -18819,7 +18837,7 @@ mod tests {
             let navigation = s.dispatch(UiAction::SetZoom { zoom: s.state.camera.zoom * 1.5 }).unwrap();
             let matrix = s.state.camera.document_to_surface();
             let presentation = s.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
-            let change = if presentation_first { merge_change(presentation, navigation) } else { merge_change(navigation, presentation) };
+            let change = if presentation_first { presentation.merged(navigation) } else { navigation.merged(presentation) };
             assert!(change.canvas_wake && change.presentation_wake);
             s.frame(20_000_000, 28_000_000).unwrap();
             assert_eq!(s.engine.metrics().frames, frames + 1);

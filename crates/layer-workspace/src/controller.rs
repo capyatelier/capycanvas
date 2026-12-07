@@ -50,10 +50,7 @@ impl Wake for Signal {
     }
 }
 fn merge(into: &mut UiChange, change: UiChange) {
-    into.regions |= change.regions;
-    into.canvas_wake |= change.canvas_wake;
-    into.presentation_wake |= change.presentation_wake;
-    into.revision = into.revision.max(change.revision);
+    *into = into.merged(change);
 }
 #[cfg(test)]
 mod change_tests {
@@ -956,7 +953,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 if self.terminating {
                     self.terminating = false;
                     self.discard = false;
-                    session.reset_document_close();
+                    merge(&mut change, session.reset_document_close());
                 }
                 self.suspended = false;
                 merge(&mut change, session.set_workspace_read_only(true));

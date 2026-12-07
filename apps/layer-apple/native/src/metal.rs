@@ -76,7 +76,7 @@ impl MetalHost {
     pub(crate) fn set_headroom(&mut self,host:&mut NativeHost,headroom:f32)->Result<(),String>{
         if !headroom.is_finite() || !(1. ..=100.).contains(&headroom){return Err("Invalid display headroom".into());}
         if self.headroom!=headroom || host.session.state().hdr_display_available != (headroom>1.) {
-            self.headroom=headroom;host.session.set_hdr_display_available(headroom>1.);
+            self.headroom=headroom;let change=host.session.set_hdr_display_available(headroom>1.);host.publish_change(change);
             host.invalidate_snapshot();host.dirty=true;
         }
         Ok(())
@@ -96,7 +96,9 @@ impl MetalHost {
                 }
             }
         };
-        let changed = host.session.set_screen_clipped(clipped);
+        let change = host.session.set_screen_clipped(clipped);
+        host.publish_change(change);
+        let changed = change.regions != 0;
         host.dirty |= changed;
         changed
     }

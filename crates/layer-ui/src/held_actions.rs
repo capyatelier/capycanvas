@@ -27,16 +27,6 @@ pub(super) fn selects_tool(action: &UiAction) -> bool {
     }
 }
 
-pub(super) fn merge_change(a: UiChange, b: UiChange) -> UiChange {
-    UiChange {
-        revision: a.revision.max(b.revision),
-        regions: a.regions | b.regions,
-        canvas_wake: a.canvas_wake || b.canvas_wake,
-        presentation_wake: a.presentation_wake || b.presentation_wake,
-        cancel_finger: b.cancel_finger.or(a.cancel_finger),
-    }
-}
-
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn temporary_tool(&self) -> bool {
         self.interaction.applying_hold || self.interaction.hold_base.is_some() || self.interaction.spring.is_some()
@@ -131,12 +121,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.modifiers = Modifiers::default();
         let (mut change, _) = self.sync_modifier_keys(false)?;
         if let Some(key) = self.interaction.spring.as_ref().map(|spring| spring.key.clone()) {
-            change = merge_change(change, self.release_spring(&key));
+            change = change.merged(self.release_spring(&key));
         }
         if self.finish_transform_nudge(true)? {
-            change = merge_change(change, self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
+            change = change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
         }
-        Ok(merge_change(change, self.refresh_selection_modifiers(previous_modifiers)))
+        Ok(change.merged(self.refresh_selection_modifiers(previous_modifiers)))
     }
 
     /// Put the modifier keys that are fully held into effect; more specific
@@ -206,7 +196,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 ShortcutAction::Navigate { mode } => { self.interaction.navigation = Some((token.clone(), *mode)); self.interaction.navigation_tap = false; },
                 ShortcutAction::Hold { action } => self.press_hold(token.clone(), (**action).clone()),
                 ShortcutAction::Momentary { action } => {
-                    change = merge_change(change, self.press_momentary(token.clone(), (**action).clone())?);
+                    change = change.merged(self.press_momentary(token.clone(), (**action).clone())?);
                 }
                 ShortcutAction::Action { .. } => {}
             }
@@ -329,21 +319,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.applying_hold = true;
         for restore in std::mem::take(&mut self.interaction.restores) {
             let restored = self.restore(restore);
-            change = merge_change(change, restored.inspect_err(|_| self.interaction.applying_hold = false)?);
+            change = change.merged(restored.inspect_err(|_| self.interaction.applying_hold = false)?);
         }
         self.interaction.applying_hold = false;
         if !settled {
             self.interaction.applying_hold = true;
             let switched = self.switch_hold(target);
             self.interaction.applying_hold = false;
-            change = merge_change(change, switched?);
+            change = change.merged(switched?);
         }
         Ok(Some(change))
     }
 
     pub(super) fn settle_holds_into(&mut self, reply: &mut InputReply) -> Result<(), String> {
         if let Some(change) = self.settle_holds()? {
-            reply.change = merge_change(reply.change, change);
+            reply.change = reply.change.merged(change);
         }
         Ok(())
     }
@@ -370,7 +360,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 );
             }
             if let Some((tool, preset)) = self.interaction.hold_base {
-                change = merge_change(change, self.restore(Restore::Tool(tool, preset))?);
+                change = change.merged(self.restore(Restore::Tool(tool, preset))?);
             }
         }
         match target {
@@ -378,7 +368,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.interaction.hold_base.is_none() {
                     self.interaction.hold_base = Some((self.layer_interaction.tool, self.state.brush.preset));
                 }
-                change = merge_change(change, self.dispatch(action.clone())?);
+                change = change.merged(self.dispatch(action.clone())?);
                 self.interaction.held_tool = Some(action);
             }
             None => self.interaction.hold_base = None,

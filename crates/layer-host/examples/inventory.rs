@@ -34,10 +34,11 @@ fn workspace_host(platform: Platform, preset: WorkspacePreset) -> NativeHost {
     let layout = preset.layout(platform);
     let mut capture = WorkspaceCapture::from_template(&layout).unwrap();
     capture.working = layer_ui::WorkspaceWorkingState::default();
-    host.session
+    let adopted = host.session
         .adopt_workspace(PreparedWorkspace::new(capture).unwrap())
         .unwrap();
-    host.session
+    host.publish_change(adopted);
+    let configured = host.session
         .configure_workspace_manager(ManagedWorkspace {
             id: format!("inventory-{}", preset.name().to_ascii_lowercase()),
             name: preset.name().into(),
@@ -51,6 +52,7 @@ fn workspace_host(platform: Platform, preset: WorkspacePreset) -> NativeHost {
                 .collect(),
         })
         .unwrap();
+    host.publish_change(configured);
     host.resize(2400, 1800, 2.0).unwrap();
     host
 }

@@ -21,9 +21,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut session = UiSession::blank_localized(Renderer::default(), [1, 1], Platform::Windows, localization.clone())?;
                     assert!(session.engine().backend().0.is_none());
                     for action in [ColorAction::Definition { color: RgbColor::new(RgbSpace::Srgb, [0.24, 0.56, 0.87, 0.65])? }, ColorAction::Shape { shape }] {
-                        session.dispatch(UiAction::Color { action })?;
+                        let applied = session.dispatch(UiAction::Color { action })?;
+                        session.defer_publication(applied);
                     }
-                    if rgb { session.dispatch(UiAction::Color { action: ColorAction::ToggleReadout })?; }
+                    if rgb {
+                        let toggled = session.dispatch(UiAction::Color { action: ColorAction::ToggleReadout })?;
+                        session.defer_publication(toggled);
+                    }
                     let state = serde_json::to_value(session.state())?;
                     let preview = serde_json::to_value(session.color_preview())?;
                     let model = &preview["view"];

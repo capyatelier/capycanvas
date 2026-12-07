@@ -379,9 +379,11 @@ impl<P: Parked> DocumentWindow<P> {
                 Value::Null
             }
             TabRequest::ResetClose => {
-                host.session.reset_document_close();
+                let change = host.session.reset_document_close();
+                host.publish_change(change);
                 for (_, parked) in self.documents.parked_mut() {
-                    parked.owner.session_mut().reset_document_close();
+                    let change = parked.owner.session_mut().reset_document_close();
+                    host.publish_change(change);
                 }
                 self.changed(host);
                 Value::Null
@@ -451,11 +453,12 @@ impl<P: Parked> DocumentWindow<P> {
             return Err("Wait for drawing capture before switching drawings".into());
         }
         if target != 0 {
-            self.documents
+            let inherited = self.documents
                 .parked_owner_mut(target)
                 .ok_or_else(|| layer_ui::DocumentSessionError::TabClosed.message(host.session.localization()))?
                 .session_mut()
                 .inherit_window_state(&host.session)?;
+            host.publish_change(inherited);
         }
         let tiles = host.session.park_document()?;
         let retired = self.retire_gpu(host);
@@ -490,9 +493,10 @@ impl<P: Parked> DocumentWindow<P> {
             return Err(layer_ui::DocumentTransportRefusal::CloseOperation.message(host.session.localization()).to_string());
         }
         if let Some(target) = self.documents.after_close() {
-            self.documents.parked_owner_mut(target)
+            let inherited = self.documents.parked_owner_mut(target)
                 .ok_or_else(|| layer_ui::DocumentSessionError::TabClosed.message(host.session.localization()))?
                 .session_mut().inherit_window_state(&host.session)?;
+            host.publish_change(inherited);
         }
         let suspended = host.session.rendering_suspended();
         host.session.park_document()?;
@@ -530,7 +534,8 @@ impl<P: Parked> DocumentWindow<P> {
             let change = host.session.cancel_document_park()?;
             host.apply_change(previous, change);
         }
-        host.session.reset_document_close();
+        let reset = host.session.reset_document_close();
+        host.publish_change(reset);
         self.changed(host);
         Ok(())
     }
@@ -539,7 +544,8 @@ impl<P: Parked> DocumentWindow<P> {
         self.validate_close(host, &prepared)?;
         let retired = self.retire_gpu(host);
         let closed = self.documents.close_selected().map(|mut next| {
-            next.session_mut().inherit_parked_viewport(&host.session);
+            let viewport = next.session_mut().inherit_parked_viewport(&host.session);
+            host.publish_change(viewport);
             std::mem::swap(&mut *host.session, next.session_mut());
             exchange(&mut next);
             next
@@ -644,9 +650,11 @@ impl<P: Parked> DocumentWindow<P> {
         for (id, candidate) in candidates.iter_mut() {
             candidate.set_document_replacement(false);
             if *id != selected { candidate.park_document()?; }
-            candidate.inherit_restored_window_state(&host.session)?;
+            let inherited = candidate.inherit_restored_window_state(&host.session)?;
+            host.publish_change(inherited);
             if *id == selected && host.session.state().document_file.close_ready {
-                candidate.request_session_close()?;
+                let closing = candidate.request_session_close()?;
+                host.publish_change(closing);
             }
         }
         let active = candidates.iter().position(|(id, _)| *id == selected).unwrap();
@@ -707,7 +715,8 @@ impl<P: Parked> DocumentWindow<P> {
         }
         next.set_document_replacement(false);
         next.park_document()?;
-        next.inherit_restored_window_state(&host.session)?;
+        let inherited = next.inherit_restored_window_state(&host.session)?;
+        host.publish_change(inherited);
         let mut next = candidate.take().unwrap();
         let retired = next.renderer_mut().0.take();
         let id = if self.documents.order().contains(&id) {
@@ -753,9 +762,11 @@ impl<P: Parked> DocumentWindow<P> {
             next.initialize_document_location(open.location)?;
         }
         next.set_document_replacement(false);
-        next.inherit_window_state(&host.session)?;
+        let inherited = next.inherit_window_state(&host.session)?;
+        host.publish_change(inherited);
         if restored {
-            next.restore_editing(host.session.editing_state())?;
+            let editing = next.restore_editing(host.session.editing_state())?;
+            host.publish_change(editing);
         } else {
             next.inherit_initial_drawing_tools(&host.session)?;
             next.inherit_new_drawing_name(&host.session);
@@ -764,7 +775,8 @@ impl<P: Parked> DocumentWindow<P> {
             return Err("Document operation cancelled".into());
         }
         for id in opening_requests(&host.session) {
-            host.session.complete_document_request(id, Ok(true))?;
+            let completed = host.session.complete_document_request(id, Ok(true))?;
+            host.publish_change(completed);
         }
         let tiles = host.session.park_document()?;
         let retired = self.retire_gpu(host);

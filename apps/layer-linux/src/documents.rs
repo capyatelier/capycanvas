@@ -797,15 +797,19 @@ impl Documents {
         let settings=w.gpu.borrow().as_ref().map(|gpu|gpu.session.state().settings.clone());
         let mut candidate=GpuCanvas::with_project_localized(&w.area,Some((project,None)),w.localization(),settings)?;
         candidate.prepare_import(||!w.window.is_visible()||self.closing_window.get()).await?;
-        if let Some(active)=w.gpu.borrow().as_ref() {candidate.session.inherit_restored_window_state(&active.session)?;}
+        if let Some(active)=w.gpu.borrow().as_ref() {
+            let inherited=candidate.session.inherit_restored_window_state(&active.session)?;
+            candidate.session.defer_publication(inherited);
+        }
         candidate.session.renderer_mut().geometry=Some(crate::wayland::geometry_of(&w.area));
-        candidate.session.restore_session(restored,recovery.recovered.get(),observed)?;
+        let restored=candidate.session.restore_session(restored,recovery.recovered.get(),observed)?;
+        candidate.session.defer_publication(restored);
         let deadline=Instant::now()+Duration::from_secs(120);
         while !candidate.session.can_park_document() {
             if !w.window.is_visible()||self.closing_window.get() {return Err("Opening cancelled".into());}
             if Instant::now()>=deadline {return Err("Project canvas preparation timed out".into());}
             let now=glib::monotonic_time() as u64*1000;
-            candidate.session.frame(now,now)?;
+            candidate.session.frame_deferring_publication(now,now)?;
             glib::timeout_future(Duration::from_millis(2)).await;
         }
         recovery.capture_session(w, id, &candidate.session);
@@ -987,7 +991,7 @@ impl Documents {
                 let result=async {w.recovery().prepare_retirement().await?;w.restart.remove(&w).await}.await;
                 if let Err(error)=result {
                     w.documents.exit_flushing.set(false);w.documents.closing_tab.set(false);w.documents.closing_window.set(false);
-                    if let Some(gpu)=w.gpu.borrow_mut().as_mut() {gpu.session.reset_document_close();}
+                    w.reset_document_close();
                     w.changed(Err(error));return;
                 }
                 let recovery=w.recovery();recovery.discard();recovery.drain().await;
@@ -1007,13 +1011,13 @@ impl Documents {
                     Ok(transition) => transition,
                     Err(error) => {
                     w.documents.closing_tab.set(false);w.documents.closing_window.set(false);
-                    if let Some(gpu)=w.gpu.borrow_mut().as_mut() {gpu.session.reset_document_close();}
+                    w.reset_document_close();
                     w.changed(Err(error));return;
                     }
                 };
                 let removal=async {w.recovery().prepare_retirement().await?;w.restart.remove(&w).await}.await;
                 if let Err(error)=removal {
-                    let resume=w.gpu.borrow_mut().as_mut().and_then(|gpu| {gpu.session.reset_document_close();gpu.reattach_with_transition(&w.area, Some(transition.clone())).err()});
+                    let resume=w.gpu.borrow_mut().as_mut().and_then(|gpu| {let reset=gpu.session.reset_document_close();gpu.session.defer_publication(reset);gpu.reattach_with_transition(&w.area, Some(transition.clone())).err()});
                     w.documents.closing_tab.set(false);w.documents.closing_window.set(false);
                     w.documents.finish_switch(&w,resume);w.changed(Err(error));return;
                 }

@@ -249,10 +249,11 @@ impl ColorTask {
         if !begin_commit() {
             return Err("Document operation cancelled".into());
         }
-        session.commit_document_color_candidate(prepared, |renderer| {
+        let committed = session.commit_document_color_candidate(prepared, |renderer| {
             std::mem::swap(&mut renderer.0, &mut self.renderer)
         })?;
-        session.complete_document_request(self.workflow.identity.request(), Ok(true))?;
+        let completed = session.complete_document_request(self.workflow.identity.request(), Ok(true))?;
+        host.publish_change(committed.merged(completed));
         host.document_adopted();
         Ok(())
     }

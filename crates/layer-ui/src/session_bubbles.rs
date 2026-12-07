@@ -1078,7 +1078,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             if part.is_none() && (self.color_bubble(self.bubble(id)?).intensity.is_none() || colors.slot == ColorSlot::Transparent) { return Ok(UiChange::default()); }
             let wheel = WheelContact { id, context: self.color_wheel_context(),
                 intensity: colors.hdr_depth().is_float().then(|| colors.hdr_intensity()), part };
-            self.dispatch(UiAction::ColorContact { phase })?;
+            let pressed = self.dispatch(UiAction::ColorContact { phase })?;
+            self.defer_publication(pressed);
             self.bubble_state.wheel = Some(wheel);
         }
         let Some(wheel) = self.bubble_state.wheel.filter(|wheel| wheel.id == id) else { return Ok(UiChange::default()); };
@@ -1307,7 +1308,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if phase == ContactPhase::Down {
             if let BubbleGrab::Rim { id } = grab && self.bubble_state.wheel.is_some_and(|wheel| wheel.id == id) {
                 let restored = self.cancel_bubble_wheel()?.unwrap_or_default();
-                return Ok(merge_change(restored, self.drag_bubble(grab, phase, position, viewport)?));
+                return Ok(restored.merged(self.drag_bubble(grab, phase, position, viewport)?));
             }
             if self.bubble_state.moving() || self.workspace_drag.is_some() {
                 return Err("Another item is already moving".into());
@@ -1373,7 +1374,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.bubble_state.desk.release();
                     self.workspace_history.finish(&self.state.workspace);
                     if drag.pulled {
-                        change = merge_change(change, self.open_pulled(drag.id)?);
+                        change = change.merged(self.open_pulled(drag.id)?);
                     }
                 }
             }
@@ -1385,7 +1386,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.sync_bubbles();
         self.refresh_commands();
-        Ok(merge_change(change, self.changed(regions::BUBBLES | regions::COMMANDS, false)))
+        Ok(change.merged(self.changed(regions::BUBBLES | regions::COMMANDS, false)))
     }
 
     fn open_pulled(&mut self, id: u32) -> Result<UiChange, String> {

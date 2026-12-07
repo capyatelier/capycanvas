@@ -221,7 +221,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.workspace_transition {
             return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_SESSION_A_WORKSPACE_CHANGE_IS_ALREADY_IN_PROGRESS).to_string());
         }
-        self.cancel_edge_contact()?;
+        let cancelled = self.cancel_edge_contact()?;
+        self.defer_publication(cancelled);
         self.workspace_transition = true;
         Ok(())
     }

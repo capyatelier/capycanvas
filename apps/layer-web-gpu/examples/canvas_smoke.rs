@@ -45,7 +45,7 @@ async fn settle(session: &mut Session, until: impl Fn(&mut Session) -> bool) -> 
         session.renderer_mut().ready().map_err(js)?;
         session.renderer_mut().grant_ready_chrome().map_err(js)?;
         let now = now_ns();
-        session.frame(now, now).map_err(js)?;
+        session.frame_deferring_publication(now, now).map_err(js)?;
         sleep(4.).await;
     }
     Ok(())
@@ -111,7 +111,7 @@ pub async fn draw_stroke(canvas: web_sys::HtmlCanvasElement, glue: String) -> Re
     for (step, x) in (48..=216).step_by(8).enumerate() {
         pen(&mut session, step as u64 + 2, PenPhase::Move, x as f32);
         let now = now_ns();
-        session.frame(now, now).map_err(js)?;
+        session.frame_deferring_publication(now, now).map_err(js)?;
         sleep(4.).await;
     }
     pen(&mut session, 100, PenPhase::Up, 216.);

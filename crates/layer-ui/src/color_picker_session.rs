@@ -105,7 +105,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     _ => return Err("Color picker options need a tool anchor".into()),
                 };
                 if self.eyedropper.picking.previous.is_none() { self.start_picker()?; }
-                self.dispatch(UiAction::Customize { action })?;
+                let customized = self.dispatch(UiAction::Customize { action })?;
+                self.defer_publication(customized);
             }
             ColorPickerAction::Toggle => {
                 if !self.cancel_picker() {
@@ -237,7 +238,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.eyedropper.picking.touch_offset = self.eyedropper.finger_offset.unwrap_or_else(|| crate::finger_loupe_offset(None, self.surface_scale()));
             self.picker_position(position);
             let change = self.changed(regions::COLOR_PREVIEW | regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION, true);
-            reply.change = merge_change(reply.change, change);
+            reply.change = reply.change.merged(change);
         }
         Ok(reply.change)
     }

@@ -93,7 +93,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         match gesture {
             LayerGesture::Opacity(id) => {
                 if self.state.layer_tools.editing_layer.as_ref().is_none_or(|layer| layer.id != id || layer.mask_selected) {
-                    self.dispatch(UiAction::Layer { action: LayerAction::Select { id, mask: false } })?;
+                    let selected = self.dispatch(UiAction::Layer { action: LayerAction::Select { id, mask: false } })?;
+                    self.defer_publication(selected);
                 }
                 if self.state.layer_tools.controls.opacity {
                     self.state.layer_tools.opacity_popup = Some(id);

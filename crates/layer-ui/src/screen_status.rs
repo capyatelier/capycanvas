@@ -21,9 +21,9 @@ pub struct ScreenDetails {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
-    pub fn set_screen_report(&mut self, report: ScreenReport) -> bool {
+    pub fn set_screen_report(&mut self, report: ScreenReport) -> UiChange {
         if self.state.screen.report == report {
-            return false;
+            return UiChange::default();
         }
         let assessment = screen::assess(&report);
         if assessment.gamut != self.state.screen.assessment.gamut {
@@ -31,17 +31,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.state.screen.assessment = assessment;
         self.state.screen.report = report;
-        self.changed(regions::HOST, false);
-        true
+        self.changed(regions::HOST, false)
     }
 
-    pub fn set_screen_clipped(&mut self, clipped: Option<bool>) -> bool {
+    pub fn set_screen_clipped(&mut self, clipped: Option<bool>) -> UiChange {
         if self.state.screen.clipped == clipped {
-            return false;
+            return UiChange::default();
         }
         self.state.screen.clipped = clipped;
-        self.changed(regions::HOST, false);
-        true
+        self.changed(regions::HOST, false)
     }
 
     pub(crate) fn refresh_screen_view(&mut self) -> u32 {

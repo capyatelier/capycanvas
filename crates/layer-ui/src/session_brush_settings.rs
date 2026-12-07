@@ -265,7 +265,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     brush_settings::BrushMenuAction::Delete => self.delete_brush(id)?,
                     _ => {
                         if id != self.state.brush.preset || self.layer_interaction.tool != LayerCanvasTool::Paint { self.select_brush(id)?; }
-                        self.brush_settings_action(Open)?;
+                        let opened = self.brush_settings_action(Open)?;
+                        self.defer_publication(opened);
                         let next = match action {
                             brush_settings::BrushMenuAction::Duplicate => BrushSettingsAction::Duplicate,
                             brush_settings::BrushMenuAction::SaveAsNew => BrushSettingsAction::SaveAsNew,

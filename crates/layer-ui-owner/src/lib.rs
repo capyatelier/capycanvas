@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(unused_must_use))]
 pub mod app;
 pub mod capy_app;
 pub mod owner;

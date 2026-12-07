@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(unused_must_use))]
 
 mod a11y;
 mod bubbles;

@@ -64,8 +64,8 @@ fn screen_language_refresh_preserves_report_and_cached_headroom() {
 fn sdr_drawings_only_mention_the_screen_when_colors_are_clipped() {
     use layer_core::color::{RgbSpace, SampleDepth};
     let mut s = screen_session(RgbSpace::DisplayP3, SampleDepth::U8);
-    assert!(s.set_screen_report(screen_report(gnome("default"))));
-    assert!(!s.set_screen_report(screen_report(gnome("default"))));
+    assert_ne!(s.set_screen_report(screen_report(gnome("default"))).regions, 0);
+    assert_eq!(s.set_screen_report(screen_report(gnome("default"))).regions, 0);
     assert_eq!(chip(&s), None);
     s.set_screen_clipped(Some(false));
     assert_eq!(chip(&s), None);
@@ -218,4 +218,27 @@ fn clipping_explains_a_color_setting_that_limits_apps_to_srgb() {
         s.screen_details().unwrap().body.as_deref(),
         Some("Your operating system is limiting apps to sRGB colors on this screen, although the screen can show more. Turn off saturated or vivid colors in your operating system’s display settings to show them.")
     );
+}
+
+#[test]
+fn screen_changes_return_the_host_region_to_republish() {
+    use layer_core::color::{RgbSpace, SampleDepth};
+    let mut s = screen_session(RgbSpace::DisplayP3, SampleDepth::U8);
+    let reported = s.set_screen_report(screen_report(gnome("hdr")));
+    assert_ne!(reported.regions & regions::HOST, 0);
+    assert_eq!(s.set_screen_report(screen_report(gnome("hdr"))).regions, 0);
+    let clipped = s.set_screen_clipped(Some(true));
+    assert_ne!(clipped.regions & regions::HOST, 0);
+    assert_eq!(s.set_screen_clipped(Some(true)).regions, 0);
+}
+
+#[test]
+fn hdr_display_availability_returns_the_commands_and_brush_to_republish() {
+    use layer_core::color::{RgbSpace, SampleDepth};
+    let mut s = screen_session(RgbSpace::DisplayP3, SampleDepth::U8);
+    let appeared = s.sync_hdr_view(4.).change;
+    assert_eq!(appeared.regions & (regions::COMMANDS | regions::BRUSH), regions::COMMANDS | regions::BRUSH);
+    assert!(appeared.canvas_wake);
+    assert_eq!(s.sync_hdr_view(4.).change.regions, 0);
+    assert_ne!(s.sync_hdr_view(1.).change.regions & regions::COMMANDS, 0);
 }

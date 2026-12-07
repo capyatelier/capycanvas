@@ -2480,6 +2480,10 @@ impl Workspace {
             None => (),
         }
     }
+    pub fn reset_document_close(self: &Rc<Self>) {
+        let reset = self.gpu.borrow_mut().as_mut().map(|gpu| gpu.session.reset_document_close());
+        if let Some(reset) = reset { self.changed(Ok(reset)); }
+    }
     pub fn changed(self: &Rc<Self>, result: Result<UiChange, String>) {
         self.refresh_launch();
         if result.is_err() { self.launch.bypass(); }
@@ -2490,8 +2494,8 @@ impl Workspace {
                 if let Some(g) = self.gpu.borrow_mut().as_mut() {
                     let headroom = g.session.renderer_mut().display_headroom;
                     let view = g.session.sync_hdr_view(headroom);
-                    if view.availability_changed { change.regions |= regions::COMMANDS | regions::BRUSH; }
-                    self.screen.sync(self, g);
+                    change = change.merged(view.change);
+                    change = change.merged(self.screen.sync(self, g));
                     if let Err(e) = g.session.renderer_mut().set_hdr_view(view.rendition, view.preview_sdr) { eprintln!("HDR viewing: {e}"); }
 
                 }
@@ -2924,7 +2928,7 @@ impl Workspace {
                 let settings=gtk::Settings::for_display(&area.display());
                 let _=gpu.session.set_touch_policy(layer_ui::TouchPolicy {tap_ms:settings.gtk_long_press_time().max(1),slop:settings.gtk_dnd_drag_threshold().max(1) as f32*area.scale_factor() as f32});
                 let reduced=!settings.is_gtk_enable_animations();
-                let _=gpu.session.dispatch(UiAction::SystemMotionChanged {reduced});
+                if let Ok(motion)=gpu.session.dispatch(UiAction::SystemMotionChanged {reduced}) {gpu.session.defer_publication(motion);}
                 *self.gpu.borrow_mut() = Some(gpu);
                 crate::files::paper::load_library(self);
                 self.fullscreen_changed(self.window.is_fullscreen());

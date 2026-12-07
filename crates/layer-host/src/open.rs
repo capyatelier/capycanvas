@@ -146,7 +146,7 @@ impl OpenEnvironment {
             UiSession::from_project_localized(Renderer(Some(gpu)), project, None, self.viewport, self.platform, self.localization.clone())?;
         loop {
             check()?;
-            candidate.frame(0, 0)?;
+            candidate.frame_deferring_publication(0, 0)?;
             if candidate.can_park_document() {break;}
             candidate.renderer_mut().0.as_mut().ok_or("Canvas unavailable")?.poll_startup().map_err(|error|error.to_string())?;
             if Instant::now()>=deadline {return Err("Project canvas preparation timed out".into());}

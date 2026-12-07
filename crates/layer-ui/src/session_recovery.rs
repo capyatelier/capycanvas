@@ -213,7 +213,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         let Self {asset_writer:_,bubble_state:_,color_history:_,zen_peek:_,pressure_calibration:_,pressure_meter_changed:_,engine,state,files:_,screen_headroom:_,histogram_captions:_,histogram:_,effect_analyses:_,
             tonal_histogram:_,auto_levels:_,targeted_curve:_,localization_generation:_,renderer_generation:_,preferences_revision:_,
             panel_measurements:_,panel_copy:_,customization_copy:_,command_search:_,last_toolbar_context:_,frame_commands_pending:_,published_idle:_,brush_stamps:_,canvas_bar:_,notices:_,
-            pen:_,pen_input:_,finger:_,input_pending:_,host_requests_changed:_,pen_contact:_,discarded_contacts:_,rendering_suspended:_,window_hidden:_,frame_clock:_,storage_activity:_,drawing_switch_pending:_,launch_finished:_,launch_revealing:_,workspace_attention:_,host_attention:_,touch:_,navigation:_,navigator_drag:_,
+            pen:_,pen_input:_,finger:_,input_pending:_,host_requests_changed:_,deferred_change:_,pen_contact:_,discarded_contacts:_,rendering_suspended:_,window_hidden:_,frame_clock:_,storage_activity:_,drawing_switch_pending:_,launch_finished:_,launch_revealing:_,workspace_attention:_,host_attention:_,touch:_,navigation:_,navigator_drag:_,
             effect_gesture:_,preview_target:_,paper_preview:_,papers:_,object_motion:_,property_editor:_,layer_context_receipt:_,layer_drop_receipt:_,sdr_gesture:_,last_proof_mode:_,proof_setup_pending:_,filter_previews:_,
             eyedropper:_,region_tools:_,selection_tools:_,tonal_tools:_,painted_selections:_,vector_lines:_,vector_moves:_,vector_paths:_,vector_points:_,figure_options:_,brush_settings:_,brush_pad:_,deferred_edits:_,wet_waits:_,switch_contacts:_,selection_masks:_,
             canvas_size:_,image_size:_,frequency_separation:_,content_bounds:_,conversion:_,rulers:_,retouch:_,operation:_,objects:_,
@@ -879,6 +879,39 @@ pub(crate) mod tests {
         session.request_session_close().unwrap();assert!(session.state.document_file.close_ready);assert!(session.state.document_file.modified);assert!(session.state.requests.is_empty());
         session.reset_document_close();assert!(!session.state.document_file.close_ready);
         session.request_document_close().unwrap();assert!(session.state.requests.iter().any(|request|matches!(request.kind,HostRequestKind::Document{request:DocumentRequest::ConfirmClose{..}})));
+    }
+    #[test]
+    fn cancelling_a_termination_returns_the_document_and_commands_to_republish() {
+        let mut session=session(Platform::Gtk);layer(&mut session,LayerAction::New{group:false,clipped:false});session.frame(0,0).unwrap();
+        session.request_session_close().unwrap();
+        let reset=session.reset_document_close();
+        assert_eq!(reset.regions&(crate::regions::DOCUMENT|crate::regions::COMMANDS),crate::regions::DOCUMENT|crate::regions::COMMANDS);
+        assert_eq!(reset.revision,session.state.revision);
+    }
+    #[test]
+    fn the_close_command_returns_the_commands_it_changed_to_republish() {
+        let mut session=session(Platform::Gtk);layer(&mut session,LayerAction::New{group:false,clipped:false});session.frame(0,0).unwrap();
+        let closing=invoke(&mut session,CommandId::CloseDocument);
+        assert_ne!(closing.regions&crate::regions::COMMANDS,0);
+        assert_ne!(closing.regions&crate::regions::DOCUMENT,0);
+    }
+    #[test]
+    fn replacing_the_drawing_in_place_returns_the_commands_the_close_changed_to_republish() {
+        let mut session=session(Platform::Gtk);layer(&mut session,LayerAction::New{group:false,clipped:false});session.frame(0,0).unwrap();
+        session.set_document_replacement(true);
+        let replacing=invoke(&mut session,CommandId::NewDocument);
+        assert_ne!(replacing.regions&crate::regions::COMMANDS,0);
+    }
+    #[test]
+    fn deferred_changes_publish_with_the_next_change_exactly_once() {
+        let mut session=session(Platform::Gtk);session.frame(0,0).unwrap();
+        session.defer_publication(UiChange{regions:crate::regions::CUSTOMIZATION|crate::regions::HOST,presentation_wake:true,..Default::default()});
+        let next=session.changed(crate::regions::CAMERA,false);
+        assert_eq!(next.regions&(crate::regions::CUSTOMIZATION|crate::regions::HOST|crate::regions::CAMERA),crate::regions::CUSTOMIZATION|crate::regions::HOST|crate::regions::CAMERA);
+        assert!(next.presentation_wake);
+        let after=session.changed(crate::regions::CAMERA,false);
+        assert_eq!(after.regions&(crate::regions::CUSTOMIZATION|crate::regions::HOST),0);
+        assert!(!after.presentation_wake);
     }
     #[test]
     fn only_the_last_window_keeps_its_drawings_for_the_next_launch() {

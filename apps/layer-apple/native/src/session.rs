@@ -187,11 +187,12 @@ impl Attempt {
         });
         self.environment.use_store(&stores, PREPARING)?;
         let mut candidate = self.environment.prepare(restore.document().clone(), || false)?;
-        candidate.restore_session(restore, self.disk.recovered || recovered_previous, observed)?;
+        let restored = candidate.restore_session(restore, self.disk.recovered || recovered_previous, observed)?;
+        candidate.defer_publication(restored);
         candidate.set_document_replacement(false);
         let deadline = std::time::Instant::now() + layer_host::open::PREPARE_DEADLINE;
         loop {
-            candidate.frame(0, 0)?;
+            candidate.frame_deferring_publication(0, 0)?;
             if candidate.can_park_document() && candidate.retained_document_tiles().try_blobs()?.is_some() { return Ok(candidate); }
             if std::time::Instant::now() >= deadline { return Err("The saved drawing could not finish preparing".into()); }
             std::thread::sleep(std::time::Duration::from_millis(2));

@@ -79,7 +79,7 @@ impl Workspace {
                     match result {
                         Ok(())=> {w.documents.exit_ready.set(true);w.window.close();}
                         Err(error)=> {
-                            if let Some(gpu)=w.gpu.borrow_mut().as_mut() {gpu.session.reset_document_close();}
+                            w.reset_document_close();
                             w.documents.closing_window.set(false);w.changed(Err(error));
                         }
                     }

@@ -6,6 +6,7 @@
 //! readbacks. Destination-aware brush stages can be added beside this
 //! fast path without changing the engine packet or duplicating pixel semantics.
 #![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+#![cfg_attr(test, allow(unused_must_use))]
 
 pub use display_geometry::OutputScale;
 

@@ -92,9 +92,11 @@ impl GpuCanvas {
             }
         }
         session.renderer_mut().finish_startup_catalog()?;
-        session.dispatch(layer_ui::UiAction::RestoreSettings { settings: Box::new(settings) })?;
+        let restored = session.dispatch(layer_ui::UiAction::RestoreSettings { settings: Box::new(settings) })?;
+        session.defer_publication(restored);
         let (theme, accent) = crate::workspace::system_appearance();
-        session.dispatch(layer_ui::UiAction::SystemThemeChanged { theme, accent })?;
+        let themed = session.dispatch(layer_ui::UiAction::SystemThemeChanged { theme, accent })?;
+        session.defer_publication(themed);
         let mut canvas=Self {
             session,
             cursor: CanvasCursor::default(),

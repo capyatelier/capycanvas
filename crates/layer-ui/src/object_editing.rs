@@ -286,7 +286,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.objects.changed = true;
         let changed = gesture.moved && gesture.delta != Affine64::default();
         let commit = if apply && changed { Some(self.object_motion_edit(gesture.delta)?) } else { None };
-        if gesture.moved { self.cancel_object_motion()?; }
+        if gesture.moved {
+            let cancelled = self.cancel_object_motion()?;
+            self.defer_publication(cancelled);
+        }
         if self.objects.placing() {
             if let Some(commit) = commit {
                 self.engine.preview_edit(commit).map_err(error)?;
@@ -368,9 +371,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.object_target().ok_or("Select images first")?;
         let objects: Vec<_> = self.selected_objects().iter().copied().collect();
         let frame = self.session_frame().map(|frame| frame.moved(delta));
-        self.begin_object_motion(&objects)?;
+        let begun = self.begin_object_motion(&objects)?;
+        self.defer_publication(begun);
         let edit = self.preview_object_motion(delta).and_then(|_| self.object_motion_edit(delta));
-        self.cancel_object_motion()?;
+        let cancelled = self.cancel_object_motion()?;
+        self.defer_publication(cancelled);
         let edit = edit?;
         if self.objects.placing() { self.engine.preview_edit(edit).map_err(error)?; } else { self.layer_edit(edit)?; self.remember_transform(delta); }
         let doc = self.engine.document();

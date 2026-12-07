@@ -205,7 +205,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some(TouchGesture::Tap(fingers)) = gesture
             && let Some(action) = self.state.settings.color_history_tap(fingers) {
-            change = held_actions::merge_change(change, self.dispatch(UiAction::Color { action })?);
+            change = change.merged(self.dispatch(UiAction::Color { action })?);
         }
         Ok(InputReply { handled: self.color_history.claimed, change, ..Default::default() })
     }

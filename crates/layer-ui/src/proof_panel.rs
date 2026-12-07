@@ -90,8 +90,8 @@ fn commit_control<R: layer_render::CanvasRenderer>(session: &mut crate::UiSessio
     if let Some(phase) = phase {
         return session.edit_sdr_rendition(phase, recipe);
     }
-    session.edit_sdr_rendition(crate::ContactPhase::Down, recipe)?;
-    session.edit_sdr_rendition(crate::ContactPhase::Up, recipe)
+    let down = session.edit_sdr_rendition(crate::ContactPhase::Down, recipe)?;
+    Ok(down.merged(session.edit_sdr_rendition(crate::ContactPhase::Up, recipe)?))
 }
 
 /// The reviewed GTK reveal behavior, shared by the other retained workspaces.

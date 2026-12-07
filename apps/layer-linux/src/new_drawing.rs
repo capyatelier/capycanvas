@@ -314,8 +314,9 @@ pub(crate) async fn run(w: &Rc<Workspace>) -> Result<Option<NewDrawingOrder>, St
     let untitled = w.documents.model.borrow().upcoming_id();
     let opened = w.gpu.borrow_mut().as_mut().ok_or_else(|| NewDocumentError::CanvasUnavailable.message(&w.localization()))?
         .session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: w.window.surface().as_ref().and_then(screen), untitled } });
-    w.changed(opened.clone());
-    opened?;
+    let outcome = opened.as_ref().map(|_| ()).map_err(Clone::clone);
+    w.changed(opened);
+    outcome?;
     let dialog = NewDrawing::build(w);
     *w.new_drawing.borrow_mut() = Rc::downgrade(&dialog);
     crate::page_dialog::present_intent(&dialog.dialog, &w.window,dialog.view().unwrap().dialog);

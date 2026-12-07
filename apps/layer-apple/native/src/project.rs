@@ -804,7 +804,9 @@ pub unsafe extern "C" fn capy_apple_project_saved(
                 name: unsafe { read_title(title) }?,
             };
         session.retarget_project_save(id, location.clone())?;
-        session.complete_document_request(id, Ok(true))?;
+        let completed = session.complete_document_request(id, Ok(true))?;
+        app.host.publish_change(completed);
+        let session = &mut app.host.session;
         if let Some(fingerprint) = state.fingerprint.clone() { session.record_destination_fingerprint(&location, fingerprint)?; }
         Ok(())
     })
@@ -897,23 +899,20 @@ pub unsafe extern "C" fn capy_apple_document_close(
     let app=&mut *lease_app;
     app.perform(|app| {
         let session = &mut app.host.session;
-        match decision {
-            0 => {
-                session.request_document_close()?;
-            }
-            1..=3 => {
-                session.respond_document_close(
-                    id,
-                    match decision {
-                        1 => CloseDecision::Save,
-                        2 => CloseDecision::Discard,
-                        _ => CloseDecision::Cancel,
-                    },
-                )?;
-            }
+        let change = match decision {
+            0 => session.request_document_close()?,
+            1..=3 => session.respond_document_close(
+                id,
+                match decision {
+                    1 => CloseDecision::Save,
+                    2 => CloseDecision::Discard,
+                    _ => CloseDecision::Cancel,
+                },
+            )?,
             4 => session.reset_document_close(),
             _ => return Err("Unknown close decision".into()),
-        }
+        };
+        app.host.publish_change(change);
         Ok(())
     })
     .map_or(-1, |_| 0)

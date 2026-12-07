@@ -4,6 +4,7 @@
 //! dispatch typed actions, refresh changed regions, and feed pen records through
 //! the separate input path. No toolkit, executor, callbacks, or pixel copies.
 
+#![cfg_attr(test, allow(unused_must_use))]
 mod numeric_labels;
 pub use numeric_labels::NumericLabels;
 pub mod snapshot;
@@ -2190,6 +2191,7 @@ pub enum ContactPhase {
 }
 
 /// Hosts refresh affected state fields and schedule canvas work or retained presentation.
+#[must_use]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UiChange {
     pub revision: u64,
@@ -2200,6 +2202,15 @@ pub struct UiChange {
 }
 impl UiChange {
     pub fn needs_present(&self) -> bool { self.canvas_wake || self.presentation_wake }
+    pub fn merged(self, later: UiChange) -> UiChange {
+        UiChange {
+            revision: self.revision.max(later.revision),
+            regions: self.regions | later.regions,
+            canvas_wake: self.canvas_wake || later.canvas_wake,
+            presentation_wake: self.presentation_wake || later.presentation_wake,
+            cancel_finger: later.cancel_finger.or(self.cancel_finger),
+        }
+    }
 }
 impl Serialize for UiChange {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

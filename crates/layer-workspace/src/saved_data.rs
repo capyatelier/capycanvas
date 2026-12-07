@@ -76,7 +76,8 @@ fn advance(controller: &mut WorkspaceController<StoreWorker>, host: &mut NativeH
            wake: &mpsc::Receiver<()>, closed: bool) -> std::result::Result<(), String> {
     let start = Instant::now();
     loop {
-        controller.tick(&mut host.session, crate::sqlite::SystemClock.now_ms());
+        let change = controller.tick(&mut host.session, crate::sqlite::SystemClock.now_ms());
+        host.publish_change(change);
         if if closed { controller.view.closed } else { controller.view.ready } { return Ok(()); }
         let remaining = Duration::from_secs(20).checked_sub(start.elapsed()).ok_or("Workspace startup did not finish")?;
         if controller.task.as_ref().is_some_and(|task| task.signal.ready.load(Ordering::Acquire))
@@ -155,7 +156,8 @@ pub fn check_saved_data(roots: &StorageRoots) -> SavedDataReport {
     let workspace = (|| -> std::result::Result<usize, String> {
         let mut host = NativeHost::new(Platform::Gtk)?;
         if let Ok(Some(settings)) = settings {
-            host.session.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) })?;
+            let restored = host.session.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) })?;
+            host.publish_change(restored);
         }
         let (sender, wake) = mpsc::channel();
         let mut controller = WorkspaceController::new_localized(StoreWorker::shared(&roots.workspaces())
@@ -171,7 +173,8 @@ pub fn check_saved_data(roots: &StorageRoots) -> SavedDataReport {
             else { "stored" }.into();
         adopted?;
         let items = controller.manager.items().len();
-        controller.input(&mut host.session, WorkspaceInput::Close, crate::sqlite::SystemClock.now_ms()).map_err(|error| error.to_string())?;
+        let closed = controller.input(&mut host.session, WorkspaceInput::Close, crate::sqlite::SystemClock.now_ms()).map_err(|error| error.to_string())?;
+        host.publish_change(closed);
         advance(&mut controller, &mut host, &wake, true)?;
         Ok(items)
     })();

@@ -6,7 +6,7 @@ use gtk::{gdk, glib};
 use layer_color::screen::edid::{self, Edid};
 use layer_color::screen::ScreenReport;
 use layer_core::color::RgbSpace;
-use layer_ui::{Chip, MessageId, ScreenDetails, UiAction};
+use layer_ui::{Chip, MessageId, ScreenDetails, UiAction, UiChange};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -125,7 +125,7 @@ impl ScreenView {
         self.button.is_visible().then(|| self.label.label().to_string())
     }
 
-    pub(crate) fn sync(self: &Rc<Self>, w: &Rc<Workspace>, g: &mut GpuCanvas) {
+    pub(crate) fn sync(self: &Rc<Self>, w: &Rc<Workspace>, g: &mut GpuCanvas) -> UiChange {
         let (name, monitor) = self.monitor(w);
         let backend = g.session.engine().backend();
         let hdr_capable = monitor.as_ref().map(|m| m.pq_signal);
@@ -134,7 +134,7 @@ impl ScreenView {
         let report = self.forced.borrow().clone().unwrap_or(report);
         let hdr_surface = backend.display_encoding.is_some();
         let view = if hdr_surface { RgbSpace::Srgb } else { backend.view_color.space() };
-        g.session.set_screen_report(report);
+        let reported = g.session.set_screen_report(report);
         let screen = &g.session.state().screen;
         let check = layer_render_wgpu::ScreenCheck::for_view(&screen.assessment, view, hdr_surface, screen.show_clipped);
         let headroom = screen.assessment.headroom();
@@ -142,7 +142,7 @@ impl ScreenView {
             eprintln!("Screen check: {e}");
         }
         let clipped = g.session.engine().backend().screen_clipped;
-        g.session.set_screen_clipped(clipped);
+        let clipped_change = g.session.set_screen_clipped(clipped);
         self.show_chip(g.session.screen_chip());
         if self.popover.is_visible() {
             match g.session.screen_details().filter(|_| self.button.is_visible()) {
@@ -150,6 +150,7 @@ impl ScreenView {
                 None => self.popover.popdown(),
             }
         }
+        reported.merged(clipped_change)
     }
 
     fn show_chip(&self, chip: Option<Chip>) {

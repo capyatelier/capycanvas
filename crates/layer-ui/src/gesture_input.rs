@@ -1,5 +1,4 @@
 use super::*;
-use super::held_actions::merge_change;
 use crate::interaction::{Restore, TouchGesture};
 
 impl<R: CanvasRenderer> UiSession<R> {
@@ -96,7 +95,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let revision = self.state.camera.revision + 1;
             self.state.camera = Camera { revision, ..camera };
             self.sync_camera();
-            reply.change = merge_change(reply.change, self.changed(regions::CAMERA, true));
+            reply.change = reply.change.merged(self.changed(regions::CAMERA, true));
         }
         if let TouchGesture::QuickPinch { outward } = gesture {
             if outward {
@@ -108,12 +107,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.fit_upright();
                 self.navigation.quick_fit = Some((previous, self.state.camera.view()));
             }
-            reply.change = merge_change(reply.change, self.changed(regions::CAMERA, true));
+            reply.change = reply.change.merged(self.changed(regions::CAMERA, true));
             return Ok(());
         }
         if !matches!(action, UiAction::Invoke { command } if !self.command(command).enabled) {
             let change = self.dispatch(action)?;
-            reply.change = merge_change(reply.change, change);
+            reply.change = reply.change.merged(change);
         }
         Ok(())
     }
@@ -182,12 +181,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             ShortcutAction::Hold { action } => self.press_hold(trigger.into(), *action),
             ShortcutAction::Momentary { action } => {
                 let change = self.press_momentary(trigger.into(), *action)?;
-                reply.change = merge_change(reply.change, change);
+                reply.change = reply.change.merged(change);
             }
             ShortcutAction::Action { action } => {
                 if !matches!(*action, UiAction::Invoke { command } if !self.command(command).enabled) {
                     let change = self.dispatch(*action)?;
-                    reply.change = merge_change(reply.change, change);
+                    reply.change = reply.change.merged(change);
                 }
             }
         }

@@ -8,11 +8,11 @@ use layer_core::{ColorTransition, PreparedColorTransition, Document, Edit, Recor
 #[serde(rename_all = "snake_case")]
 pub enum ProofMode { #[default] Off, Sdr, Print }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct HdrView {
     pub rendition: Option<layer_core::color::hdr::SdrRendition>,
     pub preview_sdr: bool,
-    pub availability_changed: bool,
+    pub change: crate::UiChange,
 }
 
 impl ProofMode {
@@ -132,16 +132,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.document().output().sdr
     }
     pub fn sync_hdr_view(&mut self, display_headroom: f32) -> HdrView {
-        let availability_changed = self.set_hdr_display_available(display_headroom > 1.);
+        let change = self.set_hdr_display_available(display_headroom > 1.);
         let rendition = self.engine.document().composition().color.depth.is_float().then(|| self.effective_sdr_rendition());
-        HdrView { rendition, preview_sdr: self.state.preview_sdr, availability_changed }
+        HdrView { rendition, preview_sdr: self.state.preview_sdr, change }
     }
-    pub fn set_hdr_display_available(&mut self, available: bool) -> bool {
-        if self.state.hdr_display_available == available { return false; }
+    pub fn set_hdr_display_available(&mut self, available: bool) -> crate::UiChange {
+        if self.state.hdr_display_available == available { return crate::UiChange::default(); }
         self.state.hdr_display_available = available;
         self.refresh_commands();
-        self.changed(regions::COMMANDS, true);
-        true
+        self.changed(regions::COMMANDS | regions::BRUSH, true)
     }
 
     pub fn set_sdr_rendition(&mut self, recipe: layer_core::color::hdr::SdrRendition) -> Result<UiChange,crate::ColorFeatureError> {

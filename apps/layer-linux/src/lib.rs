@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(unused_must_use))]
 mod alert;
 mod page_dialog;
 mod menu_presentation;

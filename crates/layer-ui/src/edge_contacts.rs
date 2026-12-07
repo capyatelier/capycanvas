@@ -56,7 +56,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 contact: EdgeContact::Free, position: point, viewport, time_ns })?;
             if !active && edge.handled && phase == ContactPhase::Move {
                 let cancelled = self.input(pointer(ContactPhase::Cancel))?;
-                edge.change = merge_change(edge.change, cancelled.change);
+                edge.change = edge.change.merged(cancelled.change);
                 edge.cancel_paint = true;
             }
             if active || edge.handled || edge.edge_hold { return Ok(edge); }

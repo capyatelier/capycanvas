@@ -886,19 +886,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if self.content_bounds.busy() {
             self.pending_tool_drawer = open.map(|old| (old, anchor, variant));
         }
-        Ok(merge_change(
-            change,
-            self.changed(
-                regions::COMMANDS
-                    | regions::BRUSH
-                    | if open.is_some() {
-                        regions::CUSTOMIZATION
-                    } else {
-                        0
-                    },
-                false,
-            ),
-        ))
+        Ok(change.merged(self.changed(
+            regions::COMMANDS
+                | regions::BRUSH
+                | if open.is_some() {
+                    regions::CUSTOMIZATION
+                } else {
+                    0
+                },
+            false,
+        )))
     }
     pub(crate) fn activate_tool_group(
         &mut self,

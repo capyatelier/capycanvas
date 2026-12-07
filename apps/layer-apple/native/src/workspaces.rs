@@ -20,7 +20,8 @@ impl CapyApple {
             let scene = request["scene"].as_str().unwrap_or("default");
             let store =
                 StoreWorker::shared(std::path::Path::new(directory)).map_err(|e| e.to_string())?;
-            self.host.session.set_workspace_read_only(true);
+            let read_only = self.host.session.set_workspace_read_only(true);
+            self.host.publish_change(read_only);
             let platform = self.host.session.state().platform;
             let wake = self.workspace_wake.as_ref().ok_or("Workspace wake is not registered")?.signal();
             let controller = WorkspaceController::new_localized(store, platform, time, self.host.session.localization().clone(), wake)

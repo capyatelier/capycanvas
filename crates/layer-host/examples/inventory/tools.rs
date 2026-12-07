@@ -35,7 +35,8 @@ pub(super) fn inventory(platform: Platform) -> Vec<Value> {
         for action in &actions {
             host.dispatch(action.clone()).unwrap();
         }
-        host.session.frame(0, 0).unwrap();
+        let framed = host.session.frame(0, 0).unwrap();
+        host.publish_change(framed);
         actions.to_vec()
     } else {
         Vec::new()
@@ -55,10 +56,12 @@ pub(super) fn inventory(platform: Platform) -> Vec<Value> {
             })
             .unwrap();
         }
-        host.session
+        let adopted = host.session
             .adopt_workspace(PreparedWorkspace::new(baseline.clone()).unwrap())
             .unwrap();
-        host.session.restore_editing(editing.clone()).unwrap();
+        host.publish_change(adopted);
+        let restored = host.session.restore_editing(editing.clone()).unwrap();
+        host.publish_change(restored);
         let error = path
             .iter()
             .find_map(|step| host.dispatch(step.clone()).err());

@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(unused_must_use))]
 //! Shared transport facade for native hosts. No UI toolkit or surface ownership.
 //! Call from one engine/render owner; platform callbacks enqueue owned batches.
 #[cfg(not(target_arch="wasm32"))]
@@ -354,8 +355,10 @@ impl NativeHost {
     pub fn launch_prepared(platform: layer_ui::Platform, settings: layer_ui::Settings, localization: std::sync::Arc<layer_ui::Localizer>,
         paper: papers::PreparedPaper, screen: Option<layer_ui::ScreenInfo>) -> Result<Self, String> {
         let mut session = UiSession::blank_with_settings(Renderer::default(), [1, 1], platform, localization, settings, screen)?;
-        paper.apply(&mut session);
-        Ok(Self::from_session(Box::new(session)))
+        let papered = paper.apply(&mut session);
+        let mut host = Self::from_session(Box::new(session));
+        host.publish_change(papered);
+        Ok(host)
     }
     pub fn bootstrap_view(&self) -> layer_ui::BootstrapView {
         layer_ui::launch_bootstrap_view(self.session.localization(), self.session.state().settings.zen_icon)
@@ -364,7 +367,8 @@ impl NativeHost {
         (self.localization_generation, self.session.state().settings.zen_icon)
     }
     pub fn set_device_class(&mut self, device: layer_ui::DeviceClass) {
-        self.session.set_device_class(device);
+        let change = self.session.set_device_class(device);
+        self.publish_change(change);
         self.invalidate_snapshot();
     }
     pub fn localization_generation(&self) -> u64 {
@@ -478,7 +482,8 @@ impl NativeHost {
         }
         self.logical = logical;
         self.pixel_scale = density;
-        self.session.set_viewport(self.logical, [width, height])?;
+        let resized = self.session.set_viewport(self.logical, [width, height])?;
+        self.publish_change(resized);
         self.dirty = true;
         Ok(())
     }
@@ -590,12 +595,15 @@ impl NativeHost {
         }
         Ok((accepted, images))
     }
+    pub fn publish_change(&mut self, change: layer_ui::UiChange) {
+        self.service_changes |= change.regions;
+        self.dirty |= change.needs_present();
+    }
     /// Camera motion changes the core revision without changing the workspace
     /// models. Only acknowledge it if no unpublished structural change precedes
     /// it; otherwise the next snapshot must still include that pending change.
     pub fn apply_change(&mut self, previous: u64, change: layer_ui::UiChange) {
-        self.service_changes |= change.regions;
-        self.dirty |= change.needs_present();
+        self.publish_change(change);
         if change.regions == layer_ui::regions::CAMERA
             && let Some(key) = &mut self.last_snapshot
             && key.revision == previous

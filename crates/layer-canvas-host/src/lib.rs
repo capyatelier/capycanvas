@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(unused_must_use))]
 pub mod clock;
 pub mod display_color;
 pub mod frame_clock;

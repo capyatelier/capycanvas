@@ -289,9 +289,11 @@ impl OwnerRuntime {
         let transition = self.retire_for_switch();
         let renderer = self.spawn_worker_for_color(project.composition().color, transition)?;
         let mut session = UiSession::from_project_localized(renderer, project, None, self.physical_extent(), self.services.platform(), self.localization.clone())?;
-        session.restore_session(*restore, recovered, observed)?;
+        let restored = session.restore_session(*restore, recovered, observed)?;
+        session.defer_publication(restored);
         session.renderer_mut().finish_startup_catalog()?;
-        let _ = session.inherit_window_state(&self.session)?;
+        let inherited = session.inherit_window_state(&self.session)?;
+        session.defer_publication(inherited);
         session.renderer_mut().geometry = Some(self.geometry());
         session.renderer_mut().present_frames = true;
         self.drawing_tabs.adopt_session(&mut self.session, session, false);

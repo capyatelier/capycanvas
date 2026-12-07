@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(unused_must_use))]
 //! Workspace ownership and storage policy shared by native and browser hosts.
 //! Hosts provide asynchronous transport, lifecycle events and native controls.
 mod manager;
