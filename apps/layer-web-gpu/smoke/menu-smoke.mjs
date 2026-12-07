@@ -43,13 +43,13 @@ const escape = async () => {
   for (const type of ['keyDown', 'keyUp']) await cdp.call('Input.dispatchKeyEvent', {type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
 };
 const state = () => cdp.evaluate(`({menu: getComputedStyle(document.querySelector('canvas.ctk-menu')).display !== 'none',
-  ui: window.presents.get(document.querySelector('canvas.ctk-ui')) || 0})`);
+  presents: window.presents.get(document.querySelector('canvas.ctk-content')) || 0})`);
 const step = async (action, menu, name) => {
   const before = await state();
   await action();
   for (let waited = 0; waited < 3000; waited += 50) {
     const now = await state();
-    if (now.menu === menu && now.ui > before.ui) return;
+    if (now.menu === menu && now.presents > before.presents) return;
     await sleep(50);
   }
   assert.fail(`${name}: the File menu is ${(await state()).menu ? 'open' : 'closed'} and the UI presented nothing new`);
@@ -66,7 +66,7 @@ try {
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;
   await cdp.evaluate(`new Promise((resolve, reject) => { const start = performance.now(); (function poll() {
-    if (document.querySelector('canvas.ctk-ui') && window.presents.get(document.querySelector('canvas.ctk-ui')) > 0) resolve();
+    if (document.querySelector('canvas.ctk-content') && window.presents.get(document.querySelector('canvas.ctk-content')) > 0) resolve();
     else if (performance.now() - start > 90000) reject(Error('the UI never presented')); else setTimeout(poll, 50); })(); })`);
   await sleep(3000);
   assert.equal(await cdp.evaluate("document.getElementById('launch')"), null, 'the splash is gone once the app has started');

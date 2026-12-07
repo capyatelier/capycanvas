@@ -80,7 +80,7 @@ try {
     }
     return keys;
   })()`);
-  const launched = `!document.getElementById('launch') && !!document.querySelector('canvas.ctk-ui')`;
+  const launched = `!document.getElementById('launch') && !!document.querySelector('canvas.ctk-content')`;
   await navigate('/');
   await until(launched, 'launch');
   await installSessionStoreFixture(cdp.evaluate);

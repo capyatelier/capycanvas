@@ -49,7 +49,7 @@ const started = async step => {
   await cdp.call('Page.reload', {ignoreCache: false});
   await loaded;
   await cdp.evaluate(`new Promise((resolve, reject) => { const start = performance.now(); (function poll() {
-    if (!document.getElementById('launch') && document.querySelector('canvas.ctk-ui')) resolve();
+    if (!document.getElementById('launch') && document.querySelector('canvas.ctk-content')) resolve();
     else if (performance.now() - start > 90000) reject(Error(${JSON.stringify(step)} + ': the app never started: ' + document.getElementById('launch-notice')?.textContent));
     else setTimeout(poll, 50); })(); })`);
   return cdp.evaluate(`(async () => ({controlled: !!navigator.serviceWorker.controller, release: globalThis.capyTestRelease ?? 'released',

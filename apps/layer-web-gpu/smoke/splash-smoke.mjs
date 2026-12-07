@@ -78,8 +78,8 @@ const seed = ({preference, hint}) => `localStorage.clear();
   GPUCanvasContext.prototype.getCurrentTexture = function () { window.presents.set(this.canvas, (window.presents.get(this.canvas) || 0) + 1); return current.call(this); };
   window.frames = [];
   (function sample() {
-    const ui = document.querySelector('canvas.ctk-ui');
-    if (document.readyState !== 'loading') window.frames.push({splash: document.getElementById('launch') !== null, app: ui !== null && (window.presents.get(ui) || 0) > 0});
+    const content = document.querySelector('canvas.ctk-content');
+    if (document.readyState !== 'loading') window.frames.push({splash: document.getElementById('launch') !== null, app: content !== null && (window.presents.get(content) || 0) > 0});
     requestAnimationFrame(sample);
   })();
   document.addEventListener('DOMContentLoaded', () => {
@@ -111,7 +111,7 @@ try {
     const before = await pixels(await shot(), splash.box);
     assert.deepEqual(before.background, expected.background, `${scenario.name}: splash pixel`);
     await cdp.call('Fetch.continueRequest', {requestId: held});
-    await waitFor('document.querySelector("canvas.ctk-ui") && window.presents.get(document.querySelector("canvas.ctk-ui")) > 0', 'the UI never presented');
+    await waitFor('document.querySelector("canvas.ctk-content") && window.presents.get(document.querySelector("canvas.ctk-content")) > 0', 'the UI never presented');
     await waitFor('document.getElementById("launch") === null', `${scenario.name}: the splash never handed over to the app`);
     await waitFor('window.frames.filter(frame => !frame.splash).length >= 3', `${scenario.name}: no frame followed the hand-over`);
     const frames = await cdp.evaluate('window.frames');

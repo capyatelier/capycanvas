@@ -36,7 +36,7 @@ extern "C" {
     fn predicted_events(this: &PreciseEvent) -> js_sys::Array;
 }
 
-const LAYERS: [&str; 4] = ["content", "ui", "menu", "tooltip"];
+const LAYERS: [&str; 3] = ["content", "menu", "tooltip"];
 
 struct ResizeWatch {
     observer: web_sys::ResizeObserver,
@@ -124,7 +124,7 @@ impl WebEmbedded {
 
 struct WebShell {
     root: web_sys::HtmlElement,
-    layers: [web_sys::HtmlCanvasElement; 4],
+    layers: [web_sys::HtmlCanvasElement; 3],
     input: InWindowShell,
     scale: f64,
     physical: [u32; 2],
@@ -244,7 +244,7 @@ fn layer(document: &web_sys::Document, root: &web_sys::HtmlElement, name: &str) 
     for (property, value) in [("position", "absolute"), ("left", "0"), ("top", "0"), ("pointer-events", "none")] {
         let _ = style.set_property(property, value);
     }
-    let _ = style.set_property("display", if matches!(name, "content" | "ui") { "block" } else { "none" });
+    let _ = style.set_property("display", if name == "content" { "block" } else { "none" });
     let _ = root.append_child(&canvas);
     canvas
 }
@@ -399,13 +399,12 @@ impl WebShell {
         }
         self.physical = physical;
         self.scale = scale;
-        for canvas in &self.layers[..2] {
-            canvas.set_width(physical[0]);
-            canvas.set_height(physical[1]);
-            let style = canvas.style();
-            let _ = style.set_property("width", &format!("{}px", f64::from(physical[0]) / scale));
-            let _ = style.set_property("height", &format!("{}px", f64::from(physical[1]) / scale));
-        }
+        let canvas = &self.layers[0];
+        canvas.set_width(physical[0]);
+        canvas.set_height(physical[1]);
+        let style = canvas.style();
+        let _ = style.set_property("width", &format!("{}px", f64::from(physical[0]) / scale));
+        let _ = style.set_property("height", &format!("{}px", f64::from(physical[1]) / scale));
         self.publish_layout();
     }
 
@@ -801,7 +800,7 @@ impl WebShell {
 }
 
 fn popup_layer(slot: PopupSlot) -> usize {
-    match slot { PopupSlot::Menu => 2, PopupSlot::Tooltip => 3 }
+    match slot { PopupSlot::Menu => 1, PopupSlot::Tooltip => 2 }
 }
 
 struct WebPopupLayers;
@@ -880,8 +879,12 @@ impl WebCompositor {
 }
 
 impl CompositorPlatform for WebCompositor {
-    fn create_main_surface(&self, instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
-        Self::surface(instance, 1)
+    fn composes_chrome(&self) -> bool {
+        true
+    }
+
+    fn create_main_surface(&self, _instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
+        Err("The canvas composes the chrome".into())
     }
 
     fn create_popup_surface(&self, instance: &wgpu::Instance, slot: PopupSlot) -> Result<wgpu::Surface<'static>, String> {

@@ -42,7 +42,7 @@ const until = async (expression, step, timeout = 90000) => {
   }
   assert.fail(`${step}: ${expression} never held`);
 };
-const launched = `!document.getElementById('launch') && !!document.querySelector('canvas.ctk-ui')`;
+const launched = `!document.getElementById('launch') && !!document.querySelector('canvas.ctk-content')`;
 const navigate = async path => {
   const loaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}${path}`});
