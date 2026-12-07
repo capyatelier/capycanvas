@@ -3955,7 +3955,11 @@ impl ModelApp for OwnerLoopState {
     fn after_messages(&mut self) {
         self.rt.flush_batch_snapshot();
         self.rt.publish_language();
-        let _ = self.rt.session.renderer_mut().ready();
+        if let Err(error) = self.rt.session.renderer_mut().ready()
+            && let Err(stop) = self.rt.stop_canvas(error)
+        {
+            ctk_runtime::platform::report_error(format_args!("capy-owner canvas stop failed: {stop}"));
+        }
         if (self.rt.session.renderer_mut().display_headroom - self.rt.snapshot.display_headroom).abs() > 1e-4 {
             let change = UiChange { revision: self.rt.session.state().revision, ..Default::default() };
             self.rt.publish_snapshot(change, SnapshotSource::Action);
@@ -4509,6 +4513,27 @@ mod tests {
         assert!(owner.canvas_stopped());
         assert_eq!(owner.host_error(), Some(stopped.clone()), "the stopped state stays visible with Restart canvas");
         assert_eq!(owner.notice(), Some(stopped), "the painter is told again");
+    }
+
+    #[test]
+    fn t5_a_canvas_worker_that_fails_while_the_owner_waits_for_it_is_stopped_and_respawned_from_the_failure_wake_alone() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let slots = owner.worker.frames_in_flight();
+        slots.store(usize::MAX / 2, Ordering::Release);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        owner.settle(64);
+        assert!(owner.runtime().waiting_for_worker, "full frame slots leave the owner waiting for its worker");
+        assert_eq!(owner.frame_demand(), Demand::Wait, "a waiting owner asks for no render");
+        let before = owner_spawns(&owner);
+        owner.worker.fail("Canvas GPU stopped (Lost): test");
+        owner.deliver();
+        let stopped = Localizer::shared(UiLanguage::English).text(layer_ui::MessageId::COMMON_CANVAS_STOPPED).to_string();
+        assert_eq!(owner.notice(), Some(stopped), "the failure wake alone tells the painter the canvas stopped");
+        assert_eq!(owner_spawns(&owner), before + 1, "the failure wake alone respawns the canvas once");
     }
 
     fn owner_spawns(owner: &super::fixture::OwnerFixture) -> usize { owner.runtime().all_stats.lock().unwrap().len() }
