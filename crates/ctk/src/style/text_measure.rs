@@ -720,12 +720,15 @@ pub fn shared_resident_fonts() -> &'static Arc<ResidentFontStore> {
 pub struct BundledFontFamily {
     pub name: &'static str,
     pub faces: &'static [&'static [u8]],
+    pub fallbacks: &'static [&'static [u8]],
 }
 
 impl BundledFontFamily {
     pub fn install_as_sans(&self, store: &ResidentFontStore) {
+        if store.shared.state.lock().unwrap().bundled_sans == Some(self.name) { return; }
         let blobs = self.faces.iter().map(|&bytes| Blob::new(Arc::new(bytes))).collect();
-        store.register_resident_fonts(vec![FontPackage { blobs, role: FontRole::BundledSans(self.name) }]);
+        let fallbacks = self.fallbacks.iter().map(|&bytes| FontPackage::fallback(vec![Blob::new(Arc::new(bytes))]));
+        store.register_resident_fonts(std::iter::once(FontPackage { blobs, role: FontRole::BundledSans(self.name) }).chain(fallbacks).collect());
     }
 }
 

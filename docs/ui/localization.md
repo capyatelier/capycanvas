@@ -208,6 +208,9 @@ names; use selectors for counts and the painting terminology used elsewhere in
 the app. Adding a locale requires registering its tag and embedded domains in
 `localization_languages.rs`, without adding it to `SHIPPED_LANGUAGES`
 until its release gates pass.
+The GPU UI draws every catalog from its bundled fonts; a language in a script
+they lack needs a face in `tools/build/ui_fonts.py`, and the `layer-ui-kit`
+font test checks each catalog character.
 
 Catalog structure and formatting checks run in the ordinary `layer-ui` test
 suite; see [testing](../development/testing.md#localization). Structural checks

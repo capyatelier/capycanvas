@@ -75,6 +75,42 @@ mod tests {
     }
 
     #[test]
+    fn every_shipped_language_shapes_from_the_bundled_fonts_in_its_own_glyph_forms() {
+        use layer_ui::localization::SHIPPED_LANGUAGES;
+        use parley::{FontFamily, FontFamilyName, GenericFamily, Language, Layout, LayoutContext, StyleProperty};
+        let store = ctk::style::text_measure::ResidentFontStore::from_packages(vec![]);
+        UI_FONT.install_as_sans(&store);
+        let (mut fonts, _, _) = store.snapshot_font_context();
+        let mut layout_cx = LayoutContext::<()>::new();
+        let mut glyphs = |text: &str, tag: &str| {
+            let mut builder = layout_cx.ranged_builder(&mut fonts, text, 1.0, true);
+            builder.push_default(StyleProperty::Locale(Language::parse(tag).ok()));
+            builder.push_default(StyleProperty::FontFamily(FontFamily::List([FontFamilyName::Generic(GenericFamily::SansSerif)][..].into())));
+            let mut layout: Layout<()> = builder.build(text);
+            layout.break_all_lines(None);
+            layout.lines().flat_map(|line| line.runs().flat_map(|run| run.clusters().flat_map(|cluster| cluster.glyphs().map(|glyph| glyph.id)).collect::<Vec<_>>()).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let catalogs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/locales");
+        for language in SHIPPED_LANGUAGES {
+            let tag = language.tag();
+            let mut chars: Vec<char> = std::fs::read_dir(catalogs.join(tag)).unwrap()
+                .flat_map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap().chars().collect::<Vec<_>>())
+                .chain(SHIPPED_LANGUAGES.iter().flat_map(|named| named.native_name().chars().chain(named.app_name().chars())))
+                .filter(|ch| !ch.is_whitespace() && !ch.is_control())
+                .collect();
+            chars.sort_unstable();
+            chars.dedup();
+            let missing: String = chars.into_iter().filter(|ch| glyphs(&ch.to_string(), tag).contains(&0)).collect();
+            assert!(missing.is_empty(), "{tag} has no bundled glyph for {missing}");
+            for named in SHIPPED_LANGUAGES {
+                assert!(!glyphs(named.native_name(), tag).contains(&0), "{tag}: {}", named.native_name());
+            }
+        }
+        let [japanese, simplified, traditional] = ["ja", "zh-Hans", "zh-Hant"].map(|tag| glyphs("骨", tag));
+        assert!(japanese != simplified && simplified != traditional && japanese != traditional);
+    }
+
+    #[test]
     fn switcher_pills_hover_like_gtk_choice_wells_and_header_tools_like_chrome_controls() {
         let theme = CapyTheme::light_default();
         let hover_alpha = |class| theme.button_style(class, SurfaceTone::Opaque, Interaction::HOVER).fill.0[3];

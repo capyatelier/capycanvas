@@ -2491,6 +2491,7 @@ dependencies = [
  "layer-color",
  "layer-core",
  "layer-ui",
+ "parley",
  "pollster",
  "proc-macro2",
  "resvg",

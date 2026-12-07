@@ -1116,6 +1116,11 @@ pub static UI_FONT: ctk::style::text_measure::BundledFontFamily = ctk::style::te
         include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Regular.ttf"),
         include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Italic.ttf"),
     ],
+    fallbacks: &[
+        include_bytes!("../fonts/noto-sans-cjk/NotoSansCJK-VF-Subset.otf"),
+        include_bytes!("../fonts/noto-sans-thai/NotoSansThai-VF.ttf"),
+        include_bytes!("../fonts/noto-sans-math/NotoSansMath-Subset.ttf"),
+    ],
 };
 
 impl CapyTheme {

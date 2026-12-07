@@ -9,6 +9,7 @@ use wasm_bindgen::prelude::*;
 static SANS: BundledFontFamily = BundledFontFamily {
     name: "Adwaita Sans",
     faces: &[include_bytes!("../../layer-ui-kit/fonts/adwaita-sans/AdwaitaSans-Regular.ttf")],
+    fallbacks: &[],
 };
 
 const BUTTON: u8 = 1;

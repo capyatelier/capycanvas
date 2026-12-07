@@ -116,6 +116,29 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
+## Noto Sans CJK, Noto Sans Thai and Noto Sans Math — SIL Open Font License 1.1
+
+The GPU UI embeds the faces the GTK app falls back to for scripts Adwaita Sans
+lacks, from Fedora 44's font packages. `tools/build/ui_fonts.py` regenerates the
+two subsets.
+
+| File | Source | Changes | SHA-256 |
+| --- | --- | --- | --- |
+| NotoSansCJK-VF-Subset.otf | Noto Sans CJK JP 2.004 variable face in `NotoSansCJK-VF.ttc` (`google-noto-sans-cjk-vf-fonts-2.004-11.fc44`, `d3d8256cdec8dbcb3552284bc6b20c734dd60c2ee9df83b5758e34807c4bac32`) | Subset to JIS X 0208, GB 2312, Big5 level 1, KS X 1001, all Hangul syllables, kana, CJK punctuation and the shipped catalogs; keeps the Japanese, Korean and Chinese language forms; drops vertical and baseline tables | `2acec736ae258e28d4c219fca2fd8100b06007d3438ef20280f7ceae1ae126e3` |
+| NotoSansThai-VF.ttf | `NotoSansThai[wght].ttf` 2.002 (`google-noto-sans-thai-vf-fonts-20251201-2.fc44`) | Unmodified | `13f52f79b04f01f2751a81052a5dee2df639fd4e13f4ac30821ab45c8dd5f7e7` |
+| NotoSansMath-Subset.ttf | `NotoSansMath-Regular.ttf` 3.000 (`google-noto-sans-math-fonts-20251201-2.fc44`, `d51afd5739c7ba6c44fcab35a88160e25dfb69a2d4ad0bd99533f8d894af1f96`) | Subset to catalog symbols no other bundled face has; drops the MATH table | `5d02f330106bfd9eee95c427127fb3dcc57ecb403ec8672a364f162784a6efb0` |
+
+```text
+Noto Sans CJK: Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved
+Font Name 'Source'.
+Noto Sans Thai: Copyright 2022 The Noto Project Authors
+(https://github.com/notofonts/thai)
+Noto Sans Math: Copyright 2022 Google LLC. All Rights Reserved.
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1,
+reproduced in full in the Adwaita Sans section above.
+```
+
 ## README store badges
 
 The badges in `docs/assets/badges/` are excluded from our MIT/Apache and branding
