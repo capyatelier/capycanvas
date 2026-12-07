@@ -394,7 +394,5 @@ tools/performance/workspace-motion.sh gtk --color-panel
   (captures every format, shape, editing, error, sheet, narrow, German and SDR
   state, keeps the page one size across formats and shapes, and checks the
   Current/New seam; run it also with `LAYER_MOTION_SCALE=1.25`). Each runs in both themes.
-- Web pen timing uses `tools/performance/web-pen.mjs --os-input --picker`
-  (`LAYER_PICKER_SAMPLE_SIZE=101` for the largest sample); see
-  [measuring](../performance/measuring.md). Large-area averaging still costs
-  throughput on tablets, so the Web port keeps display-paced updates.
+- Large-area averaging still costs throughput on tablets, so the Web port keeps
+  display-paced updates.

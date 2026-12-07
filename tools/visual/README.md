@@ -6,7 +6,7 @@ theme, document and workspace.
 | Tool | Purpose |
 | --- | --- |
 | `compare.py` | Full-image comparison of two PNGs. |
-| `phone_audit.py` | Paired GTK/Web phone allocations, or native captures against a reference manifest, with a reference, candidate, difference sheet. |
+| `phone_audit.py` | Native phone captures against a reference manifest, with a reference, candidate and difference sheet per state. |
 | `check_color_wheel.py` | Checks sampled color-wheel pixels against the shared Rust picker. |
 | `check_icon_paints.py`, `check_control_colors.py` | Flat-fill checks for icon and control-color fixtures. |
 | `tool_action_fixture.py` | Builds the tool-action fixture from an inventory. |
@@ -43,7 +43,7 @@ changes are expected only for the pressed control, tooltips and live data.
 
 ```sh
 artifacts/ui/parity/python-env/bin/python tools/visual/compare.py \
-  artifacts/ui/parity/web-light-1376x1032@2x.png \
+  artifacts/ui/parity/reference-light.png \
   artifacts/ui/parity/native-ipad-light.png --output artifacts/ui/parity/comparison
 ```
 
@@ -67,32 +67,19 @@ are refused. Undeclared untagged captures retain the reported sRGB assumption;
 older captures must be regenerated to record their encoding. PNG pixels and
 profiles are never changed by the capture metadata writer.
 
-Phone captures use a PNG and a same-stem allocation JSON from the existing GTK
-capture tests or Web's `--phone-audit` journey.
-GTK exports page allocations only for dialogs owned by its page presenter.
-Compact alerts keep their window capture without claiming a missing page.
-Compare one matched state with:
+Phone captures are a PNG and a same-stem JSON that names the capture's family,
+state, case, theme, text size and fixture. Compare candidates with a reference
+manifest:
 
 ```sh
-python3 tools/visual/phone_audit.py gtk/state.allocations.json web/state.allocations.json --output artifacts/phone-audit/state
+python3 tools/visual/phone_audit.py --reference manifest.json --candidate artifacts/phone-audit/candidate --output artifacts/phone-audit/report
 ```
 
-`--reference manifest.json --candidate <dir>` pairs capture JSON from any host by family, state, case, theme, text size and fixture, writes a comparison sheet per complete key and an `index.md`, and lists captures without a reference as missing. Web phone-audit `index.json` supplies this reference manifest; DPR 2/3 cases use names such as `402x874-light@3`.
+The tool pairs capture JSON from any host by family, state, case, theme, text size and fixture, writes a comparison sheet per complete key and an `index.md`, and lists captures without a reference as missing. Web phone-audit `index.json` supplies this reference manifest; DPR 2/3 cases use names such as `402x874-light@3`.
 
-The allocation report requires matching state, viewport, DPR, theme, text scale
-and preset. It lists missing elements and every rectangle differing by more than
-one pixel, using actual widget allocations or DOM bounds. A gated host, empty
-inventory or unavailable state cannot pass. Pixel comparison remains exact and
-color-managed; `sheet.png` contains GTK, Web and the raw difference at their
-original size. Review raster differences separately from allocation differences.
-Native window-control reservations and the GTK window-move band are reported
-separately from shared geometry. Pixels are never excluded. Use GTK's
-`LAYER_PHONE_DECORATION_LAYOUT=:` for a reference without native buttons.
-
-Pass two capture directories to compare a matrix. The tool pairs state,
-viewport, theme, DPR, text scale and preset, rejects duplicate keys, and reports
-unpaired states. Web's `index.json` unreachable states and GTK's `index.json`
-failed cases prevent a matrix pass even when the available images match.
+Pixel comparison remains exact and color-managed; each `sheet.png` shows the
+reference, the candidate and the raw difference at their original size. Pixels
+are never excluded.
 
 - **UI acceptance is perceptual.** Review matched pairs at normal viewing size.
   Fix visible workspace/canvas mismatches; record intentional native styling in

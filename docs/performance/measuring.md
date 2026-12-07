@@ -434,29 +434,7 @@ Runners for any host read these chain fields:
   need it are skipped and the chain carries on with the next document. A
   region tap the app answers with a notice is `refused` with its text.
 
-**Web on a tablet.** In your own tablet Chrome tab ([devices](../development/devices.md)),
-`tools/performance/web-pen.mjs` draws timed strokes over DevTools
-(`LAYER_DEVICE_CDP`, `LAYER_WEB_URL`) and reports submissions per second, frame
-CPU time and event-to-submission latency. `--os-input` replays a 200 Hz stylus
-through Android's input dispatcher instead, using a helper built from
-`tools/performance/AndroidPenMotion.java`; never pool the two kinds of run.
-`tools/performance/web-refresh.mjs` reloads the tab and records startup
-milestones. Both scripts list their options in their headers.
-The pen runner waits for the paint revision to advance and for input, active
-strokes, backing publication and deferred edits to settle before checking
-Undo/Redo. A fixed delay is not a completion check. Set both
-`LAYER_PEN_PHOTO_WIDTH` and `LAYER_PEN_PHOTO_HEIGHT` when qualifying a particular
-photo size. Browser frame callbacks alone do not establish GPU-completed
-throughput.
-
-Close the exact browser targets a benchmark created when its capture finishes;
-stopping its HTTP server leaves pages and Wasm workers resident. Preserve other
-targets and their storage. Before a Native/Web comparison, record browser,
-renderer and GPU process PSS together with available RAM and swap; browser-process
-PSS alone omits the workers' memory. Keep this background load consistent across
-the matched cases.
-
-**Workspace motion (desktop and Web).** Use
+**Workspace motion (desktop).** Use
 `tools/performance/workspace-motion.sh` with `LAYER_MOTION_MIN_HZ` at 95% of the
 tier rate.
 
@@ -542,51 +520,6 @@ true presented FPS and target qualification remain unset. In Immediate mode,
 DXGI observation bounds retain the same limits as the ordinary pen report. A local
 project or injected input does not qualify reference-tier hardware, a physical
 pen, a trackpad or the required photographic reference workload.
-
-**Object motion (Windows).** The same pen capture accepts
-`-ObjectMotionMode move`, `scale`, `rotate` or `placement`, with
-`-ObjectPreflight <json>` and `-SkipPresentMon`. First run the existing
-`exercise-image-rows.ps1 -MotionPreflight -Device pen -Theme dark` on the exact
-measured executable. It uses Canvas Size to prepare the 9504 × 6336 extent,
-beyond the New Drawing limit, and writes a current-format drawing containing
-a compressible, opaque 4096 × 3072 blue source and a smaller red source, together
-with native bounds, DPI, projected geometry, source hashes and sampled pixels.
-This generated workload is nonphotographic; it does not qualify the tier photo.
-Use its `image-before-authoring.capy` for Move/Scale/Rotate and
-`placement-base.capy` for placement. Keep the unchanged plain pen/navigation
-project for those separate workloads.
-
-The measured app has UI tracing disabled throughout. It verifies the executable,
-project, image and handle-geometry sources, native bounds/DPI and camera readout,
-then validates the actual selected image against the preflight pixels. Every
-path point must lie inside the arranged canvas, outside visible sibling-control
-bounds, and within its actual owned native window subtree. The guard records
-those bounds and checks the drawing HWND with `WindowFromPoint` and `IsChild`;
-UI Automation fragment parents need not expose the native hosting bridge.
-The existing injector executes one priming
-contact followed by three six-second contacts, with a bounded arc whose endpoint
-differs from its start. Its ordinary full-circle path, pacing and input counts
-are unchanged. Only native pen delivery is covered; no mouse/touch throughput or
-physical digitizer claim follows.
-
-Outside each timed contact, inspect changed opaque artwork, save through the
-native picker, parse the package and verify the affine/source/layer invariants.
-One Undo/Redo must restore each accepted graph and composed image exactly, then
-Undo returns to the starting state. Placement is an actual Import Image preview,
-followed by Apply and the same history checks. Priming is restored before the
-three measured contacts. Preserve raw captures, packages and all input/frame
-traces; reject trace overflow or missing samples. Reserve space from the actual
-preflight package size before capture instead of assuming a photographic package
-will compress like the generated fixture.
-
-The shared report counts distinct submitted present IDs for net-distinct input
-frames, preserves gaps within each contact, and excludes priming and idle
-endpoints. Report each contact and pooled p50/p95/p99 intervals, renderer rate,
-input delivery, owner queue and frame-return timing. Object transforms and
-presented pixels are not traced per frame: these are **renderer submissions
-during inferred Object motion**, not true presented FPS or tier qualification.
-Keep the Immediate-mode DXGI observation-bound and physical-input limitations
-from the navigation report. Raw visual review remains required.
 
 **Desktop GPUs.**
 
