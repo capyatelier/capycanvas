@@ -1218,20 +1218,20 @@ mod tests {
     }
 
     #[test]
-    fn a_4k_drawing_of_32_layers_and_a_photo_alternating_on_a_12_gb_tablet_resume_warm_on_every_switch() {
+    fn a_32_layer_drawing_and_a_photo_that_together_exceed_the_warm_cap_resume_warm_on_every_switch_on_a_12_gb_tablet() {
         let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { total_bytes: Some(12 << 30), available_bytes: Some(6 << 30), tablet: true, ..Default::default() });
-        let document = layer_core::Document::new(layer_core::authored::PortableId::random(), 3840, 2160, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+        let document = layer_core::Document::new(layer_core::authored::PortableId::random(), 4800, 2700, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         let gpu = WgpuRasterizer::new_native_headless_in(document.composition().color, layer_core::DeviceMemoryFacts { unified: true, ..Default::default() }, budget).unwrap();
         let mut host = host_with(layer_ui::Platform::Android, gpu, document, [2880, 1800]);
         let mut window = Window::default();
         for _ in 1..32 { invoke(&mut host, CommandId::AddLayer); }
-        host.dispatch(UiAction::SetZoom { zoom: 0.6455 }).unwrap();
+        host.dispatch(UiAction::SetZoom { zoom: 0.5165 }).unwrap();
         let drawing = window.documents.selected();
         let records = stroke(&window, &host, drawing, 1_000_000_000);
         pen(&mut host, 7, &records);
         settle_strokes(&mut host);
         presented(&mut host);
-        let source = layer_core::color::source::rgba8_source([3000, 2000], |x, y| [(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8, 255]);
+        let source = layer_core::color::source::rgba8_source([4800, 2700], |x, y| [(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8, 255]);
         let photo = layer_ui::clipboard_document(vec![("Photo".into(), std::sync::Arc::unwrap_or_clone(source))], Default::default(), host.session.localization()).unwrap();
         let next = prepared(&window, &host, photo);
         open_with(&mut window, &mut host, next);
