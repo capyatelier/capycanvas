@@ -162,7 +162,7 @@ impl IconNames {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionTokens {
     pub fast: Duration, pub standard: Duration, pub emphasized: Duration,
-    pub ease_out: Curve, pub ease_out_quad: Curve, pub fast_out_slow_in: Curve,
+    pub ease_out: Curve, pub ease_out_quad: Curve, pub fast_out_slow_in: Curve, pub css_ease_out: Curve, pub css_ease_in_out: Curve,
     pub floating_sheet: SpringParams, pub floating_sheet_scale: f32, pub bottom_sheet: SpringParams, pub menu_switch: SpringParams, pub navigation: SpringParams,
     pub enter_scale: f32, pub enter_offset: f32,
 }
@@ -171,6 +171,7 @@ impl MotionTokens {
     pub const DEFAULT: Self = Self {
         fast: Duration::from_millis(100), standard: Duration::from_millis(150), emphasized: Duration::from_millis(200),
         ease_out: Curve::EASE_OUT_CUBIC, ease_out_quad: Curve::EASE_OUT_QUAD, fast_out_slow_in: Curve::FAST_OUT_SLOW_IN,
+        css_ease_out: Curve::CSS_EASE_OUT, css_ease_in_out: Curve::CSS_EASE_IN_OUT,
         floating_sheet: SpringParams::new(0.62, 1.0, 500.0), floating_sheet_scale: 0.8, bottom_sheet: SpringParams::new(0.8, 1.0, 400.0),
         menu_switch: SpringParams::new(1.0, 1.0, 2000.0), navigation: SpringParams::new(1.0, 1.0, 1000.0),
         enter_scale: 0.96, enter_offset: 4.0,
@@ -183,7 +184,11 @@ impl MotionTokens {
         }
     }
 
-    pub const fn control_state(self) -> Transition { Transition::new(AnimProp::Opacity, self.ease_out_quad, self.fast) }
+    pub const fn control_state(self) -> Transition { Transition::new(AnimProp::Opacity, self.ease_out_quad, self.emphasized) }
+
+    pub const fn tint(self) -> Transition { Transition::new(AnimProp::Opacity, self.css_ease_out, self.emphasized) }
+
+    pub const fn tab_state(self) -> Transition { Transition::new(AnimProp::Opacity, self.css_ease_in_out, self.standard) }
 
     pub const fn toggle(self) -> Transition { Transition::new(AnimProp::Translation, self.ease_out, self.fast) }
 

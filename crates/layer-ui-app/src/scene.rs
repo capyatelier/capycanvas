@@ -448,7 +448,7 @@ pub(crate) fn update_snapshot(
     let zen_now = next.layout.workspace.zen_mode;
     let target = if zen_now { 0.0 } else { 1.0 };
     if had_snapshot && zen_now != state.last_zen_mode {
-        let fade = Transition::new(AnimProp::Opacity, CAPY_METRICS.motion.ease_out, Duration::from_nanos(ZEN_FADE_DURATION_NS));
+        let fade = Transition::new(AnimProp::Opacity, CAPY_METRICS.motion.css_ease_out, Duration::from_nanos(ZEN_FADE_DURATION_NS));
         state.zen_fade.start((), state.zen_opacity, target, fade, now_ns, reduced_motion);
         if state.zen_fade.is_empty() { state.glass.mark_settled(GlassSurfaceId::Header); }
         else { state.glass.mark_moving(GlassSurfaceId::Header); }

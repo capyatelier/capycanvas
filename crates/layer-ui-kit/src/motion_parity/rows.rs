@@ -58,12 +58,14 @@ fn page() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS
 fn page_fade() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Opacity) }
 fn swipe_back() -> super::Have { super::Have { pivot: Pivot::Edge, ..have(spring(CAPY_METRICS.motion.navigation), T::FullSlide) } }
 fn control_state() -> super::Have { let t = CAPY_METRICS.motion.control_state(); have(tween(t.curve, t.duration), T::Color) }
+fn tint() -> super::Have { let t = CAPY_METRICS.motion.tint(); have(tween(t.curve, t.duration), T::Color) }
+fn tab_state() -> super::Have { let t = CAPY_METRICS.motion.tab_state(); have(tween(t.curve, t.duration), T::Color) }
 fn toggle() -> super::Have { let t = CAPY_METRICS.motion.toggle(); have(tween(t.curve, t.duration), T::Position) }
 fn dock() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::Size) }
 fn navigation_settle(travel: T) -> super::Have { have(spring(CAPY_METRICS.motion.navigation), travel) }
 fn list_shift() -> super::Have { have(spring(CAPY_METRICS.motion.list().shift), T::Position) }
 fn carousel() -> super::Have { have(spring(ctk::settle::CAROUSEL_SPRING), T::Position) }
-fn zen_fade() -> super::Have { have(Ctk::Tween(CAPY_METRICS.motion.ease_out, source_number("layer-ui-app/src/host.rs", "ZEN_FADE_DURATION_NS") / 1e6), T::Opacity) }
+fn zen_fade() -> super::Have { have(Ctk::Tween(CAPY_METRICS.motion.css_ease_out, source_number("layer-ui-app/src/host.rs", "ZEN_FADE_DURATION_NS") / 1e6), T::Opacity) }
 fn launch_reveal() -> super::Have { have(Ctk::Tween(CAPY_METRICS.motion.ease_out, layer_ui::LAUNCH_REVEAL_MS as f32), T::Opacity) }
 fn bubble(name: &'static str) -> super::Have {
     have(Ctk::Tween(Curve::EASE_OUT_CUBIC, source_number("layer-ui-kit/src/components/bubble/motion.rs", name)), T::Opacity)
@@ -176,11 +178,11 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "app.tile_state", gtk: "style.css:184 (dock tabs, tiles, toolbar buttons: opacity and outline on libadwaita's 200 ms ease-out-quad)", trigger: "hover or select a tile or tab",
             want: BUTTON, ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
         Row { id: "app.tool_preview", gtk: "style.css:306 (background-color 200 ms ease-out)", trigger: "hover a tool preview choice", want: want(timed(200.0, CSS_EASE_OUT), T::Color),
-            ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
+            ctk: C::Ctk("layer-ui-kit controls.rs paint_brush_preview_row, MotionTokens::tint", tint) },
         Row { id: "app.zen_fade", gtk: "style.css:367 (opacity 180 ms ease-out)", trigger: "enter or leave zen mode", want: want(timed(180.0, CSS_EASE_OUT), T::Opacity),
             ctk: C::Ctk("layer-ui-app scene.rs zen fade, ZEN_FADE_DURATION_NS", zen_fade) },
         Row { id: "app.document_tab", gtk: "style.css:433 (background-color 150 ms ease-in-out)", trigger: "hover a document tab", want: want(timed(150.0, CSS_EASE_IN_OUT), T::Color),
-            ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
+            ctk: C::Ctk("layer-ui-kit CapyTabBar::Document, MotionTokens::tab_state", tab_state) },
         Row { id: "app.picker_none", gtk: "style.css:514 (picker dialog entries and buttons: transition none)", trigger: "hover in the tool picker",
             want: want(timed(0.0, LINEAR), T::Color), ctk: C::CtkOnly("ctk controls keep their 100 ms state fade; GTK has none here") },
         Row { id: "backdrop", gtk: "_header-bar.scss:43,49, _sidebars.scss:7,50, _toolbars.scss:127-302, _window.scss:27 ($backdrop_transition 200 ms ease-out)", trigger: "the window loses or gains focus",

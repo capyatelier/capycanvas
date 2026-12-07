@@ -467,7 +467,7 @@ fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
     let op_mid = mid.scene.effects.effective_opacity(mid.zen_effect);
     assert!(mid.animating && op_mid > 0.01 && op_mid < 0.99, "mid opacity={op_mid}");
     assert!(host.target_rect(TargetQuery::MainMenu).is_some());
-    let end = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS + 1_000_000);
+    let end = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS.max(control_state_ns()) + 1_000_000);
     assert!(!end.animating);
     assert_eq!(end.scene.effects.effective_opacity(end.zen_effect), 0.0);
     assert!(host.target_rect(TargetQuery::MainMenu).is_none());
@@ -4734,7 +4734,7 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
         assert!(hover_out.needs_rebuild);
         let built_hover_start = host.build_scene(viewport, 1.0, Some(dark), 10_000_000);
         assert!(built_hover_start.animating);
-        let built_hover = host.build_scene(viewport, 1.0, Some(dark), 200_000_000);
+        let built_hover = host.build_scene(viewport, 1.0, Some(dark), 10_000_000 + control_state_ns() + 1_000_000);
         assert!(!built_hover.animating);
         let hover_fill = built_hover
             .scene
@@ -8404,6 +8404,8 @@ fn find_focus_ring_around(
     })
 }
 
+fn control_state_ns() -> u64 { layer_ui_kit::CAPY_METRICS.motion.control_state().duration.as_nanos() as u64 }
+
 #[test]
 fn live_button_transition_samples_start_midpoint_end_and_emits_zero_transparent_quads_at_rest() {
     let viewport = [1280.0, 860.0];
@@ -8424,33 +8426,36 @@ fn live_button_transition_samples_start_midpoint_end_and_emits_zero_transparent_
     assert!(start.animating);
     let start_a = find_quad_at(&start.scene, zen).map_or(0.0, |(f, _)| f[3]);
 
-    let mid = host.build_scene(viewport, 1.0, Some(true), 85_000_000);
+    let state = control_state_ns();
+    let mid = host.build_scene(viewport, 1.0, Some(true), 10_000_000 + state / 2);
     assert!(mid.animating);
     let mid_a = find_quad_at(&mid.scene, zen).expect("mid hover quad").0[3];
 
-    let end = host.build_scene(viewport, 1.0, Some(true), 170_000_000);
+    let end = host.build_scene(viewport, 1.0, Some(true), 10_000_000 + state + 1_000_000);
     assert!(!end.animating);
     let end_a = find_quad_at(&end.scene, zen).expect("end hover quad").0[3];
 
     assert!(start_a < mid_a && mid_a < end_a, "expected {start_a} < {mid_a} < {end_a}");
 
-    let _ = host.pointer_hover(None, 200_000_000);
-    let fade_start = host.build_scene(viewport, 1.0, Some(true), 200_000_000);
+    let leave = 20_000_000 + state;
+    let _ = host.pointer_hover(None, leave);
+    let fade_start = host.build_scene(viewport, 1.0, Some(true), leave);
     assert!(fade_start.animating);
-    let fade_mid = host.build_scene(viewport, 1.0, Some(true), 275_000_000);
+    let fade_mid = host.build_scene(viewport, 1.0, Some(true), leave + state / 2);
     assert!(fade_mid.animating);
     let fade_mid_a = find_quad_at(&fade_mid.scene, zen).expect("fade mid quad").0[3];
     assert!(fade_mid_a > 0.0 && fade_mid_a < end_a);
 
-    let fade_end = host.build_scene(viewport, 1.0, Some(true), 360_000_000);
+    let fade_end = host.build_scene(viewport, 1.0, Some(true), leave + state + 1_000_000);
     assert!(!fade_end.animating);
     assert!(find_quad_at(&fade_end.scene, zen).is_none());
 
     let _ = session.dispatch(UiAction::SystemMotionChanged { reduced: true });
     let snap_rm = snap_from(&mut session, Some(host.snapshot().unwrap()), 2);
-    host.update_snapshot(snap_rm, 400_000_000);
-    let _ = host.pointer_hover(Some(zc), 410_000_000);
-    let instant = host.build_scene(viewport, 1.0, Some(true), 410_000_000);
+    let settled = leave + state + 40_000_000;
+    host.update_snapshot(snap_rm, settled);
+    let _ = host.pointer_hover(Some(zc), settled + 10_000_000);
+    let instant = host.build_scene(viewport, 1.0, Some(true), settled + 10_000_000);
     assert!(!instant.animating);
     let instant_a = find_quad_at(&instant.scene, zen).expect("instant reduced-motion quad").0[3];
     assert!((instant_a - end_a).abs() < 1e-4);
@@ -10956,7 +10961,7 @@ fn mounted_layer_thumbnail_selection_ring_contracts_in_and_expands_out_on_the_sq
     host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2), 2_000_000);
     let start = host.build_scene(viewport, 1., Some(true), 2_000_000);
     assert!(ring(&start, after).is_none() && ring(&start, before).is_some_and(|r| r.0 == 3.));
-    let mid = host.build_scene(viewport, 1., Some(true), 52_000_000);
+    let mid = host.build_scene(viewport, 1., Some(true), 2_000_000 + control_state_ns() / 2);
     let (growing, shrinking) = (ring(&mid, after).unwrap(), ring(&mid, before).unwrap());
     assert!(growing.0 > 1.5 && growing.0 < 3. && growing.1 > -2. && growing.1 < 1. && growing.2 < 1., "{growing:?}");
     assert!((growing.0 + shrinking.0 - 3.).abs() < 0.01 && (growing.1 + shrinking.1 - 2.).abs() < 0.01, "deselect reverses the same transition");
@@ -10966,9 +10971,9 @@ fn mounted_layer_thumbnail_selection_ring_contracts_in_and_expands_out_on_the_sq
 }
 
 #[test]
-fn mounted_control_hover_eases_on_the_fast_state_token_and_reduced_motion_is_instant() {
+fn mounted_control_hover_eases_on_the_control_state_token_and_reduced_motion_is_instant() {
     let viewport = [1600., 1000.];
-    let fast = layer_ui_kit::CAPY_METRICS.motion.fast.as_nanos() as u64;
+    let state = control_state_ns();
     for reduced in [false, true] {
         let mut session = test_session();
         let mut host = WorkspaceHost::new();
@@ -10982,10 +10987,10 @@ fn mounted_control_hover_eases_on_the_fast_state_token_and_reduced_motion_is_ins
         }).unwrap();
         let rest = fill(&host.build_scene(viewport, 1., Some(true), 1_000_000));
         host.pointer_hover(Some([blend.x + blend.width * 0.5, blend.y + blend.height * 0.5]), 2_000_000);
-        let [start, mid, end] = [2_000_000, 2_000_000 + fast / 2, 2_000_000 + fast].map(|t| host.build_scene(viewport, 1., Some(true), t));
+        let [start, mid, end] = [2_000_000, 2_000_000 + state / 2, 2_000_000 + state].map(|t| host.build_scene(viewport, 1., Some(true), t));
         let hovered = fill(&end);
         assert_ne!(hovered, rest);
-        assert!(!end.animating, "the hover settles within the fast token");
+        assert!(!end.animating, "the hover settles within the control state token");
         if reduced {
             assert!(fill(&start) == hovered && !start.animating, "reduced motion shows the hover at once");
         } else {

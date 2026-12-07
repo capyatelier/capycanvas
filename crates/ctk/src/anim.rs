@@ -28,6 +28,8 @@ impl Curve {
     pub const EASE_OUT_CUBIC: Self = Self::CubicBezier { x1: 1.0 / 3.0, y1: 1.0, x2: 2.0 / 3.0, y2: 1.0 };
     pub const EASE_OUT_QUAD: Self = Self::CubicBezier { x1: 0.25, y1: 0.46, x2: 0.45, y2: 0.94 };
     pub const FAST_OUT_SLOW_IN: Self = Self::CubicBezier { x1: 0.4, y1: 0.0, x2: 0.2, y2: 1.0 };
+    pub const CSS_EASE_OUT: Self = Self::CubicBezier { x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0 };
+    pub const CSS_EASE_IN_OUT: Self = Self::CubicBezier { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 };
 
     pub const fn critical_spring(omega: f32) -> Self {
         Self::Spring { stiffness: omega * omega, damping: 2.0 * omega, mass: 1.0 }

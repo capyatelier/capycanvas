@@ -507,6 +507,7 @@ impl BrushSwatchTexture {
 }
 
 pub struct BrushPreviewRowSpec<'a> {
+    pub key: u64,
     pub rect: Rect,
     pub icon: &'static str,
     pub label: &'a str,
@@ -533,7 +534,8 @@ pub fn paint_brush_preview_row<T, O>(
     let selected = spec.state.contains(Interaction::SELECTED);
     let disabled = spec.state.contains(Interaction::DISABLED);
     let base_fill = if selected { c.selection } else { Color::TRANSPARENT };
-    let row_fill = theme.state_tint(base_fill, spec.state, 0.08, 0.16);
+    let tint = ctx.transition_value(("tool-preview", spec.key), CapyTheme::state_amount(spec.state, 0.08, 0.16), Some(m.motion.tint()));
+    let row_fill = theme.tinted(base_fill, tint);
     if row_fill.0[3] > 0.0 || theme.high_contrast {
         ctx.declare(spec.rect)
             .radius(m.radius.control)
@@ -560,7 +562,7 @@ pub fn paint_brush_preview_row<T, O>(
         swatch.paint(ctx, theme, preview_rect, content_alpha);
     }
 
-    let row_base = theme.state_tint(if selected { c.selection_solid } else { c.panel_opaque }, spec.state, 0.08, 0.16);
+    let row_base = theme.tinted(if selected { c.selection_solid } else { c.panel_opaque }, tint);
     let caption_bg = row_base.with_alpha(TOOL_PREVIEW_METRICS.caption_opacity);
     let cap_h = caption_rect.height;
     let icon_pill = Rect::new(caption_rect.x, caption_rect.y, cap_h.min(caption_rect.width), cap_h);
@@ -1019,7 +1021,7 @@ impl ToolSetChoice<'_> {
             Some(true) => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 2, unavailable, item.changed)),
             Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state)),
             None if item.preview.is_some() => {
-                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { rect, icon, label, swatch, changed: item.changed, unavailable, state });
+                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: self.key(), rect, icon, label, swatch, changed: item.changed, unavailable, state });
                 (E::ListRow, (row.icon_rect, row.label_rect))
             }
             None => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 1, unavailable, item.changed)),
@@ -1718,6 +1720,7 @@ mod tests {
                 ctx,
                 &theme,
                 BrushPreviewRowSpec {
+                    key: 0,
                     rect: Rect::new(0.0, 0.0, 226.0, 54.0),
                     icon: "brush",
                     label: "Ink Pen",
@@ -1750,7 +1753,7 @@ mod tests {
     fn brush_preview_row_uses_native_theme_plane_or_tinted_custom_mask() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let paint = |swatch| capture([300., 100.], |ctx| paint_brush_preview_row(ctx, &theme, BrushPreviewRowSpec {
-                rect: Rect::new(0., 0., 226., 54.), icon: "brush", label: "Monoline",
+                key: 0, rect: Rect::new(0., 0., 226., 54.), icon: "brush", label: "Monoline",
                 swatch, changed: false, unavailable: false, state: Interaction::DISABLED,
             }));
             let (unloaded, pending) = paint(None);

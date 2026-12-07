@@ -1329,17 +1329,22 @@ impl CapyTheme {
         self.state_tint(Color::TRANSPARENT, state, hover, press)
     }
 
-    pub fn state_tint(&self, base: Color, state: Interaction, hover_alpha: f32, press_alpha: f32) -> Color {
+    pub fn state_amount(state: Interaction, hover_alpha: f32, press_alpha: f32) -> f32 {
         if state.contains(Interaction::DISABLED) {
-            return base;
-        }
-        if state.contains(Interaction::PRESSED) {
-            alpha_over(base, self.palette.text, press_alpha)
+            0.0
+        } else if state.contains(Interaction::PRESSED) {
+            press_alpha
         } else if state.contains(Interaction::HOVER) {
-            alpha_over(base, self.palette.text, hover_alpha)
+            hover_alpha
         } else {
-            base
+            0.0
         }
+    }
+
+    pub fn tinted(&self, base: Color, amount: f32) -> Color { alpha_over(base, self.palette.text, amount) }
+
+    pub fn state_tint(&self, base: Color, state: Interaction, hover_alpha: f32, press_alpha: f32) -> Color {
+        self.tinted(base, Self::state_amount(state, hover_alpha, press_alpha))
     }
 }
 
@@ -1902,6 +1907,7 @@ impl TabBarCatalog for CapyTheme {
                     Color::TRANSPARENT
                 };
                 s.tab_fill = self.state_tint(base, state, hov_a, pre_a);
+                s.transition = Some(m.motion.tab_state());
                 if sel {
                     s.tab_border = self.high_contrast_border();
                 }
