@@ -63,7 +63,7 @@ python3 apps/layer-apple/scripts/project.py
 ```
 
 Add the matching `<release>` with notes in words a painter knows to
-`apps/layer-linux/art.capycanvas.CapyCanvas.metainfo.xml`. The workflow shares
+`apps/layer-linux-gpu/art.capycanvas.CapyCanvas.metainfo.xml`. The workflow shares
 these notes with Google Play, which allows
 [500 Unicode characters per language](https://support.google.com/googleplay/android-developer/answer/9859348).
 Keep any compatibility warning within that limit; validation runs before platform
@@ -689,8 +689,8 @@ out of public test reports.
 ### Linux Flatpak
 
 `packaging/flatpak/build.sh` builds against `org.gnome.Platform//51` and
-`org.gnome.Sdk//51`, reusing `apps/layer-linux/package.mjs` and its patched GTK
-runtime. `packaging/flatpak/export.sh` exports `art.capycanvas.CapyCanvas` on the
+`org.gnome.Sdk//51` with `apps/layer-linux-gpu/package.mjs`, which packages the
+GPU UI client; the GTK client is not released. `packaging/flatpak/export.sh` exports `art.capycanvas.CapyCanvas` on the
 `stable` branch. Tagged CI builds sign the application commits and repository
 summary with the release key and add the reference and repository archive; the
 key's public half is `packaging/flatpak/release-key.asc`.

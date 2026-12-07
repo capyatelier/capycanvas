@@ -12,17 +12,6 @@ path = "src/main.rs"
 test = false
 bench = false
 
-[[bin]]
-name = "capy-photo-reader"
-path = "src/bin/capy-photo-reader.rs"
-test = false
-bench = false
-
-[[test]]
-name = "photo_reader"
-path = "tests/photo_reader.rs"
-harness = false
-
 [features]
 release-identity = ["layer-linux-common/release-identity"]
 

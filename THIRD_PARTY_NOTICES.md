@@ -358,10 +358,13 @@ SOFTWARE.
 ## AccessKit — MIT OR Apache-2.0 and BSD-3-Clause
 
 The GPU UI's accessibility uses `accesskit` 0.25.2, `accesskit_consumer` 0.39.2
-and, on Android, `accesskit_android` 0.9.1, downloaded as Cargo dependencies
-under MIT OR Apache-2.0. Parts derive from Chromium's accessibility abstraction
-(Copyright 2018 and 2021 The Chromium Authors) and, in `accesskit_android`, from
-the Flutter engine (Copyright 2013 The Flutter Authors). AccessKit's sources place
+and its platform adapter (`accesskit_unix` 0.24.1 with `accesskit_atspi_common`
+0.21.1 on Linux, `accesskit_windows` 0.35.2, `accesskit_macos` 0.27.2,
+`accesskit_ios` 0.2.2 or `accesskit_android` 0.9.1), downloaded as Cargo
+dependencies under MIT OR Apache-2.0. Parts derive from Chromium's accessibility
+abstraction (Copyright 2017, 2018 and 2021 The Chromium Authors) and, in
+`accesskit_ios` and `accesskit_android`, from the Flutter engine (Copyright 2013
+The Flutter Authors). AccessKit's sources place
 that code under its `LICENSE.chromium` notice. The crate archives omit the
 repository's notices, so the packagers fetch `LICENSE-MIT`, `LICENSE-APACHE` and
 `LICENSE.chromium` at the published revision

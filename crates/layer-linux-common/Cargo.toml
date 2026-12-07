@@ -5,6 +5,17 @@ rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "capy-photo-reader"
+path = "src/bin/capy-photo-reader.rs"
+test = false
+bench = false
+
+[[test]]
+name = "photo_reader"
+path = "tests/photo_reader.rs"
+harness = false
+
 [features]
 release-identity = []
 test-support = ["layer-canvas-host/test-support"]

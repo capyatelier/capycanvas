@@ -21,7 +21,7 @@ class StoreMetadataTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             paths = ['art.capycanvas.CapyCanvas.desktop', 'art.capycanvas.CapyCanvas.metainfo.xml']
-            original = {name: (app_names.ROOT / 'apps/layer-linux' / name).read_bytes() for name in paths}
+            original = {name: (app_names.ROOT / 'apps/layer-linux-gpu' / name).read_bytes() for name in paths}
             for name, contents in original.items():
                 (output / name).write_bytes(contents)
             for _ in range(2):

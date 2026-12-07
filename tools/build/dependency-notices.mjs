@@ -13,6 +13,11 @@ const sourceNotices = [
   ["accesskit_consumer", "0.39.2", "BSD-3-Clause", "// Derived from", ["src/node.rs", "src/iterators.rs"]],
   ["accesskit_android", "0.9.1", "BSD-3-Clause", "// Derived from", ["src/node.rs", "src/adapter.rs", "src/event.rs"]],
   ["accesskit_android", "0.9.1", "MIT", "// Derived from", ["src/inject.rs"]],
+  ["accesskit_atspi_common", "0.21.1", "BSD-3-Clause", "// Derived from", ["src/adapter.rs", "src/node.rs"]],
+  ["accesskit_unix", "0.24.1", "MIT", "// Derived from", ["src/executor.rs"]],
+  ["accesskit_windows", "0.35.2", "BSD-3-Clause", "// Derived from", ["src/node.rs"]],
+  ["accesskit_macos", "0.27.2", "BSD-3-Clause", "// Derived from", ["src/node.rs"]],
+  ["accesskit_ios", "0.2.2", "BSD-3-Clause", "// Derived from", ["src/adapter.rs", "src/node.rs"]],
 ];
 
 export function dependencyNotices(licenses) {

@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { preparePackageOutput } from "./package-files.mjs";
+import { preparePackageOutput } from "../../tools/build/package-files.mjs";
 import { dependencyNotices } from "../../tools/build/dependency-notices.mjs";
 import { stageGtkRuntime } from "./gtk-runtime.mjs";
 
@@ -43,9 +43,9 @@ if (!binary || !decoder || !generated) throw new Error("Cargo did not report the
 const files = [
   [binary, "bin/capycanvas"],
   [decoder, "bin/capy-photo-reader"],
-  [join(app, "art.capycanvas.CapyCanvas.desktop"), "share/applications/art.capycanvas.CapyCanvas.desktop"],
-  [join(app, "art.capycanvas.CapyCanvas.xml"), "share/mime/packages/art.capycanvas.CapyCanvas.xml"],
-  [join(app, "art.capycanvas.CapyCanvas.metainfo.xml"), "share/metainfo/art.capycanvas.CapyCanvas.metainfo.xml"],
+  [join(root, "apps/layer-linux-gpu/art.capycanvas.CapyCanvas.desktop"), "share/applications/art.capycanvas.CapyCanvas.desktop"],
+  [join(root, "apps/layer-linux-gpu/art.capycanvas.CapyCanvas.xml"), "share/mime/packages/art.capycanvas.CapyCanvas.xml"],
+  [join(root, "apps/layer-linux-gpu/art.capycanvas.CapyCanvas.metainfo.xml"), "share/metainfo/art.capycanvas.CapyCanvas.metainfo.xml"],
   [join(generated, "art.capycanvas.CapyCanvas.svg"), "share/icons/hicolor/scalable/apps/art.capycanvas.CapyCanvas.svg"],
   ...readdirSync(join(root, "assets/filters")).filter(name => /\.(json|wgsl)$/.test(name))
     .map(name => [join(root, "assets/filters", name), `share/capycanvas/filters/${name}`]),

@@ -378,23 +378,27 @@ Arch's setup command includes Node.js, `strip`, `desktop-file-validate` and
 the license tool when the distribution does not package it.
 
 ```bash
-node apps/layer-linux/package.mjs
+node apps/layer-linux-gpu/package.mjs
 dist/capycanvas-linux/bin/capycanvas
 ```
 
-The packager builds a release binary with the `release-identity` feature, which
-gives it the application ID `art.capycanvas.CapyCanvas` and the `capycanvas`
+Releases ship the GPU UI client. Its packager builds `layer-linux-gpu` and the
+`capy-photo-reader` helper with the `release-identity` feature, which
+gives them the application ID `art.capycanvas.CapyCanvas` and the `capycanvas`
 folders; every other build runs as `art.capycanvas.CapyCanvas.Devel` with
 `capycanvas-devel` folders, so it never shares a running instance or files with
-an installed package ([storage](../internals/storage.md)). It bundles the
+an installed package ([storage](../internals/storage.md)). Check a staged
+binary with `tools/performance/delivered-binary-smoke.sh dist/capycanvas-linux/bin/capycanvas`.
+`node apps/layer-linux/package.mjs` stages the GTK client the same way for the
+Arch recipe, bundling the
 [patched GTK runtime](../../tools/build/gtk-runtime/README.md) with its sources
 and rebuild script in `share/doc/capycanvas-gtk`; libadwaita and the remaining
 dependencies stay system requirements.
 
-The output holds the executable, desktop entry, AppStream metainfo, `.capy` MIME
-definition, icon, runtime filters, GTK runtime and notices. Staging replaces only
+The output holds the executables, desktop entry, AppStream metainfo, `.capy` MIME
+definition, icon, runtime filters and notices. Staging replaces only
 a directory carrying the generated `.capy-package` marker and installs nothing;
-the [publication guide](publication.md) covers distribution. The GTK and Web
+the [publication guide](publication.md) covers distribution. The Linux and Web
 packagers share `tools/build/about.toml`, need original license texts including
 vendored dependencies, and accept `LAYER_CARGO_ABOUT` for the notice generator.
 
@@ -410,11 +414,11 @@ python3 tools/validation/gtk_package_photo.py \
 
 ### Flatpak runtime and portals
 
-The [AppStream metainfo](../../apps/layer-linux/art.capycanvas.CapyCanvas.metainfo.xml)
+The [AppStream metainfo](../../apps/layer-linux-gpu/art.capycanvas.CapyCanvas.metainfo.xml)
 declares desktop and tablet support with a minimum shortest display edge of 600
 logical pixels; phone layouts are unsupported. Validate changes with
-`appstreamcli validate --no-net apps/layer-linux/art.capycanvas.CapyCanvas.metainfo.xml`
-and `appstreamcli check-syscompat --details apps/layer-linux/art.capycanvas.CapyCanvas.metainfo.xml`.
+`appstreamcli validate --no-net apps/layer-linux-gpu/art.capycanvas.CapyCanvas.metainfo.xml`
+and `appstreamcli check-syscompat --details apps/layer-linux-gpu/art.capycanvas.CapyCanvas.metainfo.xml`.
 GNOME Software can label the app Adaptive or warn about display compatibility on
 a desktop without checking the declared limits; the AppStream check is the
 reference.
@@ -451,7 +455,7 @@ the sandbox, mount private power-supply fixtures read-only over the kernel paths
 in an isolated namespace; do not add Flatpak permissions or change the real
 system's files.
 
-GTK uses the default portals for file dialogs, selected-file access and opening
+The app uses the default portals for file dialogs, selected-file access and opening
 links; the clock observes GNOME's time format through the Settings portal.
 Settings, workspace libraries, recovery files and caches use Flatpak's private
 application directories. The exported desktop entry forwards files through the

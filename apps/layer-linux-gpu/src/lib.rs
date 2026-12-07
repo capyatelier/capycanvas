@@ -149,7 +149,7 @@ mod desktop_entry_tests {
     fn desktop_entry_opens_the_released_file_types_and_every_launched_file() {
         let entry = |text: &'static str, key: &str| text.lines().find_map(|line| line.strip_prefix(key)).unwrap();
         let gpu = include_str!("../art.capycanvas.CapyCanvas.Devel.desktop");
-        assert_eq!(entry(gpu, "MimeType="), entry(include_str!("../../layer-linux/art.capycanvas.CapyCanvas.desktop"), "MimeType="));
+        assert_eq!(entry(gpu, "MimeType="), entry(include_str!("../art.capycanvas.CapyCanvas.desktop"), "MimeType="));
         assert!(entry(gpu, "Exec=").ends_with(" %F"));
     }
 }
