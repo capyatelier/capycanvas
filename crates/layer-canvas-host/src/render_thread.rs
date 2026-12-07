@@ -390,10 +390,11 @@ struct WorkerThread { join: Box<dyn ShellJoin>, exited: Arc<AtomicBool> }
 impl WorkerThread {
     fn is_finished(&self) -> bool { self.exited.load(Ordering::Acquire) }
 }
-struct PreparationSignal { waker:Arc<dyn LoopWaker>,ready:AtomicBool }
+struct PreparationSignal { waker:Arc<dyn LoopWaker>,ready:AtomicBool,notices:AtomicU64 }
 impl PreparationSignal {
-    fn new(waker: Arc<dyn LoopWaker>) -> Self { Self { waker, ready: AtomicBool::new(false) } }
+    fn new(waker: Arc<dyn LoopWaker>) -> Self { Self { waker, ready: AtomicBool::new(false), notices: AtomicU64::new(0) } }
     fn notify(&self) {
+        self.notices.fetch_add(1, Ordering::AcqRel);
         if !self.ready.swap(true,Ordering::AcqRel) { self.waker.wake(); }
     }
 }
@@ -2370,6 +2371,7 @@ struct Worker {
     runtime: Arc<dyn RuntimeClock>,
     transition: Option<CanvasTransition>,
     preparation: Option<Arc<PreparationSignal>>,
+    head_hold: layer_render_wgpu::HeadHold,
     preparation_wake:Option<layer_host::PreparationWake>,
     watch: layer_host::DeviceWatch,
     device_failure: Option<layer_host::gpu::FailureWake>,
@@ -3254,7 +3256,7 @@ impl Worker {
             transition,
             watch: gpu.watch,
             device_failure: None,
-            preparation:None,preparation_wake:None,
+            preparation:None,head_hold:Default::default(),preparation_wake:None,
             view_color,
             overlays: None,
             platform,
@@ -3444,9 +3446,13 @@ impl Worker {
             && pending_frames.front().is_some_and(|frame| frame.dabs.is_empty() || startup.brush_ready)
             && self.renderer.can_submit()
     }
+    fn preparation_notices(&self) -> u64 {
+        self.preparation.as_ref().map_or(0, |preparation| preparation.notices.load(Ordering::Acquire))
+    }
     fn head(&self, frame: &Frame, startup: &layer_render_wgpu::StartupProgress, context_capture: bool) -> Head {
         let eligible = startup.canvas_ready && (frame.dabs.is_empty() || startup.brush_ready);
-        let held = (self.initial_completion.is_some() || context_capture).then_some(Input::Gpu);
+        let held = (self.initial_completion.is_some() || context_capture).then_some(Input::Gpu)
+            .or(self.head_hold.input(self.preparation_notices()));
         Head::of(self.renderer.can_submit(), eligible, held)
     }
     fn draw_ready_frame(
@@ -3631,8 +3637,13 @@ impl Worker {
         self.renderer.set_transform_preview(frame.transform_preview.as_ref()).map_err(error)?;
         self.renderer.set_fill_reveal(frame.fill_reveal);
         self.renderer.set_canvas_transition(frame.canvas_transition);
+        self.head_hold.clear();
         match submit_frame(&mut self.renderer, frame, &mut draw_start, report) {
-            std::task::Poll::Pending => return Ok(false),
+            std::task::Poll::Pending => {
+                let blocked = self.renderer.outlook(self.stamp()).blocked;
+                self.head_hold.held(self.preparation_notices(), blocked);
+                return Ok(false);
+            }
             std::task::Poll::Ready(result) => if result.map_err(error)?.is_some() {
                 self.carried.0.append(&mut frame.pending_rasters.0);
                 wake_canvas(&self.wake, &self.presented_chrome);
