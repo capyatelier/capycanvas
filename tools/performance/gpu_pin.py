@@ -32,6 +32,7 @@ class Gpu:
     def __init__(self, bus, name, utilization, memory, index, display):
         self.bus, self.name, self.utilization, self.memory, self.index, self.display = bus, name, utilization, memory, index, display
         self.lock = LOCK_DIR / f"capy-gpu-{bus}.lock"
+        self.queue = LOCK_DIR / f"capy-gpu-{bus}.queue"
 
     def holders(self):
         try:
@@ -141,14 +142,23 @@ def preference(kind, available):
     return quiet + [gpu for gpu in available if gpu.display] if display_ok else quiet
 
 
-def try_lock(gpu, kind):
-    descriptor = os.open(gpu.lock, os.O_RDWR | os.O_CREAT, 0o666)
+def flock_now(path, mode):
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
     try:
-        fcntl.flock(descriptor, (fcntl.LOCK_EX if kind == "bench" else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(descriptor)
         return None
     return descriptor
+
+
+def try_lock(gpu, kind):
+    if kind == "test":
+        queue = flock_now(gpu.queue, fcntl.LOCK_SH)
+        if queue is None:
+            return None
+        os.close(queue)
+    return flock_now(gpu.lock, fcntl.LOCK_EX if kind == "bench" else fcntl.LOCK_SH)
 
 
 def candidates(kind, spec, available):
@@ -175,12 +185,19 @@ def pick(kind, spec):
 def claim(kind, spec, timeout):
     deadline = None if timeout is None else time.monotonic() + timeout
     available = gpus()
-    while (held := attempt(kind, spec, available)) is None:
-        if deadline is not None and time.monotonic() > deadline:
-            raise SystemExit(f"Timed out waiting for a {kind} GPU lock")
-        time.sleep(POLL_SECONDS)
-        available = gpus() if spec == "auto" else available
-    return held
+    queued = None
+    try:
+        while (held := attempt(kind, spec, available)) is None:
+            if kind == "bench" and queued is None:
+                queued = flock_now(candidates(kind, spec, available)[0].queue, fcntl.LOCK_EX)
+            if deadline is not None and time.monotonic() > deadline:
+                raise SystemExit(f"Timed out waiting for a {kind} GPU lock")
+            time.sleep(POLL_SECONDS)
+            available = gpus() if spec == "auto" else available
+        return held
+    finally:
+        if queued is not None:
+            os.close(queued)
 
 
 class GpuLock:

@@ -58,6 +58,16 @@ class Picker(unittest.TestCase):
             with patch.dict(os.environ, {"CAPY_GPU_ALLOW_DISPLAY": "1"}):
                 self.assertEqual(gpu_pin.pick("test", "auto").bus, "f1:00.0")
 
+    def test_a_waiting_bench_keeps_new_tests_off_its_gpu(self):
+        self.hold("c1:00.0", "test")
+        queued = gpu_pin.flock_now(self.gpus[1].queue, gpu_pin.fcntl.LOCK_EX)
+        self.addCleanup(os.close, queued)
+        self.assertIsNone(gpu_pin.try_lock(self.gpus[1], "test"))
+        with patch.object(gpu_pin, "gpus", lambda: self.gpus):
+            self.assertEqual(gpu_pin.pick("test", "auto").bus, "21:00.0")
+        self.hold("21:00.0", "test")
+        self.assertIsNotNone(self.held[-1])
+
     def test_shared_holders_share_a_gpu_and_block_a_bench(self):
         self.hold("c1:00.0", "test")
         self.hold("c1:00.0", "test")
