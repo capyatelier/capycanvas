@@ -1703,7 +1703,7 @@ pub fn paint_proof_dial<T, O>(
             .border(Border::new(c.border, 1.0))
             .finish();
     }
-    let arc_colors = [c.text.with_alpha(0.42), c.proof_secondary_arc.with_alpha(0.75)];
+    let arc_colors = c.proof_arcs;
     let fractions = [(spec.sdr.exposure + 2.0) * 0.25, spec.sdr.highlight_color];
     for (idx, arc) in geom.arcs.iter().enumerate() {
         ctx.ring_arc(RingArcSpec {

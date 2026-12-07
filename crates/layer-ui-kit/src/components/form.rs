@@ -1763,7 +1763,7 @@ fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Met
     if let Some(texture) = entry.image {
         let side = stage.width.min(stage.height) - m.gap;
         let image = Rect::new(stage.x + (stage.width - side) * 0.5, stage.y + (stage.height - side) * 0.5, side, side);
-        let ink = if entry.mask { c.text } else { Color::WHITE };
+        let ink = if entry.mask { c.brush_ink } else { Color::WHITE };
         ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], ink).finish();
     } else if let Some(swatch) = entry.swatch {
         let sheet = match swatch.aspect {

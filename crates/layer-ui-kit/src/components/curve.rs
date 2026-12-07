@@ -68,7 +68,7 @@ impl CurveDirections {
         let radius = rect.width.min(rect.height) * 0.5 - 5.0;
         ctx.declare(circle_rect(center[0], center[1], radius)).shape(ShapeKind::Circle).radius(radius)
             .stroke(c.text.with_alpha(0.18), 1.0, 0.0, StrokeAlign::Center).finish();
-        for (vector, color, width) in [(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.accent, 2.5)] {
+        for (vector, color, width) in [(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.calibration_curve, 2.5)] {
             let Some([x, y]) = vector else { continue };
             let tip = [center[0] + x * radius, center[1] + y * radius];
             ctx.polyline(vec![PolylineVertex::new(center, width, color.0), PolylineVertex::new(tip, width, color.0)], false);

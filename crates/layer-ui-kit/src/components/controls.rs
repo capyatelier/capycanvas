@@ -357,13 +357,14 @@ impl ColorPair {
 }
 
 #[derive(Clone, Copy)]
-pub enum ControlGlyph<'a> { Symbol(&'a str), Colors(ColorPair) }
+pub enum ControlGlyph<'a> { Symbol(&'a str), Colors(ColorPair), Divider }
 
 impl ControlGlyph<'_> {
     pub(super) fn paint_at<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, bounds: Rect, tint: Color, state: Interaction) {
         match self {
             Self::Symbol(icon) => { ctx.declare(bounds).icon_id(ctk_scene::IconId::intern(icon), tint, Some(bounds.width)).finish(); }
             Self::Colors(pair) => pair.paint_at(ctx, theme, bounds, state),
+            Self::Divider => { paint_centered_divider(ctx, theme, bounds, [theme.metrics.spacing.separator, bounds.height]); }
         }
     }
 }
@@ -499,7 +500,7 @@ impl BrushSwatchTexture {
                 let uv = if theme.palette.dark { [0., 1. - span, 1., 1.] } else { [0., 0., 1., span] };
                 (texture, uv, Color::WHITE)
             }
-            Self::Mask(texture) => (texture, [0., 0., 1., 1.], theme.palette.text),
+            Self::Mask(texture) => (texture, [0., 0., 1., 1.], theme.palette.brush_ink),
         };
         ctx.declare(rect).image(texture, uv, tint.with_alpha(alpha)).finish();
     }
@@ -1755,7 +1756,7 @@ mod tests {
                 let (expected_uv, ink) = match swatch {
                     BrushSwatchTexture::Bundled(_) if theme.palette.dark => ([0., 82. / 162., 1., 1.], Color::WHITE),
                     BrushSwatchTexture::Bundled(_) => ([0., 0., 1., 80. / 162.], Color::WHITE),
-                    BrushSwatchTexture::Mask(_) => ([0., 0., 1., 1.], theme.palette.text),
+                    BrushSwatchTexture::Mask(_) => ([0., 0., 1., 1.], theme.palette.brush_ink),
                 };
                 assert!(uv.iter().zip(expected_uv).all(|(a, b)| (a - b).abs() < 1e-6));
                 assert_eq!(tint, ink.with_alpha(0.45).0);

@@ -751,6 +751,11 @@ pub fn paint_header_tool_tile<T, O>(
     match spec.glyph {
         ControlGlyph::Symbol(icon) => { ctx.declare(spec.rect).icon_id(ctk_scene::IconId::intern(icon), tint, Some(icon_sz)).finish(); }
         ControlGlyph::Colors(pair) => { pair.paint(ctx, theme, spec.rect, icon_sz, spec.state); }
+        ControlGlyph::Divider => {
+            let x = (spec.rect.x + spec.rect.width * 0.5).floor();
+            let line = Rect::new(x, spec.rect.y + m.header_divider_inset, m.spacing.separator, (spec.rect.height - 2.0 * m.header_divider_inset).max(m.spacing.separator));
+            ctx.declare(line).fill(c.text.with_alpha(c.text.0[3] * m.header_divider_alpha)).finish();
+        }
     }
     if let Some(content) = spec.group_marker_content {
         paint_tool_group_marker(ctx, theme, content, c.text);

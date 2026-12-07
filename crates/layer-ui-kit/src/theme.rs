@@ -114,6 +114,13 @@ pub fn srgb_from_rgb_color(c: layer_core::color::RgbColor) -> [f32; 4] {
 }
 
 const BRUSH_PAD_PAPER: Color = Color::rgba(250.0 / 255.0, 249.0 / 255.0, 246.0 / 255.0, 1.0);
+const PICKUP_ACCENT: Color = Color::rgba(0.35, 0.65, 1.0, 1.0);
+const PICKUP_REMOVAL: Color = Color::rgba(0.95, 0.38, 0.36, 1.0);
+const CALIBRATION_CURVE: Color = Color::rgba(0.16, 0.52, 0.95, 1.0);
+const HEADER_ZONE: Color = Color::rgba(0.4, 0.65, 0.9, 1.0);
+const PROOF_ARCS: [Color; 2] = [Color::rgba(0.55, 0.55, 0.55, 1.0), Color::rgba(0.15, 0.55, 0.85, 1.0)];
+const BRUSH_INK: [Color; 2] = [Color::rgba(0.141, 0.122, 0.192, 1.0), Color::rgba(0.965, 0.961, 0.957, 1.0)];
+const PICKUP_SHADOW: Shadow = Shadow { color: Color::rgba(0.0, 0.0, 0.0, 0.35), offset: [0.0, 3.0], blur_radius: 8.0 };
 
 pub fn color_from_hex(hex: layer_color::HexColor, alpha: f32) -> Color {
     Color::from_rgb_u8(hex.0, alpha)
@@ -206,7 +213,12 @@ pub struct CapyPalette {
     pub layer_mask_backdrop: Color,
     pub paper_tile_fill: Color,
     pub brush_pad_fill: Color,
-    pub proof_secondary_arc: Color,
+    pub brush_ink: Color,
+    pub pickup_accent: Color,
+    pub pickup_removal: Color,
+    pub calibration_curve: Color,
+    pub header_zone: Color,
+    pub proof_arcs: [Color; 2],
     pub swipe_destructive_fill: Color,
     pub swipe_ground: Color,
     pub marker_outer_ring: Color,
@@ -301,7 +313,12 @@ impl CapyPalette {
             layer_mask_backdrop: view,
             paper_tile_fill: card,
             brush_pad_fill: BRUSH_PAD_PAPER,
-            proof_secondary_arc: relationship,
+            brush_ink: BRUSH_INK[dark as usize],
+            pickup_accent: PICKUP_ACCENT,
+            pickup_removal: PICKUP_REMOVAL,
+            calibration_curve: CALIBRATION_CURVE,
+            header_zone: HEADER_ZONE,
+            proof_arcs: PROOF_ARCS,
             swipe_destructive_fill: SWIPE_DESTRUCTIVE_FILL,
             swipe_ground: ADW_WINDOW_BG[dark as usize],
             marker_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.5),
@@ -379,7 +396,12 @@ impl CapyPalette {
             layer_mask_backdrop: c.surface_strip,
             paper_tile_fill: c.surface,
             brush_pad_fill: BRUSH_PAD_PAPER,
-            proof_secondary_arc: c.destructive,
+            brush_ink: BRUSH_INK[c.dark as usize],
+            pickup_accent: PICKUP_ACCENT,
+            pickup_removal: PICKUP_REMOVAL,
+            calibration_curve: CALIBRATION_CURVE,
+            header_zone: HEADER_ZONE,
+            proof_arcs: PROOF_ARCS,
             swipe_destructive_fill: SWIPE_DESTRUCTIVE_FILL,
             swipe_ground: c.surface_strip,
             marker_outer_ring: c.shadow.with_alpha(0.5),
@@ -437,6 +459,8 @@ impl CapyPalette {
             self.checker_light, self.checker_dark, self.swipe_destructive_fill,
             self.settings, self.sidebar, self.sidebar_border, self.card_shade, self.card_ring,
             self.card_shadow, self.card_far_shadow, self.dialog_highlight,
+            self.brush_ink, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
+            self.proof_arcs[0], self.proof_arcs[1],
         ];
         hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits))))
     }
@@ -684,6 +708,9 @@ pub struct CapyMetrics {
     pub drop_hint_border: f32,
     pub drop_hint_body_alpha: f32,
     pub drop_hint_alpha: f32,
+    pub header_zone_alpha: [f32; 2],
+    pub header_divider_inset: f32,
+    pub header_divider_alpha: f32,
     pub tab_min_width: f32,
     pub tab_icon_only_width: f32,
     pub tab_min_text_width: f32,
@@ -790,6 +817,9 @@ impl CapyMetrics {
             drop_hint_border: m.drop_hint_border,
             drop_hint_body_alpha: m.drop_hint_body_alpha,
             drop_hint_alpha: m.drop_hint_alpha,
+            header_zone_alpha: [0.8, 0.35],
+            header_divider_inset: 10.0,
+            header_divider_alpha: 0.5,
             tab_min_width: 28.0,
             tab_icon_only_width: 36.0,
             tab_min_text_width: 56.0,
@@ -1915,9 +1945,9 @@ impl ReorderCatalog for CapyTheme {
     fn reorder_style(&self, _: SurfaceTone) -> ReorderStyle {
         let (m, c) = (&self.metrics, &self.palette);
         ReorderStyle {
-            ghost_fill: c.popup_surface.with_alpha(1.0), ghost_shadow: self.shadow(true), ghost_border: 2.0, corner_fit: 1.0,
+            ghost_fill: c.popup_surface.with_alpha(1.0), ghost_shadow: PICKUP_SHADOW, ghost_border: 2.0, corner_fit: 1.0,
             shape: m.radius.corner_shape,
-            accent: c.accent, remove: c.destructive,
+            accent: c.pickup_accent, remove: c.pickup_removal,
             indicator: c.drop_hint_border, indicator_fill: c.drop_hint_body,
             indicator_border: m.drop_hint_border, indicator_radius: m.drop_hint_radius,
         }

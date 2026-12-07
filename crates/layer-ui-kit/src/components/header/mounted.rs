@@ -382,9 +382,11 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                     if view.is_some_and(|v| v.menu) { node.set_has_popup(HasPopup::Menu); }
                     node
                 }).with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !enabled);
-                let glyph = if view.and_then(|v| v.resolved_control) == Some(layer_ui::ToolbarControl::Color) {
-                    content.color_pair.map_or(ControlGlyph::Symbol(icon), ControlGlyph::Colors)
-                } else { ControlGlyph::Symbol(icon) };
+                let glyph = match view.and_then(|v| v.resolved_control) {
+                    Some(layer_ui::ToolbarControl::Color) => content.color_pair.map_or(ControlGlyph::Symbol(icon), ControlGlyph::Colors),
+                    Some(layer_ui::ToolbarControl::Divider) => ControlGlyph::Divider,
+                    _ => ControlGlyph::Symbol(icon),
+                };
                 paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
                     rect, glyph, icon_size: size.icon() as f32, state: st, drawer_source: content.drawer.filter(|_| drawer_open).map(|(_, source)| source),
                     group_marker_content: has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) }),
@@ -425,9 +427,13 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let zr = bounds_to_rect(geom.zen_button);
         if !zr.is_empty() { paint_zen(out, controls, &mut union_bounds, ch, zr, GlassState::STILL); }
     }
-    if let Some((_, preview)) = held && let Some((zone, _)) = preview.target {
-        let zone = bounds_to_rect(geom.zones[zone.index()]);
-        for y in [zone.y, zone.max_y() - 1.0] { ctk::DropIndicator { rect: Rect::new(zone.x, y, zone.width, 1.0) }.paint(out, theme); }
+    if editing {
+        let target = held.and_then(|(_, preview)| preview.target).map(|(zone, _)| zone.index());
+        for (index, zone) in geom.zones.iter().enumerate() {
+            let zone = bounds_to_rect(*zone);
+            let color = theme.palette.header_zone.with_alpha(theme.metrics.header_zone_alpha[usize::from(target != Some(index))]);
+            for y in [zone.y, zone.max_y() - 1.0] { out.declare(Rect::new(zone.x, y, zone.width, 1.0)).fill(color).finish(); }
+        }
     }
     if let Some(editor) = model.editor_layout(f.viewport[0], m) {
         let capacity = model.header.entries().count() < 128;

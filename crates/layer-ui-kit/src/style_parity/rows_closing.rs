@@ -1,4 +1,4 @@
-use ctk::{ButtonCatalog, CheckboxCatalog, Interaction, MenuCatalog, SegmentedCatalog, SurfaceCatalog, SurfaceTone, TabBarCatalog, TextInputCatalog, ToggleCatalog, TooltipCatalog};
+use ctk::{ButtonCatalog, CheckboxCatalog, Interaction, MenuCatalog, ReorderCatalog, SegmentedCatalog, SurfaceCatalog, SurfaceTone, TabBarCatalog, TextInputCatalog, ToggleCatalog, TooltipCatalog};
 use ctk::widget::TextFieldKind;
 use ctk_scene::Color;
 use layer_ui::TOOL_PREVIEW_METRICS;
@@ -9,6 +9,7 @@ use crate::theme::{CapyButton, CapyCheckbox, CapyClass, CapySegmented, CapySurfa
 const REST: Interaction = Interaction::NONE;
 const HOVER: Interaction = Interaction::HOVER;
 const FOCUS_VISIBLE: Interaction = Interaction::FOCUS_VISIBLE;
+const REST_TONE: SurfaceTone = SurfaceTone::Opaque;
 
 pub(super) fn all() -> Vec<Row> {
     let mut rows = Vec::new();
@@ -144,16 +145,16 @@ fn painted() -> Vec<Row> {
         src!("painted.glass.sheen.gain", "transparency_choice.rs sheen alpha 0.25 + 1.2 * clear", |_d| n(1.2), F, "const GLASS_SHEEN: [f32; 2] = [0.25, 1.2];", |_d| n(1.2)),
         src!("painted.glass.sheen.centre", "transparency_choice.rs RadialGradient centre 0.32, 0.26", |_d| n(0.32), F, "const GLASS_SHEEN_CENTER: [f32; 2] = [0.32, 0.26];", |_d| n(0.32)),
         src!("painted.glass.ring", "transparency_choice.rs set_source_rgba(0.5, 0.5, 0.5, 0.45)", |_d| c(Color::rgba(0.5, 0.5, 0.5, 0.45)), F, "const GLASS_RING: Color = Color::rgba(0.5, 0.5, 0.5, 0.45);", |_d| c(Color::rgba(0.5, 0.5, 0.5, 0.45))),
-        row!("painted.drag.remove.color", "workspace_header_drag.rs removal marker RGBA(0.95, 0.38, 0.36)", |_d| c(Color::rgba(0.95, 0.38, 0.36, 1.0)), |d| c(d.theme.palette.destructive)),
-        row!("painted.drag.accent.color", "workspace_header_drag.rs and workspace_drawer.rs insertion marker RGBA(0.35, 0.65, 1.0)", |_d| c(Color::rgba(0.35, 0.65, 1.0, 1.0)), |d| c(d.theme.palette.accent)),
-        row!("painted.calibration.accent", "pressure_calibration.rs adjusted curve RGB(0.16, 0.52, 0.95)", |_d| c(Color::rgba(0.16, 0.52, 0.95, 1.0)), |d| c(d.theme.palette.accent)),
+        row!("painted.drag.remove.color", "workspace_header_drag.rs removal marker RGBA(0.95, 0.38, 0.36)", |_d| c(Color::rgba(0.95, 0.38, 0.36, 1.0)), |d| c(d.theme.reorder_style(REST_TONE).remove)),
+        row!("painted.drag.accent.color", "workspace_header_drag.rs and workspace_drawer.rs insertion marker RGBA(0.35, 0.65, 1.0)", |_d| c(Color::rgba(0.35, 0.65, 1.0, 1.0)), |d| c(d.theme.reorder_style(REST_TONE).accent)),
+        src!("painted.calibration.accent", "pressure_calibration.rs adjusted curve RGB(0.16, 0.52, 0.95)", |_d| c(Color::rgba(0.16, 0.52, 0.95, 1.0)), "components/curve.rs", "(self.adjusted, c.calibration_curve, 2.5)", |d| c(d.theme.palette.calibration_curve)),
         row!("painted.proof.marker.outer.alpha", "proof_dial.rs marker outer ring RGBA(0, 0, 0, 0.65)", |_d| n(0.65), |d| n(d.theme.palette.dial_marker_ring.0[3])),
         row!("painted.proof.marker.inner.alpha", "proof_dial.rs marker inner ring set_source_rgb(1, 1, 1)", |_d| n(1.0), |d| n(d.theme.palette.marker_inner_ring.0[3])),
         src!("painted.proof.marker.outer.width", "proof_dial.rs marker outer ring set_line_width(4.)", |_d| n(4.0), C, ".stroke(theme.palette.dial_marker_ring, MARKER_OUTER_WIDTH, 0.0, StrokeAlign::Center)", |_d| n(crate::components::charts::MARKER_OUTER_WIDTH)),
         src!("painted.proof.marker.inner.width", "proof_dial.rs marker inner ring set_line_width(2.)", |_d| n(2.0), C, ".stroke(theme.palette.marker_inner_ring, MARKER_INNER_WIDTH, 0.0, StrokeAlign::Center)", |_d| n(crate::components::charts::MARKER_INNER_WIDTH)),
         absent!("painted.proof.marker.focus", "proof_dial.rs focus ring RGBA(1, 1, 1, 0.65) width 1 at radius + 3", |_d| n(0.65), "the ctk colour marker draws no focus ring"),
-        row!("painted.proof.arc.primary", "proof_dial.rs exposure arc ramp 0.04 to 1.0 grey (midpoint 0.55)", |_d| c(Color::rgba(0.55, 0.55, 0.55, 1.0)), |d| c(d.theme.palette.text.with_alpha(0.42))),
-        row!("painted.proof.arc.secondary", "proof_dial.rs highlight arc ramp 0.95 grey to (0.15, 0.55, 0.85)", |_d| c(Color::rgba(0.15, 0.55, 0.85, 1.0)), |d| c(d.theme.palette.proof_secondary_arc.with_alpha(0.75))),
+        src!("painted.proof.arc.primary", "proof_dial.rs exposure arc ramp 0.04 to 1.0 grey (midpoint 0.55)", |_d| c(Color::rgba(0.55, 0.55, 0.55, 1.0)), C, "let arc_colors = c.proof_arcs;", |d| c(d.theme.palette.proof_arcs[0])),
+        src!("painted.proof.arc.secondary", "proof_dial.rs highlight arc ramp 0.95 grey to (0.15, 0.55, 0.85)", |_d| c(Color::rgba(0.15, 0.55, 0.85, 1.0)), C, "let arc_colors = c.proof_arcs;", |d| c(d.theme.palette.proof_arcs[1])),
         src!("painted.stats.budget.alpha", "effects.rs frame budget line set_source_rgba(.., 0.3)", |_d| n(0.3), C, ".fill(ink.with_alpha(0.3)).finish();", |_d| n(0.3)),
         src!("painted.stats.budget.width", "effects.rs frame budget line set_line_width(1.)", |_d| n(1.0), C, "Rect::new(x, y, (rect.max_x() - x).min(3.), 1.)", |_d| n(1.0)),
         src!("painted.stats.curve.alpha", "effects.rs frame time curve set_source_rgba(.., 0.9)", |_d| n(0.9), C, "1.5, ink.with_alpha(0.9).0,", |_d| n(0.9)),
@@ -177,16 +178,16 @@ fn painted() -> Vec<Row> {
         src!("painted.curve.stroke.width", "curve_editor.rs curve set_line_width(1.5)", |_d| n(1.5), "components/curve.rs", "PolylineVertex::new(to_xy(p), 1.5, stroke.0)", |_d| n(1.5)),
         src!("painted.curve.stroke.color", "curve_editor.rs curve color(1.) = currentColor", |d| c(d.hex(d.pal.text)), "components/curve.rs", "let stroke = if self.disabled { c.secondary_text.with_alpha(0.5) } else { c.text };", |d| c(d.theme.palette.text)),
         src!("painted.calibration.circle.alpha", "pressure_calibration.rs reference circle alpha 0.18", |_d| n(0.18), "components/curve.rs", ".stroke(c.text.with_alpha(0.18), 1.0, 0.0, StrokeAlign::Center)", |_d| n(0.18)),
-        src!("painted.calibration.input.alpha", "pressure_calibration.rs raw vector alpha 0.55", |_d| n(0.55), "components/curve.rs", "(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.accent, 2.5)", |_d| n(0.55)),
+        src!("painted.calibration.input.alpha", "pressure_calibration.rs raw vector alpha 0.55", |_d| n(0.55), "components/curve.rs", "(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.calibration_curve, 2.5)", |_d| n(0.55)),
         absent!("painted.battery.stroke", "system_status.rs charging bolt outline set_line_width(1.75), miter join", |_d| n(1.75), "the ctk battery glyph (header.rs BatteryGlyph) fills the bolt without an outline stroke"),
-        absent!("painted.header.guide.alpha", "workspace_header.rs insertion guide set_source_rgba(.., 0.5), 1px wide", |_d| n(0.5), "the ctk header editor draws no insertion guide line"),
-        row!("painted.header.zone.color", "workspace_header.rs drop zone RGBA(0.4, 0.65, 0.9)", |_d| c(Color::rgba(0.4, 0.65, 0.9, 1.0)), |d| c(d.theme.palette.accent)),
-        row!("painted.header.zone.alpha.active", "workspace_header.rs drop zone alpha 0.8 over the target", |_d| n(0.8), |d| n(d.theme.metrics.drop_hint_alpha)),
-        row!("painted.header.zone.alpha.rest", "workspace_header.rs drop zone alpha 0.35 elsewhere", |_d| n(0.35), |d| n(d.theme.metrics.drop_hint_body_alpha)),
-        row!("painted.brush.ink", "tool_panels.rs and brush_settings.rs brush ink RGBA(0.965, 0.961, 0.957) dark, RGBA(0.141, 0.122, 0.192) light", |d| if d.dark { c(Color::rgba(0.965, 0.961, 0.957, 1.0)) } else { c(Color::rgba(0.141, 0.122, 0.192, 1.0)) }, |d| c(d.theme.palette.text)),
-        src!("painted.calibration.width.input", "pressure_calibration.rs set_line_width(1.5) for the raw curve", |_d| n(1.5), "components/curve.rs", "(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.accent, 2.5)", |_d| n(1.5)),
-        src!("painted.calibration.width.adjusted", "pressure_calibration.rs set_line_width(2.5) for the adjusted curve", |_d| n(2.5), "components/curve.rs", "(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.accent, 2.5)", |_d| n(2.5)),
-        row!("painted.palette.drag.shadow.alpha", "palette_drag.rs drag ghost shadow RGBA(0, 0, 0, 0.35)", |_d| n(0.35), |d| n(d.theme.palette.expanded_shadow.0[3])),
+        src!("painted.header.guide.alpha", "workspace_header.rs divider tool line set_source_rgba(.., 0.5), 1px wide", |_d| n(0.5), "components/header.rs", "m.header_divider_alpha", |d| n(d.theme.metrics.header_divider_alpha)),
+        src!("painted.header.zone.color", "workspace_header.rs drop zone RGBA(0.4, 0.65, 0.9)", |_d| c(Color::rgba(0.4, 0.65, 0.9, 1.0)), "components/header/mounted.rs", "theme.palette.header_zone.with_alpha(", |d| c(d.theme.palette.header_zone)),
+        row!("painted.header.zone.alpha.active", "workspace_header.rs drop zone alpha 0.8 over the target", |_d| n(0.8), |d| n(d.theme.metrics.header_zone_alpha[0])),
+        row!("painted.header.zone.alpha.rest", "workspace_header.rs drop zone alpha 0.35 elsewhere", |_d| n(0.35), |d| n(d.theme.metrics.header_zone_alpha[1])),
+        row!("painted.brush.ink", "tool_panels.rs and brush_settings.rs brush ink RGBA(0.965, 0.961, 0.957) dark, RGBA(0.141, 0.122, 0.192) light", |d| if d.dark { c(Color::rgba(0.965, 0.961, 0.957, 1.0)) } else { c(Color::rgba(0.141, 0.122, 0.192, 1.0)) }, |d| c(d.theme.palette.brush_ink)),
+        src!("painted.calibration.width.input", "pressure_calibration.rs set_line_width(1.5) for the raw curve", |_d| n(1.5), "components/curve.rs", "(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.calibration_curve, 2.5)", |_d| n(1.5)),
+        src!("painted.calibration.width.adjusted", "pressure_calibration.rs set_line_width(2.5) for the adjusted curve", |_d| n(2.5), "components/curve.rs", "(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.calibration_curve, 2.5)", |_d| n(2.5)),
+        row!("painted.palette.drag.shadow.alpha", "palette_drag.rs drag ghost shadow RGBA(0, 0, 0, 0.35)", |_d| n(0.35), |d| n(d.theme.reorder_style(REST_TONE).ghost_shadow.color.0[3])),
         row!("painted.bubble.text.color", "workspace_bubbles.rs rgb(palette.text)", |d| c(d.hex(d.pal.text)), |d| c(d.theme.palette.text)),
         row!("painted.bubble.thumb.color", "workspace_bubbles.rs rgb(palette.thumb)", |d| c(d.hex(d.pal.thumb)), |d| c(d.theme.palette.thumb)),
         row!("painted.surround.color", "workspace.rs --capy-launch-surround from palette.surround_linear", |d| c(d.hex(d.pal.bg)), |d| c(d.theme.palette.surround)),
