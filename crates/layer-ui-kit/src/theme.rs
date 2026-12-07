@@ -463,6 +463,11 @@ pub struct FormMetrics {
     pub image_choice_fill: f32,
     pub image_choice_ring: f32,
     pub image_choice_radius: f32,
+    pub large_readout: [f32; 2],
+    pub flat_menu_height: f32,
+    pub flat_menu_pad: f32,
+    pub readout_height: [f32; 2],
+    pub readout_row_gap: f32,
     pub swatch_rows: [f32; 2],
     pub image_row_top: f32,
     pub swatch_ring_opacity: f32,
@@ -540,6 +545,11 @@ impl FormMetrics {
         image_choice_fill: 0.04,
         image_choice_ring: 2.0,
         image_choice_radius: 32.0,
+        large_readout: [1.6, 500.0],
+        flat_menu_height: 28.0,
+        flat_menu_pad: 6.0,
+        readout_height: [28.0, 40.0],
+        readout_row_gap: 2.0,
         swatch_rows: [58.0, 52.0],
         image_row_top: 12.0,
         swatch_ring_opacity: 0.15,
@@ -808,6 +818,7 @@ pub enum CapyMenuButton {
     ChoiceField,
     AlertChoice,
     VerticalChoice,
+    Flat,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1460,6 +1471,16 @@ impl MenuButtonCatalog for CapyTheme {
                     s.metrics.text_gap = m.spacing.md;
                 }
             }
+            CapyMenuButton::Flat => {
+                s.fill = self.flat_tint(state);
+                s.border = Border::NONE;
+                s.text = m.typography.body;
+                s.dropdown_icon = "layer-chevron-down-symbolic";
+                s.chevron_color = s.text_color;
+                s.metrics.chevron_size = m.icon.md;
+                s.metrics.text_gap = m.spacing.sm;
+                s.metrics.pad_x = m.form.flat_menu_pad;
+            }
             CapyMenuButton::PaletteSelector => {
                 s.fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
                 s.border = Border::NONE;
@@ -1603,7 +1624,7 @@ impl CapyMenuButton {
     pub fn popup(self) -> CapyMenu {
         match self {
             Self::ChoiceField | Self::VerticalChoice => CapyMenu::ChoiceList,
-            Self::ChoiceMenu | Self::Standard | Self::AlertChoice | Self::PaletteSelector => CapyMenu::Button,
+            Self::ChoiceMenu | Self::Standard | Self::AlertChoice | Self::PaletteSelector | Self::Flat => CapyMenu::Button,
         }
     }
 }

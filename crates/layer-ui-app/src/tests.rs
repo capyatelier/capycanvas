@@ -12027,6 +12027,33 @@ fn ce4_the_current_and_new_pair_shares_a_line_with_the_hex_field_and_reverts() {
 }
 
 #[test]
+fn st_color_editor_values_are_flat_readouts_with_units_under_flat_format_menus() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorDialogAction, ColorSlot, HostRequestKind};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let mut built = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    for t in 1..30 { built = host.build_scene([1200.0, 900.0], 1.0, Some(true), t * 20_000_000); }
+    let view = snap.color_editor.clone().expect("the colour editor view");
+    let shown: Vec<String> = built.scene.text_runs_in_view().map(|(run, _)| run.text.to_string()).collect();
+    for value in view.editor.rows.iter().flat_map(|row| row.values.iter()) {
+        assert!(shown.contains(&value.text), "GTK shows the formatted readout {:?} (with its unit) until the value is edited; painted {shown:?}", value.text);
+    }
+    let form = layer_ui_kit::CapyTheme::light_default().metrics.form;
+    let at = |item, target| node_bounds(&host, dialog_node(item, target));
+    assert_eq!(at(D::ColorForm(0), T::Activate).height, form.flat_menu_height, "the format menu is GTK's flat 28 px menu button");
+    let rows = [at(D::ColorValue(0, 0), T::Field), at(D::ColorValue(1, 0), T::Field)];
+    assert_eq!(rows[1].y - rows[0].y, form.readout_height[0] + form.readout_row_gap, "value rows are 28 px readouts 2 px apart, as GTK's grid");
+}
+
+#[test]
 fn ce_1_color_editor_puts_its_wheel_pane_beside_one_line_value_rows_and_its_responses_in_the_footer() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{ColorEditorDialogAction, ColorSlot, DialogHeaderAction, HostRequestKind};

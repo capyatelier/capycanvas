@@ -13,7 +13,7 @@ use layer_ui::{
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
-    Caption, CellSpacing, ColorStage, Form, FormAction, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle,
+    Caption, CellSpacing, ColorStage, Form, FormAction, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormReadout, FormRow, FormStyle,
     FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, OptionFace, PreviewSize, TileSize,
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
@@ -1175,7 +1175,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
             selected: shape.selected }).collect()), Caption::Hidden, 1.0)]),
     ] };
     let invalid = |field| view.invalid == Some(field);
-    let input = |item, name, invalid| FormField { item, field: fields.field(item), name, invalid };
+    let input = |item, name, invalid, text, large| FormField { item, field: fields.field(item), name, invalid, readout: Some(FormReadout { text, large }) };
     let copy_icon = || Some(FormIcon { icon: "layer-copy-symbolic", label: &copy.copy });
     let note = editor.hex_note.as_ref().map_or("", |note| &note.text);
     let pair = FormControl::Pair { swatches: [FormSwatch::rgb(editor.current_value, None), FormSwatch::rgb(editor.value, None)], captions: [&copy.current, &copy.new] };
@@ -1183,19 +1183,19 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
         cells(vec![
             cell(D::ColorPair, &copy.current, pair, Caption::Hidden, 0.0),
             cell(D::ColorHex, note, FormControl::Status { text: note, problem: false }, Caption::Hidden, 0.0),
-            cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex))], copy_icon()), Caption::Hidden, 1.0),
+            cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex), &editor.hex, true)], copy_icon()), Caption::Hidden, 1.0),
         ]),
     ];
     for (row, shown) in editor.rows.iter().enumerate() {
         values.push(cells(vec![
-            cell(D::ColorForm(row), &shown.label, FormControl::Menu(&shown.label), Caption::Hidden, 0.0),
+            cell(D::ColorForm(row), &shown.label, FormControl::FlatMenu(&shown.label), Caption::Hidden, 0.0),
             cell(D::ColorForm(row), shown.space.unwrap_or(""), FormControl::Status { text: shown.space.unwrap_or(""), problem: false }, Caption::Hidden, 0.0),
             cell(D::ColorValues(row), &shown.label, FormControl::Fields(shown.values.iter().enumerate()
-                .map(|(index, value)| input(D::ColorValue(row, index), &value.name, invalid(ColorEditorField::Value { row, index }))).collect(), copy_icon()), Caption::Hidden, 1.0),
+                .map(|(index, value)| input(D::ColorValue(row, index), &value.name, invalid(ColorEditorField::Value { row, index }), &value.text, false)).collect(), copy_icon()), Caption::Hidden, 1.0),
         ]));
     }
     values.extend(editor.intensity.as_ref().map(|value| cells(vec![cell(D::ColorIntensity, &value.name,
-        FormControl::Fields(vec![input(D::ColorIntensity, &value.name, invalid(ColorEditorField::Intensity))], None), Caption::Before, 1.0)])));
+        FormControl::Fields(vec![input(D::ColorIntensity, &value.name, invalid(ColorEditorField::Intensity), &value.text, false)], None), Caption::Before, 1.0)])));
     values.extend(view.error.as_deref().map(|error| cells(vec![cell(D::ColorHex, error, FormControl::Status { text: error, problem: true }, Caption::Hidden, 1.0)])));
     if !view.recent.is_empty() {
         values.push(FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(), add: None, layout: SwatchLayout::Grid, editor: None });
@@ -1467,7 +1467,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                 PreferenceKind::Swatches { swatches, selected, inline, editing, placeholder, .. } => {
                     let layout = if *inline { SwatchLayout::Inline } else { SwatchLayout::Below };
                     editor = editing.then(|| FormSwatchEditor { placeholder, field: FormField {
-                        item: id, field: fields.field(id), name: swatches.iter().find(|swatch| swatch.custom).map_or(&pref.title, |swatch| &swatch.label), invalid: false,
+                        item: id, field: fields.field(id), name: swatches.iter().find(|swatch| swatch.custom).map_or(&pref.title, |swatch| &swatch.label), invalid: false, readout: None,
                     } });
                     chips = Some((layout, swatches.iter().enumerate().map(|(index, swatch)| FormChip {
                         swatch: swatch.color.map_or(FormSwatch { color: ctk_scene::Color::TRANSPARENT, aspect: None, glass: None }, FormSwatch::hex),
