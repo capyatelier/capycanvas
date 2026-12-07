@@ -24,7 +24,6 @@ $cargoDirectory=if($env:CARGO_HOME){$env:CARGO_HOME}else{Join-Path $env:USERPROF
 $registries=@(Get-ChildItem -LiteralPath (Join-Path $cargoDirectory 'registry/src') -Directory)
 Push-Location $repo
 try {
-    # metadata on the whole workspace also fetches unrelated GTK dependencies.
     # tree selects exactly this target, including build/proc-macro dependencies.
     $tree=& cargo tree --locked --offline -p layer-windows-gpu --target $buildArchitecture.target -e normal,build --prefix none --format '{p}|{l}'
     if($LASTEXITCODE -ne 0){throw 'Resolve/build the locked Windows dependencies before collecting notices.'}

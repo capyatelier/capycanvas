@@ -10,7 +10,7 @@ $view=@($svg.DocumentElement.GetAttribute('viewBox').Split(' ')|ForEach-Object {
 if($view.Count -ne 4 -or $view[2] -ne $view[3]){throw 'Expected a square brand viewBox.'}
 [IO.Directory]::CreateDirectory($Destination)|Out-Null
 function Render([int]$size){
-    # Match the shared GTK app icon's background, padding and symbolic ink.
+    # Match the shared app icon's background, padding and symbolic ink.
     $visual=[Windows.Media.DrawingVisual]::new();$draw=$visual.RenderOpen()
     try{
         $background=[Windows.Media.BrushConverter]::new().ConvertFromString('#767676')
