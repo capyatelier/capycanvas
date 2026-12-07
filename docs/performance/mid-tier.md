@@ -718,7 +718,7 @@ includes request/settling bookkeeping beyond the changed pose, so dividing its
 presentation count by that duration would not qualify moving FPS. A window with fewer than two presentations cannot yield an inter-presentation
 interval; the collector rejects sustained-FPS reports for these windows. The valid five-bubble drag measurements remain in their separate row.
 
-`tools/performance/android-bubbles.py --workload palette-opening` retains the
+The palette-opening workload retains the
 short diagnostic without an FPS result. Reset and idle periods are excluded.
 Raw presentation timestamps, per-transition drawn positions, build hashes and
 both-theme bounds/screenshots are in `artifacts/bubbles/android-palette-growth/`.
@@ -830,7 +830,7 @@ test APK is `d6d185ad72095f5d687653ba6cda1c9eb6296a817b92638b94ec4c8ead785c45`.
 `AndroidBubbleBenchmarkTest#fiveBubbleMotion` warms one six-second contact, then
 moves one bubble through four settled neighbors in three six-second native touch
 contacts. All four neighbors visibly move each time; canonical resets and settling
-occur outside measured windows. `tools/performance/android-bubbles.py` polls the
+occur outside measured windows. The bubble collector polls the
 app window's actual SurfaceFlinger presentation timestamps, excluding warmup and
 100 ms at each contact edge. The ready/go gate enables the exact app Adaptive row
 after instrumentation starts and resumes the same private Activity. The original
@@ -2455,8 +2455,7 @@ are in `artifacts/paper-android/final-*`.
 
 Measured 2026-10-20 on the MovinkPad 11 at `2567874a7`, built from `git archive`
 (benchmark APK SHA-256 `5ca3906e…`, native library `b177594c…`), with
-`android-vector-benchmark.py` and, for inking, `android-brush-benchmark.py`
-([measuring](measuring.md#vector-layers-android)). The document is a
+the Android vector benchmark and, for inking, the Android brush benchmark. The document is a
 `crowded_vector_fixture` generated at that commit, 6000 × 4000, with 20,000
 hatching paths on the edited Ink vector layer below a translucent Tones vector
 layer, an empty Base paint layer and Paper hidden, at Fit (zoom 0.296) in the

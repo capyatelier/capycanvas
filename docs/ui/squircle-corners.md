@@ -193,8 +193,7 @@ same corners as `DrawerPlacement::source_corners`.
 - GTK layer thumbnails: `tools/performance/workspace-motion.sh gtk --native-test=native_layer_thumbnail_squircles`
   checks preview clipping, outer borders, corner clicks and drag previews in both themes.
 - Web `--layer-hold` also checks intermediate selection outlines, rapid retargeting
-  and reduced motion. Android's selection timing fixture is described in
-  [Android benchmarks](../development/android.md#benchmarks).
+  and reduced motion.
 - GTK: `tools/performance/workspace-motion.sh gtk --native-test=native_squircle_corners`
   (corner picks reach tiles, masked and unmasked shadows with changing corner
   radii stay finite; add `GDK_DEBUG=color-mgmt MUTTER_DEBUG_FORCE_HDR=1` for the HDR

@@ -107,14 +107,6 @@ small dispatches, or CPU submission overhead.
 
 - Measure release or benchmark builds, warmed up, with at least three gestures
   of 5–10 s each, on the reference device.
-- Brushes: `tools/performance/android-brush-benchmark.py`, with `--photo` set to
-  the tier canvas and `--size` set to the guaranteed size. Liquify also uses
-  `--paint-layer-name Photo` to deform the photo itself.
-  `android-brush-report.py` then summarizes the results.
-- Navigation: `AndroidViewportBenchmarkTest`.
-- Transforms, placement, selections and the canvas bar:
-  `AndroidCanvasBarBenchmarkTest`, with `-e width`/`-e height` set to the tier
-  canvas.
 - Desktop, Web and Apple use their own harnesses.
 
 [Measuring performance](performance/measuring.md) has the full rules and commands.

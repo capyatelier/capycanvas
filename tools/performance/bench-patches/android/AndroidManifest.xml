@@ -1,9 +1,0 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <instrumentation android:name="art.capycanvas.UiStartupInstrumentation"
-        android:targetPackage="${applicationId}" />
-    <instrumentation android:name="art.capycanvas.BrushBenchmarkInstrumentation"
-        android:targetPackage="${applicationId}" />
-    <instrumentation android:name="art.capycanvas.BenchChainInstrumentation"
-        android:targetPackage="${applicationId}" />
-    <application><profileable android:shell="true" /></application>
-</manifest>

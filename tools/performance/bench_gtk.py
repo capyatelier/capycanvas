@@ -29,8 +29,8 @@ import xml.etree.ElementTree as ElementTree
 
 from bench import PASS_MINUTES, pass_order, step_closure
 from bench_analyze import analyze_run, format_table
-from bench_android import CANVAS, documents
 from bench_builds import resolve, sha256
+from bench_fixtures import CANVAS, documents
 import gpu_pin
 import nav_metrics
 import pen_metrics
@@ -369,7 +369,7 @@ def run(args):
         builds[built["label"]] = built
     width, height = CANVAS[args.tier]
     inputs = dict(chain=Path(args.chain).resolve(),
-                  documents={name: Path(spec["local"]) for name, spec in documents(chain, steps, {"tier": args.tier, "photo": None}).items()})
+                  documents=documents(chain, steps, args.tier))
     order = pass_order(list(builds), 1 if args.quick else args.passes, args.quick)
     run_dir = RUNS / args.run_id
     run_dir.mkdir(parents=True, exist_ok=True)

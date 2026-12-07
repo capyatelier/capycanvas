@@ -206,16 +206,3 @@ prediction leave the committed paint unchanged, texture scales with size, the
 band stays solid and seamless at every angle, lean and roll, a later pass
 paints over an earlier one, taps and pen-down streak as described above,
 and a zoomed-out preview commits the same paint.
-
-For device measurements, build and install the isolated
-`art.capycanvas.brushbench` package and run:
-
-```sh
-python3 tools/performance/android-brush-benchmark.py artifacts/bristle-wacom \
-  --adb /path/to/adb --serial 5ll21u1002931 --presets 35 --size 1000 \
-  --duration 1000 --repeats 3 --prediction true
-```
-
-Add `--mode tilt`, `--mode pressure` or `--mode visual`, and `--paint-load 1`
-for a fully loaded brush. Use a new prefix per build; completed labels are
-skipped.

@@ -29,6 +29,7 @@ import datetime
 import functools
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -55,6 +56,9 @@ VIEWPORT = "1600x1000"
 REFRESH_HZ = 120
 PORTS = (42000, 2000)
 PASS_MINUTES = 6
+ANDROID_TABLETS = {name: dict(tier=tier, refresh_hz=hz) for name, tier, hz in
+                   [("tcl", "low", 60), ("movinkpad11", "mid", 90), ("movinkpad14", "top", 120), ("sm_n970u1", "low", 60),
+                    ("huion", "low", 60), ("xppen", "mid", 90), ("sm_t878u", "high", 120)]}
 MEMORY_INTERVAL_MS = {"linux": 1000, "desktop": 1000, "android": 5000}
 CACHES = ("GPUPersistentCache", "GrShaderCache", "GraphiteDawnCache", "ShaderCache",
           "Default/GPUCache", "Default/DawnWebGPUCache", "Default/DawnGraphiteCache")
@@ -172,13 +176,14 @@ def harvest(profile, store):
 
 
 def android_devices():
-    import bench_android
-    return bench_android.DEVICES
+    return ANDROID_TABLETS
 
 
 def android_env(port):
-    import bench_android
-    return {"BENCH_WEB_PORT": str(port), "ADB": bench_android.devices.adb()}
+    spec = importlib.util.spec_from_file_location("devices", DEVICES_TOOL)
+    devices = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(devices)
+    return {"BENCH_WEB_PORT": str(port), "ADB": devices.adb()}
 
 
 def host_of(device, platform=sys.platform):

@@ -168,7 +168,7 @@ class PassOrder(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(bench_gtk, "RUNS", Path(directory)), \
                 patch.object(bench_gtk, "build", lambda version, host="gtk": builds[(version, host)]), \
-                patch.object(bench_gtk, "documents", lambda chain, steps, spec: {}), \
+                patch.object(bench_gtk, "documents", lambda chain, steps, tier: {}), \
                 patch.object(bench_gtk, "run_pass", lambda build, entry, *_: order.append((build["label"], entry["pass"], entry["cold"])) or
                              dict(entry, exit_code=0, error=None, failed_steps=[], seconds=1)), \
                 patch.object(bench_gtk, "analyze_run", lambda run_dir: {}), patch.object(bench_gtk, "format_table", lambda summary: ""), \

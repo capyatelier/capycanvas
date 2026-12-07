@@ -94,7 +94,7 @@ limits are retained in `artifacts/apple-issue10-oct9/provenance/startup-first-us
 Selecting a dry brush prepares only the kernels its strokes can select
 ([shader readiness](../internals/shared-shader-readiness.md)). Measured on
 2026-10-16 with release benchmark builds of `1f8fdd621` and this change, using
-`android-brush-benchmark.py --presets 2 --size 36 --warmup-idle-ms 0 --probe-presets 2,25,6`
+the Android brush benchmark with `--presets 2 --size 36 --warmup-idle-ms 0 --probe-presets 2,25,6`
 on each tablet's tier photo at Fit (the 6000 × 4000 photo on the Huion and
 XP-Pen). Cold launches clear the application data; relaunches keep it. Values are
 medians of three launches, from selecting Pencil to brush readiness.
@@ -123,7 +123,7 @@ contact flags can reach ([contact brush engine](../internals/contact-brush-engin
 Measured on 2026-10-18 on the TCL TAB 11 Gen 2 with release benchmark builds of
 `1382cea74` (Before) and of the blend, selection and bristle specializations on
 `4261f70b9` (After), using
-`android-brush-benchmark.py --presets N --size 64 --probe-presets N --wait-for-warmup --warmup-idle-ms 8000`
+the Android brush benchmark with `--presets N --size 64 --probe-presets N --wait-for-warmup --warmup-idle-ms 8000`
 on the 12 MP tier photo. Each launch clears the application data, starts with
 G-Pen and idles for 8 s before selecting the brush. Values are medians of two
 alternating launches, from selecting the brush to brush readiness.

@@ -5237,8 +5237,7 @@ in `artifacts/navigator-layout-fix/movinkpad14/`, with the matched results in
 
 Measured 2026-10-20 on the MovinkPad Pro 14 at `2567874a7`, built from `git archive`
 (benchmark APK SHA-256 `5ca3906e…`, native library `b177594c…`), with
-`android-vector-benchmark.py` and, for inking, `android-brush-benchmark.py`
-([measuring](measuring.md#vector-layers-android)). The document is a
+the Android vector benchmark and, for inking, the Android brush benchmark. The document is a
 `crowded_vector_fixture` generated at that commit, 9504 × 6336, with 50,000
 hatching paths on the edited Ink vector layer below a translucent Tones vector
 layer, an empty Base paint layer and Paper hidden, at Fit (zoom 0.238) in the

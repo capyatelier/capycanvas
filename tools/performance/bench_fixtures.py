@@ -20,6 +20,10 @@ GIGAPIXEL_PATCH = Path(__file__).with_name('bench-patches') / 'v1.0.15-gigapixel
 FIXTURES = Path.home() / 'capy-bench' / 'fixtures'
 GIGAPIXEL_FIXTURES = Path('/mnt/localssd/capy-bench/fixtures/gigapixel')
 TIERS = [(4248, 2832), (6000, 4000), (7360, 4912), (9504, 6336)]
+CANVAS = dict(zip(('low', 'mid', 'high', 'top'), TIERS))
+PHOTO_MP = {'low': 12, 'mid': 24, 'high': 36, 'top': 61}
+SOURCE_PHOTO = Path.home() / 'Downloads/sony_a7r_v_29.jpg'
+PHOTOS = Path.home() / 'capy-bench' / 'photos'
 NAMES = ('heavy', 'vector')
 GIGAPIXEL = {'giga-square': 'giga-square.jpg', 'giga-panorama': 'giga-panorama.png', 'giga-layers': 'giga-layers.capy'}
 JPEG_QUALITY = 90
@@ -92,6 +96,32 @@ def fixture(name, width, height):
 
 def file_name(name):
     return GIGAPIXEL.get(name, f'{name}.capy')
+
+
+def tier_photo(tier):
+    path = PHOTOS / f'capy-tier-{PHOTO_MP[tier]}mp.jpg'
+    if not path.exists():
+        from PIL import Image
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix('.part')
+        with Image.open(SOURCE_PHOTO) as image:
+            if image.size == CANVAS[tier]:
+                shutil.copyfile(SOURCE_PHOTO, partial)
+            else:
+                image.resize(CANVAS[tier], Image.LANCZOS).save(partial, 'JPEG', quality=95, icc_profile=image.info.get('icc_profile'))
+        partial.replace(path)
+    return path
+
+
+def documents(chain, steps, tier):
+    width, height = CANVAS[tier]
+    result = {}
+    for step in chain['steps']:
+        if step['do'] != 'open' or steps is not None and step['id'] not in steps:
+            continue
+        fixture_name = chain['documents'][step['document']].get('fixture')
+        result[step['document']] = tier_photo(tier) if fixture_name is None else fixture(fixture_name, width, height)
+    return result
 
 
 if __name__ == '__main__':

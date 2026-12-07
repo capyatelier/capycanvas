@@ -925,7 +925,7 @@ and one empty paint layer, at 29.8008% Fit zoom. Navigator is open, the default
 workspace has six glass regions, and the display uses its default 60 Hz setting.
 Thermal status is zero at each motion's setup and after the final rotation.
 
-`android-viewport-presents.py` joins canvas SurfaceView buffer numbers to
+The viewport collector joins canvas SurfaceView buffer numbers to
 SurfaceFlinger actual-present times during each moving window. All three
 motion rows above miss the rate target. Raw traces, gesture JSON, thermal data,
 APK and source hashes are in `artifacts/scrub-navigation-20261024/`.
@@ -3426,8 +3426,7 @@ in `artifacts/fill-tools/m7b-native/`.
 
 Measured 2026-10-20 on the reference TCL at `2567874a7`, built from `git archive`
 (benchmark APK SHA-256 `5ca3906e…`, native library `b177594c…`), with
-`android-vector-benchmark.py` and, for inking, `android-brush-benchmark.py`
-([measuring](measuring.md#vector-layers-android)). The document is a
+the Android vector benchmark and, for inking, the Android brush benchmark. The document is a
 `crowded_vector_fixture` generated at that commit, 4248 × 2832, with 10,000
 hatching paths on the edited Ink vector layer below a translucent Tones vector
 layer, an empty Base paint layer and Paper hidden, at Fit (zoom 0.344) in the

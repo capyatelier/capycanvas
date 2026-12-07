@@ -92,7 +92,7 @@ host guide describes.
 | Flat All Areas | Renderer `flat_areas_tests` (24/61 MP rows use `--ignored`); UI `flat_all_areas`; GTK `native_flat_all_areas_scribbles`. |
 | Fill texture | `native_fill_texture_matches_contact_and_flat_pixels_through_history`; GTK `native_fill_texture_controls_and_papers`. |
 | Gradients | Core `gradient`; UI `shared_gradient`; GTK `native_gradient_editor_modes_contacts_and_archive` and `native_gradient_tool_editor_shapes_and_reverse`. |
-| Layer color modes and Add Filter | Core `saved_reduced_color_layers_keep_modes_channel_counts_and_samples`; color `fixed_reduced_color_layers_preserve_modes_and_alpha_through_document_depth_changes`; renderer `layer_color_modes` and `reduced_color`; UI `filter_drawer_tests`; GTK `native_layer_color_modes_and_add_filter`; painting rates with `android-brush-benchmark.py --color-mode grayscale` and `--color-mode two_tone`. |
+| Layer color modes and Add Filter | Core `saved_reduced_color_layers_keep_modes_channel_counts_and_samples`; color `fixed_reduced_color_layers_preserve_modes_and_alpha_through_document_depth_changes`; renderer `layer_color_modes` and `reduced_color`; UI `filter_drawer_tests`; GTK `native_layer_color_modes_and_add_filter`. |
 | Dither Spread, Scatter, Crystallize | UI `artistic_cell_contract`; GTK `native_artistic_cell_filters`. |
 | Export Again | UI `export_again_tests`; GTK `native_export_again_retains_recipe_and_current_pixels_per_document`. |
 | Paper | UI `a_late_library_read_cannot_replace_a_newer_paper_choice` and `scaling_paper_preserves_the_pending_library_choice`; host `changing_paper_texture_holds_early_strokes_until_the_new_binding_is_ready`; Apple headless app and project fixtures. |

@@ -7,8 +7,7 @@
 **What counts as a frame.** Two rates are used, depending on who paces the
 frames:
 
-- Brush strokes use **completed canvas updates per second**, as reported by
-  `completed_updates_per_s` in `tools/performance/android-brush-report.py`. This
+- Brush strokes use **completed canvas updates per second**. This
   counts GPU-completed, nonempty canvas updates inside the input window. Android
   draws ink into the front buffer where the driver allows it, so this rate can
   exceed the display's refresh rate; FIFO ink follows the display.
@@ -337,20 +336,17 @@ headline number with its source in the table.
 
 ### Bench chain
 
-`tools/performance/bench.py` compares versions on whole painting sessions. One
-pass runs every step of [`bench-chain.json`](../../tools/performance/bench-chain.json)
-once: strokes, navigation, selections, filters, panels, documents and saving.
-`build --versions v1.0.15,origin/main` caches each version's benchmark APK.
-Reserve the devices, then `run --versions … --devices movinkpad14,sm_n970u1`
-with Perfetto's `trace_processor_shell` in `--processor` or `CAPY_TRACE_PROCESSOR`.
-Passes run in mirrored order (A B B A), the first of each version cold.
-Each Android pass starts with fresh benchmark app data, and warm passes reuse
-cached shaders. `--quick` runs one warm pass each and `--steps` picks steps.
-Runs land in `~/capy-bench/runs/`. `analyze RUN_DIR` prints the comparison and
-`publish RUN_DIR` appends its rows to the per-device CSVs in
-`docs/performance/results/`. The Mac and iPad run the same chain
-with `bench_apple.py`, the GTK app with `bench_gtk.py`, and browsers with
-`bench_web.py`; all write the same run layout for `analyze`.
+`bench_apple.py`, `bench_gtk.py` and `bench_web.py` compare versions on whole
+painting sessions. One pass runs every step of
+[`bench-chain.json`](../../tools/performance/bench-chain.json) once: strokes,
+navigation, selections, filters, panels, documents and saving. Passes run in
+mirrored order (A B B A), the first of each version cold. Each pass starts with
+fresh app data, and warm passes reuse cached shaders. `--quick` runs one warm
+pass each and `--steps` picks steps. Runs land in `~/capy-bench/runs/`.
+`bench.py analyze RUN_DIR` prints the comparison and `bench.py publish RUN_DIR`
+appends its rows to the per-device CSVs in `docs/performance/results/`. The Mac
+and iPad run the chain with `bench_apple.py`, the Linux app with `bench_gtk.py`,
+and browsers with `bench_web.py`; all write the same run layout for `analyze`.
 
 **Web host.** `bench_web.py run` runs the chain in a browser against each
 version's Web build (`build.sh`, `web-release` profile), served on a port
@@ -401,8 +397,8 @@ set the private monitor. Launch latency starts at application setup, not exec.
 #### Gigapixel chain
 
 [`bench-gigapixel.json`](../../tools/performance/bench-gigapixel.json) checks
-1 GP documents on main alone: pass it with `--chain` to `bench.py run`,
-or `bench_apple.py` and name one version. It runs one cold
+1 GP documents on main alone: pass it with `--chain` to `bench_apple.py`,
+`bench_gtk.py` or `bench_web.py` and name one version. It runs one cold
 pass of about 20 minutes (`passes` and `pass_minutes` in the chain; `--passes 2`
 adds a warm one), and a single version is judged only on the tier targets: fps,
 update rate, gaps and pen-down meet or miss, while latency, settle, memory,
@@ -438,194 +434,6 @@ Runners for any host read these chain fields:
   need it are skipped and the chain carries on with the next document. A
   region tap the app answers with a notice is `refused` with its text.
 
-**Brushes (Android).**
-
-- Reserve the tier's tablet and run device commands through
-  `tools/devices/devices.py run` ([devices](../development/devices.md)). Build
-  the release benchmark as the
-  [Android guide](../development/android.md#brush-workload-benchmark) describes.
-- Push the tier photo:
-  - Top tier: the 9504 × 6336 original, at `/data/local/tmp/capy-brush-photo.jpg`.
-  - Mid and low tiers: its 6000 × 4000 or 4248 × 2832 downscale, to any
-    `/data/local/tmp/*.jpg`.
-- Then run:
-
-```bash
-python3 tools/performance/android-brush-benchmark.py OUT --serial "$CAPY_ANDROID_SERIAL" \
-  --package art.capycanvas.brushbench --photo /data/local/tmp/capy-tier-24mp.jpg \
-  --presets 1,5,3 --size 1536 --radius-x 310 --radius-y 150 --prefix mid
-python3 tools/performance/android-brush-report.py OUT --package art.capycanvas.brushbench
-```
-
-On Adaptive Refresh devices, `--adaptive-script`, `--adaptive-label`, `--adaptive-apk`, `--adaptive-aapt` and `--target-hz` use the shared owned-app setup barrier before the existing prime stroke.
-
-The runner defaults to the dry presets. Pass `--presets` to include the wet,
-smudge and Liquify presets. Liquify qualification also requires
-`--paint-layer-name Photo`: without it, the runner creates an empty layer above
-the photo, and the map workload does not establish performance while deforming
-photo pixels. Check the selected layer in the setup report and a visible pixel
-change in the settled canvas. Reconstruct uses a preceding Push stroke to create
-a nonidentity map. The photo opens as a Perceptual document;
-`--blending linear` measures it in linear light. `--color-mode grayscale` or
-`--color-mode two_tone` constrains the empty paint layer; `full_color` is the
-default. The benchmark draws a 200 Hz
-stylus ellipse at Fit zoom, three 10 s strokes, with the default 16 ms
-prediction. `--strength`, `--opacity` and `--smoothing` set those tool controls
-from 0 to 1, and `--tilt` holds the pen at a fixed tilt in radians; the report
-checks each against the app's state. High Smoothing lengthens the stroke
-preview, so measure prediction changes with it as well as with the default.
-Qualification runs keep the default workspace. `--trace` enables bounded GPU
-timestamps and phase attribution without opening Stats. `--stats` opens Stats
-and enables timestamp sampling even without a trace. Record diagnostic runs
-separately: timing queries add work, and opening the panel also changes the work
-area and Fit camera. Older runs without a `stats_panel` field always opened
-Stats.
-Display-graph traces split source preparation, main and overview composition,
-and their mip reductions. Retained Navigator refreshes have a separate GPU phase,
-CPU span, pixel count, image age, pending flag and storage counter. Main
-composition includes source updates performed
-inside that view. Trace mode flushes queued composition records before the mip
-timestamp so the mip interval excludes deferred blends.
-Liquify traces split map evaluation, original mip preparation and color
-reconstruction, and report dispatch counts per batch. These intervals can mix
-persistent and predicted batches. Each timer has three nonblocking slots;
-omitted intervals are not zero cost.
-
-For broad Liquify memory coverage, use `--mode coverage --presets 12 --size 512
---paint-layer-name Photo --memory --repeats 1`. The harness draws settled
-horizontal stripes, records GPU allocations and `MemAvailable` between them,
-then measures Undo, continued input and release of redo history. The
-`--coverage-min-available-mib` floor defaults to 1024; a new stripe additionally
-requires 512 MiB of headroom. `--coverage-max-stripes` bounds the run.
-Report the stopping reason, geometric support upper bound and actual retained
-resources separately: a stroke's bounding rectangle does not prove that every
-pixel changed, and texture-version counts do not count unique canvas tiles.
-Reset availability after Undo distinguishes a retained session from pixel-only
-restoration. These diagnostic runs do not qualify moving-frame rates.
-
-Idle exact refinement uses the main composition phase for native capture and
-the main mip phase for updating the resident hierarchy.
-Ordinary stroke publication has a separate `Capy GPU native capture ns` total.
-`Capy GPU native encoding ns` covers native color/scalar encoding and any
-canonical scratch promotion. The total includes the split
-markers; CPU resource preparation and backing readback/compression are outside
-these GPU intervals. All four possible marker passes and the complete native job
-must fit the current encoder before timing starts. Instrumentation never forces
-a rotation or submission. Capacity or timer-slot omissions are explicit counters,
-not zero cost; compare only matching renderer IDs with complete split observations.
-Background/private jobs retain their existing timing behavior. These timestamp
-intervals include GPU scheduling gaps and do not identify hardware occupancy or
-prove that transfer arithmetic, validation, or memory traffic dominates.
-Match GPU observations
-to renderer frame IDs inside the input window. Ready timing counters drain at
-each measured frame; final observations can arrive after motion has ended. Each
-timer retains at most 256 ready observations between drains. Missing observations
-are skipped, never waited
-for, and do not represent zero cost.
-Trace counters report the main composite's changed output pixels, output regions
-and enclosing mip rectangle. Compare these on the same frames before replacing
-the rectangle with sparse mip work; pixel-area savings alone do not establish
-lower GPU time when the replacement needs more dispatches.
-Keep the whole stroke footprint inside the photo for sustained painting tests.
-Choose `--radius-x` and `--radius-y` from the photo's displayed bounds and brush
-radius; the default work-area ellipse can leave a small Fit-view canvas. Compare
-the observed camera, radii, layer count and settings in each `*-info.json`, even
-when both invocations use identical command-line arguments.
-Use `--workload clipped` for ordinary paint clipping or `--workload blurred-base
---effect-radius 8` for painting above a photo with attached Gaussian Blur. Keep
-these separate from the default no-effects comparison. Record the reported
-owner/effect handles, actual sigma, initial layer state and source manifest with
-each run. The tier photo is opaque; these workloads exercise dependent composition
-and resident-owner reuse, while shared pixel fixtures cover soft expanding alpha.
-The runner waits for pending composition and queued GPU frames after each stroke.
-Reports include `settled_after_input_ms`; completed updates per second still count
-only nonempty updates completed inside the input window. Keep settling and the
-next input's latency separate from that throughput measurement. `--mode pauses`
-alternates 100 ms of drawing with 100 ms gaps. Set `--contact-ms` and `--pause-ms`
-to compare the same contacts with and without pending refinement; the duration
-must contain a whole number of contact/gap pairs. Its throughput excludes the gaps
-and work completed after each contact; report contact queue delay, presentation
-queued after consuming the contact, and GPU completion separately. Input records mark contacts that reached the
-renderer while composition was pending. The GPU completion metric is not scanout
-latency.
-
-`--mode settle` exercises navigation and tool changes during Healing finalization
-while a following paint contact waits for its source pixels. Record input queue
-delay, tool action latency, camera changes, screen presentation and total settling
-time separately. Its one-second pinch probes interruption; it does not qualify
-the separate sustained five-second navigation target.
-
-**Memory (Android).** Run a separate diagnostic with `--memory` to save GPU
-allocator snapshots and process PSS. Each run starts a fresh memory log.
-Use `--memory-idle-ms 30000` to retain the final stroke for thirty seconds before
-Undo, with snapshots throughout and separate before/after idle records.
-Sampling allocations adds CPU work, so do not use that run
-to qualify frame rates. Keep process PSS, allocator allocated/reserved bytes and
-system `MemAvailable` together. Android drivers can hold GPU allocations outside
-process PSS; PSS alone cannot establish the memory bound. These measurements
-overlap and must not be added together. Monitor the entire operation through
-completion, including warm-up, pen-up, undo and deferred captures.
-
-**Navigation (Android).**
-
-- `AndroidViewportBenchmarkTest` measures pan, pinch and two-finger rotation
-  (`-e viewportBenchmark true -e motion pan|pinch|rotate`).
-- `tools/performance/android-viewport-presents.py` runs it under a
-  SurfaceFlinger trace with the tier photo and reports, per gesture, presented
-  canvas frames/s, the present-gap p99, renderer submissions/s and the
-  viewport pass's GPU time (`Native.presentationTimings`, which spans the glass
-  blur and the viewport passes). Install the benchmark APK and its test APK
-  under your own application ID first:
-
-  ```bash
-  python3 tools/performance/android-viewport-presents.py OUT --serial "$CAPY_ANDROID_SERIAL" \
-    --package "$CAPY_APPLICATION_ID" --processor trace_processor_shell \
-    --photo /data/local/tmp/capy-tier-24mp.jpg --width 6000 --height 4000 --label mid
-  ```
-
-  The test fails with "GPU timestamps must be collected" when a gesture yields
-  100 frames or fewer; use `--duration-ms 8000` where the tier presents near
-  20/s. `--extra transparency=off,navigator=false` passes further test
-  arguments.
-- One-finger pan uses `--motions pan --extra fingers=1,fingerMode=move_canvas,navigationTool=pencil`; the Hand control uses `fingerMode=off,navigationTool=hand`.
-- The optimized benchmark APK can run the same viewport helper without a
-  separate JUnit APK: add `--viewport-runner self`. The JUnit entry point and
-  self runner share fixture setup, gesture input and assertions. Add
-  `--default-canvas` to retain the actual startup canvas and paper;
-  otherwise `--photo`, `--width` and `--height` select the tier fixture.
-  Use `--extra navigator=false` or `navigator=true` for the visibility pair.
-  New reports include bracketed boot/monotonic contact bounds, full-contact
-  canvas presentation counts, onset and longest gaps. Moving cadence excludes
-  100 ms at either contact edge; completion-attributed cadence remains a
-  separate field. Normal collection omits app ATrace; this viewport helper
-  explicitly retains its existing GPU timing queries for both matched builds.
-- For a native-only Android comparison, keep the optimized DEX, resources,
-  manifest and ART profile identical. Build each native library from its exact
-  source checkpoint, then verify that only the intended library payload differs
-  after packaging. Preserve native compression, page alignment and signing.
-  Separate clean and incremental Android builds can generate different class
-  bytes from identical Kotlin sources, so source hashes alone do not establish
-  this control.
-- The brush runner's `-e mode pinch` does the same on the photo.
-- The MovinkPad 11 runs at 90 Hz only for apps enabled in Settings › Display ›
-  Adaptive (`com.android.settings/.display.AdaptiveAPPRefreshRateActivity`);
-  every other app is held at 60 Hz whatever it requests. Installing the app
-  again, with or without `-r`, switches it off.
-
-See [Android development](../development/android.md#benchmarks).
-
-**Transforms, placement, selections and the canvas bar (Android).**
-
-- Run `AndroidCanvasBarBenchmarkTest` with `-e width` and `-e height` set to the
-  tier canvas.
-- Its UI scenario opens the requested photo, adds an empty paint layer and uses
-  Fit zoom. Pass `-e photo` with the tier Sony photo for target measurements; the
-  generated image default does not establish the target workload. It primes the
-  transform and bar transitions before collecting UI samples.
-- Its "Hz" is renderer submissions. `gpu_completed_hz` counts completed canvas
-  updates, including retained Navigator refreshes, so it does not establish fresh
-  input throughput. Its JSON also records `display_hz` and the UI `FrameMetrics`.
-
 **Web on a tablet.** In your own tablet Chrome tab ([devices](../development/devices.md)),
 `tools/performance/web-pen.mjs` draws timed strokes over DevTools
 (`LAYER_DEVICE_CDP`, `LAYER_WEB_URL`) and reports submissions per second, frame
@@ -651,16 +459,6 @@ the matched cases.
 **Workspace motion (desktop and Web).** Use
 `tools/performance/workspace-motion.sh` with `LAYER_MOTION_MIN_HZ` at 95% of the
 tier rate.
-
-**Workspace columns (Android).** `android-viewport-presents.py --workspace-workload
-gap --workspace-runner self` supports the optimized benchmark APK. Normal runs
-keep app ATrace off: tracing the app also enables renderer GPU queries and polling.
-Actual SurfaceFlinger presentations use the report's `begin_boot_ns`/`end_boot_ns`;
-bracketed monotonic reads must admit a consistent clock offset. Profiles and older
-reports retain async trace windows. Raw `host_metrics` frame/input rows carry field
-names and monotonic timestamps; separate contact work from post-contact settling.
-App-window presents alone do not map a particular fresh geometry revision to a
-displayed buffer. Keep input, publication and changed-bound counts alongside them.
 
 **Brushes (Windows).** Build `cargo build --locked --release -p layer-render-wgpu
 --example brush_frames`, list adapters with `brush_frames.exe --adapters`, then
@@ -798,62 +596,3 @@ from the navigation report. Raw visual review remains required.
   [Apple performance](../../apps/layer-apple/PERFORMANCE.md).
 - Offscreen numbers exclude input delivery and presentation. They do not replace
   device measurements.
-
-### Vector layers (Android)
-
-`tools/performance/android-vector-benchmark.py` drives the vector workloads
-through the brush benchmark instrumentation's `vector` mode
-(`VectorBenchmark.kt`).
-Build the optimized benchmark APK under your own application ID as for
-brushes, generate a fixture at the tier canvas with equal path density, and
-push it under `/data/local/tmp`:
-
-```bash
-cargo run --release -p layer-core --example crowded_vector_fixture -- tier.capy 4248 2832 10000
-python3 tools/performance/android-vector-benchmark.py OUT --serial "$CAPY_ANDROID_SERIAL" \
-  --package "$CAPY_APPLICATION_ID" --fixture /data/local/tmp/tier.capy \
-  --canvas-width 4248 --canvas-height 2832 --paths 10000
-python3 tools/performance/android-vector-report.py OUT --processor trace_processor_shell \
-  --package "$CAPY_APPLICATION_ID"
-```
-
-Use 6000 × 4000 with 20,000 paths and 9504 × 6336 with 50,000 paths for the
-mid and top tiers. `--paths` must match the fixture: the runner replays its
-hatching to plan the 100- and 5,000-path marquees, press points clear of other
-paths and of the Move frame's handles, and Edit Points anchors. It checks the
-clearances against the actual camera and fails rather than pressing the wrong
-thing.
-
-Each unit is one scenario and selection size: Move drags of 1, 100 and 5,000
-paths; Scale and Rotate with the Move frame; Edit Points anchor drags; the
-three eraser modes (64 px); an Outline width scrub through the Properties
-gesture actions; pan, pinch and rotate (with no paths selected); Fill inside
-a closed path and outside the paths; a 3 s G-Pen line's commit and undo;
-Merge Down onto a vector and a paint layer and Rasterize Layer; and opening
-the document. `--scenarios` narrows the list. Every unit primes once and runs
-`--repeats` gestures of `--duration` ms, with 200 Hz stylus or 240 Hz touch
-input, and undoes each edit. The runner records a SurfaceFlinger trace per unit; the report joins the
-canvas SurfaceView's buffer numbers to display presents for presented rates,
-gaps and drag start (pen-down to the present of the first frame submitted
-after the first move), and reports response times as the present of the last
-canvas frame before the work settles. Renderer completion times are upper
-bounds: completion callbacks run only when the queue is polled.
-
-Setup hides Paper, as for brushes; `--show-layers Paper` and
-`--hide-layers Tones,Ink` measure controls. `--skip-fill-below` keeps Fill
-outside the paths out of the run. For attribution only: `--trace` adds app trace
-sections, `--stats` opens Stats for GPU phase timestamps (it shrinks the work
-area, which can move press points onto Move-frame handles), and
-`--profile-seconds N` samples the app with `simpleperf` from the start of each
-unit. Inking on the crowded layer uses the brush runner as described under
-Brushes, with `--paint-layer-name Ink --fixture-layers 4`; `--mode lifts`
-measures pen-down after each commit.
-
-Generate the fixture with the generator of the commit you measure: the package
-format can change between commits, and the generator writes new document
-identities on every run. `--nav-selection 5000` selects that marquee before
-pan, pinch and rotate. `--scenarios thumbnails` is not in the default list: it
-fills the empty Base paint layer, polls its thumbnail every 120 ms as the
-Layers panel does, and reports `thumbnail_ms`; it repeats the Fill before a pan
-and a G-Pen stroke, with and without polling, to show frames lost while the
-thumbnail is pending.
