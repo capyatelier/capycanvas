@@ -372,6 +372,7 @@ impl Bench {
         point: impl Fn(f64) -> [f64; 2],
     ) -> Vec<[u64; 2]> {
         let sample_count = samples(duration_ms, self.event_ms, count);
+        let tilt = self.record["extra"]["tilt"].clone();
         let mut windows = Vec::new();
         for contact in 0..count {
             let mut events = Vec::new();
@@ -381,7 +382,11 @@ impl Bench {
                 let at = point(progress);
                 let phase = if sample == 0 { "down" } else { "move" };
                 events.push(if pen {
-                    json!({ "pen": phase, "point": at, "pressure": pressure(progress) })
+                    let mut event = json!({ "pen": phase, "point": at, "pressure": pressure(progress) });
+                    if !tilt.is_null() {
+                        event["tilt"] = tilt.clone();
+                    }
+                    event
                 } else {
                     json!({ "touch": phase, "point": at })
                 });
@@ -575,6 +580,9 @@ impl Bench {
         let duration = self.motion_ms(step);
         let zigzag = step["path"] == "zigzag";
         let count = step["contacts"].as_u64().unwrap_or(1).max(1) as usize;
+        if !step["tilt"].is_null() {
+            self.extra().insert("tilt".into(), step["tilt"].clone());
+        }
         let ui_change = UiChange::start(self.app()?, step)?;
         let windows = self.contacts(
             true,
