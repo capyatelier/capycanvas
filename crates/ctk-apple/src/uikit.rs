@@ -1208,8 +1208,10 @@ define_class!(
 
         #[unsafe(method(scene:willConnectToSession:options:))]
         fn scene_will_connect(&self, scene: &UIScene, _session: &UISceneSession, options: &UISceneConnectionOptions) {
-            let contexts: Retained<NSSet<AnyObject>> = unsafe { msg_send![options, URLContexts] };
-            open_url_contexts(&contexts);
+            let contexts: Option<Retained<NSSet<AnyObject>>> = unsafe { msg_send![options, URLContexts] };
+            if let Some(contexts) = contexts {
+                open_url_contexts(&contexts);
+            }
             let Ok(scene) = scene.retain().downcast::<UIWindowScene>() else { return };
             SCENE.with(|slot| slot.replace(Some(scene)));
             if let Some(launch) = LAUNCH.lock().unwrap().take() {
