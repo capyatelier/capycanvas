@@ -12,7 +12,7 @@ use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, ShapeK
 
 use layer_ui::{BoxedListMetrics, NumericControl, NumericOperation};
 
-use super::controls::ToolNumberStyle;
+use super::controls::{BRUSH_SETTING_DOT_SIZE, ToolNumberStyle};
 use super::field::FieldFrame;
 use super::number_row::{NumberRow, NumberRowLayout, NumberRowMode, resolve_slider_fill_and_text};
 
@@ -161,12 +161,13 @@ pub struct FormEntry<'a> {
     pub selected: bool,
     pub enabled: bool,
     pub marked: bool,
+    pub warning: bool,
 }
 
 pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: Option<bool>, pub enabled: bool, pub ink: ToggleInk }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToggleInk { Plain, Eye, Link }
+pub enum ToggleInk { Plain, Eye, Link, Input }
 
 pub struct FormEditor<'a, I> { pub id: I, pub field: Option<&'a TextField>, pub invalid: bool }
 
@@ -345,7 +346,14 @@ impl Metrics {
         if self.panel { CapyTextInput::Field } else if self.boxed { CapyTextInput::Page } else if self.picker { CapyTextInput::Picker } else { CapyTextInput::Alert }
     }
     fn spin_width(&self, text: f32) -> f32 { text + self.f.spin_pad * 2.0 + self.f.spin_button * 2.0 }
-    fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { setting.toggles.len() as f32 * (self.control + self.gap) }
+    fn toggle_size(&self, ink: ToggleInk) -> [f32; 2] {
+        match ink {
+            ToggleInk::Eye => [self.f.eye_width, self.control],
+            ToggleInk::Input => [self.f.input_button; 2],
+            ToggleInk::Plain | ToggleInk::Link => [self.control; 2],
+        }
+    }
+    fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { setting.toggles.iter().map(|toggle| self.toggle_size(toggle.ink)[0] + self.gap).sum() }
     fn tile_columns(&self, width: f32, min_width: f32) -> usize { (((width + self.gap) / (min_width + self.gap)).floor() as usize).max(1) }
     fn tile_width(&self, width: f32, columns: usize) -> f32 { (width - self.gap * (columns as f32 - 1.0)) / columns as f32 }
     fn entry_height(&self, entry: &FormEntry<'_>) -> f32 {
@@ -482,6 +490,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let text = m.label.line_height + if subtitle.is_empty() { 0.0 } else {
             m.f.subtitle_gap + ctx.measure_text(subtitle, m.subtitle, Some(label)).height
         };
+        if matches!(row.control, FormControl::Button { .. }) { return m.f.button_row_height; }
         if m.panel { return text.max(m.control_height(&row.control)) + m.gap * 2.0; }
         if m.stacked(&row.control) { return m.label.line_height * 2.0; }
         if !m.boxed { return text.max(m.control_height(&row.control)); }
@@ -755,6 +764,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Row(row) => {
                     let radii = Radii::new(if slot.edges[0] { radius } else { 0.0 }, if slot.edges[0] { radius } else { 0.0 },
                         if slot.edges[1] { radius } else { 0.0 }, if slot.edges[1] { radius } else { 0.0 });
+                    let nested = index.checked_sub(1).is_some_and(|previous| matches!(&self.blocks[previous], FormBlock::Row(FormRow { control: FormControl::Expander(true), .. })));
+                    if nested { ctx.declare(area).radii(radii).fill(c.card_shade.with_alpha(c.card_shade.0[3] * m.f.nested_fill)).finish(); }
                     self.paint_row(ctx, theme, &m, row, None, area, radii, binding, self.titles_content(index))
                 }
                 FormBlock::List { id, entries } => {
@@ -773,9 +784,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let pad = if m.boxed && !setting.toggles.is_empty() { m.f.row_pad[0] } else { 0.0 };
                     let row = Rect::new(area.x, area.y, area.width - m.trailing(setting) - pad, area.height);
                     self.paint_row(ctx, theme, &m, &setting.row, setting.reset, row, radii, binding, false);
+                    let mut x = row.max_x();
                     for (index, toggle) in setting.toggles.iter().enumerate() {
-                        let x = row.max_x() + m.gap + index as f32 * (m.control + m.gap);
-                        let r = Rect::new(x, area.y + (area.height - m.control) * 0.5, m.control, m.control);
+                        let [width, height] = m.toggle_size(toggle.ink);
+                        let r = Rect::new(x + m.gap, area.y + (area.height - height) * 0.5, width, height);
+                        x = r.max_x();
                         paint_toggle(ctx, theme, binding, FormPart { item: setting.row.id, target: FormTarget::Toggle(index) }, toggle, r);
                     }
                 }
@@ -1056,12 +1069,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         };
         self.paint_control(ctx, theme, m, row, control, area, radii, binding);
         if let Some(tooltip) = reset {
-            let side = m.label.line_height;
+            let side = m.f.change_button;
             let x = (label.x + ctx.measure_text(row.label, m.label, None).width.ceil() + m.gap).min(label.max_x() - side);
-            let target = Rect::new(x, label.y, side, side);
+            let target = Rect::new(x, label.y + (label.height - side) * 0.5, side, side);
             let state = bind_control(ctx, binding, FormPart { item: row.id, target: FormTarget::Reset }, target, row.enabled, MountedFocus::Button,
                 |r| labeled_node(Role::Button, "", tooltip, Some(r)));
-            let dot = side * 0.4;
+            let dot = BRUSH_SETTING_DOT_SIZE;
             let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
             ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
                 .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(fill).finish();
@@ -1677,7 +1690,8 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
         right -= size + m.f.suffix_gap;
     }
     if let Some(icon) = entry.icon {
-        ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
+        let icon_ink = if entry.warning { theme.palette.warning } else { ink };
+        ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).icon_id(ctk_scene::IconId::intern(icon), icon_ink, Some(size)).finish();
         x += size + m.gap;
     }
     if let Some(swatch) = entry.swatch {
@@ -2269,7 +2283,7 @@ mod tests {
     fn tm5_tp3_check_and_choice_lists_are_boxed_cards_of_action_rows() {
         let theme = CapyTheme::light_default();
         let f = theme.metrics.form;
-        let entry = |label| FormEntry { label, detail: "Detail", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false };
+        let entry = |label| FormEntry { label, detail: "Detail", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
         let form = Form { blocks: vec![
             FormBlock::Row(FormRow { id: 1u8, label: "Search", description: "", control: FormControl::Value(""), enabled: true }),
             FormBlock::Break,
@@ -2305,7 +2319,7 @@ mod tests {
     fn d1_link_lists_are_boxed_rows_with_the_count_on_the_label_line() {
         let theme = CapyTheme::light_default();
         let f = theme.metrics.form;
-        let entry = |label, detail| FormEntry { label, detail, icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false };
+        let entry = |label, detail| FormEntry { label, detail, icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
         let form = Form { blocks: vec![
             FormBlock::Heading("Keyboard Shortcuts"),
             FormBlock::Links { id: 1u8, entries: vec![entry("Modifier keys", "6"), entry("Tools", "41"), entry("Painting", "31")] },

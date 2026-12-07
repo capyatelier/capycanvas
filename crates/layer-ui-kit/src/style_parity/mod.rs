@@ -22,6 +22,12 @@ macro_rules! absent {
     };
 }
 
+macro_rules! excluded {
+    ($id:expr, $gtk:expr, |$w:ident| $want:expr, $reason:expr) => {
+        Row { id: $id, gtk: $gtk, want: |$w| $want, have: Have::Excluded($reason) }
+    };
+}
+
 mod rows;
 mod rows_areas;
 mod rows_closing;
@@ -106,6 +112,7 @@ pub(super) enum Have {
     Token(Get),
     Source { file: &'static str, needle: &'static str, value: Get },
     Absent(&'static str),
+    Excluded(&'static str),
 }
 
 pub(super) struct Row {
@@ -134,6 +141,7 @@ fn run() -> Vec<Outcome> {
                     (Some(value(&ctx)), "literal in component")
                 }
                 Have::Absent(reason) => (None, *reason),
+                Have::Excluded(reason) => (Some(want), *reason),
             };
             out.push(Outcome { id: row.id, theme: name, want, have, note });
         }

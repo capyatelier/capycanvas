@@ -673,8 +673,11 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let gap = theme.metrics.spacing.lg;
     let width = page.rail.unwrap_or((body.width * 0.32).clamp(120.0, 220.0)).min(body.width);
     let pane = page.side.filter(|_| !page.stacked).map(|_| Rect::new(body.x, body.y, width, body.height));
-    let head = page.side.filter(|_| page.stacked && page.rail.is_some())
-        .map(|side| (side, Rect::new(body.x, body.y, body.width, side.height(ctx, theme, body.width, page.style).min(body.height))));
+    let chip_inset = theme.metrics.form.chip_row_inset;
+    let head = page.side.filter(|_| page.stacked && page.rail.is_some()).map(|side| {
+        let width = (body.width - 2.0 * chip_inset).max(0.0);
+        (side, Rect::new(body.x + chip_inset, body.y, width, side.height(ctx, theme, width, page.style).min(body.height)))
+    });
     let content = match (pane, head) {
         (Some(pane), _) => Rect::new(pane.max_x() + gap, body.y, (body.width - pane.width - gap).max(0.0), body.height),
         (None, Some((_, head))) => Rect::new(body.x, head.max_y() + gap, body.width, (body.max_y() - head.max_y() - gap).max(0.0)),

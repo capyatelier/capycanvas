@@ -122,7 +122,7 @@ fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::Frequen
 fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { action } }
 fn paper(action: PaperPickerAction) -> UiAction { UiAction::PaperPicker { action } }
 
-pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false } }
+pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false, warning: false } }
 
 pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>) -> FormBlock<'a, DialogItem> {
     FormBlock::Row(FormRow { id, label, description: "", control, enabled: true })

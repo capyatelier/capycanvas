@@ -340,7 +340,8 @@ fn editor_form<'a>(view: &'a PreferencesView, editor: &'a ShortcutEditor) -> For
 
 fn capture_blocks<'a>(view: &'a PreferencesView, capture: &'a ShortcutCapture, blocks: &mut Vec<FormBlock<'a, D>>) {
     let copy = &view.shortcut_copy;
-    let prompt = FormEntry { detail: &capture.notice, icon: view.capture_icon.map(layer_ui::ShortcutCaptureIcon::icon_name), ..entry(&capture.shortcut) };
+    let prompt = FormEntry { detail: &capture.notice, icon: view.capture_icon.map(layer_ui::ShortcutCaptureIcon::icon_name),
+        warning: view.capture_icon == Some(layer_ui::ShortcutCaptureIcon::Warning), ..entry(&capture.shortcut) };
     let confirm = cell(D::ConfirmCapture, copy.confirm(capture), FormControl::Accent(copy.confirm(capture)), Caption::Hidden, 0.0);
     blocks.push(cells(vec![cell(D::CaptureShortcut, "", FormControl::Card(prompt), Caption::Hidden, 1.0),
         cell(D::CancelCapture, &copy.cancel, FormControl::Action(&copy.cancel), Caption::Hidden, 0.0),

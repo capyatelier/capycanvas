@@ -189,6 +189,7 @@ pub struct CapyPalette {
     pub relationship: Color,
     pub scrim: Color,
     pub destructive: Color,
+    pub warning: Color,
     pub destructive_fill: Color,
     pub error: Color,
     pub control_fill: Color,
@@ -239,6 +240,8 @@ pub struct CapyPalette {
     pub dialog_highlight: Color,
 }
 
+const WARNING_LIGHT: Color = Color::rgba(144.0 / 255.0, 84.0 / 255.0, 0.0, 1.0);
+const WARNING_DARK: Color = Color::rgba(1.0, 194.0 / 255.0, 82.0 / 255.0, 1.0);
 const SWIPE_DESTRUCTIVE_FILL: Color = Color::rgba(192.0 / 255.0, 28.0 / 255.0, 40.0 / 255.0, 1.0);
 
 impl CapyPalette {
@@ -290,6 +293,7 @@ impl CapyPalette {
             relationship,
             scrim: color_from_glass(palette.dialogs.scrim),
             destructive,
+            warning: if dark { WARNING_DARK } else { WARNING_LIGHT },
             destructive_fill: destructive.with_alpha(0.15),
             error,
             control_fill: color_from_glass(palette.control_fill),
@@ -374,6 +378,7 @@ impl CapyPalette {
             relationship: c.accent,
             scrim: c.scrim,
             destructive: c.destructive,
+            warning: if c.dark { WARNING_DARK } else { WARNING_LIGHT },
             destructive_fill: c.destructive_fill,
             error: c.error,
             control_fill: c.control_fill,
@@ -548,6 +553,12 @@ pub struct FormMetrics {
     pub panel_rail_pad: [f32; 2],
     pub panel_header_pad: [f32; 4],
     pub toggle_fade: [f32; 2],
+    pub nested_fill: f32,
+    pub button_row_height: f32,
+    pub change_button: f32,
+    pub eye_width: f32,
+    pub input_button: f32,
+    pub chip_row_inset: f32,
     pub link_toggle_alpha: f32,
     pub circular_button: f32,
     pub drag_source_opacity: f32,
@@ -658,6 +669,12 @@ impl FormMetrics {
         panel_rail_pad: [6.0, 10.0],
         panel_header_pad: [10.0, 10.0, 8.0, 14.0],
         toggle_fade: [0.35, 0.7],
+        nested_fill: 0.5,
+        button_row_height: 40.0,
+        change_button: 20.0,
+        eye_width: 28.0,
+        input_button: 24.0,
+        chip_row_inset: 10.0,
         link_toggle_alpha: 0.62,
         circular_button: 34.0,
         drag_source_opacity: 0.45,

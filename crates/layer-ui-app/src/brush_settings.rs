@@ -46,7 +46,7 @@ fn item(item: BrushItem) -> DialogItem { DialogItem::Brush(item) }
 fn part(brush: BrushItem, target: FormTarget) -> FormPart<DialogItem> { FormPart { item: item(brush), target } }
 
 fn entry(label: &str) -> FormEntry<'_> {
-    FormEntry { label, detail: "", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false }
+    FormEntry { label, detail: "", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false, warning: false }
 }
 
 fn menu(title: &str, items: impl IntoIterator<Item = (String, bool, bool, UiAction)>) -> Activation {
@@ -110,7 +110,7 @@ fn setting_rows<'a>(host: &BrushSettingsHost, row: &'a BrushSettingRow) -> Vec<F
     let expanded = host.dynamics.open_key() == Some(row.setting.id);
     let pen = (!details.dynamics.is_empty()).then(|| FormToggle {
         icon: details.inputs.first().map_or("layer-pen-symbolic", |input| input.icon()), label: &details.pen_tooltip,
-        on: Some(expanded || !details.inputs.is_empty()), enabled: true, ink: ToggleInk::Plain,
+        on: Some(expanded || !details.inputs.is_empty()), enabled: true, ink: ToggleInk::Input,
     });
     let shown = row.in_tool_panel.unwrap_or(true);
     let eye = FormToggle { icon: if shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" }, label: &row.panel_tooltip,
@@ -208,7 +208,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, D
                         row: FormRow { id, label: &binding.label, description: "", enabled: true,
                             control: FormControl::Slider { numeric: &binding.amount.numeric, value: form.slider_value(id, binding.amount.value) } },
                         reset: None,
-                        toggles: vec![FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: None, enabled: true, ink: ToggleInk::Plain }],
+                        toggles: vec![FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: None, enabled: true, ink: ToggleInk::Input }],
                     }));
                 }
                 if !input.addable.is_empty() {

@@ -108,16 +108,16 @@ fn high_contrast() -> Vec<Row> {
 fn widget_types() -> Vec<Row> {
     vec![
         row!("widget.expander.arrow", "row.expander image.expander-row-arrow -gtk-icon-size 16px (.normal-icons)", |_d| n(16.0), |d| n(d.theme.metrics.icon.md)),
-        absent!("widget.expander.nested.fill", "row.expander list.nested background color-mix(card-shade-color 50%)", |d| c(d.glass(d.pal.lines.settings.card_shade).with_alpha(d.glass(d.pal.lines.settings.card_shade).0[3] * 0.5)), "kit expander rows have no nested list surface"),
-        absent!("widget.buttonrow.height", "row.button > box min-height 40px, margin 0 12px", |_d| n(40.0), "kit has no centred button row style"),
-        absent!("widget.statuspage.icon", "statuspage icon -gtk-icon-size 128px (compact 96px), title-1 type", |_d| n(128.0), "kit has no status page style"),
-        absent!("widget.statuspage.compact.icon", "statuspage.compact icon -gtk-icon-size 96px", |_d| n(96.0), "kit has no status page style"),
-        absent!("widget.spinner.opacity", "spinner:checked opacity 1 with a 1s spin", |_d| n(1.0), "kit has no spinner"),
-        absent!("widget.searchbar.reveal", "searchbar > revealer > box padding 6px", |_d| n(6.0), "kit has no reveal search bar"),
-        absent!("widget.textview.caret", "textview caret-color currentColor, text background transparent", |d| c(d.text()), "kit has no multi-line text view style"),
+        src!("widget.expander.nested.fill", "row.expander list.nested background color-mix(card-shade-color 50%)", |d| c(d.glass(d.pal.lines.settings.card_shade).with_alpha(d.glass(d.pal.lines.settings.card_shade).0[3] * 0.5)), "components/form.rs", "c.card_shade.0[3] * m.f.nested_fill", |d| c(d.theme.palette.card_shade.with_alpha(d.theme.palette.card_shade.0[3] * d.theme.metrics.form.nested_fill))),
+        src!("widget.buttonrow.height", "row.button > box min-height 40px, margin 0 12px", |_d| n(40.0), "components/form.rs", "return m.f.button_row_height;", |d| n(d.theme.metrics.form.button_row_height)),
+        excluded!("widget.statuspage.icon", "statuspage icon -gtk-icon-size 128px (compact 96px), title-1 type", |_d| n(128.0), "ctk empty states are a heading and a note (layer-ui-app dialogs/shortcuts.rs) and opening shows the launch cover; there is no icon status page"),
+        excluded!("widget.statuspage.compact.icon", "statuspage.compact icon -gtk-icon-size 96px", |_d| n(96.0), "ctk empty states are a heading and a note (layer-ui-app dialogs/shortcuts.rs); there is no icon status page"),
+        excluded!("widget.spinner.opacity", "spinner:checked opacity 1 with a 1s spin", |_d| n(1.0), "ctk reports print preparation as a status line (layer-ui-app panels/proof.rs paint_proof_status), not a spinner"),
+        src!("widget.searchbar.reveal", "searchbar > revealer > box padding 6px", |_d| n(6.0), "components/header/overlays.rs", "let [pad_y, pad_x] = f.top_bar_pad;", |d| n(d.theme.metrics.form.top_bar_pad[0])),
+        excluded!("widget.textview.caret", "textview caret-color currentColor, text background transparent", |d| c(d.text()), "the GTK app never creates a gtk::TextView, it only tests focus for one, and ctk has no multi-line text view"),
         src!("widget.link.color", "link, button.link color var(--accent-color) with underline", |d| c(d.theme.palette.standalone_accent), "components/form.rs", "theme.state_tint(theme.palette.standalone_accent, state, 0.16, 0.32)", |d| c(d.theme.palette.standalone_accent)),
         src!("widget.circular.size", "button.circular min 34x34 border-radius 9999px", |_d| n(34.0), "components/form.rs", "let size = m.f.circular_button;", |d| n(d.theme.metrics.form.circular_button)),
-        absent!("widget.warning.color", ".warning color --warning-color oklab(from yellow_5 / #cd9309 clamped)", |d| c(d.standalone(if d.dark { [0xcd, 0x93, 0x09] } else { [0xe5, 0xa5, 0x0a] })), "kit has no warning colour token"),
+        src!("widget.warning.color", ".warning color --warning-color oklab(from yellow_5 / #cd9309 clamped)", |d| c(d.standalone(if d.dark { [0xcd, 0x93, 0x09] } else { [0xe5, 0xa5, 0x0a] })), "components/form.rs", "theme.palette.warning", |d| c(d.theme.palette.warning)),
     ]
 }
 
