@@ -207,8 +207,8 @@ tasks.named("preBuild") { dependsOn(generateBrand) }
 val generateRustNotices by tasks.registering(Exec::class) {
     val out = layout.buildDirectory.dir("generated/capy/rustNotices").get().asFile
     workingDir = rootDir.resolve("../..")
-    commandLine(listOf("node", rootDir.resolve("package-notices.mjs").absolutePath, out.absolutePath) + capyAbis)
-    inputs.file(rootDir.resolve("package-notices.mjs"))
+    commandLine(listOf("node", rootDir.resolve("../layer-android-gpu/package-notices.mjs").absolutePath, rootDir.resolve("native/Cargo.toml").absolutePath, out.absolutePath) + capyAbis)
+    inputs.file(rootDir.resolve("../layer-android-gpu/package-notices.mjs"))
     inputs.files(rootDir.resolve("../../Cargo.lock"), rootDir.resolve("../../Cargo.toml"), rootDir.resolve("native/Cargo.toml"))
     inputs.files(fileTree(rootDir.resolve("../../crates")) { include("**/Cargo.toml") })
     inputs.files(fileTree(rootDir.resolve("../../vendor")) { include("**/Cargo.toml", "**/LICENSE*", "**/COPYING*") })

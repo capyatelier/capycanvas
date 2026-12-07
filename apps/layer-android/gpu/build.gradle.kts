@@ -9,6 +9,13 @@ val capyRustProfile = providers.gradleProperty("capyRustProfile")
     .orElse(providers.environmentVariable("CAPY_RUST_PROFILE"))
 val capyMinSdk = 31
 val capyReleaseIdentity = providers.gradleProperty("capyReleaseIdentity").isPresent
+val capyApplicationId = providers.gradleProperty("capyApplicationId")
+val capyVersion = Regex("^version = \"(\\d+)\\.(\\d+)\\.(\\d+)\"$", RegexOption.MULTILINE)
+    .find(providers.fileContents(rootProject.layout.projectDirectory.file("../../Cargo.toml")).asText.get())!!
+    .groupValues.drop(1).map(String::toInt)
+val capyVersionCode = capyVersion[0] * 1_000_000 + capyVersion[1] * 1_000 + capyVersion[2]
+val capyLastJetpackVersionCode = 1_001_003
+val capyLaunchers = listOf("zen-looking-up", "zen-facing-forward", "zen-bathing", "zen-sleeping")
 
 abstract class RustBuild : Exec() {
     @get:OutputDirectory
@@ -21,14 +28,31 @@ android {
     buildToolsVersion = "37.0.0"
     ndkVersion = "29.0.14206865"
     defaultConfig {
-        applicationId = providers.gradleProperty("capyApplicationId").getOrElse(if (capyReleaseIdentity) "art.capycanvas" else "art.capycanvas.gpu")
-        manifestPlaceholders["capyAppLabel"] = providers.gradleProperty("capyAppLabel").getOrElse("Capy GPU Android")
+        applicationId = capyApplicationId.getOrElse(if (capyReleaseIdentity) "art.capycanvas" else "art.capycanvas.gpu")
+        manifestPlaceholders["capyAppLabel"] = providers.gradleProperty("capyAppLabel").getOrElse(if (capyReleaseIdentity) "@string/capy_app_name" else "Capy GPU Android")
         minSdk = capyMinSdk
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = capyVersionCode
+        versionName = capyVersion.joinToString(".")
         ndk.abiFilters.addAll(capyAbis)
     }
+    buildTypes {
+        getByName("release") {
+            applicationIdSuffix = ".editor".takeIf { capyReleaseIdentity && !capyApplicationId.isPresent }
+            ndk.debugSymbolLevel = "FULL"
+            providers.environmentVariable("CAPY_UPLOAD_KEYSTORE").orNull?.let { keystore ->
+                signingConfig = signingConfigs.create("upload") {
+                    storeFile = file(keystore)
+                    storePassword = providers.environmentVariable("CAPY_UPLOAD_KEYSTORE_PASSWORD").get()
+                    keyAlias = "upload"
+                    keyPassword = storePassword
+                }
+            }
+        }
+    }
+    sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/capy/res").get().asFile)
+    sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/capy/appNames").get().asFile)
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/capy/assets").get().asFile)
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -56,3 +80,84 @@ androidComponents.onVariants { variant ->
     }
     variant.sources.jniLibs?.addGeneratedSourceDirectory(rustBuild) { it.jniDirectory }
 }
+
+val checkReleaseVersionCode by tasks.registering {
+    val code = capyVersionCode
+    val floor = capyLastJetpackVersionCode
+    val release = capyReleaseIdentity
+    doLast { check(!release || code > floor) { "Release versionCode $code must exceed the last Jetpack release's $floor" } }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(checkReleaseVersionCode) }
+
+val generateAppNames by tasks.registering(Exec::class) {
+    val script = rootDir.resolve("../../tools/build/app_names.py")
+    val output = layout.buildDirectory.dir("generated/capy/appNames").get().asFile
+    inputs.file(script)
+    inputs.file(rootDir.resolve("../../crates/layer-ui/src/localization_languages.rs"))
+    inputs.files(fileTree(rootDir.resolve("../../assets/locales")) { include("*/common.ftl") })
+    outputs.dir(output)
+    commandLine("python3", script, "android", output)
+}
+tasks.named("preBuild") { dependsOn(generateAppNames) }
+
+val generateLaunchers by tasks.registering {
+    val icons = rootDir.resolve("../../assets/icons")
+    val output = layout.buildDirectory.dir("generated/capy/res").get().asFile
+    val launchers = capyLaunchers
+    inputs.files(launchers.map { icons.resolve("layer-$it-symbolic.svg") })
+    outputs.dir(output)
+    doLast {
+        output.deleteRecursively()
+        for (directory in listOf("drawable", "mipmap-anydpi", "mipmap-anydpi-v33")) output.resolve(directory).mkdirs()
+        for (icon in launchers) {
+            val svg = icons.resolve("layer-$icon-symbolic.svg").readText()
+            val pose = Regex("""<path[^>]*\sd="([^"]+)"""").find(svg)?.groupValues?.get(1) ?: error("Missing shared $icon path")
+            val box = Regex("""viewBox="([^"]+)"""").find(svg)!!.groupValues[1].split(" ").map(String::toFloat)
+            val name = icon.replace('-', '_')
+            val scale = (216f * 440f / 512f) / maxOf(box[2], box[3])
+            val x = (324 - box[2] * scale) / 2 - box[0] * scale
+            val y = (324 - box[3] * scale) / 2 - box[1] * scale
+            output.resolve("drawable/capy_mark_$name.xml").writeText("""
+                <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="324" android:viewportHeight="324">
+                  <group android:translateX="$x" android:translateY="$y" android:scaleX="$scale" android:scaleY="$scale">
+                    <path android:fillColor="#f6f5f4" android:fillType="evenOdd" android:pathData="$pose" />
+                  </group>
+                </vector>
+            """.trimIndent())
+            for ((directory, monochrome) in listOf("mipmap-anydpi" to "", "mipmap-anydpi-v33" to """<monochrome android:drawable="@drawable/capy_mark_$name" />"""))
+                output.resolve("$directory/capy_launcher_$name.xml").writeText("""
+                    <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+                      <background android:drawable="@color/capy_brand_background" />
+                      <foreground android:drawable="@drawable/capy_mark_$name" />
+                      $monochrome
+                    </adaptive-icon>
+                """.trimIndent())
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(generateLaunchers) }
+
+val generateRustNotices by tasks.registering(Exec::class) {
+    val script = rootDir.resolve("../layer-android-gpu/package-notices.mjs")
+    val out = layout.buildDirectory.dir("generated/capy/rustNotices").get().asFile
+    workingDir = rootDir.resolve("../..")
+    commandLine(listOf("node", script.absolutePath, rootDir.resolve("../layer-android-gpu/Cargo.toml").absolutePath, out.absolutePath) + capyAbis)
+    inputs.file(script)
+    inputs.files(rootDir.resolve("../../Cargo.lock"), rootDir.resolve("../../Cargo.toml"), rootDir.resolve("../layer-android-gpu/Cargo.toml"))
+    inputs.files(fileTree(rootDir.resolve("../../crates")) { include("**/Cargo.toml") })
+    inputs.files(fileTree(rootDir.resolve("../../vendor")) { include("**/Cargo.toml", "**/LICENSE*", "**/COPYING*") })
+    inputs.files(fileTree(rootDir.resolve("../../tools/build")) { include("dependency-notices.mjs", "about.toml", "licenses/**") })
+    inputs.property("abi", capyAbis)
+    inputs.property("rustVersion", providers.exec { commandLine("rustc", "--version") }.standardOutput.asText)
+    outputs.dir(out)
+}
+
+val copyNotices by tasks.registering(Sync::class) {
+    dependsOn(generateRustNotices)
+    from(layout.buildDirectory.dir("generated/capy/rustNotices"))
+    from(rootDir.resolve("../..")) {
+        include("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "BRANDING.md", "THIRD_PARTY_NOTICES.md")
+    }
+    into(layout.buildDirectory.dir("generated/capy/assets/licenses"))
+}
+tasks.named("preBuild") { dependsOn(copyNotices) }

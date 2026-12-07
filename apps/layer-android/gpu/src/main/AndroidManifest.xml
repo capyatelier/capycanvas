@@ -2,16 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
-    <application android:label="${capyAppLabel}" android:icon="@android:drawable/sym_def_app_icon"
+    <application android:label="${capyAppLabel}" android:icon="@mipmap/capy_launcher_zen_looking_up"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" android:hardwareAccelerated="true"
         android:enableOnBackInvokedCallback="true">
         <activity android:name=".GpuActivity" android:exported="true" android:launchMode="singleTask"
             android:windowSoftInputMode="adjustNothing"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|locale|layoutDirection">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -30,6 +26,34 @@
                 <data android:mimeType="application/vnd.capycanvas" />
             </intent-filter>
         </activity>
+        <activity-alias android:name="art.capycanvas.LauncherZenLookingUp" android:targetActivity=".GpuActivity" android:exported="true"
+            android:icon="@mipmap/capy_launcher_zen_looking_up">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name="art.capycanvas.LauncherZenFacingForward" android:targetActivity=".GpuActivity" android:exported="true"
+            android:icon="@mipmap/capy_launcher_zen_facing_forward" android:enabled="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name="art.capycanvas.LauncherZenBathing" android:targetActivity=".GpuActivity" android:exported="true"
+            android:icon="@mipmap/capy_launcher_zen_bathing" android:enabled="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name="art.capycanvas.LauncherZenSleeping" android:targetActivity=".GpuActivity" android:exported="true"
+            android:icon="@mipmap/capy_launcher_zen_sleeping" android:enabled="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <provider android:name="art.capycanvas.ctk.CtkClipboardProvider" android:authorities="${applicationId}.ctkclipboard"
             android:exported="false" android:grantUriPermissions="true" />
     </application>

@@ -5,9 +5,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dependencyNotices } from "../../tools/build/dependency-notices.mjs";
 
-const app = dirname(fileURLToPath(import.meta.url)), root = resolve(app, "../..");
-const [output, ...abis] = process.argv.slice(2);
-if (!output || !abis.length) throw new Error("Usage: node package-notices.mjs OUTPUT ABI...");
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const [manifest, output, ...abis] = process.argv.slice(2);
+if (!manifest || !output || !abis.length) throw new Error("Usage: node package-notices.mjs CARGO_TOML OUTPUT ABI...");
 const targets = abis.map(abi => {
   const target = { "arm64-v8a": "aarch64-linux-android", "x86_64": "x86_64-linux-android",
     "armeabi-v7a": "armv7-linux-androideabi", "x86": "i686-linux-android" }[abi];
@@ -15,7 +15,7 @@ const targets = abis.map(abi => {
   return target;
 });
 const licensing = JSON.parse(execFileSync(process.env.LAYER_CARGO_ABOUT || "cargo-about", [
-  "generate", "--locked", "--fail", "--manifest-path", join(app, "native/Cargo.toml"),
+  "generate", "--locked", "--fail", "--manifest-path", resolve(manifest),
   "--config", join(root, "tools/build/about.toml"), ...targets.flatMap(target => ["--target", target]),
   "--format", "json",
 ], { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] }));

@@ -127,6 +127,12 @@ only under your own application ID:
   "-PcapyApplicationId=$(python3 ../../tools/devices/devices.py appid)")
 ```
 
+`-PcapyReleaseIdentity` builds it under the released identity: the release build
+type gets the Play ID `art.capycanvas.editor`, the localized app name, the four
+launcher aliases the Jetpack app shipped, notices and upload signing from
+`CAPY_UPLOAD_KEYSTORE`. Its `versionCode` follows the release scheme, and
+`preReleaseBuild` refuses one that does not exceed the last Jetpack release's.
+
 ### Isolated installs
 
 Release builds use the Google Play application ID `art.capycanvas.editor`.
