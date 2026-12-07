@@ -65,7 +65,7 @@ fn tool_group_commands_publish_medium_choices_and_remember_dynamic_icons() {
     for platform in Platform::ALL {
         for (command, groups) in [
             (CommandId::Pencil, &[ToolGroup::Pencil, ToolGroup::Pastel][..]),
-            (CommandId::Brush, &[ToolGroup::Paint, ToolGroup::Watercolor, ToolGroup::Oil]),
+            (CommandId::Brush, &[ToolGroup::Watercolor, ToolGroup::Paint, ToolGroup::Oil]),
         ] {
             let control = ToolbarControl::Command { command };
             assert!(control.has_variants());
@@ -113,6 +113,28 @@ fn tool_group_commands_publish_medium_choices_and_remember_dynamic_icons() {
             assert_eq!(selected_slot_variant(&restored, tile), variant);
             assert_eq!(selected_slot_variant(&restored, header), variant);
         }
+    }
+}
+
+#[test]
+fn paint_workspace_brush_button_lists_watercolor_before_paint_and_opens_watercolor() {
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        let mut workspace = s.state().workspace.clone();
+        workspace.layout = WorkspacePreset::Illustrator.layout(platform);
+        let toolbar = Panel::Toolbar;
+        let brush = ToolbarControl::Command { command: CommandId::Brush };
+        let tile = workspace.layout.panel(toolbar).unwrap().tiles().iter().find(|tile| tile.control == brush).unwrap().id;
+        s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(workspace) }).unwrap();
+        let anchor = DrawerAnchor::Tile { panel: toolbar, tile };
+        let groups: Vec<_> = slot_menu(&s, anchor).into_iter().filter_map(|item| match item.action {
+            Some(UiAction::ChooseToolVariant { variant: ToolVariant::BrushGroup { group }, .. }) => Some(group),
+            _ => None,
+        }).collect();
+        assert_eq!(groups, [ToolGroup::Watercolor, ToolGroup::Paint, ToolGroup::Oil], "{platform:?}");
+        assert_eq!(selected_slot_variant(&s, anchor), ToolVariant::BrushGroup { group: ToolGroup::Watercolor }, "{platform:?}");
+        activate_slot(&mut s, anchor);
+        assert_eq!(tools::group(s.state().brush.preset), ToolGroup::Watercolor, "{platform:?}");
     }
 }
 

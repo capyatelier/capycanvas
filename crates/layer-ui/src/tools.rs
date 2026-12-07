@@ -37,7 +37,7 @@ impl Tool {
         }
     }
     pub fn default_preset(self) -> u32 {
-        PRESETS.iter().find(|p| tool(p.0 as u32) == self).unwrap().0 as u32
+        ToolGroup::ALL.into_iter().flat_map(group_presets).find(|&id| tool(id) == self).unwrap()
     }
 }
 impl CommandId {
@@ -121,8 +121,8 @@ tool_groups! {
     Pen: Pen, TOOL_GROUP_PEN, "pen";
     Pencil: Pencil, TOOL_GROUP_PENCIL, "pencil";
     Pastel: Pencil, TOOL_GROUP_PASTEL, "pastel";
-    Paint: Brush, TOOL_GROUP_PAINT, "paint";
     Watercolor: Brush, TOOL_GROUP_WATERCOLOR, "watercolor";
+    Paint: Brush, TOOL_GROUP_PAINT, "paint";
     Oil: Brush, TOOL_GROUP_OIL, "oil-paint";
     Eraser: Eraser, TOOL_GROUP_ERASER, "eraser";
     Airbrush: Airbrush, TOOL_GROUP_AIRBRUSH, "airbrush";
