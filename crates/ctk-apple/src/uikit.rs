@@ -33,7 +33,7 @@ use block2::RcBlock;
 use ctk_runtime::services::{Completion, DragSession, DropPhase, FileChoice, FileChooserMode, FileChooserRequest, ServiceError};
 use objc2::runtime::ProtocolObject;
 use objc2_ui_kit::{
-    UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction,
+    UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction, UIScribbleInteraction, UIScribbleInteractionDelegate,
     UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
     UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIRotationGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
     UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
@@ -63,6 +63,7 @@ pub(crate) struct ViewIvars {
     fingers: RefCell<FingerInput>,
     pencil: RefCell<PencilInput>,
     drops: RefCell<Option<Retained<DropTarget>>>,
+    scribble: RefCell<Option<Retained<ScribbleGate>>>,
     input_delegate: RefCell<Option<Weak<ProtocolObject<dyn UITextInputDelegate>>>>,
     tokenizer: RefCell<Option<Retained<UITextInputStringTokenizer>>>,
 }
@@ -586,6 +587,10 @@ impl CtkView {
         let interaction = UIDropInteraction::initWithDelegate(UIDropInteraction::alloc(mtm), ProtocolObject::from_ref(&*drops));
         view.addInteraction(ProtocolObject::from_ref(&*interaction));
         view.ivars().drops.replace(Some(drops));
+        let scribble = ScribbleGate::new(mtm);
+        let interaction = UIScribbleInteraction::initWithDelegate(UIScribbleInteraction::alloc(mtm), ProtocolObject::from_ref(&*scribble));
+        view.addInteraction(ProtocolObject::from_ref(&*interaction));
+        view.ivars().scribble.replace(Some(scribble));
         view.observe_keyboard();
         view
     }
@@ -751,6 +756,28 @@ impl CtkView {
 #[derive(Default)]
 struct DropIvars {
     drag: RefCell<DragSession>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkAppleScribbleGate"]
+    struct ScribbleGate;
+
+    unsafe impl NSObjectProtocol for ScribbleGate {}
+
+    unsafe impl UIScribbleInteractionDelegate for ScribbleGate {
+        #[unsafe(method(scribbleInteraction:shouldBeginAtLocation:))]
+        fn should_begin(&self, _interaction: &UIScribbleInteraction, _location: CGPoint) -> bool {
+            editing()
+        }
+    }
+);
+
+impl ScribbleGate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
 }
 
 define_class!(
