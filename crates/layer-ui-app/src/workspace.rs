@@ -102,6 +102,18 @@ impl WorkspacePart {
 pub(crate) fn reg(table: &mut PartTable<WorkspacePart>, mount: MountId, part: WorkspacePart) -> LocalHit {
     table.register_hit(mount, part.part_key(), part)
 }
+fn release_drawer_swipe(state: &mut HostState, now_ns: u64) -> Option<CustomizationAction> {
+    let reduced = state.motion.reduced_motion();
+    let swipe = state.drawer_swipe.as_mut().filter(|swipe| swipe.held())?;
+    if !swipe.placed() {
+        state.drawer_swipe = None;
+        return None;
+    }
+    if swipe.release(now_ns, reduced) { return None; }
+    let crate::hit::DrawerId::Column { group, .. } = swipe.id else { return None };
+    Some(CustomizationAction::ToggleColumnDrawer { group, panel: swipe.panel })
+}
+
 fn resize_edge_cursor(edge: ResizeEdge) -> CursorIcon {
     use {CursorIcon as C, ResizeEdge as E};
     match edge {
@@ -288,11 +300,23 @@ impl WorkspaceController {
         let mut edge = resolved.edge_grab_at(origin, kind, contact);
         if edge.is_none() && inward.is_none() { return None; }
         let original = ctx.layout_arc();
+        let down_ns = ev.now_ns;
         Some(ctk::DirectionalClaim { track: Box::new(move |ctx, ev, axis| {
             if !ctx.state().snapshot.as_ref().is_some_and(|s| s.edge_workspace_revision == revision) { return P::Cancelled; }
             let dx = ev.pos[0] - origin[0];
-            if axis == ctk::GestureAxis::Horizontal && inward == Some(dx.signum()) {
-                return if ctx.state().layout.hits.iter().any(|(r, h)| *h == pressed.target && *r == rect) { P::Accepted((pressed.clone(), rect)) } else { P::Cancelled };
+            if axis == ctk::GestureAxis::Horizontal && let Some(inward) = inward.filter(|inward| *inward == dx.signum()) {
+                if !ctx.state().layout.hits.iter().any(|(r, h)| *h == pressed.target && *r == rect) { return P::Cancelled; }
+                if let Some(W::CollapsedColumnIcon { column, group, panel }) = ws {
+                    let id = crate::hit::DrawerId::Column { column, group };
+                    let state = ctx.state_mut();
+                    let reduced = state.motion.reduced_motion();
+                    state.drawer_swipe = (!reduced && state.snapshot.as_ref().is_some_and(|snap| crate::drawers::find_drawer(snap, id).is_none())).then(|| {
+                        let mut swipe = crate::drawers::DrawerSwipe::press(id, panel, origin[0], inward, down_ns);
+                        swipe.drag(ev.pos[0], ev.now_ns, reduced);
+                        swipe
+                    });
+                }
+                return P::Accepted((pressed.clone(), rect));
             }
             let Some(grab) = edge.as_mut() else { return P::Declined };
             match grab.track(ev.pos) {
@@ -431,17 +455,27 @@ impl WorkspaceController {
                             pending_tab: None, origin_bounds: Bounds::default(), started_seq: state.shell.next_action_seq() };
                         return Update::intent(start_drag(state, kind, original, pos)).with_capture();
                     }
+                    let id = crate::hit::DrawerId::Column { column, group };
+                    if matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_))) && state.drawer_swipe.is_some_and(|swipe| swipe.id == id && swipe.held()) {
+                        return cust(CA::ToggleColumnDrawer { group, panel }).with_capture();
+                    }
                     cust(CA::ToggleColumnDrawer { group, panel })
                 }
                 Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
                 None => Update::ignored(),
             },
             PointerPhase::Move | PointerPhase::Up => {
-                if ev.phase == PointerPhase::Up { state.workspace.edge_drag = None; }
+                let up = ev.phase == PointerPhase::Up;
+                if up { state.workspace.edge_drag = None; }
+                let reduced = state.motion.reduced_motion();
+                if let Some(swipe) = state.drawer_swipe.as_mut().filter(|swipe| swipe.held()) {
+                    swipe.drag(ev.pos[0], ev.now_ns, reduced);
+                    if !up { return Update::consumed().with_rebuild(); }
+                    return release_drawer_swipe(state, ev.now_ns).map_or_else(Update::consumed, cust).with_release().with_rebuild();
+                }
                 let Some(drag) = state.workspace.drag.as_mut().filter(|d| !d.is_released()) else {
                     return Update::ignored();
                 };
-                let up = ev.phase == PointerPhase::Up;
                 let (phase, delta) = if up {
                     drag.release(pos, state.shell.next_action_seq());
                     (C::Up, drag.delta())
@@ -473,7 +507,10 @@ impl WorkspaceController {
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 state.workspace.edge_drag = None;
-                state.workspace.cancel_interaction(ev, &layout.tabs, state.shell.next_action_seq())
+                let closing = release_drawer_swipe(state, ev.now_ns);
+                let mut update = state.workspace.cancel_interaction(ev, &layout.tabs, state.shell.next_action_seq());
+                if let Some(action) = closing { update.push_intent(AppIntent::from(UiAction::Customize { action })); }
+                update
             }
         }
     }
@@ -1325,6 +1362,71 @@ mod tests {
             assert!(up.ui_actions().next().is_none() && !host.has_pointer_capture());
             snapshot = snap(&mut session, Some(&snapshot), sequence + 1);
             assert!(crate::drawers::find_drawer(&snapshot, id).is_some_and(|d| d.columns.iter().flatten().any(|&p| p == panel)));
+        }
+    }
+
+    #[test]
+    fn a_drawer_swiped_from_its_icon_follows_the_finger_and_settles_open_or_closed_by_position_and_speed() {
+        use ctk::{PointerEvent, PointerPhase as Phase};
+        let viewport = [1600., 1000.];
+        for (reach, step_ms, open) in [(0.8, 16, true), (0.3, 60, false), (0.25, 2, true)] {
+            let mut session = make_session();
+            let panel = Panel::Layers;
+            let group = session.state().workspace.layout.panel_group(panel).unwrap();
+            let column = session.state().workspace.layout.column_for_group(group).unwrap();
+            for action in [CustomizationAction::SetColumnDrawers { column, drawers: true },
+                CustomizationAction::SetColumnCollapsed { group: column, collapsed: true }] {
+                session.dispatch(UiAction::Customize { action }).unwrap();
+            }
+            let id = crate::hit::DrawerId::Column { column, group };
+            let mut host = WorkspaceHost::new();
+            let mut snapshot = snap(&mut session, None, 1);
+            let mut seq = 1;
+            let mut t = 1_000_000;
+            let mut frame = |host: &mut WorkspaceHost, session: &mut UiSession<StubRenderer>, snapshot: &mut Arc<UiSnapshot>, actions: Vec<UiAction>, t: u64| {
+                for action in actions { session.dispatch(action).unwrap(); }
+                seq += 1;
+                *snapshot = snap(session, Some(snapshot), seq);
+                host.update_snapshot(snapshot.clone(), t);
+                host.build_scene(viewport, 1.0, Some(true), t);
+            };
+            frame(&mut host, &mut session, &mut snapshot, Vec::new(), t);
+            let icon = host.target_rect(TargetQuery::Collapsed(panel)).unwrap();
+            let from = [icon.x + icon.width * 0.5, icon.y + icon.height * 0.5];
+            let inward = (host.resolved_layout().unwrap().work_area.x + host.resolved_layout().unwrap().work_area.width * 0.5 - from[0]).signum();
+            let event = |phase, x: f32, t| PointerEvent::touch(13, phase, [x, from[1]], viewport, t);
+            let _ = host.dispatch_pointer(event(Phase::Down, from[0], t));
+            t += 16_000_000;
+            let claimed: Vec<_> = host.dispatch_pointer(event(Phase::Move, from[0] + inward * 32., t)).into_ui_actions().collect();
+            assert!(claimed.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { .. } })), "the swipe opens the drawer");
+            frame(&mut host, &mut session, &mut snapshot, claimed, t);
+            let full = crate::drawers::find_drawer(&snapshot, id).and_then(|drawer| crate::drawers::resolve_drawer_placement(drawer, &snapshot.layout_input, viewport,
+                snapshot.is_float_document, &layer_ui_kit::CAPY_METRICS)).map(|placement| placement.bounds.width).unwrap();
+            let mut edges = Vec::new();
+            for step in 1..=6 {
+                t += step_ms * 1_000_000;
+                let x = from[0] + inward * (32. + (full * reach - 32.) * step as f32 / 6.);
+                let moved: Vec<_> = host.dispatch_pointer(event(Phase::Move, x, t)).into_ui_actions().collect();
+                frame(&mut host, &mut session, &mut snapshot, moved, t);
+                edges.push(host.target_rect(TargetQuery::Drawer).map_or(0., |r| if inward < 0. { r.x } else { r.x + r.width }));
+            }
+            assert!(edges.windows(2).all(|pair| (pair[1] - pair[0] - inward * (full * reach - 32.) / 6.).abs() < 1.5),
+                "the held drawer's edge follows the finger to {reach} of {full}: {edges:?}");
+            t += 4_000_000;
+            let released: Vec<_> = host.dispatch_pointer(event(Phase::Up, from[0] + inward * full * reach, t)).into_ui_actions().collect();
+            assert_eq!(released.is_empty(), open, "a release past half or a flick keeps it open, otherwise it closes: {released:?}");
+            frame(&mut host, &mut session, &mut snapshot, released, t);
+            let settle = (layer_ui_kit::CAPY_METRICS.motion.navigation.curve().spring_settle_from(-full, 0.0, 0.25).unwrap() * 1e9) as u64;
+            let mut shown = Vec::new();
+            for _ in 0..40 {
+                t += 16_000_000;
+                frame(&mut host, &mut session, &mut snapshot, Vec::new(), t);
+                shown.push(host.target_rect(TargetQuery::Drawer).map_or(0., |r| r.width));
+                if !host.has_animating_drawers() { break; }
+            }
+            assert!(!host.has_animating_drawers() && shown.len() as u64 * 16_000_000 <= settle + 32_000_000, "the drawer settles on its spring: {shown:?}");
+            assert_eq!(crate::drawers::find_drawer(&snapshot, id).is_some(), open);
+            assert!(if open { shown.windows(2).all(|p| p[1] >= p[0]) } else { shown.windows(2).all(|p| p[1] <= p[0]) }, "it settles without bouncing: {shown:?}");
         }
     }
 

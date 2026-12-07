@@ -14036,7 +14036,7 @@ enum ClaimDevice { Mouse, Finger, Pen }
 enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]), Jitter([f32; 2]), Hover([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings, Form(FormScene), Audit(&'static str) }
+enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, DrawerRail, Drawer, Settings, Form(FormScene), Audit(&'static str) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FormScene { Preferences(layer_ui::SettingsPage), BrushSettings, Calibration }
@@ -14235,7 +14235,7 @@ fn claim_probe_points(host: &WorkspaceHost, r: ctk_scene::Rect) -> Vec<(String, 
 }
 
 fn claim_rig() -> ClaimRig {
-    use ClaimScene::{Bubble, Drawer, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
+    use ClaimScene::{Bubble, Drawer, DrawerRail, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
     let viewport = [1440.0, 720.0];
     let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
     let base = apply_host_measurements(&mut session, viewport, 1., 1);
@@ -14271,6 +14271,7 @@ fn claim_rig() -> ClaimRig {
     });
     let (column, group, panel) = icon.expect("a collapsed column icon");
     session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetColumnDrawers { column, drawers: true } }).unwrap();
+    scenes.push((DrawerRail, snap_with_n_layers(&apply_host_measurements(&mut session, viewport, 1., 3), 40), viewport));
     session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::ToggleColumnDrawer { group, panel } }).unwrap();
     scenes.push((Drawer, snap_with_n_layers(&apply_host_measurements(&mut session, viewport, 1., 3), 40), viewport));
     session.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
@@ -14285,11 +14286,18 @@ fn claim_rig() -> ClaimRig {
 fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     use ClaimDevice::{Finger, Mouse, Pen};
     use ClaimGesture::{DoubleTap, Drag, Hold, Hover, Secondary, Tap};
-    use ClaimScene::{Bubble, Drawer, Form, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
+    use ClaimScene::{Bubble, Drawer, DrawerRail, Form, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
     use crate::panels::PanelPart as PP;
     use crate::overlays::OverlayPart as OP;
     use layer_ui_kit::components::form::{FormPart, FormTarget};
     let rig = claim_rig();
+    let rail = rig.host(DrawerRail);
+    let (rail_panel, rail_icon) = rail.latest_layout().hits.iter().find_map(|(r, hit)| match rail.latest_layout().parts.workspace(*hit) {
+        Some(crate::workspace::WorkspacePart::CollapsedColumnIcon { panel, .. }) => Some((panel, *r)),
+        _ => None,
+    }).expect("the drawer rail icon");
+    let work = rail.latest_layout().resolved.as_ref().unwrap().work_area;
+    let pull = (work.x + work.width * 0.5 - rail_icon.x).signum() * 200.0;
     let probe = rig.host(Workspace);
     let menu_step = [layer_ui::ApplicationMenu::File, layer_ui::ApplicationMenu::Edit].map(|menu| probe.target_rect(TargetQuery::Menu(menu)).expect("menu bar titles"))
         .into_iter().map(|r| r.x + r.width * 0.5).reduce(|file, edit| edit - file).unwrap();
@@ -14344,6 +14352,8 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         ("INP-R4 a panel tab drag past slop moves the tab and selects nothing", "workspace_tab_drag.rs:186", Workspace,
             Box::new(query(TargetQuery::Tab(Panel::Palettes))), vec![Mouse, Finger, Pen], Drag([90.0, 160.0]),
             Box::new(|s| !s.acted("SelectPanelTab"))),
+        ("SPR-6 a finger or pen swipe from a drawer column's edge icon pulls its drawer out and settles", "workspace_drawer.rs:120", DrawerRail,
+            Box::new(query(TargetQuery::Collapsed(rail_panel))), vec![Finger, Pen], Drag([pull, 0.0]), Box::new(|s| s.acted("ToggleColumnDrawer") && s.settled)),
         ("SPR-4 a panel tab dragged along its strip slides its neighbours on the reorder spring and settles", "workspace_tab_drag.rs:72", Workspace,
             Box::new(query(TargetQuery::Tab(Panel::Palettes))), vec![Mouse, Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| !s.acted("SelectPanelTab") && s.settled)),
         ("6.1 panel tab long press opens its context menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
