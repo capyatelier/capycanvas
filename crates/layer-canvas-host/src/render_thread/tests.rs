@@ -3067,3 +3067,40 @@ fn an_idle_sdr_worker_holding_a_color_candidate_past_its_timeout_wakes_on_the_de
     worker.advance_color();
     assert_eq!(owner.poll_prepared_color(), Some(Err("Color renderer preparation timed out".into())), "the deadline's wake alone fails the request");
 }
+
+#[test]
+fn a_worker_step_submits_at_most_one_queued_capture_and_delivers_at_most_one_readback() {
+    let (mut worker, _preparation) = bound_worker(Default::default());
+    let (owner, commands, _chrome, _reply) = channels(Default::default());
+    let view = ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    worker.set_view(view, Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. }).unwrap();
+    let readbacks: Vec<_> = (0..100).map(|_| owner.request_capture(crate::display_color::ViewColor::Srgb).unwrap()).collect();
+    for command in commands.try_iter() {
+        if let Command::Capture(color, reply) = command { worker.captures.push_back(PendingCapture { color, reply, presenter: None }); }
+    }
+    let paused = worker.renderer.hold_compiles();
+    pollster::block_on(worker.advance_captures());
+    drop(paused);
+    let mut results: Vec<Option<Result<ReadbackImage, String>>> = readbacks.iter().map(|_| None).collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while results.iter().any(Option::is_none) {
+        let (queued, flying) = (worker.captures.len(), worker.capture_flights.len());
+        pollster::block_on(worker.advance_captures());
+        let handled = queued - worker.captures.len();
+        assert!(handled <= 1, "one step took {handled} captures from the queue");
+        assert!(worker.capture_flights.len() + 1 >= flying, "one step delivered {} readbacks", flying - worker.capture_flights.len());
+        let mut sent = 0;
+        for (result, readback) in results.iter_mut().zip(&readbacks).filter(|(result, _)| result.is_none()) {
+            if let Ok(image) = readback.0.try_recv() { *result = Some(image); sent += 1; }
+        }
+        assert!(sent <= handled + 1, "one step replied to {sent} captures");
+        let delivered = results.iter().flatten().count();
+        if !worker.captures_runnable() {
+            worker.renderer.wait_idle().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(std::time::Instant::now() < deadline, "{delivered} of 100 captures were delivered");
+    }
+    let failures: Vec<_> = results.into_iter().flatten().filter_map(Result::err).collect();
+    assert!(failures.is_empty(), "every capture reads back: {failures:?}");
+}

@@ -2370,7 +2370,8 @@ struct Worker {
     transition: Option<CanvasTransition>,
     preparation: Option<Arc<PreparationSignal>>,
     captures: VecDeque<PendingCapture>,
-    capture_flights: Vec<CaptureFlight>,
+    capture_flights: VecDeque<CaptureFlight>,
+    capture_front_waits: bool,
     preparation_wake:Option<layer_host::PreparationWake>,
     watch: layer_host::DeviceWatch,
     device_failure: Option<layer_host::gpu::FailureWake>,
@@ -2796,7 +2797,7 @@ impl Worker {
                     let quiet = last_canvas_frame.saturating_add(CANVAS_QUIET.as_nanos() as u64);
                     let optional = (!pending_thumbnails.is_empty() && !frame_admissible || self.renderer.filter_previews_pending()) && quiet > now;
                     let facts = WorkerFacts {
-                        work: reserve || matches!(idle, PreparationCommand::Ready)
+                        work: reserve || matches!(idle, PreparationCommand::Ready) || self.captures_runnable()
                             || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty(),
                         submission: self.renderer.has_pending_submission(),
                         head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
@@ -3255,7 +3256,7 @@ impl Worker {
             transition,
             watch: gpu.watch,
             device_failure: None,
-            preparation:None,captures:VecDeque::new(),capture_flights:Vec::new(),preparation_wake:None,
+            preparation:None,captures:VecDeque::new(),capture_flights:VecDeque::new(),capture_front_waits:false,preparation_wake:None,
             view_color,
             overlays: None,
             platform,
@@ -4022,43 +4023,52 @@ impl Worker {
         presenter.set_overviews(&self.renderer, &self.overviews);
         Ok(presenter)
     }
-    fn submit_captures(&mut self) {
-        while let Some(capture) = self.captures.front_mut() {
-            let Some((view, geometry)) = self.last_view.zip(self.geometry) else {
-                let capture = self.captures.pop_front().unwrap();
-                capture.reply.send(Err("Canvas has not rendered".into()));
-                continue;
-            };
-            let (held, color) = (capture.presenter.take(), capture.color);
-            let presenter = match held.map_or_else(|| self.capture_presenter(color, geometry), Ok) {
-                Ok(presenter) => presenter,
-                Err(failure) => {
-                    let capture = self.captures.pop_front().unwrap();
-                    capture.reply.send(Err(failure));
-                    continue;
-                }
-            };
-            let capture = self.captures.front_mut().unwrap();
-            let presenter = capture.presenter.insert(presenter);
-            if !presenter.readback_ready(&self.renderer) { return; }
-            let mut capture = self.captures.pop_front().unwrap();
-            match capture.presenter.as_mut().unwrap().submit_readback_rgba8(&self.renderer, view, self.surround) {
-                Ok(mapped) => self.capture_flights.push((Box::pin(mapped), capture.reply)),
-                Err(failure) => capture.reply.send(Err(error(failure))),
+    fn submit_capture(&mut self) -> Option<CaptureFlight> {
+        let capture = self.captures.front_mut()?;
+        let Some((view, geometry)) = self.last_view.zip(self.geometry) else {
+            self.captures.pop_front().unwrap().reply.send(Err("Canvas has not rendered".into()));
+            return None;
+        };
+        let (held, color) = (capture.presenter.take(), capture.color);
+        let presenter = match held.map_or_else(|| self.capture_presenter(color, geometry), Ok) {
+            Ok(presenter) => presenter,
+            Err(failure) => {
+                self.captures.pop_front().unwrap().reply.send(Err(failure));
+                return None;
+            }
+        };
+        let capture = self.captures.front_mut().unwrap();
+        let presenter = capture.presenter.insert(presenter);
+        if !presenter.readback_ready(&self.renderer) { return None; }
+        let mut capture = self.captures.pop_front().unwrap();
+        match capture.presenter.as_mut().unwrap().submit_readback_rgba8(&self.renderer, view, self.surround) {
+            Ok(mapped) => Some((Box::pin(mapped), capture.reply)),
+            Err(failure) => {
+                capture.reply.send(Err(error(failure)));
+                None
             }
         }
     }
+    fn captures_runnable(&self) -> bool {
+        self.captures.front().is_some_and(|capture| capture.presenter.is_none()) || !self.capture_flights.is_empty() && !self.capture_front_waits
+    }
     async fn advance_captures(&mut self) {
-        self.submit_captures();
-        if self.capture_flights.is_empty() { return; }
+        let mut submitted = self.submit_capture();
+        if submitted.is_none() && self.capture_flights.is_empty() { return; }
         std::future::poll_fn(|context| {
-            let mut index = 0;
-            while index < self.capture_flights.len() {
-                match self.capture_flights[index].0.as_mut().poll(context) {
-                    Poll::Ready(result) => self.capture_flights.swap_remove(index).1.send(result.map_err(error)),
-                    Poll::Pending => index += 1,
+            if let Some((mut mapped, reply)) = submitted.take() {
+                match mapped.as_mut().poll(context) {
+                    Poll::Ready(result) => {
+                        reply.send(result.map_err(error));
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending => self.capture_flights.push_back((mapped, reply)),
                 }
             }
+            self.capture_front_waits = self.capture_flights[0].0.as_mut().poll(context).map(|result| {
+                let (_, reply) = self.capture_flights.pop_front().unwrap();
+                reply.send(result.map_err(error));
+            }).is_pending();
             Poll::Ready(())
         }).await
     }
