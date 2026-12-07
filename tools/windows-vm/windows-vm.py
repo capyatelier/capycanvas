@@ -1021,7 +1021,7 @@ Start-ScheduledTask {task}
 
 def build_inputs(hashes):
     scripts = {"apps/layer-windows/scripts/build.ps1", "apps/layer-windows/scripts/stage-assets.ps1",
-               "apps/layer-windows/scripts/WindowsArchitecture.ps1"}
+               "tools/windows-vm/WindowsArchitecture.ps1"}
     return {name: digest for name, digest in hashes.items()
             if name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") or name in scripts
             or name.startswith(("crates/", "vendor/", ".cargo/")) and not name.endswith(".md")

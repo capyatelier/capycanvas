@@ -193,7 +193,7 @@ Run the focused bridge geometry journey in each theme before timing:
 
 ```powershell
 foreach ($theme in @('light','dark')) {
-    ./apps/layer-windows/scripts/test-desktop.ps1 `
+    ./tools/windows-vm/test-desktop.ps1 `
         -Script ./apps/layer-windows/scripts/exercise-panel-bridge-layout.ps1 `
         -Parameters @{Executable=$exe;Theme=$theme} -TimeoutSeconds 300
 }
@@ -211,7 +211,7 @@ no checked-in `reproduce.ps1` resize benchmark to invoke.
 
 | Need | Existing source |
 | --- | --- |
-| Private desktop and invocation | [`test-desktop.ps1`](../../apps/layer-windows/scripts/test-desktop.ps1) |
+| Private desktop and invocation | [`test-desktop.ps1`](../../tools/windows-vm/test-desktop.ps1) |
 | Private-profile setup, owned window and UI Automation | [`CapyUia.ps1`](../../apps/layer-windows/scripts/CapyUia.ps1): `Enter-CapyEnvironment`, `Settings-File`, `Owned-DrawingWindow`, `Wait-Until`, `Find` |
 | Guarded mouse input and private-desktop verification | [`RowPointerDriver.cs`](../../apps/layer-windows/scripts/RowPointerDriver.cs) |
 | High-resolution producer pacing and QPC clock | [`WindowsPenMotion.cs`](../../tools/performance/WindowsPenMotion.cs) |

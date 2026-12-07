@@ -6,7 +6,7 @@ import {headerButtonHint, presentCapy} from './header.js';
 import {colorDialogDom} from './color-dialog-fixture.mjs';
 import {latinKey} from './text-input.js';
 import {bindCopy,refreshBindings} from './localization.js';
-import {createLaunchCover} from './gpu.js';
+import {createLaunchCover} from '../layer-web-gpu/gpu.js';
 
 function launchCoverHarness() {
   let clock = 0, sequence = 0;

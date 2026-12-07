@@ -1,5 +1,5 @@
 $ErrorActionPreference='Stop'
-. (Join-Path $PSScriptRoot '../scripts/WindowsArchitecture.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
 . (Join-Path $PSScriptRoot '../scripts/PortablePackage.ps1')
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $run=Join-Path $repo ('artifacts/windows/architecture-tests/'+[Guid]::NewGuid().ToString('N'))

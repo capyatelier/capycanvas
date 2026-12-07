@@ -57,7 +57,7 @@ and artwork on Windows, then run:
   -Output ./artifacts/store/windows -Locales ja,fr
 ```
 
-The coordinator calls `scripts/test-desktop.ps1` for each variant. Its native
+The coordinator calls `tools/windows-vm/test-desktop.ps1` for each variant. Its native
 adapter imports through the file picker, uses UI Automation and acknowledged
 pointer input, and takes composed GPU captures. It supports the three showcase
 scenes and their native framing; extending the showcase's brush preset requires

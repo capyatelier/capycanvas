@@ -10,7 +10,7 @@ if($ControlsOnly -and !$screenParity -and !$PSBoundParameters.ContainsKey('Theme
  return
 }
 . (Join-Path $PSScriptRoot 'CapyUia.ps1')
-. (Join-Path $PSScriptRoot 'WindowsArchitecture.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
 $capyControl=${function:Control}
 $CapyWaitSeconds=15;$CapyFind='visible';$CapyPopups=$true
 Add-Type -AssemblyName System.Drawing

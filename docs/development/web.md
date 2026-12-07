@@ -57,11 +57,11 @@ Where to look in [`apps/layer-web`](../../apps/layer-web):
 | --- | --- |
 | `start.js` | Loads `app.js` only when the browser has the platform features the editor UI needs; otherwise `gpu.js` shows the update help in the canvas area. |
 | `app.js` | Schedules frames on animation callbacks, routes input and applies shared UI changes to the DOM. |
-| `gpu.js`, `gpu-diagnostics.js` | The help shown when WebGPU cannot start, and the runtime canvas failure report. |
+| `gpu.js` (copied from `apps/layer-web-gpu`), `gpu-diagnostics.js` | The help shown when WebGPU cannot start, and the runtime canvas failure report. |
 | `documents.js` | Connects project requests to browser file access and downloads. |
 | `raster-worker.js` | Workers created by `raster-worker-client.js`, one per kind of job: file decoding, encoding and color work, cold object tiles, placement coordinates and panel outline geometry. |
 | `panel-vectors.js`, `panel-vector-queue.js` | Publish each panel outline projection with its matching DOM bounds, and coalesce motion. |
-| `workspace-store.js`, `workspace-worker.js` | Workspaces in IndexedDB. |
+| `workspace-store.js` (copied from `apps/layer-web-gpu`), `workspace-worker.js` | Workspaces in IndexedDB. |
 | `store-worker.js`, `store-worker-client.js` | Bounded OPFS transport for the shared Rust session store; required reads precede writes. |
 | `legacy-restart-store.js` | Read-only import of released IndexedDB recovery. |
 | `src/` | The `layer-web` crate that the JavaScript calls. |
@@ -72,7 +72,7 @@ Where to look in [`apps/layer-web`](../../apps/layer-web):
 and serves it at `http://127.0.0.1:4174` (`LAYER_WEB_GPU_PORT`,
 `LAYER_WEB_GPU_SITE`). The page calls `start` with its glue URL so Workers can
 instantiate the same module: byte jobs run on `ctk-web` worker lanes, and
-workspaces use `apps/layer-web`'s `workspace-store.js` on `workspace-worker.js`.
+workspaces use its `workspace-store.js` on `workspace-worker.js`.
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
 Chromium and checks that a worker encoded its tiles;
 `node apps/layer-web-gpu/smoke/menu-smoke.mjs` opens the File menu by press and

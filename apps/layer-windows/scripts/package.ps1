@@ -2,7 +2,7 @@ param([ValidateSet('native','x64','arm64')][string]$Architecture='native',[strin
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
-. (Join-Path $PSScriptRoot 'WindowsArchitecture.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
 . (Join-Path $PSScriptRoot 'PortablePackage.ps1')
 $buildArchitecture=Resolve-WindowsArchitecture $Architecture
 $Architecture=$buildArchitecture.architecture

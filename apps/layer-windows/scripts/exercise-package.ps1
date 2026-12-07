@@ -25,7 +25,7 @@ try {
 $payload=Join-Path $unpacked 'CapyCanvas'
 $manifest=Get-Content (Join-Path $payload 'package-manifest.json') -Raw|ConvertFrom-Json
 if($manifest.schema -ne 1 -or $manifest.architecture -notin @('x64','arm64')){throw 'Unsupported package manifest'}
-. (Join-Path $PSScriptRoot 'WindowsArchitecture.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
 Assert-WindowsBinaryArchitecture $payload $manifest.architecture
 $declared=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach($file in $manifest.files){

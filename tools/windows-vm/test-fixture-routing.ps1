@@ -75,7 +75,7 @@ foreach($name in 'Get-FixtureGraphicsFailure','Write-FixtureSessionRecord','Writ
     }
 }
 & {
-    $helper=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/test-desktop.ps1'),[ref]$tokens,[ref]$errors)
+    $helper=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'test-desktop.ps1'),[ref]$tokens,[ref]$errors)
     if(@($errors).Count){throw ($errors|Out-String)}
     $bootstrap=$helper.Find({param($node)$node -is [Management.Automation.Language.StringConstantExpressionAst] -and $node.Value.Contains('$invocation=Import-Clixml')},$true)
     $child=[Management.Automation.Language.Parser]::ParseInput($bootstrap.Value,[ref]$tokens,[ref]$errors)
@@ -415,7 +415,7 @@ foreach($case in @(@{option='CanvasResetOnly';journey='Check-CanvasReset'},@{opt
             if(($visited.group -join ',') -cne ($groups -join ',') -or @($visited|Where-Object {$_.theme -cne $theme -or $_.executable -cne 'C:\owned\Popup.exe'}).Count){throw 'Direct Popup invocation must visit each original group exactly once with its chosen theme and executable'}
         }
     }finally{Remove-Item -LiteralPath $manual}
-    . (Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/CapyEnvironment.ps1')
+    . (Join-Path $PSScriptRoot 'CapyEnvironment.ps1')
     $before=@($popup.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$beforeTrace','$beforePath','$beforeTheme','$beforeGroup','$process'})
     if($before.Count -ne 5 -or @($driver[0].Finally.Statements|Where-Object {$_.Extent.Text -like "Restore-CapyEnvironmentValue 'CAPY_POPUP_GROUP'*"}).Count -ne 1){throw 'Popup child must save and restore its group environment through the existing helper'}
     & {

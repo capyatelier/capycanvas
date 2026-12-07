@@ -22,9 +22,9 @@ try{
 Write-Output 'Actual icon driver retains owned process identity and native exit on absent terminal receipt'
 
 $statements=$ast.EndBlock.Statements
-$helper=@($statements|Where-Object {$_ -is [Management.Automation.Language.PipelineAst] -and $_.Extent.Text -ceq ". (Join-Path `$PSScriptRoot '../scripts/CapyEnvironment.ps1')"})
+$helper=@($statements|Where-Object {$_ -is [Management.Automation.Language.PipelineAst] -and $_.Extent.Text -ceq ". (Join-Path `$PSScriptRoot '../../../tools/windows-vm/CapyEnvironment.ps1')"})
 if($helper.Count -ne 1){throw 'Actual shared environment helper import must be unique'}
-. (Join-Path $PSScriptRoot '../scripts/CapyEnvironment.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/CapyEnvironment.ps1')
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;

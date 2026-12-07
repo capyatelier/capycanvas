@@ -2,7 +2,7 @@ $ErrorActionPreference='Stop'
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $run=Join-Path $repo ('artifacts/windows/native-test-process/'+[Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($run)|Out-Null
-$helper=(Resolve-Path (Join-Path $PSScriptRoot '../scripts/NativeTestProcess.ps1')).Path
+$helper=(Resolve-Path (Join-Path $PSScriptRoot '../../../tools/windows-vm/NativeTestProcess.ps1')).Path
 $release=Join-Path $run 'release'
 $wrapper=$null
 $previousEncoding=[Console]::OutputEncoding

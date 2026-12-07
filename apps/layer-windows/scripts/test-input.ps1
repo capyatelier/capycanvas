@@ -101,7 +101,7 @@ if($LASTEXITCODE -ne 0){throw 'Preferences show test failed.'}
  })
  $nativeBuild=$ast.FindAll({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'msbuild'},$true)
  if($directory.Count -ne 2 -or $nativeBuild.Count -ne 1){throw 'Expected default and normalized intermediate directory and one native build'}
- . (Join-Path $PSScriptRoot 'WindowsArchitecture.ps1')
+ . (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
  function msbuild {$script:nativeBuildArguments=@($args)}
  $Configuration='Release';$fixture='false';$toolset='v145';$PackagesDirectory='C:\fixture\packages'
  $seen=@()
@@ -357,7 +357,7 @@ public static class CapyParkProbePointer {
   $expectedPart=if($case.part){$case.part}else{1}
   if($Theme -cne $case.theme -or [bool]$LargeText -ne $case.large -or $JourneyPart -ne $expectedPart -or ![bool](Get-Variable -Name $case.mode -ValueOnly)){throw "Localization alias lost its theme, text scale or part: $($case.name)"}
  }
- . (Join-Path $PSScriptRoot 'CapyEnvironment.ps1')
+ . (Join-Path $PSScriptRoot '../../../tools/windows-vm/CapyEnvironment.ps1')
  $start=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-Shortcuts'},$true)
  Invoke-Expression $start.Extent.Text
  $traces=Join-Path $OutputDirectory ('shortcut-traces-'+[Guid]::NewGuid().ToString('N'))

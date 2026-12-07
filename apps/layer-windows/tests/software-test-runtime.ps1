@@ -1,6 +1,6 @@
 $ErrorActionPreference='Stop'
-. (Join-Path $PSScriptRoot '../scripts/WindowsArchitecture.ps1')
-. (Join-Path $PSScriptRoot '../scripts/WindowsTestRuntime.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsTestRuntime.ps1')
 . (Join-Path $PSScriptRoot '../scripts/PortablePackage.ps1')
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $parent=[IO.Path]::GetFullPath((Join-Path $repo 'artifacts/windows/software-runtime-tests'))+'\'

@@ -299,7 +299,7 @@ on a private desktop:
 
 ```powershell
 ./apps/layer-windows/scripts/package-installer.ps1 -PortableResultFile <portable-result.json> -TestIdentity
-./apps/layer-windows/scripts/test-desktop.ps1 -Script ./apps/layer-windows/scripts/test-installer.ps1 -Parameters @{ResultFile='<installer-result.json>'}
+./tools/windows-vm/test-desktop.ps1 -Script ./apps/layer-windows/scripts/test-installer.ps1 -Parameters @{ResultFile='<installer-result.json>'}
 ```
 
 [`installer.nsi`](../../apps/layer-windows/scripts/installer.nsi) installs into
@@ -446,7 +446,7 @@ default) for long journeys such as documents and Liquify:
 
 ```powershell
 foreach ($theme in 'dark','light') {
-    ./apps/layer-windows/scripts/test-desktop.ps1 `
+    ./tools/windows-vm/test-desktop.ps1 `
       -Script ./apps/layer-windows/scripts/exercise-activation.ps1 `
       -Parameters @{ Executable = (Resolve-Path ./artifacts/windows/Release/CapyCanvas.exe).Path; Device = 'pen'; Theme = $theme }
 }

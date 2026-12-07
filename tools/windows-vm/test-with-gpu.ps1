@@ -6,8 +6,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
-. (Join-Path $repo 'apps/layer-windows/scripts/WindowsArchitecture.ps1')
-. (Join-Path $repo 'apps/layer-windows/scripts/CapyEnvironment.ps1')
+. (Join-Path $repo 'tools/windows-vm/WindowsArchitecture.ps1')
+. (Join-Path $repo 'tools/windows-vm/CapyEnvironment.ps1')
 $build = Resolve-WindowsArchitecture native
 if (!$BuildDirectory) { $BuildDirectory = Get-WindowsBuildDirectory $repo $build $Configuration }
 $BuildDirectory = (Resolve-Path -LiteralPath $BuildDirectory).Path

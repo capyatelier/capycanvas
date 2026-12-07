@@ -24,7 +24,7 @@ if(!$List -and !$env:CAPY_PRIVATE_DESKTOP){
     [IO.File]::Move($runner+'.tmp',$runner)
 }
 . (Join-Path $PSScriptRoot 'session-identity.ps1')
-. (Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/FixtureJapaneseInput.ps1')
+. (Join-Path $PSScriptRoot 'FixtureJapaneseInput.ps1')
 function Write-FixtureResult([string]$Path,[string]$Json){
     $stream=[IO.File]::Open($Path,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::Write,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     $writer=[IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($false))
@@ -173,7 +173,7 @@ $buildManifest=if($BuildRecord){Get-Content -LiteralPath $BuildRecord -Raw|Conve
 if($buildManifest -and ($buildManifest.profile -ne $RustProfile -or [bool]$buildManifest.hardware_gpu -ne [bool]$HardwareGpu)){throw 'The fixture build record has a different profile or adapter mode'}
 $controlBuilds=@{}
 $scripts = (Resolve-Path (Join-Path $PSScriptRoot '../../apps/layer-windows/scripts')).Path
-. (Join-Path $scripts 'CapyEnvironment.ps1')
+. (Join-Path $PSScriptRoot 'CapyEnvironment.ps1')
 . (Join-Path $PSScriptRoot 'test-hardware-traces.ps1')
 function Get-FixtureVariantArguments([string]$Fixture,[string]$Option,[string]$Choice){
     if($Fixture -eq 'switcher-drag' -and $Option -eq 'ContextEnding'){'-ContextHoldOnly'}
@@ -227,7 +227,7 @@ function Get-FixtureProcessArguments([string]$Fixture,[string[]]$Arguments){
         if($i+1 -lt $Arguments.Count -and !$Arguments[$i+1].StartsWith('-')){$i++;$value="'"+$Arguments[$i].Replace("'","''")+"'"}
         $parameters+="'$name'=$value"
     }
-    '-Command';"& '"+(Join-Path $scripts 'test-desktop.ps1').Replace("'","''")+"' -Desktop Default -Script '"+$Arguments[1].Replace("'","''")+"' -Parameters @{"+($parameters -join ';')+"} -TimeoutSeconds "+($TimeoutMinutes*60)
+    '-Command';"& '"+(Join-Path $PSScriptRoot 'test-desktop.ps1').Replace("'","''")+"' -Desktop Default -Script '"+$Arguments[1].Replace("'","''")+"' -Parameters @{"+($parameters -join ';')+"} -TimeoutSeconds "+($TimeoutMinutes*60)
 }
 function Select-Fixtures([string[]]$Available,[string[]]$Requested) {
     if($null -eq $Requested -or !$Requested.Count){return $Available}
@@ -301,7 +301,7 @@ function Get-FixtureTimeoutSeconds([int]$Count,[int]$Minutes){
     [int][Math]::Min(86400,[long]$Count*($Minutes*60+120))
 }
 if(!$env:CAPY_PRIVATE_DESKTOP){
-    & (Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/test-desktop.ps1') -Script $PSCommandPath -Parameters $PSBoundParameters -TimeoutSeconds (Get-FixtureTimeoutSeconds $planned.Count $TimeoutMinutes)
+    & (Join-Path $PSScriptRoot 'test-desktop.ps1') -Script $PSCommandPath -Parameters $PSBoundParameters -TimeoutSeconds (Get-FixtureTimeoutSeconds $planned.Count $TimeoutMinutes)
     exit
 }
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms

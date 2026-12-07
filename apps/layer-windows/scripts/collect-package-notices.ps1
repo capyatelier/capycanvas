@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
-. (Join-Path $PSScriptRoot 'WindowsArchitecture.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
 $buildArchitecture=Resolve-WindowsArchitecture $Architecture
 $Destination=[IO.Path]::GetFullPath($Destination)
 [IO.Directory]::CreateDirectory($Destination)|Out-Null

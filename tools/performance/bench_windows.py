@@ -36,7 +36,7 @@ HOME = 'C:\\Users\\hogba'
 ROOT = 'AppData/Local/CapyCanvasAgent/bench'
 SOURCES = (
     'tools/performance/bench-chain-windows.ps1', 'tools/performance/WindowsCanvasMotion.ps1', 'tools/performance/WindowsPenMotion.cs',
-    'apps/layer-windows/scripts/CapyUia.ps1', 'apps/layer-windows/scripts/InputReady.ps1', 'apps/layer-windows/scripts/CapyEnvironment.ps1', 'apps/layer-windows/scripts/RowPointerDriver.cs',
+    'apps/layer-windows/scripts/CapyUia.ps1', 'apps/layer-windows/scripts/InputReady.ps1', 'tools/windows-vm/CapyEnvironment.ps1', 'apps/layer-windows/scripts/RowPointerDriver.cs',
     'apps/layer-windows/scripts/open-application-menu.ps1', 'apps/layer-windows/scripts/probe-displays.ps1')
 PASS_MINUTES = 6
 

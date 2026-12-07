@@ -244,7 +244,7 @@ $script:installFailure='';$script:capabilityState='NotPresent';$script:installs=
 $script:explorerAfter=[int]::MaxValue;$script:explorerChecks=0;$script:clock=[datetime]'2026-01-01';$script:sleeps=0;$failed=$false
 try{Enable-FixtureJapaneseInput}catch{$failed=$true}
 if(!$failed -or $script:registered -ne 0 -or $script:installs -ne 0 -or $script:writes -ne 0 -or $script:sleeps -ne 120){throw 'Missing interactive desktop escaped its existing120s deadline or launched work'}
-. (Join-Path $PSScriptRoot '../../apps/layer-windows/scripts/FixtureJapaneseInput.ps1')
+. (Join-Path $PSScriptRoot 'FixtureJapaneseInput.ps1')
 $script:capabilityState='Installed'
 function Languages {($script:languages|ForEach-Object {$_.LanguageTag+'='+($_.InputMethodTips -join '|')})-join ','}
 foreach($script:newTip in @('0411:00000411',$tip)){foreach($existingJapanese in @($false,$true)){

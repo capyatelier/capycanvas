@@ -1,4 +1,4 @@
-﻿. (Join-Path $PSScriptRoot 'CapyEnvironment.ps1')
+﻿. (Join-Path $PSScriptRoot '../../../tools/windows-vm/CapyEnvironment.ps1')
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 if(!('CapyWindowApi' -as [type])){Add-Type -TypeDefinition @"
 using System;using System.Runtime.InteropServices;using System.Text;

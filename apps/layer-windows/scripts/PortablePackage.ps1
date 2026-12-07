@@ -40,7 +40,7 @@ function Assert-WindowsDistributionRuntime([string]$Directory,[ValidateSet('x64'
 
 # The payload of a portable release build, after checking every file against its manifest.
 function Read-PortablePackage([string]$ResultFile) {
-    . (Join-Path $PSScriptRoot 'WindowsArchitecture.ps1')
+    . (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
     $result=Get-Content -LiteralPath (Resolve-Path -LiteralPath $ResultFile).Path -Raw|ConvertFrom-Json
     $source=(Resolve-Path -LiteralPath $result.payload).Path
     $manifest=Get-Content -LiteralPath (Join-Path $source 'package-manifest.json') -Raw|ConvertFrom-Json

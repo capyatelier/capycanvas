@@ -27,7 +27,7 @@ function Assert-FixtureEnvironmentRestore([IO.FileInfo[]]$Files,[string]$Helper)
     if($failures.Count){throw ($failures -join "`n")}
 }
 function Test-ShortcutsEnvironmentRestore([string]$Repo,[string]$Directory){
-    . (Join-Path $Repo 'apps/layer-windows/scripts/CapyEnvironment.ps1')
+    . (Join-Path $Repo 'tools/windows-vm/CapyEnvironment.ps1')
     $tokens=$null;$errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $Repo 'tools/windows-vm/run-fixtures.ps1'),[ref]$tokens,[ref]$errors)
     if($errors.Count){throw ($errors.Message -join '; ')}
@@ -77,7 +77,7 @@ function Test-ShortcutsEnvironmentRestore([string]$Repo,[string]$Directory){
     'Actual Start-Shortcuts restores absent and non-null values after successful and failed launches; generated arguments retained.'
 }
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
-$helper=Join-Path $repo 'apps/layer-windows/scripts/CapyEnvironment.ps1'
+$helper=Join-Path $repo 'tools/windows-vm/CapyEnvironment.ps1'
 $files=@(Get-ChildItem (Join-Path $PSScriptRoot '../scripts'),$PSScriptRoot,(Join-Path $repo 'tools/windows-vm') -Filter '*.ps1' -File)
 Assert-FixtureEnvironmentRestore $files $helper
 $directory=Join-Path $repo ('artifacts/windows/fixture-environment/'+[guid]::NewGuid().ToString('N'))

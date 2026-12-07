@@ -1,6 +1,6 @@
 param([string]$Helper=(Join-Path $PSScriptRoot '../scripts/open-application-menu.ps1'))
 $ErrorActionPreference='Stop'
-. (Join-Path $PSScriptRoot '../scripts/CapyEnvironment.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/CapyEnvironment.ps1')
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 function Menu-Root([string]$Mode){
     $result=[pscustomobject]@{reads=0;mode=$Mode}

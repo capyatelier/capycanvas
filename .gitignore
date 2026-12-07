@@ -47,6 +47,8 @@ Thumbs.db
 /apps/layer-web/brush-previews
 /apps/layer-web/filter-previews
 /apps/layer-web/fixtures
+/apps/layer-web/gpu.js
+/apps/layer-web/workspace-store.js
 
 # Apple generated resources, Xcode user state and build products.
 /apps/layer-apple/Generated/

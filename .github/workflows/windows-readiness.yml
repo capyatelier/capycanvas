@@ -110,7 +110,7 @@ jobs:
         run: |
           $executable = (Resolve-Path artifacts/windows/SoftwareAdapter/CapyCanvas.exe).Path
           $runner = (Resolve-Path tools/windows-vm/run-fixtures.ps1).Path
-          $desktop = (Resolve-Path apps/layer-windows/scripts/test-desktop.ps1).Path
+          $desktop = (Resolve-Path tools/windows-vm/test-desktop.ps1).Path
           $failed = [Collections.Generic.List[string]]::new()
           $names = @($env:FIXTURE_NAME)
           $debugger = $null

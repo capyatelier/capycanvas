@@ -24,11 +24,15 @@ mod tests {
 
     #[test]
     fn rec_3_release_storage_ids_name_the_shipped_apps_folders() {
-        assert!(shipped("apps/layer-windows/native/src/storage.rs").contains(&format!("{{ \"{}\" }}", StorageIdentity::WINDOWS.release)));
-        assert!(shipped("apps/layer-apple/CapyCanvas.xcodeproj/project.pbxproj").contains(&format!("\"CAPY_APPLE_BUNDLE_ID\" = \"{}\";", StorageIdentity::APPLE.release)));
-        assert!(shipped("apps/layer-android/app/build.gradle.kts").contains(&format!("capyApplicationId.getOrElse(\"{}\")", StorageIdentity::ANDROID.release)));
+        assert_eq!(StorageIdentity::WINDOWS.release, "CapyCanvas");
+        assert_eq!(StorageIdentity::APPLE.release, "art.capycanvas.CapyCanvas");
+        assert_eq!(StorageIdentity::ANDROID.release, "art.capycanvas");
+        for (path, identity) in [("apps/layer-windows-gpu/src/storage.rs", "WINDOWS"), ("apps/layer-apple-gpu/src/lib.rs", "APPLE"), ("apps/layer-android-gpu/src/host.rs", "ANDROID")] {
+            assert!(shipped(path).contains(&format!("StorageIdentity::{identity}.chosen(cfg!(feature = \"release-identity\"))")), "{path}");
+        }
         let gradle = shipped("apps/layer-android/gpu/build.gradle.kts");
         for id in [StorageIdentity::ANDROID.release, StorageIdentity::ANDROID.development] { assert!(gradle.contains(&format!("\"{id}\"")), "{id}"); }
+        assert!(gradle.contains("\"--features\", \"release-identity\""));
         for identity in [StorageIdentity::WINDOWS, StorageIdentity::APPLE, StorageIdentity::ANDROID] {
             assert_ne!(identity.release, identity.development);
             assert_eq!(identity.chosen(true), identity.release);

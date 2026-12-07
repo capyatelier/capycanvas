@@ -140,7 +140,7 @@ Today:
   through its own prefix), followed by the cause; other startup failures still
   show the raw English cause under the localized heading;
 - the Web page tells every iOS user to update to iPadOS 26
-  (`apps/layer-web/gpu.js`), including users already on 26;
+  (`apps/layer-web-gpu/gpu.js`), including users already on 26;
 - Android titles a failure during painting "Could not initialize canvas";
 - the Web reports only out-of-memory after startup, so later validation errors
   reach the console only.

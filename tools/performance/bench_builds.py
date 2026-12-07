@@ -12,8 +12,10 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 BUILDS = Path.home() / "capy-bench/builds"
 SCRATCH = Path("/mnt/localssd/capy-bench")
-RUNNER = "apps/layer-android/app/src/benchmark/java/art/capycanvas/BenchChainInstrumentation.kt"
-MANIFEST = "apps/layer-android/app/src/benchmark/AndroidManifest.xml"
+RUNNER = "tools/performance/bench-patches/android/BenchChainInstrumentation.kt"
+MANIFEST = "tools/performance/bench-patches/android/AndroidManifest.xml"
+APP_RUNNER = "apps/layer-android/app/src/benchmark/java/art/capycanvas/BenchChainInstrumentation.kt"
+APP_MANIFEST = "apps/layer-android/app/src/benchmark/AndroidManifest.xml"
 APK = "app/outputs/apk/benchmark/app-benchmark.apk"
 
 
@@ -60,6 +62,13 @@ def toolchain(tree):
     return dict(rustc=first_line(["rustc", "--version"]), java=first_line(["java", "-version"]))
 
 
+def overlays(commit):
+    if git("ls-tree", "--name-only", commit, "--", RUNNER):
+        return [(RUNNER, RUNNER)]
+    manifest = [(MANIFEST, APP_MANIFEST)] if "BenchChainInstrumentation" not in git("show", f"{commit}:{APP_MANIFEST}") else []
+    return [(RUNNER, APP_RUNNER)] + manifest
+
+
 def build(version, dry_run=False):
     target = resolve(version)
     cache = BUILDS / target["label"]
@@ -70,7 +79,7 @@ def build(version, dry_run=False):
         print(f"cached {target['label']}: {record['apk']}")
         return record
     tree, out = SCRATCH / "src" / target["label"], SCRATCH / "build" / target["label"]
-    overlay = [RUNNER] + ([MANIFEST] if "BenchChainInstrumentation" not in git("show", f"{target['commit']}:{MANIFEST}") else [])
+    overlay = overlays(target["commit"])
     init = out / "init.gradle"
     script = f"allprojects {{ layout.buildDirectory.set(file('{out / 'gradle'}/' + project.name)) }}\n"
     env = dict(ANDROID_HOME=str(Path.home() / "Android/Sdk"), CARGO_TARGET_DIR=str(out / "cargo"))
@@ -80,8 +89,8 @@ def build(version, dry_run=False):
     if dry_run:
         if not tree.exists():
             print(shlex.join(["git", "worktree", "add", "--detach", str(tree), target["commit"]]))
-        for path in overlay:
-            print(shlex.join(["cp", str(ROOT / path), str(tree / path)]))
+        for source, path in overlay:
+            print(shlex.join(["cp", str(ROOT / source), str(tree / path)]))
         print(f"mkdir -p {shlex.quote(str(out))} && echo {shlex.quote(script.strip())} > {shlex.quote(str(init))}")
         print(f"cd {shlex.quote(str(tree / 'apps/layer-android'))} && " + shlex.join([f"{k}={v}" for k, v in env.items()] + gradle))
         print(shlex.join(["cp", str(out / "gradle" / APK), str(apk)]))
@@ -89,8 +98,8 @@ def build(version, dry_run=False):
     if "BenchChainInstrumentation" not in (ROOT / MANIFEST).read_text():
         raise SystemExit(f"{MANIFEST} in {ROOT} does not register BenchChainInstrumentation")
     source_tree(target)
-    for path in overlay:
-        shutil.copy2(ROOT / path, tree / path)
+    for source, path in overlay:
+        shutil.copy2(ROOT / source, tree / path)
     out.mkdir(parents=True, exist_ok=True)
     init.write_text(script)
     log = out / "build.log"
@@ -100,7 +109,7 @@ def build(version, dry_run=False):
             raise SystemExit(f"Build of {target['label']} failed; see {log}")
     cache.mkdir(parents=True, exist_ok=True)
     shutil.copy2(out / "gradle" / APK, apk)
-    record = dict(target, apk=str(apk), sha256=sha256(apk), runner_sha256=sha256(tree / RUNNER), toolchain=toolchain(tree),
+    record = dict(target, apk=str(apk), sha256=sha256(apk), runner_sha256=sha256(tree / overlay[0][1]), toolchain=toolchain(tree),
                   built=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
     (cache / "build.json").write_text(json.dumps(record, indent=2) + "\n")
     return record

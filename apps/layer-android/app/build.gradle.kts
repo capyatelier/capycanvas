@@ -80,6 +80,8 @@ android {
     sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/capy/res").get().asFile)
     sourceSets["androidTest"].assets.srcDirs("../../../crates/layer-workspace/tests/compat/1.0.15", "../../../crates/layer-workspace/tests/fixtures", "../../../crates/layer-core/tests/compat/1.1.0")
     sourceSets["benchmark"].kotlin.directories.add("src/workspaceBenchmark/java")
+    sourceSets["benchmark"].kotlin.directories.add("../../../tools/performance/bench-patches/android")
+    sourceSets["benchmark"].manifest.srcFile("../../../tools/performance/bench-patches/android/AndroidManifest.xml")
     sourceSets.maybeCreate("androidTestDebug").kotlin.directories.add("src/workspaceBenchmark/java")
     testOptions { animationsDisabled = true }
 }

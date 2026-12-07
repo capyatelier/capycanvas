@@ -14,7 +14,7 @@ $Output=[IO.Path]::GetFullPath($Output)
 if(Test-Path $Output){throw 'Use a new capture output directory'}
 [IO.Directory]::CreateDirectory($Output)|Out-Null
 foreach($locale in $Locales){foreach($scene in $Scenes){foreach($theme in $Themes){
- & (Join-Path $repo 'apps/layer-windows/scripts/test-desktop.ps1') `
+ & (Join-Path $repo 'tools/windows-vm/test-desktop.ps1') `
   -Script (Join-Path $repo 'apps/layer-windows/scripts/capture-store.ps1') `
   -Parameters @{Recipe=$Recipe;Executable=$Executable;Output=$Output;Scene=$scene;Theme=$theme;Locale=$locale}
 }}}

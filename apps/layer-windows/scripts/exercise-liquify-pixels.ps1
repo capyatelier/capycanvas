@@ -8,7 +8,7 @@ try {
  $parameters=@{Executable=$Executable;Theme=$Theme}
  if($SessionsOnly){$parameters.SessionsOnly=$true}else{$parameters.LiquifyOnly=$true}
  if($env:CAPY_PRIVATE_DESKTOP){& $script @parameters}
- else{& (Join-Path $PSScriptRoot 'test-desktop.ps1') -Script $script -Parameters $parameters -TimeoutSeconds 900}
+ else{& (Join-Path $PSScriptRoot '../../../tools/windows-vm/test-desktop.ps1') -Script $script -Parameters $parameters -TimeoutSeconds 900}
 } finally {
  $env:CAPY_WAIT_SCALE=$waitScale
 }

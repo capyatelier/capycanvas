@@ -4,7 +4,7 @@ $parityCapture=$Theme -in @('parity','parity-light')
 if($parityCapture){$Theme=if($Theme -eq 'parity-light'){'light'}else{'dark'}}
 if($Theme -eq 'navigation-light'){$Theme='light';$Navigation=$true}
 if($RotationSnapping -ne 'none' -and !$env:CAPY_PRIVATE_DESKTOP){
- & (Join-Path $PSScriptRoot 'test-desktop.ps1') -Script $PSCommandPath -Parameters @{Executable=$Executable;RotationSnapping=$RotationSnapping;FixtureContext=$env:CAPY_FIXTURE_CONTEXT} -TimeoutSeconds 900
+ & (Join-Path $PSScriptRoot '../../../tools/windows-vm/test-desktop.ps1') -Script $PSCommandPath -Parameters @{Executable=$Executable;RotationSnapping=$RotationSnapping;FixtureContext=$env:CAPY_FIXTURE_CONTEXT} -TimeoutSeconds 900
  return
 }
 if($FixtureContext){$env:CAPY_FIXTURE_CONTEXT=$FixtureContext}

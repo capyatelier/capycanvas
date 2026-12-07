@@ -193,9 +193,9 @@ pub(crate) fn apply_dpi_scale_to_tree_update(
 }
 
 pub(crate) const ZOOM_IN_CUR: &[u8] =
-    include_bytes!("../../../apps/layer-windows/cursors/zoom-in.cur");
+    include_bytes!("../cursors/zoom-in.cur");
 pub(crate) const ZOOM_OUT_CUR: &[u8] =
-    include_bytes!("../../../apps/layer-windows/cursors/zoom-out.cur");
+    include_bytes!("../cursors/zoom-out.cur");
 
 pub(crate) struct ParsedCursorResource {
     pub(crate) width: i32,

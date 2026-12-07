@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {createWorkspaceClient} from './workspace-store.js';
+import {createWorkspaceClient} from '../layer-web-gpu/workspace-store.js';
 
 test('storage completion wakes the controller after replies, errors and reconnect', async () => {
   const previous=globalThis.Worker, workers=[];

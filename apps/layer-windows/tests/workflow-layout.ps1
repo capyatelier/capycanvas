@@ -1,6 +1,6 @@
 param([Parameter(Mandatory)][string]$Executable,[Parameter(Mandatory)][string]$Output)
 $ErrorActionPreference='Stop'
-. (Join-Path $PSScriptRoot '../scripts/CapyEnvironment.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/CapyEnvironment.ps1')
 if(!$env:CAPY_PRIVATE_DESKTOP){throw 'Workflow layout regression requires the normal private test desktop.'}
 [IO.Directory]::CreateDirectory($Output)|Out-Null
 $result=Join-Path ([IO.Path]::GetFullPath($Output)) ([guid]::NewGuid().ToString('N')+'.json')

@@ -337,7 +337,7 @@ jobs:
             RedirectStandardOutput = 'artifacts/windows/test-stdout.log'
             RedirectStandardError = 'artifacts/windows/test-stderr.log'
           }
-          . ./apps/layer-windows/scripts/NativeTestProcess.ps1
+          . ./tools/windows-vm/NativeTestProcess.ps1
           $exitCode = Invoke-NativeTestProcess $launch
           if ($exitCode -ne 0) { throw "Windows tests exited $exitCode" }
       - run: cargo clippy --locked --target ${{ matrix.target }} -p layer-windows --all-targets --no-deps -- -D warnings

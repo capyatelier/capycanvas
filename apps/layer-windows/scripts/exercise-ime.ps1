@@ -1,7 +1,7 @@
 ﻿param([Parameter(Mandatory)][string]$Executable,[ValidateSet('dark','light')][string]$Theme='dark')
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'CapyUia.ps1')
-. (Join-Path $PSScriptRoot 'FixtureJapaneseInput.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/FixtureJapaneseInput.ps1')
 Add-Type -AssemblyName System.Drawing,System.Windows.Forms
 if(!('CapyRowPointer' -as [type])){Add-Type -Path (Join-Path $PSScriptRoot 'RowPointerDriver.cs')}
 Add-Type -TypeDefinition @'

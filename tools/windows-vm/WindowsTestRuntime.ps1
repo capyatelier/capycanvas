@@ -8,7 +8,7 @@ function Install-WindowsSoftwareTestRuntime([string]$PackagesDirectory,[string]$
         Write-Host "System WARP: $system; version=$($file.VersionInfo.FileVersion); sha256=$((Get-FileHash -LiteralPath $system).Hash)"
         return
     }
-    $package=([xml](Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../tests/packages.config'))).packages.package | Where-Object id -eq 'Microsoft.Direct3D.WARP'
+    $package=([xml](Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../apps/layer-windows/tests/packages.config'))).packages.package | Where-Object id -eq 'Microsoft.Direct3D.WARP'
     $source=Join-Path $PackagesDirectory ("$($package.id).$($package.version)/build/native/bin/$Architecture/d3d10warp.dll")
     if(!(Test-WindowsBinaryArchitecture $source $Architecture)){throw 'Software test runtime has the wrong architecture.'}
     $hash=(Get-FileHash -LiteralPath $source).Hash

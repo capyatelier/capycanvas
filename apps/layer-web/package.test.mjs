@@ -7,7 +7,7 @@ import { runInNewContext } from "node:vm";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { checkRuntime, dependencyNotices, filesIn, fingerprintAssets, writeWorker } from "./package.mjs";
-import { gpuEnvironment, gpuProblem, showGpuNotice } from "./gpu.js";
+import { gpuEnvironment, gpuProblem, showGpuNotice } from "../layer-web-gpu/gpu.js";
 import { FakeElement } from "./fake-dom.mjs";
 
 test("filter icons declare theme paint without GTK's symbolic CSS", () => {
@@ -226,9 +226,10 @@ function assertResolved(dir, names) {
 }
 
 test("production module imports and worker URLs resolve to packaged files", (t) => {
-  const modules = readdirSync(new URL("./", import.meta.url)).filter(path => path.endsWith(".js") && path !== "sw.js");
-  const dir = runtimeFixture(t, Object.fromEntries(modules.map(path =>
-    [path, readFileSync(new URL(path, import.meta.url), "utf8")])));
+  const copied = { "gpu.js": "../layer-web-gpu/gpu.js", "workspace-store.js": "../layer-web-gpu/workspace-store.js" };
+  const modules = new Set([...readdirSync(new URL("./", import.meta.url)).filter(path => path.endsWith(".js") && path !== "sw.js"), ...Object.keys(copied)]);
+  const dir = runtimeFixture(t, Object.fromEntries([...modules].map(path =>
+    [path, readFileSync(new URL(copied[path] ?? path, import.meta.url), "utf8")])));
   assertResolved(dir, fingerprintAssets(dir));
 });
 

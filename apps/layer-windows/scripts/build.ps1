@@ -14,7 +14,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
-. (Join-Path $PSScriptRoot 'WindowsArchitecture.ps1')
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/WindowsArchitecture.ps1')
 $build = Resolve-WindowsArchitecture $Architecture
 $defaultProfile = if ($Configuration -eq 'Release') { 'release' } else { 'dev' }
 if (!$RustProfile) { $RustProfile = $defaultProfile }
