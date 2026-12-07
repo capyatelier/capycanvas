@@ -785,7 +785,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     let [top, side, bottom] = chrome.pad;
     let width = match page.style {
         FormStyle::Preferences => layer_ui::preferences_content_width(body.width, 0.0),
-        FormStyle::Sheet | FormStyle::Compact | FormStyle::Panel => (body.width - side * 2.0).max(0.0),
+        FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker | FormStyle::Panel => (body.width - side * 2.0).max(0.0),
     };
     let heading = Rect::new(body.x + ((body.width - width) * 0.5).floor(), body.y + top, width, chrome.title);
     let column = Rect::new(heading.x, heading.max_y(), width, body.height);

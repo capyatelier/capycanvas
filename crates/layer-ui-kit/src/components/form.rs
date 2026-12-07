@@ -248,11 +248,11 @@ pub type FormBind<'b, I> = dyn FnMut(FormPart<I>, &str) -> (LocalHit, NodeId) + 
 pub type SliderThumb<'b, O, I> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, FormPart<I>, Rect, f32) -> TransformId + 'b;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FormStyle { #[default] Preferences, Sheet, Compact, Panel }
+pub enum FormStyle { #[default] Preferences, Sheet, Compact, Picker, Panel }
 
 #[derive(Clone, Copy)]
 struct Metrics { narrow: bool, control: f32, gap: f32, pad: f32, cell_gap: f32, label: TypeStyle, detail: TypeStyle, heading: TypeStyle, subtitle: TypeStyle,
-    slider: CapySlider, ink: Color, muted: Color, fg: Color, dim: Color, affix: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, panel_check: f32, f: FormMetrics, list: BoxedListMetrics }
+    slider: CapySlider, ink: Color, muted: Color, fg: Color, dim: Color, affix: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, panel_check: f32, picker: bool, f: FormMetrics, list: BoxedListMetrics }
 
 impl Metrics {
     fn new(theme: &CapyTheme, style: FormStyle) -> Self {
@@ -260,22 +260,22 @@ impl Metrics {
         let body = m.typography.body;
         let subtitle = match style {
             FormStyle::Preferences => m.display.subtitle,
-            FormStyle::Sheet | FormStyle::Compact => body,
+            FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => body,
             FormStyle::Panel => m.typography.caption,
         };
         let [group_gap, note_gap] = match style {
             FormStyle::Preferences => [m.form.group_gap, m.form.group_header_gap],
-            FormStyle::Sheet | FormStyle::Compact => [m.form.sheet_gap; 2],
+            FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => [m.form.sheet_gap; 2],
             FormStyle::Panel => [0.0; 2],
         };
-        let compact = matches!(style, FormStyle::Compact | FormStyle::Panel);
+        let compact = matches!(style, FormStyle::Compact | FormStyle::Picker | FormStyle::Panel);
         let (fg, dim) = match style {
             FormStyle::Panel => (c.text, c.secondary_text),
-            FormStyle::Preferences | FormStyle::Sheet | FormStyle::Compact => (c.view_foreground, c.view_foreground.with_alpha(c.view_foreground.0[3] * m.form.dim_opacity)),
+            FormStyle::Preferences | FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => (c.view_foreground, c.view_foreground.with_alpha(c.view_foreground.0[3] * m.form.dim_opacity)),
         };
         Self { narrow: false, control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: body, detail: m.typography.caption,
             heading: m.typography.header, subtitle, group_gap, note_gap,
-            slider: match style { FormStyle::Preferences => CapySlider::Preference, FormStyle::Sheet | FormStyle::Compact => CapySlider::Dialog, FormStyle::Panel => CapySlider::BrushSettings }, ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: style == FormStyle::Panel, panel_check: m.histogram_checkbox_size, f: m.form, list: m.boxed_list }
+            slider: match style { FormStyle::Preferences => CapySlider::Preference, FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => CapySlider::Dialog, FormStyle::Panel => CapySlider::BrushSettings }, ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: style == FormStyle::Panel, panel_check: m.histogram_checkbox_size, picker: style == FormStyle::Picker, f: if style == FormStyle::Picker { FormMetrics { field_height: m.picker.field_height, spin_pad: m.picker.spin_pad, ..m.form } } else { m.form }, list: m.boxed_list }
     }
     fn grid(&self, columns: usize, count: usize) -> [f32; 2] {
         let columns = columns.max(1);
@@ -338,7 +338,7 @@ impl Metrics {
     fn menu(&self) -> CapyMenuButton { if self.panel { CapyMenuButton::ChoiceField } else { CapyMenuButton::AlertChoice } }
     fn raised(&self) -> CapyButton { if self.boxed { CapyButton::Raised } else { CapyButton::AlertControl } }
     fn input(&self) -> CapyTextInput {
-        if self.panel { CapyTextInput::Field } else if self.boxed { CapyTextInput::Page } else { CapyTextInput::Alert }
+        if self.panel { CapyTextInput::Field } else if self.boxed { CapyTextInput::Page } else if self.picker { CapyTextInput::Picker } else { CapyTextInput::Alert }
     }
     fn spin_width(&self, text: f32) -> f32 { text + self.f.spin_pad * 2.0 + self.f.spin_button * 2.0 }
     fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { setting.toggles.len() as f32 * (self.control + self.gap) }
@@ -767,6 +767,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Links { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Next),
                 FormBlock::Picks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Mark),
                 FormBlock::Ordered { id, rows, drag } => {
+                    let om = Metrics { pad: m.f.ordered_pad, ..m };
                     let mut top = area.y;
                     let mut cells = Vec::with_capacity(rows.len());
                     let mut states = Vec::with_capacity(rows.len());
@@ -787,14 +788,14 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let reserve = (m.control + m.gap) * slots as f32;
                         match &row.editor {
                             Some(editor) => {
-                                paint_entry(ctx, theme, &m, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve), None);
-                                let input = Rect::new(cell.x + m.pad, cell.y + (cell.height - m.control) * 0.5, (cell.width - m.pad * 2.0 - reserve).max(m.control), m.control);
+                                paint_entry(ctx, theme, &om, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve), None);
+                                let input = Rect::new(cell.x + om.pad, cell.y + (cell.height - m.control) * 0.5, (cell.width - om.pad * 2.0 - reserve).max(m.control), m.control);
                                 paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid, readout: None }, FieldSlot { placeholder: "", rect: input, enabled: true, class: m.input(), frame: None });
                             }
-                            None => paint_entry(ctx, theme, &m, &row.entry, cell, state, Trailing::Reserve(reserve), None),
+                            None => paint_entry(ctx, theme, &om, &row.entry, cell, state, Trailing::Reserve(reserve), None),
                         }
                         states.push(state);
-                        let mut right = cell.max_x() - m.pad;
+                        let mut right = cell.max_x() - om.pad;
                         let mut slot = || {
                             right -= m.control;
                             let r = Rect::new(right, cell.y + (cell.height - m.control) * 0.5, m.control, m.control);
@@ -829,7 +830,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         ctk::DropIndicator { rect: Rect::new(area.x, edge - 1.0, area.width, 2.0) }.paint(ctx, theme);
                         let ghost = cell.translate(drag.offset[0], drag.offset[1]);
                         ctk::PickupGhost { rect: ghost, removing: false }.paint(ctx, theme, |ctx, rect| {
-                            paint_entry(ctx, theme, &m, &row.entry, rect, state, Trailing::Reserve(0.0), None);
+                            paint_entry(ctx, theme, &om, &row.entry, rect, state, Trailing::Reserve(0.0), None);
                         });
                     }
                 }

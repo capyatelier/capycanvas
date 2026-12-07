@@ -649,7 +649,7 @@ pub fn paint_tool_set_row_styled<T, O>(
 
 fn paint_changed_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, [x, y]: [f32; 2]) -> Rect {
     let dot = Rect::new(x, y, BRUSH_SETTING_DOT_SIZE, BRUSH_SETTING_DOT_SIZE);
-    ctx.declare(dot).shape(theme.metrics.radius.corner_shape).radius(BRUSH_SETTING_DOT_SIZE * 0.5).fill(theme.palette.accent).finish();
+    ctx.declare(dot).shape(theme.metrics.radius.corner_shape).radius(BRUSH_SETTING_DOT_SIZE * 0.5).fill(theme.palette.standalone_accent).finish();
     dot
 }
 

@@ -36,6 +36,7 @@ pub const FLAT_BUTTON_TINT: [f32; 2] = [0.07, 0.16];
 pub const LIST_ROW_TINT: [f32; 2] = [0.04, 0.08];
 const ADW_WINDOW_BG: [Color; 2] = [Color::rgba(0xfa as f32 / 255.0, 0xfa as f32 / 255.0, 0xfb as f32 / 255.0, 1.0), Color::rgba(0x22 as f32 / 255.0, 0x22 as f32 / 255.0, 0x26 as f32 / 255.0, 1.0)];
 const PILL_RADIUS: f32 = 999.0;
+const FLOATING_PANEL_RADIUS: f32 = 12.0;
 const BRUSH_SETTINGS_TROUGH_ALPHA: f32 = 0.12;
 const BRUSH_SETTINGS_HIGHLIGHT_ALPHA: f32 = 0.45;
 const COMMAND_BAR_SHADOW: [f32; 3] = [8.0, 24.0, 0.20];
@@ -486,6 +487,7 @@ pub struct FormMetrics {
     pub footer_button_pad: f32,
     pub chip_height: f32,
     pub stage_pad: f32,
+    pub ordered_pad: f32,
     pub sheet_shadow_alpha: [f32; 2],
     pub spin_pad: f32,
     pub entry_pad: f32,
@@ -572,6 +574,7 @@ impl FormMetrics {
         footer_button_pad: 16.0,
         chip_height: 24.0,
         stage_pad: 3.0,
+        ordered_pad: 12.0,
         sheet_shadow_alpha: [0.18, 0.14],
         alert_spacing: [
             ctk::AlertSpacing { inset: 24.0, top: 32.0, heading_body: 10.0, before_child: [24.0, 18.0], before_responses: 21.0 },
@@ -623,6 +626,17 @@ impl FormMetrics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickerMetrics {
+    pub field_height: f32,
+    pub spin_pad: f32,
+    pub fill_opacity: f32,
+}
+
+impl PickerMetrics {
+    pub const DEFAULT: Self = Self { field_height: 28.0, spin_pad: 4.0, fill_opacity: 0.10 };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayType {
     pub subtitle: TypeStyle,
     pub badge: TypeStyle,
@@ -649,6 +663,7 @@ impl DisplayType {
 pub struct CapyMetrics {
     pub typography: TypographyTokens,
     pub display: DisplayType,
+    pub picker: PickerMetrics,
     pub spacing: SpacingTokens,
     pub radius: RadiusTokens,
     pub border: BorderTokens,
@@ -747,6 +762,7 @@ impl CapyMetrics {
         Self {
             typography,
             display: DisplayType::DEFAULT,
+            picker: PickerMetrics::DEFAULT,
             spacing,
             radius: RadiusTokens { control: m.control_radius, surface: SURFACE_RADIUS, corner_shape: ShapeKind::Squircle, ..base.radius },
             border: base.border,
@@ -829,7 +845,7 @@ pub const CAPY_METRICS: CapyMetrics = CapyMetrics::DEFAULT;
 pub struct CapyClass;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyTextInput { #[default] Field, Page, Alert, Spin }
+pub enum CapyTextInput { #[default] Field, Page, Alert, Picker, Spin }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapyButton {
@@ -1111,6 +1127,11 @@ impl CapyTheme {
     pub fn page_control_fill(&self) -> Color {
         let c = &self.palette;
         alpha_over(c.settings, c.control_fill.with_alpha(1.0), c.control_fill.0[3])
+    }
+
+    pub fn picker_field_fill(&self) -> Color {
+        let text = self.palette.text;
+        text.with_alpha(text.0[3] * self.metrics.picker.fill_opacity)
     }
 
     pub fn dialog_field_fill(&self) -> Color {
@@ -1625,20 +1646,21 @@ impl TextInputCatalog for CapyTheme {
         let (m, c, f) = (&self.metrics, &self.palette, &self.metrics.field);
         let disabled = state.contains(Interaction::DISABLED);
         let dim = |color: Color| if disabled { color.with_alpha(color.0[3] * f.disabled_opacity) } else { color };
-        let dialog = matches!(class, CapyTextInput::Page | CapyTextInput::Alert) || kind == TextFieldKind::Search;
+        let dialog = matches!(class, CapyTextInput::Page | CapyTextInput::Alert | CapyTextInput::Picker) || kind == TextFieldKind::Search;
         let fill = match class {
             CapyTextInput::Field => c.text_input_fill,
             CapyTextInput::Page => self.page_control_fill(),
             CapyTextInput::Alert => self.dialog_field_fill(),
+            CapyTextInput::Picker => self.picker_field_fill(),
             CapyTextInput::Spin => Color::TRANSPARENT,
         };
-        let ink = if matches!(class, CapyTextInput::Field | CapyTextInput::Alert) { c.text } else { c.view_foreground };
+        let ink = if matches!(class, CapyTextInput::Field | CapyTextInput::Alert | CapyTextInput::Picker) { c.text } else { c.view_foreground };
         let [red, green, blue] = f.error_color.map(|channel| channel as f32 / 255.0);
         TextInputStyle {
             fill: dim(fill),
             border: self.high_contrast_border(),
             error_border: Border::new(Color::rgba(red, green, blue, 1.0), f.error_width),
-            radius: if dialog && class != CapyTextInput::Alert { squircle_radius(f.dialog_radius) } else { m.radius.control },
+            radius: if dialog && !matches!(class, CapyTextInput::Alert | CapyTextInput::Picker) { squircle_radius(f.dialog_radius) } else { m.radius.control },
             icon: (kind == TextFieldKind::Search).then_some(("system-search-symbolic", f.icon_size)),
             clear: (kind == TextFieldKind::Search).then_some(("edit-clear-symbolic", f.icon_size)),
             text_color: dim(ink),
@@ -1652,7 +1674,7 @@ impl TextInputCatalog for CapyTheme {
                 CapyTextInput::Field => PANEL_CONTROL_METRICS.field_padding,
                 CapyTextInput::Spin => m.form.spin_pad,
                 CapyTextInput::Page => m.form.entry_pad,
-                CapyTextInput::Alert => m.form.alert_entry_pad,
+                CapyTextInput::Alert | CapyTextInput::Picker => m.form.alert_entry_pad,
             },
             height: if dialog { f.dialog_height } else { m.control_height },
             focus_ring: (class != CapyTextInput::Spin).then(|| self.field_focus_ring(state)).flatten(),
@@ -1839,6 +1861,9 @@ impl DialogCatalog for CapyTheme {
         if matches!(class, CapyDialog::Search | CapyDialog::Floating) {
             s.surface_fill = self.palette.popup_surface;
             s.surface_border = self.std_border(self.palette.popover_border);
+            if class == CapyDialog::Floating {
+                s.radius = FLOATING_PANEL_RADIUS;
+            }
             if class == CapyDialog::Search {
                 s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32;
                 let [offset, blur, alpha] = COMMAND_BAR_SHADOW;

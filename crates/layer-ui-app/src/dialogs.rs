@@ -728,7 +728,8 @@ impl<'a> OpenDialog<'a> {
         };
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
-            Self::NewDrawing(_) | Self::ColorEditor(..) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
+            Self::ColorEditor(..) => FormStyle::Picker,
+            Self::NewDrawing(_) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
         let proof = |properties: &'a DocumentPropertiesPublished| PageButton {
