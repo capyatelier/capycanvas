@@ -204,6 +204,7 @@ impl WgpuRasterizer {
             self.thumbnails.gpu = Some(gpu);
             source?
         };
+        if self.memory_pass_due() { self.apply_frame_grants(&mut encoder); }
         let tx = self.thumbnails.tx.clone();
         self.thumbnails.pending += 1;
         self.submit_ui_readback(

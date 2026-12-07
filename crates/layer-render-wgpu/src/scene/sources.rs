@@ -1416,6 +1416,7 @@ impl<T:'static> WebRetirement<T> {
     pub(crate) fn send(&self,value:T) {self.send.unbounded_send(value).unwrap_or_else(|_|unreachable!("the retirement receiver lives while its sender does"));}
     pub(crate) fn release_wake(&self)->Arc<dyn Fn()+Send+Sync> {let wake=self.wake.clone();Arc::new(move||wake.wake())}
 }
+pub(crate) struct ConsumedTile { view: wgpu::TextureView, created: u64, epoch: u64 }
 pub(crate) struct DecodedTiles {
     destination: RgbSpace,
     slots: Vec<Slot>,
@@ -1568,6 +1569,26 @@ impl DecodedTiles {
         }
         self.dispose(retired);
         bytes
+    }
+    pub(crate) fn holds_base(&self, base: &layer_core::authored::PaintBase, coordinate: [u32; 2]) -> bool {
+        if !crate::source_access::paint_base_contains(base, coordinate) { return false; }
+        let storage = Arc::downgrade(base.image.storage());
+        self.keys.contains_key(&if base.offset.iter().all(|v| v % PAGE_SIZE == 0) {
+            Key::Image(storage, std::array::from_fn(|i| coordinate[i] - base.offset[i] / PAGE_SIZE))
+        } else { Key::PaintBase(storage, base.offset, coordinate) })
+    }
+    pub(crate) fn consumed_tile(&self, view: &wgpu::TextureView) -> Option<ConsumedTile> {
+        let slot = &self.slots[*self.views.get(view)?];
+        Some(ConsumedTile { view: view.clone(), created: slot.created, epoch: self.decoded.heap().epoch() })
+    }
+    pub(crate) fn release_consumed(&self, tiles: &mut Vec<ConsumedTile>) {
+        tiles.retain(|tile| {
+            let Some(slot) = self.views.get(&tile.view).map(|index| &self.slots[*index]) else { return false; };
+            if slot.created != tile.created || slot.used.load(Ordering::Relaxed) > tile.epoch { return false; }
+            if slot.leased() { return true; }
+            slot.lease.evict();
+            false
+        });
     }
     pub(crate) fn admit_upload(&self, class: crate::residency::Class, bytes: u64) -> Result<crate::residency::Reservation, crate::residency::Blocked> {
         self.in_flight.admit(class, bytes)

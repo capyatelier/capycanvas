@@ -26,6 +26,7 @@ struct Overview {
     tiles: BTreeMap<[u32; 2], Contribution>,
     valid: Arc<std::sync::atomic::AtomicBool>,
     remaining: VecDeque<[u32; 2]>,
+    claim: Option<([u32; 2], bool)>,
 }
 
 struct Prepared {
@@ -51,6 +52,7 @@ pub(super) struct SourceThumbnails {
     rows: wgpu::Buffer,
     cache: VecDeque<Overview>,
     prepared: VecDeque<Prepared>,
+    consumed: Vec<crate::scene::sources::ConsumedTile>,
 }
 impl SourceThumbnails {
     pub fn new(r: &WgpuRasterizer) -> Self {
@@ -158,6 +160,7 @@ impl SourceThumbnails {
             }),
             cache: VecDeque::new(),
             prepared: VecDeque::new(),
+            consumed: Vec::new(),
         }
     }
     pub fn storage_bytes(&self) -> u64 {
@@ -233,10 +236,12 @@ impl SourceThumbnails {
                 pixels,
                 contributions,
                 remaining: tiles.keys().copied().collect(),
+                claim: None,
                 tiles,
                 valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             }
         };
+        r.source_tiles.borrow().release_consumed(&mut self.consumed);
         let mut pending=None;
         if !overview.remaining.is_empty() {
             let write = crate::submission::CacheWrite::new();
@@ -244,6 +249,9 @@ impl SourceThumbnails {
                 let Some(coordinate) = overview.remaining.front().copied() else {
                     break;
                 };
+                if overview.claim.is_none_or(|(claimed, _)| claimed != coordinate) {
+                    overview.claim = Some((coordinate, !r.source_tiles.borrow().holds_base(base, coordinate)));
+                }
                 let tile=match r.paint_base_tile(base,coordinate,encoder) {
                     Ok(Some(tile))=>tile,Ok(None)=>return Err(GpuRasterError::InvalidExtent),
                     Err(error) if error.is_preparation_pending()=>{pending=Some(error);break;},Err(error)=>return Err(error),
@@ -259,6 +267,9 @@ impl SourceThumbnails {
                     &overview.contributions,
                     overview.tiles[&coordinate],
                 )?;
+                if overview.claim.is_some_and(|(_, own)| own) && let Some(tile) = r.source_tiles.borrow().consumed_tile(&tile.view) {
+                    self.consumed.push(tile);
+                }
                 overview.remaining.pop_front();*tile_limit-=1;
             }
             write.track(encoder);

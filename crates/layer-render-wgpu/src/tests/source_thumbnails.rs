@@ -148,3 +148,34 @@ fn photo_thumbnail_batches_survive_interleaved_layers_edits_and_discarded_comman
     r.thumbnails.sources = None;
     assert_eq!(after, thumbnail(&mut r, ThumbnailTarget::Source(targets[0])), "discarded work cannot contaminate the completed image");
 }
+
+#[test]
+fn a_photo_thumbnail_keeps_only_its_last_batch_of_original_tiles_decoded() {
+    use layer_core::raster::{RasterData, RasterRevision};
+    let extent = [2048, 1024];
+    let color = layer_core::color::DocumentColor { space: RgbSpace::ProPhoto, depth: SampleDepth::U16 };
+    let mut artwork = Artwork::new(extent).unwrap();
+    artwork.compositions.get_mut(artwork.root).unwrap().color = color;
+    let (_, target) = crate::test_support::add_paint(&mut artwork, "photo", extent);
+    let SourceTarget::Paint(handle) = target else { unreachable!() };
+    *artwork.paint.get_mut(handle).unwrap() = PaintSource { color_mode: Default::default(), domain: extent,
+        base: Some(layer_core::authored::PaintBase::new(photo(extent).into())), raster: RasterRevision::backed(RasterData::default()), operations: Arc::default() };
+    let document = Document::from_artwork(artwork).unwrap();
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { view: crate::test_support::view([64, 32]), ..crate::test_support::packet(document.scene(), extent) });
+    pollster::block_on(crate::thumbnails::prepare_pipelines(&mut r));
+    let shown = r.source_tiles.borrow().gpu_bytes();
+    let (batch, page) = (4, crate::scene::sources::NORMALIZED_PAGE_BYTES);
+    let (mut most, mut batches) = (shown, 0);
+    while !matches!(r.prepare_thumbnail_batch(ThumbnailTarget::Source(target)).unwrap(), crate::ThumbnailBatch::Ready) {
+        most = most.max(r.source_tiles.borrow().gpu_bytes());
+        batches += 1;
+        assert!(batches < 400);
+        crate::test_support::complete(&r);
+        pollster::block_on(r.await_image_decode()).unwrap();
+    }
+    let kept = r.source_tiles.borrow().gpu_bytes();
+    assert!(batches >= 8, "the photo spans many batches: {batches}");
+    assert!(most <= shown + 2 * batch * page, "building the thumbnail decodes at most two batches at a time: {} pages over {} shown", (most - shown) / page, shown / page);
+    assert!(kept <= shown + batch * page, "the built thumbnail keeps at most one batch of original tiles: {} pages over {} shown", (kept.saturating_sub(shown)) / page, shown / page);
+}
