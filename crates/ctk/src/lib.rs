@@ -62,7 +62,7 @@ pub use hit::{
     ScrollBindings, in_scroll_hit_range, select_scrollable_index,
 };
 pub use host::{
-    EventOutcome, PrimaryInput, ScrollbarReveal, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
+    EventOutcome, PrimaryInput, SCROLLBAR_FADE_DELAY_NS, ScrollbarReveal, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
     dispatch_accessibility_action, dispatch_component_input, dispatch_leave, dispatch_wheel,
     dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, hover_popup_group, open_menu_popup,
     popup_pointer_click, step_popup_group,

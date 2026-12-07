@@ -1148,7 +1148,7 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
     pub fn scroll_event_for_scene(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
-        let revealed = self.state.shell.observe_wheel();
+        let revealed = self.state.shell.observe_wheel(now_ns);
         let mut out = self.route_scroll(pos, delta, modifiers, now_ns, scene_seq, captured);
         out.needs_rebuild |= revealed;
         out
@@ -1303,7 +1303,7 @@ impl WorkspaceHost {
     }
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
-        win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings);
+        win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings, now_ns);
         self.reconcile_closed_menu(&mut win);
         if !self.components.has_capture() { self.inputs.release(); }
         let mut out = UiEventOutcome::default();

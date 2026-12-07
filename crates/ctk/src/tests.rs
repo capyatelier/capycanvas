@@ -3643,6 +3643,37 @@ fn a_pull_out_press_waits_for_the_threshold_and_the_source_edge_then_follows_to_
 }
 
 #[test]
+fn mp6_a_mouse_reveals_the_hovered_scrollbar_until_two_seconds_after_its_last_motion_or_wheel_as_gtk_indicators_do() {
+    use crate::{MouseButton, PointerSource, PrimaryInput, WindowShell, SCROLLBAR_FADE_DELAY_NS as DELAY};
+    use crate::widget::ScrollbarPresentation as P;
+    let mut scrolls = ctk_scene::ScrollTree::new();
+    let scroll = scrolls.push(ScrollNode { offset: SyncedScrollOffset::new([0.0, 0.0]), content_size: Size::new(100.0, 300.0),
+        viewport_size: Size::new(100.0, 100.0), transform: TransformId::ROOT });
+    let (key, other) = (ScrollAreaKey(1), ScrollAreaKey(2));
+    let mut hits = crate::OwnedHits::new();
+    hits.push_scroll_viewport(Rect::new(0., 0., 100., 100.), scroll, 1, key);
+    let areas = hits.scroll_bindings(&scrolls, |key| Some(*key));
+    let components = crate::Components::<ToyComponent>::new();
+    let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]).with_primary_input(PrimaryInput::Mouse);
+    let mouse = Some(PointerSource::Mouse { button: MouseButton::Primary });
+    assert_eq!(shell.scrollbars().presentation(key, false), Some(P::Overlay), "a resting window shows no indicator");
+    shell.remember_hover(Some([20., 20.]), mouse, Default::default());
+    assert!(shell.sync_scroll_hover(&areas, 1_000));
+    assert_eq!((shell.scrollbars().presentation(key, false), shell.scrollbars().presentation(other, false)), (Some(P::Always), Some(P::Overlay)),
+        "motion over an area reveals only its indicator");
+    assert_eq!(shell.next_timer_ns(&components), Some(1_000 + DELAY), "the window wakes when the indicator fades");
+    assert!(!shell.sync_scroll_hover(&areas, 1_000 + DELAY - 1) && shell.scrollbars().presentation(key, false) == Some(P::Always));
+    assert!(shell.sync_scroll_hover(&areas, 1_000 + DELAY), "a resting mouse lets it fade");
+    assert_eq!((shell.scrollbars().presentation(key, false), shell.next_timer_ns(&components)), (Some(P::Overlay), None));
+    assert!(shell.observe_wheel(5 * DELAY) && shell.scrollbars().presentation(key, false) == Some(P::Always), "a wheel scroll reveals it again");
+    shell.remember_hover(Some([30., 20.]), mouse, Default::default());
+    assert!(!shell.sync_scroll_hover(&areas, 5 * DELAY + DELAY / 2));
+    assert!(!shell.sync_scroll_hover(&areas, 6 * DELAY + 1), "motion restarts the delay");
+    assert!(shell.sync_scroll_hover(&areas, 6 * DELAY + DELAY / 2) && shell.scrollbars().presentation(key, true) == Some(P::Always),
+        "an active scroll drag keeps it shown");
+}
+
+#[test]
 fn l15_a_touch_primary_shell_hides_scrollbars_until_a_mouse_is_seen() {
     use crate::{MouseButton, PointerSource, PrimaryInput, WindowShell};
     let touch: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]).with_primary_input(PrimaryInput::Touch);

@@ -38,15 +38,21 @@ pub struct EventOutcome<Op> {
 pub type WindowOutcome<Msg> = EventOutcome<UpdateOp<Msg>>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct ScrollbarReveal { mouse: Option<bool>, hovered: Option<crate::ScrollAreaKey>, left: Vec<crate::ScrollAreaKey> }
+pub struct ScrollbarReveal { mouse: Option<bool>, hovered: Option<crate::ScrollAreaKey>, pointer: Option<[f32; 2]>, shown: Option<(crate::ScrollAreaKey, u64)> }
+
+pub const SCROLLBAR_FADE_DELAY_NS: u64 = 2_000_000_000;
 
 impl ScrollbarReveal {
     pub fn presentation(&self, key: crate::ScrollAreaKey, scrolling: bool) -> Option<ScrollbarPresentation> {
         match self.mouse {
             Some(false) => scrolling.then_some(ScrollbarPresentation::Always),
-            Some(true) if !self.left.contains(&key) => Some(ScrollbarPresentation::Always),
+            Some(true) if scrolling || self.shown.is_some_and(|(shown, _)| shown == key) => Some(ScrollbarPresentation::Always),
             _ => Some(ScrollbarPresentation::Overlay),
         }
+    }
+
+    fn reveal(&mut self, now_ns: u64) {
+        if let Some(key) = self.hovered.filter(|_| self.mouse == Some(true)) { self.shown = Some((key, now_ns + SCROLLBAR_FADE_DELAY_NS)); }
     }
 }
 
@@ -250,21 +256,27 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
 
     pub fn observe_input_device(&mut self, source: PointerSource) -> bool { self.observe_mouse(matches!(source, PointerSource::Mouse { .. })) }
 
-    pub fn observe_wheel(&mut self) -> bool { self.observe_mouse(true) }
+    pub fn observe_wheel(&mut self, now_ns: u64) -> bool {
+        let before = self.scrollbars.shown.map(|(key, _)| key);
+        let changed = self.observe_mouse(true);
+        self.scrollbars.reveal(now_ns);
+        changed || before != self.scrollbars.shown.map(|(key, _)| key)
+    }
 
     fn observe_mouse(&mut self, mouse: bool) -> bool {
         let prior = self.scrollbars.mouse.replace(mouse);
-        if prior == Some(mouse) { return false; }
-        if mouse { self.scrollbars.left.clear(); }
-        !mouse || prior.is_some()
+        if !mouse { self.scrollbars.shown = None; } else if prior != Some(true) { self.scrollbars.pointer = None; }
+        prior != Some(mouse) && (!mouse || prior.is_some())
     }
 
-    pub fn sync_scroll_hover<A: Clone>(&mut self, areas: &crate::hit::ScrollBindings<A>) -> bool {
-        let hovered = self.hover_sample.and_then(|sample| areas.hit_test(sample.pos)).map(|(_, key, _)| key);
+    pub fn sync_scroll_hover<A: Clone>(&mut self, areas: &crate::hit::ScrollBindings<A>, now_ns: u64) -> bool {
+        let pointer = self.hover_sample.map(|sample| sample.pos);
         let reveal = &mut self.scrollbars;
-        let left = std::mem::replace(&mut reveal.hovered, hovered).filter(|key| Some(*key) != hovered && !reveal.left.contains(key));
-        reveal.left.extend(left);
-        left.is_some() && reveal.mouse == Some(true)
+        let before = reveal.shown.map(|(key, _)| key);
+        reveal.hovered = pointer.and_then(|pos| areas.hit_test(pos)).map(|(_, key, _)| key);
+        if std::mem::replace(&mut reveal.pointer, pointer) != pointer { reveal.reveal(now_ns); }
+        if reveal.shown.is_some_and(|(_, until)| now_ns >= until) { reveal.shown = None; }
+        before != reveal.shown.map(|(key, _)| key)
     }
 
     pub fn retained_hover(&self) -> Option<([f32; 2], Option<PointerSource>, KeyModifiers)> {
@@ -337,11 +349,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     }
 
     pub fn next_timer_ns<C: Component>(&self, components: &Components<C>) -> Option<u64> {
-        match (self.popups.next_timer_ns(), components.next_timer_ns()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        [self.popups.next_timer_ns(), components.next_timer_ns(), self.scrollbars.shown.map(|(_, until)| until)].into_iter().flatten().min()
     }
 
     pub fn apply_capture_transition<Msg>(

@@ -2049,21 +2049,20 @@ fn photo_properties_shows_the_color_mode_selector_before_scrolling() {
             r.max_x() == band.max_x() - 4. && r.y >= track.y && r.max_y() <= bottom &&
                 r.width <= 6. && r.height > track.height * 0.75 && r.height < track.height
         });
-        assert_eq!(thumb_visible(&built), mouse_at_mount);
-        if !mouse_at_mount {
-            host.pointer_hover_with(Some(neutral), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 3);
-            assert!(host.pointer_hover(Some(neutral), 3).needs_rebuild);
-        }
-        assert!(thumb_visible(&host.build_scene(viewport, 1., Some(true), 3)), "mouse reveals a preexisting or newly mapped scroller");
+        assert!(!thumb_visible(&built), "a mouse resting off the scroller reveals nothing, as GTK's indicators do");
+        let over = [track.x + track.width * 0.5, track.y + track.height * 0.5];
+        assert!(host.pointer_hover(Some(over), 3).needs_rebuild);
+        assert!(thumb_visible(&host.build_scene(viewport, 1., Some(true), 3)), "mouse motion over a preexisting or newly mapped scroller reveals it");
         assert!(host.pointer_hover_with(Some(neutral), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 4).needs_rebuild);
         assert!(!thumb_visible(&host.build_scene(viewport, 1., Some(true), 5)));
         assert!(!host.pointer_hover_with(Some(neutral), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 5).needs_rebuild);
-        assert!(host.pointer_hover(Some(neutral), 6).needs_rebuild);
+        assert!(host.pointer_hover(Some(over), 6).needs_rebuild, "a mouse back over the scroller reveals it again");
         assert!(thumb_visible(&host.build_scene(viewport, 1., Some(true), 7)));
-        let edge = [band.max_x() - 3., band.y + 30.];
-        host.pointer_hover(Some(edge), 8);
-        host.pointer_hover(Some(neutral), 9);
-        assert!(!thumb_visible(&host.build_scene(viewport, 1., Some(true), 10)), "leaving the scroller hides its overlay");
+        host.pointer_hover(Some(neutral), 8);
+        assert!(thumb_visible(&host.build_scene(viewport, 1., Some(true), 9)), "leaving keeps it until the fade delay");
+        let faded = 6 + ctk::SCROLLBAR_FADE_DELAY_NS;
+        let _ = host.tick_timers(faded);
+        assert!(!thumb_visible(&host.build_scene(viewport, 1., Some(true), faded + 1)), "then the overlay fades");
     }
 }
 
@@ -6873,7 +6872,10 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
     );
     assert!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS) > 0.0);
     host.pointer_hover(None, 526_000_000);
-    assert!(!thumb_visible(&host.build_scene(viewport, 1.0, Some(true), 527_000_000)));
+    assert!(thumb_visible(&host.build_scene(viewport, 1.0, Some(true), 527_000_000)), "the indicator stays until GTK's fade delay");
+    let faded = 526_000_000 + ctk::SCROLLBAR_FADE_DELAY_NS;
+    let _ = host.tick_timers(faded);
+    assert!(!thumb_visible(&host.build_scene(viewport, 1.0, Some(true), faded + 1)), "then fades with the pointer away");
 }
 
 #[test]
@@ -10016,15 +10018,17 @@ fn photo_scroll_thumb_uses_the_native_trough_and_minimum_at_both_extents() {
     p6_show_panel(&mut session, Panel::Adjustments);
     let snap = apply_host_measurements(&mut session, vp, 1., 1);
     let mut host = WorkspaceHost::new();
-    host.pointer_hover(Some([720., 450.]), 0);
     host.update_snapshot(snap, 1);
-    let built = host.build_scene(vp, 1., Some(false), 2);
-    for (key, native_height) in [
+    host.build_scene(vp, 1., Some(false), 2);
+    for (index, (key, native_height)) in [
         (crate::panel_ctx::scroll_keys::ADJUSTMENTS, 40.),
         (crate::panel_ctx::scroll_keys::PROPERTIES, 122.),
-    ] {
+    ].into_iter().enumerate() {
         let scroll = *host.latest_layout().scroll_bindings.get(&key).expect("mounted panel scroller");
         let viewport = scroll.viewport_rect;
+        let now = 100 + index as u64 * 100;
+        host.pointer_hover(Some([viewport.x + viewport.width * 0.5, viewport.y + viewport.height * 0.5]), now);
+        let built = host.build_scene(vp, 1., Some(false), now);
         let bar = built.scene.display_list.commands.iter().find_map(|cmd| {
             let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return None; };
             let r = world_rect_of_cmd(&built.scene, *rect, *transform);
