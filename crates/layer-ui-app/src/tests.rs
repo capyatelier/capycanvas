@@ -11416,6 +11416,23 @@ fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_t
 }
 
 #[test]
+fn dlg_1_paper_tiles_share_one_width_like_gtks_homogeneous_box() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::NewDrawingAction;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
+    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap, 0);
+    for t in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), t * 20_000_000); }
+    let [paper, color] = [D::Paper, D::PaperColor].map(|item| node_bounds(&host, dialog_node(item, T::Activate)));
+    assert!((paper.width - color.width).abs() < 0.5, "paper tiles {paper:?} and {color:?} are one width");
+}
+
+#[test]
 fn dlg_1_new_drawing_floats_gtks_two_panes_inline_rows_and_footer_then_stacks_when_narrow() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{DialogHeaderAction, NewDrawingAction};

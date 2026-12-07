@@ -615,7 +615,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
 
     fn inline_cells(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, cells: &[FormCell<'_, I>], spacing: CellSpacing, width: f32) -> (Vec<Rect>, f32) {
         let gap = match spacing { CellSpacing::Tight => m.f.cell_gap, CellSpacing::Group => m.group_gap };
-        let naturals: Vec<f32> = cells.iter().map(|cell| self.cell_natural(ctx, theme, m, cell).min(width)).collect();
+        let mut naturals: Vec<f32> = cells.iter().map(|cell| self.cell_natural(ctx, theme, m, cell).min(width)).collect();
+        let tile = |cell: &FormCell<'_, I>| matches!(cell.row.control, FormControl::Tile(_));
+        let tile_width = cells.iter().zip(&naturals).filter(|(cell, _)| tile(cell)).map(|(_, natural)| *natural).fold(0.0, f32::max);
+        for (cell, natural) in cells.iter().zip(&mut naturals) {
+            if tile(cell) { *natural = tile_width; }
+        }
         let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
         for (index, cell) in cells.iter().enumerate() {
             match runs.last_mut() {
