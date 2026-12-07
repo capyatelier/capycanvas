@@ -98,7 +98,40 @@ impl ReadyPreparation {
 
 fn inbox() -> (mpsc::Sender<Command>, CommandInbox) {
     let (commands, receiver) = mpsc::channel();
-    (commands, CommandInbox { commands: receiver, preparation: Arc::new(PreparationSignal::new(test_waker())) })
+    (commands, CommandInbox::new(receiver, Arc::new(PreparationSignal::new(test_waker()))))
+}
+
+#[test]
+fn a_due_frame_goes_before_derived_commands_queued_ahead_of_it_and_paint_keeps_its_order() {
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let frame = |order| {
+        let (mut renderer, commands, _chrome, _reply) = channels(Default::default());
+        overlay_packet(&mut renderer, &document).unwrap();
+        let mut frame = queued_frame(&commands);
+        frame.input_order = order;
+        Command::Frame(frame, None)
+    };
+    let (commands, receiver) = inbox();
+    for command in [Command::Navigator(None), Command::CancelFilterPreviews(3), Command::Telemetry(true)] {
+        commands.send(command).unwrap();
+    }
+    assert!(!receiver.frame_due());
+    for command in [frame(1), Command::RetireStrokeSources, Command::Navigator(None), frame(2), Command::DisplayRate(7)] {
+        commands.send(command).unwrap();
+    }
+    assert!(receiver.frame_due());
+    let order: Vec<String> = std::iter::from_fn(|| receiver.try_recv().ok())
+        .map(|command| match command {
+            Command::Frame(frame, _) => format!("frame {}", frame.input_order),
+            Command::RetireStrokeSources => "retire".into(),
+            Command::DisplayRate(rate) => format!("rate {rate}"),
+            Command::Navigator(_) => "navigator".into(),
+            Command::Telemetry(_) => "telemetry".into(),
+            Command::CancelFilterPreviews(_) => "cancel previews".into(),
+            _ => "other".into(),
+        })
+        .collect();
+    assert_eq!(order, ["telemetry", "frame 1", "retire", "frame 2", "rate 7", "navigator", "cancel previews", "navigator"]);
 }
 
 #[test]
@@ -1852,7 +1885,7 @@ fn frames_idle_waits_until_the_worker_has_handled_every_sent_command() {
     worker.send(Command::Wake).unwrap();
     assert!(!worker.frames_idle(), "a command the worker has not handled keeps it busy");
     let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
-    let commands = CommandInbox { commands, preparation: Arc::new(PreparationSignal::new(test_waker())) };
+    let commands = CommandInbox::new(commands, Arc::new(PreparationSignal::new(test_waker())));
     let receive = |demand| {
         let receive = std::pin::pin!(wait.receive(&commands, demand, &worker.report));
         match std::future::Future::poll(receive, &mut std::task::Context::from_waker(std::task::Waker::noop())) {

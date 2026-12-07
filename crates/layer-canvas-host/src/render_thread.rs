@@ -411,10 +411,31 @@ impl PreparationSignal {
         if !self.ready.swap(true,Ordering::AcqRel) { self.waker.wake(); }
     }
 }
-struct CommandInbox { commands: mpsc::Receiver<Command>, preparation: Arc<PreparationSignal> }
+struct CommandInbox { commands: mpsc::Receiver<Command>, preparation: Arc<PreparationSignal>, queued: std::cell::RefCell<VecDeque<Command>> }
 impl CommandInbox {
+    fn new(commands: mpsc::Receiver<Command>, preparation: Arc<PreparationSignal>) -> Self {
+        Self { commands, preparation, queued: Default::default() }
+    }
+    fn receive_queued(&self) -> bool {
+        let mut queued = self.queued.borrow_mut();
+        loop {
+            match self.commands.try_recv() {
+                Ok(command) => queued.push_back(command),
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
     fn try_recv(&self) -> Result<Command, mpsc::TryRecvError> {
-        if self.preparation.ready.swap(false, Ordering::AcqRel) { Ok(Command::PreparationReady) } else { self.commands.try_recv() }
+        if self.preparation.ready.swap(false, Ordering::AcqRel) { return Ok(Command::PreparationReady); }
+        let connected = self.receive_queued();
+        let mut queued = self.queued.borrow_mut();
+        let next = queued.iter().position(|command| !command.is_derived()).unwrap_or(0);
+        queued.remove(next).ok_or(if connected { mpsc::TryRecvError::Empty } else { mpsc::TryRecvError::Disconnected })
+    }
+    fn frame_due(&self) -> bool {
+        self.receive_queued();
+        self.queued.borrow().iter().any(|command| matches!(command, Command::Frame(..)))
     }
 }
 fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>,
@@ -887,6 +908,10 @@ enum Command {
 }
 impl Command {
     fn ready_after_frames(&self, pending: bool) -> bool { !pending || !matches!(self, Self::LaunchFrame(Some(_))) }
+    fn is_derived(&self) -> bool {
+        matches!(self, Self::Thumbnail(..) | Self::QuickMaskThumbnail(_) | Self::BrushStamp(..) | Self::FilterPreviews(..)
+            | Self::CancelFilterPreviews(_) | Self::EffectValidation(_) | Self::Navigator(_))
+    }
     fn waits_behind_a_held_frame(&self) -> bool {
         !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::Hidden(_) | Self::Wake | Self::CanvasFrameOffered
             | Self::PreparationReady | Self::ReleaseChrome(_) | Self::ReleaseCanvasEpoch { .. })
@@ -1273,7 +1298,7 @@ impl RenderWorker {
         let task_waker = ctk_loop::task_waker(waker.clone());
         let join = slot.start(Box::new(move || {
             let final_context = ContextRequest { value: worker_report.final_context.clone() };
-            let receiver = Rc::new(CommandInbox { commands: receiver, preparation: preparation.clone() });
+            let receiver = Rc::new(CommandInbox::new(receiver, preparation.clone()));
             let worker_receiver = receiver.clone();
             let worker_reply = reply.clone();
             let wait = WorkerWait::new(clock);
@@ -2593,7 +2618,7 @@ impl Worker {
                     reply.send(Reply::BrushStamp(image.map_err(error))).map_err(error)?;
                     notify_brush_stamp(&self.wake, &self.presented_chrome);
                 }
-                if !stamp_flight && pending_frames.is_empty()
+                if !stamp_flight && pending_frames.is_empty() && !receiver.frame_due()
                     && let Some((id,request)) = pending_stamp.as_ref()
                 {
                     match self.renderer.request_brush_stamp(*id,request) {
@@ -2665,6 +2690,7 @@ impl Worker {
                     }
                     if self.initial_completion.is_none()
                         && !(thumbnail_ready && thumbnail_progress)
+                        && !receiver.frame_due()
                         && self.renderer.drain_ready_decodes().map_err(error)?
                         && thumbnail_waiting
                     {
@@ -2718,6 +2744,7 @@ impl Worker {
                         self.checked_generation = self.screen_generation;
                     }
                     if thumbnail_ready
+                        && !receiver.frame_due()
                         && let Some(&(id, target)) = pending_thumbnails.front()
                     {
                         let result = self.renderer.prepare_thumbnail_batch(target).and_then(|batch| {
@@ -3925,7 +3952,7 @@ pub mod test_worker {
     pub fn command_channel() -> (CommandSender, CommandReceiver) {
         let waker: Arc<dyn LoopWaker> = Arc::new(ctk_loop::CondvarWaker::new(Arc::new(test_now_ns as fn() -> u64)));
         let (tx, rx) = ctk_loop::channel(waker.clone());
-        let inbox = CommandInbox { commands: rx, preparation: Arc::new(PreparationSignal::new(waker.clone())) };
+        let inbox = CommandInbox::new(rx, Arc::new(PreparationSignal::new(waker.clone())));
         (CommandSender(tx), CommandReceiver(inbox, waker))
     }
 
