@@ -1909,6 +1909,7 @@ impl ShellState {
                 shift: kb.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE),
                 alt: kb.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE),
                 logo: kb.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE),
+                ..KeyModifiers::default()
             },
             None => KeyModifiers::default(),
         };

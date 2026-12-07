@@ -5259,11 +5259,13 @@ struct A11yHarness {
 }
 
 impl A11yHarness {
-    fn windows() -> Self {
+    fn windows() -> Self { Self::on(Platform::Windows) }
+
+    fn on(platform: Platform) -> Self {
         let viewport = [1600.0_f32, 1000.0_f32];
-        let mut session = test_session_for(Platform::Windows);
+        let mut session = test_session_for(platform);
         let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let mut host = WorkspaceHost::with_platform(Platform::Windows);
+        let mut host = WorkspaceHost::with_platform(platform);
         host.update_snapshot(snap.clone(), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 0);
         Self { session, host, snap, viewport, seq: 2, time_ns: 0 }
@@ -5990,6 +5992,103 @@ fn modal_escape_preserves_capture_until_the_next_escape() {
     assert!(h.pointer(ContactPhase::Up, pos).ops.iter().all(|op| !matches!(op, AppOutputOp::WindowCommand(_))));
     let next = h.key(u32::from('k'), "", KeyModifiers { ctrl: true, ..Default::default() });
     assert!(next.ui_actions().eq([&UiAction::Invoke { command: CommandId::SearchCommands }]));
+}
+
+fn keyboards() -> [(Platform, ctk::PrimaryModifier); 3] {
+    [(Platform::Windows, ctk::PrimaryModifier::Control), (Platform::Mac, ctk::PrimaryModifier::Command), (Platform::WebApple, ctk::PrimaryModifier::Command)]
+}
+
+fn other_modifier(primary_modifier: ctk::PrimaryModifier, shift: bool) -> KeyModifiers {
+    KeyModifiers { ctrl: primary_modifier == ctk::PrimaryModifier::Command, logo: primary_modifier == ctk::PrimaryModifier::Control, shift, primary_modifier, ..Default::default() }
+}
+
+#[test]
+fn command_search_opens_with_the_primary_modifier_of_the_keyboard_while_focus_is_in_the_chrome() {
+    for (platform, primary_modifier) in keyboards() {
+        let mut h = A11yHarness::on(platform);
+        for (key, shift) in [('k', false), ('p', true)] {
+            let primary = KeyModifiers { shift, ..KeyModifiers::press_primary(primary_modifier) };
+            assert!(h.key(u32::from(key), "", other_modifier(primary_modifier, shift)).ui_actions().next().is_none(), "{platform:?} {key}");
+            assert!(h.key(u32::from(key), "", primary).ui_actions().eq([&UiAction::Invoke { command: CommandId::SearchCommands }]), "{platform:?} {key}");
+        }
+    }
+}
+
+#[test]
+fn text_edit_menu_actions_run_with_the_primary_modifier_of_the_keyboard() {
+    use layer_ui::TextEditAction as T;
+    for (platform, primary_modifier) in keyboards() {
+        let mut h = A11yHarness::on(platform);
+        let primary = KeyModifiers::press_primary(primary_modifier);
+        let open = h.key(u32::from('k'), "", primary);
+        h.sync(open.into_ui_actions());
+        for c in "zoom".chars() { let typed = h.key(u32::from(c), &c.to_string(), KeyModifiers { primary_modifier, ..Default::default() }); h.sync(typed.into_ui_actions()); }
+        let pick = |h: &mut A11yHarness, action| {
+            assert!(h.key(ctk::text_edit::KEYSYM_MENU, "", KeyModifiers::default()).consumed);
+            let rect = h.host.active_menu_popup().unwrap().items.iter().find(|item| item.action == Some(UiAction::TextEdit { action })).unwrap().rect;
+            h.host.popup_pointer_click(h.host.menu_row_center(rect))
+        };
+        pick(&mut h, T::SelectAll);
+        let cut = pick(&mut h, T::Cut);
+        assert!(cut.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)) if text == "zoom")), "{platform:?} {:?}", cut.ops);
+    }
+}
+
+#[test]
+fn text_fields_select_copy_and_undo_with_the_primary_modifier_of_the_keyboard() {
+    for (platform, primary_modifier) in keyboards() {
+        let mut h = A11yHarness::on(platform);
+        let open = h.key(u32::from('k'), "", KeyModifiers::press_primary(primary_modifier));
+        h.sync(open.into_ui_actions());
+        for c in "zoom".chars() { let typed = h.key(u32::from(c), &c.to_string(), KeyModifiers { primary_modifier, ..Default::default() }); h.sync(typed.into_ui_actions()); }
+        let query = |h: &A11yHarness| (*h.snap.command_search).as_ref().map(|search| search.query.clone());
+        let copied = |h: &mut A11yHarness, modifiers| h.key(u32::from('c'), "", modifiers).ops.iter().find_map(|op| match op {
+            AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)) => Some(text.clone()),
+            _ => None,
+        });
+        let primary = KeyModifiers::press_primary(primary_modifier);
+        let other = other_modifier(primary_modifier, false);
+        h.key(u32::from('a'), "", other);
+        assert_eq!(copied(&mut h, primary), None, "{platform:?}: the other modifier does not select all");
+        h.key(u32::from('a'), "", primary);
+        assert_eq!(copied(&mut h, primary).as_deref(), Some("zoom"), "{platform:?}: select all and copy");
+        assert_eq!(copied(&mut h, other), None, "{platform:?}: the other modifier does not copy");
+        let undo = h.key(u32::from('z'), "", other);
+        h.sync(undo.into_ui_actions());
+        assert_eq!(query(&h).as_deref(), Some("zoom"), "{platform:?}: the other modifier does not undo");
+        let undo = h.key(u32::from('z'), "", primary);
+        h.sync(undo.into_ui_actions());
+        assert_eq!(query(&h).as_deref(), Some(""), "{platform:?}: undo");
+        let redo = h.key(u32::from('Z'), "", KeyModifiers { shift: true, ..primary });
+        h.sync(redo.into_ui_actions());
+        assert_eq!(query(&h).as_deref(), Some("zoom"), "{platform:?}: redo");
+    }
+}
+
+#[test]
+fn brush_settings_search_takes_the_primary_modifier_of_the_keyboard() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::FormTarget as T;
+    for (platform, primary_modifier) in keyboards() {
+        let mut session = test_session_for(platform);
+        session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        let opened = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+        for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
+        publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
+        let search = dialog_node(DialogItem::Brush(B::Search), T::Field);
+        click_dialog(&mut host, &mut session, dialog_node(DialogItem::Brush(B::Sections), T::Option(0)), &mut snap, 10_000_000);
+        let find = |host: &mut WorkspaceHost, modifiers, t| host.key_event(&KeyPress { keysym: u32::from('f'), utf8: String::new(), modifiers }, t);
+        find(&mut host, other_modifier(primary_modifier, false), 1);
+        assert_ne!(host.focused_a11y_node(), Some(search), "{platform:?}");
+        find(&mut host, KeyModifiers::press_primary(primary_modifier), 2);
+        assert_eq!(host.focused_a11y_node(), Some(search), "{platform:?}");
+    }
 }
 
 #[test]

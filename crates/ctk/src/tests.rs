@@ -2023,6 +2023,49 @@ fn t6_ctrl_z_undoes_and_ctrl_shift_z_or_ctrl_y_redoes_edits_inside_a_field() {
 }
 
 #[test]
+fn text_fields_edit_with_the_primary_modifier_of_the_keyboard() {
+    use crate::text_edit::{KEYSYM_BACKSPACE, KEYSYM_END, KEYSYM_LEFT};
+    use crate::PrimaryModifier::{Command, Control};
+    let node = accesskit::NodeId(7);
+    for primary_modifier in [Control, Command] {
+        let key = |keysym, modifiers| crate::KeyPress { keysym, utf8: String::new(), modifiers };
+        let primary = |keysym, shift| key(keysym, crate::KeyModifiers { shift, ..crate::KeyModifiers::press_primary(primary_modifier) });
+        let word = |keysym, shift| key(keysym, crate::KeyModifiers { shift, ..crate::KeyModifiers::press_word(primary_modifier) });
+        let other = |keysym, shift| key(keysym, crate::KeyModifiers {
+            ctrl: primary_modifier == Command, logo: primary_modifier == Control, shift, primary_modifier, ..Default::default()
+        });
+        let copied = |field: &mut crate::TextField| field.key(&primary(0x63, false)).effects_vec();
+        let mut field = crate::TextField::default();
+        field.set_node(node);
+        field.open("red green blue", 13.0, 1.0);
+        let _ = field.key(&key(KEYSYM_END, crate::KeyModifiers::default()));
+        let _ = field.key(&other(0x61, false));
+        assert_eq!(copied(&mut field), [], "{primary_modifier:?}: the other modifier does not select all");
+        let _ = field.key(&primary(0x61, false));
+        assert_eq!(copied(&mut field), [Effect::WriteClipboardText("red green blue".into())], "{primary_modifier:?}");
+        assert_eq!(field.key(&other(0x76, false)).effects_vec(), [], "{primary_modifier:?}: the other modifier does not paste");
+        assert_eq!(field.key(&primary(0x76, false)).effects_vec(), [Effect::ReadClipboardText(node)], "{primary_modifier:?}");
+        let cut = field.key(&primary(0x78, false));
+        assert_eq!((field.value().as_str(), cut.effects_vec()), ("", vec![Effect::WriteClipboardText("red green blue".into())]), "{primary_modifier:?}");
+        let _ = field.key(&primary(0x7a, false));
+        assert_eq!(field.value(), "red green blue", "{primary_modifier:?}: undo");
+        let _ = field.key(&primary(0x5a, true));
+        assert_eq!(field.value(), "", "{primary_modifier:?}: redo");
+        let _ = field.key(&primary(0x7a, false));
+        let _ = field.key(&other(0x7a, false));
+        assert_eq!(field.value(), "red green blue", "{primary_modifier:?}: the other modifier does not undo");
+        let _ = field.key(&key(KEYSYM_END, crate::KeyModifiers::default()));
+        let _ = field.key(&other(KEYSYM_LEFT, true));
+        assert_eq!(copied(&mut field), [Effect::WriteClipboardText("e".into())], "{primary_modifier:?}: the other modifier moves by a character");
+        let _ = field.key(&word(KEYSYM_LEFT, true));
+        assert_eq!(copied(&mut field), [Effect::WriteClipboardText("blue".into())], "{primary_modifier:?}: the word modifier selects by word");
+        let _ = field.key(&key(KEYSYM_END, crate::KeyModifiers::default()));
+        let _ = field.key(&word(KEYSYM_BACKSPACE, false));
+        assert_eq!(field.value(), "red green ", "{primary_modifier:?}: the word modifier deletes a word");
+    }
+}
+
+#[test]
 fn t5_ctrl_insert_copies_shift_insert_pastes_and_shift_delete_cuts() {
     use crate::text_edit::{KEYSYM_DELETE, KEYSYM_INSERT};
     let node = accesskit::NodeId(7);

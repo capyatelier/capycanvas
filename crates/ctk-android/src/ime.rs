@@ -41,11 +41,12 @@ pub(crate) fn key_event(key_code: i32, unicode: u32, meta: i32, down: bool, repe
         alt: meta & META_ALT_ON != 0,
         ctrl: meta & META_CTRL_ON != 0,
         logo: meta & META_META_ON != 0,
+        ..KeyModifiers::default()
     };
     if matches!(key_code, 57..=60 | 113 | 114 | 117 | 118) {
         return Some(KeyEvent::Modifiers(modifiers));
     }
-    let shortcut = modifiers.ctrl || modifiers.logo;
+    let shortcut = modifiers.shortcut();
     let (keysym, utf8) = match named_keysym(key_code, modifiers) {
         Some(keysym) => (keysym, String::new()),
         None => {

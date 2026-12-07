@@ -33,6 +33,15 @@ pub enum KeyboardPlatform {
     Other,
 }
 
+impl KeyboardPlatform {
+    pub(crate) fn primary_modifier(self) -> ctk::PrimaryModifier {
+        match self {
+            Self::Apple => ctk::PrimaryModifier::Command,
+            Self::Other => ctk::PrimaryModifier::Control,
+        }
+    }
+}
+
 pub(crate) fn classify_keyboard(facts: &BrowserFacts) -> KeyboardPlatform {
     let apple = match facts.client_hints_platform.filter(|platform| !platform.is_empty()) {
         Some(platform) => matches!(platform, "macOS" | "iOS"),
@@ -148,6 +157,12 @@ mod tests {
         for (name, facts, expected) in cases {
             assert_eq!(classify_keyboard(&facts), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn apple_keyboards_use_command_and_others_control_as_the_primary_modifier() {
+        assert_eq!(KeyboardPlatform::Apple.primary_modifier(), ctk::PrimaryModifier::Command);
+        assert_eq!(KeyboardPlatform::Other.primary_modifier(), ctk::PrimaryModifier::Control);
     }
 
     #[test]

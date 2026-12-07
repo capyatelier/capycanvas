@@ -27,7 +27,7 @@ fn target(item: DialogItem) -> Option<ColorEditorTarget> {
 }
 
 fn speed(modifiers: KeyModifiers) -> ColorScrubSpeed {
-    if modifiers.shift { ColorScrubSpeed::Fast } else if modifiers.ctrl || modifiers.alt { ColorScrubSpeed::Fine } else { ColorScrubSpeed::Normal }
+    if modifiers.shift { ColorScrubSpeed::Fast } else if modifiers.primary() || modifiers.alt { ColorScrubSpeed::Fine } else { ColorScrubSpeed::Normal }
 }
 
 impl<'a> ColorForm<'a> {

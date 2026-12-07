@@ -148,7 +148,7 @@ impl PointerEvent {
             phase,
             pos,
             viewport,
-            modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
+            modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false, primary_modifier: crate::text_edit::PrimaryModifier::Control },
             press_grant: Cell::new(None),
             device_ns: now_ns, gesture: None,
             now_ns, slop: contact_gestures::Policy::logical(1.).slop, activation: None, container: None,
@@ -348,7 +348,7 @@ impl ScrollInput {
         Self {
             pos,
             delta,
-            modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
+            modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false, primary_modifier: crate::text_edit::PrimaryModifier::Control },
             now_ns,
         }
     }

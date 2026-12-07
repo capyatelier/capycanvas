@@ -134,7 +134,7 @@ define_class!(
             let time_ns = uptime_ns();
             match recognizer.state() {
                 UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed => {
-                    with_state(|state| state.pointer_move([point.x as f32, point.y as f32], KeyModifiers::default(), time_ns));
+                    with_state(|state| state.pointer_move([point.x as f32, point.y as f32], text_input::no_modifiers(), time_ns));
                 }
                 UIGestureRecognizerState::Ended | UIGestureRecognizerState::Cancelled => {
                     with_state(|state| state.pointer_leave(time_ns));
@@ -168,7 +168,7 @@ define_class!(
                 phase: if ended { ScrollPhase::End } else { ScrollPhase::Update },
             };
             let point = recognizer.locationInView(Some(self));
-            with_state(|state| state.scroll([point.x as f32, point.y as f32], motion, KeyModifiers::default(), uptime_ns()));
+            with_state(|state| state.scroll([point.x as f32, point.y as f32], motion, text_input::no_modifiers(), uptime_ns()));
         }
 
         #[unsafe(method(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:))]
@@ -539,6 +539,7 @@ fn key_modifiers(flags: UIKeyModifierFlags) -> KeyModifiers {
         ctrl: flags.contains(UIKeyModifierFlags::Control),
         alt: flags.contains(UIKeyModifierFlags::Alternate),
         logo: flags.contains(UIKeyModifierFlags::Command),
+        ..text_input::no_modifiers()
     }
 }
 
@@ -707,7 +708,7 @@ impl CtkView {
         let point = touch.locationInView(Some(self));
         let position = [point.x as f32, point.y as f32];
         let time_ns = seconds_to_ns(touch.timestamp());
-        let modifiers = event.map_or_else(KeyModifiers::default, |event| key_modifiers(unsafe { msg_send![event, modifierFlags] }));
+        let modifiers = event.map_or_else(text_input::no_modifiers, |event| key_modifiers(unsafe { msg_send![event, modifierFlags] }));
         let pressed = match phase {
             PointerPhase::Down => {
                 let buttons: isize = event.map_or(0, |event| unsafe { msg_send![event, buttonMask] });

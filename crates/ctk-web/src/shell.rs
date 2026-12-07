@@ -549,7 +549,7 @@ impl WebShell {
 
     fn mouse(&mut self, kind: &str, event: &web_sys::PointerEvent) {
         let position = logical(event);
-        let (scale, modifiers, time_ns) = (self.scale as f32, modifiers(event), event_ns(event.time_stamp()));
+        let (scale, modifiers, time_ns) = (self.scale as f32, modifiers(self.keyboard, event), event_ns(event.time_stamp()));
         let closed = match kind {
             "pointermove" => self.input.mouse_move(position, scale, modifiers, Some(ctk_runtime::router::MouseButtons(crate::browser::held_mouse_buttons(event.buttons(), self.control_click))), time_ns),
             "pointerdown" | "pointerup" => {
@@ -627,13 +627,13 @@ impl WebShell {
             .iter()
             .map(|sample| self.pen_sample(sample, PenPhase::Move, receipt_ns))
             .collect();
-        let mut closed = self.route_pen(contact, tool, flags, BatchKind::Real, with_phase(real, phase), modifiers(event), receipt_ns);
+        let mut closed = self.route_pen(contact, tool, flags, BatchKind::Real, with_phase(real, phase), modifiers(self.keyboard, event), receipt_ns);
         if phase == PenPhase::Move {
             let predicted: Vec<Sample> = event.unchecked_ref::<PreciseEvent>().predicted_events().iter()
                 .filter_map(|value| value.dyn_into::<web_sys::PointerEvent>().ok())
                 .map(|sample| self.pen_sample(&sample, PenPhase::Move, receipt_ns))
                 .collect();
-            closed.extend(self.route_pen(contact, tool, flags, BatchKind::Predicted, predicted, modifiers(event), receipt_ns));
+            closed.extend(self.route_pen(contact, tool, flags, BatchKind::Predicted, predicted, modifiers(self.keyboard, event), receipt_ns));
         }
         self.hide_popups(closed);
     }
@@ -680,7 +680,7 @@ impl WebShell {
             _ => ScrollMotion::pixels(ScrollSource::Wheel, delta),
         };
         let position = [event.offset_x() as f32, event.offset_y() as f32];
-        let modifiers = KeyModifiers { ctrl: event.ctrl_key(), shift: event.shift_key(), alt: event.alt_key(), logo: event.meta_key() };
+        let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
         let closed = self.input.scroll(position, self.scale as f32, motion, modifiers, event_ns(event.time_stamp()));
         self.hide_popups(closed);
     }
@@ -699,7 +699,7 @@ impl WebShell {
     fn before_input(&mut self, event: web_sys::Event) {
         let Ok(event) = event.dyn_into::<web_sys::InputEvent>() else { return };
         let data = event.data();
-        let converted = DomText::BeforeInput { input_type: &event.input_type(), data: data.as_deref(), composing: event.is_composing() }.convert();
+        let converted = DomText::BeforeInput { input_type: &event.input_type(), data: data.as_deref(), composing: event.is_composing(), primary_modifier: self.keyboard.primary_modifier() }.convert();
         if converted.is_some() {
             event.prevent_default();
         }
@@ -708,9 +708,10 @@ impl WebShell {
 
     fn key(&mut self, event: web_sys::Event, pressed: bool) {
         let Ok(event) = event.dyn_into::<web_sys::KeyboardEvent>() else { return };
-        let modifiers = KeyModifiers { ctrl: event.ctrl_key(), shift: event.shift_key(), alt: event.alt_key(), logo: event.meta_key() };
+        let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
         let converted = DomText::Key {
             key: &event.key(),
+            code: &event.code(),
             pressed,
             repeat: event.repeat(),
             composing: event.is_composing() || event.key_code() == 229,
@@ -841,8 +842,12 @@ fn logical(event: &web_sys::PointerEvent) -> [f32; 2] {
     [precise.offset_x() as f32, precise.offset_y() as f32]
 }
 
-fn modifiers(event: &web_sys::PointerEvent) -> KeyModifiers {
-    KeyModifiers { ctrl: event.ctrl_key(), shift: event.shift_key(), alt: event.alt_key(), logo: event.meta_key() }
+fn modifiers(keyboard: crate::browser::KeyboardPlatform, event: &web_sys::PointerEvent) -> KeyModifiers {
+    held_modifiers(keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()])
+}
+
+fn held_modifiers(keyboard: crate::browser::KeyboardPlatform, [ctrl, shift, alt, logo]: [bool; 4]) -> KeyModifiers {
+    KeyModifiers { ctrl, shift, alt, logo, primary_modifier: keyboard.primary_modifier() }
 }
 
 fn samples(event: &web_sys::PointerEvent, coalesced: bool) -> Vec<web_sys::PointerEvent> {

@@ -6,7 +6,7 @@ use crate::mount::{MountId, MountRegistry};
 use crate::text_edit::{activation_key, KeyPress, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB};
 
 pub fn traversal_direction(key: &KeyPress) -> Option<bool> {
-    let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
+    let plain = !key.modifiers.chorded();
     (plain && matches!(key.keysym, KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB))
         .then_some(key.modifiers.shift || key.keysym == KEYSYM_ISO_LEFT_TAB)
 }

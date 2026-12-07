@@ -597,8 +597,8 @@ impl<'a> OpenDialog<'a> {
         matches!(self, Self::ColorEditor(..)).then(|| color(ColorEditorAction::Text { text, row: None }))
     }
 
-    pub(crate) fn key(&self, item: DialogItem, key: &ctk::KeyPress, platform: layer_ui::Platform) -> Option<UiAction> {
-        match self { Self::Preferences(_) => shortcuts::search_key(item, key, platform), _ => None }
+    pub(crate) fn key(&self, item: DialogItem, key: &ctk::KeyPress) -> Option<UiAction> {
+        match self { Self::Preferences(_) => shortcuts::search_key(item, key), _ => None }
     }
 
     pub(crate) fn commit(&self, item: DialogItem, event: &TextFieldEvent, fields: &FormHost<DialogItem>) -> Option<UiAction> {

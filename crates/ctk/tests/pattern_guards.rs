@@ -136,7 +136,10 @@ fn production_lines(path: &Path) -> Vec<String> {
 fn scan(matches: impl Fn(&str) -> usize) -> BTreeMap<String, usize> { scan_in(&SCOPE, matches) }
 
 fn scan_in(scope: &[&str], matches: impl Fn(&str) -> usize) -> BTreeMap<String, usize> {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    scan_workspace(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(), scope, matches)
+}
+
+fn scan_workspace(workspace: &Path, scope: &[&str], matches: impl Fn(&str) -> usize) -> BTreeMap<String, usize> {
     let mut found = BTreeMap::new();
     for krate in scope {
         let mut files = Vec::new();
@@ -223,6 +226,44 @@ fn g8_animation_progress_comes_from_ctk_transitions() {
 fn g9_label_widths_are_measured() {
     let found = scan_in(&APP_AND_KIT[1..], |line| count(line, &[".chars().count() as f32 *"]));
     assert_allowed("G9 estimated label widths", found, &ESTIMATED_WIDTH_ALLOW);
+}
+
+const MODIFIER_POLICY: &str = "ctk/src/text_edit.rs";
+
+fn modifier_reads(line: &str) -> usize {
+    ["ctrl", "logo"].iter().map(|field| {
+        let read = format!(".{field}");
+        let reads = line.match_indices(&read)
+            .filter(|(at, _)| !line[at + read.len()..].starts_with(|next: char| next.is_alphanumeric() || next == '_'))
+            .count();
+        reads + line.matches(&format!("{field}: true")).count()
+    }).sum()
+}
+
+#[test]
+fn g11_shortcuts_and_text_editing_ask_the_primary_modifier() {
+    let mut found = scan(modifier_reads);
+    found.remove(MODIFIER_POLICY);
+    assert_allowed("G11 direct Ctrl or Command reads; ask KeyModifiers::primary, word or shortcut", found, &[]);
+}
+
+#[test]
+fn g11_finds_planted_direct_modifier_checks() {
+    for planted in ["if key.modifiers.ctrl && !key.modifiers.alt { select_all() }", "let held = modifiers.logo;",
+        "KeyModifiers { ctrl: true, ..Default::default() }", "KeyModifiers { logo: true, shift, ..plain }"] {
+        assert_eq!(modifier_reads(planted), 1, "{planted}");
+    }
+    assert_eq!(modifier_reads("key.modifiers.ctrl || key.modifiers.logo"), 2);
+    let workspace = Path::new(env!("CARGO_TARGET_TMPDIR")).join("g11-planted");
+    let source = workspace.join("planted/src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("lib.rs"), "fn select_all(key: &KeyPress) -> bool { key.modifiers.ctrl }\n#[cfg(test)]\nmod tests { fn t(m: KeyModifiers) { m.logo; } }\n").unwrap();
+    let found = scan_workspace(&workspace, &["planted"], modifier_reads);
+    std::fs::remove_dir_all(&workspace).unwrap();
+    assert_eq!(found, BTreeMap::from([("planted/src/lib.rs".to_owned(), 1)]));
+    for allowed in ["event.ctrl_key()", "modifiers.primary_chord()", "ctrl: down(VK_CONTROL.0 as i32),", "let ctrl_tab = tab.clone();", "modifiers.logo_hint"] {
+        assert_eq!(modifier_reads(allowed), 0, "{allowed}");
+    }
 }
 
 const BROWSER_GRAPH: [&str; 22] = [

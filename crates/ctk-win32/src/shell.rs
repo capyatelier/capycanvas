@@ -227,6 +227,7 @@ fn current_modifiers() -> KeyModifiers {
         ctrl: down(VK_CONTROL.0 as i32),
         alt: down(VK_MENU.0 as i32),
         logo: down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32),
+        ..KeyModifiers::default()
     }
 }
 

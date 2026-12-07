@@ -276,7 +276,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (FormEvent::Scrub { item, phase, pixels, modifiers }, Some(dialog)) => action(dialog.scrub(item, phase, pixels, modifiers)),
         (FormEvent::Step { item, steps, modifiers }, Some(dialog)) => action(dialog.step(item, steps, modifiers)),
         (FormEvent::Clipboard(command), Some(dialog)) => dialog.clipboard(command).map_or_else(Update::consumed, |effect| Update::consumed().with_effect(effect)),
-        (FormEvent::Key { item, key }, Some(dialog)) => action(dialog.key(item, &key, state.snapshot.as_deref().map_or(layer_ui::Platform::Gtk, |s| s.settings.platform))),
+        (FormEvent::Key { item, key }, Some(dialog)) => action(dialog.key(item, &key)),
     })
 }
 

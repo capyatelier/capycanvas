@@ -256,7 +256,7 @@ impl LayersPanel {
             PointerPhase::Down => match part {
                 Some(PanelPart::Action { action, .. }) => {
                     if let UiAction::Layer { action: LayerAction::Select { id, mask: true } } = action
-                        && (event.modifiers.ctrl || event.modifiers.logo)
+                        && event.modifiers.primary()
                     {
                         return Update::intent(AppIntent::from(UiAction::Selection {
                             action: SelectionAction::LoadThumbnail { id: *id, mask: true, shift: event.modifiers.shift, alt: event.modifiers.alt },
@@ -391,13 +391,13 @@ impl LayersPanel {
                         }
                         let layer = ctx.snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == drag.id));
                         let on_thumb = drag.thumbnail_rect.contains(event.pos);
-                        let ctrl_meta = event.modifiers.ctrl || event.modifiers.logo;
-                        if on_thumb && ctrl_meta && layer.is_some_and(|l| !l.group) {
+                        let primary = event.modifiers.primary();
+                        if on_thumb && primary && layer.is_some_and(|l| !l.group) {
                             resp.push_intent(AppIntent::from(UiAction::Selection { action: SelectionAction::LoadThumbnail { id: drag.id, mask: false, shift: event.modifiers.shift, alt: event.modifiers.alt } }));
                         } else if on_thumb {
                             if let Some(action) = layer.and_then(|l| LayerRowControl::Content.action(l)) { resp.push_intent(AppIntent::from(action)); }
                         } else {
-                            resp.push_intent(layer_msg(LayerAction::SelectRow { id: drag.id, extend: event.modifiers.shift, toggle: ctrl_meta }));
+                            resp.push_intent(layer_msg(LayerAction::SelectRow { id: drag.id, extend: event.modifiers.shift, toggle: primary }));
                         }
                     }
                     RowMotion::Swipe => {

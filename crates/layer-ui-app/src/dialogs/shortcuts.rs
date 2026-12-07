@@ -1,7 +1,7 @@
 use ctk::{StableTransformPool, TextFieldEvent};
 use layer_ui::{
     ActionPickerView, ContextMenu, ContextMenuItem, DialogHeaderAction, DialogPresentation, GESTURE_TRIGGERS, KeyChord, MODIFIER_CAPTURE, MODIFIER_SECTION, ModifierKeyEditor, PenButtonEditor,
-    Platform, PreferenceAction, PreferencesView, SettingsPage, ShortcutCapture, ShortcutEditor, ShortcutKeyInput, ShortcutRow, TriggerRow, UiAction,
+    PreferenceAction, PreferencesView, SettingsPage, ShortcutCapture, ShortcutEditor, ShortcutKeyInput, ShortcutRow, TriggerRow, UiAction,
 };
 use layer_ui_kit::{CapyButton, CapyDialog};
 use layer_ui_kit::components::form::{Caption, Form, FormBlock, FormControl, FormEntry, FormHost, FormPart, FormRow, FormSetting, FormStyle, FormTarget, FormToggle, FormValue, ToggleInk};
@@ -183,9 +183,9 @@ pub(super) fn commit(item: D, event: &TextFieldEvent) -> Option<UiAction> {
     }
 }
 
-pub(super) fn search_key(item: D, key: &ctk::KeyPress, platform: Platform) -> Option<UiAction> {
+pub(super) fn search_key(item: D, key: &ctk::KeyPress) -> Option<UiAction> {
     let ctk::KeyName { name, latin } = key.name().filter(|_| item == D::ShortcutSearch)?;
-    let chord = KeyChord::new(&name, crate::key_modifiers_for_platform(key.modifiers, platform));
+    let chord = KeyChord::new(&name, crate::command_modifiers(key.modifiers));
     Some(preference(PreferenceAction::SearchShortcutKey { chord: ShortcutKeyInput { chord, latin } }))
 }
 

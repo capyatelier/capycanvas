@@ -1075,7 +1075,7 @@ impl WorkspaceHost {
         }
         let traversal = ctk::focus::traversal_direction(key);
         let search = !self.components.focus().control_takes_key(key)
-            && key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
+            && key.modifiers.primary_chord()
             && matches!((key.modifiers.shift, key.keysym), (false, 0x6b | 0x4b) | (true, 0x70 | 0x50));
         if traversal.is_none() && !search { return UiEventOutcome::default(); }
         let mut ctx = CapyEventCtx::new(&mut self.state, &[], self.components.focused_node(), now_ns);
@@ -1107,7 +1107,7 @@ impl WorkspaceHost {
         let Some(node) = self.text_edit_target.take() else { return UiEventOutcome::default() };
         self.set_focused_a11y_node_keyboard(Some(node));
         let keysym = action.letter().chars().next().map_or(0, u32::from);
-        self.key_event(&KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } }, now_ns)
+        self.key_event(&KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::press_primary(ctk::PrimaryModifier::Control) }, now_ns)
     }
 
     pub fn paste_text(&mut self, node: NodeId, text: String, now_ns: u64) -> UiEventOutcome {

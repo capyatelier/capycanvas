@@ -361,13 +361,6 @@ fn sync_accessibility_if_active(
     }
 }
 
-fn modifier_bits(m: KeyModifiers) -> u8 {
-    u8::from(m.ctrl)
-        | (u8::from(m.shift) << 1)
-        | (u8::from(m.alt) << 2)
-        | (u8::from(m.logo) << 3)
-}
-
 #[derive(PartialEq, Eq, Hash)]
 pub enum UiCoalesceKey {
     Snapshot,
@@ -375,7 +368,7 @@ pub enum UiCoalesceKey {
     PointerMove(PointerSource),
     PointerHover(Option<PointerSource>),
     PopupMotion(PopupSlot, u64),
-    Scroll(usize, [u32; 2], u8),
+    Scroll(usize, [u32; 2], KeyModifiers),
     ScrollSync(ScrollAreaKey),
 }
 
@@ -399,7 +392,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> ModelMsg for Ui
             }
             UiMsg::Scroll { presentation, position_logical, modifiers, .. } => {
                 let identity = presentation.as_ref().map_or(0, |receipt| Arc::as_ptr(receipt) as usize);
-                UiCoalesceKey::Scroll(identity, position_logical.map(f32::to_bits), modifier_bits(*modifiers))
+                UiCoalesceKey::Scroll(identity, position_logical.map(f32::to_bits), *modifiers)
             }
             UiMsg::ScrollSync { key, .. } => UiCoalesceKey::ScrollSync(*key),
             _ => return Coalesce::Barrier,

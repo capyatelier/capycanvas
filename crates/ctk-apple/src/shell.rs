@@ -728,7 +728,7 @@ impl ShellState {
             batch.samples = SampleRun::runs(&moved).next().unwrap_or(batch.samples);
         }
         let surface = popup.map(|(surface, _)| surface);
-        self.route(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers: ctk::KeyModifiers::default(), press_grant: None }));
+        self.route(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers: crate::text_input::no_modifiers(), press_grant: None }));
     }
 }
 

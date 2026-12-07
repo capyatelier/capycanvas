@@ -149,6 +149,7 @@ fn to_widget_modifiers(modifiers: HeadlessKeyModifiers) -> WidgetKeyModifiers {
         shift: modifiers.shift,
         alt: modifiers.alt,
         logo: modifiers.logo,
+        ..WidgetKeyModifiers::default()
     }
 }
 

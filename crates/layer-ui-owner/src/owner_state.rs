@@ -72,7 +72,7 @@ pub(crate) fn scroll_canvas<R: layer_render::CanvasRenderer>(
         ScrollDelta::Value120(value120) => layer_ui::ScrollAmount::Detents(value120.map(|v| v as f32 / 120.0)),
         ScrollDelta::Pixels(pixels) => layer_ui::ScrollAmount::Pixels(pixels),
     };
-    session.scroll(scroll.position_physical, amount.logical_pixels(), scale, scroll.modifiers.ctrl, scroll.modifiers.shift)
+    session.scroll(scroll.position_physical, amount.logical_pixels(), scale, scroll.modifiers.zoom_wheel(), scroll.modifiers.shift)
 }
 
 pub enum OwnerMsg {

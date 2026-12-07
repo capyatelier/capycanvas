@@ -552,7 +552,7 @@ pub(crate) fn secondary(ctx: &CapyEventCtx<'_>, hit: Option<LocalHit>, rect: Rec
 
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<AppIntent> {
     let focused = ctx.focused();
-    if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo && matches!(key.keysym, 0x46 | 0x66)
+    if key.modifiers.primary_chord() && matches!(key.keysym, 0x46 | 0x66)
         && let Some(search) = OverlayPart::Form(part(BrushItem::Search, FormTarget::Field)).node()
         && view(ctx.state().snapshot.as_deref()).is_some_and(|view| view.available)
     {

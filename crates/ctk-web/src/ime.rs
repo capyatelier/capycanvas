@@ -2,7 +2,7 @@ use ctk::text_edit::{
     KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_ISO_LEFT_TAB, KEYSYM_LEFT,
     KEYSYM_MENU, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_TAB, KEYSYM_UP,
 };
-use ctk::{KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, TextFieldKind};
+use ctk::{KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, PrimaryModifier, TextFieldKind};
 
 const KEYSYM_F1: u32 = 0xffbe;
 use ctk_runtime::ime::ImeEdit;
@@ -11,8 +11,8 @@ use ctk_runtime::ime::ImeEdit;
 pub(crate) enum DomText<'a> {
     CompositionUpdate(&'a str),
     CompositionEnd(&'a str),
-    BeforeInput { input_type: &'a str, data: Option<&'a str>, composing: bool },
-    Key { key: &'a str, pressed: bool, repeat: bool, composing: bool, editing: bool, modifiers: KeyModifiers },
+    BeforeInput { input_type: &'a str, data: Option<&'a str>, composing: bool, primary_modifier: PrimaryModifier },
+    Key { key: &'a str, code: &'a str, pressed: bool, repeat: bool, composing: bool, editing: bool, modifiers: KeyModifiers },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,32 +24,36 @@ pub(crate) enum WebTextInput {
 impl DomText<'_> {
     pub(crate) fn convert(&self) -> Option<WebTextInput> {
         let press = |keysym, modifiers| Some(WebTextInput::Key(KeyPress { keysym, utf8: String::new(), modifiers }.into()));
-        let ctrl = KeyModifiers { ctrl: true, ..KeyModifiers::default() };
         match *self {
             Self::CompositionUpdate(data) => Some(WebTextInput::Edit(ImeEdit::Preedit { text: data.into(), cursor: None })),
             Self::CompositionEnd("") => Some(WebTextInput::Edit(ImeEdit::Preedit { text: String::new(), cursor: None })),
             Self::CompositionEnd(data) => Some(WebTextInput::Edit(ImeEdit::Commit(data.into()))),
             Self::BeforeInput { composing: true, .. } => None,
-            Self::BeforeInput { input_type, data, .. } => match input_type {
+            Self::BeforeInput { input_type, data, primary_modifier, .. } => match input_type {
                 "insertText" => data.map(|text| WebTextInput::Edit(ImeEdit::Commit(text.into()))),
                 "insertLineBreak" | "insertParagraph" => press(KEYSYM_RETURN, KeyModifiers::default()),
                 "deleteContentBackward" => press(KEYSYM_BACKSPACE, KeyModifiers::default()),
                 "deleteContentForward" => press(KEYSYM_DELETE, KeyModifiers::default()),
-                "deleteWordBackward" => press(KEYSYM_BACKSPACE, ctrl),
-                "deleteWordForward" => press(KEYSYM_DELETE, ctrl),
+                "deleteWordBackward" => press(KEYSYM_BACKSPACE, KeyModifiers::press_word(primary_modifier)),
+                "deleteWordForward" => press(KEYSYM_DELETE, KeyModifiers::press_word(primary_modifier)),
                 _ => None,
             },
             Self::Key { composing: true, .. } => None,
             Self::Key { key: "Shift" | "Control" | "Alt" | "Meta" | "AltGraph", modifiers, .. } => {
                 Some(WebTextInput::Key(KeyEvent::Modifiers(modifiers)))
             }
-            Self::Key { key, pressed, repeat, editing, modifiers, .. } => {
-                let shortcut = modifiers.ctrl || modifiers.logo;
+            Self::Key { key, code, pressed, repeat, editing, modifiers, .. } => {
+                let shortcut = modifiers.shortcut();
                 let (keysym, utf8) = match named_keysym(key, modifiers) {
                     Some(keysym) => (keysym, String::new()),
                     None => {
+                        let physical = (modifiers.alt && modifiers.primary_modifier == PrimaryModifier::Command).then(|| physical_char(code)).flatten();
                         let mut chars = key.chars();
-                        let (Some(ch), None) = (chars.next(), chars.next()) else { return None };
+                        let ch = match (physical, chars.next(), chars.next()) {
+                            (Some(physical), _, _) => physical,
+                            (None, Some(ch), None) => ch,
+                            _ => return None,
+                        };
                         if editing && !shortcut {
                             return None;
                         }
@@ -66,6 +70,30 @@ impl DomText<'_> {
             }
         }
     }
+}
+
+fn physical_char(code: &str) -> Option<char> {
+    if let Some(letter) = code.strip_prefix("Key").and_then(|rest| rest.chars().next().filter(|c| c.is_ascii_uppercase() && rest.len() == 1)) {
+        return Some(letter.to_ascii_lowercase());
+    }
+    if let Some(digit) = code.strip_prefix("Digit").and_then(|rest| rest.chars().next().filter(char::is_ascii_digit)) {
+        return Some(digit);
+    }
+    Some(match code {
+        "Space" => ' ',
+        "Minus" => '-',
+        "Equal" => '=',
+        "BracketLeft" => '[',
+        "BracketRight" => ']',
+        "Backslash" => '\\',
+        "Semicolon" => ';',
+        "Quote" => '\'',
+        "Backquote" => '`',
+        "Comma" => ',',
+        "Period" => '.',
+        "Slash" => '/',
+        _ => return None,
+    })
 }
 
 fn named_keysym(key: &str, modifiers: KeyModifiers) -> Option<u32> {
@@ -110,13 +138,13 @@ mod tests {
         let mut composer = ImeComposer::default();
         composer.set_state(ctk::ImeCursorState { enabled: true, surrounding_text: "a".into(), cursor_byte: 1, anchor_byte: 1, ..Default::default() });
         let events = [
-            DomText::Key { key: "Process", pressed: true, repeat: false, composing: true, editing: true, modifiers: KeyModifiers::default() },
+            DomText::Key { key: "Process", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: KeyModifiers::default() },
             DomText::CompositionUpdate("ㅎ"),
-            DomText::BeforeInput { input_type: "insertCompositionText", data: Some("하"), composing: true },
+            DomText::BeforeInput { input_type: "insertCompositionText", data: Some("하"), composing: true, primary_modifier: PrimaryModifier::Control },
             DomText::CompositionUpdate("한"),
-            DomText::Key { key: "Enter", pressed: true, repeat: false, composing: true, editing: true, modifiers: KeyModifiers::default() },
+            DomText::Key { key: "Enter", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: KeyModifiers::default() },
             DomText::CompositionEnd("한"),
-            DomText::BeforeInput { input_type: "insertText", data: Some("!"), composing: false },
+            DomText::BeforeInput { input_type: "insertText", data: Some("!"), composing: false, primary_modifier: PrimaryModifier::Control },
             DomText::CompositionUpdate("´"),
             DomText::CompositionEnd(""),
         ];
@@ -136,7 +164,7 @@ mod tests {
     #[test]
     fn ime_k_web_keys_reach_the_app_and_editing_keys_stay_out_of_compositions() {
         let plain = KeyModifiers::default();
-        let key = |key, pressed, editing, modifiers| DomText::Key { key, pressed, repeat: false, composing: false, editing, modifiers }.convert();
+        let key = |key, pressed, editing, modifiers| DomText::Key { key, code: "", pressed, repeat: false, composing: false, editing, modifiers }.convert();
         let press = |keysym, utf8: &str, modifiers| Some(WebTextInput::Key(KeyPress { keysym, utf8: utf8.into(), modifiers }.into()));
         assert_eq!(key("Enter", true, true, plain), press(KEYSYM_RETURN, "", plain));
         assert_eq!(key("b", true, false, plain), press(u32::from(b'b'), "b", plain));
@@ -148,9 +176,41 @@ mod tests {
         assert_eq!(key("F10", true, false, plain), press(0xffc7, "", plain));
         let shift = KeyModifiers { shift: true, ..plain };
         assert_eq!(key("Shift", true, false, shift), Some(WebTextInput::Key(KeyEvent::Modifiers(shift))));
-        assert_eq!(DomText::Key { key: "Escape", pressed: true, repeat: false, composing: true, editing: true, modifiers: plain }.convert(), None);
-        assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: false }.convert(), press(KEYSYM_BACKSPACE, "", plain));
-        assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: true }.convert(), None);
+        assert_eq!(DomText::Key { key: "Escape", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: plain }.convert(), None);
+        assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: false, primary_modifier: PrimaryModifier::Control }.convert(), press(KEYSYM_BACKSPACE, "", plain));
+        assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: true, primary_modifier: PrimaryModifier::Control }.convert(), None);
+    }
+
+    #[test]
+    fn web_word_deletes_use_the_word_modifier_of_the_keyboard() {
+        let press = |keysym, modifiers| Some(WebTextInput::Key(KeyPress { keysym, utf8: String::new(), modifiers }.into()));
+        for (primary_modifier, word) in [(PrimaryModifier::Control, KeyModifiers { ctrl: true, ..KeyModifiers::default() }),
+            (PrimaryModifier::Command, KeyModifiers { alt: true, ..KeyModifiers::default() })] {
+            let word = KeyModifiers { primary_modifier, ..word };
+            let delete = |input_type| DomText::BeforeInput { input_type, data: None, composing: false, primary_modifier }.convert();
+            assert_eq!(delete("deleteWordBackward"), press(KEYSYM_BACKSPACE, word), "{primary_modifier:?}");
+            assert_eq!(delete("deleteWordForward"), press(KEYSYM_DELETE, word), "{primary_modifier:?}");
+            assert!(word.word() && !KeyModifiers { primary_modifier, ..KeyModifiers::default() }.word());
+        }
+    }
+
+    #[test]
+    fn option_chords_on_apple_keyboards_follow_the_physical_key() {
+        let apple = |modifiers| KeyModifiers { primary_modifier: PrimaryModifier::Command, ..modifiers };
+        let option = apple(KeyModifiers { alt: true, ..KeyModifiers::default() });
+        let command_option = apple(KeyModifiers { alt: true, logo: true, ..KeyModifiers::default() });
+        let key = |key, code, editing, modifiers| DomText::Key { key, code, pressed: true, repeat: false, composing: false, editing, modifiers }.convert();
+        let press = |keysym: char, modifiers| Some(WebTextInput::Key(KeyPress { keysym: u32::from(keysym), utf8: String::new(), modifiers }.into()));
+        assert_eq!(key("π", "KeyP", false, option), press('p', option));
+        assert_eq!(key("π", "KeyP", false, command_option), press('p', command_option));
+        assert_eq!(key("\u{a0}", "Space", false, option), press(' ', option));
+        assert_eq!(key("™", "Digit2", false, option), press('2', option));
+        assert_eq!(key("Dead", "KeyE", false, option), press('e', option));
+        assert_eq!(key("π", "KeyP", true, option), None);
+        assert_eq!(key("π", "KeyP", true, command_option), press('p', command_option));
+        let other = KeyModifiers { alt: true, ..KeyModifiers::default() };
+        assert_eq!(key("p", "KeyP", false, other), press('p', other));
+        assert_eq!(key("Dead", "KeyE", false, other), None);
     }
 
     #[test]

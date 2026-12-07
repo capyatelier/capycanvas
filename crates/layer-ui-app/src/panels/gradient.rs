@@ -76,7 +76,7 @@ impl GradientEditor {
                 self.end_key(ctk::KeyEnd::Cancel).or_else(|| self.dragging().then(|| self.cancel())),
             PanelEvent::Key { key, phase, now_ns, hit, ctx, .. } => {
                 let repeats_held = *phase == ctk::KeyPhase::Repeat && self.held.as_ref().is_some_and(|h| h.key.press.keysym == key.keysym);
-                if !repeats_held && (key.modifiers.ctrl || key.modifiers.alt || key.modifiers.logo) { return None; }
+                if !repeats_held && key.modifiers.chorded() { return None; }
                 hit.and_then(|hit| ctx.parts.with_panel(hit, |_, part| {
                     let PanelPart::GradientBar { target, selected, positions, node, .. } = part else { return None; };
                     if !GradientTrack::movable_stop(*selected, positions.len()) { return self.end_key(ctk::KeyEnd::Cancel); }

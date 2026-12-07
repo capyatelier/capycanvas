@@ -665,7 +665,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
     ) -> Option<NumericControlsUpdate<K>> {
         use crate::text_edit::{KEYSYM_HOME, KEYSYM_END};
         if self.is_active() { return self.handle_key(key); }
-        if key.modifiers.ctrl || key.modifiers.alt || key.modifiers.logo { return None; }
+        if key.modifiers.chorded() { return None; }
         let edit = crate::text_edit::activation_key(key);
         if !edit && !matches!(key.keysym, KEYSYM_HOME | KEYSYM_END) && slider_key_steps(key).is_none() { return None; }
         match target(edit)? {

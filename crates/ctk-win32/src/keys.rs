@@ -172,10 +172,10 @@ pub(crate) fn make_key_press(
     modifiers: KeyModifiers,
     utf8: String,
 ) -> KeyPress {
-    let altgr_text = modifiers.ctrl && modifiers.alt && !modifiers.logo && !utf8.is_empty() && !utf8.chars().any(char::is_control);
+    let altgr_text = modifiers.alt_graph() && !utf8.is_empty() && !utf8.chars().any(char::is_control);
     let modifiers = if altgr_text { KeyModifiers { ctrl: false, alt: false, ..modifiers } } else { modifiers };
     let keysym = vk_to_keysym(vk, extended, modifiers, &utf8);
-    let filtered_utf8 = if modifiers.ctrl || modifiers.alt || modifiers.logo {
+    let filtered_utf8 = if modifiers.chorded() {
         String::new()
     } else if utf8.chars().all(|c| !c.is_control()) {
         utf8

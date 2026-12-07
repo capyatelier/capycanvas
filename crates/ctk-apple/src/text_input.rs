@@ -4,10 +4,13 @@ use ctk::text_edit::{
     KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_ISO_LEFT_TAB, KEYSYM_KP_ENTER,
     KEYSYM_LEFT, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_TAB, KEYSYM_UP,
 };
-use ctk::{KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress};
+use ctk::{KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, PrimaryModifier};
 use ctk_runtime::ime::{ImeComposer, ImeEdit};
 
 pub(crate) const NOT_FOUND: usize = isize::MAX as usize;
+
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn no_modifiers() -> KeyModifiers { KeyModifiers { primary_modifier: PrimaryModifier::Command, ..KeyModifiers::default() } }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TextInput {
@@ -119,7 +122,7 @@ pub(crate) fn key_event(code: KeyCode, text: &str, base: &str, modifiers: KeyMod
     if code.modifier() {
         return Some(KeyEvent::Modifiers(modifiers));
     }
-    let shortcut = modifiers.ctrl || modifiers.logo;
+    let shortcut = modifiers.shortcut();
     let printable = |chars: &str| chars.chars().next().filter(|ch| !ch.is_control() && !('\u{f700}'..='\u{f8ff}').contains(ch));
     let (keysym, utf8, modifiers) = match code.named(modifiers) {
         Some(keysym) => (keysym, String::new(), modifiers),
@@ -138,7 +141,7 @@ pub(crate) fn key_event(code: KeyCode, text: &str, base: &str, modifiers: KeyMod
 }
 
 pub(crate) fn editing_key_goes_to_text_system(code: KeyCode, modifiers: KeyModifiers) -> bool {
-    !(modifiers.ctrl || modifiers.logo) && !code.modifier() && code.named(modifiers).is_none_or(|keysym| matches!(keysym, KEYSYM_RETURN | KEYSYM_BACKSPACE))
+    !modifiers.shortcut() && !code.modifier() && code.named(modifiers).is_none_or(|keysym| matches!(keysym, KEYSYM_RETURN | KEYSYM_BACKSPACE))
 }
 
 #[cfg(test)]
@@ -194,6 +197,15 @@ mod tests {
         assert_eq!(key_event(KeyCode::Mac(0x7F), "\u{f72c}", "\u{f72c}", plain, true, false), None);
         assert_eq!(key_event(KeyCode::Hid(0xE1), "", "", KeyModifiers { shift: true, ..plain }, true, false),
             Some(KeyEvent::Modifiers(KeyModifiers { shift: true, ..plain })));
+    }
+
+    #[test]
+    fn apple_keyboards_use_command_as_the_primary_modifier() {
+        let command = KeyModifiers { logo: true, ..no_modifiers() };
+        let Some(KeyEvent::Press { key, .. }) = key_event(KeyCode::Mac(0x00), "a", "a", command, true, false) else { panic!("Command+A reaches the app") };
+        assert!(key.modifiers.primary_chord() && !key.modifiers.word());
+        assert!(!KeyModifiers { ctrl: true, ..no_modifiers() }.primary());
+        assert!(KeyModifiers { alt: true, ..no_modifiers() }.word());
     }
 
     #[test]

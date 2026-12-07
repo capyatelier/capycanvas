@@ -466,7 +466,7 @@ impl LiveRig {
         self.apply(out);
         if consumed { return; }
         let Some(ctk::KeyName { name, latin }) = press.name() else { return };
-        let input = layer_ui::UiInput::Key { key: name.clone(), latin, pressed: true, repeat: false, modifiers: crate::key_modifiers_for_platform(modifiers, Platform::Gtk), editing: false, divider: self.host.focused_divider() };
+        let input = layer_ui::UiInput::Key { key: name.clone(), latin, pressed: true, repeat: false, modifiers: crate::command_modifiers(modifiers), editing: false, divider: self.host.focused_divider() };
         if self.session.input(input).is_ok_and(|reply| reply.handled) {
             self.actions.push(format!("Shortcut {name}"));
             self.publish();

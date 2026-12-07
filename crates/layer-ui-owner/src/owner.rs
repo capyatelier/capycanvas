@@ -13,7 +13,7 @@ use requests::HostRequests;
 
 use crate::capy_app::{
     CapyChrome, CapySharedState as SharedState, ComposedUi, CapyUiEvent, CapyUiMsg as UiMsg, CapyUiSender, HostServices,
-    LaunchProbeInfo, PublishedBackdropSource, PublishedNavigatorSource, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
+    LaunchProbeInfo, PublishedBackdropSource, PublishedNavigatorSource, command_modifiers, key_press_to_ui_input, layer_thumb_key,
     layer_thumb_pool, to_backdrop_regions, undo_redo_shortcut,
 };
 #[cfg(test)]
@@ -1074,9 +1074,9 @@ fn sync_shell_fullscreen<R: CanvasRenderer>(session: &mut UiSession<R>, layout: 
 }
 
 fn dispatch_session_key<R: CanvasRenderer>(
-    session: &mut UiSession<R>, key: &ctk::KeyPress, pressed: bool, platform: layer_ui::Platform, divider: Option<u32>,
+    session: &mut UiSession<R>, key: &ctk::KeyPress, pressed: bool, divider: Option<u32>,
 ) -> Option<(UiChange, bool)> {
-    let input = key_press_to_ui_input(key, pressed, key_modifiers_for_platform(key.modifiers, platform), divider)?;
+    let input = key_press_to_ui_input(key, pressed, command_modifiers(key.modifiers), divider)?;
     let reply = session.input(input).ok()?;
     Some((reply.change, reply.handled))
 }
@@ -2562,7 +2562,7 @@ impl OwnerRuntime {
     }
 
     fn handle_key(&mut self, key: &ctk::KeyPress, pressed: bool, divider: Option<u32>) -> bool {
-        let Some((mut change, handled)) = dispatch_session_key(&mut self.session, key, pressed, self.services.platform(), divider) else {
+        let Some((mut change, handled)) = dispatch_session_key(&mut self.session, key, pressed, divider) else {
             return false;
         };
         if change.regions == 0 && !change.needs_present() {
@@ -5416,10 +5416,10 @@ mod tests {
                 }).collect();
                 assert_eq!(forwarded.iter().map(|(_, pressed)| *pressed).collect::<Vec<_>>(), [true, false],
                     "F11 and its release are forwarded through the real app action sink");
-                let (change, handled) = dispatch_session_key(session, &forwarded[0].0, true, platform, None).unwrap();
+                let (change, handled) = dispatch_session_key(session, &forwarded[0].0, true, None).unwrap();
                 assert!(handled);
                 assert_ne!(change.regions & layer_ui::regions::HOST, 0);
-                dispatch_session_key(session, &forwarded[1].0, false, platform, None).unwrap();
+                dispatch_session_key(session, &forwarded[1].0, false, None).unwrap();
             };
             assert!(!selected(&session));
             press(&mut session);
@@ -5457,7 +5457,7 @@ mod tests {
         let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
         let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
         let key = ctk::KeyPress { keysym: 'W' as u32, utf8: "W".into(), modifiers: ctk::KeyModifiers { ctrl: true, shift: true, ..Default::default() } };
-        assert!(dispatch_session_key(&mut session, &key, true, Platform::Gtk, None).unwrap().1);
+        assert!(dispatch_session_key(&mut session, &key, true, None).unwrap().1);
         assert!(session.state().requests.iter().any(|r| matches!(r.kind, layer_ui::HostRequestKind::CloseWindow)));
         service_window_requests(&mut session, &NoShell, &layer_ui::DocumentTabs::default(), &owner).unwrap();
         assert!(session.state().requests.is_empty());
@@ -5548,8 +5548,8 @@ mod tests {
                     OwnerMsg::Key { key, .. } => Some(key),
                     _ => None,
                 }).expect("Tab with canvas focus is forwarded to the shared shortcut map");
-                assert!(dispatch_session_key(&mut session, &forwarded, true, platform, None).unwrap().1);
-                dispatch_session_key(&mut session, &forwarded, false, platform, None).unwrap();
+                assert!(dispatch_session_key(&mut session, &forwarded, true, None).unwrap().1);
+                dispatch_session_key(&mut session, &forwarded, false, None).unwrap();
                 assert_eq!(zen(&session), expected, "{platform:?}");
             }
         }
@@ -5557,9 +5557,11 @@ mod tests {
 
     #[test]
     fn browser_shortcuts_follow_the_keyboard_platform() {
-        let ctrl = ctk::KeyModifiers { ctrl: true, ..Default::default() };
-        let meta = ctk::KeyModifiers { logo: true, ..Default::default() };
-        for (platform, primary, other) in [(Platform::Web, ctrl, meta), (Platform::WebApple, meta, ctrl)] {
+        for (platform, primary_modifier) in [(Platform::Web, ctk::PrimaryModifier::Control), (Platform::WebApple, ctk::PrimaryModifier::Command)] {
+            let primary = ctk::KeyModifiers::press_primary(primary_modifier);
+            let other = ctk::KeyModifiers {
+                ctrl: primary_modifier == ctk::PrimaryModifier::Command, logo: primary_modifier == ctk::PrimaryModifier::Control, primary_modifier, ..Default::default()
+            };
             let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], platform, Localizer::shared(UiLanguage::English)).unwrap();
             let layers = |session: &UiSession<DummyRenderer>| session.state().layers.len();
             let initial = layers(&session);
@@ -5567,8 +5569,8 @@ mod tests {
             assert_eq!(layers(&session), initial + 1, "{platform:?}");
             let press = |session: &mut UiSession<DummyRenderer>, key: char, modifiers| {
                 let press = ctk::KeyPress { keysym: key as u32, utf8: String::new(), modifiers };
-                let handled = dispatch_session_key(session, &press, true, platform, None).unwrap().1;
-                dispatch_session_key(session, &press, false, platform, None).unwrap();
+                let handled = dispatch_session_key(session, &press, true, None).unwrap().1;
+                dispatch_session_key(session, &press, false, None).unwrap();
                 handled
             };
             press(&mut session, 'z', other);
@@ -5597,7 +5599,7 @@ mod tests {
                 utf8: String::new(),
                 modifiers: mods,
             };
-            let ui_mods = key_modifiers_for_platform(mods, Platform::Windows);
+            let ui_mods = command_modifiers(mods);
             let down = key_press_to_ui_input(&press, true, ui_mods, None).unwrap();
             let up = key_press_to_ui_input(&press, false, layer_ui::Modifiers::default(), None).unwrap();
             let _ = session.input(down).unwrap();
@@ -5704,7 +5706,7 @@ mod tests {
         let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: Default::default() };
         session.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
         session.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: CommandId::Undo.shortcut_id() } }).unwrap();
-        dispatch_session_key(&mut session, &key(0x1008ff14), true, Platform::Gtk, None).expect("the play key reaches the session");
+        dispatch_session_key(&mut session, &key(0x1008ff14), true, None).expect("the play key reaches the session");
         session.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
         session.dispatch(UiAction::CloseSettings).unwrap();
         assert!(session.state().settings.shortcuts[&CommandId::Undo.shortcut_id()].iter().any(|chord| chord.key == "mediaplaypause"));
@@ -5712,7 +5714,7 @@ mod tests {
         assert!(session.command(CommandId::Undo).enabled && !session.command(CommandId::Redo).enabled);
         for keysym in [0x1008ff14, 0x1008ff31] {
             for pressed in [true, false] {
-                dispatch_session_key(&mut session, &key(keysym), pressed, Platform::Gtk, None).expect("play and pause reach the session");
+                dispatch_session_key(&mut session, &key(keysym), pressed, None).expect("play and pause reach the session");
             }
         }
         assert!(session.command(CommandId::Redo).enabled, "a remote's play key undoes");

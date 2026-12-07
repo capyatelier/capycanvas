@@ -29,7 +29,7 @@ pub enum DialogKey {
 }
 
 pub fn dialog_key(key: &KeyPress) -> DialogKey {
-    let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
+    let plain = !key.modifiers.chorded();
     match key.keysym {
         KEYSYM_ESCAPE => DialogKey::Escape,
         KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB if plain => DialogKey::Traverse,

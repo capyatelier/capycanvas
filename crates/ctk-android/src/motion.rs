@@ -126,6 +126,7 @@ pub(crate) fn modifiers(meta_state: i32) -> KeyModifiers {
         shift: meta_state & META_SHIFT_ON != 0,
         alt: meta_state & META_ALT_ON != 0,
         logo: meta_state & META_META_ON != 0,
+        ..KeyModifiers::default()
     }
 }
 

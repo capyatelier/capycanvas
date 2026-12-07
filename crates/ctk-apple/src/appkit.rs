@@ -466,6 +466,7 @@ fn modifiers(event: &NSEvent) -> KeyModifiers {
         shift: flags.contains(NSEventModifierFlags::Shift),
         alt: flags.contains(NSEventModifierFlags::Option),
         logo: flags.contains(NSEventModifierFlags::Command),
+        ..text_input::no_modifiers()
     }
 }
 

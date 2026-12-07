@@ -566,7 +566,7 @@ pub fn win32_pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
     })
 }
 
-pub(crate) use layer_ui_app::key_modifiers_for_platform;
+pub(crate) use layer_ui_app::command_modifiers;
 
 pub(crate) fn key_press_to_ui_input(
     key: &KeyPress,
@@ -595,7 +595,7 @@ pub(crate) fn undo_redo_shortcut(
     settings: &Settings,
     platform: Platform,
 ) -> Option<bool> {
-    let modifiers = key_modifiers_for_platform(key.modifiers, platform);
+    let modifiers = command_modifiers(key.modifiers);
     let Some(layer_ui::UiInput::Key { key: name, latin, .. }) =
         key_press_to_ui_input(key, true, modifiers, None)
     else {
@@ -1545,7 +1545,7 @@ mod tests {
                 utf8: String::new(),
                 modifiers: mods,
             };
-            let mapped_mods = key_modifiers_for_platform(mods, layer_ui::Platform::Windows);
+            let mapped_mods = command_modifiers(mods);
             let input = key_press_to_ui_input(&press, true, mapped_mods, None).unwrap();
             match input {
                 layer_ui::UiInput::Key {

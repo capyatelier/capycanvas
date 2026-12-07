@@ -27,12 +27,66 @@ pub const KEYSYM_F10: u32 = 0xffc7;
 pub const KEYSYM_KP_ENTER: u32 = 0xff8d;
 pub const KEYSYM_DELETE: u32 = 0xffff;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrimaryModifier {
+    #[default]
+    Control,
+    Command,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct KeyModifiers {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
     pub logo: bool,
+    pub primary_modifier: PrimaryModifier,
+}
+
+impl KeyModifiers {
+    pub fn primary(&self) -> bool {
+        match self.primary_modifier {
+            PrimaryModifier::Control => self.ctrl,
+            PrimaryModifier::Command => self.logo,
+        }
+    }
+
+    pub fn primary_chord(&self) -> bool { self.alone(self.primary()) }
+
+    pub fn word_chord(&self) -> bool { self.alone(self.word()) }
+
+    pub fn word(&self) -> bool {
+        match self.primary_modifier {
+            PrimaryModifier::Control => self.ctrl,
+            PrimaryModifier::Command => self.alt,
+        }
+    }
+
+    pub fn shortcut(&self) -> bool { self.ctrl || self.logo }
+
+    pub fn chorded(&self) -> bool { self.ctrl || self.alt || self.logo }
+
+    pub fn alt_graph(&self) -> bool { self.ctrl && self.alt && !self.logo }
+
+    pub fn zoom_wheel(&self) -> bool { self.ctrl }
+
+    pub fn press_primary(primary_modifier: PrimaryModifier) -> Self {
+        let held = Self { primary_modifier, ..Self::default() };
+        match primary_modifier {
+            PrimaryModifier::Control => Self { ctrl: true, ..held },
+            PrimaryModifier::Command => Self { logo: true, ..held },
+        }
+    }
+
+    pub fn press_word(primary_modifier: PrimaryModifier) -> Self {
+        let held = Self { primary_modifier, ..Self::default() };
+        match primary_modifier {
+            PrimaryModifier::Control => Self { ctrl: true, ..held },
+            PrimaryModifier::Command => Self { alt: true, ..held },
+        }
+    }
+
+    fn alone(&self, held: bool) -> bool { held && u8::from(self.ctrl) + u8::from(self.alt) + u8::from(self.logo) == 1 }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,7 +179,7 @@ impl KeyPress {
             0xffb0..=0xffb9 => character(char::from(b'0' + (self.keysym - 0xffb0) as u8)),
             0x0020..=0x007e => {
                 let ascii = char::from(self.keysym as u8).to_string();
-                Some(if !self.utf8.is_empty() && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo {
+                Some(if !self.utf8.is_empty() && !self.modifiers.chorded() {
                     KeyName { name: self.utf8.clone(), latin: Some(ascii) }
                 } else {
                     KeyName { name: ascii, latin: None }
@@ -150,7 +204,7 @@ pub fn slider_key_steps(key: &KeyPress) -> Option<f64> {
 }
 
 pub fn activation_key(key: &KeyPress) -> bool {
-    !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
+    !key.modifiers.chorded()
         && matches!(key.keysym, KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE)
 }
 
@@ -159,12 +213,12 @@ pub enum ClipboardCommand { Copy, Cut, Paste }
 
 pub fn clipboard_command(key: &KeyPress) -> Option<ClipboardCommand> {
     let modifiers = key.modifiers;
-    if modifiers.alt || modifiers.logo && modifiers.ctrl { return None; }
-    match (key.keysym, modifiers.ctrl, modifiers.shift) {
+    if modifiers.alt { return None; }
+    match (key.keysym, modifiers.primary_chord(), modifiers.shift) {
         (KEYSYM_INSERT, true, false) => return Some(ClipboardCommand::Copy),
         (KEYSYM_INSERT, false, true) => return Some(ClipboardCommand::Paste),
         (KEYSYM_DELETE, false, true) => return Some(ClipboardCommand::Cut),
-        _ if modifiers.ctrl == modifiers.logo => return None,
+        (_, false, _) => return None,
         _ => {}
     }
     match key.keysym {
@@ -179,13 +233,15 @@ pub fn shortcut_search_key(key: &KeyPress) -> bool {
     let Some(KeyName { name, .. }) = key.name() else { return false };
     let m = key.modifiers;
     let named = name.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok()) || name.starts_with("XF86");
-    let edits = clipboard_command(key).is_some() || (m.ctrl != m.logo && !m.alt && !m.shift
-        && matches!(name.to_ascii_lowercase().as_str(), "a" | "backspace" | "delete" | "arrowleft" | "arrowright" | "home" | "end"));
-    (m.ctrl || m.alt || m.logo || named) && !matches!(key.keysym, 0xffe1..=0xffee) && !edits
+    let name = name.to_ascii_lowercase();
+    let selects_all = m.primary_chord() && name == "a";
+    let moves = (m.primary_chord() || m.word_chord()) && matches!(name.as_str(), "backspace" | "delete" | "arrowleft" | "arrowright" | "home" | "end");
+    let edits = clipboard_command(key).is_some() || !m.shift && (selects_all || moves);
+    (m.chorded() || named) && !matches!(key.keysym, 0xffe1..=0xffee) && !edits
 }
 
 pub fn context_menu_key(key: &KeyPress) -> bool {
-    !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
+    !key.modifiers.chorded()
         && (key.keysym == KEYSYM_MENU || key.keysym == KEYSYM_F10 && key.modifiers.shift)
 }
 
@@ -260,7 +316,7 @@ impl EditHistory {
 
 fn history_command(key: &KeyPress) -> Option<bool> {
     let modifiers = key.modifiers;
-    if !modifiers.ctrl || modifiers.alt || modifiers.logo { return None; }
+    if !modifiers.primary_chord() { return None; }
     match key.keysym {
         0x007a | 0x005a => Some(modifiers.shift),
         0x0079 | 0x0059 if !modifiers.shift => Some(true),
@@ -270,7 +326,7 @@ fn history_command(key: &KeyPress) -> Option<bool> {
 
 fn typed_text(key: &KeyPress) -> Option<String> {
     let modifiers = key.modifiers;
-    if modifiers.ctrl || modifiers.alt || modifiers.logo { return None; }
+    if modifiers.chorded() { return None; }
     let text: String = key.utf8.chars().filter(|c| !c.is_control()).collect();
     (!text.is_empty()).then_some(text)
 }
@@ -419,7 +475,7 @@ impl InlineTextEditor {
             }
             KEYSYM_BACKSPACE => {
                 let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
-                if key.modifiers.ctrl {
+                if key.modifiers.word() {
                     drv.backdelete_word();
                 } else {
                     drv.backdelete();
@@ -427,7 +483,7 @@ impl InlineTextEditor {
             }
             KEYSYM_DELETE => {
                 let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
-                if key.modifiers.ctrl {
+                if key.modifiers.word() {
                     drv.delete_word();
                 } else {
                     drv.delete();
@@ -435,7 +491,7 @@ impl InlineTextEditor {
             }
             KEYSYM_LEFT => {
                 let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
-                match (key.modifiers.shift, key.modifiers.ctrl) {
+                match (key.modifiers.shift, key.modifiers.word()) {
                     (true, true) => drv.select_word_left(),
                     (true, false) => drv.select_left(),
                     (false, true) => drv.move_word_left(),
@@ -444,7 +500,7 @@ impl InlineTextEditor {
             }
             KEYSYM_RIGHT => {
                 let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
-                match (key.modifiers.shift, key.modifiers.ctrl) {
+                match (key.modifiers.shift, key.modifiers.word()) {
                     (true, true) => drv.select_word_right(),
                     (true, false) => drv.select_right(),
                     (false, true) => drv.move_word_right(),
@@ -468,7 +524,7 @@ impl InlineTextEditor {
                 }
             }
             _ => {
-                if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo {
+                if key.modifiers.primary_chord() {
                     if matches!(key.keysym, 0x0061 | 0x0041) {
                         self.editor
                             .driver(&mut self.font_cx, &mut self.layout_cx)
@@ -704,6 +760,22 @@ mod context_menu_keys {
             assert!(!shortcut_search_key(&key(keysym, ctrl)), "{keysym:#x}");
         }
         assert!(!shortcut_search_key(&key(0x6b, KeyModifiers::default())));
+    }
+
+    #[test]
+    fn s4_shortcut_search_leaves_the_editing_chords_of_the_keyboard_to_the_field() {
+        let key = |keysym, modifiers| KeyPress { keysym, utf8: String::new(), modifiers };
+        let command = KeyModifiers::press_primary(PrimaryModifier::Command);
+        let option = KeyModifiers::press_word(PrimaryModifier::Command);
+        assert!(shortcut_search_key(&key(0x6b, command)));
+        assert!(shortcut_search_key(&key(0x6b, KeyModifiers { logo: false, ctrl: true, ..command })));
+        for keysym in [0x61, 0x63, 0x76, 0x78, KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_HOME, KEYSYM_END] {
+            assert!(!shortcut_search_key(&key(keysym, command)), "{keysym:#x}");
+        }
+        for keysym in [KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_LEFT, KEYSYM_RIGHT] {
+            assert!(!shortcut_search_key(&key(keysym, option)), "{keysym:#x}");
+        }
+        assert!(shortcut_search_key(&key(0x6b, option)));
     }
 
     #[test]
