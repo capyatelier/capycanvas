@@ -394,5 +394,5 @@ tools/performance/workspace-motion.sh gtk --color-panel
   (captures every format, shape, editing, error, sheet, narrow, German and SDR
   state, keeps the page one size across formats and shapes, and checks the
   Current/New seam; run it also with `LAYER_MOTION_SCALE=1.25`). Each runs in both themes.
-- Large-area averaging still costs throughput on tablets, so the Web port keeps
+- Large-area averaging costs throughput on tablets, so the Web port keeps
   display-paced updates.

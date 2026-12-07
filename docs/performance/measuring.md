@@ -336,8 +336,7 @@ headline number with its source in the table.
 
 ### Bench chain
 
-`bench_apple.py`, `bench_gtk.py` and `bench_web.py` compare versions on whole
-painting sessions. One pass runs every step of
+`bench_apple.py` and `bench_gtk.py` compare versions on whole painting sessions. One pass runs every step of
 [`bench-chain.json`](../../tools/performance/bench-chain.json) once: strokes,
 navigation, selections, filters, panels, documents and saving. Passes run in
 mirrored order (A B B A), the first of each version cold. Each pass starts with
@@ -345,39 +344,8 @@ fresh app data, and warm passes reuse cached shaders. `--quick` runs one warm
 pass each and `--steps` picks steps. Runs land in `~/capy-bench/runs/`.
 `bench.py analyze RUN_DIR` prints the comparison and `bench.py publish RUN_DIR`
 appends its rows to the per-device CSVs in `docs/performance/results/`. The Mac
-and iPad run the chain with `bench_apple.py`, the Linux app with `bench_gtk.py`,
-and browsers with `bench_web.py`; all write the same run layout for `analyze`.
-
-**Web host.** `bench_web.py run` runs the chain in a browser against each
-version's Web build (`build.sh`, `web-release` profile), served on a port
-derived from the device and label so that each version keeps one origin.
-
-- Linux, under the shared GPU lock: `run --versions v1.0.15,origin/main --photo
-  PHOTO --fixtures DIR` drives Chrome, or Edge with `--browser edge`, in the
-  private 1600 × 1000, 120 Hz Mutter display of `workspace-motion.sh command`.
-- Android: reserve the tablet and add `--device NAME`. Each pass opens a fresh
-  incognito context in the tablet's Chrome over adb-forwarded DevTools, with
-  the build reached through `adb reverse`; the pass stops rather than use
-  Chrome's own profile if the context is refused. The tablet must be awake and
-  unlocked. Chrome keeps its own GPU caches, so every pass is warm. The Galaxy
-  Tab S7's Chrome 111 has no WebGPU.
-- Windows and macOS: on Linux, `bundle --versions … --out DIR`; copy DIR, the
-  photo, the fixtures and a checkout of this tool to the machine, then run
-  `run --bundles DIR --device NAME --browser chrome|edge --photo … --fixtures …`
-  there with Python 3.11 and Node 22 (psutil optional) in a normal window.
-- Safari is unsupported: WebDriver exposes no presented-frame timing.
-
-Linux and desktop passes use a fresh browser profile, and warm passes copy the
-GPU caches of that version's last cold pass. Strokes are CDP pen events with
-pressure, and gestures and UI drags are CDP touch. Canvas frames are the first
-presented display frame (`Display::FrameDisplayed`) after each WebGPU canvas
-submission; completions pair each submission's GPU completion with the newest
-pen event it consumed. Memory is the page renderer plus the GPU process: RSS on
-desktops, and PSS from `dumpsys meminfo` every 5 s on Android. GPU memory comes
-from `nvidia-smi`, the Windows GPU process counters or the Android GPU process
-Graphics row; macOS reports none. `--trace-steps STEPS` saves each pass's
-Chrome trace of those steps as `trace-STEP.json`, with any `--trace-categories`
-added; the extra categories slow those steps.
+and iPad run the chain with `bench_apple.py` and the Linux app with `bench_gtk.py`;
+both write the same run layout for `analyze`.
 
 **Linux host.** `python3 tools/performance/bench_gtk.py --versions v1.0.15,origin/main`
 (`--host=gtk,gpu-wayland` selects the GTK parity reference and the ctk app) builds each version's release test executable in a detached tree under
@@ -397,8 +365,8 @@ set the private monitor. Launch latency starts at application setup, not exec.
 #### Gigapixel chain
 
 [`bench-gigapixel.json`](../../tools/performance/bench-gigapixel.json) checks
-1 GP documents on main alone: pass it with `--chain` to `bench_apple.py`,
-`bench_gtk.py` or `bench_web.py` and name one version. It runs one cold
+1 GP documents on main alone: pass it with `--chain` to `bench_apple.py`
+or `bench_gtk.py` and name one version. It runs one cold
 pass of about 20 minutes (`passes` and `pass_minutes` in the chain; `--passes 2`
 adds a warm one), and a single version is judged only on the tier targets: fps,
 update rate, gaps and pen-down meet or miss, while latency, settle, memory,
@@ -446,6 +414,11 @@ version under its own application ID and runs mirrored fresh-launch passes of a 
 and menu open and close. SurfaceFlinger time stats give displayed frames per second, present gaps, queue-to-present
 latency and client-composition frames. Input goes only to the app's focused window, and the run stops at the first other
 foreground window.
+
+**Web.** `python3 tools/performance/bench_web.py run --versions origin/main~3,origin/main` builds each version's Web app and
+drives a pen circle, two-finger pan and toolbar hover in Chrome in the private Linux display; add `--device movinkpad11` on
+a reserved tablet to use a tab it opens in the tablet's own Chrome over adb. Frames are swapchain acquires summed over all
+canvases, counted after the launch cover has gone and the page has gone quiet. They show cadence, not displayed frames.
 
 **Workspace motion (desktop).** Use
 `tools/performance/workspace-motion.sh` with `LAYER_MOTION_MIN_HZ` at 95% of the
