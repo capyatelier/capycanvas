@@ -346,6 +346,9 @@ pass each and `--steps` picks steps. Runs land in `~/capy-bench/runs/`.
 appends its rows to the per-device CSVs in `docs/performance/results/`. The Mac
 and iPad run the chain with `bench_apple.py` and the Linux app with `bench_gtk.py`;
 both write the same run layout for `analyze`.
+`bench_windows.py run --device surfacepro --build before=DIR --build after=DIR` runs
+a short pen, pan, hover, menu and resize pass of Windows builds over ssh on a private
+desktop and records displayed frames with PresentMon, not the chain.
 
 **Linux host.** `python3 tools/performance/bench_gtk.py --versions v1.0.15,origin/main`
 (`--host=gtk,gpu-wayland` selects the GTK parity reference and the ctk app) builds each version's release test executable in a detached tree under
