@@ -30,6 +30,14 @@ impl FingerInput {
     }
 }
 
+const TABLET_POINT: i16 = 1;
+const TABLET_PROXIMITY: i16 = 2;
+
+#[cfg_attr(target_os = "ios", allow(dead_code))]
+pub(crate) fn posted_finger(source_pid: i64, own_pid: i64, subtype: i16) -> bool {
+    !matches!(subtype, TABLET_POINT | TABLET_PROXIMITY) && source_pid != 0 && source_pid != own_pid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,5 +95,15 @@ mod tests {
             traces += 1;
         }
         assert!(traces > 0, "no recorded finger traces in {}", directory.display());
+    }
+
+    #[test]
+    fn a_left_press_posted_by_another_process_without_tablet_data_is_a_finger() {
+        let own = 12560;
+        assert!(posted_finger(1123, own, 0), "a touch-display driver posts the finger");
+        assert!(!posted_finger(0, own, 0), "the HID system posts a mouse or trackpad");
+        assert!(!posted_finger(own, own, 0), "the app's own synthetic events stay mouse");
+        assert!(!posted_finger(1121, own, TABLET_POINT), "a tablet driver's pen");
+        assert!(!posted_finger(1121, own, TABLET_PROXIMITY), "a tablet driver's pen entering range");
     }
 }

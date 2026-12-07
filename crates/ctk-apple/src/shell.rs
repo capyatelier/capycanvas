@@ -29,6 +29,7 @@ use ctk_runtime::state::{
 use ctk_scene::{CursorIcon, HitTestRegions, Rect, Size};
 use dispatch2::DispatchQueue;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
@@ -190,7 +191,7 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         next_press_gen: 0,
         ime: ImeComposer::default(),
         composed_keys: ComposedKeys::default(),
-        mouse_press: None,
+        presses: HashMap::new(),
         mouse_buttons_down: 0,
     };
     SHELL.with(|cell| *cell.borrow_mut() = Some(state));
@@ -429,7 +430,7 @@ pub(crate) struct ShellState {
     next_press_gen: u64,
     ime: ImeComposer,
     composed_keys: ComposedKeys,
-    mouse_press: Option<u64>,
+    presses: HashMap<u64, u64>,
     mouse_buttons_down: u8,
 }
 
@@ -541,19 +542,19 @@ impl ShellState {
         }
     }
 
-    fn issue_grant(&mut self, contact_id: u64) -> (u64, PressGrant) {
+    fn press(&mut self, contact_id: u64) -> PressGrant {
         self.next_press_gen = self.next_press_gen.wrapping_add(1).max(1);
-        let press_gen = self.next_press_gen;
-        (press_gen, PressGrant::from_native_boundary(PressAuthority::new(contact_id, press_gen)))
+        self.presses.insert(contact_id, self.next_press_gen);
+        PressGrant::from_native_boundary(PressAuthority::new(contact_id, self.next_press_gen))
     }
 
     fn consume_grant(&mut self, grant: PressGrant) -> bool {
         let PressAuthority { contact_id, press_gen, native_serial: None } = grant.into_authority() else { return false };
-        if contact_id == MOUSE_CONTACT && self.mouse_press == Some(press_gen) {
-            self.mouse_press = None;
-            return true;
+        let pressed = self.presses.get(&contact_id) == Some(&press_gen);
+        if pressed {
+            self.presses.remove(&contact_id);
         }
-        false
+        pressed
     }
 
     fn popup_hit(&self, position: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
@@ -672,14 +673,12 @@ impl ShellState {
                 return;
             }
             if button == ctk::MouseButton::Primary {
-                let (press_gen, grant) = self.issue_grant(MOUSE_CONTACT);
-                self.mouse_press = Some(press_gen);
-                press_grant = Some(grant);
+                press_grant = Some(self.press(MOUSE_CONTACT));
             }
         } else {
             self.mouse_buttons_down = self.mouse_buttons_down.saturating_sub(1);
             if button == ctk::MouseButton::Primary {
-                self.mouse_press = None;
+                self.presses.remove(&MOUSE_CONTACT);
             }
         }
         self.route(RouterInput::PointerMove { position_logical: position, scale, modifiers, time });
@@ -729,7 +728,6 @@ impl ShellState {
     }
 }
 
-#[cfg(target_os = "ios")]
 impl ShellState {
     pub(crate) fn touches(&mut self, samples: Vec<(i32, ctk::PointerPhase, [f32; 2], u64)>) {
         let contacts = samples.into_iter().map(|(slot, phase, position, time_ns)| self.touch(slot, phase, position, time_ns)).collect();
@@ -748,7 +746,11 @@ impl ShellState {
             })
         };
         let (surface, position) = popup.map_or((None, position), |(surface, local)| (Some(surface), local));
-        let press_grant = (phase == ctk::PointerPhase::Down && surface.is_none()).then(|| self.issue_grant(u64::from(slot as u32) + 2).1);
+        let contact = u64::from(slot as u32) + 2;
+        if matches!(phase, ctk::PointerPhase::Up | ctk::PointerPhase::Cancel) {
+            self.presses.remove(&contact);
+        }
+        let press_grant = (phase == ctk::PointerPhase::Down && surface.is_none()).then(|| self.press(contact));
         ctk_runtime::router::TouchInput { slot, surface, phase, position_logical: Some(position), press_grant, time: InputTimestamp::new(time_ns, uptime_ns()) }
     }
 }

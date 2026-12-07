@@ -187,6 +187,12 @@ The `native_journey` example clicks chrome and draws with synthetic AppKit
 mouse events and saves captures of its own window to `CAPY_JOURNEY_OUT`; bundle
 and `open` it the same way.
 
+On macOS 26, touch-display drivers such as XP-Pen's XTouchDriver post a finger as
+plain left-mouse events, so the AppKit shell sends ctk a touch for a left-button
+press that has no tablet subtype and that another process posted (CGEvent source
+pid neither 0 nor the app's); remote-desktop and other event-posting tools act as
+a finger too.
+
 ## Editor integration
 
 Swift presents shared state and forwards native input. Keep these contracts when

@@ -4,7 +4,7 @@ use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::text_input::{self, KeyCode, NOT_FOUND};
 use ctk_runtime::ime::ImeFocus;
 use crate::vsync::{Vsync, VsyncTarget};
-use ctk::{DoubleClickPolicy, EdgeInsets, KeyModifiers, MouseButton, WindowCapabilities, WindowInsets};
+use ctk::{DoubleClickPolicy, EdgeInsets, KeyModifiers, MouseButton, PointerPhase, WindowCapabilities, WindowInsets};
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::router::{ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
 use ctk_runtime::platform::ShellLaunchConfig;
@@ -18,6 +18,7 @@ use ctk_runtime::services::{DragSession, DropPhase};
 use crate::clock::uptime_ns;
 use crate::display::DisplaySample;
 use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
+use crate::fingers::posted_finger;
 use crate::pencil::{PencilInput, PencilTouch};
 use content_input::{DeviceIdentity, PenPhase, ToolKind};
 use ctk_runtime::services::{Completion, FileChoice, FileChooserMode, FileChooserRequest};
@@ -44,6 +45,7 @@ pub(crate) struct ViewIvars {
     key_down: RefCell<Option<Retained<NSEvent>>>,
     tablet: RefCell<PencilInput>,
     gesture: RefCell<TrackpadGesture>,
+    finger: Cell<bool>,
 }
 
 define_class!(
@@ -115,7 +117,9 @@ define_class!(
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            if !self.tablet(event, PenPhase::Move) {
+            if self.ivars().finger.get() {
+                self.finger(event, PointerPhase::Move);
+            } else if !self.tablet(event, PenPhase::Move) {
                 self.pointer_moved(event);
             }
         }
@@ -168,14 +172,22 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             self.ivars().last_press.replace(Some(event.retain()));
-            if !self.tablet(event, PenPhase::Down) {
+            if self.tablet(event, PenPhase::Down) {
+                return;
+            }
+            if posted_finger(event_source_pid(event), i64::from(std::process::id()), event.subtype().0) {
+                self.ivars().finger.set(true);
+                self.finger(event, PointerPhase::Down);
+            } else {
                 self.pointer_button(event, MouseButton::Primary, true);
             }
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            if !self.tablet(event, PenPhase::Up) {
+            if self.ivars().finger.replace(false) {
+                self.finger(event, PointerPhase::Up);
+            } else if !self.tablet(event, PenPhase::Up) {
                 self.pointer_button(event, MouseButton::Primary, false);
             }
         }
@@ -429,6 +441,19 @@ fn plain_text(string: &AnyObject) -> String {
 }
 
 const TABLET_CONTACT: usize = 1;
+const FINGER_SLOT: i32 = 1;
+const EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventGetIntegerValueField(event: *const std::ffi::c_void, field: u32) -> i64;
+}
+
+fn event_source_pid(event: &NSEvent) -> i64 {
+    let event: *const std::ffi::c_void = unsafe { msg_send![event, CGEvent] };
+    if event.is_null() { 0 } else { unsafe { CGEventGetIntegerValueField(event, EVENT_SOURCE_UNIX_PROCESS_ID) } }
+}
+
 
 fn other_button(event: &NSEvent) -> MouseButton {
     if event.buttonNumber() == 2 { MouseButton::Middle } else { MouseButton::Other }
@@ -539,6 +564,11 @@ impl CtkView {
         if let Some(pinch) = self.ivars().gesture.borrow_mut().step(step) {
             with_state(|state| state.route(pinch));
         }
+    }
+
+    fn finger(&self, event: &NSEvent, phase: PointerPhase) {
+        let sample = (FINGER_SLOT, phase, self.location(event), seconds_to_ns(event.timestamp()));
+        with_state(|state| state.touches(vec![sample]));
     }
 
     fn pointer_moved(&self, event: &NSEvent) {
