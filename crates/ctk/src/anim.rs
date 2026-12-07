@@ -129,17 +129,20 @@ pub struct Transition {
     pub curve: Curve,
     pub duration: Duration,
     pub delay: Duration,
+    pub reduced: bool,
 }
 
 impl Transition {
     pub const fn new(prop: AnimProp, curve: Curve, duration: Duration) -> Self {
-        Self { prop, curve, duration, delay: Duration::ZERO }
+        Self { prop, curve, duration, delay: Duration::ZERO, reduced: false }
     }
+
+    pub const fn for_reduced_motion(self) -> Self { Self { reduced: true, ..self } }
 
     pub const fn spring(prop: AnimProp, curve: Curve) -> Self { Self::new(prop, curve, Duration::ZERO) }
 
     pub const fn effective(self, reduced_motion: bool) -> Self {
-        if reduced_motion {
+        if reduced_motion && !self.reduced {
             Self { curve: Curve::Smoothstep, duration: Duration::ZERO, delay: Duration::ZERO, ..self }
         } else {
             self

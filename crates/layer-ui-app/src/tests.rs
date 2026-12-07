@@ -12441,6 +12441,51 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
 }
 
 #[test]
+fn dlg_sheet_a_finger_drag_down_dismisses_the_frequency_separation_sheet_and_a_short_one_springs_back() {
+    use layer_ui::FrequencySeparationAction;
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::FrequencySeparation }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap, 0);
+    host.build_scene(viewport, 1.0, Some(true), 1);
+    assert!(host.has_active_transitions(), "the sheet springs in from the bottom edge");
+    let mut t = 1_000_000_000u64;
+    host.build_scene(viewport, 1.0, Some(true), t);
+    assert!(!host.has_active_transitions(), "and settles");
+    let tree = host.build_accessibility_tree();
+    let card = tree.nodes.iter().find(|(id, _)| *id == layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID).and_then(|(_, n)| n.bounds()).unwrap();
+    let start = [(card.x0 + 24.0) as f32, (card.y0 + 12.0) as f32];
+    let height = card.height() as f32;
+    let drag = |host: &mut WorkspaceHost, to: f32, step_ns: u64, t: &mut u64| {
+        let mut actions: Vec<UiAction> = host.touch_event(5, ContactPhase::Down, start, viewport, *t).into_ui_actions().collect();
+        for step in 1..=6 {
+            *t += step_ns;
+            actions.extend(host.touch_event(5, ContactPhase::Move, [start[0], start[1] + height * to * step as f32 / 6.0], viewport, *t).into_ui_actions());
+            host.build_scene(viewport, 1.0, Some(true), *t);
+        }
+        *t += step_ns;
+        actions.extend(host.touch_event(5, ContactPhase::Up, [start[0], start[1] + height * to], viewport, *t).into_ui_actions());
+        actions
+    };
+    let mouse: Vec<UiAction> = [(ContactPhase::Down, 0.0), (ContactPhase::Move, 0.4), (ContactPhase::Move, 0.8), (ContactPhase::Up, 0.8)].into_iter().enumerate()
+        .flat_map(|(i, (phase, to))| host.pointer_event(phase, PointerButton::Primary, [start[0], start[1] + height * to], viewport, t + i as u64 * 16_000_000).into_ui_actions().collect::<Vec<_>>()).collect();
+    assert!(mouse.is_empty(), "a mouse drag does not dismiss the sheet: {mouse:?}");
+    t += 1_000_000_000;
+    let short = drag(&mut host, 0.2, 120_000_000, &mut t);
+    assert!(short.is_empty(), "a short slow drag keeps the sheet: {short:?}");
+    host.build_scene(viewport, 1.0, Some(true), t + 8_000_000);
+    assert!(host.has_active_transitions(), "the sheet springs back from the finger");
+    t += 1_000_000_000;
+    host.build_scene(viewport, 1.0, Some(true), t);
+    assert!(!host.has_active_transitions(), "and settles open");
+    let long = drag(&mut host, 0.7, 16_000_000, &mut t);
+    assert_eq!(long, vec![UiAction::FrequencySeparation { action: FrequencySeparationAction::Cancel }], "a long drag dismisses the sheet");
+}
+
+#[test]
 fn frequency_separation_sheet_slides_its_radius_cancels_on_escape_and_applies() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{DialogHeaderAction, FrequencySeparationAction};
@@ -12796,14 +12841,15 @@ fn dialog_scrollbars_follow_the_last_input_device() {
                 && f64::from(r.y) >= card.y0 && f64::from(r.max_y()) <= card.y1
         })
     };
-    let at = [450., 210.];
-    assert!(!thumb(&mut host, 0), "before any input a dialog scroller stays hidden like a panel's");
-    host.pointer_hover(Some(at), 0);
-    assert!(thumb(&mut host, 0), "the first mouse reveals it at the next frame");
-    assert!(host.pointer_hover_with(Some(at), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 1).needs_rebuild);
-    assert!(!thumb(&mut host, 2), "a pen hides the dialog scrollbar");
-    assert!(host.pointer_hover(Some(at), 3).needs_rebuild);
-    assert!(thumb(&mut host, 4), "a mouse shows it again");
+    let (at, open) = ([450., 210.], 1_000_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    assert!(!thumb(&mut host, open), "before any input a dialog scroller stays hidden like a panel's");
+    host.pointer_hover(Some(at), open);
+    assert!(thumb(&mut host, open), "the first mouse reveals it at the next frame");
+    assert!(host.pointer_hover_with(Some(at), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), open + 1).needs_rebuild);
+    assert!(!thumb(&mut host, open + 2), "a pen hides the dialog scrollbar");
+    assert!(host.pointer_hover(Some(at), open + 3).needs_rebuild);
+    assert!(thumb(&mut host, open + 4), "a mouse shows it again");
 }
 
 #[test]
@@ -14112,7 +14158,7 @@ enum ClaimDevice { Mouse, Finger, Pen }
 enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]), Jitter([f32; 2]), Hover([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, DrawerRail, Drawer, Settings, PhonePage, Form(FormScene), Audit(&'static str) }
+enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, DrawerRail, Drawer, Settings, PhonePage, Sheet, Form(FormScene), Audit(&'static str) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FormScene { Preferences(layer_ui::SettingsPage), BrushSettings, Calibration }
@@ -14360,6 +14406,9 @@ fn claim_rig() -> ClaimRig {
     paged.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
     paged.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Page { page: layer_ui::SettingsPage::Touch } }).unwrap();
     scenes.push((ClaimScene::PhonePage, apply_host_measurements(&mut paged, phone, 1., 5), phone));
+    let mut sheet = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
+    sheet.dispatch(UiAction::Invoke { command: CommandId::FrequencySeparation }).unwrap();
+    scenes.push((ClaimScene::Sheet, apply_host_measurements(&mut sheet, viewport, 1., 5), viewport));
     ClaimRig { scenes, scale: 1.0, policy: ctk::GesturePolicy::logical(1.) }
 }
 
@@ -14441,6 +14490,12 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         ("DLG-SWIPE a mouse or pen drag on a dialog subpage never goes back: the swipe tracker is touch only", "adw-swipe-tracker.c allow-mouse-drag", ClaimScene::PhonePage,
             Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| matches!(p, OP::DialogBody(_)))), vec![Mouse, Pen], Drag([260.0, 0.0]),
             Box::new(|s| !s.acted("PageList"))),
+        ("DLG-SHEET a finger drag down on a bottom sheet dismisses it and settles", "adw-bottom-sheet.c swipe tracker", ClaimScene::Sheet,
+            Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| *p == OP::DialogCard)), vec![Finger], Drag([0.0, 300.0]),
+            Box::new(|s| s.acted("FrequencySeparation { action: Cancel") && s.settled)),
+        ("DLG-SHEET a mouse or pen drag on a bottom sheet never dismisses it: AdwDialog sheets show no drag handle", "adw-bottom-sheet.c:455 allow-mouse-drag", ClaimScene::Sheet,
+            Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| *p == OP::DialogCard)), vec![Mouse, Pen], Drag([0.0, 300.0]),
+            Box::new(|s| !s.acted("FrequencySeparation { action: Cancel"))),
         ("SPR-4 a panel tab dragged along its strip slides its neighbours on the reorder spring and settles", "workspace_tab_drag.rs:72", Workspace,
             Box::new(query(TargetQuery::Tab(Panel::Palettes))), vec![Mouse, Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| !s.acted("SelectPanelTab") && s.settled)),
         ("6.1 panel tab long press opens its context menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),

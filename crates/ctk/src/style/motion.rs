@@ -189,6 +189,7 @@ pub(crate) trait TransitionResolver {
     fn record_list_row(&self, list: u64, row: u64, commands: Arc<[DrawCmd]>);
     fn list_exits(&self, list: u64, now_ns: u64) -> Vec<(Arc<[DrawCmd]>, f32)>;
     fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering) -> PageMemory;
+    fn reduced_motion(&self) -> bool;
     fn record_page(&self, stack: u64, page: u64, region: Arc<crate::paint::PaintedRegion>);
 }
 
@@ -573,6 +574,8 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         this.key_owners.insert(key, owner);
         this.pages.entry(key).or_insert_with(|| PageHistory { page, ..PageHistory::default() }).show(page, direction)
     }
+
+    fn reduced_motion(&self) -> bool { self.borrow().reduced_motion }
 
     fn record_page(&self, stack: u64, page: u64, region: Arc<crate::paint::PaintedRegion>) {
         let mut this = self.borrow_mut();

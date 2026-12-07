@@ -100,9 +100,13 @@ impl DialogFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presented { Floating, Slide, Page, BottomSheet }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DialogMotion {
     pub transform: TransformId,
-    pub sheet: bool,
+    pub present: Presented,
+    pub pull: Option<(TransformId, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,7 +216,12 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
     ) {
         let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
         let screen = Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]);
-        let motion = if self.motion.sheet { style.motion.sheet([0.0, 1.0]) } else { style.motion.dialog() };
+        let motion = match self.motion.present {
+            Presented::Floating => style.motion.dialog(),
+            Presented::Slide => style.motion.sheet([0.0, 1.0]),
+            Presented::Page => style.motion.page_slide(self.layout.card.max_y()),
+            Presented::BottomSheet => style.motion.bottom_sheet((self.viewport[1] - self.layout.card.y).max(0.0), ctx.reduced_motion()),
+        };
         if self.modal {
             if style.scrim.0[3] > 0.0 {
                 ctx.surface(("scrim", self.dialog), motion.faded(), self.motion.transform, [0.0; 2], |ctx| ctx.declare(screen).fill(style.scrim).finish());
@@ -221,7 +230,8 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
         }
         let DialogLayout { card, header, body, footer, body_overflow } = self.layout;
         let (pivot, modal) = ([card.x + card.width * 0.5, card.y + card.height * 0.5], self.modal);
-        ctx.surface(self.dialog, motion, self.motion.transform, pivot, |ctx| {
+        let pull = self.motion.pull.map(|(id, y)| (id, [0.0, y]));
+        ctx.surface(self.dialog, motion, self.motion.transform, pivot, |ctx| ctx.translated(pull, |ctx| {
             ctx.box_shadows(card, Radii::uniform(style.radius), style.shape, &style.shadows);
             ctx.declare(card)
                 .radius(style.radius).shape(style.shape).fill(style.surface_fill).border(style.surface_border)
@@ -243,7 +253,7 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
             if style.highlight.0[3] > 0.0 {
                 ctx.declare(card).radius(style.radius).shape(style.shape).border(Border::new(style.highlight, 1.0)).finish();
             }
-        });
+        }));
         ctx.a11y_owned(Some(self.parent), self.dialog, self.owner, || {
             let mut node = container_node(self.role, self.author, self.label, ak_rect(card), Vec::new());
             if modal { node.set_modal(); }
@@ -598,7 +608,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
             author: ids.dialog_author, label: self.dialog_title, description: "",
             parent: ids.parent, dialog: ids.dialog, initial_focus: ids.input, modal: true,
             scrim: self.scrim, card: self.card, owner: self.owner,
-            motion: DialogMotion { transform: self.transform, sheet: false },
+            motion: DialogMotion { transform: self.transform, present: Presented::Floating, pull: None },
         };
         surface.paint(ctx, theme, |ctx, style, slot, rect| match slot {
             DialogSlot::Header => self.paint_bar(ctx, theme, style, rect),
@@ -731,7 +741,7 @@ mod tests {
         DialogSurface {
             class: DefaultDialogClass::Modal, viewport, layout, role: Role::AlertDialog, author: "", label: "Save?",
             description: "Unsaved changes", parent: NodeId(1), dialog: NodeId(10), initial_focus: NodeId(12), modal: true,
-            scrim: hit(1), card: hit(2), owner: 7, motion: DialogMotion { transform: TransformId::ROOT, sheet: false },
+            scrim: hit(1), card: hit(2), owner: 7, motion: DialogMotion { transform: TransformId::ROOT, present: Presented::Floating, pull: None },
         }.paint(&mut ctx, &theme, |ctx, style, slot, rect| alert.paint(ctx, &theme, style, slot, rect));
         let keys: Vec<u64> = out.hits.iter().map(|(_, h)| h.part_key).collect();
         assert_eq!(keys, [1, 2, 3, 4]);

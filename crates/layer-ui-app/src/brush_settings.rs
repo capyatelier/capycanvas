@@ -271,7 +271,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         scrollbars: frame.scrollbars,
         pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
         id: FloatingPanelId::BrushSettings,
-        motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::BrushSettings.node())), sheet: view.narrow || view.phone },
+        motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::BrushSettings.node())), present: if view.narrow || view.phone { ctk::Presented::Slide } else { ctk::Presented::Floating }, pull: None },
         page: form.page(state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::BrushSettings.node()))),
         footer: PanelFooter { buttons: Vec::new(), lead: 0 },
     };

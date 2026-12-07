@@ -194,6 +194,9 @@ impl ScenePartTables {
     pub(crate) fn with_header<R>(&self, hit: LocalHit, f: impl FnOnce(&HeaderPart) -> R) -> Option<R> {
         if let Part::Header(part) = self.resolve(hit)? { Some(f(part)) } else { None }
     }
+    pub(crate) fn overlay_hit(&self, mount: MountId, part: &OverlayPart) -> Option<LocalHit> {
+        match self.0.get(&mount)?.as_ref() { MountedParts::Overlay(parts) => parts.lookup_keyed(mount, &part.part_key()), _ => None }
+    }
     pub(crate) fn with_overlay<R>(&self, hit: LocalHit, f: impl FnOnce(&OverlayPart) -> R) -> Option<R> {
         if let Part::Overlay(part) = self.resolve(hit)? { Some(f(part)) } else { None }
     }

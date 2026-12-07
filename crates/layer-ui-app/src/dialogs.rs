@@ -267,7 +267,14 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
-    pub(crate) fn swipe_back(&self, single_pane: bool) -> Option<UiAction> {
+    pub(crate) fn swipe(&self, single_pane: bool) -> Option<(bool, UiAction)> {
+        match self {
+            Self::Refine(_) | Self::Separation(_) => self.header(DialogHeaderAction::Cancel, single_pane).map(|action| (true, action)),
+            _ => self.swipe_back(single_pane).map(|action| (false, action)),
+        }
+    }
+
+    fn swipe_back(&self, single_pane: bool) -> Option<UiAction> {
         if !self.subpage(single_pane) { return None; }
         match self {
             Self::Preferences(view) if shortcuts::back(view).is_none() && view.keymap.import.is_none() => self.header(DialogHeaderAction::Back, single_pane),
@@ -818,7 +825,7 @@ impl<'a> OpenDialog<'a> {
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::Dialog.key()), slider_key: PropertyTarget::FormSlider,
             scrollbars,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
-            swipe: matches!(self, Self::Preferences(_) | Self::Export(_) | Self::Workspace(_)).then(|| fields.page_swipe()),
+            swipe: matches!(self, Self::Preferences(_) | Self::Export(_) | Self::Workspace(_) | Self::Refine(_) | Self::Separation(_)).then(|| fields.page_swipe()),
         })
     }
 

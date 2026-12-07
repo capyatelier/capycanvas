@@ -187,30 +187,35 @@ pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<L
     -> Option<ctk::DirectionalClaim<crate::scene::CapyComponent>> {
     if !ctk::SwipeTrack::accepts(ev.source) || leaf.owner != ComponentKey::Popups { return None; }
     let state = ctx.state();
-    state.snapshot.as_deref().filter(|snap| snap.progress.is_none()).and_then(OpenDialog::of)?.swipe_back(single_pane(state))?;
-    let travel = state.dialogs.scroll().viewport().width;
-    let (origin, down_ns, pressed) = (ev.pos, ev.now_ns, leaf.clone());
+    let (sheet, _) = state.snapshot.as_deref().filter(|snap| snap.progress.is_none()).and_then(OpenDialog::of)?.swipe(single_pane(state))?;
+    let travel = if sheet {
+        ctx.parts().overlay_hit(leaf.target.mount, &OverlayPart::DialogCard).and_then(|card| ctx.rect_of(card))?.height
+    } else {
+        state.dialogs.scroll().viewport().width
+    };
     if travel <= 0.0 { return None; }
+    let (origin, down_ns, pressed) = (ev.pos, ev.now_ns, leaf.clone());
+    let (axis_wanted, along) = if sheet { (ctk::GestureAxis::Vertical, 1) } else { (ctk::GestureAxis::Horizontal, 0) };
     Some(ctk::DirectionalClaim { track: Box::new(move |ctx, ev, axis| {
-        if axis != ctk::GestureAxis::Horizontal || ev.pos[0] <= origin[0] { return ctk::ClaimProgress::Declined; }
+        if axis != axis_wanted || ev.pos[along] <= origin[along] { return ctk::ClaimProgress::Declined; }
         let state = ctx.state_mut();
         let reduced = state.motion.reduced_motion();
-        state.dialogs.press_swipe_back(origin[0], travel, down_ns);
-        state.dialogs.drag_swipe_back(ev.pos[0], ev.now_ns, reduced);
+        state.dialogs.press_swipe(origin, travel, sheet, down_ns);
+        state.dialogs.drag_swipe(ev.pos, ev.now_ns, reduced);
         ctk::ClaimProgress::Accepted((pressed.clone(), rect))
     }) })
 }
 
-fn swipe_back_pointer(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppIntent> {
+fn swipe_pointer(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppIntent> {
     let state = ctx.state_mut();
     let reduced = state.motion.reduced_motion();
-    match state.dialogs.swipe_back_pointer(ev, reduced) {
+    match state.dialogs.swipe_pointer(ev, reduced) {
         ctk::SwipeStep::Ignored => Update::ignored(),
         ctk::SwipeStep::Held => Update::consumed().with_capture(),
         ctk::SwipeStep::Moved => Update::consumed().with_rebuild(),
-        ctk::SwipeStep::Released(back) => {
-            let action = back.then(|| state.snapshot.as_deref().and_then(OpenDialog::of).and_then(|dialog| dialog.swipe_back(single_pane(state)))).flatten();
-            action.map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action))).with_release().with_rebuild()
+        ctk::SwipeStep::Released(far) => {
+            let action = far.then(|| state.snapshot.as_deref().and_then(OpenDialog::of).and_then(|dialog| dialog.swipe(single_pane(state)))).flatten();
+            action.map_or_else(Update::consumed, |(_, action)| Update::intent(AppIntent::from(action))).with_release().with_rebuild()
         }
     }
 }
@@ -218,7 +223,7 @@ fn swipe_back_pointer(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<A
 pub(crate) fn handle_popups_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, pressed_part: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
-    if ctx.state().dialogs.swiping_back() { return swipe_back_pointer(ctx, ev); }
+    if ctx.state().dialogs.swiping() { return swipe_pointer(ctx, ev); }
     let over_input = ev.phase == PointerPhase::Down
         && hit.and_then(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::CommandSearchInput))).unwrap_or(false);
     let selection = ctx.state_mut().command_search.field_mut().pointer(ev, over_input).flat_map(|_| Update::ignored());

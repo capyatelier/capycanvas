@@ -515,7 +515,12 @@ pub struct DialogView<'a, I = (), K = ()> {
 
 impl<I, K> DialogView<'_, I, K> {
     fn motion(&self, dialog: NodeId, presentation: DialogPresentation) -> DialogMotion {
-        DialogMotion { transform: (self.transforms)(dialog), sheet: presentation != DialogPresentation::Floating }
+        let present = match presentation {
+            DialogPresentation::Floating => ctk::Presented::Floating,
+            DialogPresentation::Page(_) => ctk::Presented::Page,
+            DialogPresentation::CanvasPanel(_) => ctk::Presented::BottomSheet,
+        };
+        DialogMotion { transform: (self.transforms)(dialog), present, pull: None }
     }
 }
 
@@ -619,7 +624,8 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     page: &PageDialog<'p, I, K>, body: &'p str, dialog: NodeId, view: &DialogView<'_, I, K>, theme: &CapyTheme,
 ) {
     let motion = view.motion(dialog, page.presentation);
-    let (viewport, motion) = (view.viewport, DialogMotion { sheet: motion.sheet || page.intent.role == layer_ui::DialogRole::CanvasPanel, ..motion });
+    let present = if page.intent.role == layer_ui::DialogRole::CanvasPanel { ctk::Presented::BottomSheet } else { motion.present };
+    let (viewport, motion) = (view.viewport, DialogMotion { present, ..motion });
     let surface = PageSurface { dialog, viewport, motion };
     if let Some(prefer_wide) = alert_frame(page) {
         return paint_alert_page(out, controls, page, body, surface, theme, prefer_wide);
@@ -720,6 +726,13 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
     let mut frame = presented_frame(presentation, viewport, width, spacing.inset, 0.0, heights);
     if sheet && presentation == DialogPresentation::Floating { frame.align = ctk::DialogAlign::Bottom; }
     let layout = frame.layout(heights(frame.content_width()));
+    let travel = (viewport[1] - layout.card.y).max(1.0);
+    let pull = page.swipe.filter(|_| sheet).and_then(|swipe| {
+        let target = match swipe { ctk::PageSwipe::Rest => return None, ctk::PageSwipe::Held(offset) => offset, ctk::PageSwipe::Home => 0.0, ctk::PageSwipe::Back { .. } => travel };
+        let offset = out.settle_value(("sheet-pull", dialog.0), target, matches!(swipe, ctk::PageSwipe::Held(_)), theme.metrics.motion.bottom_sheet);
+        Some((page.pool.id_for((page.slider_key)(hash_key(("sheet-pull", dialog.0)))), offset))
+    });
+    let motion = DialogMotion { pull, ..motion };
     let own = &responses[..usize::from(page.start.is_some()) + usize::from(page.end.is_some())];
     let initial = own.iter().rev().find(|response| response.enabled && response.class != CapyButton::Destructive)
         .or(responses.first()).map_or(dialog, |response| response.node);

@@ -356,6 +356,8 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn in_motion(&self) -> bool { self.entering }
 
+    pub fn reduced_motion(&self) -> bool { self.transitions.is_some_and(|transitions| transitions.reduced_motion()) }
+
     pub fn with_opacity<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {
         if opacity >= 1.0 { return f(self); }
         let effect = EffectId::local(self.out.effects.len());
@@ -537,6 +539,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             self.out.overlays.pop();
         }
         self.out.overlays.push(crate::retained::PaintOverlay { start: scope.start, end, generation });
+    }
+
+    pub fn translated<R>(&mut self, translation: Option<(TransformId, [f32; 2])>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some((id, offset)) = translation.filter(|(_, offset)| *offset != [0.0; 2]) else { return f(self) };
+        self.out.transforms.push(SubtreeTransform { id, parent: Some(self.transform), translation: offset, scale: [1.0, 1.0] });
+        self.with_transform(id, f)
     }
 
     pub fn with_transform<R>(&mut self, tx: TransformId, f: impl FnOnce(&mut Self) -> R) -> R {

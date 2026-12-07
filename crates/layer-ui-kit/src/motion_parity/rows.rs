@@ -30,10 +30,25 @@ fn dialog_open() -> super::Have {
     super::Have { curve: spring(m.floating_sheet_open), travel: T::Scale(m.enter_scale), pivot: Pivot::Own, overshoot: false, reduced: Reduced::Snap }
 }
 fn dialog_close() -> super::Have { super::Have { curve: spring(CAPY_METRICS.motion.floating_sheet_close), ..dialog_open() } }
-fn sheet() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::Offset(CAPY_METRICS.motion.enter_offset)) }
+fn bottom_sheet() -> super::Have {
+    let open = CAPY_METRICS.motion.bottom_sheet(100.0, false);
+    let reduced = CAPY_METRICS.motion.bottom_sheet(100.0, true);
+    let critical = matches!(reduced.enter.curve, Curve::Spring { .. }) && reduced.enter.reduced && open.enter.curve != reduced.enter.curve;
+    let Curve::Spring { stiffness, damping, mass } = open.enter.curve else { return have(tween(open.enter.curve, open.enter.duration), T::Offset(open.from.offset[1])) };
+    let params = SpringParams::new(damping / (2.0 * (stiffness * mass).sqrt()), mass, stiffness);
+    super::Have { curve: spring(params), travel: if open.from.offset[1] == 100.0 { T::FullSlide } else { T::Offset(open.from.offset[1]) }, pivot: Pivot::Edge,
+        overshoot: params.damping_ratio < 1.0, reduced: if critical { Reduced::Critical } else { Reduced::Snap } }
+}
+fn page_slide() -> super::Have {
+    let slide = CAPY_METRICS.motion.page_slide(100.0);
+    have(tween(slide.enter.curve, slide.enter.duration), if slide.from.offset[1] == -100.0 && slide.to.offset[1] == -100.0 { T::FullSlide } else { T::Offset(slide.from.offset[1]) })
+}
+fn sheet_drag() -> super::Have {
+    let spec = ctk::SwipeSpec::new(100.0, CAPY_METRICS.motion.bottom_sheet).overshooting();
+    super::Have { overshoot: spec.before != ctk::settle::Zone::Locked, ..bottom_sheet() }
+}
 fn page() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Offset(CAPY_METRICS.motion.enter_offset)) }
 fn page_fade() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Opacity) }
-fn exit_fade() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.fast), T::Opacity) }
 fn swipe_back() -> super::Have { super::Have { pivot: Pivot::Edge, ..have(spring(CAPY_METRICS.motion.navigation), T::FullSlide) } }
 fn control_state() -> super::Have { let t = CAPY_METRICS.motion.control_state(); have(tween(t.curve, t.duration), T::Color) }
 fn toggle() -> super::Have { let t = CAPY_METRICS.motion.toggle(); have(tween(t.curve, t.duration), T::Position) }
@@ -61,9 +76,11 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "dialog.floating.dimming", gtk: "adw-floating-sheet.c dimming opacity = clamp(progress)", trigger: "dialog open and close",
             want: with(want(adw(0.62, 1.0, 500.0), T::Opacity), Pivot::None, false, Reduced::Fade), ctk: C::Ctk("ctk DialogSurface scrim, motion.faded()", || have(spring(CAPY_METRICS.motion.floating_sheet_open), T::Opacity)) },
         Row { id: "dialog.bottom.open", gtk: "adw-bottom-sheet.c:33-34,216 (AdwDialog bottom sheet at <= 450 wide or <= 360 tall; preview_dialog.rs:38 Refine and Frequency Separation)",
-            trigger: "present an alert or canvas panel on a narrow window", want: BOTTOM_SHEET, ctk: C::Ctk("ctk MotionTokens::sheet via DialogMotion.sheet", sheet) },
+            trigger: "present a canvas panel (Refine, Frequency Separation)", want: BOTTOM_SHEET, ctk: C::Ctk("ctk MotionTokens::bottom_sheet via Presented::BottomSheet", bottom_sheet) },
+        Row { id: "dialog.bottom.alert", gtk: "adw-dialog.c:24-25,464 (AdwAlertDialog presents as a bottom sheet at <= 450 wide or <= 360 tall)", trigger: "present an alert on a narrow window",
+            want: BOTTOM_SHEET, ctk: C::Missing("ctk alerts stay floating at every size (layer-ui dialog_presentation_in: Alert -> Floating)") },
         Row { id: "dialog.bottom.drag", gtk: "adw-bottom-sheet.c:1250-1254,1350-1380 (swipe tracker, touch only without a drag handle, stops 0 and 1, overshoot past open)",
-            trigger: "finger drag down on a bottom sheet", want: BOTTOM_SHEET, ctk: C::Missing("no drag to dismiss on ctk sheets") },
+            trigger: "finger drag down on a bottom sheet", want: BOTTOM_SHEET, ctk: C::Ctk("ctk SwipeTrack on MotionTokens.bottom_sheet, overshooting (kit FormHost, app dialog_swipe_claim)", sheet_drag) },
         Row { id: "dialog.bottom.corners", gtk: "_bottom-sheet.scss:10,30 (border-radius 100ms ease-out, box-shadow 250ms ease)", trigger: "bottom sheet reaches the top edge",
             want: want(timed(100.0, CSS_EASE_OUT), T::Size), ctk: C::Missing("ctk sheets keep their corners") },
         Row { id: "nav.push", gtk: "adw-navigation-view.c:22,2152 (pages slide over the previous page, which dims)", trigger: "open a subpage in Preferences, Export, Shortcuts or the workspace manager",
@@ -72,8 +89,8 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "nav.swipe", gtk: "adw-navigation-view.c:2152, adw-swipe-tracker.c:21,29,460 (touch swipe back, 300 px/s fling)", trigger: "finger swipe right on a dialog subpage",
             want: NAVIGATION, ctk: C::Ctk("ctk PageStack + SwipeTrack on MotionTokens.navigation", swipe_back) },
         Row { id: "page.phone.open", gtk: "page_dialog.rs:59,195 (Stack SlideDown 200 ms; gtkstack.c ease-out cubic)", trigger: "open a dialog in the phone layout",
-            want: STACK_SLIDE, ctk: C::Ctk("ctk MotionTokens::sheet([0, 1]) via DialogMotion.sheet", sheet) },
-        Row { id: "page.phone.close", gtk: "page_dialog.rs:214 (Stack SlideUp 200 ms)", trigger: "close a phone page", want: STACK_SLIDE, ctk: C::Ctk("ctk SurfaceMotion exit, MotionTokens.fast fade", exit_fade) },
+            want: STACK_SLIDE, ctk: C::Ctk("ctk MotionTokens::page_slide via Presented::Page", page_slide) },
+        Row { id: "page.phone.close", gtk: "page_dialog.rs:214 (Stack SlideUp 200 ms)", trigger: "close a phone page", want: STACK_SLIDE, ctk: C::Ctk("ctk MotionTokens::page_slide exit", page_slide) },
         Row { id: "page.crossfade", gtk: "color_editor.rs:833, new_drawing.rs:614 (Stack Crossfade, 200 ms default, gtkstack.c:2925)", trigger: "switch the colour editor or New Drawing action rows",
             want: STACK_FADE, ctk: C::Ctk("ctk MotionTokens::page(Equal)", page_fade) },
         Row { id: "page.slide_sheet", gtk: "slide_sheet.rs:25-29 (250 ms ease-out cubic slide from the bottom)", trigger: "open the colour editor swatch sheet or a New Drawing drawer",
