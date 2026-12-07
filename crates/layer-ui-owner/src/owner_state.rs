@@ -81,6 +81,7 @@ pub enum OwnerMsg {
     SystemStatusSampled(crate::system_status::StatusSample),
     WindowControlOrder(ctk::WindowControlOrder),
     SystemSettings(Arc<ctk_runtime::services::SystemSettings>),
+    LanguagePrepared(layer_ui::LanguageRequest, Arc<layer_ui::Localizer>),
     Contact {
         batch: content_input::ContentBatch,
         info: Arc<PenDeviceInfo>,

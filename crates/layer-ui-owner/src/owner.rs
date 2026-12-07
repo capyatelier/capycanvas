@@ -1,3 +1,4 @@
+mod language;
 mod recovery;
 mod requests;
 #[cfg(test)]
@@ -661,6 +662,7 @@ struct OwnerRuntime {
     screen: Option<layer_ui::ScreenInfo>,
     wake: Arc<dyn WakeHost>,
     localization: Arc<Localizer>,
+    language: language::LanguageWork,
     comp_tx: CompSender,
     ui_tx: CapyUiSender,
     shared: Arc<SharedState>,
@@ -1447,6 +1449,19 @@ impl OwnerRuntime {
             || self.snapshot.workspace_switcher_options.as_deref() != Some(&view.switcher_options)
     }
 
+    fn request_language(&mut self) {
+        self.language.request(self.session.state().settings.language, &self.system.languages);
+    }
+
+    fn publish_language(&mut self) {
+        let Some(localization) = self.language.publish(self.session.localization_input_busy()) else { return };
+        self.localization = localization.clone();
+        self.session.set_localization(localization.clone());
+        if let Some(workspaces) = self.workspaces.as_mut() { workspaces.set_localization(localization); }
+        let change = UiChange { revision: self.session.state().revision, regions: layer_ui::regions::ALL, presentation_wake: true, ..Default::default() };
+        self.apply_workspace_change(change);
+    }
+
     fn sync_window_title(&mut self) {
         let state = self.session.state();
         let title = format_window_title(
@@ -1543,6 +1558,7 @@ impl OwnerRuntime {
     fn publish_snapshot(&mut self, mut change: UiChange, source: SnapshotSource) {
         let force_notify_ui = matches!(source, SnapshotSource::Action);
         if force_notify_ui { self.update_cursor(); }
+        if change.regions & layer_ui::regions::SETTINGS != 0 { self.request_language(); }
         self.dispatch_host_requests(&mut change);
         if self.awaiting_document_frame.is_some() {
             self.pending_regions |= change.regions;
@@ -3064,6 +3080,7 @@ impl OwnerRuntime {
             shell: init.shell,
             screen: init.screen,
             wake,
+            language: language::LanguageWork::new(localization.clone(), init.loop_host.job_lane("capy-localization")?, owner_tx.clone()),
             localization,
             comp_tx,
             ui_tx,
@@ -3484,7 +3501,9 @@ impl OwnerLoopState {
                 for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
                 let _ = self.rt.ui_tx.send(UiMsg::App(gesture_policy(&settings), Delivery::BeforeRender));
                 self.rt.system = settings;
+                self.rt.request_language();
             }
+            OwnerMsg::LanguagePrepared(request, localization) => if self.rt.language.prepared(request, localization) { self.rt.publish_language(); },
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
             OwnerMsg::LayerThumbnailReady { request, pixels } => self.rt.thumbnails.finish(
                 &self.rt.comp_tx, request, pixels, self.rt.session.engine().has_active_stroke(),
@@ -3914,6 +3933,7 @@ impl ModelApp for OwnerLoopState {
 
     fn after_messages(&mut self) {
         self.rt.flush_batch_snapshot();
+        self.rt.publish_language();
         let _ = self.rt.session.renderer_mut().ready();
         if (self.rt.session.renderer_mut().display_headroom - self.rt.snapshot.display_headroom).abs() > 1e-4 {
             let change = UiChange { revision: self.rt.session.state().revision, ..Default::default() };
@@ -5798,6 +5818,46 @@ mod tests {
             let owner = super::fixture::OwnerFixture::launch([1200, 800], Some(roots), system);
             assert_eq!(owner.language(), expected, "{languages:?}");
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn choosing_a_language_republishes_every_label_in_that_language_without_relaunching() {
+        use layer_ui::{LanguagePreference, PreferenceAction, PreferenceId, PreferenceValue, localization::SHIPPED_LANGUAGES};
+        let labels = |commands: &[layer_ui::CommandState]| commands.iter().map(|command| (command.id, command.label.clone())).collect::<Vec<_>>();
+        let expected = |language: UiLanguage| {
+            let session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(language)).unwrap();
+            labels(&session.state().commands)
+        };
+        let mut owner = super::fixture::OwnerFixture::launch([1200, 800], None, Default::default());
+        assert_eq!(owner.language(), UiLanguage::English);
+        for (preference, language) in [
+            (LanguagePreference::Explicit(UiLanguage::Japanese), UiLanguage::Japanese),
+            (LanguagePreference::Explicit(UiLanguage::Thai), UiLanguage::Thai),
+            (LanguagePreference::System, UiLanguage::Korean),
+        ] {
+            let action = match preference {
+                LanguagePreference::Explicit(language) => {
+                    let index = SHIPPED_LANGUAGES.iter().position(|shipped| *shipped == language).unwrap() as u32 + 1;
+                    PreferenceAction::Edit { id: PreferenceId::Language, value: PreferenceValue::Choice(index) }
+                }
+                LanguagePreference::System => {
+                    owner.publish_system_settings(ctk_runtime::services::SystemSettings { languages: vec!["ko-KR".into()], ..Default::default() });
+                    PreferenceAction::Reset { id: PreferenceId::Language }
+                }
+            };
+            owner.dispatch(UiAction::Preferences { action });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let published = loop {
+                owner.turn();
+                let snapshot = owner.ui.try_iter().filter_map(|message| match message { UiMsg::Snapshot(snapshot) => Some(snapshot), _ => None })
+                    .filter(|snapshot| snapshot.settings.localization.language() == language).last();
+                if let Some(snapshot) = snapshot { break snapshot; }
+                assert!(std::time::Instant::now() < deadline, "{language:?} was never published");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert_eq!(owner.language(), language);
+            assert_eq!(labels(&published.commands), expected(language), "{language:?}");
         }
     }
 
