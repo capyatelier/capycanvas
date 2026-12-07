@@ -788,7 +788,7 @@ impl ShellBridge {
 
     fn handle_cmd(&mut self, cmd: ShellCmd) {
         match cmd {
-            ShellCmd::Minimize | ShellCmd::ShowWindowMenu(_) | ShellCmd::SetTitle(_) => {}
+            ShellCmd::Minimize | ShellCmd::ShowWindowMenu(_) | ShellCmd::SetTitle(_) | ShellCmd::SetUnsavedWork(_) => {}
             ShellCmd::StartMove(grant) => {
                 let _ = self.consume_grant(grant);
             }

@@ -1,7 +1,7 @@
 use super::{OwnerRuntime, OwnerSender, WindowCloseState};
 use crate::capy_app::CapyUiEvent;
 use crate::owner_state::OwnerMsg;
-use ctk_runtime::state::{Delivery, UiMsg};
+use ctk_runtime::state::{Delivery, ShellCmd, UiMsg};
 use layer_host::recovery::{Capture, Notice, RecoverySession, Restored, SessionLayout};
 use layer_host::session_stores::SessionStores;
 use layer_ui::session_recovery::{RecoveryStep, RestoreCause, RestoreChoice, RestoreTicket, SessionDrawing};
@@ -348,6 +348,21 @@ impl OwnerRuntime {
         } else {
             recovery.next_checkpoint = web_time::Instant::now();
         }
+    }
+
+    pub(super) fn sync_unsaved_work(&mut self) {
+        let unsaved = self.unsaved_work();
+        if unsaved != self.last_unsaved_work {
+            self.last_unsaved_work = unsaved;
+            self.shell.send(ShellCmd::SetUnsavedWork(unsaved));
+        }
+    }
+
+    fn unsaved_work(&self) -> bool {
+        let stores = self.recovery.as_ref().and_then(|recovery| recovery.stores.as_ref());
+        self.drawing_tabs.order().iter().any(|&id| self.drawing_tabs.session_for(&self.session, id).is_some_and(|session| {
+            session.state().document_file.modified && stores.is_none_or(|stores| !stores.is_current(id, &session.session_stamp()))
+        }))
     }
 
     pub(super) fn begin_clean_exit(&mut self) -> bool {

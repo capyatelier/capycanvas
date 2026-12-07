@@ -149,10 +149,9 @@ variables themselves. Under Flatpak the same GLib calls resolve to
 `~/.var/app/<app id>/`. Uninstalling a Windows Store, Android or Apple app
 deletes its folders; the Windows installer and Linux packages leave them.
 
-The web client asks the browser to keep its storage when it first stores a
-changed drawing that has never been saved to a file, and keeps the leave warning
-while such a drawing is open and the browser has not agreed; see
-[Web](../development/web.md).
+The web client asks the browser to keep its storage once when its recovery store
+opens, and keeps the leave warning while a changed drawing's latest state is not
+yet in its recovery copy; see [Web](../development/web.md).
 
 ## Development builds
 

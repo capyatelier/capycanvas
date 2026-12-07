@@ -709,6 +709,7 @@ struct OwnerRuntime {
     last_measure_style: Option<(OutputScale, bool)>,
     last_panel_batch: Option<layer_ui::PanelMeasurementBatch>,
     last_window_title: String,
+    last_unsaved_work: bool,
     launch_probe_emitted: bool,
     awaiting_document_frame: Option<u64>,
     non_canvas_focus: Arc<AtomicBool>,
@@ -3110,6 +3111,7 @@ impl OwnerRuntime {
             last_measure_style: None,
             last_panel_batch: None,
             last_window_title: String::new(),
+            last_unsaved_work: false,
             launch_probe_emitted: false,
             awaiting_document_frame: None,
             non_canvas_focus: init.non_canvas_focus,
@@ -4018,6 +4020,7 @@ impl ModelApp for OwnerLoopState {
         }
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
         if let Some(deadline) = self.rt.forward_navigator(now_wait) { next.at(deadline); }
+        self.rt.sync_unsaved_work();
         if let Some(due) = self.rt.recovery.as_ref().and_then(|recovery| recovery.checkpoint_due()) {
             let remaining = due.saturating_duration_since(web_time::Instant::now());
             if remaining.is_zero() { self.rt.checkpoint_recovery(); } else { next.at(now_wait.saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64)); }

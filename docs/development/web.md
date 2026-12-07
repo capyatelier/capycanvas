@@ -41,8 +41,11 @@ workspaces use its `workspace-store.js` on `workspace-worker.js`. The page hands
 keeps the recovery copies in OPFS `capy-session-store` (`windows/<key>`,
 `drawings/<key>`), as the shipped web app did, and imports its released
 `capy-session-restart` copies once.
-`node apps/layer-web-gpu/smoke/recovery-smoke.mjs` seeds a released 1.0.15
-recovery copy and checks that the app restores it, also after a relaunch;
+`node apps/layer-web-gpu/smoke/leave-smoke.mjs` checks that storage is requested
+once and that leaving warns only while a stroke is not yet in the recovery copy;
+`node apps/layer-web-gpu/smoke/recovery-smoke.mjs` seeds two closed windows of
+released 1.0.15 recovery copies and checks that one tab adopts and restores both, a
+second tab adopts none, and both restore again after a relaunch;
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
 Chromium and checks that a worker encoded its tiles;
 `node apps/layer-web-gpu/smoke/menu-smoke.mjs` opens the File menu by press and
@@ -68,6 +71,9 @@ Live tiles and recovery share the Rust session store. One storage worker owns
 OPFS sync access handles; shared Rust publishes pack locations through checksummed
 head slots. Web Locks protect drawings and window membership, so two open tabs
 never claim the same window. A tab adopts every saved window no open tab holds.
+The store asks the browser once to keep the site's storage and logs the answer;
+while a changed drawing's latest state is not yet in its recovery copy, the owner's
+unsaved-work fact keeps a `beforeunload` leave warning installed.
 Released IndexedDB copies remain unchanged after import;
 [session recovery](../internals/session-recovery.md) describes the contract.
 Browsers may clear site storage under storage pressure, and Safari after seven

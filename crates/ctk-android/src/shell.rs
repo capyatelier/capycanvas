@@ -351,7 +351,8 @@ impl ShellState {
                 | ShellCmd::StartMove(_)
                 | ShellCmd::ShowWindowMenu(_)
                 | ShellCmd::SetLogicalSize(_)
-                | ShellCmd::SetTitle(_) => {}
+                | ShellCmd::SetTitle(_)
+                | ShellCmd::SetUnsavedWork(_) => {}
                 ShellCmd::SetImeState(state) => {
                     self.ime.set_state(state);
                     self.host.set_text_input(&EditorState::of(&self.ime));

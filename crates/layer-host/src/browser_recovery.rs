@@ -6,7 +6,7 @@ use layer_core::{PortableId, ProjectLimits, package::session_store::{CompactionA
 use layer_ui::session_recovery::{MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing, SessionManifest, SessionRecovery, import::merge_window};
 use layer_web_store as transport;
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 const WINDOW_BYTES: u64 = 1024 * 1024;
 
@@ -47,6 +47,7 @@ pub struct BrowserRecovery {
 
 pub async fn open() -> Opened {
     if !transport::configured() { return Err(OpenFailure { error: "Drawing storage unavailable".into(), opening: Opening::default() }) }
+    spawn_local(keep_storage());
     let stores = coordinator();
     let mut opening = Opening::default();
     let mut warnings = legacy_import::import_all(&stores).await.unwrap_or_else(|error| vec![error]);
@@ -57,6 +58,16 @@ pub async fn open() -> Opened {
     warnings.retain(|warning| !warning.is_empty());
     let session = BrowserRecovery { window, stores, recovery, unclean, held: Vec::new(), warnings };
     Ok((Box::new(session) as Box<dyn RecoverySession>, opening))
+}
+
+async fn keep_storage() {
+    let Some(storage) = web_sys::window().map(|window| window.navigator().storage()) else { return };
+    let kept = async {
+        if JsFuture::from(storage.persisted().ok()?).await.ok()?.as_bool()? { return Some(true) }
+        JsFuture::from(storage.persist().ok()?).await.ok()?.as_bool()
+    }.await;
+    let outcome = match kept { Some(true) => "kept", Some(false) => "not kept", None => "unavailable" };
+    web_sys::console::info_1(&format!("Capy Canvas recovery storage: {outcome}").into());
 }
 
 async fn claim(opening: &mut Opening) -> Result<(Window, SessionManifest, BTreeSet<String>), String> {

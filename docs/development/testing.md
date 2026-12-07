@@ -99,7 +99,7 @@ host guide describes.
 
 | Area | Checks |
 | --- | --- |
-| Session persistence | Core `package::session`, `package::session_transfer`, `package::session_store` and `persistence_tests`; UI `session_recovery` and `recovery`; affected native restore/close fixtures; `node apps/layer-web-gpu/restart-store.test.mjs` and `node apps/layer-web-gpu/smoke/recovery-smoke.mjs`. Keep the [regression checks](../internals/session-recovery.md#regression-checks). |
+| Session persistence | Core `package::session`, `package::session_transfer`, `package::session_store` and `persistence_tests`; UI `session_recovery` and `recovery`; affected native restore/close fixtures; `node apps/layer-web-gpu/restart-store.test.mjs`, `node apps/layer-web-gpu/smoke/recovery-smoke.mjs` and `leave-smoke.mjs`. Keep the [regression checks](../internals/session-recovery.md#regression-checks). |
 | Memory diagnostics | UI `stats::tests`, `readout::tests` and `localization_catalog_tests`; renderer `memory_sample::tests` and `display_memory::tests`; GTK `native_diagnostics_and_gpu_failure_recovery`. |
 | Workspace layout history | `layer-workspace` `history_tests` (SQLite and browser stores) and UI `workspace::tests`. |
 | Workspace version copies | Native `sqlite::snapshots::tests`, shared `snapshots::tests`, and Web `--workspace-store` cover version changes, failed copies, legacy preservation, retention and transaction aborts. |

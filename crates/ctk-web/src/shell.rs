@@ -140,6 +140,7 @@ struct WebShell {
     safe_area: Option<web_sys::HtmlElement>,
     _listeners: Vec<Listener>,
     _resize: Option<ResizeWatch>,
+    leave_guard: Option<Listener>,
 }
 
 impl RuntimePlatform<WebEmbedded> for WebPlatform {
@@ -202,6 +203,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             text,
             ime: ImeComposer::default(),
             _resize: observe_resize(&root),
+            leave_guard: None,
         }));
         with_shell(|shell| shell.resize(root.client_width().max(1) as u32, root.client_height().max(1) as u32, scale));
         let gate = frame_gate.clone();
@@ -330,6 +332,16 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         on(target, name, |shell, event| shell.page_lifecycle(&event.type_()));
     }
     listeners
+}
+
+fn leave_guard() -> Option<Listener> {
+    let target: web_sys::EventTarget = web_sys::window()?.into();
+    let closure = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
+        event.prevent_default();
+        let _ = js_sys::Reflect::set(&event, &"returnValue".into(), &"".into());
+    });
+    target.add_event_listener_with_callback("beforeunload", closure.as_ref().unchecked_ref()).ok()?;
+    Some(Listener { target, name: "beforeunload", closure })
 }
 
 fn observe_resize(root: &web_sys::HtmlElement) -> Option<ResizeWatch> {
@@ -753,6 +765,7 @@ impl WebShell {
                 ShellCmd::SetFullscreen(fullscreen) => self.set_fullscreen(fullscreen),
                 ShellCmd::RequestClose => self.input.link.request_close(),
                 ShellCmd::CloseWindow => return true,
+                ShellCmd::SetUnsavedWork(unsaved) => self.leave_guard = if unsaved { self.leave_guard.take().or_else(leave_guard) } else { None },
                 _ => {}
             }
         }

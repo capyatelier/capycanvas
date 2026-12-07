@@ -311,9 +311,10 @@ failure at its deadline; autosave schedules the remaining edits independently.
 Orderly exit waits asynchronously for accepted edits to become durable before
 marking a clean exit. Storage failure keeps the window open. Backgrounding requests
 a flush but abrupt termination always depends on the last completed publication.
-Browser unload cannot guarantee an asynchronous flush; pending work keeps the
-browser's leave warning enabled. On the web, so does a changed drawing never saved to a
-file while the browser has not agreed to keep the site's storage.
+Browser unload cannot guarantee an asynchronous flush: while a changed drawing's
+latest state is not yet in its recovery copy, the owner reports unsaved work and the
+web shell keeps the browser's leave warning. The web store asks the browser to keep
+the site's storage once when it opens.
 
 [`SessionRecovery`](../../crates/layer-ui/src/session_recovery.rs) derives every
 manifest during restore; hosts publish its snapshots and do the reading,

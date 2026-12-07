@@ -150,10 +150,10 @@ clients in scope. Registration uses `updateViaCache: "none"`. The worker never
 caches unknown URLs, non-GET requests or user data, and never clears the
 separate storage that holds recovery checkpoints and preferences. Offline
 availability is not drawing recovery. The app asks the browser to keep its
-storage when it first checkpoints a drawing that was never saved to a file, and
-keeps the exit warning while the browser has not agreed; see
-[restart snapshots](web.md#build-and-run). Storage the browser has not agreed to
-keep can still be cleared, so saved project files remain the durable copy.
+storage once when its recovery store opens, and keeps the exit warning while a
+changed drawing is not yet in its recovery copy; see [Web](web.md#browser-storage).
+Storage the browser has not agreed to keep can still be cleared, so saved project
+files remain the durable copy.
 
 `./apps/layer-web-gpu/run.sh` registers no worker. Use different origins, such as
 ports 4174 and 4173, for development and package previews, so an installed

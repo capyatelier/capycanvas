@@ -2452,6 +2452,7 @@ impl ShellState {
                 self.xdg_toplevel.set_title(title);
                 let _ = conn.flush();
             }
+            ShellCmd::SetUnsavedWork(_) => {}
             ShellCmd::SetCursor(decision) => {
                 self.desired_cursor = decision;
                 self.apply_pointer_cursor(conn);

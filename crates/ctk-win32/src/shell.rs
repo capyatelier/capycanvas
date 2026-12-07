@@ -1356,6 +1356,7 @@ impl ShellState {
                     let wide = to_wide_null(&title);
                     let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) };
                 }
+                ShellCmd::SetUnsavedWork(_) => {}
                 ShellCmd::SetCursor(decision) => {
                     let mut state = cell.borrow_mut();
                     state.desired_cursor = decision;

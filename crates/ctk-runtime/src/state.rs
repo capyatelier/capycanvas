@@ -1459,6 +1459,7 @@ pub enum ShellCmd {
     SetImeState(ImeCursorState),
     RequestClose,
     CloseWindow,
+    SetUnsavedWork(bool),
 }
 
 #[cfg(test)]
