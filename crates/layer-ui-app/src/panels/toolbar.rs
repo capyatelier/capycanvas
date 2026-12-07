@@ -252,7 +252,7 @@ pub(crate) fn brush_contact(control: ToolbarControl, phase: ContactPhase) -> App
 fn bind_toolbar_tile(ctx: &mut PanelContentContext<'_>, panel: Panel, rect: Rect, tile_id: u32, view: &TileView) {
     let node = ctx.scoped_node(toolbar_tile_node_id(panel, tile_id));
     let part = PanelPart::ToolbarTile { tile_id, control: view.choice.control };
-    bind_button_target(ctx, rect, part, node, &view.choice.label, PanelButtonOptions {
+    bind_button_target(ctx, rect, part, node, &view.tooltip, PanelButtonOptions {
         enabled: view.enabled || view.has_variants, selected: Some(view.choice.selected),
         has_popup: view.menu, context_menu: true, ..Default::default()
     });
@@ -388,7 +388,7 @@ mod tests {
                 });
                 let node_id = toolbar_tile_node_id(Panel::Toolbar, id);
                 let node = &tree.nodes.iter().find(|(id, _)| *id == node_id).expect("mounted accessible tool").1;
-                assert_eq!(node.label(), Some(tile.choice.label.as_str()));
+                assert_eq!(node.label(), Some(tile.tooltip.as_str()));
                 assert_eq!(node.state_description() == Some("Selected"), tile.choice.selected);
                 assert!(node.supports_action(accesskit::Action::Click));
                 if command == Some(CommandId::Pen) && tile.choice.selected {

@@ -5194,7 +5194,7 @@ impl A11yTree {
         self.0
             .nodes
             .iter()
-            .find(|(_, n)| n.author_id().is_some_and(|a| a.starts_with(prefix)) && n.label() == Some(label))
+            .find(|(_, n)| n.author_id().is_some_and(|a| a.starts_with(prefix)) && n.label().is_some_and(|text| text == label || text.starts_with(&format!("{label} "))))
             .map(|(id, n)| (*id, n))
             .unwrap_or_else(|| panic!("missing {prefix}* labeled '{label}'"))
     }
@@ -5780,7 +5780,7 @@ fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
         "Pen", "Pencil", "Paint Brush", "Blend", "Liquify",
         "Clone Stamp", "Lasso selection", "Auto select", "Fill", "Transform",
     ] {
-        assert!(toolbar_labels.contains(&tool), "missing toolbar tile '{tool}' in {toolbar_labels:?}");
+        assert!(toolbar_labels.iter().any(|label| label.split(" · ").any(|part| part == tool || part.starts_with(&format!("{tool} ")))), "missing toolbar tile '{tool}' in {toolbar_labels:?}");
     }
 
     assert!(tree.by_id("canvas-status").is_none());

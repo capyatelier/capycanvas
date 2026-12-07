@@ -12,7 +12,7 @@ use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, ContextTarget};
 const MENU_PINS: [usize; 2] = [8, 6];
 const DIALOG_PINS: [usize; 2] = [0, 13];
 const PREFERENCE_PINS: [usize; 2] = [0, 0];
-const PANEL_PINS: [usize; 2] = [22, 0];
+const PANEL_PINS: [usize; 2] = [0, 0];
 
 const POLICY_GAP: f32 = 8.0;
 const POLICY_ROW_EDGE: f32 = 0.25;

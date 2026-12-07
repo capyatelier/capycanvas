@@ -188,7 +188,7 @@ fn paint_tile<O: Copy + Eq + std::hash::Hash>(
     let enabled = view.enabled || view.has_variants;
     let owner = controls.owner;
     let state = controls.button(part, enabled).bind(out, owner, hit, ButtonParent::Children(children), || {
-        let mut node = toggle_button(format!("phone-tool-{}", view.id.map_or_else(|| "settings".to_owned(), |id| id.to_string())), view.choice.label.as_str(), rect, view.choice.selected, enabled);
+        let mut node = toggle_button(format!("phone-tool-{}", view.id.map_or_else(|| "settings".to_owned(), |id| id.to_string())), view.tooltip.as_str(), rect, view.choice.selected, enabled);
         if view.menu { node.set_has_popup(accesskit::HasPopup::Menu); }
         node
     }).with(Interaction::SELECTED, view.choice.selected).with(Interaction::DISABLED, !view.enabled);
