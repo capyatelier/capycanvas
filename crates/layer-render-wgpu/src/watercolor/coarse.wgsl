@@ -126,6 +126,10 @@ fn carry_padded(slot: u32) -> vec2<i32> {
 }
 fn coarse_origin(slot: u32) -> vec2<i32> { return vec2<i32>(i32(slot % COARSE_SLOTS), i32(slot / COARSE_SLOTS)) * COARSE_TILE; }
 fn capacity_of(link_word: u32) -> f32 { return 0.7 + 0.6 * f32(link_word & 255u) / 255.0; }
+fn contact_capacity_floor(link_word: u32) -> f32 {
+    let height = 1.0 - f32(link_word & 255u) / 255.0;
+    return min(capacity_of(link_word), 0.7 + 0.6 * (1.0 - height)) - 1e-5;
+}
 fn phi_of(water: f32, cap: f32) -> f32 { return smoothstep(0.6, 1.0, water / cap); }
 fn sum4(v: vec4<f32>) -> f32 { return (v.x + v.z) + (v.y + v.w); }
 fn channel_span(d: vec3<f32>) -> f32 {
@@ -670,10 +674,14 @@ fn coarse_zero_stats(@builtin(local_invocation_index) lane: u32) {
     for (var i = lane; i < arrayLength(&stats_rw); i += 64u) {
         atomicStore(&stats_rw[i], 0u);
     }
-    let stride = arrayLength(&tile_flags) >> 2u;
+    let stride = arrayLength(&tile_flags) >> 3u;
     let out_base = (2u + (1u - cparams.fine_parity)) * stride;
     for (var i = lane; i < stride; i += 64u) {
         atomicStore(&tile_flags[out_base + i], 0u);
+        atomicStore(&tile_flags[4u * stride + i], 0u);
+        atomicStore(&tile_flags[5u * stride + i], 0u);
+        atomicStore(&tile_flags[6u * stride + i], 0u);
+        atomicStore(&tile_flags[7u * stride + i], 0u);
     }
 }
 
@@ -1408,7 +1416,9 @@ fn carry_activity_pack(old_s: vec4<f32>, new_s: vec4<f32>, old_dep: vec4<f32>, d
 }
 
 @compute @workgroup_size(8, 8)
-fn carry_apply_full(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
+fn carry_apply_full(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    if lane == 0u { atomicStore(&wg_state, 0u); }
+    workgroupBarrier();
     let moving_tick = stats_ro[FLAG_MOVING] != 0u;
     let index = dispatched(gid.z);
     let local = vec2<i32>(id.xy);
@@ -1416,7 +1426,8 @@ fn carry_apply_full(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workg
     let old_s = textureLoad(state_in, at, 0);
     let old_pops = textureLoad(pops_in, at, 0);
     let old_dep = textureLoad(dep_in, at, 0);
-    let cap = capacity_of(textureLoad(link_in, at, 0).x);
+    let link_word = textureLoad(link_in, at, 0).x;
+    let cap = capacity_of(link_word);
     var new_s = old_s;
     var pops = old_pops;
     var dep = old_dep;
@@ -1435,6 +1446,9 @@ fn carry_apply_full(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workg
             dep.w = max(dep.w, min(new_s.x / cap, 2.0));
         }
     }
+    let water_bits = select(0u, 1u, new_s.x > contact_capacity_floor(link_word))
+        | select(0u, 2u, bitcast<u32>(new_s.x) != 0u || any(bitcast<vec4<u32>>(pops) != vec4<u32>(0u)));
+    if water_bits != 0u { atomicOr(&wg_state, water_bits); }
     textureStore(state_out, at, new_s);
     textureStore(pops_out, at, pops);
     textureStore(dep_out, at, dep);
@@ -1453,6 +1467,18 @@ fn carry_apply_full(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workg
     let prior_work = any((bitcast<vec4<u32>>(old_s) | bitcast<vec4<u32>>(old_pops)) != vec4<u32>(0u)) || !plain_deposit(old_dep) || any(old_dep != dep);
     let packed = carry_activity_pack(old_s, new_s, old_dep, dep, cap, new_work, prior_work);
     textureStore(act_r32_out, fine_origin(index) + local, vec4<u32>(packed, 0u, 0u, 0u));
+    workgroupBarrier();
+    if lane == 0u {
+        let wf = atomicLoad(&wg_state);
+        if wf != 0u {
+            let stride = arrayLength(&tile_flags) >> 3u;
+            let blk = (gid.y << 3u) | gid.x;
+            let word = blk >> 5u;
+            let bit = 1u << (blk & 31u);
+            if (wf & 1u) != 0u { atomicOr(&tile_flags[(4u + word) * stride + index], bit); }
+            if (wf & 2u) != 0u { atomicOr(&tile_flags[(6u + word) * stride + index], bit); }
+        }
+    }
 }
 
 fn mark_flag_plane(plane_base: u32, index: u32, mask: u32) {
@@ -1478,7 +1504,7 @@ var<workgroup> wg_topo: atomic<u32>;
 @compute @workgroup_size(64)
 fn carry_reduce_act(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let index = dispatched(gid.z);
-    let stride = arrayLength(&tile_flags) >> 2u;
+    let stride = arrayLength(&tile_flags) >> 3u;
     let in_base = (2u + cparams.fine_parity) * stride;
     let out_base = (2u + (1u - cparams.fine_parity)) * stride;
     if lane == 0u {

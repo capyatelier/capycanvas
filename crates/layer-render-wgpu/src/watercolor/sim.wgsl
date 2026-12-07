@@ -179,7 +179,7 @@ struct ContactList {
     dimensions: vec4<u32>,
     pad: array<vec4<u32>, 15>,
 }
-struct ContactGroups { lists: array<ContactList, 5> }
+struct ContactGroups { lists: array<ContactList, 6> }
 @group(0) @binding(60) var<storage, read_write> contact_groups: ContactGroups;
 @group(0) @binding(61) var prep_r_in: texture_2d<f32>;
 @group(0) @binding(62) var prep_sub_in: texture_2d<f32>;
@@ -203,8 +203,8 @@ fn global_cell(index: u32, local: vec2<i32>) -> vec2<i32> { return slots[index].
 fn doc_cells() -> vec2<i32> { return vec2<i32>((params.extent + vec2<u32>(CELL_PX - 1u)) / CELL_PX); }
 fn in_document(pixel: vec2<i32>) -> bool { return all(pixel >= vec2<i32>(0)) && all(pixel < vec2<i32>(params.extent)); }
 fn selected_level(pixel: vec2<i32>) -> u32 { return u32(floor(clamp(brush_selection_at(vec2<f32>(pixel) + 0.5), 0.0, 1.0) * 3.0)); }
-fn flag_stride_ro() -> u32 { return arrayLength(&tile_flags_ro) >> 2u; }
-fn flag_stride_rw() -> u32 { return arrayLength(&tile_flags) >> 2u; }
+fn flag_stride_ro() -> u32 { return arrayLength(&tile_flags_ro) >> 3u; }
+fn flag_stride_rw() -> u32 { return arrayLength(&tile_flags) >> 3u; }
 
 fn neighbour(index: u32, step: vec2<i32>) -> u32 {
     if step.x == 0 || step.y == 0 { return slots[index].axis[select(select(1u, 3u, step.y < 0), select(0u, 2u, step.x < 0), step.x != 0)]; }
@@ -423,6 +423,7 @@ fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
     var index = 0u;
     var contact_mask = vec2<u32>(0u);
     var body_mask = vec2<u32>(0u);
+    var demand_mask = vec2<u32>(0u);
     var fields_mask = vec2<u32>(0u);
     var ridge_mask = vec2<u32>(0u);
     if lane < count {
@@ -430,7 +431,11 @@ fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
         let bslot = dab_meta.x;
         let dab = dab_at(dab_meta.w);
         if dab.rate.z > 0.0 {
+            let stride = flag_stride_ro();
+            let free_w = vec2<u32>(tile_flags_ro[4u * stride + index], tile_flags_ro[5u * stride + index]);
+            let any_w = vec2<u32>(tile_flags_ro[6u * stride + index], tile_flags_ro[7u * stride + index]);
             let suction = suction_enabled(bslot);
+            let ex_suction = exchange_suction(bslot);
             let do_shear = (flags & 1u) != 0u && brush_records[bslot].dyn_p.y > 0.0;
             let do_ridge = (flags & 2u) != 0u && brush_records[bslot].dyn_p.x > 0.0;
             let sweep = vec2<f32>(dab.motion.w, dab.abs_col.w);
@@ -447,9 +452,17 @@ fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
                     let is_halo = !is_body && select(hit.x, hit.y, suction);
                     if is_body {
                         body_mask[word] |= bit;
+                        demand_mask[word] |= bit;
                         contact_mask[word] |= bit;
                     } else if is_halo {
-                        contact_mask[word] |= bit;
+                        let has_free = (free_w[word] & bit) != 0u;
+                        let has_any = (any_w[word] & bit) != 0u;
+                        if has_any || has_free {
+                            contact_mask[word] |= bit;
+                        }
+                        if ex_suction && has_free {
+                            demand_mask[word] |= bit;
+                        }
                     }
                     let ridge_field = do_ridge && hit.x && tight_ridge_block_hit(bslot, dab, centre, 4.0);
                     if (do_shear && is_body) || ridge_field {
@@ -462,12 +475,13 @@ fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
             }
         }
     }
-    let list_count = select(2u, select(3u, 4u, (flags & 2u) != 0u), flags != 0u);
+    let list_count = select(3u, select(4u, 5u, (flags & 2u) != 0u), flags != 0u);
     for (var list_idx = 0u; list_idx < list_count; list_idx++) {
         var mask = contact_mask;
         if list_idx == 1u { mask = body_mask; }
-        else if list_idx == 2u { mask = fields_mask; }
-        else if list_idx == 3u { mask = ridge_mask; }
+        else if list_idx == 2u { mask = demand_mask; }
+        else if list_idx == 3u { mask = fields_mask; }
+        else if list_idx == 4u { mask = ridge_mask; }
         contact_offsets[lane] = countOneBits(mask.x) + countOneBits(mask.y);
         workgroupBarrier();
         if lane == 0u {
@@ -481,7 +495,7 @@ fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
         }
         workgroupBarrier();
         var offset = contact_offsets[lane];
-        let tag_body = list_idx == 0u || list_idx == 2u;
+        let tag_body = list_idx == 0u || list_idx == 2u || list_idx == 3u;
         for (var half = 0u; half < 2u; half++) {
             var bits = mask[half];
             while bits != 0u {
@@ -1002,6 +1016,7 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
     let packed = pack_uf16_up(change)
         | (pack_uf11_up(w2) << 16u)
         | select(0u, 1u << 27u, local_work)
+        | select(0u, 1u << 28u, w2 > cap)
         | select(0u, 1u << 29u, w2 > WET)
         | select(0u, 1u << 30u, wet_flip)
         | select(0u, 1u << 31u, cov_dirty);
@@ -1013,6 +1028,10 @@ var<workgroup> changed: atomic<u32>;
 var<workgroup> flags: atomic<u32>;
 var<workgroup> wg_state: atomic<u32>;
 var<workgroup> wg_topo: atomic<u32>;
+var<workgroup> wg_free_lo: atomic<u32>;
+var<workgroup> wg_free_hi: atomic<u32>;
+var<workgroup> wg_any_lo: atomic<u32>;
+var<workgroup> wg_any_hi: atomic<u32>;
 
 @compute @workgroup_size(64)
 fn reduce_activity(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
@@ -1026,6 +1045,10 @@ fn reduce_activity(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
         atomicStore(&flags, 0u);
         atomicStore(&wg_state, select(0u, 2u, tile_is_dry_culled_rw(index)));
         atomicStore(&wg_topo, 0u);
+        atomicStore(&wg_free_lo, 0u);
+        atomicStore(&wg_free_hi, 0u);
+        atomicStore(&wg_any_lo, 0u);
+        atomicStore(&wg_any_hi, 0u);
     }
     workgroupBarrier();
     let culled = (atomicLoad(&wg_state) & 2u) != 0u;
@@ -1041,6 +1064,8 @@ fn reduce_activity(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
         var rd = 0u;
         var td = 0u;
         var dry_bits = 0u;
+        var lane_free = false;
+        var lane_any = false;
         for (var dy = 0; dy < step; dy += 1) {
             let y = by + dy;
             for (var dx = 0; dx < step; dx += 1) {
@@ -1052,6 +1077,8 @@ fn reduce_activity(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
                 max_ch = max(max_ch, ch);
                 max_w = max(max_w, w11);
                 let loc = vec2<i32>(x, y);
+                if w11 != 0u { lane_any = true; }
+                if (p & (1u << 28u)) != 0u { lane_free = true; }
                 if w11 != 0u || (p & (1u << 27u)) != 0u { dry_bits |= DRY_WATER; }
                 if (p & (1u << 29u)) != 0u {
                     ef |= edge_flags(loc);
@@ -1065,6 +1092,14 @@ fn reduce_activity(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
                     rd |= 1u | (b << 8u);
                 }
             }
+        }
+        let blk = ((u32(by) >> 3u) << 3u) | (u32(bx) >> 3u);
+        let blk_bit = 1u << (blk & 31u);
+        if lane_free {
+            if blk < 32u { atomicOr(&wg_free_lo, blk_bit); } else { atomicOr(&wg_free_hi, blk_bit); }
+        }
+        if lane_any {
+            if blk < 32u { atomicOr(&wg_any_lo, blk_bit); } else { atomicOr(&wg_any_hi, blk_bit); }
         }
         if max_w != 0u { atomicMax(&wettest, max_w); }
         if max_ch != 0u { atomicMax(&changed, max_ch); }
@@ -1098,6 +1133,10 @@ fn reduce_activity(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
                 next_dry = next_streak << DRY_STREAK_SHIFT;
             }
             atomicStore(&tile_flags[out_base + index], next_dry);
+            atomicStore(&tile_flags[4u * stride + index], atomicLoad(&wg_free_lo));
+            atomicStore(&tile_flags[5u * stride + index], atomicLoad(&wg_free_hi));
+            atomicStore(&tile_flags[6u * stride + index], atomicLoad(&wg_any_lo));
+            atomicStore(&tile_flags[7u * stride + index], atomicLoad(&wg_any_hi));
         }
     }
 }
@@ -1583,7 +1622,7 @@ fn compact_shear_groups(@builtin(local_invocation_index) lane: u32) {
             contact_offsets[i] = total;
             total += c;
         }
-        contact_groups.lists[4].dimensions = vec4<u32>(1u, 1u, total, 0u);
+        contact_groups.lists[5].dimensions = vec4<u32>(1u, 1u, total, 0u);
     }
     workgroupBarrier();
     var offset = contact_offsets[lane];
@@ -1591,7 +1630,7 @@ fn compact_shear_groups(@builtin(local_invocation_index) lane: u32) {
         var bits = mask[half];
         while bits != 0u {
             let block = half * 32u + firstTrailingBit(bits);
-            contact_groups.lists[4].keys[offset] = (index << 6u) | block;
+            contact_groups.lists[5].keys[offset] = (index << 6u) | block;
             offset++;
             bits &= bits - 1u;
         }
@@ -2240,8 +2279,11 @@ fn dab_sync(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
         let cap = capacity(height_of(textureLoad(link, at, 0).x));
         let cov0 = clamp(1.4 * max(dp0.w, min(first_w / cap, 2.0)), 0.0, 1.0);
         let cov1 = clamp(1.4 * max(dp.w, min(st.x / cap, 2.0)), 0.0, 1.0);
-        if cov1 != cov0 || dry_changed {
-            atomicOr(&wg_state, 1u | (border_flags(local) << 8u));
+        let water_bits = select(0u, 1u << 16u, st.x > cap)
+            | select(0u, 1u << 17u, bitcast<u32>(st.x) != 0u || any(bitcast<vec4<u32>>(pops) != vec4<u32>(0u)));
+        let st_bits = select(0u, 1u | (border_flags(local) << 8u), cov1 != cov0 || dry_changed) | water_bits;
+        if st_bits != 0u {
+            atomicOr(&wg_state, st_bits);
         }
         let topo_chg = (word != old_word) || ((first_w > WET) != (st.x > WET));
         let dry_wake = DRY_WATER | select(0u, rim_wet_flags(local) << DRY_RIM_SHIFT, st.x > WET);
@@ -2252,6 +2294,11 @@ fn dab_sync(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
         let stride = flag_stride_rw();
         let st_f = atomicLoad(&wg_state);
         if (st_f & 1u) != 0u { mark_flag_plane(0u, index, (st_f >> 8u) & 255u); }
+        let blk = (block.y << 3u) | block.x;
+        let word = blk >> 5u;
+        let bit = 1u << (blk & 31u);
+        if (st_f & (1u << 16u)) != 0u { atomicOr(&tile_flags[(4u + word) * stride + index], bit); }
+        if (st_f & (1u << 17u)) != 0u { atomicOr(&tile_flags[(6u + word) * stride + index], bit); }
         let td = atomicLoad(&wg_topo);
         if (td & 1u) != 0u { mark_flag_plane(stride, index, (td >> 8u) & 255u); }
         let dw = td >> 16u;
@@ -2387,6 +2434,17 @@ fn dab_ridge(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
     let pops = normalize_pops(st.x, textureLoad(pops_in, at, 0) * (st.x / me.x));
     if min(1.4 * max(prior.w, me.x / cap), 1.0) != min(1.4 * dp.w, 1.0) {
         mark_flag_plane(0u, index, border_flags(local));
+    }
+    let stride = flag_stride_rw();
+    let blk = (block.y << 3u) | block.x;
+    let bword = blk >> 5u;
+    let bbit = 1u << (blk & 31u);
+    if st.x > cap && (atomicLoad(&tile_flags[(4u + bword) * stride + index]) & bbit) == 0u {
+        atomicOr(&tile_flags[(4u + bword) * stride + index], bbit);
+    }
+    if (bitcast<u32>(st.x) != 0u || any(bitcast<vec4<u32>>(pops) != vec4<u32>(0u)))
+        && (atomicLoad(&tile_flags[(6u + bword) * stride + index]) & bbit) == 0u {
+        atomicOr(&tile_flags[(6u + bword) * stride + index], bbit);
     }
     textureStore(flux_b_out, at, bitcast<vec4<u32>>(st));
     textureStore(pops_out, at, pops);
@@ -2894,7 +2952,10 @@ fn bead_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
                 dw_acc = -k;
                 let cov0 = clamp(1.4 * max(dp0.w, min(st0.x / cap, 2.0)), 0.0, 1.0);
                 let cov1 = clamp(1.4 * max(dp1.w, min(w1 / cap, 2.0)), 0.0, 1.0);
-                if cov1 != cov0 { atomicOr(&wg_state, 1u | (border_flags(local) << 8u)); }
+                let st_bits = select(0u, 1u | (border_flags(local) << 8u), cov1 != cov0)
+                    | select(0u, 1u << 16u, w1 > cap)
+                    | (1u << 17u);
+                atomicOr(&wg_state, st_bits);
                 let dry_wake = DRY_WATER | (rim_wet_flags(local) << DRY_RIM_SHIFT);
                 atomicOr(&wg_topo, dry_wake << 16u);
             }
@@ -2914,6 +2975,11 @@ fn bead_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
         let stride = flag_stride_rw();
         let st_f = atomicLoad(&wg_state);
         if (st_f & 1u) != 0u { mark_flag_plane(0u, index, (st_f >> 8u) & 255u); }
+        let blk = (group.y << 3u) | group.x;
+        let bword = blk >> 5u;
+        let bbit = 1u << (blk & 31u);
+        if (st_f & (1u << 16u)) != 0u { atomicOr(&tile_flags[(4u + bword) * stride + index], bbit); }
+        if (st_f & (1u << 17u)) != 0u { atomicOr(&tile_flags[(6u + bword) * stride + index], bbit); }
         let dw_fl = atomicLoad(&wg_topo) >> 16u;
         if dw_fl != 0u {
             let dry_base = (2u + step_parity.x) * stride;

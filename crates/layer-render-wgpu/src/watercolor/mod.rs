@@ -25,13 +25,14 @@ const DISPATCH_SLOTS: usize = 4096;
 const INJECT_GROUPS_PER_TILE: usize = (SLOT_CELLS / 8 * (SLOT_CELLS / 8)) as usize;
 const CONTACT_TILES: usize = DISPATCH_SLOTS / INJECT_GROUPS_PER_TILE;
 const CONTACT_LIST_STRIDE: u64 = DISPATCH_BYTES as u64 + 256;
-const CONTACT_LISTS: u64 = 5;
+const CONTACT_LISTS: u64 = 6;
 const CONTACT_BYTES: u64 = CONTACT_LISTS * CONTACT_LIST_STRIDE;
 const LIST_CONTACT: u64 = 0;
 const LIST_BODY: u64 = 1;
-const LIST_FIELDS: u64 = 2;
-const LIST_RIDGE: u64 = 3;
-const LIST_SHEAR: u64 = 4;
+const LIST_DEMAND: u64 = 2;
+const LIST_FIELDS: u64 = 3;
+const LIST_RIDGE: u64 = 4;
+const LIST_SHEAR: u64 = 5;
 const DISPATCH_BYTES: usize = DISPATCH_SLOTS * 4;
 const BRUSH_SLOTS: u32 = 8;
 pub(crate) const BRUSH_RECORD_STRIDE: u64 = 288;
@@ -46,7 +47,8 @@ const REACH_STRIDE: u64 = 256;
 const BAKE_META_SIZE: u64 = REACH_STRIDE;
 const REACH_SLOTS_BYTES: u64 = REACH_CHUNKS as u64 * REACH_STRIDE;
 const ACTIVITY_BYTES: u64 = 20;
-const TILE_FLAGS_BYTES: u64 = 16;
+pub(super) const TILE_FLAGS_PLANES: u64 = 8;
+const TILE_FLAGS_BYTES: u64 = TILE_FLAGS_PLANES * 4;
 const DISP_MASK_BYTES: u64 = 16;
 const SLOT_BYTES: usize = 48;
 const MISSING: u32 = u32::MAX;
@@ -269,7 +271,7 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = 
         Binding::Activity, Binding::GatherSampler, Binding::TileFlags], true),
     ("sample_start_wet", &[Binding::State, Binding::Link, Binding::BrushRecordsRw, Binding::DabMeta], false),
     ("select_dab_groups", &[Binding::Slots, Binding::Dispatch, Binding::Dabs, Binding::BrushRecords, Binding::DabMeta,
-        Binding::ContactGroups], false),
+        Binding::ContactGroups, Binding::TileFlagsRo], false),
     ("dab_fields", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Deposit, Binding::Link,
         Binding::Dabs, Binding::FluxAOut, Binding::ActR32Out, Binding::BrushRecords, Binding::DabMeta,
         Binding::DispMaskRw], true),
@@ -803,7 +805,8 @@ impl WetLayer {
             tile_flags: Self::tile_flags_buffer(device, capacity),
             reach_ones: crate::initialized_buffer(device, &wgpu::util::BufferInitDescriptor {
                 label: Some("Watercolor flag ones"),
-                contents: &[1u32; ATLAS_SLOTS as usize].map(u32::to_le_bytes).concat(),
+                contents: &[1u32; ATLAS_SLOTS as usize].into_iter().chain([u32::MAX; ATLAS_SLOTS as usize])
+                    .flat_map(u32::to_le_bytes).collect::<Vec<_>>(),
                 usage: wgpu::BufferUsages::COPY_SRC,
             })?,
             reach_receipt: None,
@@ -986,6 +989,15 @@ impl WetLayer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         })
     }
+    pub(super) fn mark_water_masks_high(&self, encoder: &mut CommandEncoder) {
+        let row_bytes = u64::from(ATLAS_SLOTS) * 4;
+        let plane_bytes = u64::from(self.atlas.capacity()) * 4;
+        for plane in 4..TILE_FLAGS_PLANES {
+            for row in 0..self.atlas.rows {
+                encoder.copy_buffer_to_buffer(&self.reach_ones, row_bytes, &self.tile_flags, plane * plane_bytes + u64::from(row) * row_bytes, row_bytes);
+            }
+        }
+    }
     pub(crate) fn slot(&self, tile: [u32; 2]) -> Option<u32> { self.tiles.get(&tile).copied() }
     fn readback_ring(device: &PipelineDevice, capacity: u32) -> Vec<wgpu::Buffer> {
         (0..SAMPLES).map(|_| device.create_buffer(&wgpu::BufferDescriptor {
@@ -1073,6 +1085,9 @@ impl WetLayer {
             for plane in 0..4u64 {
                 encoder.copy_buffer_to_buffer(&self.reach_ones, 0, &self.tile_flags, plane * cap_bytes + u64::from(slot) * 4, 4);
             }
+            for plane in 4..TILE_FLAGS_PLANES {
+                encoder.copy_buffer_to_buffer(&self.zeros, 0, &self.tile_flags, plane * cap_bytes + u64::from(slot) * 4, 4);
+            }
             self.fresh.insert(slot);
             self.coarse.note_fine_tile(tile, slot);
         }
@@ -1106,7 +1121,7 @@ impl WetLayer {
         let activity = Self::activity_buffer(&self.device, capacity);
         encoder.copy_buffer_to_buffer(&self.activity, 0, &activity, 0, self.activity.size());
         let tile_flags = Self::tile_flags_buffer(&self.device, capacity);
-        for plane in 0..4u64 {
+        for plane in 0..TILE_FLAGS_PLANES {
             encoder.copy_buffer_to_buffer(&self.tile_flags, plane * u64::from(old_cap) * 4, &tile_flags, plane * u64::from(capacity) * 4, u64::from(old_cap) * 4);
         }
         self.atlas = atlas;
@@ -1429,6 +1444,7 @@ impl WetLayer {
                 self.dispatch(encoder, Entry::SelectDabGroups, &[
                     self.slots.as_entire_binding(), tiles.as_entire_binding(), buffer.as_entire_binding(),
                     self.brush_record.as_entire_binding(), chunk_meta.as_entire_binding(), groups.as_entire_binding(),
+                    self.tile_flags.as_entire_binding(),
                 ], [1, 1, 1]);
             }
             if run_shear || run_ridge {
@@ -1459,10 +1475,10 @@ impl WetLayer {
             ], [1, 1, 1]);
             for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
                 self.dispatch_contact(encoder, belly, &[
-                    self.slots.as_entire_binding(), Self::contact_keys(list, LIST_CONTACT), self.step_params.as_entire_binding(),
+                    self.slots.as_entire_binding(), Self::contact_keys(list, LIST_DEMAND), self.step_params.as_entire_binding(),
                     current.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
                     self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-                ], count, list, LIST_CONTACT);
+                ], count, list, LIST_DEMAND);
             }
             self.dispatch(encoder, Entry::DabBellyBudget, &[
                 self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
@@ -2140,14 +2156,14 @@ impl WetLayer {
     }
 
     #[cfg(test)]
-    fn contact_list_counts(&self, device: &PipelineDevice, queue: &wgpu::Queue) -> [u32; 5] {
-        let mut totals = [0u32; 5];
+    fn contact_list_counts(&self, device: &PipelineDevice, queue: &wgpu::Queue) -> [u32; 6] {
+        let mut totals = [0u32; 6];
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: None, size: 16, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
         });
         for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
             if count == 0 { continue; }
-            for i in 0..5usize {
+            for i in 0..6usize {
                 let mut enc = device.create_command_encoder(&Default::default());
                 enc.copy_buffer_to_buffer(list, i as u64 * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64, &staging, 0, 16);
                 queue.submit([enc.finish()]);

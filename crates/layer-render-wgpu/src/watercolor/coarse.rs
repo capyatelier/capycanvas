@@ -394,6 +394,7 @@ const COARSE_ENTRIES: [(&str, &[CBinding]); CoarseEntry::CarryReduceAct as usize
             CBinding::PopsOut,
             CBinding::DepOut,
             CBinding::ActR32Out,
+            CBinding::TileFlags,
         ],
     ),
     (
@@ -930,6 +931,8 @@ impl CoarseState {
             self.carry_scales.as_entire_binding(), self.tile_sums.as_entire_binding(),
         ]);
         run(encoder, CoarseEntry::CarryScales, &scales_g, [1, 1, 1]);
+        let plane_bytes = reach_dirty.size() / super::TILE_FLAGS_PLANES;
+        encoder.clear_buffer(reach_dirty, 4 * plane_bytes, Some(4 * plane_bytes));
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
             let g = bind(device, pipelines, CoarseEntry::CarryApplyFull, &[
@@ -937,11 +940,11 @@ impl CoarseState {
                 self.carry_stats.as_entire_binding(), self.carry_scales.as_entire_binding(),
                 cur.state.resource(), cur.pops.resource(), cur.deposit.resource(), link.resource(), flux_a.resource(),
                 spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), act_r32.resource(),
+                reach_dirty.as_entire_binding(),
             ]);
             run(encoder, CoarseEntry::CarryApplyFull, &g, [groups, groups, count]);
         }
         if run_sync {
-            let plane_bytes = reach_dirty.size() / 4;
             encoder.clear_buffer(reach_dirty, (2 + (1 - fine_parity as u64)) * plane_bytes, Some(plane_bytes));
             for chunk in 0..resident.counts.len() {
                 let count = resident.counts[chunk];
@@ -1081,6 +1084,8 @@ impl CoarseState {
             self.carry_scales.as_entire_binding(), self.tile_sums.as_entire_binding(),
         ]);
         run(encoder, CoarseEntry::CarryScales, &scales_g, [1, 1, 1]);
+        let plane_bytes = reach_dirty.size() / super::TILE_FLAGS_PLANES;
+        encoder.clear_buffer(reach_dirty, 4 * plane_bytes, Some(4 * plane_bytes));
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
             let g = bind(device, pipelines, CoarseEntry::CarryApplyFull, &[
@@ -1088,10 +1093,10 @@ impl CoarseState {
                 self.carry_stats.as_entire_binding(), self.carry_scales.as_entire_binding(),
                 cur.state.resource(), cur.pops.resource(), cur.deposit.resource(), link.resource(), flux_a.resource(),
                 spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), act_r32.resource(),
+                reach_dirty.as_entire_binding(),
             ]);
             run(encoder, CoarseEntry::CarryApplyFull, &g, [groups, groups, count]);
         }
-        let plane_bytes = reach_dirty.size() / 4;
         encoder.clear_buffer(reach_dirty, (2 + (1 - fine_parity as u64)) * plane_bytes, Some(plane_bytes));
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
@@ -1845,6 +1850,7 @@ impl CoarseState {
                         spare.pops.resource(),
                         spare.deposit.resource(),
                         act_r32.resource(),
+                        reach_dirty.as_entire_binding(),
                     ],
                 )
             });

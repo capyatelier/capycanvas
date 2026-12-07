@@ -57,6 +57,7 @@ impl Fields {
         layer.dryness.taken = None;
         layer.dryness.mirrored.fill(false);
         self.copy(&layer, |texture, buffer, size| encoder.copy_buffer_to_texture(buffer, texture, size));
+        layer.mark_water_masks_high(encoder);
         Ok(layer)
     }
     fn copy(&self, layer: &WetLayer, mut transfer: impl FnMut(wgpu::TexelCopyTextureInfo<'_>, wgpu::TexelCopyBufferInfo<'_>, wgpu::Extent3d)) {

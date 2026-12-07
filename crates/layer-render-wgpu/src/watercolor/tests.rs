@@ -239,7 +239,9 @@ impl Harness {
             self.r.queue.write_texture(slot_copy(texture, slot, pitch), bytes,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(cells) }, pitch.slot_extent());
         }
-        let dirty: Vec<u8> = std::iter::repeat_n(1u32.to_le_bytes(), layer.atlas.capacity() as usize * 4).flatten().collect();
+        let dirty: Vec<u8> = std::iter::repeat_n(1u32.to_le_bytes(), layer.atlas.capacity() as usize * 4)
+            .chain(std::iter::repeat_n(u32::MAX.to_le_bytes(), layer.atlas.capacity() as usize * 4))
+            .flatten().collect();
         self.r.queue.write_buffer(&layer.tile_flags, 0, &dirty);
     }
     fn totals(&self, layer: &WetLayer, tiles: &[[u32; 2]]) -> [f64; 4] {
@@ -1860,6 +1862,7 @@ fn compact_contact_selector_bounds_full_tail_and_empty_descriptors() {
         layer.dispatch(encoder, Entry::SelectDabGroups, &[
             layer.slots.as_entire_binding(), list.buffers[chunk].as_entire_binding(), packet.as_entire_binding(),
             layer.brush_record.as_entire_binding(), meta.as_entire_binding(), groups[chunk].as_entire_binding(),
+            layer.tile_flags.as_entire_binding(),
         ], [1; 3]);
     };
     let read = |chunk: usize| {
@@ -1882,19 +1885,23 @@ fn compact_contact_selector_bounds_full_tail_and_empty_descriptors() {
     let full = read(0);
     assert_eq!(keys(&full, LIST_CONTACT, DISPATCH_SLOTS), first);
     assert_eq!(keys(&full, LIST_BODY, DISPATCH_SLOTS), first);
+    assert_eq!(keys(&full, LIST_DEMAND, DISPATCH_SLOTS), first);
     let old_tail = read(1);
     assert_eq!(keys(&old_tail, LIST_CONTACT, INJECT_GROUPS_PER_TILE), tail);
     assert_eq!(keys(&old_tail, LIST_BODY, INJECT_GROUPS_PER_TILE), tail);
+    assert_eq!(keys(&old_tail, LIST_DEMAND, INJECT_GROUPS_PER_TILE), tail);
 
     h.run(|encoder| select(encoder, 1, 1));
     let shrunk = read(1);
     assert_eq!(keys(&shrunk, LIST_CONTACT, 1), [b << 6]);
     assert_eq!(keys(&shrunk, LIST_BODY, 1), [b << 6]);
+    assert_eq!(keys(&shrunk, LIST_DEMAND, 1), [b << 6]);
     assert_eq!(shrunk[1..DISPATCH_SLOTS], old_tail[1..DISPATCH_SLOTS]);
     h.run(|encoder| select(encoder, 1, 2));
     let empty = read(1);
     assert!(keys(&empty, LIST_CONTACT, 0).is_empty());
     assert!(keys(&empty, LIST_BODY, 0).is_empty());
+    assert!(keys(&empty, LIST_DEMAND, 0).is_empty());
     assert_eq!(empty[..DISPATCH_SLOTS], shrunk[..DISPATCH_SLOTS]);
 }
 
@@ -7068,5 +7075,434 @@ fn disjoint_ridges_ignore_prior_span_drive_and_bead_publishes_without_ridge() {
         assert!(after_left > before_left + 1.0 && after_right > before_right + 1.0,
             "{pitch:?} bead failed to publish across tile seam without ridge: left {} -> {}, right {} -> {}",
             before_left, after_left, before_right, after_right);
+    }
+}
+
+fn without_water_mask_culling() -> String {
+    include_str!("sim.wgsl")
+        .replace(
+            "let free_w = vec2<u32>(tile_flags_ro[4u * stride + index], tile_flags_ro[5u * stride + index]);",
+            "let free_w = vec2<u32>(0xffffffffu, 0xffffffffu);",
+        )
+        .replace(
+            "let any_w = vec2<u32>(tile_flags_ro[6u * stride + index], tile_flags_ro[7u * stride + index]);",
+            "let any_w = vec2<u32>(0xffffffffu, 0xffffffffu);",
+        )
+}
+
+#[test]
+fn water_mask_culling_matches_unculled_across_lattice_carry_and_bead() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(true);
+    let unculled_sim = without_water_mask_culling();
+    let look = Look::default();
+
+    let mut thirsty = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    thirsty.diameter = 140.0;
+    if let Some(t) = thirsty.transport.as_mut() { t.water_load = 0.05; }
+    let thirsty_style = DabStyle::for_brush(&thirsty, StrokeTool::Brush);
+
+    let assert_same = |actual: &WetLayer, expected: &WetLayer, tiles: &[[u32; 2]], label: &str| {
+        for &tile in tiles {
+            for field in 0..3 {
+                let a = h.tile_rgba(actual, field, tile);
+                let e = h.tile_rgba(expected, field, tile);
+                assert_eq!(
+                    a.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                    e.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                    "{label}: field {field} tile {tile:?} differed from unculled",
+                );
+            }
+        }
+        assert_eq!(
+            read_brush_record(&h, actual, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            read_brush_record(&h, expected, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{label}: brush record differed from unculled",
+        );
+    };
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &unculled_sim, pitch));
+        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(ref_p.kernels())).unwrap();
+        let px = pitch.cell_pixels() as f32;
+        let side = pitch.slot_cells();
+
+        let tiles = [[0, 0]];
+        let extent = [256, 256];
+        let mut actual = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut expected = h.layer_with(ref_p.clone(), &tiles, extent);
+        for layer in [&mut actual, &mut expected] {
+            h.set_tile(layer, [0, 0], |[x, y]| {
+                if x == 8 && y == 0 {
+                    Cell { state: [2.2, 0.4, 0.2, 0.1], pops: [0.35; 4], deposit: [0.05, 0.05, 0.05, 1.5], word: u32::MAX }
+                } else if x == 16 && y == 0 {
+                    Cell { state: [0.45, 0.2, 0.1, 0.05], pops: [0.08; 4], deposit: [0.02, 0.02, 0.02, 0.5], word: u32::MAX }
+                } else {
+                    Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 }
+                }
+            });
+            h.steps(layer, 0..1, look);
+        }
+        let mut d = crate::tests::test_dab([148.0, 128.0], [0.1, 0.2, 0.5, 1.0], 0.9);
+        d.radii = [70.0, 70.0];
+        d.motion = [0.0, 0.0];
+        d.contact = [0.9, 0.0, 0.0, 1.0];
+        d.previous_contact = [1.0 / 60.0, 0.9, 0.0, 0.0];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d, &thirsty_style, pitch);
+        let (dab, _) = rec.advance(&d, &thirsty_style).unwrap();
+        for layer in [&mut actual, &mut expected] {
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+                layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
+            });
+        }
+        assert_same(&actual, &expected, &tiles, &format!("lattice {pitch:?}"));
+        let act_counts = actual.contact_list_counts(&h.r.device, &h.r.queue);
+        let exp_counts = expected.contact_list_counts(&h.r.device, &h.r.queue);
+        assert!(act_counts[2] < act_counts[0], "{pitch:?} demand must skip damp halo blocks: demand={} contact={}", act_counts[2], act_counts[0]);
+        assert!(act_counts[0] < exp_counts[0], "{pitch:?} contact must skip dry halo blocks: actual={} unculled={}", act_counts[0], exp_counts[0]);
+        let slot0 = actual.slot([0, 0]).unwrap();
+        let demand_keys = actual.contact_list_keys(&h.r.device, &h.r.queue, LIST_DEMAND);
+        assert!(demand_keys.contains(&((slot0 << 6) | 1)), "{pitch:?} block key 1 (cell 8,0) must remain in LIST_DEMAND");
+
+        let carry_tiles = [[0, 0], [1, 0]];
+        let carry_extent = [512, 256];
+        let mut c_act = h.layer_at_pitch(pitch, &carry_tiles, carry_extent);
+        let mut c_exp = h.layer_with(ref_p.clone(), &carry_tiles, carry_extent);
+        for layer in [&mut c_act, &mut c_exp] {
+            for &tile in &carry_tiles {
+                h.set_tile(layer, tile, |[x, y]| {
+                    if x < side / 2 && y < side / 2 {
+                        Cell { state: [2.4, 0.5, 0.25, 0.1], pops: [0.4; 4], deposit: [0.05, 0.05, 0.05, 1.5], word: u32::MAX }
+                    } else if x < side && y < side / 2 {
+                        Cell { state: [0.48, 0.2, 0.1, 0.05], pops: [0.12; 4], deposit: [0.02, 0.02, 0.02, 0.5], word: u32::MAX }
+                    } else {
+                        Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 }
+                    }
+                });
+            }
+            layer.push_coarse_forces(&[CoarseForce::from_velocity([16.0 * (4.0 / px), 16.0 * (4.0 / px)], 14.0, [0.15, 0.02], 4.0)]);
+            h.run_with_uploads(|enc, uploads| { layer.step_coarse(enc, uploads).unwrap(); });
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+                layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
+            });
+            h.steps(layer, 1..2, look);
+        }
+        assert_same(&c_act, &c_exp, &carry_tiles, &format!("carry->thirsty->tick {pitch:?}"));
+
+        let mut b_act = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut b_exp = h.layer_with(ref_p, &tiles, extent);
+        let patch_cells = 64 / pitch.cell_pixels();
+        let patch_water = |layer: &WetLayer| -> f32 {
+            let st = h.tile_rgba(layer, 0, [0, 0]);
+            let mut sum = 0.0f32;
+            for y in 0..patch_cells as usize {
+                for x in 0..patch_cells as usize { sum += st[y * side as usize + x][0]; }
+            }
+            sum
+        };
+        for layer in [&mut b_act, &mut b_exp] {
+            h.run_with_uploads(|enc, uploads| layer.prepare(enc, uploads).unwrap());
+            let codes = h.link_codes(layer, [0, 0]);
+            h.set_tile(layer, [0, 0], |[x, y]| {
+                let cap = 0.7 + 0.6 * (codes[y as usize * side as usize + x as usize] & 255) as f32 / 255.0;
+                if x < patch_cells && y < patch_cells {
+                    let w = cap - 0.05;
+                    Cell { state: [w, 0.3, 0.15, 0.05], pops: [w / 6.0; 4], deposit: [0.05, 0.05, 0.05, 0.9], word: u32::MAX }
+                } else {
+                    Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 }
+                }
+            });
+            h.steps(layer, 0..1, look);
+            let mut binit = init;
+            binit.tip_cap[3] = 100.0;
+            binit.wp[0] = 120.0;
+            let mid = 0.5 * patch_cells as f32;
+            let bead = wet::LastPatch {
+                centre: [mid, mid], axis: [1.0, 0.0], width: mid, length: mid, elong: 0.0, reach: mid,
+                bend: [0.0, 0.0], speed: 0.0, pressure: 1.0, absorbance: [0.2, 0.3, 0.4], pitch,
+            };
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &binit, tip).unwrap();
+                layer.apply_bead(enc, uploads, &bead, 1.0, 0).unwrap();
+            });
+        }
+        let after_bead = patch_water(&b_act);
+        for layer in [&mut b_act, &mut b_exp] {
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+                layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
+            });
+        }
+        assert_same(&b_act, &b_exp, &tiles, &format!("bead->thirsty {pitch:?}"));
+        let after_suck = patch_water(&b_act);
+        assert!(after_suck < after_bead - 1e-3, "{pitch:?} thirsty halo must suck water raised above cap by bead: {after_bead} -> {after_suck}");
+    }
+}
+
+#[test]
+fn water_masks_survive_atlas_growth_history_restore_and_abandoned_work() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(true);
+    let unculled_sim = without_water_mask_culling();
+    let look = Look::default();
+
+    let mut thirsty = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    thirsty.diameter = 140.0;
+    if let Some(t) = thirsty.transport.as_mut() { t.water_load = 0.05; }
+    let thirsty_style = DabStyle::for_brush(&thirsty, StrokeTool::Brush);
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &unculled_sim, pitch));
+        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(ref_p.kernels())).unwrap();
+        let extent = [2048, 2048];
+        let base_tiles = [[0, 0]];
+        let extra_tiles: Vec<[u32; 2]> = (1..=33u32).map(|i| [i % 8, i / 8]).collect();
+        let side = pitch.slot_cells() as usize;
+        let patch_cells = 64 / pitch.cell_pixels();
+        let patch_water = |layer: &WetLayer| -> f32 {
+            let st = h.tile_rgba(layer, 0, [0, 0]);
+            let mut sum = 0.0f32;
+            for y in 0..patch_cells as usize {
+                for x in 0..patch_cells as usize { sum += st[y * side + x][0]; }
+            }
+            sum
+        };
+
+        let mut d = crate::tests::test_dab([152.0, 148.0], [0.1, 0.2, 0.5, 1.0], 0.9);
+        d.radii = [70.0, 70.0];
+        d.motion = [0.0, 0.0];
+        d.contact = [0.9, 0.0, 0.0, 1.0];
+        d.previous_contact = [1.0 / 60.0, 0.9, 0.0, 0.0];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d, &thirsty_style, pitch);
+        let (dab, _) = rec.advance(&d, &thirsty_style).unwrap();
+
+        let mut actual = h.layer_at_pitch(pitch, &base_tiles, extent);
+        let mut expected = h.layer_with(ref_p, &base_tiles, extent);
+        for layer in [&mut actual, &mut expected] {
+            h.set_tile(layer, [0, 0], |[x, y]| {
+                if x < patch_cells && y < patch_cells {
+                    Cell { state: [2.6, 0.5, 0.3, 0.1], pops: [0.4; 4], deposit: [0.05, 0.05, 0.05, 1.8], word: u32::MAX }
+                } else {
+                    Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 }
+                }
+            });
+            h.steps(layer, 0..1, look);
+        }
+
+        let saved_act = h.run(|enc| super::history::Fields::capture(&actual, enc));
+        let saved_exp = h.run(|enc| super::history::Fields::capture(&expected, enc));
+
+        for layer in [&mut actual, &mut expected] {
+            h.run(|enc| { layer.allocate_batch(enc, &extra_tiles).unwrap(); });
+            assert!(layer.atlas.capacity() >= 64, "atlas must grow past 32 slots");
+        }
+        {
+            let mut abandoned_enc = CommandEncoder::new(&h.r.device, &Default::default());
+            let mut abandoned_uploads = crate::Uploads::new(&h.r.device, 4096);
+            let mut scratch = actual.clone();
+            scratch.step_with_look(&mut abandoned_enc, &mut abandoned_uploads, tick(1), look).unwrap();
+            drop(abandoned_enc);
+        }
+        let before_growth_suck = patch_water(&actual);
+        for layer in [&mut actual, &mut expected] {
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+                layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
+            });
+        }
+        let after_growth_suck = patch_water(&actual);
+        assert!(after_growth_suck < before_growth_suck - 1e-3, "{pitch:?} suction after atlas growth must take up water: {before_growth_suck} -> {after_growth_suck}");
+        for field in 0..3 {
+            assert_eq!(
+                h.tile_rgba(&actual, field, [0, 0]).iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                h.tile_rgba(&expected, field, [0, 0]).iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                "{pitch:?} field {field} differed after atlas growth + abandoned work",
+            );
+        }
+
+        let mut restored_act = h.run(|enc| saved_act.restore(&h.r.device, enc, &base_tiles).unwrap());
+        let mut restored_exp = h.run(|enc| saved_exp.restore(&h.r.device, enc, &base_tiles).unwrap());
+        let before_restore_suck = patch_water(&restored_act);
+        for layer in [&mut restored_act, &mut restored_exp] {
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+                layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
+            });
+        }
+        let after_restore_suck = patch_water(&restored_act);
+        assert!(after_restore_suck < before_restore_suck - 1e-3, "{pitch:?} suction immediately after history restore must take up water: {before_restore_suck} -> {after_restore_suck}");
+        for field in 0..3 {
+            assert_eq!(
+                h.tile_rgba(&restored_act, field, [0, 0]).iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                h.tile_rgba(&restored_exp, field, [0, 0]).iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                "{pitch:?} field {field} differed immediately after history restore",
+            );
+        }
+        assert_eq!(
+            read_brush_record(&h, &restored_act, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            read_brush_record(&h, &restored_exp, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{pitch:?} brush record differed immediately after history restore",
+        );
+    }
+}
+
+#[test]
+fn carry_free_water_mask_matches_contact_capacity_at_rounding_boundaries() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(true);
+    let unculled_sim = without_water_mask_culling();
+    let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &unculled_sim, CellPitch::Fine));
+    pollster::block_on(h.r.device.compilation().unwrap().prepare_all(ref_p.kernels())).unwrap();
+
+    let tiles = [[0, 0]];
+    let extent = [256, 256];
+    let side = CellPitch::Fine.slot_cells() as usize;
+
+    let write_paper_bytes = |layer: &WetLayer, byte_at: &dyn Fn(usize, usize) -> u32| {
+        let slot = layer.slot([0, 0]).unwrap();
+        let raw = h.read_region(slot_copy(&layer.atlas.link.texture, slot, CellPitch::Fine), CellPitch::Fine.slot_extent());
+        let mut out = Vec::with_capacity(raw.len());
+        for (i, chunk) in raw.chunks_exact(8).enumerate() {
+            let x = i % side;
+            let y = i / side;
+            let w0 = (u32::from_le_bytes(chunk[..4].try_into().unwrap()) & !255u32) | (byte_at(x, y) & 255u32);
+            out.extend_from_slice(&w0.to_le_bytes());
+            out.extend_from_slice(&chunk[4..8]);
+        }
+        let row = (side as u32) * 8;
+        h.r.queue.write_texture(
+            slot_copy(&layer.atlas.link.texture, slot, CellPitch::Fine),
+            &out,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(side as u32) },
+            CellPitch::Fine.slot_extent(),
+        );
+    };
+
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 96.0;
+    let transport = brush.transport.as_mut().unwrap();
+    transport.water_load = 0.2;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut d = crate::tests::test_dab([128.0, 128.0], [0.15, 0.45, 0.85, 1.0], 0.54);
+    d.radii = [48.0, 48.0];
+    d.motion = [0.0, 0.0];
+    d.contact = [1.0, 0.0, 0.0, 1.0];
+    d.previous_contact = [1.0 / 60.0, 1.0, 0.0, 0.0];
+    let (mut rec, mut init, tip) = super::wet::StrokeRecord::open(0, &d, &style, CellPitch::Fine);
+    let (mut dab, _) = rec.advance(&d, &style).unwrap();
+    init.tip_cap[3] = 129.6;
+    init.wp[0] = 0.2 * 129.6;
+    dab.exposure = 4.0;
+
+    let probe_body = {
+        let mut probe = h.layer_in(&tiles, extent);
+        h.run_with_uploads(|enc, uploads| {
+            probe.open_brush(enc, uploads, 0, &init, tip).unwrap();
+            probe.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
+        });
+        let s = probe.slot([0, 0]).unwrap();
+        let keys: std::collections::BTreeSet<u32> = probe.contact_list_keys(&h.r.device, &h.r.queue, LIST_BODY).into_iter().collect();
+        keys.into_iter().map(move |k| k ^ (s << 6)).collect::<std::collections::BTreeSet<u32>>()
+    };
+
+    let run_case = |label: &str, byte_at: &dyn Fn(usize, usize) -> u32, halo_w: f32, expect_demand_halo: bool| {
+        let mut actual = h.layer_in(&tiles, extent);
+        let mut expected = h.layer_with(ref_p.clone(), &tiles, extent);
+        for layer in [&mut actual, &mut expected] {
+            h.run_with_uploads(|enc, uploads| layer.prepare(enc, uploads).unwrap());
+            write_paper_bytes(layer, byte_at);
+            h.set_tile(layer, [0, 0], |[x, y]| {
+                let blk = (((y / 8) as u32) << 3) | ((x / 8) as u32);
+                let w = if probe_body.contains(&blk) { 1.125 } else { halo_w };
+                Cell { state: [w, 0.4, 0.2, 0.1], pops: [w / 6.0; 4], deposit: [0.05, 0.05, 0.05, 1.5], word: u32::MAX }
+            });
+            let before_parity = layer.parity;
+            layer.set_coarse_moving(true);
+            h.run_with_uploads(|enc, uploads| { layer.step_coarse(enc, uploads).unwrap(); });
+            assert_ne!(layer.parity, before_parity, "{label}: early carry must run carry_apply_full");
+        }
+        let before = h.tile_rgba(&expected, 0, [0, 0]);
+        for layer in [&mut actual, &mut expected] {
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+                layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
+            });
+        }
+        let slot = actual.slot([0, 0]).unwrap();
+        let body_blocks: std::collections::BTreeSet<u32> = actual.contact_list_keys(&h.r.device, &h.r.queue, LIST_BODY).into_iter().collect();
+        let demand_blocks: std::collections::BTreeSet<u32> = actual.contact_list_keys(&h.r.device, &h.r.queue, LIST_DEMAND).into_iter().collect();
+        let a_state = h.tile_rgba(&actual, 0, [0, 0]);
+        let e_state = h.tile_rgba(&expected, 0, [0, 0]);
+        for y in 0..side {
+            for x in 0..side {
+                let idx = y * side + x;
+                let bkey = (slot << 6) | (((y / 8) as u32) << 3) | ((x / 8) as u32);
+                if !body_blocks.contains(&bkey) && e_state[idx][0] < before[idx][0] {
+                    assert!(
+                        demand_blocks.contains(&bkey),
+                        "{label}: halo block ({},{}) had uptake {} -> {} but was missing from LIST_DEMAND",
+                        x / 8, y / 8, before[idx][0], e_state[idx][0],
+                    );
+                }
+            }
+        }
+        if expect_demand_halo {
+            assert!(
+                demand_blocks.len() > body_blocks.len(),
+                "{label}: expected positive-demand halo blocks in LIST_DEMAND (body={}, demand={})",
+                body_blocks.len(), demand_blocks.len(),
+            );
+        }
+        assert_eq!(
+            a_state[32 * side + 32][0].to_bits(),
+            e_state[32 * side + 32][0].to_bits(),
+            "{label}: competing cell (32,32) water differed: {:#010x} vs {:#010x}",
+            a_state[32 * side + 32][0].to_bits(),
+            e_state[32 * side + 32][0].to_bits(),
+        );
+        for field in 0..3 {
+            let a = h.tile_rgba(&actual, field, [0, 0]);
+            let e = h.tile_rgba(&expected, field, [0, 0]);
+            assert_eq!(
+                a.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                e.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                "{label}: field {field} differed from unculled",
+            );
+        }
+        assert_eq!(
+            read_brush_record(&h, &actual, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            read_brush_record(&h, &expected, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{label}: brush record differed from unculled",
+        );
+    };
+
+    run_case("byte 90 competing budget", &|_, _| 90, f32::from_bits(0x3f69_696a), true);
+
+    let boundary_bytes: Vec<u32> = (0u32..=255).filter(|&b| {
+        let carry_cap = 0.7f32 + 0.6f32 * (b as f32) / 255.0f32;
+        let height = 1.0f32 - (b as f32) / 255.0f32;
+        let contact_cap = 0.7f32 + 0.6f32 * (1.0f32 - height);
+        carry_cap.to_bits() != contact_cap.to_bits()
+    }).collect();
+    for &b in boundary_bytes.iter().take(6).chain([0u32, 90, 255].iter()) {
+        let carry_cap = 0.7f32 + 0.6f32 * (b as f32) / 255.0f32;
+        let height = 1.0f32 - (b as f32) / 255.0f32;
+        let contact_cap = 0.7f32 + 0.6f32 * (1.0f32 - height);
+        for (tag, halo_w, expect_halo) in [
+            ("-1ulp", contact_cap.next_down(), false),
+            ("0ulp", contact_cap, false),
+            ("+1ulp", contact_cap.next_up(), true),
+            ("carry_cap", carry_cap, carry_cap > contact_cap),
+        ] {
+            run_case(&format!("byte {b} {tag}"), &|_, _| b, halo_w, expect_halo);
+        }
     }
 }
