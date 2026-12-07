@@ -41,7 +41,7 @@ to copy its code, figures, screenshots, textures or other artwork.
 
 Add a dependency or vendored code only when the project cannot reasonably do
 without it. After adding or updating one, run
-`cargo deny --locked check advisories licenses sources` and add any required notice to
+`cargo deny --locked check advisories bans licenses sources` and add any required notice to
 [third-party notices](../../THIRD_PARTY_NOTICES.md). Vendored crates follow the
 [vendor rules](../../vendor/README.md).
 
@@ -56,7 +56,7 @@ Repeat these checks before publishing:
    absolute personal paths, browser profiles, machine-specific logs, screenshots
    or build outputs. Scan the exact staged tree for secrets, not just the working
    directory. Inspect binary metadata and provenance whenever an asset changes.
-2. Install `cargo-deny` and run `cargo deny --locked check advisories licenses sources`.
+2. Install `cargo-deny` and run `cargo deny --locked check advisories bans licenses sources`.
    The allowlist checks build/dev dependencies and all platform targets. Missing
    licenses, unreviewed licenses and non-registry sources fail the gate. License
    expressions containing `OR` permit a choice; `AND` requires both terms.
