@@ -85,6 +85,12 @@ pub struct GlassArcSpec {
 
 pub struct RetainedLayerScope(ctk_scene::RetainedLayer);
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedRegion {
+    commands: Vec<DrawCmd>, clips: Vec<ClipNode>, effects: Vec<(EffectId, f32)>, transforms: Vec<SubtreeTransform>,
+    base: TransformId, effect: EffectId,
+}
+
 pub struct OverlayScope {
     previous_hit_parent: Option<usize>,
     start: PaintPosition,
@@ -443,6 +449,49 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub(crate) fn record_list_row(&mut self, list: u64, row: u64, start: usize) {
         if let Some(transitions) = self.transitions {
             transitions.record_list_row(list, row, Arc::from(&self.out.list.commands[start..]));
+        }
+    }
+
+    pub(crate) fn page_stack(&mut self, stack: u64, page: u64, direction: std::cmp::Ordering) -> crate::style::motion::PageMemory {
+        let Some(transitions) = self.transitions else { return Default::default() };
+        self.out.mark_used_interaction();
+        transitions.sync_page_stack(stack, page, direction)
+    }
+
+    pub(crate) fn record_page(&mut self, stack: u64, page: u64, start: usize) {
+        let Some(transitions) = self.transitions else { return };
+        let region = PaintedRegion {
+            commands: self.out.list.commands[start..].to_vec(), clips: self.out.clips.nodes().to_vec(), effects: self.out.effects.clone(),
+            transforms: self.out.transforms.clone(), base: self.transform, effect: self.effect,
+        };
+        transitions.record_page(stack, page, Arc::new(region));
+    }
+
+    pub(crate) fn replay<K: Eq + Hash>(&mut self, region: &PaintedRegion, at: TransformId, pool: &StableTransformPool<K>, key: impl Fn(TransformId) -> K) {
+        let mut moved = std::collections::HashMap::from([(region.base, at)]);
+        for st in &region.transforms {
+            let Some(parent) = st.parent.and_then(|parent| moved.get(&parent).copied()) else { continue };
+            let id = pool.id_for(key(st.id));
+            moved.insert(st.id, id);
+            self.out.transforms.push(SubtreeTransform { id, parent: Some(parent), ..*st });
+        }
+        let transform = |id: TransformId| moved.get(&id).copied().unwrap_or(id);
+        let mut clips: Vec<ClipId> = Vec::with_capacity(region.clips.len());
+        for clip in &region.clips {
+            let parent = clip.parent.and_then(|parent| clips.get(parent.index()).copied()).or(self.clip);
+            clips.push(self.out.clips.push(ClipNode { parent, transform: transform(clip.transform), ..*clip }));
+        }
+        let (current, base) = (self.effect, self.out.effects.len());
+        let effect = |id: EffectId| if id == region.effect { current } else { id.local_index().map_or(id, |index| EffectId::local(base + index)) };
+        for &(parent, opacity) in &region.effects { self.out.effects.push((effect(parent), opacity)); }
+        for cmd in &region.commands {
+            let mut cmd = cmd.clone();
+            let (t, c, e) = cmd.properties_mut();
+            (*t, *c, *e) = (transform(*t), c.and_then(|id| clips.get(id.index()).copied()).or(self.clip), effect(*e));
+            if let DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } = &mut cmd {
+                *mode = GlassMode::MovingOwnsBlur;
+            }
+            self.out.list.push(cmd);
         }
     }
 

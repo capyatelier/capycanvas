@@ -225,6 +225,11 @@ pub struct ListMotion { pub shift: SpringParams, pub fade: Transition }
 pub struct SurfaceMotion { pub from: SurfaceFrame, pub enter: Transition, pub to: SurfaceFrame, pub exit: Transition }
 
 impl SurfaceMotion {
+    pub const STILL: Self = Self {
+        from: SurfaceFrame::SETTLED, enter: Transition::new(AnimProp::Opacity, Curve::EASE_OUT_CUBIC, Duration::ZERO),
+        to: SurfaceFrame::SETTLED, exit: Transition::new(AnimProp::Opacity, Curve::EASE_OUT_CUBIC, Duration::ZERO),
+    };
+
     pub fn faded(self) -> Self {
         let hidden = SurfaceFrame { opacity: 0.0, ..SurfaceFrame::SETTLED };
         Self { from: hidden, to: hidden, ..self }

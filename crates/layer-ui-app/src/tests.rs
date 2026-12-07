@@ -14112,7 +14112,7 @@ enum ClaimDevice { Mouse, Finger, Pen }
 enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]), Jitter([f32; 2]), Hover([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, DrawerRail, Drawer, Settings, Form(FormScene), Audit(&'static str) }
+enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, DrawerRail, Drawer, Settings, PhonePage, Form(FormScene), Audit(&'static str) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FormScene { Preferences(layer_ui::SettingsPage), BrushSettings, Calibration }
@@ -14355,6 +14355,11 @@ fn claim_rig() -> ClaimRig {
     scenes.extend(FORM_SCENES.map(form_scene));
     let mut tight = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
     scenes.push((Palettes, palettes(&mut tight, viewport), viewport));
+    let phone = [411.0, 869.0];
+    let mut paged = test_session_with_preset(Platform::Gtk, [411, 869], WorkspacePreset::Painter);
+    paged.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
+    paged.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Page { page: layer_ui::SettingsPage::Touch } }).unwrap();
+    scenes.push((ClaimScene::PhonePage, apply_host_measurements(&mut paged, phone, 1., 5), phone));
     ClaimRig { scenes, scale: 1.0, policy: ctk::GesturePolicy::logical(1.) }
 }
 
@@ -14430,6 +14435,12 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             Box::new(|s| !s.acted("SelectPanelTab"))),
         ("SPR-6 a finger or pen swipe from a drawer column's edge icon pulls its drawer out and settles", "workspace_drawer.rs:120", DrawerRail,
             Box::new(query(TargetQuery::Collapsed(rail_panel))), vec![Finger, Pen], Drag([pull, 0.0]), Box::new(|s| s.acted("ToggleColumnDrawer") && s.settled)),
+        ("DLG-SWIPE a finger swipe right on a dialog subpage goes back to its parent page and settles", "adw-navigation-view.c swipe tracker", ClaimScene::PhonePage,
+            Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| matches!(p, OP::DialogBody(_)))), vec![Finger], Drag([260.0, 0.0]),
+            Box::new(|s| s.acted("PageList") && s.settled)),
+        ("DLG-SWIPE a mouse or pen drag on a dialog subpage never goes back: the swipe tracker is touch only", "adw-swipe-tracker.c allow-mouse-drag", ClaimScene::PhonePage,
+            Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| matches!(p, OP::DialogBody(_)))), vec![Mouse, Pen], Drag([260.0, 0.0]),
+            Box::new(|s| !s.acted("PageList"))),
         ("SPR-4 a panel tab dragged along its strip slides its neighbours on the reorder spring and settles", "workspace_tab_drag.rs:72", Workspace,
             Box::new(query(TargetQuery::Tab(Panel::Palettes))), vec![Mouse, Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| !s.acted("SelectPanelTab") && s.settled)),
         ("6.1 panel tab long press opens its context menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),

@@ -1957,13 +1957,17 @@ pub struct FormHost<I: Eq + Hash> {
     committed: HashMap<I, String>,
     press: Option<FieldPress<I>>,
     clicks: DoubleClickTracker<I>,
+    swipe: Option<PageSwipeBack>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct PageSwipeBack { track: ctk::SwipeTrack, spec: ctk::SwipeSpec, page: u64, back: Option<bool> }
 
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
             fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), drag: None, contact: None,
-            layer_scroll: page_scroll("form-layer", 0), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(),
+            layer_scroll: page_scroll("form-layer", 0), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(), swipe: None,
         }
     }
 }
@@ -1985,7 +1989,10 @@ fn events<I: Copy + Eq + Hash>(numbers: &Numbers<I>, item: I, update: Update<Tex
 
 impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn sync<'a>(&mut self, (page, depth): (u64, u8), values: impl IntoIterator<Item = (I, FormValue<'a>)>, focused: Option<NodeId>, font_size: f32) -> Option<I> {
-        if self.page.0 != page { (self.direction, self.scroll, self.layer_scroll) = (depth.cmp(&self.page.1), page_scroll("form", page), page_scroll("form-layer", page)); }
+        if self.page.0 != page {
+            (self.direction, self.scroll, self.layer_scroll) = (depth.cmp(&self.page.1), page_scroll("form", page), page_scroll("form-layer", page));
+            self.swipe = self.swipe.filter(|swipe| swipe.back == Some(true) && swipe.page == self.page.0);
+        }
         self.page = (page, depth);
         self.numbers.clear();
         self.scrubs.clear();
@@ -2052,6 +2059,34 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn scroll_views(&self) -> [&ScrollView; 2] { [&self.scroll, &self.layer_scroll] }
     pub fn scroll_views_mut(&mut self) -> [&mut ScrollView; 2] { [&mut self.scroll, &mut self.layer_scroll] }
     pub fn page(&self, transform: TransformId) -> ctk::DialogPage { ctk::DialogPage { key: self.page.0, direction: self.direction, transform } }
+
+    pub fn press_swipe_back(&mut self, x: f32, travel: f32, now_ns: u64) {
+        let mut track = ctk::SwipeTrack::default();
+        track.press(x, now_ns);
+        self.swipe = Some(PageSwipeBack { track, spec: ctk::SwipeSpec::new(travel, crate::theme::CAPY_METRICS.motion.navigation), page: self.page.0, back: None });
+    }
+
+    pub fn drag_swipe_back(&mut self, x: f32, now_ns: u64, reduced: bool) -> bool {
+        self.swipe.as_mut().is_some_and(|swipe| swipe.track.drag(&swipe.spec, x, now_ns, reduced))
+    }
+
+    pub fn swipe_back_pointer(&mut self, event: &ctk::PointerEvent, reduced: bool) -> ctk::SwipeStep {
+        let Some(swipe) = self.swipe.as_mut() else { return ctk::SwipeStep::Ignored };
+        let step = swipe.track.pointer(&swipe.spec, event, event.pos[0], reduced);
+        if let ctk::SwipeStep::Released(back) = step { swipe.back = Some(back); }
+        step
+    }
+
+    pub fn swiping_back(&self) -> bool { self.swipe.is_some_and(|swipe| swipe.track.tracking()) }
+
+    pub fn page_swipe(&self) -> ctk::PageSwipe {
+        match self.swipe.map(|swipe| (swipe, swipe.back)) {
+            None => ctk::PageSwipe::Rest,
+            Some((swipe, None)) => ctk::PageSwipe::Held(swipe.track.offset()),
+            Some((_, Some(false))) => ctk::PageSwipe::Home,
+            Some((swipe, Some(true))) => ctk::PageSwipe::Back { left: swipe.page != self.page.0 },
+        }
+    }
     pub fn layer_scroll(&self) -> &ScrollView { &self.layer_scroll }
     pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
     pub fn focused(&self, focused: Option<NodeId>) -> Option<&TextField> { self.fields.values().find(|field| field.focused_by(focused)) }

@@ -870,3 +870,59 @@ fn inp_r6_an_open_phone_page_is_modal_to_accessibility() {
     assert!(!behind(&open), "the bars behind an open Preferences page are hidden: {open:?}");
     assert!(open.iter().any(|label| *label == phone_done_label()), "the page itself stays exposed: {open:?}");
 }
+
+#[test]
+fn dlg_swipe_a_finger_swipe_on_a_phone_preferences_page_goes_back_over_the_remembered_list_and_a_short_one_springs_home() {
+    use layer_ui::{CommandId, PreferenceAction, SettingsPage};
+    let texts = |phone: &mut Phone| -> std::collections::HashSet<String> {
+        let built = phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+        built.scene.display_list.commands.iter().filter_map(|cmd| match cmd { ctk_scene::DrawCmd::TextRun(run) => Some(run.text.to_string()), _ => None }).collect()
+    };
+    let mut phone = Phone::note10();
+    phone.apply([UiAction::Invoke { command: CommandId::Settings }]);
+    phone.now += 1_000_000_000;
+    let list = texts(&mut phone);
+    phone.apply([UiAction::Preferences { action: PreferenceAction::Page { page: SettingsPage::Touch } }]);
+    phone.now += 1_000_000_000;
+    let page = texts(&mut phone);
+    let listed = list.difference(&page).next().expect("the page list shows a label the page does not").clone();
+    let subpage = page.difference(&list).next().expect("the page shows a label the list does not").clone();
+    let body = {
+        let layout = phone.host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part| matches!(part, crate::overlays::OverlayPart::DialogBody(_)).then_some(*rect)).flatten()).unwrap()
+    };
+    let start = [body.x + 24., body.y + body.height * 0.5];
+    let swipe = |phone: &mut Phone, to: f32, step_ns: u64| {
+        let mut actions = touch(phone, ContactPhase::Down, start, 1_000_000);
+        for step in 1..=6 { actions.extend(touch(phone, ContactPhase::Move, [start[0] + body.width * to * step as f32 / 6., start[1]], step_ns)); }
+        let held = texts(phone);
+        actions.extend(touch(phone, ContactPhase::Up, [start[0] + body.width * to, start[1]], step_ns));
+        (actions, held)
+    };
+    let mouse = phone.host.pointer_event(ContactPhase::Down, layer_ui::PointerButton::Primary, start, phone.viewport, phone.now + 1);
+    let mut moved = phone.deliver(mouse);
+    for step in 1..=6 {
+        let out = phone.host.pointer_event(ContactPhase::Move, layer_ui::PointerButton::Primary, [start[0] + body.width * 0.12 * step as f32, start[1]], phone.viewport, phone.now + 1 + step * 16_000_000);
+        moved.extend(phone.deliver(out));
+    }
+    let out = phone.host.pointer_event(ContactPhase::Up, layer_ui::PointerButton::Primary, [start[0] + body.width * 0.72, start[1]], phone.viewport, phone.now + 200_000_000);
+    moved.extend(phone.deliver(out));
+    assert!(moved.is_empty(), "a mouse drag does not swipe back: {moved:?}");
+    phone.now += 1_000_000_000;
+    let (actions, held) = swipe(&mut phone, 0.21, 120_000_000);
+    assert!(held.contains(&listed) && held.contains(&subpage), "the held page slides over the remembered page list");
+    assert!(actions.is_empty(), "a short slow swipe stays on the page: {actions:?}");
+    phone.now += 8_000_000;
+    assert!(texts(&mut phone).contains(&listed) && phone.host.has_active_transitions(), "the page springs home from the finger");
+    phone.now += 600_000_000;
+    assert!(!texts(&mut phone).contains(&listed) && !phone.host.has_active_transitions(), "and settles there");
+    let (actions, _) = swipe(&mut phone, 0.7, 16_000_000);
+    assert_eq!(actions, vec![UiAction::Preferences { action: PreferenceAction::PageList }], "a long swipe goes back");
+    phone.apply(actions);
+    phone.now += 8_000_000;
+    let leaving = texts(&mut phone);
+    assert!(leaving.contains(&subpage) && leaving.contains(&listed) && phone.host.has_active_transitions(), "the page slides on off the live list");
+    phone.now += 600_000_000;
+    let settled = texts(&mut phone);
+    assert!(!settled.contains(&subpage) && settled.contains(&listed) && !phone.host.has_active_transitions(), "and leaves the list at rest");
+}

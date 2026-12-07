@@ -267,6 +267,16 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
+    pub(crate) fn swipe_back(&self, single_pane: bool) -> Option<UiAction> {
+        if !self.subpage(single_pane) { return None; }
+        match self {
+            Self::Preferences(view) if shortcuts::back(view).is_none() && view.keymap.import.is_none() => self.header(DialogHeaderAction::Back, single_pane),
+            Self::Export(export) if export.view.page != ExportDialogPage::SavePreset => self.header(DialogHeaderAction::Back, single_pane),
+            Self::Workspace(view) if view.prompt.is_none() => workspace::header(view, DialogHeaderAction::Back),
+            _ => None,
+        }
+    }
+
     pub(crate) fn dismiss_sheet(&self) -> Option<UiAction> {
         match self { Self::Preferences(view) => shortcuts::back(view).map(preference), _ => None }
     }
@@ -808,6 +818,7 @@ impl<'a> OpenDialog<'a> {
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::Dialog.key()), slider_key: PropertyTarget::FormSlider,
             scrollbars,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
+            swipe: matches!(self, Self::Preferences(_) | Self::Export(_) | Self::Workspace(_)).then(|| fields.page_swipe()),
         })
     }
 
@@ -1145,7 +1156,7 @@ fn export_preset_prompt<'a>(
         footer: PageFooter::default(), side: None, form, style: FormStyle::Compact,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::PresetPrompt.key()), slider_key: PropertyTarget::FormSlider,
         scrollbars, page: ctk::DialogPage { key: ctk::hash_key(("export-preset", export.id)), direction: std::cmp::Ordering::Equal,
-            transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
+            transform: pool.id_for(PropertyTarget::DialogPage(layer)) }, swipe: None,
     })
 }
 

@@ -219,7 +219,7 @@ pub(super) fn sheet<'a>(
         form, style: FormStyle::Preferences,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::ShortcutSheet.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
         page: ctk::DialogPage { key: ctk::hash_key(("shortcut-sheet", title)), direction: std::cmp::Ordering::Equal,
-            transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
+            transform: pool.id_for(PropertyTarget::DialogPage(layer)) }, swipe: None,
     })
 }
 
@@ -300,7 +300,7 @@ pub(super) fn import_prompt<'a>(
         form: Form { blocks: vec![FormBlock::Note(&preview.body)] }, style: FormStyle::Compact,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::KeymapImport.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
         page: ctk::DialogPage { key: ctk::hash_key(("keymap-import", &preview.title)), direction: std::cmp::Ordering::Equal,
-            transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
+            transform: pool.id_for(PropertyTarget::DialogPage(layer)) }, swipe: None,
     })
 }
 

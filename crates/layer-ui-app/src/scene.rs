@@ -70,7 +70,7 @@ impl Component for CapyComponent {
     type Msg = AppIntent;
 
     fn directional_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &ctk::PointerEvent) -> Option<ctk::DirectionalClaim<Self>> {
-        workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev)
+        workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev).or_else(|| crate::overlays::dialog_swipe_claim(ctx, leaf, rect, ev))
     }
     fn holds_for_context(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();

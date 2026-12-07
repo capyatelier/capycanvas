@@ -114,7 +114,67 @@ pub struct DialogPage {
 
 impl DialogPage {
     pub fn paint<T, O, R>(&self, ctx: &mut PaintCtx<'_, T, O>, style: &DialogStyle, rect: Rect, f: impl FnOnce(&mut PaintCtx<'_, T, O>) -> R) -> R {
-        ctx.surface(("page", self.key), style.motion.page(self.direction), self.transform, [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5], f)
+        self.paint_in(ctx, style, rect, false, f)
+    }
+
+    pub fn paint_in<T, O, R>(&self, ctx: &mut PaintCtx<'_, T, O>, style: &DialogStyle, rect: Rect, still: bool, f: impl FnOnce(&mut PaintCtx<'_, T, O>) -> R) -> R {
+        let motion = if still { crate::SurfaceMotion::STILL } else { style.motion.page(self.direction) };
+        ctx.surface(("page", self.key), motion, self.transform, [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5], f)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PageSwipe { Rest, Held(f32), Home, Back { left: bool } }
+
+pub struct PageStack<'a, K> {
+    pub stack: u64,
+    pub page: DialogPage,
+    pub swipe: PageSwipe,
+    pub pool: &'a StableTransformPool<K>,
+    pub key: fn(u64) -> K,
+}
+
+impl<K: Eq + Hash> PageStack<'_, K> {
+    pub fn paint<T, O, R>(&self, ctx: &mut PaintCtx<'_, T, O>, style: &DialogStyle, pane: Rect, f: impl FnOnce(&mut PaintCtx<'_, T, O>, bool) -> R) -> R {
+        let memory = ctx.page_stack(self.stack, self.page.key, self.page.direction);
+        let width = pane.width.max(1.0);
+        let target = match self.swipe { PageSwipe::Rest | PageSwipe::Home => 0.0, PageSwipe::Held(offset) => offset, PageSwipe::Back { .. } => width };
+        let offset = match self.swipe {
+            PageSwipe::Rest => 0.0,
+            swipe => ctx.settle_value((self.stack, "swipe"), target, matches!(swipe, PageSwipe::Held(_)), style.motion.navigation),
+        };
+        let (stack, key, pool) = (self.stack, self.key, self.pool);
+        let layer = |ctx: &mut PaintCtx<'_, T, O>, offset: f32| ctx.alloc_transform(pool, key(crate::hash_key((stack, "layer"))), [offset, 0.0], [1.0; 2]);
+        let below = |ctx: &mut PaintCtx<'_, T, O>, region: &crate::paint::PaintedRegion| {
+            let at = ctx.alloc_transform(pool, key(crate::hash_key((stack, "below"))), [0.0; 2], [1.0; 2]);
+            ctx.replay(region, at, pool, |id| key(crate::hash_key((stack, "below", id))));
+        };
+        let dim = |ctx: &mut PaintCtx<'_, T, O>| ctx.with_opacity((1.0 - offset / width).clamp(0.0, 1.0), |ctx| ctx.declare(pane).fill(style.scrim).finish());
+        let clip = Radii::uniform(style.radius);
+        let covering = match self.swipe { PageSwipe::Held(_) | PageSwipe::Back { left: false } => true, PageSwipe::Home => offset > 0.0, _ => false };
+        match self.swipe {
+            PageSwipe::Back { left: true } if offset < width => ctx.with_clip(pane, clip, |ctx| {
+                let result = f(ctx, true);
+                if let Some(leaving) = &memory.leaving {
+                    dim(ctx);
+                    let at = layer(ctx, offset);
+                    ctx.replay(leaving, at, pool, |id| key(crate::hash_key((stack, "leaving", id))));
+                }
+                result
+            }),
+            _ if covering => ctx.with_clip(pane, clip, |ctx| {
+                if let Some(region) = &memory.below { below(ctx, region); }
+                dim(ctx);
+                let at = layer(ctx, offset);
+                ctx.with_transform(at, |ctx| f(ctx, true))
+            }),
+            _ => {
+                let start = ctx.command_count();
+                let result = f(ctx, false);
+                if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, start); }
+                result
+            }
+        }
     }
 }
 

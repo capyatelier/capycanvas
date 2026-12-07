@@ -16,7 +16,7 @@ use crate::retained::SubtreeBuilder;
 
 pub use dialog::{
     AlertContent, AlertSpacing, AlertWidths, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogKey,
-    DialogLayout, DialogMotion, DialogPage, DialogResponse, DialogScrollArea, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult,
+    DialogLayout, DialogMotion, DialogPage, DialogResponse, PageStack, PageSwipe, DialogScrollArea, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult,
     dialog_key,
 };
 pub use group::{PopupGroup, PopupTrigger, TriggerPress};

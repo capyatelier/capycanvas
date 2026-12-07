@@ -188,6 +188,33 @@ pub(crate) trait TransitionResolver {
     fn sync_list(&self, list: u64, keys: &[u64], fade: Transition, now_ns: u64) -> Option<Vec<u64>>;
     fn record_list_row(&self, list: u64, row: u64, commands: Arc<[DrawCmd]>);
     fn list_exits(&self, list: u64, now_ns: u64) -> Vec<(Arc<[DrawCmd]>, f32)>;
+    fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering) -> PageMemory;
+    fn record_page(&self, stack: u64, page: u64, region: Arc<crate::paint::PaintedRegion>);
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PageMemory { pub below: Option<Arc<crate::paint::PaintedRegion>>, pub leaving: Option<Arc<crate::paint::PaintedRegion>> }
+
+#[derive(Clone, Debug, Default)]
+struct PageHistory { page: u64, painted: Option<Arc<crate::paint::PaintedRegion>>, below: Vec<(u64, Arc<crate::paint::PaintedRegion>)>, leaving: Option<Arc<crate::paint::PaintedRegion>> }
+
+impl PageHistory {
+    fn show(&mut self, page: u64, direction: std::cmp::Ordering) -> PageMemory {
+        if self.page != page {
+            let left = self.painted.take();
+            self.leaving = None;
+            match direction {
+                std::cmp::Ordering::Greater => self.below.extend(left.map(|region| (self.page, region))),
+                std::cmp::Ordering::Less => {
+                    self.leaving = left;
+                    while self.below.pop().is_some_and(|(key, _)| key != page) {}
+                }
+                std::cmp::Ordering::Equal => {}
+            }
+            self.page = page;
+        }
+        PageMemory { below: self.below.last().map(|(_, region)| region.clone()), leaving: self.leaving.clone() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,6 +241,7 @@ pub struct ControlTransitions<O> {
     pub(crate) retiring: HashMap<u64, SurfaceFrame>,
     rings: HashMap<u64, RingShape>,
     lists: HashMap<u64, ListMemory>,
+    pages: HashMap<u64, PageHistory>,
     painted: HashMap<u64, O>,
     previously_painted: HashSet<u64>,
     key_owners: HashMap<u64, O>,
@@ -235,6 +263,7 @@ impl<O> Default for ControlTransitions<O> {
             retiring: HashMap::new(),
             rings: HashMap::new(),
             lists: HashMap::new(),
+            pages: HashMap::new(),
             painted: HashMap::new(),
             previously_painted: HashSet::new(),
             key_owners: HashMap::new(),
@@ -277,6 +306,7 @@ impl<O: Clone> ControlTransitions<O> {
             self.settles.clear();
             self.rings.clear();
             self.lists.clear();
+            self.pages.clear();
             self.key_owners.clear();
             self.active_owners.clear();
         }
@@ -319,6 +349,7 @@ impl<O: Clone> ControlTransitions<O> {
                 self.settles.remove(key);
                 self.rings.remove(key);
                 self.lists.remove(key);
+                self.pages.remove(key);
                 self.active_owners.remove(key);
                 false
             }
@@ -533,6 +564,20 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         let Some(owner) = this.current_owner.as_ref() else { return Vec::new() };
         this.lists.get(&crate::tree::hash_key((owner, list))).map_or_else(Vec::new, |memory| memory.exits.iter()
             .filter(|(_, tween)| !tween.done(now_ns)).map(|(commands, tween)| (commands.clone(), tween.sample(now_ns).0)).collect())
+    }
+
+    fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering) -> PageMemory {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return PageMemory::default() };
+        let key = crate::tree::hash_key((&owner, stack));
+        this.key_owners.insert(key, owner);
+        this.pages.entry(key).or_insert_with(|| PageHistory { page, ..PageHistory::default() }).show(page, direction)
+    }
+
+    fn record_page(&self, stack: u64, page: u64, region: Arc<crate::paint::PaintedRegion>) {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return };
+        if let Some(memory) = this.pages.get_mut(&crate::tree::hash_key((&owner, stack))).filter(|memory| memory.page == page) { memory.painted = Some(region); }
     }
 }
 

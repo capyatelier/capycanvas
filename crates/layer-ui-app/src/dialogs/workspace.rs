@@ -54,7 +54,7 @@ pub(super) fn prompt<'a>(
         start: header.start.map(button), end: header.end.map(button), footer: Default::default(), height: Default::default(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::WorkspacePrompt.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
         page: ctk::DialogPage { key: ctk::hash_key(("workspace-prompt", &prompt.title)), direction: std::cmp::Ordering::Equal,
-            transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
+            transform: pool.id_for(PropertyTarget::DialogPage(layer)) }, swipe: None,
     })
 }
 

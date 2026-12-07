@@ -389,6 +389,7 @@ pub struct PageDialog<'a, I, K> {
     pub slider_key: fn(u64) -> K,
     pub scrollbars: &'a ctk::ScrollbarReveal,
     pub page: DialogPage,
+    pub swipe: Option<ctk::PageSwipe>,
 }
 
 pub struct FloatingPanel<'a, I, K> {
@@ -820,63 +821,70 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
             &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
     }
-    let chrome = PageChrome::of(page, theme);
-    let header = chrome.header;
-    if !chrome.plain {
-        paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header),
-            PageHeader { title: page.title, dialog, buttons: [page.start.as_ref(), page.end.as_ref()], pane: false }, style, theme);
-    }
-    let footer = chrome.footer(ctx, page, theme, pane.width);
-    let top_bar = page.side.as_ref().filter(|side| side.kind == PaneKind::TopBar).map(|side| {
-        let [pad_y, pad_x] = f.top_bar_pad;
-        let width = (pane.width - pad_x * 2.0).min(f.top_bar_width).max(0.0);
-        let rect = Rect::new(pane.x + ((pane.width - width) * 0.5).floor(), pane.y + header + pad_y, width, side.form.height(ctx, theme, width, page.style));
-        side.form.paint(ctx, theme, rect, page.style,
-            &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
-        rect.height + pad_y * 2.0
-    }).unwrap_or(0.0);
-    let header = header + top_bar;
-    if footer > 0.0 {
-        if chrome.footer_top > f.footer_pad[0] {
-            ctx.declare(Rect::new(pane.x, pane.max_y() - footer, pane.width, theme.metrics.spacing.separator)).fill(c.border).finish();
+    let mut paint_pane = |ctx: &mut PaintCtx<'_, LocalHit, O>, still: bool| {
+        let chrome = PageChrome::of(page, theme);
+        let header = chrome.header;
+        if !chrome.plain {
+            paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header),
+                PageHeader { title: page.title, dialog, buttons: [page.start.as_ref(), page.end.as_ref()], pane: false }, style, theme);
         }
-        let top = pane.max_y() - footer + chrome.footer_top;
-        let row = Rect::new(pane.x + f.footer_pad[1], top, (pane.width - f.footer_pad[1] * 2.0).max(0.0), footer - chrome.footer_top - f.footer_pad[2]);
-        let responses: Vec<_> = chrome.buttons(page).into_iter().map(|button| {
-            let part = OverlayPart::Form(button.item);
-            let class = if button.class == CapyButton::Accent { CapyButton::Suggested } else { CapyButton::Raised };
-            DialogResponse { label: button.label, class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
-        }).collect();
-        let buttons = DialogFooter { responses: &responses, lead: 0, gap: f.footer_gap, dialog, owner };
-        let lead = Rect::new(row.x, row.y, (row.width - buttons.width(ctx, theme) - f.footer_gap).max(0.0), row.height);
-        let lead_height = page.footer.lead.height(ctx, theme, lead.width, page.style);
-        page.footer.lead.paint(ctx, theme, Rect::new(lead.x, lead.y + ((lead.height - lead_height) * 0.5).round(), lead.width, lead_height), page.style,
-            &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
-        buttons.paint(ctx, theme, style, Rect::new(row.x, row.y + ((row.height - f.field_height) * 0.5).round(), row.width, f.field_height));
-    }
-    let body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
-    let [top, side, bottom] = chrome.pad;
-    let width = match page.style {
-        FormStyle::Preferences => layer_ui::preferences_content_width(body.width, 0.0),
-        FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker | FormStyle::Panel => (body.width - side * 2.0).max(0.0),
+        let footer = chrome.footer(ctx, page, theme, pane.width);
+        let top_bar = page.side.as_ref().filter(|side| side.kind == PaneKind::TopBar).map(|side| {
+            let [pad_y, pad_x] = f.top_bar_pad;
+            let width = (pane.width - pad_x * 2.0).min(f.top_bar_width).max(0.0);
+            let rect = Rect::new(pane.x + ((pane.width - width) * 0.5).floor(), pane.y + header + pad_y, width, side.form.height(ctx, theme, width, page.style));
+            side.form.paint(ctx, theme, rect, page.style,
+                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
+            rect.height + pad_y * 2.0
+        }).unwrap_or(0.0);
+        let header = header + top_bar;
+        if footer > 0.0 {
+            if chrome.footer_top > f.footer_pad[0] {
+                ctx.declare(Rect::new(pane.x, pane.max_y() - footer, pane.width, theme.metrics.spacing.separator)).fill(c.border).finish();
+            }
+            let top = pane.max_y() - footer + chrome.footer_top;
+            let row = Rect::new(pane.x + f.footer_pad[1], top, (pane.width - f.footer_pad[1] * 2.0).max(0.0), footer - chrome.footer_top - f.footer_pad[2]);
+            let responses: Vec<_> = chrome.buttons(page).into_iter().map(|button| {
+                let part = OverlayPart::Form(button.item);
+                let class = if button.class == CapyButton::Accent { CapyButton::Suggested } else { CapyButton::Raised };
+                DialogResponse { label: button.label, class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
+            }).collect();
+            let buttons = DialogFooter { responses: &responses, lead: 0, gap: f.footer_gap, dialog, owner };
+            let lead = Rect::new(row.x, row.y, (row.width - buttons.width(ctx, theme) - f.footer_gap).max(0.0), row.height);
+            let lead_height = page.footer.lead.height(ctx, theme, lead.width, page.style);
+            page.footer.lead.paint(ctx, theme, Rect::new(lead.x, lead.y + ((lead.height - lead_height) * 0.5).round(), lead.width, lead_height), page.style,
+                &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
+            buttons.paint(ctx, theme, style, Rect::new(row.x, row.y + ((row.height - f.field_height) * 0.5).round(), row.width, f.field_height));
+        }
+        let body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
+        let [top, side, bottom] = chrome.pad;
+        let width = match page.style {
+            FormStyle::Preferences => layer_ui::preferences_content_width(body.width, 0.0),
+            FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker | FormStyle::Panel => (body.width - side * 2.0).max(0.0),
+        };
+        let heading = Rect::new(body.x + ((body.width - width) * 0.5).floor(), body.y + top, width, chrome.title);
+        let column = Rect::new(heading.x, heading.max_y(), width, body.height);
+        let height = page.form.height(ctx, theme, width, page.style) + top + chrome.title + bottom;
+        let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: body, content_height: height,
+            scrollbars: page.scrollbars };
+        page.page.paint_in(ctx, style, body, still, |ctx| page.scroll.paint(ctx, theme, area, target, |ctx, _| {
+            if chrome.title > 0.0 {
+                let title = page_title_style(theme);
+                ctx.declare(Rect::new(heading.x, heading.y, heading.width, title.line_height)).text(page.title, title, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
+            }
+            page.form.paint(ctx, theme, column, page.style,
+                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
+        }));
+        if !chrome.plain && page.scroll.offset_y() > 0.0 {
+            let bar = Rect::new(pane.x, pane.y, pane.width, header);
+            let raised = [BoxShadow { color: c.raised_bar, offset: [0.0, 1.0], blur: 0.0, spread: 0.0 }, BoxShadow { color: c.raised_bar, offset: [0.0, 2.0], blur: 4.0, spread: 0.0 }];
+            ctx.with_clip(Rect::new(body.x, body.y, body.width, theme.metrics.spacing.sm), Radii::ZERO, |ctx| ctx.box_shadows(bar, Radii::ZERO, style.shape, &raised));
+        }
     };
-    let heading = Rect::new(body.x + ((body.width - width) * 0.5).floor(), body.y + top, width, chrome.title);
-    let column = Rect::new(heading.x, heading.max_y(), width, body.height);
-    let height = page.form.height(ctx, theme, width, page.style) + top + chrome.title + bottom;
-    let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: body, content_height: height,
-        scrollbars: page.scrollbars };
-    page.page.paint(ctx, style, body, |ctx| page.scroll.paint(ctx, theme, area, target, |ctx, _| {
-        if chrome.title > 0.0 {
-            let title = page_title_style(theme);
-            ctx.declare(Rect::new(heading.x, heading.y, heading.width, title.line_height)).text(page.title, title, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
-        }
-        page.form.paint(ctx, theme, column, page.style,
-            &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
-    }));
-    if !chrome.plain && page.scroll.offset_y() > 0.0 {
-        let bar = Rect::new(pane.x, pane.y, pane.width, header);
-        let raised = [BoxShadow { color: c.raised_bar, offset: [0.0, 1.0], blur: 0.0, spread: 0.0 }, BoxShadow { color: c.raised_bar, offset: [0.0, 2.0], blur: 4.0, spread: 0.0 }];
-        ctx.with_clip(Rect::new(body.x, body.y, body.width, theme.metrics.spacing.sm), Radii::ZERO, |ctx| ctx.box_shadows(bar, Radii::ZERO, style.shape, &raised));
+    match page.swipe {
+        Some(swipe) => ctk::PageStack { stack: hash_key(("page-dialog", dialog.0)), page: page.page, swipe, pool: page.pool, key: page.slider_key }
+            .paint(ctx, style, pane, paint_pane),
+        None => paint_pane(ctx, false),
     }
 }
 

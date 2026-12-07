@@ -269,6 +269,73 @@ impl DragSettle {
     }
 }
 
+pub const SWIPE_FLING_VELOCITY: f32 = 300.0;
+pub const SWIPE_OVERSHOOT: f32 = 0.1;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwipeSpec { pub travel: f32, pub spring: SpringParams, pub fling_velocity: f32, pub before: Zone }
+
+impl SwipeSpec {
+    pub const fn new(travel: f32, spring: SpringParams) -> Self {
+        Self { travel, spring, fling_velocity: SWIPE_FLING_VELOCITY, before: Zone::Locked }
+    }
+
+    pub fn overshooting(self) -> Self {
+        Self { before: Zone::Resist { max_travel: self.travel * SWIPE_OVERSHOOT, stiffness: RUBBER_BAND }, ..self }
+    }
+
+    fn settle(&self) -> SettleSpec {
+        SettleSpec { free: [0.0, self.travel], below: self.before, above: Zone::Locked, detents: Vec::new(),
+            snaps: SnapPoints::Points(vec![0.0, self.travel]), spring: self.spring, fling_velocity: self.fling_velocity, deceleration: 0.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwipeStep { Ignored, Held, Moved, Released(bool) }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwipeTrack { settle: DragSettle, origin: Option<f32> }
+
+impl SwipeTrack {
+    pub fn accepts(source: crate::PointerSource) -> bool { source.is_touch() }
+
+    pub fn pointer(&mut self, spec: &SwipeSpec, event: &crate::PointerEvent, along: f32, reduced: bool) -> SwipeStep {
+        use crate::PointerPhase as P;
+        if !self.tracking() { return SwipeStep::Ignored; }
+        match event.phase {
+            P::Down => SwipeStep::Held,
+            P::Move => { self.drag(spec, along, event.now_ns, reduced); SwipeStep::Moved }
+            P::Up => {
+                self.drag(spec, along, event.now_ns, reduced);
+                SwipeStep::Released(self.release(spec, event.now_ns, reduced) == Some(true))
+            }
+            P::Cancel | P::Leave => {
+                self.release(spec, event.now_ns, true);
+                SwipeStep::Released(false)
+            }
+        }
+    }
+
+    pub fn press(&mut self, along: f32, now_ns: u64) {
+        let offset = self.settle.press(now_ns);
+        self.origin = Some(along - offset);
+    }
+
+    pub fn drag(&mut self, spec: &SwipeSpec, along: f32, now_ns: u64, reduced: bool) -> bool {
+        let Some(origin) = self.origin else { return false };
+        self.settle.drag(&spec.settle(), along - origin, now_ns, reduced);
+        true
+    }
+
+    pub fn release(&mut self, spec: &SwipeSpec, now_ns: u64, reduced: bool) -> Option<bool> {
+        self.origin.take()?;
+        Some(self.settle.release(&spec.settle(), now_ns, reduced) >= spec.travel)
+    }
+
+    pub fn tracking(&self) -> bool { self.origin.is_some() }
+    pub fn offset(&self) -> f32 { self.settle.target() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

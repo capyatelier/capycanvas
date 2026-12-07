@@ -34,7 +34,7 @@ pub mod window_chrome;
 pub use a11y::{FocusPriority, TreeBuilder};
 pub use contact_gestures::{Axis as GestureAxis, Intent as GestureIntent, Policy as GesturePolicy};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
-pub use settle::{DragSettle, SettleSpec, SnapPoints};
+pub use settle::{DragSettle, SettleSpec, SnapPoints, SwipeSpec, SwipeStep, SwipeTrack};
 pub use component::{
     BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SliderController,
     SliderGroup, SliderHit, controls_revision,
@@ -79,7 +79,7 @@ pub use motion::{
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, MountedPartBuilder, MountedParts, PartTable, Target};
 pub use overlay::{
     AlertContent, AlertSpacing, AlertWidths, ChoiceIndicator, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton,
-    DialogKey, DialogLayout, DialogMotion, DialogPage, DialogResponse, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
+    DialogKey, DialogLayout, DialogMotion, DialogPage, DialogResponse, PageStack, PageSwipe, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
     PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, InlineMenuRelease, InlineMenuSample, PageReveal, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, TOOLTIP_DELAY_NS,
     ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,
