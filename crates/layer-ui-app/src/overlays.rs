@@ -175,7 +175,7 @@ pub(crate) fn handle_popups_pointer(
     if let Some(drag) = ctx.state_mut().dialogs.drag(ev) { return form_update(ctx, drag); }
     let pressed = hit.and_then(|h| {
         let part = ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten()?;
-        Some((part, ctx.hits().iter().find_map(|(rect, other)| (*other == h).then_some(*rect))?))
+        Some((part, ctx.rect_of(h)?))
     });
     if let Some(lift) = pressed.and_then(|(part, _)| lift_row(ctx, part, ev)) { return form_update(ctx, lift); }
     let track = pressed.and_then(|(part, rect)| {
@@ -274,7 +274,7 @@ fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: L
             update
         }),
         Some(Activation::Menu(model)) => {
-            let anchor = ctx.hits().iter().find_map(|(rect, h)| (*h == hit).then_some(*rect)).unwrap_or_default();
+            let anchor = ctx.rect_of(hit).unwrap_or_default();
             let source = MenuSource::Frozen(AppPopupKey::Dialog(part.item), std::sync::Arc::new(model));
             Update::intent(source.open(anchor, Some((hit.mount, node))))
         }

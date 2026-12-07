@@ -11,7 +11,7 @@ use accesskit::NodeId;
 use ctk::{
     ImeCursorState, ImeEvent, TextField, KeyModifiers, KeyPress, LongPressEvent, MountId,
     MountRegistry, NumberFieldState, NumericControlAction, NumericControlsUpdate, PointerEvent,
-    PointerPhase, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView, SecondaryClickEvent,
+    PointerPhase, ScrollAreaKey, ScrollHitOffset, ScrollView, SecondaryClickEvent,
     SliderGroup, SliderHit, Update, controls_revision, hash_key,
 };
 use ctk_scene::{Rect, TransformId};
@@ -839,20 +839,8 @@ impl PanelRegistry {
                 || i.body.scroll().is_some_and(ScrollView::has_active_drag)
         })
     }
-    fn scroll_view_by_key(&self, key: ScrollAreaKey) -> Option<&ScrollView> {
-        self.instances.values().filter_map(|i| i.body.scroll()).find(|sv| sv.key() == key)
-    }
-    pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.live_scroll_offset(key).unwrap_or(0.0) }
-    pub fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_view_by_key(key).map(ScrollView::offset_y) }
-    pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32, max_y: Option<f32>) -> bool {
-        self.instances.values_mut().filter_map(|i| i.body.scroll_mut()).find(|sv| sv.key() == key)
-            .is_some_and(|sv| sv.sync_offset(offset_y, max_y))
-    }
-    pub fn on_scroll_built(&mut self, key: ScrollAreaKey, binding: ScrollBinding) -> Option<f32> {
-        let view = self.instances.values_mut().filter_map(|inst| inst.body.scroll_mut()).find(|sv| sv.key() == key)?;
-        view.on_binding(binding);
-        Some(view.offset_y())
-    }
+    pub fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> { self.instances.values().filter_map(|i| i.body.scroll()) }
+    pub fn scroll_views_mut(&mut self) -> impl Iterator<Item = &mut ScrollView> { self.instances.values_mut().filter_map(|i| i.body.scroll_mut()) }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> {
         self.instances.values().filter_map(|i| i.body.sliders())
             .filter(|sg| sg.accepts(id)).find_map(|sg| sg.optimistic_value(id))

@@ -4,6 +4,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use accesskit::{ActionRequest, Node, NodeId, TreeUpdate};
+use contact_gestures::{Axis, Intent};
 use ctk_scene::{Rect, ScrollId, TransformId};
 
 use crate::a11y::{NodeOwners, TreeBuilder};
@@ -122,6 +123,8 @@ pub trait Component: Sized {
     fn activate_on(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> crate::ActivateOn { crate::ActivateOn::Release }
     fn holds_from_mouse(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn container_handle(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> Option<crate::ContainerHandle> { None }
+    fn scroll_area(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> Option<ScrollBinding> { None }
+    fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, _target: &Self::Target) -> Option<&'a mut ScrollView> { None }
     fn gesture_policy(_ctx: &Self::EventCtx<'_>) -> contact_gestures::Policy {
         contact_gestures::Policy::logical(1.)
     }
@@ -971,6 +974,13 @@ impl<C: Component> Components<C> {
                         let ev = &ev.delivered(activate_on == crate::ActivateOn::Press, declared.and_then(|(_, handle)| handle));
                         let (routed, rect) =
                             hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
+                        if let Some(r) = routed && ev.gesture.is_none_or(|g| g == Intent::Drag(Axis::Vertical))
+                            && let Some(b) = C::scroll_area(ctx, &r.target)
+                            && let Some(view) = entries[idx].scroll_view(ctx, &r.target) {
+                            view.on_binding(b);
+                            let update = view.handle_pointer(ev, Some((b.scroll_id, b.transform_id, b.max_scroll_y)));
+                            if update.consumed { return update; }
+                        }
                         let state = Interaction::PRESSED.with(Interaction::HOVER, !is_touch);
                         entries[idx].handle(ctx, routed, rect, ComponentInput::Pointer(ev, state))
                     }
@@ -991,6 +1001,9 @@ impl<C: Component> Components<C> {
                                 RoutedHit { owner: k.clone(), target: t.clone() }
                             })
                         };
+                        if let Some(r) = routed.as_ref() && let Some(view) = entries[idx].scroll_view(ctx, &r.target).filter(|v| v.has_active_drag()) {
+                            return view.handle_pointer(ev, None);
+                        }
                         let hovered = if is_up { over && stayed } else { over && !is_touch };
                         let ev = &ev.delivered(is_up && hovered && release_activates, None);
                         let state = Interaction::PRESSED.with(Interaction::HOVER, hovered);
@@ -1000,6 +1013,9 @@ impl<C: Component> Components<C> {
                     }
                     PointerPhase::Cancel | PointerPhase::Leave => {
                         let routed = interaction.take_pressed_routed();
+                        if let Some(r) = routed.as_ref() && let Some(view) = entries[idx].scroll_view(ctx, &r.target).filter(|v| v.has_active_drag()) {
+                            return view.handle_pointer(ev, None);
+                        }
                         entries[idx].handle(
                             ctx,
                             routed.as_ref(),
@@ -1046,6 +1062,20 @@ impl<C: Component> Components<C> {
         }
         combined.merge(resp);
         (combined, transition)
+    }
+
+    pub fn route_wheel(
+        &mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target, C::Key>, scrolls: &[crate::ScrollHitOffset], input: &crate::ScrollInput,
+    ) -> Option<Update<C::Msg>> {
+        for (hit, _) in hits.hit_path_for(input.pos, scrolls, None) {
+            let Some(&idx) = self.index.get(&hit.owner) else { continue };
+            if let Some(b) = C::scroll_area(ctx, &hit.target).filter(|b| b.max_scroll_y > 0.0)
+                && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target) {
+                view.on_binding(b);
+                return Some(view.handle_wheel(input.delta[1], b.max_scroll_y));
+            }
+        }
+        None
     }
 
     pub fn route_input<'p>(
@@ -1526,6 +1556,7 @@ pub struct ScrollView {
     drag: Option<ScrollDragState>,
     thumb_drag: Option<ThumbDragState>,
     revision: u64,
+    bound: Option<ScrollBinding>,
 }
 
 pub type ScrollController = ScrollView;
@@ -1534,7 +1565,16 @@ impl ScrollView {
     pub fn new(key: ScrollAreaKey) -> Self {
         Self {
             key, offset_y: 0.0, built_offset_y: 0.0,
-            rebuild_threshold: 44.0, drag: None, thumb_drag: None, revision: 0,
+            rebuild_threshold: 44.0, drag: None, thumb_drag: None, revision: 0, bound: None,
+        }
+    }
+
+    pub fn viewport(&self) -> Rect { self.bound.map_or(Rect::ZERO, |b| b.viewport_rect) }
+
+    pub fn scroll_by<Msg>(&mut self, delta_y: f32) -> Update<Msg> {
+        match self.bound {
+            Some(b) if delta_y != 0.0 => self.handle_wheel(delta_y, b.max_scroll_y),
+            _ => Update::ignored(),
         }
     }
 
@@ -1612,6 +1652,7 @@ impl ScrollView {
     }
 
     pub fn on_binding(&mut self, binding: ScrollBinding) {
+        self.bound = Some(binding);
         let ScrollBinding { scroll_id, transform_id, max_scroll_y, built_offset_y, .. } = binding;
         self.offset_y = self.offset_y.clamp(0.0, max_scroll_y.max(0.0));
         self.built_offset_y = built_offset_y.clamp(0.0, max_scroll_y.max(0.0));

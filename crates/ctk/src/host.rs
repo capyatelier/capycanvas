@@ -1004,6 +1004,26 @@ where
     out
 }
 
+pub fn dispatch_wheel<C, S, PK, PM, G>(
+    components: &mut Components<C>,
+    state: &mut S,
+    hits: &OwnedHits<C::Target, C::Key>,
+    input: &crate::ScrollInput,
+    scrolls: &[ScrollHitOffset],
+    make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
+) -> Option<WindowOutcome<C::Msg>>
+where
+    C: Component,
+    C::Target: Clone + PartialEq + Hash,
+    G: Copy + Eq + Hash,
+    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+{
+    let upd = components.route_wheel(&mut make_ctx(state, scrolls), hits, scrolls, input)?;
+    let mut out = WindowOutcome::default();
+    state.as_mut().apply_update(components, upd, &mut out);
+    Some(out)
+}
+
 pub fn dispatch_component_input<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,

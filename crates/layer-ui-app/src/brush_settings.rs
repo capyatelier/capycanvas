@@ -438,9 +438,9 @@ fn pen_input(view: &BrushSettingsView, pen: PenInput) -> Option<&layer_ui::Brush
 fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
     let node = OverlayPart::Form(part).node();
     if let Some(id) = view(ctx.state().snapshot.as_deref()).and_then(|view| pen_toggle(view, part)) {
-        let anchor = ctx.hits().iter().find_map(|(rect, h)| (*h == hit).then_some(*rect)).unwrap_or_default();
+        let anchor = ctx.rect_of(hit).unwrap_or_default();
         let host = &mut ctx.state_mut().brush_settings;
-        host.dynamics_anchor = anchor;
+        host.dynamics_anchor = anchor.translate(0.0, host.form.scroll().offset_y());
         host.dynamics.toggle(id);
         let update = Update::consumed().with_rebuild();
         return match node { Some(node) => update.with_focus(node), None => update };
@@ -454,7 +454,7 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
             update
         }),
         Some(Activation::Menu(model)) => {
-            let anchor = ctx.hits().iter().find_map(|(rect, h)| (*h == hit).then_some(*rect)).unwrap_or_default();
+            let anchor = ctx.rect_of(hit).unwrap_or_default();
             Update::intent(MenuSource::Frozen(AppPopupKey::Dialog(part.item), std::sync::Arc::new(model)).open(anchor, Some((hit.mount, node))))
         }
         Some(Activation::Effect(effect)) => Update::consumed().with_effect(effect),
@@ -496,7 +496,7 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         return match phase { ContactPhase::Down => update.with_capture(), ContactPhase::Move => update, _ => update.with_release() };
     }
     let track = pressed.zip(hit).and_then(|(part, hit)| {
-        let rect = ctx.hits().iter().find_map(|(rect, h)| (*h == hit).then_some(*rect))?;
+        let rect = ctx.rect_of(hit)?;
         let DialogItem::Brush(brush_item) = part.item else { return None };
         let (numeric, value) = slider(view(ctx.state().snapshot.as_deref())?, brush_item)?;
         Some((part, rect, numeric.clone(), value))
@@ -506,7 +506,7 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     let slide = form.slide(track.as_ref().map(|(part, rect, numeric, value)| (*part, *rect, numeric, *value)), ev, || shell.next_action_seq());
     if let Some(slide) = slide { return form_update(ctx, slide); }
     let pressed_rect = track.as_ref().map(|(part, rect, ..)| (*part, *rect)).or_else(|| pressed.zip(hit).and_then(|(part, hit)|
-        Some((part, ctx.hits().iter().find_map(|(rect, other)| (*other == hit).then_some(*rect))?))));
+        Some((part, ctx.rect_of(hit)?))));
     let focused = ctx.focused();
     let field = ctx.state_mut().brush_settings.form.pointer(pressed_rect, ev, focused);
     let mut update = form_update(ctx, field);
@@ -554,13 +554,6 @@ pub(crate) fn focus_lost(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) ->
     form_update(ctx, form)
 }
 
-pub(crate) fn wheel(ctx: &mut CapyEventCtx<'_>, delta: f32) -> Update<AppIntent> {
-    let host = &mut ctx.state_mut().brush_settings;
-    let closed = host.dynamics.close();
-    let update = host.form.wheel(delta).flat_map(|_| Update::consumed());
-    if closed { update.with_rebuild() } else { update }
-}
-
 pub(crate) fn dismiss(state: &mut HostState, generation: Option<u64>) -> bool {
     state.brush_settings.dynamics.dismiss(PEN_POPOVER, generation)
 }
@@ -574,7 +567,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     let theme = &frame.frame().theme;
     let title = view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)?;
     let scope = out.begin_overlay();
-    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor, Rect::from_size(frame.frame().viewport), &title, &row.setting);
+    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor.translate(0.0, -host.form.scroll().offset_y()), Rect::from_size(frame.frame().viewport), &title, &row.setting);
     let mut register = |out: &mut crate::retained::CapyPaintCtx<'_>, brush_item, target| {
         let overlay = OverlayPart::Form(part(brush_item, target));
         let node = overlay.node();

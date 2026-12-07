@@ -283,10 +283,13 @@ fn activate(ctx: &mut CapyEventCtx<'_>, part: PhonePart, hit: LocalHit, rect: Re
     Update::intent(AppIntent::from(UiAction::Phone { action }))
 }
 
-#[derive(Default)]
 pub(crate) struct PhoneMenuComponent {
     contact: PhoneMenuContact,
     nav: ctk::InlineMenuNav<PhoneMenuPart>,
+}
+
+impl Default for PhoneMenuComponent {
+    fn default() -> Self { Self { contact: PhoneMenuContact::default(), nav: ctk::InlineMenuNav::new(OverlayScroll::PhoneMenu.key()) } }
 }
 
 fn menu_open(snap: &UiSnapshot) -> bool { snap.layout.phone.menu && snap.phone_menu.is_some() }
@@ -351,8 +354,7 @@ impl PhoneMenuComponent {
                 let contact = &mut self.contact;
                 let split = |delta, past_slop| match contact.sample_swipe(delta, width, past_slop, false, time) {
                     PhoneMenuSwipe::Back(progress) => ctk::InlineMenuSample::Reveal(progress),
-                    PhoneMenuSwipe::Scroll => ctk::InlineMenuSample::Scroll,
-                    PhoneMenuSwipe::Pending => ctk::InlineMenuSample::Pending,
+                    PhoneMenuSwipe::Scroll | PhoneMenuSwipe::Pending => ctk::InlineMenuSample::Pending,
                 };
                 match self.nav.drag(event.pos, split) {
                     None => Update::ignored(),
@@ -386,9 +388,7 @@ impl PhoneMenuComponent {
 }
 
 impl PhoneMenuComponent {
-    pub(crate) fn wheel(&mut self, delta: f32) -> Update<AppIntent> {
-        if self.nav.wheel(delta) { Update::consumed().with_rebuild() } else { Update::consumed() }
-    }
+    pub(crate) fn scroll_mut(&mut self) -> &mut ctk::ScrollView { self.nav.scroll_mut() }
 
     pub(crate) fn key(&mut self, ctx: &CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<AppIntent> {
         let Some(snap) = ctx.state().snapshot.clone() else { return Update::ignored() };

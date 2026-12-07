@@ -4,9 +4,9 @@ use super::mounted::{ChromeMount, ChromeControl};
 use ctk::paint::ButtonParent;
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
-use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, DialogScroll,
+use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, ScrollAreaKey, ScrollView,
     DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, hash_key};
-use crate::components::form::{Form, FormBinding, FormPart, FormStyle};
+use crate::components::form::{Form, FormBinding, FormPart, FormStyle, FormTarget};
 use ctk::TypeStyle;
 use ctk_scene::TextAlign;
 use crate::components::progress::Progress;
@@ -38,11 +38,19 @@ pub enum OverlayPart<A, I = ()> {
     CommandSearchInput, CommandSearchClose,
     CommandSearchResult(String),
     Form(FormPart<I>),
-    DialogBody,
+    DialogBody(ScrollAreaKey),
     ProgressCancel { job: u64 },
     LaunchCover,
 }
 impl<A, I: Hash> OverlayPart<A, I> {
+    pub fn gesture_offers(&self, source: ctk::PointerSource) -> Option<ctk::GestureOffers> {
+        match self {
+            Self::Form(FormPart { target: FormTarget::Grip(_), .. }) => Some(ctk::Pickup::Immediate.offers()),
+            Self::Form(FormPart { target: FormTarget::Slider, .. }) => source.is_touch().then_some(ctk::GestureOffers::TAP | ctk::GestureOffers::HORIZONTAL),
+            Self::Form(FormPart { target, .. }) => (*target != FormTarget::Surface).then_some(ctk::GestureOffers::TAP_YIELDING_DRAGS),
+            _ => None,
+        }
+    }
     pub fn node(&self) -> Option<NodeId> {
         match self {
             Self::CanvasBarAction { .. } | Self::CanvasBarMenu { .. } => Some(ctk::a11y::keyed_node(a11y::CANVAS_BAR_ITEM_BASE, self.part_key())),
@@ -85,7 +93,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::RestartCanvas => hash_key(12u8),
             Self::WorkspaceStatusAction { retry } => hash_key(("workspace-status", *retry)),
             Self::Form(part) => hash_key((13u8, part)),
-            Self::DialogBody => hash_key(14u8),
+            Self::DialogBody(_) => hash_key(14u8),
             Self::ProgressCancel { job } => hash_key((15u8, *job)),
             Self::LaunchCover => hash_key(17u8),
         }
@@ -307,7 +315,7 @@ pub struct PageDialog<'a, I, K> {
     pub side: Option<PageSidebar<'a, I>>,
     pub form: Form<'a, I>,
     pub style: FormStyle,
-    pub scroll: &'a DialogScroll,
+    pub scroll: &'a ScrollView,
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
@@ -328,7 +336,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub tools: Vec<PageButton<'a, I>>,
     pub side: Option<PanelRail<'a, I>>,
     pub form: Form<'a, I>,
-    pub scroll: &'a DialogScroll,
+    pub scroll: &'a ScrollView,
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
@@ -394,7 +402,7 @@ struct PaneForms<'p, 'a, I, K> {
     side: Option<&'p Form<'a, I>>,
     rail: Option<f32>,
     form: &'p Form<'a, I>,
-    scroll: &'p DialogScroll,
+    scroll: &'p ScrollView,
     pool: &'p StableTransformPool<K>,
     scroll_key: &'p K,
     slider_key: fn(u64) -> K,
@@ -674,7 +682,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let leading = page.side.filter(|_| page.stacked && page.rail.is_none()).map(|side| (side, side.height(ctx, theme, content.width, page.style)));
     let lead = leading.map_or(0.0, |(_, height)| height + gap);
     let height = lead + page.form.height(ctx, theme, content.width, page.style);
-    let target = controls.hit(OverlayPart::DialogBody);
+    let target = controls.hit(OverlayPart::DialogBody(page.scroll.key()));
     let mut bind = |part: FormPart<I>, tip: &str| {
         let part = OverlayPart::Form(part);
         let node = part.node().expect("form parts have nodes");
@@ -720,7 +728,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     let sidebar = page.side.as_ref().filter(|side| side.kind == PaneKind::Sidebar)
         .map(|side| (side, Rect::new(card.x, card.y, f.sidebar_width(card.width).min(card.width), card.height)));
     let pane = sidebar.map_or(card, |(_, r)| Rect::new(r.max_x(), card.y, card.max_x() - r.max_x(), card.height));
-    let target = controls.hit(OverlayPart::DialogBody);
+    let target = controls.hit(OverlayPart::DialogBody(page.scroll.key()));
     let bind = |controls: &mut ChromeMount<O, OverlayPart<A, I>>, part: FormPart<I>, tip: &str| {
         let part = OverlayPart::Form(part);
         let node = part.node().expect("form parts have nodes");

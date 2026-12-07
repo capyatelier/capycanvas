@@ -9,7 +9,7 @@ use ctk::{
     ComponentInput, Components, CompositorMotionState, Effect, EventOutcome,
     ImeCursorState, ImeEvent, TextField, KeyModifiers, KeyPress,
     LocalHit, MountId, PodDamageTracker, PointerEvent, PointerPhase,
-    PointerSource, RoutedHit, ScrollAreaKey, ScrollHitOffset, ScrollInput, SearchDialogState,
+    PointerSource, RoutedHit, ScrollAreaKey, ScrollHitOffset, ScrollInput, ScrollView, SearchDialogState,
     SecondaryClickEvent, StableTransformPool, StillBackdropRect, SurfaceTone,
     TooltipCatalog, UpdateOp, WindowChromeState, WindowOutcome,
     WindowShell, dispatch_accessibility_action, dispatch_component_input,
@@ -120,10 +120,10 @@ impl LayoutTree {
     pub(crate) fn find_header_rect(&self, pred: impl Fn(&HeaderPart) -> bool) -> Option<Rect> {
         self.hits.iter().find_map(|(r, h)| self.parts.with_header(*h, &pred).filter(|&ok| ok).map(|_| *r))
     }
-    fn scroll_hit_offsets(&self, live: Option<&PanelRegistry>, captured: Option<&[(ScrollAreaKey, f32)]>, out: &mut Vec<ScrollHitOffset>) {
+    fn scroll_hit_offsets(&self, live: Option<&HostState>, captured: Option<&[(ScrollAreaKey, f32)]>, out: &mut Vec<ScrollHitOffset>) {
         let sampled = captured.or(self.sampled_scroll_offsets.as_deref());
         self.scroll_bindings.fill_hit_offsets(|key| {
-            live.and_then(|panels| panels.live_scroll_offset(key)).or_else(|| {
+            live.and_then(|state| state.live_scroll_offset(key)).or_else(|| {
                 sampled?.iter().find(|(k, _)| *k == key).map(|(_, y)| *y)
             })
         }, out);
@@ -253,8 +253,16 @@ impl HostState {
     }
     pub(crate) fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
         let max_y = self.layout.scroll_bindings.get(&key).map(|b| b.max_scroll_y);
-        self.panels.sync_scroll_offset(key, offset_y, max_y)
+        self.scroll_view_mut(key).is_some_and(|view| view.sync_offset(offset_y, max_y))
     }
+    fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> {
+        self.panels.scroll_views().chain(self.dialogs.scroll_views()).chain(self.brush_settings.form.scroll_views()).chain(self.calibration.form.scroll_views())
+    }
+    pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
+        self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut()).chain(self.brush_settings.form.scroll_views_mut())
+            .chain(self.calibration.form.scroll_views_mut()).find(|view| view.key() == key)
+    }
+    pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
     pub(crate) fn with_panel<R>(
         &mut self, layout: &LayoutTree, mount: MountId, scroll_offsets: &[ScrollHitOffset],
         f: impl FnOnce(&mut dyn PanelModule, &mut PanelEventCtx<'_>) -> R,
@@ -333,6 +341,7 @@ impl<'a> CapyEventCtx<'a> {
     pub(crate) fn layout_arc(&self) -> Arc<LayoutTree> { self.layout.clone() }
     pub(crate) fn parts(&self) -> &ScenePartTables { &self.origin.as_deref().unwrap_or(&self.layout).parts }
     pub(crate) fn hits(&self) -> &SceneHits { &self.layout.hits }
+    pub(crate) fn rect_of(&self, hit: LocalHit) -> Option<Rect> { self.layout.hits.rect_of(self.scroll_offsets, &hit) }
 
     pub(crate) fn state(&self) -> &HostState { self.state }
     pub(crate) fn state_mut(&mut self) -> &mut HostState { self.state }
@@ -484,7 +493,7 @@ impl WorkspaceHost {
     }
     fn input_layout_at(&mut self, seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> Option<Arc<LayoutTree>> {
         let layout = if seq == 0 { &self.state.layout } else { self.inputs.at(seq)? }.clone();
-        layout.scroll_hit_offsets((seq == 0).then_some(&self.state.panels), captured, &mut self.scroll_offsets);
+        layout.scroll_hit_offsets((seq == 0).then_some(&self.state), captured, &mut self.scroll_offsets);
         Some(layout)
     }
     fn presented_input_layout(&mut self) -> Arc<LayoutTree> {
@@ -522,7 +531,7 @@ impl WorkspaceHost {
         let presented = self.presented_layout();
         let layout = presented.as_ref().unwrap_or(&self.state.layout);
         let mut offsets = Vec::new();
-        layout.scroll_hit_offsets(presented.is_none().then_some(&self.state.panels), None, &mut offsets);
+        layout.scroll_hit_offsets(presented.is_none().then_some(&self.state), None, &mut offsets);
         hit_probe(layout, pts, &offsets)
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
@@ -530,7 +539,7 @@ impl WorkspaceHost {
     #[cfg(test)]
     pub(crate) fn live_scroll_offsets(&self) -> Vec<f32> {
         let mut out = Vec::new();
-        self.state.layout.scroll_hit_offsets(Some(&self.state.panels), None, &mut out);
+        self.state.layout.scroll_hit_offsets(Some(&self.state), None, &mut out);
         out.into_iter().map(|offset| offset.delta_y).collect()
     }
     #[cfg(test)]
@@ -594,7 +603,7 @@ impl WorkspaceHost {
     pub fn set_stamp_preview(&mut self, id: u32, tex: Option<(u64, f32)>) -> bool {
         self.state.bubbles.set_stamp_preview(id, tex)
     }
-    pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.state.panels.scroll_offset(key) }
+    pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.state.live_scroll_offset(key).unwrap_or(0.0) }
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
         self.state.sync_scroll_offset(key, offset_y)
     }
@@ -820,10 +829,10 @@ impl WorkspaceHost {
             || self.state.bubbles.interaction.has_active_interaction() || self.state.panels.has_any_active_interaction()
     }
     fn fill_scroll_offsets(&mut self, layout: &LayoutTree, presented: bool) {
-        layout.scroll_hit_offsets((!presented).then_some(&self.state.panels), None, &mut self.scroll_offsets);
+        layout.scroll_hit_offsets((!presented).then_some(&self.state), None, &mut self.scroll_offsets);
     }
     pub fn direct_scroll_targets(&self) -> Vec<DirectScrollTarget> {
-        self.state.layout.scroll_bindings.direct_targets(|key| self.state.panels.scroll_offset(key))
+        self.state.layout.scroll_bindings.direct_targets(|key| self.state.live_scroll_offset(key).unwrap_or(0.0))
     }
 
     fn reconcile_closed_menu(&mut self, win: &mut WindowOutcome<AppIntent>) {
@@ -1198,6 +1207,11 @@ impl WorkspaceHost {
             }
         }
         let scroll = ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers);
+        let focused = self.components.focused_node();
+        if let Some(win) = ctk::dispatch_wheel(&mut self.components, &mut self.state, &layout.hits, &scroll, &self.scroll_offsets,
+            |s, offsets| CapyEventCtx::with_layout(s, layout.clone(), offsets, focused, now_ns)) {
+            return self.finish_outcome(win, now_ns);
+        }
         let mut dispatch = |hit: RoutedHit<LocalHit, ComponentKey>, rect| {
             let (mount, owner) = (hit.target.mount, hit.owner);
             let before = self.state.panels.state_revision(mount);
@@ -1205,9 +1219,8 @@ impl WorkspaceHost {
             win.needs_rebuild |= self.state.panels.state_revision(mount) != before;
             win
         };
-        if let Some((hit, rect)) = top.clone() && hit.owner == ComponentKey::Popups {
-            let win = dispatch(hit, rect);
-            return self.finish_outcome(win, now_ns);
+        if top.as_ref().is_some_and(|(hit, _)| hit.owner == ComponentKey::Popups) {
+            return UiEventOutcome { consumed: true, ..Default::default() };
         }
         if let Some((hit, rect)) = top && layout.parts.with_panel(hit.target, |_, p|
             matches!(p, PanelPart::NumericReadout { .. } | PanelPart::NumericDial { .. } | PanelPart::Slider { .. })) == Some(true)

@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::hash::Hash;
 
 use accesskit::{NodeId, Role};
@@ -392,37 +391,13 @@ pub struct DialogScrollArea<'a, K, C> {
     pub shows_scrollbar: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct DialogScroll {
-    page: u64,
-    offset: f32,
-    max: Cell<f32>,
-    viewport: Cell<Rect>,
-}
-
-impl DialogScroll {
-    pub fn offset(&self) -> f32 { self.offset }
-    pub fn viewport(&self) -> Rect { self.viewport.get() }
-
-    pub fn show(&mut self, page: u64) {
-        if self.page != page { *self = Self { page, ..Self::default() }; }
-    }
-
-    pub fn scroll_by(&mut self, delta: f32) -> bool {
-        let next = (self.offset + delta).clamp(0.0, self.max.get());
-        let moved = next != self.offset;
-        self.offset = next;
-        moved
-    }
-
+impl crate::ScrollView {
     pub fn paint<K: Eq + Hash, T, O, C: Copy, Th: ScrollbarCatalog<Class = C>, R>(
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, area: DialogScrollArea<'_, K, C>, target: T,
         content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect) -> R,
     ) -> R {
         let DialogScrollArea { pool, key, class, viewport, content_height, shows_scrollbar } = area;
-        let spec = ScrollSpec { key, viewport, content_height, offset_y: self.offset };
-        self.max.set((content_height - viewport.height).max(0.0));
-        self.viewport.set(viewport);
+        let spec = ScrollSpec { key, viewport, content_height, offset_y: self.offset_y() };
         let guard = ctx.begin_scroll(pool, spec, |_, _| target);
         let result = content(ctx, Rect::new(viewport.x, viewport.y, viewport.width, content_height.max(viewport.height)));
         if shows_scrollbar {

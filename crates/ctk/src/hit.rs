@@ -674,6 +674,10 @@ impl<T, O> OwnedHits<T, O> {
         self.inner.iter_entries().map(|(r, sid, h)| (r, sid, &h.owner, &h.target))
     }
 
+    pub fn rect_of(&self, scrolls: &[ScrollHitOffset], target: &T) -> Option<Rect> where T: PartialEq {
+        self.visible_rect(scrolls, |hit| hit == target)
+    }
+
     pub fn visible_rect(&self, scrolls: &[ScrollHitOffset], pred: impl Fn(&T) -> bool) -> Option<Rect> {
         self.iter_entries().find_map(|(rect, scroll, _, target)| {
             if !pred(target) { return None; }

@@ -3062,7 +3062,9 @@ fn tool_picker_searches_selects_and_adds_tools_and_the_manager_deletes_after_its
     };
     run(&mut session, &mut host, &mut snap, vec![UiAction::Customize { action: CustomizationAction::InsertTools { panel: Panel::Toolbar, before: None } }]);
     let card = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_overlay(*h, |p| (*p == OverlayPart::DialogCard).then_some(*r)).flatten()).unwrap();
-    assert!(host.scroll_event([card.x + card.width * 0.5, card.y + card.height * 0.5], [0., 200.], 3).needs_rebuild, "the long tool list scrolls");
+    let centre = [card.x + card.width * 0.5, card.y + card.height * 0.5];
+    assert!(host.scroll_event(centre, [0., 200.], 3).needs_rebuild, "the long tool list scrolls");
+    host.scroll_event(centre, [0., -200.], 4);
     assert!(click(&mut host, &form(DialogItem::ToolSearch, FormTarget::Field)).is_empty());
     let typed: Vec<_> = "zoom in".chars().flat_map(|c| host.key_event(&KeyPress { keysym: c as u32, utf8: c.to_string(), modifiers: KeyModifiers::default() }, 5)
         .into_ui_actions().collect::<Vec<_>>()).collect();
@@ -13769,7 +13771,7 @@ fn bs9_the_narrow_brush_settings_rail_stays_above_the_scrolling_form() {
     };
     let search = |part: &crate::overlays::OverlayPart| *part == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item: DialogItem::Brush(B::Search), target: T::Field });
     let before = rect(&host, &search).expect("the rail search field");
-    let body = rect(&host, &|part| matches!(part, crate::overlays::OverlayPart::DialogBody)).expect("the scrolling form");
+    let body = rect(&host, &|part| matches!(part, crate::overlays::OverlayPart::DialogBody(_))).expect("the scrolling form");
     assert!(body.y >= before.max_y(), "the form scrolls below the rail: {body:?} {before:?}");
     host.scroll_event([body.x + body.width * 0.5, body.y + 40.0], [0.0, 200.0], 2_000_000_000);
     for step in 0..20 { host.build_scene(viewport, 1.0, Some(true), 2_000_000_001 + step * 20_000_000); }
@@ -13967,7 +13969,32 @@ enum ClaimDevice { Mouse, Finger, Pen }
 enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings }
+enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings, Form(FormScene) }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FormScene { Preferences(layer_ui::SettingsPage), BrushSettings, Calibration }
+
+const FORM_SCENES: [FormScene; 6] = [FormScene::Preferences(layer_ui::SettingsPage::Appearance), FormScene::Preferences(layer_ui::SettingsPage::Color),
+    FormScene::Preferences(layer_ui::SettingsPage::Touch), FormScene::Preferences(layer_ui::SettingsPage::Input), FormScene::BrushSettings, FormScene::Calibration];
+
+fn form_scene(scene: FormScene) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
+    let viewport = match scene { FormScene::Preferences(_) => [1440.0, 360.0], FormScene::BrushSettings => [1000.0, 500.0], FormScene::Calibration => [1440.0, 220.0] };
+    let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Illustrator);
+    session.dispatch(match scene {
+        FormScene::Preferences(page) => UiAction::OpenSettings { page },
+        FormScene::BrushSettings => UiAction::Invoke { command: CommandId::EditBrush },
+        FormScene::Calibration => UiAction::Invoke { command: CommandId::PenPressure },
+    }).unwrap();
+    let snap = apply_host_measurements(&mut session, viewport, 1., 5);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap.clone(), 0);
+    for action in host.build_scene(viewport, 1.0, Some(true), 1).actions.into_iter().filter(|a| matches!(a,
+        UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Measure { .. } }
+        | UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Measure { .. } })) {
+        session.dispatch(action).unwrap();
+    }
+    (ClaimScene::Form(scene), snap_from(&mut session, Some(&snap), 6), viewport)
+}
 
 #[derive(Debug, Default)]
 struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool }
@@ -14107,7 +14134,7 @@ fn claim_probe_points(host: &WorkspaceHost, r: ctk_scene::Rect) -> Vec<(String, 
 fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     use ClaimDevice::{Finger, Mouse, Pen};
     use ClaimGesture::{DoubleTap, Drag, Hold, Secondary, Tap};
-    use ClaimScene::{Bubble, Drawer, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
+    use ClaimScene::{Bubble, Drawer, Form, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
     use crate::panels::PanelPart as PP;
     use crate::overlays::OverlayPart as OP;
     use layer_ui_kit::components::form::{FormPart, FormTarget};
@@ -14150,6 +14177,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     scenes.push((Drawer, snap_with_n_layers(&apply_host_measurements(&mut session, viewport, 1., 3), 40), viewport));
     session.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
     scenes.push((Settings, apply_host_measurements(&mut session, viewport, 1., 4), viewport));
+    scenes.extend(FORM_SCENES.map(form_scene));
     let mut tight = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
     scenes.push((Palettes, palettes(&mut tight, viewport), viewport));
     let rig = ClaimRig { scenes };
@@ -14271,7 +14299,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         ("6.5 dialog page row activates on release", "preferences.rs", Settings,
             Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| matches!(p, OP::Form(FormPart { target: FormTarget::Option(1), item: crate::dialogs::DialogItem::Pages })))),
             vec![Mouse, Finger, Pen], Tap, Box::new(|s| s.released_once())),
-        ("6.5 dialog body drag never moves the window or a panel", "preferences.rs", Settings, Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| matches!(p, OP::DialogBody))),
+        ("6.5 dialog body drag never moves the window or a panel", "preferences.rs", Settings, Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| matches!(p, OP::DialogBody(_)))),
             vec![Mouse, Finger, Pen], Drag([0.0, -120.0]), Box::new(|s| !s.moved_panel() && !s.window_move)),
         ("6.6 canvas drag never moves a panel, the window or a list", "canvas.rs", Workspace, Box::new(canvas),
             vec![Mouse, Finger, Pen], Drag([80.0, 60.0]), Box::new(|s| s.still())),
@@ -14289,6 +14317,42 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             }
         }
     }
+    fn inside(outer: ctk_scene::Rect, r: &ctk_scene::Rect) -> bool { r.x >= outer.x && r.y >= outer.y && r.max_x() <= outer.max_x() && r.max_y() <= outer.max_y() }
+    for scene in FORM_SCENES {
+        let host = rig.host(Form(scene));
+        let body = overlay_rect(&host, |p| matches!(p, OP::DialogBody(_))).unwrap_or_else(|| panic!("{scene:?} page body"));
+        let layout = host.latest_layout();
+        let centre = [body.x + body.width * 0.5, body.y + body.height * 0.5];
+        let surface = layout.hits.iter().any(|(rect, hit)| rect.contains(centre)
+            && layout.parts.with_overlay(*hit, |p| matches!(p, OP::Form(FormPart { target: FormTarget::Surface, .. }))) == Some(true));
+        let mut kinds: Vec<Option<FormTarget>> = if surface { Vec::new() } else { vec![None] };
+        for (_, hit) in layout.hits.iter().filter(|(rect, _)| inside(body, rect)) {
+            let Some(Some(target)) = layout.parts.with_overlay(*hit, |p| match p { OP::Form(part) => Some(part.target), _ => None }) else { continue };
+            if !matches!(target, FormTarget::Surface | FormTarget::Grip(_) | FormTarget::Slider)
+                && !kinds.iter().flatten().any(|k| std::mem::discriminant(k) == std::mem::discriminant(&target)) { kinds.push(Some(target)); }
+        }
+        for kind in kinds {
+            let find = move |h: &WorkspaceHost| {
+                let body = overlay_rect(h, |p| matches!(p, OP::DialogBody(_)))?;
+                let layout = h.latest_layout();
+                layout.hits.iter().find_map(|(rect, hit)| (inside(body, rect) && layout.parts.with_overlay(*hit, |p| match (p, kind) {
+                    (OP::DialogBody(_), None) => true,
+                    (OP::Form(part), Some(want)) => std::mem::discriminant(&part.target) == std::mem::discriminant(&want),
+                    _ => false,
+                }) == Some(true)).then_some(*rect))
+            };
+            rows.push((Box::leak(format!("MP-1 {scene:?} {kind:?}: a one-finger or pen vertical drag scrolls the page and activates nothing").into_boxed_str()),
+                "gtkscrolledwindow.c", Form(scene), Box::new(find), if kind.is_some() { vec![Finger, Pen] } else { vec![Finger] }, Drag([0.0, -120.0]),
+                Box::new(|s| s.scrolled && s.actions.is_empty())));
+        }
+    }
+    rows.push(("P-14 tool settings slider row: a one-finger vertical drag scrolls the list and changes no value", "gtkrange.c", Workspace,
+            Box::new(|h: &WorkspaceHost| {
+                let list = list(crate::panel_ctx::scroll_keys::TOOL_SETTINGS)(h)?;
+                let layout = h.latest_layout();
+                layout.hits.iter().find_map(|(rect, hit)| (inside(list, rect)
+                    && matches!(layout.parts.panel(*hit), Some((_, PP::Slider { vertical: false, .. })))).then_some(*rect))
+            }), vec![Finger], Drag([0.0, -90.0]), Box::new(|s| s.scrolled && s.actions.is_empty())));
     let everywhere: Vec<(&str, ClaimScene, Find)> = vec![
         ("brushes list", Workspace, Box::new(query(TargetQuery::BrushesList))),
         ("tool settings list", Workspace, Box::new(list(crate::panel_ctx::scroll_keys::TOOL_SETTINGS))),

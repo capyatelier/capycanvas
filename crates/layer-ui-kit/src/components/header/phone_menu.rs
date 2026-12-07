@@ -4,7 +4,7 @@ use super::mounted::{ChromeControl, ChromeMount};
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node};
 use ctk::paint::ButtonParent;
-use ctk::{ChoiceIndicator, DialogScroll, DialogScrollArea, InlineMenu, LocalHit, MenuStyle, MountId, PageReveal, PartTable, PopupItemSpec, StableTransformPool};
+use ctk::{ChoiceIndicator, DialogScrollArea, ScrollView, InlineMenu, LocalHit, MenuStyle, MountId, PageReveal, PartTable, PopupItemSpec, StableTransformPool};
 use ctk_scene::IconId;
 use layer_ui::{DrawerPlacement, PhoneLayout, PhoneMenuGeometry, PhoneMenuHit, PhoneMenuPageView, PhoneMenuRoute, PhoneMenuView};
 use crate::components::controls::paint_separator;
@@ -150,7 +150,7 @@ pub struct PhoneMenuContent<'a, K> {
     pub close_width: f32,
     pub viewport: [f32; 2],
     pub capy_hit: Rect,
-    pub scroll: &'a DialogScroll,
+    pub scroll: &'a ScrollView,
     pub shows_scrollbar: bool,
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,

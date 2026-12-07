@@ -31,7 +31,9 @@ impl GestureOffers {
     pub const DRAG_OR_SCROLL: Self = Self(Self::DRAG.0 | Self::PREFER_SCROLL);
     fn offered<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect) -> Option<Self> {
         let hold = crate::allows_long_press(event.source) && C::holds_for_context(ctx, target);
-        C::gesture_offers(ctx, target, event, rect).map(|offers| if hold { offers | Self::HOLD_DRAG } else { offers })
+        let scroll = C::scroll_area(ctx, target).filter(|b| b.max_scroll_y > 0.0 && crate::allows_drag_scroll(event.source)).map(|_| Self::SCROLL);
+        let offers = match (C::gesture_offers(ctx, target, event, rect), scroll) { (Some(declared), Some(scroll)) => Some(declared | scroll), (declared, scroll) => declared.or(scroll) };
+        offers.map(|offers| if hold { offers | Self::HOLD_DRAG } else { offers })
     }
     fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG.0 | Self::MULTI_TAP.0) != 0 }
     fn yields_to_scroll(self, intent: Intent) -> bool {

@@ -475,7 +475,7 @@ mod tests {
         assert!(visible < 40, "the list overflows the dialog");
         let grip = dialog.rect(D::WorkspaceRows, FormTarget::Grip(0));
         let layout = dialog.host.latest_layout();
-        let body = layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part| (*part == OverlayPart::DialogBody).then_some(*rect)).flatten()).unwrap();
+        let body = layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part| matches!(part, OverlayPart::DialogBody(_)).then_some(*rect)).flatten()).unwrap();
         let x = grip.x + grip.width * 0.5;
         let mut t = dialog.t;
         let mut send = |dialog: &mut Mounted, phase, y: f32| {

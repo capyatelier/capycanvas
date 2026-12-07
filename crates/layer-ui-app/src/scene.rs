@@ -88,6 +88,13 @@ impl Component for CapyComponent {
             _ => return None,
         })
     }
+    fn scroll_area(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> Option<ctk::ScrollBinding> {
+        ctx.layout().scroll_bindings.get(&ctx.layout().parts.overlay_scroll_key(*hit)?).copied()
+    }
+    fn scroll_view<'a, 'b>(&'a mut self, ctx: &'a mut CapyEventCtx<'b>, hit: &LocalHit) -> Option<&'a mut ctk::ScrollView> {
+        let key = ctx.layout().parts.overlay_scroll_key(*hit)?;
+        if let Self::PhoneMenu(menu) = self { Some(menu.scroll_mut()) } else { ctx.state_mut().scroll_view_mut(key) }
+    }
     fn gesture_offers(ctx: &CapyEventCtx<'_>, hit: &LocalHit, ev: &ctk::PointerEvent, rect: Rect) -> Option<ctk::GestureOffers> {
         use ctk::GestureOffers as G;
         use crate::panels::PanelPart as P;
@@ -97,10 +104,8 @@ impl Component for CapyComponent {
         if !ctx.state().layout.parts.contains(*hit) { return None; }
         if layout.parts.bubble(*hit).is_some() { return bubbles::gesture_offers(layout, *hit, ev.source); }
         if let Some(part) = layout.parts.phone(*hit) { return crate::phone::gesture_offers(part); }
-        if layout.parts.with_overlay(*hit, |part| matches!(part, crate::overlays::OverlayPart::Form(
-            layer_ui_kit::components::form::FormPart { target: layer_ui_kit::components::form::FormTarget::Grip(_), .. }))) == Some(true) {
-            return Some(ctk::Pickup::Immediate.offers());
-        }
+        if let Some(part) = layout.parts.phone_menu(*hit) { return (part != layer_ui_kit::components::header::phone_menu::PhoneMenuPart::Outside).then_some(if part == layer_ui_kit::components::header::phone_menu::PhoneMenuPart::Page { G::HORIZONTAL } else { G::TAP_YIELDING_DRAGS }); }
+        if let Some(offers) = layout.parts.with_overlay(*hit, |part| part.gesture_offers(ev.source)) { return offers; }
         if let Some(part) = layout.parts.header(*hit) {
             let editing = ctx.state().snapshot.as_ref().is_some_and(|s| s.customization.header_editing);
             return (editing && matches!(part, header::HeaderPart::Item { .. } | header::HeaderPart::EditorChip(_)))
@@ -275,7 +280,6 @@ impl CapyComponent {
             (Self::Phone(p), I::Pointer(ev, inter)) => p.handle_pointer(ctx, hit_target, hit_rect, ev, inter),
             (Self::Phone(p), I::LongPress(_)) => p.long_press(ctx, hit_target),
             (Self::PhoneMenu(m), I::Pointer(ev, inter)) => m.handle_pointer(ctx, hit_target, ev, inter),
-            (Self::PhoneMenu(m), I::Scroll(scroll)) => m.wheel(scroll.delta[1]),
             (Self::PhoneMenu(m), I::Key(key, _)) => m.key(ctx, key),
             (component @ (Self::Header(_) | Self::Canvas), I::Key(key, _)) if crate::panels::activation_key(key) => {
                 let Some(node) = ctx.focused() else { return Update::ignored() };
@@ -298,17 +302,14 @@ impl CapyComponent {
             (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, hit_target, ev),
             (Self::Popups, I::Key(key, _)) => handle_popups_key(ctx, key, ctx.now_ns()),
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
-            (Self::Popups, I::Scroll(scroll)) => ctx.state_mut().dialogs.wheel(scroll.delta[1]).flat_map(|_| Update::consumed()),
             (Self::Popups, I::FocusLost(node)) => crate::overlays::handle_popups_focus_lost(ctx, node),
             (Self::BrushSettings, I::Pointer(ev, _)) => crate::brush_settings::pointer(ctx, down_hit, ev),
             (Self::BrushSettings, I::SecondaryClick(_)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect),
             (Self::BrushSettings, I::Key(key, _)) => crate::brush_settings::key(ctx, key),
             (Self::BrushSettings, I::Ime(ime)) => crate::brush_settings::ime(ctx, ime),
-            (Self::BrushSettings, I::Scroll(scroll)) => crate::brush_settings::wheel(ctx, scroll.delta[1]),
             (Self::BrushSettings, I::FocusLost(node)) => crate::brush_settings::focus_lost(ctx, node),
             (Self::Calibration, I::Pointer(ev, _)) => crate::calibration::pointer(ctx, down_hit, ev),
             (Self::Calibration, I::Key(key, _)) => crate::calibration::key(ctx, key),
-            (Self::Calibration, I::Scroll(scroll)) => crate::calibration::wheel(ctx, scroll.delta[1]),
             (Self::Panel(slot, panel), input) => {
                 let Some(mount) = hit_target.map(|h| h.mount)
                     .or_else(|| ctx.state().panels.mount_for(*slot, *panel))
@@ -639,7 +640,7 @@ pub(crate) fn build_scene_inner(
         }
         state.panels.shared.desired_waveform_key = output.waveform_request.as_ref().map(|source| source.revision);
         for (&key, b) in scroll_bindings.iter() {
-            let live = state.panels.on_scroll_built(key, *b).unwrap_or(b.built_offset_y);
+            let live = state.scroll_view_mut(key).map_or(b.built_offset_y, |view| { view.on_binding(*b); view.offset_y() });
             if live != b.built_offset_y {
                 assembly.scrolls.scroll_by(b.scroll_id, [0., live - b.built_offset_y], &mut assembly.transforms);
                 scroll_damage.push(b.viewport_rect);

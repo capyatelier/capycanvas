@@ -25,7 +25,7 @@ pub enum CalibrationItem { Grip, Close, Curve, Sensitivity, Spacer, Axes, Reset,
 
 #[derive(Default)]
 pub(crate) struct CalibrationHost {
-    form: FormHost<DialogItem>,
+    pub(crate) form: FormHost<DialogItem>,
     dragging: bool,
     points: usize,
 }
@@ -203,7 +203,7 @@ fn click(ctx: &CapyEventCtx<'_>, node: accesskit::NodeId) -> Option<Update<AppIn
 pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent) -> Update<AppIntent> {
     let pressed = hit.filter(|_| ev.phase == PointerPhase::Down).and_then(|h| {
         let part = ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten()?;
-        Some((part, ctx.hits().iter().find_map(|(rect, other)| (*other == h).then_some(*rect))?))
+        Some((part, ctx.rect_of(h)?))
     });
     let viewport = ctx.layout().viewport;
     let snap = ctx.state().snapshot.clone();
@@ -231,10 +231,6 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
     if surface.is_none() && ctk::dialog_key(key) == ctk::DialogKey::Swallow { return Update::ignored(); }
     let form = ctx.state_mut().calibration.form.key(focused, surface, key);
     form_update(ctx, form)
-}
-
-pub(crate) fn wheel(ctx: &mut CapyEventCtx<'_>, delta: f32) -> Update<AppIntent> {
-    ctx.state_mut().calibration.form.wheel(delta).flat_map(|_| Update::consumed())
 }
 
 pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {

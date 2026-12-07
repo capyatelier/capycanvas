@@ -1,11 +1,10 @@
-use crate::overlay::DialogScroll;
+use crate::{ScrollAreaKey, ScrollView};
 use crate::text_edit::{KEYSYM_DOWN, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP, activation_key};
 use crate::{DEFAULT_DRAG_SLOP, KeyPress};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InlineMenuSample {
     Pending,
-    Scroll,
     Reveal(f32),
 }
 
@@ -28,42 +27,39 @@ pub enum InlineMenuRelease<P> {
 struct InlinePress<P> {
     part: P,
     origin: [f32; 2],
-    scrolled: f32,
 }
 
 #[derive(Debug)]
 pub struct InlineMenuNav<P> {
     press: Option<InlinePress<P>>,
     reveal: f32,
-    scroll: DialogScroll,
-}
-
-impl<P> Default for InlineMenuNav<P> {
-    fn default() -> Self { Self { press: None, reveal: 0.0, scroll: DialogScroll::default() } }
+    page: u64,
+    scroll: ScrollView,
 }
 
 impl<P: Copy> InlineMenuNav<P> {
-    pub fn scroll(&self) -> &DialogScroll { &self.scroll }
+    pub fn new(key: ScrollAreaKey) -> Self { Self { press: None, reveal: 0.0, page: 0, scroll: ScrollView::new(key) } }
+
+    pub fn scroll(&self) -> &ScrollView { &self.scroll }
+    pub fn scroll_mut(&mut self) -> &mut ScrollView { &mut self.scroll }
 
     pub fn reveal(&self) -> f32 { self.reveal }
 
-    pub fn show_page(&mut self, page: u64) { self.scroll.show(page); }
+    pub fn show_page(&mut self, page: u64) {
+        if std::mem::replace(&mut self.page, page) != page { self.scroll = ScrollView::new(self.scroll.key()); }
+    }
 
     pub fn press(&mut self, part: P, position: [f32; 2]) {
-        self.press = Some(InlinePress { part, origin: position, scrolled: 0.0 });
+        self.press = Some(InlinePress { part, origin: position });
     }
 
     pub fn drag(&mut self, position: [f32; 2], split: impl FnOnce([f32; 2], bool) -> InlineMenuSample) -> Option<bool> {
-        let press = self.press.as_mut()?;
+        let press = self.press.as_ref()?;
         let delta = [position[0] - press.origin[0], position[1] - press.origin[1]];
         Some(match split(delta, delta[0].hypot(delta[1]) >= DEFAULT_DRAG_SLOP) {
             InlineMenuSample::Reveal(progress) => {
                 self.reveal = progress;
                 true
-            }
-            InlineMenuSample::Scroll => {
-                let step = std::mem::replace(&mut press.scrolled, delta[1]) - delta[1];
-                self.scroll.scroll_by(step)
             }
             InlineMenuSample::Pending => false,
         })
@@ -78,8 +74,6 @@ impl<P: Copy> InlineMenuNav<P> {
         self.press = None;
         self.reveal = 0.0;
     }
-
-    pub fn wheel(&mut self, delta: f32) -> bool { self.scroll.scroll_by(delta) }
 
     pub fn key(key: &KeyPress, focused: Option<usize>, rows: usize) -> InlineMenuKey {
         let last = rows.saturating_sub(1);
@@ -118,8 +112,8 @@ mod tests {
 
     #[test]
     fn l6_a_press_reveals_back_or_releases_its_row_and_cancel_forgets_it() {
-        let mut nav = InlineMenuNav::<u8>::default();
-        assert_eq!(nav.drag([0.0, 0.0], |_, _| InlineMenuSample::Scroll), None, "a drag without a press is not the menu's");
+        let mut nav = InlineMenuNav::<u8>::new(ScrollAreaKey(1));
+        assert_eq!(nav.drag([0.0, 0.0], |_, _| InlineMenuSample::Pending), None, "a drag without a press is not the menu's");
         nav.press(7, [10.0, 10.0]);
         assert_eq!(nav.drag([12.0, 10.0], |delta, past_slop| {
             assert_eq!((delta, past_slop), ([2.0, 0.0], false));

@@ -5,7 +5,7 @@ use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
-use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DialogScroll, DoubleClickTracker, Interaction, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
+use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DoubleClickTracker, Interaction, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
     PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
     TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
 use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
@@ -1767,8 +1767,8 @@ pub struct FormHost<I: Eq + Hash> {
     fields: HashMap<I, TextField>,
     numbers: Numbers<I>,
     sliders: SliderGroup<I, NumericControl>,
-    scroll: DialogScroll,
-    layer_scroll: DialogScroll,
+    scroll: ScrollView,
+    layer_scroll: ScrollView,
     drag: Option<FormDrag<I>>,
     contact: Option<(I, Rect, [f32; 2])>,
     page: (u64, u8),
@@ -1785,11 +1785,13 @@ pub struct FormHost<I: Eq + Hash> {
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
-            fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: DialogScroll::default(), drag: None, contact: None,
-            layer_scroll: DialogScroll::default(), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(),
+            fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), drag: None, contact: None,
+            layer_scroll: page_scroll("form-layer", 0), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(),
         }
     }
 }
+
+fn page_scroll(role: &str, page: u64) -> ScrollView { ScrollView::new(ScrollAreaKey(ctk::hash_key((role, page)))) }
 
 fn focused_in<I: Copy>(fields: &mut HashMap<I, TextField>, focused: Option<NodeId>) -> Option<(I, &mut TextField)> {
     fields.iter_mut().find(|(_, field)| field.focused_by(focused)).map(|(id, field)| (*id, field))
@@ -1806,9 +1808,8 @@ fn events<I: Copy + Eq + Hash>(numbers: &Numbers<I>, item: I, update: Update<Tex
 
 impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn sync<'a>(&mut self, (page, depth): (u64, u8), values: impl IntoIterator<Item = (I, FormValue<'a>)>, focused: Option<NodeId>, font_size: f32) -> Option<I> {
-        if self.page.0 != page { self.direction = depth.cmp(&self.page.1); }
+        if self.page.0 != page { (self.direction, self.scroll, self.layer_scroll) = (depth.cmp(&self.page.1), page_scroll("form", page), page_scroll("form-layer", page)); }
         self.page = (page, depth);
-        self.scroll.show(page);
         self.numbers.clear();
         self.scrubs.clear();
         self.key_searches.clear();
@@ -1870,9 +1871,11 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         self.images.retain(|other, existing| *other == key || *existing != texture);
         self.images.insert(key, texture) != Some(texture)
     }
-    pub fn scroll(&self) -> &DialogScroll { &self.scroll }
+    pub fn scroll(&self) -> &ScrollView { &self.scroll }
+    pub fn scroll_views(&self) -> [&ScrollView; 2] { [&self.scroll, &self.layer_scroll] }
+    pub fn scroll_views_mut(&mut self) -> [&mut ScrollView; 2] { [&mut self.scroll, &mut self.layer_scroll] }
     pub fn page(&self, transform: TransformId) -> ctk::DialogPage { ctk::DialogPage { key: self.page.0, direction: self.direction, transform } }
-    pub fn layer_scroll(&self) -> &DialogScroll { &self.layer_scroll }
+    pub fn layer_scroll(&self) -> &ScrollView { &self.layer_scroll }
     pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
     pub fn focused(&self, focused: Option<NodeId>) -> Option<&TextField> { self.fields.values().find(|field| field.focused_by(focused)) }
 
@@ -1997,11 +2000,11 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         match step {
             Some(ReorderStep::Moved(point)) => {
                 let edge = drag.reorder.edge_scroll(self.scroll.viewport(), event.now_ns);
-                if self.scroll.scroll_by(edge) { update = update.with_rebuild(); }
-                drag.to = drag.slot(content(point, self.scroll.offset()));
+                update.merge(self.scroll.scroll_by(edge));
+                drag.to = drag.slot(content(point, self.scroll.offset_y()));
             }
             Some(ReorderStep::Dropped(point)) => {
-                let (item, from, to) = (drag.item, *drag.reorder.source(), drag.slot(content(point, self.scroll.offset())));
+                let (item, from, to) = (drag.item, *drag.reorder.source(), drag.slot(content(point, self.scroll.offset_y())));
                 self.drag = None;
                 if to != from && to != from + 1 { update.push_intent(FormEvent::Reorder { item, from, to }); }
             }
@@ -2014,11 +2017,6 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn ordered(&self, item: I) -> Option<OrderedDrag> {
         self.drag.as_ref().filter(|drag| drag.item == item)
             .map(|drag| OrderedDrag { from: *drag.reorder.source(), to: drag.to, offset: drag.reorder.drag.delta() })
-    }
-
-    pub fn wheel(&mut self, delta: f32) -> Update<FormEvent<I>> {
-        let update = Update::consumed();
-        if self.scroll.scroll_by(delta) { update.with_rebuild() } else { update }
     }
 }
 
