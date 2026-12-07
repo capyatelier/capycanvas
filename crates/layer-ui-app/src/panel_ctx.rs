@@ -425,7 +425,7 @@ impl<'a> PanelContentContext<'a> {
         let res = f(self, scope);
         if let Some(presentation) = self.scrollbars.presentation(key, self.scroll_state.is_some_and(ScrollView::has_active_drag)) && scope.max_scroll_y > 0.5 {
             let state = self.interaction_for_part(&PanelPartKey::Scrollbar(key), None);
-            if let Some(track) = self.paint.end_scroll_with_bar(guard, viewport, CapyClass, state, presentation, self.theme) {
+            if let Some(track) = self.paint.end_scroll_with_bar(guard, viewport, self.panel_clip.max_x(), CapyClass, state, presentation, self.theme) {
                 let hit = self.register_part(PanelPart::Scrollbar { key, track });
                 self.paint.scrollbar_hit(track, hit);
             }

@@ -605,10 +605,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.hits.active_parent = guard.previous_hit_parent;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn end_scroll_with_bar<C: Copy, Th: ScrollbarCatalog<Class = C>>(
         &mut self,
         guard: ScrollGuard,
         viewport: Rect,
+        outer_edge: f32,
         class: C,
         state: Interaction,
         presentation: crate::widget::ScrollbarPresentation,
@@ -618,7 +620,9 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let content_height = viewport.height + guard.scope.max_scroll_y;
         self.end_scroll(guard);
         let style = theme.panel_scrollbar_style(class, self.tone, state);
-        Scrollbar { class, viewport, content_height, offset_y, state }.paint_styled(self, style, presentation)
+        let gutter = (outer_edge - viewport.max_x()).max(0.);
+        let area = Rect::new(viewport.x, viewport.y, viewport.width + gutter, viewport.height);
+        Scrollbar { class, viewport: area, content_height, offset_y, state }.paint_styled(self, style, presentation, gutter)
     }
 
     pub fn with_scroll<R, K: Eq + Hash>(

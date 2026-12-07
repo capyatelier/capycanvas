@@ -14782,4 +14782,44 @@ fn inp_r4_a_click_or_tap_on_an_inactive_panel_tab_goes_pressed_then_selected_in_
     }
 }
 
+#[test]
+fn panel_scrollbars_sit_at_the_panel_edge_clear_of_every_control() {
+    ctk::with_shared_measurer(|measurer| measurer.fonts().wait_until_ready());
+    let viewport = [1440., 520.];
+    let mut checked = 0;
+    for preset in [WorkspacePreset::Painter, WorkspacePreset::Photographer, WorkspacePreset::Illustrator] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 520], preset);
+        session.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+        let snapshot = apply_host_measurements(&mut session, viewport, 1., 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snapshot, 0);
+        let scrollbars = |host: &WorkspaceHost| host.latest_layout().hits.iter().filter_map(|(_, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::Scrollbar { key, track })) => Some((key, track)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let (_, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);
+        for (key, rest) in scrollbars(&host) {
+            let band = rest.band();
+            host.pointer_hover(Some([band.x + band.width * 0.5, band.y + band.height * 0.5]), 1);
+            let (_, inventory_hovered) = host.build_scene_with_inventory(viewport, 1., Some(true), 2);
+            let (_, hovered) = scrollbars(&host).into_iter().find(|(known, _)| *known == key).expect("the hovered scrollbar stays mounted");
+            for (state, track, inventory) in [("rest", rest, &inventory), ("hover", hovered, &inventory_hovered)] {
+                let bar = track.trough;
+                let panel = inventory.panels.values().find(|panel| ctk_scene::Rect::from_array(panel.rect).contains([bar.x, bar.y])).expect("a panel owns the scrollbar");
+                let edge = panel.rect[0] + panel.rect[2];
+                assert!(bar.max_x() <= edge && edge - bar.max_x() <= 4., "{preset:?} {} {state}: scrollbar {bar:?} is not at the panel edge {edge}", panel.panel);
+                for element in &panel.elements {
+                    if !matches!(element.kind, ElementKind::Slider | ElementKind::Toggle | ElementKind::Segmented | ElementKind::MenuButton | ElementKind::Button) { continue; }
+                    let rect = ctk_scene::Rect::from_array(element.rect);
+                    assert!(rect.intersect(bar).is_empty(), "{preset:?} {} {state}: scrollbar {bar:?} overlaps {:?} {rect:?}", panel.panel, element.kind);
+                }
+                checked += 1;
+            }
+            host.pointer_hover(None, 3);
+        }
+    }
+    assert!(checked >= 6, "only {checked} scrollbar states were checked");
+}
+
 mod structure_audit;

@@ -400,7 +400,7 @@ impl crate::ScrollView {
         let guard = ctx.begin_scroll(pool, spec, |_, _| target);
         let result = content(ctx, Rect::new(viewport.x, viewport.y, viewport.width, content_height.max(viewport.height)));
         if let Some(presentation) = scrollbars.presentation(self.key(), self.has_active_drag()) {
-            ctx.end_scroll_with_bar(guard, viewport, class, Interaction::NONE, presentation, theme);
+            ctx.end_scroll_with_bar(guard, viewport, viewport.max_x(), class, Interaction::NONE, presentation, theme);
         } else {
             ctx.end_scroll(guard);
         }

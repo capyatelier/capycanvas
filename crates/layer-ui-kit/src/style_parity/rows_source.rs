@@ -144,7 +144,7 @@ fn scrollbars() -> Vec<Row> {
         row!("scrollbar.thickness.rest", "scrollbar.overlay-indicator:not(.hovering) slider min-width 3px", |_d| n(3.0), |d| n(d.theme.panel_scrollbar_style(CapyClass, SurfaceTone::Glass, Interaction::NONE).thickness)),
         row!("scrollbar.thickness.hover", "scrollbar.overlay-indicator.hovering slider min-width 8px", |_d| n(8.0), |d| n(d.theme.panel_scrollbar_style(CapyClass, SurfaceTone::Glass, Interaction::HOVER).thickness)),
         row!("scrollbar.edge.rest", "scrollbar.overlay-indicator.vertical:not(.hovering) trough margin 0 4px", |_d| n(4.0), |d| n(d.theme.panel_scrollbar_style(CapyClass, SurfaceTone::Glass, Interaction::NONE).edge_inset)),
-        row!("scrollbar.edge.hover", "scrollbar.vertical trough margin 0 8px", |_d| n(8.0), |d| n(d.theme.panel_scrollbar_style(CapyClass, SurfaceTone::Glass, Interaction::HOVER).edge_inset)),
+        row!("scrollbar.edge.hover", "panel scrollbar hugs the far edge of the panel while hovered", |_d| n(0.0), |d| n(d.theme.panel_scrollbar_style(CapyClass, SurfaceTone::Glass, Interaction::HOVER).edge_inset)),
         row!("scrollbar.end_inset", "scrollbar > range > trough margin 9px", |_d| n(9.0), |d| n(d.theme.panel_scrollbar_style(CapyClass, SurfaceTone::Glass, Interaction::NONE).end_inset)),
         row!("scrollbar.min_length", "scrollbar.overlay-indicator.vertical slider min-height 40px", |_d| n(40.0), |d| n(d.theme.panel_scrollbar_style(CapyClass, SurfaceTone::Glass, Interaction::NONE).min_length)),
         row!("scrollbar.thumb.rest.fill", "scrollbar slider color-mix(currentColor 20%)", |d| c(d.fg(0.20)), |d| c(d.theme.panel_scrollbar_style(CapyClass, SurfaceTone::Glass, Interaction::NONE).thumb_fill)),

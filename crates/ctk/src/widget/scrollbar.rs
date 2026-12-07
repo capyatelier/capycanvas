@@ -39,6 +39,7 @@ pub struct ScrollbarTrack {
     pub trough: Rect,
     pub thumb_height: f32,
     pub max_offset: f32,
+    pub band_floor: f32,
 }
 
 impl ScrollbarTrack {
@@ -50,7 +51,7 @@ impl ScrollbarTrack {
 
     pub fn band(&self) -> Rect {
         let inset = self.viewport.max_x() - self.trough.max_x();
-        let x = (self.trough.x - inset).max(self.viewport.x);
+        let x = (self.trough.x - inset).max(self.band_floor);
         Rect::new(x, self.viewport.y, self.viewport.max_x() - x, self.viewport.height)
     }
 
@@ -65,19 +66,21 @@ impl<C: Copy> Scrollbar<C> {
     pub fn paint<T, O, Th: ScrollbarCatalog<Class = C>>(
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, presentation: ScrollbarPresentation,
     ) -> Option<ScrollbarTrack> {
-        self.paint_styled(ctx, theme.scrollbar_style(self.class, ctx.tone, self.state), presentation)
+        self.paint_styled(ctx, theme.scrollbar_style(self.class, ctx.tone, self.state), presentation, 0.)
     }
 
     pub(crate) fn paint_styled<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, style: ScrollbarStyle,
-        presentation: ScrollbarPresentation) -> Option<ScrollbarTrack> {
+        presentation: ScrollbarPresentation, gutter: f32) -> Option<ScrollbarTrack> {
         let max_offset = self.content_height - self.viewport.height;
         if max_offset <= 1. || self.viewport.height <= 0. { return None; }
         let inset = style.end_inset.min((self.viewport.height - 1.).max(0.) * 0.5);
-        let trough = Rect::new(self.viewport.max_x() - style.edge_inset - style.thickness, self.viewport.y + inset,
+        let edge_inset = if gutter > 0. { style.edge_inset.min((gutter - style.thickness).max(0.)) } else { style.edge_inset };
+        let trough = Rect::new(self.viewport.max_x() - edge_inset - style.thickness, self.viewport.y + inset,
             style.thickness, self.viewport.height - 2. * inset);
         let thumb_height = (trough.height * self.viewport.height / self.content_height).round()
             .clamp(style.min_length.min(trough.height), trough.height);
-        let track = ScrollbarTrack { viewport: self.viewport, trough, thumb_height, max_offset };
+        let band_floor = if gutter > 0. { self.viewport.max_x() - gutter } else { self.viewport.x };
+        let track = ScrollbarTrack { viewport: self.viewport, trough, thumb_height, max_offset, band_floor };
         if presentation == ScrollbarPresentation::Always || self.state.intersects(Interaction::HOVER | Interaction::PRESSED | Interaction::FOCUS_VISIBLE) {
             let radius = Radii::uniform(style.thickness * 0.5);
             if style.track_fill.0[3] > 0. {
