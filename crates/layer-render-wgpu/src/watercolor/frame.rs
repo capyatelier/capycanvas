@@ -78,6 +78,9 @@ impl WashBudget {
 impl WashBudget {
     const MOST: [u32; 2] = [CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS];
     const LEAST: f64 = 1. / 1024.;
+    const MEANINGFUL: f64 = 1. / 32.;
+    const GROW_BELOW: f64 = 0.4;
+    const GROWTH: f64 = 4.;
 
     pub(crate) fn limit(&self) -> [u32; 2] { Self::MOST.map(|most| ((f64::from(most) * self.share) as u32).max(1)) }
 
@@ -99,9 +102,13 @@ impl WashBudget {
         }
     }
 
-    pub(crate) fn observe(&mut self, gpu_ns: u64, share: f64, period_ns: u64) {
-        let fits = |budget_ns: u64| share * budget_ns as f64 / gpu_ns.max(1) as f64;
-        self.share = if gpu_ns > period_ns { self.share.min(fits(period_ns)) } else { self.share.max(fits(period_ns / 2).min(self.share * 2.)) }.clamp(Self::LEAST, 1.);
+    pub(crate) fn observe(&mut self, gpu_ns: u64, carried: f64, period_ns: u64) {
+        if carried >= self.share * Self::MEANINGFUL {
+            let (period, charge) = (period_ns as f64, gpu_ns.max(1) as f64);
+            self.share = if gpu_ns > period_ns { (self.share * period / charge).max(self.share / 2.) }
+                else if charge < period * Self::GROW_BELOW { (carried * period * Self::GROW_BELOW / charge).clamp(self.share, self.share * Self::GROWTH) }
+                else { self.share }.clamp(Self::LEAST, 1.);
+        }
         crate::performance_trace::counter(c"Capy wash cap visits", u64::from(self.limit()[1]));
         crate::performance_trace::counter(c"Capy wash charged ns", gpu_ns);
     }

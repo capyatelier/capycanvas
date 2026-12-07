@@ -4567,18 +4567,18 @@ fn an_elapsed_quiet_deadline_waits_for_the_wash_drain_its_report_needs_and_the_r
 }
 
 #[test]
-fn wash_chunks_hold_one_display_period_of_gpu_work_on_a_slow_queue_and_grow_back_on_a_fast_one() {
+fn wash_chunks_shrink_to_one_display_period_of_gpu_work_on_a_slow_queue_and_grow_back_on_a_fast_one() {
     let period = 16_666_667u64;
     let most = [crate::submission::CommandEncoder::WASH_GROUPS, crate::submission::CommandEncoder::WASH_VISITS];
     for picos_per_visit in [5u64, 2_000, 4_000, 10_000, 40_000, 400_000, 2_000_000] {
+        let cost = |visits: u32| u64::from(visits) * picos_per_visit / 1000;
+        let halvings = (cost(most[1]) as f64 / period as f64).log2().ceil().max(0.) as usize;
         for sample in [most[1] / 1000, most[1] / 10, most[1]] {
             let mut budget = super::WashBudget::new(Arc::new(|| 0));
-            let cost = |visits: u32| u64::from(visits) * picos_per_visit / 1000;
-            let partial_within_period = sample < most[1] && cost(sample) <= period;
             budget.observe(cost(sample), f64::from(sample) / f64::from(most[1]), period);
             for chunk in 0..64 {
                 let visits = budget.limit()[1];
-                assert!(cost(visits) <= period || chunk == 0 && partial_within_period,
+                assert!(cost(visits) <= period + period / 1000 || chunk < halvings,
                     "{picos_per_visit} ps per visit after a {sample}-visit sample: chunk {chunk} queues {} ns of GPU work ahead of the next frame", cost(visits));
                 budget.observe(cost(visits), f64::from(visits) / f64::from(most[1]), period);
             }
@@ -4588,18 +4588,64 @@ fn wash_chunks_hold_one_display_period_of_gpu_work_on_a_slow_queue_and_grow_back
 }
 
 #[test]
+fn a_long_charge_that_carried_a_small_share_of_the_cap_says_nothing_about_wash_cost() {
+    let period = 16_666_667u64;
+    let most = crate::submission::CommandEncoder::WASH_VISITS;
+    let mut budget = super::WashBudget::new(Arc::new(|| 0));
+    for carried in [0., 1. / 4096., 1. / 1024., 1. / 33.] {
+        budget.observe(period * 3 / 2, carried, period);
+        assert_eq!(budget.limit()[1], most, "a {carried} share of a full cap that took 25 ms is fixed overhead, not wash work");
+    }
+    budget.observe(period * 3 / 2, 1. / 32., period);
+    assert!(budget.limit()[1] < most, "a thirty-second of the cap is enough to count");
+    let cap = budget.limit()[1];
+    budget.observe(1_000_000, f64::from(cap) / f64::from(most) / 64., period);
+    assert_eq!(budget.limit()[1], cap, "and a short charge that carried little does not grow it");
+}
+
+#[test]
+fn a_long_charge_that_carried_the_whole_cap_shrinks_it_in_proportion_but_at_most_by_half() {
+    let period = 16_666_667u64;
+    let most = crate::submission::CommandEncoder::WASH_VISITS;
+    let after = |charge: u64| {
+        let mut budget = super::WashBudget::new(Arc::new(|| 0));
+        budget.observe(charge, 1., period);
+        budget.limit()[1]
+    };
+    let near = |visits: u32, expected: f64| (f64::from(visits) - expected).abs() <= 1.;
+    assert!(near(after(period * 5 / 4), f64::from(most) * 0.8), "{}", after(period * 5 / 4));
+    assert!(near(after(period * 3 / 2), f64::from(most) / 1.5), "{}", after(period * 3 / 2));
+    assert_eq!(after(period * 2), most / 2);
+    assert_eq!(after(period * 40), most / 2, "one outlier cannot take more than half");
+}
+
+#[test]
+fn a_collapsed_cap_regrows_to_the_full_load_within_a_few_short_washes() {
+    let period = 16_666_667u64;
+    let most = crate::submission::CommandEncoder::WASH_VISITS;
+    let mut budget = super::WashBudget::new(Arc::new(|| 0));
+    while budget.limit()[1] > 22_504 { budget.observe(period * 4096, 1., period); }
+    let mut caps = vec![budget.limit()[1]];
+    for _ in 0..4 {
+        budget.observe(1_500_000, f64::from(caps[caps.len() - 1]) / f64::from(most), period);
+        caps.push(budget.limit()[1]);
+    }
+    assert!(caps.windows(2).all(|pair| pair[1] <= pair[0] * 4 + 1) && caps[4] == most, "a 1.5 ms wash of the whole cap grows it fourfold each time: {caps:?}");
+}
+
+#[test]
 fn small_washes_that_finish_well_within_the_period_lift_a_floored_cap_toward_what_fits() {
     let period = 16_666_667u64;
     let most = crate::submission::CommandEncoder::WASH_VISITS;
     let mut budget = super::WashBudget::new(Arc::new(|| 0));
-    budget.observe(period * 4096, 1., period);
+    while budget.limit()[1] > most / 1024 { budget.observe(period * 4096, 1., period); }
     let floor = budget.limit()[1];
-    let caps: Vec<_> = (0..12).map(|_| {
+    let caps: Vec<_> = (0..6).map(|_| {
         budget.observe(1_000_000, f64::from(budget.limit()[1]) / f64::from(most) / 2., period);
         budget.limit()[1]
     }).collect();
-    assert!(caps.windows(2).all(|pair| pair[1] <= pair[0] * 2 + 1) && caps[0] > floor && caps[11] == most,
-        "washes carrying half the cap in 1 ms double it each time up to the full load: {floor} then {caps:?}");
+    assert!(caps.windows(2).all(|pair| pair[1] <= pair[0] * 4 + 1) && caps[0] > floor && caps[5] == most,
+        "washes carrying half the cap in 1 ms quadruple it each time up to the full load: {floor} then {caps:?}");
 }
 
 fn pinned_renderer(color: layer_core::color::DocumentColor) -> Result<WgpuRasterizer, crate::GpuRasterError> {
