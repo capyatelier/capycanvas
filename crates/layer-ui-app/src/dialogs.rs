@@ -66,6 +66,7 @@ pub(crate) enum Activation {
     Action(UiAction),
     Sequence(Vec<UiAction>),
     Menu(ContextMenu),
+    MenuAfter(UiAction, ContextMenu),
     Effect(ctk::Effect),
 }
 
@@ -901,7 +902,10 @@ fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: F
     let act = |action| Some(Activation::Action(export_action(export, action)));
     let edit = |action| export_action(export, A::Edit { action });
     match (item, target) {
-        (D::ExportOutput, _) => Some(choices(&copy.output, &view.outputs, &view.output, |value| export_action(export, A::Output { value: *value }))),
+        (D::ExportOutput, _) => match choices(&copy.output, &view.outputs, &view.output, |value| export_action(export, A::Output { value: *value })) {
+            Activation::Menu(model) => Some(Activation::MenuAfter(export_action(export, A::OutputContact), model)),
+            other => Some(other),
+        },
         (D::ExportFormat, _) => Some(choices(&copy.format, &view.formats, &view.fields.format, |value| edit(ExportDraftAction::Format(*value)))),
         (D::ExportFlatten, _) => act(A::Flatten { enabled: !view.flatten }),
         (D::ExportMetadata, _) => Some(menu(&view.metadata.label, view.metadata.choices.iter().map(|choice| (choice.value, choice.label.to_string(), true)),

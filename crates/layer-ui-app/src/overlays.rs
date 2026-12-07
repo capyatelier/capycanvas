@@ -268,14 +268,21 @@ fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: L
             update.push_intent(AppIntent::from(action));
             update
         }),
-        Some(Activation::Menu(model)) => {
-            let anchor = ctx.rect_of(hit).unwrap_or_default();
-            let source = MenuSource::Frozen(AppPopupKey::Dialog(part.item), std::sync::Arc::new(model));
-            Update::intent(source.open(anchor, Some((hit.mount, node))))
+        Some(Activation::Menu(model)) => open_dialog_menu(ctx, part, hit, node, model),
+        Some(Activation::MenuAfter(contact, model)) => {
+            let mut update = open_dialog_menu(ctx, part, hit, node, model);
+            update.push_intent(AppIntent::from(contact));
+            update
         }
         None => Update::consumed(),
     };
     match node { Some(node) => update.with_focus(node), None => update }
+}
+
+fn open_dialog_menu(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit, node: Option<NodeId>, model: layer_ui::ContextMenu) -> Update<AppIntent> {
+    let anchor = ctx.rect_of(hit).unwrap_or_default();
+    let source = MenuSource::Frozen(AppPopupKey::Dialog(part.item), std::sync::Arc::new(model));
+    Update::intent(source.open(anchor, Some((hit.mount, node))))
 }
 
 fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) -> Update<AppIntent> {

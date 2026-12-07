@@ -284,7 +284,7 @@ EXP-09|export|switch rows|tap|toggles the option|files/export/dialog.rs:152|expo
 EXP-10|export|bounds and PPI and quality fields|type:800|sets the value|files/export/dialog.rs:154/155/156/157|exportfit|input:Maximum width (px)|A:ExportDialog
 EXP-11|export|profile field|tap|sets the profile|files/export/dialog.rs:158|export>tap@label:Color & transparency|label:Output profile|M
 EXP-12|export|Print row|tap|opens the print dialog|files/export/dialog.rs:172|exportprint>tap@button:Color & transparency|button:sRGB|A:ExportDialog
-EXP-13|export|pointer press outside|tap|ends field editing|files/export/dialog.rs:169|exportfit>tap@input:Maximum width (px)>ime:commit:800@input:Maximum width (px)|id:page-dialog+0,-300|A:ExportDialog
+EXP-13|export|HDR output choice press|tap|stops the recommended output from following later changes|files/export/dialog.rs:169|exporthdr|label:Output|A:OutputContact
 EXP-14|export|preset operation button row|tap|saves, renames or deletes a preset|files/export/presets.rs:54|export>tap@label:Preset|label:Save as new preset…|*
 EXP-15|export|preset name field|type:Mine|names the preset|files/export/presets.rs:74|export>tap@button:Preset>tap@button:Save as new preset…|input:Preset name|A:ExportDialog
 EXP-16|export|banding switch and colour rows|tap|toggles dithering and refreshes|files/color.rs:313/318|export>tap@label:Color & transparency|label:Color conversion|*

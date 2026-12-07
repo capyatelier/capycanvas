@@ -2,7 +2,7 @@ use super::*;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 4;
+const FAILING_ROWS: usize = 3;
 const UNREACHED_ROWS: usize = 0;
 const EXCLUDED_ROWS: usize = 67;
 
@@ -145,9 +145,17 @@ fn inventory_scene(key: &str) -> Option<Scene> {
         "manytabs" => Scene { tabs: 14, ..desktop(&[], None) },
         "editingheader" => desktop(&[layer_ui::HeaderAction::Edit { editing: true }.action()], None),
         "hdr" => Scene { float: true, ..desktop(&[], None) },
-        "export" | "exportprint" => {
+        "export" | "exportprint" | "exporthdr" => {
             use layer_ui::{ExportDialogCapabilities, ExportDialogContext, ExportFormat, ExportPresets};
-            let mut scene = desktop(&[], None);
+            let mut scene = if key == "exporthdr" {
+                let mut document = layer_core::Document::new(layer_core::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+                document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
+                let mut session = UiSession::new(DummyRenderer { color: document.composition().color, ..Default::default() }, document, DESKTOP, Platform::Gtk).unwrap();
+                let layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+                session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+                let _ = session.finish_workspace_startup();
+                Scene { session, viewport: DESKTOP.map(|v| v as f32), scale: 1.0, layers: None, phone: false, tabs: 0, float: true }
+            } else { desktop(&[], None) };
             if key == "exportprint" {
                 let print = layer_ui::proof_panel::PrintProofSettings { profile: Some(layer_ui::ExportProfile::builtin(layer_core::color::RgbSpace::Srgb)), ..Default::default() };
                 scene.session.set_proof_recipe(print.recipe().ok()).unwrap();
@@ -155,7 +163,7 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             scene.session.dispatch(invoke(CommandId::ExportDocument)).unwrap();
             let id = scene.session.state().requests.last().unwrap().id;
             let source = scene.session.capture_project_export(id).unwrap();
-            let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Png, ExportFormat::Jpeg], profile_import: false };
+            let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Png, ExportFormat::Jpeg, ExportFormat::PngHdr, ExportFormat::Exr], profile_import: false };
             scene.session.begin_export_dialog(id, ExportDialogContext::new(source, capabilities, Vec::new()), ExportPresets::default()).unwrap();
             scene
         }
