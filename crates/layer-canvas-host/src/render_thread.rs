@@ -11,7 +11,7 @@ use layer_render::{
     BackendError, BrushSource, CanvasRenderer, CursorSegment, Dab, DabBatch, FrameDemand, FramePacket, HostImage,
     ReadbackImage, TipOutline, ViewState,
 };
-use layer_render_wgpu::{Demand, DemandState, Head, Input, Outlook, TargetRetention, ViewportPresenter, WgpuRasterizer, WorkerFacts};
+use layer_render_wgpu::{Demand, DemandState, Head, Input, Outlook, Stamp, TargetRetention, ViewportPresenter, WgpuRasterizer, WorkerFacts};
 use ctk_loop::{ChannelSender, Handled, LoopBody, LoopHost, LoopStage, LoopWaker, RuntimeClock, ShellJoin};
 use std::{
     cell::Cell,
@@ -314,6 +314,7 @@ fn publish_host_demand(report: &FrameReport, demand: FrameDemand, wake: &Arc<dyn
     changed
 }
 const STEP_BUDGET: u32 = 32;
+const CANVAS_QUIET: Duration = Duration::from_millis(50);
 #[derive(Clone)]
 struct WorkerWait {
     clock: Arc<dyn RuntimeClock>,
@@ -339,7 +340,7 @@ impl WorkerWait {
         let deadline_ns = match demand {
             Demand::Runnable if self.credits.get() > 1 => return self.credits.set(self.credits.get() - 1),
             Demand::Runnable => ctk_loop::RUN_AGAIN,
-            Demand::Due(at) => Some(self.after_ns(at.saturating_duration_since(web_time::Instant::now()))),
+            Demand::Due(at) => Some(at),
             Demand::Blocked(_) | Demand::Idle => None,
         };
         self.until(deadline_ns).await
@@ -1305,7 +1306,7 @@ impl RenderWorker {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                let mut worker = Worker::new(WorkerHost { platform, parent, transition }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization)?;
+                let mut worker = Worker::new(WorkerHost { platform, parent, transition, runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization)?;
                 worker.probe_info = worker_probe_info;
                 worker.latency_trace = worker_latency_trace;
                 let signal = preparation.clone();
@@ -2336,11 +2337,13 @@ struct WorkerHost {
     platform: CanvasPlatform,
     parent: Box<dyn CanvasParent>,
     transition: Option<CanvasTransition>,
+    runtime: Arc<dyn RuntimeClock>,
 }
 
 struct Worker {
     platform: CanvasPlatform,
     clock: Arc<FrameClock>,
+    runtime: Arc<dyn RuntimeClock>,
     transition: Option<CanvasTransition>,
     preparation: Option<Arc<PreparationSignal>>,
     preparation_wake:Option<layer_host::PreparationWake>,
@@ -2474,7 +2477,7 @@ impl Worker {
         let mut thumbnail_waiting = false;
         let mut pending_stamp = None;
         let mut stamp_flight = false;
-        let mut last_canvas_frame = web_time::Instant::now();
+        let mut last_canvas_frame = self.runtime.now_ns();
         let mut unsampled_frame = false;
         let mut filter_preview_generation = 0;
         let mut document_drawn = false;
@@ -2584,7 +2587,7 @@ impl Worker {
             let admitted = admit_frame(None, &mut pending_frames,
                 |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
             if admitted != 0 {
-                last_canvas_frame = web_time::Instant::now();
+                last_canvas_frame = self.runtime.now_ns();
                 document_drawn = true;
                 unsampled_frame = true;
                 self.release_frames(count, admitted);
@@ -2662,7 +2665,7 @@ impl Worker {
                 }
                 // The worker can advance a chunk independently of GTK's UI poll.
                 // Apply the same priority already used for optional thumbnails.
-                if last_canvas_frame.elapsed() >= Duration::from_millis(50) {
+                if self.runtime.now_ns().saturating_sub(last_canvas_frame) >= CANVAS_QUIET.as_nanos() as u64 {
                     while let Some(image) = self.renderer.take_filter_previews() {
                         reply
                             .send(Reply::FilterPreviews(filter_preview_generation, image.map_err(error)))
@@ -2687,7 +2690,7 @@ impl Worker {
                 && context_capture.is_none()
                 && !self.renderer.has_pending_submission()
                 && !pending_thumbnails.is_empty()
-                && last_canvas_frame.elapsed() >= Duration::from_millis(50);
+                && self.runtime.now_ns().saturating_sub(last_canvas_frame) >= CANVAS_QUIET.as_nanos() as u64;
             let ready = !document_drawn
                 && frame_admissible
                 && self.renderer.raster_preparation_ready(preparation_progress);
@@ -2758,13 +2761,14 @@ impl Worker {
                         }
                     }
                     self.clock.expire_presentations((self.platform.monotonic_ns)());
-                    let mut outlook = self.publish_demand(report);
-                    if outlook.quiet.is_some_and(|quiet| quiet.need.is_none() && quiet.at <= web_time::Instant::now()) { outlook = self.report_frame(report); }
-                    let now = web_time::Instant::now();
-                    let quiet = last_canvas_frame + Duration::from_millis(50);
+                    let stamp = self.stamp();
+                    let mut outlook = self.publish_demand(report, stamp);
+                    if outlook.quiet.is_some_and(|quiet| quiet.need.is_none() && quiet.at <= stamp.ns) { outlook = self.report_frame(report); }
+                    let now = stamp.ns;
+                    let quiet = last_canvas_frame.saturating_add(CANVAS_QUIET.as_nanos() as u64);
                     let optional = (!pending_thumbnails.is_empty() && !frame_admissible || self.renderer.filter_previews_pending()) && quiet > now;
-                    let screen = if self.hdr_encoding.is_some() { Some(now + Duration::from_millis(100)) }
-                        else if self.child.watching_display() || self.screen_check.is_some() { Some(now + SCREEN_CHECK_DELAY) }
+                    let screen = if self.hdr_encoding.is_some() { Some(stamp.after(Duration::from_millis(100))) }
+                        else if self.child.watching_display() || self.screen_check.is_some() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
                         else { None };
                     let facts = WorkerFacts {
                         work: reserve || matches!(idle, PreparationCommand::Ready)
@@ -3046,7 +3050,7 @@ impl Worker {
                     let admitted = admit_frame(Some(frame), &mut pending_frames,
                         |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
                     if admitted != 0 {
-                        last_canvas_frame = web_time::Instant::now();
+                        last_canvas_frame = self.runtime.now_ns();
                         document_drawn = true;
                         unsampled_frame = true;
                         self.release_frames(count, admitted);
@@ -3109,7 +3113,7 @@ impl Worker {
         Ok(())
     }
     fn new(
-        WorkerHost { platform, parent, transition }: WorkerHost,
+        WorkerHost { platform, parent, transition, runtime }: WorkerHost,
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
@@ -3222,6 +3226,7 @@ impl Worker {
         clock.set_present_timing(PresentTiming::for_surface(config.present_mode, platform.ink));
         Ok(Self {
             clock,
+            runtime,
             transition,
             watch: gpu.watch,
             device_failure: None,
@@ -3297,6 +3302,7 @@ impl Worker {
     /// Publish whether the renderer has work for later frames, and wake an
     /// idle canvas when it newly does. A retouching stroke that missed its
     /// source is kept for the session to replay.
+    fn stamp(&self) -> Stamp { Stamp::at(self.runtime.now_ns()) }
     fn report_frame(&mut self, report: &FrameReport) -> Outlook {
         let showing = self.renderer.showing_drawing();
         let navigator = self.renderer.showing_navigator();
@@ -3325,13 +3331,13 @@ impl Worker {
             && self.renderer.paper_overlay_ready(&overlay.paper) {
             report.paper_drawn.store(state.paper_generation, Ordering::Release);
         }
-        self.publish_demand(report)
+        self.publish_demand(report, self.stamp())
     }
-    fn publish_demand(&self, report: &FrameReport) -> Outlook {
+    fn publish_demand(&self, report: &FrameReport, stamp: Stamp) -> Outlook {
         let settling = self.renderer.has_pending_submission();
         report.settling.store(settling, Ordering::Release);
-        let outlook = self.renderer.outlook();
-        let demand = WgpuRasterizer::host_demand(outlook);
+        let outlook = self.renderer.outlook(stamp);
+        let demand = WgpuRasterizer::host_demand(outlook, stamp);
         let settled = demand != FrameDemand::Work
             && !settling
             && self.renderer.settled()
@@ -4034,7 +4040,7 @@ pub mod test_worker {
             color: layer_core::color::DocumentColor,
             localization: &layer_ui::Localizer,
         ) -> Result<Self, String> {
-            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent), transition: None }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization)?))
+            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent), transition: None, runtime: Arc::new(test_now_ns as fn() -> u64) }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization)?))
         }
         pub fn set_display_headroom(&mut self, headroom: f32) { self.0.display_headroom = headroom; }
         pub fn update_hdr_view(&mut self) -> Result<(), String> { self.0.update_hdr_view() }

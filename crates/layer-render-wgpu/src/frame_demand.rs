@@ -5,15 +5,34 @@ use layer_render::FrameDemand;
 pub enum Input { FrameSlot, Decode, Compile, Gpu, Name, Residency, Owner }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Demand { Runnable, Blocked(Input), Due(web_time::Instant), Idle }
-impl From<Demand> for FrameDemand {
-    fn from(demand: Demand) -> Self {
-        match demand { Demand::Runnable => Self::Work, Demand::Due(at) => Self::WaitUntil(at), Demand::Blocked(_) | Demand::Idle => Self::Wait }
+pub enum Demand { Runnable, Blocked(Input), Due(u64), Idle }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp { pub ns: u64, pub instant: web_time::Instant }
+impl Stamp {
+    pub fn at(ns: u64) -> Self { Self { ns, instant: web_time::Instant::now() } }
+    fn local() -> Self { Self::at(u64::MAX / 2) }
+    pub fn ns(&self, at: web_time::Instant) -> u64 {
+        let nanos = |span: std::time::Duration| span.as_nanos().min(u128::from(u64::MAX)) as u64;
+        match at.checked_duration_since(self.instant) {
+            Some(later) => self.ns.saturating_add(nanos(later)),
+            None => self.ns.saturating_sub(nanos(self.instant.saturating_duration_since(at))),
+        }
+    }
+    pub fn instant(&self, ns: u64) -> web_time::Instant {
+        match ns.checked_sub(self.ns) {
+            Some(later) => self.instant + std::time::Duration::from_nanos(later),
+            None => self.instant.checked_sub(std::time::Duration::from_nanos(self.ns - ns)).unwrap_or(self.instant),
+        }
+    }
+    pub fn after(&self, span: std::time::Duration) -> u64 { self.ns.saturating_add(span.as_nanos().min(u128::from(u64::MAX)) as u64) }
+    pub fn frame_demand(&self, demand: Demand) -> FrameDemand {
+        match demand { Demand::Runnable => FrameDemand::Work, Demand::Due(at) => FrameDemand::WaitUntil(self.instant(at)), Demand::Blocked(_) | Demand::Idle => FrameDemand::Wait }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Deadline { pub at: web_time::Instant, pub need: Option<Input> }
+pub struct Deadline { pub at: u64, pub need: Option<Input> }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Head { #[default] Absent, Drawable, Held(Input) }
@@ -49,7 +68,7 @@ pub struct WorkerFacts {
     pub head: Head,
     pub visible: bool,
     pub presenting: bool,
-    pub polls: [Option<web_time::Instant>; 2],
+    pub polls: [Option<u64>; 2],
 }
 
 pub const DISPLAY_POLL: std::time::Duration = std::time::Duration::from_millis(8);
@@ -60,7 +79,7 @@ pub enum Consumer { Host, Worker }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DemandState {
     pub consumer: Consumer,
-    pub now: web_time::Instant,
+    pub now: u64,
     pub outlook: Outlook,
     pub work: bool,
     pub submission: bool,
@@ -68,24 +87,23 @@ pub struct DemandState {
     pub deadlines: [Option<Deadline>; 5],
 }
 impl DemandState {
-    pub fn host(now: web_time::Instant, outlook: Outlook) -> Self {
+    pub fn host(now: u64, outlook: Outlook) -> Self {
         let frame = |deadline: Deadline| Deadline { need: deadline.need.or(outlook.slot_blocked.then_some(Input::FrameSlot)), ..deadline };
         Self { consumer: Consumer::Host, now, outlook, work: false, submission: false, head: Head::Drawable,
             deadlines: [outlook.presentation.map(frame), outlook.quiet.map(frame), None, None, None] }
     }
-    pub fn worker(now: web_time::Instant, outlook: Outlook, facts: WorkerFacts) -> Self {
+    pub fn worker(now: u64, outlook: Outlook, facts: WorkerFacts) -> Self {
         let frame = match facts.head {
-            Head::Drawable if outlook.host() => None,
-            Head::Drawable => Some(outlook.blocked.unwrap_or(Input::Owner)),
+            Head::Drawable => None,
             Head::Absent => Some(Input::Owner),
             Head::Held(input) => Some(input),
         };
         let poll = |at| Deadline { at, need: None };
-        Self { consumer: Consumer::Worker, now, outlook, work: facts.work, submission: facts.submission, head: facts.head,
+        Self { consumer: Consumer::Worker, now, outlook, work: facts.work || facts.head == Head::Drawable, submission: facts.submission, head: facts.head,
             deadlines: [
                 outlook.presentation.map(|deadline| Deadline { need: deadline.need.or(frame), ..deadline }),
                 outlook.quiet,
-                (facts.visible && facts.presenting).then(|| poll(now + DISPLAY_POLL)),
+                (facts.visible && facts.presenting).then(|| poll(now.saturating_add(DISPLAY_POLL.as_nanos() as u64))),
                 facts.polls[0].map(poll),
                 facts.polls[1].map(poll),
             ] }
@@ -373,12 +391,12 @@ impl WgpuRasterizer {
             Outstanding::Blocked(input) => { outlook.blocked.get_or_insert(input); },
         }
     }
-    fn terms_outlook(&self, decodes: bool) -> Outlook {
+    fn terms_outlook(&self, decodes: bool, stamp: Stamp) -> Outlook {
         let slot_blocked = self.frame_slot_blocked();
         let mut outlook = Outlook {
             slot_blocked,
-            presentation: self.presentation_due().map(|at| Deadline { at, need: slot_blocked.then_some(Input::FrameSlot) }),
-            quiet: self.wet.quiet_due().map(|at| Deadline { at, need: (!self.wet_reports()).then_some(Input::Gpu) }),
+            presentation: self.presentation_due().map(|at| Deadline { at: stamp.ns(at), need: slot_blocked.then_some(Input::FrameSlot) }),
+            quiet: self.wet.quiet_due().map(|at| Deadline { at: stamp.ns(at), need: (!self.wet_reports()).then_some(Input::Gpu) }),
             ..Default::default()
         };
         self.visit_outstanding(|term, state| {
@@ -387,17 +405,17 @@ impl WgpuRasterizer {
         });
         outlook
     }
-    fn outlook_with(&self, decodes: bool, worker: bool) -> Outlook {
+    fn outlook_with(&self, decodes: bool, worker: bool, stamp: Stamp) -> Outlook {
         let worker = worker && (self.region_step_runnable() || self.completion_edge());
-        let mut outlook = self.terms_outlook(decodes);
-        if !worker && !outlook.host() && self.scene_tiers.display.settle() { outlook = self.terms_outlook(decodes); }
+        let mut outlook = self.terms_outlook(decodes, stamp);
+        if !worker && !outlook.host() && self.scene_tiers.display.settle() { outlook = self.terms_outlook(decodes, stamp); }
         #[cfg(debug_assertions)]
         if !worker && !outlook.host() { self.assert_blocked_inputs_outstanding(); }
         Outlook { worker, ..outlook }
     }
-    pub fn outlook(&self) -> Outlook { self.outlook_with(false, true) }
-    pub fn host_demand(outlook: Outlook) -> FrameDemand {
-        classify(&DemandState::host(web_time::Instant::now(), Outlook { worker: false, ..outlook })).into()
+    pub fn outlook(&self, stamp: Stamp) -> Outlook { self.outlook_with(false, true, stamp) }
+    pub fn host_demand(outlook: Outlook, stamp: Stamp) -> FrameDemand {
+        stamp.frame_demand(classify(&DemandState::host(stamp.ns, Outlook { worker: false, ..outlook })))
     }
     #[cfg(test)]
     fn unwoken(&self) -> Vec<(&'static str, Outstanding)> {
@@ -411,7 +429,7 @@ impl WgpuRasterizer {
         });
         terms
     }
-    pub(crate) fn frame_work(&self) -> bool { self.terms_outlook(true).host() }
+    pub(crate) fn frame_work(&self) -> bool { self.terms_outlook(true, Stamp::local()).host() }
     pub fn completion_edge(&self) -> bool {
         let Some(wake) = self.preparation_wake.as_ref().filter(|_| self.gpu_results_pending()) else { return false; };
         self.device.on_next_completion(wake) != self.observed_completions.load(std::sync::atomic::Ordering::Acquire) && self.frame_results_ready()
@@ -421,7 +439,8 @@ impl WgpuRasterizer {
             || self.filter_previews_ready() || self.effect_validation_pending() || self.brush_stamp_ready()
     }
     fn demand_with(&self, worker: bool) -> FrameDemand {
-        classify(&DemandState::host(web_time::Instant::now(), self.outlook_with(worker, worker))).into()
+        let stamp = Stamp::local();
+        stamp.frame_demand(classify(&DemandState::host(stamp.ns, self.outlook_with(worker, worker, stamp))))
     }
     pub(crate) fn frame_demand(&self) -> FrameDemand { self.demand_with(true) }
     pub fn host_frame_demand(&self) -> FrameDemand { self.demand_with(false) }
@@ -472,8 +491,8 @@ mod tests {
     use super::*;
     #[test]
     fn t1_every_worker_state_runs_an_action_whose_prerequisites_hold_or_parks_on_a_live_producer() {
-        let now = web_time::Instant::now();
-        let ms = std::time::Duration::from_millis(5);
+        let now = 1_000_000_000;
+        let ms = 5_000_000;
         let times = [None, Some(now - ms), Some(now), Some(now + ms)];
         let flags = |bits: u32, n: u32| (bits >> n) & 1 == 1;
         let mut cases = 0;
@@ -493,21 +512,21 @@ mod tests {
             let host_work = local || frame && !slot_blocked;
             let drawable = head == Head::Drawable;
             let quiet_ready = quiet.is_some_and(|at| at <= now) && !wash;
-            let reason = work || edge || host_work && (submission || drawable) || quiet_ready;
+            let reason = work || edge || drawable || host_work && submission || quiet_ready;
             assert_eq!(demand == Demand::Runnable, reason, "a step runs exactly when an action's prerequisites hold, and no expired deadline it can act on escapes: {}", context());
-            let host = FrameDemand::from(classify(&DemandState::host(now, Outlook { worker: false, ..outlook })));
-            let owner_acts = matches!(host, FrameDemand::Work | FrameDemand::WaitUntil(_));
+            let host = classify(&DemandState::host(now, Outlook { worker: false, ..outlook }));
+            let owner_acts = matches!(host, Demand::Runnable | Demand::Due(_));
             match (presentation, slot_blocked) {
-                (Some(at), false) => assert!(host == FrameDemand::Work || matches!(host, FrameDemand::WaitUntil(due) if due <= at),
+                (Some(at), false) => assert!(host == Demand::Runnable || matches!(host, Demand::Due(due) if due <= at),
                     "the owner is handed a held picture's deadline, so its frame arrives: {}", context()),
-                (Some(_), true) => assert!(host != FrameDemand::Work && !matches!(host, FrameDemand::WaitUntil(due) if due <= now) || local,
+                (Some(_), true) => assert!(host != Demand::Runnable && !matches!(host, Demand::Due(due) if due <= now) || local,
                     "a picture behind a blocked slot hands the owner neither work nor an expired timer: {}", context()),
                 (None, _) => {},
             }
             match demand {
                 Demand::Runnable => {},
                 Demand::Due(at) => {
-                    let polls = [(visible && presenting).then(|| now + DISPLAY_POLL), quiet.filter(|_| !wash)];
+                    let polls = [(visible && presenting).then(|| now + DISPLAY_POLL.as_nanos() as u64), quiet.filter(|_| !wash)];
                     assert_eq!(Some(at), polls.into_iter().flatten().filter(|at| *at > now).min(), "the earliest deadline the worker can act on wakes it: {}", context());
                 },
                 Demand::Blocked(input) => {
@@ -515,7 +534,7 @@ mod tests {
                     let live = head == Head::Held(input) || blocked == Some(input) || match input {
                         Input::FrameSlot => slot_blocked && (queued > 0 || frame || presentation.is_some()),
                         Input::Gpu => wash && quiet.is_some(),
-                        Input::Owner => owner_acts || drawable,
+                        Input::Owner => owner_acts,
                         Input::Compile | Input::Decode | Input::Name | Input::Residency => false,
                     };
                     assert!(live, "a parked worker names a producer that still owes it a wake: {}", context());
@@ -531,17 +550,18 @@ mod tests {
     }
     #[test]
     fn the_tablet_freeze_state_parks_on_the_frame_slot_and_its_completion_makes_the_held_frame_runnable() {
-        let now = web_time::Instant::now();
-        let overdue = Some(now - std::time::Duration::from_secs(3));
+        let stamp = Stamp::at(4_000_000_000);
+        let now = stamp.ns;
+        let overdue = Some(now - 3_000_000_000);
         let held = Outlook { frame: true, slot_blocked: true, presentation: overdue.map(|at| Deadline { at, need: Some(Input::FrameSlot) }), ..Default::default() };
         let facts = |slot_free| WorkerFacts { head: Head::of(slot_free, true, None), ..Default::default() };
         assert_eq!(classify(&DemandState::worker(now, held, facts(false))), Demand::Blocked(Input::FrameSlot));
-        assert_eq!(FrameDemand::from(classify(&DemandState::host(now, held))), FrameDemand::Wait);
+        assert_eq!(WgpuRasterizer::host_demand(held, stamp), FrameDemand::Wait);
         let released = Outlook { slot_blocked: false, presentation: overdue.map(|at| Deadline { at, need: None }), ..held };
         assert_eq!(classify(&DemandState::worker(now, released, facts(true))), Demand::Runnable, "the slot's completion lets the held frame submit");
-        assert_eq!(FrameDemand::from(classify(&DemandState::host(now, released))), FrameDemand::Work, "an open slot asks the host for the frame its work needs");
+        assert_eq!(WgpuRasterizer::host_demand(released, stamp), FrameDemand::Work, "an open slot asks the host for the frame its work needs");
         let picture = Outlook { frame: false, ..released };
-        assert_eq!(FrameDemand::from(classify(&DemandState::host(now, picture))), FrameDemand::WaitUntil(overdue.unwrap()), "an open slot hands the host the overdue picture's deadline");
+        assert_eq!(WgpuRasterizer::host_demand(picture, stamp), FrameDemand::WaitUntil(stamp.instant(overdue.unwrap())), "an open slot hands the host the overdue picture's deadline");
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -567,10 +587,29 @@ mod tests {
         assert_eq!(r.host_frame_demand(), FrameDemand::Wait, "the slot's completion wake, not the overdue deadline, wakes a renderer that cannot submit");
         assert_eq!(r.frame_demand(), FrameDemand::Wait);
         let head = Head::of(r.can_submit(), true, None);
-        assert_eq!(classify(&DemandState::worker(web_time::Instant::now(), r.outlook(), WorkerFacts { head, ..Default::default() })), Demand::Blocked(Input::FrameSlot),
+        let stamp = Stamp::at(1_000_000_000);
+        assert_eq!(classify(&DemandState::worker(stamp.ns, r.outlook(stamp), WorkerFacts { head, ..Default::default() })), Demand::Blocked(Input::FrameSlot),
             "a worker holding a frame behind the blocked slot parks on the slot's completion");
         r.background_ready.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(r.host_frame_demand(), FrameDemand::WaitUntil(due), "the open slot acts on the picture again");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn clk1_the_renderer_deadlines_reach_the_worker_on_its_runtime_clock_from_one_stamp_and_the_owner_at_the_same_instant() {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        r.set_preparation_wake(Arc::new(|| {}));
+        r.composite_revision = r.composite_revision.wrapping_add(1);
+        r.presentation_released = Some(web_time::Instant::now());
+        let due = r.presentation_due().expect("a held picture names its settle deadline");
+        for runtime in [7, 3_600_000_000_000] {
+            let stamp = Stamp::at(runtime);
+            let settle = r.outlook(stamp).presentation.expect("the outlook carries the settle deadline").at;
+            assert_eq!(settle, stamp.ns + (due - stamp.instant).as_nanos() as u64, "the deadline lands on the runtime clock, offset from the stamp's own instant");
+            assert_eq!(classify(&DemandState::worker(stamp.ns, r.outlook(stamp), WorkerFacts { visible: false, ..Default::default() })), Demand::Blocked(Input::Owner));
+            assert_eq!(WgpuRasterizer::host_demand(r.outlook(stamp), stamp), FrameDemand::WaitUntil(due), "the owner's timer is the renderer's own instant");
+            let polled = classify(&DemandState::worker(stamp.ns, r.outlook(stamp), WorkerFacts { visible: true, presenting: true, ..Default::default() }));
+            assert_eq!(polled, Demand::Due(stamp.after(DISPLAY_POLL)), "a worker poll is timed on the same runtime clock");
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

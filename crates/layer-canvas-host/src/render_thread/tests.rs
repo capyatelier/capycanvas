@@ -193,10 +193,10 @@ fn stepping_body(wait: &WorkerWait, run: impl Future<Output = Result<(), String>
 
 #[test]
 fn each_demand_class_ends_its_poll_within_the_step_budget_and_only_runnable_work_runs_again_at_once() {
-    let soon = web_time::Instant::now() + Duration::from_secs(1);
+    let soon = crate::platform::test_now_ns() + 1_000_000_000;
     for (demand, steps, expected) in [
         (Demand::Runnable, STEP_BUDGET as usize, Some(ctk_loop::RUN_AGAIN)),
-        (Demand::Due(soon), 1, None),
+        (Demand::Due(soon), 1, Some(Some(soon))),
         (Demand::Blocked(Input::FrameSlot), 1, Some(None)),
         (Demand::Idle, 1, Some(None)),
     ] {
@@ -204,14 +204,10 @@ fn each_demand_class_ends_its_poll_within_the_step_budget_and_only_runnable_work
         let iterations = Rc::new(Cell::new(0));
         let (counted, waiting) = (iterations.clone(), wait.clone());
         let mut body = stepping_body(&wait, async move { loop { counted.set(counted.get() + 1); waiting.park(demand).await; } });
-        let before = crate::platform::test_now_ns();
         for poll in 1..=3 {
             let deadline = body.render();
             assert_eq!(iterations.get(), steps * poll, "{demand:?}: poll {poll} runs a bounded number of steps");
-            match expected {
-                Some(expected) => assert_eq!(deadline, expected, "{demand:?}"),
-                None => assert!(deadline.is_some_and(|ns| ns > before + 900_000_000 && ns <= crate::platform::test_now_ns() + 1_005_000_000), "{demand:?} arms its own deadline: {deadline:?}"),
-            }
+            assert_eq!(Some(deadline), expected, "{demand:?} arms the runtime-clock deadline it was given");
         }
     }
 }
@@ -342,8 +338,8 @@ fn an_overdue_picture_behind_a_blocked_frame_slot_parks_the_worker_until_the_slo
     let (_commands, inbox) = inbox();
     let inbox = Rc::new(inbox);
     let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
-    let now = web_time::Instant::now();
-    let overdue = now - Duration::from_millis(50);
+    let now = crate::platform::test_now_ns() + 1_000_000_000;
+    let overdue = now - 50_000_000;
     let held = Outlook { frame: true, slot_blocked: true, ..Default::default() };
     let state = move |slot_free: bool| DemandState::worker(now, Outlook { slot_blocked: !slot_free,
         presentation: Some(layer_render_wgpu::Deadline { at: overdue, need: (!slot_free).then_some(Input::FrameSlot) }), ..held },

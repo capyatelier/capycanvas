@@ -2769,7 +2769,7 @@ pub(super) mod query_tests {
         assert!(r.outstanding_terms().is_empty(),"parked optional work is not outstanding: {:?}",r.outstanding_terms());
         assert_eq!(r.next_frame(),layer_render::FrameDemand::Wait,"an idle renderer with parked refinement requests no frame");
         assert!(r.settled(),"parked optional work does not hold settledness");
-        let worker=|r:&WgpuRasterizer|crate::classify(&crate::DemandState::worker(web_time::Instant::now(),r.outlook(),Default::default()));
+        let worker=|r:&WgpuRasterizer|{let stamp=crate::Stamp::at(1);crate::classify(&crate::DemandState::worker(stamp.ns,r.outlook(stamp),Default::default()))};
         assert_eq!(worker(&r),crate::Demand::Idle,"a worker whose refinement waits on room another holder keeps parks until that holder releases it");
         while woken.try_recv().is_ok() {}
         drop(held);
