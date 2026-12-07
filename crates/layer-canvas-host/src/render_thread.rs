@@ -421,10 +421,14 @@ impl CommandInbox {
         true
     }
     fn try_recv(&self) -> Result<Command, mpsc::TryRecvError> {
-        if self.preparation.ready.swap(false, Ordering::AcqRel) { return Ok(Command::PreparationReady); }
         let connected = self.receive_queued();
         let mut queued = self.queued.borrow_mut();
-        let next = if self.passed_over.get() >= SERVICE_RESERVE { 0 } else { queued.iter().position(|command| !command.is_derived()).unwrap_or(0) };
+        let reserved = self.passed_over.get() >= SERVICE_RESERVE && !queued.is_empty();
+        if !reserved && self.preparation.ready.swap(false, Ordering::AcqRel) {
+            if !queued.is_empty() { self.passed_over.set(self.passed_over.get() + 1); }
+            return Ok(Command::PreparationReady);
+        }
+        let next = if reserved { 0 } else { queued.iter().position(|command| !command.is_derived()).unwrap_or(0) };
         self.passed_over.set(if next == 0 { 0 } else { self.passed_over.get() + 1 });
         queued.remove(next).ok_or(if connected { mpsc::TryRecvError::Empty } else { mpsc::TryRecvError::Disconnected })
     }

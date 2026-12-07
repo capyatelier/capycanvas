@@ -240,6 +240,23 @@ fn a_poll_takes_at_most_its_step_budget_of_commands_however_many_are_queued() {
 }
 
 #[test]
+fn a_derived_command_is_served_within_the_reserve_while_preparation_completions_keep_arriving() {
+    let (commands, inbox) = inbox();
+    commands.send(Command::Navigator(None)).unwrap();
+    commands.send(Command::DisplayRate(60)).unwrap();
+    assert!(matches!(inbox.try_recv().unwrap(), Command::DisplayRate(60)), "the control command goes ahead of the derived one");
+    for selection in 1..=SERVICE_RESERVE {
+        inbox.preparation.notify();
+        match inbox.try_recv().unwrap() {
+            Command::Navigator(_) => return,
+            Command::PreparationReady => {},
+            _ => unreachable!(),
+        }
+        assert!(selection < SERVICE_RESERVE, "a completion before every selection kept the navigator waiting past the reserve");
+    }
+}
+
+#[test]
 fn a_derived_command_is_served_within_the_reserve_while_ordinary_commands_keep_arriving() {
     for derived in 1..=3u64 { for supply in [0usize, 1, 7, 8, 9, 50] {
         let (commands, receiver) = mpsc::channel::<Command>();
