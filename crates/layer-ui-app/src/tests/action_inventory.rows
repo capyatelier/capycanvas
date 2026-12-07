@@ -420,8 +420,8 @@ NUM-05|number field|dial|drag:20,0|sets the value on the dial|number_control.rs:
 NUM-06|number field|double click|dtap|resets the value or cancels editing|number_control.rs:434/1018|workspace|id:tool-setting-size-slider|A:ToolSettingContact
 NUM-07|number field|arrow keys|key:Right|steps the value|number_control.rs:1026/1478|workspace|id:tool-setting-size-slider|A:ToolSetting
 NUM-08|number field|wheel|scroll:0,-3|steps the value|number_control.rs:1045/1161|workspace|id:tool-setting-size-slider|A:Set
-NUM-09|number field|label scrub|drag:0,-20|scrubs the value|number_control.rs:1087/1116/1136|workspace|id:tool-setting-size-slider+-70,0|A:ToolSettingContact
-NUM-10|number field|scrub Escape|key:Escape|cancels the scrub|number_control.rs:1149|workspace>mdown@id:tool-setting-size-slider+-70,0>mmove:0,-20@id:tool-setting-size-slider+-70,0|-|A:phase: Cancel
+NUM-09|number field|value display scrub|drag:0,-20|scrubs the value|number_control.rs:1087/1116/1136|workspace|id:tool-setting-size|A:ToolSettingContact
+NUM-10|number field|scrub Escape|key:Escape|cancels the scrub|number_control.rs:1149|workspace>mdown@id:tool-setting-size>mmove:0,-20@id:tool-setting-size|-|A:phase: Cancel
 NUM-11|number field|popover editor|type:50|applies the value|number_control.rs:953/954|workspace|id:tool-setting-size|A:"size", value: 50
 NUM-12|number field|edit phase and change forwarding|drag:20,0|forwards the contact phases to the session|number_control.rs:1349/1353|workspace|id:tool-setting-size-slider|A:ToolSettingContact
 NUM-13|number field|key composition capture|key:Return|tracks IME keys|number_control.rs:1462/1469|workspace>tap@id:tool-setting-size>ime:commit:50@id:tool-setting-size|id:tool-setting-size|A:"size", value: 50
