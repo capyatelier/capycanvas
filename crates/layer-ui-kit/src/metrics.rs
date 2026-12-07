@@ -23,6 +23,14 @@ pub mod adjustments {
     pub const MIN_LIST_HEIGHT: f32 = 20.0;
 }
 
+pub mod brush_settings_header {
+    pub const TITLES_WIDTH: f32 = 168.0;
+    pub const TYPE_SLOT_WIDTH: f32 = 176.0;
+    pub const TYPE_MENU_WIDTH: f32 = 112.0;
+    pub const TYPE_GAP: f32 = 6.0;
+    pub const GAP: f32 = 4.0;
+}
+
 pub mod brushes {
     pub const GROUP_CHIP_TARGET_WIDTH: f32 = 84.0;
     pub const MIN_BODY_SIZE: f32 = 24.0;

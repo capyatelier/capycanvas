@@ -16,7 +16,8 @@ use ctk_scene::{Radii, Rect, TransformId};
 use layer_ui::{ALERT_RESPONSE_GAP, AlertMetrics, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView,
     CloseDecision, CommandSearchView, DialogEscape, DialogPresentation, Localizer, MessageId, NoticeActionId, NoticePlacement};
 use crate::components::surface::GlassState;
-use crate::{CapyButton, CapyClass, CapyDialog, CapyTextInput, CapyTheme, bounds_to_rect, rect_to_bounds};
+use crate::{CapyButton, CapyClass, CapyDialog, CapyMenuButton, CapyTextInput, CapyTheme, bounds_to_rect, rect_to_bounds};
+use crate::metrics::brush_settings_header as bsh;
 
 const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
 const RESTART_CANVAS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 300);
@@ -403,6 +404,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub rename: Option<FormPart<I>>,
     pub grip: FormPart<I>,
     pub tools: Vec<PageButton<'a, I>>,
+    pub kind: Option<FloatingKind<'a, I>>,
     pub side: Option<PanelRail<'a, I>>,
     pub form: Form<'a, I>,
     pub scroll: &'a ScrollView,
@@ -415,6 +417,13 @@ pub struct FloatingPanel<'a, I, K> {
     pub motion: DialogMotion,
     pub page: DialogPage,
     pub footer: PanelFooter<'a, I>,
+}
+
+pub struct FloatingKind<'a, I> {
+    pub label: &'a str,
+    pub value: &'a str,
+    pub menu: FormPart<I>,
+    pub reset: Option<(FormPart<I>, &'a str)>,
 }
 
 pub struct PanelFooter<'a, I> {
@@ -934,6 +943,12 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
         (part.node().expect("form parts have nodes"), controls.hit(part))
     });
     let name = panel.name.map(|(part, field)| (field, OverlayPart::<A, I>::Form(part).node().expect("form parts have nodes"), controls.hit(OverlayPart::Form(part))));
+    let mounted = |controls: &mut ChromeMount<O, OverlayPart<A, I>>, part: FormPart<I>| {
+        let part = OverlayPart::<A, I>::Form(part);
+        (part.node().expect("form parts have nodes"), controls.hit(part))
+    };
+    let kind = panel.kind.as_ref().filter(|_| !panel.narrow)
+        .map(|kind| (kind, mounted(&mut controls, kind.menu), kind.reset.map(|(part, tip)| (mounted(&mut controls, part), tip))));
     let dialog = panel.id.node();
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
@@ -971,8 +986,33 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
                 let button = ctk::Button::new(tool.class, r).radius(button_radius).state(state.with(Interaction::DISABLED, !tool.enabled));
                 match tool.icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(tool.label).paint(ctx, theme) };
             }
+            let free = (right - rect.x - m.spacing.md).max(0.0);
             let titles = Rect::new(rect.x, rect.y + (rect.height - caption.line_height - heading.line_height) * 0.5,
-                (right - rect.x - m.spacing.md).max(0.0), caption.line_height);
+                if kind.is_some() { free.min(bsh::TITLES_WIDTH) } else { free }, caption.line_height);
+            if let Some((kind, (node, hit), reset)) = kind {
+                let slot = Rect::new(rect.x + bsh::TITLES_WIDTH + bsh::GAP, rect.y, bsh::TYPE_SLOT_WIDTH.min((right - rect.x - bsh::TITLES_WIDTH - bsh::GAP).max(0.0)), rect.height);
+                let label_style = TypeStyle { size: m.form.quiet_label_size, ..m.typography.caption };
+                let label_width = ctx.measure_text(kind.label, label_style, None).width.ceil().min(slot.width);
+                let label = Rect::new(slot.x, slot.y + (slot.height - label_style.line_height) * 0.5, label_width, label_style.line_height);
+                ctx.declare(label).text(kind.label, label_style, theme.palette.secondary_text, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
+                let menu_x = label.max_x() + bsh::TYPE_GAP;
+                let menu = Rect::new(menu_x, slot.y + (slot.height - m.control_height) * 0.5, bsh::TYPE_MENU_WIDTH.min((slot.max_x() - menu_x).max(0.0)), m.control_height);
+                let state = ctk::paint::MountedButton { hit, node, enabled: true }.bind(ctx, owner, menu, ctk::paint::ButtonParent::Node(dialog), || {
+                    let mut node = ctk::a11y::labeled_node(Role::ComboBox, "", kind.label, Some(menu));
+                    node.set_value(kind.value);
+                    node.set_has_popup(accesskit::HasPopup::Menu);
+                    node
+                });
+                ctk::MenuButton { class: CapyMenuButton::ChoiceField, rect: menu, icon: None, label: kind.value, state }.paint(ctx, theme);
+                if let Some(((node, hit), tip)) = reset {
+                    let side = m.form.change_button;
+                    let target = Rect::new(menu.max_x() + bsh::TYPE_GAP, slot.y + (slot.height - side) * 0.5, side, side);
+                    let state = ctk::paint::MountedButton { hit, node, enabled: true }.bind(ctx, owner, target, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tip, target));
+                    let dot = crate::components::controls::BRUSH_SETTING_DOT_SIZE;
+                    ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
+                        .shape(ctk_scene::ShapeKind::Circle).radii(ctk_scene::Radii::uniform(dot * 0.5)).fill(theme.state_tint(theme.palette.accent, state, 0.16, 0.32)).finish();
+                }
+            }
             ctx.declare(titles).text(panel.eyebrow, caption, style.body_color, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
             let title = Rect::new(titles.x, titles.max_y(), titles.width, heading.line_height);
             match name {

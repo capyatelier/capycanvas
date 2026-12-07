@@ -590,3 +590,46 @@ fn audit_every_row() {
     for line in &excluded { println!("EXCLUDED {line}"); }
     assert_eq!((failing.len(), unreached.len(), excluded.len()), (FAILING_ROWS, UNREACHED_ROWS, EXCLUDED_ROWS), "pinned counts may only shrink; lower them when rows land");
 }
+
+#[test]
+fn bs_hdr_the_brush_settings_header_keeps_every_slot_fixed_across_brush_type_and_change_count() {
+    std::thread::Builder::new().stack_size(256 << 20).spawn(|| {
+        ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let mut rig = LiveRig::new(inventory_scene("brushfull").unwrap());
+        let slots = |rig: &LiveRig| {
+            let view = rig.session.state().brush_settings.clone().expect("Brush Settings is open");
+            let tree = rig.host.build_accessibility_tree();
+            let find = |role: accesskit::Role, label: &str| tree.nodes.iter().find(|(_, n)| n.role() == role && n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("no {role:?} {label}"));
+            let buttons = [layer_ui::MessageId::BRUSH_SETTINGS_UNDO, layer_ui::MessageId::BRUSH_SETTINGS_REDO, layer_ui::MessageId::COMMON_MORE]
+                .map(|id| find(accesskit::Role::Button, &loc.text(id)));
+            let kind = view.brush_type.as_ref().expect("the brush has a Type");
+            (view.title.clone(), view.changes_text.clone(), kind.current, [find(accesskit::Role::ComboBox, &kind.label), buttons[0], buttons[1], buttons[2],
+                find(accesskit::Role::Button, &view.close_tooltip)])
+        };
+        let first = slots(&rig);
+        let panel = rig.session.state().brush_settings.as_ref().unwrap().bounds;
+        let header = layer_ui_kit::metrics::brush_settings_header::TITLES_WIDTH + layer_ui_kit::metrics::brush_settings_header::GAP;
+        assert!(first.3[0].x0 as f32 - panel.x > header, "Type sits after the fixed title block: {:?} in {panel:?}", first.3[0]);
+        let kind = rig.session.state().brush_settings.as_ref().unwrap().brush_type.as_ref().unwrap().options.iter().find(|o| !o.selected).unwrap().action.clone();
+        let _ = rig.session.dispatch(kind);
+        rig.publish();
+        rig.settle();
+        let typed = slots(&rig);
+        let other = layer_ui::brush_catalog_localized(&loc).find(|brush| brush.label.len() > first.0.len() + 6).expect("a brush with a longer name").id;
+        let _ = rig.session.dispatch(UiAction::SelectBrush { id: other });
+        rig.publish();
+        rig.settle();
+        let renamed = slots(&rig);
+        let _ = rig.session.dispatch(UiAction::SetBrushSize { value: 77.0 });
+        let _ = rig.session.dispatch(UiAction::SetBrushOpacity { value: 0.3 });
+        rig.publish();
+        rig.settle();
+        let changed = slots(&rig);
+        assert!(typed.2 != first.2 && renamed.0 != first.0 && changed.1 != renamed.1, "the states differ: {:?} {:?} {:?}", (&first.0, &first.1, first.2), (&renamed.0, renamed.2), changed.1);
+        for (state, rects) in [("Type", typed.3), ("brush", renamed.3), ("change count", changed.3)] {
+            assert_eq!(rects, first.3, "a {state} change moves no header slot");
+        }
+    }).unwrap().join().unwrap();
+}

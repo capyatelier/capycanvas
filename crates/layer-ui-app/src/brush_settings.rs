@@ -10,7 +10,7 @@ use layer_ui_kit::components::form::{
     TileSize,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, PageButton, PageButtonKind, PanelFooter, PanelRail, mount_floating_panel}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, PageButton, PageButtonKind, PanelFooter, PanelRail, mount_floating_panel}};
 use layer_ui_kit::CapyButton;
 
 use crate::dialogs::{Activation, DialogItem};
@@ -139,9 +139,17 @@ fn choice_row(choice: &BrushSettingsChoice) -> Option<FormBlock<'_, DialogItem>>
     }))
 }
 
+fn header_kind(view: &BrushSettingsView) -> Option<FloatingKind<'_, DialogItem>> {
+    let kind = view.brush_type.as_ref().filter(|_| !(view.narrow || view.phone))?;
+    Some(FloatingKind {
+        label: &kind.label, value: kind.options.iter().find(|option| option.selected).map_or("", |option| &option.label),
+        menu: part(BrushItem::Type, FormTarget::Activate), reset: kind.changed.then(|| (part(BrushItem::Type, FormTarget::Reset), &*kind.default_tooltip)),
+    })
+}
+
 fn rail<'a>(view: &'a BrushSettingsView, field: Option<&'a ctk::TextField>, search: &'a str) -> Form<'a, DialogItem> {
     let mut blocks = Vec::new();
-    if let Some(kind) = &view.brush_type {
+    if let Some(kind) = view.brush_type.as_ref().filter(|_| view.narrow || view.phone) {
         let current = kind.options.iter().find(|option| option.selected).map_or("", |option| &option.label);
         blocks.push(FormBlock::Quiet {
             row: FormRow { id: item(BrushItem::Type), label: &kind.label, description: "", control: FormControl::Menu(current), enabled: true },
@@ -264,7 +272,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         bounds: layer_ui_kit::bounds_to_rect(view.bounds), narrow: view.narrow || view.phone, modal: view.dialog.modal, eyebrow: &eyebrow, title: &view.title,
         name: form.field(item(BrushItem::Name)).filter(|_| view.naming).map(|field| (part(BrushItem::Name, FormTarget::Field), field)),
         rename: (view.own && !view.naming).then(|| part(BrushItem::Name, FormTarget::Activate)),
-        grip: part(BrushItem::Grip, FormTarget::Activate), tools,
+        grip: part(BrushItem::Grip, FormTarget::Activate), tools, kind: view.available.then(|| header_kind(view)).flatten(),
         side: view.available.then(|| PanelRail { width: layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH, form: rail(view, form.field(item(BrushItem::Search)), &search) }),
         form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
         scroll: form.scroll(), strip: Some((form.strip_scroll(), PropertyTarget::Scroll(OverlayScroll::BrushSettingsSections.key()))),
