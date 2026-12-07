@@ -18,7 +18,7 @@ fn damage_ring_ages_alignment_disjoint_merge_and_bailout() {
     let (rects, full) = tracker.redraw_damage(&[frame1], 1, viewport);
     assert!(!full);
     assert_eq!(rects, vec![PixelRect::new(0, 0, 32, 32)]);
-    tracker.push_frame(&[frame1], viewport);
+    tracker.push_frame(&[frame1], 1, viewport);
 
     let frame2 = PixelRect::new(200, 200, 30, 30);
     let (rects, full) = tracker.redraw_damage(&[frame2], 2, viewport);
@@ -26,7 +26,7 @@ fn damage_ring_ages_alignment_disjoint_merge_and_bailout() {
     assert_eq!(rects.len(), 2);
     assert!(rects.contains(&PixelRect::new(0, 0, 32, 32)));
     assert!(rects.contains(&PixelRect::new(192, 192, 48, 48)));
-    tracker.push_frame(&[frame2], viewport);
+    tracker.push_frame(&[frame2], 2, viewport);
 
     let frame3 = PixelRect::new(215, 215, 30, 30);
     let (rects, full) = tracker.redraw_damage(&[frame3], 3, viewport);
@@ -45,11 +45,24 @@ fn damage_ring_ages_alignment_disjoint_merge_and_bailout() {
     assert_eq!(rects, vec![PixelRect::full(viewport)]);
 
     for i in 0..(MAX_DAMAGE_HISTORY + 4) {
-        tracker.push_frame(&[PixelRect::new(i as u32 * 16, 0, 16, 16)], viewport);
+        tracker.push_frame(&[PixelRect::new(i as u32 * 16, 0, 16, 16)], 1, viewport);
     }
     assert_eq!(tracker.history_len(), MAX_DAMAGE_HISTORY);
     let (_, full) = tracker.redraw_damage(&[], (MAX_DAMAGE_HISTORY + 2) as u32, viewport);
     assert!(full);
+}
+
+#[test]
+fn a_frame_drawn_into_a_buffer_of_unknown_content_is_full_damage_for_the_older_buffers() {
+    let viewport = [1080, 2190];
+    let mut tracker = DamageTracker::new();
+    let menu = PixelRect::new(16, 1000, 400, 200);
+    tracker.clear();
+    tracker.push_frame(&[menu], 0, viewport);
+    tracker.push_frame(&[menu], 4, viewport);
+    tracker.push_frame(&[menu], 4, viewport);
+    let (rects, full) = tracker.redraw_damage(&[menu], 4, viewport);
+    assert!(full, "the fourth swapchain buffer still holds a frame from before the window was hidden: {rects:?}");
 }
 
 #[test]

@@ -82,9 +82,9 @@ impl DamageTracker {
         changed
     }
 
-    pub fn push_frame(&mut self, rects: &[PixelRect], viewport: [u32; 2]) {
-        let mut normalized = Vec::new();
-        merge_aligned(&mut normalized, rects, viewport);
+    pub fn push_frame(&mut self, rects: &[PixelRect], buffer_age: u32, viewport: [u32; 2]) {
+        let (mut normalized, full) = (Vec::new(), [PixelRect::full(viewport)]);
+        merge_aligned(&mut normalized, if buffer_age == 0 { &full } else { rects }, viewport);
         if self.history.len() == MAX_DAMAGE_HISTORY {
             self.history.pop_back();
         }

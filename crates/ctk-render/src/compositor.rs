@@ -3651,7 +3651,7 @@ impl CompositorDriver {
         } else {
             present_damage
         };
-        self.damage.push_frame(&recorded_present, target_extent);
+        self.damage.push_frame(&recorded_present, buffer_age, target_extent);
 
         let damage_px: u64 = redraw_rects.iter().map(|r| r.area()).sum();
         FrameProfile {
