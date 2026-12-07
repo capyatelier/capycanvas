@@ -202,14 +202,14 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     assert!(down.consumed);
     let small = scroll.move_drag::<()>([50.0, 98.0], 5_000_000);
     assert!(small.effects_vec().is_empty());
-    let up = scroll.end_drag::<()>(10_000_000);
+    let up = scroll.end_drag::<()>(10_000_000, 10_000_000);
     assert!(up.intents_vec().is_empty());
     assert!(!up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))));
 
     let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 200.0], 20_000_000);
     let mv = scroll.move_drag::<()>([50.0, 140.0], 36_000_000);
     assert_eq!(mv.effects_vec(), vec![Effect::ScrollTo(area, 60.0)]);
-    let up_fling = scroll.end_drag::<()>(40_000_000);
+    let up_fling = scroll.end_drag::<()>(40_000_000, 40_000_000);
     assert!(up_fling.intents_vec().is_empty());
     let Some(Effect::StartFling(fling)) = up_fling.effects_iter().last().cloned() else { panic!("scroll fling") };
     assert_eq!(fling.key, area);
@@ -219,6 +219,35 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     let cancel = scroll.cancel_drag::<()>();
     assert!(cancel.effects_vec().is_empty());
     assert!(!scroll.has_active_drag());
+}
+
+#[test]
+fn touch_scroll_velocity_follows_device_times_when_moves_arrive_in_one_ui_tick() {
+    let area = ScrollAreaKey(43);
+    let mut transforms = TransformTree::new();
+    let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let mut scrolls = ScrollTree::new();
+    let sid = scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(200.0, 2000.0),
+        viewport_size: Size::new(200.0, 200.0),
+        transform: tx,
+    });
+    let touch = |phase, y: f32, device_ms: u64, ui_ms: u64| PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [50.0, y], [200.0, 200.0], ui_ms * 1_000_000)
+        .with_device_ns(device_ms * 1_000_000);
+    let fling = |update: Update<()>| update.effects_iter().find_map(|effect| match effect { Effect::StartFling(fling) => Some(fling.velocity_y), _ => None });
+    for (lift_ms, expected) in [(88, Some(500.0)), (200, None)] {
+        let mut scroll = ScrollController::new(area);
+        let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Down, 300.0, 0, 0), Some((sid, tx, 1800.0)));
+        for step in 1..=10u64 {
+            let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, 300.0 - 4.0 * step as f32, 8 * step, 50), Some((sid, tx, 1800.0)));
+        }
+        let up = fling(scroll.handle_pointer::<()>(&touch(PointerPhase::Up, 260.0, lift_ms, 50 + lift_ms), Some((sid, tx, 1800.0))));
+        match expected {
+            Some(velocity) => assert!(up.is_some_and(|v| (v - velocity).abs() < 1.0), "a 500 px/s finger flings at its own speed, not its dispatch burst: {up:?}"),
+            None => assert_eq!(up, None, "a finger that stopped before lifting does not fling"),
+        }
+    }
 }
 
 #[test]

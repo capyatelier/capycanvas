@@ -340,7 +340,7 @@ impl PhoneMenuComponent {
         let width = ctx.layout().resolved.as_ref().and_then(|r| r.phone.as_ref())
             .and_then(|layout| menu_frame(&snap, layout, ctx.layout().viewport, &ctx.state().frame_theme(None)))
             .map_or(1., |frame| frame.geometry.list.width);
-        let time = time_ms(event.now_ns);
+        let time = time_ms(event.device_ns);
         match event.phase {
             PointerPhase::Down => {
                 let Some(part) = hit.and_then(|hit| ctx.parts().phone_menu(hit)) else { return Update::ignored() };

@@ -723,3 +723,34 @@ fn inp_r5_every_phone_bar_part_and_menu_row_answers_a_finger_at_the_note_10_layo
     }
     assert!(failures.is_empty(), "{} phone regions failed a finger:\n{}", failures.len(), failures.join("\n"));
 }
+
+#[test]
+fn inp_r6_a_short_back_flick_whose_moves_arrive_in_one_ui_tick_goes_back_by_its_device_speed() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    let mut phone = Phone::note10();
+    let actions = phone.tap(center(phone.layout().capy));
+    phone.apply(actions);
+    let root = phone.snap.phone_menu.clone().unwrap().pages.iter().find(|page| page.parent.is_none()).unwrap().clone();
+    let (position, target) = root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
+        .find_map(|(position, row)| row.target.clone().map(|route| (position, route))).unwrap();
+    let row = menu_rect(&phone, M::Row(position)).unwrap();
+    let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
+    phone.apply(actions);
+    let page = menu_rect(&phone, M::Page).unwrap();
+    let back = menu_rect(&phone, M::Back).unwrap();
+    let start = [back.x + 8., back.y + back.height * 2.5];
+    let (device, viewport) = (phone.now, phone.viewport);
+    let finger = |phase, x: f32, device_ns: u64, ui_ns: u64| ctk::PointerEvent::from_source(ctk::PointerSource::Touch { id: 3 }, phase, [x, start[1]], viewport, ui_ns)
+        .with_device_ns(device_ns);
+    let mut swiped = Vec::new();
+    let tick = phone.now + 60_000_000;
+    let out = phone.host.dispatch_pointer(finger(ctk::PointerPhase::Down, start[0], device, tick));
+    swiped.extend(phone.deliver(out));
+    for step in 1..=5u64 {
+        let out = phone.host.dispatch_pointer(finger(ctk::PointerPhase::Move, start[0] + page.width * 0.04 * step as f32, device + step * 8_000_000, tick));
+        swiped.extend(phone.deliver(out));
+    }
+    let out = phone.host.dispatch_pointer(finger(ctk::PointerPhase::Up, start[0] + page.width * 0.2, device + 48_000_000, tick + 1_000_000));
+    swiped.extend(phone.deliver(out));
+    assert_eq!(swiped, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "a fifth-of-a-page flick at five pages a second goes back");
+}

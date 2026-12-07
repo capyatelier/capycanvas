@@ -1552,6 +1552,8 @@ struct ThumbDragState {
     start_offset_y: f32,
 }
 
+const FLING_RELEASE_WINDOW_NS: u64 = 50_000_000;
+
 #[derive(Clone, Debug)]
 struct ScrollDragState {
     scroll_id: ScrollId,
@@ -1657,14 +1659,14 @@ impl ScrollView {
         match event.phase {
             PointerPhase::Down => match area {
                 Some((sid, tx, max)) if allows_drag_scroll(event.source) && max > 0.0 => {
-                    let update = self.begin_drag(sid, Some(tx), max, event.pos, event.now_ns);
+                    let update = self.begin_drag(sid, Some(tx), max, event.pos, event.device_ns);
                     if event.gesture.is_some() && let Some(drag) = self.drag.as_mut() { drag.moved = true; }
                     update
                 }
                 _ => Update::ignored(),
             },
-            PointerPhase::Move => self.move_drag(event.pos, event.now_ns),
-            PointerPhase::Up => self.end_drag(event.now_ns),
+            PointerPhase::Move => self.move_drag(event.pos, event.device_ns),
+            PointerPhase::Up => self.end_drag(event.device_ns, event.now_ns),
             PointerPhase::Cancel | PointerPhase::Leave => self.cancel_drag(),
         }
     }
@@ -1739,7 +1741,7 @@ impl ScrollView {
         transform_id: Option<TransformId>,
         max_scroll_y: f32,
         pos: [f32; 2],
-        now_ns: u64,
+        device_ns: u64,
     ) -> Update<Msg> {
         self.drag = Some(ScrollDragState {
             scroll_id,
@@ -1748,31 +1750,33 @@ impl ScrollView {
             origin_y: pos[1],
             start_offset_y: self.offset_y,
             last_y: pos[1],
-            last_ns: now_ns,
+            last_ns: device_ns,
             velocity_y: 0.0,
             moved: false,
         });
         Update::consumed().with_scroll_capture(self.key)
     }
 
-    pub(crate) fn move_drag<Msg>(&mut self, pos: [f32; 2], now_ns: u64) -> Update<Msg> {
+    pub(crate) fn move_drag<Msg>(&mut self, pos: [f32; 2], device_ns: u64) -> Update<Msg> {
         let mut resp = Update::ignored();
         let Some(drag) = self.drag.as_mut() else { return resp };
         resp.consumed = true;
         let dy_total = drag.origin_y - pos[1];
         if !drag.moved && dy_total.abs() < DEFAULT_DRAG_SLOP { return resp; }
         drag.moved = true;
-        let dt_s = (now_ns.saturating_sub(drag.last_ns) as f32 / 1_000_000_000.0).max(0.001);
-        let inst_v = (drag.last_y - pos[1]) / dt_s;
-        drag.velocity_y = drag.velocity_y * 0.4 + inst_v * 0.6;
-        drag.last_y = pos[1];
-        drag.last_ns = now_ns;
+        let dt_ns = device_ns.saturating_sub(drag.last_ns);
+        if dt_ns > 0 {
+            let inst_v = (drag.last_y - pos[1]) * 1_000_000_000.0 / dt_ns as f32;
+            drag.velocity_y = drag.velocity_y * 0.4 + inst_v * 0.6;
+            drag.last_y = pos[1];
+            drag.last_ns = device_ns;
+        }
         let (next, max) = (drag.start_offset_y + dy_total, drag.max_scroll_y);
         self.apply_offset(next, max, &mut resp);
         resp
     }
 
-    pub(crate) fn end_drag<Msg>(&mut self, now_ns: u64) -> Update<Msg> {
+    pub(crate) fn end_drag<Msg>(&mut self, release_ns: u64, now_ns: u64) -> Update<Msg> {
         if self.thumb_drag.take().is_some() {
             self.revision = self.revision.wrapping_add(1);
             return Update::consumed()
@@ -1783,10 +1787,11 @@ impl ScrollView {
         let mut resp = Update::consumed()
             .with_release();
         if drag.moved {
+            let stopped = release_ns.saturating_sub(drag.last_ns) > FLING_RELEASE_WINDOW_NS;
             self.maybe_start_fling(
                 drag.scroll_id,
                 drag.transform_id,
-                drag.velocity_y,
+                if stopped { 0.0 } else { drag.velocity_y },
                 drag.max_scroll_y,
                 now_ns,
                 &mut resp,
