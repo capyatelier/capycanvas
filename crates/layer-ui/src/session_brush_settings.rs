@@ -968,7 +968,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let layout = self.layout(viewport);
         let phone = &self.state.phone;
         let [safe_left, safe_top, safe_right, safe_bottom] = std::array::from_fn::<f32, 4, _>(|side| phone.insets[side].max(phone.safe_area[side]));
-        let top = layout.work_area.y.max(titlebar).max(safe_top);
+        let workspace_top = layout.groups.iter().map(|group| group.bounds.y).fold(layout.work_area.y, f32::min);
+        let top = workspace_top.max(titlebar).max(safe_top);
         let bottom = if layout.status.height > 0. { layout.status.y } else { viewport[1] }.min(viewport[1] - safe_bottom);
         let bounds = Bounds {
             x: safe_left,

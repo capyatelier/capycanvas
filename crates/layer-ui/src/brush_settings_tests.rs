@@ -2565,3 +2565,30 @@ fn watercolor_character_scales_texture_by_preset_ratios_and_survives_duplication
     reopened.dispatch(UiAction::SelectBrush { id: copy_id }).unwrap();
     assert!(near(texture(&reopened)), "{:?}", texture(&reopened));
 }
+
+#[test]
+fn brush_settings_opens_below_the_header_in_small_desktop_and_phone_windows() {
+    use crate::BrushSettingsAction;
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([480., 800.], [480, 800]).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let layout = s.layout([480., 800.]);
+    let top = layout.groups.iter().map(|group| group.bounds.y).fold(layout.work_area.y, f32::min);
+    let view = s.state.brush_settings.clone().unwrap();
+    assert!(!view.phone && layout.work_area.y > top + crate::BRUSH_SETTINGS_HEIGHT * 0.25, "the docked panels push the canvas down in a 480x800 window: {layout:?}");
+    assert!((view.bounds.y - top - 12.).abs() < 0.5 && (view.bounds.height - crate::BRUSH_SETTINGS_HEIGHT).abs() < 0.5,
+        "Brush Settings floats over the docked panels from below the header at full height, not below the canvas top: {:?}", view.bounds);
+    assert!(view.bounds.y + view.bounds.height <= layout.status.y, "it stays above the status line: {:?}", view.bounds);
+
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([360., 640.], [360, 640]).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let view = s.state.brush_settings.clone().unwrap();
+    let layout = s.layout([360., 640.]);
+    let top = layout.groups.iter().map(|group| group.bounds.y).fold(layout.work_area.y, f32::min);
+    match s.phone_layout() {
+        Some(phone) => assert!(view.phone && (view.bounds.height / phone.work_area.height - crate::BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION).abs() < 0.03, "phone windows keep the bottom sheet: {view:?}"),
+        None => assert!((view.bounds.y - top - 12.).abs() < 0.5 && view.bounds.height >= (layout.status.y - top - 24.).min(crate::BRUSH_SETTINGS_HEIGHT) - 0.5,
+            "a 360x640 desktop window gives Brush Settings the height below the header: {:?}", view.bounds),
+    }
+}
