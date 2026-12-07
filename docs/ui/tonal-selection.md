@@ -2,7 +2,7 @@
 
 [Workspace and UI](README.md)
 
-GTK, Web, Android, macOS, iPadOS and Windows expose **Tonal range** in the Select family. It writes ordinary byte-coverage
+Every client exposes **Tonal range** in the Select family. It writes ordinary byte-coverage
 selections and saved selection masks. The shared Rust model supplies the same
 choice, numeric and selection-mode controls to each host's panel and Tool Options bar.
 The panel labels its tone row **Tones · stops relative to reference white** and
@@ -93,7 +93,7 @@ A mouse/pen click samples a 5×5 alpha-weighted linear average and initially sel
 a one-stop range around it; later clicks preserve the current custom width. A
 rectangle samples the central 90% of its luminance distribution, with 1/16-stop
 bins. Both select matching tones throughout the image, rather than spatially
-clipping to the sample rectangle. GTK retains its existing finger navigation.
+clipping to the sample rectangle. The ctk app retains its existing finger navigation.
 GPU requests coalesce through the existing single-flight region queue. The GPU
 returns packed coverage and small sample summaries, never a full color image for
 CPU classification. Hover performs no tonal sampling.

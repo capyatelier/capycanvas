@@ -9,8 +9,7 @@ Tool panel, in the brush's menu or in command search, or <kbd>F5</kbd> (on
 desktop hosts; <kbd>F5</kbd> stays browser-reserved on Web) opens it,
 as tool tiles open their drawer on a second press (`ToolSetView::tap`). Tool Set
 marks a changed brush with a dot. Lists without Edit Brush,
-such as the Tools panel, only choose. Every host has it: GTK and the ctk GPU
-UI on Linux, Windows, Android, Apple and Web.
+such as the Tools panel, only choose. Every client has it.
 
 Shared Rust owns the content: `brush_settings.rs` builds `BrushSettingsView` from
 the same setting definitions as the Tool panel, so every setting a brush uses

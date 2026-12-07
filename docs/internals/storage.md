@@ -13,7 +13,7 @@ saves goes wherever they choose, never into these folders.
 | --- | --- | --- |
 | Config | Preferences (`settings.json`), export presets | Kept; backed up. Reading never fails; unreadable fields keep their defaults. |
 | Data | Workspaces, toolbars, palettes and tool memory (`workspaces/`), imported color profiles (`color-profiles/`), imported papers (`papers/`) | Kept; backed up. Never deleted automatically. |
-| State | Restartable editing sessions, including drawings never saved to a file (`sessions/`); GTK's last folder per file dialog (`file-dialogs/`) | Kept on this device; not backed up. |
+| State | Restartable editing sessions, including drawings never saved to a file (`sessions/`); the last folder per file dialog (`file-dialogs/`) | Kept on this device; not backed up. |
 | Cache | The latest copied image other apps paste from (`clipboard/`), compiled shader pipelines (`shaders/`) | Regenerated or replaced; the platform may clear it. |
 | Temp | Copies of opened `.capy` files, parked drawing tabs, pasted images being read | Gone when the app stops. |
 
@@ -22,7 +22,7 @@ its name as soon as it is open (unlinked on Unix, `DELETE_ON_CLOSE` on
 Windows), so a crash leaves nothing behind. `layer_core::temp_files` creates
 them; each host sets the folder once at startup, and opening a `.capy` file
 fails if it has not. The few temporary files that need a name, such as a pasted
-image a decoder reads, are removed when their reader finishes. GTK, Android and Windows also empty the
+image a decoder reads, are removed when their reader finishes. Linux, Android and Windows also empty the
 temp folder when the process that owns the installation starts; Apple clears the
 app's `tmp` itself.
 
@@ -174,7 +174,7 @@ The Linux and Windows host crates select the release identity with their
 folder: `config`, `data`, `state`, `cache` and `temp`. A relative name is a folder
 inside the platform's temporary folder, so tests of sandboxed apps can name one
 without knowing the app's container. Tests, fixtures and runners use it; nothing
-else selects storage. GTK test builds store nothing
+else selects storage. Linux test builds store nothing
 without it, and use its workspaces and sessions only when the test has created
 `data/workspaces` or `state/sessions`.
 

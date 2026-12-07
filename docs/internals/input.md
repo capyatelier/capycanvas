@@ -24,7 +24,7 @@ valid siblings; malformed native structures finish their matching painting conta
 Packed adapters use `PointerBatch` to validate estimate metadata and decode
 contact starts before forwarding numerical samples. Stale document revisions
 leave the current contact alone.
-GTK routes a damaged current Move through its latest eligible valid historical
+The ctk app routes a damaged current Move through its latest eligible valid historical
 sample and retains historical paint order.
 
 `PenEvent.tilt_radians` contains signed barrel angles projected onto the surface
@@ -115,7 +115,7 @@ for the curve's delay. Display pens keep the configured lead. Turning Stroke
 prediction off disables both the input lead and smoothing preview; committed
 smoothing still applies.
 
-GTK uses Linux tablet properties, Windows uses the native pointer device type,
+Linux uses tablet properties, Windows uses the native pointer device type,
 and Android uses [indirect stylus sources](https://developer.android.com/reference/android/view/InputDevice#SOURCE_MOUSE)
 to identify screenless tablets. [Browser Pointer Events](https://www.w3.org/TR/pointerevents/#dom-pointerevent-pointertype)
 and [AppKit](https://developer.apple.com/documentation/appkit/nsevent) do not

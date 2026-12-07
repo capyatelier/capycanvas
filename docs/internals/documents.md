@@ -283,8 +283,8 @@ from artwork and settings serialization. Tab views expose its opaque
 drawing's lifetime. See [Export Again](../ui/color-management.md#export-again)
 for destination fallback behavior.
 
-The policy is shared, but the transports differ. GTK uses native file dialogs and
-local atomic replacement; Android uses document providers; Apple uses native file
+The policy is shared, but the transports differ. Linux uses the desktop portal's file
+chooser and local atomic replacement; Android uses document providers; Apple uses native file
 services. Windows implements native project dialogs and PNG export, while the
 web client uses browser file access and downloads. See the
 [platform guides](../platforms/README.md) before assuming a workflow is available

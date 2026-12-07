@@ -42,7 +42,7 @@ one luminance bin. All these paths remain shared by native and Web hosts.
   `cargo ndk -t arm64-v8a --platform 29 test --locked --release -p layer-render-wgpu --lib --no-run`,
   push it to `/data/local/tmp`, and run `tonal_61mp_performance --ignored
   --nocapture --test-threads=1`.
-- [Tonal selection checks](../ui/tonal-selection.md#checks) cover GTK, browser and
-  Android panel/toolbar interaction. Use Huion Chrome for hardware browser
+- [Tonal selection checks](../ui/tonal-selection.md#checks) cover the ctk panel and toolbar
+  interaction. Use Huion Chrome for hardware browser
   presentation; desktop headless Chrome/NVIDIA did not render the screenshot
   fixture correctly in this environment.

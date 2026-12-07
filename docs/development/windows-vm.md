@@ -312,9 +312,8 @@ with the ordinary fixture mode.
 
 Measure buffer-acquisition waits separately from render calls and GPU execution.
 Keep displayed frames, renderer submissions and changing native bounds separate.
-The [column-resize diagnostic](../performance/top-tier.md#windows-gpu-vm-column-resize)
-records both desktop configurations. These remain workstation diagnostics, not
-reference-device or physical-input qualification.
+VM measurements remain workstation diagnostics, not reference-device or
+physical-input qualification.
 
 Offscreen `layer-bench` and `raster_workloads` bypass desktop presentation. Use the
 [GPU benchmark guide](gpu-raster-benchmarks.md), select the actual hardware D3D12

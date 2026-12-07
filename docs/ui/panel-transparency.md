@@ -3,22 +3,17 @@
 [Workspace and UI](README.md) · [Theme colors](theme-colors.md)
 
 **Appearance → Panel transparency** offers Off, Low (the default), Medium and
-High. It is a shared setting (`Settings::transparency`) presented by GTK, Web,
-Android, macOS, iPadOS and Windows. The other levels show a blurred copy of the
-artwork behind panels, tab strips, drawers, their connectors, title-bar
-controls and the [command bar](command-search.md) on GTK, Web, Android and
-Windows. The [canvas action bar](canvas-action-bar.md) is a glass surface in
-the panel layer on every host that presents it, and it keeps its glass in Zen.
-Controls inside panels, such
-as inputs, lists and sliders, stay opaque. GTK tool preview captions shade the
-stroke image with a 20% opaque tint matching the row; their text and icons stay
-opaque. This tint does not request a separate backdrop blur. Menus, popovers and
-tooltips stay opaque. GTK preview rows retain their opaque control color when
-selected or hovered, so their caption backgrounds match through transitions.
+High. It is a shared setting (`Settings::transparency`) presented on every client. The
+other levels show a blurred copy of the artwork behind panels, tab strips,
+drawers, their connectors, title-bar controls and the
+[command bar](command-search.md). The [canvas action bar](canvas-action-bar.md)
+is a glass surface in the panel layer on every client that presents it, and it
+keeps its glass in Zen. Controls inside panels, such as inputs, lists and
+sliders, stay opaque. Menus, popovers and tooltips stay opaque.
 
 Off keeps the opaque theme. Title-bar controls, the zoom readout and the Zen
 button are opaque too.
-At Off every `GlassPalette` color equals its opaque role, so hosts apply the
+At Off every `GlassPalette` color equals its opaque role, so every client applies the
 glass colors in every mode and gate only the blur.
 
 Each option is drawn as a circle. Off is a solid disc. The other levels are
@@ -29,41 +24,21 @@ preference row publishes each level's light and dark alpha
 
 ## Why the presenter draws the blur
 
-No host can blur the canvas with its toolkit:
+An operating-system material over the continuously presenting canvas surface
+would re-blur in the compositor every canvas frame, with system tints instead of
+the calibrated palette. Instead, clients draw translucent fills and publish each
+fill's bounds and corner radii. The shared `ViewportPresenter` blurs its own
+artwork beneath them:
 
-- On Web a CSS `backdrop-filter` over the continuously repainting WebGPU canvas
-  makes the browser compositor re-blur every canvas frame.
-- On macOS and iPadOS a SwiftUI material over the continuously presenting
-  `CAMetalLayer` would also re-blur in the compositor every canvas frame, with
-  system tints instead of the calibrated palette.
-
-Instead, hosts draw translucent fills and publish each fill's bounds and corner
-radii. The shared `ViewportPresenter` blurs its own artwork beneath them:
-
-- GTK: `DockSurface::snapshot` walks each child's render nodes for backgrounds
-  whose color exactly matches one of the palette's glass surface colors
-  (`GlassPalette::surfaces`). Each match becomes a region: its bounds clipped
-  by enclosing clip nodes, and the corner radii of its enclosing rounded clip.
-  Radii use the same superellipse conversion as the
-  [squircle](squircle-corners.md) converter. A region drawn under opacity
-  blurs only as strongly as it is drawn (`BackdropRegion::with_strength`), so
-  fading glass fades its blur too, and a snapshot whose glass changed only in
-  strength is presented at once rather than held for the canvas. A glass stroke marked with
-  `glass::arc`, such as a tool bubble's slider band, becomes an arc region
-  with round caps (`BackdropRegion::arc`). Nodes inside a found surface are
-  skipped, so panel content is not visited. The command bar is a native popup
-  on its own surface, outside that scan. The workspace adds its body, with
-  circular corners, from the popup's position relative to the window. The
-  region is refreshed when the popup's layout changes and dropped when it
-  unmaps. The glass regions and Navigator placements from one snapshot form a
-  revision. The canvas commits a new revision in synchronized subsurface mode
-  and reports it; GTK keeps presenting the composition for the last committed
-  revision, so panels, blur and the Navigator image change in the same
-  compositor frame. After 100 ms without a report GTK presents its newest
-  composition.
-- Android: `Modifier.glass(shape, color)` draws the fill and registers its
-  surface-pixel bounds and radii. `CanvasHost` sends all regions once per layout
-  pass through `Native.glassRegions`.
+- ctk: a surface drawn with `glass` pushes its bounds and radii as a still
+  backdrop rectangle (`PaintCtx::push_still_backdrop`), and `to_backdrop_regions`
+  in `layer-ui-owner` turns the rectangles into `BackdropRegion`s with
+  squircle or circular shapes. A glass stroke drawn with `glass_arc`, such as a
+  tool bubble's slider band, becomes an arc region with round caps
+  (`BackdropRegion::arc`). A region drawn under opacity blurs only as strongly
+  as it is drawn (`BackdropRegion::with_strength`), so fading glass fades its
+  blur too. A surface that is moving or settling draws its own blur in the ctk
+  compositor (`GlassMode::MovingOwnsBlur`) until it is still again.
 - macOS and iPadOS: `glassSurface` and `GlassRegistration` draw each glass
   fill as a mask-free squircle and register its bounds and design radii in the
   editor-workspace space. One `GlassRegistry` per window sends them, once per
@@ -84,7 +59,7 @@ nor used as blur input. Each region's fully covered interior (the cross of a
 5×5 grid through its corners) takes one texture tap, and the viewport skips
 those pixels. Corner blocks and the antialiased outline are drawn with the
 region's superellipse or concave coverage.
-The GTK, Web and Android HDR color bubble uses one shared mask combining its
+The HDR color bubble uses one shared mask combining its
 circle and lower intensity arc at equal edge clearance. Its blur strength
 applies once across the whole plate, including while the bubble fades during painting.
 
@@ -127,20 +102,12 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
   needed. Some cases cannot reach 60% at any alpha, so they use the best
   achievable.
 - Drop shadows are cut away beneath drawer and column connectors, so a
-  translucent bridge matches the surfaces it joins. Windows Composition shadows
-  would also fill beneath their own surface, so Windows clips panel and drawer
-  shadows to the outside of the surface with a Direct2D geometry.
+  translucent bridge matches the surfaces it joins.
 
 The per-level alphas are in `Transparency::alphas` in
 [`glass.rs`](../../crates/layer-ui/src/glass.rs).
 
-`LAYER_GLASS_PROBE=1` makes the capture test paint white and dark-grey
-backdrops. It prints element rectangles (`ELEM`) for the Paint, Sketch and Photo
-scenes, so compositor captures can be sampled per element.
-
-Web and Android apply the same fills, and browsers and Android's compositor
-blend them in sRGB as GTK does. Selection fills follow the accent, so a system
-accent can change their alpha.
+Selection fills follow the accent, so a system accent can change their alpha.
 
 Channels outside 0–255 are clamped. Light themes with a darker base therefore
 look slightly darker at High than the opaque theme.
@@ -160,9 +127,8 @@ proofing, HDR or a camera change that rebinds the display cache recomputes at
 once. While a brush stroke or canvas handle drag is in progress
 (`UiSession::hold_canvas_backdrop`), artwork damage leaves the cached blur in
 place; the first frame after release refreshes the glass it reached. A stroke that
-begins just after a gesture keeps the moved blur until it ends. Retained
-targets, such as Android's front buffer, repaint only glass that changed. Idle
-views present nothing.
+begins just after a gesture keeps the moved blur until it ends. Idle views
+present nothing.
 
 Cached and moved glass cost no more than the plain viewport, because their
 interiors replace viewport pixels. Stopping the blur at quarter resolution and
@@ -172,20 +138,13 @@ tables, such as [low tier](../performance/low-tier.md).
 
 ## Known limitations
 
-- GTK waits for the canvas frame that carries new glass geometry, so a layout
-  change appears up to one canvas frame later. Web and Android place glass in
-  the canvas frame that follows the layout.
-- Popovers, menus and tooltips are separate surfaces and stay opaque. The
-  command bar is the exception. On GTK its popup and the canvas are separate
-  surfaces, so when the result count changes its size, the blur can trail the
-  new edge by a frame. The blur appears at full strength while the bar's
-  entrance fades in.
+- Menus, popovers and tooltips stay opaque. The command bar is the exception:
+  its blur appears at full strength while the bar's entrance fades in.
 - The command bar blurs only the canvas. Over a panel, as on narrow windows,
   the panel's content shows faintly through it, as with drawers.
 - The blur only reaches the canvas. A drawer that opens over another panel,
   such as the Paint tool drawer over the Tool Set column, is translucent over
-  that panel too, so its content shows faintly through the drawer on every
-  host.
+  that panel too, so its content shows faintly through the drawer.
 - Glass over artwork being painted or transformed refreshes when the contact
   ends.
 - During a pan or pinch the blur is recomputed every fourth frame and moved
@@ -198,14 +157,13 @@ tables, such as [low tier](../performance/low-tier.md).
 - Apple drawer shadows are cut beneath connectors and their opening tiles so
   the title-bar bridge stays continuous; beneath other
   translucent source surfaces shadows can darken them by about one level.
-- Web Zen glass follows the chosen visibility, not the fade animation.
 - On macOS and iPadOS SwiftUI commits and Metal presentation are not
   synchronized, so glass can trail a moving panel by a frame. Implicit SwiftUI
   animations, such as the title-bar bars sliding, report only their final
   geometry. Shadows are drawn outside each glass surface only, so a translucent
   surface never shows its own shadow; drawer and column shadows are also cut
   beneath their connectors. Neither platform's Reduce Transparency setting is
-  applied yet; Off is the opaque mode, as on the other hosts.
+  applied yet; Off is the opaque mode.
 
 ## Validation
 

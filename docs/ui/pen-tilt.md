@@ -90,7 +90,7 @@ source's new contacts without following another pen that reuses an ID.
 
 | Client | Saved source key | Calibration frame |
 | --- | --- | --- |
-| GTK | Tablet vendor/product/name plus pen serial or hardware ID when available | Delivered logical-tablet axes |
+| Linux | Tablet vendor/product/name plus pen serial or hardware ID when available | Delivered logical-tablet axes |
 | Web | One `web:pen` profile | Browser surface axes |
 | Android | `InputDevice.descriptor`, with a shared pen fallback | Native display axes, reprojected using the current display rotation |
 | macOS | Proximity unique ID, with vendor/serial fallback | Delivered logical-tablet axes |
@@ -98,19 +98,19 @@ source's new contacts without following another pen that reuses an ID.
 
 Indistinguishable pens share a profile. Browsers and iPadOS do not expose a durable
 physical pen identity; browser pointer IDs identify contacts, and
-`persistentDeviceId` does not persist across browser sessions. GTK, macOS and
+`persistentDeviceId` does not persist across browser sessions. Linux, macOS and
 Windows do not provide a verified physical tablet-to-surface rotation mapping
 through these adapters. Their correction follows the delivered logical axes;
 automatic reprojection after a compositor or tablet-driver mapping change is not
 established. Screen dimensions or display orientation must not be used to guess it.
 
-GTK forwards typed native samples directly. Other hosts enqueue the shared
+The ctk app forwards typed native samples directly. Apple's SwiftUI app enqueues the shared
 `pen_input` action before ordinary canvas input to register source metadata.
 An optional nine-number sample carries x, y, pressure, projected tilt X/Y in
 radians, twist, distance, nanosecond time and phase for preview-only sensing.
 The action bypasses document-edit admission and never enters the painting,
-selection or camera input path. Native adapters observe utility input before
-child widgets handle it, so the direction circle and ordinary controls both
+selection or camera input path. The utility observes its input before
+child controls handle it, so the direction circle and ordinary controls both
 identify the pen without requiring a canvas stroke.
 
 `layer_engine::TiltCurve` decodes projected sensor angles to physical radial tilt,

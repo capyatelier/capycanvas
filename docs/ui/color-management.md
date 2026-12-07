@@ -334,7 +334,7 @@ time and at most 2 ms on the render thread; the first check used to compile
 there for 187–307 ms and full-resolution checks took 5–25 ms. **Highlight these
 colors** still tests every pixel as it is drawn.
 
-- **GTK** reads the compositor's preferred description for the canvas surface
+- **Linux** (`ctk-wayland`) reads the compositor's preferred description for the canvas surface
   (`wp_color_management_surface_feedback_v1`) and the monitor's EDID from
   `/sys/class/drm/*-<connector>/edid`, which needs no permission. GNOME 50 reports
   sRGB in its default mode, EDID primaries in its native mode, and only the
@@ -452,7 +452,7 @@ Current and New compare the full colors. +2 EV
 multiplies the circle/square/triangle field and paint bubbles by four in linear
 light; black stays black and alpha is unchanged. Hue and field edits retain the
 chosen intensity, and EV edits retain the marker. The field, ramp and bubbles
-use managed half-float display textures on a capable GTK display, or the
+use managed half-float display textures on a capable HDR display, or the
 shared SDR appearance on an SDR-only display. The hue guide stays an SDR
 reference. SDR documents retain the existing picker/layout.
 Curves and the histogram mark SDR white. HDR curves use a log (EV) axis from
@@ -471,9 +471,9 @@ are absent. JPEG offers opaque backgrounds and hides its fixed 8-bit depth.
 **WebP · lossless** is 8-bit RGB that keeps transparency; gray and CMYK
 delivery profiles leave it out. Its encoder writes at most 16,384 pixels per
 side, JPEG and HDR JPEG at most 65,535 and HDR AVIF at most 32,768, so a larger
-output size disables Export with that reason on GTK; the Web and Android dialogs
-show the same reason when Choose File… is pressed, before the save picker opens
-or any pixels render. PNG, TIFF and OpenEXR write any drawing at full size, up
+output size disables Export with that reason; where the save picker comes first
+(Web and Android), the dialog shows the same reason when Choose File… is pressed,
+before the save picker opens or any pixels render. PNG, TIFF and OpenEXR write any drawing at full size, up
 to 131,072 pixels per side, streaming bands of rows.
 
 **Metadata** decides which of an opened photo's descriptive metadata the copy
@@ -501,7 +501,7 @@ check gates export;
 when it finds unsupported values, **Clip out-of-range colors** appears beside
 the warning. The writer checks again. SDR files use the saved SDR appearance.
 
-GTK negotiates scRGB or parametric BT.2020 PQ on a floating surface and responds
+Linux negotiates scRGB or parametric BT.2020 PQ on a floating surface and responds
 to compositor feedback even while idle. Promoting an existing SDR drawing does
 not require reopening it. The displayed headroom is a compositor hint, not a
 measurement of monitor luminance.

@@ -27,8 +27,8 @@ following click. Menus show icons, checked choices, availability and shortcut
 hints. An unavailable remembered tool keeps its variations reachable.
 
 Every tool group uses the same softly rounded bottom-right triangle in Paint,
-Photo and Sketch, in both toolbars and the title bar. GTK, Web, Android and
-Windows render the shared `tool-group` icon. Controls with a single preset,
+Photo and Sketch, in both toolbars and the title bar. Every client renders the shared `tool-group`
+icon. Controls with a single preset,
 pinned brush presets and individual leaf tools have no group marker or redundant
 variation menu. A single brush category has no category selector. The triangle's
 painted edges have at least 6px of right and bottom clearance, including Small,
@@ -67,14 +67,14 @@ in its menu, drawer and Tool Set. Single-preset tools open settings directly;
 the vector Eraser also retains its erase-mode choices.
 
 Tool Set category chips keep their natural width at the start of each grid cell,
-with the name beside the icon. GTK chips use the same 26-pixel height and squircle
+with the name beside the icon. Chips use the same 26-pixel height and squircle
 corners as panel buttons and dropdowns. Their columns follow the names' natural
 widths, allowing short and long categories to share a row without clipping.
 Media set columns keep fixed-width rows with wrapping names.
 Plain tool rows also keep the name beside the icon. A thin horizontal divider separates
 categories from tools when both are shown, using the toolbar's inset separator
 style.
-GTK tool preview rows have a 54-pixel minimum and a 66-pixel natural height at
+Tool preview rows have a 54-pixel minimum and a 66-pixel natural height at
 the default text size. Their 40-pixel stroke previews retain their height as the
 panel shrinks. The icon and name occupy separate 26-pixel squircle surfaces,
 using the row's background color at 20% opacity (80% transparent), with opaque text and icons.
@@ -142,13 +142,10 @@ picker's availability rules.
   **Add built-in panel** / **Add Toolbar** submenus,
   and **New Toolbar…**. Submenu checks show current group membership; choosing
   another panel moves it here, never duplicates it. Style is stored once on the
-  group's `DockNode::Tabs`, never on individual panels. On GTK, Web, Android,
-  macOS, iPadOS and Windows, Automatic fits complete names to the measured
+  group's `DockNode::Tabs`, never on individual panels. On every client, Automatic fits complete names to the measured
   tab-strip width, reserving icons for every tab and adding names left to right
   while space remains; the shared `TabStyle::automatic_names` chooses them from
-  native measurements. Selection does not change name priority. Windows reads
-  each group's style from the snapshot's `windows_tab_styles` and fits docked
-  and drawer strips. Explicit styles do not adapt:
+  native measurements. Selection does not change name priority. Explicit styles do not adapt:
   icons-and-active-name shows every icon and only the active name regardless of
   count; icons-and-names shows both on every tab;
   names-only and icons-only likewise apply to all tabs.
@@ -344,14 +341,11 @@ picker's availability rules.
 
 Expansion is transient presentation, not a change to the saved dock. Shared Rust
 geometry accepts the host's measured content heights and animation fraction;
-GTK drives that fraction with a 200ms
-[AdwTimedAnimation](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/main/class.TimedAnimation.html),
-respecting the system animation setting. The same existing group is reordered
-within its parent for both drawing and hit testing, using
-[GTK's same-parent reordering](https://docs.gtk.org/gtk4/method.Widget.insert_after.html).
-Complex creation/selection uses a dialog, following GNOME's
+ctk drives that fraction with a 200ms motion token that respects the system
+animation setting. The same existing group is reordered within its parent for
+both drawing and hit testing. Complex creation/selection uses a dialog, following GNOME's
 [popover guidance](https://developer.gnome.org/hig/patterns/containers/popovers.html).
-GTK uses [native long-press recognition](https://docs.gtk.org/gtk4/class.GestureLongPress.html).
+Long-press recognition comes from the gesture policy (`ctk::GesturePolicy`).
 The compact/all-controls distinction follows the interaction described in
 [Clip Studio Paint's brush customization guide](https://help.clip-studio.com/en-us/manual_en/240_brushes/Customizing_brush_tools.htm);
 no third-party code or assets are imported.
@@ -407,7 +401,7 @@ the same controls.
 
 ## Tool drawers
 
-In GTK's phone presentation, tools open drawers from their phone toolbar edge.
+In the phone presentation, tools open drawers from their phone toolbar edge.
 Columns share a row when their minimum widths fit and continue below otherwise;
 Brush's sets and tools stay alongside each other while Color and Palettes stack
 in portrait. Landscape drawers fill the available edge height. Portrait drawers
@@ -456,9 +450,8 @@ the gesture; Rust handles every phase, including sizing cycles, history,
 snapping and Zen visibility. Disabled command buttons stay inside an enabled
 drag and context target, so they can still be removed or moved.
 
-The expanded configuration drawer draws one shadow around both columns: Web
-uses one CSS `drop-shadow` on their common ancestor, and GTK wraps the group's
-snapshot in one GSK shadow, without darkening the internal seam. Content heights
+The expanded configuration drawer draws one shadow around both columns, without
+darkening the internal seam. Content heights
 are measured on layout changes, not every animation frame; interpolation and
 placement stay in Rust. Switching tabs animates from the displayed bounds, and
 docking into an expanded group keeps its configuration on the active tab.
@@ -552,8 +545,8 @@ tab on release (`edge_select_on_release`), or to capture the contact and show a
 resize pointer (`edge_cursor`); the session then drives the handle's drag and
 advances the catch-up in `frame`. Replies also say whether the contact is
 still pending (`edge_pending`), so a host can stop forwarding it. A native
-double press in the reach sends `UiInput::EdgeDoublePress`. GTK implements this, and the ctk app's [claim table](toolkit.md#parity-audits)
-checks the same claims. Cancellation and intervening chrome contacts retire
+double press in the reach sends `UiInput::EdgeDoublePress`; the ctk app's [claim table](toolkit.md#parity-audits)
+checks the claims. Cancellation and intervening chrome contacts retire
 a pending double-tap candidate. Escape and blur retire pending and captured edge gestures.
 Cancellation releases child captures so canceled presses cannot activate controls.
 Cancellation from a retired child cannot end the workspace's current capture.

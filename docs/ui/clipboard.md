@@ -127,8 +127,7 @@ the authored layer graph and render a separate public PNG. Copies of more than 2
 progress with Cancel.
 
 The clip (`PixelClip`) is retained across native windows through
-`RetainedClipboard`; closing its source window does not discard it. Web retains
-one clip per browser window. Beside
+`RetainedClipboard`; closing its source window does not discard it. Beside
 the PNG, the system clipboard carries the clip's nonce. A paste whose clipboard
 still carries that nonce reads the clip at full depth; anything else is an image
 from another app. Native paste captures the matching clip before asynchronous
@@ -145,26 +144,25 @@ windows, an older copy finishing late cannot replace a newer published clip.
   erasing the drawing. A multi-layer image conversion failure leaves all source
   layers unchanged.
 
-## Hosts
+## Shells
 
-| Host | Writes | Recognizes its own copy |
+Every ctk shell implements the `ClipboardSource` contract of `ctk-runtime` with
+`DataKinds::TEXT`, `PNG`, `FILES` and `APP`; the owner loop in
+`layer-ui-owner/src/owner/requests/clipboard.rs` publishes the PNG and the
+`application/x-capycanvas-clip` payload together.
+
+| Shell | Writes | Recognizes its own copy |
 | --- | --- | --- |
-| GTK | A `ContentProvider` union of `image/png` and `application/x-capycanvas-clip` holding the nonce. | The clipboard offers the private type with the current nonce. |
-| Web | `navigator.clipboard.write` with a `ClipboardItem` created synchronously in the key or click task, whose promises settle when the worker finishes; plus `web application/x-capycanvas-clip` where `ClipboardItem.supports` allows it. The raster worker encodes the clip. | The custom format holds the nonce. Without it, Paste reads the current system image; a retained copy and focus history do not establish ownership. |
-| Android | `cacheDir/clipboard/<nonce>.png` through a `FileProvider` URI in `ClipData.newUri`, with the nonce in `ClipDescription.extras`. Publication and pruning are serialized across windows; only the latest file is kept. | The clip description's nonce. Reading the description shows no clipboard toast. |
-| Windows | A `DataPackage` with a `PNG` stream, a standard Bitmap stream reference and `art.capycanvas.clip.nonce` holding the nonce. The copy workflow captures on the render owner, encodes on the document worker and spools the PNG, which the UI thread reads asynchronously before writing the clipboard. Only copies over 2 MP show progress. | The private format with the current nonce. The standard Bitmap representation lets consumers request the system bitmap format without an app-side UI-thread decode. |
+| ctk-wayland (`data_device.rs`) | A Wayland data source offering `image/png` and `application/x-capycanvas-clip`, plus text. | The app-private type, whose payload holds the current nonce. |
+| ctk-win32 (`clipboard.rs`) | The registered `PNG` format, a `CF_DIB` bitmap built from the PNG, `CF_HDROP` files and text. | The app-private payload with the current nonce. |
 | macOS and iPadOS | One pasteboard item with a lazily provided `public.png` and `art.capycanvas.clip.nonce` holding the nonce (an `NSPasteboardItem` data provider, or an `NSItemProvider`). A project task (kind 8) captures on the owner and encodes on the file worker. | The private type with the current nonce; iPadOS checks for the type before reading it, so another app's content shows no paste prompt. On macOS, ⌘X, ⌘C and ⌘V reach a focused text field first. |
 
-GTK accepts copied local files through GDK's file list as well as encoded image
-formats. The Web also accepts files supplied by a native Paste event, including
-when the browser has no asynchronous clipboard reader; focused text fields keep
-native text paste. Web clipboard items without a supported image and Android
-items without an image URI do not discard neighboring image items. Windows falls
-back from unreadable file lists or PNG data to its Bitmap representation.
-GTK, Web and Apple try the next advertised image representation when loading
-or decoding fails. GTK and Apple read another app's clipboard image off the UI
-thread and refuse one larger than the shared `CLIPBOARD_IMAGE_BYTES` (512 MiB). Each item contributes one successful representation. Android
-skips unreadable clipboard URIs while retaining neighboring images. Ordinary
+Copied local files are accepted as well as encoded image formats. Windows falls
+back from unreadable file lists or PNG data to its Bitmap representation. Apple
+tries the next advertised image representation when loading or decoding fails,
+and reads another app's clipboard image off the UI thread; every client refuses
+one larger than the shared `CLIPBOARD_IMAGE_BYTES` (512 MiB). Each item
+contributes one successful representation. Ordinary
 file imports remain atomic: a failed selected file prevents the whole import.
 Cancellation retires the complete batch, including sources decoded earlier.
 

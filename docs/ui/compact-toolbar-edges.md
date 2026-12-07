@@ -35,7 +35,7 @@ unchanged; a Small toolbar still wraps on a very short edge. `TileLayout`
 publishes the presented `tile_style`, icon size, radius and label metrics with
 the tile bounds. Hosts draw docked, expanded and drawer toolbars from that
 geometry, so resizing, rotation and divider drags restyle tiles during
-layout-only updates. GTK rebuilds an affected strip once, inside the
+layout-only updates. An affected strip rebuilds once, inside the
 allocation that crossed a threshold, so the first frame at the new size already
 shows the new tiles.
 
@@ -46,5 +46,5 @@ Saved layouts keep their toolbar placement until Restore Starting Layout.
 `DockBand.alignment` is optional in saved layouts. A compact region contains
 standalone toolbar nodes joined along the edge axis. They use the normal dock
 identity, detach, validation, and workspace history paths. Rust owns target
-selection, stacking order, alignment, sizing and layout publication. GTK, Web,
-Android, macOS, iPadOS and Windows use their existing native handles and drag capture.
+selection, stacking order, alignment, sizing and layout publication. Every client
+uses its existing handles and drag capture.

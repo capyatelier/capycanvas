@@ -225,8 +225,7 @@ the surface-sized artwork pass; chrome and cursor overlays stay live above it.
 `UiSession` starts a 150 ms fade when the renderer reports Showing. Rapid
 switches through Waiting drawings retain the original image. A size, format,
 encoding or device mismatch discards it; completion releases its transient GPU
-charge. GTK transfers the native child surface with the image so replacing a
-worker preserves the displayed pixels.
+charge.
 The same held capture includes the previous meaningful Navigator image, cropped
 to its surface bounds. The Navigator draws above panels within its current clip
 and starts its own 150 ms fade on a full-scope refresh. Until then it holds the
@@ -654,7 +653,7 @@ Applying the edit clears the paths and the motion along with the document change
 
 ## Native SDR working color
 
-The headless native-document factory is currently a qualification route. GTK's
+The headless native-document factory is currently a qualification route. The
 exposed factory remains sRGB8 until the complete color/photo workflows and memory/
 latency gates pass. Native integer8/integer16 documents use their selected RGB
 primaries, Float32 color working attachments and Float32 scalar coverage. Native
@@ -1417,14 +1416,14 @@ Capture dependency plans have an explicit byte ceiling checked before restoring
 pixels. This planning limit is separate from measured peak process/device memory,
 codec buffers and retained compressed sources. Global samplers can exceed it and
 still need their scheduled, qualified route. Snapshot capture/output is currently
-a headless worker API; GTK export UI, progress/cancellation ownership and recipes
+a headless worker API; the export UI, progress/cancellation ownership and recipes
 still need integration. This does not yet replace live composite residency.
 
 ## GPU resources and unified memory
 
 Committed edits queue exact readback of changed 256² tiles for raster history
-and persistence. Mapping and lossless compression run on a bounded worker; GTK
-input never waits on the GPU. Move frames and presentation do not perform full
+and persistence. Mapping and lossless compression run on a bounded worker; input
+never waits on the GPU. Move frames and presentation do not perform full
 canvas readback. The exposed host export still requests a full image; the native
 snapshot API streams bounded strips. Thumbnails and color sampling use separate
 bounded requests. Source bytes and immutable compressed
@@ -1450,7 +1449,7 @@ still landing, evictable bytes of another owner, or reservations it has not yet
 borrowed. When the edit itself holds everything that could make room, its frame
 fails instead: the engine cancels the contact or withdraws the unsubmitted edit,
 the drawing keeps its last submitted pixels, the person is told once, and the
-input queued behind the frame is consumed in order. GTK's render thread drops
+input queued behind the frame is consumed in order. The canvas render thread drops
 the refused frame and the frames queued behind it, counts the refusal in its
 frame report, and the engine handles it at its next poll like a refused
 submission. The capture of committed pages never waits for room: when the lane
@@ -1525,8 +1524,7 @@ binary preview or workspace query, preserving any
 existing frame request before the worker waits again. Shared layer revisions
 include generator parameters, so all hosts request new pixels after a parameter
 edit or undo. Content requests use
-occurrence IDs; mask requests use encoded coverage source IDs. GTK, Web and
-native bridges share `ThumbnailTarget::from_wire_id` to decode both targets.
+occurrence IDs; mask requests use encoded coverage source IDs. Every client shares `ThumbnailTarget::from_wire_id` to decode both targets.
 
 On unified-memory hardware, CPU and GPU share physical RAM. Keeping separate
 copies solely to move an image between processors can waste both memory and

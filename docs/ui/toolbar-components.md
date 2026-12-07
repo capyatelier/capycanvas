@@ -78,15 +78,13 @@ soft edge filled at the selected Strength. They do not need a destination image.
 
 The shared session owns one asynchronous preview request and coalesces value
 changes. Clients retain the latest completed image while the next is pending.
-GTK updates previews when the renderer publishes a completion, without polling.
+Previews update when the renderer publishes a completion, without polling.
 Each 192-square alpha mask is delivered once; subsequent queries carry its
 request ID and return metadata. A reopened or missing client image requests a
 new mask. Context and renderer changes reject old results. Preview rendering
 never changes artwork, stroke history or the document's painting resources.
-Mask-to-image conversion runs on host workers. GTK takes ownership of the alpha
-buffer directly; Web receives an ImageBitmap from its image-preparation worker.
-Windows workers fill an unpublished bitmap buffer; the UI publishes the completed
-image.
+Mask-to-image conversion runs on worker threads, and the UI publishes the
+completed image.
 Idle metadata polling neither redraws the popup nor submits more GPU work.
 Unavailable tools clear their persistent numeric readouts.
 
@@ -110,8 +108,8 @@ remaining actions/toggles. A tool switch changes the form,
 not the toolbar allocation or canvas size. Value changes retain native editors.
 Each toolbar choice publishes one selected item. Brush variants select the
 concrete preset; the Tool Set retains its selected parent group and preset.
-GTK also presents shared list (single or multiple choice), text, and information
-fields. Narrow bars use menu faces with native popover contents; their complete
+ctk also presents shared list (single or multiple choice), text, and information
+fields. Narrow bars use menu faces with popover contents; their complete
 form remains available through overflow. Within one tool context, adding or
 removing fields retains compatible editors and open lists. A context change
 discards old editors and their action bindings.
@@ -153,11 +151,10 @@ selection Feather, remove both its category ID and heading text. An empty
 heading cannot retain a category boundary.
 
 The [canvas action bar](canvas-action-bar.md) presents the same `ToolOption`
-actions, choices and checklists beside the object being edited. On the Web it
-uses the same `actionField`, `choiceField` and `checklistField` builders as Tool Options; a
-segmented choice keeps its natural width there, and other choices open a
-dropdown. Android uses the same `ToolOptionField` and `toolOptionSize` as its
-Tool Options, with each item's short caption.
+actions, choices and checklists beside the object being edited. It
+uses the same ctk field components as Tool Options; a segmented choice keeps its
+natural width there, and other choices open a dropdown, with each item's short
+caption.
 
 `ToolOption::Checklist` publishes independent marks and actions; hosts retain its
 checkboxes when selection or labels change.
@@ -194,9 +191,7 @@ A divider is an 8-pixel slot (`TOOLBAR_DIVIDER_SIZE`). On every host the toolbar
 line fills the slot across the strip with a 9-pixel inset at each end
 (`TOOLBAR_DIVIDER_INSET`), so it grows with wider toolbars and returns to 18 pixels
 in a Small single-column toolbar. Horizontal toolbars apply the same inset
-vertically. Column groups and the canvas action bar use the same divider; GTK builds all three with
-`tiles::divider_slot` and `divider_line`, Apple and Android with `ToolbarDivider`, and Web
-draws `.tile-divider` from `divider_metrics`.
+vertically. Column groups and the canvas action bar use the same divider.
 
 Actions use the surrounding toolbar’s tile dimensions, centered beside the
 shorter form fields. Hosts supply natural sizes and theme spacing; Rust fits
@@ -214,7 +209,7 @@ Segmented choices retain connected icon buttons, including selection modes and
 the region tools' Lines from, Close gaps and Edges choices.
 Choices with `labeled` put the shared label beside the bar, including Zoom Click
 and Drag. Hosts right-align the joined icon bar in its row; each segment
-is one small tile square (36×36 logical pixels) in Tool Options. GTK Tool Settings
+is one small tile square (36×36 logical pixels) in Tool Options. Tool Settings
 panels and their drawers use 26×26-pixel segments with 16-pixel icons.
 Joined segments share edges. Separate Tool Settings rows, including Zoom Click
 and Drag, use the same 4-pixel gap as independent buttons beside each other;
@@ -248,14 +243,10 @@ The bar stacks on narrow side toolbars and moves into overflow as a whole.
 - `ToolbarEdit` carries the original tool, brush, layer/mask, operation and
   document generation. Switching away and back cannot revive an obsolete edit.
   Existing action validation and document/workspace history remain authoritative.
-- GTK `toolbar_components.rs` owns retained native widgets, measurement, focus,
-  pointer capture and native dropdowns. Both normal toolbars and nested drawer toolbars
-  use the same typed `TileWidget` builder and refresh path. The existing numeric
-  editor supplies parsing and keyboard behavior. Slider input resolves the shared
-  value and releases component-state borrows before changing the GTK scale;
-  its synchronous value-change signal can dispatch an edit and refresh the component.
-  Options retain each schema, editor and row together. Refresh owns these records
-  while updating widgets, and previews use owned handles across native callbacks.
+- The ctk toolbar components in `layer-ui-kit` and `layer-ui-app` build both
+  normal toolbars and nested drawer toolbars from the same tile declarations and
+  refresh path. The existing numeric editor supplies parsing and keyboard
+  behavior. Options retain each schema, editor and row together.
 - Apple `ToolbarComponents.swift` renders the same owned component projection in ordinary
   toolbars and retained drawers. `toolbar_transport.rs` exposes stateless fitting,
   numeric metadata and formatting queries to `capy_apple_toolbar_ui`;
@@ -267,7 +258,7 @@ The bar stacks on narrow side toolbars and moves into overflow as a whole.
   unit together inside the shared content insets. Toolbar structure caches include each copy's
   display preferences.
   The `choice_style` query resolves labeled choices to the shared Small tile
-  metrics, independently of the surrounding toolbar style. GTK calls the same
+  metrics, independently of the surrounding toolbar style. The ctk app calls the same
   `tool_choice_style` helper directly. Captions and checkbox text retain native
   font measurement; Rust fits each complete field into the lane.
   Editors retain their original context token, and measurements are cached across
@@ -295,9 +286,8 @@ Apple runs the `toolbar_component` tests in
 `cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib` and the
 `testToolbarComponents` journey on macOS and iPad.
 
-Windows exposes the preview frame with the shared tile label, so accessibility
+The preview frame carries the shared tile label, so accessibility
 clients can identify its bounds and bookmark button.
-Windows answers idle preview queries on the render owner without acquiring or
+Idle preview queries are answered on the render owner without acquiring or
 presenting the canvas. Input, visual changes and GPU recovery keep their normal
-frame path. A full optional-query queue retries on the next preview tick.
-Idle service deadlines remain independent of preview query arrivals.
+frame path. Idle service deadlines remain independent of preview query arrivals.

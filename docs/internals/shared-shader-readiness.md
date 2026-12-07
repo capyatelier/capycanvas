@@ -225,7 +225,7 @@ axes updates the shader dependencies; moving an identity reference does not.
 Effect-chain inspection borrows layers and computes its variant key once per cache
 search; only compiler jobs clone owned inputs.
 
-Android and GTK no longer reload their already embedded filter package during
+Android and Linux no longer reload their already embedded filter package during
 startup. Android also stops packaging that redundant asset copy. Prepared
 pipeline recipes remain in process for reuse. On adapters with pipeline-cache support (not Metal), the
 native process GPU loads and saves its pipeline cache in `shaders/`, one checked file per backend, GPU and driver, kept across app updates

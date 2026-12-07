@@ -83,8 +83,8 @@ takes the display's pixels and density from the host.
 ## Host contract
 
 At startup, hosts capture the current display before creating the blank session.
-GTK waits for monitor assignment and Apple waits for the canvas window. Native
-bridges and Web pass `ScreenInfo` to the shared startup constructor. Physical
+The ctk shells wait for their display and Apple waits for the canvas window. Shells
+and Apple pass `ScreenInfo` to the shared startup constructor. Physical
 display density is optional: browsers and
 iPadOS report pixels without a known PPI. The shared constructor applies the
 144 PPI minimum and fallback.
@@ -100,8 +100,7 @@ iPadOS report pixels without a known PPI. The shared constructor applies the
    region changes.
 3. The paper color drawer holds a color editor session like Edit Color's and
    publishes its form in `PaperColorDrawerView.form`; the host sends each edit
-   as `NewDrawingAction::Color`. The GTK reference keeps its own editor and
-   reports each value with `PaperColorValue`. Everything else, including when
+   as `NewDrawingAction::Color`. The ctk app reports each value with `PaperColorValue`. Everything else, including when
    Transparent switches back to Color, is decided by the session.
 4. `Create` validates against the device's current limits, records the preset
    as recent and leaves a `NewDrawingOrder` with the setup, the name, the paper

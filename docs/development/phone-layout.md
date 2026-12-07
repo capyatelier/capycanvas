@@ -32,9 +32,9 @@ toolbar panels use the same existing phone drawer path.
 
 ## When it applies
 
-- GTK and Web present the phone layout. Each host enables its shared
+- Linux, Web and Android present the phone layout. Each client enables its shared
   `Platform::presents_phone_layout` capability when its bars and finger input
-  are wired; saved phone toolbars remain available on every host.
+  are wired; saved phone toolbars remain available on every client.
 - On enabled hosts, the phone layout replaces the arrangement whenever the window's
   short side is under 480 logical pixels (dp on Android, points on Apple). That
   covers phones, tablets in split screen, narrow iPad windows, and narrow desktop
@@ -51,7 +51,7 @@ toolbar panels use the same existing phone drawer path.
   windows (browsers, freely resized windows; the first Galaxy Fold's cover screen
   is 280 CSS px wide) get the 320 layout scaled down to fit. Hosts that present the
   phone layout and can set a minimum window size (Android split screen and
-  freeform, GTK) set 280 × 280; macOS and Windows keep their desktop layout
+  freeform, and the Linux shell) set 280 × 280; macOS and Windows keep their desktop layout
   and minimum window size until the phone layout is ported there. Fold cover screens can be about 280 dp or CSS px wide, and a
   360 × 640 phone in split screen can have a window about 280 tall.
 - Linux phone shells see the app through its AppStream minimum display length
@@ -96,14 +96,14 @@ reveal and hold input. The chip gains its own rounded corners when hidden. Slide
 tracks fill their bounds without grips; tracks and handles scale from the desktop
 Brush controls.
 
-- **Native controls:** GTK keeps its normal circular close button and other
-  configured window buttons outside the chips. They align to the bar's
+- **Window controls:** the close button and other configured window buttons
+  stay outside the chips. They align to the bar's
   centerline, with symmetric space toward the edge and adjacent tools. Dragging tiles, Capy or
-  unused space on either bar moves the window after native movement slop, without
+  unused space on either bar moves the window after the gesture policy's drag threshold, without
   a hold. In movable landscape windows, the top 24 units between the bars also
   move the window, even with bars hidden. This input band scales below 320;
   drawers, menus and other overlays keep their input above it. Fullscreen and
-  portrait have no band. Sliders scrub and native window buttons keep their actions.
+  portrait have no band. Sliders scrub and window buttons keep their actions.
 - **Safe area:** each bar sits 8 from its edge, or past the platform's safe inset
   where that is larger, and its ends follow the same rule. Android reports a
   camera cutout and waterfall edges, without hidden system-bar or gesture strips,
@@ -111,7 +111,7 @@ Brush controls.
   insets reduce phone page bounds without moving the bars.
   iPhone reports 59 pt on both sides in landscape and 59/34 top and bottom in
   portrait; the bars follow it as reported, since iOS publishes no corner radius.
-  Web reads `env(safe-area-inset-*)`. The canvas still runs edge to edge.
+  The canvas still runs edge to edge.
 - **Drawers** from the phone toolbar open along its edge and are only as deep as
   their content needs, up to the space between the bars. Their columns sit side by
   side when their minimum widths fit and stack otherwise. Brush and Sculpt show
@@ -157,8 +157,8 @@ Brush controls.
   budget (`LayerDrawerSizing` in `effects.rs`): in landscape a drawer is as tall as
   the edge, and in portrait it fits its content up to the Capy bar. Visible rows
   come from the measured fixed content (header rows, action row and the 49-unit
-  footer), so the counts here are estimates: about six 40-unit rows at 396 with
-  GTK's measurements, fewer on hosts with taller controls; the list scrolls.
+  footer), so the counts here are estimates: about six 40-unit rows at 396; the
+  list scrolls.
   While open, adding, removing or expanding rows updates the height immediately,
   including Add Paper. At the available height it stays capped and scrolls the
   newly selected row into view.
@@ -277,7 +277,7 @@ it; vertical drags stay with scrolling after native slop locks the axis.
 Releasing past 30 percent of the page width, or faster than half a page width per
 second, completes Back. Shorter, slower drags settle back. The native Back row
 and keyboard navigation remain.
-Menu rows, check marks, separators, text and carets use the desktop GTK menu
+Menu rows, check marks, separators, text and carets use the desktop menu
 presentation, with one text edge.
 
 `PhoneMenuView` supplies typed page identities, the drawing-first row list,
@@ -289,19 +289,17 @@ close-or-keep-open rule after a successful command.
 Hosts read the published route and parent and present the menu through their
 common drawer owner, including its bridge and opener treatment.
 
-Hosts retain only `PhoneMenuContact` and native widget/animation state. The
+Clients retain only `PhoneMenuContact` and presentation state. The
 contact value decides release eligibility, swipe axis, velocity freshness and
 settle timing. Pointer moves update the local presentation; completed outcomes
 dispatch actions. Back names its starting route, so an old completion cannot
 change another page. Rebuilding a page or changing routes cancels its contact.
-GTK constructs public command/check rows with their accessible roles fixed at
-creation; Web uses the same row builder as its desktop menus. Each phone row
-shows its first available shortcut. Back titles fill the centered space between
+Phone rows share the desktop menus' row builder and accessible roles. Each phone
+row shows its first available shortcut. Back titles fill the centered space between
 matching arrow slots, keeping the title centered independently of text width.
-Native scrolling cancels the shared press and resets descendant input
-controllers, releasing GTK's button state when the scroller takes the contact.
+Scrolling cancels the shared press when the scroller takes the contact.
 
-Search uses `CommandSearchStyle::placement` on both hosts. Escape clears a
+Search uses `CommandSearchStyle::placement`. Escape clears a
 focused nonempty search first, leaves a parameter page next, and otherwise
 closes it; `dialog_escape` owns that ordering.
 
@@ -330,7 +328,7 @@ Hand navigation. Two fingers navigate, and two to four fingers tap.
 
 Every platform starts in Auto. The finger icon in Capy's menu opens a page of
 the four choices and More Touch Settings…; the One-finger drag tile opens the
-same choices as a menu. Settings → Touch offers them too. GTK counts
+same choices as a menu. Settings → Touch offers them too. Linux counts
 as Desktop at every window size, so Auto stays Off. Choose Draw to test finger
 painting.
 
@@ -372,12 +370,12 @@ painting.
   for tilt calibration even on hover, don't count. Neither do pointers that hosts
   only guess are pens: Android's unknown tool type and Windows' unclassified
   pointers.
-- `pen_seen` is saved like other settings and reaches every window; GTK, macOS,
+- `pen_seen` is saved like other settings and reaches every window; Linux, macOS,
   Windows and iPad scenes each run their own session.
-- The session uses a device class independently of window geometry. GTK is
+- The session uses a device class independently of window geometry. Linux is
   Desktop; shared tests cover Phone and Tablet. The remaining host integration uses Apple device type,
   Android from the display's (not the window's) smallest width at 600 dp, Web from a
-  coarse pointer and the screen size. GTK, macOS and Windows are desktops. An iPad in
+  coarse pointer and the screen size. Linux, macOS and Windows are desktops. An iPad in
   a narrow window gets the phone layout but stays a tablet here.
 
 ### Hit targets that reach into the canvas
@@ -410,19 +408,18 @@ iOS defers the edges the bars occupy.
   and `docs/ui/vector-layers.md`.
 - Tests that assert fingers never paint keep passing under Off and gain On and Auto
   cases: Rust (`vector_edge_tests.rs`, `gesture_tests.rs`, `color_picker_tests.rs`,
-  `clone_source_tests.rs`, `navigation_tests.rs`, `crop_tests.rs`), GTK and Apple
+  `clone_source_tests.rs`, `navigation_tests.rs`, `crop_tests.rs`) and Apple
   (`canvas-modifiers.swift`).
 
 ## Dialogs
 
-GTK presents editor dialogs as pages whenever the shared phone layout is active,
+The ctk app presents editor dialogs as pages whenever the shared phone layout is active,
 using their existing bodies and actions. Navigation and page actions stay in
 the header; compact confirmations remain native alerts. Settings, New Drawing,
 Edit Color and the workspace manager adapt their panes during allocation, with
 no tick callback while idle. Manage Workspaces and Layout History defer layout
-adoption until confirmation. Other hosts still need the remaining dialog rules
-below; Web Settings already fills windows below 480 px wide and Android Settings
-always uses a full-screen page.
+adoption until confirmation. Apple's SwiftUI app still needs the remaining dialog rules
+below.
 The workspace manager projects its list/detail navigation, dialog actions and
 inline storage notice from `WorkspaceView`. Hosts report `OpenDetails` and
 `PageList`; the shared view keeps the selected detail and its Back state.
@@ -430,8 +427,8 @@ Manager prompts derive their serialized fields, and the workspace view adds
 the dialog intent around the prompt at publication.
 Calibration and preview views declare their actual native modality. Use the shared
 calibration extent and dialog bounds with measured native content; do not feed a
-previous allocation back as its natural size. Web input, document admission and
-canvas picking use the common shell's declared modality, including when native focus is blurred.
+previous allocation back as its natural size. Input, document admission and
+canvas picking use the declared modality, including when native focus is blurred.
 Specialty controllers report Escape through their existing shared actions.
 
 - In the phone layout, every dialog opens the way Android's Settings does: a
@@ -463,43 +460,35 @@ Specialty controllers report Escape through their existing shared actions.
 - There are no separate portrait designs. Side-by-side panes follow the drawer
   rule: side by side when their minimum widths fit, stacked otherwise, preview
   first. A navigation pane, like Settings' sidebar, becomes a list that opens its
-  pages. Edit Color, New Drawing and Settings already adapt this way on Web.
+  pages. Edit Color, New Drawing and Settings already adapt this way in the ctk app.
 - Short confirmations (save before closing, delete, errors) stay compact alerts.
 - Dialogs that work on the canvas stay over it. Refine and Frequency Separation
   keep their panel at the bottom of the canvas, and Edit Color's eyedropper hides
   the page while picking, as it does today. Manage Workspaces and Layout History
   skip their live preview in the phone layout, since the page would cover it.
-- The 480 test for Web's Settings becomes the phone layout's test, so a landscape
+- Settings' pane-fit test becomes the phone layout's test, so a landscape
   phone gets the full-screen page too.
 
 ### What changes for dialogs
 
 - **One rule in shared Rust.** Shared Rust decides each dialog's presentation (page
   or floating dialog) and whether its panes sit side by side or stack, and hosts
-  drop their own breakpoints. GTK uses measured pane minima. Other hosts still
-  disagree: Settings collapses at 680 px on Web, 840 dp on Android, by
-  the system on Apple and never on Windows; New Drawing and Edit Color stack at
-  632–744 depending on the host.
+  drop their own breakpoints. The ctk app uses measured pane minima; Apple's
+  SwiftUI sheets still collapse by the system's rules.
 - Supply content measurement to `DialogPresentation::bounds` as a callback;
   only canvas panels need it. Full-screen pages use their shared bounds directly.
 - `DialogIntent` supplies the role, modality, floating frame and primary-action
   meaning for the common header. `DialogFrame` is independent of the role: an
-  editor hosted by GTK in an AlertDialog still becomes a phone page. Keep
+  editor declared with `DialogIntent::alert_editor` still becomes a phone page. Keep
   close-only Done distinct from a declared primary named Done. Hosts project existing controls and preserve their draft and focus when
   presentation changes. `dialog_escape` clears a focused nonempty search first, then leaves a
   subpage, and otherwise cancels.
-- **Pages live inside the window**, as Android's Settings overlay does, rather than
-  in a toolkit dialog. GTK's automatic bottom sheet (at most 450 wide or 360 tall)
-  and Apple's fitted sheets don't apply in the phone layout.
-- **Minimum sizes larger than a phone window go:** GTK removes its Settings,
-  New Drawing and Edit Color requests and the open-summary picture minimum.
-  Apple's sheet minimums (340–380 wide, 420–440 tall) and Windows' 360 px drawing
-  selector still need the same treatment.
-- **Side-by-side panes without a narrow form gain one:** Settings on Windows (a
-  fixed 210 sidebar) and every workspace manager page on Windows, which leaves
-  20 px of details at 320 wide.
-  GTK's workspace manager reuses its list and details in list/page navigation
-  when their measured widths do not fit.
+- **Pages live inside the window**, as the ctk Android Settings overlay does, rather than
+  in a toolkit dialog. Apple's fitted sheets don't apply in the phone layout.
+- **Minimum sizes larger than a phone window go.** Apple's sheet minimums
+  (340–380 wide, 420–440 tall) still need the same treatment.
+- **Side-by-side panes without a narrow form gain one**, reusing the list and
+  details in list/page navigation when their measured widths do not fit.
 - **Panels that work on the canvas stay panels**, placed in the space between the
   bars: Refine and Frequency Separation, and the pen response and tilt calibration
   panels. Their shared placement and the notice anchor (`NoticePlacement`) stay
@@ -507,7 +496,7 @@ Specialty controllers report Escape through their existing shared actions.
   it doesn't fit. Canvas Size and Image Size become pages like other dialogs,
   including on Android, where they are a panel today.
 - **Command search** keeps its narrow placement (16 from the top below 600 wide),
-  moved into shared Rust; four hosts copy that rule today and GTK lacks it.
+  moved into shared Rust.
 
 ## Hiding the bars
 
@@ -550,10 +539,10 @@ canvas, and a pen sliding off a tile beside the canvas would take one by acciden
 
 ## Milestones
 
-New UI is designed and validated on GTK and approved before the other hosts port
-it.
+New UI is designed and validated in the ctk Linux app and approved before Apple
+ports it.
 
-1. **Sketch's phone layout on GTK.** Shared Rust: the threshold, the Capy bar, the
+1. **Sketch's phone layout on Linux.** Shared Rust: the threshold, the Capy bar, the
    phone toolbar with Sketch's default, tile sizing, safe insets, scaling below 320,
    the transition rule and Capy's menu.
    *Done when* a windowless test lays out Sketch at 412, 375, 360, 320 and 280
@@ -561,9 +550,9 @@ it.
    tiles are 47, 42.4, 40.5 and 35.5, the 280 window scales to 0.875, and no tile
    falls inside an inset. Crossing 479 ↔ 480 and rotating during a stroke, a slider
    drag, a toolbar reorder and an open drawer leave the saved arrangement, Zen
-   setting and bubble places unchanged. GTK presents it in a phone-sized window for
-   review.
-2. **Menus, finger drawing, hiding and handedness on GTK.** Capy's menu with its
+   setting and bubble places unchanged. The Linux app presents it in a phone-sized
+   window for review.
+2. **Menus, finger drawing, hiding and handedness on Linux.** Capy's menu with its
    drawing row and icon strip; the desktop Main Menu rule; Draw with
    Finger and its input changes; the four-finger tap; Swap Sides; bubbles hidden;
    the phone drawer sizes; slider values.
@@ -571,7 +560,7 @@ it.
    by a hold, with artwork and history unchanged; two-, three- and four-finger taps,
    navigation and the scrub after a provisional contact; palm → pen → pen lift →
    palm lift under On and Auto; refused, cancelled-while-held and admitted pen
-   contacts for `pen_seen`; and hiding from a saved Zen with Show Capy off. GTK
+   contacts for `pen_seen`; and hiding from a saved Zen with Show Capy off. Linux
    journeys in both themes walk every Sketch drawer and menu switch at 412, 360 and
    320 in both orientations and at 320 × 320 with enlarged text, paint with a finger
    in Auto until a pen draws, hide and restore the bars, swap sides, and switch
@@ -585,7 +574,7 @@ it.
    a file is chosen. Refine, Frequency Separation and the calibration panels keep
    their actions between the bars at 320 × 320 with enlarged text. A binding or tile
    for title bar editing can't open the editor or change the saved Zen setting.
-3. **Customizing, Paint and Photo on GTK.** Tile menus, the ten-tool picker and
+3. **Customizing, Paint and Photo on Linux.** Tile menus, the ten-tool picker and
    dragging on the phone toolbar, and the Paint and Photo defaults.
    *Done when* a windowless test removes, inserts and moves tiles, undoes each, and
    copies the toolbar with New Workspace, and Restore Starting Layout in the phone
@@ -594,7 +583,7 @@ it.
    Paint, Photo and a custom one) load with the right toolbars, including after
    restoring an older layout from history, and an empty toolbar survives a save
    and reload.
-4. **The other hosts and real devices**, after GTK approval. Web, Android, Apple
+4. **The other clients and real devices**, after Linux approval. Web, Android, Apple
    (adding the iPhone device family; see [iPhone phone layout](phone-layout-iphone.md))
    and Windows present the same shared views.
    *Done when* the milestone 1–3 journeys pass on each host in both themes,
@@ -608,28 +597,26 @@ it.
    don't trigger the back gesture, and finger painting and pen takeover behave as
    tested. Emulators don't stand in for the pen, edge-gesture or tier checks.
 
-GTK and Web Preferences use the shared page request, navigation routes and
-measured pane fit. Plain Preferences opens its list on a phone; an explicit
-destination opens its content. Back changes that same navigation state. Web
-uses the shared content-width projection; GTK retains its native AdwClamp.
-The common Web dialog host retains each form and its bound labels across page
-and floating presentation. Shared header actions project Close as Done on a
-page, while the floating dialog keeps its own close control.
-Floating Web dialogs use the shared intent's frame. Editor frames pass their
-measured natural border-box width to `floating_dialog_width`; Alert frames use
-`alert_dialog_layout` with their shared `prefer_wide` value. GTK keeps its native
-widgets. Declare AlertDialog-backed editor pages with `DialogIntent::alert_editor`
-so their floating frame matches without changing their phone routing.
+Preferences uses the shared page request, navigation routes and measured pane
+fit. Plain Preferences opens its list on a phone; an explicit destination opens
+its content. Back changes that same navigation state. The shared content-width
+projection sets its width. Shared header actions project Close as Done on a page,
+while the floating dialog keeps its own close control.
+Floating dialogs use the shared intent's frame. Editor frames pass their
+measured natural width to `floating_dialog_width`; Alert frames use
+`alert_dialog_layout` with their shared `prefer_wide` value. Declare
+AlertDialog-backed editor pages with `DialogIntent::alert_editor` so their
+floating frame matches without changing their phone routing.
 
-Declare a form's dialog intent in its shared view and pass it to both hosts.
-Keep the form's controller and action controls when presentation changes. The
-Web shell projects page X, Back and Done without rebinding the form's Cancel;
-primary controls move into the page header and return when floating.
+Declare a form's dialog intent in its shared view.
+Keep the form's controller and action controls when presentation changes. Page X,
+Back and Done project without rebinding the form's Cancel; primary controls move
+into the page header and return when floating.
 New Drawing uses shared preview dimensions and pane fit. Edit Color reports
 minimum pane widths and the body content width to the shared fit helper; its
 padding is outside that available width. Measured Color grid tracks must retain
 their content minima so the fit predicate cannot admit overlapping controls.
-Both hosts use shared `color_editor_layout` to stack panes and wrap fields when
+Shared `color_editor_layout` decides when to stack panes and wrap fields when
 the complete row cannot fit.
 
 Document-color comparisons show preparation status inside their open editor.
@@ -643,16 +630,14 @@ obtain the accepted recipe from the session instead of reading widgets.
 Profile indices in the view refer to the retained catalog, so ordinary updates
 do not serialize ICC bytes. Keep invalid numeric text and focus in native number
 controls. Persist preset writes with their expected library, and return the
-typed result before publishing the new library. Both hosts keep one preview in
-flight and replace its pending successor with the latest edit. Previews and final
-delivery read the same retained source and recipe; browser file selection passes
-only the format and destination, without round-tripping the recipe through JS.
+typed result before publishing the new library. The dialog keeps one preview in
+flight and replaces its pending successor with the latest edit. Previews and final
+delivery read the same retained source and recipe.
 
 Report a drawer body's natural height independently of its preceding allocation.
 Update the SDR dial at its assigned width before measuring the Proof drawer.
-`ContentDrawer::body_fits_content` makes phone Proof bodies content-sized on
-both hosts. GTK propagates the Print scroller's natural height; desktop docked
-Proof keeps its expanding body.
+`ContentDrawer::body_fits_content` makes phone Proof bodies content-sized;
+desktop docked Proof keeps its expanding body.
 
 Edit Color projects its All Swatches route from `ColorEditorView`. Hosts send
 Toggle Swatches or Back; sheet animations and focus remain native. Navigation

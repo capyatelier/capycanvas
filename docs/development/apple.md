@@ -280,7 +280,7 @@ bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/hdr-t
 Run the [UI tests](#ui-tests) `testToolBubbles`, `testHDRToolBubbles`,
 `testHDRToolBubblesF32` (each with a `Dark` variant) and
 `testHDRToolBubbleTextEntry` separately for macOS and iPadOS. Native fonts and
-window chrome differ from GTK and Web, so visual checks compare authored state,
+window chrome differ from the ctk app, so visual checks compare authored state,
 camera, geometry and colors. [Simulated input](#tests) does not establish
 physical Pencil or touch behavior. Measure motion with
 [Apple performance](../../apps/layer-apple/PERFORMANCE.md) and the

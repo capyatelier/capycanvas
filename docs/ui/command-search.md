@@ -58,7 +58,7 @@ The shared search model owns ranking, eight-result limits, five recent choices,
 selection, disabled reasons and numeric entry. Hosts own text/IME, focus,
 accessibility, popup capture and animation. A result contains its name, one
 effective shortcut and optional checked state. `CommandSearchView::detail` is
-the complete footer line; GTK, Web and Android show it verbatim. It holds the error or
+the complete footer line; the ctk app shows it verbatim. It holds the error or
 unavailable reason when there is one. Otherwise it holds the selected command's
 concise behavior or scope description, falling back to its menu location.
 Numeric entries show their name, current value and hard input range, formatted
@@ -88,10 +88,10 @@ forms own history; catalog entries carry presentation and availability.
 
 Search builds an index when opened and performs no I/O or thumbnail work while
 typing. `COMMAND_SEARCH` changes leave workspace model/content revisions alone.
-GTK updates an in-window native card for these changes. The card and its glass
-share the retained workspace chrome node. Closing keeps native input ownership
+The ctk app updates an in-window card for these changes. The card and its glass
+share the retained workspace chrome node. Closing keeps input ownership
 until the closing node paints and outside contacts end; Tab stays within the
-card, and native text input owns composition keys. Outside-dismissal contacts must not reach the canvas.
+card, and text input owns composition keys. Outside-dismissal contacts must not reach the canvas.
 
 macOS and iPadOS present a SwiftUI card above the editor with the shared
 width, inset, gap, radius and row height; iPadOS rows are at least 48pt. It

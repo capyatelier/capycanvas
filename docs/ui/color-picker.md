@@ -54,31 +54,15 @@ area opens **Undo color change** and **Redo color change**
 (`ContextTarget::ColorWheel`); outside it, the panel keeps its customization
 menu. Shared code lives in [`color/history.rs`](../../crates/layer-ui/src/color/history.rs)
 and [`color_history_session.rs`](../../crates/layer-ui/src/color_history_session.rs).
-GTK, Web, Android, macOS, iPadOS and Windows present it; Web's `--color-undo` journey checks it with mouse and touch in both themes.
+Every client presents it.
 
-GTK prepares the field and managed hue ring on one worker with one replaceable
-pending request. Panel resizing scales only the retained hue ring and field;
-markers, readout text and buttons follow the current layout on every frame.
-The HDR intensity ramp also retains its color texture during resize, draws its
-marker and caption at the current geometry, and prepares committed and preview
-rasters on its worker. Release and cancellation prepare the final physical
-rasters. The ring texture includes its antialiased silhouette; the circle
-field uses a rounded clip. Shared adaptive hue stops retain display precision
-without evaluating the hue conversion at every pixel.
+The ctk app draws the wheel field, hue ring and HDR intensity ramp with custom
+GPU pipelines (`layer-ui-kit/src/color_shaders.rs`), so resizing a panel and
+previewing a hue rasterize nothing on the UI thread; markers, readout text and
+buttons follow the current layout on every frame. Shared adaptive hue stops
+retain display precision without evaluating the hue conversion at every pixel.
 
-Web also prepares committed and preview fields on its existing Wasm worker,
-retaining and scaling compatible completed fields while newer sizes are pending.
-Its hue ring uses a native conic gradient. `test.mjs --color-wheel-resize` checks
-column and floating-panel resize in both themes with mouse and touch, including
-the absence of synchronous field raster calls. Android already uses background
-field rendering and retains its bitmap across size changes. Windows prepares the
-hue ring and the committed and preview fields on two background workers, each
-with one running and one replaceable request. It draws the retained ring and
-field scaled to the current size, accepts completed older sizes for the same
-shape and rendition, and draws markers at the current geometry on every frame.
-The HDR intensity ramp moves its existing segments instead of rebuilding them.
-
-Every host places the selected paint circle above the other
+Every client places the selected paint circle above the other
 circle, including its border and pointer target. Hover leaves that order
 unchanged. Transparent paint keeps the remembered paint circle in front;
 temporary black or white uses the primary circle. Rust publishes the front
@@ -101,10 +85,7 @@ active definition, front swatch, display previews and linear-light checker
 composites; hosts present these values and submit the shared color-definition
 action. Picker hover previews stay in the Color panel until accepted.
 
-The HDR intensity arc uses the shared round-cap geometry at both ends. Android
-receives its pointer contact through the color panel so an empty corner of the
-wheel's rectangular view does not hide either cap; occupied wheel and swatch
-regions keep their own contacts.
+The HDR intensity arc uses the shared round-cap geometry at both ends.
 
 ## Edit Color
 
@@ -122,8 +103,8 @@ number edit open.
 Shared [`ColorEditor`](../../crates/layer-ui/src/color/editor.rs) owns the
 draft. It wraps a copy of the panel's `ColorState`, so the wheel, hue memory and
 HDR base-and-intensity model are the panel's. Only **Use Color** publishes, and
-an untouched draft keeps the exact stored definition. GTK calls it directly;
-Web, Android, Apple and Windows use the stateless `editor_open`, `editor`,
+an untouched draft keeps the exact stored definition. The ctk app calls it directly;
+Apple's SwiftUI app uses the stateless `editor_open`, `editor`,
 `editor_strip` and `strip_placement` requests of `color_ui`.
 
 - Each row's name is a format menu: RGB, RGB 0–1 or Linear RGB; HSB or HSL;
@@ -173,27 +154,19 @@ On the OKLCH circle, dragging from the field out past the hue ring snaps to
 white, full color or black within 18° of their directions. The panel and the
 dialog share this geometry.
 
-Every host reuses its own controls: the shape choice is the workspace
+Edit Color reuses the toolkit's controls: the shape choice is the workspace
 switcher's well of pills, recent and sheet swatches are palette tiles, and value
 cells are number controls. Titles are bold, the hex medium and other text
 regular. Format names and value cells reserve their widest text, so changing a
 format or showing an error never resizes the page.
 
-GTK presents an `adw::Dialog` and converts its body, footer and sheet content
-to squircles; the sheet's scroll bar stays outside the converter, and the sheet
-slides inside a clipped overlay. Current and New snap their shared edge to
-device pixels at fractional display scales. Picking
-closes the dialog and presents it again afterwards. Web closes its modal
-`<dialog>` while picking so the canvas receives input. Android draws the editor
-in the workspace tree, because a dialog window would take the canvas's input;
-an editor opened from another dialog window uses a dialog window and hides the
-eyedropper, as GTK does when another dialog is open. Windows presents a
-`ContentDialog`, hides it while picking and shows it again afterwards; the
-strip is an overlay on the workspace, and the wheel uses the panel's background
-ring and field workers. Apple keeps one editor session per window and presents
-it as a sheet sized to its content; picking dismisses the sheet, shows the strip
-over the canvas and presents the same draft again. On both, Properties, gradient
-stops and solid fill thumbnails open the same editor.
+The ctk app draws the editor as a dialog page and closes it while picking so the
+canvas receives input, then presents it again afterwards. An editor opened from
+another dialog hides the eyedropper. Current and New snap their shared edge to
+device pixels at fractional display scales. Apple keeps one editor session per
+window and presents it as a sheet sized to its content; picking dismisses the
+sheet, shows the strip over the canvas and presents the same draft again.
+Properties, gradient stops and solid fill thumbnails open the same editor.
 
 ## Picker
 
@@ -221,7 +194,7 @@ the Eyedropper category and pipette icon, with both Color Picker and Eyedropper
 on the left of its settings drawer. Neither picker drawer dismisses on an
 outside UI contact. Dropdown popups remain interactive, and no instructional
 hint text occupies the settings panel.
-GTK, Android and Windows count a settings popup as focus within the same window;
+Dropdown popups count as focus within the same window;
 opening a dropdown must not trigger canvas blur. Leaving the application still
 cancels temporary picking.
 
@@ -233,14 +206,12 @@ and mouse sample at the pointer. Lifting accepts.
 A second finger toggles visible/selected-layer sampling when a paintable layer
 is selected. A fine stacked-layer mark above and to the right of the crosshair indicates raw layer
 sampling, whether changed by touch or the Source dropdown. Changing source keeps
-the settings drawer open. Native hold timing, movement slop and sequence
-ownership belong to each host; sampling, preview, acceptance and cancellation belong
+the settings drawer open. Hold timing, movement slop and sequence
+ownership belong to each client; sampling, preview, acceptance and cancellation belong
 to shared Rust.
-GTK and Web share the lift calculation: 10 mm from a reliable logical monitor
-height and its physical height, clamped to 36–64 logical pixels, or 44 when those
-facts are unavailable. Hosts convert the result using the actual canvas scale.
-Web uses the shared hold interval where no OS interval is available and forwards
-the hold through its ordinary input-reply handler, including paint cancellation.
+The lift is 10 mm from a reliable logical monitor height and its physical height,
+clamped to 36–64 logical pixels, or 44 when those facts are unavailable. Shells
+convert the result using the actual canvas scale.
 
 Entering the picker retires existing navigation contacts, including a resting
 palm. Their later movement cannot resume navigation, and their pending hold
@@ -256,39 +227,13 @@ candidate on top and the original selected color below. Fine edge reflections
 give it a glass appearance, with no thick outer stroke or shadow. The interior
 circle uses analytic antialiasing, and the tiny crosshair has a thin white
 keyline. Hover updates the color wheel as a reversible preview and does not
-change brush state or color history. GTK batches wheel previews within 17 ms and
-renders preview fields and the HDR intensity arc off the UI thread, with one job
-in flight and one replaceable latest request per raster. Completed fields continue to appear during
-motion; stopping always finishes the latest hue. Cancellation, pointer exit and
-committed colors invalidate pending preview results and refresh synchronously.
-Wheel marker outlines and curved readouts use retained native drawing/text nodes
-rather than uploading transparent Cairo surfaces on each movement. Solid colors
-within sRGB use native fills; colors outside sRGB and physical HDR retain managed
-textures. The HDR arc's antialiased coverage is baked into its background raster
-after color mapping, avoiding a changing texture under a GTK stroke mask.
-Keep the wheel's fill/ring paths and HDR zero-tick path alive until their geometry
-changes: [GTK's stroke cache](https://github.com/GNOME/gtk/blob/4.22.0/gsk/gpu/gskgpucachedstroke.c)
-keys on path identity. Rebuilding equal paths defeats the cache and causes
-repeated mask rasterization/upload on the UI thread, even with cached colors.
-This avoids blocking input on rasterization; the former 33 ms coalescing alone
-did not address those stalls. The shorter panel budget reads the latest sample
-without postponing its deadline, independently of full-rate loupe movement.
-The same renderer serves docked and drawer color panels, at native display DPI.
-Web and Android publish preview colors separately from retained workspace and
-panel models. Web sends field raster requests to a dedicated Wasm worker;
-Android uses a conflated coroutine channel and pure JNI raster functions on a
-background dispatcher. Both keep one raster in flight and the latest pending
-request. A finished older hue may appear during movement. GTK and Web also accept
-compatible older sizes and scale them while the latest request finishes; Android
-retains its last bitmap and rejects older sizes. Results for a previous shape or
-rendition, or arriving after cancellation, are rejected.
+change brush state or color history. Cancellation, pointer exit and committed
+colors invalidate pending preview results and refresh synchronously.
 Apple stages motion-published previews into their own snapshot field, so only the
 color panel re-evaluates, and rasterizes preview wheel fields on a serial worker with
-the same one-running, one-pending policy. The Mac and iPad hosts send `cursor_leave`
+the same one-running, one-pending policy. The Mac and iPad apps send `cursor_leave`
 when hover ends (a pointer cancel would end picking) and arm the finger hold with
-UIKit's 0.5 s timing and 10 pt slop. Windows applies preview packets to its
-retained color views without a workspace rebuild, at most once per UI dispatch,
-and rasterizes every field on a background worker with the same policy. The loupe stays
+UIKit's 0.5 s timing and 10 pt slop. The loupe stays
 on the canvas GPU path; preview work never mutates brush colors or history.
 Sampling uses artwork coordinates independent of canvas zoom, rotation, flips,
 selection boundaries and display/proof transforms. The zoomed interior is a
@@ -364,5 +309,3 @@ library access.
 - Apple runs the `picker` tests in
   `cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib` and the
   `testColorPicker` journey; `testPhotoScopes` covers the calibration menu.
-- Large-area averaging costs throughput on tablets, so the Web port keeps
-  display-paced updates.

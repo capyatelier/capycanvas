@@ -205,7 +205,7 @@ once. Device-local GPU buffers use weak caches keyed by sample digest and domain
 Parameter edits and resolution variants reuse uploads. Admission checks storage
 limits and measured available memory; Web's unavailable memory query uses a
 bounded 64 MiB resource allowance. Loading a project restores its table without
-needing the source file. Web/Android import controls remain pending GTK review;
+needing the source file. Web/Android import controls remain pending review;
 loaded tables and generic controls are preserved across hosts.
 
 ## Definitions and ownership
@@ -1013,5 +1013,5 @@ Raw logs and paired CSVs remain in ignored local storage.
 
 The complete hardware Vulkan renderer suite passes 118 tests, with 17 benchmarks
 separately ignored. Strict renderer Clippy, the WebAssembly compilation check
-and the GTK release build pass. No new native Metal, D3D12, Android or browser
+and the Linux release build pass. No new native Metal, D3D12, Android or browser
 device validation is claimed for this correction.

@@ -124,7 +124,7 @@ The CPU evaluates these color coordinates with Float64 intermediates and emits
 Float32 dabs; there is no integer or FP16 narrowing. The algebraic HSL chroma
 factor `2 * min(L, 1-L)` avoids subtractive cancellation at very dark colors.
 GPU coverage, material blending and native tile publication remain shared with
-the rest of the renderer. The expanded GTK color/preset UI and its profile
+the rest of the renderer. The expanded color/preset UI and its profile
 ownership remain part of the unfinished milestone 2 integration.
 
 ### Submission

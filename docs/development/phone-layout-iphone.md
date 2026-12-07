@@ -4,13 +4,13 @@
 
 This plan covers the iPhone part of [phone layout](phone-layout.md) milestone 4:
 the Apple client presents the shared phone layout on iPhone, and in narrow iPad
-windows. GTK, Web and Android already present it. Delete this plan when the work
+windows. The ctk app already presents it on Linux, Web and Android. Delete this plan when the work
 lands, after moving any lasting decisions into the guides.
 
 The design is settled in [phone layout](phone-layout.md). This plan does not
 restate it, and it leaves the Swift and UIKit structure to you. What it fixes is
 the bar for calling the port done, the references you compare against, and the
-process and pitfalls that kept the Web and Android ports correct.
+process and pitfalls that kept the ctk ports correct.
 
 ## What already exists
 
@@ -43,32 +43,24 @@ process and pitfalls that kept the Web and Android ports correct.
 
 ### Reference implementations
 
-| Area | GTK (behaviour authority) | Web (visual reference) | Android (closest native host) |
-| --- | --- | --- | --- |
-| Frame, bars, contacts | `workspace_phone.rs` | `phone.js` | `Phone.kt` |
-| Capy menu and swipe back | `workspace_phone_menu.rs`, `phone_menu_swipe.rs` | `menu.js` | `PhoneMenu.kt` |
-| Drawers | `workspace_drawer.rs`, `tool_panels.rs` | `workspace-chrome.js`, `editor-panels.js` | `WorkspaceChrome.kt`, `ToolPanels.kt` |
-| Dialog pages, alerts, canvas panels | `page_dialog.rs`, `page_dialog_metadata.rs` | `dialog-host.js`, `page-kit.js` | `DialogShell.kt` |
-| Capture visitor | `phone_tests.rs`, `page_dialog_tests.rs` | `phone-audit.mjs` (`--phone-*` journeys) | `AndroidPhoneAuditTest.kt`, `tools/devices/android-emulators.py` |
-
-GTK paths are under `apps/layer-linux/src/`, Web under `apps/layer-web/` and
-Android under `apps/layer-android/app/src/` on `release/1.1`.
+| Area | ctk app (behaviour and visual authority) |
+| --- | --- |
+| Frame, bars, contacts | `crates/layer-ui-app/src/phone.rs`, `crates/layer-ui/src/phone.rs` |
+| Capy menu and swipe back | `crates/layer-ui-app/src/phone/`, `crates/layer-ui/src/phone_contact_tests.rs` |
+| Drawers | `crates/layer-ui/src/drawers.rs`, `crates/layer-ui-app/src/drawers.rs` |
+| Dialog pages, alerts, canvas panels | `crates/layer-ui/src/dialog_presentation.rs` |
+| Capture visitor | `crates/layer-ui/src/phone_tests.rs`, `crates/layer-ui-app/src/phone/tests.rs`, headless captures from `layer-ui-driver` |
 
 ## References and how to compare
 
-- **Web is the primary visual reference.** It was audited sheet by sheet
-  against GTK. It renders at any viewport, so it can be captured at exactly
-  the iPhone sizes you test. It also runs on the Mac you build on; GTK capture
-  needs Linux.
-- **GTK is the authority on behaviour and content.** When Web and GTK
-  disagree, follow GTK and record the Web difference.
-- **Android is the reference for native system integration:** insets, gesture
-  strips, keyboard avoidance and modality.
+- **The ctk app is the reference for behaviour, content and look.** It renders
+  headlessly at any viewport through `layer-ui-driver`, so it can be captured at
+  exactly the iPhone sizes you test, on the Mac you build on or on Linux.
+- **The ctk Android client is the reference for native system integration:**
+  insets, gesture strips, keyboard avoidance and modality.
 
-Capture Web references with the phone audit journeys
-(`docs/development/web.md`, `--phone-audit`, `--phone-frame`, `--phone-menus`,
-`--phone-drawers`, `--phone-input`, `--phone-dialogs`). Add the iPhone sizes
-to `phoneAuditMatrix` in `apps/layer-web/phone-audit.mjs`. Pair the images with
+Capture the references with the headless `layer-ui-driver` journeys at the
+iPhone sizes, and pair the images with
 `tools/visual/phone_audit.py --reference <manifest> --candidate <captures>`,
 which wraps `tools/visual/compare.py`. Key the reference manifest by family,
 state, size, theme, text size and fixture, never by file name alone.
@@ -92,8 +84,7 @@ reference. Native control rendering may differ, and is N:
 - UIKit and SwiftUI controls, SF fonts and the system accent colour;
 - native menus and pickers where the iPad app already uses them;
 - the uniform shift of the bars and bar-anchored chrome by the reported safe
-  area. Web references can carry the same insets if your Chrome build supports
-  safe-area emulation over CDP; otherwise this shift is N.
+  area, which the headless references do not carry.
 
 Never restyle the existing iPad UI to match. "Paired" means opened and
 classified, never just captured.
@@ -103,8 +94,8 @@ classified, never just captured.
 ### Surfaces and journeys
 
 Every surface below is reachable on iPhone, captured, paired where a
-reference exists, and classified. These families mirror the GTK, Web and
-Android visitors:
+reference exists, and classified. These families mirror the ctk
+visitors:
 - **Frame:**
   - rest in Sketch, Paint and Photo;
   - swapped sides;
@@ -219,8 +210,7 @@ control run proves otherwise.
 
 - The normal Rust suites: `cargo test --locked -p layer-ui -p layer-host`.
 - The Apple build and tests in [Apple development](apple.md).
-- The Web normal Node batches and build, plus `cargo check -p layer-linux-gpu --tests`,
-  whenever shared Rust changes.
+- `cargo check -p layer-linux-gpu --tests` whenever shared Rust changes.
 - The Windows `smoke` family for shared host or UI changes, following
   [testing](testing.md#windows-validation-scope). Attribute failures against
   main runs.
@@ -289,15 +279,15 @@ no regression. If a physical iPhone is available, record the same rows there.
 - **Clean builds for controls.** Incremental builds have produced broken
   binaries.
 
-## Pitfalls seen on Web and Android
+## Pitfalls seen on the ctk ports
 
 - **Text squeezed to zero at 280–320 pt.** Titles, search fields and values
   squeezed to zero width. Give titles and fields a usable minimum, and wrap or
   stack instead of shrinking to nothing.
 - **Shared rules the host forgot to call.** The ports missed tool-set chip
   columns (`tool_set_columns`), preview row heights (`tool_preview`), presented
-  layer rows and the context menu anchor (`menu_presentation`). Search the Web
-  and Android hosts for every shared call they make, and make the same ones.
+  layer rows and the context menu anchor (`menu_presentation`). Search the ctk app
+  for every shared call it makes, and make the same ones.
 - **Nested dialogs in a scrolling container.** These measure an infinite
   height. Host page-owned sheets and alerts above the page, never inside its
   scroller.
@@ -370,9 +360,9 @@ no regression. If a physical iPhone is available, record the same rows there.
   that each requested search focuses and raises the keyboard with one tap.
 
 - **Open phone tile menus when the hold arms.** Shared `PhoneBarContact::arm`
-  returns Menu; a held release returns Pending. GTK, Web and Android open
-  touch/pen menus at arm, retain the original contact, close on drag or cancel
-  and leave the menu open on release. iOS phone menus are unavailable until
+  returns Menu; a held release returns Pending. The ctk app opens
+  touch/pen menus at arm, retains the original contact, closes on drag or cancel
+  and leaves the menu open on release. iOS phone menus are unavailable until
   `PhoneBarInput.swift` consumes Menu at arm instead of finish and dismisses
   it on drag. Mouse holds only arm pickup. Verify menu visibility before Up,
   retained menu after Up, same-contact reorder, cancellation and mouse pickup.
@@ -405,14 +395,14 @@ no regression. If a physical iPhone is available, record the same rows there.
   and scroll the focused field into view. Verify Refine and Frequency with a
   14 pt keyboard intersection at 320 pt width, including text entry and Done.
 
-- **Keep shortcut recording actions visible on phones.** GTK, Web and Android
-  put recording actions in the phone page's fixed footer and use the shared
+- **Keep shortcut recording actions visible on phones.** The ctk app
+  puts recording actions in the phone page's fixed footer and use the shared
   notice rule when actions remain beside a conflict message. iOS must use the
   same placement. Verify recording at 320 pt and conflicts at 280 pt, scrolling
   the content while the action buttons remain visible, in both themes.
 
 - **Share the calibration graph minimum with Android.** Shared pressure and
-  tilt views expose `graph_minimum`, a square derived from GTK's existing
+  tilt views expose `graph_minimum`, a square derived from the existing
   64×200 pt curve minimum. iOS must consume that minimum while retaining a
   positive plot and visible axis gutters. Verify 891×412 and 320 pt with 16 pt
   text, in both themes.

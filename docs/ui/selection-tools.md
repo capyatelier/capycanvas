@@ -2,15 +2,15 @@
 
 [Workspace and UI](README.md)
 
-GTK, Web, Android, macOS, iPadOS and Windows provide Rectangle Select, Ellipse Select, Polygonal Lasso, and Select by Color.
+Every client provides Rectangle Select, Ellipse Select, Polygonal Lasso, and Select by Color.
 Photo places these alongside Lasso and Auto select in its Tools toolbar. Sketch
 uses a Select title-bar command and a two-panel Tools → Tool drawer.
 The Select command remembers the last chosen selection tool
 in the workspace.
-The same hosts also provide [Tonal range](tonal-selection.md) for HDR-aware luminance masks.
+Every client also provides [Tonal range](tonal-selection.md) for HDR-aware luminance masks.
 
-Preview-less tool rows match brush categories: at least 44 px on GTK, Web and
-Windows, and 48 dp on Android. GTK's Select command list uses compact 32 px rows
+Preview-less tool rows match brush categories: at least 44 px on desktop and
+Web, and 48 dp on Android. The Select command list uses compact 32 px rows
 so it does not make the adjacent Tool settings panel taller
 ([Tonal range](tonal-selection.md)).
 Select, Brush, and Sculpt opener icons follow their category's remembered tool,
@@ -56,7 +56,7 @@ and affine transforms consume the same cached mask. Pooled coverage uses alpha
 to preserve its precision through color-managed rendering. No selection
 classification or feathering runs per brush dab.
 
-The defaults apply to GTK, Web, Android, macOS, iPadOS and Windows. Shared migration recognizes only untouched
+The defaults apply to every client. Shared migration recognizes only untouched
 included layouts and preserves working settings; customized history is retained.
 The new icons use the existing SVG bank, and native tool/header/toolbar buttons
 retain the application drag and reorder convention.
@@ -276,9 +276,8 @@ the selection. While only a preview runs, commands stay available, so their
 states hold still during a drag; another edit simply ends the draft.
 Hosts publish `title`, the value's `label` and its `numeric` range from the
 `kind`, and rebuild the field when the kind changes. The dialog never dims the
-canvas: GTK shows a bottom sheet with a transparent scrim, while Web and Android
-show a non-modal panel at the bottom of the work area that never takes window
-focus.
+canvas: it shows a non-modal panel at the bottom of the work area that never
+takes window focus.
 Grow and Shrink are circular maximum/minimum over 1–128 image pixels; Feather is
 a Gaussian of 0.1–100 pixels; Border subtracts the shrunk selection from the
 grown one; Smooth grows r, shrinks 2r and grows r again (at most 64 pixels), with
@@ -334,11 +333,10 @@ colors. Wheel edits continue on that independent paint until a remembered slot
 is selected. The extra paint and its SDR/HDR picker coordinates survive
 workspace saves.
 
-Regression checks for these controls include the native GTK color-panel, HDR-picker, and Quick Mask input tests cover the
-same shared model. Color-panel fixtures retain recoverable drawings and use
-isolated workspaces. Compact hosts fit the full footer, with the HDR readout in
-its own row below the swatches. Web caches the fitted geometry across color
-changes.
+Regression checks for these controls cover the shared model. Color-panel
+fixtures retain recoverable drawings and use isolated workspaces. Compact
+clients fit the full footer, with the HDR readout in its own row below the
+swatches.
 
 Every host paints the wheel swatches as a panel-colored disc with the paint inset
 1px (3px for the primary color) and a 25% text-colored outline.

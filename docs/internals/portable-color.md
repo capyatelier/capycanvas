@@ -194,7 +194,7 @@ filters run before reduction; these display textures never feed edits or exports
 Contiguous mip levels use hardware bilinear/trilinear sampling, with a bounded
 page-atlas fallback when a complete pyramid is not admitted.
 
-GTK admits a complete pyramid within one quarter of measured Vulkan driver
+Linux admits a complete pyramid within one quarter of measured Vulkan driver
 headroom. Android uses one half of the smaller driver/system headroom; without
 the driver budget extension, only a verified integrated GPU with host-visible
 local memory can use measured system headroom alone. This follows the

@@ -58,8 +58,8 @@ saved list stays empty, and the tablet arrangement is independent.
 - **Dividers** are real toolbar items with stable identities, compact geometry,
   drag support and context menus, not disabled commands or blank tiles. A
   divider that would start or end a wrapped row is hidden.
-- **Approval.** A new design is implemented and validated on GTK and approved by
-  the user before other hosts port it.
+- **Approval.** A new design is implemented and validated in the ctk app on Linux and approved by
+  the user before Apple ports it.
 
 Sketch places Fill between Eraser and Layers in the title bar. The group restores
 its last tool and opens Fill tools and Tool settings on a second tap. F cycles
@@ -262,9 +262,9 @@ toolbar. Both scopes preserve the other arrangement and support Undo and Redo.
 | Layout History | Earlier arrangements of the current workspace; excludes tool settings and document edits |
 | Starting layout | The arrangement the workspace began with |
 
-Web is the visual reference for the manager's layout and controls across clients.
-Native dialog shells, menus and input retain platform conventions.
-The GTK manager wraps its toolbar-library tabs and fits each detail page within
+The ctk manager is the reference for layout and controls across clients.
+Apple's native dialog shells, menus and input retain platform conventions.
+The ctk manager wraps its toolbar-library tabs and fits each detail page within
 the available width, including phone windows down to 280 logical pixels. Short
 pages scroll below the navigation header so Close and Back stay available.
 

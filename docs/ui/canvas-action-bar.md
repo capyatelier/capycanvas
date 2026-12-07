@@ -4,7 +4,7 @@
 
 The canvas action bar shows the next steps for the object being edited, beside it. It is an accelerator: every item is an ordinary command, so the menus, Tool Options and command search stay complete, and each item keeps its shared validation and one-step history.
 
-Every host presents the bar. Bar item menus open on GTK, Web, Android, Windows, macOS and iPadOS. Every host draws the bar as toolbar tiles with dividers and corner triangles. The mode and guide bars need no host code of their own. Transform Outline and the Refine dialog's label and live preview come from the shared model. The macOS and iPadOS Refine controls use its value label, such as "Feather radius" or "Grow by".
+Every client presents the bar. Bar item menus open on every client. Every client draws the bar as toolbar tiles with dividers and corner triangles. The mode and guide bars need no host code of their own. Transform Outline and the Refine dialog's label and live preview come from the shared model. The macOS and iPadOS Refine controls use its value label, such as "Feather radius" or "Grow by".
 
 ## Contexts
 
@@ -58,7 +58,7 @@ Every host presents the bar. Bar item menus open on GTK, Web, Android, Windows, 
 
 ## Placement
 
-- **Measure and place:** Android, Apple, GTK, Web and Windows report intrinsic control widths through `MeasureCanvasBar` and apply `WorkspaceUpdate.canvas_bar`. Rust resolves viewport, work area, obstacles and protected handle geometry. The native reveal timer sends `RevealCanvasBar` with its captured context and hold; hidden camera motion does no bar placement work.
+- **Measure and place:** Every client reports its intrinsic control widths through `MeasureCanvasBar` and applies `WorkspaceUpdate.canvas_bar`. Rust resolves viewport, work area, obstacles and protected handle geometry. The reveal timer sends `RevealCanvasBar` with its captured context and hold; hidden camera motion does no bar placement work.
 - **Near object:**
   - The bar goes below the object, clear of every handle, including the rotate handle after a vertical flip. Failing that, above it.
   - It is clamped to the free work area, clear of the HUD and floating panels.

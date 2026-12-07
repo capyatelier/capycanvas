@@ -36,17 +36,13 @@ divider lines grow across their allocated slot with the shared end insets.
   It sits 2px inside and 1px outside the 30px tile, giving 32px outer bounds
   and covering 1px of the preview. The hit area stays fixed. Type badges sit
   inside the preview corners. Selection changes fade and shrink the outline
-  over 200ms with cubic-bezier(.25, .46, .45, .94), following GTK's native
-  transition. GTK, Web, Android and Apple interpolate color, width and offset
-  from a transparent, 0px outline 4px outside the tile. Windows scales and
-  fades its fixed ring through a visual transform, so its stroke scales with
-  the outline rather than growing from zero. Its outer extent follows the
-  same 38px-to-32px transition. The 1px base edge remains visible. Hosts respect
-  the system's reduced-motion or animation-duration setting. Timing belongs
-  to the ctk motion tokens, GTK/CSS transitions and SwiftUI. Apple
-  retains the squircle contours during the transition; animation
-  frames do not rerecord the unchanged thumbnail and surrounding drawing.
-  Windows animates only compositor-supported visual scale and opacity.
+  over 200ms with cubic-bezier(.25, .46, .45, .94), the timing of the
+  GTK stylesheet the ctk app replaced. The outline interpolates color, width and offset from a
+  transparent, 0px outline 4px outside the tile; the 1px base edge remains
+  visible. The system's reduced-motion setting skips the transition. Timing
+  belongs to the ctk motion tokens; Apple's SwiftUI retains the squircle
+  contours during the transition, and animation frames do not rerecord the
+  unchanged thumbnail and surrounding drawing.
 - Checkboxes, slider thumbs and other small details
   keep their former visual rounding with squircle corners.
 
@@ -57,9 +53,9 @@ flattens facing corners within `SURFACE_RADIUS` of the tile
 never clips the square join. A closing drawer keeps these joins while its body
 and connector shrink; they round again only once the drawer is removed.
 Open collapsed columns publish corner geometry for their sidebar and ordinary
-panel groups. GTK uses the per-corner radii and receiving-panel geometry
+panel groups. The ctk app uses the per-corner radii and receiving-panel geometry
 described in [stacked columns](stacked-columns.md), including partial curves and
-continuous connections with inverted curves at panel gaps. GTK's connected tab bar
+continuous connections with inverted curves at panel gaps. A connected tab bar
 keeps its own upper outline, with panel-colored fill behind its rounded corners.
 
 Panel-tab hover keeps the existing 18-unit upper corners. Shared
@@ -77,93 +73,28 @@ their active silhouette. Strip viewports clip hover feet at scrolled edges.
 These rules apply to docked, floating and drawer tabs and update with selection,
 reordering and membership. Hover remains below the active silhouette and uses
 one 8% text-color fill, including its feet.
-Browsers without `corner-shape` keep the 6-unit lower inset radius to match
-the active tab's circular foot; the fitted upper radius stays unchanged.
 
 ## Scope
 
 Squircles cover the workspace: the title bar, toolbars, panels, tabs, drawers,
 collapsed columns, status notices, the brush-size preview and the controls
-inside them. Native hosts keep platform styling for settings, dialogs, menus,
-tooltips and other popovers.
+inside them. ctk draws settings, dialogs, menus, tooltips and popovers too, as
+`ShapeKind::Squircle` surfaces from the same radius tokens. Apple's SwiftUI app
+keeps platform styling for settings, dialogs, menus, tooltips and other popovers.
 
-GTK's custom workspace-manager list and footer use the shared control contours,
-as do the custom drawing and picker sheets. The workspace list's viewport owns
-its rounded clip; the inner list and rows have square backgrounds, so selected
-rows and swipe actions do not stack corner masks. Scrolling keeps the viewport's
-contour. The native dialog shell and menus retain platform styling.
-
-Web squircles those as well. Menus and popovers use `SURFACE_RADIUS` with
-12px items, concentric at their own 6px inset. Other dialogs, cards, list highlights and tooltips
-keep their former visual rounding: `--squircle-scale` divides the former
-circular radius by the corner fit. Circular icon buttons, such as dialog close
-buttons, and switch tracks and knobs become squircles.
-
-The Capy button icon choices in settings are tiles on every host: full
-squircles like the Capy button itself. GTK wraps the choice grid in
-`squircle::Squircles`, and Windows uses the fitted circular radius.
+The Capy button icon choices in settings are tiles: full squircles like the
+Capy button itself.
 
 True circles stay round: color swatches and wheel buttons, wheel markers,
 dials, radio indicators, gradient stops, circular range knobs and native
-window controls.
+window controls. They use `ShapeKind::Circle`.
 
 ## Corner fit
 
 A circle with 0.54 of a squircle's radius contains that squircle; the two meet
-at 45°. Web uses this `--corner-fit` only when `corner-shape` is unsupported,
-keeping tiles as rounded squares rather than circles.
-
-GTK CSS has no `corner-shape`, so its stylesheet always declares the fitted
-circular radius (design radius × `--corner-fit`). GTK's own hit testing and
-overflow picking therefore cover every painted pixel.
-`squircle::Squircles` wraps the workspace window content and redraws each
-circular rounded clip, uniform border or outline, and outset shadow as a
-squircle with the circle radius divided by the fit. Undesigned toolkit radii
-keep their former visual rounding the same way. Solid backgrounds and borders
-use cached corner fills and straight bands. Panel contents have one native
-rounded clip at the fitted radius, without repeating their subtree through the
-corner pieces. Content clips near a window corner use radii that merge with the
-window outline, with cache entries scoped to that corner geometry. The shell
-keeps its exact squircle contour; content clipping can
-change edge antialiasing. Corner paths retain their identity as panel height
-changes; internal boundaries meet on the device-pixel grid, measured from the
-window surface's own offset. Inside each dock child, edges where chrome
-surface fills meet, such as a tab strip and its panel body, are rounded to
-that grid too, while the child's outline keeps its shadow-matched position.
-Tab strips redraw when a move changes their pixel phase. Small image clips
-and SVG details retain cached masks. Native color nodes
-keep their original color states. Conversion descends
-through bridge masks, color matrices, crossfades, blends and blur nodes. Both
-children of a mask or transition retain the same corner and shadow conversion
-as an unwrapped panel, including when a connected corner reaches zero radius.
-Blurred outset shadows never reach GTK's analytic box-shadow shader. In GTK
-4.22 it returns NaN near rounded corners for some radius-to-blur ratios on
-NVIDIA, including the 9.72px drawer radius with its 24px blur. HDR windows
-render in float, so Mutter shows those pixels as black boxes; SDR loses the
-shadow there. Each large shadow style (corner radii, blur, offset and scale) is
-blurred once on the CPU and drawn as nine cached slices. Long narrow toolbars
-use cached alpha textures for two end caps and a one-pixel middle strip, stretched
-over the changing long dimension. Their joins follow the device-pixel grid.
-Compact shapes use the same CPU coverage and blur as the large shadow slices;
-they do not add a GSK blur or repeat offscreen.
-
-Native tab surfaces paint the selected region and its even-odd background
-complement with color fills. Four bounded contour pieces cover the upper corners
-and concave feet; adjacent upper corners share one piece when their device-pixel
-bounds meet. Hover stays within the background regions. Color and HDR values
-remain native GTK inputs; antialiased contour pixels may differ from a masked
-color interpolation.
-`squircle::Popover` applies the same conversion to the brush-size preview.
-Subtrees that must stay round are drawn through `squircle::append_round`.
-Rust-drawn rounded rectangles in the workspace multiply design radii by
-`squircle::CORNER_FIT`.
-
-GTK's connected collapsed-column backgrounds use the workspace GPU renderer instead
-of GTK masks. A cached normalized profile supplies smooth outer joins; analytic
-gap caps stay within the panel gap. One coverage field supplies the sidebar,
-receiving panels, bridges, glass and shadow. Native controls retain their clips,
-and the tab bar retains its own rounded upper outline over the joined backing.
-See [stacked columns](stacked-columns.md).
+at 45°. `layer_ui::CORNER_FIT` is this ratio. The ctk renderer's squircle
+shader keeps every painted pixel inside the fitted circle, which a renderer test
+checks at each display scale in both themes.
 
 macOS and iPadOS use `SquircleShape`, an `InsettableShape` with `.tile`,
 `.surface` and `.control` tokens and per-corner radii; tab, expanded-panel and
@@ -184,11 +115,12 @@ same corners as `DrawerPlacement::source_corners`.
 
 ## Checks
 
-- Panel tabs: Web `--tab-styles` and Android `panelHoverCornersFollowEveryActiveTab` in both themes cover
-  inactive neighbours, active neighbours and strip ends. Web also
-  compares clipped viewports and checks the circular browser fallback.
-- Web `--layer-hold` also checks intermediate selection outlines, rapid retargeting
-  and reduced motion.
+- ctk: `cargo test --locked -p ctk-render --lib squircle_corners_match_superellipse_and_corner_fit`
+  checks the corner formula and fit at each scale in both themes.
+  `cargo test --locked -p layer-ui --lib tab_hover_bottom_corners_follow_selection_and_membership`
+  covers the tab hover feet, and
+  `cargo test --locked -p layer-ui-kit --lib thumbnail_editing_outline_is_3px_accent_inset_neg2_and_independent_of_row_selection`
+  the layer thumbnail outline.
 - Apple: `bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/squircle-geometry.swift`
   checks the corner formula, clamping and source-corner flattening; the
   `testToolbarComponents`, `testColumnStacks`, `testTitleBarToolDrawers` and

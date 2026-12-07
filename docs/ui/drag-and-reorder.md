@@ -90,7 +90,7 @@ into a reorder. Shared pickup validation rejects locked rows, including inherite
 locks: their handle is disabled and their body device list is empty. Destination
 drop eligibility stays separate.
 
-GTK and Web mouse/pen feedback on hold-to-reorder tiles (including toolbar/drawer
+Mouse/pen feedback on hold-to-reorder tiles (including toolbar/drawer
 tiles and collapsed-column panel icons) is the regular pointer before pickup,
 `grab` after the hold arms pickup, and `grabbing` during dragging. Release, cancellation,
 focus loss, or source invalidation restores the cursor. This feedback does not
@@ -115,7 +115,7 @@ On desktop, a drag from any title-bar control moves the window after native
 slop; drawing tabs slide sideways and move the window from a steeper start
 ([title bar](window-bar.md#customize-inline)).
 
-GTK's phone bars move the window after native movement slop from tiles, Capy,
+The phone bars move the window after the drag threshold from tiles, Capy,
 chip padding and native-control gaps, with mouse, pen or touch. Sliders scrub;
 native window buttons keep their actions. A tap activates and a hold keeps its
 menu or reorder meaning. Hold Capy
@@ -137,8 +137,8 @@ create tool bubbles.
   leave the panel edge available to grab handles. Switching devices preserves
   the scroll position and viewport size.
   Hosts classify native input before scrollbar pickup; promoted mouse events
-  retain their pen or touch identity. Web and Android use overlay thumbs;
-  GTK, AppKit and UIKit retain their native scrollers.
+  retain their pen or touch identity. ctk draws its own scrollbars; AppKit and
+  UIKit retain their native scrollers.
 - A touch or pen swipe left across a layer row reveals **Lock** (or **Unlock**),
   **Duplicate** and **Delete**. A reverse swipe or an outside click closes it.
   Shared Rust supplies their order, labels and availability. They act on the swiped row and
@@ -156,8 +156,7 @@ create tool bubbles.
   existing swipe transform, using native animation or compositor transitions.
   Release and close settle over 150 ms; disabled animations go directly to the
   target without leaving a displaced input surface.
-  SwiftUI uses the offset's animation transaction; GTK updates native opacity
-  beside its existing swipe transform.
+  SwiftUI uses the offset's animation transaction.
 - Group rows use the same right swipe to toggle Pass Through, whether the
   folder is expanded or collapsed. Returning to isolation makes the group Normal.
   Locked groups and groups needed by clipping or attached effects
@@ -239,7 +238,7 @@ the control must already offer or deliberately gain that capability.
 
 ## Floating preview and release size
 
-GTK, Web, Android, macOS and iPadOS keep a dragged panel's visible width and height frozen.
+Every client keeps a dragged panel's visible width and height frozen.
 Its grab point follows the contact past workspace edges, and the host clips the
 preview at the application surface. A collapsed icon has no visible body to
 preserve, so its preview uses the measured/default floating size. Toolbars keep

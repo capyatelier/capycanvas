@@ -332,7 +332,7 @@ with Add to Library; adding it reuses an equal stored image.
   any bake is baked during the drag. On release the paper's own bake and slope
   replace the stretched one. The visible interval starts after the viewport
   has encoded the paper's own slope; waiting for the bake or its slope does
-  not consume that interval, and GTK's render thread reports that moment to
+  not consume that interval, and the canvas render thread reports that moment to
   the session. Replacing the renderer resends the relief and preserves its
   remaining visible interval.
 - **Memory** is one byte per texel: 2.3 MB for a 128 mm watercolor tile at

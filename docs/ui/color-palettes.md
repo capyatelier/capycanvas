@@ -4,13 +4,11 @@
 
 Paint places the Palettes tab immediately after Color; Sketch shows
 the same component below the wheel in its color drawer. Customized layouts can
-show Palettes through the Window menu (GTK, Android, Windows and Apple also
-through the color swatch menu's Palettes action). GTK
-(`color_library.rs`),
-Web (`palettes.js`)
-and Apple ([`PalettePanel.swift`](../../apps/layer-apple/Shared/Editor/PalettePanel.swift))
+show Palettes through the Window menu (every client except macOS and iPadOS also
+through the color swatch menu's Palettes action). The ctk app and Apple
+([`PalettePanel.swift`](../../apps/layer-apple/Shared/Editor/PalettePanel.swift))
 render the shared [`PalettePanelView`](../../crates/layer-ui/src/color/palette_view.rs),
-its menus and reorder previews; the descriptions below apply to every host
+its menus and reorder previews; the descriptions below apply to every client
 unless one is named.
 
 ## Layout and interaction
@@ -60,9 +58,8 @@ the palette exception in [the drag convention](drag-and-reorder.md).
 A tap still selects a color. Gaps, the scrollbar, wheel and trackpad scroll long
 palettes; the tile body owns reordering. A stationary touch/pen hold opens a menu,
 and the same contact can drag out of it; release without dragging keeps the menu.
-GTK groups the tile's native hold and drag gestures and excludes unrelated
-pointer-device events while a contact is active. This prevents synthetic mouse
-hover events from cancelling a pen gesture when its menu appears.
+The ctk gesture claims keep a held pen contact with the tile, so hover events
+cannot cancel the gesture when its menu appears.
 The lifted swatch follows the original grab point over the whole workspace.
 Neighbors slide for 140 ms into the shared core's proposed order, leaving a gap
 at the destination. Native grid cells stay fixed for hit testing, so animated
@@ -79,8 +76,8 @@ removing swatches clears that palette’s reorder undo/redo; renaming does not.
 
 The footer name and selector use the tool panels’ compact 26-pixel controls.
 Search and inline editing share their input background and padding; the + menu
-button is a 26-pixel square. Palette rows, color tiles and the + menu use native
-GTK menu rows, separators and disabled states, with the same arrow-free
+button is a 26-pixel square. Palette rows, color tiles and the + menu use the
+shared menu rows, separators and disabled states, with the same arrow-free
 presentation as Layers. Swatches grow from 34 to 40 pixels, with gaps of 4. Radius, text, and
 selection colors use existing panel theme values in both dock and drawer views.
 
@@ -148,10 +145,9 @@ preview, cancellation, erasing, selection-mask painting, smudging, and liquify
 are not color-use events. Successful fills, figures, and gradients record the
 source definitions they use. Undo does not remove usage history.
 
-Saved colors and history retain tagged RGB space, alpha, and HDR values. GTK
-renders managed previews through the existing ColorPatch path; Web, Android and
-Windows paint the shared view's swatch preview, tone-mapped for HDR documents exactly
-as their Color panel swatches are. Hex is an sRGB
+Saved colors and history retain tagged RGB space, alpha, and HDR values. The ctk
+app paints the shared view's swatch preview, tone-mapped for HDR documents exactly
+as its Color panel swatches are. Hex is an sRGB
 preview, not the storage format; HDR uses the picker’s base color and EV readout.
 The full color name and space remain available in tooltips/accessibility text.
 
@@ -192,10 +188,8 @@ names are clipped to 64 characters, control characters are removed, and GIMP's
 Files are limited to 1 MB. ZIP-based formats read only their palette member,
 with expansion bounded to 8 MB and CRC-checked; ZIP64 size records from macOS
 are accepted. Libraries retain the limits of 64 palettes and 4096 total swatches.
-Hosts read and parse files off their UI thread (Web in its worker, Android on
-an I/O dispatcher, GTK through GIO's blocking pool, macOS and iPadOS on the
-project I/O queue through `capy_palette_file`, Windows on a palette file thread
-that writes exports through a replaced partial file), and failed imports leave
+Clients read and parse files off their UI thread (macOS and iPadOS on the
+project I/O queue through `capy_palette_file`), and failed imports leave
 the library unchanged. Library mutations retain existing tile widgets; brush frames
 do not rebuild the palette chooser.
 
@@ -207,7 +201,7 @@ checked in those applications.
 Palette files are read and encoded off the UI thread. Automatic tab names are
 measured at the current font and call the shared `TabStyle::automatic_names`. A
 touch or pen opener focuses the active chooser row, so the soft keyboard stays
-closed until search is tapped; a keyboard opener focuses search as GTK does.
+closed until search is tapped; a keyboard opener focuses search.
 Chooser buttons keep search focused during a mouse press: hiding the soft
 keyboard would move the visual viewport between press and release.
 

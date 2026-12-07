@@ -44,8 +44,7 @@ is drawn above the first group; separators only appear between groups within
 a member. The first tile starts at the member's top edge. Dropping a panel or
 group in the workspace gap immediately above it prepends a group within that
 member while its first group remains unscrolled. Whole-column drags retain the
-gap's stack insertion target. All five clients present this placement and
-consume shared bridge geometry through their native rendering adapters.
+gap's stack insertion target. Every client presents this placement from shared bridge geometry.
 
 An open member uses the full available workspace height, aligned with the
 stack’s top and bottom. It keeps the normal outer workspace inset, without
@@ -55,37 +54,32 @@ Its normal tab groups and split dividers are rendered by the ordinary dock views
 tab group in the open column. Drawer-style connectors join those active tiles
 to the expanded column.
 
-GTK resolves selected tiles against allocated receiving panels through
-`ResolvedLayout::panel_bridges`. It sends sidebar, panel, tab and tile bounds to
-the existing GPU background renderer. The sidebar, receiving backgrounds and
-bridges share one coverage calculation and one shadow. GTK retains the controls,
-input targets, hover feedback and tab-bar content clip. The tab bar keeps its
-own rounded upper outline. Corner backing belongs to an actual GPU attachment;
-an unconnected native tab bar only clips its content and adds no corner filler.
+`ResolvedLayout::panel_bridges` resolves selected tiles against the receiving
+panels the layout allocates, and `ResolvedLayout::vector_surfaces` carries their
+contour paths and backdrop triangles. `PanelBridgeLayout::resolve`, in
+`layer-ui-kit`, turns each into one glass path per receiving group, which the
+ctk renderer fills with the sidebar's tint and one shadow, cut only beside the
+attached tiles. The tab bar keeps its own rounded upper outline; corner backing
+belongs to an actual attachment, so an unconnected tab bar only clips its content.
 
-Collapsed columns keep GPU tint with or without bridges. New receiver controls remain
-hidden until their GPU surface is acknowledged, and retiring elements wait for an acknowledged
-exclusion. 
 Retired allocation IDs are ignored; duplicate, nonfinite or negative measurements
 are rejected. Missing current allocations clear the join. Ordinary individual
 panel drawers retain their shared drawer connection.
 
-Apple uses the same allocation and presentation contract. Swift reports the
+Apple's SwiftUI app uses the same allocation and presentation contract. Swift reports the
 retained group, collapsed-column, content and icon frames in workspace points;
 the shared projection supplies receiver and column radii to Metal. Native panel
 and column controls keep their clips and input, and retire their inferred backing,
 shadow and connector only after the matching Metal panel revision is presented.
 
-GTK rounds absolute layout edges once to integer logical pixels, then derives
-native sizes from those edges. A divider step grows one neighboring panel by
-the same amount it shrinks the other, preserving the workspace gap and outer
-edges at every display scale. GPU bridge geometry uses the allocated bounds.
+A divider step grows one neighboring panel by the same amount it shrinks the
+other, preserving the workspace gap and outer edges at every display scale.
+Bridge geometry uses the allocated bounds.
 
-Bridge receivers carry stable group IDs and all four corner radii. GTK derives
-native-background suppression and GPU emission from those same facing receivers;
-other groups keep their native backgrounds. Rebuilding panel groups or collapsed
+Bridge receivers carry stable group IDs and all four corner radii; groups no
+facing receiver names keep their ordinary backgrounds. Rebuilding panel groups or collapsed
 strips clears their connection frame before the next allocation publishes one.
-Missing native bounds never fall back to a different group's position.
+Missing bounds never fall back to a different group's position.
 Each tile contributes a bridge only to vertically adjacent receivers, using
 each receiver's own upper and lower corner profiles. A distant tile cannot fill
 an intervening group's rounded corner through a column-wide bridge envelope.
@@ -111,9 +105,8 @@ tile has these attachment keyframes:
 A gap just below the tile bottom cannot fade the upper panel's existing bridge.
 Aligned panel/tile tops and aligned bottoms retain their flat outer boundaries.
 
-Shared Rust generates the normalized outer-curve profiles at build time. GTK
-uploads those bytes with its panel resources; native vector projection reads
-the same table. A positive symmetric
+Shared Rust generates the normalized outer-curve profiles at build time; the GPU
+and vector projections read the same table. A positive symmetric
 smoothing kernel preserves an exactly straight boundary when the panel and tile
 tops align; bottom alignment is its vertical reflection. Offset boundaries join
 with continuous curvature. The panel and sidebar keep their separate corner
@@ -128,57 +121,7 @@ of connected bridge. The cap never widens the gap and meets its flat edges with
 zero curvature. Facing background corners fill as their attachments form; the
 tab bar's own rounding is independent of that backing.
 
-GTK dragging updates compact GPU parameters. It does not sample a CPU shape field,
-trace contours, rasterize bridge masks or generate glass bands. Tint, glass and
-shadow use the same GPU shape, and unchanged artwork retains the existing blur
-cache. Unchanged scenes retain their packed geometry; viewport and cached-blur
-reprojection update only their sampling parameters. Changed native chrome and
-its matching GPU background commit together;
-the input thread never waits for GPU completion. The worker retains the matching
-published buffer until GTK releases its revision, with the existing 100 ms
-recovery limit.
-
-GTK's common presenter factory schedules bridge and glass pipelines
-on the background shader compiler at startup and for HDR/color replacements.
-The profile table is uploaded before chrome becomes ready. Presentation waits
-for that readiness without compiling pipelines or waiting for GPU completion in
-the drag path; color candidates prepare before adoption.
-
-Android projects the same field into cubic paths on its render worker. The
-projection splits disconnected components and fits their boundaries to 0.025
-logical pixels, with coordinates stored at 1/1024 pixel precision. Its bounded
-cache retains at most 512 previous projections within 4 MiB. Only the current
-receivers are published. Bulk JNI arrays carry the prepared geometry; unchanged
-geometry retains its identity across publications.
-
-Android fills each connected sidebar and its receiving panels as one native
-path with one shadow. Separately antialiased pieces would
-leave a faint line where they meet inside a gap. Native controls retain their
-own panel clips, tab-bar rounding and input targets. The worker prepares
-immutable paths before publishing matching layout and geometry together. Shared
-corner arrays name physical sides; Android retains those sides under RTL layouts.
-The merged path uses the authored source/receiver allocation as its origin;
-cubic control-point bounds can extend slightly beyond the visible contour.
-On Android 12 and later, a quarter-size native GPU blur mask supplies the shadow,
-while the fill and control clips keep their original resolution. Earlier Android
-versions use the existing native shadow renderer.
-Only panel dimensions invalidate control measurement; unchanged content and
-stationary columns retain their models.
-
-Every facing panel remains in its column's native surface while the column is
-open. A panel without an eligible anchor contributes only its original outline.
-Corner entry and exit therefore change the fill without replacing the panel's
-native parent or remembered controls.
-
-Web uses the same projection on a dedicated, prewarmed Wasm worker. The worker
-formats SVG cubic paths and transfers backdrop triangles. The browser publishes
-panel bounds and the matching paths together, with one combined fill and shadow
-per open column. Original panel outlines clip the native controls; cached native
-tab contours cut selected faces out of the strip fill. A pending projection
-retains only the newest layout, and closing or changing content retires stale
-results. SVG and native controls share the browser's normal painting pipeline.
-
-The existing GPU backdrop renderer consumes the projection's patch triangles.
+The glass backdrop consumes the projection's patch triangles.
 Only exterior edges receive antialiasing; shared edges stay fully covered.
 The normal panel and sidebar masks remain part of that same blur pass.
 
@@ -236,7 +179,7 @@ panel drawers retain their drawer connector. Column grips expose the shared
 stack preferences.
 Every host omits the resize source of a divider that Rust publishes as `fixed`.
 
-On GTK, Web and Android, dropping a panel, toolbar, tab group or column in the menu/title bar
+In the ctk app, dropping a panel, toolbar, tab group or column in the menu/title bar
 prepends it to the side column directly below the pointer, except in the
 first-group prepend strip described above. An expanded column
 receives new groups; a collapsed stack receives a new first member. A column
@@ -246,7 +189,7 @@ the upper 20% of each group's body extends its tab-strip target: the horizontal
 pointer position chooses a tab insertion slot, with the preview line in the
 tab strip. This applies to first and lower groups, floating groups and drawers.
 
-Dropping into a GTK, Web or Android panel group's body prepends the incoming tabs and selects
+Dropping into a panel group's body prepends the incoming tabs and selects
 the incoming content. A translucent filled rectangle with an outline covers
 the target's content area. Existing tabs stay in the group. Tab strips continue
 to offer precise insertion positions with a line preview.
@@ -255,16 +198,15 @@ The history comparison includes collapsed member boundaries. Moving the last
 member into the preceding column can preserve the panel order while changing
 the grouping; that remains a real move with one undo step.
 
-## Native bridge integration
+## Bridge adapters
 
-Apple and Windows already have GPU bridge adapters. Audit their native allocation,
-transport and presentation against the current shared contracts. Reuse shared
-Rust geometry and GPU coverage through these adapters. Native visual and
-performance parity require the checks below.
+Apple's SwiftUI app reaches the shared bridge geometry through a GPU adapter.
+Audit its native allocation, transport and presentation against the current
+shared contracts, and reuse shared Rust geometry and GPU coverage through it.
 
 | Entry point | Responsibility |
 | --- | --- |
-| [UI bridge projection](../../crates/layer-ui/src/panel_bridges.rs) | `ResolvedLayout::measured_panel_bridges` validates `PanelBridgeMeasure` and resolves native allocations into receiver IDs, radii, anchors and contour paths. Windows publishes its own immutable `LayoutResolveInput` extension. `capy_layout_resolve` caches geometry at the current logical viewport; `capy_panel_bridges` projects native measurements from that cached result. |
+| [UI bridge projection](../../crates/layer-ui/src/panel_bridges.rs) | `ResolvedLayout::measured_panel_bridges` validates `PanelBridgeMeasure` and resolves native allocations into receiver IDs, radii, anchors and contour paths; `NativeHost` serves it to the SwiftUI app as `Query::PanelBridges`. The ctk app reads `ResolvedLayout::panel_bridges` and `vector_surfaces` directly through `PanelBridgeLayout::resolve` in [`layer-ui-kit`](../../crates/layer-ui-kit/src/components/surface.rs). |
 | [Outer profiles](../../crates/layer-render/src/panel_profile.rs) and [panel geometry](../../crates/layer-render/src/panel_geometry.rs) | Shared profile generation, attachment fields and vector projection. GPU and vector rendering use the same build-time profile table. |
 | [GPU surfaces](../../crates/layer-render-wgpu/src/panel_surface.rs) and [shader](../../crates/layer-render-wgpu/src/panel_surface.wgsl) | Shared fill, coverage and shadow preparation. Preserve background pipeline preparation and matching geometry revisions; dragging must not compile shaders or wait for GPU completion on the UI or input thread. |
 | [Apple registry](../../apps/layer-apple/Shared/Editor/GlassSurface.swift) and [Metal presenter](../../apps/layer-apple/native/src/metal.rs) | Native measurements, stale-result rejection and presented-revision acknowledgement for macOS and iPadOS. |
@@ -274,7 +216,7 @@ and [GPU surface tests](../../crates/layer-render-wgpu/src/panel_surface_tests.r
 
 ## Checks
 
-Native acceptance covers both sides and themes through every attachment keyframe
+Acceptance covers both sides and themes through every attachment keyframe
 above, including a gap just below the tile bottom. Aligned top and bottom edges
 stay flat; partial corner overlaps and gaps retain smooth curves without seams,
 flashes or changes to the tab bar's own rounded outline. Verify the first tile
@@ -283,46 +225,19 @@ has no top padding and its prepend target lives in the gap above it.
 Move panels into and out of tab groups, switch open members, scroll, close and
 reopen, and enter and leave panel configuration. Missing or retired allocations
 must clear their joins, unrelated corners must keep their original shape, and
-every remaining divider must stay draggable. Repeat after GPU recovery; native
-backing visibility must follow the matching presented revision.
+every remaining divider must stay draggable. Repeat after GPU recovery.
 
-Compare each host with its own optimized pre-port baseline on the same device
-and workload. The port must not regress that baseline; an existing frame-rate
-miss does not require a new optimization project. Report fresh native geometry
-updates/s beside actual presented fps, including cold first contact separately
-from warmed contacts. Keep pre-existing gaps explicit in the
-[tier tables](../PERFORMANCE_TARGETS.md); a no-regression comparison does not
-qualify a target. The low-tier results record the
-[Android](../performance/low-tier.md#native-column-bridges) and
-[Web](../performance/low-tier.md#web-svg-column-bridges) measurements and deferred
-investigations.
+Compare a change with the `origin/main` merge-base on the same device and
+workload; it must not regress that baseline. Report geometry updates per second
+beside actual presented fps, including cold first contact separately from warmed
+contacts. Keep pre-existing gaps explicit in the
+[tier tables](../PERFORMANCE_TARGETS.md).
+
+Apple runs `testColumnStacks` and `testColumnStacksDark`:
 
 ```sh
 bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stacks.swift
 bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stack-persistence.swift
 ```
 
-The panel-bridge journey checks GPU background pixels, partial curves, gap caps,
-first/last physical tile rows, selected-tile seam pixels, tab-bar corner colors
-and Undo/Redo with mouse, touch and the tablet proxy in both themes on both sides. Its divider starts on a half-pixel coordinate to exercise alignment.
-The configuration journey checks that opening all controls expands the column,
-retires its GPU connection and restores the ordinary native configuration
-background, with clear space above it.
-Set `CAPY_BRIDGE_CAPTURE_DIR` to an owned SSD scratch directory for the transition
-journey. It records the actual compositor while switching tiles through eight
-panel-height fixtures in both themes on both sides, without synchronous pixel
-readback during recording. It requires upper-only and lower-only gap overlaps
-in each theme/side pair, verifies exact native tile/bridge extents, and saves
-the geometry beside its final screenshots; review the recorded frames for flashes.
-The separate motion journey runs without the tablet proxy and records a priming
-resize and three six-second mouse resize traces in each theme on each side,
-using completed presentation timings only while geometry changes. Its custom
-toolbars and default drawing provide a workstation diagnostic, not reference-tier
-qualification. The path uses the allocated minimum panel height so that its
-entire measured contact changes geometry; see the
-[GTK diagnostic](../performance/top-tier.md#gtk-column-bridge-diagnostic).
-The focused timing diagnostic runs the light-theme left column and exports
-existing owner, worker, GPU and presentation counters after each contact.
-
-Apple runs `testColumnStacks` and `testColumnStacksDark`. Injected pen and touch do not establish physical-device
-acceptance.
+Injected pen and touch do not establish physical-device acceptance.

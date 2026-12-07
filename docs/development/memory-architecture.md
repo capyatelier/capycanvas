@@ -59,7 +59,7 @@ These rules define the end state:
 | Complete hierarchy | An optional full-document RGBA32F pyramid including level 0, kept even when image objects make it unusable. | A blank 61 MP document holds 1.22 GB of GPU memory on an RTX PRO 6000 (Linux, 2026-10-31). |
 | Scheduling | One first-in, first-out decode pool (up to three workers, eighteen jobs) for every window; no viewport priority, no motion prediction, partial cancellation. | Work for views the painter left competes with the current one. |
 | Parked tabs | Inactive documents spill to disk once together they pass a fixed 64 MiB, whatever RAM is free. | Switching back to a tab reads from disk even on a machine with RAM to spare. |
-| Tab switches | Every host drops the outgoing renderer and builds a fresh one for the incoming drawing; GTK also creates a new GPU device. Hosts wait for captures, recovery writes or spills first (see [Tab switches](#tab-switches)). | Each switch recompiles or re-prepares and recomposes the incoming drawing. |
+| Tab switches | Every host drops the outgoing renderer and builds a fresh one for the incoming drawing. Hosts wait for captures, recovery writes or spills first (see [Tab switches](#tab-switches)). | Each switch recompiles or re-prepares and recomposes the incoming drawing. |
 | Windows | wgpu's D3D12 backend creates a 64 KiB sampler-index buffer for every bind group with samplers (`vendor/wgpu-hal/src/dx12/device.rs`). | Adds about 6 % to every scratch page and counts as committed RAM. |
 
 What we keep: immutable, content-identified tiles shared by history, captures
@@ -141,7 +141,7 @@ layer change and a lazy open.
 | Host | Budget queries | Pressure signals | Hard limit |
 | --- | --- | --- | --- |
 | Windows | `GlobalMemoryStatusEx` available physical memory and commit; DXGI `QueryVideoMemoryInfo` local and non-local budgets | `CreateMemoryResourceNotification` (low memory); `RegisterVideoMemoryBudgetChangeNotificationEvent` | Commit limit; job objects |
-| Linux (GTK) | `MemAvailable`; the process's cgroup v2 `memory.max`, `memory.high`, `memory.current`; `VK_EXT_memory_budget` | `GMemoryMonitor` low-memory warnings; PSI triggers on the cgroup's `memory.pressure` | cgroup limit; OOM killer |
+| Linux | `MemAvailable`; the process's cgroup v2 `memory.max`, `memory.high`, `memory.current`; `VK_EXT_memory_budget` | PSI triggers on the cgroup's `memory.pressure` | cgroup limit; OOM killer |
 | Android | `ActivityManager.MemoryInfo` (`availMem`, `threshold`); Vulkan budget where present | `onTrimMemory`, which since API 34 reports only `UI_HIDDEN` and background levels | Low-memory killer |
 | iPadOS | `os_proc_available_memory`; Metal `recommendedMaxWorkingSetSize`, `currentAllocatedSize` | `UIApplication` memory warnings; dispatch memory-pressure source | Jetsam limit |
 | macOS | `host_statistics64`; Metal working set | Dispatch memory-pressure source | Swap and compressor |
@@ -331,7 +331,7 @@ everything else; parked tabs follow.
 
 | Host | Windows today | Change |
 | --- | --- | --- |
-| Linux | One `GtkApplication`; a second launch hands its files to the running instance | None |
+| Linux | One `org.freedesktop.Application` owner (`single_instance.rs` in `ctk-wayland`); a second launch hands its files to the running instance | None |
 | Windows | New Window opens in the same process; a second launch hands its files to the running instance (`claim_or_forward` in `apps/layer-windows-gpu/src/lib.rs`) | None |
 | Android, iPadOS, macOS | One process for all windows and scenes | None |
 | Web | Each tab is its own page, wasm instance and GPU device | None: each tab keeps its own budget, and the browser manages memory across tabs |
@@ -347,8 +347,8 @@ everything else; parked tabs follow.
 
 ### Hidden windows give memory back
 
-When a window is minimized or hidden, or the app goes to the background (GTK
-unmapping, Windows minimizing, Android `onStop`, iPadOS backgrounding, the web's
+When a window is minimized or hidden, or the app goes to the background (Linux
+suspension, Windows minimizing, Android `onStop`, iPadOS backgrounding, the web's
 `visibilitychange`), its Warm data drops to the bottom of the eviction order and
 its pending write-behind continues within its usual bounds; on Android and
 iPadOS, where a backgrounded app is killed first, its Warm data and parked scenes
@@ -987,7 +987,7 @@ control on the tier devices.
       completes, unstarted work runs nearest the view first, and a result
       larger than the object-result allowance is produced in bounded regions.
       Tests: 28 distinct 4216 × 3016 photos at 100 % reach exact pixels in the
-      normal suite and on GTK; the blurred-object result-capacity case
+      normal suite and on Linux; the blurred-object result-capacity case
       completes; a
       drawing larger than the RAM budget opens, pans, paints, undoes, switches
       tabs and saves identically to an in-memory run; resident bytes for 1, 28

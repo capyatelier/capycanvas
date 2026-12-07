@@ -18,8 +18,8 @@ bubbles push each other, and `session_bubbles.rs` holds taps, choices, beads,
 strokes, menus, history and UI text. The workspace keeps each bubble's place and
 options and each brush's ring settings (`BubbleLayout`). Hosts draw the parts
 at the offsets in `BubbleView`, run the frame clock and forward contacts
-relative to the bubble center. GTK is the reference presenter; Web, Android, Apple and Windows
-use the same views, hit testing and actions.
+relative to the bubble center. The ctk app is the reference presenter; Apple's SwiftUI app
+uses the same views, hit testing and actions.
 
 ## What becomes a bubble
 
@@ -235,7 +235,7 @@ A new ring is the Medium circle alone. The hold menu turns **Recent colors**,
 Medium (216 px) or Large (344 px). Putting the ring back remembers its options
 and size for the next time it is taken.
 
-In HDR drawings, GTK, Web, Android, Apple and Windows keep the wheel's size and add the Color
+In HDR drawings, every client keeps the wheel's size and add the Color
 panel's intensity arc below it. Every point on the plate's outer edge is the
 same distance from the nearest hue-ring or intensity-track edge, including
 around the arc's caps.
@@ -261,7 +261,7 @@ while the card is open.
 The card shares the Layers drawer's code and styles: it hosts the drawer's
 `LayerInspector` (layer list, rows and properties page) in the drawer's
 `dock-panel content-drawer` container, at the drawer's width and height
-(`LayerDrawerSizing`, from the heights GTK measures and reports with
+(`LayerDrawerSizing`, from the heights the presenter measures and reports with
 `BubbleAction::MeasureCard`), with the toolbars' shadow like the drawers. **Full** is the drawer
 exactly: blend, opacity and lock header, full rows, layer actions and the Layer
 properties footer. **Simple** keeps the approved design with the same widgets:
@@ -375,8 +375,8 @@ a host only presents it and captures native input.
 
 ### Input
 
-GTK forwards wheel contacts through `BubbleAction::Wheel` from the bubble’s
-native drag gesture and HDR contacts through `BubbleAction::Intensity`.
+The ctk app forwards wheel contacts through `BubbleAction::Wheel` from the bubble’s
+drag gesture and HDR contacts through `BubbleAction::Intensity`.
 Double-clicking or double-tapping the intensity arc resets it to zero EV;
 keyboard edits use `SetIntensity`. An intensity gesture keeps its starting range
 until release, so repeated input at one point cannot change the selected value.

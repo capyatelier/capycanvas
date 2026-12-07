@@ -290,7 +290,7 @@ candidate without installing its pipelines/state.
 ### Ownership across frames and workers
 
 [`FramePacket`](../../crates/layer-render/src/lib.rs) borrows a typed `SceneView`,
-explicit source targets, batches and dabs. The GTK
+explicit source targets, batches and dabs. The canvas render thread's
 `Frame` retains an
 `Arc<SceneSnapshot>`, shared working visibility overrides and bounded transient
 records in its mailbox. Queries retain immutable scene snapshots and explicit
@@ -503,8 +503,7 @@ a preserved/recovered/failure package outcome; `PackageView` never adopts previe
 pixels as an editable document. Cancellation and stale preparation do not publish
 a package view or replace the incumbent editor.
 
-GTK and Apple file workers call the shared reader/writer through
-`files.rs` and
+The ctk app's file workers and Apple's call the shared reader/writer; Apple's is
 [`project.rs`](../../apps/layer-apple/native/src/project.rs). Keep snapshots,
 source capture, cancellation, recovery and durable-save acknowledgement in shared
 policy. Host publication guarantees still differ. ZIP local headers contain known
@@ -629,7 +628,7 @@ Integrate the authored model, shared edits/history and working state, frame/quer
 contracts, source targets, all renderer consumers, new codec and host transports
 as one coherent cutover. Wire import sniffing, editable/preserved opening,
 source-only save, optional exact-snapshot preview, Save As, recovery checkpoints,
-tab parking and export on GTK, Web, Android, Apple and Windows. Reuse shared
+tab parking and export on every client. Reuse shared
 publication policy and native services. The replacement requirements below are
 part of completion, not a later cleanup task.
 
@@ -721,8 +720,7 @@ and corrupt blocks discovered after adoption, eviction/reload and demand through
 each input. Later optimization is not a reason to postpone baseline correctness.
 
 Walk save/open/save-as, recovery, export, continued painting during save,
-preview-only opening, tab parking and renderer recreation on GTK, Web, Android,
-Apple and Windows; UI journeys need both themes. Include actual pipe/provider
+preview-only opening, tab parking and renderer recreation on every client; UI journeys need both themes. Include actual pipe/provider
 and browser large-resource paths, not only seekable desktop files. A missing host
 implementation remains an explicit incomplete milestone.
 

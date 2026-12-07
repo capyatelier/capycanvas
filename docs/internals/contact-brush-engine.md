@@ -4,7 +4,7 @@
 
 The shared CPU engine resolves ordered input into swept contacts. The GPU evaluates
 those contacts against stationary paper and deposits pigment into sparse pages.
-GTK, Web, Android, Apple and Windows use the same definitions and evaluator.
+Every client uses the same definitions and evaluator.
 Brush definitions are in [contact_presets.rs](../../crates/layer-core/src/contact_presets.rs).
 
 ## Dry media
@@ -389,7 +389,7 @@ empty contacts, paper stationarity, tilt continuity, segmentation, prediction an
 zoom. Contact preview fixtures compare live and committed color and coverage.
 `dry_press_then_draw_preserves_the_raised_start_imprint` checks alpha through unfreeze.
 The `project` suite checks every contact preset through save/reopen and exact
-Undo/Redo. GTK and Web journeys exercise catalog selection, sensor input and
+Undo/Redo. Headless ctk journeys exercise catalog selection, sensor input and
 history in both themes. Native sensor fixtures do not establish physical pen-driver
 behavior.
 

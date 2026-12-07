@@ -9,7 +9,7 @@ identify the broader M7/M8 backlog. They do not require separate builds or commi
 
 ## Delivered foundation
 
-GTK, Web and Android have the P01–P30 geometry and color implementation:
+The ctk clients have the P01–P30 geometry and color implementation:
 pixel-tight bounds, retained perspective/Warp, explicit transform baking,
 group transforms, precise Properties controls, sampled White Balance and
 Levels/Curves, Histogram and RGB Waveform, pointwise and local adjustments,
@@ -33,7 +33,7 @@ Current behavior belongs in [image commands](../ui/image-commands.md),
 | P35–P37 | Cross-document copy/paste of one effect's settings and a local saved-preset library. |
 | P38–P39 | Authoritative shared export recipe controls; Long Edge, Short Edge, Percent and Megapixels size modes. |
 | P40 | Bounded output sharpening after resizing. |
-| P41–P43 | One frozen source per export dialog, actual encoded file-size calculation and artifact reuse on GTK/Web/Android. |
+| P41–P43 | One frozen source per export dialog, actual encoded file-size calculation and artifact reuse on the ctk clients. |
 | P46 | Combined workflows, resource lifetime, current hardware qualification and retirement of superseded paths. |
 
 **Info and samplers.** Reuse the bounded GPU artwork-query path. Store up to ten
@@ -97,8 +97,8 @@ one immutable artwork revision/time per dialog. Calculate File Size performs an
 actual metadata-complete encode on demand; Export reuses the result only while
 owner and complete recipe match. Recipe changes invalidate prepared output;
 slider motion does not trigger full encoding. One running preparation and one
-replaceable pending recipe bound the work. Reuse GTK/Android temporary files
-and Web worker OPFS, existing memory admission, cancellation and stale-job
+replaceable pending recipe bound the work. Reuse the shells' temporary files
+and the web worker's OPFS, existing memory admission, cancellation and stale-job
 cleanup. Never open or truncate the destination during preparation. Existing
 Export Again continues to capture fresh artwork for each invocation.
 
@@ -178,8 +178,6 @@ hidden-pixel writes; crop-mask trimming; image-command recentering; isolated
 group adjustment handling; Eyedropper tool switching; Leave Copy persistence;
 disabled-action feedback; contact-brush release taper; IPTC/large XMP writing;
 perceptual export-matte/resize and brush-preview consistency; grouped blend
-choices; GTK Document Properties/Tool Options; tablet Clone bar positioning;
-Android caption clipping, numeric focus and duplicated Crop choice; accessible
-labels; Web tablet tile artifacts; and private GTK/Web test-runner limitations.
+choices; tablet Clone bar positioning; and accessible labels.
 The [M2–M4 record](../history/photo-editing-m2-m4.md) preserves their original
 context. Unrelated baseline failures remain in the [testing guide](testing.md).

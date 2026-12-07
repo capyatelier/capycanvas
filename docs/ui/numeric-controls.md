@@ -10,16 +10,14 @@ the shared property gesture protocol. Contacts match both the occurrence and
 action kind: cancellation restores the occurrence, and release adds one history
 entry without changing the effect application.
 
-- Small-range integers: label left, a conventional spin control right. GTK
-  uses `GtkSpinButton` in panels and `AdwSpinRow` in Preferences.
+- Small-range integers: label left, a conventional spin control right.
   Compact workspace spin controls have a 26-unit base height, with compact step buttons
   and a value field sized from the shared formatted range and units.
-  Web and Apple measure that range's shaped text with tabular digits; browser
-  input character counts must not choose compact field widths.
+  The shaped text of that range, with tabular digits, sets the field width, not a
+  character count.
 - Wider integers and continuous values: label left and a plain, tappable value
   right; a native slider underneath. Tapping the value enters text editing.
-  Pressing a slider moves it to the pointer at once. On Android, iPadOS and
-  Web, a touch or pen swipe that turns vertical before it moves sideways
+  Pressing a slider moves it to the pointer at once. On touch devices, a touch or pen swipe that turns vertical before it moves sideways
   scrolls the panel instead and restores the value from before the press.
   Panel values also accept vertical mouse, touch and pen drags: up increases,
   down decreases, four logical pixels equal one field step, and the value snaps
@@ -43,8 +41,8 @@ entry without changing the effect application.
 - In Preferences the complete name/description/value header is above the
   slider. Rows expand for descriptions; the numeric content is capped at
   600 logical pixels. Surrounding groups share the same width so labels align.
-  Android uses 48 dp settings targets; GTK and web use 32-pixel settings tracks.
-- Titles stay on one line with ellipsis (desktop/web hover shows the full name).
+  Settings tracks are 32 pixels high.
+- Titles stay on one line with ellipsis (desktop hover shows the full name).
   Values align right. Settings values center against the full title/description block.
   Stacked panel sliders sit just below the text, within a control with a 36-unit base height.
   Panel captions align with the top of that row, above the slider hit area.
@@ -52,10 +50,8 @@ entry without changing the effect application.
   visible bottom of the label. Its left inset is 36 pixels; its fixed right
   inset reserves room for ordinary values and units: 76 pixels. Panels have no
   step buttons. Panel values and text editors align with the bottom of the
-  slider hit area. Windows grows the caption and row for system text scaling,
-  preserving the 16-unit track allocation and bottom-aligned editor.
-  GTK panel readouts align shaped text within their allocated line width so
-  units stay anchored when the digit count changes.
+  slider hit area. Panel readouts align shaped text within their allocated line
+  width so units stay anchored when the digit count changes.
   The panel editor is 68 pixels wide with a 26-unit base height, keeping an 8-pixel gap
   from the slider hit area. Readouts use their text's natural width and retain
   the same right inset. Long expressions scroll within the field.
@@ -68,14 +64,12 @@ entry without changing the effect application.
   preview dialogs may retain their larger platform fields within the slider layout.
   Layers opacity, toolbar tiles, view readouts, Curves point
   coordinates, tonal ranges and color controls keep their specialized layouts.
-  GTK, Web, Android, Windows, macOS and iPadOS share this panel geometry
-  (logical pixels, dp on Android). Preferences retain step buttons and larger
+  Every client shares this panel geometry (logical pixels, dp on Android). Preferences retain step buttons and larger
   targets.
   Panel fill is a theme-aware grey halfway between
   panel background and text. Settings keep larger targets, accent fill and a
   visible thumb. Their values/editors use standard Adwaita input sizing (34px
-  high, 9px horizontal padding) on GTK/web; Android keeps 48dp targets with 12dp
-  inset. Text editing uses a rounded field; panel editors reserve their full
+  high, 9px horizontal padding). Text editing uses a rounded field; panel editors reserve their full
   width while editing, and other fields size to the value. Descriptions remain
   wrapped and can increase row height.
   Workspace labels align with the panel's 8-unit content inset, without another
@@ -178,9 +172,8 @@ catalog references. The shared UI formats the whole refusal with its active
 messages. Workspace admission uses the same validation without a language
 context. Storage preserves typed numeric detail until the shared UI presents it.
 
-GTK calls the policy directly; web uses `WebApp.number_input`; Android uses
-the stateless `Native.number` JNI call, Apple uses `capy_apple_numeric`, and Windows
-uses `capy_number`. Unchanged slider positions preserve fine text/scrub values
+The ctk app calls the policy directly; Apple's SwiftUI app uses
+`capy_apple_numeric`. Unchanged slider positions preserve fine text/scrub values
 and authored values beyond the soft range in Rust, including f32 model echoes.
 Native numeric callers retain the prepared launch language
 context; they do not select a language for each request. No GPU handle/lock or UI-state snapshot
@@ -245,7 +238,7 @@ Channel Mixer's Monochrome switch changes between the stored RGB output rows and
 the Gray row. Switching pages or modes preserves hidden values and the common
 control's keyboard focus. Each scrub remains one undo step.
 
-GTK, Web, Android and Windows Levels have RGB, Red, Green and Blue pages. Channel stages run before RGB;
+Levels have RGB, Red, Green and Blue pages. Channel stages run before RGB;
 the two clipping controls apply to every stage. Floating documents allow input
 and output anchors from −65504 to 65504, with the slider concentrated on 0–1.
 Input white must exceed black by at least .001, including after Float32 rounding.
@@ -261,7 +254,7 @@ other pages. Empty, constant or unrepresentable results leave the layer unchange
 The button becomes Cancel while analysis is pending. Switching pages, hiding
 Properties or changing the source retires that result.
 
-Levels and Curves show live input statistics in GTK, Web, Android and Windows Properties. RGB displays
+Levels and Curves show live input statistics in Properties. RGB displays
 the channel-corrected input before master; individual pages display their input
 before correction. Curves uses its selected Encoded RGB or Log HDR domain.
 Statistics updates retain numerical drafts and focus. The same
@@ -281,15 +274,10 @@ Shared numeric tests cover the 32 px transition, five-point percentage edges,
 degree scaling, fine edits and readout formatting. Selection tests also apply
 resolved slider, scrub and expression values to whole-pixel region/refinement
 controls, preserving their integer admission rules.
-Android instrumented tests cover
-native editing, expression evaluation, slider geometry and settings input
-isolation. `panelValuesScrubFineAndCancelAcrossContacts` and
-`propertyValueScrubsHaveOneUndoAcrossContacts` cover mouse, touch and pen value
-drags in both themes, integer and fractional readouts, native cancellation and property history.
 On macOS and iPadOS, `EditorLaunchTests/testFilterArtworkAndHistory` covers
 page changes, contacts, point selection, drags and double-click removal with
 history, and the `tests/property-slider-input.swift` fixture removes a selected
 point with the native Delete key.
 
-References: [GTK Scale](https://docs.gtk.org/gtk4/class.Scale.html),
+Design origin: [GTK Scale](https://docs.gtk.org/gtk4/class.Scale.html),
 [Adwaita SpinRow](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.SpinRow.html).

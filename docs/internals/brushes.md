@@ -456,8 +456,8 @@ relaxation, application and native raster validation/conversion. The next batch
 waits for the previous one's completion without blocking the input owner.
 Camera changes postpone batch admission and present the existing composition.
 Tools remain selectable; dependent painting waits in input order, retaining each
-contact's settings and camera. GTK forwards presentation changes independently
-of its artwork mailbox.
+contact's settings and camera. Presentation changes reach the canvas independently
+of the artwork mailbox.
 
 The raster revision stays pending until all batches finish. Capture and the one
 undo step therefore include the healed pixels. Replays use the same kernels and

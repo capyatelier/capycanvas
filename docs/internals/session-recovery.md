@@ -291,7 +291,7 @@ the empty resource and generation directories. A closed drawing keeps only its
 directory, permanent empty lock file and empty terminal marker. These filesystem
 objects accumulate with closed drawings; artwork, history and generation files do
 not. Completed tombstones are skipped without lock claims, rewrites or directory
-synchronization. GTK checks reachability across every window manifest and
+synchronization. The shared store checks reachability across every window manifest and
 fails closed when any manifest is unreadable.
 
 Apple performs this sweep after a committed checkpoint, outside the startup
@@ -375,7 +375,7 @@ back. Storage tests interrupt publication before and after durability boundaries
 kill subprocess writers, corrupt resources and heads, exercise lock contention,
 retain live readers during collection and check bounded generations over repeated
 edits. `session_stores::recovery_tests::starting_three_times_shows_no_repeating_notice`
-starts three times on each kind of damaged recovery record in the GTK and
+starts three times on each kind of damaged recovery record in the flat and
 window-folder layouts and requires every start after the first to be silent. UI tests cover manual-save checkpoints, title state, camera, strict records,
 membership staging/remapping, stale completion and interrupted restore batches.
 

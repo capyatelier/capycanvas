@@ -20,9 +20,9 @@ reset action. Theme colors use the shared
 [palette transformation](theme-colors.md); numeric controls use the same
 [parsing and stepping policy](numeric-controls.md) as tool panels.
 
-In GTK phone pages, Back moves from a shortcut category to its list, then to the
+In phone pages, Back moves from a shortcut category to its list, then to the
 Preferences list, with one Back button at each step.
-GTK dropdown values without icons keep short values whole on one line. Longer
+Dropdown values without icons keep short values whole on one line. Longer
 values can shorten in narrow rows while their title and subtitle wrap.
 Popup options remain left-aligned.
 At narrow widths, shortcut filters reflow and About values wrap within their
@@ -81,13 +81,12 @@ upgrading keeps a painter's earlier marker and outline instead.
 A mouse pointer never disappears: on a mouse, trackpad or screenless pen, None
 shows Sight whenever no outline is visible. A screen pen or finger shows
 nothing in that case. Fingers are screen pointers and mice are not. A pen the
-host reports as screenless is screenless: GTK reads the tablet's native pointer
-property, and Windows reads the native pen device type. Other pens are screen
-pens on phones and tablets. On desktops, macOS and Web pens are screenless,
-because those hosts cannot tell a pen display from a screenless tablet, while
-GTK and Windows keep unconfirmed pens as screen pens. This only changes cursor
+client reports as screenless is screenless; Windows reads the native pen device
+type. Other pens are screen pens on phones and tablets. On desktops, macOS and
+Web pens are screenless, because those clients cannot tell a pen display from a
+screenless tablet, while Linux and Windows keep unconfirmed pens as screen pens. This only changes cursor
 presentation: screenless pens retain pen input behavior.
-The shared Rust cursor model and GPU presenter apply this behavior on every host.
+The shared Rust cursor model and GPU presenter apply this behavior on every client.
 
 **Use Pass Through for new groups**, in the Color page's Layers group, is off by
 default, so empty new groups use Normal. On, new groups use
@@ -98,13 +97,12 @@ need the existing backdrop. The preference affects only groups made afterwards.
 **[Pen pressure](pen-pressure.md)** appears in Input's Pen response group, above
 Stroke prediction. **Adjust…** closes Preferences and opens a floating
 calibration utility so painters can test the curve on the canvas. Apply saves
-the preview; Cancel and Close discard it. GTK places **[Pen tilt](pen-tilt.md)**
-next, with a per-pen response curve and direction correction in the same utility.
+the preview; Cancel and Close discard it. **[Pen tilt](pen-tilt.md)** follows, with a per-pen response curve and direction correction in the same utility.
 
 **One-finger drag**, in the Touch page's Fingers group on touch platforms (all but macOS),
 offers Auto (default), Draw, Move canvas and Off. Auto draws on phones and
 tablets until a pen first draws, then behaves as Off; desktops keep fingers for
-gestures. Move canvas pans with one finger the way the Hand tool does. GTK and
+gestures. Move canvas pans with one finger the way the Hand tool does. Linux and
 Windows are desktops regardless of window size. The One-finger drag tile
 (first in Paint's top bar on every touch platform, or from Add Tools…) and the
 finger icon in the phone layout's Capy menu open the same four choices, then
@@ -244,8 +242,8 @@ deterministic. Import is previewed before anything changes:
 - Unknown action IDs are reported and not applied.
 - Files from a newer format version are refused.
 
-Each host provides the file chooser. GTK uses `GtkFileDialog`, Web uses a
-download link and a file input, Android uses the Storage Access Framework,
+Each shell provides the file chooser. Linux uses the desktop portal's file
+chooser, Web uses a download link and a file input, Android uses the Storage Access Framework,
 Windows uses the common item dialogs, and macOS and iPadOS use the system file exporter and importer
 and read the chosen file on the file queue.
 
@@ -263,14 +261,10 @@ system meaning. The app claims it only while a shortcut or modifier key uses it,
 or while a shortcut is being recorded.
 
 Standard-layout gamepad buttons record and resolve as keys named `gamepad_a`,
-`gamepad_r1` and so on. Web polls the Gamepad API, Android forwards gamepad
-key events, Windows polls `Windows.Gaming.Input` on a worker thread while its
-window is active, and macOS and iPadOS read the GameController framework's
-extended gamepad and send its input to the key editor window. Windows reads the
-analog triggers as `gamepad_l2` and `gamepad_r2` with hysteresis; the system
-keeps the guide button. Gamepad buttons do not repeat natively, so the Web,
-Windows and Apple adapters repeat a held button after 500 ms and then every
-50 ms, and only repeatable bindings act on those repeats.
+`gamepad_r1` and so on. macOS and iPadOS read the GameController framework's
+extended gamepad and send its input to the key editor window. Gamepad buttons do
+not repeat natively, so the Apple adapter repeats a held button after 500 ms and
+then every 50 ms, and only repeatable bindings act on those repeats.
 
 Sticks send their current deflection as `axes` input:
 
@@ -280,11 +274,9 @@ Sticks send their current deflection as `axes` input:
 Rust applies a 0.15 radial dead zone and a squared response, scaled by the
 scroll pan and zoom speeds. It integrates motion on each frame, pauses it while a
 stroke or other canvas contact owns the view, and clears it on blur. A
-disconnect releases held buttons and centers the sticks on Web, Android,
-Windows, macOS and iPadOS; on Windows deactivating the window does the same.
+disconnect releases held buttons and centers the sticks on macOS and iPadOS.
 
-GTK has no gamepad adapter, because GTK itself exposes no gamepad API. A
-Bluetooth device works only when it presents one of these standard input
+A Bluetooth device works only when it presents one of these standard input
 classes. Bluetooth support alone does not make a device compatible.
 
 ## Touch gestures and pen buttons
@@ -343,16 +335,15 @@ sideways jitter but rejecting pinches, circles, incomplete scrubs and extra or
 replaced fingers. It clears once per contact group, restores the starting view
 and keeps the remaining contacts from moving it. Layer locks and Clear Layer's
 other availability rules still apply. Pen input, a picker, an open popup or an
-active canvas edit cancels recognition. GTK, Web, Android, iPadOS and Windows
-forward touchscreen contacts; macOS forwards indirect trackpad contacts to the
+active canvas edit cancels recognition. Every client except macOS
+forwards touchscreen contacts; macOS forwards indirect trackpad contacts to the
 same recognizer while retaining native two-finger navigation.
 
 Side-button presses and releases arrive as `pen_button` input, never as pen
 samples. They use the same hold lifecycle as held keys. A button pressed during
-a stroke changes the tool only after the stroke ends, and blur releases it. GTK
-reports Wayland stylus buttons 2, 3 and 8, and tablet pad buttons as
-`pad_button_N` keys when the compositor leaves them to the app. Android reports
-tablet buttons `KEYCODE_BUTTON_1`–`16` as the same `pad_button_N` keys. Web
+a stroke changes the tool only after the stroke ends, and blur releases it. Linux
+reports Wayland stylus buttons 2, 3 and 8. Android reports
+tablet buttons `KEYCODE_BUTTON_1`–`16` as `pad_button_N` keys. Web
 reports pointer `buttons` bits 2 and 4. Android reports the stylus primary and secondary buttons. macOS reports a
 tablet pen's right and other mouse buttons as the lower and upper buttons, and
 its eraser end. Windows reports the Windows Ink barrel button as the lower

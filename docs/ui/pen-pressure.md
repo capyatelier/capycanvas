@@ -112,8 +112,7 @@ ellipse so pixel snapping does not suppress movement at 120 Hz. The JSON report
 records actual snapped widget positions and uses native presentation timestamps
 inside those observed motion windows. Desktop measurements do not qualify
 the reference-tablet performance targets.
-The current [GTK diagnostic](../performance/top-tier.md#gtk-pen-pressure-utility)
-records the current panel and curve motion measurements.
+Current measurements are in the [tier tables](../PERFORMANCE_TARGETS.md).
 Set `LAYER_NATIVE_CAPTURE_DIR` to capture the default panel and live pen marker
 from the compositor. Keep active-contact captures on this path: the toolkit
 snapshot helper replaces the canvas paintable while taking its screenshot.
