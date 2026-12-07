@@ -337,7 +337,7 @@ impl WorkerWait {
     }
     async fn park(&self, demand: Demand) {
         let deadline_ns = match demand {
-            Demand::Runnable if self.credits.get() > 0 => return self.credits.set(self.credits.get() - 1),
+            Demand::Runnable if self.credits.get() > 1 => return self.credits.set(self.credits.get() - 1),
             Demand::Runnable => ctk_loop::RUN_AGAIN,
             Demand::Due(at) => Some(self.after_ns(at.saturating_duration_since(web_time::Instant::now()))),
             Demand::Blocked(_) | Demand::Idle => None,
@@ -395,26 +395,34 @@ impl PreparationSignal {
         if !self.ready.swap(true,Ordering::AcqRel) { self.waker.wake(); }
     }
 }
-struct CommandInbox { commands: mpsc::Receiver<Command>, preparation: Arc<PreparationSignal>, queued: std::cell::RefCell<VecDeque<Command>> }
+const SERVICE_RESERVE: u32 = 8;
+struct CommandInbox {
+    commands: mpsc::Receiver<Command>,
+    preparation: Arc<PreparationSignal>,
+    queued: std::cell::RefCell<VecDeque<Command>>,
+    passed_over: Cell<u32>,
+}
 impl CommandInbox {
     fn new(commands: mpsc::Receiver<Command>, preparation: Arc<PreparationSignal>) -> Self {
-        Self { commands, preparation, queued: Default::default() }
+        Self { commands, preparation, queued: Default::default(), passed_over: Cell::new(0) }
     }
     fn receive_queued(&self) -> bool {
         let mut queued = self.queued.borrow_mut();
-        loop {
+        while queued.len() < STEP_BUDGET as usize {
             match self.commands.try_recv() {
                 Ok(command) => queued.push_back(command),
                 Err(mpsc::TryRecvError::Empty) => return true,
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             }
         }
+        true
     }
     fn try_recv(&self) -> Result<Command, mpsc::TryRecvError> {
         if self.preparation.ready.swap(false, Ordering::AcqRel) { return Ok(Command::PreparationReady); }
         let connected = self.receive_queued();
         let mut queued = self.queued.borrow_mut();
-        let next = queued.iter().position(|command| !command.is_derived()).unwrap_or(0);
+        let next = if self.passed_over.get() >= SERVICE_RESERVE { 0 } else { queued.iter().position(|command| !command.is_derived()).unwrap_or(0) };
+        self.passed_over.set(if next == 0 { 0 } else { self.passed_over.get() + 1 });
         queued.remove(next).ok_or(if connected { mpsc::TryRecvError::Empty } else { mpsc::TryRecvError::Disconnected })
     }
     fn frame_due(&self) -> bool {
@@ -2473,11 +2481,13 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))]
         let mut fail_next_frame = false;
         let mut demand = Demand::Runnable;
+        let mut command_streak = 0;
         loop {
             wait.park(std::mem::replace(&mut demand, Demand::Runnable)).await;
+            let reserve = command_streak >= SERVICE_RESERVE;
             let preparation_progress = self.renderer.preparation_progress();
             if !matches!(self.chrome.first, FirstChrome::Granted | FirstChrome::Submitted) {
-                for request in chrome_requests.try_iter() {
+                for request in chrome_requests.try_iter().take(STEP_BUDGET as usize) {
                     match request {
                         ChromeUpdate::Current(chrome, after_input) => {
                             if self.chrome.first == FirstChrome::Visible {
@@ -2584,7 +2594,9 @@ impl Worker {
                 let request = context_capture.take().unwrap();
                 request.value.complete(Ok(self.renderer.evaluation_context()));
             }
-            let queued = if context_capture.is_none() && self.initial_completion.is_none() && document_drawn
+            let queued = if reserve {
+                None
+            } else if context_capture.is_none() && self.initial_completion.is_none() && document_drawn
                 && deferred.front().is_some_and(|command| command.ready_after_frames(!pending_frames.is_empty())) {
                 Some(deferred.pop_front().unwrap())
             } else {
@@ -2679,7 +2691,12 @@ impl Worker {
             let ready = !document_drawn
                 && frame_admissible
                 && self.renderer.raster_preparation_ready(preparation_progress);
-            let mut command = match queued.map(PreparationCommand::Command).unwrap_or_else(|| preparation_command(receiver, ready, report)) {
+            let next = match queued {
+                Some(command) => PreparationCommand::Command(command),
+                None if reserve => PreparationCommand::Wait,
+                None => preparation_command(receiver, ready, report),
+            };
+            let mut command = match next {
                 PreparationCommand::Command(command) => command,
                 PreparationCommand::Closed => break,
                 idle => {
@@ -2750,7 +2767,7 @@ impl Worker {
                         else if self.child.watching_display() || self.screen_check.is_some() { Some(now + SCREEN_CHECK_DELAY) }
                         else { None };
                     let facts = WorkerFacts {
-                        work: matches!(idle, PreparationCommand::Ready)
+                        work: reserve || matches!(idle, PreparationCommand::Ready)
                             || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty(),
                         submission: self.renderer.has_pending_submission(),
                         head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
@@ -2761,9 +2778,11 @@ impl Worker {
                         polls: [optional.then_some(quiet), screen],
                     };
                     demand = layer_render_wgpu::classify(&DemandState::worker(now, outlook, facts));
+                    command_streak = 0;
                     continue;
                 }
             };
+            command_streak += 1;
             #[cfg(any(test, feature = "test-support"))]
             if let Command::PendingDependency(reply) = command {
                 let missing = pending_frames.front().is_some_and(|frame|

@@ -195,7 +195,7 @@ fn stepping_body(wait: &WorkerWait, run: impl Future<Output = Result<(), String>
 fn each_demand_class_ends_its_poll_within_the_step_budget_and_only_runnable_work_runs_again_at_once() {
     let soon = web_time::Instant::now() + Duration::from_secs(1);
     for (demand, steps, expected) in [
-        (Demand::Runnable, STEP_BUDGET as usize + 1, Some(ctk_loop::RUN_AGAIN)),
+        (Demand::Runnable, STEP_BUDGET as usize, Some(ctk_loop::RUN_AGAIN)),
         (Demand::Due(soon), 1, None),
         (Demand::Blocked(Input::FrameSlot), 1, Some(None)),
         (Demand::Idle, 1, Some(None)),
@@ -214,6 +214,57 @@ fn each_demand_class_ends_its_poll_within_the_step_budget_and_only_runnable_work
             }
         }
     }
+}
+
+#[test]
+fn a_poll_takes_at_most_its_step_budget_of_commands_however_many_are_queued() {
+    let (commands, receiver) = mpsc::channel::<Command>();
+    let inbox = Rc::new(CommandInbox::new(receiver, Arc::new(PreparationSignal::new(test_waker()))));
+    for rate in 0..1000 { commands.send(Command::DisplayRate(rate)).unwrap(); }
+    let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
+    let taken = Rc::new(Cell::new(0));
+    let (counted, waiting, reading) = (taken.clone(), wait.clone(), inbox.clone());
+    let mut body = stepping_body(&wait, async move {
+        let report = FrameReport::default();
+        loop {
+            let demand = match preparation_command(&reading, false, &report) {
+                PreparationCommand::Command(_) => { counted.set(counted.get() + 1); Demand::Runnable },
+                _ => Demand::Idle,
+            };
+            waiting.park(demand).await;
+        }
+    });
+    for poll in 1..=3 {
+        assert_eq!(body.render(), ctk_loop::RUN_AGAIN, "a poll with commands left yields for the next opportunity");
+        assert!(taken.get() <= poll * STEP_BUDGET as usize, "poll {poll} took {} commands", taken.get());
+        assert!(inbox.queued.borrow().len() <= STEP_BUDGET as usize, "the inbox moves at most a window of commands out of the channel");
+    }
+    while body.render() == ctk_loop::RUN_AGAIN {}
+    assert_eq!(taken.get(), 1000, "every command is taken across bounded polls");
+}
+
+#[test]
+fn a_derived_command_is_served_within_the_reserve_while_ordinary_commands_keep_arriving() {
+    for derived in 1..=3u64 { for supply in [0usize, 1, 7, 8, 9, 50] {
+        let (commands, receiver) = mpsc::channel::<Command>();
+        let inbox = CommandInbox::new(receiver, Arc::new(PreparationSignal::new(test_waker())));
+        for generation in 0..derived { commands.send(Command::CancelFilterPreviews(generation)).unwrap(); }
+        for rate in 0..supply as u32 { commands.send(Command::DisplayRate(rate)).unwrap(); }
+        let (mut served, mut selections, mut rate) = (Vec::new(), 0, supply as u32);
+        while served.len() < derived as usize {
+            selections += 1;
+            commands.send(Command::DisplayRate(rate)).unwrap();
+            rate += 1;
+            match inbox.try_recv().unwrap() {
+                Command::CancelFilterPreviews(generation) => served.push((generation, selections)),
+                Command::DisplayRate(_) => {},
+                _ => unreachable!(),
+            }
+            assert!(selections <= (derived as usize) * (SERVICE_RESERVE as usize + 1),
+                "derived={derived} supply={supply}: a derived command waits at most the reserve behind ordinary ones, served {served:?}");
+        }
+        assert!(served.windows(2).all(|pair| pair[0].0 < pair[1].0), "derived={derived} supply={supply}: derived commands keep their order: {served:?}");
+    }}
 }
 
 #[test]
