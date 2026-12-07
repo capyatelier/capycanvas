@@ -12,7 +12,7 @@ use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, ContextTarget};
 const MENU_PINS: [usize; 2] = [0, 6];
 const DIALOG_PINS: [usize; 2] = [0, 12];
 const PREFERENCE_PINS: [usize; 2] = [0, 0];
-const PANEL_PINS: [usize; 2] = [4, 0];
+const PANEL_PINS: [usize; 2] = [3, 0];
 
 const POLICY_GAP: f32 = 8.0;
 const POLICY_ROW_EDGE: f32 = 0.25;
@@ -20,7 +20,7 @@ const POLICY_SCROLL_STEP: (f32, f32) = (0.0, 200.0);
 const POLICY_DIALOG_VIEWPORT: (f32, f32) = (1440.0, 900.0);
 const POLICY_PAGE_VIEWPORT: (f32, f32) = (1440.0, 4000.0);
 const POLICY_PANEL_VIEWPORT: (f32, f32) = (1440.0, 1600.0);
-const POLICY_SHORT_VIEWPORT: (f32, f32) = (1440.0, 360.0);
+const POLICY_SHORT_VIEWPORT: (f32, f32) = (1440.0, 480.0);
 const POLICY_PROBE_HALF: f32 = 2.0;
 const POLICY_PROBE_SIZE: f32 = 4.0;
 

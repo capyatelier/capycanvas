@@ -138,6 +138,7 @@ pub(crate) fn paint_mounted_panel<'a>(
         }
         if let Some((presented, area)) = configuration {
             pctx.panel_clip = area;
+            pctx.scroll_state = Some(&s.configuration_scroll);
             crate::panels::configuration::paint(&mut pctx, presented, area);
         }
     }

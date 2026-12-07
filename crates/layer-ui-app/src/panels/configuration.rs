@@ -1,7 +1,7 @@
 use ctk::hash_key;
 use ctk_scene::Rect;
 use layer_ui::{CustomizationAction, UiAction};
-use layer_ui_kit::components::panel_configuration::{PanelConfiguration, PresentedExpansion};
+use layer_ui_kit::components::panel_configuration::{PanelConfiguration, PanelConfigurationLayout, PresentedExpansion};
 
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
@@ -10,7 +10,11 @@ use crate::panels::{PanelButtonOptions, bind_panel_button};
 pub(crate) fn paint(ctx: &mut PanelContentContext<'_>, (_, view): &PresentedExpansion, area: Rect) {
     let config = PanelConfiguration::of(view);
     let layout = config.measured_layout(ctx.theme, area);
-    config.paint_frame(&mut ctx.paint, ctx.theme, &layout);
+    ctx.with_scroll(area, layout.height, |ctx, _| paint_content(ctx, view, &config, &layout));
+}
+
+fn paint_content(ctx: &mut PanelContentContext<'_>, view: &layer_ui::PanelView, config: &PanelConfiguration<'_>, layout: &PanelConfigurationLayout) {
+    config.paint_frame(&mut ctx.paint, ctx.theme, layout);
     ctx.record(ElementKind::TextRun, layout.title, Some(config.title));
     for ((control, (label, on)), rect) in view.controls.iter().zip(&config.checks).zip(&layout.checks) {
         let key = hash_key(("panel-visible", format!("{:?}", control.control)));

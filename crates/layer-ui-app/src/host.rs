@@ -163,6 +163,7 @@ pub(crate) struct HostState {
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
     pub(crate) window_active: bool,
+    pub(crate) configuration_scroll: ScrollView,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -211,6 +212,7 @@ impl HostState {
             cached_theme: RefCell::new(None),
             strip_corner: Cell::default(),
             window_active: true,
+            configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
         }
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
@@ -249,10 +251,11 @@ impl HostState {
     }
     fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> {
         self.panels.scroll_views().chain(self.dialogs.scroll_views()).chain(self.brush_settings.form.scroll_views()).chain(self.calibration.form.scroll_views())
+            .chain([&self.configuration_scroll])
     }
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
         self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut()).chain(self.brush_settings.form.scroll_views_mut())
-            .chain(self.calibration.form.scroll_views_mut()).find(|view| view.key() == key)
+            .chain(self.calibration.form.scroll_views_mut()).chain([&mut self.configuration_scroll]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
     pub(crate) fn with_panel<R>(
