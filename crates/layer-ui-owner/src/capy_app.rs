@@ -779,6 +779,7 @@ impl CapyCtkApp {
             SessionCommand::SelectDrawingTab(id) => OwnerMsg::SelectDrawingTab(id),
             SessionCommand::CloseDrawingTab(id) => OwnerMsg::CloseDrawingTab(id),
             SessionCommand::ReorderDrawingTab { id, before_id } => OwnerMsg::ReorderDrawingTab { id, before_id },
+            SessionCommand::DrawingTabOrderHistory { redo } => OwnerMsg::DrawingTabOrderHistory { redo },
             SessionCommand::StrokeRecording => OwnerMsg::StrokeRecording,
             SessionCommand::RestartCanvas => OwnerMsg::RestartCanvas,
             SessionCommand::CloseConfirm(id, decision) => OwnerMsg::RespondDocumentClose { id, decision, reply: None },

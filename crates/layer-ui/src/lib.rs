@@ -1771,6 +1771,7 @@ pub struct UiState {
 pub enum UiAction {
     Phone { action: PhoneAction },
     TextEdit { action: TextEditAction },
+    DrawingTabOrder { redo: bool },
     FileDrop { id: u32, intent: ImportIntent },
     ColorSlotMenu { slot: ColorSlot, library: bool },
     LayerContextMenu { request: u64, target: LayerContextTarget },

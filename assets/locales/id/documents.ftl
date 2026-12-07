@@ -496,3 +496,5 @@ documents-drop-images = Tambahkan gambar sebagai lapisan
 documents-package-unsupported-body = Ada lapisan atau pengaturan yang tidak dapat diedit oleh versi { common-app-name } ini.
 documents-package-damaged-body = Sebagian berkas ini rusak.
 documents-flats-name = Warna Datar
+documents-undo-tab-reorder = Urungkan Perubahan Urutan Tab
+documents-redo-tab-reorder = Ulangi Perubahan Urutan Tab

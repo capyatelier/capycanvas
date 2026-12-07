@@ -2,7 +2,7 @@ use super::*;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 5;
+const FAILING_ROWS: usize = 4;
 const UNREACHED_ROWS: usize = 0;
 const EXCLUDED_ROWS: usize = 67;
 
@@ -217,7 +217,7 @@ impl LiveRig {
             Arc::make_mut(&mut Arc::make_mut(&mut shown).document).tabs = (1..=self.tabs).map(tab).collect();
             let labels: Vec<_> = (1..=self.tabs as u64).map(|id| layer_ui::DocumentTabLabel { id, title: format!("tab-{id}"), location: String::new(), uri: None, export_uri: None, modified: false }).collect();
             let new_drawing = self.session.command(CommandId::NewDocument);
-            Arc::make_mut(&mut shown).drawing_selector_menu = Some(Arc::new(layer_ui::DrawingSelector::new(&labels, 1, &new_drawing, self.session.localization()).context_menu()));
+            Arc::make_mut(&mut shown).drawing_selector_menu = Some(Arc::new(layer_ui::DrawingSelector::new(&labels, 1, &new_drawing, self.session.localization()).with_order_history(true, true, self.session.localization()).context_menu()));
         }
         self.host.update_snapshot(shown, self.now);
     }
@@ -408,8 +408,16 @@ impl LiveRig {
             }
             "scroll" => {
                 self.now += 300_000_000;
-                let out = self.host.scroll_event(at, vector(), self.now);
-                self.apply(out);
+                match self.host.menu_placement().filter(|(_, menu)| menu.contains(at)) {
+                    Some((_, menu)) => {
+                        let _ = self.host.popup_scroll([at[0] - menu.x, at[1] - menu.y], vector()[1]);
+                        self.settle();
+                    }
+                    None => {
+                        let out = self.host.scroll_event(at, vector(), self.now);
+                        self.apply(out);
+                    }
+                }
             }
             "key" => self.key(argument),
             "ime" => {

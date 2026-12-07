@@ -3421,6 +3421,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let host_report=action.is_host_report();
         let (mut changed, mut wake) = match action {
             UiAction::TextEdit { .. } => return Err("Text editing runs in the focused text field".into()),
+            UiAction::DrawingTabOrder { .. } => return Err("The drawing tab order belongs to the document owner".into()),
             UiAction::Phone { action } => {
                 let mut cancelled = 0;
                 match action {

@@ -347,3 +347,5 @@ documents-drop-images = Aggiungi immagini come livelli
 documents-package-unsupported-body = Contiene livelli o impostazioni che questa versione di { common-app-name } non può modificare.
 documents-package-damaged-body = Una parte di questo file è danneggiata.
 documents-flats-name = Tinte piatte
+documents-undo-tab-reorder = Annulla riordino schede
+documents-redo-tab-reorder = Ripeti riordino schede

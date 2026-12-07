@@ -1347,6 +1347,8 @@ impl WorkspaceHost {
                 UpdateOp::Intent(intent) => match intent {
                     AppIntent::Session(crate::SessionCommand::Ui(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id, close } })) =>
                         out.ops.push(AppOutputOp::Action(if close { SessionCommand::CloseDrawingTab(id.to_string()) } else { SessionCommand::SelectDrawingTab(id.to_string()) })),
+                    AppIntent::Session(crate::SessionCommand::Ui(UiAction::DrawingTabOrder { redo })) =>
+                        out.ops.push(AppOutputOp::Action(SessionCommand::DrawingTabOrderHistory { redo })),
                     AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::Notice { id, .. })) => {
                         self.components.schedule(notice_timer(Some(id)), None);
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));

@@ -524,6 +524,7 @@ pub struct DrawingSelector {
     pub label: String,
     pub count: String,
     pub page: crate::ContextMenuItem,
+    pub order: Vec<crate::ContextMenuItem>,
 }
 impl DrawingSelector {
     pub const DIALOG: crate::DialogIntent=crate::DialogIntent::editor(Some(crate::DialogPrimary::Close));
@@ -541,6 +542,7 @@ impl DrawingSelector {
             }
         }
         if !close_rows.is_empty() { sections.insert(1, close_rows); }
+        if !self.order.is_empty() { sections.push(self.order.clone()); }
         crate::ContextMenu { title: self.page.label.clone(), sections }
     }
     pub fn new(labels: &[DocumentTabLabel], current: u64, new: &crate::CommandState, localization: &Localizer) -> Self {
@@ -558,7 +560,15 @@ impl DrawingSelector {
         page.page = Some(crate::MenuPageId::Drawings);
         Self { label: labels.iter().find(|label| label.id == current).map(caption).unwrap_or_default(),
             count: if labels.len() > 1 { labels.len().to_string() } else { String::new() },
-            page }
+            page, order: Vec::new() }
+    }
+    pub fn with_order_history(mut self, can_undo: bool, can_redo: bool, localization: &Localizer) -> Self {
+        self.order = [(false, MessageId::DOCUMENTS_UNDO_TAB_REORDER, can_undo), (true, MessageId::DOCUMENTS_REDO_TAB_REORDER, can_redo)].map(|(redo, message, enabled)| {
+            let mut item = crate::ContextMenuItem::command(localization.text(message).to_string(), crate::UiAction::DrawingTabOrder { redo });
+            item.enabled = enabled;
+            item
+        }).into();
+        self
     }
 }
 

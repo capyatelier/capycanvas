@@ -351,3 +351,5 @@ documents-drop-images = 이미지를 레이어로 추가
 documents-package-unsupported-body = 이 버전의 { common-app-name }에서 편집할 수 없는 레이어 또는 설정이 포함되어 있습니다.
 documents-package-damaged-body = 이 파일의 일부가 손상되었습니다.
 documents-flats-name = 밑색
+documents-undo-tab-reorder = 탭 순서 변경 실행 취소
+documents-redo-tab-reorder = 탭 순서 변경 다시 실행

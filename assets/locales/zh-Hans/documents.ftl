@@ -350,3 +350,5 @@ documents-drop-images = 将图像添加为图层
 documents-package-unsupported-body = 其中包含此版本的{ common-app-name }无法编辑的图层或设置。
 documents-package-damaged-body = 此文件的部分内容已损坏。
 documents-flats-name = 平涂
+documents-undo-tab-reorder = 撤销标签页排序
+documents-redo-tab-reorder = 重做标签页排序

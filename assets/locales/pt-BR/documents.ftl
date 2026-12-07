@@ -350,3 +350,5 @@ documents-drop-images = Adicionar imagens como camadas
 documents-package-unsupported-body = Ele contém camadas ou configurações que esta versão do { common-app-name } não pode editar.
 documents-package-damaged-body = Parte deste arquivo está danificada.
 documents-flats-name = Cores chapadas
+documents-undo-tab-reorder = Desfazer reordenação de abas
+documents-redo-tab-reorder = Refazer reordenação de abas

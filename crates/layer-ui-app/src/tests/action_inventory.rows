@@ -14,7 +14,7 @@ DOC-01|documents|document tab|tap|selects the drawing|documents.rs:420|tabs|id:d
 DOC-02|documents|document tab close button|tap|closes the drawing|documents.rs:436|tabs|label:Close tab-2|A:CloseDrawingTab
 DOC-03|documents|document list popover row|tap|selects the drawing from the overflow list|documents.rs:487|manytabs>tap@id:drawing-tabs-compact|id:menu-tab-3|A:SelectDrawingTab
 DOC-04|documents|document list popover close button|tap|closes the drawing from the overflow list|documents.rs:501|manytabs>tap@id:drawing-tabs-compact|id:menu-close-tab-3|A:CloseDrawingTab
-DOC-05|documents|undo and redo tab reorder buttons|tap|undoes or redoes a tab reorder|documents.rs:525|tabs>drag:300,0@id:drawing-tab-tab-1|id:tile-commands-26|A:ReorderDrawingTab
+DOC-05|documents|undo and redo tab reorder buttons|tap|undoes or redoes a tab reorder|documents.rs:525|manytabs>tap@id:drawing-tabs-compact>scroll:0,3000@id:menu-tab-3|id:menu-undo-tab-reorder|A:DrawingTabOrder
 DOC-06|documents|document tab strip file drop|drag:0,0|opens dropped files in this window|documents.rs:259|-:needs host.file_drag with a presented scene handle, not synthesized by this harness|-|-
 DOC-07|documents|drawing selector row on the phone|tap|shows the selected drawing|workspace_phone.rs:321|phonemenu>tap@label:Untitled 1|label:Untitled 1|O:label:New drawing…
 CAN-01|canvas|canvas pan and tool drag|drag:60,40|forwards pointer contacts to the tool or pans|input.rs:588/601/612|-:a canvas stroke goes to the engine, not through UiActions or the presented scene; asserted by engine and journey tests|-|-

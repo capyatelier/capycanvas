@@ -350,3 +350,5 @@ documents-drop-images = Добавить изображения как слои
 documents-package-unsupported-body = В нём есть слои или настройки, которые эта версия { common-app-name } не может редактировать.
 documents-package-damaged-body = Часть этого файла повреждена.
 documents-flats-name = Заливки
+documents-undo-tab-reorder = Отменить перестановку вкладок
+documents-redo-tab-reorder = Повторить перестановку вкладок

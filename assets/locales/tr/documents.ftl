@@ -350,3 +350,5 @@ documents-drop-images = Görüntüleri katman olarak ekle
 documents-package-unsupported-body = Bu çizimde { common-app-name } uygulamasının bu sürümünün düzenleyemediği katmanlar veya ayarlar var.
 documents-package-damaged-body = Bu dosyanın bir bölümü hasarlı.
 documents-flats-name = Düz Renkler
+documents-undo-tab-reorder = Sekme sıralamasını geri al
+documents-redo-tab-reorder = Sekme sıralamasını yinele

@@ -838,6 +838,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
 
     fn selector(&self, session: &UiSession<R>, labels: &[layer_ui::DocumentTabLabel]) -> layer_ui::DrawingSelector {
         layer_ui::DrawingSelector::new(labels, self.selected(), &session.command(layer_ui::CommandId::NewDocument), session.localization())
+            .with_order_history(self.tabs.can_undo(), self.tabs.can_redo(), session.localization())
     }
 
     fn phone_menu(&self, session: &UiSession<R>) -> Option<layer_ui::PhoneMenuView> {
@@ -7572,6 +7573,9 @@ mod tests {
         let selector = snap.drawing_selector_menu.as_ref().unwrap();
         assert!(selector.sections.iter().flatten().any(|row| row.label == dirty_caption
             && matches!(&row.action, Some(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id: 1, close: false } }))));
+        let history: Vec<_> = selector.sections.iter().flatten().filter(|row| matches!(row.action, Some(UiAction::DrawingTabOrder { .. }))).collect();
+        assert_eq!(history.iter().map(|row| (&row.action, row.enabled)).collect::<Vec<_>>(),
+            [(&Some(UiAction::DrawingTabOrder { redo: false }), true), (&Some(UiAction::DrawingTabOrder { redo: true }), false)]);
         let mut unchanged = snap.publish_session(&mut active, init_change, 1);
         store.sync_snapshot(&active, &mut unchanged, Some(&snap));
         assert_eq!(unchanged.document.tabs, snap.document.tabs);

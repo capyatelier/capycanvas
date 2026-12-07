@@ -350,3 +350,5 @@ documents-drop-images = Thêm ảnh dưới dạng lớp
 documents-package-unsupported-body = Tệp có các lớp hoặc thiết lập mà phiên bản { common-app-name } này không thể chỉnh sửa.
 documents-package-damaged-body = Một phần của tệp này bị hỏng.
 documents-flats-name = Màu phẳng
+documents-undo-tab-reorder = Hoàn tác sắp xếp tab
+documents-redo-tab-reorder = Làm lại sắp xếp tab
