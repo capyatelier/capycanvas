@@ -49,7 +49,7 @@ impl Head {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeadHold(Option<(u64, Input)>);
 impl HeadHold {
-    pub fn held(&mut self, notices: u64, blocked: Option<Input>) { self.0 = blocked.map(|input| (notices, input)); }
+    pub fn held(&mut self, notices_before_attempt: u64, blocked: Option<Input>) { self.0 = blocked.map(|input| (notices_before_attempt, input)); }
     pub fn input(&self, notices: u64) -> Option<Input> { self.0.filter(|&(held, _)| held == notices).map(|(_, input)| input) }
 }
 
@@ -637,14 +637,19 @@ mod tests {
         assert!(matches!(layer_render::CanvasRenderer::submission_turn(&mut r, packet, None), layer_render::SubmissionTurn::Ready(_)), "the frame enters once its pipelines compile");
     }
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_head_the_renderer_held_on_a_compile_parks_the_worker_until_the_compile_notifies_it() {
-        let document = layer_core::Document::new(layer_core::PortableId::random(), 512, 512, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
-        let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    fn counted_preparation(r: &mut WgpuRasterizer) -> (Arc<std::sync::atomic::AtomicU64>, std::sync::mpsc::Receiver<()>) {
         let notices = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (signal, woken) = std::sync::mpsc::channel();
         let counted = notices.clone();
         r.set_preparation_wake(Arc::new(move || { counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel); let _ = signal.send(()); }));
+        (notices, woken)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_head_the_renderer_held_on_a_compile_parks_the_worker_until_the_compile_notifies_it() {
+        let document = layer_core::Document::new(layer_core::PortableId::random(), 512, 512, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let (notices, woken) = counted_preparation(&mut r);
         let packet = crate::test_support::packet(document.scene(), [512; 2]);
         let paused = r.compilation.batch();
         let stamp = r.stamp();
@@ -652,8 +657,9 @@ mod tests {
             WorkerFacts { head: Head::of(r.can_submit(), true, hold.input(notices.load(std::sync::atomic::Ordering::Acquire))), ..Default::default() }));
         let mut hold = HeadHold::default();
         assert_eq!(worker(&r, &hold), Demand::Runnable, "an unattempted drawable head is the worker's work");
+        let attempt = notices.load(std::sync::atomic::Ordering::Acquire);
         assert!(matches!(layer_render::CanvasRenderer::submission_turn(&mut r, packet, None), layer_render::SubmissionTurn::Held));
-        hold.held(notices.load(std::sync::atomic::Ordering::Acquire), r.outlook(stamp).blocked);
+        hold.held(attempt, r.outlook(stamp).blocked);
         for poll in 0..3 {
             assert_eq!(worker(&r, &hold), Demand::Blocked(Input::Compile), "poll {poll}: a head the renderer held parks on its compile instead of retrying");
         }
@@ -661,16 +667,45 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             match worker(&r, &hold) {
-                Demand::Runnable => match layer_render::CanvasRenderer::submission_turn(&mut r, packet, None) {
-                    layer_render::SubmissionTurn::Ready(_) => break,
-                    layer_render::SubmissionTurn::Held => hold.held(notices.load(std::sync::atomic::Ordering::Acquire), r.outlook(stamp).blocked),
-                    _ => panic!("the head neither entered nor stayed held"),
-                },
+                Demand::Runnable => {
+                    let attempt = notices.load(std::sync::atomic::Ordering::Acquire);
+                    match layer_render::CanvasRenderer::submission_turn(&mut r, packet, None) {
+                        layer_render::SubmissionTurn::Ready(_) => break,
+                        layer_render::SubmissionTurn::Held => hold.held(attempt, r.outlook(stamp).blocked),
+                        _ => panic!("the head neither entered nor stayed held"),
+                    }
+                }
                 Demand::Blocked(Input::Compile) => assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(),
                     "the compile never notified the parked worker"),
                 demand => panic!("a held head classified as {demand:?}"),
             }
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_compile_that_notifies_after_the_worker_observes_its_block_and_before_the_hold_is_recorded_releases_the_head() {
+        let document = layer_core::Document::new(layer_core::PortableId::random(), 512, 512, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let (notices, woken) = counted_preparation(&mut r);
+        let packet = crate::test_support::packet(document.scene(), [512; 2]);
+        let paused = r.compilation.batch();
+        let stamp = r.stamp();
+        let attempt = notices.load(std::sync::atomic::Ordering::Acquire);
+        assert!(matches!(layer_render::CanvasRenderer::submission_turn(&mut r, packet, None), layer_render::SubmissionTurn::Held));
+        let blocked = r.outlook(stamp).blocked;
+        assert_eq!(blocked, Some(Input::Compile), "the worker observes the head blocked on its compile");
+        drop(paused);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while r.outlook(stamp).blocked == Some(Input::Compile) {
+            assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(), "the compile never notified");
+        }
+        assert!(notices.load(std::sync::atomic::Ordering::Acquire) > attempt, "the last pipeline's compile has notified");
+        let mut hold = HeadHold::default();
+        hold.held(attempt, blocked);
+        let head = Head::of(r.can_submit(), true, hold.input(notices.load(std::sync::atomic::Ordering::Acquire)));
+        assert_eq!(head, Head::Drawable, "the hold counts notices from before the observation, so the compile's notice releases it");
+        assert_eq!(classify(&DemandState::worker(stamp.ns, r.outlook(stamp), WorkerFacts { head, ..Default::default() })), Demand::Runnable);
+        assert!(matches!(layer_render::CanvasRenderer::submission_turn(&mut r, packet, None), layer_render::SubmissionTurn::Ready(_)), "the released head enters");
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

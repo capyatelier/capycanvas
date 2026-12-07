@@ -3473,6 +3473,7 @@ impl Worker {
         report: &FrameReport,
         #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing,
     ) -> Result<bool, String> {
+        let notices = self.preparation_notices();
         let withdrew = frame.withdraw_refused(report);
         let drawn = if withdrew {
             self.renderer.set_canvas_transition(frame.canvas_transition);
@@ -3485,7 +3486,7 @@ impl Worker {
             }
             #[cfg(any(test, feature = "test-support"))]
             timing.begin(frame.queued_ns);
-            self.draw(frame, report, #[cfg(any(test, feature = "test-support"))] timing)
+            self.draw(frame, notices, report, #[cfg(any(test, feature = "test-support"))] timing)
         };
         if !matches!(drawn, Ok(false)) && !frame.restore_rasters.is_empty() {
             let refused = layer_render::refuse_wet_restores(&mut self.renderer, &frame.restore_rasters);
@@ -3618,6 +3619,7 @@ impl Worker {
     fn draw(
         &mut self,
         frame: &mut Frame,
+        notices: u64,
         report: &FrameReport,
         #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing,
     ) -> Result<bool, String> {
@@ -3649,7 +3651,7 @@ impl Worker {
         match submit_frame(&mut self.renderer, frame, &mut draw_start, report) {
             std::task::Poll::Pending => {
                 let blocked = self.renderer.outlook(self.stamp()).blocked;
-                frame.held.held(self.preparation_notices(), blocked);
+                frame.held.held(notices, blocked);
                 return Ok(false);
             }
             std::task::Poll::Ready(result) => if result.map_err(error)?.is_some() {
