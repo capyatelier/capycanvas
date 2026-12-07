@@ -104,6 +104,7 @@ pub(crate) struct LayoutTree {
     pub(crate) scroll_bindings: Arc<ScrollBindings>,
     pub(crate) snapshot: Option<Arc<UiSnapshot>>,
     pub(crate) maximized: bool,
+    pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) zen_hidden: bool,
     pub(crate) scale: f32,
     pub(crate) viewport: [f32; 2],
@@ -938,7 +939,7 @@ impl WorkspaceHost {
         self.fill_scroll_offsets(layout, true);
         let drag = self.has_active_drag();
         let snap = layout.snapshot.as_deref();
-        let epoch = ctk::hash_key((snap.map(|s| (s.revision, std::mem::discriminant(&s.settings.localization.language()))), layout.maximized));
+        let epoch = ctk::hash_key((snap.map(|s| (s.revision, std::mem::discriminant(&s.settings.localization.language()))), layout.maximized, layout.copied));
         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         let win = self.state.shell.dispatch_hover(
             &mut self.components, &layout.hits, drag, pos, source, modifiers, &self.scroll_offsets, epoch, now_ns, &style,

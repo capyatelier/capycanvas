@@ -710,7 +710,7 @@ pub(crate) fn build_scene_inner(
         theme: Some(theme),
         hits: Arc::new(hits), parts, tabs, bridges, drawers, expansion, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
-        maximized: chrome.maximized, zen_hidden, scale, viewport,
+        maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, semantics: None,
     });
     components.reconcile_long_press_target(&state.layout.hits);

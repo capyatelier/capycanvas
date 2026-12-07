@@ -8,6 +8,7 @@ use layer_ui_kit::components::form::{
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 
+use crate::panels::CopyTarget;
 use super::{Activation, DialogItem, cell, cells, menu};
 
 #[derive(Clone, Copy)]
@@ -44,12 +45,12 @@ impl<'a> ColorForm<'a> {
         Form { blocks: if self.clear.is_some() { vec![FormBlock::Faded(Form { blocks })] } else { blocks } }
     }
 
-    pub(super) fn values(&self, fields: &'a FormHost<DialogItem>, trailing: Option<FormCell<'a, DialogItem>>, tail: Vec<FormBlock<'a, DialogItem>>) -> Form<'a, DialogItem> {
+    pub(super) fn values(&self, fields: &'a FormHost<DialogItem>, trailing: Option<FormCell<'a, DialogItem>>, tail: Vec<FormBlock<'a, DialogItem>>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
         use DialogItem as D;
         let (view, editor, copy) = (self.view, &self.view.editor, &self.view.copy);
         let invalid = |field| view.invalid == Some(field);
         let input = |item, name, invalid, text, large| FormField { item, field: fields.field(item), name, invalid, readout: Some(FormReadout { text, large }) };
-        let copy_icon = || self.dialog.then_some(FormIcon { icon: "layer-copy-symbolic", label: &copy.copy });
+        let copy_icon = |target| self.dialog.then(|| if copied == Some(target) { FormIcon { icon: "layer-check-symbolic", label: &copy.copied } } else { FormIcon { icon: "layer-copy-symbolic", label: &copy.copy } });
         let note = editor.hex_note.as_ref().map_or("", |note| &note.text);
         let mut header = if self.dialog {
             vec![
@@ -63,7 +64,7 @@ impl<'a> ColorForm<'a> {
         };
         header.extend([
             cell(D::ColorHex, note, FormControl::Badge(note), Caption::Hidden, 0.0),
-            cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex), self.clear.unwrap_or(&editor.hex), true)], copy_icon()), Caption::Hidden, 1.0),
+            cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex), self.clear.unwrap_or(&editor.hex), true)], copy_icon(CopyTarget::ColorHex)), Caption::Hidden, 1.0),
         ]);
         header.extend(trailing);
         let mut blocks = Vec::new();
@@ -72,7 +73,7 @@ impl<'a> ColorForm<'a> {
                 cell(D::ColorForm(row), &shown.label, FormControl::FlatMenu(&shown.label), Caption::Hidden, 0.0),
                 cell(D::ColorForm(row), shown.space.unwrap_or(""), FormControl::Badge(shown.space.unwrap_or("")), Caption::Hidden, 0.0),
                 cell(D::ColorValues(row), &shown.label, FormControl::Fields(shown.values.iter().enumerate()
-                    .map(|(index, value)| input(D::ColorValue(row, index), &value.name, invalid(ColorEditorField::Value { row, index }), &value.text, false)).collect(), copy_icon()), Caption::Hidden, 1.0),
+                    .map(|(index, value)| input(D::ColorValue(row, index), &value.name, invalid(ColorEditorField::Value { row, index }), &value.text, false)).collect(), copy_icon(CopyTarget::ColorValues(row))), Caption::Hidden, 1.0),
             ]));
         }
         blocks.extend(editor.intensity.as_ref().map(|value| cells(vec![cell(D::ColorIntensity, &value.name,
@@ -104,8 +105,8 @@ impl<'a> ColorForm<'a> {
                 Some(menu(&self.view.copy.format, shown.forms.iter().map(|choice| (choice.form, choice.label.to_string(), true)), shown.form,
                     |form| (self.edit)(ColorEditorAction::Form { row, form })))
             }
-            (D::ColorHex, FormTarget::Activate) => Some(Activation::Effect(ctk::Effect::WriteClipboardText(editor.hex.clone()))),
-            (D::ColorValues(row), FormTarget::Activate) => Some(Activation::Effect(ctk::Effect::WriteClipboardText(editor.rows.get(row)?.copy.clone()))),
+            (D::ColorHex, FormTarget::Activate) => Some(Activation::Copy { text: editor.hex.clone(), target: CopyTarget::ColorHex }),
+            (D::ColorValues(row), FormTarget::Activate) => Some(Activation::Copy { text: editor.rows.get(row)?.copy.clone(), target: CopyTarget::ColorValues(row) }),
             _ => None,
         }
     }

@@ -51,7 +51,7 @@ pub enum SessionCommand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum CopyTarget { Preference(layer_ui::PreferenceId), Diagnostics, HostError }
+pub(crate) enum CopyTarget { Preference(layer_ui::PreferenceId), Diagnostics, HostError, ColorHex, ColorValues(usize) }
 
 #[derive(Debug)]
 pub(crate) enum AppIntent {

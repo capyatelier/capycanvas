@@ -733,7 +733,7 @@ impl<'a> OpenDialog<'a> {
             Self::Workspace(view) => workspace::page(view, fields, single_pane)?,
             Self::ColorEditor(view, display) => {
                 let title = if view.sheet.is_some() && view.form.editor.route == ColorEditorRoute::Swatches { "" } else { &*view.form.copy.edit };
-                (view.form.editor.dialog, title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, None, color_editor_form(view, display, fields))
+                (view.form.editor.dialog, title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, None, color_editor_form(view, display, fields, copied))
             }
             Self::Refine(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
             Self::Separation(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
@@ -1184,7 +1184,7 @@ fn paper_picker_form<'a>(view: &'a PaperPickerDialogView, fields: &'a FormHost<D
     Form { blocks }
 }
 
-fn color_editor_form<'a>(view: &'a ColorEditorDialogView, display: (f32, SdrRendition), fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
+fn color_editor_form<'a>(view: &'a ColorEditorDialogView, display: (f32, SdrRendition), fields: &'a FormHost<DialogItem>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
     use DialogItem as D;
     let (editor, copy) = (&view.form.editor, &view.form.copy);
     let field = |item, placeholder: &'a str| FormControl::Field { field: fields.field(item), placeholder, unit: "", steps: false };
@@ -1202,7 +1202,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, display: (f32, SdrRend
     let form = ColorForm { view: &view.form, edit: color, dialog: true, clear: None };
     let recent = (!view.recent.is_empty()).then(|| FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(),
         add: None, layout: SwatchLayout::Grid, editor: None });
-    Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(fields, None, recent.into_iter().collect()), minimum: layer_ui::COLOR_EDITOR_PANES }] }
+    Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(fields, None, recent.into_iter().collect(), copied), minimum: layer_ui::COLOR_EDITOR_PANES }] }
 }
 
 fn color_editor_footer(view: &ColorEditorDialogView) -> PageFooter<'_, DialogItem> {
@@ -1383,7 +1383,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendit
             let Some(form) = OpenDialog::NewDrawing(view, display).color_form() else {
                 return (&copy.paper_color, Form { blocks: std::iter::once(cells(vec![well])).chain(palette).collect() });
             };
-            (&copy.paper_color, Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(fields, Some(well), palette.into()), minimum: layer_ui::COLOR_EDITOR_PANES }] })
+            (&copy.paper_color, Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(fields, Some(well), palette.into(), None), minimum: layer_ui::COLOR_EDITOR_PANES }] })
         }
     }
 }
