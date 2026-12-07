@@ -29,7 +29,11 @@ impl AppPopupKey {
     }
 
     pub(crate) fn menu_class(&self) -> layer_ui_kit::CapyMenu {
-        if let Self::PanelContext(key) = self { key.popup } else { Default::default() }
+        match self {
+            Self::PanelContext(key) => key.popup,
+            Self::WorkspaceOptions | Self::WorkspaceOptionsAt => layer_ui_kit::CapyMenu::Visibility,
+            _ => Default::default(),
+        }
     }
 
     pub(crate) fn menu_target(&self) -> Option<MenuTarget> {

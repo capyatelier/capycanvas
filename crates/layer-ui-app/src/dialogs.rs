@@ -1252,7 +1252,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
         ]));
     }
     values.extend(editor.intensity.as_ref().map(|value| cells(vec![cell(D::ColorIntensity, &value.name,
-        FormControl::Fields(vec![input(D::ColorIntensity, &value.name, invalid(ColorEditorField::Intensity), &value.text, false)], None), Caption::Before, 1.0)])));
+        FormControl::Fields(vec![input(D::ColorIntensity, &value.name, invalid(ColorEditorField::Intensity), &value.text, false)], None), Caption::Indented, 1.0)])));
     values.extend(view.error.as_deref().map(|error| cells(vec![cell(D::ColorHex, error, FormControl::Status { text: error, problem: true }, Caption::Hidden, 1.0)])));
     if !view.recent.is_empty() {
         values.push(FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(), add: None, layout: SwatchLayout::Grid, editor: None });

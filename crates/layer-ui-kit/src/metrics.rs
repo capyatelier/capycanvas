@@ -224,6 +224,7 @@ pub mod toolbar {
     pub const OPTION_SEG_MIN_SIZE: f32 = 20.0;
     pub const OPTION_BTN_MIN_HEIGHT: f32 = 22.0;
     pub const OPTION_BTN_TEXT_MIN_WIDTH: f32 = 8.0;
+    pub const VERTICAL_CHOICE_PAD: f32 = 2.0;
 }
 
 pub mod workspace {

@@ -384,7 +384,7 @@ impl MenuCatalog for DefaultTheme {
             back_icon: t.icons.name(IconRole::SubmenuBack),
             submenu_icon: t.icons.name(IconRole::SubmenuArrow),
             transition: self.control_transition(),
-            motion: t.motion.popup(),
+            motion: t.motion.popup(), check_row: None,
         }
     }
 }

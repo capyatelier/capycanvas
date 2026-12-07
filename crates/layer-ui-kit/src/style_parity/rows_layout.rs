@@ -1,6 +1,6 @@
 use ctk::{Interaction, SurfaceTone, TextInputCatalog};
 
-use super::{Have, Row, n};
+use super::{Have, Row, c, n};
 
 pub(super) fn all() -> Vec<Row> {
     vec![
@@ -13,7 +13,9 @@ pub(super) fn all() -> Vec<Row> {
         excluded!("layout.header.tabselect.height", ".document-tab button.document-tab-select min-height 26px", |_d| n(26.0), "min-height is a lower bound: ctk tabs take the height of the header item, which is a full header tile (layer-ui header.rs HeaderSize::tile)"),
         src!("layout.header.tabselect.pad", ".document-tab button.document-tab-select padding 0 4px", |_d| n(4.0), "components/header.rs", "- 2.0 * m.header_tab_select_pad", |d| n(d.theme.metrics.header_tab_select_pad)),
         row!("layout.well.item.height", ".choice-well button min-height 26px", |_d| n(26.0), |d| n(d.theme.metrics.control_height)),
-        row!("layout.context.check.height", ".context-check min-height 30px", |_d| n(30.0), |d| n(d.theme.popup_menu_style(crate::theme::CapyMenu::Context, None).row_height)),
+        row!("layout.context.check.height", ".context-check min-height 30px", |_d| n(30.0), |d| n(d.theme.popup_menu_style(crate::theme::CapyMenu::Context, None).check_row.map_or(0.0, |row| row.height))),
+        row!("layout.context.check.pad", ".context-check padding 0 8px", |_d| n(8.0), |d| n(d.theme.popup_menu_style(crate::theme::CapyMenu::Context, None).check_row.map_or(0.0, |row| row.pad_x))),
+        row!("layout.context.check.hover", ".context-check:hover background-color alpha(window-fg, .07)", |d| c(d.fg(0.07)), |d| c(ctk::MenuCatalog::menu_style(&d.theme, crate::theme::CapyMenu::Context, SurfaceTone::Opaque, Interaction::HOVER).check_row.map_or(ctk_scene::Color::TRANSPARENT, |row| row.fill))),
         row!("layout.divider.thickness", ".toolbar-divider separator min-width/min-height 1px", |_d| n(1.0), |d| n(d.theme.metrics.spacing.separator)),
         src!("layout.editor.button.height", ".header-editor button min-height 24px", |_d| n(24.0), "components/header/editor.rs", "let height = he::CHIP_HEIGHT;", |_d| n(crate::metrics::header_editor::CHIP_HEIGHT)),
         src!("layout.editor.body.height", ".header-editor .header-component-body min-height 24px", |_d| n(24.0), "components/header/editor.rs", "let height = he::CHIP_HEIGHT;", |_d| n(crate::metrics::header_editor::CHIP_HEIGHT)),
@@ -40,7 +42,7 @@ pub(super) fn all() -> Vec<Row> {
         src!("layout.tools.caption.pad", ".tool-caption-name padding 0 var(--panel-field-padding)", |_d| n(6.0), "components/controls.rs", "width + 2. * PANEL_CONTROL_METRICS.field_padding;", |_d| n(layer_ui::PANEL_CONTROL_METRICS.field_padding)),
         src!("layout.tools.check.height", ".dock-panel checkbutton min-height 18px + padding 4px 0", |_d| n(26.0), "components/controls.rs", "ToolOption::Action { .. } => tsm::CHECK_HEIGHT,", |_d| n(crate::metrics::tool_settings::CHECK_HEIGHT)),
         src!("layout.canvasbar.item.height", ".canvas-action-bar .selection-modes > button min-height var(--panel-control-height)", |_d| n(26.0), "components/header.rs", "m.control_height.min(bar_rect.height)", |d| n(d.theme.metrics.control_height)),
-        absent!("layout.toolbar.dropdown.pad", ".toolbar-component.vertical-component dropdown > button padding 2px / 8px 6px", |_d| n(2.0), "the tool settings layout (components/controls.rs) sizes this; no padding or minimum size is exposed"),
+        row!("layout.toolbar.dropdown.pad", ".toolbar-component.vertical-component dropdown > button padding 2px", |_d| n(2.0), |d| n(ctk::MenuButtonCatalog::menu_button_style(&d.theme, crate::theme::CapyMenuButton::VerticalChoice, SurfaceTone::Glass, Interaction::NONE).metrics.pad_x)),
         src!("layout.slider.inset", ".brush-track margin var(--slider-inset)", |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.inset), "components/brush_slider.rs", "TOOLBAR_SLIDER_PAINT.inset", |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.inset)),
         src!("layout.slider.thumb.length", ".brush-track slider min-height calc(var(--slider-thumb-length) - 2px) + 1px border", |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.thumb[0]), "components/brush_slider.rs", "let [along, across] = TOOLBAR_SLIDER_PAINT.thumb.map(|v| v * self.scale);", |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.thumb[0])),
         src!("layout.slider.thumb.cross", ".brush-track slider min-width calc(var(--slider-thumb-cross) - 2px) + 1px border", |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.thumb[1]), "components/brush_slider.rs", "let [along, across] = TOOLBAR_SLIDER_PAINT.thumb.map(|v| v * self.scale);", |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.thumb[1])),
@@ -61,7 +63,7 @@ pub(super) fn all() -> Vec<Row> {
         row!("layout.edit.badge.pad", ".edit-color-badge padding 0 5px", |_d| n(5.0), |d| n(d.theme.metrics.form.badge[0])),
         row!("layout.edit.format.height", "menubutton.edit-color-format > button min-height 28px", |_d| n(28.0), |d| n(d.theme.metrics.form.flat_menu_height)),
         row!("layout.edit.format.pad", "menubutton.edit-color-format > button padding 0 6px", |_d| n(6.0), |d| n(d.theme.metrics.form.flat_menu_pad)),
-        absent!("layout.edit.intensity.pad", ".edit-color-intensity-label padding-left 6px", |_d| n(6.0), "the generic form layout (components/form.rs) sizes this from its own geometry; no padding or minimum size is exposed"),
+        src!("layout.edit.intensity.pad", ".edit-color-intensity-label padding-left 6px", |_d| n(6.0), "components/form.rs", "if self == Self::Indented { m.f.caption_indent }", |d| n(d.theme.metrics.form.caption_indent)),
         row!("layout.edit.strip.pad", ".edit-color-strip padding 8px 12px", |_d| n(8.0), |d| n(d.theme.metrics.form.strip_pad[0])),
         row!("layout.edit.strip.pad_x", ".edit-color-strip padding 8px 12px", |_d| n(12.0), |d| n(d.theme.metrics.form.strip_pad[1])),
         row!("layout.newdrawing.number.height", ".new-drawing-field number-value min-height var(--field-height)", |_d| n(34.0), |d| n(d.theme.metrics.form.field_height)),
@@ -88,7 +90,7 @@ pub(super) fn all() -> Vec<Row> {
         src!("layout.brush.pen.size", ".brush-setting-pen > button min 16x24 padding 0 4px (16px icon plus padding)", |_d| n(16.0 + 2.0 * 4.0), "components/form.rs", "ToggleInk::Input => [self.f.input_button; 2]", |d| n(d.theme.metrics.form.input_button)),
         src!("layout.brush.pen.tool.pad", ".tool-settings .brush-setting-pen > button padding 0 2px", |_d| n(2.0), "components/number_row.rs", "let width = 2. * gap + content_width.max(theme.metrics.icon.md);", |_d| n(layer_ui::PANEL_CONTROL_METRICS.compound_spacing)),
         excluded!("layout.brush.suffix.height", ".brush-setting-suffix min-height 24px", |_d| n(24.0), "ctk number rows place the pen button and change dot beside the label from the body line height; there is no suffix box to size (components/number_row.rs)"),
-        row!("layout.menu.visibility.margin", ".workspace-visibility-menu modelbutton label margin 18px", |_d| n(18.0), |d| { let m = d.theme.popup_menu_style(crate::theme::CapyMenu::Context, None); n(m.icon_size + 6.0) }),
+        row!("layout.menu.visibility.margin", ".workspace-visibility-menu modelbutton label margin 18px", |_d| n(18.0), |d| n(d.theme.popup_menu_style(crate::theme::CapyMenu::Visibility, None).check_row.map_or(0.0, |row| row.label_indent))),
         src!("layout.edit.copy.margin", "button.edit-color-copy margin-right -6px", |_d| n(-6.0), "components/form.rs", "- m.f.copy_button - m.f.copy_margin", |d| n(d.theme.metrics.form.copy_margin)),
         row!("layout.phone.arrow.margin", ".phone-menu-native .menu-check / arrows margin -2px", |_d| n(-2.0), |d| n(-d.theme.popup_menu_style(crate::theme::CapyMenu::Phone, None).arrow_outset)),
         excluded!("layout.workspace.actions.pad", ".workspace-list-actions padding 6px 0 0", |_d| n(6.0), "GTK places the list actions under the workspace list; ctk puts them in the page footer lead (layer-ui-app dialogs/workspace.rs footer_lead), so the gap above them does not exist"),

@@ -51,6 +51,8 @@ pub struct PopupItemSpec<A> {
 }
 
 impl<A> PopupItemSpec<A> {
+    pub fn is_check_row(&self) -> bool { self.keep_open && matches!(self.selected, Some(crate::ChoiceIndicator::Check(_))) }
+
     pub fn command(label: impl Into<String>, action: Option<A>) -> Self {
         Self {
             label: label.into(),
@@ -253,7 +255,8 @@ impl<M, A> PopupModel<M, A> {
             .map(|s| s.into_iter().filter(|i| !i.label.is_empty()).collect::<Vec<_>>())
             .filter(|v| !v.is_empty())
             .collect();
-        let has_leading_gutter = flat.iter().flatten().any(|i| !i.heading && i.selected.is_some());
+        let check_row = |item: &PopupItemSpec<A>| style.check_row.filter(|_| item.is_check_row());
+        let has_leading_gutter = flat.iter().flatten().any(|i| !i.heading && i.selected.is_some() && check_row(i).is_none());
         let inline_icon = |item: &PopupItemSpec<A>| item.icon.filter(|_| !style.label_list && !item.heading && item.selected.is_none());
         let mut max_text_w = style.min_width - style.pad_x * 2.0;
         for item in flat.iter().flatten() {
@@ -271,13 +274,13 @@ impl<M, A> PopupModel<M, A> {
                 y += style.separator_height;
             }
             for item in section {
-                let row_h = if item.heading { (style.row_height * 0.8).max(20.0) } else { style.row_height };
+                let row_h = if item.heading { (style.row_height * 0.8).max(20.0) } else { check_row(&item).map_or(style.row_height, |row| row.height) };
                 let has_submenu = item.has_submenu || !item.submenu.is_empty();
                 items.push(PopupItemLayout {
                     index: items.len(),
                     rect: Rect::new(style.pad_x, y, row_w, row_h),
                     section: s_idx, icon: inline_icon(&item),
-                    indicator_gutter: has_leading_gutter && !item.heading,
+                    indicator_gutter: has_leading_gutter && !item.heading && check_row(&item).is_none(),
                     spec: PopupItemSpec { enabled: item.enabled && !item.heading, has_submenu, ..item },
                 });
                 y += row_h;
@@ -1725,6 +1728,26 @@ mod tests {
         assert_eq!(menu.items[0].icon, Some(IconId::from_static("first")));
         assert_eq!(menu.items[1].action, Some(2));
         assert!(!stack.refresh_menu(None, &style));
+    }
+
+    #[test]
+    fn keep_open_checks_lay_out_as_check_rows_without_a_gutter_when_the_style_has_them() {
+        let mut style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let check = crate::CheckboxCatalog::checkbox_style(&DefaultTheme::dark(), DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let mut toggle = PopupItemSpec::command("Toggle", Some(1));
+        (toggle.selected, toggle.keep_open) = (Some(crate::ChoiceIndicator::Check(false)), true);
+        let mut closing = PopupItemSpec::command("Closing check", Some(2));
+        closing.selected = Some(crate::ChoiceIndicator::Check(true));
+        let sections = || vec![vec![toggle.clone(), closing.clone(), PopupItemSpec::command("Plain", Some(3))]];
+        let mut stack = PopupStack::new();
+        stack.set_viewport(Rect::new(0., 0., 600., 400.));
+        stack.open_menu((), "Menu".into(), sections(), Rect::new(40., 40., 30., 20.), &style, 1);
+        let plain = stack.root_menu().unwrap().items.iter().map(|item| (item.rect.height, item.indicator_gutter)).collect::<Vec<_>>();
+        assert_eq!(plain, [(style.row_height, true); 3]);
+        style.check_row = Some(crate::MenuCheckRow { height: style.row_height + 2., pad_x: 8., radius: 6., fill: ctk_scene::Color::TRANSPARENT, check, label_indent: 0. });
+        stack.open_menu((), "Menu".into(), sections(), Rect::new(40., 40., 30., 20.), &style, 2);
+        let rows = stack.root_menu().unwrap().items.iter().map(|item| (item.rect.height, item.indicator_gutter)).collect::<Vec<_>>();
+        assert_eq!(rows, [(style.row_height + 2., false), (style.row_height, true), (style.row_height, true)]);
     }
 
     #[test]

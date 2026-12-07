@@ -105,7 +105,7 @@ pub use style::{
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass, DialogCatalog, DialogStyle, ElevationTokens, FocusRing,
     GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, ListMotion, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle,
-    MenuCatalog, MenuStyle, MotionTokens, ParleyTextMeasurer, PopupMotion, RadiusTokens, ReorderCatalog, ReorderStyle, ScrollbarCatalog,
+    MenuCatalog, MenuCheckRow, MenuStyle, MotionTokens, ParleyTextMeasurer, PopupMotion, RadiusTokens, ReorderCatalog, ReorderStyle, ScrollbarCatalog,
     ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
     SliderCatalog, SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceFrame, SurfaceMotion, SurfaceTone,
     TabBarCatalog, TabBarStyle, TextInputCatalog, TextInputStyle, TextMeasureCache, ToastCatalog,

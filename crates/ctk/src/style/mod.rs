@@ -454,7 +454,12 @@ pub struct MenuStyle {
     pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub submenu_color: Color, pub check_color: Color,
     pub text: TypeStyle, pub shortcut_text: TypeStyle, pub icon_size: f32, pub radio_diameter: f32, pub radio_ring_diameter: f32, pub radio_ring: Border, pub radio_as_check: bool, pub item_focus_ring: bool,
     pub check_icon: &'static str, pub back_icon: &'static str, pub submenu_icon: &'static str, pub transition: Option<Transition>,
-    pub motion: PopupMotion,
+    pub motion: PopupMotion, pub check_row: Option<MenuCheckRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuCheckRow {
+    pub height: f32, pub pad_x: f32, pub radius: f32, pub fill: Color, pub check: CheckboxStyle, pub label_indent: f32,
 }
 
 impl MenuStyle {

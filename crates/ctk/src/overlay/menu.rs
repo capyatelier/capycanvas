@@ -78,6 +78,26 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
 }
 
 
+fn paint_check_row<A, T, O>(ctx: &mut PaintCtx<'_, T, O>, item: &PopupItemLayout<A>, rect: Rect, style: &MenuStyle, row: &crate::MenuCheckRow) {
+    if row.fill.0[3] > 0.0 {
+        ctx.declare(rect).radii(Radii::uniform(row.radius)).fill(row.fill).finish();
+    }
+    let check = &row.check;
+    let size = check.box_size.min(rect.height);
+    let box_r = Rect::new(rect.x + row.pad_x, rect.y + (rect.height - size) * 0.5, size, size);
+    ctx.declare(box_r).radii(Radii::uniform(check.box_radius)).fill(check.box_fill).border(check.box_border).finish();
+    if item.selected.is_some_and(crate::ChoiceIndicator::active) {
+        ctx.declare(box_r).icon(check.check_icon, check.check_color, Some(check.check_size.min(size))).finish();
+    }
+    let label_x = box_r.max_x() + check.gap;
+    let label = Rect::new(label_x, rect.y + (rect.height - check.label_text.line_height) * 0.5, (rect.max_x() - row.pad_x - label_x).max(0.), check.label_text.line_height);
+    ctx.declare(label)
+        .text(item.label.as_str(), check.label_text, if item.enabled { check.label_color } else { style.text_color }, TextAlign::Start)
+        .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+}
+
 pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     ctx: &mut PaintCtx<'_, T, O>,
     class: C,
@@ -105,6 +125,10 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
             .text_truncate(TextTruncate::Ellipsis)
             .max_lines(Some(1))
             .finish();
+        return;
+    }
+    if let Some(row) = style.check_row.filter(|_| item.is_check_row()) {
+        paint_check_row(ctx, item, item_rect, &style, &row);
         return;
     }
     let focus_ring = (style.item_focus_ring && state.contains(Interaction::FOCUS_VISIBLE)).then_some(FocusRing {
@@ -146,7 +170,8 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
         let dx = if item.indicator_gutter { style.icon_size + style.gutter_gap } else { 0. };
         ctx.declare(first_r.translate(dx, 0.)).icon_id(icon, icon_tint, None).finish();
     }
-    let label_x = item_rect.x + style.label_offset(slots);
+    let indent = style.check_row.map_or(0.0, |row| row.label_indent);
+    let label_x = item_rect.x + style.label_offset(slots) + if slots == 0 { indent } else { 0.0 };
     let end = item_rect.max_x() - style.item_pad_x;
     let right_reserve = if item.has_submenu {
         style.icon_size + 6.

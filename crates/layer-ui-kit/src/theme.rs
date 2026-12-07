@@ -589,6 +589,7 @@ pub struct FormMetrics {
     pub pane_gap: f32,
     pub cell_gap: f32,
     pub caption_gap: f32,
+    pub caption_indent: f32,
     pub affix_pad: f32,
     pub toggle_width: f32,
     pub tile_thumb: f32,
@@ -721,6 +722,7 @@ impl FormMetrics {
         pane_gap: 24.0,
         cell_gap: 6.0,
         caption_gap: 10.0,
+        caption_indent: 6.0,
         affix_pad: 10.0,
         toggle_width: 26.0,
         tile_thumb: 36.0,
@@ -850,6 +852,7 @@ pub struct CapyMetrics {
     pub brush_thumb_radius: f32,
     pub menu_radio_ring: f32,
     pub menu_radio_dot: f32,
+    pub menu_check_row: MenuCheckRowMetrics,
     pub window_control_disc_padding: f32,
     pub form: FormMetrics,
     pub field: FieldMetrics,
@@ -964,6 +967,7 @@ impl CapyMetrics {
             brush_thumb_radius: squircle_radius(TOOLBAR_SLIDER_PAINT.radius),
             menu_radio_ring: 18.0,
             menu_radio_dot: 8.0,
+            menu_check_row: MenuCheckRowMetrics { height: 30.0, pad_x: 8.0, hover_alpha: 0.07, label_indent: 18.0 },
             window_control_disc_padding: 4.0,
             form: FormMetrics::ADWAITA,
             field: FIELD_METRICS,
@@ -1108,6 +1112,9 @@ pub enum CapySurface {
     BubbleHalo,
     BubbleReadout,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuCheckRowMetrics { pub height: f32, pub pad_x: f32, pub hover_alpha: f32, pub label_indent: f32 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapyTheme {
@@ -1768,6 +1775,9 @@ impl MenuButtonCatalog for CapyTheme {
                 s.dropdown_icon = "layer-chevron-down-symbolic";
                 s.chevron_color = s.text_color;
                 s.metrics.chevron_size = if class == CapyMenuButton::VerticalChoice { 0. } else { m.icon.md };
+                if class == CapyMenuButton::VerticalChoice {
+                    (s.metrics.pad_x, s.metrics.icon_pad_x) = (crate::metrics::toolbar::VERTICAL_CHOICE_PAD, crate::metrics::toolbar::VERTICAL_CHOICE_PAD);
+                }
                 s.metrics.text_gap = m.spacing.sm;
                 if matches!(class, CapyMenuButton::ChoiceField | CapyMenuButton::ChoiceMenu) { s.metrics = m.choice_field_metrics(); }
                 if class == CapyMenuButton::AlertChoice {
@@ -1939,7 +1949,7 @@ impl SeparatorCatalog for CapyTheme {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CapyMenu { #[default] Context, Button, ChoiceList, Phone }
+pub enum CapyMenu { #[default] Context, Visibility, Button, ChoiceList, Phone }
 
 impl CapyMenuButton {
     pub fn popup(self) -> CapyMenu {
@@ -1995,6 +2005,17 @@ impl MenuCatalog for CapyTheme {
         s.submenu_color = foreground.with_alpha(s.text_color.0[3] * 0.30);
         let mix = if state.is_disabled() { 0. } else if state.is_pressed() { 0.19 } else if state.is_hovered() { 0.10 } else { 0. };
         s.item_fill = foreground.with_alpha(foreground.0[3] * mix);
+        s.check_row = matches!(class, CapyMenu::Context | CapyMenu::Visibility).then(|| {
+            let mut check = self.checkbox_style(CapyCheckbox::Dialog, tone, state);
+            check.gap = m.form.check_gap;
+            check.label_text = m.typography.body;
+            let hover = c.text.with_alpha(c.text.0[3] * m.menu_check_row.hover_alpha);
+            ctk::MenuCheckRow {
+                height: m.menu_check_row.height, pad_x: m.menu_check_row.pad_x, radius: m.radius.control,
+                fill: if state.is_hovered() && !state.is_disabled() { hover } else { Color::TRANSPARENT }, check,
+                label_indent: if class == CapyMenu::Visibility { m.menu_check_row.label_indent } else { 0.0 },
+            }
+        });
         s
     }
 }

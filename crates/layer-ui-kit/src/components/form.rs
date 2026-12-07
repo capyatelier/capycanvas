@@ -98,7 +98,11 @@ pub struct FormRow<'a, I> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Caption { #[default] Hidden, Before, Above }
+pub enum Caption { #[default] Hidden, Before, Indented, Above }
+
+impl Caption {
+    fn indent(self, m: &Metrics) -> f32 { if self == Self::Indented { m.f.caption_indent } else { 0.0 } }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CellSpacing { #[default] Tight, Group }
@@ -681,7 +685,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         };
         match cell.caption {
             Caption::Hidden => control,
-            Caption::Before => ctx.measure_text(row.label, m.label, None).width.ceil() + m.f.caption_gap + control,
+            Caption::Before | Caption::Indented => cell.caption.indent(m) + ctx.measure_text(row.label, m.label, None).width.ceil() + m.f.caption_gap + control,
             Caption::Above => ctx.measure_text(row.label, m.detail, None).width.ceil().max(control),
         }
     }
@@ -694,7 +698,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         };
         match cell.caption {
             Caption::Above => m.detail.line_height + m.f.subtitle_gap + control,
-            Caption::Hidden | Caption::Before => control.max(m.label.line_height),
+            Caption::Hidden | Caption::Before | Caption::Indented => control.max(m.label.line_height),
         }
     }
 
@@ -1033,9 +1037,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let height = self.cell_height(ctx, m, cell, rect.width).min(rect.height);
                     Rect::new(rect.x, rect.y + ((rect.height - height) * 0.5).round(), rect.width, height)
                 }
-                Caption::Before => {
+                Caption::Before | Caption::Indented => {
                     let width = ctx.measure_text(cell.row.label, m.label, None).width.ceil();
-                    let label = Rect::new(rect.x, rect.y + ((rect.height - m.label.line_height) * 0.5).round(), width, m.label.line_height);
+                    let label = Rect::new(rect.x + cell.caption.indent(m), rect.y + ((rect.height - m.label.line_height) * 0.5).round(), width, m.label.line_height);
                     ctx.declare(label).text(cell.row.label, m.label, ink, TextAlign::Start).max_lines(Some(1)).finish();
                     Rect::new(label.max_x() + m.f.caption_gap, rect.y, (rect.max_x() - label.max_x() - m.f.caption_gap).max(0.0), rect.height)
                 }

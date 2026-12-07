@@ -97,8 +97,8 @@
 96	e51d5260ed1f2b6c	1	0	0	0	bubble	-	-
 97	9a39c4d3e1fcf2c2	4	0	0	0	bubble	-	-
 98	4a4777b3efe4664e	4	0	0	0	bubble	-	-
-99	cdf759c9d2d293bd	3	0	0	0	button.standard,layout.context.check.height	-	-
-100	95d4f965b3cfda60	1	0	0	0	button.standard	-	-
+99	cdf759c9d2d293bd	3	0	0	0	button.standard,layout.context.check.height,layout.context.check.pad	-	-
+100	95d4f965b3cfda60	1	0	0	0	button.standard,layout.context.check.hover	-	-
 101	c392a570e7132cfa	1	0	0	0	layout.menu.visibility.margin	-	-
 102	6aaf62f4f54b1f43	1	0	0	0	layout.menu.visibility.margin	-	-
 103	3012f7a76c7ee9d7	3	0	0	0	bubble	-	-
