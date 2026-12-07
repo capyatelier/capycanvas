@@ -185,6 +185,7 @@ pub(crate) trait TransitionResolver {
         now_ns: u64,
     ) -> Color;
     fn resolve_value(&self, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32;
+    fn current_value(&self, key: u64, target: f32, now_ns: u64) -> f32;
     fn resolve_settle(&self, key: u64, target: f32, held: bool, spring: crate::SpringParams, now_ns: u64) -> f32;
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame;
     fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>);
@@ -513,6 +514,12 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return target };
         this.resolve_value_for(&owner, crate::tree::hash_key((&owner, key)), initial, target, transition, now_ns)
+    }
+
+    fn current_value(&self, key: u64, target: f32, now_ns: u64) -> f32 {
+        let this = self.borrow();
+        let Some(owner) = this.current_owner.as_ref() else { return target };
+        this.values.get(&crate::tree::hash_key((owner, key))).and_then(|motion| motion.state(now_ns)).map_or(target, |(value, _)| value)
     }
 
     fn resolve_settle(&self, key: u64, target: f32, held: bool, spring: crate::SpringParams, now_ns: u64) -> f32 {

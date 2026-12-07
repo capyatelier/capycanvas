@@ -37,6 +37,8 @@ impl OptionFace {
     fn labeled(self) -> bool { !matches!(self, Self::Icon(_)) }
 }
 
+fn swatch_reveal_key(id: &impl Hash) -> u64 { hash_key(("swatch-editor", id)) }
+
 fn option_width(option: &FormOption<'_>, labeled: f32, icon: f32, theme: &CapyTheme) -> f32 {
     match option.face { OptionFace::Label => labeled, OptionFace::Icon(_) => icon, OptionFace::IconLabel(_) => labeled + theme.metrics.icon.md + 4.0 }
 }
@@ -607,9 +609,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.ordered_height(&row.entry)).sum(),
                 FormBlock::Tiles { entries, size, .. } => m.tiles_height(w, entries.len(), *size) + if boxed { m.f.image_row_top } else { 0.0 },
                 FormBlock::Comparison { .. } => m.comparison_cells(width)[1].max_y(),
-                FormBlock::Swatches { chips, layout: SwatchLayout::Inline | SwatchLayout::Below, editor, .. } => m.swatch_height(w, chips.len())
+                FormBlock::Swatches { id, chips, layout: SwatchLayout::Inline | SwatchLayout::Below, editor, .. } => m.swatch_height(w, chips.len())
                     + if boxed { m.f.image_row_top } else { m.f.row_pad[1] }
-                    + editor.as_ref().map_or(0.0, |_| m.f.field_height + m.f.swatch_gap),
+                    + (m.f.field_height + m.f.swatch_gap) * ctx.current_value(swatch_reveal_key(id), f32::from(u8::from(editor.is_some()))),
                 FormBlock::Swatches { chips, add, .. } => (chips.len() + usize::from(add.is_some())).div_ceil(m.chip_columns(width)) as f32 * (m.control + m.gap),
                 FormBlock::Picker { stage, .. } => ColorPanelStage::bare_height(width, stage.hdr_range.is_some()) + m.gap,
                 FormBlock::Image { .. } => layer_ui::comparison_layout(width).height * 2.0,
@@ -723,6 +725,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
     fn paint_in<O: Copy + Eq + Hash>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, rect: Rect, m: &Metrics, binding: &mut FormBinding<'_, O, I>) {
         let m = *m;
         let c = &theme.palette;
+        for block in &self.blocks {
+            if let FormBlock::Swatches { id, editor, .. } = block {
+                ctx.transition_value(swatch_reveal_key(id), f32::from(u8::from(editor.is_some())), Some(theme.metrics.motion.reveal()));
+            }
+        }
         let layout = self.layout_in(ctx, theme, rect.width, &m);
         let visible = binding.clip.translate(0.0, ctx.scroll_y());
         let radius = m.f.list_radius;
@@ -960,16 +967,19 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let mut area = area;
                     if let Some(editor) = editor {
                         let width = m.swatch_editor(ctx);
-                        let rect = if suffix {
-                            let rect = Rect::new(area.x, area.y + ((area.height - m.f.field_height) * 0.5).round(), width, m.f.field_height);
-                            area = Rect::new(rect.max_x() + m.f.swatch_gap, area.y, area.width - width - m.f.swatch_gap, area.height);
-                            rect
+                        let reveal = ctx.current_value(swatch_reveal_key(id), 1.0);
+                        let (shown, rect) = if suffix {
+                            let shown = Rect::new(area.x, area.y + ((area.height - m.f.field_height) * 0.5).round(), width * reveal, m.f.field_height);
+                            area = Rect::new(shown.max_x() + m.f.swatch_gap * reveal, area.y, area.width - (width + m.f.swatch_gap) * reveal, area.height);
+                            (shown, Rect::new(shown.max_x() - width, shown.y, width, shown.height))
                         } else {
-                            area.height -= m.f.field_height + m.f.swatch_gap;
-                            Rect::new(area.x + ((area.width - width) * 0.5).floor(), area.y + m.swatch_height(area.width, chips.len()) + m.f.swatch_gap, width, m.f.field_height)
+                            area.height -= (m.f.field_height + m.f.swatch_gap) * reveal;
+                            let shown = Rect::new(area.x + ((area.width - width) * 0.5).floor(), area.y + m.swatch_height(area.width, chips.len()) + m.f.swatch_gap * reveal, width, m.f.field_height * reveal);
+                            (shown, Rect::new(shown.x, shown.max_y() - m.f.field_height, width, m.f.field_height))
                         };
                         let FormField { item, field, name, invalid, readout } = editor.field;
-                        paint_field(ctx, theme, binding, FormField { item, field, name, invalid, readout }, FieldSlot { placeholder: editor.placeholder, rect, enabled: true, class: m.input(), frame: None });
+                        ctx.with_clip(shown, Radii::ZERO, |ctx| paint_field(ctx, theme, binding, FormField { item, field, name, invalid, readout },
+                            FieldSlot { placeholder: editor.placeholder, rect, enabled: true, class: m.input(), frame: None }));
                     }
                     let size = if suffix { m.f.swatch_size[0] } else { m.f.swatch_size[1] };
                     let columns = if suffix { chips.len().max(1) } else { m.swatch_columns(area.width) };

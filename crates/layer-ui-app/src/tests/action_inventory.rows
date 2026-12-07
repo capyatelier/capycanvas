@@ -316,7 +316,7 @@ SET-04|settings|search result row|tap|opens the matching preference|preferences.
 SET-05|settings|Language dropdown|tap|chooses the language|preferences.rs:834|appearance|label:Language|*
 SET-06|settings|Color theme dropdown|tap|chooses light, dark or system|preferences.rs:834|appearance|label:Color theme|*
 SET-07|settings|accent colour swatch (Blue)|tap|sets the accent colour|preferences.rs:743|appearance|label:Blue|*
-SET-08|settings|swatch Custom button|tap|opens the custom colour editor|swatch_selector.rs:141|appearance|label:Custom|*
+SET-08|settings|swatch Custom button|tap|reveals the custom hex entry|swatch_selector.rs:141/155|appearance|label:Custom|O:input:Custom*
 SET-09|settings|Show Capy in Zen mode switch|tap|toggles the preference|preferences.rs:928|appearance|label:Show Capy in Zen mode|A:Preferences
 SET-10|settings|Capy pose radio (Facing forward)|tap|picks the pose|preferences.rs:834|appearance|label:Facing forward|*
 SET-11|settings|motion or contrast level button (Medium)|tap|sets the level|preferences.rs:834|appearance|label:Medium|*

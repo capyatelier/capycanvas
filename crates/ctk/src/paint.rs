@@ -339,6 +339,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.resolve_value(key, None, target, transition)
     }
 
+    pub fn current_value(&self, key: impl Hash, target: f32) -> f32 {
+        self.transitions.map_or(target, |transitions| transitions.current_value(hash_key(("value", key)), target, self.now_ns))
+    }
+
     pub fn settle_value(&mut self, key: impl Hash, target: f32, held: bool, spring: crate::SpringParams) -> f32 {
         let Some(transitions) = self.transitions else { return target };
         self.out.mark_used_interaction();

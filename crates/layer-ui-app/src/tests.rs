@@ -13673,6 +13673,27 @@ fn every_preferences_control_edits_its_shared_setting_and_saves_it() {
 }
 
 #[test]
+fn set_08_custom_swatch_entry_slides_open_over_the_gtk_revealer_time() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, PreferenceKind as K, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Appearance);
+    let item = D::Preference(PreferenceId::DarkBase);
+    let K::Swatches { swatches, .. } = dialog.row(PreferenceId::DarkBase).kind else { unreachable!() };
+    let custom = swatches.iter().position(|s| s.custom).unwrap();
+    dialog.click(dialog_node(item, T::Option(custom)));
+    let start = dialog.t;
+    let mut entry_at = |ms: u64| {
+        dialog.host.build_scene([1200.0, 900.0], 1.0, Some(true), start + ms * 1_000_000);
+        let bounds = node_bounds(&dialog.host, dialog_node(item, T::Field));
+        [bounds.x, bounds.y]
+    };
+    let (opening, revealed, settled) = (entry_at(60), entry_at(250), entry_at(600));
+    assert_ne!(opening, settled, "the entry is still sliding in 60 ms after Custom");
+    assert_eq!(revealed, settled, "the entry has finished revealing after 250 ms");
+}
+
+#[test]
 fn p1_custom_swatch_reveals_a_hex_entry_and_saves_only_the_typed_color() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{PreferenceId, PreferenceKind as K, SettingsPage};

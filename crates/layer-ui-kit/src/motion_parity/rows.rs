@@ -61,6 +61,7 @@ fn swipe_back() -> super::Have { super::Have { pivot: Pivot::Edge, ..have(spring
 fn control_state() -> super::Have { let t = CAPY_METRICS.motion.control_state(); have(tween(t.curve, t.duration), T::Color) }
 fn tint() -> super::Have { let t = CAPY_METRICS.motion.tint(); have(tween(t.curve, t.duration), T::Color) }
 fn tab_state() -> super::Have { let t = CAPY_METRICS.motion.tab_state(); have(tween(t.curve, t.duration), T::Color) }
+fn swatch_reveal() -> super::Have { let t = CAPY_METRICS.motion.reveal(); have(tween(t.curve, t.duration), T::Size) }
 fn toggle() -> super::Have { let t = CAPY_METRICS.motion.toggle(); have(tween(t.curve, t.duration), T::Position) }
 fn dock() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::Size) }
 fn navigation_settle(travel: T) -> super::Have { have(spring(CAPY_METRICS.motion.navigation), travel) }
@@ -109,7 +110,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "page.slide_sheet", gtk: "slide_sheet.rs:25-29 (250 ms ease-out cubic slide from the bottom)", trigger: "open the colour editor swatch sheet or a New Drawing drawer",
             want: want(timed(250.0, EASE_OUT_CUBIC), T::FullSlide), ctk: C::Ctk("ctk DialogPage::paint, MotionTokens::page(Greater)", page) },
         Row { id: "page.swatch_editor", gtk: "swatch_selector.rs:63-69 (Revealer SlideLeft or SlideDown, 250 ms default, gtkrevealer.c:764)", trigger: "choose Custom in a Preferences swatch row",
-            want: want(timed(250.0, EASE_OUT_CUBIC), T::Size), ctk: C::Missing("the custom entry appears without motion") },
+            want: want(timed(250.0, EASE_OUT_CUBIC), T::Size), ctk: C::Ctk("layer-ui-kit form swatch editor, ctk MotionTokens::reveal", swatch_reveal) },
         Row { id: "phone.menu.page", gtk: "workspace_phone_menu.rs:370 (Stack SlideLeftRight 200 ms)", trigger: "open or leave a phone menu page by tap", want: STACK_SLIDE,
             ctk: C::Missing("phone menu pages switch without motion") },
         Row { id: "phone.menu.swipe", gtk: "phone_menu_swipe.rs:118 (150 ms ease-out cubic settle, layer-ui phone.rs:920)", trigger: "release a phone menu swipe back",
