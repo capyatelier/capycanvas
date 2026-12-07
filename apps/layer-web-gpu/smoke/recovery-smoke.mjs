@@ -54,7 +54,8 @@ const navigate = async path => {
 };
 const until = async (expression, step, timeout = 90000) => {
   for (let waited = 0; waited < timeout; waited += 250) {
-    if (await cdp.evaluate(expression)) return;
+    const value = await cdp.evaluate(expression);
+    if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
   assert.fail(`${step}: ${expression} never held`);
@@ -94,7 +95,7 @@ try {
     const [{manifest}] = listing;
     return manifest.restoring.length === 0 && manifest.blocked.length === 0 && ${drawings}.every(key => manifest.drawings.some(drawing => drawing.key === key && drawing.id !== 1024 && drawing.id !== 2048))
       && manifest.drawings.some(drawing => String(drawing.id) === String(manifest.active));
-  })`;
+  }, () => false)`;
   await until(adopted, 'one tab adopts both closed windows and restores their drawings');
   const {targetId} = await cdp.call('Target.createTarget', {url: origin + '/'}, null);
   const second = (await cdp.call('Target.attachToTarget', {targetId, flatten: true}, null)).sessionId;
@@ -108,11 +109,12 @@ try {
   await new Promise(resolve => setTimeout(resolve, 5000));
   await until(adopted, 'a second tab adopts nothing from the live tab');
   await cdp.call('Target.closeTarget', {targetId}, null);
-  const generation = await cdp.evaluate(`sessionStoreFixture.windows().then(windows => Math.max(...windows.map(({manifest}) => manifest?.generation ?? 0)))`);
+  const generation = await until(`sessionStoreFixture.windows().then(windows => Math.max(...windows.map(({manifest}) => manifest?.generation ?? 0)), () => false)`,
+    'the live tab\'s listing is read');
   await navigate('/');
   await until(launched, 'relaunch');
   await installSessionStoreFixture(cdp.evaluate);
-  await until(`sessionStoreFixture.windows().then(windows => windows.some(({manifest}) => manifest?.generation > ${generation}))`, 'the relaunch claims the listed window');
+  await until(`sessionStoreFixture.windows().then(windows => windows.some(({manifest}) => manifest?.generation > ${generation}), () => false)`, 'the relaunch claims the listed window');
   await until(adopted, 'both drawings are restored again after a relaunch');
   assert.deepEqual(cdp.errors, []);
   console.log('Recovery smoke: one tab adopts two closed windows of released 1.0.15 recovery copies, a second tab adopts nothing, and both drawings restore again after a relaunch');
