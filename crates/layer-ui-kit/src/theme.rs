@@ -1892,8 +1892,10 @@ impl ScrollbarCatalog for CapyTheme {
         let expanded = state.is_hovered() || state.is_pressed();
         let ink = |alpha: f32| self.palette.text.with_alpha(self.palette.text.0[3] * alpha);
         let [rest, hover, press] = SCROLLBAR_THUMB_ALPHA;
-        ScrollbarStyle { end_inset: 9., edge_inset: if expanded { 0. } else { 4. }, min_length: 40.,
-            thickness: if expanded { 8. } else { 3. },
+        let margin = self.metrics.spacing.panel_inset;
+        let thickness = if expanded { margin - 2. } else { 3. };
+        ScrollbarStyle { end_inset: 9., edge_inset: (margin - thickness) * 0.5, min_length: 40.,
+            thickness,
             thumb_fill: ink(if state.is_pressed() { press } else if state.is_hovered() { hover } else { rest }),
             track_fill: if expanded { ink(SCROLLBAR_TRACK_HOVER_ALPHA) } else { Color::TRANSPARENT },
             ..self.scrollbar_style(class, tone, state) }

@@ -2046,7 +2046,7 @@ fn photo_properties_shows_the_color_mode_selector_before_scrolling() {
         let thumb_visible = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().any(|cmd| {
             let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return false };
             let r = world_rect_of_cmd(&built.scene, *rect, *transform);
-            r.max_x() == band.max_x() - 4. && r.y >= track.y && r.max_y() <= bottom &&
+            r.max_x() == band.max_x() - 2.5 && r.y >= track.y && r.max_y() <= bottom &&
                 r.width <= 6. && r.height > track.height * 0.75 && r.height < track.height
         });
         assert!(!thumb_visible(&built), "a mouse resting off the scroller reveals nothing, as GTK's indicators do");
@@ -6822,7 +6822,7 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
         let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return false };
         let r = world_rect_of_cmd(&built.scene, *rect, *transform);
         let edge = band.max_x() - r.max_x();
-        ((r.width, edge) == (3., 4.) || (r.width, edge) == (8., 8.))
+        ((r.width, edge) == (3., 2.5) || (r.width, edge) == (6., 1.))
             && r.y >= band.y && r.height > r.width * 2. && r.height < band.height
     });
     assert!(!thumb_visible(&idle));
@@ -10035,7 +10035,7 @@ fn photo_scroll_thumb_uses_the_native_trough_and_minimum_at_both_extents() {
             (r.x > viewport.max_x() - 12. && r.max_x() < viewport.max_x() && r.y >= viewport.y && r.y < viewport.y + 12.
                 && r.width <= 8. && r.height > 15.).then_some(r)
         }).expect("painted narrow overlay indicator");
-        assert_eq!([viewport.max_x() - bar.max_x(), bar.width, bar.y - viewport.y, bar.height], [4., 3., 9., native_height],
+        assert_eq!([viewport.max_x() - bar.max_x(), bar.width, bar.y - viewport.y, bar.height], [2.5, 3., 9., native_height],
             "scroll {key:?}, viewport {viewport:?}, content height {}", viewport.height + scroll.max_scroll_y);
         if key == crate::panel_ctx::scroll_keys::ADJUSTMENTS {
             let pickup = [bar.x + bar.width * 0.5, bar.max_y() - 2.];
@@ -14814,7 +14814,7 @@ fn inp_r4_a_click_or_tap_on_an_inactive_panel_tab_goes_pressed_then_selected_in_
 }
 
 #[test]
-fn panel_scrollbars_sit_at_the_panel_edge_clear_of_every_control() {
+fn panel_scrollbars_are_centred_in_the_panel_margin_clear_of_every_control() {
     ctk::with_shared_measurer(|measurer| measurer.fonts().wait_until_ready());
     let viewport = [1440., 520.];
     let mut checked = 0;
@@ -14839,11 +14839,21 @@ fn panel_scrollbars_sit_at_the_panel_edge_clear_of_every_control() {
                 let bar = track.trough;
                 let panel = inventory.panels.values().find(|panel| ctk_scene::Rect::from_array(panel.rect).contains([bar.x, bar.y])).expect("a panel owns the scrollbar");
                 let edge = panel.rect[0] + panel.rect[2];
-                assert!(bar.max_x() <= edge && edge - bar.max_x() <= 4., "{preset:?} {} {state}: scrollbar {bar:?} is not at the panel edge {edge}", panel.panel);
-                for element in &panel.elements {
-                    if !matches!(element.kind, ElementKind::Slider | ElementKind::Toggle | ElementKind::Segmented | ElementKind::MenuButton | ElementKind::Button) { continue; }
-                    let rect = ctk_scene::Rect::from_array(element.rect);
-                    assert!(rect.intersect(bar).is_empty(), "{preset:?} {} {state}: scrollbar {bar:?} overlaps {:?} {rect:?}", panel.panel, element.kind);
+                let centre = bar.x + bar.width * 0.5;
+                assert!(edge - bar.max_x() >= 0.99, "{preset:?} {} {state}: scrollbar {bar:?} touches the panel edge {edge}", panel.panel);
+                let margin = layer_ui_kit::CAPY_METRICS.spacing.panel_inset;
+                assert!((centre - (edge - margin * 0.5)).abs() <= 1., "{preset:?} {} {state}: scrollbar {bar:?} is not centred in the {margin} px margin before {edge}", panel.panel);
+                let controls = panel.elements.iter()
+                    .filter(|element| matches!(element.kind, ElementKind::Slider | ElementKind::Toggle | ElementKind::Segmented | ElementKind::MenuButton | ElementKind::Button))
+                    .map(|element| ctk_scene::Rect::from_array(element.rect))
+                    .filter(|rect| rect.y < track.viewport.max_y() && rect.max_y() > track.viewport.y)
+                    .collect::<Vec<_>>();
+                for rect in &controls {
+                    assert!(rect.intersect(bar).is_empty(), "{preset:?} {} {state}: scrollbar {bar:?} overlaps {rect:?}", panel.panel);
+                }
+                let outer = controls.iter().map(|rect| rect.max_x()).fold(f32::MIN, f32::max);
+                if outer > edge - margin - 1. {
+                    assert!((centre - (outer + edge) * 0.5).abs() <= 1., "{preset:?} {} {state}: scrollbar {bar:?} is not centred between the controls ending at {outer} and {edge}", panel.panel);
                 }
                 checked += 1;
             }
