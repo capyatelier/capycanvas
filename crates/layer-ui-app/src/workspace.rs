@@ -19,7 +19,7 @@ use layer_ui_kit::components::surface::{
     bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, status_bubble_pill,
 };
 use layer_ui_kit::components::controls::ToolbarButton;
-use layer_ui_kit::components::dock::{DockTabSnapshot, DockTabScroll, DockTabInput, MountedDockTabStrip, DockLayoutMotion, DockMotionId};
+use layer_ui_kit::components::dock::{ColumnGive, DockTabSnapshot, DockTabScroll, DockTabInput, MountedDockTabStrip, DockLayoutMotion, DockMotionId};
 use layer_ui_kit::{
     CapySurface, CapyTheme, bounds_to_rect,
     rect_to_bounds,
@@ -209,6 +209,11 @@ impl WorkspaceController {
             self.resize_start = None;
             return;
         }
+        let give = self.drag.as_ref().filter(|drag| !drag.is_released()).and_then(|drag| match &drag.kind.contact {
+            WorkspaceDragKind::Divider { drag, .. } => drag.give(),
+            _ => None,
+        }).map(|give| ColumnGive { groups: layout.column_groups(give.column), moving_edge: give.moving_edge, under: give.under });
+        self.size_transitions.follow_give(give, now_ns, reduced);
         let resize = self.resize_start.filter(|&(_, _, seq)| acked_action_seq >= seq);
         if resize.is_some() { self.resize_start = None; }
         let Some(previous) = previous else { self.size_transitions.clear(); return };
@@ -816,6 +821,7 @@ impl MountedDockSurface {
             || ((f.zen_hidden || f.zen_fading) && !g.zen_kept);
         let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Group(g.id), moving);
         let glass = GlassState::new(mode, bd);
+        let content = s.workspace.size_transitions.content(g.id).map_or(rect, bounds_to_rect);
         let presented = rect.translate(translation[0], translation[1]);
         let radii = f.drawers.iter().filter_map(|d| match d.anchor {
             layer_ui::DrawerAnchor::Tile { panel, .. } if panel == g.active => d.source(), _ => None,
@@ -828,6 +834,7 @@ impl MountedDockSurface {
         let cutouts = f.bridges.group_cutouts(gid);
         compose_surface(out, s, ComponentKey::Group(gid), PropertyTarget::Group(gid), effect, |out, surface| {
             let body = dock_panel_shell(out, theme, cls, (rect, radii), glass, g.tabs_visible, &cutouts);
+            let body = Rect::new(content.x, body.y, content.width, body.height);
             let body_hit = surface.bind_body(out, rect, radii, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
                 parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: active.localized_label(loc).as_ref(),
             });
@@ -840,7 +847,7 @@ impl MountedDockSurface {
                         group: gid, parent: group_node_id, drag, grip, grip_node: true, accessible: true,
                     }, DockTabFrame {
                         colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
-                        rect, radii, glass: glass.mode, layout, localizer: loc,
+                        rect: content, radii, glass: glass.mode, layout, localizer: loc,
                         panels: &g.panels, active, presentations: &g.tab_presentations,
                         drag: tab_drag, translation,
                         dragging: s.workspace.tab_strip_dragging(gid, drag_pres),
@@ -989,6 +996,7 @@ mod tests {
     };
 
     use crate::{TargetQuery, WorkspaceHost};
+    use layer_ui_kit::components::dock::COLUMN_GIVE;
 
     #[derive(Default)]
     struct StubRenderer;
@@ -1583,6 +1591,62 @@ mod tests {
                 assert_eq!(body, color(&session.layout(vp)), "{phase:?} owner");
             }
         }
+    }
+
+    #[test]
+    fn a_column_dragged_below_its_minimum_gives_up_to_sixteen_pixels_over_its_laid_out_content_then_springs_closed() {
+        let vp = [1440., 1200.];
+        let mut session = make_session();
+        adopt_preset(&mut session, WorkspacePreset::Illustrator, "builtin:workspace:illustrator");
+        session.set_viewport(vp, [1440, 1200]).unwrap();
+        let initial = snap(&mut session, None, 1);
+        let measurements = crate::measure_panel_batch(&initial, vp, 1., false, 1);
+        session.dispatch(UiAction::MeasurePanels { measurements }).unwrap();
+        let snapshot = snap(&mut session, Some(&initial), 2);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snapshot, 0);
+        host.build_scene(vp, 1., Some(false), 0);
+        let group = host.resolved_layout().unwrap().groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap().clone();
+        let divider = host.resolved_layout().unwrap().dividers.iter().find(|d| d.band && d.bounds.x == group.bounds.x + group.bounds.width).unwrap().clone();
+        let start = [divider.bounds.x + divider.bounds.width * 0.5, group.bounds.y + group.bounds.height * 0.5];
+        let bounds = |host: &WorkspaceHost| host.resolved_layout().unwrap().groups.iter().find(|g| g.id == group.id).map(|g| g.bounds);
+        let mut time = 10_000_000;
+        let mut drag = |host: &mut WorkspaceHost, session: &mut UiSession<StubRenderer>, phase, inward: f32| {
+            time += 8_000_000;
+            let update = host.pointer_event(phase, PointerButton::Primary, [start[0] - inward, start[1]], vp, time);
+            for action in update.into_ui_actions() { session.dispatch(action).unwrap(); }
+            host.build_scene(vp, 1., Some(false), time + 1);
+            time + 1
+        };
+        drag(&mut host, &mut session, ContactPhase::Down, 0.);
+        let mut inward = 0.;
+        let minimum = loop {
+            inward += 4.;
+            drag(&mut host, &mut session, ContactPhase::Move, inward);
+            if let Some(content) = host.workspace().size_transitions.content(group.id) { break content.width; }
+            assert!(inward < group.bounds.width, "the column reaches its minimum");
+        };
+        let mut gives = Vec::new();
+        let closed_at = loop {
+            inward += 6.;
+            let now = drag(&mut host, &mut session, ContactPhase::Move, inward);
+            let Some(shown) = bounds(&host).filter(|_| session.layout(vp).groups.iter().any(|g| g.id == group.id)) else { break now };
+            let content = host.workspace().size_transitions.content(group.id).unwrap();
+            assert_eq!(content.width, minimum, "the content stays laid out at the minimum width");
+            assert_eq!((shown.x, shown.y, shown.height), (content.x, content.y, content.height), "the give trims only the dragged edge");
+            gives.push(minimum - shown.width);
+        };
+        assert!(gives.len() > 2 && gives.windows(2).all(|pair| pair[1] >= pair[0]) && gives[0] < gives[gives.len() - 1] && gives.iter().all(|give| *give > 0. && *give <= COLUMN_GIVE),
+            "a heavy give of at most {COLUMN_GIVE} px: {gives:?}");
+        let rail = |host: &WorkspaceHost| host.resolved_layout().unwrap().collapsed.iter().find(|c| c.groups.iter().any(|g| g.group == group.id)).map(|c| c.bounds);
+        let closing = rail(&host).expect("the column closes into its rail");
+        assert!(host.workspace().size_transitions.content(group.id).is_none_or(|b| b.width == minimum), "closing never lays the panel out below its minimum");
+        assert!((closing.width - (minimum - gives.last().unwrap())).abs() < 6., "it closes from where the give left it: {closing:?}");
+        assert!(host.workspace().has_size_transition());
+        let settled = closed_at + 400_000_000;
+        host.build_scene(vp, 1., Some(false), settled);
+        assert!(rail(&host).unwrap().width < closing.width && !host.workspace().has_size_transition(), "the spring finishes closed");
+        drag(&mut host, &mut session, ContactPhase::Up, inward);
     }
 
     #[test]

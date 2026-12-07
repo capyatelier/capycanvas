@@ -2312,3 +2312,40 @@ fn workspace_gestures_aimed_at_a_replaced_layout_end_silently() {
     assert_eq!(crate::durable_layout(&s.state.workspace.layout), before);
     s.require_workspace_idle().unwrap();
 }
+
+#[test]
+fn an_open_column_holds_its_minimum_while_the_finger_gives_below_it_and_reopens_only_past_the_hysteresis() {
+    let (mut s, ..) = stack_fixture();
+    click_column(&mut s, Panel::Layers);
+    let column = s.state.workspace.layout.panel_group(Panel::Layers).and_then(|group| s.state.workspace.layout.collapsed_column_for_group(group)).unwrap();
+    let resolved = s.layout(STACK_VIEW);
+    let divider = resolved.dividers.iter().find(|d| resolved.open_column_at_divider(d.id) == Some(column)).unwrap().clone();
+    let open = resolved.collapsed.iter().find_map(|c| c.open.clone()).unwrap();
+    let inward = if open.direction == Edge::Left { 1. } else { -1. };
+    let start = [divider.bounds.x + divider.bounds.width * 0.5, divider.bounds.y + 200.];
+    let at = |distance: f32| [start[0] + inward * distance, start[1]];
+    let minimum = s.state.workspace.layout.open_column_minimum(column);
+    let shown = |s: &UiSession<Recorder>| s.layout(STACK_VIEW).collapsed.iter().find_map(|c| c.open.clone()).map(|o| o.bounds.width);
+    let give = |s: &UiSession<Recorder>| s.divider_drag.and_then(|(_, drag)| drag.give());
+    let floor = open.bounds.width - minimum;
+    let closing = open.bounds.width - (minimum - 3. * TILE_SIZE).max(TILE_SIZE);
+    drag_divider(&mut s, divider.id, ContactPhase::Down, start);
+    drag_divider(&mut s, divider.id, ContactPhase::Move, at(floor - 10.));
+    assert_eq!(give(&s), None, "above its minimum the column follows the finger");
+    let mut unders = Vec::new();
+    for distance in [floor + 10., floor + 60., closing - 1.] {
+        drag_divider(&mut s, divider.id, ContactPhase::Move, at(distance));
+        assert_eq!(shown(&s), Some(minimum), "the column is never laid out below its minimum");
+        let give = give(&s).expect("the finger is below the minimum");
+        assert_eq!((give.column, give.moving_edge), (column, if inward > 0. { Edge::Left } else { Edge::Right }));
+        unders.push(give.under);
+    }
+    assert!(unders.windows(2).all(|pair| pair[1] > pair[0]) && (unders[0] - 10.).abs() < 0.5, "the give is the finger's distance below the minimum: {unders:?}");
+    drag_divider(&mut s, divider.id, ContactPhase::Move, at(closing + 1.));
+    assert_eq!((s.state.workspace.layout.open_stack_column(column), give(&s)), (None, None), "crossing the crossover closes it mid-drag");
+    drag_divider(&mut s, divider.id, ContactPhase::Move, at(closing - 40.));
+    assert_eq!(s.state.workspace.layout.open_stack_column(column), None, "inside the hysteresis band it stays closed");
+    drag_divider(&mut s, divider.id, ContactPhase::Move, at(closing - 60.));
+    assert_eq!(s.state.workspace.layout.open_stack_column(column), Some(column), "past the hysteresis it reopens");
+    drag_divider(&mut s, divider.id, ContactPhase::Up, at(closing - 60.));
+}

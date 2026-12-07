@@ -15647,10 +15647,10 @@ mod tests {
             let collapsed = t.session.state.workspace.clone();
             assert!(collapsed.layout.is_collapsed(t.root));
             assert_eq!(collapsed.layout.collapsed[0].expanded_width, t.saved_width);
-            // Reversing this collapse resumes immediately, even before the
-            // pointer has reached the minimum-width edge.
-            t.drag(ContactPhase::Move, threshold + 0.5);
-            assert!(!t.session.state.workspace.layout.is_collapsed(t.root));
+            t.drag(ContactPhase::Move, threshold + 50.);
+            assert_eq!(t.session.state.workspace, collapsed, "a collapse holds inside its 50 px hysteresis");
+            t.drag(ContactPhase::Move, threshold + 50.5);
+            assert!(!t.session.state.workspace.layout.is_collapsed(t.root), "past its hysteresis it reopens before the minimum-width edge");
             assert!((t.width() - t.minimum).abs() < 0.01);
             t.drag(ContactPhase::Move, threshold - 0.5);
             assert_eq!(t.session.state.workspace, collapsed);
@@ -15742,7 +15742,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_collapse_reverses_at_its_original_threshold_without_an_edge_wait() {
+    fn drag_collapse_reverses_past_its_hysteresis_without_an_edge_wait() {
         for right in [false, true] {
             for nested in [None, Some(right)] {
                 for finish in 0..3 {
@@ -15774,12 +15774,12 @@ mod tests {
                         let collapsed = t.session.state.workspace.clone();
                         t.drag(ContactPhase::Move, distance(threshold - 10.));
                         assert_eq!(t.session.state.workspace, collapsed);
-                        t.drag(ContactPhase::Move, distance(threshold));
+                        t.drag(ContactPhase::Move, distance(threshold + 50.));
                         assert!(
                             t.session.state.workspace.layout.is_collapsed(t.root),
-                            "the collapse threshold is inclusive"
+                            "the hysteresis is inclusive"
                         );
-                        t.drag(ContactPhase::Move, distance(threshold + 0.5));
+                        t.drag(ContactPhase::Move, distance(threshold + 50.5));
                         assert!(
                             !t.session.state.workspace.layout.is_collapsed(t.root),
                             "right={right}, nested={nested:?}"
@@ -15793,7 +15793,7 @@ mod tests {
                     let after = t.session.state.workspace.clone();
                     match finish {
                         0 => {
-                            t.drag(ContactPhase::Up, distance(threshold + 0.5));
+                            t.drag(ContactPhase::Up, distance(threshold + 50.5));
                             invoke(&mut t.session, CommandId::UndoWorkspace);
                             assert_eq!(t.session.state.workspace, before);
                             assert!(!t.session.command(CommandId::UndoWorkspace).enabled);

@@ -62,14 +62,15 @@ pub(crate) struct OwnerResize {
     sign: f32,
     closed_edge: f32,
     outer: f32,
-    close_at: f32,
+    pub(super) close_at: f32,
     pub hold: f32,
     pub caught: bool,
     pub reopen_width: f32,
     pub cross: f32,
 }
 impl OwnerResize {
-    fn width(self, x: f32) -> f32 {
+    pub(super) fn moving_edge(self) -> Edge { if self.sign > 0. { Edge::Right } else { Edge::Left } }
+    pub(super) fn width(self, x: f32) -> f32 {
         (x - self.outer) * self.sign - WORKSPACE_SPACING * 0.5
     }
     pub fn closes(self, x: f32) -> bool {
@@ -941,19 +942,24 @@ impl DockLayout {
         }
     }
 
-    pub(super) fn resize_column_edge(&mut self, divider: &Divider, delta: f32, geometry: &ResolvedLayout) -> bool {
+    pub fn column_groups(&self, column: u32) -> Vec<u32> {
         fn groups(node: &DockNode, out: &mut Vec<u32>) {
             match node {
                 DockNode::Tabs { id, .. } => out.push(*id),
                 DockNode::Split { first, second, .. } => { groups(first, out); groups(second, out); }
             }
         }
+        let mut out = Vec::new();
+        if let Some(node) = self.node(column) { groups(node, &mut out); }
+        out
+    }
+
+    pub(super) fn resize_column_edge(&mut self, divider: &Divider, delta: f32, geometry: &ResolvedLayout) -> bool {
         let Some((column, edge)) = self.divider_column(divider) else { return false };
         let Some(bounds) = self.node(column).and_then(|node| subtree_bounds(node, geometry)) else { return false };
         let node = self.node(column).unwrap();
         let mut width = (bounds.width + if edge == Edge::Left { delta } else { -delta }).max(self.column_min_width(node, bounds.height));
-        let mut affected = Vec::new();
-        groups(node, &mut affected);
+        let affected = self.column_groups(column);
         self.fit_tab_groups.retain(|g| !affected.contains(g));
         let band = self.bands.iter_mut().find(|b| b.root.find(column).is_some()).unwrap();
         let mut extent = column_width(&mut band.root, column, width, geometry).unwrap() + WORKSPACE_SPACING;

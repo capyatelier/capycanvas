@@ -526,6 +526,8 @@ impl WorkspaceHost {
     }
     #[cfg(test)]
     pub(crate) fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
+    #[cfg(test)]
+    pub(crate) fn workspace(&self) -> &crate::workspace::WorkspaceController { &self.state.workspace }
     pub fn popup_surface(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
         self.state.popups.surface_spec(slot, scale, || self.state.frame_theme(dark).colors_fingerprint())
     }

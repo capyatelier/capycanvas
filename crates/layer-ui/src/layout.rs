@@ -188,6 +188,7 @@ pub const TOOLBAR_DIVIDER_INSET: f32 = (TILE_SIZE - DIVIDER_LENGTH) / 2.0;
 pub const WORKSPACE_PROXIMITY: f32 = 80.0;
 const PANEL_SNAP_DISTANCE: f32 = WORKSPACE_PROXIMITY * 0.5;
 const COLUMN_COLLAPSE_DISTANCE: f32 = 3.0 * TILE_SIZE;
+const COLUMN_REOPEN_HYSTERESIS: f32 = 50.0;
 #[cfg(test)]
 const TOOL_TILE_COUNT: usize = crate::TOOLBAR_CONTROLS.len();
 
@@ -746,15 +747,21 @@ pub fn tile_layout(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DividerGive { pub column: u32, pub moving_edge: Edge, pub under: f32 }
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DividerDrag {
     offset: [f32; 2],
     owner: Option<OwnerResize>,
+    give: Option<DividerGive>,
 }
 impl DividerDrag {
+    pub fn give(&self) -> Option<DividerGive> { self.give }
     fn new(pointer: [f32; 2], divider: Bounds) -> Self {
         Self {
             owner: None,
+            give: None,
             offset: [
                 pointer[0] - divider.x - divider.width * 0.5,
                 pointer[1] - divider.y - divider.height * 0.5,
@@ -2821,6 +2828,7 @@ impl DockLayout {
             return Ok(());
         }
         let Some(mut owner) = drag.owner else { return self.resize_workspace(id, point, viewport); };
+        drag.give = None;
         for _ in 0..2 {
             if !self.owner_open(owner.owner) {
                 if owner.closes(point[0]) { break; }
@@ -2831,7 +2839,11 @@ impl DockLayout {
                 owner = self.close_resize_owner(owner, viewport, original, &resolve)?;
             } else {
                 owner.caught |= owner.catches(point[0]);
-                if owner.caught { self.resize_workspace(id, point, viewport)?; }
+                if owner.caught {
+                    self.resize_workspace(id, point, viewport)?;
+                    drag.give = self.resize_owner_width(owner.owner, viewport, &resolve).map(|shown| shown - owner.width(point[0]))
+                        .filter(|under| *under > 0.).map(|under| DividerGive { column: owner.owner.root(), moving_edge: owner.moving_edge(), under });
+                }
             }
             break;
         }
@@ -2881,6 +2893,7 @@ impl DockLayout {
         }
         let root = owner.owner.root();
         owner.reopen_width = self.resize_owner_width(owner.owner, viewport, resolve).unwrap_or(owner.reopen_width);
+        owner.close_at += COLUMN_REOPEN_HYSTERESIS;
         let original = original.collapsed.iter().find(|c| c.root == root).map(|c| c.expanded_width)
             .or_else(|| original.column_width_before_resize(root, viewport));
         match owner.owner {

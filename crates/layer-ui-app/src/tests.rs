@@ -14335,6 +14335,8 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             vec![Finger, Pen], Drag([0.0, 160.0]), Box::new(|s| s.scroll_travel == 0.0 && s.settled && !s.moved_panel())),
         ("SPR-2 layer row finger and pen swipe settles open on its spring", "swipe_row.rs:174", Workspace, Box::new(layer_row),
             vec![Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| s.swipe && s.settled)),
+        ("SPR-3 column edge drag past its minimum gives, closes at the crossover and settles", "workspace.rs column swipe closed", Workspace,
+            Box::new(query(TargetQuery::RightColumnEdge)), vec![Mouse, Finger, Pen], Drag([400.0, 0.0]), Box::new(|s| s.acted("DragDivider") && s.settled)),
         ("6.1 list scrollbar thumb mouse drag scrolls the list", "input.rs:202", Workspace,
             Box::new(|h: &WorkspaceHost| h.latest_layout().hits.iter().find_map(|(_, hit)| match h.latest_layout().parts.panel(*hit) {
                 Some((_, PP::Scrollbar { key, track })) if key == crate::panel_ctx::scroll_keys::LAYERS => Some(track.thumb(h.scroll_offset(key))),
