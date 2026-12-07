@@ -46,7 +46,6 @@ pub(crate) fn resolve_header_geometry(snap: &UiSnapshot, width: f32) -> HeaderGe
     resolve_header_geometry_with_order(snap, width, chrome, &layer_ui_kit::CAPY_METRICS, None, ctk::WindowControlOrder::default())
 }
 
-const POLICY_DRAG_SLOP: f32 = 4.0;
 fn header_popup(snap: &UiSnapshot, geom: Option<&HeaderGeometry>, part: &HeaderPart) -> Option<MenuSource> {
     use HeaderPart as P;
     let key = match part {
@@ -303,13 +302,13 @@ impl HeaderComponent {
             }
             PointerPhase::Move => {
                 let grant = match self.press.as_mut()? {
-                    HeaderPress::Tab(drag, grant) => match drag.pointer_move(event.pos, event.now_ns, POLICY_DRAG_SLOP) {
+                    HeaderPress::Tab(drag, grant) => match drag.pointer_move(event.pos, event.now_ns) {
                         DocumentTabDragStep::MovedWindow => grant.take(),
                         DocumentTabDragStep::Updated => return Some(Update::consumed().with_rebuild()),
                         DocumentTabDragStep::Pending => return Some(Update::consumed()),
                     },
                     HeaderPress::Zen(origin, grant) => {
-                        if (event.pos[0] - origin[0]).hypot(event.pos[1] - origin[1]) < POLICY_DRAG_SLOP || grant.is_none() {
+                        if (event.pos[0] - origin[0]).hypot(event.pos[1] - origin[1]) < ctk::DEFAULT_DRAG_SLOP || grant.is_none() {
                             return Some(Update::consumed());
                         }
                         grant.take()
@@ -1294,7 +1293,7 @@ mod tests {
         let mut drag = DocumentTabDragState::begin(
             "tab-1".into(), vec!["tab-1".into(), "tab-2".into()], [75.0, 18.0], Rect::new(0.0, 0.0, 300.0, 36.0), 1_000,
         ).unwrap();
-        let _ = drag.pointer_move([230.0, 18.0], 2_000, POLICY_DRAG_SLOP);
+        let _ = drag.pointer_move([230.0, 18.0], 2_000);
         let mid = drag.interpolated_offsets(2_000 + TAB_SLIDE_DURATION_NS / 2);
         let end = drag.interpolated_offsets(2_000 + TAB_SLIDE_DURATION_NS);
         assert!(mid[1] < -100.0 && mid[1] > -150.0);

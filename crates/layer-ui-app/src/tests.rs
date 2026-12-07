@@ -908,6 +908,8 @@ fn zoom_readout_popover_runs_shared_items_fields_and_navigation_until_escape() {
     assert!(receipt.bounds.rect.max_y() <= readout.y && receipt.bounds.pointer.is_some());
     let level = menu.menu.sections.iter().flatten().position(|i| i.action == Some(UiAction::SetZoom { zoom: 2.0 })).unwrap();
     let row = center(part(&host, W::ZoomItem(level)).unwrap());
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, row, viewport, 4);
+    assert!(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [row[0] - 400., row[1]], viewport, 4).ui_actions().next().is_none(), "a press released off its row activates nothing");
     assert!(click(&mut host, row, 4).ui_actions().any(|a| *a == UiAction::SetZoom { zoom: 2.0 }));
     assert!(host.build_scene(viewport, 1.0, Some(true), 6).scene.hit_regions.1.is_none());
 

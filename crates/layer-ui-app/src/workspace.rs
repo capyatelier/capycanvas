@@ -58,7 +58,6 @@ pub(crate) fn previous_tabs(state: &HostState) -> Option<&Arc<DockTabSnapshot>> 
     Some(&state.layout.tabs)
 }
 
-const POLICY_TAB_DRAG_THRESHOLD: f32 = 4.0;
 const POLICY_MOVE_SETTLE_EPSILON: f32 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +174,6 @@ pub struct WorkspaceController {
     edge_drag: Option<EdgeDrag>,
     drag: Option<OptimisticDrag<WorkspaceDrag>>,
     last_click: DoubleClickTracker<WorkspaceClickTarget>,
-    canvas_view_info_pressed: bool,
     pub(crate) zoom: crate::zoom::ZoomPopoverState,
     pub(crate) tabs: DockTabScroll,
     size_transitions: DockLayoutMotion,
@@ -218,7 +216,7 @@ impl WorkspaceController {
     }
     pub fn has_active_interaction(&self) -> bool {
         self.drag.as_ref().is_some_and(|drag| !matches!(drag.kind.contact, WorkspaceDragKind::Cancelled))
-            || self.canvas_view_info_pressed || self.zoom.has_active_interaction()
+            || self.zoom.has_active_interaction()
     }
     pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
         OptimisticDrag::reconcile(&mut self.drag, acked_action_seq)
@@ -237,7 +235,7 @@ impl WorkspaceController {
     }
     pub(crate) fn is_dragging_tab_in(&self, group: u32) -> bool {
         self.drag.as_ref().is_some_and(|d| {
-            !d.is_released() && d.distance() >= POLICY_TAB_DRAG_THRESHOLD
+            !d.is_released() && d.distance() >= ctk::DEFAULT_DRAG_SLOP
                 && matches!(
                     d.kind.contact,
                     WorkspaceDragKind::WorkspaceItem {
@@ -366,12 +364,10 @@ impl WorkspaceController {
             _ => ev.pos,
         });
         let target = hit.and_then(|h| layout.parts.workspace(h));
+        if matches!(target, Some(P::CanvasViewInfo)) { return ctk::button_pointer_update(ev, || state.workspace.zoom.toggle()); }
         if let Some(snap) = state.snapshot.clone() {
             let rect = hit.and_then(|h| layout.hits.iter().find_map(|(r, x)| (*x == h).then_some(*r)));
-            let part = if ev.phase == PointerPhase::Up {
-                layout.hits.hit_test_owned(ev.pos).and_then(|(_, _, h, _)| layout.parts.workspace(*h))
-            } else { target };
-            if let Some(update) = state.workspace.zoom.handle_pointer(ev, part, rect, &snap, || state.shell.next_action_seq()) {
+            if let Some(update) = state.workspace.zoom.handle_pointer(ev, target, rect, &snap, || state.shell.next_action_seq()) {
                 return update;
             }
         }
@@ -445,24 +441,10 @@ impl WorkspaceController {
                     }
                     cust(CA::ToggleColumnDrawer { group, panel })
                 }
-                Some(P::CanvasViewInfo) => {
-                    state.workspace.canvas_view_info_pressed = true;
-                    Update::consumed().with_capture()
-                }
-                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::ZoomSurface | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
+                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
                 None => Update::ignored(),
             },
             PointerPhase::Move | PointerPhase::Up => {
-                if state.workspace.canvas_view_info_pressed {
-                    if ev.phase == PointerPhase::Move {
-                        return Update::consumed();
-                    }
-                    state.workspace.canvas_view_info_pressed = false;
-                    if layout.hits.hit_test_owned(ev.pos).is_some_and(|(_, _, h, _)| matches!(layout.parts.workspace(*h), Some(P::CanvasViewInfo))) {
-                        return state.workspace.zoom.toggle().with_release();
-                    }
-                    return Update::consumed().with_release();
-                }
                 if ev.phase == PointerPhase::Up { state.workspace.edge_drag = None; }
                 let Some(drag) = state.workspace.drag.as_mut().filter(|d| !d.is_released()) else {
                     return Update::ignored();
@@ -473,7 +455,7 @@ impl WorkspaceController {
                     (C::Up, drag.delta())
                 } else { (C::Move, drag.move_to(pos)) };
                 let mut update = Update::consumed();
-                if !up && drag.distance() >= POLICY_TAB_DRAG_THRESHOLD
+                if !up && drag.distance() >= ctk::DEFAULT_DRAG_SLOP
                     && let D::WorkspaceItem { pending_tab, .. } = &mut drag.kind.contact
                 {
                     if let Some((tabs, clip)) = pending_tab.take() {
@@ -493,10 +475,6 @@ impl WorkspaceController {
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 state.workspace.edge_drag = None;
-                if state.workspace.canvas_view_info_pressed {
-                    state.workspace.canvas_view_info_pressed = false;
-                    return Update::consumed().with_release();
-                }
                 state.workspace.cancel_interaction(ev, &layout.tabs, state.shell.next_action_seq())
             }
         }
@@ -542,7 +520,6 @@ impl WorkspaceController {
     }
     fn cancel_interaction(&mut self, event: &PointerEvent, tabs: &DockTabSnapshot, seq: u64) -> Update<AppIntent> {
         self.edge_drag = None;
-        self.canvas_view_info_pressed = false;
         let Some(drag) = self.drag.as_mut().filter(|d| !d.is_released()) else { return Update::ignored() };
         let intent = drag.kind.action(ContactPhase::Cancel, event.pos, event.viewport, tabs);
         drag.kind.cancel();

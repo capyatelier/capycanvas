@@ -32,24 +32,20 @@ impl CameraField {
 pub(crate) struct ZoomPopoverState {
     popover: Popover<()>,
     sliders: SliderGroup<CameraField, NumericControl>,
-    pressed: Option<WorkspacePart>,
 }
 
 impl ZoomPopoverState {
     pub(crate) fn is_open(&self) -> bool { self.popover.open_key().is_some() }
     pub(crate) fn generation(&self) -> u64 { self.popover.generation(OWNER) }
-    pub(crate) fn has_active_interaction(&self) -> bool { self.pressed.is_some() || self.sliders.is_dragging() }
+    pub(crate) fn has_active_interaction(&self) -> bool { self.sliders.is_dragging() }
 
     pub(crate) fn toggle(&mut self) -> Update<AppIntent> {
-        self.pressed = None;
         self.popover.toggle(());
         Update::consumed().with_rebuild()
     }
 
     pub(crate) fn dismiss(&mut self, generation: Option<u64>) -> bool {
-        let dismissed = self.popover.dismiss(OWNER, generation);
-        if dismissed { self.pressed = None; }
-        dismissed
+        self.popover.dismiss(OWNER, generation)
     }
 
     fn value(&self, field: CameraField, camera: &Camera) -> f32 {
@@ -61,28 +57,20 @@ impl ZoomPopoverState {
     ) -> Option<Update<AppIntent>> {
         let resolve = |numeric: &NumericControl, current: f32, fill: f32| numeric.resolve_position(f64::from(current), fill) as f32;
         let message = |field: &CameraField, _: PointerPhase, value: f32| AppIntent::from(field.action(value));
-        if ev.phase == PointerPhase::Down {
-            return match part? {
-                WorkspacePart::ZoomField(field) => {
-                    self.sliders.reconcile(snap.acked_action_seq);
-                    let numeric = field.numeric();
-                    let hit = SliderHit { id: &field, track: rect?, vertical: false, value: field.value(&snap.camera), meta: &numeric };
-                    self.sliders.handle_pointer(ev, Some(hit), seq, resolve, message)
-                }
-                part @ (WorkspacePart::ZoomItem(_) | WorkspacePart::ZoomButton(_)) => {
-                    self.pressed = Some(part);
-                    Some(Update::consumed().with_capture())
-                }
-                WorkspacePart::ZoomSurface => Some(Update::consumed()),
-                _ => None,
-            };
+        let down = ev.phase == PointerPhase::Down;
+        if !down && self.sliders.is_dragging() { return self.sliders.handle_pointer(ev, None, seq, resolve, message); }
+        match part? {
+            WorkspacePart::ZoomField(field) if down => {
+                self.sliders.reconcile(snap.acked_action_seq);
+                let numeric = field.numeric();
+                let hit = SliderHit { id: &field, track: rect?, vertical: false, value: field.value(&snap.camera), meta: &numeric };
+                self.sliders.handle_pointer(ev, Some(hit), seq, resolve, message)
+            }
+            part @ (WorkspacePart::ZoomItem(_) | WorkspacePart::ZoomButton(_)) =>
+                Some(ctk::button_pointer_update(ev, || self.activate(part, snap).unwrap_or_else(Update::consumed))),
+            WorkspacePart::ZoomSurface if down => Some(Update::consumed()),
+            _ => None,
         }
-        if self.sliders.is_dragging() { return self.sliders.handle_pointer(ev, None, seq, resolve, message); }
-        let pressed = self.pressed?;
-        if ev.phase == PointerPhase::Move { return Some(Update::consumed()); }
-        self.pressed = None;
-        let activated = (ev.phase == PointerPhase::Up && part == Some(pressed)).then(|| self.activate(pressed, snap)).flatten();
-        Some(activated.unwrap_or_else(Update::consumed).with_release())
     }
 
     pub(crate) fn activate(&mut self, part: WorkspacePart, snap: &UiSnapshot) -> Option<Update<AppIntent>> {

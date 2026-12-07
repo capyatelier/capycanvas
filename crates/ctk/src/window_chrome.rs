@@ -10,7 +10,6 @@ use ctk_scene::{Radii, Rect, ShapeKind};
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
 pub const WINDOW_CONTROL_SPACING: f32 = 3.0;
-const WINDOW_DRAG_SLOP: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TiledEdges { pub left: bool, pub right: bool, pub top: bool, pub bottom: bool }
@@ -432,7 +431,7 @@ impl WindowChromeInteraction {
 
     pub fn drag_region_move(&mut self, pos: [f32; 2]) -> Option<Option<WindowCommand>> {
         let (origin, _) = self.pending_move.as_ref()?;
-        if (pos[0] - origin[0]).hypot(pos[1] - origin[1]) >= WINDOW_DRAG_SLOP {
+        if (pos[0] - origin[0]).hypot(pos[1] - origin[1]) >= crate::DEFAULT_DRAG_SLOP {
             let (_, grant) = self.pending_move.take()?;
             self.drag_click.clear();
             Some(Some(WindowCommand::StartMove(grant)))

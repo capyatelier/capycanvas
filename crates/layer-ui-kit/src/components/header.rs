@@ -487,10 +487,10 @@ impl DocumentTabDragState {
             && now_ns.saturating_sub(self.anim_start_ns) < TAB_SLIDE_DURATION_NS
     }
 
-    pub fn pointer_move(&mut self, pos: [f32; 2], now_ns: u64, slop: f32) -> DocumentTabDragStep {
+    pub fn pointer_move(&mut self, pos: [f32; 2], now_ns: u64) -> DocumentTabDragStep {
         let delta = [pos[0] - self.origin[0], pos[1] - self.origin[1]];
         if !self.dragging {
-            if delta[0].hypot(delta[1]) < slop {
+            if delta[0].hypot(delta[1]) < ctk::DEFAULT_DRAG_SLOP {
                 return DocumentTabDragStep::Pending;
             }
             if tab_drag_moves_window(delta) {
