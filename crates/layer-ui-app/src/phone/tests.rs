@@ -13,20 +13,28 @@ pub(super) struct Phone {
     pub host: WorkspaceHost,
     pub snap: Arc<UiSnapshot>,
     pub viewport: [f32; 2],
+    pub scale: f32,
     pub seq: u64,
     pub now: u64,
 }
 
 impl Phone {
-    pub fn new(viewport: [f32; 2], insets: ctk::WindowInsets) -> Self {
-        let mut session = test_session_with_preset(Platform::Gtk, viewport.map(|v| v as u32), WorkspacePreset::Painter);
-        let snap = apply_host_measurements(&mut session, viewport, 1., 1);
+    pub fn new(viewport: [f32; 2], insets: ctk::WindowInsets) -> Self { Self::on(Platform::Gtk, 1., viewport, insets) }
+
+    pub fn note10() -> Self {
+        let insets = ctk::WindowInsets { safe_area: ctk::EdgeInsets { top: 30., bottom: 48., ..Default::default() }, ..Default::default() };
+        Self::on(Platform::Android, 2.625, [1080. / 2.625, 2280. / 2.625], insets)
+    }
+
+    pub fn on(platform: Platform, scale: f32, viewport: [f32; 2], insets: ctk::WindowInsets) -> Self {
+        let mut session = test_session_with_preset(platform, viewport.map(|v| (v * scale) as u32), WorkspacePreset::Painter);
+        let snap = apply_host_measurements(&mut session, viewport, scale, 1);
         let mut host = WorkspaceHost::new();
         let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
         chrome.insets = insets;
         host.set_window_chrome(chrome);
         host.update_snapshot(snap.clone(), 0);
-        let mut phone = Self { session, host, snap, viewport, seq: 2, now: 0 };
+        let mut phone = Self { session, host, snap, viewport, scale, seq: 2, now: 0 };
         phone.settle();
         phone
     }
@@ -34,7 +42,7 @@ impl Phone {
     pub fn settle(&mut self) {
         for _ in 0..4 {
             self.now += 1_000_000;
-            let actions = self.host.build_scene(self.viewport, 1., Some(false), self.now).actions;
+            let actions = self.host.build_scene(self.viewport, self.scale, Some(false), self.now).actions;
             if actions.is_empty() { return; }
             for action in actions { self.session.dispatch(action).unwrap(); }
             self.publish();
@@ -615,4 +623,103 @@ fn a_tile_opened_layers_drawer_switches_to_layer_properties_through_its_footer()
     let actions = phone.tap(at);
     phone.apply(actions);
     assert_eq!(phone.session.state().customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(false));
+}
+
+#[test]
+fn inp_r5_a_finger_drives_the_menu_tool_settings_tiles_and_drawers_at_the_note_10_layout() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    let mut phone = Phone::note10();
+    let layout = phone.layout();
+    let actions = phone.tap(center(layout.capy));
+    assert!(!actions.is_empty(), "a tap on Capy reaches the shared layout");
+    phone.apply(actions);
+    let view = phone.snap.phone_menu.clone().expect("Capy opens its menu");
+    let root = view.pages.iter().find(|page| page.parent.is_none()).unwrap();
+    let (position, target) = root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
+        .find_map(|(position, row)| row.target.clone().map(|route| (position, route))).expect("the main page opens a submenu");
+    let row = menu_rect(&phone, M::Row(position)).expect("the submenu row is presented");
+    let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
+    assert_eq!(actions, [UiAction::Phone { action: PhoneAction::MenuSelect { route: target.clone() } }], "a tap on a submenu row opens it");
+    phone.apply(actions);
+    let page = menu_rect(&phone, M::Page).expect("the submenu page is presented");
+    let rows = phone.snap.phone_menu.as_ref().unwrap().pages.iter().find(|p| p.id == target).unwrap().sections.iter().flatten().count();
+    let sub = phone.snap.phone_menu.as_ref().unwrap().pages.iter().find(|p| p.id == target).unwrap().clone();
+    let (spot, _) = sub.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
+        .find(|(_, row)| row.action.is_some() && row.target.is_none()).expect("the submenu lists an item");
+    let item = menu_rect(&phone, M::Row(spot)).expect("the item is presented");
+    let at = [item.x + item.width * 0.5, item.y + item.height * 0.5];
+    phone.now += 1_000_000;
+    let _ = phone.host.touch_event(1, ContactPhase::Down, at, phone.viewport, phone.now);
+    phone.now += 20_000_000;
+    let chosen = phone.host.touch_event(1, ContactPhase::Up, at, phone.viewport, phone.now);
+    assert!(chosen.ops.iter().any(|op| matches!(op, crate::AppOutputOp::Action(_))), "a tap on a submenu item {spot:?} in a {rows}-row page chooses it");
+    let back = menu_rect(&phone, M::Back).expect("a subpage has a Back row");
+    let start = [back.x + 8., back.y + back.height * 2.5];
+    let mut swiped: Vec<UiAction> = Vec::new();
+    phone.now += 1_000_000;
+    let out = phone.host.touch_event(2, ContactPhase::Down, start, phone.viewport, phone.now);
+    swiped.extend(phone.deliver(out));
+    for step in 1..=6 {
+        phone.now += 16_000_000;
+        let out = phone.host.touch_event(2, ContactPhase::Move, [start[0] + page.width * 0.08 * step as f32, start[1]], phone.viewport, phone.now);
+        swiped.extend(phone.deliver(out));
+    }
+    phone.now += 16_000_000;
+    let out = phone.host.touch_event(2, ContactPhase::Up, [start[0] + page.width * 0.48, start[1]], phone.viewport, phone.now);
+    swiped.extend(phone.deliver(out));
+    assert_eq!(swiped, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "a swipe goes back a page");
+    phone.apply(swiped);
+    let mut phone = Phone::note10();
+    let actions = phone.tap(center(phone.layout().settings));
+    phone.apply(actions);
+    assert!(phone.session.state().customization.drawer.is_some(), "a tap on the settings tile opens tool settings");
+    let mut phone = Phone::note10();
+    let tile = center(phone.layout().tools[1]);
+    let _ = touch(&mut phone, ContactPhase::Down, tile, 1_000_000);
+    let due = phone.host.next_timer_ns().expect("a held tile arms its hold");
+    phone.now = due;
+    let _ = phone.host.tick_timers(due);
+    assert!(phone.host.active_menu_popup().is_some(), "holding a tile opens its menu");
+}
+
+#[test]
+fn inp_r5_every_phone_bar_part_and_menu_row_answers_a_finger_at_the_note_10_layout() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    let probe = Box::new(Phone::note10());
+    let layout = probe.host.latest_layout();
+    let mut parts: Vec<(PhonePart, ctk_scene::Rect)> = layout.hits.iter().filter_map(|(rect, hit)| layout.parts.phone(*hit).map(|part| (part, *rect)))
+        .filter(|(part, _)| matches!(part, PhonePart::Tool(_) | PhonePart::Capy | PhonePart::Settings)).collect();
+    parts.dedup_by_key(|(part, _)| *part);
+    assert!(parts.len() > 4, "the Note 10 bars mount their tiles: {parts:?}");
+    let mut failures = Vec::new();
+    for (part, rect) in parts {
+        let mut phone = Box::new(Phone::note10());
+        let at = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let actions = phone.tap(at);
+        if actions.is_empty() && phone.host.active_menu_popup().is_none() { failures.push(format!("tap {part:?} at {at:?} did nothing")); }
+        if let PhonePart::Tool(_) | PhonePart::Capy = part {
+            let mut phone = Box::new(Phone::note10());
+            let mut held = touch(&mut phone, ContactPhase::Down, at, 1_000_000);
+            let Some(due) = phone.host.next_timer_ns() else { failures.push(format!("hold {part:?} armed nothing")); continue };
+            phone.now = due;
+            let fired = phone.host.tick_timers(due);
+            held.extend(phone.deliver(fired));
+            if held.is_empty() && phone.host.active_menu_popup().is_none() { failures.push(format!("hold {part:?} at {at:?} did nothing")); }
+        }
+    }
+    let mut phone = Box::new(Phone::note10());
+    let actions = phone.tap(center(phone.layout().capy));
+    phone.apply(actions);
+    let view = phone.snap.phone_menu.clone().expect("Capy opens its menu");
+    let root = view.pages.iter().find(|page| page.parent.is_none()).unwrap();
+    for (position, row) in root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row))) {
+        let Some(route) = row.target.clone() else { continue };
+        let mut fresh = Box::new(Phone::note10());
+        let opened = fresh.tap(center(fresh.layout().capy));
+        fresh.apply(opened);
+        let Some(rect) = menu_rect(&fresh, M::Row(position)) else { failures.push(format!("menu row {position:?} is not presented")); continue };
+        let chosen = fresh.tap([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]);
+        if chosen != [UiAction::Phone { action: PhoneAction::MenuSelect { route } }] { failures.push(format!("menu row {position:?} answered {chosen:?}")); }
+    }
+    assert!(failures.is_empty(), "{} phone regions failed a finger:\n{}", failures.len(), failures.join("\n"));
 }
