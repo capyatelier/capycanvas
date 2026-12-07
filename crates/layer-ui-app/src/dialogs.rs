@@ -266,6 +266,10 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
+    pub(crate) fn dismiss_sheet(&self) -> Option<UiAction> {
+        match self { Self::Preferences(view) => shortcuts::back(view).map(preference), _ => None }
+    }
+
     pub(crate) fn escape(&self, single_pane: bool, focused: Option<(DialogItem, String)>) -> Option<UiAction> {
         let search_item = match self {
             Self::NewDrawing(_) => Some(DialogItem::PresetSearch),

@@ -291,6 +291,9 @@ fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) 
         };
     }
     if let P::Form(form) = part { return dialog_part_update(ctx, *form, hit); }
+    if *part == P::DialogScrim && let Some(action) = state.snapshot.as_deref().and_then(OpenDialog::of).and_then(|dialog| dialog.dismiss_sheet()) {
+        return Update::intent(AppIntent::from(action));
+    }
     if state.snapshot.as_deref().is_some_and(modal_open) { return Update::consumed(); }
     let Some(search) = state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()) else { return Update::ignored() };
     match part {
