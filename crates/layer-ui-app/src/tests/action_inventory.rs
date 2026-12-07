@@ -2,11 +2,9 @@ use super::*;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 7;
-const UNREACHED_ROWS: usize = 149;
-const EXCLUDED_ROWS: usize = 59;
-
-fn px(value: u16) -> f32 { f32::from(value) }
+const FAILING_ROWS: usize = 23;
+const UNREACHED_ROWS: usize = 1;
+const EXCLUDED_ROWS: usize = 69;
 
 struct InventoryRow<'a> { id: &'a str, area: &'a str, element: &'a str, gesture: &'a str, sites: &'a str, scene: &'a str, locator: &'a str, expect: &'a str }
 
@@ -18,14 +16,46 @@ fn inventory_rows() -> Vec<InventoryRow<'static>> {
     }).collect()
 }
 
-struct Scene { session: UiSession<DummyRenderer>, viewport: [f32; 2], scale: f32, layers: Option<usize>, phone: bool, tabs: bool }
+struct Scene { session: UiSession<DummyRenderer>, viewport: [f32; 2], scale: f32, layers: Option<usize>, phone: bool, tabs: usize, float: bool }
+
+const SCENE_ALIASES: &[(&str, &str)] = &[
+    ("filtertypes", "workspace>tap@id:application-menu-window>tap@id:menu-filter-type-panel"),
+    ("diagnostics", "workspace>tap@id:panel-tab-stats"),
+    ("stamp", "brushfull>tap@label:Type>tap@id:menu-stamp>tap@label:Several images"),
+    ("ownbrush", "brushfull>tap@label:More>tap@id:menu-duplicate>key:Escape@id:floating-panel"),
+    ("modifierpicker", "shortcuts>tap@button:Modifier keys*>tap@button:Alt>tap@button:Drawing tools*"),
+    ("modifieradd", "shortcuts>tap@button:Modifier keys*>tap@button:Add Modifier Key"),
+    ("phonemenu", "phone>tap@id:phone-capy"),
+    ("phoneswitcher", "phoneswitch>tap@id:phone-capy"),
+    ("exportfit", "export>tap@button:Size>tap@label:Size>tap@id:menu-fit-within-bounds"),
+    ("feather", "workspace>tap@id:application-menu-select>tap@id:select_all>tap@id:application-menu-select>tap@id:feather_selection"),
+    ("paletteprompt", "workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser>tap@label:New or import palette>tap@id:menu-new-palette"),
+    ("newtoolbar", "workspace>tap@id:application-menu-window>tap@id:new_toolbar"),
+    ("toolpicker", "workspace>secondary@id:tile-toolbar-35>tap@id:menu-insert-tools"),
+    ("tonalcustom", "workspace>secondary@id:tile-toolbar-44>tap@id:menu-tonal-range>tap@label:Custom*"),
+    ("sdrproof", "hdr>tap@id:panel-tab-proof>drag:0,350@id:divider-12"),
+    ("proof", "workspace>tap@id:panel-tab-proof"),
+    ("print", "workspace>tap@id:panel-tab-proof>tap@button:Print>tap@button:Proof profile>tap@id:menu-srgb"),
+];
+
+fn expanded_scene(scene: &str) -> String {
+    let (head, tail) = scene.split_once('>').map_or((scene, ""), |(h, t)| (h, t));
+    let steps = match head.strip_prefix("fx:").and_then(|filter| filter.split_once('/')) {
+        Some((category, filter)) => format!("workspace>tap@label:Add Filter>tap@id:menu-{category}>tap@id:menu-{filter}"),
+        None => match SCENE_ALIASES.iter().find(|(name, _)| *name == head) {
+            Some((_, steps)) => steps.to_string(),
+            None => return scene.to_string(),
+        },
+    };
+    if tail.is_empty() { steps } else { format!("{steps}>{tail}") }
+}
 
 fn inventory_scene(key: &str) -> Option<Scene> {
     use layer_ui::SettingsPage as Page;
     let desktop = |setup: &[UiAction], layers: Option<usize>| {
         let mut session = test_session_with_preset(Platform::Gtk, DESKTOP, WorkspacePreset::Illustrator);
         for action in setup { session.dispatch(action.clone()).unwrap(); }
-        Scene { session, viewport: DESKTOP.map(|v| v as f32), scale: 1.0, layers, phone: false, tabs: false }
+        Scene { session, viewport: DESKTOP.map(|v| v as f32), scale: 1.0, layers, phone: false, tabs: 0, float: false }
     };
     let invoke = |command| UiAction::Invoke { command };
     let settings = |page| UiAction::OpenSettings { page };
@@ -54,8 +84,9 @@ fn inventory_scene(key: &str) -> Option<Scene> {
         "newdrawing" => desktop(&[invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
         "newdrawingown" => desktop(&[UiAction::NewDocumentPreferences { action: layer_ui::NewDocumentAction::SaveSetup { name: "Studio".into(), group: layer_ui::PresetGroup::Yours, setup: layer_ui::default_setup() } },
             invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
-        "brush" => Scene { viewport: [px(1000), px(500)], ..desktop(&[invoke(CommandId::EditBrush)], None) },
-        "calibration" => Scene { viewport: [DESKTOP[0] as f32, px(220)], ..desktop(&[invoke(CommandId::PenPressure)], None) },
+        "brushfull" => desktop(&[invoke(CommandId::EditBrush)], None),
+        "brush" => Scene { viewport: [1000.0, 500.0], ..desktop(&[invoke(CommandId::EditBrush)], None) },
+        "calibration" => Scene { viewport: [DESKTOP[0] as f32, 220.0], ..desktop(&[invoke(CommandId::PenPressure)], None) },
         "paper" => {
             let mut scene = desktop(&[], None);
             let layer = paper_layer(&mut scene.session);
@@ -74,23 +105,35 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             let mut scene = desktop(&[], None);
             let viewport = scene.viewport;
             let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: 1 } };
-            for (phase, position) in [(ContactPhase::Down, [px(120), px(200)]), (ContactPhase::Move, [px(700), px(360)]), (ContactPhase::Up, [px(700), px(360)])] {
+            for (phase, position) in [(ContactPhase::Down, [120.0, 200.0]), (ContactPhase::Move, [700.0, 360.0]), (ContactPhase::Up, [700.0, 360.0])] {
                 scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
             }
             scene
         }
-        "phone" => {
-            let scale = px(21) / px(8);
-            let viewport = [px(1080) / scale, px(2280) / scale];
+        "phone" | "phoneswitch" => {
+            let scale = 21.0 / 8.0;
+            let viewport = [1080.0 / scale, 2280.0 / scale];
             let mut session = test_session_with_preset(Platform::Android, [1080, 2280], WorkspacePreset::Painter);
             let _ = session.set_host_attention(true);
-            Scene { session, viewport, scale, layers: None, phone: true, tabs: false }
+            if key == "phoneswitch" {
+                let switcher = ["sketch", "paint"].map(|id| layer_ui::WorkspaceChoice { id: id.into(), name: id.into() }).to_vec();
+                let baseline = session.state().workspace.layout.clone();
+                session.configure_workspace_manager(layer_ui::ManagedWorkspace { id: "sketch".into(), name: "sketch".into(), baseline, choices: vec![], switcher }).unwrap();
+            }
+            Scene { session, viewport, scale, layers: None, phone: true, tabs: 0, float: false }
         }
-        "tabs" => Scene { tabs: true, ..desktop(&[], None) },
+        "tabs" => Scene { tabs: 2, ..desktop(&[], None) },
+        "manytabs" => Scene { tabs: 14, ..desktop(&[], None) },
         "editingheader" => desktop(&[layer_ui::HeaderAction::Edit { editing: true }.action()], None),
-        "export" => {
+        "hdr" => Scene { float: true, ..desktop(&[], None) },
+        "export" | "exportprint" => {
             use layer_ui::{ExportDialogCapabilities, ExportDialogContext, ExportFormat, ExportPresets};
-            let mut scene = desktop(&[invoke(CommandId::ExportDocument)], None);
+            let mut scene = desktop(&[], None);
+            if key == "exportprint" {
+                let print = layer_ui::proof_panel::PrintProofSettings { profile: Some(layer_ui::ExportProfile::builtin(layer_core::color::RgbSpace::Srgb)), ..Default::default() };
+                scene.session.set_proof_recipe(print.recipe().ok()).unwrap();
+            }
+            scene.session.dispatch(invoke(CommandId::ExportDocument)).unwrap();
             let id = scene.session.state().requests.last().unwrap().id;
             let source = scene.session.capture_project_export(id).unwrap();
             let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Png, ExportFormat::Jpeg], profile_import: false };
@@ -108,10 +151,14 @@ struct LiveRig {
     viewport: [f32; 2],
     scale: f32,
     layers: Option<usize>,
-    tabs: bool,
+    tabs: usize,
+    float: bool,
+    print: layer_ui::proof_panel::PrintProofSettings,
     finger: bool,
     now: u64,
     seq: u64,
+    frames: u64,
+    open_press: Option<[f32; 2]>,
     actions: Vec<String>,
     ops: Vec<String>,
     handled: std::collections::HashSet<String>,
@@ -119,12 +166,12 @@ struct LiveRig {
 
 impl LiveRig {
     fn new(scene: Scene) -> Self {
-        let Scene { mut session, viewport, scale, layers, phone, tabs } = scene;
+        let Scene { mut session, viewport, scale, layers, phone, tabs, float } = scene;
         let real = apply_host_measurements(&mut session, viewport, scale, 1);
         let mut host = WorkspaceHost::new();
         host.set_accessibility_active(true);
         host.set_gesture_policy(ctk::GesturePolicy::logical(scale));
-        let mut rig = Self { session, host, real, viewport, scale, layers, tabs, finger: phone, now: 0, seq: 2, actions: Vec::new(), ops: Vec::new(), handled: Default::default() };
+        let mut rig = Self { session, host, real, viewport, scale, layers, tabs, float, print: Default::default(), finger: phone, now: 0, seq: 2, frames: 0, open_press: None, actions: Vec::new(), ops: Vec::new(), handled: Default::default() };
         rig.answer_requests();
         rig.publish();
         rig.settle();
@@ -135,6 +182,12 @@ impl LiveRig {
         self.seq += 1;
         self.real = snap_from(&mut self.session, Some(&self.real), self.seq);
         let mut shown = match self.layers { Some(count) => snap_with_n_layers(&self.real, count), None => self.real.clone() };
+        Arc::make_mut(&mut shown).proof_print = Arc::new(self.print.view());
+        if self.float {
+            let snapshot = Arc::make_mut(&mut shown);
+            snapshot.is_float_document = true;
+            snapshot.proof_mode = layer_ui::ProofMode::Sdr;
+        }
         if self.finger {
             let loc = self.session.localization().clone();
             let label = layer_ui::DocumentTabLabel::new(1, &self.session.state().document_file, &loc);
@@ -142,17 +195,25 @@ impl LiveRig {
             Arc::make_mut(&mut shown).phone_menu = self.session.phone_menu().filter(|_| self.session.state().phone.menu)
                 .map(|menu| Arc::new(menu.view(&selector, Platform::Gtk, &loc)));
         }
-        if self.tabs {
-            let tab = |id: &str, active: bool| layer_ui::DocumentTab { id: id.into(), title: id.into(), active, modified: false, location: String::new(), width: 1000, height: 1000 };
-            Arc::make_mut(&mut Arc::make_mut(&mut shown).document).tabs = vec![tab("tab-1", true), tab("tab-2", false)];
+        if self.tabs > 0 {
+            let tab = |index: usize| layer_ui::DocumentTab { id: format!("tab-{index}"), title: format!("tab-{index}"), active: index == 1, modified: false, location: String::new(), width: 1000, height: 1000 };
+            Arc::make_mut(&mut Arc::make_mut(&mut shown).document).tabs = (1..=self.tabs).map(tab).collect();
+            let labels: Vec<_> = (1..=self.tabs as u64).map(|id| layer_ui::DocumentTabLabel { id, title: format!("tab-{id}"), location: String::new(), uri: None, export_uri: None, modified: false }).collect();
+            let new_drawing = self.session.command(CommandId::NewDocument);
+            Arc::make_mut(&mut shown).drawing_selector_menu = Some(Arc::new(layer_ui::DrawingSelector::new(&labels, 1, &new_drawing, self.session.localization()).context_menu()));
         }
         self.host.update_snapshot(shown, self.now);
     }
 
-    fn settle(&mut self) {
-        for _ in 0..30 {
-            self.now += 20_000_000;
+    fn settle(&mut self) { self.settle_frames(30, 20_000_000); }
+
+    fn settle_frames(&mut self, frames: usize, step_ns: u64) {
+        for _ in 0..frames {
+            self.now += step_ns;
             let actions = self.host.build_scene(self.viewport, self.scale, Some(true), self.now).actions;
+            self.frames += 1;
+            self.host.record_submitted_scene(self.frames);
+            self.host.ack_scene_presented(self.frames);
             if !actions.is_empty() {
                 for action in actions { let _ = self.session.dispatch(action); }
                 self.publish();
@@ -160,24 +221,31 @@ impl LiveRig {
         }
     }
 
-    fn apply(&mut self, out: crate::UiEventOutcome) {
-        self.apply_unsettled(out);
-        self.settle();
-    }
+    fn apply(&mut self, out: crate::UiEventOutcome) { self.apply_with(out, |rig| rig.settle()); }
 
-    fn apply_unsettled(&mut self, out: crate::UiEventOutcome) {
+    fn apply_with(&mut self, out: crate::UiEventOutcome, settle: impl FnOnce(&mut Self)) {
         self.actions.extend(out.ui_actions().map(|a| format!("{a:?}").chars().take(2000).collect::<String>()));
         for op in &out.ops {
+            if let AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts, viewport }) = op { let _ = self.session.input(layer_ui::UiInput::Chrome { event: *event, facts: *facts, viewport: *viewport }); }
+            if let AppOutputOp::Action(crate::SessionCommand::Proof(action)) = op { let _ = layer_ui::proof_panel::apply(&mut self.session, action.clone()); }
             let text = format!("{op:?}");
-            if text.starts_with("Action(Chrome") || text.starts_with("Action(Ui(") { continue; }
+            if text.starts_with("Action(Ui(") { continue; }
             match op {
                 AppOutputOp::Action(command) if !format!("{command:?}").starts_with("Chrome") && !format!("{command:?}").starts_with("Ui(") => self.actions.push(format!("{command:?}")),
                 _ => self.ops.push(text.chars().take(80).collect()),
             }
         }
-        for action in out.into_ui_actions() { let _ = self.session.dispatch(action); }
+        for action in out.into_ui_actions() {
+            if let UiAction::PrintProof { edit, .. } = &action {
+                self.print.edit(edit.clone());
+                if let Ok(recipe) = self.print.recipe() { let _ = self.session.set_proof_recipe(Some(recipe)); }
+                continue;
+            }
+            let _ = self.session.dispatch(action);
+        }
         self.answer_requests();
         self.publish();
+        settle(self);
     }
 
     fn answer_requests(&mut self) {
@@ -203,6 +271,21 @@ impl LiveRig {
 
     fn at(&self, locator: &str) -> Option<[f32; 2]> { locate(&self.host, locator) }
 
+    fn release_open_press(&mut self) {
+        let Some(at) = self.open_press.take() else { return };
+        self.now += 8_000_000;
+        let out = self.press(ContactPhase::Up, at, false);
+        self.apply(out);
+    }
+
+    fn focus(&mut self, locator: &str) {
+        let Some((target_node, _)) = locate_node(&self.host, locator) else { return };
+        self.now += 50_000_000;
+        let request = accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node, data: None };
+        let out = self.host.apply_accessibility_action(request, self.now);
+        self.apply(out);
+    }
+
     fn menu_open(&self) -> bool { self.host.active_menu_popup().is_some() }
 
     fn click(&mut self, at: [f32; 2]) -> crate::UiEventOutcome {
@@ -216,7 +299,10 @@ impl LiveRig {
                 down.ops.extend(up.ops);
                 down
             }
-            None => self.host.pointer_click(at, self.viewport, self.now),
+            None => {
+                let _ = self.host.pointer_hover_with(Some(at), Some(ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }), ctk::KeyModifiers::default(), self.now - 1_000_000);
+                self.host.pointer_click(at, self.viewport, self.now)
+            }
         }
     }
 
@@ -240,7 +326,7 @@ impl LiveRig {
             "tap" => { let out = self.click(at); self.apply(out); }
             "dtap" => {
                 let first = self.click(at);
-                self.apply_unsettled(first);
+                self.apply_with(first, |_| {});
                 let second = self.click(at);
                 self.apply(second);
             }
@@ -257,6 +343,28 @@ impl LiveRig {
                 out.ops.extend(up.ops);
                 self.apply(out);
             }
+            "mdown" => {
+                self.now += 300_000_000;
+                self.open_press = Some(at);
+                let out = self.press(ContactPhase::Down, at, false);
+                self.apply_with(out, |rig| rig.settle_frames(1, 8_000_000));
+            }
+            "mmove" => {
+                let delta = vector();
+                for step in 1..=6 {
+                    self.now += 8_000_000;
+                    let f = step as f32 / 6.0;
+                    let to = [at[0] + delta[0] * f, at[1] + delta[1] * f];
+                    self.open_press = Some(to);
+                    let out = self.press(ContactPhase::Move, to, false);
+                    self.apply_with(out, |rig| rig.settle_frames(1, 8_000_000));
+                }
+            }
+            "down" => {
+                self.now += 300_000_000;
+                let out = self.press(ContactPhase::Down, at, true);
+                self.apply_with(out, |rig| rig.settle_frames(1, 8_000_000));
+            }
             "secondary" => {
                 self.now += 300_000_000;
                 let out = self.host.secondary_click(at, self.now);
@@ -267,12 +375,12 @@ impl LiveRig {
                 let delta = vector();
                 self.now += 300_000_000;
                 let out = self.press(ContactPhase::Down, at, finger);
-                self.apply(out);
+                self.apply_with(out, |rig| rig.settle_frames(1, 8_000_000));
                 for step in 1..=12 {
                     self.now += 8_000_000;
-                    let f = step as f32 / px(12);
+                    let f = step as f32 / 12.0;
                     let out = self.press(ContactPhase::Move, [at[0] + delta[0] * f, at[1] + delta[1] * f], finger);
-                    self.apply(out);
+                    self.apply_with(out, |rig| rig.settle_frames(1, 8_000_000));
                 }
                 self.now += 8_000_000;
                 let out = self.press(ContactPhase::Up, [at[0] + delta[0], at[1] + delta[1]], finger);
@@ -284,6 +392,13 @@ impl LiveRig {
                 self.apply(out);
             }
             "key" => self.key(argument),
+            "ime" => {
+                let (kind, text) = argument.split_once(':').unwrap();
+                let ime = if kind == "commit" { ctk::ImeEvent { commit: Some(text.into()), ..Default::default() } } else { ctk::ImeEvent { preedit: Some(text.into()), ..Default::default() } };
+                self.now += 50_000_000;
+                let out = self.host.ime_event(&ime, self.now);
+                self.apply(out);
+            }
             "type" => {
                 let out = self.click(at);
                 self.apply(out);
@@ -295,14 +410,33 @@ impl LiveRig {
         }
     }
 
-    fn key_press(&mut self, keysym: u32, utf8: &str) {
+    fn key_press(&mut self, keysym: u32, utf8: &str) { self.key_chord(keysym, utf8, KeyModifiers::default()); }
+
+    fn key_chord(&mut self, keysym: u32, utf8: &str, modifiers: KeyModifiers) {
         self.now += 50_000_000;
-        let out = self.host.key_event(&KeyPress { keysym, utf8: utf8.into(), modifiers: KeyModifiers::default() }, self.now);
+        let press = KeyPress { keysym, utf8: utf8.into(), modifiers };
+        let out = self.host.key_event(&press, self.now);
+        let consumed = out.consumed;
         self.apply(out);
+        if consumed { return; }
+        let Some(ctk::KeyName { name, latin }) = press.name() else { return };
+        let input = layer_ui::UiInput::Key { key: name.clone(), latin, pressed: true, repeat: false, modifiers: crate::key_modifiers_for_platform(modifiers, Platform::Gtk), editing: false, divider: self.host.focused_divider() };
+        if self.session.input(input).is_ok_and(|reply| reply.handled) {
+            self.actions.push(format!("Shortcut {name}"));
+            self.publish();
+            self.settle();
+        }
     }
+
+    fn focused_node(&self) -> Option<accesskit::NodeId> { Some(self.host.build_accessibility_tree().focus) }
 
     fn key(&mut self, name: &str) {
         use ctk::text_edit as k;
+        if let Some((modifier, letter)) = name.split_once('+') {
+            let modifiers = KeyModifiers { ctrl: modifier == "Ctrl", shift: modifier == "Shift", alt: modifier == "Alt", ..KeyModifiers::default() };
+            let letter = letter.to_ascii_lowercase();
+            return self.key_chord(letter.chars().next().unwrap() as u32, &letter, modifiers);
+        }
         let keysym = match name {
             "Escape" => k::KEYSYM_ESCAPE,
             "Return" => k::KEYSYM_RETURN,
@@ -319,7 +453,9 @@ impl LiveRig {
     }
 }
 
-fn locate(host: &WorkspaceHost, locator: &str) -> Option<[f32; 2]> {
+fn locate(host: &WorkspaceHost, locator: &str) -> Option<[f32; 2]> { locate_node(host, locator).map(|(_, at)| at) }
+
+fn locate_node(host: &WorkspaceHost, locator: &str) -> Option<(accesskit::NodeId, [f32; 2])> {
     let (kind, rest) = locator.split_once(':')?;
     let (rest, offset) = rest.split_once('+').map_or((rest, [0.0, 0.0]), |(r, o)| {
         let (x, y) = o.split_once(',').unwrap();
@@ -333,9 +469,12 @@ fn locate(host: &WorkspaceHost, locator: &str) -> Option<[f32; 2]> {
     tree.nodes.iter().filter(|(_, node)| match kind {
         "id" => matches(node.author_id()),
         "any" => matches(node.label()),
+        "slider" => role(node) == "Slider" && matches(node.label()),
+        "radio" => role(node) == "RadioButton" && matches(node.label()),
+        "input" => matches!(role(node).as_str(), "TextInput" | "SearchInput") && matches(node.label()),
         "button" => role(node) == "Button" && matches(node.label()),
         _ => !inert(node) && matches(node.label()),
-    }).nth(nth).and_then(|(_, node)| node.bounds()).map(|b| [((b.x0 + b.x1) * 0.5) as f32 + offset[0], ((b.y0 + b.y1) * 0.5) as f32 + offset[1]])
+    }).nth(nth).and_then(|(id, node)| node.bounds().map(|b| (*id, [((b.x0 + b.x1) * 0.5) as f32 + offset[0], ((b.y0 + b.y1) * 0.5) as f32 + offset[1]])))
 }
 
 fn glob(pattern: &str, value: &str) -> bool {
@@ -358,6 +497,8 @@ fn expectation_met(expect: &str, rig: &LiveRig) -> Result<(), String> {
             Some(("A", needle)) => rig.actions.iter().any(|a| a.contains(needle)),
             Some(("O", locator)) => rig.at(locator).is_some(),
             Some(("X", locator)) => rig.at(locator).is_none(),
+            Some(("Z", needle)) => !rig.actions.iter().any(|a| a.contains(needle)),
+            Some(("F", locator)) => locate_node(&rig.host, locator).map(|(node, _)| node) == rig.focused_node(),
             Some(("P", needle)) => rig.ops.iter().any(|op| op.contains(needle)),
             _ if clause == "S" => ClaimRig::swiped(&rig.host),
             _ if clause == "M" => rig.menu_open() || rig.actions.iter().any(|a| a.contains("ContextMenu")),
@@ -370,10 +511,13 @@ fn expectation_met(expect: &str, rig: &LiveRig) -> Result<(), String> {
 
 fn run_row(row: &InventoryRow, scene: Scene) -> Result<(), String> {
     let mut rig = LiveRig::new(scene);
-    for step in row.scene.split('>').skip(1) {
+    for step in expanded_scene(row.scene).split('>').skip(1) {
         let (gesture, target) = step.split_once('@').unwrap();
         let at = rig.at(target).ok_or_else(|| format!("not mounted ({target}) before the step {gesture}"))?;
-        rig.gesture(gesture, at);
+        match gesture {
+            "focus" => rig.focus(target),
+            _ => rig.gesture(gesture, at),
+        }
     }
     rig.actions.clear();
     let at = if row.locator == "-" { [0.0, 0.0] } else { rig.at(row.locator).ok_or_else(|| format!("not mounted ({})", row.locator))? };
@@ -382,6 +526,7 @@ fn run_row(row: &InventoryRow, scene: Scene) -> Result<(), String> {
         rig.actions.clear();
     }
     rig.gesture(row.gesture, at);
+    rig.release_open_press();
     expectation_met(row.expect, &rig).map_err(|why| format!("{why}; tapped {at:?}, hit {:?}", rig.host.hit_probe(&[at]).first().cloned().flatten()))
 }
 
@@ -397,7 +542,7 @@ fn audit_every_row() {
     for row in &rows {
         let line = |why: &str| format!("{} [{}] {} ({}): {} at {}", row.id, row.area, row.element, row.gesture, why, row.sites);
         if let Some(reason) = row.scene.strip_prefix("-:") { excluded.push(line(reason)); continue }
-        let Some(scene) = inventory_scene(row.scene.split('>').next().unwrap()) else { unreached.push(line("no scene")); continue };
+        let Some(scene) = inventory_scene(expanded_scene(row.scene).split('>').next().unwrap()) else { unreached.push(line("no scene")); continue };
         if let Err(why) = run_row(row, scene) { failing.push(line(&why)); }
     }
     println!("rows {} failing {} unreached {} excluded {}", rows.len(), failing.len(), unreached.len(), excluded.len());
