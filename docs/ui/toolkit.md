@@ -66,6 +66,7 @@ Counts they pin only shrink; lower the pin in the change that fixes a row.
 | Audit | Run | Covers |
 | --- | --- | --- |
 | Style rows | `cargo test --locked -p layer-ui-kit --lib style_parity` | Every GTK stylesheet rule, style class and painted colour against the ctk theme, in light and dark. |
+| Motion rows | `cargo test --locked -p layer-ui-kit --lib motion_parity` | Every GTK animation site and every app and libadwaita 1.9.4 stylesheet transition against ctk's springs, tweens, travel, pivot and reduced motion, sampled over time. |
 | Action inventory | `cargo test --locked -p layer-ui-app --lib every_gtk_interaction_handler_has_the_same_effect_in_the_ctk_app` | Every GTK interaction handler, replayed in the ctk app through `action_inventory.rows`. |
 | Structure | `cargo test --locked -p layer-ui-app --lib structure_audit` | Every GTK menu, dialog, preference, panel and toolbar item exists in ctk and acts the same. |
 | Claim table | `cargo test --locked -p layer-ui-app --lib every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives` | Which part claims a tap, drag, hold, double tap or secondary press from a mouse, pen or finger in each container region. |

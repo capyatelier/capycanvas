@@ -26,6 +26,8 @@ mod ui_boundary;
 
 #[cfg(test)]
 mod style_parity;
+#[cfg(test)]
+mod motion_parity;
 
 #[cfg(test)]
 mod tests {

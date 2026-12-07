@@ -1,0 +1,84 @@
+style.css	0070932d1a77e4cc	rows:app.tile_state
+style.css	c2669224878d61ae	rows:app.tool_preview
+style.css	172e5527cd2b10f8	rows:app.zen_fade
+style.css	09c620dbfc87e504	rows:app.document_tab
+style.css	679fc9542ebe0325	rows:app.picker_none
+libadwaita-1.9.4/src/stylesheet/widgets/_checks.scss:22	transition: $button_transition	rows:button.background
+libadwaita-1.9.4/src/stylesheet/widgets/_bottom-sheet.scss:10	transition: border-radius 100ms ease-out, box-shadow 250ms ease	rows:dialog.bottom.corners
+libadwaita-1.9.4/src/stylesheet/widgets/_bottom-sheet.scss:30	transition: border-radius 100ms ease-out	rows:dialog.bottom.corners
+libadwaita-1.9.4/src/stylesheet/widgets/_bottom-sheet.scss:40	focus-ring($transition: $button_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_buttons.scss:26	focus-ring($transition: $button_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_buttons.scss:116	focus-ring($outer: true, $transition: $button_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_buttons.scss:158	focus-ring($outer: true, $transition: $button_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_buttons.scss:237	focus-ring($transition: $button_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_buttons.scss:334	focus-ring($offset: -1px, $transition: $button_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_buttons.scss:476	transition: $button_transition	rows:button.background
+libadwaita-1.9.4/src/stylesheet/widgets/_buttons.scss:477	transition-property: background	rows:button.background
+libadwaita-1.9.4/src/stylesheet/widgets/_menus.scss:21	transition: none	rows:menu.item
+libadwaita-1.9.4/src/stylesheet/widgets/_notebook.scss:120	transition: $focus_transition	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/_common.scss:2	$backdrop_transition: 200ms ease-out	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/_common.scss:3	$focus_transition: outline-color, outline-width, outline-offset 200ms $ease-out-quad	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/_common.scss:6	$button_transition: background 200ms $ease-out-quad, ...	rows:button.background
+libadwaita-1.9.4/src/stylesheet/_common.scss:105	@keyframes needs_attention	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/_common.scss:113	animation: needs_attention 150ms ease-in	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_file-chooser.scss:68	transition: -gtk-icon-transform 200ms $ease-out-quad	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_file-chooser.scss:198	transition: none	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_file-chooser.scss:209	transition: background-color $backdrop_transition	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_file-chooser.scss:256	transition: box-shadow $backdrop_transition	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_tab-view.scss:15	transition: background-color $backdrop_transition	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_tab-view.scss:21	transition: filter $backdrop_transition	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_tab-view.scss:39	transition: opacity 150ms ease-in-out	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_tab-view.scss:59	transition: background 150ms ease-in-out	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_tab-view.scss:118	transition: none	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_tab-view.scss:124	transition: none	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_tab-view.scss:199	transition: box-shadow 200ms $ease-out-quad, background-color $ease-out-quad	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_tab-view.scss:274	transition: $button_transition	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_misc.scss:223	transition: $focus_transition, $button_transition (activatable cards)	rows:button.background
+libadwaita-1.9.4/src/stylesheet/widgets/_misc.scss:239	navigation-view, overlay-split-view: transition-shadows (dimming var(--shade-color), edge shadow)	rows:nav.
+libadwaita-1.9.4/src/stylesheet/widgets/_deprecated.scss:78	transition: background-color $backdrop_transition	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_deprecated.scss:315	transition-property: color, background	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_deprecated.scss:414	transition-shadows()	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_switch.scss:18	focus-ring($offset: 1px, $outer: true, $transition: $button_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_column-view.scss:68	transition: none	x:widget-unused
+libadwaita-1.9.4/src/stylesheet/widgets/_scale.scss:2	transition: $button_transition	rows:button.background
+libadwaita-1.9.4/src/stylesheet/widgets/_scale.scss:13	transition: $button_transition	rows:button.background
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:127	transition: background-color $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:131	transition: filter $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:173	transition: none	x:no-motion
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:177	transition: none	x:no-motion
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:209	transition: background-color $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:213	transition: filter $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:226	transition: none	x:no-motion
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:230	transition: none	x:no-motion
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:254	transition: background-color $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:258	transition: filter $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:296	transition: background-color $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_toolbars.scss:302	transition: filter $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_lists.scss:1	$row_transition: background-color 200ms $ease-out-quad, ...	rows:row.background
+libadwaita-1.9.4/src/stylesheet/widgets/_lists.scss:277	focus-ring($focus-state: '.focused', $transition: $row_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_lists.scss:344	focus-ring($offset: -1px, $transition: $row_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_lists.scss:392	transition: -gtk-icon-transform 200ms $ease-out-quad	rows:expander.arrow
+libadwaita-1.9.4/src/stylesheet/widgets/_lists.scss:479	focus-ring($outer: true, $transition: $row_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_lists.scss:589	focus-ring($offset: -1px, $transition: $row_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_window.scss:27	transition: box-shadow $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_window.scss:71	transition: none	x:no-motion
+libadwaita-1.9.4/src/stylesheet/_drawing.scss:12	focus-ring mixin signature ($transition: null)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/_drawing.scss:16	focus-ring mixin: transition: $focus_transition, $transition	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/_drawing.scss:125	transition-shadows mixin: dimming var(--shade-color) and edge shadow	rows:nav.
+libadwaita-1.9.4/src/stylesheet/widgets/_header-bar.scss:43	transition: background-color $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_header-bar.scss:49	transition: filter $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_header-bar.scss:136	transition: none	x:no-motion
+libadwaita-1.9.4/src/stylesheet/widgets/_header-bar.scss:140	transition: none	x:no-motion
+libadwaita-1.9.4/src/stylesheet/widgets/_header-bar.scss:193	transition: $button_transition	rows:button.background
+libadwaita-1.9.4/src/stylesheet/widgets/_scrolling.scss:4	$_scrollbar_transition: all 200ms linear	rows:scrollbar.slider
+libadwaita-1.9.4/src/stylesheet/widgets/_scrolling.scss:8	transition: $_scrollbar_transition	rows:scrollbar.slider
+libadwaita-1.9.4/src/stylesheet/widgets/_scrolling.scss:18	transition: $_scrollbar_transition	rows:scrollbar.slider
+libadwaita-1.9.4/src/stylesheet/widgets/_sidebars.scss:7	transition: background-color $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_sidebars.scss:50	transition: background-color $backdrop_transition	rows:backdrop
+libadwaita-1.9.4/src/stylesheet/widgets/_toggle-group.scss:5	$toggle_transition: color, background, box-shadow 200ms $ease-out-quad	rows:toggle.group
+libadwaita-1.9.4/src/stylesheet/widgets/_toggle-group.scss:63	focus-ring($transition: $toggle_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_toggle-group.scss:118	focus-ring($transition: $toggle_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_toggle-group.scss:142	transition: opacity 200ms $ease-out-quad	rows:toggle.group
+libadwaita-1.9.4/src/stylesheet/widgets/_toggle-group.scss:192	focus-ring($transition: $button_transition)	rows:focus.ring
+libadwaita-1.9.4/src/stylesheet/widgets/_spinner.scss:1	@keyframes spin	rows:progress.spinner
+libadwaita-1.9.4/src/stylesheet/widgets/_spinner.scss:12	animation: spin 1s linear infinite	rows:progress.spinner

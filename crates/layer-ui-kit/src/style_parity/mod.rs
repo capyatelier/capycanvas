@@ -33,7 +33,7 @@ mod rows_areas;
 mod rows_closing;
 mod rows_layout;
 mod rows_source;
-mod rules;
+pub(crate) mod rules;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum V {

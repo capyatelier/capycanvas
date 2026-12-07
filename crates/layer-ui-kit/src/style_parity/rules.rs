@@ -17,7 +17,7 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
-fn fnv(text: &str) -> u64 {
+pub(crate) fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -137,7 +137,7 @@ pub(super) fn widgets() -> std::collections::BTreeSet<String> {
 
 const PAINT_MARKERS: [&str; 12] = ["set_alpha(", "RGBA::new(", "RGBA::BLACK", "RGBA::WHITE", "ColorNode::new", "add_color_stop", "set_line_width", "rounded_rect", "RoundedRect::new", ".set_source_rgba", "cairo::", "set_corner_radius"];
 
-fn production_files() -> Vec<(String, String)> {
+pub(crate) fn production_files() -> Vec<(String, String)> {
     let mut stack = vec![std::path::PathBuf::from(GTK_SOURCES)];
     let mut files = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -156,7 +156,7 @@ fn production_files() -> Vec<(String, String)> {
     files
 }
 
-fn production_lines(text: &str) -> Vec<&str> {
+pub(crate) fn production_lines(text: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut previous = "";
     for line in text.lines() {

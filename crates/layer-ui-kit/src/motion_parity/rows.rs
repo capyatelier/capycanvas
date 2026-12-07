@@ -1,0 +1,172 @@
+use ctk::{Curve, SpringParams};
+
+use super::{CSS_EASE_IN_OUT, CSS_EASE_OUT, Counterpart as C, Ctk, EASE_OUT_CUBIC, EASE_OUT_QUAD, LINEAR, Pivot, Reduced, Reference as R, Row, Travel as T, Want, have, want};
+use crate::theme::CAPY_METRICS;
+
+fn source_number(file: &str, name: &str) -> f32 {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../").to_owned() + file).unwrap();
+    let line = text.lines().find(|line| line.contains(&format!("const {name}:"))).unwrap_or_else(|| panic!("{file} has no const {name}"));
+    let value = line.split('=').nth(1).unwrap().trim().trim_end_matches(';').replace('_', "");
+    value.parse().unwrap_or_else(|_| panic!("{file} {name} = {value} is not a number"))
+}
+
+fn ms(duration: std::time::Duration) -> f32 { duration.as_secs_f32() * 1000.0 }
+fn tween(curve: Curve, duration: std::time::Duration) -> Ctk { Ctk::Tween(curve, ms(duration)) }
+fn spring(params: SpringParams) -> Ctk { Ctk::Spring(params) }
+const fn adw(damping: f32, mass: f32, stiffness: f32) -> R { R::Spring { damping, mass, stiffness } }
+const fn timed(ms: f32, ease: [f32; 4]) -> R { R::Timed { ms, ease } }
+const fn with(base: Want, pivot: Pivot, overshoot: bool, reduced: Reduced) -> Want { Want { pivot, overshoot, reduced, ..base } }
+
+const SHEET_OPEN: Want = with(want(adw(0.62, 1.0, 500.0), T::Scale(0.8)), Pivot::Window, true, Reduced::Fade);
+const SHEET_CLOSE: Want = with(want(adw(0.62, 1.0, 500.0), T::Scale(0.8)), Pivot::Window, false, Reduced::Fade);
+const BOTTOM_SHEET: Want = with(want(adw(0.8, 1.0, 400.0), T::FullSlide), Pivot::Edge, true, Reduced::Critical);
+const NAVIGATION: Want = with(want(adw(1.0, 1.0, 1000.0), T::FullSlide), Pivot::Edge, false, Reduced::Snap);
+const STACK_SLIDE: Want = want(timed(200.0, EASE_OUT_CUBIC), T::FullSlide);
+const STACK_FADE: Want = want(timed(200.0, EASE_OUT_CUBIC), T::Opacity);
+const BUTTON: Want = want(timed(200.0, EASE_OUT_QUAD), T::Color);
+
+fn dialog_open() -> super::Have {
+    let m = CAPY_METRICS.motion;
+    super::Have { curve: spring(m.floating_sheet_open), travel: T::Scale(m.enter_scale), pivot: Pivot::Own, overshoot: false, reduced: Reduced::Snap }
+}
+fn dialog_close() -> super::Have { super::Have { curve: spring(CAPY_METRICS.motion.floating_sheet_close), ..dialog_open() } }
+fn sheet() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::Offset(CAPY_METRICS.motion.enter_offset)) }
+fn page() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Offset(CAPY_METRICS.motion.enter_offset)) }
+fn page_fade() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Opacity) }
+fn exit_fade() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.fast), T::Opacity) }
+fn swipe_back() -> super::Have { super::Have { pivot: Pivot::Edge, ..have(spring(CAPY_METRICS.motion.navigation), T::FullSlide) } }
+fn control_state() -> super::Have { let t = CAPY_METRICS.motion.control_state(); have(tween(t.curve, t.duration), T::Color) }
+fn toggle() -> super::Have { let t = CAPY_METRICS.motion.toggle(); have(tween(t.curve, t.duration), T::Position) }
+fn dock() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::Size) }
+fn navigation_settle(travel: T) -> super::Have { have(spring(CAPY_METRICS.motion.navigation), travel) }
+fn list_shift() -> super::Have { have(spring(CAPY_METRICS.motion.list().shift), T::Position) }
+fn carousel() -> super::Have { have(spring(ctk::settle::CAROUSEL_SPRING), T::Position) }
+fn zen_fade() -> super::Have { have(Ctk::Tween(CAPY_METRICS.motion.ease_out, source_number("layer-ui-app/src/host.rs", "ZEN_FADE_DURATION_NS") / 1e6), T::Opacity) }
+fn launch_reveal() -> super::Have { have(Ctk::Tween(CAPY_METRICS.motion.ease_out, layer_ui::LAUNCH_REVEAL_MS as f32), T::Opacity) }
+fn bubble(name: &'static str) -> super::Have {
+    have(Ctk::Tween(Curve::EASE_OUT_CUBIC, source_number("layer-ui-kit/src/components/bubble/motion.rs", name)), T::Opacity)
+}
+fn kinetic() -> super::Have { have(Ctk::Decay(source_number("ctk/src/component.rs", "SCROLL_DECELERATION")), T::Position) }
+fn overshoot() -> super::Have { have(spring(ctk::settle::CAROUSEL_SPRING), T::Position) }
+fn pulse() -> super::Have { have(Ctk::Loop(source_number("layer-ui-kit/src/components/progress.rs", "PULSE_PERIOD_NS") / 1e6), T::Position) }
+
+const OWNER_SPRINGS: &str = "owner 12-06: springs where a user expects them (spring-design.md, PAR-8..14)";
+
+pub(super) fn all() -> Vec<Row> {
+    vec![
+        Row { id: "dialog.floating.open", gtk: "adw-floating-sheet.c:34,85,221 (AdwDialog floating sheet, libadwaita 1.9.4)", trigger: "present a dialog on a wide window",
+            want: SHEET_OPEN, ctk: C::Ctk("ctk style MotionTokens::dialog, floating_sheet_open", dialog_open) },
+        Row { id: "dialog.floating.close", gtk: "adw-floating-sheet.c:485-489 (clamped close)", trigger: "close a floating dialog",
+            want: SHEET_CLOSE, ctk: C::Ctk("ctk style MotionTokens::dialog, floating_sheet_close", dialog_close) },
+        Row { id: "dialog.floating.dimming", gtk: "adw-floating-sheet.c dimming opacity = clamp(progress)", trigger: "dialog open and close",
+            want: with(want(adw(0.62, 1.0, 500.0), T::Opacity), Pivot::None, false, Reduced::Fade), ctk: C::Ctk("ctk DialogSurface scrim, motion.faded()", || have(spring(CAPY_METRICS.motion.floating_sheet_open), T::Opacity)) },
+        Row { id: "dialog.bottom.open", gtk: "adw-bottom-sheet.c:33-34,216 (AdwDialog bottom sheet at <= 450 wide or <= 360 tall; preview_dialog.rs:38 Refine and Frequency Separation)",
+            trigger: "present an alert or canvas panel on a narrow window", want: BOTTOM_SHEET, ctk: C::Ctk("ctk MotionTokens::sheet via DialogMotion.sheet", sheet) },
+        Row { id: "dialog.bottom.drag", gtk: "adw-bottom-sheet.c:1250-1254,1350-1380 (swipe tracker, touch only without a drag handle, stops 0 and 1, overshoot past open)",
+            trigger: "finger drag down on a bottom sheet", want: BOTTOM_SHEET, ctk: C::Missing("no drag to dismiss on ctk sheets") },
+        Row { id: "dialog.bottom.corners", gtk: "_bottom-sheet.scss:10,30 (border-radius 100ms ease-out, box-shadow 250ms ease)", trigger: "bottom sheet reaches the top edge",
+            want: want(timed(100.0, CSS_EASE_OUT), T::Size), ctk: C::Missing("ctk sheets keep their corners") },
+        Row { id: "nav.push", gtk: "adw-navigation-view.c:22,2152 (pages slide over the previous page, which dims)", trigger: "open a subpage in Preferences, Export, Shortcuts or the workspace manager",
+            want: NAVIGATION, ctk: C::Ctk("ctk DialogPage::paint, MotionTokens::page(Greater)", page) },
+        Row { id: "nav.pop", gtk: "adw-navigation-view.c:22,2152", trigger: "Back on a dialog subpage", want: NAVIGATION, ctk: C::Ctk("ctk DialogPage::paint, MotionTokens::page(Less)", page) },
+        Row { id: "nav.swipe", gtk: "adw-navigation-view.c:2152, adw-swipe-tracker.c:21,29,460 (touch swipe back, 300 px/s fling)", trigger: "finger swipe right on a dialog subpage",
+            want: NAVIGATION, ctk: C::Ctk("ctk PageStack + SwipeTrack on MotionTokens.navigation", swipe_back) },
+        Row { id: "page.phone.open", gtk: "page_dialog.rs:59,195 (Stack SlideDown 200 ms; gtkstack.c ease-out cubic)", trigger: "open a dialog in the phone layout",
+            want: STACK_SLIDE, ctk: C::Ctk("ctk MotionTokens::sheet([0, 1]) via DialogMotion.sheet", sheet) },
+        Row { id: "page.phone.close", gtk: "page_dialog.rs:214 (Stack SlideUp 200 ms)", trigger: "close a phone page", want: STACK_SLIDE, ctk: C::Ctk("ctk SurfaceMotion exit, MotionTokens.fast fade", exit_fade) },
+        Row { id: "page.crossfade", gtk: "color_editor.rs:833, new_drawing.rs:614 (Stack Crossfade, 200 ms default, gtkstack.c:2925)", trigger: "switch the colour editor or New Drawing action rows",
+            want: STACK_FADE, ctk: C::Ctk("ctk MotionTokens::page(Equal)", page_fade) },
+        Row { id: "page.slide_sheet", gtk: "slide_sheet.rs:25-29 (250 ms ease-out cubic slide from the bottom)", trigger: "open the colour editor swatch sheet or a New Drawing drawer",
+            want: want(timed(250.0, EASE_OUT_CUBIC), T::FullSlide), ctk: C::Ctk("ctk DialogPage::paint, MotionTokens::page(Greater)", page) },
+        Row { id: "page.swatch_editor", gtk: "swatch_selector.rs:63-69 (Revealer SlideLeft or SlideDown, 250 ms default, gtkrevealer.c:764)", trigger: "choose Custom in a Preferences swatch row",
+            want: want(timed(250.0, EASE_OUT_CUBIC), T::Size), ctk: C::Missing("the custom entry appears without motion") },
+        Row { id: "phone.menu.page", gtk: "workspace_phone_menu.rs:370 (Stack SlideLeftRight 200 ms)", trigger: "open or leave a phone menu page by tap", want: STACK_SLIDE,
+            ctk: C::Missing("phone menu pages switch without motion") },
+        Row { id: "phone.menu.swipe", gtk: "phone_menu_swipe.rs:118 (150 ms ease-out cubic settle, layer-ui phone.rs:920)", trigger: "release a phone menu swipe back",
+            want: want(timed(150.0, EASE_OUT_CUBIC), T::FullSlide), ctk: C::Deliberate(OWNER_SPRINGS, || navigation_settle(T::FullSlide)) },
+        Row { id: "drawer.slide", gtk: "workspace_drawer.rs:1053 (PANEL_EXPANSION_MS 200 ms ease-out cubic)", trigger: "tap a drawer tile", want: want(timed(200.0, EASE_OUT_CUBIC), T::Size),
+            ctk: C::Ctk("layer-ui-kit drawer_slide_progress, DOCK_TRANSITION", dock) },
+        Row { id: "drawer.swipe", gtk: "workspace_drawer.rs:1053", trigger: "release a drawer pulled from its column icon", want: want(timed(200.0, EASE_OUT_CUBIC), T::Size),
+            ctk: C::Deliberate(OWNER_SPRINGS, || navigation_settle(T::Size)) },
+        Row { id: "drawer.stack", gtk: "workspace_drawer.rs:181 (Stack SlideUp or SlideDown, PANEL_EXPANSION_MS)", trigger: "switch the page inside a drawer", want: want(timed(200.0, EASE_OUT_CUBIC), T::FullSlide),
+            ctk: C::Missing("drawer pages switch without motion") },
+        Row { id: "panel.expand", gtk: "workspace.rs:790, workspace_customization.rs:727 (PANEL_EXPANSION_MS 200 ms ease-out cubic)", trigger: "collapse, expand or move a panel group",
+            want: want(timed(200.0, EASE_OUT_CUBIC), T::Size), ctk: C::Ctk("layer-ui-kit dock DOCK_TRANSITION", dock) },
+        Row { id: "panel.column_give", gtk: "workspace.rs:790 (column swipe closed animates on PANEL_EXPANSION_MS)", trigger: "drag a column edge past its minimum",
+            want: want(timed(200.0, EASE_OUT_CUBIC), T::Size), ctk: C::Deliberate(OWNER_SPRINGS, || have(spring(SpringParams::new(1.0, 1.0, 1000.0)), T::Size)) },
+        Row { id: "layer.swipe", gtk: "swipe_row.rs:174 (150 ms, TimedAnimation default ease-out cubic)", trigger: "release a layer row swipe", want: want(timed(150.0, EASE_OUT_CUBIC), T::Position),
+            ctk: C::Deliberate(OWNER_SPRINGS, carousel) },
+        Row { id: "palette.reorder", gtk: "palette_grid.rs:230 (140 ms ease-out cubic)", trigger: "drop a palette swatch", want: want(timed(140.0, EASE_OUT_CUBIC), T::Position),
+            ctk: C::Ctk("ctk ListMotion.shift (MotionTokens::list)", list_shift) },
+        Row { id: "tab.reorder", gtk: "workspace_tab_drag.rs:72,85 (120 ms)", trigger: "drag a panel tab along its strip", want: want(timed(120.0, EASE_OUT_CUBIC), T::Position),
+            ctk: C::Ctk("ctk reorder ListMotion.shift", list_shift) },
+        Row { id: "header.reorder", gtk: "workspace_header_drag.rs:217,40 (120 ms)", trigger: "drag a header item while editing the header", want: want(timed(120.0, EASE_OUT_CUBIC), T::Position),
+            ctk: C::Ctk("ctk reorder ListMotion.shift", list_shift) },
+        Row { id: "bubble.unfold", gtk: "workspace_bubbles.rs:14,471 (200 ms, 1 - (1 - t)^3)", trigger: "open a tool bubble", want: want(timed(200.0, EASE_OUT_CUBIC), T::Opacity),
+            ctk: C::Ctk("layer-ui-kit bubble/motion.rs UNFOLD_MS", || bubble("UNFOLD_MS")) },
+        Row { id: "bubble.fold", gtk: "workspace_bubbles.rs:20 (150 ms)", trigger: "close a tool bubble", want: want(timed(150.0, EASE_OUT_CUBIC), T::Opacity),
+            ctk: C::Ctk("layer-ui-kit bubble/motion.rs card target, UNFOLD_MS in both directions", || bubble("UNFOLD_MS")) },
+        Row { id: "bubble.fade", gtk: "workspace_bubbles.rs:13,475,1079 (140 ms smoothstep)", trigger: "a bubble fades away or returns", want: want(R::Smooth { ms: 140.0 }, T::Opacity),
+            ctk: C::Ctk("layer-ui-kit bubble.rs bubble_fade_transition", || { let t = crate::components::bubble::bubble_fade_transition(false); have(tween(t.curve, t.duration), T::Opacity) }) },
+        Row { id: "bubble.item_in", gtk: "workspace_bubbles.rs:15 (180 ms)", trigger: "bubble items appear", want: want(timed(180.0, EASE_OUT_CUBIC), T::Opacity),
+            ctk: C::Ctk("layer-ui-kit bubble/motion.rs ITEM_IN_MS", || bubble("ITEM_IN_MS")) },
+        Row { id: "bubble.item_out", gtk: "workspace_bubbles.rs:16 (120 ms)", trigger: "bubble items leave", want: want(timed(120.0, EASE_OUT_CUBIC), T::Opacity),
+            ctk: C::Ctk("layer-ui-kit bubble/motion.rs ITEM_OUT_MS", || bubble("ITEM_OUT_MS")) },
+        Row { id: "bubble.halo_in", gtk: "workspace_bubbles.rs:17 (160 ms)", trigger: "bubble halo appears", want: want(timed(160.0, EASE_OUT_CUBIC), T::Opacity),
+            ctk: C::Ctk("layer-ui-kit bubble/motion.rs HALO_IN_MS", || bubble("HALO_IN_MS")) },
+        Row { id: "bubble.halo_out", gtk: "workspace_bubbles.rs:18 (120 ms)", trigger: "bubble halo leaves", want: want(timed(120.0, EASE_OUT_CUBIC), T::Opacity),
+            ctk: C::Ctk("layer-ui-kit bubble/motion.rs HALO_OUT_MS", || bubble("HALO_OUT_MS")) },
+        Row { id: "bubble.bead", gtk: "workspace_bubbles.rs:19 (220 ms)", trigger: "bubble bead moves", want: want(timed(220.0, EASE_OUT_CUBIC), T::Opacity),
+            ctk: C::Ctk("layer-ui-kit bubble/motion.rs BEAD_TWEEN_MS", || bubble("BEAD_TWEEN_MS")) },
+        Row { id: "bubble.face_in", gtk: "workspace_bubbles.rs:21 (180 ms)", trigger: "bubble face fades in", want: want(timed(180.0, EASE_OUT_CUBIC), T::Opacity),
+            ctk: C::Ctk("layer-ui-kit bubble/motion.rs FACE_IN_MS", || bubble("FACE_IN_MS")) },
+        Row { id: "launch.reveal", gtk: "launch.rs:93 (Revealer Crossfade LAUNCH_REVEAL_MS 500 ms, gtkrevealer.c:261 ease-out cubic)", trigger: "the first canvas frame is ready",
+            want: want(timed(500.0, EASE_OUT_CUBIC), T::Opacity), ctk: C::Ctk("layer-ui-kit launch.rs frame, motion.ease_out", launch_reveal) },
+        Row { id: "launch.caption", gtk: "launch.rs:42-43 (Revealer Crossfade 150 ms)", trigger: "the launch caption appears after LAUNCH_CAPTION_DELAY_MS",
+            want: want(timed(150.0, EASE_OUT_CUBIC), T::Opacity), ctk: C::Missing("the launch caption appears without a fade") },
+        Row { id: "proof.mode", gtk: "files/proof.rs:446-450 (Stack SlideLeftRight, 200 ms)", trigger: "switch the Proof mode", want: STACK_SLIDE, ctk: C::Missing("Proof pages switch without motion") },
+        Row { id: "progress.spinner", gtk: "files/proof.rs:504 (GtkSpinner, _spinner.scss:12 spin 1s linear infinite)", trigger: "Proof is working",
+            want: want(R::Loop { ms: 1000.0 }, T::Position), ctk: C::Ctk("layer-ui-kit progress PULSE_PERIOD_NS", pulse) },
+        Row { id: "scroll.kinetic", gtk: "gtkscrolledwindow.c:182 (DECELERATION_FRICTION 4)", trigger: "fling a list", want: want(R::Decay { per_second: 4.0 }, T::Position),
+            ctk: C::Ctk("ctk component.rs SCROLL_DECELERATION", kinetic) },
+        Row { id: "scroll.overshoot", gtk: "gtkscrolledwindow.c:181,183, gtkkineticscrolling.c:44-52 (critically damped, k = 20^2 / 4)", trigger: "fling or drag past a list end",
+            want: with(want(adw(1.0, 1.0, 100.0), T::Position), Pivot::None, true, Reduced::Snap), ctk: C::Deliberate(OWNER_SPRINGS, || super::Have { overshoot: true, ..overshoot() }) },
+        Row { id: "scrollbar.slider", gtk: "_scrolling.scss:4,8,18 (all 200 ms linear: slider grows on hover)", trigger: "hover a scrollbar", want: want(timed(200.0, LINEAR), T::Size),
+            ctk: C::Missing("ctk scrollbar thumbs change width without motion") },
+        Row { id: "scrollbar.fade", gtk: "gtkscrolledwindow.c:192-193,3801,3830 (overlay indicator fades out 2 s after the last scroll over 1 s ease-out cubic)", trigger: "stop scrolling a list",
+            want: want(timed(1000.0, EASE_OUT_CUBIC), T::Opacity), ctk: C::Missing("ctk hides the thumb at once after SCROLLBAR_FADE_DELAY_NS") },
+        Row { id: "button.background", gtk: "_common.scss:6 $button_transition (background 200 ms ease-out-quad); _buttons.scss:476, _checks.scss:22, _scale.scss:2,13", trigger: "hover or press a button, check or slider",
+            want: BUTTON, ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
+        Row { id: "focus.ring", gtk: "_common.scss:3 $focus_transition (outline 200 ms ease-out-quad); _drawing.scss:16", trigger: "keyboard focus moves", want: want(timed(200.0, EASE_OUT_QUAD), T::Outline),
+            ctk: C::Ctk("ctk PaintCtx::transition_fill ring with control_state", || super::Have { travel: T::Outline, ..control_state() }) },
+        Row { id: "row.background", gtk: "_lists.scss:1 $row_transition (background-color 200 ms ease-out-quad)", trigger: "hover or press a list row", want: BUTTON,
+            ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
+        Row { id: "toggle.group", gtk: "_toggle-group.scss:5,142 ($toggle_transition colour, background and shadow 200 ms ease-out-quad; separator opacity 200 ms)", trigger: "choose a segment",
+            want: BUTTON, ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
+        Row { id: "expander.arrow", gtk: "_lists.scss:386-392 (AdwExpanderRow arrow rotates over 200 ms ease-out-quad)", trigger: "open or close an expander row",
+            want: want(timed(200.0, EASE_OUT_QUAD), T::Position), ctk: C::Missing("the expander arrow flips without motion") },
+        Row { id: "switch.slider", gtk: "gtkswitch.c:186,202,209 (100 ms ease-out cubic)", trigger: "toggle a switch", want: want(timed(100.0, EASE_OUT_CUBIC), T::Position),
+            ctk: C::Ctk("ctk MotionTokens::toggle", toggle) },
+        Row { id: "app.tile_state", gtk: "style.css:184 (dock tabs, tiles, toolbar buttons: opacity and outline on libadwaita's 200 ms ease-out-quad)", trigger: "hover or select a tile or tab",
+            want: BUTTON, ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
+        Row { id: "app.tool_preview", gtk: "style.css:306 (background-color 200 ms ease-out)", trigger: "hover a tool preview choice", want: want(timed(200.0, CSS_EASE_OUT), T::Color),
+            ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
+        Row { id: "app.zen_fade", gtk: "style.css:367 (opacity 180 ms ease-out)", trigger: "enter or leave zen mode", want: want(timed(180.0, CSS_EASE_OUT), T::Opacity),
+            ctk: C::Ctk("layer-ui-app scene.rs zen fade, ZEN_FADE_DURATION_NS", zen_fade) },
+        Row { id: "app.document_tab", gtk: "style.css:433 (background-color 150 ms ease-in-out)", trigger: "hover a document tab", want: want(timed(150.0, CSS_EASE_IN_OUT), T::Color),
+            ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
+        Row { id: "app.picker_none", gtk: "style.css:514 (picker dialog entries and buttons: transition none)", trigger: "hover in the tool picker",
+            want: want(timed(0.0, LINEAR), T::Color), ctk: C::CtkOnly("ctk controls keep their 100 ms state fade; GTK has none here") },
+        Row { id: "backdrop", gtk: "_header-bar.scss:43,49, _sidebars.scss:7,50, _toolbars.scss:127-302, _window.scss:27 ($backdrop_transition 200 ms ease-out)", trigger: "the window loses or gains focus",
+            want: want(timed(200.0, CSS_EASE_OUT), T::Color), ctk: C::Missing("ctk has no backdrop state") },
+        Row { id: "popover.open", gtk: "gtkpopover.c (no show or hide transition in GTK 4)", trigger: "open a menu or popover", want: want(timed(0.0, LINEAR), T::Opacity),
+            ctk: C::CtkOnly("popups fade and scale in over 150 ms (MotionTokens::popup); GTK 4 popovers appear at once") },
+        Row { id: "popover.menubar_switch", gtk: "gtkpopovermenubar.c (one popover per menu, swapped at once)", trigger: "hover from one menu bar menu to the next", want: want(timed(0.0, LINEAR), T::Position),
+            ctk: C::CtkOnly("one popup surface morphs on menu_switch (1, 1, 2000), MENU-1") },
+        Row { id: "menu.item", gtk: "_menus.scss:21 (transition: none)", trigger: "hover a menu item", want: want(timed(0.0, LINEAR), T::Color),
+            ctk: C::CtkOnly("menu rows keep the 100 ms state fade") },
+        Row { id: "notice.toast", gtk: "none (the GTK app shows canvas notices without AdwToastOverlay or a transition)", trigger: "a canvas notice appears",
+            want: want(timed(0.0, LINEAR), T::Opacity), ctk: C::CtkOnly("notices slide 4 px and fade over 150 ms (MotionTokens::toast)") },
+    ]
+}
+
