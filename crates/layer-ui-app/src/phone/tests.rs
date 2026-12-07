@@ -945,3 +945,16 @@ fn opening_a_phone_menu_page_repaints_the_menu_not_only_capys_bridge() {
     let covered = built.scene.full_redraw || built.scene.dirty_rects.iter().any(|r| r.x <= page.x && r.y <= page.y && r.max_x() >= page.max_x() && r.max_y() >= page.max_y());
     assert!(covered, "the new page's pixels are repainted: {:?}", built.scene.dirty_rects);
 }
+
+#[test]
+fn the_phone_preferences_page_list_shows_no_selected_page_as_gtks_sidebar_page_mode() {
+    use layer_ui::CommandId;
+    let mut phone = Phone::note10();
+    phone.host.set_accessibility_active(true);
+    phone.apply([UiAction::Invoke { command: CommandId::Settings }]);
+    phone.now += 1_000_000_000;
+    phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+    let tree = phone.host.build_accessibility_tree();
+    let pages: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.role() == accesskit::Role::Tab).map(|(_, node)| (node.label().unwrap_or_default().to_owned(), node.is_selected())).collect();
+    assert!(pages.len() >= 5 && pages.iter().all(|(_, selected)| *selected != Some(true)), "preferences.rs:521 sets SidebarMode::Page in one pane: {pages:?}");
+}

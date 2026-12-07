@@ -697,7 +697,7 @@ impl<'a> OpenDialog<'a> {
             }
             Self::Preferences(view) => {
                 let pages = FormBlock::List { id: DialogItem::Pages, entries: view.pages.iter().map(|page| FormEntry {
-                    icon: Some(page.id.icon()), selected: page.id == view.page, ..entry(&page.title)
+                    icon: Some(page.id.icon()), selected: !single_pane && page.id == view.page, ..entry(&page.title)
                 }).collect() };
                 let search = view.searching.then(|| row(DialogItem::Search, "", FormControl::Field { field: fields.field(DialogItem::Search), placeholder: &view.search_placeholder, unit: "", steps: false }));
                 let navigation = Form { blocks: search.into_iter().chain([pages]).collect() };
