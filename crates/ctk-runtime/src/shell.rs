@@ -4,10 +4,9 @@ use crate::router::{
 };
 use crate::state::{
     CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellLayout, ShellUiMsg,
-    ShellUiSender, SurfaceConfigure, SurfaceSize,
+    ShellUiSender, SurfaceConfigure,
 };
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
-use ctk::coords::OutputScale;
 use ctk::{KeyModifiers, MouseButton, PlacementRequest, PointerPhase, PointerSource, PressAuthority, PressGrant, place_anchored};
 use ctk_scene::{Rect, Size};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -202,12 +201,6 @@ impl ActionHandler for AccessibilityActions {
     }
 }
 
-pub struct NoopPopupAck;
-
-impl PopupAck for NoopPopupAck {
-    fn ack(&self, _serial: u32, _logical: [u32; 2]) {}
-}
-
 #[derive(Default)]
 pub struct PressGrants {
     next: u64,
@@ -220,11 +213,63 @@ impl PressGrants {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PopupPlacement {
-    pub rect_logical: Rect,
-    pub origin_physical: [i32; 2],
-    pub extent_physical: [u32; 2],
+pub trait PopupLayers: Send + Sync + 'static {
+    fn place(&self, slot: PopupSlot, rect_logical: Rect, scale: f64);
+}
+
+#[derive(Clone)]
+pub struct InWindowPopups {
+    layers: Arc<dyn PopupLayers>,
+    open: Arc<Mutex<[Option<u64>; 2]>>,
+}
+
+impl InWindowPopups {
+    pub fn new(layers: Arc<dyn PopupLayers>) -> Self {
+        Self { layers, open: Arc::default() }
+    }
+
+    pub fn open(&self, spec: &PopupOpenSpec, window: [u32; 2], scale: f64, comp_tx: &CompSender) -> Rect {
+        let size = Size::new(spec.logical_size[0].max(1) as f32, spec.logical_size[1].max(1) as f32);
+        let rect = match spec.placed_origin {
+            Some([x, y]) => Rect::new(x, y, size.width, size.height),
+            None => place_anchored(PlacementRequest::new(spec.anchor_rect, size, Rect::new(0.0, 0.0, window[0].max(1) as f32, window[1].max(1) as f32))).rect,
+        };
+        self.open.lock().unwrap()[spec.slot as usize] = Some(spec.generation);
+        let ack = PlaceWhenPresented { popups: self.clone(), slot: spec.slot, generation: spec.generation, rect_logical: rect, scale };
+        let _ = comp_tx.send(CompMsg::PopupConfigure {
+            slot: spec.slot,
+            generation: spec.generation,
+            serial: 0,
+            ack: Box::new(ack),
+            logical_size: spec.logical_size,
+            scale,
+            opened_input_ns: spec.opened_input_ns,
+        });
+        rect
+    }
+
+    pub fn close(&self, slot: PopupSlot) {
+        self.open.lock().unwrap()[slot as usize] = None;
+    }
+}
+
+struct PlaceWhenPresented {
+    popups: InWindowPopups,
+    slot: PopupSlot,
+    generation: u64,
+    rect_logical: Rect,
+    scale: f64,
+}
+
+impl PopupAck for PlaceWhenPresented {
+    fn ack(&self, _serial: u32, _logical: [u32; 2]) {}
+
+    fn presented(&self) {
+        let open = self.popups.open.lock().unwrap();
+        if open[self.slot as usize] == Some(self.generation) {
+            self.popups.layers.place(self.slot, self.rect_logical, self.scale);
+        }
+    }
 }
 
 struct PlacedPopup {
@@ -235,6 +280,7 @@ pub struct InWindowShell {
     pub link: ShellLink,
     pub router: InputRouter,
     pub grants: PressGrants,
+    popups: InWindowPopups,
     menu: Option<PlacedPopup>,
     tooltip: Option<PlacedPopup>,
 }
@@ -242,9 +288,9 @@ pub struct InWindowShell {
 const MOUSE_CONTACT: u64 = 1;
 
 impl InWindowShell {
-    pub fn new(link: ShellLink) -> Self {
+    pub fn new(link: ShellLink, layers: Arc<dyn PopupLayers>) -> Self {
         let router = InputRouter::new(link.core.clone(), link.comp_tx.clone(), link.ui_tx.clone());
-        Self { link, router, grants: PressGrants::default(), menu: None, tooltip: None }
+        Self { link, router, grants: PressGrants::default(), popups: InWindowPopups::new(layers), menu: None, tooltip: None }
     }
 
     pub fn route(&mut self, input: RouterInput) -> Vec<PopupSlot> {
@@ -252,31 +298,14 @@ impl InWindowShell {
         dismissed.into_iter().filter(|surface| self.close_popup(surface.slot, Some(surface.generation), false)).map(|surface| surface.slot).collect()
     }
 
-    pub fn open_popup(&mut self, spec: PopupOpenSpec, scale: f64) -> PopupPlacement {
-        let size = Size::new(spec.logical_size[0].max(1) as f32, spec.logical_size[1].max(1) as f32);
-        let window = self.link.core.shell.layout.load().logical_size();
-        let rect = match spec.placed_origin {
-            Some([x, y]) => Rect::new(x, y, size.width, size.height),
-            None => place_anchored(PlacementRequest::new(spec.anchor_rect, size, Rect::new(0.0, 0.0, window[0].max(1) as f32, window[1].max(1) as f32))).rect,
-        };
-        let extent_physical = SurfaceSize::Logical(spec.logical_size).physical_extent(OutputScale::new(scale));
-        let origin_physical = [(f64::from(rect.x) * scale).round() as i32, (f64::from(rect.y) * scale).round() as i32];
+    pub fn open_popup(&mut self, spec: PopupOpenSpec, scale: f64) {
+        let rect = self.popups.open(&spec, self.link.core.shell.layout.load().logical_size(), scale, &self.link.comp_tx);
         self.router.set_popup_generation(spec.slot, spec.input_generation());
         if spec.slot == PopupSlot::Menu {
             self.router.place_in_window_menu(Some(InWindowMenu { generation: spec.generation, rect, input_region: spec.input_region }));
         }
         let placed = PlacedPopup { generation: spec.generation };
         *self.slot(spec.slot) = Some(placed);
-        let _ = self.link.comp_tx.send(CompMsg::PopupConfigure {
-            slot: spec.slot,
-            generation: spec.generation,
-            serial: 0,
-            ack: Box::new(NoopPopupAck),
-            logical_size: spec.logical_size,
-            scale,
-            opened_input_ns: spec.opened_input_ns,
-        });
-        PopupPlacement { rect_logical: rect, origin_physical, extent_physical }
     }
 
     pub fn close_popup(&mut self, slot: PopupSlot, expected_generation: Option<u64>, notify_ui: bool) -> bool {
@@ -285,6 +314,7 @@ impl InWindowShell {
             return false;
         }
         let Some(previous) = placed.take() else { return false };
+        self.popups.close(slot);
         if slot == PopupSlot::Menu {
             self.router.place_in_window_menu(None);
         }
@@ -435,19 +465,88 @@ mod tests {
         }
     }
 
-    fn test_shell() -> (InWindowShell, Arc<Events>, mpsc::Receiver<ShellUiMsg>) {
-        let (raw_comp, _comp_rx) = mpsc::channel();
+    #[derive(Default)]
+    struct MenuLayer(Mutex<Option<Rect>>);
+
+    impl PopupLayers for MenuLayer {
+        fn place(&self, slot: PopupSlot, rect_logical: Rect, _scale: f64) {
+            if slot == PopupSlot::Menu { *self.0.lock().unwrap() = Some(rect_logical); }
+        }
+    }
+
+    fn test_shell(layers: Arc<dyn PopupLayers>) -> (InWindowShell, Arc<Events>, mpsc::Receiver<ShellUiMsg>, mpsc::Receiver<CompMsg>) {
+        let (raw_comp, comp_rx) = mpsc::channel();
         let comp_tx = CompSender::new(raw_comp, Arc::new(ctk_loop::CondvarWaker::new(Arc::new(crate::platform::StdMonotonicClock))));
         let (raw_ui, ui_rx) = mpsc::channel();
         let (link, bind) = ShellLink::new(Arc::new(RuntimeCore::default()), comp_tx, ShellUiSender::from_channel(raw_ui));
         let events = Arc::new(Events::default());
         bind.send(events.clone()).unwrap();
-        (InWindowShell::new(link), events, ui_rx)
+        (InWindowShell::new(link, layers), events, ui_rx, comp_rx)
+    }
+
+    #[test]
+    fn a_menu_switch_shows_its_popup_over_the_menus_on_every_frame_from_the_switch_to_settle() {
+        use ctk::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, PopupItemSpec, PopupStack, SurfaceTone};
+        let theme = DefaultTheme::light();
+        let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let rows = |labels: &[&str]| vec![labels.iter().map(|label| PopupItemSpec::command(*label, Some(()))).collect()];
+        let pane = |scene: &ctk_scene::SceneTransaction, origin: Rect| scene.display_list.commands.iter().find_map(|command| match command {
+            ctk_scene::DrawCmd::Popover { outline, .. } => Some(outline.rect.translate(origin.x, origin.y)),
+            _ => None,
+        }).expect("a menu pane");
+        let ms = 1_000_000;
+        for (from, to) in [(Rect::new(10., 0., 40., 30.), Rect::new(60., 0., 40., 30.)), (Rect::new(420., 0., 60., 30.), Rect::new(60., 0., 40., 30.))] {
+            let layer = Arc::new(MenuLayer::default());
+            let (mut shell, _events, _ui_rx, comp_rx) = test_shell(layer.clone());
+            let mut tracker = crate::compositor::PopupSlotTracker::new();
+            let mut menus = PopupStack::<u8, ()>::new();
+            menus.set_viewport(Rect::new(0., 0., 1200., 800.));
+            menus.open_menu(1, "File".into(), rows(&["New", "Open", "Save"]), from, &style, 0);
+            let (mut built, mut shown, mut panes, mut switched) = (None::<ctk::PopupSurfaceSpec>, None, Vec::new(), false);
+            for (frame, now) in (0..).map(|frame| (frame, 500 * ms + frame * 16_666_667)) {
+                if now >= 600 * ms && !std::mem::replace(&mut switched, true) {
+                    menus.open_menu(2, "Edit".into(), rows(&["Undo", "Redo", "Cut", "Copy", "Paste", "Paste Special"]), to, &style, now);
+                }
+                let moving = menus.step_motion(now);
+                let spec = menus.surface_spec(PopupSlot::Menu, 1., || 0).expect("the menu stays open");
+                let scene = Arc::new(menus.surface_scene(PopupSlot::Menu, DefaultClass, 1., &theme).unwrap());
+                let [x, y] = spec.placed_origin.unwrap();
+                let wanted = pane(&scene, Rect::new(x, y, 0., 0.));
+                if built.is_none_or(|prior| spec.surface_changed(&prior)) {
+                    shell.open_popup(PopupOpenSpec {
+                        input_region: Some(scene.hit_regions.clone()), slot: PopupSlot::Menu, generation: spec.id, anchor_rect: spec.anchor_rect,
+                        placed_origin: spec.placed_origin, logical_size: spec.logical_size, grab: spec.grab, opened_input_ns: spec.opened_input_ns,
+                    }, 1.);
+                }
+                if built.is_none_or(|prior| spec.content_changed(&prior)) { tracker.on_scene(spec.id, scene, 0); }
+                built = Some(spec);
+                for message in comp_rx.try_iter() {
+                    if let CompMsg::PopupConfigure { generation, serial, ack, logical_size, scale, opened_input_ns, .. } = message {
+                        tracker.on_configure(generation, crate::compositor::PendingPopupConfigure { serial, ack, logical_size, scale, opened_input_ns });
+                    }
+                }
+                let warming = frame == 6;
+                if !warming && let Some(prepared) = tracker.prepare_render(false) {
+                    if let Some(configure) = &prepared.configure { configure.ack.ack(configure.serial, configure.logical_size); }
+                    tracker.finish_render(&prepared);
+                    shown = Some((prepared.scene.clone(), wanted));
+                }
+                let placed = layer.0.lock().unwrap().expect("the menu is placed once its first frame is presented");
+                let (scene, presented) = shown.clone().expect("a presented menu frame");
+                let size = scene.display_list.viewport;
+                assert_eq!([size.width, size.height], [placed.width, placed.height], "frame {frame}: the layer shows content drawn for its placement");
+                assert_eq!(pane(&scene, placed), presented, "frame {frame}: the layer shows the pane of the last presented frame where it was built");
+                if !warming { assert_eq!(presented, wanted, "frame {frame}: a presented frame shows the pane the UI built for it"); }
+                if panes.last() != Some(&presented) { panes.push(presented); }
+                if !moving && switched { break; }
+            }
+            assert!(panes.len() > 3, "the pane slides from the old menu to the new one: {panes:?}");
+        }
     }
 
     #[test]
     fn a_touch_frame_reaches_content_as_one_batch_with_every_coalesced_sample_in_time_order() {
-        let (mut shell, events, _ui_rx) = test_shell();
+        let (mut shell, events, _ui_rx, _comp_rx) = test_shell(Arc::new(MenuLayer::default()));
         let at = |event_ns| InputTimestamp::new(event_ns, 100);
         shell.touch(1, PointerPhase::Down, [10., 10.], 1., at(20));
         shell.touch_frame();
@@ -464,7 +563,7 @@ mod tests {
 
     #[test]
     fn a_stationary_tap_on_a_menu_row_delivers_the_same_local_point_for_down_and_up_in_one_frame() {
-        let (mut shell, _events, ui_rx) = test_shell();
+        let (mut shell, _events, ui_rx, _comp_rx) = test_shell(Arc::new(MenuLayer::default()));
         shell.open_popup(PopupOpenSpec {
             input_region: None, slot: PopupSlot::Menu, generation: 3, anchor_rect: Rect::new(0., 0., 1., 1.),
             placed_origin: Some([100., 80.]), logical_size: [200, 120], grab: true, opened_input_ns: 0,

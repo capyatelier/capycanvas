@@ -9,9 +9,9 @@ use crate::services::AndroidServices;
 use content_input::PenPhase;
 use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
 use ctk_runtime::linux::thread_cpu_ms;
-use ctk_runtime::shell::{AccessibilitySource, ContentSinkSlot, InactiveAccessibility};
+use ctk_runtime::shell::{AccessibilitySource, ContentSinkSlot, InWindowPopups, InactiveAccessibility, PopupLayers};
 use ctk_runtime::platform::{
-    AccessibilityAction, AccessibilityActivated, AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopHost, PopupAck, RuntimePlatform,
+    AccessibilityAction, AccessibilityActivated, AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopHost, RuntimePlatform,
     FormFactor, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
@@ -21,7 +21,7 @@ use ctk_runtime::state::{
     CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg,
     ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
-use ctk_scene::{HitTestRegions, Rect, Size};
+use ctk_scene::{HitTestRegions, Rect};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -164,16 +164,21 @@ impl CompositorPlatform for AndroidCompositorPlatform {
     fn flush(&self) {}
 }
 
-struct NoopPopupAck;
-
-impl PopupAck for NoopPopupAck {
-    fn ack(&self, _serial: u32, _logical: [u32; 2]) {}
-}
-
 fn popup_layer(slot: PopupSlot) -> Layer {
     match slot {
         PopupSlot::Menu => Layer::Menu,
         PopupSlot::Tooltip => Layer::Tooltip,
+    }
+}
+
+struct AndroidPopupLayers(&'static Host);
+
+impl PopupLayers for AndroidPopupLayers {
+    fn place(&self, slot: PopupSlot, rect_logical: Rect, scale: f64) {
+        let size = [rect_logical.width as u32, rect_logical.height as u32];
+        let physical = SurfaceSize::Logical(size).physical_extent(OutputScale::new(scale));
+        let origin = [(f64::from(rect_logical.x) * scale).round() as i32, (f64::from(rect_logical.y) * scale).round() as i32];
+        self.0.place(popup_layer(slot), origin, physical, true);
     }
 }
 
@@ -196,6 +201,7 @@ struct ShellState {
     activity: ctk_runtime::lifecycle::Lifecycle,
     buffer_quarter_turns: Arc<AtomicU32>,
     configure_serial: u32,
+    popups: InWindowPopups,
     menu: Option<PlacedPopup>,
     tooltip: Option<PlacedPopup>,
     pens: HashMap<(i32, bool), Arc<content_input::InputDevice>>,
@@ -287,35 +293,13 @@ impl ShellState {
     }
 
     fn open_popup(&mut self, spec: PopupOpenSpec) {
-        let size = Size::new(spec.logical_size[0].max(1) as f32, spec.logical_size[1].max(1) as f32);
-        let window = self.shared.shell.layout.load().logical_size();
-        let rect = match spec.placed_origin {
-            Some([x, y]) => Rect::new(x, y, size.width, size.height),
-            None => ctk::place_anchored(ctk::PlacementRequest::new(
-                spec.anchor_rect,
-                size,
-                Rect::new(0.0, 0.0, window[0].max(1) as f32, window[1].max(1) as f32),
-            )).rect,
-        };
-        let scale = self.scale();
-        let physical = SurfaceSize::Logical(spec.logical_size).physical_extent(OutputScale::new(scale));
-        let origin = [(f64::from(rect.x) * scale).round() as i32, (f64::from(rect.y) * scale).round() as i32];
-        self.host.place(popup_layer(spec.slot), origin, physical, true);
+        let rect = self.popups.open(&spec, self.shared.shell.layout.load().logical_size(), self.scale(), &self.comp_tx);
         self.router.set_popup_generation(spec.slot, spec.input_generation());
         let placed = PlacedPopup { input_region: spec.input_region, generation: spec.generation, rect_logical: [rect.x, rect.y, rect.width, rect.height] };
         match spec.slot {
             PopupSlot::Menu => self.menu = Some(placed),
             PopupSlot::Tooltip => self.tooltip = Some(placed),
         }
-        let _ = self.comp_tx.send(CompMsg::PopupConfigure {
-            slot: spec.slot,
-            generation: spec.generation,
-            serial: 0,
-            ack: Box::new(NoopPopupAck),
-            logical_size: spec.logical_size,
-            scale,
-            opened_input_ns: spec.opened_input_ns,
-        });
     }
 
     fn close_popup(&mut self, slot: PopupSlot, expected_generation: Option<u64>, notify_ui: bool) {
@@ -327,6 +311,7 @@ impl ShellState {
             return;
         }
         let previous = popup.take();
+        self.popups.close(slot);
         self.router.set_popup_generation(slot, None);
         self.host.place(popup_layer(slot), [0, 0], [1, 1], false);
         if let Some(previous) = previous {
@@ -607,6 +592,7 @@ fn spawn_shell_thread(
                 activity,
                 buffer_quarter_turns,
                 configure_serial: 0,
+                popups: InWindowPopups::new(Arc::new(AndroidPopupLayers(host))),
                 menu: None,
                 tooltip: None,
                 pens: HashMap::new(),

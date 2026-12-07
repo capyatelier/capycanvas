@@ -1,19 +1,19 @@
 use crate::a11y::WebAccessibility;
 use crate::clock::{event_ns, now_ns};
 use crate::host::{self, FrameLoopHost};
-use ctk_loop::{ExitNotice, ShellJoin};
+use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
 use ctk::{KeyModifiers, MouseButton, PointerPhase};
 use crate::ime::{DomText, WebTextInput, input_mode};
 use ctk_runtime::ime::{ImeComposer, ImeFocus};
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
-    AccessibilityFactory, CompositorPlatform, LoopHost, RuntimePlatform, SharedFonts, ShellHandle,
+    AccessibilityFactory, CompositorPlatform, LoopHost, RuntimePlatform, SHELL_STAGE, SharedFonts, ShellHandle,
     ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotion, ScrollSource};
 use ctk_runtime::services::{DataKinds, DragSession, DropPhase, PlatformServices, SystemSettings};
-use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, PopupPlacement, ShellLink};
+use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, PopupLayers, ShellLink};
 use ctk_runtime::state::{
     CompSender, GesturePhase, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
 };
@@ -188,7 +188,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
         SHELL.with(|shell| *shell.borrow_mut() = Some(WebShell {
             root: root.clone(),
             layers,
-            input: InWindowShell::new(link),
+            input: InWindowShell::new(link, Arc::new(WebPopupLayers)),
             scale,
             physical: [0, 0],
             serial: 0,
@@ -215,16 +215,18 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
                 with_shell(|shell| gate.frame(&shell.input.link.comp_tx));
             }),
             std::rc::Rc::new(|| {
-                if with_shell(WebShell::drain_commands) == Some(true) {
-                    stop_shell();
-                }
+                with_shell(|shell| shell.input.link.sync_sink());
             }),
         );
+        let commands = FrameLoopHost.register(SHELL_STAGE, "shell commands")?;
+        let waker = commands.waker.clone();
+        commands.start(Box::new(|| Some(Box::new(ShellCommands) as Box<dyn LoopBody>)))?;
+        waker.wake();
         Ok((
             ShellReady {
                 embedded: WebEmbedded,
                 compositor: Box::new(WebCompositor { frame_gate }),
-                shell: Arc::new(WebShellHandle),
+                shell: Arc::new(WebShellHandle(waker)),
                 services,
                 initial_scale: scale,
                 form_factor: crate::form_factor::browser_form_factor(),
@@ -751,14 +753,9 @@ impl WebShell {
     }
 
     fn drain_commands(&mut self) -> bool {
-        self.input.link.sync_sink();
         while let Some(command) = COMMANDS.with(|commands| commands.borrow_mut().pop_front()) {
             match command {
-                ShellCmd::OpenPopup(spec) => {
-                    let slot = spec.slot;
-                    let placement = self.input.open_popup(spec, self.scale);
-                    self.place_popup(slot, Some(placement));
-                }
+                ShellCmd::OpenPopup(spec) => self.input.open_popup(spec, self.scale),
                 ShellCmd::ClosePopup { slot, generation } => {
                     if self.input.close_popup(slot, Some(generation), false) {
                         self.place_popup(slot, None);
@@ -790,20 +787,44 @@ impl WebShell {
         }
     }
 
-    fn place_popup(&self, slot: PopupSlot, placement: Option<PopupPlacement>) {
-        let canvas = &self.layers[match slot { PopupSlot::Menu => 2, PopupSlot::Tooltip => 3 }];
-        let style = canvas.style();
-        let Some(placement) = placement else {
+    fn place_popup(&self, slot: PopupSlot, rect: Option<ctk_scene::Rect>) {
+        let style = self.layers[popup_layer(slot)].style();
+        let Some(rect) = rect else {
             let _ = style.set_property("display", "none");
             return;
         };
-        let rect = placement.rect_logical;
-        canvas.set_width(placement.extent_physical[0].max(1));
-        canvas.set_height(placement.extent_physical[1].max(1));
         for (property, value) in [("left", rect.x), ("top", rect.y), ("width", rect.width), ("height", rect.height)] {
             let _ = style.set_property(property, &format!("{value}px"));
         }
         let _ = style.set_property("display", "block");
+    }
+}
+
+fn popup_layer(slot: PopupSlot) -> usize {
+    match slot { PopupSlot::Menu => 2, PopupSlot::Tooltip => 3 }
+}
+
+struct WebPopupLayers;
+
+impl PopupLayers for WebPopupLayers {
+    fn place(&self, slot: PopupSlot, rect_logical: ctk_scene::Rect, _scale: f64) {
+        SHELL.with(|shell| shell.borrow().as_ref().map(|shell| shell.place_popup(slot, Some(rect_logical))));
+    }
+}
+
+struct ShellCommands;
+
+impl LoopBody for ShellCommands {
+    fn handle(&mut self) -> Handled {
+        if with_shell(WebShell::drain_commands) == Some(false) {
+            return Handled::Idle;
+        }
+        stop_shell();
+        Handled::Stop
+    }
+
+    fn render(&mut self) -> Option<u64> {
+        None
     }
 }
 
@@ -834,12 +855,12 @@ fn with_phase(mut samples: Vec<Sample>, phase: PenPhase) -> Vec<Sample> {
     samples
 }
 
-struct WebShellHandle;
+struct WebShellHandle(Arc<dyn LoopWaker>);
 
 impl ShellHandle for WebShellHandle {
     fn send(&self, cmd: ShellCmd) {
         COMMANDS.with(|commands| commands.borrow_mut().push_back(cmd));
-        host::wake();
+        self.0.wake();
     }
 
     fn stop(&self) {
@@ -864,7 +885,7 @@ impl CompositorPlatform for WebCompositor {
     }
 
     fn create_popup_surface(&self, instance: &wgpu::Instance, slot: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
-        Self::surface(instance, match slot { PopupSlot::Menu => 2, PopupSlot::Tooltip => 3 })
+        Self::surface(instance, popup_layer(slot))
     }
 
     fn crops_swapchain(&self) -> bool {

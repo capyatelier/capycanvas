@@ -18,6 +18,7 @@ use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
 pub const MODEL_STAGE: LoopStage = LoopStage(100);
 pub const CONTENT_STAGE: LoopStage = LoopStage(150);
 pub const UI_STAGE: LoopStage = LoopStage(200);
+pub const SHELL_STAGE: LoopStage = LoopStage(250);
 pub const COMPOSITOR_STAGE: LoopStage = LoopStage(300);
 
 pub trait ShellHandle: Send + Sync + 'static {
@@ -27,6 +28,7 @@ pub trait ShellHandle: Send + Sync + 'static {
 
 pub trait PopupAck: Send + 'static {
     fn ack(&self, serial: u32, logical: [u32; 2]);
+    fn presented(&self) {}
 }
 
 pub use ctk_render::{

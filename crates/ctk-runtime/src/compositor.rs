@@ -454,10 +454,12 @@ impl PopupSlotTracker {
         self.current_extent = Some(prepared.extent);
         self.shown_gen = Some(prepared.generation);
         self.dirty = false;
+        if let Some(configure) = &prepared.configure { configure.ack.presented(); }
     }
 
-    pub fn present_refused(&mut self) {
+    pub fn retry(&mut self, prepared: PreparedPopupRender) {
         self.current_extent = None;
+        if self.pending_configure.is_none() { self.pending_configure = prepared.configure; }
     }
 
     pub fn shows(&self) -> bool {
@@ -627,6 +629,7 @@ impl PooledPopupState {
             self.target.configure(device, &make_config());
         }
         let Some(frame) = self.target.acquire(device, make_config, || {}) else {
+            self.tracker.retry(prepared);
             return;
         };
         let target_view = frame
@@ -693,7 +696,7 @@ impl PooledPopupState {
         if presented {
             self.tracker.finish_render(&prepared);
         } else {
-            self.tracker.present_refused();
+            self.tracker.retry(prepared);
         }
         self.publish_shown(&shared.telemetry);
     }
@@ -2490,6 +2493,46 @@ mod tests {
         open(&mut tracker, 2);
         tracker.on_close(1);
         assert!(tracker.shows(), "a late close of the previous popup leaves the shown one");
+    }
+
+    #[test]
+    fn a_popup_frame_that_fails_to_present_keeps_its_placement_until_a_frame_presents_at_it() {
+        struct Layers(std::sync::Mutex<Vec<Rect>>);
+        impl crate::shell::PopupLayers for Layers {
+            fn place(&self, _: PopupSlot, rect_logical: Rect, _: f64) { self.0.lock().unwrap().push(rect_logical); }
+        }
+        let layers = Arc::new(Layers(std::sync::Mutex::default()));
+        let (raw, comp_rx) = std::sync::mpsc::channel();
+        let comp_tx = crate::state::CompSender::new(raw, Arc::new(ctk_loop::CondvarWaker::new(Arc::new(crate::platform::StdMonotonicClock))));
+        let spec = crate::state::PopupOpenSpec {
+            input_region: None, slot: PopupSlot::Menu, generation: 4, anchor_rect: Rect::new(0., 0., 1., 1.),
+            placed_origin: Some([40., 30.]), logical_size: [180, 120], grab: true, opened_input_ns: 0,
+        };
+        let popups = crate::shell::InWindowPopups::new(layers.clone());
+        let configure = |tracker: &mut PopupSlotTracker| {
+            let Ok(CompMsg::PopupConfigure { generation, serial, ack, logical_size, scale, opened_input_ns, .. }) = comp_rx.try_recv() else {
+                panic!("opening the popup configures it");
+            };
+            tracker.on_scene(generation, Arc::new(SceneTransaction::empty(ctk_scene::Size::new(180.0, 120.0), 1.0)), 0);
+            tracker.on_configure(generation, PendingPopupConfigure { serial, ack, logical_size, scale, opened_input_ns });
+        };
+        let placed = popups.open(&spec, [800, 600], 1.0, &comp_tx);
+        let mut tracker = PopupSlotTracker::new();
+        configure(&mut tracker);
+        for presents in [false, false, true] {
+            let frame = tracker.prepare_render(false).expect("the popup stays ready until a frame presents");
+            assert!(frame.configure.is_some(), "a frame that failed to present leaves its configure for the next one");
+            assert!(layers.0.lock().unwrap().is_empty(), "the layer stays where it was until a frame presents at the new placement");
+            if presents { tracker.finish_render(&frame) } else { tracker.retry(frame) }
+        }
+        assert_eq!(*layers.0.lock().unwrap(), [placed]);
+        assert!(tracker.prepare_render(false).is_none(), "a presented popup waits for its next change");
+        popups.open(&crate::state::PopupOpenSpec { generation: 5, placed_origin: Some([90., 30.]), ..spec }, [800, 600], 1.0, &comp_tx);
+        configure(&mut tracker);
+        let late = tracker.prepare_render(false).expect("the next popup is ready");
+        popups.close(PopupSlot::Menu);
+        tracker.finish_render(&late);
+        assert_eq!(*layers.0.lock().unwrap(), [placed], "a frame that presents after its popup closed leaves the layer hidden");
     }
 
     #[test]
