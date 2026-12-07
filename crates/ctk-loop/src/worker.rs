@@ -77,6 +77,56 @@ impl Future for WorkerCall {
     }
 }
 
+pub enum WorkerReply {
+    Answer(u32, Outcome<Vec<u8>>),
+    Unreadable(String),
+    Stopped(String),
+}
+
+#[derive(Default)]
+pub struct PendingJobs {
+    pending: std::collections::BTreeMap<u32, WorkerDone>,
+    next_id: u32,
+}
+
+#[must_use]
+pub struct Settled {
+    calls: Vec<(WorkerDone, Outcome<Vec<u8>>)>,
+    pub stopped: bool,
+}
+
+impl Settled {
+    pub fn deliver(self) {
+        for (done, outcome) in self.calls { done(outcome); }
+    }
+}
+
+impl PendingJobs {
+    pub fn issue(&mut self, done: WorkerDone) -> u32 {
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1);
+        self.pending.insert(id, done);
+        id
+    }
+
+    pub fn withdraw(&mut self, id: u32) -> Option<WorkerDone> {
+        self.pending.remove(&id)
+    }
+
+    pub fn settle(&mut self, reply: WorkerReply) -> Settled {
+        match reply {
+            WorkerReply::Answer(id, outcome) => Settled { calls: self.pending.remove(&id).map(|done| (done, outcome)).into_iter().collect(), stopped: false },
+            WorkerReply::Unreadable(error) | WorkerReply::Stopped(error) => Settled {
+                calls: std::mem::take(&mut self.pending).into_values().map(|done| (done, Outcome::Failed(error.clone()))).collect(),
+                stopped: true,
+            },
+        }
+    }
+
+    pub fn len(&self) -> usize { self.pending.len() }
+    pub fn is_empty(&self) -> bool { self.pending.is_empty() }
+}
+
 struct LaneWorkers(JobLane);
 
 impl WorkerRunner for LaneWorkers {
@@ -94,4 +144,58 @@ impl WorkerRunner for LaneWorkers {
 pub fn lane_workers(lane: JobLane) -> WorkerLane {
     #[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Lanes without threads share the loop's thread"))]
     Arc::new(LaneWorkers(lane))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorder(log: &Arc<Mutex<Vec<(u32, Outcome<Vec<u8>>)>>>, job: u32) -> WorkerDone {
+        let log = log.clone();
+        Box::new(move |outcome| log.lock().unwrap().push((job, outcome)))
+    }
+
+    #[test]
+    fn t6_a_reply_settles_only_its_own_job_and_a_duplicate_or_unknown_one_settles_nothing() {
+        let log = Arc::default();
+        let mut jobs = PendingJobs::default();
+        let first = jobs.issue(recorder(&log, 0));
+        let second = jobs.issue(recorder(&log, 1));
+        for (id, byte) in [(second, 7), (second, 8), (first + 100, 9)] {
+            let settled = jobs.settle(WorkerReply::Answer(id, Outcome::Done(vec![byte])));
+            assert!(!settled.stopped, "an answer never stops the lane");
+            settled.deliver();
+        }
+        assert_eq!(*log.lock().unwrap(), vec![(1, Outcome::Done(vec![7]))]);
+        assert_eq!(jobs.len(), 1, "the job without a reply is still awaited");
+    }
+
+    #[test]
+    fn t6_an_unreadable_reply_or_a_dead_worker_fails_every_awaited_job_once_and_a_late_reply_is_inert() {
+        for reply in [WorkerReply::Unreadable("messageerror".into()), WorkerReply::Stopped("worker died".into())] {
+            let log = Arc::default();
+            let mut jobs = PendingJobs::default();
+            let first = jobs.issue(recorder(&log, 0));
+            jobs.issue(recorder(&log, 1));
+            let settled = jobs.settle(reply);
+            assert!(settled.stopped, "a reply no job can be matched to stops the lane");
+            settled.deliver();
+            assert!(jobs.is_empty());
+            assert!(log.lock().unwrap().iter().all(|(_, outcome)| matches!(outcome, Outcome::Failed(_))));
+            assert_eq!(log.lock().unwrap().len(), 2);
+            jobs.settle(WorkerReply::Answer(first, Outcome::Done(vec![1]))).deliver();
+            assert_eq!(log.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn t6_a_job_whose_send_fails_is_failed_at_once_and_the_rest_stay_awaited() {
+        let log = Arc::default();
+        let mut jobs = PendingJobs::default();
+        jobs.issue(recorder(&log, 0));
+        let refused = jobs.issue(recorder(&log, 1));
+        jobs.withdraw(refused).unwrap()(Outcome::Failed("postMessage threw".into()));
+        assert_eq!(*log.lock().unwrap(), vec![(1, Outcome::Failed("postMessage threw".into()))]);
+        assert_eq!(jobs.len(), 1);
+    }
 }

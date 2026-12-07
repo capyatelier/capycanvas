@@ -1,4 +1,4 @@
-use ctk_loop::{Outcome, WorkerDone, WorkerJob, WorkerLane, WorkerRunner};
+use ctk_loop::{Outcome, PendingJobs, WorkerDone, WorkerJob, WorkerLane, WorkerReply, WorkerRunner};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Once};
@@ -10,12 +10,14 @@ const BOOTSTRAP: &str = include_str!("worker.js");
 struct Started {
     worker: web_sys::Worker,
     _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
+    _on_message_error: Closure<dyn FnMut(web_sys::MessageEvent)>,
     _on_error: Closure<dyn FnMut(web_sys::Event)>,
 }
 
 impl Drop for Started {
     fn drop(&mut self) {
         self.worker.set_onmessage(None);
+        self.worker.set_onmessageerror(None);
         self.worker.set_onerror(None);
         self.worker.terminate();
     }
@@ -24,8 +26,7 @@ impl Drop for Started {
 struct Lane {
     name: String,
     worker: Option<Started>,
-    pending: BTreeMap<u32, WorkerDone>,
-    next_id: u32,
+    jobs: PendingJobs,
 }
 
 thread_local! {
@@ -44,7 +45,7 @@ pub(crate) fn worker_lane(name: &str) -> Result<WorkerLane, String> {
         return Err("Browser workers need the app's glue URL".into());
     }
     let id = NEXT_LANE.with(|next| next.replace(next.get().wrapping_add(1)));
-    let lane = Lane { name: name.into(), worker: None, pending: BTreeMap::new(), next_id: 0 };
+    let lane = Lane { name: name.into(), worker: None, jobs: PendingJobs::default() };
     LANES.with(|lanes| lanes.borrow_mut().insert(id, lane));
     Ok(Arc::new(WebWorkers(id)))
 }
@@ -55,13 +56,10 @@ impl WorkerRunner for WebWorkers {
     fn submit(&self, job: WorkerJob, input: Vec<u8>, done: WorkerDone) {
         let refused = LANES.with(|lanes| match lanes.borrow_mut().get_mut(&self.0) {
             None => Some((done, "The worker lane stopped".to_owned())),
-            Some(lane) => match lane.post(self.0, job, input) {
-                Ok(id) => {
-                    lane.pending.insert(id, done);
-                    None
-                }
-                Err(error) => Some((done, error)),
-            },
+            Some(lane) => {
+                let id = lane.jobs.issue(done);
+                lane.post(self.0, id, job, input).err().and_then(|error| lane.jobs.withdraw(id).map(|done| (done, error)))
+            }
         });
         if let Some((done, error)) = refused {
             done(Outcome::Failed(error));
@@ -72,21 +70,19 @@ impl WorkerRunner for WebWorkers {
 impl Drop for WebWorkers {
     fn drop(&mut self) {
         let lane = LANES.with(|lanes| lanes.borrow_mut().remove(&self.0));
-        if let Some(lane) = lane {
+        if let Some(mut lane) = lane {
             drop(lane.worker);
-            fail(lane.pending, "The worker lane stopped");
+            lane.jobs.settle(WorkerReply::Stopped("The worker lane stopped".into())).deliver();
         }
     }
 }
 
 impl Lane {
-    fn post(&mut self, lane: u32, job: WorkerJob, input: Vec<u8>) -> Result<u32, String> {
+    fn post(&mut self, lane: u32, id: u32, job: WorkerJob, input: Vec<u8>) -> Result<(), String> {
         if self.worker.is_none() {
             self.worker = Some(start(lane, &self.name)?);
         }
         let worker = &self.worker.as_ref().ok_or("The worker did not start")?.worker;
-        let id = self.next_id;
-        self.next_id = id.wrapping_add(1);
         let bytes = js_sys::Uint8Array::new_with_length(input.len() as u32);
         bytes.copy_from(&input);
         drop(input);
@@ -94,8 +90,7 @@ impl Lane {
         set(&message, "id", &id.into())?;
         set(&message, "job", &(job as usize as f64).into())?;
         set(&message, "input", &bytes)?;
-        worker.post_message_with_transfer(&message, &js_sys::Array::of1(&bytes.buffer())).map_err(describe)?;
-        Ok(id)
+        worker.post_message_with_transfer(&message, &js_sys::Array::of1(&bytes.buffer())).map_err(describe)
     }
 }
 
@@ -106,18 +101,22 @@ fn start(lane: u32, name: &str) -> Result<Started, String> {
     options.set_name(name);
     let worker = web_sys::Worker::new_with_options(&bootstrap_url()?, &options).map_err(describe)?;
     let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| receive(lane, event.data()));
+    let on_message_error = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |_: web_sys::MessageEvent| {
+        settle(lane, WorkerReply::Unreadable("The worker's reply could not be read".into()));
+    });
     let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
         event.prevent_default();
         let message = event.dyn_ref::<web_sys::ErrorEvent>().map(web_sys::ErrorEvent::message);
-        stop(lane, message.filter(|message| !message.is_empty()).unwrap_or_else(|| "The worker stopped".into()));
+        settle(lane, WorkerReply::Stopped(message.filter(|message| !message.is_empty()).unwrap_or_else(|| "The worker stopped".into())));
     });
     worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+    worker.set_onmessageerror(Some(on_message_error.as_ref().unchecked_ref()));
     worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
     let init = js_sys::Object::new();
     set(&init, "glue", &glue.into())?;
     set(&init, "module", &wasm_bindgen::module())?;
     worker.post_message(&init).map_err(describe)?;
-    Ok(Started { worker, _on_message: on_message, _on_error: on_error })
+    Ok(Started { worker, _on_message: on_message, _on_message_error: on_message_error, _on_error: on_error })
 }
 
 fn receive(lane: u32, data: JsValue) {
@@ -126,29 +125,27 @@ fn receive(lane: u32, data: JsValue) {
         Some(output) => Outcome::Done(output.to_vec()),
         None => Outcome::Failed(get(&data, "error").as_string().unwrap_or_else(|| "The worker job failed".into())),
     };
-    let id = get(&data, "id").as_f64().map(|id| id as u32);
-    let done = LANES.with(|lanes| lanes.borrow_mut().get_mut(&lane).zip(id).and_then(|(lane, id)| lane.pending.remove(&id)));
-    if let Some(done) = done {
-        done(outcome);
-    }
+    let reply = match get(&data, "id").as_f64() {
+        Some(id) => WorkerReply::Answer(id as u32, outcome),
+        None => WorkerReply::Unreadable("The worker sent a reply without its job".into()),
+    };
+    settle(lane, reply);
     if get(&data, "fatal").is_truthy() {
-        stop(lane, "The worker stopped".into());
+        settle(lane, WorkerReply::Stopped("The worker stopped".into()));
     }
 }
 
-fn stop(lane: u32, error: String) {
-    let stopped = LANES.with(|lanes| {
-        lanes.borrow_mut().get_mut(&lane).map(|lane| (lane.worker.take(), std::mem::take(&mut lane.pending)))
+fn settle(lane: u32, reply: WorkerReply) {
+    let settled = LANES.with(|lanes| {
+        let mut lanes = lanes.borrow_mut();
+        let entry = lanes.get_mut(&lane)?;
+        let settled = entry.jobs.settle(reply);
+        let worker = if settled.stopped { entry.worker.take() } else { None };
+        Some((settled, worker))
     });
-    if let Some((worker, pending)) = stopped {
+    if let Some((settled, worker)) = settled {
         drop(worker);
-        fail(pending, &error);
-    }
-}
-
-fn fail(pending: BTreeMap<u32, WorkerDone>, error: &str) {
-    for done in pending.into_values() {
-        done(Outcome::Failed(error.into()));
+        settled.deliver();
     }
 }
 

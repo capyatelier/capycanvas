@@ -6,7 +6,7 @@ mod worker;
 pub use frame::{FrameKind, FramePeriod, FrameRequests, FrameScheduler, NextTurn, Trigger, TurnRequest};
 #[cfg(not(target_arch = "wasm32"))]
 pub use stepped::SteppedLoopHost;
-pub use worker::{WorkerCall, WorkerDone, WorkerJob, WorkerLane, WorkerRunner, lane_workers};
+pub use worker::{PendingJobs, Settled, WorkerCall, WorkerDone, WorkerJob, WorkerLane, WorkerReply, WorkerRunner, lane_workers};
 
 static ERROR_SINK: OnceLock<fn(&str)> = OnceLock::new();
 
