@@ -1057,7 +1057,7 @@ fn transparency_label(value: crate::Transparency, localizer: &Localizer) -> Stri
 fn version_label(revision: &str, unoptimized: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
     if revision.is_empty() { return version.into(); }
-    format!("{version}\u{a0}· {revision}{}", if unoptimized { "\u{a0}dbg" } else { "" })
+    format!("{version}-dev+{revision}{}", if unoptimized { "\u{a0}dbg" } else { "" })
 }
 
 fn preference_choice_search(kind: &PreferenceKind) -> String {
@@ -2436,8 +2436,8 @@ mod copy_tests {
     fn about_version_names_the_source_revision_outside_public_releases() {
         let version = env!("CARGO_PKG_VERSION");
         assert_eq!(version_label("", true), version);
-        assert_eq!(version_label("12ae790db", false), format!("{version}\u{a0}· 12ae790db"));
-        assert_eq!(version_label("12ae790db*", true), format!("{version}\u{a0}· 12ae790db*\u{a0}dbg"));
+        assert_eq!(version_label("12ae790db", false), format!("{version}-dev+12ae790db"));
+        assert_eq!(version_label("12ae790db*", true), format!("{version}-dev+12ae790db*\u{a0}dbg"));
         let shown = Settings::default().pages(Platform::Gtk).into_iter().flat_map(|page| page.groups).flat_map(|group| group.rows)
             .find_map(|row| match (row.id, row.kind) { (PreferenceId::Version, PreferenceKind::Info { value }) => Some(value), _ => None });
         assert_eq!(shown.unwrap(), version_label(env!("CAPY_BUILD_REVISION"), cfg!(debug_assertions)));

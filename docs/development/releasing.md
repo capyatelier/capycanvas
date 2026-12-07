@@ -54,8 +54,9 @@ journeys, failures and each channel's actual state.
 
 ### 2. Prepare one version and source commit
 
-Choose an unused version under the [version rules](#versions), edit the workspace
-version in `Cargo.toml`, then regenerate derived files:
+`main` already carries the next minor version under the [version rules](#versions);
+a patch sets its own on the [release branch](#release-branches-and-patch-releases).
+After editing the workspace version in `Cargo.toml`, regenerate derived files:
 
 ```bash
 cargo update --workspace --offline
@@ -107,7 +108,9 @@ Select a branch or existing tag containing the candidate. Confirm the run's
 Every job checks out that run's immutable source revision. Manual runs always
 produce unsigned packages, including when an existing tag is selected. They do
 not import release signing credentials, upload to stores, deploy or create a
-GitHub Release. No release-environment approval is needed for a dry run.
+GitHub Release. No release-environment approval is needed for a dry run. Only a
+tag run requires the version's AppStream release notes; a dry run checks them
+when they exist.
 Use a revision containing this dry-run workflow: older tags execute their
 historical workflow, whose manual tag dispatch could publish.
 
@@ -133,6 +136,10 @@ git push origin "$CAPY_RELEASE_TAG"
 gh run list --repo capyatelier/capycanvas --workflow release.yml \
   --branch "$CAPY_RELEASE_TAG" --json databaseId,headSha,status,conclusion,url
 ```
+
+After tagging a release from `main`, set `main` to the next minor version
+(1.2.0 after 1.1.0) and regenerate the derived files in one commit, without an
+AppStream entry.
 
 Approve the protected environment when required. Follow the run for this tag and
 commit until all jobs finish. Use `gh run view <run-id> --repo
@@ -467,12 +474,15 @@ its own numbers from it at build time:
   `Cargo.toml`, the AppStream release version, package file names, store version
   fields, the About page and the website's file names, asset paths and anchors
   keep the full version.
+- `main` carries the next minor version from the moment the previous release
+  is tagged from it; patches set theirs on their release branch.
 - About shows the plain version when `CAPY_PUBLIC_RELEASE=true`, which the
-  release workflow sets for tag pushes. Other builds add the commit, `*` when
-  tracked files differ from it and `dbg` when unoptimized:
-  `1.0.15 · 12ae790db* dbg`. A copy that is not its own Git checkout, such as
-  the Flatpak sandbox or the editor deploy's archive, shows the plain version
-  unless given `CAPY_SOURCE_REVISION` from `tools/build/source-revision.sh`.
+  release workflow sets for tag pushes. Other builds show it as a development
+  version of the commit, with `*` when tracked files differ from it and `dbg`
+  when unoptimized: `1.2.0-dev+12ae790db* dbg`. A copy that is not its own Git
+  checkout, such as the Flatpak sandbox or a web deploy's archive, shows the
+  plain version unless given `CAPY_SOURCE_REVISION` from
+  `tools/build/source-revision.sh`.
 - Every build that leaves the project, including a store test upload, gets a new
   version. Stores reject a reused number, and a skipped number is harmless.
 - The AppStream release entry's `<description>` holds the release notes: a short

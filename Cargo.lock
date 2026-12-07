@@ -751,11 +751,11 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "contact-gestures"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "content-input"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "serde",
 ]
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "ctk"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "contact-gestures",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "ctk-android"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "ctk-apple"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "ctk-headless"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "content-input",
@@ -910,11 +910,11 @@ dependencies = [
 
 [[package]]
 name = "ctk-loop"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "ctk-render"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ctk-loop",
  "ctk-scene",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "ctk-runtime"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "arc-swap",
@@ -947,11 +947,11 @@ dependencies = [
 
 [[package]]
 name = "ctk-scene"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "ctk-wayland"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "ctk-web"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "content-input",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "ctk-win32"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "display-geometry"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "displaydoc"
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "layer-android-gpu"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ctk-android",
  "ctk-runtime",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "layer-apple"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "layer-color",
  "layer-core",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "layer-apple-gpu"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "content-input",
  "ctk-apple",
@@ -2169,14 +2169,14 @@ dependencies = [
 
 [[package]]
 name = "layer-apple-link"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "layer-apple",
 ]
 
 [[package]]
 name = "layer-bench"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "layer-core",
  "layer-engine",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "layer-canvas-host"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ctk-loop",
  "layer-color",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "layer-color"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "exr",
  "gif",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "layer-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "layer-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bincode",
  "content-input",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "layer-host"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "futures-util",
  "js-sys",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "layer-linux"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "contact-gestures",
  "ctk-loop",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "layer-linux-common"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "layer-canvas-host",
  "layer-color",
@@ -2343,7 +2343,7 @@ dependencies = [
 
 [[package]]
 name = "layer-linux-gpu"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "async-io",
@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "layer-render"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "layer-core",
  "web-time",
@@ -2374,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "layer-render-wgpu"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ash",
  "crc32fast",
@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "layer-ui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "contact-gestures",
  "fasteval",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "layer-ui-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "ctk",
@@ -2446,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "layer-ui-driver"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "async-io",
@@ -2481,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "layer-ui-kit"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "ctk",
@@ -2499,7 +2499,7 @@ dependencies = [
 
 [[package]]
 name = "layer-ui-owner"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "arc-swap",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "layer-web-gpu"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "console_error_panic_hook",
  "ctk-loop",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "layer-web-store"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "js-sys",
  "layer-core",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "layer-windows-common"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "layer-canvas-host",
  "layer-color",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "layer-windows-gpu"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ctk-win32",
  "layer-canvas-host",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "layer-workspace"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-channel",
  "js-sys",

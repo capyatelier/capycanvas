@@ -141,6 +141,14 @@ test("hosted CPU checks keep model tests while excluding native GPU cases", () =
   assert.equal(gtk, "--skip render_thread::tests::gpu_worker_first_preview_stroke");
 });
 
+test("only a release tag requires release notes for the source version", () => {
+  const notes = job(release, "version").match(/python3 - "\$version" <<'PY'\n([\s\S]*?)\n          PY/)[1].replace(/^          /gm, "");
+  const run = (version, signed) => spawnSync(process.env.PYTHON ?? "python3", ["-c", notes, version], { cwd: root, env: { ...process.env, SIGNED: String(signed) }, encoding: "utf8" });
+  for (const signed of [true, false]) assert.match(run("1.1.0", signed).stdout, /\S/, `described release, signed ${signed}`);
+  assert.deepEqual([run("0.0.1", false).status, run("0.0.1", false).stdout], [0, ""]);
+  assert.match(run("0.0.1", true).stderr, /Describe the 0\.0\.1 release/);
+});
+
 test("the GitHub Release waits for every package and never for store uploads", () => {
   const gate = job(release, "summary").split("      - name: Require successful packages")[1]
     .match(/python3 - <<'PYCODE'\n([\s\S]*?)\n          PYCODE/)[1].replace(/^          /gm, "");
