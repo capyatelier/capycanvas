@@ -184,7 +184,7 @@ backends that cannot provide it. `Auto` behavior is unchanged. The Vulkan mappin
 round-trip test includes pass-through. `wgpu-color-passthrough.patch` records every
 Wayland source change relative to the published crates.
 
-The GTK host uses this to own an explicit Wayland image description with the
+The ctk Linux host uses this to own an explicit Wayland image description with the
 piecewise sRGB curve or an equivalent ICC profile. The driver's legacy sRGB
 description is ambiguous and Mutter 50.4 interprets it as gamma 2.2. The
 [Vulkan specification](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html)

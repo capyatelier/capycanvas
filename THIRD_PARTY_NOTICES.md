@@ -118,8 +118,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ## Noto Sans CJK, Noto Sans Thai and Noto Sans Math — SIL Open Font License 1.1
 
-The GPU UI embeds the faces GTK falls back to for scripts Adwaita Sans
-lacks, from Fedora 44's font packages. `tools/build/ui_fonts.py` regenerates the
+The GPU UI embeds fallback faces for the scripts Adwaita Sans lacks, from
+Fedora 44's font packages. `tools/build/ui_fonts.py` regenerates the
 two subsets.
 
 | File | Source | Changes | SHA-256 |
@@ -318,7 +318,7 @@ SOFTWARE.
 
 ## Okhsv color conversion — MIT
 
-`crates/layer-ui/src/color/okhsv.rs` adapts Björn Ottosson's
+`crates/layer-color/src/okhsv.rs` adapts Björn Ottosson's
 [Okhsv reference implementation](https://bottosson.github.io/posts/colorpicker/).
 It uses double-precision intermediates, three gamut-boundary refinement steps,
 explicit neutral/black handling, and caches hue-only terms for field rendering.
@@ -431,8 +431,8 @@ NDK and emulator packages are development tools installed separately, not vendor
 or included as source assets. Android binary releases must collect notices for
 their exact native dependencies as well as the notices below.
 
-The published wgpu 30.0.1 `wgpu`, `wgpu-hal` and `wgpu-types` crates are included
-under [vendor](vendor/README.md) with a local Vulkan color pass-through patch.
+The published wgpu 30.0.1 `wgpu`, `wgpu-core`, `wgpu-hal` and `wgpu-types` crates
+are included under [vendor](vendor/README.md) with local patches.
 They retain their MIT OR Apache-2.0 licenses and copyright notices; each package
 contains `LICENSE.MIT` and `LICENSE.APACHE`.
 

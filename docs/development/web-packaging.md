@@ -48,7 +48,8 @@ The build:
    bytes and dependency URLs. Identical rebuilds keep identical URLs.
 4. Includes project and branding licenses, original notices for the Wasm
    dependency graph and the Rust toolchain's copyright notice. Placeholder
-   licenses fail the build. Web and GTK share `tools/build/about.toml`.
+   licenses fail the build. The Android, Apple, Linux and Web packagers share
+   `tools/build/about.toml`.
 5. Writes a relative-scope manifest per language from
    `apps/layer-web-gpu/manifest.webmanifest`, a service worker whose cache version is
    derived from the whole package, an integrity-checked precache list and a

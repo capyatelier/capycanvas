@@ -942,47 +942,21 @@ canvas readback. Native GPU segments and web SVG use the same thin contrasting d
 
 ## Binding portability
 
-Actions use explicit tagged variants; the ctk app and GTK call those Rust
-variants directly, and the SwiftUI app reaches the same finite, synchronous
+Actions use explicit tagged variants; the ctk app calls those Rust variants
+directly, and the SwiftUI app reaches the same finite, synchronous
 facade through [`layer-host`](../../crates/layer-host/src/lib.rs) and its native
 bridge. No frontend duplicates validation, command availability, or document
 behavior. Shared tests cover state and input semantics; frontend tests and
 screenshots must additionally prove widget wiring, docking, presentation, and
 drawing in both themes.
 
-In the GTK host, `preferences.rs` renders the preferences view and services its
-storage/window requests; `workspace.rs` maps other state to
-native controls and allocates them from the shared layout; `input.rs` collects
-GTK stylus/history/touch records; `canvas.rs` advances the shared session and
-paces frame preparation. `render_thread.rs` owns the bounded frame handoff,
-Vulkan brush engine, viewport/cursor presenter and swapchain. `wayland.rs` owns
-the child surface/protocol lifetime, not GTK's connection or parent. No host
-module duplicates brush rules or manipulates canvas pixels.
-`previews.rs` embeds the shared swatches. `lib.rs` owns application lifetime. The canvas stays parented while dock
-wrappers change. Controls and divider handles are reused. A timer handles
-input/frame preparation and native control refresh, then stops when idle.
-Its period and phase come from the child surface's Wayland presentation feedback
-(sampled once per second), with a 120Hz fallback when unavailable. Stroke frames
-start as late before presentation as the second slowest of the last 128 frames
-(timer to GPU completion) plus the compositor deadline learned from presented and
-replaced frames allow, kept per refresh period for the window's lifetime; other
-frames start three quarters of a refresh early, independently of GTK's
-scene-update rate.
-At most two paint frames are in flight; when busy, pen records remain queued.
-The GPU worker sleeps when idle. No GPU wait, image import or canvas pixel copy
-runs on GTK's drawing/input hot path. The shared cursor geometry is drawn in the
-same GPU viewport pass; the browser uses its equivalent SVG paths.
 There is no second widget framework or action dispatcher.
 
 Navigator camera/drag geometry and preview scheduling live in the shared UI core.
 The GPU renderer downsamples the existing document composition into a persistent
 256px-long-side target and asynchronous staging buffer. One producer supplies all
 docked/drawer views, at most 15 times per second while visible and changed;
-view-only pan/zoom/rotation/reflection reuses the image. GTK draws the work-area
-outline with small scene rectangles, not a newly rasterized bitmap per frame.
-While live painting/animation updates thumbnails, GTK retains its update clock
-without forcing redraws. This avoids restarting its idle clock for each 15Hz image;
-the clock is released after painting stops or Navigator becomes hidden.
+view-only pan/zoom/rotation/reflection reuses the image.
 
 Hand and Eyedropper also share their input policy in Rust. Hand routes primary
 mouse/pen contact and one-finger touch through the existing camera gesture path;

@@ -115,7 +115,7 @@ Wasm module without a GPU.
 - **No WebGPU in headless Chrome.** Headless Chrome on this workstation finds no
   WebGPU adapter, so the app keeps its launch screen. Run the smokes headed, the
   default; `--headless` is for machines whose headless Chrome has an adapter.
-- **Comparing captures with GTK.** Chrome can embed a different transfer curve
+- **Comparing captures.** Chrome can embed a different transfer curve
   even with `--force-color-profile=srgb`; convert each PNG's embedded profile to
   sRGB before comparing pixels. The [visual tools](../../tools/visual/README.md)
   do this.

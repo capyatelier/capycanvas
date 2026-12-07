@@ -131,7 +131,7 @@ those habits while keeping the underlying commands consistent. These workflows
 are arrangements of a common editor rather than separate applications. Tool
 Settings follows the active tool, and Properties exposes the relevant effect
 parameters. Shared Properties copy identifies the layer name and localized type.
-Workspace panels on GTK, Web, Android, Windows, macOS and iPadOS use 26-unit
+Workspace panels on every platform use 26-unit
 dropdowns, checkboxes, action buttons and joined choices, with 16-unit icons.
 These measurements are logical pixels, dp on Android. Numeric sliders keep their
 36-unit base rows; tonal

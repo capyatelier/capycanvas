@@ -174,7 +174,7 @@ launch frame is ready, and `launch_state` reports 1 once the reveal starts. On t
 web the bar starts with the page's own download and Wasm compile segments, and
 `launch_bar_fraction` maps the shader share into what remains.
 
-The GTK window predating the GPU UI still shows `BootstrapView.launch_caption`
+The SwiftUI app still shows `BootstrapView.launch_caption`
 after `launch_caption_delay_ms` instead of the bar.
 
 The first frame follows normal document and raster admission with the full scene.

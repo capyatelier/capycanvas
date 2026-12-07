@@ -28,12 +28,12 @@ consumers must assess their actual dependency graph. See
 | `assets/brush-previews/*.webp` | Runtime assets rendered from project presets by `crates/layer-bench/src/previews.rs`. Regenerate with `cargo run --release -p layer-bench -- --brush-previews`. No external reference images or fonts are used by that generator. |
 | `assets/filters/filter_preview_tiles.rgba` and `assets/filter-previews/*.webp` | Runtime assets: procedural tiles from `crates/layer-render-wgpu/src/filter_preview_tiles_tests.rs` and each built-in filter rendered over them. Regenerate with the ignored `write_filter_preview_tiles` and `write_bundled_filter_previews` tests. No external reference images are used. |
 | `crates/layer-ui-kit/fonts/adwaita-sans/` | GNOME Adwaita Sans 50.0 upright and italic variable fonts, unmodified, SIL OFL 1.1. The upstream license is beside the faces. Release provenance, hashes and the complete notice are in `THIRD_PARTY_NOTICES.md`. |
-| `crates/layer-ui-kit/fonts/noto-sans-*/` | The GTK app's fallback faces for the shipped languages' scripts, SIL OFL 1.1: a Noto Sans CJK JP variable subset, Noto Sans Thai unmodified and a Noto Sans Math symbol subset, from Fedora 44 packages. Each license is beside its face. Regenerate the subsets with `python3 tools/build/ui_fonts.py` (needs `fonttools`). Provenance, changes and hashes are in `THIRD_PARTY_NOTICES.md`. |
+| `crates/layer-ui-kit/fonts/noto-sans-*/` | Fallback faces for the shipped languages' scripts, SIL OFL 1.1: a Noto Sans CJK JP variable subset, Noto Sans Thai unmodified and a Noto Sans Math symbol subset, from Fedora 44 packages. Each license is beside its face. Regenerate the subsets with `python3 tools/build/ui_fonts.py` (needs `fonttools`). Provenance, changes and hashes are in `THIRD_PARTY_NOTICES.md`. |
 | Oklab conversion functions | Adaptation of Björn Ottosson's MIT reference; exact notice and local modifications are recorded in `THIRD_PARTY_NOTICES.md`. |
 
 The GPU UI embeds Adwaita Sans and the Noto faces that cover every shipped
 language; native hosts use system fonts for other scripts. Ship the complete
-font notices with every GPU executable, including standalone builds. GTK uses the platform’s fonts and GTK resources. Research documents link to
+font notices with every GPU executable, including standalone builds. Research documents link to
 upstream documentation, papers and implementations. A reference is not a license
 to copy its code, figures, screenshots, textures or other artwork.
 
@@ -82,9 +82,9 @@ without an SVG renderer.
 
 This audit prepares the source repository, not an executable release. Native
 packages and web bundles must ship the required notices for their exact Rust,
-toolchain and system dependencies. GTK/libadwaita and other system libraries
-retain their own terms, including applicable LGPL requirements. Do not assume
-that our MIT option relicenses them or satisfies redistribution obligations.
+toolchain and system dependencies. System libraries retain their own terms,
+including applicable LGPL requirements. Do not assume that our MIT option
+relicenses them or satisfies redistribution obligations.
 Review actual packaged contents before publishing binaries, WebAssembly bundles,
 containers or vendored source archives.
 

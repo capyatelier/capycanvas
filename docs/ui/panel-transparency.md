@@ -31,8 +31,6 @@ preference row publishes each level's light and dark alpha
 
 No host can blur the canvas with its toolkit:
 
-- On GTK the canvas is an app-owned Vulkan subsurface below the GTK window. GTK
-  never has those pixels, and Mutter implements no compositor blur protocol.
 - On Web a CSS `backdrop-filter` over the continuously repainting WebGPU canvas
   makes the browser compositor re-blur every canvas frame.
 - On macOS and iPadOS a SwiftUI material over the continuously presenting
