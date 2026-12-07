@@ -261,13 +261,13 @@ NDR-07|new drawing|Resolution field and menu button|tap|opens the resolution men
 NDR-08|new drawing|Presets button|tap|opens the preset browser|new_drawing.rs:1287/1310/1314|newdrawing|label:Presets|O:label:Select
 NDR-09|new drawing|preset row|secondary|opens the preset menu|new_drawing.rs:1059|newdrawingown>tap@label:Presets|label:Studio|M
 NDR-10|new drawing|preset row|hold|touch hold opens the preset menu|new_drawing.rs:1063|newdrawingown>tap@label:Presets|label:Studio|M
-NDR-11|new drawing|preset menu item|tap|runs the preset action|new_drawing.rs:1079|newdrawing>tap@label:Presets|id:menu-delete|A:NewDrawing
+NDR-11|new drawing|preset menu item|tap|runs the preset action|new_drawing.rs:1079|newdrawingown>tap@label:Presets>secondary@label:Studio|id:menu-delete|A:DeletePreset
 NDR-12|new drawing|paper texture tile (Cold press)|tap|opens the paper texture picker|new_drawing.rs:1278|newdrawing|label:Cold press|O:label:Use Texture
 NDR-13|new drawing|paper colour tile (Natural white)|tap|opens the paper colour drawer|new_drawing.rs:1278/1152|newdrawing|label:Natural white|O:label:Use Color
 NDR-14|new drawing|paper colour swatch|secondary|opens the swatch menu|new_drawing.rs:1200|newdrawing>tap@label:Natural white|label:Natural white|M
 NDR-15|new drawing|paper colour swatch|hold|touch hold opens the swatch menu|new_drawing.rs:1204|newdrawing>tap@label:Natural white|label:Natural white|M
 NDR-16|new drawing|Add paper colour tile|tap|adds a paper colour|new_drawing.rs:1211|newdrawing>tap@label:Natural white|label:Add*colo*|A:PaperColor
-NDR-17|new drawing|Delete paper colour menu item|tap|deletes the saved paper colour|new_drawing.rs:1224|newdrawing|id:menu-delete|A:NewDrawing
+NDR-17|new drawing|Delete paper colour menu item|tap|deletes the saved paper colour|new_drawing.rs:1224|newdrawing>tap@label:Natural white>secondary@label:Cream|id:menu-delete|A:RemovePaperColor
 NDR-18|new drawing|paper relief scale|type:50|sets the paper texture relief|new_drawing.rs:1341|newdrawing>tap@label:Cold press|label:Texture visibility|A:NewDrawing
 NDR-19|new drawing|Use paper button|tap|applies the paper choice|new_drawing.rs:1345|newdrawing>tap@label:Cold press|label:Use Texture|A:NewDrawing
 NDR-20|new drawing|preset name field and save group|type:Study|names and groups the preset|new_drawing.rs:1310/1312/1314|newdrawing>tap@label:Presets>tap@label:Save As…|label:Preset name|A:NewDrawing
