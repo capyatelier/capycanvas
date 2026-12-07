@@ -272,7 +272,7 @@ fn details_form(view: &WorkspaceView) -> Form<'_, D> {
     let Some(details) = &view.details else {
         return Form { blocks: view.rows.is_empty().then_some(FormBlock::Note(&view.copy.no_items)).into_iter().collect() };
     };
-    let mut blocks = vec![FormBlock::Heading(&details.title), FormBlock::Note(&details.description)];
+    let mut blocks = vec![FormBlock::Title(&details.title), FormBlock::Note(&details.description)];
     for (index, button) in details.actions.iter().enumerate().filter(|(_, button)| button.primary) {
         blocks.push(FormBlock::Row(FormRow { id: D::DetailAction(index as u8), label: "", description: "", control: FormControl::Action(&button.label),
             enabled: button.enabled && !view.busy }));

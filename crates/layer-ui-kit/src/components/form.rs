@@ -183,6 +183,7 @@ impl TileSize {
 
 pub enum FormBlock<'a, I> {
     Heading(&'a str),
+    Title(&'a str),
     Lead(&'a str),
     Note(&'a str),
     Caption { id: I, text: &'a str, reset: &'a str },
@@ -213,7 +214,7 @@ impl<I: Hash> FormBlock<'_, I> {
     fn key(&self, index: usize) -> u64 {
         let kind = std::mem::discriminant(self);
         match self {
-            Self::Heading(text) | Self::Lead(text) | Self::Note(text) | Self::Error(text) => hash_key((kind, text)),
+            Self::Heading(text) | Self::Title(text) | Self::Lead(text) | Self::Note(text) | Self::Error(text) => hash_key((kind, text)),
             Self::Row(row) | Self::Flat(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
             Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Tiles { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
@@ -428,11 +429,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Accent(label) => theme.button_natural_width(CapyButton::Suggested, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Icon { .. } => m.control,
             FormControl::Field { .. } | FormControl::Actions(_) if row.label.is_empty() => f32::MAX,
-            FormControl::Actions(actions) => actions.iter().map(|a| if a.text { text(a.label) + m.pad * 2.0 + m.control } else { m.control } + m.gap).sum::<f32>() - m.gap,
+            FormControl::Actions(actions) => actions.iter().map(|a| if a.text { text(a.label) + m.pad * 2.0 + m.control } else { m.f.field_height } + m.gap).sum::<f32>() - m.gap,
             FormControl::Field { field, steps: true, .. } if m.spin() => m.spin_width(text(field.map_or("", |f| f.text())).max(text(SPIN_MIN_TEXT))),
             FormControl::Field { unit, steps, .. } => 160.0 + if unit.is_empty() { 0.0 } else { text(unit) + m.gap }
                 + if *steps { (m.f.field_height + m.gap) * 2.0 } else { 0.0 },
-            FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.control + m.gap } else { 0.0 },
+            FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.f.copy_button + m.gap } else { 0.0 },
             FormControl::Value(value) | FormControl::Link(value) => text(value),
             FormControl::Detail { value, next } => text(value) + if *next { m.f.suffix_gap + theme.metrics.icon.md } else { 0.0 },
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
@@ -545,6 +546,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 _ => (0.0, width),
             };
             let height = match block {
+                FormBlock::Title(_) => theme.metrics.display.title2.line_height + m.f.group_header_gap,
                 FormBlock::Heading(_) if m.panel => m.heading.line_height + m.pad,
                 FormBlock::Heading("") => 0.0,
                 FormBlock::Heading(_) if !m.boxed => m.heading.line_height + m.f.group_header_gap,
@@ -698,6 +700,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             match block {
                 FormBlock::Heading("") | FormBlock::Break => {}
                 FormBlock::Flat(row) => self.paint_row(ctx, theme, &m.flat(), row, None, area, Radii::ZERO, binding, false),
+                FormBlock::Title(text) => {
+                    let title = theme.metrics.display.title2;
+                    ctx.declare(Rect::new(area.x, area.y, area.width, title.line_height)).text(*text, title, m.ink, TextAlign::Start).max_lines(Some(1)).finish();
+                }
                 FormBlock::Heading(text) => {
                     let top = if m.panel { area.max_y() - m.heading.line_height - m.gap } else if !m.boxed { area.y }
                         else { area.y + ((m.f.group_header - m.heading.line_height) * 0.5).round() };
@@ -786,14 +792,17 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             MountedFocus::Button, |r| choice_node(Role::ListItem, &row.entry, r));
                         let (grip_width, slot_gap) = (m.f.grip_width, m.f.slot_gap);
                         let reserve = if row.grip { grip_width + slot_gap } else { 0.0 } + if row.toggle.is_some() { m.control + slot_gap } else { 0.0 };
-                        match &row.editor {
-                            Some(editor) => {
-                                paint_entry(ctx, theme, &om, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve), None);
-                                let input = Rect::new(cell.x + om.pad, cell.y + (cell.height - m.control) * 0.5, (cell.width - om.pad * 2.0 - reserve).max(m.control), m.control);
-                                paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid, readout: None }, FieldSlot { placeholder: "", rect: input, enabled: true, class: m.input(), frame: None });
+                        let source_opacity = if drag.is_some_and(|drag| drag.from == index) { m.f.drag_source_opacity } else { 1.0 };
+                        ctx.with_opacity(source_opacity, |ctx| {
+                            match &row.editor {
+                                Some(editor) => {
+                                    paint_entry(ctx, theme, &om, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve), None);
+                                    let input = Rect::new(cell.x + om.pad, cell.y + (cell.height - m.control) * 0.5, (cell.width - om.pad * 2.0 - reserve).max(m.control), m.control);
+                                    paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid, readout: None }, FieldSlot { placeholder: "", rect: input, enabled: true, class: m.input(), frame: None });
+                                }
+                                None => paint_entry(ctx, theme, &om, &row.entry, cell, state, Trailing::Reserve(reserve), None),
                             }
-                            None => paint_entry(ctx, theme, &om, &row.entry, cell, state, Trailing::Reserve(reserve), None),
-                        }
+                        });
                         states.push(state);
                         let mut right = cell.max_x() - om.pad;
                         let mut slot = |width: f32| {
@@ -827,7 +836,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     }
                     if let Some((drag, row, cell, state)) = drag.and_then(|drag| Some((drag, rows.get(drag.from)?, cells.get(drag.from)?, *states.get(drag.from)?))) {
                         let edge = cells.get(drag.to).map_or(area.y + area.height, |cell| cell.y);
-                        ctk::DropIndicator { rect: Rect::new(area.x, edge - 1.0, area.width, 2.0) }.paint(ctx, theme);
+                        ctx.declare(Rect::new(area.x, edge - 1.0, area.width, 2.0)).fill(c.accent).finish();
                         let ghost = cell.translate(drag.offset[0], drag.offset[1]);
                         ctk::PickupGhost { rect: ghost, removing: false }.paint(ctx, theme, |ctx, rect| {
                             paint_entry(ctx, theme, &om, &row.entry, rect, state, Trailing::Reserve(0.0), None);
@@ -868,7 +877,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let cell = Rect::new(area.x + column as f32 * (tile + m.gap), area.y + row as f32 * (m.tile_height(tile) + m.gap), tile, m.tile_height(tile));
                         let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
                             MountedFocus::Button, |r| choice_node(Role::RadioButton, entry, r));
-                        paint_tile(ctx, theme, &m, entry, cell, state);
+                        paint_tile(ctx, theme, &m, entry, cell, state, *size);
                     }
                 }
                 FormBlock::Comparison { labels, textures, aspect } => {
@@ -1191,7 +1200,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     .icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
             }
             FormControl::Actions(actions) => {
-                let width = if actions.iter().any(|a| a.text) { (control.width - m.gap * actions.len().saturating_sub(1) as f32) / actions.len().max(1) as f32 } else { m.control };
+                let width = if actions.iter().any(|a| a.text) { (control.width - m.gap * actions.len().saturating_sub(1) as f32) / actions.len().max(1) as f32 } else { m.f.field_height };
                 for (index, action) in actions.iter().enumerate() {
                     let cell = Rect::new(control.x + index as f32 * (width + m.gap), control.y, width, control.height);
                     let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && action.enabled, MountedFocus::Button,
@@ -1230,7 +1239,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
             }
             FormControl::Fields(fields, icon) => {
-                let reserved = if icon.is_some() { m.control + m.gap } else { 0.0 };
+                let reserved = if icon.is_some() { m.f.copy_button + m.gap } else { 0.0 };
                 let width = (control.width - reserved - m.gap * (fields.len() as f32 - 1.0)) / fields.len().max(1) as f32;
                 for (index, entry) in fields.iter().enumerate() {
                     let input = Rect::new(control.x + index as f32 * (width + m.gap), control.y, width, control.height);
@@ -1239,7 +1248,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     paint_field(ctx, theme, binding, entry, FieldSlot { placeholder: name, rect: input, enabled: row.enabled, class: m.input(), frame: None });
                 }
                 if let Some(icon) = icon {
-                    let button = Rect::new(control.max_x() - m.control, control.y, m.control, m.control);
+                    let button = Rect::new(control.max_x() - m.f.copy_button, control.y + (control.height - m.f.copy_button) * 0.5, m.f.copy_button, m.f.copy_button);
                     let state = bind_control(ctx, binding, part(FormTarget::Activate), button, row.enabled, MountedFocus::Button,
                         |r| labeled_node(Role::Button, "", icon.label, Some(r)));
                     Button::new(CapyButton::Standard, button).icon(icon.icon).state(state).paint(ctx, theme);
@@ -1753,13 +1762,18 @@ const NAV_SELECTED: f32 = 0.10;
 const NAV_HOVER: f32 = 0.07;
 const NAV_PRESS: f32 = 0.16;
 
-fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction) {
-    let (fill, border) = selection(theme, entry.selected, state);
+fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction, size: TileSize) {
     let c = &theme.palette;
-    ctx.declare(cell).radii(Radii::uniform(theme.metrics.radius.surface)).fill(fill).border(border).finish();
+    let (radius, stage_radius, stage_fill) = match size {
+        TileSize::Medium => (m.f.paper_tile_radius[0], m.f.paper_tile_radius[1], c.text.with_alpha(c.text.0[3] * m.f.paper_stage_fill)),
+        TileSize::Large => (m.f.preset_tile_radius, theme.metrics.radius.control, c.paper_tile_fill),
+        _ => (theme.metrics.radius.surface, theme.metrics.radius.control, c.paper_tile_fill),
+    };
+    let ring = if entry.selected || state.is_focus_visible() { Border::new(c.accent, m.f.tile_ring) } else { Border::NONE };
+    ctx.declare(cell).radii(Radii::uniform(radius)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).border(ring).finish();
     let pad = m.f.stage_pad;
     let stage = Rect::new(cell.x + pad, cell.y + pad, cell.width - pad * 2.0, m.stage_height(cell.width) - pad);
-    ctx.declare(stage).radii(Radii::uniform(theme.metrics.radius.control)).fill(c.paper_tile_fill).finish();
+    ctx.declare(stage).radii(Radii::uniform(stage_radius)).fill(stage_fill).finish();
     if let Some(texture) = entry.image {
         let side = stage.width.min(stage.height) - m.gap;
         let image = Rect::new(stage.x + (stage.width - side) * 0.5, stage.y + (stage.height - side) * 0.5, side, side);

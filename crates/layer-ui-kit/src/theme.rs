@@ -529,6 +529,12 @@ pub struct FormMetrics {
     pub image_choice_fill: f32,
     pub image_choice_ring: f32,
     pub image_choice_radius: f32,
+    pub paper_tile_radius: [f32; 2],
+    pub paper_stage_fill: f32,
+    pub preset_tile_radius: f32,
+    pub tile_ring: f32,
+    pub copy_button: f32,
+    pub drag_source_opacity: f32,
     pub choice_icon_alpha: f32,
     pub large_readout: [f32; 2],
     pub flat_menu_height: f32,
@@ -622,6 +628,12 @@ impl FormMetrics {
         image_choice_fill: 0.04,
         image_choice_ring: 2.0,
         image_choice_radius: 32.0,
+        paper_tile_radius: [51.0, 48.0],
+        paper_stage_fill: 0.06,
+        preset_tile_radius: 26.0,
+        tile_ring: 2.0,
+        copy_button: 28.0,
+        drag_source_opacity: 0.45,
         choice_icon_alpha: 0.45,
         large_readout: [1.6, 500.0],
         flat_menu_height: 28.0,
@@ -666,6 +678,7 @@ impl PickerMetrics {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayType {
+    pub title2: TypeStyle,
     pub subtitle: TypeStyle,
     pub badge: TypeStyle,
     pub brush_name: TypeStyle,
@@ -677,6 +690,7 @@ pub struct DisplayType {
 
 impl DisplayType {
     pub const DEFAULT: Self = Self {
+        title2: TypeStyle { size: UI_TEXT_PX * 1.36, line_height: 26.0, weight: 800.0 },
         subtitle: TypeStyle { size: UI_TEXT_PX / 1.2, line_height: 15.0, weight: 400.0 },
         badge: TypeStyle { size: UI_TEXT_PX * 0.85, line_height: 16.0, weight: 600.0 },
         brush_name: TypeStyle { size: 14.0, line_height: 18.0, weight: 700.0 },

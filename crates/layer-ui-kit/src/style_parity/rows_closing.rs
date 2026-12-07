@@ -36,14 +36,14 @@ fn image_grid() -> Vec<Row> {
     const F: &str = "components/form.rs";
     vec![
         src!("imagegrid.tile.hover", ".texture-grid flowboxchild:hover .texture-tile background alpha(currentColor,.10)", |_d| n(0.10), F, "(theme.state_tint(base, state, 0.08, 0.16), border)", |_d| n(0.08)),
-        src!("imagegrid.tile.selected.ring", ".texture-grid flowboxchild:selected .texture-tile outline 2px solid accent offset -2px", |_d| n(2.0), F, "let border = if state.is_focus_visible() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::NONE };", |_d| n(0.0)),
-        src!("imagegrid.tile.radius", ".texture-tile border-radius calc(51px*fit)", |_d| n(fit(51.0)), F, "ctx.declare(cell).radii(Radii::uniform(theme.metrics.radius.surface))", |d| n(fit(d.theme.metrics.radius.surface))),
-        src!("imagegrid.stage.radius", ".texture-tile .paper-preview border-radius calc(48px*fit)", |_d| n(fit(48.0)), F, "ctx.declare(stage).radii(Radii::uniform(theme.metrics.radius.control))", |d| n(fit(d.theme.metrics.radius.control))),
-        src!("imagegrid.stage.fill", ".texture-tile .paper-preview background alpha(window-fg,.06)", |d| c(d.fg(0.06)), F, ".fill(c.paper_tile_fill).finish();", |d| c(d.theme.palette.paper_tile_fill)),
-        src!("imagegrid.preview.radius", ".paper-preview border-radius calc(14px*fit)", |_d| n(fit(14.0)), F, "let radii = Radii::uniform(m.f.field_radius - 1.0);", |d| n(d.theme.metrics.form.field_radius - 1.0)),
-        src!("imagegrid.preset.radius", ".new-drawing-preset-frame border-radius calc(26px*fit)", |_d| n(fit(26.0)), F, "ctx.declare(cell).radii(Radii::uniform(theme.metrics.radius.surface))", |d| n(fit(d.theme.metrics.radius.surface))),
-        absent!("imagegrid.selector.fill", ".image-selector button background alpha(window-fg,.04), radius calc(32px*fit), checked inset 2px accent", |d| c(d.fg(0.04)), "the preference image selector is drawn as FormBlock::Tiles; no round selector style exists"),
-        src!("imagegrid.paper.fill", "button.new-drawing-paper-tile background color-mix(window-fg var(--field-fill-opacity) 7%)", |d| c(d.fg(0.07)), F, "let base = if selected { c.selection } else { Color::TRANSPARENT };", |_d| c(Color::TRANSPARENT)),
+        src!("imagegrid.tile.selected.ring", ".texture-grid flowboxchild:selected .texture-tile outline 2px solid accent offset -2px", |_d| n(2.0), F, "Border::new(c.accent, m.f.tile_ring)", |d| n(d.theme.metrics.form.tile_ring)),
+        src!("imagegrid.tile.radius", ".texture-tile border-radius calc(51px*fit)", |_d| n(fit(51.0)), F, "TileSize::Medium => (m.f.paper_tile_radius[0]", |d| n(fit(d.theme.metrics.form.paper_tile_radius[0]))),
+        src!("imagegrid.stage.radius", ".texture-tile .paper-preview border-radius calc(48px*fit)", |_d| n(fit(48.0)), F, "m.f.paper_tile_radius[1]", |d| n(fit(d.theme.metrics.form.paper_tile_radius[1]))),
+        src!("imagegrid.stage.fill", ".texture-tile .paper-preview background alpha(window-fg,.06)", |d| c(d.fg(0.06)), F, "c.text.with_alpha(c.text.0[3] * m.f.paper_stage_fill)", |d| c(d.theme.palette.text.with_alpha(d.theme.palette.text.0[3] * d.theme.metrics.form.paper_stage_fill))),
+        src!("imagegrid.preview.radius", ".paper-preview border-radius calc(14px*fit)", |_d| n(fit(14.0)), "components/layer_row.rs", "let picture = ctx.declare(inset).radii(Radii::uniform(lm::THUMB_PICTURE_RADIUS))", |_d| n(fit(crate::metrics::layers::THUMB_PICTURE_RADIUS))),
+        src!("imagegrid.preset.radius", ".new-drawing-preset-frame border-radius calc(26px*fit)", |_d| n(fit(26.0)), F, "TileSize::Large => (m.f.preset_tile_radius", |d| n(fit(d.theme.metrics.form.preset_tile_radius))),
+        row!("imagegrid.selector.fill", ".image-selector button background alpha(window-fg,.04), radius calc(32px*fit), checked inset 2px accent", |d| c(d.fg(0.04)), |d| c(d.theme.button_style(CapyButton::ImageChoice, SurfaceTone::Opaque, REST).fill)),
+        src!("imagegrid.paper.fill", "button.new-drawing-paper-tile background color-mix(window-fg var(--field-fill-opacity) 7%)", |d| c(d.fg(0.07)), F, "frame.paint_fill(ctx, theme);", |d| c(d.theme.text_input_style(CapyTextInput::Alert, TextFieldKind::Text, SurfaceTone::Opaque, REST).fill)),
         src!("imagegrid.paper.preview.radius", "button.new-drawing-paper-tile .paper-preview border-radius calc(var(--control-radius) - 1px)", |_d| n(fit(13.0) - 1.0), F, "let radii = Radii::uniform(m.f.field_radius - 1.0);", |d| n(d.theme.metrics.form.field_radius - 1.0)),
     ]
 }
