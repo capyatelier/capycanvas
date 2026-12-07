@@ -12051,6 +12051,11 @@ fn st_color_editor_values_are_flat_readouts_with_units_under_flat_format_menus()
     assert_eq!(at(D::ColorForm(0), T::Activate).height, form.flat_menu_height, "the format menu is GTK's flat 28 px menu button");
     let rows = [at(D::ColorValue(0, 0), T::Field), at(D::ColorValue(1, 0), T::Field)];
     assert_eq!(rows[1].y - rows[0].y, form.readout_height[0] + form.readout_row_gap, "value rows are 28 px readouts 2 px apart, as GTK's grid");
+    let space = view.editor.rows.iter().find_map(|row| row.space).expect("a row names its colour space");
+    let (_, label) = built.scene.text_runs_in_view().find(|(run, _)| &*run.text == space).expect("the colour space label");
+    assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, fill, .. }
+        if rect.x < label.x && rect.max_x() > label.max_x() && rect.y <= label.y + 1.0 && fill[3] > 0.0 && fill[3] < 0.2)),
+        "the colour space is GTK's edit-color-badge: a faint pill behind the label");
 }
 
 #[test]

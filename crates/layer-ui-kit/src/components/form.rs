@@ -68,6 +68,7 @@ pub enum FormControl<'a, I> {
     Affixed { field: Option<&'a TextField>, prefix: &'a str, unit: &'a str, chars: usize, menu: bool },
     Toggle { icon: &'static str, on: bool },
     Status { text: &'a str, problem: bool },
+    Badge(&'a str),
     Tile(FormEntry<'a>),
     Pair { swatches: [FormSwatch; 2], captions: [&'a str; 2] },
     Summary(FormEntry<'a>),
@@ -289,7 +290,7 @@ impl Metrics {
             FormControl::Check(_) => self.label.line_height.max(self.check().1),
             FormControl::Tile(_) | FormControl::Summary(_) => self.f.tile_thumb + self.f.tile_pad[0] * 2.0,
             FormControl::Card(entry) => self.boxed_entry_height(entry),
-            FormControl::Status { .. } => self.detail.line_height,
+            FormControl::Status { .. } | FormControl::Badge(_) => self.detail.line_height,
             FormControl::Pair { .. } => self.f.pair_patch[1] + self.f.subtitle_gap + self.detail.line_height,
             FormControl::FlatMenu(_) => self.f.flat_menu_height,
             FormControl::Fields(fields, _) if readouts(fields) => self.f.readout_height[usize::from(fields.iter().any(|f| f.readout.is_some_and(|r| r.large)))],
@@ -443,6 +444,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Affixed { prefix, unit, chars, menu, .. } => m.affixed_width(ctx, prefix, unit, *chars, *menu),
             FormControl::Toggle { .. } => m.f.toggle_width,
             FormControl::Status { text, .. } => ctx.measure_text(text, m.detail, None).width.ceil(),
+            FormControl::Badge("") => 0.0,
+            FormControl::Badge(text) => ctx.measure_text(text, m.detail, None).width.ceil() + m.f.badge[0] * 2.0,
             FormControl::Pair { .. } => m.f.pair_patch[0] * 2.0,
             FormControl::Tile(entry) | FormControl::Summary(entry) => m.f.tile_thumb + m.f.caption_gap + m.f.tile_pad[0] + m.f.tile_pad[1]
                 + ctx.measure_text(entry.label, m.heading, None).width.ceil().max(ctx.measure_text(entry.detail, m.detail, None).width.ceil()),
@@ -1335,6 +1338,15 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let r = Rect::new(control.x, control.y + ((control.height - m.detail.line_height) * 0.5).round(), control.width, m.detail.line_height);
                 ctx.declare(r).text(*text, m.detail, ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
             }
+            FormControl::Badge(text) if !text.is_empty() => {
+                let [pad, fill, radius] = m.f.badge;
+                let ink = if row.enabled { m.fg } else { m.off };
+                let pill = Rect::new(control.x, control.y + ((control.height - m.detail.line_height) * 0.5).round(), control.width, m.detail.line_height);
+                ctx.declare(pill).radius(radius).fill(ink.with_alpha(ink.0[3] * fill)).finish();
+                let r = Rect::new(pill.x + pad, pill.y, (pill.width - pad * 2.0).max(0.0), pill.height);
+                ctx.declare(r).text(*text, m.detail, ink, TextAlign::Center).max_lines(Some(1)).finish();
+            }
+            FormControl::Badge(_) => {}
             FormControl::Pair { swatches, captions } => {
                 let [width, height] = m.f.pair_patch;
                 let top = control.y + ((control.height - m.control_height(&row.control)) * 0.5).round();

@@ -1182,14 +1182,14 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
     let mut values = vec![
         cells(vec![
             cell(D::ColorPair, &copy.current, pair, Caption::Hidden, 0.0),
-            cell(D::ColorHex, note, FormControl::Status { text: note, problem: false }, Caption::Hidden, 0.0),
+            cell(D::ColorHex, note, FormControl::Badge(note), Caption::Hidden, 0.0),
             cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex), &editor.hex, true)], copy_icon()), Caption::Hidden, 1.0),
         ]),
     ];
     for (row, shown) in editor.rows.iter().enumerate() {
         values.push(cells(vec![
             cell(D::ColorForm(row), &shown.label, FormControl::FlatMenu(&shown.label), Caption::Hidden, 0.0),
-            cell(D::ColorForm(row), shown.space.unwrap_or(""), FormControl::Status { text: shown.space.unwrap_or(""), problem: false }, Caption::Hidden, 0.0),
+            cell(D::ColorForm(row), shown.space.unwrap_or(""), FormControl::Badge(shown.space.unwrap_or("")), Caption::Hidden, 0.0),
             cell(D::ColorValues(row), &shown.label, FormControl::Fields(shown.values.iter().enumerate()
                 .map(|(index, value)| input(D::ColorValue(row, index), &value.name, invalid(ColorEditorField::Value { row, index }), &value.text, false)).collect(), copy_icon()), Caption::Hidden, 1.0),
         ]));
