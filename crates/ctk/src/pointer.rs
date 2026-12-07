@@ -66,6 +66,9 @@ impl CursorDecision {
     pub fn for_device(&self, device: CursorDevice) -> CursorIcon {
         self.devices.iter().flatten().find(|(known, _)| *known == device).map_or(self.idle, |&(_, icon)| icon)
     }
+    pub fn active(&self) -> CursorIcon {
+        self.devices[0].map_or(self.idle, |(_, icon)| icon)
+    }
 }
 
 pub const fn resolve_cursor(

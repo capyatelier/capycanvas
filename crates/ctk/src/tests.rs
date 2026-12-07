@@ -2956,19 +2956,19 @@ fn each_pointer_device_keeps_its_own_cursor_decision() {
         let _ = shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &hits, false, pos, Some(source),
             crate::KeyModifiers::default(), &[], 1, 10, &style, |_| None);
         let decision = shell.cursor_decision();
-        [decision.for_device(CursorDevice::Pointer), decision.for_device(CursorDevice::Pen(3))]
+        [decision.for_device(CursorDevice::Pointer), decision.for_device(CursorDevice::Pen(3)), decision.active()]
     };
     use CursorIcon::{Default, Grab, Hidden, Text};
-    assert_eq!(hover(&mut shell, Some(on_chrome), mouse), [Text, Hidden], "mouse over chrome, pen not seen yet");
-    assert_eq!(hover(&mut shell, Some(on_canvas), pen), [Text, Hidden], "the pen draws on the canvas while the mouse rests on chrome");
+    assert_eq!(hover(&mut shell, Some(on_chrome), mouse), [Text, Hidden, Text], "mouse over chrome, pen not seen yet");
+    assert_eq!(hover(&mut shell, Some(on_canvas), pen), [Text, Hidden, Hidden], "the pen draws on the canvas while the mouse rests on chrome");
     shell.set_canvas_cursor_hint(Grab);
-    assert_eq!(hover(&mut shell, Some(on_canvas), pen), [Text, Grab], "a tool change reaches the device over the canvas only");
-    assert_eq!(hover(&mut shell, Some(on_chrome), pen), [Text, Text], "the pen moves onto chrome");
-    assert_eq!(hover(&mut shell, Some(on_canvas), mouse), [Grab, Text], "the mouse moves onto the canvas; the pen keeps chrome");
-    assert_eq!(hover(&mut shell, None, pen), [Grab, Grab], "pen proximity out forgets its chrome cursor");
+    assert_eq!(hover(&mut shell, Some(on_canvas), pen), [Text, Grab, Grab], "a tool change reaches the device over the canvas only");
+    assert_eq!(hover(&mut shell, Some(on_chrome), pen), [Text, Text, Text], "the pen moves onto chrome");
+    assert_eq!(hover(&mut shell, Some(on_canvas), mouse), [Grab, Text, Grab], "the mouse moves onto the canvas; the pen keeps chrome");
+    assert_eq!(hover(&mut shell, None, pen), [Grab, Grab, Grab], "pen proximity out forgets its chrome cursor");
     let menu_style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::default());
     shell.popups.open_menu("Menu", "Menu".into(), vec![], rect, &menu_style, 20);
-    assert_eq!(hover(&mut shell, Some(on_canvas), mouse), [Default, Default], "a grabbing menu owns every device outside it");
+    assert_eq!(hover(&mut shell, Some(on_canvas), mouse), [Default, Default, Default], "a grabbing menu owns every device outside it");
 }
 
 #[test]

@@ -287,7 +287,7 @@ fn drain_commands() {
                 with_state(|state| state.close_popup(slot, Some(generation), false));
             }
             ShellCmd::SetCursor(decision) => {
-                let icon = decision.for_device(ctk::CursorDevice::Pointer);
+                let icon = decision.active();
                 if let Some((native, inside)) = with_state(|state| {
                     state.desired_cursor = icon;
                     *state.shared.telemetry.current_cursor.lock().unwrap() = icon;
