@@ -1869,25 +1869,32 @@ fn compact_contact_selector_bounds_full_tail_and_empty_descriptors() {
         bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Vec<_>>()
     };
     h.run(|encoder| { select(encoder, 0, 0); select(encoder, 1, 0); });
-    let keys = |words: &[u32], count: usize| {
-        assert_eq!(words[DISPATCH_SLOTS..], [1, 1, count as u32, 0]);
-        let mut keys = words[..count].to_vec();
+    let list_words = (CONTACT_LIST_STRIDE / 4) as usize;
+    let keys = |words: &[u32], list_idx: u64, count: usize| {
+        let base = list_idx as usize * list_words;
+        assert_eq!(words[base + DISPATCH_SLOTS..base + DISPATCH_SLOTS + 4], [1, 1, count as u32, 0]);
+        let mut keys: Vec<_> = words[base..base + count].iter().map(|&k| k & 0x7fff_ffff).collect();
         keys.sort_unstable();
         keys
     };
     let first: Vec<_> = (0..64u32).flat_map(|lane| std::iter::repeat_n(a << 6 | lane, CONTACT_TILES)).collect();
     let tail: Vec<_> = (0..64u32).map(|lane| b << 6 | lane).collect();
-    assert_eq!(keys(&read(0), DISPATCH_SLOTS), first);
+    let full = read(0);
+    assert_eq!(keys(&full, LIST_CONTACT, DISPATCH_SLOTS), first);
+    assert_eq!(keys(&full, LIST_BODY, DISPATCH_SLOTS), first);
     let old_tail = read(1);
-    assert_eq!(keys(&old_tail, INJECT_GROUPS_PER_TILE), tail);
+    assert_eq!(keys(&old_tail, LIST_CONTACT, INJECT_GROUPS_PER_TILE), tail);
+    assert_eq!(keys(&old_tail, LIST_BODY, INJECT_GROUPS_PER_TILE), tail);
 
     h.run(|encoder| select(encoder, 1, 1));
     let shrunk = read(1);
-    assert_eq!(keys(&shrunk, 1), [b << 6]);
+    assert_eq!(keys(&shrunk, LIST_CONTACT, 1), [b << 6]);
+    assert_eq!(keys(&shrunk, LIST_BODY, 1), [b << 6]);
     assert_eq!(shrunk[1..DISPATCH_SLOTS], old_tail[1..DISPATCH_SLOTS]);
     h.run(|encoder| select(encoder, 1, 2));
     let empty = read(1);
-    assert!(keys(&empty, 0).is_empty());
+    assert!(keys(&empty, LIST_CONTACT, 0).is_empty());
+    assert!(keys(&empty, LIST_BODY, 0).is_empty());
     assert_eq!(empty[..DISPATCH_SLOTS], shrunk[..DISPATCH_SLOTS]);
 }
 
@@ -5237,6 +5244,7 @@ fn a_ridge_moves_water_and_its_suspended_colour_together() {
         layer.displace_ridge(enc, &layer.dab_packet(&dabs, &[slot]).unwrap(), &layer.dab_meta([0, 0.15f32.to_bits(), 0, 0]).unwrap());
     });
     let initial = h.tile_rgba(&layer, 0, tile);
+    layer.set_test_disp_blocks(&h.r.queue, slot, 0, &[], 0);
     run(&mut layer);
     assert_eq!(h.tile_rgba(&layer, 0, tile), initial);
     let mut drive = vec![0u8; 64 * 64 * 4];
@@ -5244,11 +5252,7 @@ fn a_ridge_moves_water_and_its_suspended_colour_together() {
     let origin = wgpu::Origin3d { x: (slot % ATLAS_SLOTS) * SLOT_CELLS, y: (slot / ATLAS_SLOTS) * SLOT_CELLS, z: 0 };
     h.r.queue.write_texture(wgpu::TexelCopyTextureInfo { origin, ..layer.atlas.act_r32.texture.as_image_copy() }, &drive,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 4), rows_per_image: None }, SLOT_EXTENT);
-    let mut groups = vec![[0u32; 4]; 64 * 64];
-    groups[32 * 64 + 24][1] = 2;
-    let packed: Vec<_> = groups.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
-    h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot, CellPitch::Fine), &packed,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 16), rows_per_image: None }, SLOT_EXTENT);
+    layer.set_test_disp_blocks(&h.r.queue, slot, 1u64 << ((4 << 3) | 3), &[[3, 4], [4, 4]], 0);
     run(&mut layer);
     let after = h.tile_rgba(&layer, 0, tile);
     let transferred = after[cells[1]][0] - initial[cells[1]][0];
@@ -5673,6 +5677,7 @@ fn bristles_leave_fibre_held_pigment_until_the_brush_is_thirsty() {
         let drive = [brush_saturation, f32::from_bits(1), 1., 0.].map(f32::to_le_bytes).concat().repeat(64 * 64);
         h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot, CellPitch::Fine), &drive,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 16), rows_per_image: None }, SLOT_EXTENT);
+        layer.set_test_disp_blocks(&h.r.queue, slot, 0, &[], u64::MAX);
         h.run(|enc| layer.displace_hair(enc, 1).unwrap());
         let paper = h.tile_rgba(&layer, 0, tile);
         let cap = 0.7 + 0.6 * (h.link_codes(&layer, tile)[puddle] & 255) as f32 / 255.;
@@ -6720,4 +6725,348 @@ fn coarse_packed_bake_matches_direct_across_subcell_phases_ramps_seams_corners_s
     let (np, nd, new_diff) = compare(&mut ramp, [0, 1], Finish::default(), full);
     assert!(new_diff.0 < 0.005, "newly admitted empty tile [0, 1] seam/corner matches direct: worst={new_diff:?}");
     assert!(np[0..PAGE_SIZE as usize].iter().chain(nd[0..PAGE_SIZE as usize].iter()).any(|p| p[3] > 0.01));
+}
+
+#[test]
+fn tight_body_culling_covers_all_tip_shapes_both_pitches_and_inner_suction_ring() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(true);
+    let extent = [512, 512];
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut sel_mask = vec![255u8; 512 * 512];
+    for y in 0..512usize {
+        for x in 0..512usize {
+            if x > 268 && y > 268 {
+                sel_mask[y * 512 + x] = 128;
+            }
+        }
+    }
+    let sbytes: Vec<u8> = [0u32, 0, 512, 512, 0, 2, 0, 0].into_iter().flat_map(u32::to_le_bytes).chain(sel_mask).collect();
+    let sel_buf = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, contents: &sbytes, usage: wgpu::BufferUsages::STORAGE,
+    });
+    let presets = [
+        (DefaultBrushPreset::WatercolorWash, 220.0f32),
+        (DefaultBrushPreset::FlatWash, 220.0),
+        (DefaultBrushPreset::Filbert, 200.0),
+        (DefaultBrushPreset::Mop, 220.0),
+        (DefaultBrushPreset::Rigger, 140.0),
+    ];
+    let angle = 0.62f32;
+    let rot = [angle.cos(), angle.sin()];
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let cells = pitch.slot_cells() as usize;
+        for (preset, diameter) in presets {
+            let mut brush = layer_core::default_brush(preset);
+            brush.diameter = diameter;
+            if let Some(t) = brush.transport.as_mut() { t.water_load = 1.0; }
+            let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+            let mut layer = h.layer_at_pitch(pitch, &tiles, extent);
+            layer.select(Some(&sel_buf));
+            let mut raw = Vec::new();
+            for step in 0..4 {
+                let f = step as f32;
+                let mut d = crate::tests::test_dab([196.0 + 36.0 * f, 204.0 + 32.0 * f], [0.05, 0.12, 0.55, 1.0], 0.85);
+                d.radii = [0.5 * diameter, 0.5 * diameter];
+                d.rotation = rot;
+                d.motion = if step == 0 { [0.0, 0.0] } else { [36.0, 32.0] };
+                d.contact = [0.85, 0.25, rot[0], rot[1]];
+                d.previous_contact = [1.0 / 60.0, 0.85, 0.25, 0.20];
+                raw.push(d);
+            }
+            let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &raw[0], &style, pitch);
+            let gpu: Vec<_> = raw.iter().filter_map(|d| rec.advance(d, &style).map(|(g, _)| g)).collect();
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+                layer.inject_stroke(enc, uploads, 0, &gpu, true, true).unwrap();
+            });
+            let corner_water: f32 = tiles.iter().map(|&t| h.tile_rgba(&layer, 0, t).iter().map(|c| c[0]).sum::<f32>()).sum();
+            assert!(corner_water > 1.0, "{preset:?} {pitch:?} deposited water across corner");
+            let counts = layer.contact_list_counts(&h.r.device, &h.r.queue);
+            assert!(counts[1] > 0 && counts[1] <= counts[0], "{preset:?} {pitch:?} body={} contact={}", counts[1], counts[0]);
+            if matches!(preset, DefaultBrushPreset::FlatWash | DefaultBrushPreset::WatercolorWash) {
+                assert!(counts[1] < counts[0], "{preset:?} {pitch:?} tight body must cull blocks: body={} contact={}", counts[1], counts[0]);
+            }
+
+            let mut thirsty = layer_core::default_brush(preset);
+            thirsty.diameter = diameter;
+            if let Some(t) = thirsty.transport.as_mut() { t.water_load = 0.05; }
+            let thirsty_style = DabStyle::for_brush(&thirsty, StrokeTool::Brush);
+            let mut wet_layer = h.layer_at_pitch(pitch, &tiles, extent);
+            wet_layer.select(Some(&sel_buf));
+            for tile in tiles {
+                h.set_tile(&wet_layer, tile, |_| Cell {
+                    state: [1.8, 0.35, 0.20, 0.10], pops: [0.22; 4], deposit: [0.05, 0.05, 0.05, 1.0], word: u32::MAX,
+                });
+            }
+            let mut d0 = crate::tests::test_dab([256.0, 256.0], [0.4, 0.1, 0.1, 1.0], 0.9);
+            d0.radii = [0.5 * diameter, 0.5 * diameter];
+            d0.rotation = rot;
+            d0.motion = [24.0 * rot[0], 24.0 * rot[1]];
+            d0.contact = [0.9, 0.25, rot[0], rot[1]];
+            d0.previous_contact = [1.0 / 60.0, 0.9, 0.25, 0.20];
+            let (mut trec, tinit, ttip) = super::wet::StrokeRecord::open(0, &d0, &thirsty_style, pitch);
+            let (tdab, _) = trec.advance(&d0, &thirsty_style).unwrap();
+            h.run_with_uploads(|enc, uploads| {
+                wet_layer.open_brush(enc, uploads, 0, &tinit, ttip).unwrap();
+                wet_layer.inject_stroke(enc, uploads, 0, &[tdab], false, false).unwrap();
+            });
+            let mut inner_ring_uptake = 0.0f32;
+            let r_contact = tdab.contact_reach_cells;
+            let centre_cell = tdab.centre;
+            let body_blocks: std::collections::BTreeSet<u32> = wet_layer.contact_list_keys(&h.r.device, &h.r.queue, LIST_BODY).into_iter().collect();
+            for tile in tiles {
+                let s = wet_layer.slot(tile).unwrap();
+                let after = h.tile_rgba(&wet_layer, 0, tile);
+                for ly in 0..cells {
+                    for lx in 0..cells {
+                        let bkey = (s << 6) | (((ly / 8) as u32) << 3) | ((lx / 8) as u32);
+                        if body_blocks.contains(&bkey) { continue; }
+                        let gx = tile[0] as f32 * cells as f32 + lx as f32;
+                        let gy = tile[1] as f32 * cells as f32 + ly as f32;
+                        let dist = ((gx - centre_cell[0]).powi(2) + (gy - centre_cell[1]).powi(2)).sqrt();
+                        let idx = ly * cells + lx;
+                        if dist <= r_contact && after[idx][0] < 1.8 - 1e-4 {
+                            inner_ring_uptake += 1.8 - after[idx][0];
+                        }
+                    }
+                }
+            }
+            if matches!(preset, DefaultBrushPreset::FlatWash | DefaultBrushPreset::WatercolorWash | DefaultBrushPreset::Filbert) {
+                assert!(inner_ring_uptake > 0.01, "{preset:?} {pitch:?} inner suction ring lost water uptake: {inner_ring_uptake}");
+            }
+        }
+    }
+}
+
+#[test]
+fn half_load_round_wash_preserves_inner_ring_suction_pickup() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(true);
+    let tiles = [[0, 0]];
+    let extent = [256, 256];
+    let mut full_body_sim = include_str!("sim.wgsl").to_owned();
+    let sig = "fn tight_body_block_hit(bslot: u32, d: Dab, centre: vec2<f32>) -> bool {";
+    let start = full_body_sim.find(sig).unwrap() + sig.len();
+    let end = start + full_body_sim[start..].find("\n}").unwrap();
+    full_body_sim.replace_range(start..end, " return true;");
+    let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &full_body_sim, CellPitch::Fine));
+    let old_suction_sim = include_str!("sim.wgsl").replace("exchange_suction(bslot)", "suction");
+    let old_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &old_suction_sim, CellPitch::Fine));
+    pollster::block_on(h.r.device.compilation().unwrap().prepare_all(ref_p.kernels())).unwrap();
+    pollster::block_on(h.r.device.compilation().unwrap().prepare_all(old_p.kernels())).unwrap();
+
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 210.0;
+    let transport = brush.transport.as_mut().unwrap();
+    transport.capacity = 0.01;
+    transport.water_load = 0.5;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut d = crate::tests::test_dab([128.0, 128.0], [0.15, 0.45, 0.85, 1.0], 0.54);
+    d.radii = [105.0, 105.0];
+    d.motion = [0.0, 0.0];
+    d.contact = [1.0, 0.0, 0.0, 1.0];
+    d.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d, &style, CellPitch::Fine);
+    let (dab, _) = rec.advance(&d, &style).unwrap();
+    assert_eq!(init.wp[0], 0.5 * init.tip_cap[3], "opening water must sit on exact half-load boundary");
+
+    let mut actual = h.layer_in(&tiles, extent);
+    let mut expected = h.layer_with(ref_p, &tiles, extent);
+    let mut broken = h.layer_with(old_p, &tiles, extent);
+    for layer in [&mut actual, &mut expected, &mut broken] {
+        h.set_tile(layer, [0, 0], |_| Cell {
+            state: [4.0, 0.8, 0.4, 0.2], pops: [4.0 / 6.0; 4], deposit: [0.2, 0.1, 0.05, 2.0], word: u32::MAX,
+        });
+        h.run_with_uploads(|enc, uploads| {
+            layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+            layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
+        });
+    }
+    let slot = actual.slot([0, 0]).unwrap();
+    let body_blocks: std::collections::BTreeSet<u32> = actual.contact_list_keys(&h.r.device, &h.r.queue, LIST_BODY).into_iter().collect();
+    let probe_block = (slot << 6) | ((47u32 / 8) << 3) | (7u32 / 8);
+    assert!(!body_blocks.contains(&probe_block), "cell (7,47) must lie outside LIST_BODY");
+    for field in 0..3 {
+        let a = h.tile_rgba(&actual, field, [0, 0]);
+        let e = h.tile_rgba(&expected, field, [0, 0]);
+        assert_eq!(
+            a.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+            e.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+            "half-load field {field} differed from circle-body parent",
+        );
+    }
+    let probe_e = h.tile_rgba(&expected, 0, [0, 0])[47 * 64 + 7];
+    let probe_b = h.tile_rgba(&broken, 0, [0, 0])[47 * 64 + 7];
+    if probe_e[0] < 4.0 {
+        assert_eq!(probe_b[0], 4.0, "selector-only guard must miss half-load inner-ring uptake");
+    }
+    assert_eq!(
+        read_brush_record(&h, &actual, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        read_brush_record(&h, &expected, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "half-load brush record differed from circle-body parent",
+    );
+}
+
+#[test]
+fn disjoint_ridges_ignore_prior_span_drive_and_bead_publishes_without_ridge() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(true);
+    let extent = [512, 256];
+    let tiles = [[0, 0], [1, 0]];
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 128.0;
+    if let Some(t) = brush.transport.as_mut() { t.water_load = 1.0; }
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+
+    let read_act = |layer: &WetLayer, tile: [u32; 2], pitch: CellPitch| -> Vec<f32> {
+        let s = layer.slot(tile).unwrap();
+        let side = pitch.slot_cells();
+        let origin = wgpu::Origin3d { x: (s % ATLAS_SLOTS) * side, y: (s / ATLAS_SLOTS) * side, z: 0 };
+        let raw = h.read_region(wgpu::TexelCopyTextureInfo { origin, ..layer.atlas.act_r32.texture.as_image_copy() }, pitch.slot_extent());
+        raw.chunks_exact(4).map(|b| f32::from_bits(u32::from_le_bytes(b.try_into().unwrap()))).collect()
+    };
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let px = pitch.cell_pixels() as f32;
+        let side = pitch.slot_cells() as usize;
+        let seam_px = side as f32 * px;
+        let fill_receding = |layer: &WetLayer| {
+            for tile in tiles {
+                let codes = h.link_codes(layer, tile);
+                h.set_tile(layer, tile, |[x, y]| {
+                    let lx = (x - tile[0] * pitch.slot_cells()) as usize;
+                    let ly = (y - tile[1] * pitch.slot_cells()) as usize;
+                    let cap = 0.7 + 0.6 * (codes[ly * side + lx] & 255) as f32 / 255.0;
+                    let w = cap + 0.1;
+                    let g = x as f32 * 0.01 + y as f32 * 0.005;
+                    Cell { state: [w, 0.3 + g, 0.2, 0.4], pops: [w / 6.0; 4], deposit: [0.1, 0.1, 0.1, 1.8], word: u32::MAX }
+                });
+            }
+        };
+        let make_dab = |cx_px: f32, cy_px: f32| {
+            let mut d = crate::tests::test_dab([cx_px, cy_px], [0.05, 0.10, 0.55, 1.0], 0.9);
+            d.radii = [64.0, 64.0];
+            d.motion = [0.0, 28.0];
+            d.contact = [0.9, 0.0, 0.0, 1.0];
+            d.previous_contact = [1.0 / 60.0, 0.9, 0.0, 0.34];
+            let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d, &style, pitch);
+            let (gd, _) = rec.advance(&d, &style).unwrap();
+            (init, tip, gd)
+        };
+        let (init1, tip1, dab1) = make_dab(seam_px - 8.0 * px, 128.0);
+        let rb_s = dab1.rb.max(1.0 / pitch.scale_f32());
+        let cx2_px = (side as f32 + 1.15 * rb_s - 0.3 + 0.5) * px;
+        let (init2, tip2, dab2) = make_dab(cx2_px, 128.0);
+
+        let no_own_guard_sim = include_str!("sim.wgsl").replace(
+            "let magnitude = bitcast<f32>(select(0u, raw_mag, (displacement_group(index, local) & 2u) != 0u));",
+            "let magnitude = bitcast<f32>(raw_mag);",
+        );
+        let no_nb_guard_sim = include_str!("sim.wgsl").replace(
+            "let neighbour_mag = bitcast<f32>(select(0u, neighbour_bits, valid & nb_has_ridge));",
+            "let neighbour_mag = bitcast<f32>(select(0u, neighbour_bits, valid));",
+        );
+        let no_own_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &no_own_guard_sim, pitch));
+        let no_nb_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &no_nb_guard_sim, pitch));
+        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(no_own_p.kernels())).unwrap();
+        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(no_nb_p.kernels())).unwrap();
+
+        let mut stale = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut clean = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut broken_own = h.layer_with(no_own_p, &tiles, extent);
+        let mut broken_nb = h.layer_with(no_nb_p, &tiles, extent);
+        for layer in [&mut stale, &mut clean, &mut broken_own, &mut broken_nb] {
+            h.run_with_uploads(|enc, uploads| layer.prepare(enc, uploads).unwrap());
+        }
+        for layer in [&mut stale, &mut broken_own, &mut broken_nb] {
+            fill_receding(layer);
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &init1, tip1).unwrap();
+                layer.inject_stroke(enc, uploads, 0, &[dab1], true, false).unwrap();
+            });
+        }
+        let span1_left_seam_max = (0..side).map(|y| read_act(&stale, [0, 0], pitch)[y * side + (side - 1)].abs()).fold(0.0f32, f32::max);
+        assert!(span1_left_seam_max > 1e-3, "{pitch:?} span 1 must produce nonzero ridge magnitude at seam: {span1_left_seam_max}");
+
+        let seeded: Vec<_> = tiles.iter().map(|&t| {
+            fill_receding(&clean);
+            h.tile_rgba(&clean, 0, t)
+        }).collect();
+        for layer in [&mut stale, &mut clean, &mut broken_own, &mut broken_nb] {
+            fill_receding(layer);
+            h.run_with_uploads(|enc, uploads| {
+                layer.open_brush(enc, uploads, 0, &init2, tip2).unwrap();
+                layer.inject_stroke(enc, uploads, 0, &[dab2], true, false).unwrap();
+            });
+        }
+        let left_slot = stale.slot([0, 0]).unwrap();
+        let fields_keys: std::collections::BTreeSet<u32> = stale.contact_list_keys(&h.r.device, &h.r.queue, LIST_FIELDS).into_iter().collect();
+        let seam_col_block = (side / 8 - 1) as u32;
+        assert!((0..(side / 8) as u32).all(|by| !fields_keys.contains(&((left_slot << 6) | (by << 3) | seam_col_block))),
+            "{pitch:?} span 2 LIST_FIELDS must exclude left seam blocks so span 1 act_r32 stays stale");
+        let span2_right_seam_max = (0..side).map(|y| read_act(&clean, [1, 0], pitch)[y * side].abs()).fold(0.0f32, f32::max);
+        assert!(span2_right_seam_max > 1e-3, "{pitch:?} span 2 must produce nonzero ridge magnitude at seam: {span2_right_seam_max}");
+
+        let mut moved_across_seam = false;
+        let mut own_leaked = false;
+        let mut nb_leaked = false;
+        for (ti, &tile) in tiles.iter().enumerate() {
+            let s_stale = h.tile_rgba(&stale, 0, tile);
+            let s_clean = h.tile_rgba(&clean, 0, tile);
+            assert_eq!(
+                s_stale.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                s_clean.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                "stale act_r32 leaked into disjoint ridge at {pitch:?} tile {tile:?}",
+            );
+            let p_stale = h.tile_rgba(&stale, 1, tile);
+            let p_clean = h.tile_rgba(&clean, 1, tile);
+            assert_eq!(
+                p_stale.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                p_clean.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>(),
+                "stale act_r32 leaked into pops at {pitch:?} tile {tile:?}",
+            );
+            if h.tile_rgba(&broken_own, 0, tile).iter().zip(&s_clean).any(|(a, b)| a.map(f32::to_bits) != b.map(f32::to_bits)) {
+                own_leaked = true;
+            }
+            if h.tile_rgba(&broken_nb, 0, tile).iter().zip(&s_clean).any(|(a, b)| a.map(f32::to_bits) != b.map(f32::to_bits)) {
+                nb_leaked = true;
+            }
+            if tile == [0, 0] {
+                for y in 0..side {
+                    if (s_clean[y * side + (side - 1)][0] - seeded[ti][y * side + (side - 1)][0]).abs() > 1e-4 {
+                        moved_across_seam = true;
+                    }
+                }
+            }
+        }
+        assert!(moved_across_seam, "{pitch:?} ridge did not reach tile seam receiver");
+        assert!(own_leaked, "{pitch:?} removing own-load guard must change result");
+        assert!(nb_leaked, "{pitch:?} removing neighbour-load guard must change result");
+
+        let before_left: f32 = h.tile_rgba(&stale, 0, [0, 0]).iter().map(|c| c[0]).sum();
+        let before_right: f32 = h.tile_rgba(&stale, 0, [1, 0]).iter().map(|c| c[0]).sum();
+        let bead = wet::LastPatch {
+            centre: [seam_px / px - 1.0, 128.0 / px], axis: [1., 0.], width: 8.0 / (px / 4.0), length: 14.0 / (px / 4.0),
+            elong: 0., reach: 14.0 / (px / 4.0), bend: [0.14, 0.], speed: 0., pressure: 1., absorbance: [0.2, 0.3, 0.4], pitch,
+        };
+        let mut binit = init1;
+        binit.tip_cap[3] = 100.0;
+        binit.wp[0] = 120.0;
+        h.run_with_uploads(|enc, uploads| {
+            stale.open_brush(enc, uploads, 0, &binit, tip1).unwrap();
+            stale.apply_bead(enc, uploads, &bead, 1.0, 0).unwrap();
+        });
+        let after_left: f32 = h.tile_rgba(&stale, 0, [0, 0]).iter().map(|c| c[0]).sum();
+        let after_right: f32 = h.tile_rgba(&stale, 0, [1, 0]).iter().map(|c| c[0]).sum();
+        assert!(after_left > before_left + 1.0 && after_right > before_right + 1.0,
+            "{pitch:?} bead failed to publish across tile seam without ridge: left {} -> {}, right {} -> {}",
+            before_left, after_left, before_right, after_right);
+    }
 }
