@@ -383,7 +383,7 @@ BSD-14|brush settings|Show in Tool Panel eye|tap|shows the setting in the Tool p
 BSD-15|brush settings|brush row menu item|tap|runs the brush action|brush_settings.rs:1684/1692|brushfull>tap@label:More|id:menu-duplicate|A:Duplicate
 BSD-16|brush settings|brush tip tile|tap|chooses the tip|brush_settings.rs:1791|stamp|label:Splatter|A:ToggleTipImage
 BSD-17|brush settings|add tip tile (+)|tap|adds a tip|brush_settings.rs:1802|stamp>scroll:0,300@label:Splatter|button:Import tip image|A:BrushSettings
-BSD-18|brush settings|tip tile|dtap|applies the tile action|brush_settings.rs:1832|brushfull>drag:-20,0@label:Roundness|label:Roundness+-150,0|A:ResetSetting
+BSD-18|brush settings|setting label|dtap|resets that setting|brush_settings.rs:1832|brushfull>drag:-20,0@label:Roundness|label:Roundness+-150,0|A:ResetSetting
 BSD-19|brush settings|setting row|hold|touch hold opens the row menu|brush_settings.rs:1845/1855|brushfull>drag:-20,0@label:Roundness|label:Roundness|M
 BSD-20|brush settings|panel focus click|tap|focuses the panel|brush_settings.rs:698|brush|label:Type|A:Focus
 BSD-21|brush settings|floating panel header drag|drag:60,40|moves the panel|brush_settings.rs:725/735/759|brush|id:floating-panel|*

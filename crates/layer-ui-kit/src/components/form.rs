@@ -22,7 +22,7 @@ use crate::components::panel_layout::ColorPanelStage;
 use crate::{CapyButton, CapyMenuButton, CapySegmented, CapyTextInput, CapyTheme, CapyToggle, FormMetrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Grip(usize), Surface, Slider, Reset, Row }
+pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Grip(usize), Surface, Slider, Reset, Row, Label }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPart<I> { pub item: I, pub target: FormTarget }
@@ -1066,6 +1066,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let top = if m.panel { area.y + m.gap } else if stacked { area.y } else if beside_suffix { area.y + m.f.image_row_top } else { area.y + ((area.height - text_height) * 0.5).round() };
         let label = Rect::new(inner.x, top, label_width, m.label.line_height);
         ctx.declare(label).text(row.label, m.label, text_ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+        if reset.is_some() && row.enabled {
+            let text = ctx.measure_text(row.label, m.label, None).width.ceil().min(label_width);
+            ctx.hit(Rect::new(label.x, label.y, text, label.height), (binding.bind)(FormPart { item: row.id, target: FormTarget::Label }, "").0);
+        }
         if let Some(height) = description {
             let below = Rect::new(inner.x, label.max_y() + m.f.subtitle_gap, label_width, height);
             ctx.declare(below).text(subtitle, m.subtitle, m.dim, TextAlign::Start).max_lines(None).finish();
