@@ -4755,6 +4755,12 @@ fn slow_drying_scales_forced_freeze_and_updates_live_washes() {
     r.wet.timeline_mut().age(inked + 120 * 360 - paper);
     std::thread::sleep(Duration::from_millis(20));
     idle(&mut r, &layer);
+    assert!(!frozen(&r, target), "300s drying wash must stay wet past 120 paper seconds");
+
+    let paper = r.wet.timeline_mut().paper();
+    r.wet.timeline_mut().age(inked + 300 * 360 - paper);
+    std::thread::sleep(Duration::from_millis(20));
+    idle(&mut r, &layer);
     assert!(frozen(&r, target), "slow drying wash freezes once scaled progress reaches the cap");
 
     let fast = WatercolorDrying::timed(WatercolorDrying::MIN_SECONDS).evaporation();

@@ -630,7 +630,7 @@ pub enum WatercolorDrying {
 impl WatercolorDrying {
     pub const MIN_SECONDS: f32 = 3.0;
     pub const DEFAULT_SECONDS: f32 = 20.0;
-    pub const MAX_SECONDS: f32 = 120.0;
+    pub const MAX_SECONDS: f32 = 300.0;
 
     pub fn timed(seconds: f32) -> Self {
         Self::Timed { seconds }

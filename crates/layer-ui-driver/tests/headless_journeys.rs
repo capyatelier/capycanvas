@@ -3389,7 +3389,7 @@ fn watercolor_drying_time_panel_slider_scales_drying_and_persists_across_relaunc
         assert!(
             headless.wait_until(Duration::from_secs(5), || {
                 headless.advance_frame();
-                current_drying(&headless).is_some_and(|d| d.seconds() >= 100.0)
+                current_drying(&headless).is_some_and(|d| d.seconds() >= 250.0)
             }),
             "{theme:?}: dragging right sets slow drying time, got {:?}",
             current_drying(&headless)

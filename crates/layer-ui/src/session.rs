@@ -20287,6 +20287,7 @@ mod tests {
         assert_eq!(control.numeric.min, f64::from(WatercolorDrying::MIN_SECONDS));
         assert_eq!(control.numeric.max, f64::from(WatercolorDrying::MAX_SECONDS));
         assert_eq!(control.numeric.resolve(f64::from(control.value), NumericOperation::Format).unwrap().text, "20 s");
+        assert_eq!(control.numeric.resolve(f64::from(WatercolorDrying::MAX_SECONDS), NumericOperation::Format).unwrap().text, "300 s");
         assert_eq!(crate::tool_setting_icon("drying_time"), "water");
         assert!(s.state.tool_settings_panel().numbers().any(|number| number.setting.id == "drying_time"));
 
@@ -20327,8 +20328,10 @@ mod tests {
         assert_eq!(second.state.settings.watercolor_drying, WatercolorDrying::timed(45.0));
         assert_eq!(second.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits), Some(WatercolorDrying::timed(45.0).evaporation().to_bits()));
 
+        s.dispatch(UiAction::SetToolSetting { id: "drying_time".into(), value: 300.0 }).unwrap();
+        assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::timed(300.0));
         assert!(s.dispatch(UiAction::SetToolSetting { id: "drying_time".into(), value: 2.0 }).is_err());
-        assert!(s.dispatch(UiAction::SetToolSetting { id: "drying_time".into(), value: 200.0 }).is_err());
+        assert!(s.dispatch(UiAction::SetToolSetting { id: "drying_time".into(), value: 301.0 }).is_err());
         s.dispatch(UiAction::ResetToolSetting { id: "drying_time".into() }).unwrap();
         assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::default());
         assert_eq!(s.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits), Some(1.0f32.to_bits()));

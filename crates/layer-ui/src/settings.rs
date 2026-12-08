@@ -3453,6 +3453,12 @@ mod watercolor_drying_saved_state_tests {
         assert_eq!(restored.watercolor_drying, WatercolorDrying::timed(45.0));
         assert!(restored.wheel_zoom);
 
+        let max_valid = Settings { watercolor_drying: WatercolorDrying::timed(300.0), wheel_zoom: true, ..Settings::default() };
+        let saved_max = serde_json::to_string(&max_valid).unwrap();
+        let restored_max = Settings::restore(&saved_max);
+        assert_eq!(restored_max.watercolor_drying, WatercolorDrying::timed(300.0));
+        assert!(restored_max.wheel_zoom);
+
         let with_extra = Settings::restore(r#"{"watercolor_drying":{"mode":"timed","seconds":60.0,"extra":true},"wheel_zoom":true}"#);
         assert_eq!(with_extra.watercolor_drying, WatercolorDrying::timed(60.0));
         assert!(with_extra.wheel_zoom);
@@ -3465,7 +3471,7 @@ mod watercolor_drying_saved_state_tests {
             r#"{"watercolor_drying":{"mode":"never"},"wheel_zoom":true}"#,
             r#"{"watercolor_drying":{"mode":"timed","seconds":0.0},"wheel_zoom":true}"#,
             r#"{"watercolor_drying":{"mode":"timed","seconds":2.9},"wheel_zoom":true}"#,
-            r#"{"watercolor_drying":{"mode":"timed","seconds":121.0},"wheel_zoom":true}"#,
+            r#"{"watercolor_drying":{"mode":"timed","seconds":301.0},"wheel_zoom":true}"#,
             r#"{"watercolor_drying":{"mode":"timed","seconds":"fast"},"wheel_zoom":true}"#,
             r#"{"watercolor_drying":{"mode":"future"},"wheel_zoom":true}"#,
             r#"{"watercolor_drying":null,"wheel_zoom":true}"#,

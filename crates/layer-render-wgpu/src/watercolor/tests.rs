@@ -9628,9 +9628,9 @@ fn drying_time_calibration_matches_slider_seconds_and_default_is_bit_exact() {
         layer.set_evaporation(evaporation);
         let mut ticks = 0u64;
         let mut water = max_water(&layer);
-        while water >= 0.03 && ticks < 15_000 {
+        while water >= 0.03 && ticks < 25_000 {
             let stride = if water > 0.15 {
-                ((water - 0.10) / (0.075 * evaporation * (1.0 / 60.0)) * 0.35).clamp(1.0, 60.0) as u64
+                ((water - 0.10) / (0.075 * evaporation * (1.0 / 60.0)) * 0.35).clamp(1.0, 120.0) as u64
             } else if water > 0.05 { 2 } else { 1 };
             step_production(&mut layer, ticks..(ticks + stride));
             ticks += stride;
@@ -9652,7 +9652,7 @@ fn drying_time_calibration_matches_slider_seconds_and_default_is_bit_exact() {
         ("fine 3s", f64::from(WatercolorDrying::MIN_SECONDS), t_fast),
         ("fine 20s", f64::from(WatercolorDrying::DEFAULT_SECONDS), t_default_fine),
         ("coarse 20s", f64::from(WatercolorDrying::DEFAULT_SECONDS), t_default_coarse),
-        ("fine 120s", f64::from(WatercolorDrying::MAX_SECONDS), t_slow),
+        ("fine 300s", f64::from(WatercolorDrying::MAX_SECONDS), t_slow),
     ] {
         let ratio = actual / target;
         assert!((0.85..=1.15).contains(&ratio), "{label}: expected within 15% of {target}s, measured {actual:.2}s (ratio {ratio:.3})");
