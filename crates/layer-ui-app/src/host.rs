@@ -168,6 +168,7 @@ pub(crate) struct HostState {
     pub(crate) window_active: bool,
     pub(crate) configuration_scroll: ScrollView,
     pub(crate) configuration_sliders: crate::panels::AppSliderGroup,
+    pub(crate) requested_tile_images: RefCell<Vec<crate::TileImageRequest>>,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -218,6 +219,7 @@ impl HostState {
             window_active: true,
             configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
             configuration_sliders: ctk::SliderGroup::with_filter(|id| matches!(id, crate::SliderId::Configuration(_))),
+            requested_tile_images: RefCell::new(Vec::new()),
         }
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {

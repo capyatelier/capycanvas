@@ -1865,7 +1865,6 @@ impl OwnerRuntime {
 
     fn poll_layer_thumbnails(&mut self) {
         let active_stroke = self.session.engine().has_active_stroke();
-        self.tile_images.poll(&self.session);
         self.thumbnails
             .flush_deferred_uploads(&self.comp_tx, active_stroke);
         while let Some(cancelled) = self.session.renderer_mut().take_cancelled_thumbnail() {
@@ -3579,6 +3578,9 @@ impl OwnerLoopState {
             OwnerMsg::SetBrushPad(token) => {
                 self.rt.brush_pad.set_token(token);
                 self.rt.brush_textures.set_preview_token(PreviewSource::Pad, token);
+            }
+            OwnerMsg::RequestTileImages(requests) => {
+                self.rt.tile_images.request(&self.rt.session, requests);
             }
             OwnerMsg::TileImageReady(upload) => {
                 let active = self.rt.session.engine().has_active_stroke();
@@ -6587,9 +6589,13 @@ mod tests {
         let tip = view.tip_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.id.clone(), well.preview_size))).expect("the brush shows tips");
         let texture = view.texture_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.preview_key.clone(), well.preview_size))).expect("the brush shows textures");
         let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
-        let mut images = crate::tile_images::TileImages::new(crate::test_job_lane(), owner);
-        images.poll(&session);
-        let uploads: Vec<_> = (0..view.tip_well.as_ref().unwrap().tiles.len() + view.texture_well.as_ref().unwrap().tiles.len()).map(|_| {
+        let images = crate::tile_images::TileImages::new(crate::test_job_lane(), owner);
+        let requests = vec![
+            layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTip, id: tip.0.clone(), side: tip.1 },
+            layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTexture, id: texture.0.clone(), side: texture.1 },
+        ];
+        images.request(&session, requests);
+        let uploads: Vec<_> = (0..2).map(|_| {
             let OwnerMsg::TileImageReady(upload) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("a finished tile upload") };
             upload
         }).collect();
@@ -6603,8 +6609,7 @@ mod tests {
         let (side, gray) = upload(layer_ui_app::TileImage::BrushTexture.key(&texture.0)).expect("the texture preview is uploaded");
         assert_eq!(side, texture.1);
         assert!(gray.chunks(4).all(|px| px[3] == 255 && px[0] == px[1] && px[1] == px[2]));
-        images.poll(&session);
-        assert!(inbox.recv_timeout(Duration::from_millis(200)).is_err(), "each tile uploads once");
+        assert!(inbox.recv_timeout(Duration::from_millis(200)).is_err(), "only requested tiles upload");
     }
 
     #[test]

@@ -181,9 +181,38 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
     let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
     let overlay = out.begin_overlay();
-    let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
+    let mut missing = Vec::new();
+    let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view, &mut missing);
     out.end_overlay(overlay);
-    inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
+    let tile_requests = frame.snapshot.map_or_else(Vec::new, |snap| {
+        if missing.is_empty() { return Vec::new(); }
+        let side = layer_core::paper::PREVIEW_SIZE as u32;
+        let mut out = Vec::new();
+        let mut push = |id: &str| {
+            let key = crate::TileImage::Paper.key(id);
+            if missing.contains(&key) && !out.iter().any(|req: &crate::TileImageRequest| req.key() == key) {
+                out.push(crate::TileImageRequest { kind: crate::TileImage::Paper, id: std::sync::Arc::from(id), side });
+            }
+        };
+        if let Some(picker) = snap.paper_picker.as_deref() {
+            for tile in &picker.picker.tiles {
+                if let Some(id) = tile.id.as_deref() { push(id); }
+            }
+        }
+        if let Some(new_doc) = snap.document.new_drawing.as_ref() {
+            if let Some(id) = new_doc.sheet.texture.as_deref() { push(id); }
+            if let Some(layer_ui::NewDrawingDrawerView::Paper { tiles, .. }) = &new_doc.drawer {
+                for tile in tiles {
+                    if let Some(id) = tile.id.as_deref() { push(id); }
+                }
+            }
+        }
+        out
+    });
+    inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
+        ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
+        ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
+    });
 }
 
 pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent)

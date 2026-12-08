@@ -191,6 +191,7 @@ pub struct FormEntry<'a> {
     pub icon: Option<&'a str>,
     pub swatch: Option<FormSwatch>,
     pub image: Option<u64>,
+    pub image_key: Option<u64>,
     pub mask: bool,
     pub selected: bool,
     pub enabled: bool,
@@ -292,6 +293,7 @@ pub struct FormBinding<'b, O, I> {
     pub rows: Option<(u64, ListMotion)>,
     pub strip: Option<&'b mut StripScroll<'b, O>>,
     pub loc: &'b layer_ui::Localizer,
+    pub missing_images: Option<&'b mut Vec<u64>>,
 }
 
 pub type StripScroll<'b, O> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, Rect, f32) -> ctk::ScrollGuard + 'b;
@@ -1075,7 +1077,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     for ((index, entry), cell) in entries.iter().enumerate().zip(m.well_tiles(area, entries.len())) {
                         let cell_visible = !cell.intersect(visible).is_empty();
                         if !cell_visible && !ctx.declares_a11y() { continue; }
-                        let is_action = entry.icon.is_some() && entry.image.is_none();
+                        let is_action = entry.icon.is_some() && entry.image.is_none() && entry.image_key.is_none();
+                        if cell_visible && entry.image.is_none()
+                            && let Some(key) = entry.image_key
+                            && let Some(missing) = binding.missing_images.as_deref_mut()
+                        {
+                            missing.push(key);
+                        }
                         let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
                             MountedFocus::Button, entry.label, |r| {
                                 if is_action {
@@ -1121,6 +1129,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let cell = Rect::new(area.x + column as f32 * (tile + m.gap), area.y + row as f32 * (m.tile_height(tile) + m.gap), tile, m.tile_height(tile));
                         let cell_visible = !cell.intersect(visible).is_empty();
                         if !cell_visible && !ctx.declares_a11y() { continue; }
+                        if cell_visible && entry.image.is_none()
+                            && let Some(key) = entry.image_key
+                            && let Some(missing) = binding.missing_images.as_deref_mut()
+                        {
+                            missing.push(key);
+                        }
                         let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
                             MountedFocus::Button, |r| choice_node(Role::RadioButton, entry, r));
                         if cell_visible {
@@ -1782,6 +1796,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 ctx.declare(patch).radius(theme.metrics.radius.control).fill(swatch.color).border(Border::new(theme.palette.border, theme.metrics.border.thin)).finish();
             }
             FormControl::Tile(entry) => {
+                if entry.image.is_none()
+                    && let Some(key) = entry.image_key
+                    && let Some(missing) = binding.missing_images.as_deref_mut()
+                {
+                    missing.push(key);
+                }
                 let tile = Rect::new(control.x, control.y + ((control.height - m.control_height(&row.control)) * 0.5).round(), control.width, m.control_height(&row.control));
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), tile, row.enabled, MountedFocus::Button, |r| choice_node(Role::Button, entry, r));
                 let (tint, border) = selection(theme, false, state);
@@ -2889,7 +2909,7 @@ mod tests {
     fn tm5_tp3_check_and_choice_lists_are_boxed_cards_of_action_rows() {
         let theme = CapyTheme::light_default();
         let f = theme.metrics.form;
-        let entry = |label| FormEntry { label, detail: "Detail", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+        let entry = |label| FormEntry { label, detail: "Detail", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
         let form = Form { blocks: vec![
             FormBlock::Row(FormRow { id: 1u8, label: "Search", description: "", control: FormControl::Value(""), enabled: true }),
             FormBlock::Break,
@@ -2955,7 +2975,7 @@ mod tests {
     fn d1_link_lists_are_boxed_rows_with_the_count_on_the_label_line() {
         let theme = CapyTheme::light_default();
         let f = theme.metrics.form;
-        let entry = |label, detail| FormEntry { label, detail, icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+        let entry = |label, detail| FormEntry { label, detail, icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
         let form = Form { blocks: vec![
             FormBlock::Heading("Keyboard Shortcuts"),
             FormBlock::Links { id: 1u8, entries: vec![entry("Modifier keys", "6"), entry("Tools", "41"), entry("Painting", "31")] },

@@ -22,6 +22,17 @@ impl TileImage {
     pub fn key(self, id: &str) -> u64 { ctk::hash_key((self, id)) }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileImageRequest {
+    pub kind: TileImage,
+    pub id: std::sync::Arc<str>,
+    pub side: u32,
+}
+
+impl TileImageRequest {
+    pub fn key(&self) -> u64 { self.kind.key(&self.id) }
+}
+
 impl TextureNamespace {
     const ALL: [Self; 9] = [Self::BrushStamp, Self::LayerThumb, Self::ProofDial, Self::BrushSwatch, Self::Waveform,
         Self::FilterPreview, Self::Comparison, Self::TileImage, Self::StrokePad];

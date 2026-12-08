@@ -666,6 +666,11 @@ pub(crate) fn build_scene_inner(
     let scroll_bindings = assembly.hits.scroll_bindings(&assembly.scrolls, |hit| parts.scroll_key(*hit));
     state.panels.sync_rename_box();
     state.panels.sync_pending_reveals();
+    for req in state.requested_tile_images.borrow_mut().drain(..) {
+        if !output.requested_tile_images.iter().any(|existing| existing.key() == req.key()) {
+            output.requested_tile_images.push(req);
+        }
+    }
     let mut scroll_damage = Vec::new();
     if let Some(snap) = snapshot.as_deref() {
         for id in snap.bubbles.iter().flat_map(|b| b.view.brush_previews()) {

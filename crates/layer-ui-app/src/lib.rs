@@ -36,7 +36,7 @@ pub use inventory::{ElementKind, WorkspaceInventory};
 pub use panels::layers::LAYER_THUMB_POOL_CAPACITY;
 pub use panels::proof::PROOF_DIAL_TEXTURE_EDGE;
 pub use panels::{SessionCommand, measure_header_action, measure_panel_batch};
-pub use textures::{TextureNamespace, TileImage};
+pub use textures::{TextureNamespace, TileImage, TileImageRequest};
 pub use property_nodes::SliderId;
 
 pub fn command_modifiers(modifiers: ctk::KeyModifiers) -> layer_ui::Modifiers {

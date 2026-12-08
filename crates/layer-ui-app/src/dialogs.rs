@@ -128,7 +128,7 @@ fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::Frequen
 fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { action } }
 fn paper(action: PaperPickerAction) -> UiAction { UiAction::PaperPicker { action } }
 
-pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false, warning: false } }
+pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false } }
 
 pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>) -> FormBlock<'a, DialogItem> {
     FormBlock::Row(FormRow { id, label, description: "", control, enabled: true })
@@ -1175,8 +1175,11 @@ fn export_preset_prompt<'a>(
 }
 
 fn paper_picker_form<'a>(view: &'a PaperPickerDialogView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
-    let tiles = view.picker.tiles.iter().enumerate().map(|(index, tile)| FormEntry {
-        image: tile.id.as_deref().and_then(|id| fields.image(crate::TileImage::Paper.key(id))), selected: view.selected == Some(index), ..entry(&tile.label)
+    let tiles = view.picker.tiles.iter().enumerate().map(|(index, tile)| {
+        let image_key = tile.id.as_deref().map(|id| crate::TileImage::Paper.key(id));
+        FormEntry {
+            image: image_key.and_then(|key| fields.image(key)), image_key, selected: view.selected == Some(index), ..entry(&tile.label)
+        }
     }).collect();
     let actions = view.selected.and_then(|index| view.picker.tiles.get(index)).map_or(&[][..], |tile| &tile.actions);
     let mut blocks: Vec<_> = actions.iter().enumerate().map(|(index, action)| row(DialogItem::PaperAction(index), "", FormControl::Action(&action.label))).collect();
@@ -1320,7 +1323,8 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendit
             let mut paper_color = cell(D::PaperColor, &copy.paper_color, FormControl::Tile(FormEntry { swatch: Some(FormSwatch::rgb(view.sheet.color, None)),
                 ..entry(&view.page.paper_color) }), Caption::Hidden, 1.0);
             paper_color.row.enabled = view.paper_color_enabled;
-            let texture = view.sheet.texture.as_deref().and_then(|id| fields.image(crate::TileImage::Paper.key(id)));
+            let texture_key = view.sheet.texture.as_deref().map(|id| crate::TileImage::Paper.key(id));
+            let texture = texture_key.and_then(|key| fields.image(key));
             let main = Form { blocks: vec![
                 cells(vec![cell(D::Name, &copy.name, FormControl::Field { field: fields.field(D::Name), placeholder: &view.untitled, unit: "", steps: false }, Caption::Before, 1.0)]),
                 FormBlock::Heading(&copy.size),
@@ -1344,7 +1348,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendit
                 ]),
                 FormBlock::Heading(&copy.paper),
                 cells(vec![
-                    cell(D::Paper, &copy.paper, FormControl::Tile(FormEntry { detail: view.page.relief.as_deref().unwrap_or(""), image: texture,
+                    cell(D::Paper, &copy.paper, FormControl::Tile(FormEntry { detail: view.page.relief.as_deref().unwrap_or(""), image: texture, image_key: texture_key,
                         icon: texture.is_none().then_some("layer-none-symbolic"), ..entry(&view.page.texture) }), Caption::Hidden, 1.0),
                     paper_color,
                 ]),
@@ -1367,8 +1371,11 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendit
             ("", Form { blocks })
         }
         Some(NewDrawingDrawerView::Paper { tiles, .. }) => (&copy.paper, Form { blocks: vec![
-            FormBlock::Tiles { id: D::PaperTiles, size: TileSize::Medium, entries: tiles.iter().map(|tile| FormEntry {
-                selected: tile.selected, image: tile.id.as_deref().and_then(|id| fields.image(crate::TileImage::Paper.key(id))), ..entry(&tile.label)
+            FormBlock::Tiles { id: D::PaperTiles, size: TileSize::Medium, entries: tiles.iter().map(|tile| {
+                let image_key = tile.id.as_deref().map(|id| crate::TileImage::Paper.key(id));
+                FormEntry {
+                    selected: tile.selected, image: image_key.and_then(|key| fields.image(key)), image_key, ..entry(&tile.label)
+                }
             }).collect() },
         ] }),
         Some(NewDrawingDrawerView::PaperColor(drawer)) => {

@@ -127,6 +127,7 @@ pub enum OwnerMsg {
     SetBrushPreview(Option<u64>),
     SetBrushPad(Option<u64>),
     BrushPixelsReady(BrushPixelsReady),
+    RequestTileImages(Vec<layer_ui_app::TileImageRequest>),
     TileImageReady(ctk_runtime::state::CompMsg),
     SetFilterPreviewDemand(FilterPreviewDemand),
     DecodedFilterPreviews { rows: Vec<DecodedFilterPreview> },

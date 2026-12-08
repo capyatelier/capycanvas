@@ -126,7 +126,8 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     }
     out.pen_surface(floating.bounds);
     let loc = &frame.snapshot.expect("calibration requires snapshot").settings.localization;
-    let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &frame.theme, frame.viewport, &floating);
+    let mut missing = Vec::new();
+    let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &frame.theme, frame.viewport, &floating, &mut missing);
     inputs.publish((mount, parts, natural), |ctx, (mount, parts, natural)| {
         ctx.state().reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), natural);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));

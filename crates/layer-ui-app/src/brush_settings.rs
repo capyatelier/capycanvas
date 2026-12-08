@@ -64,7 +64,7 @@ fn item(item: BrushItem) -> DialogItem { DialogItem::Brush(item) }
 fn part(brush: BrushItem, target: FormTarget) -> FormPart<DialogItem> { FormPart { item: item(brush), target } }
 
 fn entry(label: &str) -> FormEntry<'_> {
-    FormEntry { label, detail: "", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false, warning: false }
+    FormEntry { label, detail: "", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false }
 }
 
 fn menu(title: &str, items: impl IntoIterator<Item = (String, bool, bool, UiAction)>) -> Activation {
@@ -239,8 +239,11 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                 reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
             }));
             if tip.shape != layer_ui::BrushTipShape::Round {
-                let mut entries: Vec<_> = tip.tiles.iter().map(|tile| FormEntry {
-                    selected: tile.selected, image: host.form.image(crate::TileImage::BrushTip.key(&tile.id)), mask: true, ..entry(&tile.label)
+                let mut entries: Vec<_> = tip.tiles.iter().map(|tile| {
+                    let image_key = crate::TileImage::BrushTip.key(&tile.id);
+                    FormEntry {
+                        selected: tile.selected, image: host.form.image(image_key), image_key: Some(image_key), mask: true, ..entry(&tile.label)
+                    }
                 }).collect();
                 let mut orders: Vec<_> = tip.tiles.iter().map(|tile| tile.order_index).collect();
                 if let Some(import) = &tip.import {
@@ -257,8 +260,11 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
             blocks.extend(tip.order.as_ref().and_then(choice_row));
         }
         if group.section == BrushSettingsSection::Texture && group.show_well && let Some(texture) = &view.texture_well {
-            let mut entries: Vec<_> = texture.tiles.iter().map(|tile| FormEntry {
-                selected: tile.selected, image: host.form.image(crate::TileImage::BrushTexture.key(&tile.preview_key)), ..entry(&tile.label)
+            let mut entries: Vec<_> = texture.tiles.iter().map(|tile| {
+                let image_key = crate::TileImage::BrushTexture.key(&tile.preview_key);
+                FormEntry {
+                    selected: tile.selected, image: host.form.image(image_key), image_key: Some(image_key), ..entry(&tile.label)
+                }
             }).collect();
             if let Some(import) = &texture.import {
                 entries.push(FormEntry { icon: Some("list-add-symbolic"), ..entry(&import.label) });
@@ -381,11 +387,30 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         page: form.page(state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::BrushSettings.node()))),
         footer: PanelFooter { buttons: Vec::new(), lead: 0 },
     };
-    let mut parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, loc, &frame.theme, frame.viewport, &panel);
+    let mut missing = Vec::new();
+    let mut parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, loc, &frame.theme, frame.viewport, &panel, &mut missing);
     if let Some(popover) = mount_pen_popover(ctx, out, &mut parts, mount, view) {
         out.set_base_rect(panel.bounds.union(popover), false);
     }
-    inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
+    let mut tile_requests = Vec::new();
+    if !missing.is_empty() {
+        let mut push = |kind: crate::TileImage, id: &std::sync::Arc<str>, side: u32| {
+            let key = kind.key(id);
+            if missing.contains(&key) && !tile_requests.iter().any(|req: &crate::TileImageRequest| req.key() == key) {
+                tile_requests.push(crate::TileImageRequest { kind, id: id.clone(), side });
+            }
+        };
+        if let Some(well) = &view.tip_well {
+            for tile in &well.tiles { push(crate::TileImage::BrushTip, &tile.id, well.preview_size); }
+        }
+        if let Some(well) = &view.texture_well {
+            for tile in &well.tiles { push(crate::TileImage::BrushTexture, &tile.preview_key, well.preview_size); }
+        }
+    }
+    inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
+        ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
+        ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
+    });
 }
 
 pub(crate) fn measure(snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &layer_ui_kit::CapyTheme) -> Option<UiAction> {

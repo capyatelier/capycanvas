@@ -563,12 +563,12 @@ impl<I, K> DialogView<'_, I, K> {
 }
 
 pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, view: DialogView<'_, I, K>,
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, view: DialogView<'_, I, K>, missing_images: &mut Vec<u64>,
 ) -> ctk::PartTable<OverlayPart<A, I>> {
     let mut controls = ChromeMount::new(owner, mount);
     let mut view = view;
     let bodies: Vec<_> = view.pages.iter_mut().map(|page| if alert_frame(page).is_some() { page.form.lead_note() } else { "" }).collect();
-    for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, loc, theme); }
+    for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, loc, theme, missing_images); }
     if let Some(search) = view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
     if let Some(progress) = &view.progress { paint_progress(out, &mut controls, progress, &view, theme); }
     if let Some(prompt) = &view.alert { paint_alert(out, &mut controls, prompt, &view, loc, theme); }
@@ -660,14 +660,14 @@ fn alert_spacing(theme: &CapyTheme, viewport: [f32; 2]) -> AlertSpacing {
 #[allow(clippy::too_many_arguments)]
 fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'p, I, K>, body: &'p str, dialog: NodeId, view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
+    page: &PageDialog<'p, I, K>, body: &'p str, dialog: NodeId, view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme, missing_images: &mut Vec<u64>,
 ) {
     let motion = view.motion(dialog, page.presentation);
     let present = if page.intent.role == layer_ui::DialogRole::CanvasPanel { ctk::Presented::BottomSheet } else { motion.present };
     let (viewport, motion) = (view.viewport, DialogMotion { present, ..motion });
     let surface = PageSurface { dialog, viewport, motion };
     if let Some(prefer_wide) = alert_frame(page) {
-        return paint_alert_page(out, controls, page, body, surface, loc, theme, prefer_wide);
+        return paint_alert_page(out, controls, page, body, surface, loc, theme, prefer_wide, missing_images);
     }
     let frame = page_frame(page.presentation, viewport, page_natural(out, page, theme), 0.0, 0.0);
     let layout = frame.layout([0.0, frame.area.height, 0.0]);
@@ -677,7 +677,7 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
         class: page.class, viewport, layout, role: Role::Dialog, author: "page-dialog", label: page.name, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
-    }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, loc, theme) });
+    }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, loc, theme, missing_images) });
 }
 
 fn header_button<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
@@ -735,7 +735,7 @@ fn alert_response(class: CapyButton) -> CapyButton {
 #[allow(clippy::too_many_arguments)]
 fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'p, I, K>, body: &'p str, PageSurface { dialog, viewport, motion }: PageSurface, loc: &Localizer, theme: &CapyTheme, prefer_wide: bool,
+    page: &PageDialog<'p, I, K>, body: &'p str, PageSurface { dialog, viewport, motion }: PageSurface, loc: &Localizer, theme: &CapyTheme, prefer_wide: bool, missing_images: &mut Vec<u64>,
 ) {
     let panel = page.intent.role == layer_ui::DialogRole::CanvasPanel;
     let sheet = panel || matches!(page.presentation, DialogPresentation::CanvasPanel(_));
@@ -783,7 +783,7 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
-        DialogSlot::Body => paint_page_body(ctx, controls, &PaneForms::of_page(page, dialog), layout.body, loc, theme, style),
+        DialogSlot::Body => paint_page_body(ctx, controls, &PaneForms::of_page(page, dialog), layout.body, loc, theme, style, missing_images),
         _ => content.paint(ctx, theme, style, slot, rect),
     });
 }
@@ -791,7 +791,7 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
 #[allow(clippy::too_many_arguments)]
 fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PaneForms<'_, '_, I, K>, body: Rect, loc: &Localizer, theme: &CapyTheme, style: &DialogStyle,
+    page: &PaneForms<'_, '_, I, K>, body: Rect, loc: &Localizer, theme: &CapyTheme, style: &DialogStyle, missing_images: &mut Vec<u64>,
 ) {
     let owner = controls.owner;
     let gap = theme.metrics.spacing.lg;
@@ -850,11 +850,11 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
             let rail_area = DialogScrollArea { pool: page.pool, key: rail_key.clone(), class: CapyClass, viewport: pane, content_height: side_h, scrollbars: page.scrollbars };
             rail_view.paint(ctx, theme, rail_area, rail_hit, |ctx, rect| {
                 let inner = Rect::new(rect.x + pad_x, rect.y + pad_y, side_w, (rect.height - 2.0 * pad_y).max(0.0));
-                side.paint(ctx, theme, inner, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc });
+                side.paint(ctx, theme, inner, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc, missing_images: Some(missing_images) });
             });
         } else {
             let side_area = Rect::new(pane.x + pad_x, pane.y + pad_y, side_w, (pane.height - 2.0 * pad_y).max(0.0));
-            side.paint(ctx, theme, side_area, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc });
+            side.paint(ctx, theme, side_area, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc, missing_images: Some(missing_images) });
         }
     }
     if let Some((side, head)) = head {
@@ -863,7 +863,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
             ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content, offset_y: view.offset_y(), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
         };
         let strip_scroll: Option<&mut StripScroll<'_, O>> = strip.map(|_| &mut begin_strip as &mut StripScroll<'_, O>);
-        side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc });
+        side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images) });
     }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
         scrollbars: page.scrollbars };
@@ -880,10 +880,10 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
                 ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content_w, offset_y: view.offset_y(), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
             };
             let strip_scroll: Option<&mut StripScroll<'_, O>> = (brush_panel && strip.is_some()).then_some(&mut begin_strip as &mut StripScroll<'_, O>);
-            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc });
+            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images) });
         }
         let rest = Rect::new(rect.x + col_pad_x, rect.y + lead + col_pad_top, (rect.width - 2.0 * col_pad_x).max(0.0), (rect.height - lead - col_pad_top - col_pad_bottom).max(0.0));
-        page.form.paint(ctx, theme, rest, form_style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form"), strip: None, loc });
+        page.form.paint(ctx, theme, rest, form_style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form"), strip: None, loc, missing_images: Some(missing_images) });
     });
     match page.page {
         Some(motion) => motion.paint(ctx, style, content, scrolled),
@@ -894,7 +894,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
 #[allow(clippy::too_many_arguments)]
 fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'_, I, K>, dialog: NodeId, card: Rect, style: &ctk::DialogStyle, loc: &Localizer, theme: &CapyTheme,
+    page: &PageDialog<'_, I, K>, dialog: NodeId, card: Rect, style: &ctk::DialogStyle, loc: &Localizer, theme: &CapyTheme, missing_images: &mut Vec<u64>,
 ) {
     let owner = controls.owner;
     let (f, c) = (&theme.metrics.form, &theme.palette);
@@ -920,7 +920,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         paint_page_header(ctx, controls, bar, PageHeader { title: side.title, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);
         let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, r.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
-            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc });
+            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images) });
     }
     let mut paint_pane = |ctx: &mut PaintCtx<'_, LocalHit, O>, still: bool| {
         let chrome = PageChrome::of(page, theme);
@@ -935,7 +935,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             let width = (pane.width - pad_x * 2.0).min(f.top_bar_width).max(0.0);
             let rect = Rect::new(pane.x + ((pane.width - width) * 0.5).floor(), pane.y + header + pad_y, width, side.form.height(ctx, theme, width, page.style));
             side.form.paint(ctx, theme, rect, page.style,
-                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc });
+                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images) });
             rect.height + pad_y * 2.0
         }).unwrap_or(0.0);
         let header = header + top_bar;
@@ -954,7 +954,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             let lead = Rect::new(row.x, row.y, (row.width - buttons.width(ctx, theme) - f.footer_gap).max(0.0), row.height);
             let lead_height = page.footer.lead.height(ctx, theme, lead.width, page.style);
             page.footer.lead.paint(ctx, theme, Rect::new(lead.x, lead.y + ((lead.height - lead_height) * 0.5).round(), lead.width, lead_height), page.style,
-                &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc });
+                &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images) });
             buttons.paint(ctx, theme, style, Rect::new(row.x, row.y + ((row.height - f.field_height) * 0.5).round(), row.width, f.field_height));
         }
         let body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
@@ -974,7 +974,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
                 ctx.declare(Rect::new(heading.x, heading.y, heading.width, title.line_height)).text(page.title, title, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
             }
             page.form.paint(ctx, theme, column, page.style,
-                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc });
+                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images) });
         }));
         if !chrome.plain && page.scroll.offset_y() > 0.0 {
             let bar = Rect::new(pane.x, pane.y, pane.width, header);
@@ -995,7 +995,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
 
 #[allow(clippy::too_many_arguments)]
 pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, viewport: [f32; 2], panel: &FloatingPanel<'_, I, K>,
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, viewport: [f32; 2], panel: &FloatingPanel<'_, I, K>, missing_images: &mut Vec<u64>,
 ) -> ctk::PartTable<OverlayPart<A, I>> {
     let mut controls = ChromeMount::new(owner, mount);
     let m = &theme.metrics;
@@ -1165,7 +1165,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
                 }
             }
         }
-        DialogSlot::Body => paint_page_body(ctx, &mut controls, &pane, layout.body, loc, theme, style),
+        DialogSlot::Body => paint_page_body(ctx, &mut controls, &pane, layout.body, loc, theme, style, missing_images),
         DialogSlot::Footer => DialogFooter { responses: &footer, lead: panel.footer.lead, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
     });
     out.set_base_rect(panel.bounds, false);

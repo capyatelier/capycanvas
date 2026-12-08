@@ -67,6 +67,7 @@ pub mod scroll_keys {
 pub struct PanelRenderOutput {
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
     pub requested_brush_swatches: Vec<u32>,
+    pub requested_tile_images: Vec<crate::TileImageRequest>,
     pub requested_toolbar_stamp: bool,
     pub requested_filter_previews: Vec<std::sync::Arc<str>>,
     pub waveform_request: Option<layer_ui::snapshot::WaveformRequest>,
@@ -85,6 +86,7 @@ impl PanelRenderOutput {
         }
         self.requested_thumbnails.extend_from_slice(&other.requested_thumbnails);
         self.requested_brush_swatches.extend_from_slice(&other.requested_brush_swatches);
+        self.requested_tile_images.extend_from_slice(&other.requested_tile_images);
         self.requested_toolbar_stamp |= other.requested_toolbar_stamp;
         for id in &other.requested_filter_previews {
             if !self.requested_filter_previews.contains(id) { self.requested_filter_previews.push(id.clone()); }

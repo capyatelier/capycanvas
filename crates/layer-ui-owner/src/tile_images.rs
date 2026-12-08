@@ -5,44 +5,37 @@ use ctk_runtime::platform::JobLane;
 use ctk_runtime::state::CompMsg;
 use layer_render::CanvasRenderer;
 use layer_ui::UiSession;
-use layer_ui_app::TileImage;
-use std::collections::HashSet;
-use std::sync::Arc;
+use layer_ui_app::{TileImage, TileImageRequest};
 
 pub(crate) struct TileImages {
     worker: JobLane,
     owner: OwnerSender,
-    uploaded: HashSet<u64>,
 }
 
 impl TileImages {
-    pub fn new(worker: JobLane, owner: OwnerSender) -> Self { Self { worker, owner, uploaded: HashSet::new() } }
+    pub fn new(worker: JobLane, owner: OwnerSender) -> Self {
+        Self { worker, owner }
+    }
 
-    pub fn poll<R: CanvasRenderer>(&mut self, session: &UiSession<R>) {
-        let mut shown: Vec<(TileImage, Arc<str>, u32)> = session.shown_paper_ids().into_iter()
-            .map(|id| (TileImage::Paper, id, layer_core::paper::PREVIEW_SIZE as u32)).collect();
-        if let Some(view) = session.state().brush_settings.as_ref() {
-            if let Some(well) = &view.tip_well { shown.extend(well.tiles.iter().map(|tile| (TileImage::BrushTip, tile.id.clone(), well.preview_size))); }
-            if let Some(well) = &view.texture_well { shown.extend(well.tiles.iter().map(|tile| (TileImage::BrushTexture, tile.preview_key.clone(), well.preview_size))); }
-        }
-        for (kind, id, side) in shown {
-            let key = kind.key(&id);
-            if self.uploaded.contains(&key) { continue; }
-            let preview = match kind {
-                TileImage::Paper => session.paper_preview(&id),
-                TileImage::BrushTip => session.tip_preview(&id),
-                TileImage::BrushTexture => session.texture_preview(&id),
+    pub fn request<R: CanvasRenderer>(&self, session: &UiSession<R>, requests: Vec<TileImageRequest>) {
+        for req in requests {
+            let key = req.key();
+            let preview = match req.kind {
+                TileImage::Paper => session.paper_preview(&req.id),
+                TileImage::BrushTip => session.tip_preview(&req.id),
+                TileImage::BrushTexture => session.texture_preview(&req.id),
             };
-            let Some(preview) = preview.filter(|preview| preview.len() == (side * side) as usize) else { continue };
+            let Some(preview) = preview.filter(|preview| preview.len() == (req.side * req.side) as usize) else { continue };
             let owner = self.owner.clone();
-            let submitted = self.worker.run(move || {
+            let kind = req.kind;
+            let side = req.side;
+            self.worker.run(move || {
                 let rgba = preview.iter().flat_map(|&value| match kind {
                     TileImage::BrushTip => [value; 4],
                     TileImage::Paper | TileImage::BrushTexture => [value, value, value, 255],
                 }).collect();
                 owner.send(OwnerMsg::TileImageReady(CompMsg::UploadTexture { key: tile_image_key(key), pool: tile_image_pool(), width: side, height: side, rgba }));
             });
-            if submitted { self.uploaded.insert(key); }
         }
     }
 }

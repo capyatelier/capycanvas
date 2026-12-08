@@ -747,6 +747,7 @@ pub struct CapyCtkApp {
     preview_targets: (bool, Option<u32>, u64),
     pad_token: Option<u64>,
     pad_serial: u64,
+    tile_image_inflight: std::collections::HashSet<u64>,
     waveform_revision: Option<u64>,
     navigator: Option<NavigatorOverviewSpec>,
     filter_preview_demand: FilterPreviewDemand,
@@ -768,6 +769,7 @@ impl CapyCtkApp {
             preview_targets: (false, None, 0),
             pad_token: None,
             pad_serial: 0,
+            tile_image_inflight: std::collections::HashSet::new(),
             waveform_revision: None,
             navigator: None,
             filter_preview_demand: FilterPreviewDemand::default(),
@@ -1090,6 +1092,7 @@ impl CtkApp for CapyCtkApp {
                 });
                 let was_editing = self.host.text_input_active();
                 let rebuild = self.host.update_snapshot(snapshot, now_ns);
+                self.tile_image_inflight.clear();
                 let ime = self.host.text_input_active() != was_editing;
                 if status_changed { self.sync_status_subscription(); }
                 AppDirty { rebuild, a11y: rebuild || ime }.into()
@@ -1128,7 +1131,10 @@ impl CtkApp for CapyCtkApp {
                         texture_id,
                     ),
                     Some(TextureNamespace::ProofDial) => self.host.set_proof_texture_ready(true),
-                    Some(TextureNamespace::TileImage) => self.host.set_tile_image(key.id, texture_id),
+                    Some(TextureNamespace::TileImage) => {
+                        self.tile_image_inflight.remove(&key.id);
+                        self.host.set_tile_image(key.id, texture_id)
+                    }
                     Some(TextureNamespace::BrushSwatch) => self.host.set_brush_swatch(
                         key.id as u32, key.revision, texture_id, (key.sub_id >> 32) as u32, key.sub_id as u32,
                     ),
@@ -1325,6 +1331,12 @@ impl CtkApp for CapyCtkApp {
             self.pad_token = pad.then_some(self.pad_serial);
             if !pad { self.host.set_brush_pad(None); }
             actions.push(CapyAction(OwnerMsg::SetBrushPad(self.pad_token)));
+        }
+        let missing_tiles: Vec<_> = built.panels.requested_tile_images.into_iter()
+            .filter(|req| self.tile_image_inflight.insert(req.key()))
+            .collect();
+        if !missing_tiles.is_empty() {
+            actions.push(CapyAction(OwnerMsg::RequestTileImages(missing_tiles)));
         }
         let mut visible = built.panels.requested_filter_previews;
         visible.truncate(64);
@@ -3609,5 +3621,86 @@ mod tests {
             texture_id: TextureNamespace::Waveform.texture_base(),
         });
         assert!(!wf_without_panel.dirty.rebuild);
+    }
+
+    #[test]
+    fn idle_brush_settings_with_over_128_tile_previews_does_zero_uploads_and_owner_wakes() {
+        let viewport = [1400.0, 900.0];
+        let (mut session, mut snap, mut seq) = measured_presentation_session(viewport);
+        let preview: Arc<[u8]> = vec![128; (layer_core::tip_masks::TIP_PREVIEW_SIZE * layer_core::tip_masks::TIP_PREVIEW_SIZE) as usize].into();
+        let entries: Vec<_> = (0..150u32).map(|index| layer_ui::paper_library::PaperEntry {
+            id: format!("tip-{index:060}"),
+            name: format!("Tip {index}"),
+            bytes: 256,
+            preview: preview.clone(),
+        }).collect();
+        let c = session.set_tip_library(entries).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c, seq);
+        let c = session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c, seq);
+        let c = session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c, seq);
+        let c = session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::SetTipShape { shape: layer_ui::BrushTipShape::Image } }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c, seq);
+
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1 });
+        let first = app.build_scene(viewport, 1.0, 1);
+        for CapyAction(msg) in first.actions {
+            if let OwnerMsg::DispatchAsync { action: action @ UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Measure { .. } }, .. } = msg {
+                let c = session.dispatch(action).unwrap();
+                seq += 1;
+                snap = snap.publish_session(&mut session, c, seq);
+                let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 2 });
+            }
+        }
+
+        let tile_requests = |actions: &[CapyAction]| -> Vec<layer_ui_app::TileImageRequest> {
+            actions.iter().flat_map(|CapyAction(msg)| match msg {
+                OwnerMsg::RequestTileImages(reqs) => reqs.clone(),
+                _ => Vec::new(),
+            }).collect()
+        };
+
+        let frame = app.build_scene(viewport, 1.0, 3);
+        let visible = tile_requests(&frame.actions);
+        assert!(!visible.is_empty(), "visible tip tiles must be requested");
+        assert!(visible.len() < 150, "offscreen tip tiles must not be requested (requested {})", visible.len());
+
+        let base = TextureNamespace::TileImage.texture_base();
+        for (slot, req) in visible.iter().enumerate() {
+            let _ = app.notify(AppEvent::TextureReady {
+                key: TextureKey { namespace: TextureNamespace::TileImage.id(), id: req.key(), sub_id: 0, revision: 0 },
+                texture_id: base + slot as u64,
+            });
+        }
+        for tick in 0..6u64 {
+            let idle = app.build_scene(viewport, 1.0, 10 + tick);
+            assert!(tile_requests(&idle.actions).is_empty(), "idle frame {tick} must not request tile images");
+        }
+
+        let evicted = visible[0].key();
+        let offscreen_id = &snap.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().tiles.last().unwrap().id;
+        let offscreen_key = layer_ui_app::TileImage::BrushTip.key(offscreen_id);
+        let _ = app.notify(AppEvent::TextureReady {
+            key: TextureKey { namespace: TextureNamespace::TileImage.id(), id: offscreen_key, sub_id: 0, revision: 0 },
+            texture_id: base,
+        });
+        let after_eviction = app.build_scene(viewport, 1.0, 20);
+        let re_requested = tile_requests(&after_eviction.actions);
+        assert_eq!(re_requested.iter().map(|r| r.key()).collect::<Vec<_>>(), vec![evicted]);
+        let _ = app.notify(AppEvent::TextureReady {
+            key: TextureKey { namespace: TextureNamespace::TileImage.id(), id: evicted, sub_id: 0, revision: 0 },
+            texture_id: base + 127,
+        });
+        for tick in 0..4u64 {
+            let idle = app.build_scene(viewport, 1.0, 30 + tick);
+            assert!(tile_requests(&idle.actions).is_empty(), "settled frame {tick} after eviction must stay idle");
+        }
     }
 }
