@@ -28,6 +28,14 @@
     stroke trails the pen.
   - On the TCL (12 MP) they complete 1.0–2.5 updates/s, at most 1.8 GB
     resident.
+  - Watercolor on the TCL, measured 2026-12-07 with 8 px wet cells, completes
+    4.3 updates/s for Round Wash 512 px and 4.5 for the 479 px diagonal. It
+    completes 9.7 for the 396 px scrub, 12.4 for the fast Detail Round 20 px
+    and 98.8 for Detail Round 32 px.
+  - Baking and displaying a Round Wash 512 px update at full resolution costs
+    about 27 ms. This simulation therefore can't reach 60 updates/s there on
+    the TCL. The [assessment](../../artifacts/watercolor-v91/prod/algo-assessment.md)
+    prices the remaining approximations.
   - On the MovinkPad 11 (24 MP) wet and watercolor brushes complete 1.6–2.6
     updates/s, at most 2.6 GB resident, and the blenders 1.2 (Blending Knife)
     to 31.5 (Sharpen); Smudge completes 8.5 updates/s. Natural Blender (2.3 to
