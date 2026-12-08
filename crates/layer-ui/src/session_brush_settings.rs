@@ -665,7 +665,71 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    pub fn tip_loaded(&mut self, id: &str, width: u32, height: u32, pixels: Vec<u8>) -> Result<UiChange, String> {
+    pub fn apply_parked_paper_sync(&mut self, sync: crate::paper_library::PaperSync) -> UiChange {
+        use crate::paper_library::PaperSync;
+        let mut active_uses = false;
+        match sync {
+            PaperSync::MergeEntries(entries) => self.papers.merge_entries(entries),
+            PaperSync::RenameEntry { id, entry } => {
+                if let Some(entry) = entry {
+                    self.papers.merge_entry(entry);
+                } else {
+                    self.papers.remove_entry(&id);
+                }
+            }
+            PaperSync::DeleteEntry { id } => self.papers.remove_entry(&id),
+            PaperSync::PaperLoaded { id, image, mask } => {
+                let _ = self.papers.keep(&id, image);
+                if let Some((width, height, pixels)) = mask {
+                    let _ = self.papers.keep_texture(&id, width, height, pixels);
+                }
+                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
+                    && self.tools.brush(self.state.brush.preset).ok()
+                        .and_then(|brush| brush.grain.and_then(|grain| grain.texture))
+                        .is_some_and(|asset| layer_core::paper::paper_id_from_asset(&asset.0) == Some(id.as_str()));
+            }
+            PaperSync::PaperImported { entry, id, image, mask } => {
+                if let Some(entry) = entry {
+                    self.papers.merge_entry(entry);
+                }
+                let _ = self.papers.keep(&id, image);
+                if let Some((width, height, pixels)) = mask {
+                    let _ = self.papers.keep_texture(&id, width, height, pixels);
+                }
+                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
+                    && self.tools.brush(self.state.brush.preset).ok()
+                        .and_then(|brush| brush.grain.and_then(|grain| grain.texture))
+                        .is_some_and(|asset| layer_core::paper::paper_id_from_asset(&asset.0) == Some(id.as_str()));
+            }
+            PaperSync::MergeTipEntries(entries) => self.papers.merge_tip_entries(entries),
+            PaperSync::TipLoaded { id, width, height, pixels } => {
+                let _ = self.papers.keep_tip(&id, width, height, pixels);
+                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
+                    && self.tools.brush(self.state.brush.preset).ok().is_some_and(|brush| {
+                        brush.tip.assets().iter().any(|a| layer_core::tip_masks::tip_id_from_asset(&a.0) == Some(id.as_str()))
+                    });
+            }
+            PaperSync::TipImported { entry, id, width, height, pixels } => {
+                if let Some(entry) = entry {
+                    self.papers.merge_tip_entry(entry);
+                }
+                let _ = self.papers.keep_tip(&id, width, height, pixels);
+                active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
+                    && self.tools.brush(self.state.brush.preset).ok().is_some_and(|brush| {
+                        brush.tip.assets().iter().any(|a| layer_core::tip_masks::tip_id_from_asset(&a.0) == Some(id.as_str()))
+                    });
+            }
+        }
+        if active_uses {
+            self.brush_stamps.invalidate();
+            let _ = self.reconfigure_active_brush();
+        }
+        self.refresh_new_drawing();
+        self.refresh_brush_settings();
+        self.changed(crate::regions::DOCUMENT | crate::regions::BRUSH | crate::regions::SETTINGS, active_uses)
+    }
+
+    pub fn tip_loaded(&mut self, id: &str, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> Result<UiChange, String> {
         let (width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;
         self.try_upload_tip_mask(id, width, height, &shared);
         self.brush_stamps.invalidate();
@@ -689,7 +753,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         id: &str,
         width: u32,
         height: u32,
-        pixels: Vec<u8>,
+        pixels: std::sync::Arc<[u8]>,
     ) -> Result<UiChange, String> {
         self.papers.set_tip_entries(entries);
         let (width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;

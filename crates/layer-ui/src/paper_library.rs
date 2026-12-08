@@ -190,8 +190,59 @@ pub enum PaperResult {
     Loaded(String, SourceImage, Option<TextureMask>),
     Imported(Option<u64>, String, SourceImage, Option<TextureMask>, Vec<PaperEntry>),
     TipEntries(Vec<PaperEntry>),
-    TipLoaded(String, u32, u32, Vec<u8>),
-    TipImported(String, u32, u32, Vec<u8>, Vec<PaperEntry>),
+    TipLoaded(String, u32, u32, Arc<[u8]>),
+    TipImported(String, u32, u32, Arc<[u8]>, Vec<PaperEntry>),
+}
+
+pub enum PaperSync {
+    MergeEntries(Vec<PaperEntry>),
+    RenameEntry { id: String, entry: Option<PaperEntry> },
+    DeleteEntry { id: String },
+    PaperLoaded { id: String, image: SourceImage, mask: Option<TextureMask> },
+    PaperImported { entry: Option<PaperEntry>, id: String, image: SourceImage, mask: Option<TextureMask> },
+    MergeTipEntries(Vec<PaperEntry>),
+    TipLoaded { id: String, width: u32, height: u32, pixels: Arc<[u8]> },
+    TipImported { entry: Option<PaperEntry>, id: String, width: u32, height: u32, pixels: Arc<[u8]> },
+}
+
+impl PaperResult {
+    pub fn sync_payload(&self, action: Option<&PaperRequest>) -> PaperSync {
+        match self {
+            Self::Entries(entries) => match action {
+                Some(PaperRequest::Rename { id, .. }) => PaperSync::RenameEntry {
+                    id: id.clone(),
+                    entry: entries.iter().find(|entry| entry.id == *id).cloned(),
+                },
+                Some(PaperRequest::Delete { id }) => PaperSync::DeleteEntry { id: id.clone() },
+                _ => PaperSync::MergeEntries(entries.clone()),
+            },
+            Self::Loaded(id, image, mask) => PaperSync::PaperLoaded {
+                id: id.clone(),
+                image: image.clone(),
+                mask: mask.clone(),
+            },
+            Self::Imported(_, id, image, mask, entries) => PaperSync::PaperImported {
+                entry: entries.iter().find(|entry| entry.id == *id).cloned(),
+                id: id.clone(),
+                image: image.clone(),
+                mask: mask.clone(),
+            },
+            Self::TipEntries(entries) => PaperSync::MergeTipEntries(entries.clone()),
+            Self::TipLoaded(id, width, height, pixels) => PaperSync::TipLoaded {
+                id: id.clone(),
+                width: *width,
+                height: *height,
+                pixels: pixels.clone(),
+            },
+            Self::TipImported(id, width, height, pixels, entries) => PaperSync::TipImported {
+                entry: entries.iter().find(|entry| entry.id == *id).cloned(),
+                id: id.clone(),
+                width: *width,
+                height: *height,
+                pixels: pixels.clone(),
+            },
+        }
+    }
 }
 
 /// A library request as captured on the session owner. A request of `None`
@@ -317,6 +368,48 @@ impl PaperLibrary {
         self.pending_texture_imports.clone_from(&previous.pending_texture_imports);
         self.latest_texture_import.clone_from(&previous.latest_texture_import);
     }
+    pub fn merge_entry(&mut self, entry: PaperEntry) {
+        let entries = self.entries.get_or_insert_with(Vec::new);
+        if let Some(existing) = entries.iter_mut().find(|existing| existing.id == entry.id) {
+            *existing = entry;
+        } else {
+            entries.push(entry);
+        }
+    }
+    pub fn merge_entries(&mut self, incoming: Vec<PaperEntry>) {
+        if self.entries.is_none() {
+            self.set_entries(incoming);
+            return;
+        }
+        for entry in incoming {
+            self.merge_entry(entry);
+        }
+    }
+    pub fn remove_entry(&mut self, id: &str) {
+        if let Some(entries) = &mut self.entries {
+            entries.retain(|entry| entry.id != id);
+        }
+        self.images.retain(|(existing, _)| existing != id);
+        self.textures.remove(id);
+        self.sources.retain(|_, source| source.strong_count() != 0);
+    }
+    pub fn merge_tip_entry(&mut self, entry: PaperEntry) {
+        let entries = self.tip_entries.get_or_insert_with(Vec::new);
+        if let Some(existing) = entries.iter_mut().find(|existing| existing.id == entry.id) {
+            *existing = entry;
+        } else {
+            entries.push(entry);
+        }
+    }
+    pub fn merge_tip_entries(&mut self, incoming: Vec<PaperEntry>) {
+        if self.tip_entries.is_none() {
+            self.set_tip_entries(incoming);
+            return;
+        }
+        for entry in incoming {
+            self.merge_tip_entry(entry);
+        }
+    }
     pub fn record_tip_import(&mut self, request: u32, brush: u32) {
         self.pending_tip_imports.insert(request, brush);
         self.latest_tip_import.insert(brush, request);
@@ -368,16 +461,15 @@ impl PaperLibrary {
     pub fn set_tip_entries(&mut self, entries: Vec<PaperEntry>) {
         self.tip_entries = Some(entries);
     }
-    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Vec<u8>) -> Option<TextureMask> {
+    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
         if !valid_paper_id(id) || width == 0 || height == 0
             || pixels.len() != (width as usize).saturating_mul(height as usize)
         {
             return None;
         }
-        let shared: Arc<[u8]> = pixels.into();
-        self.tips.insert(id.to_string(), (width, height, shared.clone()));
+        self.tips.insert(id.to_string(), (width, height, pixels.clone()));
         self.requested_tips.remove(id);
-        Some((width, height, shared))
+        Some((width, height, pixels))
     }
     pub fn keep_texture(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
         if !valid_paper_id(id) || width == 0 || height == 0

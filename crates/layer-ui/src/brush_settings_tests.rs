@@ -873,7 +873,7 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     let custom_id = layer_core::tip_masks::tip_identity(32, 32, &custom_pixels);
     let custom_preview = layer_core::tip_masks::tip_preview_pixels(32, 32, &custom_pixels);
     let entry = PaperEntry { id: custom_id.clone(), name: "Stamp Leaf".into(), bytes: 512, preview: custom_preview.into() };
-    s.tip_imported(Some(tip_req), vec![entry.clone()], &custom_id, 32, 32, custom_pixels.clone()).unwrap();
+    s.tip_imported(Some(tip_req), vec![entry.clone()], &custom_id, 32, 32, custom_pixels.clone().into()).unwrap();
     s.dispatch(UiAction::CompleteRequest { id: tip_req, error: None }).unwrap();
     let custom_asset = layer_core::tip_masks::tip_asset_id(&custom_id);
     let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
@@ -889,7 +889,7 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     restored.restore_editing(saved).unwrap();
     restored.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
     assert!(restored.state.requests.iter().any(|r| matches!(&r.kind, HostRequestKind::Paper { request: PaperRequest::LoadTip { id } } if id == &custom_id)));
-    restored.tip_loaded(&custom_id, 32, 32, custom_pixels).unwrap();
+    restored.tip_loaded(&custom_id, 32, 32, custom_pixels.into()).unwrap();
     assert!(restored.engine.configured_brush().tip.assets().iter().any(|a| a.0.as_ref() == custom_asset));
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "tip".into() } }).unwrap();
@@ -1883,7 +1883,7 @@ fn async_tip_and_texture_imports_apply_to_captured_brush_after_brush_switch() {
     };
     s.adopt_paper(
         &tip_capture,
-        Ok(PaperResult::TipImported(tip_id, 32, 32, pixels, vec![tip_entry])),
+        Ok(PaperResult::TipImported(tip_id, 32, 32, pixels.into(), vec![tip_entry])),
         false,
     )
     .unwrap();
@@ -2007,7 +2007,7 @@ fn tip_import_succeeds_after_brush_type_changes_to_stamp() {
         bytes: 512,
         preview: layer_core::tip_masks::tip_preview_pixels(32, 32, &pixels).into(),
     };
-    s.adopt_paper(&capture, Ok(PaperResult::TipImported(id, 32, 32, pixels, vec![entry])), false).unwrap();
+    s.adopt_paper(&capture, Ok(PaperResult::TipImported(id, 32, 32, pixels.into(), vec![entry])), false).unwrap();
     assert!(s.engine.configured_brush().tip.assets().iter().any(|a| a.0.as_ref() == asset));
 }
 
@@ -2032,7 +2032,7 @@ fn tip_and_texture_load_completion_preserves_active_lasso_gesture() {
         bytes: 512,
         preview: layer_core::tip_masks::tip_preview_pixels(32, 32, &tip_pixels).into(),
     };
-    s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, 32, 32, tip_pixels.clone()).unwrap();
+    s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, 32, 32, tip_pixels.clone().into()).unwrap();
     s.dispatch(UiAction::CompleteRequest { id: tip_req, error: None }).unwrap();
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture }).unwrap();
@@ -2078,7 +2078,7 @@ fn tip_and_texture_load_completion_preserves_active_lasso_gesture() {
     cold.pen(pen(2, PenPhase::Move, 460., 300.));
     cold.pen(pen(3, PenPhase::Move, 460., 460.));
 
-    cold.tip_loaded(&tip_id, 32, 32, tip_pixels).unwrap();
+    cold.tip_loaded(&tip_id, 32, 32, tip_pixels.into()).unwrap();
     cold.paper_loaded(&tex_id, tex_source, tex_mask).unwrap();
     assert_eq!(cold.layer_interaction.tool, LayerCanvasTool::Select);
     assert_eq!(cold.state.layer_tools.tool, LayerCanvasTool::Select);
@@ -2591,4 +2591,83 @@ fn brush_settings_opens_below_the_header_in_small_desktop_and_phone_windows() {
         None => assert!((view.bounds.y - top - 12.).abs() < 0.5 && view.bounds.height >= (layout.status.y - top - 24.).min(crate::BRUSH_SETTINGS_HEIGHT) - 0.5,
             "a 360x640 desktop window gives Brush Settings the height below the header: {:?}", view.bounds),
     }
+}
+
+#[test]
+fn parked_paper_sync_merges_only_completed_entry_respects_eviction_and_does_zero_reuploads() {
+    use crate::paper_library::{PaperEntry, PaperRequest, PaperResult};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    #[derive(Clone, Default)]
+    struct CountingRenderer(Arc<AtomicUsize>);
+    impl CanvasRenderer for CountingRenderer {
+        type Error = std::io::Error;
+        fn wet_status(&mut self) -> layer_render::WetStatus { layer_render::WetStatus::default() }
+        fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
+        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), std::io::Error> { Ok(()) }
+        fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), std::io::Error> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn release_asset(&mut self, _: &layer_core::AssetId) {}
+        fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), std::io::Error> { Ok(()) }
+    }
+
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let mut tab_b = UiSession::blank_localized(CountingRenderer(uploads.clone()), [1400, 900], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+    tab_b.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    tab_b.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+
+    let warm_pixels: Arc<[u8]> = vec![200u8; 256].into();
+    let warm_id = layer_core::tip_masks::tip_identity(16, 16, &warm_pixels);
+    let warm_entry = PaperEntry {
+        id: warm_id.clone(),
+        name: "WarmTip".into(),
+        bytes: 256,
+        preview: vec![128; (layer_core::tip_masks::TIP_PREVIEW_SIZE * layer_core::tip_masks::TIP_PREVIEW_SIZE) as usize].into(),
+    };
+    tab_b.tip_imported(None, vec![warm_entry.clone()], &warm_id, 16, 16, warm_pixels).unwrap();
+    let newer_id = "fedcba9876543210".repeat(4);
+    let newer_entry = PaperEntry { id: newer_id.clone(), name: "NewerActiveTip".into(), ..warm_entry.clone() };
+    tab_b.set_tip_library(vec![warm_entry.clone(), newer_entry]).unwrap();
+
+    let warm_tex = gray_texture_source(90);
+    let warm_tex_id = crate::paper_library::paper_identity(&warm_tex).unwrap();
+    let warm_tex_mask = crate::paper_library::texture_mask(&warm_tex);
+    let warm_tex_entry = PaperEntry {
+        id: warm_tex_id.clone(),
+        name: "WarmTex".into(),
+        bytes: 256,
+        preview: vec![90; layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE].into(),
+    };
+    tab_b.paper_imported(None, None, vec![warm_tex_entry], &warm_tex_id, warm_tex, warm_tex_mask).unwrap();
+
+    uploads.store(0, Ordering::Relaxed);
+    let parked_pixels: Arc<[u8]> = vec![150u8; 256].into();
+    let parked_id = layer_core::tip_masks::tip_identity(16, 16, &parked_pixels);
+    let parked_entry = PaperEntry { id: parked_id.clone(), name: "Sparkle".into(), ..warm_entry.clone() };
+    let result = PaperResult::TipImported(parked_id.clone(), 16, 16, parked_pixels, vec![warm_entry, parked_entry]);
+    let sync = result.sync_payload(Some(&PaperRequest::ImportTip));
+    let _ = tab_b.apply_parked_paper_sync(sync);
+    assert_eq!(uploads.load(Ordering::Relaxed), 0, "parked sync with warm caches must do zero GPU re-uploads");
+    let tiles = &tab_b.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().tiles;
+    assert!(tiles.iter().any(|t| t.label.as_ref() == "Sparkle"));
+    assert!(tiles.iter().any(|t| t.label.as_ref() == "NewerActiveTip"), "parked sync must not clobber newer active entries");
+
+    for shade in [10u8, 20, 30, 40] {
+        let src = gray_texture_source(shade);
+        let pid = crate::paper_library::paper_identity(&src).unwrap();
+        let mask = crate::paper_library::texture_mask(&src);
+        let entry = PaperEntry {
+            id: pid.clone(),
+            name: format!("Paper{shade}"),
+            bytes: 256,
+            preview: vec![shade; layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE].into(),
+        };
+        let sync = PaperResult::Imported(None, pid, src, mask, vec![entry]).sync_payload(Some(&PaperRequest::Import { layer: None }));
+        let _ = tab_b.apply_parked_paper_sync(sync);
+    }
+    assert_eq!(uploads.load(Ordering::Relaxed), 0, "parked paper syncs must do zero GPU re-uploads");
+    assert!(tab_b.papers.image(&warm_tex_id).is_none(), "image cache eviction limit must still apply");
 }

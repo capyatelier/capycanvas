@@ -321,11 +321,11 @@ fn work_native(
             let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
             let source = decode_source(file, name, cancelled, decode, localization)?;
             let (id, width, height, pixels, entries) = import_tip(directory, &source, name, &stopped).map_err(failed)?;
-            PaperResult::TipImported(id, width, height, pixels, entries)
+            PaperResult::TipImported(id, width, height, pixels.into(), entries)
         }
         Some(PaperRequest::LoadTip { id }) => {
             let (width, height, pixels) = load_tip(directory, id)?;
-            PaperResult::TipLoaded(id.clone(), width, height, pixels)
+            PaperResult::TipLoaded(id.clone(), width, height, pixels.into())
         }
     })
 }
@@ -629,13 +629,13 @@ mod browser {
                 let source = decode_source(file, name, cancelled, decode, localization)?;
                 let (width, height, pixels) = layer_ui::paper_library::library_tip(&source, &stopped).map_err(failed)?;
                 let (id, entries) = store_tip(width, height, &pixels, name).await.map_err(failed)?;
-                PaperResult::TipImported(id, width, height, pixels, entries)
+                PaperResult::TipImported(id, width, height, pixels.into(), entries)
             }
             Some(PaperRequest::LoadTip { id }) => {
                 if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
                 let (_, png, _) = read_record(TIPS, id).await?.ok_or("Unknown tip image")?;
                 let (width, height, pixels) = layer_ui::paper_library::stored_tip(id, &png)?;
-                PaperResult::TipLoaded(id.clone(), width, height, pixels)
+                PaperResult::TipLoaded(id.clone(), width, height, pixels.into())
             }
         })
     }
@@ -658,6 +658,7 @@ impl PaperTask {
     pub fn with_store<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, request: Option<u32>, store: PaperStore) -> Result<Self, String> {
         Ok(Self { capture: session.capture_paper(request)?, store, localization: session.localization().clone() })
     }
+    pub fn action(&self) -> Option<&PaperRequest> { self.capture.action.as_ref() }
     pub fn imports(&self) -> bool { matches!(self.capture.action, Some(PaperRequest::Import { .. } | PaperRequest::ImportTip)) }
     pub async fn list_library(&self) -> (Result<PaperResult, String>, Result<PaperResult, String>) {
         self.store.list_both().await

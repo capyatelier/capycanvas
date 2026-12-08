@@ -990,6 +990,30 @@ impl HostRequests {
             result => result,
         };
         let Some(job) = self.retire(&id) else { return Ok(None) };
+        if let ResultKind::Paper(task, result, cancelled) = completion {
+            let selected = id.tab == tabs.selected();
+            let requester_session = if selected {
+                Some(&mut *active)
+            } else {
+                tabs.entries.get_mut(&id.tab).and_then(|entry| entry.parked.as_deref_mut())
+            };
+            let Some(session) = requester_session.filter(|s| {
+                s.engine().document().owner == id.drawing && s.state().requests.iter().any(|req| req.id == id.request)
+            }) else {
+                self.exports.remove(&id);
+                self.forget_color(&id);
+                return Ok(None);
+            };
+            let sync = (!selected && !cancelled)
+                .then(|| result.as_ref().ok().map(|ok| ok.sync_payload(task.action())))
+                .flatten();
+            let change = task.adopt(session, result, cancelled)?;
+            self.exports.remove(&id);
+            if selected {
+                return Ok(change);
+            }
+            return Ok(sync.map(|payload| active.apply_parked_paper_sync(payload)));
+        }
         let Some((session, selected)) = requester(tabs, active, id) else {
             self.exports.remove(&id);
             self.forget_color(&id);
@@ -1164,8 +1188,7 @@ impl HostRequests {
                 None => task.adopt(session, Err(String::new()), true).map(Option::unwrap_or_default),
             },
             ResultKind::PaperPicked(task, Err(error), _) => task.adopt(session, Err(error.into()), false).map(Option::unwrap_or_default),
-            ResultKind::Paper(task, result, cancelled) => task.adopt(session, result, cancelled).map(Option::unwrap_or_default),
-            ResultKind::PaperLibrary(..) => unreachable!(),
+            ResultKind::Paper(..) | ResultKind::PaperLibrary(..) => unreachable!(),
         }?;
         self.exports.remove(&id);
         Ok(selected.then_some(result))
