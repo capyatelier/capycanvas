@@ -51,7 +51,8 @@ impl<A, I: Hash> OverlayPart<A, I> {
     pub fn gesture_offers(&self, source: ctk::PointerSource) -> Option<ctk::GestureOffers> {
         match self {
             Self::Form(FormPart { target: FormTarget::Grip(_), .. }) => Some(ctk::Pickup::Immediate.offers()),
-            Self::Form(FormPart { target: FormTarget::Slider, .. }) => source.is_touch().then_some(ctk::GestureOffers::TAP | ctk::GestureOffers::HORIZONTAL),
+            Self::Form(FormPart { target: FormTarget::Slider, .. }) => ctk::allows_long_press(source).then_some(ctk::GestureOffers::TAP | ctk::GestureOffers::HORIZONTAL),
+            Self::Form(FormPart { target: FormTarget::Readout, .. }) => ctk::allows_long_press(source).then_some(ctk::GestureOffers::TAP | ctk::GestureOffers::VERTICAL),
             Self::Form(FormPart { target, .. }) => (*target != FormTarget::Surface).then_some(ctk::GestureOffers::TAP_YIELDING_DRAGS),
             _ => None,
         }
@@ -407,14 +408,19 @@ pub struct FloatingPanel<'a, I, K> {
     pub modal: bool,
     pub eyebrow: &'a str,
     pub title: &'a str,
+    pub title_tooltip: &'a str,
+    pub title_part: Option<FormPart<I>>,
     pub name: Option<(FormPart<I>, &'a ctk::TextField)>,
+    pub name_error: Option<&'a str>,
     pub rename: Option<FormPart<I>>,
     pub grip: FormPart<I>,
     pub tools: Vec<PageButton<'a, I>>,
     pub kind: Option<FloatingKind<'a, I>>,
     pub side: Option<PanelRail<'a, I>>,
     pub form: Form<'a, I>,
+    pub form_style: FormStyle,
     pub scroll: &'a ScrollView,
+    pub rail_scroll: Option<(&'a ScrollView, K)>,
     pub strip: Option<(&'a ScrollView, K)>,
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
@@ -429,6 +435,7 @@ pub struct FloatingPanel<'a, I, K> {
 pub struct FloatingKind<'a, I> {
     pub label: &'a str,
     pub value: &'a str,
+    pub description: &'a str,
     pub menu: FormPart<I>,
     pub reset: Option<(FormPart<I>, &'a str)>,
 }
@@ -449,15 +456,21 @@ impl<I, K> FloatingPanel<'_, I, K> {
         (m.display.eyebrow.line_height + m.display.brush_name.line_height).max(m.control_height) + m.spacing.sm
     }
 
-    fn frame(theme: &CapyTheme, bounds: Rect) -> DialogFrame {
+    fn brush_header_height(theme: &CapyTheme) -> f32 {
         let m = &theme.metrics;
-        DialogFrame { area: bounds, width: bounds.width, align: DialogAlign::Fill, inset: m.spacing.lg, gap: m.spacing.md }
+        let [top, _, bottom, _] = m.form.panel_header_pad;
+        (top + (m.display.eyebrow.line_height + m.display.brush_name.line_height).max(m.control_height) + bottom).max(55.0)
+    }
+
+    fn frame(theme: &CapyTheme, bounds: Rect, full_bleed: bool) -> DialogFrame {
+        let m = &theme.metrics;
+        let (inset, gap) = if full_bleed { (0.0, 0.0) } else { (m.spacing.lg, m.spacing.md) };
+        DialogFrame { area: bounds, width: bounds.width, align: DialogAlign::Fill, inset, gap }
     }
 
     pub fn pad_rect(theme: &CapyTheme, bounds: Rect) -> Rect {
-        let header = Self::header_height(theme);
-        let layout = Self::frame(theme, bounds).layout([header + theme.metrics.spacing.sm + layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT, bounds.height, 0.0]);
-        Rect::new(layout.header.x, layout.header.max_y() - layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT, layout.header.width, layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT)
+        let top = Self::brush_header_height(theme);
+        Rect::new(bounds.x + 12.0, bounds.y + top, (bounds.width - 24.0).max(0.0), layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT)
     }
 
     pub fn collapsed_extent(theme: &CapyTheme, width: f32) -> [f32; 2] {
@@ -466,16 +479,21 @@ impl<I, K> FloatingPanel<'_, I, K> {
 
     fn slots(&self, theme: &CapyTheme) -> [f32; 2] {
         let m = &theme.metrics;
+        if self.form_style == FormStyle::BrushColumn && self.side.is_some() {
+            let pad = self.pad.as_ref().map_or(0.0, |_| layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT + 10.0);
+            return [Self::brush_header_height(theme) + pad + 1.0, if self.footer.buttons.is_empty() { 0.0 } else { m.control_height }];
+        }
         let pad = self.pad.as_ref().map_or(0.0, |_| m.spacing.sm + layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT);
         [Self::header_height(theme) + pad, if self.footer.buttons.is_empty() { 0.0 } else { m.control_height }]
     }
 
     pub fn natural_height(&self, ctx: &PaintCtx<'_, LocalHit, impl Sized>, theme: &CapyTheme) -> f32 where I: Copy + Eq + Hash {
         let [header, footer] = self.slots(theme);
-        let mut frame = Self::frame(theme, Rect::new(0.0, 0.0, self.bounds.width, f32::MAX));
+        let full_bleed = self.form_style == FormStyle::BrushColumn && self.side.is_some();
+        let mut frame = Self::frame(theme, Rect::new(0.0, 0.0, self.bounds.width, f32::MAX), full_bleed);
         frame.align = DialogAlign::Top;
         let width = frame.layout([header, 0.0, footer]).body.width;
-        frame.layout([header, self.form.height(ctx, theme, width, FormStyle::Panel), footer]).card.height
+        frame.layout([header, self.form.height(ctx, theme, width, self.form_style), footer]).card.height
     }
 }
 
@@ -496,15 +514,17 @@ struct PaneForms<'p, 'a, I, K> {
     parent: NodeId,
     stacked: bool,
     style: FormStyle,
+    form_style: FormStyle,
     page: Option<DialogPage>,
     rows: Option<ctk::ListMotion>,
+    rail_scroll: Option<(&'p ScrollView, &'p K)>,
     strip: Option<(&'p ScrollView, &'p K)>,
 }
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
         Self { side: page.side.as_ref().map(|side| &side.form), rail: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, page: Some(page.page), rows: None, strip: None }
+            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None }
     }
 }
 
@@ -548,7 +568,7 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     let mut controls = ChromeMount::new(owner, mount);
     let mut view = view;
     let bodies: Vec<_> = view.pages.iter_mut().map(|page| if alert_frame(page).is_some() { page.form.lead_note() } else { "" }).collect();
-    for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, theme); }
+    for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, loc, theme); }
     if let Some(search) = view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
     if let Some(progress) = &view.progress { paint_progress(out, &mut controls, progress, &view, theme); }
     if let Some(prompt) = &view.alert { paint_alert(out, &mut controls, prompt, &view, loc, theme); }
@@ -637,16 +657,17 @@ fn alert_spacing(theme: &CapyTheme, viewport: [f32; 2]) -> AlertSpacing {
     theme.metrics.form.alert_spacing[usize::from(layer_ui::alert_dialog_short(viewport[1]))]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'p, I, K>, body: &'p str, dialog: NodeId, view: &DialogView<'_, I, K>, theme: &CapyTheme,
+    page: &PageDialog<'p, I, K>, body: &'p str, dialog: NodeId, view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
 ) {
     let motion = view.motion(dialog, page.presentation);
     let present = if page.intent.role == layer_ui::DialogRole::CanvasPanel { ctk::Presented::BottomSheet } else { motion.present };
     let (viewport, motion) = (view.viewport, DialogMotion { present, ..motion });
     let surface = PageSurface { dialog, viewport, motion };
     if let Some(prefer_wide) = alert_frame(page) {
-        return paint_alert_page(out, controls, page, body, surface, theme, prefer_wide);
+        return paint_alert_page(out, controls, page, body, surface, loc, theme, prefer_wide);
     }
     let frame = page_frame(page.presentation, viewport, page_natural(out, page, theme), 0.0, 0.0);
     let layout = frame.layout([0.0, frame.area.height, 0.0]);
@@ -656,7 +677,7 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
         class: page.class, viewport, layout, role: Role::Dialog, author: "page-dialog", label: page.name, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
-    }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, theme) });
+    }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, loc, theme) });
 }
 
 fn header_button<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
@@ -711,9 +732,10 @@ fn alert_response(class: CapyButton) -> CapyButton {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'p, I, K>, body: &'p str, PageSurface { dialog, viewport, motion }: PageSurface, theme: &CapyTheme, prefer_wide: bool,
+    page: &PageDialog<'p, I, K>, body: &'p str, PageSurface { dialog, viewport, motion }: PageSurface, loc: &Localizer, theme: &CapyTheme, prefer_wide: bool,
 ) {
     let panel = page.intent.role == layer_ui::DialogRole::CanvasPanel;
     let sheet = panel || matches!(page.presentation, DialogPresentation::CanvasPanel(_));
@@ -761,33 +783,50 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
-        DialogSlot::Body => paint_page_body(ctx, controls, &PaneForms::of_page(page, dialog), layout.body, theme, style),
+        DialogSlot::Body => paint_page_body(ctx, controls, &PaneForms::of_page(page, dialog), layout.body, loc, theme, style),
         _ => content.paint(ctx, theme, style, slot, rect),
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PaneForms<'_, '_, I, K>, body: Rect, theme: &CapyTheme, style: &DialogStyle,
+    page: &PaneForms<'_, '_, I, K>, body: Rect, loc: &Localizer, theme: &CapyTheme, style: &DialogStyle,
 ) {
     let owner = controls.owner;
     let gap = theme.metrics.spacing.lg;
+    let form_style = page.form_style;
+    let brush_panel = form_style == FormStyle::BrushColumn;
     let width = page.rail.unwrap_or((body.width * 0.32).clamp(120.0, 220.0)).min(body.width);
     let pane = page.side.filter(|_| !page.stacked).map(|_| Rect::new(body.x, body.y, width, body.height));
     let chip_inset = theme.metrics.form.chip_row_inset;
-    let head = page.side.filter(|_| page.stacked && page.rail.is_some()).map(|side| {
+    let stacked_head = page.side.filter(|_| page.stacked && brush_panel).map(|side| {
         let width = (body.width - 2.0 * chip_inset).max(0.0);
-        (side, Rect::new(body.x + chip_inset, body.y, width, side.height(ctx, theme, width, page.style).min(body.height)))
+        let h = side.height(ctx, theme, width, page.style);
+        (side, width, h)
     });
+    let pinned_head = stacked_head.filter(|(_, _, h)| body.height >= h + 40.0);
+    let head = pinned_head.map(|(side, width, h)| (side, Rect::new(body.x + chip_inset, body.y + 8.0, width, h)));
     let content = match (pane, head) {
+        (Some(pane), _) if brush_panel => Rect::new(pane.max_x(), body.y, (body.width - pane.width).max(0.0), body.height),
         (Some(pane), _) => Rect::new(pane.max_x() + gap, body.y, (body.width - pane.width - gap).max(0.0), body.height),
-        (None, Some((_, head))) => Rect::new(body.x, head.max_y() + gap, body.width, (body.max_y() - head.max_y() - gap).max(0.0)),
+        (None, Some((_, head))) => Rect::new(body.x, head.max_y() + 8.0, body.width, (body.max_y() - head.max_y() - 8.0).max(0.0)),
         (None, None) => body,
     };
-    let leading = page.side.filter(|_| page.stacked && page.rail.is_none()).map(|side| (side, side.height(ctx, theme, content.width, page.style)));
-    let lead = leading.map_or(0.0, |(_, height)| height + gap);
-    let height = lead + page.form.height(ctx, theme, content.width, page.style);
+    let [col_pad_x, col_pad_top, col_pad_bottom] = if brush_panel { [12.0, 8.0, 16.0] } else { [0.0; 3] };
+    let form_width = (content.width - 2.0 * col_pad_x).max(0.0);
+    let leading = if pinned_head.is_none() {
+        page.side.filter(|_| page.stacked).map(|side| {
+            let w = if brush_panel { (content.width - 2.0 * chip_inset).max(0.0) } else { form_width };
+            (side, side.height(ctx, theme, w, page.style))
+        })
+    } else {
+        None
+    };
+    let lead = leading.map_or(0.0, |(_, height)| height + if brush_panel { 16.0 } else { gap });
+    let height = lead + col_pad_top + page.form.height(ctx, theme, form_width, form_style) + col_pad_bottom;
     let target = controls.hit(OverlayPart::DialogBody(page.scroll.key()));
+    let rail_target = page.rail_scroll.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
     let strip = page.strip.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
     let mut bind = |part: FormPart<I>, tip: &str| {
         let part = OverlayPart::Form(part);
@@ -799,14 +838,24 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         ctx.slider_thumb(pool, slider_key(hash_key(part)), track, false, fill);
     let rows = |form: &str| page.rows.map(|motion| (hash_key((page.parent, form, page.page.map(|page| page.key))), motion));
     if let (Some(side), Some(pane)) = (page.side, pane) {
-        if page.rail.is_some() {
+        if brush_panel {
             let sidebar = theme.backdrop_sidebar(ctx, "rail");
-            ctx.declare(pane).fill(sidebar).finish();
+            ctx.declare(pane).shape(style.shape).radii(Radii::new(0.0, 0.0, 0.0, style.radius)).fill(sidebar).finish();
             ctx.declare(Rect::new(pane.max_x() - 1.0, pane.y, 1.0, pane.height)).fill(theme.palette.sidebar_border).finish();
         }
-        let [pad_x, pad_y] = if page.rail.is_some() { theme.metrics.form.panel_rail_pad } else { [0.0; 2] };
-        let side_area = Rect::new(pane.x + pad_x, pane.y + pad_y, (pane.width - 2.0 * pad_x).max(0.0), (pane.height - 2.0 * pad_y).max(0.0));
-        side.paint(ctx, theme, side_area, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None });
+        let [pad_x, pad_y] = if brush_panel { theme.metrics.form.panel_rail_pad } else { [0.0; 2] };
+        let side_w = (pane.width - 2.0 * pad_x).max(0.0);
+        let side_h = side.height(ctx, theme, side_w, page.style) + 2.0 * pad_y;
+        if let Some((rail_view, rail_key, rail_hit)) = rail_target {
+            let rail_area = DialogScrollArea { pool: page.pool, key: rail_key.clone(), class: CapyClass, viewport: pane, content_height: side_h, scrollbars: page.scrollbars };
+            rail_view.paint(ctx, theme, rail_area, rail_hit, |ctx, rect| {
+                let inner = Rect::new(rect.x + pad_x, rect.y + pad_y, side_w, (rect.height - 2.0 * pad_y).max(0.0));
+                side.paint(ctx, theme, inner, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc });
+            });
+        } else {
+            let side_area = Rect::new(pane.x + pad_x, pane.y + pad_y, side_w, (pane.height - 2.0 * pad_y).max(0.0));
+            side.paint(ctx, theme, side_area, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc });
+        }
     }
     if let Some((side, head)) = head {
         let mut begin_strip = |ctx: &mut PaintCtx<'_, LocalHit, O>, viewport: Rect, content: f32| {
@@ -814,17 +863,27 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
             ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content, offset_y: view.offset_y(), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
         };
         let strip_scroll: Option<&mut StripScroll<'_, O>> = strip.map(|_| &mut begin_strip as &mut StripScroll<'_, O>);
-        side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll });
+        side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc });
     }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
         scrollbars: page.scrollbars };
     let scrolled = |ctx: &mut PaintCtx<'_, LocalHit, O>| page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
         if let Some((side, height)) = leading {
-            let top = Rect::new(rect.x, rect.y, rect.width, height);
-            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None });
+            let (lx, ly, lw) = if brush_panel {
+                (rect.x + chip_inset, rect.y + 8.0, (rect.width - 2.0 * chip_inset).max(0.0))
+            } else {
+                (rect.x, rect.y, rect.width)
+            };
+            let top = Rect::new(lx, ly, lw, height);
+            let mut begin_strip = |ctx: &mut PaintCtx<'_, LocalHit, O>, viewport: Rect, content_w: f32| {
+                let (view, key, target) = strip.expect("strip binding comes with its scroll");
+                ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content_w, offset_y: view.offset_y(), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
+            };
+            let strip_scroll: Option<&mut StripScroll<'_, O>> = (brush_panel && strip.is_some()).then_some(&mut begin_strip as &mut StripScroll<'_, O>);
+            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc });
         }
-        let rest = Rect::new(rect.x, rect.y + lead, rect.width, (rect.height - lead).max(0.0));
-        page.form.paint(ctx, theme, rest, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form"), strip: None });
+        let rest = Rect::new(rect.x + col_pad_x, rect.y + lead + col_pad_top, (rect.width - 2.0 * col_pad_x).max(0.0), (rect.height - lead - col_pad_top - col_pad_bottom).max(0.0));
+        page.form.paint(ctx, theme, rest, form_style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form"), strip: None, loc });
     });
     match page.page {
         Some(motion) => motion.paint(ctx, style, content, scrolled),
@@ -832,9 +891,10 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'_, I, K>, dialog: NodeId, card: Rect, style: &ctk::DialogStyle, theme: &CapyTheme,
+    page: &PageDialog<'_, I, K>, dialog: NodeId, card: Rect, style: &ctk::DialogStyle, loc: &Localizer, theme: &CapyTheme,
 ) {
     let owner = controls.owner;
     let (f, c) = (&theme.metrics.form, &theme.palette);
@@ -860,7 +920,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         paint_page_header(ctx, controls, bar, PageHeader { title: side.title, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);
         let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, r.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
-            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None });
+            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc });
     }
     let mut paint_pane = |ctx: &mut PaintCtx<'_, LocalHit, O>, still: bool| {
         let chrome = PageChrome::of(page, theme);
@@ -875,7 +935,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             let width = (pane.width - pad_x * 2.0).min(f.top_bar_width).max(0.0);
             let rect = Rect::new(pane.x + ((pane.width - width) * 0.5).floor(), pane.y + header + pad_y, width, side.form.height(ctx, theme, width, page.style));
             side.form.paint(ctx, theme, rect, page.style,
-                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None });
+                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc });
             rect.height + pad_y * 2.0
         }).unwrap_or(0.0);
         let header = header + top_bar;
@@ -894,14 +954,14 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             let lead = Rect::new(row.x, row.y, (row.width - buttons.width(ctx, theme) - f.footer_gap).max(0.0), row.height);
             let lead_height = page.footer.lead.height(ctx, theme, lead.width, page.style);
             page.footer.lead.paint(ctx, theme, Rect::new(lead.x, lead.y + ((lead.height - lead_height) * 0.5).round(), lead.width, lead_height), page.style,
-                &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None });
+                &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc });
             buttons.paint(ctx, theme, style, Rect::new(row.x, row.y + ((row.height - f.field_height) * 0.5).round(), row.width, f.field_height));
         }
         let body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
         let [top, side, bottom] = chrome.pad;
         let width = match page.style {
             FormStyle::Preferences => layer_ui::preferences_content_width(body.width, 0.0),
-            FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker | FormStyle::Panel => (body.width - side * 2.0).max(0.0),
+            FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker | FormStyle::Panel | FormStyle::BrushColumn => (body.width - side * 2.0).max(0.0),
         };
         let heading = Rect::new(body.x + ((body.width - width) * 0.5).floor(), body.y + top, width, chrome.title);
         let column = Rect::new(heading.x, heading.max_y(), width, body.height);
@@ -914,7 +974,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
                 ctx.declare(Rect::new(heading.x, heading.y, heading.width, title.line_height)).text(page.title, title, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
             }
             page.form.paint(ctx, theme, column, page.style,
-                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None });
+                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc });
         }));
         if !chrome.plain && page.scroll.offset_y() > 0.0 {
             let bar = Rect::new(pane.x, pane.y, pane.width, header);
@@ -933,15 +993,17 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, viewport: [f32; 2], panel: &FloatingPanel<'_, I, K>,
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, viewport: [f32; 2], panel: &FloatingPanel<'_, I, K>,
 ) -> ctk::PartTable<OverlayPart<A, I>> {
     let mut controls = ChromeMount::new(owner, mount);
     let m = &theme.metrics;
     let (caption, heading) = (m.display.eyebrow, m.display.brush_name);
-    let header_height = FloatingPanel::<I, K>::header_height(theme);
+    let full_bleed = panel.form_style == FormStyle::BrushColumn && panel.side.is_some();
+    let header_height = if full_bleed { FloatingPanel::<I, K>::brush_header_height(theme) } else { FloatingPanel::<I, K>::header_height(theme) };
     let [header_slot, footer_height] = panel.slots(theme);
-    let layout = FloatingPanel::<I, K>::frame(theme, panel.bounds).layout([header_slot, panel.bounds.height, footer_height]);
+    let layout = FloatingPanel::<I, K>::frame(theme, panel.bounds, full_bleed).layout([header_slot, panel.bounds.height, footer_height]);
     let footer: Vec<_> = panel.footer.buttons.iter().map(|button| {
         let part = OverlayPart::Form(button.item);
         DialogResponse { label: button.label, class: button.class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
@@ -954,19 +1016,26 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let grip = controls.hit(OverlayPart::Form(panel.grip));
     let rename = panel.rename.map(|part| {
         let part = OverlayPart::<A, I>::Form(part);
-        (part.node().expect("form parts have nodes"), controls.hit(part))
+        (part.node().expect("form parts have nodes"), controls.tipped_hit(part, panel.title_tooltip))
     });
+    let title_hover = panel.rename.is_none().then_some(panel.title_part).flatten().filter(|_| !panel.title_tooltip.is_empty())
+        .map(|part| controls.tipped_hit(OverlayPart::Form(part), panel.title_tooltip));
     let name = panel.name.map(|(part, field)| (field, OverlayPart::<A, I>::Form(part).node().expect("form parts have nodes"), controls.hit(OverlayPart::Form(part))));
     let mounted = |controls: &mut ChromeMount<O, OverlayPart<A, I>>, part: FormPart<I>| {
         let part = OverlayPart::<A, I>::Form(part);
         (part.node().expect("form parts have nodes"), controls.hit(part))
     };
     let kind = panel.kind.as_ref().filter(|_| !panel.narrow)
-        .map(|kind| (kind, mounted(&mut controls, kind.menu), kind.reset.map(|(part, tip)| (mounted(&mut controls, part), tip))));
+        .map(|kind| {
+            let label_hit = controls.tipped_hit(OverlayPart::Form(FormPart { item: kind.menu.item, target: FormTarget::Row }), kind.description);
+            (kind, label_hit, mounted(&mut controls, kind.menu), kind.reset.map(|(part, tip)| (mounted(&mut controls, part), tip)))
+        });
     let dialog = panel.id.node();
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
-        slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()), strip: panel.strip.as_ref().map(|(view, key)| (*view, key)) };
+        slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, form_style: panel.form_style, page: Some(panel.page), rows: Some(m.motion.list()),
+        rail_scroll: panel.rail_scroll.as_ref().map(|(view, key)| (*view, key)),
+        strip: panel.strip.as_ref().map(|(view, key)| (*view, key)) };
     DialogSurface {
         class: if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating }, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,
@@ -981,33 +1050,53 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
                     ctx.declare(area).image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::rgba(r, g, b, a)).finish();
                 }
             }
+            if full_bleed {
+                ctx.declare(Rect::new(rect.x, rect.max_y() - 1.0, rect.width, 1.0)).fill(theme.palette.sidebar_border).finish();
+            }
             let full = Rect::new(rect.x, rect.y, rect.width, header_height);
             ctx.hit_unconditional(full, grip);
-            let [inset_left, inset_right] = [m.form.panel_header_pad[3], m.form.panel_header_pad[1]].map(|pad| pad - m.spacing.lg);
-            let rect = Rect::new(full.x + inset_left, full.y, (full.width - inset_left - inset_right).max(0.0), full.height);
+            let [pad_top, pad_right, pad_bottom, pad_left] = m.form.panel_header_pad;
+            let rect = if full_bleed {
+                Rect::new(full.x + pad_left, full.y + pad_top, (full.width - pad_left - pad_right).max(0.0), (full.height - pad_top - pad_bottom).max(0.0))
+            } else {
+                let [inset_left, inset_right] = [m.form.panel_header_pad[3], m.form.panel_header_pad[1]].map(|pad| pad - m.spacing.lg);
+                Rect::new(full.x + inset_left, full.y, (full.width - inset_left - inset_right).max(0.0), full.height)
+            };
             let [side, button_radius] = match panel.id {
                 a11y::FloatingPanelId::Calibration => m.form.utility_button,
                 a11y::FloatingPanelId::BrushSettings => m.form.panel_header_button,
             };
             let side = side.min(rect.height);
             let mut right = rect.max_x();
-            for (tool, node, hit) in tools.iter().rev() {
+            let has_rule = panel.id == a11y::FloatingPanelId::BrushSettings && tools.len() == 4;
+            for (index, (tool, node, hit)) in tools.iter().enumerate().rev() {
                 right -= side;
                 let r = Rect::new(right, rect.y + (rect.height - side) * 0.5, side, side);
-                right -= m.spacing.xs;
                 let state = ctk::paint::MountedButton { hit: *hit, node: *node, enabled: tool.enabled }
                     .bind(ctx, owner, r, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tool.label, r));
                 let button = ctk::Button::new(tool.class, r).radius(button_radius).state(state.with(Interaction::DISABLED, !tool.enabled));
                 match tool.icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(tool.label).paint(ctx, theme) };
+                if has_rule && index == 2 {
+                    right -= bsh::RULE_MARGIN;
+                    let rule_h = bsh::RULE_HEIGHT.min(rect.height);
+                    let rule_x = right - 1.0;
+                    ctx.declare(Rect::new(rule_x, rect.y + ((rect.height - rule_h) * 0.5).round(), 1.0, rule_h))
+                        .fill(theme.palette.border).finish();
+                    right = rule_x - bsh::RULE_MARGIN;
+                } else {
+                    right -= m.spacing.xs;
+                }
             }
             let free = (right - rect.x - m.spacing.md).max(0.0);
+            let fixed_title = panel.id == a11y::FloatingPanelId::BrushSettings && !panel.narrow;
             let titles = Rect::new(rect.x, rect.y + (rect.height - caption.line_height - heading.line_height) * 0.5,
-                if kind.is_some() { free.min(bsh::TITLES_WIDTH) } else { free }, caption.line_height);
-            if let Some((kind, (node, hit), reset)) = kind {
+                if fixed_title || kind.is_some() { free.min(bsh::TITLES_WIDTH) } else { free }, caption.line_height);
+            if let Some((kind, label_hit, (node, hit), reset)) = kind {
                 let slot = Rect::new(rect.x + bsh::TITLES_WIDTH + bsh::GAP, rect.y, bsh::TYPE_SLOT_WIDTH.min((right - rect.x - bsh::TITLES_WIDTH - bsh::GAP).max(0.0)), rect.height);
                 let label_style = TypeStyle { size: m.form.quiet_label_size, ..m.typography.caption };
                 let label_width = ctx.measure_text(kind.label, label_style, None).width.ceil().min(slot.width);
                 let label = Rect::new(slot.x, slot.y + (slot.height - label_style.line_height) * 0.5, label_width, label_style.line_height);
+                ctx.hit(label, label_hit);
                 ctx.declare(label).text(kind.label, label_style, theme.palette.secondary_text, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
                 let menu_x = label.max_x() + bsh::TYPE_GAP;
                 let menu = Rect::new(menu_x, slot.y + (slot.height - m.control_height) * 0.5, bsh::TYPE_MENU_WIDTH.min((slot.max_x() - menu_x).max(0.0)), m.control_height);
@@ -1031,15 +1120,30 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
             let title = Rect::new(titles.x, titles.max_y(), titles.width, heading.line_height);
             match name {
                 Some((field, node, hit)) => {
+                    let invalid = panel.name_error.is_some();
                     let field_rect = Rect::new(title.x, title.y - m.spacing.xs, title.width.min(280.0), heading.line_height + m.spacing.xs * 2.0);
                     let world = ctk::paint::MountedControl { hit, spec: ctk::paint::MountedFocus::Text.control(node, ctk_scene::CursorIcon::Text),
                         shape: ctk::paint::MountedHitShape::Rect }.bind(ctx, owner, field_rect, rect);
                     let state = ctx.interaction_for_owned(&owner, &hit, Some(node));
                     field.set_node(node);
                     field.place(world);
-                    ctk::TextFieldView { class: CapyTextInput::Field, field, rect: field_rect, state, placeholder: None, invalid: false }.paint(ctx, theme);
+                    ctk::TextFieldView { class: CapyTextInput::Field, field, rect: field_rect, state, placeholder: None, invalid }.paint(ctx, theme);
+                    if let Some(error) = panel.name_error {
+                        let err_style = m.typography.caption;
+                        let max_w = (rect.width - (field_rect.x - rect.x)).clamp(160.0, 300.0);
+                        let measured = ctx.measure_text(error, err_style, Some((max_w - 16.0).max(40.0)));
+                        let pill = Rect::new(field_rect.x, field_rect.max_y() + 4.0, (measured.width.ceil() + 16.0).min(max_w), measured.height.ceil() + 8.0);
+                        let radius = m.form.name_error_radius;
+                        ctx.box_shadows(pill, Radii::uniform(radius), ctk_scene::ShapeKind::Circle, &[
+                            BoxShadow { color: theme.palette.shadow.with_alpha(0.18), offset: [0.0, 1.0], blur: 5.0, spread: 0.0 },
+                        ]);
+                        ctx.declare(pill).radii(Radii::uniform(radius)).fill(theme.palette.card)
+                            .border(ctk::Border::new(theme.palette.destructive, 1.0)).finish();
+                        ctx.declare(Rect::new(pill.x + 8.0, pill.y + 4.0, (pill.width - 16.0).max(0.0), measured.height.ceil()))
+                            .text(error, err_style, theme.palette.destructive, ctk_scene::TextAlign::Start).max_lines(None).finish();
+                    }
                     if ctx.declares_a11y() {
-                        ctx.a11y_owned(Some(dialog), node, owner, || field.accessibility("", panel.title, field_rect, false));
+                        ctx.a11y_owned(Some(dialog), node, owner, || field.accessibility("", panel.title, field_rect, invalid));
                         ctx.a11y_owned(Some(node), ctk::a11y::text_run_id(node), owner, || field.text_run(field_rect));
                     }
                 }
@@ -1052,13 +1156,16 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
                         if ctx.declares_a11y() {
                             ctx.a11y_owned(Some(dialog), node, owner, || ctk::a11y::action_button(panel.title, target));
                         }
+                    } else if let Some(hit) = title_hover {
+                        let width = ctx.measure_text(panel.title, heading, None).width.ceil().min(title.width);
+                        ctx.hit(Rect::new(title.x, title.y, width, title.height), hit);
                     }
                     ctx.declare(title).text(panel.title, heading, style.heading_color, ctk_scene::TextAlign::Start)
                         .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
                 }
             }
         }
-        DialogSlot::Body => paint_page_body(ctx, &mut controls, &pane, layout.body, theme, style),
+        DialogSlot::Body => paint_page_body(ctx, &mut controls, &pane, layout.body, loc, theme, style),
         DialogSlot::Footer => DialogFooter { responses: &footer, lead: panel.footer.lead, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
     });
     out.set_base_rect(panel.bounds, false);

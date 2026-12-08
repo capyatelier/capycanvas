@@ -263,6 +263,7 @@ impl HostState {
     }
     fn form_field(&self, node: NodeId) -> Option<(ComponentKey, &TextField)> {
         self.form_hosts().into_iter().find_map(|(owner, form)| form.focused(Some(node)).map(|field| (owner, field)))
+            .or_else(|| self.brush_settings.numeric_editor(node).map(|field| (ComponentKey::BrushSettings, field)))
     }
     fn form_field_mut(&mut self, node: NodeId) -> Option<&mut TextField> {
         [&mut self.dialogs, &mut self.brush_settings.form, &mut self.calibration.form]
@@ -641,6 +642,7 @@ impl WorkspaceHost {
     pub fn ime_state(&mut self) -> ImeCursorState {
         self.sync_ime_composing();
         if let Some(state) = self.dialog_field_mut().and_then(TextField::ime_state) { return state; }
+        if let Some(state) = self.state.brush_settings.numeric.ime_state() { return state; }
         self.focused_mount_node().map_or_else(ImeCursorState::default, |(mount, node)| self.state.panels.ime_state(mount, node))
     }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> {
@@ -1087,8 +1089,13 @@ impl WorkspaceHost {
         if traversal.is_none() && !search { return UiEventOutcome::default(); }
         let mut ctx = CapyEventCtx::new(&mut self.state, &[], self.components.focused_node(), now_ns);
         let update = if let Some(backwards) = traversal {
-            let (node, lost) = self.components.traverse_focus(&mut ctx, backwards);
+            let (node, mut lost) = self.components.traverse_focus(&mut ctx, backwards);
             if node.is_none() { return UiEventOutcome::default(); }
+            if self.components.focused_owner() == Some(ComponentKey::BrushSettings) {
+                lost.push_intent(AppIntent::from(UiAction::BrushSettings {
+                    action: layer_ui::BrushSettingsAction::Focus { focused: true },
+                }));
+            }
             lost
         } else {
             ctk::Update::intent(AppIntent::from(UiAction::Invoke { command: CommandId::SearchCommands }))
@@ -1215,8 +1222,11 @@ impl WorkspaceHost {
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
         let captured = self.components.captured_owner();
         let cancel_workspace = workspace_changed && (self.components.has_mounted_contact() || matches!(captured, Some(ComponentKey::Workspace)));
-        let cancel_toolbar = toolbar_context_changed && captured.and_then(|key| self.components.mount_id(&key))
-            .is_some_and(|mount| self.state.panels.has_toolbar_brush_contact(mount));
+        let cancel_toolbar = toolbar_context_changed && (
+            captured.and_then(|key| self.components.mount_id(&key))
+                .is_some_and(|mount| self.state.panels.has_toolbar_brush_contact(mount))
+            || (matches!(captured, Some(ComponentKey::BrushSettings)) && self.state.brush_settings.has_brush_contact())
+        );
         let mut toolbar_changed = false;
         if cancel_workspace || cancel_toolbar {
             let mut canceled = WindowOutcome::default();
@@ -1381,6 +1391,14 @@ impl WorkspaceHost {
                         let edited = self.run_text_edit(action, now_ns);
                         out.merge_changes(&edited);
                         out.ops.extend(edited.ops);
+                    }
+                    AppIntent::Session(SessionCommand::Ui(UiAction::BrushSettings {
+                        action: layer_ui::BrushSettingsAction::OpenPenDynamics { setting },
+                    })) => {
+                        if crate::brush_settings::open_pen_dynamics(&mut self.state, &setting) {
+                            out.needs_rebuild = true;
+                            out.a11y_changed = true;
+                        }
                     }
                     AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
                     AppIntent::Copy { text, target } => {

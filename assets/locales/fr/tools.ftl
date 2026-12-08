@@ -194,7 +194,7 @@ tool-setting-smoothing = Lissage
 tool-setting-group-blender = Mélangeur
 brush-settings-title = Réglages du pinceau
 brush-settings-section-stroke = Trait
-brush-settings-section-smoothing = Lissage et effilement
+brush-settings-section-smoothing = Lissage
 brush-settings-search = Rechercher un réglage
 brush-settings-changes = { $count ->
     [one] { $count } modification

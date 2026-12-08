@@ -109,7 +109,7 @@ pub use brush_previews::bundled_brush_preview;
 pub use brush_settings::{
     tool_action_label, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
-    BrushSettingsAction, BrushSettingsChoice, BrushSettingsColor, BrushSettingsGroup, BrushSettingsMore,
+    BrushNameCheck, BrushSettingsAction, BrushSettingsChoice, BrushSettingsColor, BrushSettingsGroup, BrushSettingsMore,
     BrushSettingsSection, BrushSettingsView, BrushTextureImportAction, BrushTextureTileView,
     BrushTextureWellView, BrushTipImportAction, BrushTipShape,
     BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption,

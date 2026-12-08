@@ -125,7 +125,7 @@ impl PanelModule for ToolSettingsPanel {
                     let amount = &dynamic.setting;
                     let rect = popup.row(i);
                     if rect.is_empty() { continue; }
-                    self.controls.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label, tooltip: &amount.label,
+                    self.controls.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label, tooltip: &amount.details.description,
                         numeric: &amount.numeric, value: amount.value, style: ToolNumberStyle::Inline, dynamics: None, enabled: true });
                 }
             });
@@ -287,7 +287,8 @@ impl NumericPanelControls {
             field_state = Interaction::NONE;
             ctx.paint.alloc_transform(ctx.allocator, crate::property_nodes::PropertyTarget::SliderMirror(ctx.panel_mount, id.clone()), offset, [1., 1.])
         };
-        let row = NumberRow { layout, label, readout: &text, slider: layer_ui_kit::CapySlider::Labeled, mode: NumberRowMode::for_control(style, numeric, fill, value, thumb),
+        let band = layer_ui_kit::components::number_row::band_fills(numeric, dynamics.and_then(|d| d.pen_range));
+        let row = NumberRow { layout, label, readout: &text, slider: layer_ui_kit::CapySlider::Labeled, mode: NumberRowMode::for_control(style, numeric, fill, value, thumb), band,
             row_state: state.with(Interaction::DISABLED, !enabled), readout_state: field_state.with(Interaction::DISABLED, !enabled), editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad) };
         row.paint(&mut ctx.paint, ctx.theme);
         row.inventory(rect, |kind, bounds, text| ctx.record(kind, bounds, text));
@@ -305,16 +306,20 @@ impl NumericPanelControls {
         }
         if !enabled || !bind { return None; }
         let accessible = if matches!(style, ToolNumberStyle::Inline | ToolNumberStyle::Toolbar { .. }) { layout.hit_rect } else { track };
-        if layout.track_rect.is_some() {
+        let slider_part = layout.track_rect.map(|_| {
             let surface = if matches!(row.mode, NumberRowMode::Slider { .. }) { super::SliderSurface::Track } else { super::SliderSurface::Scrub };
-            ctx.bind_slider(id.clone(), thumb, track, vertical, surface, Some(layout.hit_rect), accessible, numeric, value);
+            (PanelPart::Slider {
+                id: id.clone(), tx: thumb, track_offset: track.translate(-layout.hit_rect.x, -layout.hit_rect.y), vertical, surface, numeric: numeric.clone(), value,
+            }, accessible)
+        });
+        ctx.mount_numeric_row(id.clone(), slider_part, numeric, value, layout, editor);
+        if layout.track_rect.is_some() {
             ctx.parts.declare_tip(&PanelPartKey::Slider(id.clone()), tooltip);
         }
         if !layout.label_rect.is_empty() {
             ctx.push_part_cursor(layout.label_rect, CursorIcon::Default, PanelPart::NumericLabel { id: id.clone(), numeric: numeric.clone() });
             ctx.parts.declare_tip(&PanelPartKey::NumericLabel(id.clone()), tooltip);
         }
-        ctx.bind_number_input(&id, numeric, value, layout.readout_rect, editor.is_some());
         if let Some(dial) = layout.dial_rect {
             ctx.push_part_cursor(dial, CursorIcon::Default, PanelPart::NumericDial { id, numeric: numeric.clone(), value });
         }

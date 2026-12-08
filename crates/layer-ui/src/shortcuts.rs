@@ -1054,7 +1054,7 @@ impl Settings {
         });
         DEFAULTS.get(id).cloned().unwrap_or_default()
     }
-    pub(crate) fn command_keys(&self, command: CommandId) -> Vec<KeyChord> {
+    pub fn command_keys(&self, command: CommandId) -> Vec<KeyChord> {
         let mut keys = self.keys(&command.shortcut_id());
         if let Some(family) = ToolFamily::for_command(command) {
             for key in self.keys(family.shortcut_id()) {

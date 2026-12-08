@@ -194,7 +194,7 @@ tool-setting-smoothing = Levigatura
 tool-setting-group-blender = Sfumino
 brush-settings-title = Impostazioni pennello
 brush-settings-section-stroke = Tratto
-brush-settings-section-smoothing = Levigatura e assottigliamento
+brush-settings-section-smoothing = Levigatura
 brush-settings-search = Cerca impostazioni
 brush-settings-changes = { $count ->
     [one] 1 modifica

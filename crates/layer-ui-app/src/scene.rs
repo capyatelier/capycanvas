@@ -102,6 +102,10 @@ impl Component for CapyComponent {
         let parts = &ctx.layout().parts;
         workspace::takes_wheel(parts.workspace(*hit))
             || parts.with_panel(*hit, |_, part| matches!(part, P::NumericReadout { .. } | P::NumericDial { .. } | P::Slider { .. })) == Some(true)
+            || parts.form_part(*hit).is_some_and(|part| {
+                matches!(part.item, crate::dialogs::DialogItem::Brush(_))
+                    && part.target == layer_ui_kit::components::form::FormTarget::Readout
+            })
     }
     fn scroll_view<'a, 'b>(&'a mut self, ctx: &'a mut CapyEventCtx<'b>, hit: &LocalHit) -> Option<&'a mut ctk::ScrollView> {
         let key = ctx.layout().parts.scroll_key(*hit)?;
@@ -319,9 +323,11 @@ impl CapyComponent {
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
             (Self::Popups, I::FocusLost(node)) => crate::overlays::handle_popups_focus_lost(ctx, node),
             (Self::BrushSettings, I::Pointer(ev, _)) => crate::brush_settings::pointer(ctx, down_hit, ev),
-            (Self::BrushSettings, I::SecondaryClick(_) | I::LongPress(_)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect),
+            (Self::BrushSettings, I::SecondaryClick(ev)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect, Some(ev.pos)),
+            (Self::BrushSettings, I::LongPress(_)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect, None),
             (Self::BrushSettings, I::Key(key, _)) => crate::brush_settings::key(ctx, key),
             (Self::BrushSettings, I::Ime(ime)) => crate::brush_settings::ime(ctx, ime),
+            (Self::BrushSettings, I::Scroll(scroll)) => crate::brush_settings::scroll(ctx, hit_target, scroll),
             (Self::BrushSettings, I::FocusLost(node)) => crate::brush_settings::focus_lost(ctx, node),
             (Self::Calibration, I::Pointer(ev, _)) => crate::calibration::pointer(ctx, down_hit, ev),
             (Self::Calibration, I::Key(key, _)) => crate::calibration::key(ctx, key),
@@ -480,9 +486,18 @@ pub(crate) fn update_snapshot(
         components.focus_when_mounted(node);
     }
     state.dialogs.acknowledge(next.acked_action_seq);
+    let was_brush_open = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref()).is_some_and(|v| v.available);
+    let now_brush_open = next.brush_settings.as_ref().is_some_and(|v| v.available);
     crate::brush_settings::sync(state, Some(&next), components.focused_node(), CAPY_METRICS.typography.body.size);
     crate::calibration::sync(state, Some(&next), components.focused_node(), CAPY_METRICS.typography.body.size);
-    reconcile_rename_focus(components, crate::brush_settings::naming_node(state.snapshot.as_deref()), crate::brush_settings::naming_node(Some(&next)));
+    let prev_naming = crate::brush_settings::naming_node(state.snapshot.as_deref());
+    let next_naming = crate::brush_settings::naming_node(Some(&next));
+    reconcile_rename_focus(components, prev_naming, next_naming);
+    if !was_brush_open && now_brush_open && next_naming.is_none()
+        && let Some(node) = crate::brush_settings::initial_focus_node(Some(&next))
+    {
+        components.focus_when_mounted(node);
+    }
 
     let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
     if stale {

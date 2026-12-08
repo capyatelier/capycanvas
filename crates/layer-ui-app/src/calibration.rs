@@ -109,10 +109,10 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::Calibration.node())), present: ctk::Presented::Panel, pull: None },
         page: state.calibration.form.page(state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::Calibration.node()))),
         bounds: layer_ui_kit::bounds_to_rect(panel.bounds), narrow: false, modal: panel.dialog.modal,
-        eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, name: None, rename: None,
+        eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, title_tooltip: "", title_part: None, name: None, name_error: None, rename: None,
         grip: part(CalibrationItem::Grip, FormTarget::Activate),
         tools: vec![PageButton { icon: Some("layer-window-close-symbolic"), ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true) }],
-        kind: None, side: None, form: form(calibration), scroll: state.calibration.form.scroll(), strip: None, pool: &state.allocator,
+        kind: None, side: None, form: form(calibration), form_style: layer_ui_kit::components::form::FormStyle::Panel, scroll: state.calibration.form.scroll(), rail_scroll: None, strip: None, pool: &state.allocator,
         scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None,
         scrollbars: frame.scrollbars,
         footer: PanelFooter { lead: 1, buttons: vec![button(CalibrationItem::Reset, &panel.reset, CapyButton::Standard, true),
@@ -125,7 +125,8 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         return;
     }
     out.pen_surface(floating.bounds);
-    let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, &frame.theme, frame.viewport, &floating);
+    let loc = &frame.snapshot.expect("calibration requires snapshot").settings.localization;
+    let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &frame.theme, frame.viewport, &floating);
     inputs.publish((mount, parts, natural), |ctx, (mount, parts, natural)| {
         ctx.state().reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), natural);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));

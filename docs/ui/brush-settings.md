@@ -26,8 +26,10 @@ Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
   right-side groups stay pinned regardless of brush name, Type or change count.
   A 64 px preview strip spans the panel under the header; the section list with
   search sits below it on the left and the page on the right.
-- **Placement and painting.** The panel opens beside the Tool panel, below the
-  header bar, drags by its title bar inside the window, and remembers its
+- **Placement and painting.** The first time it opens in a workspace, with no
+  remembered position, the panel centres on the visible canvas area and clamps
+  inside the window's work area (falling back to below the header in small
+  windows). It drags by its title bar inside the window and remembers its
   position per workspace (`DockLayout::brush_settings_position`). Painting on the
   canvas works while it is open, while strokes starting on the panel never paint
   the canvas. It follows the selected brush; when a non-brush tool is active it
@@ -37,11 +39,13 @@ Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
   away saves, and the name rules (`UiSession::check_brush_name`) show under the
   field. Built-in names stay fixed; their tooltip says to duplicate the brush.
 - **Sections.** Tip, Stroke, Texture, Material, Bristles, Watercolor, Liquify,
-  Blending, Blender, Mixing, and Smoothing and taper, in that order. Only
-  sections the brush uses appear. Size and Strength are the first rows of the
-  Tip page and do not count as brush changes. Choosing a section shows its page
-  (`BrushSettingsView::shown`). Search shows matching setting and section names
-  from every section under their headings.
+  Color, Blending, Blender, Mixing, Smoothing, and Pen, in that order. Each
+  sidebar row shows a section icon (`BrushSettingsSection::icon`) to the left
+  of its label. Only sections the brush uses appear. Size and Strength are the
+  first rows of the Tip page and do not count as brush changes. Choosing a
+  section shows its page (`BrushSettingsView::shown`). Search shows matching
+  setting and section names from every section under their headings, and
+  searching for taper still finds the taper controls on the Smoothing page.
 - **Tip, Texture, Color and Pen.** Tip starts with Size and Strength, then Shape
   (Round, Image, Several images), the image well (`tip_well`) whose + imports an
   image, and the order for several images. Texture, where the brush reads one,

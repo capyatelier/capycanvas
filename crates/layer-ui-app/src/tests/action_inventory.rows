@@ -368,7 +368,7 @@ SHC-18|shortcuts|button row|tap|activates the row action|shortcut_page.rs:422|sh
 SHC-19|shortcuts|key capture while recording|key:Ctrl+Y|records the pressed shortcut|shortcut_page.rs:729/855/868|modifieradd|-|O:button:Reassign
 SHC-20|shortcuts|import keymap alert|tap|imports or cancels the keymap|shortcut_page.rs:1538|-:the alert follows the host file chooser returning a keymap file, and this harness has no file chooser to answer ImportKeymap|-|-
 SHC-21|shortcuts|page background press|tap|ends shortcut recording|shortcut_page.rs:55|modifieradd>key:Ctrl+Y@id:page-dialog|id:page-dialog+-250,-250|X:button:Reassign
-BSD-01|brush settings|section tab (Tip, Texture, Material, Color, Blending, Smoothing and taper, Pen)|tap|shows that section|brush_settings.rs:836/1193|brush|label:Texture|*
+BSD-01|brush settings|section tab (Tip, Texture, Material, Color, Blending, Smoothing, Pen)|tap|shows that section|brush_settings.rs:836/1193|brush|label:Texture|*
 BSD-02|brush settings|Close button|tap|closes Brush Settings|brush_settings.rs:832|brushfull|button:Close@1|A:BrushSettings
 BSD-03|brush settings|More button|tap|shows or hides the more settings|brush_settings.rs:843|brush|label:More|*
 BSD-04|brush settings|Undo and Redo brush change buttons|tap|undoes or redoes a brush change|brush_settings.rs:882|brush|label:Undo the last change to this brush|*
@@ -385,7 +385,7 @@ BSD-14|brush settings|Show in Tool Panel eye|tap|shows the setting in the Tool p
 BSD-15|brush settings|brush row menu item|tap|runs the brush action|brush_settings.rs:1684/1692|brushfull>tap@label:More|id:menu-duplicate|A:Duplicate
 BSD-16|brush settings|brush tip tile|tap|chooses the tip|brush_settings.rs:1791|stamp|label:Splatter|A:ToggleTipImage
 BSD-17|brush settings|add tip tile (+)|tap|adds a tip|brush_settings.rs:1802|stamp>scroll:0,300@label:Splatter|button:Import tip image|A:BrushSettings
-BSD-18|brush settings|setting label|dtap|resets that setting|brush_settings.rs:1832|brushfull>drag:-20,0@label:Roundness|label:Roundness+-150,0|A:ResetSetting
+BSD-18|brush settings|setting label|dtap|resets that setting|brush_settings.rs:1832|brushfull>drag:-20,0@label:Roundness|label:Roundness+-80,-18|A:ResetSetting
 BSD-19|brush settings|setting row|hold|touch hold opens the row menu|brush_settings.rs:1845/1855|brushfull>drag:-20,0@label:Roundness|label:Roundness|M
 BSD-20|brush settings|panel focus click|tap|focuses the panel|brush_settings.rs:698|brush|label:Type|A:Focus
 BSD-21|brush settings|floating panel header drag|drag:60,40|moves the panel|brush_settings.rs:725/735/759|brush|id:floating-panel|*

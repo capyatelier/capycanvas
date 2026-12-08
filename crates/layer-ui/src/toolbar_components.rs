@@ -332,7 +332,23 @@ impl UiState {
                 self.layer_tools.tool == LayerCanvasTool::Paint && !self.toolbar_context().operation
             }
             UiAction::SetBrushStrength { .. } => ToolbarNumericBinding::BrushStrength.field(self).is_some(),
-            UiAction::BrushSettings { action: crate::BrushSettingsAction::SetTipOrder { .. } } => self.brush_settings.as_ref().and_then(|view| view.tip_well.as_ref()).is_some_and(|tip| tip.order.is_some()),
+            UiAction::BrushSettings { action } => {
+                use crate::BrushSettingsAction as B;
+                let available = self.brush_settings.as_ref().is_some_and(|view| view.available);
+                match action {
+                    B::SetTipOrder { .. } => self.brush_settings.as_ref().and_then(|view| view.tip_well.as_ref()).is_some_and(|tip| tip.order.is_some()),
+                    B::Undo | B::Redo | B::Duplicate | B::SaveAsNew | B::BeginRename | B::Rename { .. } | B::UpdateDefault | B::Delete | B::ResetAll
+                    | B::ResetSetting { .. } | B::ShowInToolPanel { .. } | B::SetColor { .. }
+                    | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::OpenPenInput { .. }
+                    | B::SetTipShape { .. } | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::ImportTip
+                    | B::SelectTextureImage { .. } | B::ImportTexture | B::SetType { .. } => available,
+                    _ => false,
+                }
+            }
+            UiAction::ColorEditor { action: crate::ColorEditorDialogAction::OpenBrush { .. } }
+            | UiAction::CurveEditor { target: crate::CurveEditorTarget::BrushInput { .. }, .. } => {
+                self.brush_settings.as_ref().is_some_and(|view| view.available)
+            }
             UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. } => {
                 crate::tool_settings::shown(&self.tool_settings, id).is_some()
                     || self.brush_settings.as_ref().is_some_and(|view| view.shows(id))

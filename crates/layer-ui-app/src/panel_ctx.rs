@@ -42,7 +42,7 @@ pub mod scroll_keys {
     pub const SIZES: ScrollAreaKey = ScrollAreaKey(7);
     pub const PROOF: ScrollAreaKey = ScrollAreaKey(8);
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, BrushSettingsSections, Calibration, PhoneMenu, ShortcutSheet }
+    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, BrushSettingsRail, BrushSettingsSections, Calibration, PhoneMenu, ShortcutSheet }
     impl OverlayScroll {
         pub fn key(self) -> ScrollAreaKey { ScrollAreaKey(ctk::hash_key(self)) }
     }
@@ -356,12 +356,48 @@ impl<'a> PanelContentContext<'a> {
         self.paint.hit_raw(rect.translate(0.0, -sy), scroll_id, hit);
         Some(hit)
     }
-    pub fn bind_number_input(&mut self, id: &SliderId, numeric: &NumericControl, value: f32, rect: Rect, editing: bool) {
-        let node = self.scoped_node(slider_input_node_id(self.panel, id));
-        let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value };
-        let hit = self.bind_numeric_readout(node, part, rect, editing);
-        self.declare_numeric(node, id, numeric, value, rect, NumericNode::Readout(hit));
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mount_numeric_row(
+        &mut self,
+        id: SliderId,
+        slider_part: Option<(PanelPart, Rect)>,
+        numeric: &NumericControl,
+        value: f32,
+        layout: layer_ui_kit::components::number_row::NumberRowLayout,
+        editor: Option<(&ctk::TextField, bool)>,
+    ) {
+        let slider = slider_part.filter(|_| self.paint.interactive).map(|(part, accessible_track)| {
+            let hit = self.register_part(part);
+            let node = self.scoped_node(slider_node_id(self.panel, &id));
+            let focus = matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::Layers | Panel::Properties);
+            (hit, node, accessible_track, focus)
+        });
+        let readout_node = self.scoped_node(slider_input_node_id(self.panel, &id));
+        let readout_hit = self.register_part(PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value });
+        let (author, label, editable) = slider_presentation(&id, self.snapshot);
+        let owner = self.component_key();
+        let clip = self.visible_clip();
+        let parent = self.a11y_parent;
+        let loc = &self.snapshot.settings.localization;
+        let a11y_bindings = &mut *self.a11y_bindings;
+        layer_ui_kit::components::number_row::MountedNumericControl {
+            slider,
+            readout: Some((readout_hit, readout_node)),
+            parent,
+            author: &author,
+            label: &label,
+            editable,
+            numeric,
+            value,
+            layout,
+            editor,
+            enabled: true,
+            loc,
+        }.mount(&mut self.paint, owner, clip, |node, hit, input| {
+            a11y_bindings.insert(node, A11yBinding::Numeric { hit, index: 0, input });
+        });
     }
+
     fn bind_numeric_readout(&mut self, node: NodeId, part: PanelPart, rect: Rect, editing: bool) -> LocalHit {
         let hit = self.register_part(part);
         self.register_focus(node, hit, if editing { MountedFocus::NumericText } else { MountedFocus::Numeric });

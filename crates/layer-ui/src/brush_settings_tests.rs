@@ -153,7 +153,10 @@ fn working_size_flow_and_strength_edits_do_not_count_as_brush_changes() {
     let menu_enabled = |s: &UiSession<Recorder>, target: BrushSettingsAction| {
         let action = UiAction::BrushSettings { action: target };
         s.state.brush_settings.as_ref().unwrap().menu.sections.iter().flatten()
-            .find(|item| item.action.as_ref() == Some(&action))
+            .find(|item| match item.action.as_ref() {
+                Some(UiAction::ToolbarEdit { action: inner, .. }) => inner.as_ref() == &action,
+                other => other == Some(&action),
+            })
             .map(|item| item.enabled)
     };
     let tool_set_changed = |s: &UiSession<Recorder>, id: u32| {
@@ -2594,6 +2597,107 @@ fn brush_settings_opens_below_the_header_in_small_desktop_and_phone_windows() {
 }
 
 #[test]
+fn stale_header_and_row_menu_actions_cannot_mutate_the_next_brush() {
+    use crate::BrushSettingsAction;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    let brush_a = s.state.brush.preset;
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.45 }).unwrap();
+    let view_a = s.state.brush_settings.clone().unwrap();
+    let stale_header_actions: Vec<_> = view_a.menu.sections.iter().flatten()
+        .filter(|item| item.enabled)
+        .filter_map(|item| item.action.clone())
+        .collect();
+    let stale_row_actions: Vec<_> = view_a.row("spacing").unwrap().menu.iter()
+        .filter_map(|item| match item { crate::BrushRowMenuItem::Action { action, .. } => Some(action.clone()), _ => None })
+        .collect();
+    let stale_slider = UiAction::ToolbarEdit {
+        context: s.state.toolbar_context(),
+        action: Box::new(UiAction::SetToolSetting { id: "spacing".into(), value: 0.9 }),
+    };
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    let brush_b = s.state.brush.preset;
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.30 }).unwrap();
+    assert_ne!(brush_a, brush_b);
+
+    for stale in stale_header_actions.into_iter().chain(stale_row_actions).chain([stale_slider]) {
+        assert!(s.dispatch(stale).is_err());
+    }
+    assert_eq!(s.state.brush.preset, brush_b);
+    assert!(s.tools.brushes.contains_key(&brush_b));
+    assert!((s.state.brush_settings.as_ref().unwrap().row("spacing").unwrap().setting.value - 0.30).abs() < 1e-4);
+}
+
+#[test]
+fn brush_settings_search_empty_state_reports_no_match_and_covers_wells_and_pen() {
+    use crate::{BrushSettingsAction, BrushSettingsSection, BrushTipShape};
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "zzzz_no_such_setting".into() } }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.shown.is_empty());
+    assert_eq!(view.empty_message, s.localization().text(MessageId::BRUSH_SETTINGS_NO_MATCH));
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "shape".into() } }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.shown.iter().any(|g| g.section == BrushSettingsSection::Tip && g.show_well));
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "canvas paper".into() } }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.shown.iter().any(|g| g.section == BrushSettingsSection::Texture && g.show_well));
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "pressure".into() } }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.shown.iter().any(|g| g.section == BrushSettingsSection::Pen && g.show_well));
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { shape: BrushTipShape::Images } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "repeat".into() } }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.shown.iter().any(|g| g.section == BrushSettingsSection::Tip && g.show_well));
+}
+
+#[test]
+fn brush_name_check_validates_blank_long_and_taken_names() {
+    use crate::BrushSettingsAction;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    assert!(s.state.brush_settings.as_ref().unwrap().name_check.is_none());
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    let check = view.name_check.as_ref().unwrap();
+    assert!(check.error("").is_some());
+    assert!(check.error("   ").is_some());
+    assert!(check.error(&"a".repeat(61)).is_some());
+    assert!(check.error("Paintbrush").is_some());
+    assert!(check.error("paintbrush").is_some());
+    assert!(check.error(&view.title).is_none());
+    assert!(check.error("Fresh Custom Brush").is_none());
+}
+
+#[test]
+fn plain_title_click_without_dragging_does_not_save_workspace_position() {
+    use crate::{BrushSettingsAction, ContactPhase};
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let viewport = [1600.0, 1000.0];
+    s.set_viewport(viewport, [1600, 1000]).unwrap();
+    assert!(s.state.workspace.layout.brush_settings_position.is_none());
+    let before = s.state.brush_settings.as_ref().unwrap().bounds;
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Down, position: [420.0, 112.0], viewport } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Move, position: [422.0, 113.0], viewport } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Up, position: [422.0, 113.0], viewport } }).unwrap();
+    assert!(s.state.workspace.layout.brush_settings_position.is_none());
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().bounds, before);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Down, position: [420.0, 112.0], viewport } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Move, position: [460.0, 140.0], viewport } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Up, position: [460.0, 140.0], viewport } }).unwrap();
+    assert!(s.state.workspace.layout.brush_settings_position.is_some());
+}
+
+#[test]
 fn parked_paper_sync_merges_only_completed_entry_respects_eviction_and_does_zero_reuploads() {
     use crate::paper_library::{PaperEntry, PaperRequest, PaperResult};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -2673,26 +2777,6 @@ fn parked_paper_sync_merges_only_completed_entry_respects_eviction_and_does_zero
 }
 
 #[test]
-fn plain_title_click_without_dragging_does_not_save_workspace_position() {
-    use crate::{BrushSettingsAction, ContactPhase};
-    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    let viewport = [1600.0, 1000.0];
-    s.set_viewport(viewport, [1600, 1000]).unwrap();
-    assert!(s.state.workspace.layout.brush_settings_position.is_none());
-    let before = s.state.brush_settings.as_ref().unwrap().bounds;
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Down, position: [420.0, 112.0], viewport } }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Move, position: [422.0, 113.0], viewport } }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Up, position: [422.0, 113.0], viewport } }).unwrap();
-    assert!(s.state.workspace.layout.brush_settings_position.is_none());
-    assert_eq!(s.state.brush_settings.as_ref().unwrap().bounds, before);
-
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Down, position: [420.0, 112.0], viewport } }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Move, position: [460.0, 140.0], viewport } }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Up, position: [460.0, 140.0], viewport } }).unwrap();
-    assert!(s.state.workspace.layout.brush_settings_position.is_some());
-}
-
-#[test]
 fn pen_amount_reset_resets_only_that_dynamic_leaving_base_and_siblings_intact() {
     use crate::{BrushSettingsAction, PenInput};
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
@@ -2732,4 +2816,42 @@ fn cancelling_curve_drag_with_escape_restores_brush_history_and_redo() {
         action: CurveEditorAction::Key { epoch, key_event: "Escape".into(), pressed: true, repeat: false, modifiers: Default::default() },
     }).unwrap();
     assert!(s.state.brush_settings.as_ref().unwrap().can_redo, "cancelling curve drag must preserve Redo");
+}
+
+#[test]
+fn brush_settings_search_hides_invisible_tip_tiles_and_still_finds_taper_under_smoothing() {
+    use crate::{BrushSettingsAction, BrushSettingsSection};
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Smoothing).unwrap().label.as_ref(), "Smoothing");
+    for section in BrushSettingsSection::ALL {
+        assert!(section.icon().starts_with("layer-") && section.icon().ends_with("-symbolic"), "{section:?}");
+    }
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "Splatter".into() } }).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().shown.is_empty(), "hidden tip tiles must not match on Round brush");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "taper".into() } }).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().shown.iter().any(|g| g.section == BrushSettingsSection::Smoothing),
+        "searching for taper must still find taper controls on Smoothing");
+}
+
+#[test]
+fn brush_settings_opens_centered_on_canvas_first_time_and_honors_saved_position() {
+    use crate::BrushSettingsAction;
+    let mut s = session(Platform::Gtk);
+    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.set_viewport([1440., 900.], [1440, 900]).unwrap();
+    assert!(s.state.workspace.layout.brush_settings_position.is_none());
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let canvas = s.layout([1440., 900.]).work_area;
+    let bounds = s.state.brush_settings.as_ref().unwrap().bounds;
+    let expected_x = (canvas.x + (canvas.width - bounds.width) * 0.5).round();
+    let expected_y = (canvas.y + (canvas.height - bounds.height) * 0.5).round();
+    assert!((bounds.x - expected_x).abs() <= 1.0 && (bounds.y - expected_y).abs() <= 1.0,
+        "first open must center on canvas {canvas:?}, got {bounds:?}");
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+    s.state.workspace.layout.brush_settings_position = Some([220.0, 120.0]);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let saved = s.state.brush_settings.as_ref().unwrap().bounds;
+    assert!((saved.x - 220.0).abs() <= 1.0 && (saved.y - 120.0).abs() <= 1.0,
+        "remembered position must win when present, got {saved:?}");
 }

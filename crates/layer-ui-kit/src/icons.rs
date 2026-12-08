@@ -95,4 +95,15 @@ mod tests {
         assert_eq!(icons.svg("pan-down-symbolic"), icons.svg("chevron-down"));
         assert_eq!(icons.svg("window-minimize"), None);
     }
+
+    #[test]
+    fn every_brush_settings_section_icon_resolves_and_parses() {
+        let icons = capy_icons();
+        for section in layer_ui::BrushSettingsSection::ALL {
+            let name = section.icon();
+            let svg = icons.svg(name).unwrap_or_else(|| panic!("{section:?} icon {name} missing"));
+            resvg::usvg::Tree::from_str(&svg.replace("currentColor", "#ffffff"), &Default::default())
+                .unwrap_or_else(|err| panic!("{section:?} icon {name} invalid SVG: {err}"));
+        }
+    }
 }

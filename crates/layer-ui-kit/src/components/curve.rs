@@ -94,7 +94,7 @@ impl CurveEditor<'_> {
         let c = &theme.palette;
         let m = &theme.metrics;
         ctx.declare(rect)
-            .fill(c.surface_subtle)
+            .fill(c.native_control_fill)
             .radius(m.radius.sm)
             .shape(ShapeKind::Squircle)
             .border(Border::new(c.border, 1.0))

@@ -194,7 +194,7 @@ tool-setting-smoothing = ปรับเส้นให้เรียบ
 tool-setting-group-blender = ตัวเกลี่ยสี
 brush-settings-title = การตั้งค่าพู่กัน
 brush-settings-section-stroke = เส้น
-brush-settings-section-smoothing = ปรับเส้นให้เรียบและเรียวปลาย
+brush-settings-section-smoothing = ปรับเส้นให้เรียบ
 brush-settings-search = ค้นหาการตั้งค่า
 brush-settings-changes = { $count ->
    *[other] เปลี่ยน { $count } รายการ

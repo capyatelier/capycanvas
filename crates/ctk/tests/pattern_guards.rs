@@ -40,8 +40,8 @@ const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 18] = [
     ("layer-ui-owner/src/owner_state.rs", 1, "input, not state: OwnerMsg::Key carries whether the key is pressed"),
 ];
 
-const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 26] = [
-    ("layer-ui-app/src/brush_settings.rs", 8, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 25] = [
+    ("layer-ui-app/src/brush_settings.rs", 6, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/bubbles.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/calibration.rs", 7, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/dialogs.rs", 4, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
@@ -66,7 +66,6 @@ const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 26] = [
     ("layer-ui-kit/src/components/bubble/contact.rs", 10, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-kit/src/components/curve.rs", 6, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-kit/src/components/form.rs", 18, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
-    ("layer-ui-kit/src/components/header/overlays.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
 ];
 
 const APP_THRESHOLD_ALLOW: [(&str, usize, &str); 2] = [

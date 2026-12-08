@@ -194,7 +194,7 @@ tool-setting-smoothing = Yumuşatma
 tool-setting-group-blender = Karıştırıcı
 brush-settings-title = Fırça Ayarları
 brush-settings-section-stroke = Vuruş
-brush-settings-section-smoothing = Yumuşatma ve incelme
+brush-settings-section-smoothing = Yumuşatma
 brush-settings-search = Ayarlarda ara
 brush-settings-changes = { $count ->
     [one] 1 değişiklik

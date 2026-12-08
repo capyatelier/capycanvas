@@ -65,11 +65,32 @@ impl<C: Copy> SegmentedControl<'_, C> {
         self.paint_with_options(ctx, theme, SegmentedOptions { linked: true, vertical }, on_item);
     }
 
+    pub fn paint_linked_widths<T, O, Th: SegmentedCatalog<Class = C>>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+        widths: &[f32],
+        on_item: impl FnMut(usize, Rect, &mut PaintCtx<'_, T, O>),
+    ) {
+        self.paint_inner(ctx, theme, SegmentedOptions { linked: true, vertical: false }, Some(widths), on_item);
+    }
+
     pub fn paint_with_options<T, O, Th: SegmentedCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
         options: SegmentedOptions,
+        on_item: impl FnMut(usize, Rect, &mut PaintCtx<'_, T, O>),
+    ) {
+        self.paint_inner(ctx, theme, options, None, on_item);
+    }
+
+    fn paint_inner<T, O, Th: SegmentedCatalog<Class = C>>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+        options: SegmentedOptions,
+        widths: Option<&[f32]>,
         mut on_item: impl FnMut(usize, Rect, &mut PaintCtx<'_, T, O>),
     ) {
         if self.items.is_empty() {
@@ -89,8 +110,16 @@ impl<C: Copy> SegmentedControl<'_, C> {
         let inner_h = (self.rect.height - container.pad * 2.0).max(0.0);
         let (extent, cross) = if options.vertical { (inner_h, inner_w) } else { (inner_w, inner_h) };
         let grid = crate::Grid::new(count, cross).gap(gap, 0.);
+        let mut cursor = 0.0_f32;
         for (idx, item) in self.items.iter().enumerate() {
-            let cell = grid.homogeneous_cell(extent, idx);
+            let cell = match widths.and_then(|w| w.get(idx).copied()) {
+                Some(w) => {
+                    let c = Rect::new(cursor, 0.0, w, cross);
+                    cursor += w;
+                    c
+                }
+                None => grid.homogeneous_cell(extent, idx),
+            };
             let local = if options.vertical { Rect::new(0., cell.x, cross, cell.width) } else { cell };
             let r = local.translate(self.rect.x + container.pad, self.rect.y + container.pad);
             let state = item.state.with(Interaction::SELECTED, item.selected);

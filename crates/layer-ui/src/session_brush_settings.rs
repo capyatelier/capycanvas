@@ -353,6 +353,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
                 session.open_inputs.insert(input);
             }
+            BrushSettingsAction::OpenPenDynamics { .. } => {}
             BrushSettingsAction::SetTipShape { shape } => {
                 let preset = self.state.brush.preset;
                 let current = self.tools.tip_of(preset)?;
@@ -1119,21 +1120,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map(|b| [b.x, b.y])
             .or(self.state.workspace.layout.brush_settings_position)
             .unwrap_or_else(|| {
-                let margin = 12.0;
-                let tool_group = [Panel::ToolSettings, Panel::Brushes, Panel::Tools]
-                    .into_iter()
-                    .find_map(|panel| {
-                        let gid = self.state.workspace.layout.panel_group(panel)?;
-                        layout.groups.iter().find(|g| g.id == gid).map(|g| g.bounds)
-                    });
-                let x = match tool_group {
-                    Some(tool) if tool.x + tool.width * 0.5 < viewport[0] * 0.5 => {
-                        tool.x + tool.width + margin
-                    }
-                    Some(tool) => tool.x - width - margin,
-                    None => area.bounds.x + area.bounds.width - width - 16.0,
+                let canvas = layout.work_area;
+                let x = (canvas.x + (canvas.width - width) * 0.5).round();
+                let centered_y = (canvas.y + (canvas.height - height) * 0.5).round();
+                let y = if height <= canvas.height
+                    && centered_y >= area.bounds.y
+                    && centered_y + height <= area.bounds.y + area.bounds.height
+                {
+                    centered_y
+                } else {
+                    area.bounds.y + 12.0
                 };
-                let y = area.bounds.y + margin;
                 [x, y]
             });
         let placed = crate::session::response_calibration::FloatingFrame::clamp(
@@ -1258,7 +1255,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let input = BrushSettingsInput {
             preset,
             base_preset: self.state.brush.base,
+            toolbar_context: self.state.toolbar_context(),
             title: self.tools.label(preset, &self.state.localization).unwrap_or_default(),
+            name_check: session.naming.then(|| self.tools.name_check(preset, &self.state.localization)).flatten(),
             own: self.tools.brushes.contains_key(&preset),
             space,
             paints_color: self.state.brush.tool != Tool::Eraser,

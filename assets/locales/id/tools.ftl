@@ -357,7 +357,7 @@ tool-setting-smoothing = Penghalusan
 tool-setting-group-blender = Pembaur
 brush-settings-title = Pengaturan Kuas
 brush-settings-section-stroke = Goresan
-brush-settings-section-smoothing = Penghalusan dan peruncingan
+brush-settings-section-smoothing = Penghalusan
 brush-settings-search = Cari pengaturan
 brush-settings-changes = { $count ->
    *[other] { $count } perubahan

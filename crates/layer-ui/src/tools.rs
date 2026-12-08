@@ -1153,17 +1153,22 @@ impl ToolMemory {
         self.brushes.iter().filter(move |(_, own)| preset(own.base).is_ok() && self::group(own.base) == group).map(|(&id, own)| (id, own))
     }
     fn name_refusal(&self, id: Option<u32>, group: ToolGroup, name: &str, localizer: &Localizer) -> Option<String> {
-        if name.is_empty() { return Some(localizer.text(MessageId::BRUSH_SETTINGS_NAME_MISSING).to_string()); }
-        if name.chars().count() > BRUSH_NAME_LIMIT { return Some(localizer.text(MessageId::BRUSH_SETTINGS_NAME_LONG).to_string()); }
-        let name = name.to_lowercase();
-        let taken = group_presets(group).filter_map(|preset| brush_label_localized(preset, localizer))
-            .chain(self.own_in(group).filter(|(other, _)| Some(*other) != id).map(|(_, own)| Arc::from(own.name.as_str())))
-            .any(|label| label.to_lowercase() == name);
-        taken.then(|| {
-            let mut args = fluent_bundle::FluentArgs::new();
-            args.set("group", group.localized_label(localizer).to_string());
-            localizer.format(MessageId::BRUSH_SETTINGS_NAME_TAKEN, &args)
-        })
+        self.name_check_for(id, group, localizer).error(name).map(str::to_owned)
+    }
+    fn name_check_for(&self, id: Option<u32>, set: ToolGroup, localizer: &Localizer) -> crate::BrushNameCheck {
+        let taken = group_presets(set).filter_map(|preset| brush_label_localized(preset, localizer))
+            .chain(self.own_in(set).filter(|(other, _)| Some(*other) != id).map(|(_, own)| Arc::from(own.name.as_str())))
+            .map(|label| label.to_lowercase())
+            .collect();
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("group", set.localized_label(localizer).to_string());
+        crate::BrushNameCheck {
+            limit: BRUSH_NAME_LIMIT,
+            taken,
+            missing: localizer.text(MessageId::BRUSH_SETTINGS_NAME_MISSING),
+            too_long: localizer.text(MessageId::BRUSH_SETTINGS_NAME_LONG),
+            taken_message: Arc::from(localizer.format(MessageId::BRUSH_SETTINGS_NAME_TAKEN, &args)),
+        }
     }
     fn free_name(&self, stem: &str, group: ToolGroup, localizer: &Localizer) -> String {
         let short = stem.chars().take(BRUSH_NAME_LIMIT - 8).collect::<String>();
@@ -1191,6 +1196,10 @@ impl ToolMemory {
         self.brushes.insert(copy, OwnBrush { base, name, settings, colors, curves, tip, texture, brush_type, original: Some(id) });
         if let Some(panel) = self.panel.get(&id).cloned() { self.panel.insert(copy, panel); }
         Ok(copy)
+    }
+    pub(crate) fn name_check(&self, id: u32, localizer: &Localizer) -> Option<crate::BrushNameCheck> {
+        let set = group(self.brushes.get(&id)?.base);
+        Some(self.name_check_for(Some(id), set, localizer))
     }
     pub(crate) fn check_name(&self, id: u32, name: &str, localizer: &Localizer) -> Result<(), String> {
         let set = group(self.brushes.get(&id).ok_or("Only your own brushes can be renamed")?.base);

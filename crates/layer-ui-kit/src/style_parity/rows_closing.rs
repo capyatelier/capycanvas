@@ -78,7 +78,7 @@ fn singles() -> Vec<Row> {
         src!("brushsettings.eye.opacity", ".brush-setting-eye:not(:checked) image opacity .35, hover .7", |_d| n(0.35), "components/form.rs", "f.toggle_fade[usize::from(state.is_hovered()", |d| n(d.theme.metrics.form.toggle_fade[0])),
         src!("brushsettings.header.button.radius", ".brush-settings-header-button border-radius 6px", |_d| n(6.0), "components/header/overlays.rs", "a11y::FloatingPanelId::BrushSettings => m.form.panel_header_button,", |d| n(fit(d.theme.metrics.form.panel_header_button[1]))),
         src!("brushsettings.pad.look", ".brush-settings-pad border 1px alpha(black,.10) radius 8px", |_d| n(8.0), "components/header/overlays.rs", "Radii::uniform(m.form.pad_radius)", |d| n(fit(d.theme.metrics.form.pad_radius))),
-        excluded!("brushsettings.nameerror.look", ".brush-settings-name-error radius 6px, shadow 0 1px 5px", |_d| n(6.0), "the ctk brush name field is painted with invalid: false and shows no error text; the name check runs only in the GTK host (the GTK app's brush_settings.rs show_name_error)"),
+        src!("brushsettings.nameerror.look", ".brush-settings-name-error radius 6px, shadow 0 1px 5px", |_d| n(6.0), "components/header/overlays.rs", "m.form.name_error_radius", |d| n(d.theme.metrics.form.name_error_radius)),
         src!("brushsettings.tip.selected.ring", ".brush-tip-tile.selected inset 2px accent-bg-color", |_d| n(2.0), "components/form.rs", "Border::new(c.accent, m.f.tile_ring)", |d| n(d.theme.metrics.form.tile_ring)),
         src!("brushsettings.pen.add.opacity", ".brush-setting-pen-add opacity .45", |_d| n(0.45), "components/number_row.rs", "dim * theme.metrics.form.pen_add_opacity", |d| n(d.theme.metrics.form.pen_add_opacity)),
     ]

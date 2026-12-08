@@ -195,7 +195,7 @@ tool-setting-smoothing = 手ブレ補正
 tool-setting-group-blender = 色混ぜ
 brush-settings-title = ブラシ設定
 brush-settings-section-stroke = ストローク
-brush-settings-section-smoothing = 手ブレ補正と入り抜き
+brush-settings-section-smoothing = 手ブレ補正
 brush-settings-search = 設定を検索
 brush-settings-changes = { $count ->
    *[other] 変更 { $count } 件

@@ -39,6 +39,10 @@ impl LabeledSliderLayout {
     }
 
     pub fn row(rect: Rect, label_line_height: f32, track_h: f32, readout_width: Option<f32>) -> Self {
+        Self::row_with_inset(rect, label_line_height, track_h, GTK_TRACK_LEFT_INSET, readout_width)
+    }
+
+    pub fn row_with_inset(rect: Rect, label_line_height: f32, track_h: f32, track_left_inset: f32, readout_width: Option<f32>) -> Self {
         let header_h = GTK_HEADER_H.min(rect.height);
         let wide = rect.width >= GTK_ROW_MIN_W;
         let readout_col = if wide {
@@ -46,7 +50,7 @@ impl LabeledSliderLayout {
         } else {
             (rect.width * 0.42).clamp(READOUT_MIN_W.min(rect.width * 0.5), GTK_TRACK_RIGHT_INSET)
         };
-        let track_left = if wide { GTK_TRACK_LEFT_INSET } else { 0.0 };
+        let track_left = if wide { track_left_inset } else { 0.0 };
         let readout_w = readout_width.unwrap_or_else(|| (readout_col - GTK_READOUT_GAP).max(READOUT_MIN_W.min(readout_col)));
         let label_h = label_line_height.min(header_h);
         let label_w = (rect.width - readout_col - LABEL_GAP).max(12.0);

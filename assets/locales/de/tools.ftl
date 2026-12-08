@@ -194,7 +194,7 @@ tool-setting-smoothing = Glättung
 tool-setting-group-blender = Mischpinsel
 brush-settings-title = Pinseleinstellungen
 brush-settings-section-stroke = Strich
-brush-settings-section-smoothing = Glättung und Verjüngung
+brush-settings-section-smoothing = Glättung
 brush-settings-search = Einstellungen suchen
 brush-settings-changes = { $count ->
     [one] 1 Änderung

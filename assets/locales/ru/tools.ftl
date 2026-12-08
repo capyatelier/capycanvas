@@ -195,7 +195,7 @@ tool-setting-smoothing = Сглаживание
 tool-setting-group-blender = Растушёвка
 brush-settings-title = Настройки кисти
 brush-settings-section-stroke = Штрих
-brush-settings-section-smoothing = Сглаживание и сужение
+brush-settings-section-smoothing = Сглаживание
 brush-settings-search = Поиск настроек
 brush-settings-changes = { $count ->
     [one] { $count } изменение

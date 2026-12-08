@@ -195,7 +195,7 @@ tool-setting-smoothing = 筆畫平滑
 tool-setting-group-blender = 混色筆
 brush-settings-title = 筆刷設定
 brush-settings-section-stroke = 筆畫
-brush-settings-section-smoothing = 筆畫平滑與錐度
+brush-settings-section-smoothing = 筆畫平滑
 brush-settings-search = 搜尋設定
 brush-settings-changes = { $count ->
    *[other] { $count } 處變更

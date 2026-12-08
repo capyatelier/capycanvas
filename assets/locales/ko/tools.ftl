@@ -195,7 +195,7 @@ tool-setting-smoothing = 선 보정
 tool-setting-group-blender = 블렌더
 brush-settings-title = 브러시 설정
 brush-settings-section-stroke = 획
-brush-settings-section-smoothing = 선 보정 및 테이퍼
+brush-settings-section-smoothing = 선 보정
 brush-settings-search = 설정 검색
 brush-settings-changes = { $count ->
    *[other] 변경 { $count }개

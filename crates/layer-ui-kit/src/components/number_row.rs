@@ -1,3 +1,4 @@
+use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::widget::dial::{Dial, DialStyle};
 use ctk::widget::number_field::{
     NumberFieldPolicy, NumberReadout, NumberReadoutStyle, READOUT_PAD_X,
@@ -6,7 +7,7 @@ use ctk::widget::range_slider::{
     RANGE_SLIDER_INSET, RangeSlider, RangeSliderLayout, RangeSliderStyle,
 };
 use ctk::{Border, FocusRing, Interaction, PaintCtx, SliderCatalog, TextField};
-use ctk_scene::{Color, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate, TransformId};
+use ctk_scene::{Color, CursorIcon, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate, TransformId};
 use layer_ui::{NumericControl, NumericKind, NumericOperation, PANEL_CONTROL_METRICS};
 use super::controls::{ToolNumberStyle, paint_toolbar_option_compact_number, paint_text_styled, toolbar_number_label_width, TOOLBAR_SLIDER_WIDTH};
 
@@ -24,6 +25,15 @@ const READOUT_MIN_WIDTH: f32 = 36.0;
 const READOUT_GAP: f32 = 4.0;
 const LABEL_GAP: f32 = 6.0;
 const MIN_FILL_PX: f32 = 1.5;
+const PEN_BAND_ALPHA: f32 = 0.38;
+const PEN_PLUS_GAP: f32 = 1.0;
+
+pub fn band_fills(numeric: &NumericControl, range: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    let [low, high] = range?;
+    let low = numeric.resolve(f64::from(low), NumericOperation::Format).ok()?.fill as f32;
+    let high = numeric.resolve(f64::from(high), NumericOperation::Format).ok()?.fill as f32;
+    ((high - low).abs() > 0.002).then_some([low.min(high).clamp(0.0, 1.0), low.max(high).clamp(0.0, 1.0)])
+}
 
 pub fn resolve_slider_fill_and_text(numeric: &NumericControl, value: f32) -> (f32, String) {
     match numeric.resolve(f64::from(value), NumericOperation::Format) {
@@ -59,7 +69,8 @@ impl NumericNode {
         use ctk::a11y::{SliderA11ySpec, slider_node, value_input_node};
         match self {
             Self::Slider { track, .. } => {
-                let spec = SliderA11ySpec { author_id: &format!("{author}-slider"), label: &label, hit_rect: bounds, track,
+                let slider_author = if author.is_empty() { String::new() } else { format!("{author}-slider") };
+                let spec = SliderA11ySpec { author_id: &slider_author, label: &label, hit_rect: bounds, track,
                     value: f64::from(value), min: numeric.min, max: numeric.max, step: numeric.step };
                 Some((spec.bounds(), slider_node(&spec)))
             }
@@ -68,6 +79,79 @@ impl NumericNode {
                 let label = if matches!(self, Self::Readout(_)) { layer_ui::NumericLabels::new(&label, loc).edit } else { label };
                 let node = value_input_node(if editable { author } else { String::new() }, label, resolve_slider_fill_and_text(numeric, value).1, bounds, self.binding().is_some());
                 Some((bounds, node))
+            }
+        }
+    }
+}
+
+pub struct MountedNumericControl<'a> {
+    pub slider: Option<(ctk::LocalHit, accesskit::NodeId, Rect, bool)>,
+    pub readout: Option<(ctk::LocalHit, accesskit::NodeId)>,
+    pub parent: accesskit::NodeId,
+    pub author: &'a str,
+    pub label: &'a str,
+    pub editable: bool,
+    pub numeric: &'a NumericControl,
+    pub value: f32,
+    pub layout: NumberRowLayout,
+    pub editor: Option<(&'a TextField, bool)>,
+    pub enabled: bool,
+    pub loc: &'a layer_ui::Localizer,
+}
+
+impl MountedNumericControl<'_> {
+    pub fn mount<O: Copy + Eq + std::hash::Hash>(
+        self,
+        ctx: &mut PaintCtx<'_, ctk::LocalHit, O>,
+        owner: O,
+        clip: Rect,
+        mut on_a11y: impl FnMut(accesskit::NodeId, ctk::LocalHit, bool),
+    ) {
+        if let Some((hit, node, track, focus)) = self.slider {
+            if self.enabled {
+                if focus {
+                    MountedControl { hit, spec: MountedFocus::Numeric.control(node, CursorIcon::Default), shape: MountedHitShape::Rect }
+                        .bind(ctx, owner, self.layout.hit_rect, clip);
+                } else {
+                    ctx.hit(self.layout.hit_rect, hit);
+                }
+            }
+            if ctx.declares_a11y()
+                && let Some((bounds, mut declared)) = (NumericNode::Slider { track, hit, index: 0 })
+                    .build((self.author.into(), self.label.into(), self.editable), self.numeric, self.value, self.layout.hit_rect, self.loc)
+            {
+                if !self.enabled { declared.set_disabled(); }
+                on_a11y(node, hit, false);
+                ctx.a11y_owned_scrolled(Some(self.parent), node, owner, bounds, clip, || declared);
+            }
+        }
+        if let Some((hit, node)) = self.readout {
+            let editing = self.editor.is_some();
+            if self.enabled {
+                let focus = if editing { MountedFocus::NumericText } else { MountedFocus::Numeric };
+                let cursor = ctk::CursorRole::NumericReadout { editing }.icon();
+                let world = MountedControl { hit, spec: focus.control(node, cursor), shape: MountedHitShape::Rect }
+                    .bind(ctx, owner, self.layout.readout_rect, clip);
+                if let Some((field, _)) = self.editor {
+                    field.set_node(node);
+                    field.place(world);
+                }
+            }
+            if ctx.declares_a11y() {
+                let edit_label = layer_ui::NumericLabels::new(self.label, self.loc).edit;
+                if let Some((field, invalid)) = self.editor {
+                    on_a11y(node, hit, true);
+                    ctx.a11y_owned_scrolled(Some(self.parent), node, owner, self.layout.readout_rect, clip,
+                        || field.accessibility(self.author, &edit_label, self.layout.readout_rect, invalid));
+                    ctx.a11y_owned_scrolled(Some(node), ctk::a11y::text_run_id(node), owner, self.layout.readout_rect, clip,
+                        || field.text_run(self.layout.readout_rect));
+                } else if let Some((bounds, mut declared)) = NumericNode::Readout(hit)
+                    .build((self.author.into(), self.label.into(), self.editable), self.numeric, self.value, self.layout.readout_rect, self.loc)
+                {
+                    if !self.enabled { declared.set_disabled(); }
+                    on_a11y(node, hit, true);
+                    ctx.a11y_owned_scrolled(Some(self.parent), node, owner, bounds, clip, || declared);
+                }
             }
         }
     }
@@ -174,7 +258,7 @@ pub fn paint_inline_slider<T, O>(
     let travel = if scale { layout.scale_travel(theme) } else { layout.track_rect };
     let thumb_transform = thumb(ctx, travel.unwrap_or(layout.hit_rect), fill);
     let mode = if scale { NumberRowMode::Scale { fill, thumb_transform } } else { NumberRowMode::Slider { fill, thumb_transform } };
-    NumberRow { layout, label: "", readout: &readout, mode, slider: CapySlider::Labeled, row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
+    NumberRow { layout, label: "", readout: &readout, mode, band: None, slider: CapySlider::Labeled, row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +267,7 @@ pub struct NumberRow<'a> {
     pub label: &'a str,
     pub readout: &'a str,
     pub mode: NumberRowMode,
+    pub band: Option<[f32; 2]>,
     pub slider: CapySlider,
     pub row_state: Interaction,
     pub readout_state: Interaction,
@@ -224,14 +309,23 @@ pub struct PenDynamicsButton<'a> {
 impl<'a> PenDynamicsButton<'a> {
     pub fn place<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, caption: &mut Rect, label: &str,
         details: &'a layer_ui::ToolSettingDetails) -> Option<Self> {
+        Self::place_with_room(ctx, theme, caption, label, details, 2)
+    }
+
+    pub fn place_with_room<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, caption: &mut Rect, label: &str,
+        details: &'a layer_ui::ToolSettingDetails, room: usize) -> Option<Self> {
         if details.dynamics.is_empty() { return None; }
         let inputs = &details.inputs;
-        let shown = if inputs.len() > 2 { 1 } else { inputs.len() };
+        let shown = inputs.len().min(room);
         let more = (shown < inputs.len()).then(|| format!("+{}", inputs.len() - shown));
-        let icon_count = shown.max(1) as f32;
         let gap = PANEL_CONTROL_METRICS.compound_spacing;
-        let content_width = icon_count * 14. + (icon_count - 1.) * gap
-            + more.as_ref().map_or(0., |n| ctx.measure_text(n, theme.metrics.typography.caption, None).width.ceil() + gap);
+        let content_width = if inputs.is_empty() {
+            14. + PEN_PLUS_GAP + ctx.measure_text("+", theme.metrics.typography.caption, None).width.ceil()
+        } else {
+            let icon_count = shown as f32;
+            icon_count * 14. + (icon_count - 1.) * gap
+                + more.as_ref().map_or(0., |n| ctx.measure_text(n, theme.metrics.typography.caption, None).width.ceil() + gap)
+        };
         let width = 2. * gap + content_width.max(theme.metrics.icon.md);
         let natural = ctx.measure_text(label, theme.metrics.typography.body, None).width.ceil();
         if caption.width < width + gap { return None; }
@@ -253,8 +347,18 @@ impl<'a> PenDynamicsButton<'a> {
         }
         let gap = PANEL_CONTROL_METRICS.compound_spacing;
         let mut x = self.rect.x + gap;
-        let icons = self.inputs.iter().map(|input| input.icon()).chain(self.inputs.is_empty().then_some("layer-pen-symbolic"));
-        for icon in icons {
+        if self.inputs.is_empty() {
+            let r = Rect::new(x, self.rect.y, 14., 14.);
+            ctx.declare(r).icon("layer-pen-symbolic", ink, None).finish();
+            record(ElementKind::Icon, r, Some("layer-pen-symbolic"));
+            let plus_x = r.max_x() + PEN_PLUS_GAP;
+            let plus_r = Rect::new(plus_x, self.rect.y, (self.rect.max_x() - plus_x - gap).max(0.), self.rect.height);
+            super::controls::paint_text_styled(ctx, plus_r, "+", theme.metrics.typography.caption, ink, TextAlign::Start, Some(1));
+            record(ElementKind::TextRun, plus_r, Some("+"));
+            return;
+        }
+        for input in self.inputs {
+            let icon = input.icon();
             let r = Rect::new(x, self.rect.y, 14., 14.);
             ctx.declare(r).icon(icon, ink, None).finish();
             record(ElementKind::Icon, r, Some(icon));
@@ -340,6 +444,21 @@ impl NumberRowLayout {
         let track = Rect::new(hit_rect.x, hit_rect.y + (hit_rect.height - 4.) * 0.5, hit_rect.width, 4.);
         Self { hit_rect, track_rect: Some(track), label_rect: Rect::ZERO, dial_rect: None,
             readout_rect: Rect::new(hit_rect.max_x() + gap, rect.y, value_width, rect.height) }
+    }
+
+    pub fn brush_setting<T, O>(ctx: &PaintCtx<'_, T, O>, rect: Rect, theme: &CapyTheme, readout: Option<&str>) -> Self {
+        let m = &theme.metrics;
+        let width = readout.map_or(68.0, |text| {
+            let font = m.typography.body;
+            let style = TextStyle::new(font.size).with_weight(font.weight).with_tabular_nums(true);
+            ctx.measure_styled_text(TextMeasureRequest::new(text, style)).width + 2.0 * READOUT_PAD_X
+        });
+        let readout_w = width.ceil().min((rect.width - READOUT_GAP).max(0.0));
+        let layout = ctk::LabeledSliderLayout::row_with_inset(rect, m.typography.body.line_height, 4.0, 0.0, Some(readout_w));
+        let tr = layout.track_rect;
+        let label_rect = Rect { width: (layout.readout_rect.x - rect.x).max(0.), ..layout.label_rect };
+        Self { label_rect, readout_rect: layout.readout_rect, track_rect: Some(tr), dial_rect: None,
+            hit_rect: layout.row_track_hit(rect) }
     }
 
     pub(crate) fn panel(rect: Rect, theme: &CapyTheme, kind: NumericKind, natural: f32) -> NumberRowLayout {
@@ -491,7 +610,18 @@ impl NumberRow<'_> {
                         .finish();
                     let clamped = fill.clamp(0.0, 1.0);
                     ctx.with_clip(track, radii, |ctx| {
-                        if track.width * clamped >= MIN_FILL_PX || !disabled {
+                        if let Some([low, high]) = self.band {
+                            let span = |ctx: &mut PaintCtx<'_, T, O>, from: f32, to: f32, color: Color| {
+                                if to > from {
+                                    ctx.declare(Rect::new(track.x + from * track.width, track.y, (to - from) * track.width, track.height))
+                                        .fill(color)
+                                        .finish();
+                                }
+                            };
+                            span(ctx, 0.0, low.min(clamped), style.track_filled);
+                            span(ctx, high, clamped, style.track_filled);
+                            span(ctx, low, high, style.track_filled.with_alpha(style.track_filled.0[3] * PEN_BAND_ALPHA));
+                        } else if track.width * clamped >= MIN_FILL_PX || !disabled {
                             ctx.with_transform(thumb_transform, |ctx| {
                                 ctx.declare(Rect::new(
                                     track.x - track.width,
@@ -770,6 +900,7 @@ mod tests {
                 label: "Size",
                 readout: "24 px",
                 mode: NumberRowMode::Slider { fill: 0.5, thumb_transform: TransformId::ROOT },
+                band: None,
                 row_state: Interaction::default(),
                 readout_state: Interaction::default(),
                 editor: None,
@@ -807,7 +938,7 @@ mod tests {
             let state = Interaction::default();
             let layout = NumberRowLayout::for_control(ctx, &theme, style, rect, &numeric, ("Hardness", None), state);
             NumberRow { slider: CapySlider::Labeled, layout, label: "Hardness", readout: "100 %", mode: NumberRowMode::for_control(
-                style, &numeric, 1., 1., TransformId::ROOT),
+                style, &numeric, 1., 1., TransformId::ROOT), band: None,
                 row_state: state, readout_state: Interaction::FOCUSED, editor: Some(&editor), invalid: false,
             }.paint(ctx, &theme)
         });
@@ -847,6 +978,7 @@ mod tests {
                 label: "Angle",
                 readout: "90°",
                 mode: NumberRowMode::Dial { degrees: 90.0 },
+                band: None,
                 row_state: Interaction::default(),
                 readout_state: Interaction::default(),
                 editor: None,

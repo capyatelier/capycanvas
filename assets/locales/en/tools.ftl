@@ -195,7 +195,7 @@ tool-setting-smoothing = Smoothing
 tool-setting-group-blender = Blender
 brush-settings-title = Brush Settings
 brush-settings-section-stroke = Stroke
-brush-settings-section-smoothing = Smoothing and taper
+brush-settings-section-smoothing = Smoothing
 brush-settings-search = Search settings
 brush-settings-changes = { $count ->
     [one] 1 change

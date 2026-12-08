@@ -527,6 +527,7 @@ fn menu_is_live(
                 && (!check_hits || state.layout.hits.iter().any(|(_, h)| state.layout.parts.with_overlay(*h, |p| matches!(p,
                     OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)))
         }
+        AppPopupKey::BrushSettings { preset, .. } => snap.brush_settings.as_ref().is_some_and(|view| view.available && view.preset == *preset),
         AppPopupKey::Dialog(crate::dialogs::DialogItem::Brush(_)) => snap.brush_settings.is_some(),
         AppPopupKey::Dialog(_) => OpenDialog::of(snap).is_some(),
         AppPopupKey::TextEdit => true,

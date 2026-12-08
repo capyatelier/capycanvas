@@ -195,7 +195,7 @@ tool-setting-smoothing = Làm mượt
 tool-setting-group-blender = Cọ hòa màu
 brush-settings-title = Cài đặt cọ
 brush-settings-section-stroke = Nét
-brush-settings-section-smoothing = Làm mượt và thon nét
+brush-settings-section-smoothing = Làm mượt
 brush-settings-search = Tìm cài đặt
 brush-settings-changes = { $count ->
    *[other] { $count } thay đổi

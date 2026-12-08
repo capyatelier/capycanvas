@@ -27,11 +27,13 @@ pub mod adjustments {
 }
 
 pub mod brush_settings_header {
-    pub const TITLES_WIDTH: f32 = 168.0;
-    pub const TYPE_SLOT_WIDTH: f32 = 176.0;
-    pub const TYPE_MENU_WIDTH: f32 = 112.0;
+    pub const TITLES_WIDTH: f32 = 156.0;
+    pub const TYPE_SLOT_WIDTH: f32 = 198.0;
+    pub const TYPE_MENU_WIDTH: f32 = 140.0;
     pub const TYPE_GAP: f32 = 6.0;
     pub const GAP: f32 = 4.0;
+    pub const RULE_HEIGHT: f32 = 18.0;
+    pub const RULE_MARGIN: f32 = 6.0;
 }
 
 pub mod brushes {

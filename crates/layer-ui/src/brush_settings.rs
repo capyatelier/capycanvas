@@ -5,7 +5,7 @@ use layer_core::{BrushSensor, BrushSnapshot, BrushTarget};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrushSettingsSection {
     #[default]
@@ -29,6 +29,24 @@ impl BrushSettingsSection {
         Self::Tip, Self::Stroke, Self::Texture, Self::Material, Self::Bristles, Self::Watercolor,
         Self::Liquify, Self::Color, Self::Blending, Self::Blender, Self::Mixing, Self::Smoothing, Self::Pen,
     ];
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Tip => "layer-brush-symbolic",
+            Self::Stroke => "layer-brush-stroke-symbolic",
+            Self::Texture => "layer-grain-symbolic",
+            Self::Color => "layer-palette-symbolic",
+            Self::Material => "layer-material-hardness-symbolic",
+            Self::Bristles => "layer-bristle-scale-symbolic",
+            Self::Blender => "layer-blend-symbolic",
+            Self::Mixing => "layer-color-pickup-symbolic",
+            Self::Watercolor => "layer-watercolor-symbolic",
+            Self::Liquify => "layer-liquify-symbolic",
+            Self::Blending => "layer-color-mix-oklab-symbolic",
+            Self::Smoothing => "layer-edge-smooth-symbolic",
+            Self::Pen => "layer-pen-symbolic",
+        }
+    }
 
     fn label(self) -> MessageId {
         match self {
@@ -141,6 +159,7 @@ pub enum BrushSettingsAction {
     AddPenBinding { setting: String, input: PenInput },
     RemovePenBinding { setting: String, input: PenInput },
     OpenPenInput { input: PenInput },
+    OpenPenDynamics { setting: String },
     SetTipShape { shape: BrushTipShape },
     SelectTipImage { asset: String },
     ToggleTipImage { asset: String },
@@ -580,7 +599,7 @@ pub struct BrushTypeOption {
     pub action: crate::UiAction,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrushTipShape {
     #[default]
@@ -1073,11 +1092,32 @@ fn default_choice(option: &ToolOption, defaults: &BrushSnapshot, localizer: &Loc
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BrushNameCheck {
+    pub limit: usize,
+    pub taken: Vec<String>,
+    pub missing: Arc<str>,
+    pub too_long: Arc<str>,
+    pub taken_message: Arc<str>,
+}
+
+impl BrushNameCheck {
+    pub fn error(&self, raw: &str) -> Option<&str> {
+        let name = raw.trim();
+        if name.is_empty() { return Some(&self.missing); }
+        if name.chars().count() > self.limit { return Some(&self.too_long); }
+        let lower = name.to_lowercase();
+        self.taken.contains(&lower).then_some(&self.taken_message)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BrushSettingsGroup {
     pub section: BrushSettingsSection,
+    pub icon: &'static str,
     pub label: Arc<str>,
     pub description: Arc<str>,
     pub changed: bool,
+    pub show_well: bool,
     pub choices: Vec<BrushSettingsChoice>,
     pub leading_rows: u32,
     pub rows: Vec<BrushSettingRow>,
@@ -1096,6 +1136,7 @@ pub struct BrushSettingsView {
     pub preset: u32,
     pub title: Arc<str>,
     pub name_tooltip: Arc<str>,
+    pub name_check: Option<BrushNameCheck>,
     pub own: bool,
     pub changes: usize,
     pub changes_text: Arc<str>,
@@ -1133,10 +1174,16 @@ impl BrushSettingsView {
     pub fn choice(&self, id: &str) -> Option<&BrushSettingsChoice> {
         self.sections.iter().flat_map(|group| &group.choices).find(|choice| choice.id() == Some(id))
     }
+    pub fn choice_or_order(&self, id: &str) -> Option<&BrushSettingsChoice> {
+        self.choice(id).or_else(|| self.tip_well.as_ref()?.order.as_ref().filter(|order| order.id() == Some(id)))
+    }
+    pub fn color(&self, id: &str) -> Option<&BrushSettingsColor> {
+        self.sections.iter().flat_map(|group| &group.colors).find(|color| color.id == id)
+    }
     pub(crate) fn shows(&self, id: &str) -> bool {
         self.sections.iter().flat_map(|group| &group.rows)
             .any(|row| row.setting.id == id || row.setting.details.dynamics.iter().any(|dynamic| dynamic.setting.id == id))
-            || self.choice(id).is_some()
+            || self.choice_or_order(id).is_some()
     }
 }
 
@@ -1147,7 +1194,7 @@ impl BrushSettingsChoice {
             _ => None,
         }
     }
-    fn name(&self) -> Option<&str> {
+    pub fn name(&self) -> Option<&str> {
         match &self.option {
             ToolOption::Choice { label, .. } => Some(label),
             ToolOption::Checklist { items, .. } => items.first().map(|item| &*item.label),
@@ -1257,7 +1304,9 @@ fn brush_curve_view(
 pub(crate) struct BrushSettingsInput<'a> {
     pub preset: u32,
     pub base_preset: u32,
+    pub toolbar_context: crate::ToolbarContext,
     pub title: Arc<str>,
+    pub name_check: Option<BrushNameCheck>,
     pub own: bool,
     pub space: layer_core::color::RgbSpace,
     pub paints_color: bool,
@@ -1298,6 +1347,7 @@ pub(crate) fn unavailable_view(
         close_tooltip: localizer.text(MessageId::COMMON_CLOSE),
         preset: 0,
         name_tooltip: Arc::from(""),
+        name_check: None,
         own: false,
         changes: 0,
         changes_text: Arc::from(""),
@@ -1327,12 +1377,13 @@ pub(crate) fn unavailable_view(
 pub(crate) fn view(input: BrushSettingsInput<'_>, session: &BrushSettingsSession, localizer: &Localizer) -> BrushSettingsView {
     let changed = |id: &str| tool_settings::value(input.brush, id) != tool_settings::value(input.defaults, id);
     let about = |id: &str| tool_settings::about(id).map_or_else(|| Arc::from(""), |about| localizer.text(about));
-    let command = |label: MessageId, action| BrushRowMenuItem::Action { label: localizer.text(label), action };
+    let scoped = |action: crate::UiAction| crate::UiAction::ToolbarEdit { context: input.toolbar_context, action: Box::new(action) };
+    let command = |label: MessageId, action| BrushRowMenuItem::Action { label: localizer.text(label), action: scoped(action) };
     let mut sections: Vec<BrushSettingsGroup> = Vec::new();
     let mut working_rows = Vec::new();
     fn group<'a>(sections: &'a mut Vec<BrushSettingsGroup>, section: BrushSettingsSection, localizer: &Localizer) -> &'a mut BrushSettingsGroup {
         let index = sections.iter().position(|group| group.section == section).unwrap_or_else(|| {
-            sections.push(BrushSettingsGroup { section, label: localizer.text(section.label()), description: localizer.text(section.about()), changed: false, choices: Vec::new(), leading_rows: 0, rows: Vec::new(), colors: Vec::new() });
+            sections.push(BrushSettingsGroup { section, icon: section.icon(), label: localizer.text(section.label()), description: localizer.text(section.about()), changed: false, show_well: true, choices: Vec::new(), leading_rows: 0, rows: Vec::new(), colors: Vec::new() });
             sections.len() - 1
         });
         &mut sections[index]
@@ -1826,19 +1877,73 @@ pub(crate) fn view(input: BrushSettingsInput<'_>, session: &BrushSettingsSession
             (vec![page], more)
         })
     } else {
+        let english = Localizer::shared(crate::UiLanguage::English);
+        let tip_matches = tip_well.as_ref().is_some_and(|tip| {
+            let show_tiles = tip.shape != BrushTipShape::Round;
+            let order_texts = tip.order.as_ref().into_iter().flat_map(|order| {
+                let (ToolOption::Choice { label, items, .. } | ToolOption::Checklist { label, items, .. }) = &order.option else { return Vec::new() };
+                std::iter::once(&**label).chain(items.iter().map(|i| &*i.label)).collect()
+            });
+            let (en_shape, en_images, en_order) = (
+                english.text(MessageId::BRUSH_SETTINGS_TIP_SHAPE),
+                english.text(MessageId::BRUSH_SETTINGS_TIP_IMAGES),
+                english.text(MessageId::BRUSH_SETTINGS_TIP_ORDER),
+            );
+            let mut terms: Vec<&str> = vec![&*tip.shape_label, &*en_shape, "tip", "shape"];
+            terms.extend(tip.shape_options.iter().map(|o| &*o.label));
+            if show_tiles {
+                terms.extend([&*tip.images_label, &*en_images, "image"]);
+                terms.extend(tip.tiles.iter().map(|t| &*t.label));
+            }
+            if tip.order.is_some() {
+                terms.extend([&*en_order, "order"]);
+                terms.extend(order_texts);
+            }
+            found(&words, terms)
+        });
+        let texture_matches = texture_well.as_ref().is_some_and(|texture| {
+            let en_texture = english.text(MessageId::BRUSH_SETTINGS_TEXTURE_IMAGE);
+            found(&words, [
+                &*texture.label, &*en_texture, "texture", "paper", "grain", "image",
+            ].into_iter().chain(texture.tiles.iter().map(|t| &*t.label)))
+        });
         let matched = sections.iter().filter_map(|group| {
             if group.section == BrushSettingsSection::Pen {
-                let english = Localizer::shared(crate::UiLanguage::English);
-                let labels = PenInput::ALL.iter().flat_map(|i| [localizer.text(i.label()), english.text(i.label())]).collect::<Vec<_>>();
-                found(&words, [&*group.label, &*english.text(group.section.label()), "curve", "dynamics", "pen"]
-                    .into_iter().chain(labels.iter().map(|t| &**t))).then(|| group.clone())
+                let group_en = english.text(group.section.label());
+                let active_en: Vec<_> = pen.active.iter().map(|i| english.text(i.input.label())).collect();
+                let unused_en: Vec<_> = pen.unused.iter().map(|u| english.text(u.input.label())).collect();
+                let active_labels = pen.active.iter().map(|i| &*i.label);
+                let binding_labels = pen.active.iter().flat_map(|i| i.bindings.iter().map(|b| &*b.label));
+                let unused_labels = pen.unused.iter().flat_map(|u| [&*u.label, &*u.description]);
+                found(&words, [&*group.label, &*group_en, "curve", "dynamics", "pen"]
+                    .into_iter()
+                    .chain(active_labels)
+                    .chain(active_en.iter().map(|t| &**t))
+                    .chain(binding_labels)
+                    .chain(unused_labels)
+                    .chain(unused_en.iter().map(|t| &**t)))
+                    .then(|| BrushSettingsGroup { show_well: true, ..group.clone() })
             } else {
-                group.matching(&words)
+                let well = match group.section {
+                    BrushSettingsSection::Tip => tip_matches,
+                    BrushSettingsSection::Texture => texture_matches,
+                    _ => false,
+                };
+                match group.matching(&words) {
+                    Some(mut matched) => { matched.show_well = well; Some(matched) }
+                    None if well => Some(BrushSettingsGroup {
+                        choices: Vec::new(), leading_rows: 0, rows: Vec::new(), colors: Vec::new(), show_well: true, ..group.clone()
+                    }),
+                    None => None,
+                }
             }
         }).collect();
         (matched, None)
     };
-    let item = |label, action, enabled| crate::ContextMenuItem { enabled, ..crate::ContextMenuItem::command(localizer.text(label).to_string(), crate::UiAction::BrushSettings { action }) };
+    let item = |label, action, enabled| crate::ContextMenuItem {
+        enabled,
+        ..crate::ContextMenuItem::command(localizer.text(label).to_string(), scoped(crate::UiAction::BrushSettings { action }))
+    };
     let menu = crate::ContextMenu { title: String::new(), sections: [
         vec![
             item(MessageId::BRUSH_MENU_DUPLICATE, BrushSettingsAction::Duplicate, true),
@@ -1856,17 +1961,19 @@ pub(crate) fn view(input: BrushSettingsInput<'_>, session: &BrushSettingsSession
         vec![item(MessageId::BRUSH_SETTINGS_RESET_ALL, BrushSettingsAction::ResetAll, changes > 0)],
     ].into_iter().filter(|items: &Vec<_>| !items.is_empty()).collect() };
     let name_tooltip = localizer.text(if input.own { MessageId::BRUSH_SETTINGS_NAME_TOOLTIP } else { MessageId::BRUSH_SETTINGS_NAME_BUILT_IN });
+    let empty_message = localizer.text(if session.query.is_empty() { MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH_TO_EDIT } else { MessageId::BRUSH_SETTINGS_NO_MATCH });
     BrushSettingsView {
         dialog: crate::DialogIntent::canvas_panel(false),
         bounds: input.bounds,
         narrow: session.narrow,
         phone: session.phone,
         available: true,
-        empty_message: localizer.text(MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH_TO_EDIT),
+        empty_message,
         close_tooltip: localizer.text(MessageId::COMMON_CLOSE),
         preset: input.preset,
         title: input.title,
         name_tooltip,
+        name_check: input.name_check,
         own: input.own,
         changes,
         changes_text,
@@ -1890,6 +1997,7 @@ pub(crate) fn view(input: BrushSettingsInput<'_>, session: &BrushSettingsSession
 fn aliases(id: &str) -> &'static [&'static str] {
     match id {
         "spacing" => &["gap", "interval"],
+        tool_settings::TAPER => &["taper", "taper type"],
         "spacing_jitter" => &["jitter", "gap", "interval", "random spacing"],
         "roundness" => &["aspect", "thickness", "ratio", "flatness", "ellipse"],
         "squash_direction" => &["aspect", "vertical", "horizontal", "thickness"],

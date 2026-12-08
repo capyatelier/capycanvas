@@ -195,7 +195,7 @@ tool-setting-smoothing = Suavização
 tool-setting-group-blender = Misturador
 brush-settings-title = Configurações do pincel
 brush-settings-section-stroke = Traço
-brush-settings-section-smoothing = Suavização e afinamento
+brush-settings-section-smoothing = Suavização
 brush-settings-search = Buscar configurações
 brush-settings-changes = { $count ->
     [one] 1 alteração
