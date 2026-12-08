@@ -905,6 +905,9 @@ impl PreviewDeclaration {
                 if let Some(captured)=inputs.get(&target) {definition=definition.map(|definition|ContentVersion::derive(0x696e707574,&[definition,captured.version.clone()]));}
                 Ok(PreviewCommand {index,batch:batch.clone(),dabs:dabs.to_vec(),outputs,definition})
             }).collect::<Result<_,GpuRasterError>>()?;
+            if target_fill.is_none() && commands.iter().all(|command|command.outputs.is_empty()) {
+                continue;
+            }
             let target_fill=target_fill.map(|fill| {
                 let operation=fill.operation;let definition=operation_version(&operation,inputs.get(&target))?;
                 let coverage=match raster::contents::declared_coverage_versions(&operation.coverage.source) {Ok(versions)=>Some(versions),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>None,Err(error)=>return Err(error)};
@@ -1755,6 +1758,17 @@ pub(super) mod tests {
             let error=result.expect_err("a deleted expression cannot supply a current name");
             assert!(!error.is_preparation_pending(),"a deleted expression has no pending producer: {error:?}");
         }
+    }
+
+    #[test]
+    fn preview_declaration_omits_targets_whose_contacts_miss_the_canvas() {
+        let (document,target)=document();
+        let dabs=[[-25.,0.],[0.,-25.]].map(|[x,y]|Dab {center:layer_core::Point {x,y},radii:[20.;2],..preview_dab(0.)});
+        let style=layer_render::DabStyle {contact:None,..layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::DitherBlender),layer_core::StrokeTool::Brush)};
+        let mut batch=dab_batch(target,style,dabs[0].bounds().union(dabs[1].bounds()));
+        batch.kind=DabBatchKind::Preview;batch.stroke_end=false;batch.dab_count=2;
+        let declared=PreviewDeclaration::from_scene(FramePacket {dab_batches:&[batch],dabs:&dabs,..packet(document.scene(),document.composition().size)},IdMap::default(),IdMap::default(),PreviewQuality::default(),None,None).unwrap();
+        assert!(declared.is_none());
     }
 
 }
