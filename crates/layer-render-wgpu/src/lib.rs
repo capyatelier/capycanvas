@@ -1232,8 +1232,6 @@ pub struct WgpuRasterizer {
     uploads: Uploads,
     restore_uploads: Uploads,
     snapshot_job: Option<snapshot::SnapshotJob>,
-    #[cfg(target_arch = "wasm32")]
-    snapshot_worker_callback: Option<snapshot::BrowserSnapshot>,
     zero_pages: [wgpu::Texture; 2],
     _zero_charge: residency::Charge,
     empty_start: PageSurface,
@@ -1680,8 +1678,6 @@ impl WgpuRasterizer {
             uploads,
             restore_uploads,
             snapshot_job: None,
-            #[cfg(target_arch = "wasm32")]
-            snapshot_worker_callback: None,
             zero_pages,
             _zero_charge: zero_charge,
             empty_start,
@@ -7106,7 +7102,6 @@ mod curves_calibration_tests;
 mod lut3d_tests;
 #[cfg(target_arch = "wasm32")]
 impl WgpuRasterizer {
-    pub fn set_snapshot_worker(&mut self, worker: snapshot::BrowserSnapshot) { self.snapshot_worker_callback = Some(worker); }
     pub fn set_browser_image_decoder(&mut self, worker: BrowserImageDecoder) { self.browser_image_decoder = Some(worker); }
     pub fn set_browser_raster_decoder(&mut self, worker: BrowserRasterDecoder) { self.browser_raster_decoder = Some(worker); }
     #[cfg(target_arch = "wasm32")]

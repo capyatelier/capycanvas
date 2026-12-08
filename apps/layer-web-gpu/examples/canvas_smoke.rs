@@ -4,6 +4,7 @@ use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::render_thread::{RenderWorker, WakeHost};
 use layer_canvas_host::surface::{Geometry, OutputScale};
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+use layer_ui::{CommandId, LayerCanvasTool, UiAction};
 use ctk_loop::LoopHost;
 use layer_web_gpu::canvas::{WebCanvasParent, install_raster_workers, platform};
 use std::sync::Arc;
@@ -67,6 +68,21 @@ async fn backed_tiles(session: &Session) -> Result<usize, JsValue> {
     Ok(data.tiles.len())
 }
 
+async fn transform(session: &mut Session) -> Result<(), JsValue> {
+    let busy = |session: &Session| session.command(CommandId::CancelTransform).enabled;
+    let refused = |session: &Session, what: &str| js(session.state().notice.as_ref().map_or(what, |notice| &notice.text));
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).map_err(js)?;
+    settle(session, |session| session.state().layer_tools.tool == LayerCanvasTool::Transform || !busy(session)).await?;
+    if session.state().layer_tools.tool != LayerCanvasTool::Transform { return Err(refused(session, "Transform did not open")); }
+    let revision = session.engine().document().revision;
+    for command in [CommandId::TransformFlipHorizontal, CommandId::ApplyTransform] {
+        let _ = session.dispatch(UiAction::Invoke { command }).map_err(js)?;
+    }
+    settle(session, |session| !busy(session)).await?;
+    if session.engine().document().revision == revision { return Err(refused(session, "Transform did not apply")); }
+    Ok(())
+}
+
 fn pen(session: &mut Session, sequence: u64, phase: PenPhase, x: f32) {
     let [a, b, c, d, x0, y0] = session.camera().document_to_surface();
     let y = EXTENT as f32 / 2.;
@@ -120,6 +136,7 @@ pub async fn draw_stroke(canvas: web_sys::HtmlCanvasElement, glue: String) -> Re
     if backed_tiles(&session).await? == 0 {
         return Err(js("The stroke captured no tiles"));
     }
+    transform(&mut session).await?;
     Ok(before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0)
         .filter(|(old, new)| old.iter().zip(new.iter()).any(|(a, b)| a.abs_diff(*b) > 32)).count() as u32)
 }

@@ -50,7 +50,7 @@ try {
   assert.deepEqual(cdp.errors, []);
   assert.ok(changed > 100, `the stroke changed ${changed} canvas pixels`);
   assert.ok(workers.includes('capy-raster-encode'), `raster tiles were encoded in a worker (workers: ${workers.join(', ') || 'none'})`);
-  console.log(`Canvas smoke: one stroke changed ${changed} canvas pixels; a worker encoded its tiles`);
+  console.log(`Canvas smoke: one stroke changed ${changed} canvas pixels; a worker encoded its tiles; Transform flipped it`);
 } finally {
   await cdp.close();
   server.close();

@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(not(target_arch = "wasm32"))]
 impl SnapshotGpu {
     async fn run_snapshot(&self, request: layer_render::SnapshotRequest, control: CaptureControl)
         -> Result<layer_render::SnapshotResult, String> {
@@ -51,10 +50,6 @@ impl<T> Drop for Job<T> {
         crate::compile::retire(self.worker.take());
     }
 }
-#[cfg(target_arch = "wasm32")]
-pub type BrowserSnapshot = std::rc::Rc<dyn Fn(layer_render::SnapshotRequest, CaptureControl)
-    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<layer_render::SnapshotResult, String>>>>>;
-
 impl<T> Job<T> {
     fn pending(control:CaptureControl)->(Self,Publisher<T>) {
         let completion=Arc::new(std::sync::Mutex::new(Completion {outcome:Outcome::Pending,wake:None}));
@@ -105,25 +100,21 @@ impl<T> Job<T> {
     }
 }
 impl SnapshotJob {
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn start(gpu: SnapshotGpu, request: layer_render::SnapshotRequest) -> Result<Self, String> {
         let wake=gpu.preparation_wake.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         let job=Self::spawn("capy-snapshot", move |control| pollster::block_on(gpu.run_snapshot(request, control)))?;
+        #[cfg(target_arch = "wasm32")]
+        let job=Self::spawn_local(move |control| async move { gpu.run_snapshot(request, control).await });
         if let Some(wake)=wake {job.set_wake(wake);}
         Ok(job)
-    }
-    #[cfg(target_arch = "wasm32")]
-    pub fn start(worker: BrowserSnapshot, request: layer_render::SnapshotRequest) -> Result<Self, String> {
-        Ok(Self::spawn_local(move |control| worker(request, control)))
     }
 }
 
 impl WgpuRasterizer {
     pub fn start_snapshot(&self, request: layer_render::SnapshotRequest) -> Result<SnapshotJob, GpuRasterError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        return SnapshotJob::start(self.snapshot_gpu(), request).map_err(GpuRasterError::Color);
         #[cfg(target_arch = "wasm32")]
-        {
+        let request = {
             let mut request = request;
             let context = self.evaluation_context();
             let query = match &mut request {
@@ -132,12 +123,9 @@ impl WgpuRasterizer {
                 layer_render::SnapshotRequest::LevelsStatistics(query) => Some(query), _ => None,
             };
             if let Some(query) = query { query.set_context(context); }
-            let worker = self.snapshot_worker_callback.clone()
-                .ok_or_else(|| GpuRasterError::Color("Snapshot worker unavailable".into()))?;
-            let job = SnapshotJob::start(worker, request).map_err(GpuRasterError::Color)?;
-            if let Some(wake) = &self.preparation_wake { job.set_wake(wake.clone()); }
-            Ok(job)
-        }
+            request
+        };
+        SnapshotJob::start(self.snapshot_gpu(), request).map_err(GpuRasterError::Color)
     }
 }
 
