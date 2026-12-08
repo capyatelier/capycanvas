@@ -866,6 +866,7 @@ fn estimated_input_abi_matches_its_accepted_values(timely: bool) {
                 app.action(json!({"type":"set_color","rgba":[0.8,0.15,0.2,1]}));
                 app.draw_frame();
                 if wash {
+                    app.action(json!({"type":"set_tool_setting","id":"drying_time","value":layer_core::WatercolorDrying::MIN_SECONDS}));
                     app.with(|native| native.host.session.engine().recording.lock().unwrap().start("apple").unwrap());
                 }
                 let revision = unsafe { capy_apple_camera_revision(app.0) };
@@ -939,9 +940,9 @@ fn estimated_input_abi_matches_its_accepted_values(timely: bool) {
                         let backed = document.target_raster(document.active_target().unwrap()).unwrap().host_backed();
                         !engine.is_wet() && !engine.wet_refresh_pending() && backed
                     };
-                    let start = app.2.get();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                     while !dry() {
-                        assert!(app.2.get() - start < 30_000_000_000, "the wash dries and is captured within 30 s of frame time: {platform}/{brush:?}");
+                        assert!(std::time::Instant::now() < deadline, "the wash dries and is captured within 30 s: {platform}/{brush:?}");
                         app.draw_frame();
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }

@@ -127,7 +127,14 @@ fn apple_dialog_pages_and_alerts_preserve_visible_bounds() {
             if role == layer_ui::DialogRole::Editor {
                 assert_eq!(expected.single_pane(), platform == 0 && viewport[0].min(viewport[1]) < 480);
             }
-            if role == layer_ui::DialogRole::Alert { assert_eq!(expected,layer_ui::DialogPresentation::Floating); }
+            if role == layer_ui::DialogRole::Alert {
+                let presentation = if layer_ui::alert_dialog_sheet(viewport.map(|v| v as f32)) {
+                    layer_ui::DialogPresentation::CanvasPanel(visible)
+                } else {
+                    layer_ui::DialogPresentation::Floating
+                };
+                assert_eq!(expected, presentation);
+            }
         }
         assert_eq!(app.state(),state);
     }

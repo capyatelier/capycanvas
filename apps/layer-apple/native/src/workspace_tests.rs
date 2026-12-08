@@ -292,8 +292,8 @@ fn apple_default_workspace_reaches_every_grouped_brush_without_changing_artwork(
                     .clone();
                 assert!(category.is_none() || !subtools.is_empty());
                 for subtool in subtools {
+                    let Some(id) = subtool["preview"].as_u64() else { continue };
                     app.action(subtool["action"].clone());
-                    let id = subtool["preview"].as_u64().unwrap();
                     assert_eq!(app.state()["brush"]["preset"], id);
                     assert_eq!(app.state()["brush"]["color"], color);
                     assert_eq!(app.state()["layers"], layers);

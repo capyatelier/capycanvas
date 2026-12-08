@@ -188,17 +188,21 @@ fn apple_paper_preview_leases_outlive_the_editor_and_match_shared_pixels() {
 #[test]
 fn apple_paper_worker_failure_retires_its_request_without_authored_changes() {
     let directory=std::env::temp_dir().join(format!("capy-apple-paper-error-{}",layer_workspace::new_id()));
-    let app=App::new(1);app.action(json!({"type":"select_layer","id":layer(&app)}));
+    let app=App::new(1);
+    app.borrow().host.session.renderer_mut().0=Some(native_renderer());
+    app.draw_until_idle();app.launched();
+    app.action(json!({"type":"select_layer","id":layer(&app)}));
     effect(&app,json!({"op":"import_paper","layer":layer(&app)}));
     let id=paper_request(&app);let job=PaperJob::new(&app,id,&directory);
     let before=document(&app);let mark=checkpoint(&app);let dirty=app.state()["document_file"]["modified"].clone();
     unsafe { capy_paper_work(job.0,-1,c"Invalid input".as_ptr()) };
     let error=unsafe { capy_paper_error(job.0) };assert!(!(error==0));
-    capy_apple_string_free(error);
+    let message=handles::take_text(error).to_string_lossy().into_owned();
     job.apply(&app);assert_project_document(&document(&app),&before);assert_eq!(checkpoint(&app),mark);
     assert_eq!(app.state()["document_file"]["modified"],dirty);
     assert!(!app.borrow().host.session.state().requests.iter().any(|item|item.id==id));
-    assert!(app.state()["host_error"].is_string());
+    assert_eq!(app.state()["notice"]["text"],message);
+    assert!(app.state()["host_error"].is_null());
 }
 
 fn remembered_launch(directory: &std::path::Path, id: &str) -> String {
@@ -362,13 +366,20 @@ fn apple_failed_initial_material_notifies_once_and_reload_does_not_repeat_the_fa
     assert_eq!(app.borrow().host.session.state().settings.new_document.paper.as_deref(),Some(id.as_str()));
     assert!(!app.borrow().host.session.state().requests.iter().any(|request|matches!(request.kind,
         layer_ui::HostRequestKind::Paper {..}|layer_ui::HostRequestKind::SaveSettings {..})));
+    app.borrow().host.session.renderer_mut().0=Some(native_renderer());
+    app.draw_until_idle();app.launched();
     app.action(json!({"type":"select_layer","id":layer(&app)}));
     effect(&app,json!({"op":"set","layer":layer(&app),"key":"texture","value":{"kind":"choice","value":layer_core::paper::built_in_papers().len()}}));
     let request=paper_request(&app);let job=PaperJob::new(&app,request,&directory);
     unsafe {capy_paper_work(job.0,-1,c"Cotton".as_ptr())};
-    let error=unsafe {capy_paper_error(job.0)};assert!(!(error==0));capy_apple_string_free(error);job.apply(&app);
+    let error=unsafe {capy_paper_error(job.0)};assert!(!(error==0));
+    let message=handles::take_text(error).to_string_lossy().into_owned();
+    job.apply(&app);
     assert!(!app.borrow().host.session.state().requests.iter().any(|item|item.id==request));
-    assert!(app.state()["host_error"].is_string());assert_project_document(&document(&app),&before);
+    assert!(app.borrow().host.session.last_notice_id() > notice);
+    assert_eq!(app.state()["notice"]["text"], message);
+    assert!(app.state()["host_error"].is_null());
+    assert_project_document(&document(&app),&before);
     let job=PaperJob::new(&app,0,&directory);job.work(None);job.apply(&app);
     assert!(!app.borrow().host.session.state().requests.iter().any(|request|matches!(request.kind,layer_ui::HostRequestKind::Paper {..})));
     std::fs::remove_dir_all(directory).unwrap();

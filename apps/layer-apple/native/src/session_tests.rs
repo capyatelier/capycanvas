@@ -346,6 +346,7 @@ fn presented_pixel(app: &App) -> [u8; 4] {
     });
     let mut presenter = layer_render_wgpu::ViewportPresenter::for_surface(renderer,
         wgpu::TextureFormat::Rgba8UnormSrgb, layer_render_wgpu::SdrSurfaceColor::Srgb).unwrap();
+    pollster::block_on(presenter.prepare(renderer)).unwrap();
     presenter.present(renderer, &texture.create_view(&Default::default()), view,
         host.session.state().palette.surround_linear).unwrap();
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
