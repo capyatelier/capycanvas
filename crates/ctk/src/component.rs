@@ -1584,6 +1584,7 @@ struct ScrollDragState {
     start_raw_y: f32,
     settle: crate::DragSettle,
     moved: bool,
+    now_ns: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1678,7 +1679,7 @@ impl ScrollView {
         match event.phase {
             PointerPhase::Down => match area {
                 Some((sid, tx, max)) if allows_drag_scroll(event.source) && max > 0.0 => {
-                    let update = self.begin_drag(sid, Some(tx), max, event.pos, event.device_ns);
+                    let update = self.begin_drag(sid, Some(tx), max, event);
                     if event.gesture.is_some() && let Some(drag) = self.drag.as_mut() { drag.moved = true; }
                     update
                 }
@@ -1719,12 +1720,11 @@ impl ScrollView {
     fn start_settle<Msg>(
         &mut self,
         drag: ScrollDragState,
-        release_ns: u64,
+        velocity_y: f32,
         now_ns: u64,
         resp: &mut Update<Msg>,
     ) {
-        let (reach, mut settle) = (self.reach(), drag.settle);
-        let velocity_y = settle.velocity(release_ns).clamp(-4000.0, 4000.0);
+        let (reach, mut settle, velocity_y) = (self.reach(), drag.settle, velocity_y.clamp(-4000.0, 4000.0));
         settle.settle_from(&scroll_settle_spec(drag.max_scroll_y, reach), self.offset_y, velocity_y, now_ns, false);
         match drag.transform_id.filter(|_| settle.is_moving() && drag.max_scroll_y > 0.0) {
             Some(transform) => resp.push_effect(Effect::StartFling(ScrollFlingAnim {
@@ -1755,21 +1755,21 @@ impl ScrollView {
         scroll_id: ScrollId,
         transform_id: Option<TransformId>,
         max_scroll_y: f32,
-        pos: [f32; 2],
-        device_ns: u64,
+        event: &PointerEvent,
     ) -> Update<Msg> {
         let mut settle = crate::DragSettle::at(self.offset_y);
-        settle.press(device_ns);
+        settle.press(event.device_ns);
         let axis = self.bound.map_or(Axis::Vertical, |b| b.axis);
         self.drag = Some(ScrollDragState {
             axis,
             scroll_id,
             transform_id,
             max_scroll_y,
-            origin_y: axis.along(pos),
+            origin_y: axis.along(event.pos),
             start_raw_y: scroll_settle_spec(max_scroll_y, self.reach()).raw(self.offset_y),
             settle,
             moved: false,
+            now_ns: event.now_ns,
         });
         Update::consumed().with_scroll_capture(self.key)
     }
@@ -1782,11 +1782,11 @@ impl ScrollView {
         resp.consumed = true;
         let dy_total = drag.origin_y - drag.axis.along(pos);
         if !drag.moved && dy_total.abs() < event.slop() { return resp; }
-        drag.moved = true;
+        (drag.moved, drag.now_ns) = (true, event.now_ns);
         let max = drag.max_scroll_y;
         let shown = drag.settle.drag(&scroll_settle_spec(max, reach), drag.start_raw_y + dy_total, device_ns, false);
         self.offset_y = shown;
-        let needs_rebuild = (shown - self.built_offset_y).abs() >= self.rebuild_threshold;
+        let needs_rebuild = (shown.clamp(0.0, max.max(0.0)) - self.built_offset_y).abs() >= self.rebuild_threshold;
         if needs_rebuild { self.revision = self.revision.wrapping_add(1); }
         resp.push_effect(Effect::ScrollTo(self.key, shown));
         resp.rebuild |= needs_rebuild;
@@ -1804,7 +1804,8 @@ impl ScrollView {
         let mut resp = Update::consumed()
             .with_release();
         if drag.moved {
-            self.start_settle(drag, release_ns, now_ns, &mut resp);
+            let velocity_y = drag.settle.velocity(release_ns);
+            self.start_settle(drag, velocity_y, now_ns, &mut resp);
             self.revision = self.revision.wrapping_add(1);
             resp.rebuild = true;
         }
@@ -1817,8 +1818,14 @@ impl ScrollView {
                 .with_release()
                 .with_rebuild();
         }
-        if self.drag.take().is_none() { return Update::ignored(); }
-        Update::consumed().with_release()
+        let Some(drag) = self.drag.take() else { return Update::ignored() };
+        let mut resp = Update::consumed().with_release();
+        if self.offset_y != self.offset_y.clamp(0.0, drag.max_scroll_y.max(0.0)) {
+            let now_ns = drag.now_ns;
+            self.start_settle(drag, 0.0, now_ns, &mut resp);
+            resp.rebuild = true;
+        }
+        resp
     }
 }
 

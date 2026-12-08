@@ -474,12 +474,8 @@ impl SyncedScrollOffset {
         ]
     }
 
-    pub fn apply_compositor_delta(&mut self, delta: [f32; 2], max_scroll: [f32; 2]) -> [f32; 2] {
-        for axis in 0..2 {
-            let target = (self.base[axis] + self.pending_delta[axis] + self.active_delta[axis] + delta[axis])
-                .clamp(0.0, max_scroll[axis].max(0.0));
-            self.active_delta[axis] = target - self.base[axis] - self.pending_delta[axis];
-        }
+    pub fn apply_compositor_delta(&mut self, delta: [f32; 2]) -> [f32; 2] {
+        self.active_delta = [self.active_delta[0] + delta[0], self.active_delta[1] + delta[1]];
         self.current()
     }
 
@@ -537,8 +533,7 @@ impl ScrollTree {
 
     pub fn scroll_by(&mut self, id: ScrollId, delta: [f32; 2], transforms: &mut TransformTree) -> [f32; 2] {
         let Some(node) = self.nodes.get_mut(id.0 as usize) else { return [0.0, 0.0] };
-        let max_scroll = node.max_scroll();
-        let current = node.offset.apply_compositor_delta(delta, max_scroll);
+        let current = node.offset.apply_compositor_delta(delta);
         transforms.set_translation(node.transform, [-current[0], -current[1]]);
         transforms.resolve();
         current

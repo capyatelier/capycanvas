@@ -198,7 +198,7 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
         transform: tx,
     });
 
-    let down = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 100.0], 1_000_000);
+    let down = scroll.begin_drag::<()>(sid, Some(tx), 400.0, &PointerEvent::touch(1, PointerPhase::Down, [50.0, 100.0], [200.0; 2], 1_000_000));
     assert!(down.consumed);
     let small = scroll.move_drag::<()>(&PointerEvent::touch(1, PointerPhase::Move, [50.0, 98.0], [200.0; 2], 5_000_000));
     assert!(small.effects_vec().is_empty());
@@ -206,7 +206,7 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     assert!(up.intents_vec().is_empty());
     assert!(!up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))));
 
-    let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 200.0], 20_000_000);
+    let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, &PointerEvent::touch(1, PointerPhase::Down, [50.0, 200.0], [200.0; 2], 20_000_000));
     let mv = scroll.move_drag::<()>(&PointerEvent::touch(1, PointerPhase::Move, [50.0, 140.0], [200.0; 2], 36_000_000));
     assert_eq!(mv.effects_vec(), vec![Effect::ScrollTo(area, 60.0)]);
     let up_fling = scroll.end_drag::<()>(40_000_000, 40_000_000);
@@ -215,7 +215,7 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     assert_eq!(fling.key, area);
     assert_eq!(fling.scroll_id, sid);
 
-    let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 200.0], 50_000_000);
+    let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, &PointerEvent::touch(1, PointerPhase::Down, [50.0, 200.0], [200.0; 2], 50_000_000));
     let cancel = scroll.cancel_drag::<()>();
     assert!(cancel.effects_vec().is_empty());
     assert!(!scroll.has_active_drag());

@@ -455,8 +455,7 @@ impl CompositorMotionState {
 
         for (&scroll, &offset_y) in &self.scroll_offsets {
             if let Some(node) = scene.scrolls.get_mut(scroll) {
-                let (id, axis) = (node.transform, scroll_axis(node));
-                let y = offset_y.clamp(0.0, axis.along(node.max_scroll()));
+                let (id, axis, y) = (node.transform, scroll_axis(node), offset_y);
                 node.offset = ctk_scene::SyncedScrollOffset { base: axis.vector(y), ..Default::default() };
                 let prev = self
                     .last_bounds
@@ -648,6 +647,10 @@ mod tests {
     }
 
     fn scroll_edge_run(start: f32, drag: &[(f32, u64)], frame_ns: u64, reduced: bool) -> (Vec<f32>, Vec<f32>, u64, f32) {
+        scroll_edge_end(start, drag, frame_ns, reduced, crate::PointerPhase::Up)
+    }
+
+    fn scroll_edge_end(start: f32, drag: &[(f32, u64)], frame_ns: u64, reduced: bool, end: crate::PointerPhase) -> (Vec<f32>, Vec<f32>, u64, f32) {
         use crate::{PointerEvent, PointerPhase, component::ScrollView, dispatch::Effect};
         let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 400.0), 1.0);
         let tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
@@ -666,7 +669,7 @@ mod tests {
             shown.push(scroll.offset_y());
         }
         let release = drag.last().unwrap().1 * ms;
-        let up = scroll.handle_pointer::<()>(&touch(PointerPhase::Up, drag.last().unwrap().0, release), Some((sid, tx, max)));
+        let up = scroll.handle_pointer::<()>(&touch(end, drag.last().unwrap().0, release), Some((sid, tx, max)));
         let fling = up.effects_iter().find_map(|e| match e { Effect::StartFling(f) => Some(*f), _ => None }).expect("the release settles on the compositor");
         let mut comp = CompositorMotionState::new();
         comp.set_reduced_motion(reduced);
@@ -700,6 +703,25 @@ mod tests {
             assert!(took as f32 * 1e-9 <= analytic + frame as f32 * 1e-9, "settles within {analytic} s, took {took} ns at {frame} ns frames");
             assert!(path.iter().all(|y| *y <= 0.25) && path.windows(2).all(|pair| pair[1] >= pair[0] - 1e-3), "critically damped: no bounce past the edge: {path:?}");
         }
+    }
+
+    #[test]
+    fn a_cancelled_overdrag_springs_back_to_the_edge_and_a_cancel_inside_the_range_stays_put() {
+        let drag: Vec<(f32, u64)> = (0..=12).map(|i| (100.0 + 40.0 * i as f32, 8 * i as u64)).collect();
+        let (shown, path, _, target) = scroll_edge_end(0.0, &drag, 8_333_333, false, crate::PointerPhase::Cancel);
+        assert!(*shown.last().unwrap() < -20.0 && target == 0.0 && *path.last().unwrap() == 0.0, "{shown:?} {path:?}");
+        assert!(path.iter().all(|y| *y <= 0.25 && *y >= *shown.last().unwrap()), "the cancel springs back from where the overdrag was: {path:?}");
+        let mut scroll = crate::component::ScrollView::new(ScrollAreaKey(9));
+        let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 400.0), 1.0);
+        let tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let sid = scene.scrolls.push(ctk_scene::ScrollNode { offset: ctk_scene::SyncedScrollOffset::default(),
+            content_size: ctk_scene::Size::new(200.0, 1400.0), viewport_size: ctk_scene::Size::new(200.0, 400.0), transform: tx });
+        scroll.sync_offset(500.0, Some(1000.0));
+        let touch = |phase, y: f32, at: u64| crate::PointerEvent::from_source(crate::PointerSource::Touch { id: 1 }, phase, [100.0, y], [200.0, 400.0], at);
+        let _ = scroll.handle_pointer::<()>(&touch(crate::PointerPhase::Down, 300.0, 0), Some((sid, tx, 1000.0)));
+        let _ = scroll.handle_pointer::<()>(&touch(crate::PointerPhase::Move, 200.0, 8_000_000), Some((sid, tx, 1000.0)));
+        let cancel = scroll.cancel_drag::<()>();
+        assert!(cancel.effects_vec().is_empty() && scroll.offset_y() == 600.0, "{:?}", cancel.effects_vec());
     }
 
     #[test]

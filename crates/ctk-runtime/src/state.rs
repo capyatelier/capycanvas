@@ -685,7 +685,7 @@ impl DirectScrollState {
         }
         for target in &mut self.targets {
             if target.key == key {
-                target.offset_y = offset_y.clamp(0.0, target.max_scroll_y.max(0.0));
+                target.offset_y = offset_y;
                 sync(target.scroll_id, target.offset_y);
             }
         }
@@ -1737,7 +1737,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_scroll_state_accumulates_clamps_and_respects_input_seq() {
+    fn direct_scroll_state_accumulates_clamps_wheels_passes_overdrag_and_respects_input_seq() {
         let mut t = ctk_scene::ScrollTree::new();
         let tx14 = push_test_scroll(&mut t, ctk_scene::TransformId::ROOT);
         let tx15 = push_test_scroll(&mut t, ctk_scene::TransformId::ROOT);
@@ -1771,6 +1771,12 @@ mod tests {
         let third = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 40.0], 13).unwrap();
         assert_eq!(third, (9, ScrollAreaKey(1), tx14, 50.0));
         assert!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 10.0], 14).is_none());
+        let mut sent = Vec::new();
+        scrolls.sync_offset(9, ScrollAreaKey(1), 68.0, 15, |_, offset| sent.push(offset));
+        scrolls.sync_offset(9, ScrollAreaKey(1), -24.0, 16, |_, offset| sent.push(offset));
+        assert_eq!(sent, [68.0, -24.0], "a scroll view's resisted overdrag reaches the compositor as the view shows it");
+        let wheel = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 4.0], 17).unwrap();
+        assert_eq!(wheel.3, 0.0, "a wheel scroll from an overdrag lands inside the range");
     }
 
     #[test]

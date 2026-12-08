@@ -1481,6 +1481,126 @@ fn virtualized_brushes_scroll_launches_compositor_fling_and_settles() {
     assert_eq!(step1.scroll_updates[0].0, fling.key);
 }
 
+struct PresentedList { host: WorkspaceHost, built: crate::host::BuiltScene, comp: ctk::CompositorMotionState, key: ScrollAreaKey, at: [f32; 2], pen: bool }
+
+impl PresentedList {
+    const VP: [f32; 2] = [1600.0, 1000.0];
+
+    fn brushes(pen: bool, offset: f32) -> Self {
+        let mut session = test_session();
+        let _ = session.dispatch(UiAction::SelectBrush { id: 1 });
+        let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Brushes, visible: true } });
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap_from(&mut session, None, 0), 0);
+        let _ = host.build_scene(Self::VP, 1.0, Some(true), 0);
+        let key = crate::panel_ctx::scroll_keys::BRUSHES;
+        host.sync_scroll_offset(key, offset);
+        let built = host.build_scene(Self::VP, 1.0, Some(true), 1);
+        let list = host.target_arr(TargetQuery::BrushesList).expect("list:brushes");
+        Self { host, built, comp: ctk::CompositorMotionState::new(), key, at: [list[0] + list[2] * 0.5, list[1] + 40.0], pen }
+    }
+
+    fn scroll_id(&self) -> ctk_scene::ScrollId { self.host.latest_layout().scroll_bindings.get(&self.key).expect("brushes binding").scroll_id }
+
+    fn contact(&mut self, phase: ContactPhase, dy: f32, t: u64) {
+        let pos = [self.at[0], self.at[1] + dy];
+        let out = if self.pen { self.host.pen_event(phase, pos, Self::VP, t) } else { self.host.touch_event(5, phase, pos, Self::VP, t) };
+        let sid = self.scroll_id();
+        for op in &out.ops {
+            match op {
+                AppOutputOp::Effect(Effect::ScrollTo(key, y)) if *key == self.key => self.comp.set_scroll_offset(sid, *y),
+                AppOutputOp::Effect(effect) => self.comp.apply_effects(std::slice::from_ref(effect)),
+                _ => {}
+            }
+        }
+    }
+
+    fn rebuild(&mut self, t: u64) {
+        self.built = self.host.build_scene(Self::VP, 1.0, Some(true), t);
+        self.comp.sync_from(&self.built.motion);
+        self.comp.clear_scroll_offsets();
+    }
+
+    fn present(&mut self, t: u64) -> f32 {
+        let mut scene = self.built.scene.clone();
+        let step = self.comp.apply_and_step(t, &mut scene);
+        for (key, y) in step.scroll_updates { self.host.sync_scroll_offset(key, y); }
+        scene.scrolls.get(self.scroll_id()).expect("brushes scroll node").offset.current()[1]
+    }
+
+    fn drag(&mut self, steps: &[f32], t: &mut u64) -> Vec<(f32, f32, f32)> {
+        self.contact(ContactPhase::Down, 0.0, *t);
+        steps.iter().map(|dy| {
+            *t += 8_000_000;
+            self.contact(ContactPhase::Move, *dy, *t);
+            let (shown, live) = (self.host.scroll_offset(self.key), self.present(*t));
+            self.rebuild(*t);
+            (shown, live, self.present(*t))
+        }).collect()
+    }
+
+    fn release(&mut self, dy: f32, t: &mut u64) -> Vec<f32> {
+        *t += 8_000_000;
+        self.contact(ContactPhase::Up, dy, *t);
+        let mut path = Vec::new();
+        for frame in 1..=180u64 {
+            if frame % 4 == 0 { self.rebuild(*t); }
+            *t += 8_333_333;
+            path.push(self.present(*t));
+            if !self.comp.is_active() { break; }
+        }
+        path
+    }
+}
+
+#[test]
+fn a_finger_or_pen_overdrag_past_a_list_end_shows_on_screen_and_springs_back_from_where_it_was_shown() {
+    for pen in [false, true] {
+        let mut list = PresentedList::brushes(pen, 0.0);
+        let mut t = 1_000_000_000;
+        let steps: Vec<f32> = (1..=12).map(|i| 160.0 * i as f32 / 12.0).collect();
+        let drag = list.drag(&steps, &mut t);
+        for (shown, live, rebuilt) in &drag {
+            assert!((live - shown).abs() < 0.01 && (rebuilt - shown).abs() < 0.01,
+                "pen {pen}: the screen shows the overdrag the list resists to, {shown}, not {live} live or {rebuilt} rebuilt: {drag:?}");
+        }
+        let over: Vec<f32> = drag.iter().map(|(shown, ..)| -shown).collect();
+        assert!(over.windows(2).all(|pair| pair[1] >= pair[0]) && over[11] > 20.0 && over[11] < 160.0 - 20.0,
+            "pen {pen}: past the top the list follows the finger with resistance: {over:?}");
+        let last = drag[11].1;
+        let path = list.release(160.0, &mut t);
+        let frames: Vec<f32> = [last].into_iter().chain(path.iter().copied()).collect();
+        assert!(frames.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 14.0),
+            "pen {pen}: the release springs back from where the overdrag was shown, without a jump: {frames:?}");
+        assert!(path.iter().all(|y| *y <= 0.25) && *path.last().unwrap() == 0.0 && !list.comp.is_active(),
+            "pen {pen}: it settles at the top edge without bouncing past it: {path:?}");
+        let low = path.iter().position(|y| *y == path.iter().copied().fold(f32::MAX, f32::min)).unwrap();
+        assert!(path[low..].windows(2).all(|pair| pair[1] >= pair[0] - 1e-3), "pen {pen}: critically damped return: {path:?}");
+        assert_eq!(list.host.scroll_offset(list.key), 0.0);
+    }
+}
+
+#[test]
+fn a_finger_or_pen_fling_into_a_list_end_carries_on_screen_into_the_overshoot_and_returns() {
+    for pen in [false, true] {
+        let mut list = PresentedList::brushes(pen, 150.0);
+        assert_eq!(list.host.scroll_offset(list.key), 150.0);
+        let mut t = 1_000_000_000;
+        let steps: Vec<f32> = (1..=6).map(|i| 20.0 * i as f32).collect();
+        let drag = list.drag(&steps, &mut t);
+        assert!(drag.iter().all(|(shown, live, rebuilt)| (live - shown).abs() < 0.01 && (rebuilt - shown).abs() < 0.01), "pen {pen}: {drag:?}");
+        let path = list.release(120.0, &mut t);
+        let frames: Vec<f32> = [drag[5].1].into_iter().chain(path.iter().copied()).collect();
+        assert!(frames.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 4000.0 * 0.0084 + 1.0), "pen {pen}: the fling continues from the release: {frames:?}");
+        let low = frames.iter().copied().fold(f32::MAX, f32::min);
+        assert!(low < -1.0, "pen {pen}: the fling's speed carries past the top edge: {frames:?}");
+        let at = frames.iter().position(|y| *y == low).unwrap();
+        assert!(frames[at..].windows(2).all(|pair| pair[1] >= pair[0] - 1e-3) && frames[at..].iter().all(|y| *y <= 0.25),
+            "pen {pen}: it returns to the edge without oscillating: {frames:?}");
+        assert!(*path.last().unwrap() == 0.0 && !list.comp.is_active());
+    }
+}
+
 #[test]
 fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
     let mut session = test_session();

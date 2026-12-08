@@ -126,15 +126,14 @@ fn property_trees_update_without_rebuilding_display_list() {
 #[test]
 fn synced_scroll_offset_reconciles_without_snapback() {
     let mut offset = SyncedScrollOffset::new([0.0, 0.0]);
-    let max_scroll = [0.0, 500.0];
 
-    assert_eq!(offset.apply_compositor_delta([0.0, 60.0], max_scroll), [0.0, 60.0]);
+    assert_eq!(offset.apply_compositor_delta([0.0, 60.0]), [0.0, 60.0]);
     let sent = offset.pull_delta_for_main();
     assert_eq!(sent, [0.0, 60.0]);
     assert_eq!(offset.pending_delta, [0.0, 60.0]);
     assert_eq!(offset.active_delta, [0.0, 0.0]);
 
-    assert_eq!(offset.apply_compositor_delta([0.0, 25.0], max_scroll), [0.0, 85.0]);
+    assert_eq!(offset.apply_compositor_delta([0.0, 25.0]), [0.0, 85.0]);
     assert_eq!(offset.active_delta, [0.0, 25.0]);
 
     offset.reconcile_main_ack([0.0, 60.0]);
@@ -143,8 +142,7 @@ fn synced_scroll_offset_reconciles_without_snapback() {
     assert_eq!(offset.active_delta, [0.0, 25.0]);
     assert_eq!(offset.current(), [0.0, 85.0]);
 
-    assert_eq!(offset.apply_compositor_delta([0.0, 999.0], max_scroll), [0.0, 500.0]);
-    assert_eq!(offset.apply_compositor_delta([0.0, -999.0], max_scroll), [0.0, 0.0]);
+    assert_eq!(offset.apply_compositor_delta([0.0, -125.0]), [0.0, -40.0], "the scroll view owns the range, so an overdrag shows as given");
 }
 
 #[test]
