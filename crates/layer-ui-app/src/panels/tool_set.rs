@@ -227,6 +227,15 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
                 } else { ctx.push_part_cursor(rect, CursorIcon::Default, part); }
             } else { ctx.push_action_hit(rect, key, action); }
         }
+        if let Some(reason) = item.disabled_reason.as_deref() {
+            let tip_key = if item.enabled {
+                PanelPartKey::Action(key)
+            } else {
+                ctx.push_part_cursor(rect, CursorIcon::Default, PanelPart::Local { key });
+                PanelPartKey::Local(key)
+            };
+            ctx.parts.declare_tip(&tip_key, reason);
+        }
     }
     if choice.declares {
         let id = node.unwrap();

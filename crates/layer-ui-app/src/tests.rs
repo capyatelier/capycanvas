@@ -5687,6 +5687,39 @@ fn mounted_layer_controls_sliders_and_stats_rows_show_their_declared_tooltips() 
 }
 
 #[test]
+fn dimmed_tool_set_brushes_and_group_chips_show_their_reason_tooltips() {
+    use layer_ui::MessageId;
+    let mut h = A11yHarness::windows();
+    h.session.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+    h.session.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+    h.sync(vec![]);
+    let loc = h.snap.settings.localization.clone();
+    let expected = loc.text(MessageId::OBJECTS_VECTOR_UNAVAILABLE);
+    let center = |rect: ctk_scene::Rect| [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    let layout = h.host.latest_layout();
+    let dimmed_brush = layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+        Some((Panel::Brushes, PanelPart::ToolChoice { action: UiAction::SelectBrush { .. }, .. })) => Some(*rect),
+        _ => None,
+    }).expect("dimmed brush row in Tool Set");
+    let dimmed_group = layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+        Some((Panel::Brushes, PanelPart::ToolChoice { action: UiAction::SelectToolGroup { .. } | UiAction::SelectBrushSet { .. }, .. }
+            | PanelPart::Action { action: UiAction::SelectToolGroup { .. } | UiAction::SelectBrushSet { .. }, .. })) => Some(*rect),
+        _ => None,
+    }).expect("dimmed brush group chip in Tool Set");
+    let hover = |h: &mut A11yHarness, at: [f32; 2]| {
+        let t = h.tick();
+        h.host.pointer_hover(Some(at), t);
+        if let Some(due) = h.host.next_timer_ns() { h.host.tick_timers(due); }
+        match h.host.active_tooltip_popup().map(|popup| popup.kind.clone()) {
+            Some(ctk::PopupKind::Tooltip(tip)) => tip,
+            other => panic!("no tooltip at {at:?}: {other:?}"),
+        }
+    };
+    assert_eq!(*hover(&mut h, center(dimmed_brush)).text, *expected);
+    assert_eq!(*hover(&mut h, center(dimmed_group)).text, *expected);
+}
+
+#[test]
 fn mounted_stats_recording_label_follows_workspace_language_in_ink_and_accessibility() {
     use layer_ui::snapshot::RecordingPhase;
     let mut h = A11yHarness::windows();

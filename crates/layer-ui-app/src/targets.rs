@@ -278,11 +278,13 @@ pub(crate) fn tooltip_for(
     loc: &Localizer, max: bool,
 ) -> Option<ctk::TooltipContent> {
     let part = parts.resolve(hit)?;
-    if let (Part::Panel(_, panel_part), Some(tip)) = (part, parts.panel_tip(hit))
+    if let (Part::Panel(panel, panel_part), Some(tip)) = (part, parts.panel_tip(hit))
         && !matches!(panel_part, PanelPart::ToolbarTile { .. })
     {
+        let append_shortcut = tip.rows.is_empty()
+            && !matches!(panel, Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets);
         return Some(match (panel_part.button_action(), snap) {
-            (Some(action), Some(snap)) if tip.rows.is_empty() =>
+            (Some(action), Some(snap)) if append_shortcut =>
                 snap.settings.settings.action_tooltip_localized(&tip.text, action, snap.settings.platform, loc).into(),
             _ => tip.clone(),
         });

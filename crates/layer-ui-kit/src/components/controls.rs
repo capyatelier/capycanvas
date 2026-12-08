@@ -461,10 +461,11 @@ pub fn paint_brush_group_chip<T, O>(
     icon: &'static str,
     label: &str,
     state: Interaction,
+    unavailable: bool,
 ) -> (Rect, Rect) {
     let (m, c) = (&theme.metrics, &theme.palette);
     let disabled = state.contains(Interaction::DISABLED);
-    let fg = if disabled { c.text.with_alpha(0.45) } else { c.text };
+    let fg = if disabled { c.text.with_alpha(0.45) } else if unavailable { c.text.with_alpha(UNAVAILABLE_TOOL_ALPHA) } else { c.text };
     let lh = m.typography.body.line_height;
     paint_icon_label_row(
         ctx,
@@ -1007,6 +1008,7 @@ impl ToolSetChoice<'_> {
         let prefix = if self.group() { "tool-group" } else { "tool-subtool" };
         let mut node = ctk::a11y::labeled_node(accesskit::Role::Button, format!("{prefix}-{}", self.index), item.label.as_ref(), bounds);
         if item.selected { node.set_state_description(loc.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
+        if let Some(reason) = item.disabled_reason.as_deref() { node.set_description(reason); }
         ctk::a11y::set_click_enabled(&mut node, item.enabled);
         node
     }
@@ -1019,7 +1021,7 @@ impl ToolSetChoice<'_> {
         let (icon, label) = (item.icon, item.label.as_ref());
         let (kind, (ir, tr)) = match self.group_rows {
             Some(true) => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 2, unavailable, item.changed)),
-            Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state)),
+            Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state, unavailable)),
             None if item.preview.is_some() => {
                 let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: self.key(), rect, icon, label, swatch, changed: item.changed, unavailable, state });
                 (E::ListRow, (row.icon_rect, row.label_rect))
@@ -1914,5 +1916,35 @@ mod tests {
             c,
             DrawCmd::QuadSdf { rect, shape: ShapeKind::Squircle, .. } if rect.width == BRUSH_SETTING_DOT_SIZE
         )));
+    }
+
+    #[test]
+    fn unavailable_brush_group_chip_dims_to_unavailable_alpha() {
+        let theme = CapyTheme::dark_default();
+        let item = layer_ui::ToolSetItem {
+            enabled: true,
+            disabled_reason: Some("Doesn't draw on vector layers".into()),
+            label: "Pencil".into(),
+            icon: "pencil",
+            action: layer_ui::UiAction::SelectToolGroup { group: layer_ui::ToolGroup::Pencil },
+            tap_action: None,
+            selected: false,
+            preview: None,
+            changed: false,
+        };
+        let choice = ToolSetChoice {
+            item: &item,
+            index: 0,
+            group_rows: Some(false),
+            rect: Some(Rect::new(0., 0., 120., 36.)),
+            visible: true,
+            has_node: false,
+            declares: false,
+        };
+        let (_, cmds) = capture([140., 48.], |ctx| {
+            choice.paint(ctx, &theme, Interaction::NONE, None, |_, _, _| {});
+        });
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, tint, .. } if icon.as_str() == "pencil" && (tint[3] - UNAVAILABLE_TOOL_ALPHA).abs() < 1e-3)), "group chip icon dims: {cmds:?}");
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Pencil" && (run.color[3] - UNAVAILABLE_TOOL_ALPHA).abs() < 1e-3)), "group chip label dims");
     }
 }
