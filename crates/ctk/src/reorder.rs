@@ -169,3 +169,51 @@ impl DropIndicator {
         }
     }
 }
+
+const STACK_CENTER_NUM: f32 = 3.0;
+const STACK_CENTER_DEN: f32 = 5.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackDropZone {
+    pub item_rect: Rect,
+}
+
+impl StackDropZone {
+    pub const fn new(item_rect: Rect) -> Self {
+        Self { item_rect }
+    }
+
+    pub fn center_rect(self) -> Rect {
+        let width = (self.item_rect.width * STACK_CENTER_NUM / STACK_CENTER_DEN).max(0.0);
+        let height = (self.item_rect.height * STACK_CENTER_NUM / STACK_CENTER_DEN).max(0.0);
+        Rect::new(
+            self.item_rect.x + (self.item_rect.width - width) * 0.5,
+            self.item_rect.y + (self.item_rect.height - height) * 0.5,
+            width,
+            height,
+        )
+    }
+
+    pub fn contains(self, point: [f32; 2]) -> bool {
+        self.center_rect().contains(point)
+    }
+
+    pub fn paint<T, O, Th: ReorderCatalog>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) {
+        DropIndicator { rect: self.item_rect }.paint(ctx, theme);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_drop_zone_matches_center_sixty_percent() {
+        let zone = StackDropZone::new(Rect::new(100.0, 200.0, 200.0, 150.0));
+        let center = zone.center_rect();
+        assert_eq!(center, Rect::new(140.0, 230.0, 120.0, 90.0));
+        assert!(zone.contains([200.0, 275.0]));
+        assert!(!zone.contains([110.0, 275.0]));
+        assert!(!zone.contains([200.0, 205.0]));
+    }
+}

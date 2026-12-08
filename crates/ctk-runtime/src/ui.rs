@@ -2,6 +2,7 @@ use crate::state::{PopupGesture, PopupSurface};
 use crate::model::{Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route};
 use crate::lifecycle::PlatformEvent;
 use crate::platform::{AccessibilityFactory, AccessibilityPlatform, LoopBody, LoopSlot, MaybeSend, MaybeSync, ShellHandle, ShellJoin};
+use crate::router::BackGesturePhase;
 use crate::services::{ClipboardSource, DataKinds, DataPayload, DropInput, PlatformServices};
 use crate::state::{
     ActionSink, CompMsg, CompSender, Delivery, PopupOpenSpec,
@@ -86,6 +87,11 @@ pub enum AppInput {
     },
     Key {
         key: ctk::KeyEvent,
+        input_ns: u64,
+        now_ns: u64,
+    },
+    BackGesture {
+        phase: BackGesturePhase,
         input_ns: u64,
         now_ns: u64,
     },
@@ -946,7 +952,17 @@ impl<App: CtkApp> UiLoop<App> {
                 let released = ctk::KeyEvent::End(ctk::KeyEnd::Released(ctk::text_edit::KEYSYM_ESCAPE));
                 let released = self.app.handle_input(AppInput::Key { key: released, input_ns, now_ns: now });
                 self.dispatch_input_outcome(released, input_ns, 0);
-                if !dismissed { self.shell.send(ShellCmd::RequestClose); }
+                if !dismissed { self.shell.send(ShellCmd::BackUnhandled); }
+                return;
+            }
+            UiMsg::BackGesture { phase, input_ns } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                let outcome = self.app.handle_input(AppInput::BackGesture { phase, input_ns, now_ns: now });
+                let consumed = outcome.consumed;
+                self.dispatch_input_outcome(outcome, input_ns, 0);
+                if matches!(phase, BackGesturePhase::Committed) && !consumed {
+                    self.shell.send(ShellCmd::BackUnhandled);
+                }
                 return;
             }
             UiMsg::Ime { ime, input_ns } => {
@@ -1623,6 +1639,7 @@ pub(crate) mod tests {
                     "cursor"
                 }
                 ShellCmd::RequestClose => "request_close",
+                ShellCmd::BackUnhandled => "back_unhandled",
                 _ => "other",
             };
             self.cmds.lock().unwrap().push(tag);
@@ -1746,6 +1763,7 @@ pub(crate) mod tests {
                     "key",
                     InputOutcome { ops: vec![OutcomeOp::Action("key")], ..Default::default() },
                 ),
+                AppInput::BackGesture { .. } => ("back_gesture", InputOutcome::default()),
                 AppInput::Ime { .. } => {
                     self.ime_enabled = true;
                     ("ime", InputOutcome::default())
@@ -2033,14 +2051,17 @@ pub(crate) mod tests {
             modifiers: KeyModifiers::default(), presentation: None, input_ns: 120,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
-        let closes = || shell.cmds.lock().unwrap().iter().filter(|cmd| **cmd == "request_close").count();
+        let unhandled_backs = || shell.cmds.lock().unwrap().iter().filter(|cmd| **cmd == "back_unhandled").count();
         ui_tx.send(UiMsg::Back { input_ns: 130 }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
-        assert_eq!(closes(), 0, "Back with a popup open closes the popup and keeps the window");
+        assert_eq!(unhandled_backs(), 0, "Back with a popup open closes the popup and keeps the window");
         assert!(inputs.lock().unwrap().contains(&"escape"), "Back reaches the app as Escape");
         ui_tx.send(UiMsg::Back { input_ns: 140 }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
-        assert_eq!(closes(), 1, "Back with nothing open asks to close the window");
+        assert_eq!(unhandled_backs(), 1, "Back with nothing open reports unhandled back to the shell");
+        ui_tx.send(UiMsg::BackGesture { phase: BackGesturePhase::Committed, input_ns: 150 }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(unhandled_backs(), 2, "Unhandled committed back gesture reports back_unhandled");
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
     }

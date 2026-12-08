@@ -693,6 +693,14 @@ impl<C: Component> Components<C> {
         }
     }
 
+    pub fn clear_retired(&mut self, owner: &C::Key) {
+        self.retired.retain(|retired| &retired.owner != owner);
+        if let Some(cache) = self.caches.get_mut(owner) {
+            cache.subtree.surfaces.clear();
+            cache.key = None;
+        }
+    }
+
     pub fn clear_interaction_if(&mut self, pred: impl Fn(&C::Key, &C::Target) -> bool) -> bool {
         let mut changed = self.clear_hover_if(&pred);
         if self.interaction.pressed.as_ref().is_some_and(|(k, t)| pred(k, t)) {

@@ -5,7 +5,7 @@ use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
-use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DoubleClickTracker, Interaction, Pickup, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
+use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DoubleClickTracker, Grid, Interaction, Pickup, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
     PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
     TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
 use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
@@ -426,8 +426,24 @@ impl Metrics {
         }
     }
     fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { setting.toggles.iter().map(|toggle| self.toggle_size(toggle.ink)[0] + self.gap).sum() }
-    fn tile_columns(&self, width: f32, min_width: f32) -> usize { (((width + self.gap) / (min_width + self.gap)).floor() as usize).max(1) }
-    fn tile_width(&self, width: f32, columns: usize) -> f32 { (width - self.gap * (columns as f32 - 1.0)) / columns as f32 }
+    fn tile_grid(&self, width: f32, min_width: f32) -> Grid {
+        let base = Grid::responsive(width, min_width, self.gap, 0.0).gap(self.gap, self.gap);
+        base.row_height(self.tile_height(base.cell_width(width)))
+    }
+    fn chip_grid(&self, width: f32) -> Grid {
+        Grid::fixed_cells(width, [self.control, self.control], [self.gap, self.gap], None)
+    }
+    fn swatch_grid(&self, width: f32) -> Grid {
+        Grid::fixed_cells(width, [self.f.swatch_size[1]; 2], [self.f.swatch_gap; 2], None)
+    }
+    fn icon_grid(&self, width: f32, count: usize) -> Grid {
+        let [tile, _, gap] = self.f.icon_tile;
+        Grid::fixed_cells(width, [tile, tile], [gap, gap], Some(count.max(1))).centered(true)
+    }
+    fn well_grid(&self, width: f32, count: usize) -> Grid {
+        let [tile, gap, _] = self.f.well_tile;
+        Grid::fixed_cells(width, [tile, tile], [gap, gap], Some(count.max(1)))
+    }
     fn entry_height(&self, entry: &FormEntry<'_>) -> f32 {
         let text = self.label.line_height + if entry.detail.is_empty() { 0.0 } else { self.detail.line_height };
         text.max(self.control) + self.gap
@@ -464,35 +480,32 @@ impl Metrics {
         [Rect::new(left, 0.0, layout.width, height), Rect::new(left + layout.width + layout.gap, 0.0, layout.width, height)]
     }
     fn tile_height(&self, tile: f32) -> f32 { self.stage_height(tile) + self.label.line_height + self.detail.line_height + self.gap * 2.0 }
-    fn chip_columns(&self, width: f32) -> usize { self.tile_columns(width, self.control) }
+    fn chip_columns(&self, width: f32) -> usize { self.chip_grid(width).cols() }
     fn chip(&self, area: Rect, index: usize) -> Rect {
-        let columns = self.chip_columns(area.width);
-        let pitch = self.control + self.gap;
-        Rect::new(area.x + (index % columns) as f32 * pitch, area.y + (index / columns) as f32 * pitch, self.control, self.control)
+        self.chip_grid(area.width).cell(area.width, index).translate(area.x, area.y)
     }
     fn swatch_row(&self, count: usize, size: f32) -> f32 { count as f32 * size + count.saturating_sub(1) as f32 * self.f.swatch_gap }
     fn swatch_editor(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>) -> f32 { ctx.measure_text(SWATCH_EDITOR_TEXT, self.label, None).width.ceil() + self.pad * 2.0 }
-    fn swatch_columns(&self, width: f32) -> usize { (((width + self.f.swatch_gap) / (self.f.swatch_size[1] + self.f.swatch_gap)).floor() as usize).max(1) }
-    fn swatch_height(&self, width: f32, count: usize) -> f32 {
-        let rows = count.div_ceil(self.swatch_columns(width)) as f32;
-        rows * self.f.swatch_size[1] + (rows - 1.0).max(0.0) * self.f.swatch_gap
-    }
+    fn swatch_columns(&self, width: f32) -> usize { self.swatch_grid(width).cols() }
+    fn swatch_height(&self, width: f32, count: usize) -> f32 { self.swatch_grid(width).height(count) }
     fn icon_tiles(&self, area: Rect, count: usize) -> impl Iterator<Item = Rect> {
-        let [tile, _, gap] = self.f.icon_tile;
-        let columns = (((area.width + gap) / (tile + gap)).floor() as usize).clamp(1, count.max(1));
-        let left = area.x + ((area.width - columns as f32 * (tile + gap) + gap) * 0.5).floor();
-        (0..count).map(move |index| Rect::new(left + (index % columns) as f32 * (tile + gap), area.y + (index / columns) as f32 * (tile + gap), tile, tile))
+        let grid = self.icon_grid(area.width, count);
+        (0..count).map(move |index| grid.cell(area.width, index).translate(area.x, area.y))
     }
     fn well_tiles(&self, area: Rect, count: usize) -> impl Iterator<Item = Rect> {
-        let [tile, gap, _] = self.f.well_tile;
-        let columns = (((area.width + gap) / (tile + gap)).floor() as usize).clamp(1, count.max(1));
-        (0..count).map(move |index| Rect::new(area.x + (index % columns) as f32 * (tile + gap), area.y + (index / columns) as f32 * (tile + gap), tile, tile))
+        let grid = self.well_grid(area.width, count);
+        (0..count).map(move |index| grid.cell(area.width, index).translate(area.x, area.y))
     }
     fn tiles_height(&self, width: f32, count: usize, size: TileSize) -> f32 {
-        if size == TileSize::Well { return self.well_tiles(Rect::new(0.0, 0.0, width, 0.0), count).last().map_or(0.0, |cell| cell.max_y() + self.gap); }
-        if size == TileSize::Icon { return self.icon_tiles(Rect::new(0.0, 0.0, width, 0.0), count).last().map_or(0.0, |cell| cell.max_y() + self.gap); }
-        let columns = self.tile_columns(width, size.min_width());
-        count.div_ceil(columns) as f32 * (self.tile_height(self.tile_width(width, columns)) + self.gap)
+        if count == 0 { return 0.0; }
+        match size {
+            TileSize::Well => self.well_grid(width, count).height(count) + self.gap,
+            TileSize::Icon => self.icon_grid(width, count).height(count) + self.gap,
+            _ => {
+                let grid = self.tile_grid(width, size.min_width());
+                grid.rows(count) as f32 * grid.row_stride()
+            }
+        }
     }
 }
 
@@ -1122,11 +1135,15 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     }
                 }
                 FormBlock::Tiles { id, entries, size } => {
-                    let columns = m.tile_columns(area.width, size.min_width());
-                    let tile = m.tile_width(area.width, columns);
-                    for (index, entry) in entries.iter().enumerate() {
-                        let (row, column) = (index / columns, index % columns);
-                        let cell = Rect::new(area.x + column as f32 * (tile + m.gap), area.y + row as f32 * (m.tile_height(tile) + m.gap), tile, m.tile_height(tile));
+                    let grid = m.tile_grid(area.width, size.min_width());
+                    let range = if ctx.declares_a11y() {
+                        0..entries.len()
+                    } else {
+                        grid.visible_cells(entries.len(), (visible.y - area.y).max(0.0), visible.height)
+                    };
+                    for index in range {
+                        let entry = &entries[index];
+                        let cell = grid.cell(area.width, index).translate(area.x, area.y);
                         let cell_visible = !cell.intersect(visible).is_empty();
                         if !cell_visible && !ctx.declares_a11y() { continue; }
                         if cell_visible && entry.image.is_none()

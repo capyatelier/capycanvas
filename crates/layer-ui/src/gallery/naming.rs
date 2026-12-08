@@ -79,10 +79,10 @@ pub fn validate_name(raw: &str) -> Result<String, NameError> {
 
 pub fn validate_drawing_name(raw: &str, existing: &[&str], current: Option<&str>) -> Result<String, NameError> {
     let name = validate_name(raw)?;
-    if current.is_some_and(|same| same.eq_ignore_ascii_case(&name)) {
-        return Ok(name);
-    }
-    if existing.iter().any(|other| other.eq_ignore_ascii_case(&name)) {
+    if existing
+        .iter()
+        .any(|other| Some(*other) != current && other.eq_ignore_ascii_case(&name))
+    {
         return Err(NameError::AlreadyExists { name });
     }
     Ok(name)
@@ -90,10 +90,10 @@ pub fn validate_drawing_name(raw: &str, existing: &[&str], current: Option<&str>
 
 pub fn validate_stack_name(raw: &str, existing: &[&str], current: Option<&str>) -> Result<String, NameError> {
     let name = validate_name(raw)?;
-    if current.is_some_and(|same| same.eq_ignore_ascii_case(&name)) {
-        return Ok(name);
-    }
-    if existing.iter().any(|other| other.eq_ignore_ascii_case(&name)) {
+    if existing
+        .iter()
+        .any(|other| Some(*other) != current && other.eq_ignore_ascii_case(&name))
+    {
         return Err(NameError::StackExists { name });
     }
     Ok(name)

@@ -4,8 +4,8 @@
 //! executor, or window types. Immutable raster revisions back committed edits,
 //! undo/redo and project snapshots. Live contacts retain bounded shared samples.
 
-#[cfg(unix)]
-mod atomic_file;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod atomic_file;
 #[cfg(unix)]
 pub use atomic_file::atomic_write_checked;
 mod cancellable;

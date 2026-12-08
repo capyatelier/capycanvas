@@ -771,6 +771,14 @@ impl NativeWindow for AppKitWindow {
                 let chosen = open.clone();
                 (Retained::into_super(open), Box::new(move || chosen_urls(&chosen.URLs())))
             }
+            FileChooserMode::OpenFolder => {
+                let open = NSOpenPanel::openPanel(mtm);
+                open.setAllowsMultipleSelection(false);
+                open.setCanChooseDirectories(true);
+                open.setCanChooseFiles(false);
+                let chosen = open.clone();
+                (Retained::into_super(open), Box::new(move || chosen_urls(&chosen.URLs())))
+            }
             FileChooserMode::Save { name } => {
                 let save = NSSavePanel::savePanel(mtm);
                 save.setNameFieldStringValue(&NSString::from_str(&crate::services::save_name(name, filters)));

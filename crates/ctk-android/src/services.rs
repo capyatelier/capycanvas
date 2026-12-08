@@ -22,6 +22,7 @@ pub(crate) fn chooser_intent(request: &FileChooserRequest) -> ChooserIntent {
     }
     let (save, multiple, name) = match &request.mode {
         FileChooserMode::Open { multiple } => (false, *multiple, String::new()),
+        FileChooserMode::OpenFolder => (false, false, String::new()),
         FileChooserMode::Save { name } => (true, false, name.clone()),
     };
     if save { mime_types.truncate(1); }

@@ -15,7 +15,10 @@ pub use naming::{
     is_reserved_windows_name, next_untitled_name, next_untitled_number, sanitize_name, unique_name,
     validate_drawing_name, validate_name, validate_stack_name,
 };
-pub use schedule::{GALLERY_IDLE_SAVE_MS, GallerySaveSchedule, GallerySaveTrigger};
+pub use schedule::{
+    GALLERY_IDLE_SAVE_MS, GalleryLeaveAction, GallerySaveSchedule, GallerySaveTrigger,
+    GalleryWriteDisposition,
+};
 pub use trash::{
     GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE, GALLERY_TRASH_RETENTION_DAYS,
     GALLERY_TRASH_RETENTION_MS, TrashIndex, TrashRecord, expired_trash_files, restore_target,

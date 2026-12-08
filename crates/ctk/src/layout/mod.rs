@@ -2,7 +2,10 @@ mod flex;
 mod scroll;
 
 pub use ctk_scene::Size;
-pub use flex::{Flex, Grid, Main, Span, fit_strip, place, resize_rect_by_edges, strip_natural_width, wrap};
+pub use flex::{
+    Flex, Grid, Main, Span, fit_strip, grid_nav, place, resize_rect_by_edges, strip_natural_width,
+    wrap,
+};
 pub use scroll::{ListRow, ListRowScope, ListRows, MAX_POOLED_VISIBLE_ROWS, ScrollExtent, VirtualList, visible_rows};
 
 #[cfg(test)]
@@ -99,5 +102,38 @@ mod tests {
         assert_eq!(arrays(cells), [[94.4, 92.0, 112.8, 16.0], [207.20001, 92.0, 112.8, 16.0]]);
         assert_eq!(visible_rows(1000, 130.0, 168.8, 48.0), 0..11);
         assert_eq!(visible_rows(1000, 4800.0, 900.0, 22.0).len(), MAX_POOLED_VISIBLE_ROWS);
+    }
+
+    #[test]
+    fn responsive_grid_virtualizes_mirrors_rtl_and_navigates_2d() {
+        let grid = Grid::responsive_clamped(640.0, 150.0, 2, 6, 16.0, 120.0).gap(16.0, 16.0);
+        assert_eq!(grid.cols(), 3);
+        let c0 = grid.cell(640.0, 0);
+        let c2 = grid.cell(640.0, 2);
+        assert!(c0.x < c2.x);
+        assert_eq!(grid.slot_at(640.0, [c2.x + 5.0, c2.y + 5.0], 10), Some(2));
+        assert_eq!(grid.slot_at(640.0, [c0.max_x() + 4.0, c0.y + 5.0], 10), None);
+
+        let rtl = grid.rtl(true);
+        let r0 = rtl.cell(640.0, 0);
+        let r2 = rtl.cell(640.0, 2);
+        assert!(r0.x > r2.x);
+        assert_eq!(rtl.slot_at(640.0, [r0.x + 5.0, r0.y + 5.0], 10), Some(0));
+
+        assert_eq!(grid.visible_cells(300, 0.0, 260.0), 0..27);
+        let prefetch = grid.prefetch_cells(300, 1000.0, 260.0, 1.0);
+        assert!(prefetch.start < 18 && prefetch.end > 30);
+
+        let key = |keysym| crate::text_edit::KeyPress {
+            keysym,
+            utf8: String::new(),
+            modifiers: crate::text_edit::KeyModifiers::default(),
+        };
+        assert_eq!(grid_nav(0, 10, 3, false, &key(crate::text_edit::KEYSYM_RIGHT)), Some(1));
+        assert_eq!(grid_nav(0, 10, 3, true, &key(crate::text_edit::KEYSYM_LEFT)), Some(1));
+        assert_eq!(grid_nav(1, 10, 3, false, &key(crate::text_edit::KEYSYM_DOWN)), Some(4));
+        assert_eq!(grid_nav(4, 10, 3, false, &key(crate::text_edit::KEYSYM_UP)), Some(1));
+        assert_eq!(grid_nav(4, 10, 3, false, &key(crate::text_edit::KEYSYM_END)), Some(9));
+        assert_eq!(grid_nav(4, 10, 3, false, &key(crate::text_edit::KEYSYM_HOME)), Some(0));
     }
 }

@@ -303,6 +303,7 @@ fn drain_commands() {
                 }
             }
             ShellCmd::RequestClose => request_close(),
+            ShellCmd::BackUnhandled => {}
             ShellCmd::CloseWindow => close_window(),
             ShellCmd::SetImeState(ime) => {
                 let changed = with_state(|state| {

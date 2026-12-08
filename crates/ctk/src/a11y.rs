@@ -219,6 +219,7 @@ fn set_item_roles(container: Role) -> &'static [Role] {
         Role::Menu | Role::MenuBar => &[Role::MenuItem, Role::MenuItemCheckBox, Role::MenuItemRadio],
         Role::TabList => &[Role::Tab],
         Role::RadioGroup => &[Role::RadioButton],
+        Role::Grid => &[Role::Cell],
         Role::Tree => &[Role::TreeItem],
         _ => &[],
     }

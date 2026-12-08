@@ -51,8 +51,16 @@ fn naming_validates_cross_platform_rules_and_collisions() {
     );
     assert_eq!(validate_drawing_name("harbour", &["Harbour"], Some("Harbour")).unwrap(), "harbour");
     assert_eq!(
+        validate_drawing_name("Cat", &["cat", "Cat"], Some("cat")).unwrap_err(),
+        NameError::AlreadyExists { name: "Cat".into() }
+    );
+    assert_eq!(
         validate_stack_name("Commissions", &["commissions"], None).unwrap_err(),
         NameError::StackExists { name: "Commissions".into() }
+    );
+    assert_eq!(
+        validate_stack_name("Studies", &["studies", "Studies"], Some("studies")).unwrap_err(),
+        NameError::StackExists { name: "Studies".into() }
     );
 
     assert_eq!(unique_name("Harbour", &["Harbour", "harbour 2"]), "Harbour 3");
@@ -66,36 +74,62 @@ fn naming_validates_cross_platform_rules_and_collisions() {
 }
 
 #[test]
-fn save_schedule_coalesces_pauses_and_handles_staged_blanks() {
+fn save_schedule_coalesces_pauses_and_discards_untouched_blanks_on_leave() {
     let mut staged = GallerySaveSchedule::for_staged_blank(1);
     assert!(staged.is_staged_untouched());
     assert!(!staged.is_dirty(1));
-    assert!(!staged.should_write(GallerySaveTrigger::LeaveToGallery, 1, 500_000));
-    assert!(!staged.should_write(GallerySaveTrigger::Quit, 1, 500_000));
-    assert!(staged.should_write(GallerySaveTrigger::ManualSave, 1, 100));
+    assert_eq!(staged.leave_action(1, 500_000), GalleryLeaveAction::DiscardBlankTab);
+    assert_eq!(staged.request_write(GallerySaveTrigger::Quit, 1, 500_000), GalleryWriteDisposition::Skip);
+    assert_eq!(staged.request_write(GallerySaveTrigger::ManualSave, 1, 100), GalleryWriteDisposition::WriteNow);
+
+    let mut manual = GallerySaveSchedule::for_staged_blank(1);
+    assert_eq!(manual.request_write(GallerySaveTrigger::ManualSave, 1, 100), GalleryWriteDisposition::WriteNow);
+    manual.begin_write(1);
+    assert!(!manual.is_staged_untouched());
+    assert_eq!(manual.finish_write(1, true, 1, 200), None);
+    assert_eq!(manual.leave_action(1, 300), GalleryLeaveAction::KeepTabClean);
 
     staged.note_edit(2, 10_000);
     assert!(!staged.is_staged_untouched());
     assert!(staged.is_dirty(2));
     assert_eq!(staged.next_due_ms(2), Some(10_000 + GALLERY_IDLE_SAVE_MS));
-    assert!(!staged.should_write(GallerySaveTrigger::IdlePause, 2, 10_000 + GALLERY_IDLE_SAVE_MS - 1));
-    assert!(staged.should_write(GallerySaveTrigger::IdlePause, 2, 10_000 + GALLERY_IDLE_SAVE_MS));
-    assert!(staged.should_write(GallerySaveTrigger::LeaveToGallery, 2, 10_001));
-    assert!(staged.should_write(GallerySaveTrigger::Background, 2, 10_001));
-    assert!(staged.should_write(GallerySaveTrigger::SwitchTab, 2, 10_001));
+    assert_eq!(
+        staged.request_write(GallerySaveTrigger::IdlePause, 2, 10_000 + GALLERY_IDLE_SAVE_MS - 1),
+        GalleryWriteDisposition::Skip
+    );
+    assert_eq!(
+        staged.request_write(GallerySaveTrigger::IdlePause, 2, 10_000 + GALLERY_IDLE_SAVE_MS),
+        GalleryWriteDisposition::WriteNow
+    );
+    assert_eq!(staged.leave_action(2, 10_001), GalleryLeaveAction::KeepTabAndSave);
+    assert_eq!(staged.request_write(GallerySaveTrigger::Background, 2, 10_001), GalleryWriteDisposition::WriteNow);
+    assert_eq!(staged.request_write(GallerySaveTrigger::SwitchTab, 2, 10_001), GalleryWriteDisposition::WriteNow);
 
     staged.begin_write(2);
-    assert!(!staged.should_write(GallerySaveTrigger::Quit, 2, 20_000));
     staged.note_edit(3, 15_000);
-    staged.finish_write(2, true, 3, 16_000);
+    assert_eq!(staged.leave_action(3, 15_500), GalleryLeaveAction::KeepTabWaitInFlight);
+    assert_eq!(staged.pending_trigger(), Some(GallerySaveTrigger::LeaveToGallery));
+    assert_eq!(
+        staged.request_write(GallerySaveTrigger::Quit, 3, 16_000),
+        GalleryWriteDisposition::DeferUntilInFlightFinishes { wait_for_flush: true }
+    );
+    assert_eq!(staged.pending_trigger(), Some(GallerySaveTrigger::Quit));
+    let follow_up = staged.finish_write(2, true, 3, 17_000);
+    assert_eq!(follow_up, Some(GallerySaveTrigger::Quit));
+    assert!(follow_up.unwrap().waits_for_flush());
     assert!(staged.is_dirty(3));
-    assert!(staged.should_write(GallerySaveTrigger::LeaveToGallery, 3, 16_001));
 
-    staged.begin_write(3);
-    staged.finish_write(3, true, 3, 17_000);
+    let mut written_file_checkpoint = 2u64;
+    if follow_up.is_some() {
+        staged.begin_write(3);
+        written_file_checkpoint = 3;
+        assert_eq!(staged.finish_write(3, true, 3, 18_000), None);
+    }
+    assert_eq!(written_file_checkpoint, 3);
     assert!(!staged.is_dirty(3));
+    assert!(!staged.is_in_flight());
     assert_eq!(staged.next_due_ms(3), None);
-    assert!(!staged.should_write(GallerySaveTrigger::LeaveToGallery, 3, 500_000));
+    assert_eq!(staged.leave_action(3, 500_000), GalleryLeaveAction::KeepTabClean);
 }
 
 #[test]
@@ -120,11 +154,14 @@ fn conflict_policy_never_merges_and_restores_deleted_open_drawings() {
 #[test]
 fn trash_retention_is_30_days_lenient_and_clock_safe() {
     let raw = br#"{"entries":{"a.capy":{"deleted_ms":1000,"original_stack":"Studies","future":1},"bad":"nope"},"unknown":true}"#;
-    let index = TrashIndex::parse_lenient(raw);
-    assert_eq!(index.deleted_ms("a.capy", 99), 1000);
+    let mut index = TrashIndex::parse_lenient(raw).expect("valid envelope parses");
+    assert_eq!(index.deleted_ms("a.capy"), Some(1000));
     assert_eq!(index.original_stack("a.capy"), Some("Studies"));
-    assert_eq!(index.deleted_ms("missing.capy", 55), 55);
-    assert_eq!(TrashIndex::parse_lenient(b"{broken").entries.len(), 0);
+    assert_eq!(index.deleted_ms("missing.capy"), None);
+    assert_eq!(index.record_if_missing("missing.capy", 9999), (9999, true));
+    assert_eq!(index.record_if_missing("missing.capy", 12345), (9999, false));
+    assert!(TrashIndex::parse_lenient(b"{broken").is_none());
+    assert!(TrashIndex::parse_lenient(b"{}").is_none());
 
     let now = 1000 + GALLERY_TRASH_RETENTION_MS;
     assert_eq!(expired_trash_files([("old.capy", 1000), ("fresh.capy", 1001), ("future.capy", now + 500)], now), vec!["old.capy"]);

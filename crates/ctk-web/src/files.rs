@@ -175,6 +175,7 @@ async fn pick(request: FileChooserRequest) -> Result<FileChoice, ServiceError> {
             Ok(FileChoice::Selected(files))
         }
         FileChooserMode::Open { multiple } => input_files(&crate::formats::accept_list(&request.filters), multiple).await,
+        FileChooserMode::OpenFolder => Err(ServiceError::Unsupported),
         FileChooserMode::Save { name } if method(&window, "showSaveFilePicker").is_ok() => {
             let _ = js_sys::Reflect::set(&options, &"suggestedName".into(), &JsValue::from_str(&name));
             match call(&window, "showSaveFilePicker", &[&options]).await {

@@ -21,28 +21,35 @@ pub struct TrashIndex {
 }
 
 impl TrashIndex {
-    pub fn parse_lenient(bytes: &[u8]) -> Self {
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-            return Self::default();
-        };
-        let Some(entries_obj) = value.get("entries").and_then(|v| v.as_object()) else {
-            return Self::default();
-        };
+    pub fn parse_lenient(bytes: &[u8]) -> Option<Self> {
+        let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+        let entries_obj = value.get("entries").and_then(|v| v.as_object())?;
         let mut entries = BTreeMap::new();
         for (file, record) in entries_obj {
             if let Ok(parsed) = serde_json::from_value::<TrashRecord>(record.clone()) {
                 entries.insert(file.clone(), parsed);
             }
         }
-        Self { entries }
+        Some(Self { entries })
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         serde_json::to_vec(self).map_err(|error| error.to_string())
     }
 
-    pub fn deleted_ms(&self, file_name: &str, fallback_mtime_ms: u64) -> u64 {
-        self.entries.get(file_name).map_or(fallback_mtime_ms, |record| record.deleted_ms)
+    pub fn deleted_ms(&self, file_name: &str) -> Option<u64> {
+        self.entries.get(file_name).map(|record| record.deleted_ms)
+    }
+
+    pub fn record_if_missing(&mut self, file_name: &str, now_ms: u64) -> (u64, bool) {
+        if let Some(record) = self.entries.get(file_name) {
+            return (record.deleted_ms, false);
+        }
+        self.entries.insert(
+            file_name.to_owned(),
+            TrashRecord { deleted_ms: now_ms, original_stack: None },
+        );
+        (now_ms, true)
     }
 
     pub fn original_stack(&self, file_name: &str) -> Option<&str> {

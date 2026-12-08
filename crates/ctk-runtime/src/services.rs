@@ -53,18 +53,29 @@ pub fn complete_on_worker<T: MaybeSend + 'static>(
     ctk_loop::run_detached("ctk-service", move || done(work()));
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceCapabilities {
+    pub show_in_files: bool,
+    pub share_files: bool,
+    pub folder_picker: bool,
+}
+
 pub trait PlatformServices: MaybeSend + MaybeSync + 'static {
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending;
     fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds;
     fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending;
     fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>);
     fn open_uri(&self, _uri: &str, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
+    fn capabilities(&self) -> ServiceCapabilities { ServiceCapabilities::default() }
+    fn reveal_file(&self, _file: &FileHandle, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
+    fn share_files(&self, _files: Vec<FileHandle>, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
     fn system_settings(&self) -> &SystemSettingsSource;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileChooserMode {
     Open { multiple: bool },
+    OpenFolder,
     Save { name: String },
 }
 

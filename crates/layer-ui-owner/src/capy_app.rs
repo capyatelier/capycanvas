@@ -1084,6 +1084,7 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.apply_accessibility_action(request, now_ns);
                 self.convert_outcome(out, now_ns)
             }
+            AppInput::BackGesture { .. } => InputOutcome::default(),
             AppInput::TimerTick { now_ns } => {
                 let out = self.host.tick_timers(now_ns);
                 let mut outcome = self.convert_outcome(out, now_ns);

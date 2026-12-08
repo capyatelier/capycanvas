@@ -92,7 +92,7 @@ pub fn on_opened_files(handler: impl Fn(Vec<PathBuf>) + Send + 'static) {
 #[cfg(target_vendor = "apple")]
 pub(crate) use apple::{AppleServices, content_types, file_url, preferred_languages};
 #[cfg(target_os = "ios")]
-pub(crate) use apple::accessed_url;
+pub(crate) use apple::{accessed_url, folder_content_types};
 
 #[cfg(target_vendor = "apple")]
 mod apple {
@@ -216,6 +216,16 @@ mod apple {
                 unsafe { msg_send![class, typeWithFilenameExtension: &*NSString::from_str(extension)] }
             }).collect()
         };
+        NSArray::from_retained_slice(&types)
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn folder_content_types() -> Retained<NSArray<AnyObject>> {
+        let Some(class) = AnyClass::get(c"UTType") else { return NSArray::new() };
+        let folder: Option<Retained<AnyObject>> = unsafe {
+            msg_send![class, typeWithIdentifier: &*NSString::from_str("public.folder")]
+        };
+        let types: Vec<Retained<AnyObject>> = folder.into_iter().collect();
         NSArray::from_retained_slice(&types)
     }
 

@@ -6,6 +6,7 @@ pub mod number_field;
 pub mod range_slider;
 pub mod scrollbar;
 pub mod segmented;
+pub mod selection;
 pub mod separator;
 pub mod slider;
 pub mod tab_bar;
@@ -27,6 +28,7 @@ pub use range_slider::{
 };
 pub use scrollbar::{ScrollAreaKey, ScrollBinding, Scrollbar, ScrollbarPresentation, ScrollbarTrack, reveal_delta};
 pub use segmented::{SegmentedControl, SegmentedItem, SegmentedOptions};
+pub use selection::SelectionModel;
 pub use separator::Separator;
 pub use slider::{AxisSlider, CompactSlider, LabeledSlider, LabeledSliderLayout, slider_thumb_offset};
 pub use tab_bar::{

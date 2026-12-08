@@ -9,7 +9,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog,
+    FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
     IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
     SIGDN_FILESYSPATH,
 };
@@ -46,6 +46,13 @@ fn choose_paths(owner: HWND, request: &FileChooserRequest) -> Result<FileChoice>
                 }
                 let items = dialog.GetResults()?;
                 (0..items.GetCount()?).map(|index| path(&items.GetItemAt(index)?)).collect::<Result<_>>().map(FileChoice::Selected)
+            }
+            FileChooserMode::OpenFolder => {
+                let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+                if !show(&dialog, owner, request, FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)? {
+                    return Ok(FileChoice::Cancelled);
+                }
+                Ok(FileChoice::Selected(vec![path(&dialog.GetResult()?)?]))
             }
             FileChooserMode::Save { name } => {
                 let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;

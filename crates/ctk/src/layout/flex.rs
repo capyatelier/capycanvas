@@ -176,18 +176,56 @@ impl Flex {
     }
 }
 
-/// Uniform cells in `cols` columns of equal width, filled row by row.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Grid {
     cols: usize,
     row_height: f32,
     gap: [f32; 2],
     min_cell: f32,
+    fixed_width: Option<f32>,
+    centered: bool,
+    rtl: bool,
 }
 
 impl Grid {
     pub fn new(cols: usize, row_height: f32) -> Self {
         Self { cols: cols.max(1), row_height, ..Self::default() }
+    }
+
+    pub fn responsive(width: f32, min_cell: f32, gap_x: f32, row_height: f32) -> Self {
+        let cols = (((width + gap_x) / (min_cell + gap_x).max(1.0)).floor() as usize).max(1);
+        Self { cols, row_height, gap: [gap_x, 0.0], ..Self::default() }
+    }
+
+    pub fn responsive_clamped(
+        width: f32,
+        min_cell: f32,
+        min_cols: usize,
+        max_cols: usize,
+        gap_x: f32,
+        row_height: f32,
+    ) -> Self {
+        let lo = min_cols.max(1);
+        let hi = max_cols.max(lo);
+        let raw = ((width + gap_x) / (min_cell + gap_x).max(1.0)).floor() as usize;
+        Self { cols: raw.clamp(lo, hi), row_height, gap: [gap_x, 0.0], ..Self::default() }
+    }
+
+    pub fn fixed_cells(width: f32, cell_size: [f32; 2], gap: [f32; 2], max_cols: Option<usize>) -> Self {
+        let raw = (((width + gap[0]) / (cell_size[0] + gap[0]).max(1.0)).floor() as usize).max(1);
+        let cols = match max_cols {
+            Some(limit) => raw.min(limit.max(1)),
+            None => raw,
+        };
+        Self {
+            cols,
+            row_height: cell_size[1],
+            gap,
+            min_cell: 0.0,
+            fixed_width: Some(cell_size[0]),
+            centered: false,
+            rtl: false,
+        }
     }
 
     pub fn gap(mut self, x: f32, y: f32) -> Self {
@@ -200,11 +238,60 @@ impl Grid {
         self
     }
 
+    pub fn row_height(mut self, height: f32) -> Self {
+        self.row_height = height;
+        self
+    }
+
+    pub fn centered(mut self, centered: bool) -> Self {
+        self.centered = centered;
+        self
+    }
+
+    pub fn rtl(mut self, rtl: bool) -> Self {
+        self.rtl = rtl;
+        self
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn gap_size(&self) -> [f32; 2] {
+        self.gap
+    }
+
+    pub fn row_stride(&self) -> f32 {
+        self.row_height + self.gap[1]
+    }
+
+    pub fn cell_width(&self, width: f32) -> f32 {
+        match self.fixed_width {
+            Some(fixed) => fixed.min(width),
+            None => ((width - self.gap[0] * (self.cols - 1) as f32) / self.cols as f32).max(self.min_cell),
+        }
+    }
+
+    fn row_origin_x(&self, width: f32, cell_w: f32) -> f32 {
+        if self.centered && self.fixed_width.is_some() {
+            let total_w = self.cols as f32 * cell_w + (self.cols - 1) as f32 * self.gap[0];
+            ((width - total_w) * 0.5).floor()
+        } else {
+            0.0
+        }
+    }
+
+    fn column_visual(&self, column: usize) -> usize {
+        if self.rtl { self.cols - 1 - column } else { column }
+    }
+
     pub fn cell(&self, width: f32, index: usize) -> Rect {
-        let cell_w = ((width - self.gap[0] * (self.cols - 1) as f32) / self.cols as f32).max(self.min_cell);
+        let cell_w = self.cell_width(width);
+        let col = self.column_visual(index % self.cols);
+        let origin_x = self.row_origin_x(width, cell_w);
         Rect::new(
-            (index % self.cols) as f32 * (cell_w + self.gap[0]),
-            (index / self.cols) as f32 * (self.row_height + self.gap[1]),
+            origin_x + col as f32 * (cell_w + self.gap[0]),
+            (index / self.cols) as f32 * self.row_stride(),
             cell_w,
             self.row_height,
         )
@@ -212,7 +299,7 @@ impl Grid {
 
     pub fn homogeneous_cell(&self, width: f32, index: usize) -> Rect {
         let columns = self.cols as f32;
-        let column = (index % self.cols) as f32;
+        let column = self.column_visual(index % self.cols) as f32;
         let available = width - self.gap[0] * (columns - 1.);
         let minimum = (available / columns).floor().max(self.min_cell);
         let remainder = (available - minimum * columns).max(0.);
@@ -221,10 +308,111 @@ impl Grid {
             minimum + (remainder - column).clamp(0., 1.), self.row_height)
     }
 
+    pub fn rows(&self, count: usize) -> usize {
+        count.div_ceil(self.cols)
+    }
+
     pub fn height(&self, count: usize) -> f32 {
-        let rows = count.div_ceil(self.cols);
+        let rows = self.rows(count);
         rows as f32 * self.row_height + rows.saturating_sub(1) as f32 * self.gap[1]
     }
+
+    pub fn visible_rows(&self, total: usize, scroll_y: f32, viewport_height: f32) -> Range<usize> {
+        super::visible_rows(self.rows(total), scroll_y, viewport_height, self.row_stride())
+    }
+
+    pub fn visible_cells(&self, total: usize, scroll_y: f32, viewport_height: f32) -> Range<usize> {
+        let rows = self.visible_rows(total, scroll_y, viewport_height);
+        (rows.start * self.cols).min(total)..(rows.end * self.cols).min(total)
+    }
+
+    pub fn prefetch_cells(
+        &self,
+        total: usize,
+        scroll_y: f32,
+        viewport_height: f32,
+        extra_screens: f32,
+    ) -> Range<usize> {
+        let stride = self.row_stride();
+        let total_rows = self.rows(total);
+        if total_rows == 0 || stride <= 0.0 || viewport_height <= 0.0 {
+            return 0..0;
+        }
+        let pad = (viewport_height * extra_screens.max(0.0)).max(0.0);
+        let start_y = (scroll_y - pad).max(0.0);
+        let end_y = (scroll_y + viewport_height + pad).max(start_y);
+        let start_row = (start_y / stride).floor() as usize;
+        let end_row = ((end_y / stride).ceil() as usize + 1).min(total_rows);
+        (start_row * self.cols).min(total)..(end_row * self.cols).min(total)
+    }
+
+    pub fn slot_at(&self, width: f32, point: [f32; 2], total: usize) -> Option<usize> {
+        if total == 0 || point[1] < 0.0 {
+            return None;
+        }
+        let stride = self.row_stride();
+        if stride <= 0.0 {
+            return None;
+        }
+        let row = (point[1] / stride).floor() as usize;
+        let y_in_row = point[1] - row as f32 * stride;
+        if y_in_row > self.row_height {
+            return None;
+        }
+        let cell_w = self.cell_width(width);
+        let pitch_x = cell_w + self.gap[0];
+        if pitch_x <= 0.0 {
+            return None;
+        }
+        let origin_x = self.row_origin_x(width, cell_w);
+        let rel_x = point[0] - origin_x;
+        if rel_x < 0.0 {
+            return None;
+        }
+        let visual_col = (rel_x / pitch_x).floor() as usize;
+        if visual_col >= self.cols {
+            return None;
+        }
+        let x_in_cell = rel_x - visual_col as f32 * pitch_x;
+        if x_in_cell > cell_w {
+            return None;
+        }
+        let logical_col = self.column_visual(visual_col);
+        let index = row * self.cols + logical_col;
+        (index < total).then_some(index)
+    }
+}
+
+pub fn grid_nav(
+    focused: usize,
+    total: usize,
+    cols: usize,
+    rtl: bool,
+    key: &crate::text_edit::KeyPress,
+) -> Option<usize> {
+    use crate::text_edit::{
+        KEYSYM_DOWN, KEYSYM_END, KEYSYM_HOME, KEYSYM_LEFT, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP,
+        KEYSYM_RIGHT, KEYSYM_UP,
+    };
+    if total == 0 || key.modifiers.chorded() {
+        return None;
+    }
+    let cols = cols.max(1);
+    let current = focused.min(total - 1);
+    let step_forward = |idx: usize| (idx + 1).min(total - 1);
+    let step_back = |idx: usize| idx.saturating_sub(1);
+    let next = match key.keysym {
+        KEYSYM_LEFT => if rtl { step_forward(current) } else { step_back(current) },
+        KEYSYM_RIGHT => if rtl { step_back(current) } else { step_forward(current) },
+        KEYSYM_UP => current.saturating_sub(cols),
+        KEYSYM_DOWN => (current + cols).min(total - 1),
+        KEYSYM_HOME => 0,
+        KEYSYM_END => total - 1,
+        KEYSYM_PAGE_UP => current.saturating_sub(cols * 3),
+        KEYSYM_PAGE_DOWN => (current + cols * 3).min(total - 1),
+        _ => return None,
+    };
+    Some(next)
 }
 
 pub fn strip_natural_width(pad: f32, gap: f32, min_total: f32, widths: impl IntoIterator<Item = f32>) -> f32 {

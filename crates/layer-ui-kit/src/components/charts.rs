@@ -297,12 +297,10 @@ static SIZE_PRESETS: std::sync::LazyLock<Vec<layer_ui::BrushSizePreset>> =
     std::sync::LazyLock::new(|| brush_size_presets().collect());
 
 pub struct BrushSizeGrid {
-    columns: usize,
-    tile: [f32; 2],
-    gap: f32,
+    grid: Grid,
+    presets: bool,
     slider_height: f32,
     top: f32,
-    rows: usize,
 }
 
 impl BrushSizeGrid {
@@ -325,11 +323,10 @@ impl BrushSizeGrid {
         } else { 0.0 };
         let tile = layer_ui::brush_size_tile([label_width, text.line_height]);
         let gap = TileStyle::Small.gap();
-        let columns = ((width + gap) / (tile[0] + gap)).floor().max(1.0) as usize;
-        let rows = if presets { SIZE_PRESETS.len().div_ceil(columns) } else { 0 };
+        let grid = Grid::fixed_cells(width, tile, [gap, gap], None);
         let slider_height = if slider { sm::SLIDER_HEIGHT } else { 0.0 };
         let top = slider_height + if slider && presets { metrics.spacing.md } else { 0.0 };
-        Self { columns, tile, gap, slider_height, top, rows }
+        Self { grid, presets, slider_height, top }
     }
 
     pub fn slider_rect(&self, viewport: Rect) -> Option<Rect> {
@@ -337,19 +334,20 @@ impl BrushSizeGrid {
     }
 
     pub fn height(&self) -> f32 {
-        self.top + self.rows as f32 * self.tile[1] + self.rows.saturating_sub(1) as f32 * self.gap
+        self.top + if self.presets { self.grid.height(SIZE_PRESETS.len()) } else { 0.0 }
     }
 
     pub fn visible(&self, viewport: Rect, scroll_y: f32) -> impl Iterator<Item = (usize, &'static layer_ui::BrushSizePreset, Rect)> + '_ {
-        let stride = self.tile[1] + self.gap;
-        let rows = visible_rows(self.rows, scroll_y - self.top, viewport.height, stride);
-        let start = (rows.start * self.columns).min(SIZE_PRESETS.len());
-        let end = (rows.end * self.columns).min(SIZE_PRESETS.len());
-        SIZE_PRESETS[start..end].iter().enumerate().map(move |(i, preset)| {
-            let i = start + i;
-            let x = viewport.x + (i % self.columns) as f32 * (self.tile[0] + self.gap);
-            let y = viewport.y + self.top + (i / self.columns) as f32 * stride;
-            (i, preset, Rect::new(x, y, self.tile[0].min(viewport.width), self.tile[1]))
+        let range = if self.presets {
+            self.grid.visible_cells(SIZE_PRESETS.len(), scroll_y - self.top, viewport.height)
+        } else {
+            0..0
+        };
+        let start = range.start;
+        SIZE_PRESETS[range].iter().enumerate().map(move |(offset, preset)| {
+            let index = start + offset;
+            let cell = self.grid.cell(viewport.width, index).translate(viewport.x, viewport.y + self.top);
+            (index, preset, cell)
         })
     }
 }
@@ -2453,7 +2451,7 @@ mod tests {
         assert_eq!(first.height, layer_ui::BRUSH_SIZE_TILE[1]);
         assert!(first.width >= layer_ui::BRUSH_SIZE_TILE[0]);
         assert_eq!(cells[1].2.x, first.max_x() + gap);
-        assert_eq!(cells[grid.columns].2.y, first.max_y() + gap);
+        assert_eq!(cells[grid.grid.cols()].2.y, first.max_y() + gap);
         let (last, preset, bounds) = grid.visible(viewport, grid.height() - viewport.height).last().unwrap();
         assert_eq!(last + 1, layer_ui::BRUSH_SIZES.len());
         assert_eq!(Some(&preset.value), layer_ui::BRUSH_SIZES.last());

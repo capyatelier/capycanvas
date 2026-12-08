@@ -199,6 +199,25 @@ impl MotionTokens {
 
     pub const fn toggle(self) -> Transition { Transition::new(AnimProp::Translation, self.ease_out, self.fast) }
 
+    pub const fn shared_element(self) -> SharedElementMotion {
+        SharedElementMotion {
+            open: millis(240),
+            close: millis(240),
+            grid_out: millis(100),
+            grid_in_delay: millis(120),
+            grid_in: millis(120),
+            chrome_in_delay: millis(120),
+            chrome_in: millis(120),
+            chrome_out: millis(100),
+            stand_in_fade: millis(80),
+            reduced_fade: millis(140),
+            curve: self.ease_out,
+            grid_scale: 0.96,
+            chrome_scale: 0.98,
+            corner_radius: 8.0,
+        }
+    }
+
     pub const fn reveal(self) -> Transition { Transition::new(AnimProp::Scale, self.ease_out, self.reveal) }
 
     pub const fn list(self) -> ListMotion {
@@ -246,6 +265,24 @@ impl MotionTokens {
     pub const fn cross_fade(self) -> Transition {
         Transition::new(AnimProp::Opacity, self.ease_out, self.fast)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SharedElementMotion {
+    pub open: Duration,
+    pub close: Duration,
+    pub grid_out: Duration,
+    pub grid_in_delay: Duration,
+    pub grid_in: Duration,
+    pub chrome_in_delay: Duration,
+    pub chrome_in: Duration,
+    pub chrome_out: Duration,
+    pub stand_in_fade: Duration,
+    pub reduced_fade: Duration,
+    pub curve: Curve,
+    pub grid_scale: f32,
+    pub chrome_scale: f32,
+    pub corner_radius: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

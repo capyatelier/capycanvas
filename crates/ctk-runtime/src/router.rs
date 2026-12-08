@@ -140,6 +140,14 @@ impl MouseButtons {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackGesturePhase {
+    Started,
+    Progress(f32),
+    Committed,
+    Cancelled,
+}
+
 #[derive(Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum RouterInput {
@@ -221,6 +229,10 @@ pub enum RouterInput {
         time_ns: u64,
     },
     Back {
+        time_ns: u64,
+    },
+    BackGesture {
+        phase: BackGesturePhase,
         time_ns: u64,
     },
     Ime {
@@ -1213,6 +1225,11 @@ impl InputRouter {
                 self.flush_touch(&mut emit);
                 self.note_ui_input(time_ns);
                 self.ui_tx.send(ShellUiMsg::Back { input_ns: time_ns });
+            }
+            RouterInput::BackGesture { phase, time_ns } => {
+                self.flush_touch(&mut emit);
+                self.note_ui_input(time_ns);
+                self.ui_tx.send(ShellUiMsg::BackGesture { phase, input_ns: time_ns });
             }
             RouterInput::Ime { ime, time_ns } => {
                 self.flush_touch(&mut emit);

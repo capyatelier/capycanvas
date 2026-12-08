@@ -1169,6 +1169,13 @@ impl NativeWindow for UIKitWindow {
                 picker.setAllowsMultipleSelection(*multiple);
                 (picker, None)
             }
+            FileChooserMode::OpenFolder => {
+                let types = crate::services::folder_content_types();
+                let picker: Retained<UIDocumentPickerViewController> =
+                    unsafe { msg_send![UIDocumentPickerViewController::alloc(mtm), initForOpeningContentTypes: &*types, asCopy: false] };
+                picker.setAllowsMultipleSelection(false);
+                (picker, None)
+            }
             FileChooserMode::Save { name } => match crate::services::save_placeholder(&crate::services::save_name(name, &request.filters)) {
                 Ok(placeholder) => {
                     let urls = NSArray::from_retained_slice(&[crate::services::file_url(&placeholder)]);

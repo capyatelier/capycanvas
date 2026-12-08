@@ -70,7 +70,7 @@ pub use host::{
 pub use interaction::{Interaction, InteractionSnapshot};
 pub use layout::{
     Flex, Grid, ListRow, ListRowScope, ListRows, MAX_POOLED_VISIBLE_ROWS, Main, ScrollExtent, Size, Span, VirtualList, fit_strip,
-    place, resize_rect_by_edges, strip_natural_width, visible_rows, wrap,
+    grid_nav, place, resize_rect_by_edges, strip_natural_width, visible_rows, wrap,
 };
 pub use motion::{
     AnimTarget, Animation, AnimationStepOutcome, CompositorMotionState,
@@ -80,7 +80,7 @@ pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountReg
 pub use overlay::{
     AlertContent, AlertSpacing, AlertWidths, ChoiceIndicator, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton,
     DialogKey, DialogLayout, DialogMotion, DialogPage, DialogPull, DialogResponse, PageScope, PageStack, PageSwipe, Presented, StackLook, StackTransition, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
-    PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, InlineMenuRelease, InlineMenuSample, PageReveal, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack,
+    PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, InlineMenuRelease, InlineMenuSample, PageReveal, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack, ScreenSwitch, ScreenSwitchSample, ScreenTarget,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, TOOLTIP_DELAY_NS,
     ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,
 };
@@ -93,7 +93,7 @@ pub use pointer::{
     CURSOR_DEVICES, CursorDecision, CursorDevice, CursorRole, HoverCursors, LONG_PRESS_NS, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
-pub use reorder::{DropIndicator, GhostScope, Pickup, PickupGhost, PullOut, PullStep, ReorderDrag, ReorderStep};
+pub use reorder::{DropIndicator, GhostScope, Pickup, PickupGhost, PullOut, PullStep, ReorderDrag, ReorderStep, StackDropZone};
 pub use retained::{
     RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder,
     SubtreeSpliceTarget, SubtreeTransform, rect_bits,
@@ -106,7 +106,7 @@ pub use style::{
     DefaultWindowControlClass, DialogCatalog, DialogStyle, ElevationTokens, FocusRing,
     GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, ListMotion, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle,
     MenuCatalog, MenuCheckRow, MenuStyle, MotionTokens, ParleyTextMeasurer, PopupMotion, RadiusTokens, ReorderCatalog, ReorderStyle, ScrollbarCatalog,
-    ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
+    ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow, SharedElementMotion,
     SliderCatalog, SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceFrame, SurfaceMotion, SurfaceTone,
     TabBarCatalog, TabBarStyle, TextInputCatalog, TextInputStyle, TextMeasureCache, ToastCatalog,
     ToastStyle, ToggleCatalog, ToggleStyle, Tokens, TooltipCatalog, TooltipStyle, TypeStyle,
@@ -134,7 +134,7 @@ pub use widget::{
     NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle, PillStrip,
     RANGE_SLIDER_INSET, READOUT_PAD_X, RangeSlider, RangeSliderLayout, RangeSliderOutcome,
     RangeSliderState, RangeSliderStyle, ScrollAreaKey, ScrollBinding, Scrollbar, ScrubDrag,
-    SegmentedControl, SegmentedItem, SegmentedOptions, Separator, SheetColumn, TabBar, TextField,
+    SegmentedControl, SegmentedItem, SegmentedOptions, SelectionModel, Separator, SheetColumn, TabBar, TextField,
     TextFieldEvent, TextFieldKind, TextFieldView, TextInput, ToggleSwitch, connected_radii, slider_thumb_offset,
 };
 pub use window_chrome::{

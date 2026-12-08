@@ -38,6 +38,7 @@ fn options(request: &FileChooserRequest) -> HashMap<&'static str, Value<'_>> {
     }
     match &request.mode {
         FileChooserMode::Open { multiple } => options.insert("multiple", Value::from(*multiple)),
+        FileChooserMode::OpenFolder => options.insert("directory", Value::from(true)),
         FileChooserMode::Save { name } => options.insert("current_name", Value::from(name.as_str())),
     };
     options
@@ -49,7 +50,10 @@ async fn portal_request(connection: &Connection, parent: &str, request: &FileCho
     let rule = MatchRule::builder().msg_type(Type::Signal).sender(DESKTOP)?
         .interface("org.freedesktop.portal.Request")?.member("Response")?.build();
     let mut responses = MessageStream::for_match_rule(rule, connection, Some(8)).await?;
-    let method = match request.mode { FileChooserMode::Open { .. } => "OpenFile", FileChooserMode::Save { .. } => "SaveFile" };
+    let method = match request.mode {
+        FileChooserMode::Open { .. } | FileChooserMode::OpenFolder => "OpenFile",
+        FileChooserMode::Save { .. } => "SaveFile",
+    };
     let handle: OwnedObjectPath = chooser.call(method, &(parent, &*request.title, options(request))).await?;
     let message = future::race(async {
         while let Some(response) = responses.next().await {

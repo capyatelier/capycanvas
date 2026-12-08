@@ -1216,13 +1216,27 @@ impl<App: CtkApp> CompositorLoop<App> {
     fn sync_host_textures(&mut self) {
         let Some(source) = self.shared.telemetry.host_textures.lock().unwrap().clone() else { return };
         let (mut changed, mut synced) = (Vec::new(), Vec::new());
+        let mut present = std::collections::HashSet::new();
         for texture in source.latest() {
+            present.insert(texture.id);
             synced.push((texture.id, texture.revision));
             let current = (texture.revision, texture.texture.clone());
             if self.host_texture_revisions.insert(texture.id, current.clone()) == Some(current) { continue; }
             let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
             self.driver.renderer.register_texture(&self.device, texture.id, &view);
             changed.push(texture.id);
+        }
+        let stale: Vec<u64> = self
+            .host_texture_revisions
+            .keys()
+            .copied()
+            .filter(|id| !present.contains(id))
+            .collect();
+        for id in stale {
+            self.host_texture_revisions.remove(&id);
+            if self.driver.renderer.unregister_texture(id) {
+                changed.push(id);
+            }
         }
         if !changed.is_empty() { self.shared.telemetry.settled_scene_seq.store(0, Ordering::Release); }
         self.shared.telemetry.synced_host_textures.lock().unwrap().extend(synced);

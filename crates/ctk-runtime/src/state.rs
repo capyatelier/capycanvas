@@ -2,6 +2,7 @@ pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, RefreshE
 use crate::lifecycle::{BackgroundFlush, Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
 use crate::platform::{BackdropSource, LoopWaker, MaybeSend, MaybeSync, PopupAck, RuntimeClock, StdMonotonicClock};
+use crate::router::BackGesturePhase;
 use crate::services::DropInput;
 pub use ctk_loop::{ChannelSender, channel};
 use arc_swap::ArcSwap;
@@ -1210,6 +1211,7 @@ pub enum ShellUiMsg {
         input_ns: u64,
     },
     Back { input_ns: u64 },
+    BackGesture { phase: BackGesturePhase, input_ns: u64 },
     Ime {
         ime: ImeEvent,
         input_ns: u64,
@@ -1343,6 +1345,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 UiMsg::TransientDismissed { generation, input_ns },
             ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
             ShellUiMsg::Back { input_ns } => UiMsg::Back { input_ns },
+            ShellUiMsg::BackGesture { phase, input_ns } => UiMsg::BackGesture { phase, input_ns },
             ShellUiMsg::Ime { ime, input_ns } => UiMsg::Ime { ime, input_ns },
             ShellUiMsg::Drop { input, presentation } => UiMsg::Drop { input, presentation },
             ShellUiMsg::WindowFocus(focused) => UiMsg::WindowFocus(focused),
@@ -1417,6 +1420,7 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         input_ns: u64,
     },
     Back { input_ns: u64 },
+    BackGesture { phase: BackGesturePhase, input_ns: u64 },
     Ime {
         ime: ImeEvent,
         input_ns: u64,
@@ -1483,6 +1487,7 @@ pub enum ShellCmd {
     OpenPopup(PopupOpenSpec),
     ClosePopup { slot: PopupSlot, generation: u64 },
     SetImeState(ImeCursorState),
+    BackUnhandled,
     RequestClose,
     CloseWindow,
     SetUnsavedWork(bool),

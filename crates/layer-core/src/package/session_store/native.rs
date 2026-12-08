@@ -382,28 +382,7 @@ pub fn atomic_publish(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> R
     atomic_publish_checked(path, write, ready).map_err(|error| error.error)
 }
 pub(super) fn atomic_publish_checked(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>, ready: impl FnOnce() -> Result<(), String>) -> Result<(), AtomicReplaceError> {
-    #[cfg(unix)] { crate::atomic_file::atomic_write_outcome(path, write, ready) }
-    #[cfg(windows)] {
-        use std::os::windows::ffi::OsStrExt;
-        #[link(name = "kernel32")]
-        unsafe extern "system" { fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32; }
-        let parent = path.parent().ok_or("Invalid recovery destination")?;
-        let parent = fs::canonicalize(if parent.as_os_str().is_empty() { Path::new(".") } else { parent }).map_err(|error| error.to_string())?;
-        let destination = parent.join(path.file_name().ok_or("Invalid recovery destination")?);
-        let temporary = parent.join(format!(".capy-save-{}", PortableId::random()));
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
-        let cleanup = Cleanup(temporary);
-        let mut file = BufWriter::new(OpenOptions::new().create_new(true).write(true).open(&cleanup.0).map_err(|e| e.to_string())?);
-        write(&mut file)?;
-        file.flush().and_then(|_| file.get_ref().sync_all()).map_err(|e| e.to_string())?;
-        drop(file);
-        ready()?;
-        let from: Vec<u16> = cleanup.0.as_os_str().encode_wide().chain(Some(0)).collect();
-        let to: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 1 | 8) } == 0 { return Err(std::io::Error::last_os_error().to_string().into()); }
-        Ok(())
-    }
+    crate::atomic_file::atomic_write_outcome(path, write, ready)
 }
 pub fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     atomic_replace_checked(path, bytes).map_err(|error| error.error)

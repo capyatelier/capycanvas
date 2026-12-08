@@ -88,6 +88,16 @@ impl StorageRoots {
     pub fn shaders(&self) -> PathBuf {
         self.cache.join("shaders")
     }
+    pub fn thumbnails(&self) -> PathBuf {
+        self.cache.join("thumbnails")
+    }
+    pub fn fallback_gallery(&self) -> PathBuf {
+        self.data.join("gallery")
+    }
+    pub fn test_gallery_override(&self) -> Option<PathBuf> {
+        std::env::var_os(STORAGE_OVERRIDE)?;
+        Some(self.data.parent().unwrap_or(&self.data).join("gallery"))
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -206,12 +216,16 @@ mod tests {
             roots.file_dialogs(),
             roots.clipboard(),
             roots.shaders(),
+            roots.thumbnails(),
+            roots.fallback_gallery(),
             roots.temp.clone(),
         ];
         assert!(stores.iter().all(|path| path.starts_with(root)));
         assert_eq!(stores.iter().collect::<std::collections::BTreeSet<_>>().len(), stores.len());
         assert!(roots.sessions().starts_with(&roots.state));
         assert!(roots.workspaces().starts_with(&roots.data));
+        assert!(roots.thumbnails().starts_with(&roots.cache));
+        assert!(roots.fallback_gallery().starts_with(&roots.data));
     }
 
     #[test]

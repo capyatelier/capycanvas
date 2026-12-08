@@ -850,6 +850,15 @@ impl UiRenderer {
         self.texture_generation = self.texture_generation.wrapping_add(1);
     }
 
+    pub fn unregister_texture(&mut self, id: u64) -> bool {
+        if self.external_textures.remove(&id).is_some() {
+            self.texture_generation = self.texture_generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     fn push_batch(
         &mut self,
         pipeline: PipelineKind,

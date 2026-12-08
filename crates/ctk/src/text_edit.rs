@@ -23,6 +23,7 @@ pub const KEYSYM_PAGE_DOWN: u32 = 0xff56;
 pub const KEYSYM_END: u32 = 0xff57;
 pub const KEYSYM_INSERT: u32 = 0xff63;
 pub const KEYSYM_MENU: u32 = 0xff67;
+pub const KEYSYM_F2: u32 = 0xffbf;
 pub const KEYSYM_F10: u32 = 0xffc7;
 pub const KEYSYM_KP_ENTER: u32 = 0xff8d;
 pub const KEYSYM_DELETE: u32 = 0xffff;
