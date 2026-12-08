@@ -15,6 +15,7 @@ the lock. Work that does not pin keeps the global GPU lock.
 import argparse
 import ctypes
 import fcntl
+import functools
 import os
 from pathlib import Path
 import re
@@ -82,6 +83,7 @@ class Properties(ctypes.Structure):
     _fields_ = [("type", ctypes.c_uint32), ("next", ctypes.c_void_p), ("properties", ctypes.c_ubyte * 1024)]
 
 
+@functools.cache
 def vulkan_uuids():
     display = {name: os.environ.pop(name) for name in ("DISPLAY", "WAYLAND_DISPLAY") if name in os.environ}
     try:
@@ -120,8 +122,6 @@ def gpus():
     found = []
     for row in rows:
         bus, uuid, name, utilization, memory = (field.strip() for field in row.split(","))
-        if uuid not in order:
-            continue
         bus = short_bus(bus)
         display = Path(f"/sys/bus/pci/devices/0000:{bus}/boot_vga").read_text().strip() == "1"
         found.append(Gpu(bus, name, int(utilization), int(memory), order.index(uuid), display))

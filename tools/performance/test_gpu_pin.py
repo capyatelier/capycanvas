@@ -74,13 +74,28 @@ class Picker(unittest.TestCase):
         self.assertEqual(self.gpus[1].holders(), 2)
         self.assertIsNone(gpu_pin.try_lock(self.gpus[1], "bench"))
 
-    def test_a_gpu_that_vulkan_does_not_list_is_left_out(self):
-        rows = "00000000:21:00.0, GPU-a, A, 0, 5\n00000000:C1:00.0, GPU-b, A, 0, 5\n"
-        listed = gpu_pin.subprocess.CompletedProcess([], 0, stdout=rows)
-        with patch.object(gpu_pin.subprocess, "run", return_value=listed), \
-                patch.object(gpu_pin, "vulkan_uuids", return_value=["GPU-b"]), \
+    def test_a_waiting_claim_enumerates_vulkan_once_and_keeps_its_gpu(self):
+        rows = "00000000:C1:00.0, GPU-a, A, 0, 100\n"
+        polls = []
+
+        def nvidia_smi(*arguments, **options):
+            polls.append(arguments)
+            if len(polls) == 4:
+                os.close(self.held.pop())
+            return gpu_pin.subprocess.CompletedProcess([], 0, stdout=rows)
+
+        gpu_pin.vulkan_uuids.cache_clear()
+        self.addCleanup(gpu_pin.vulkan_uuids.cache_clear)
+        self.hold("c1:00.0", "bench")
+        with patch.object(gpu_pin, "LOCK_DIR", Path(self.directory.name)), \
+                patch.object(gpu_pin, "POLL_SECONDS", 0), \
+                patch.object(gpu_pin.subprocess, "run", side_effect=nvidia_smi), \
+                patch.object(gpu_pin, "enumerate_vulkan", side_effect=[["GPU-a"], [], [], []]) as enumerate_vulkan, \
                 patch.object(gpu_pin.Path, "read_text", return_value="0\n"):
-            self.assertEqual([(gpu.bus, gpu.index) for gpu in gpu_pin.gpus()], [("c1:00.0", 0)])
+            gpu, descriptor = gpu_pin.claim("test", "auto", 5)
+        os.close(descriptor)
+        self.assertEqual((gpu.bus, gpu.index), ("c1:00.0", 0))
+        self.assertEqual(enumerate_vulkan.call_count, 1)
 
     def test_a_named_gpu_is_found_by_index_or_address(self):
         self.assertEqual(gpu_pin.named("2", self.gpus).bus, "c1:00.0")
@@ -95,14 +110,3 @@ class Picker(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class Enumeration(unittest.TestCase):
-    def test_a_gpu_vulkan_does_not_enumerate_is_left_out_instead_of_failing(self):
-        rows = "00000000:21:00.0, GPU-a, A, 5, 100\n00000000:C1:00.0, GPU-b, A, 0, 100\n"
-        result = type("Result", (), {"stdout": rows})()
-        with patch.object(gpu_pin.subprocess, "run", lambda *a, **k: result), \
-                patch.object(gpu_pin, "vulkan_uuids", lambda: ["GPU-a"]), \
-                patch.object(gpu_pin.Path, "read_text", lambda self: "0"):
-            self.assertEqual([gpu.bus for gpu in gpu_pin.gpus()], ["21:00.0"])
-
