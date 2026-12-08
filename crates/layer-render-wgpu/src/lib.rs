@@ -4054,6 +4054,7 @@ impl CanvasRenderer for WgpuRasterizer {
         }
         if self.transform_preview.as_ref() != preview {
             self.transform_preview = preview.cloned();
+            self.refused_transform = None;
         }
         Ok(())
     }
@@ -4889,6 +4890,7 @@ impl WgpuRasterizer {
             self.transforms = Some(transforms);
             self.transform_damage.extend(result?);
             self.transform_preview = None;
+            self.refused_transform = None;
         }
         artwork_damage|=self.transform_damage.iter().any(|(_,bounds)|!bounds.is_empty());
         for &(target, _) in packet.restore_rasters {

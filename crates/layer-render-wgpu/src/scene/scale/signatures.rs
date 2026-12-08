@@ -245,12 +245,21 @@ impl Prepared {
         }
         let mut needed=Vec::new();
         if let Some(desired)=r.transform_preview.as_ref() {
-            for desired in [Some(desired.clone()),desired.companion(packet.scene)].into_iter().flatten() {
-                if declared.captures.contains_key(&desired.target) {continue;}
-                match r.transforms.as_ref().ok_or(GpuRasterError::NotReady).and_then(|transforms|transforms.declared_capture(r,packet.scene,&desired)) {
-                    Ok(capture)=>{declared.captures.insert(desired.target,capture);},
-                    Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>needed.push(desired.target),
-                    Err(error)=>return Err(error),
+            let mut add = |desired: &layer_render::TransformPreview| -> Result<(), GpuRasterError> {
+                if declared.captures.contains_key(&desired.target) { return Ok(()); }
+                match r.transforms.as_ref().ok_or(GpuRasterError::NotReady).and_then(|transforms| transforms.declared_capture(r, packet.scene, desired)) {
+                    Ok(capture) => { declared.captures.insert(desired.target, capture); Ok(()) }
+                    Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_)) => { needed.push(desired.target); Ok(()) }
+                    Err(error) => Err(error),
+                }
+            };
+            if r.refused_transform.as_ref() == Some(desired) {
+                if let Some(transforms) = r.transforms.as_ref() {
+                    for shown in transforms.shown_previews() { add(shown)?; }
+                }
+            } else {
+                for desired in [Some(desired.clone()), desired.companion(packet.scene)].into_iter().flatten() {
+                    add(&desired)?;
                 }
             }
         }

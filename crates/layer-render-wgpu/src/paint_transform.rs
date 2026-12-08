@@ -332,6 +332,9 @@ impl PaintTransforms {
         }
         Ok(Some(result))
     }
+    pub(crate) fn shown_previews(&self) -> impl Iterator<Item = &layer_render::TransformPreview> {
+        self.0.iter().filter_map(|state| state.preview.as_ref())
+    }
     pub(crate) fn declared_capture(&self,r:&WgpuRasterizer,scene:SceneView<'_>,desired:&layer_render::TransformPreview)->Result<crate::scene::Capture,GpuRasterError> {
         let versions=r.raster_versions(scene,desired.target)?;
         let state=self.0.iter().find(|state|state.preview.as_ref().is_some_and(|preview|preview.target==desired.target)
