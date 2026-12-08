@@ -95,6 +95,12 @@ pub struct SessionDocumentState {
     pub saved_rasters: Option<u64>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub gallery: Option<crate::DocumentOrigin>,
+    #[serde(default,skip_serializing_if="std::ops::Not::not",deserialize_with="deserialize_lenient_bool")]
+    pub pending_import: bool,
+}
+fn deserialize_lenient_bool<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<bool,D::Error> {
+    let value=serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(false))
 }
 fn deserialize_saved_rasters<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<u64>,D::Error> {
     let value=serde_json::Value::deserialize(deserializer)?;
@@ -262,6 +268,11 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.files.last_export=restore.last_export;
         self.state.document_file.location=restore.state.location;
         self.state.document_file.origin=restore.state.gallery.unwrap_or(crate::DocumentOrigin::External);
+        self.files.pending_import=restore.state.pending_import && matches!(self.state.document_file.origin, crate::DocumentOrigin::GalleryPending);
+        self.files.saved_composite=None;
+        self.files.psd_source_name=None;
+        self.files.import_report.reset();
+        self.engine.set_scene_preview(None);
         self.state.document_file.unsaved_name=restore.state.unsaved_name;
         self.state.document_file.recovered=restore.state.recovered || recovered;
         self.sync_camera();self.refresh_document();self.refresh_commands();
@@ -1305,7 +1316,6 @@ pub(crate) mod tests {
         assert!(std::fs::read_dir(&root).unwrap().any(|entry|std::fs::read(entry.unwrap().path()).is_ok_and(|bytes|bytes==b"incomplete session")));
         std::fs::remove_dir_all(root).unwrap();
     }
-
     #[test]
     fn active_key_tracks_manifest_active_drawing_and_ignores_legacy_last_screen() {
         let fresh = SessionRecovery::claim(SessionManifest::default(), BTreeMap::new(), Some(1)).unwrap();
@@ -1316,5 +1326,15 @@ pub(crate) mod tests {
         .unwrap();
         let claimed = SessionRecovery::claim(parsed, BTreeMap::new(), Some(1)).unwrap();
         assert_eq!(claimed.active_key(), Some("b"));
+    }
+
+    #[test]
+    fn unreadable_pending_import_flag_defaults_to_false_during_recovery() {
+        let mut original=session(Platform::Gtk);original.frame(0,0).unwrap();
+        let mut value=serde_json::to_value(original.session_document_state()).unwrap();
+        value.as_object_mut().unwrap().insert("pending_import".into(),serde_json::json!("unknown"));
+        let metadata=SessionMetadata {value,profiles:Vec::new()};
+        let (decoded,_)=SessionRestore::decode_metadata(metadata).unwrap();
+        assert!(!decoded.pending_import);
     }
 }

@@ -15,7 +15,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::controls::{
     PanelSliderDraw, TextRole, paint_control_button,
-    paint_gradient_bar, paint_separator, paint_text,
+    paint_gradient_bar, paint_separator, paint_text, paint_text_lines,
 };
 use layer_ui_kit::{CapyClass, CapySeparator, CapyTheme, components::layer_row::BubbleCardLayout, metrics::slider};
 
@@ -123,8 +123,16 @@ pub(crate) fn paint_mounted_panel<'a>(
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
         };
         let card = pctx.layer_card().map(|card| {
-            let summary = card.full && !card.properties && !snapshot.document.layer_properties.disclosure.summary.is_empty();
-            let layout = BubbleCardLayout::compute(body, card.full, card.properties, summary, &f.theme.metrics);
+            let disclosure = &snapshot.document.layer_properties.disclosure;
+            let has_summary = card.full && !card.properties && !disclosure.summary.is_empty();
+            let summary_lines = if has_summary && disclosure.import_note_warning {
+                let m = &f.theme.metrics;
+                let avail = (body.width - m.spacing.panel_inset * 2.0 - m.icon.md - m.icon.sm - m.spacing.sm * 2.0).max(1.0);
+                layer_ui_kit::components::charts::wrapped_caption_lines(&disclosure.summary, avail, m.typography.caption, 2)
+            } else {
+                usize::from(has_summary)
+            };
+            let layout = BubbleCardLayout::compute_with_summary_lines(body, card.full, card.properties, summary_lines, &f.theme.metrics);
             (card, layout)
         });
         let content = card.as_ref().map_or(body, |(_, layout)| layout.content);
@@ -192,7 +200,13 @@ fn paint_layer_card_footer(ctx: &mut PanelContentContext<'_>, card: &LayerCard<'
         paint_layer_icon(&mut ctx.paint, ctx.theme, icon, "layer-properties-symbolic", m.icon.md, LayerIconTone::Panel, Interaction::default());
     }
     ctx.text(layout.label, label, TextRole::Body, layout.align);
-    if let Some(summary) = layout.summary { ctx.text(summary, &props.disclosure.summary, TextRole::CaptionSecondary, layout.align); }
+    if let Some(summary) = layout.summary {
+        if props.disclosure.import_note_warning {
+            ctx.text_lines(summary, &props.disclosure.summary, TextRole::CaptionWarning, layout.align, Some(2));
+        } else {
+            ctx.text(summary, &props.disclosure.summary, TextRole::CaptionSecondary, layout.align);
+        }
+    }
     bind_panel_button(ctx, layout.disclosure, key, card.toggle.clone(), label,
         PanelButtonOptions { author_id: Some(card.author), enabled, ..Default::default() });
 }
@@ -509,6 +523,10 @@ impl<'a> PanelContentContext<'a> {
     }
     pub fn text(&mut self, rect: Rect, text: &str, role: TextRole, align: TextAlign) {
         paint_text(&mut self.paint, self.theme, rect, text, role, align);
+        self.record(ElementKind::TextRun, rect, Some(text));
+    }
+    pub fn text_lines(&mut self, rect: Rect, text: &str, role: TextRole, align: TextAlign, max_lines: Option<u32>) {
+        paint_text_lines(&mut self.paint, self.theme, rect, text, role, align, max_lines);
         self.record(ElementKind::TextRun, rect, Some(text));
     }
     pub fn separator(&mut self, rect: Rect, class: CapySeparator) {

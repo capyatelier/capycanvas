@@ -8,7 +8,11 @@ mod worker;
 pub use frame::{Delivery, FrameKind, FramePeriod, FrameRequests, FrameScheduler, NextTurn, Trigger, TurnRequest};
 #[cfg(not(target_arch = "wasm32"))]
 pub use stepped::SteppedLoopHost;
-pub use worker::{PendingJobs, Settled, WorkerCall, WorkerDone, WorkerJob, WorkerLane, WorkerReply, WorkerRunner, lane_workers};
+pub use worker::{
+    PendingJobs, Settled, WorkerBlob, WorkerBuffer, WorkerByteSource, WorkerCall, WorkerDone,
+    WorkerFileCall, WorkerFileDone, WorkerFileJob, WorkerFileOpener, WorkerFileOutput,
+    WorkerInputFile, WorkerJob, WorkerLane, WorkerReadAt, WorkerReply, WorkerRunner, lane_workers,
+};
 
 pub use error_sink::{report_error, set_error_sink};
 use std::collections::VecDeque;
@@ -249,6 +253,95 @@ pub type AsyncJob = Box<dyn FnOnce() -> LocalFuture + Send>;
 #[cfg(target_arch = "wasm32")]
 pub type AsyncJob = Box<dyn FnOnce() -> LocalFuture>;
 
+#[derive(Clone, Copy)]
+pub struct TurnYielder {
+    #[cfg(target_arch = "wasm32")]
+    submit: Option<fn(Job) -> bool>,
+}
+
+impl TurnYielder {
+    pub const fn immediate() -> Self {
+        Self {
+            #[cfg(target_arch = "wasm32")]
+            submit: None,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub const fn via_submit(submit: fn(Job) -> bool) -> Self {
+        Self { submit: Some(submit) }
+    }
+
+    pub fn yield_turn(self) -> YieldTurn {
+        YieldTurn {
+            #[cfg(target_arch = "wasm32")]
+            submit: self.submit,
+            #[cfg(target_arch = "wasm32")]
+            state: None,
+            yielded: false,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct YieldState {
+    ready: bool,
+    waker: Option<std::task::Waker>,
+}
+
+pub struct YieldTurn {
+    #[cfg(target_arch = "wasm32")]
+    submit: Option<fn(Job) -> bool>,
+    #[cfg(target_arch = "wasm32")]
+    state: Option<Arc<Mutex<YieldState>>>,
+    yielded: bool,
+}
+
+impl std::future::Future for YieldTurn {
+    type Output = ();
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(submit) = self.submit {
+            if let Some(state) = &self.state {
+                let mut guard = state.lock().unwrap();
+                if guard.ready {
+                    return std::task::Poll::Ready(());
+                }
+                guard.waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            let state = Arc::new(Mutex::new(YieldState {
+                ready: false,
+                waker: Some(cx.waker().clone()),
+            }));
+            let wake_state = Arc::clone(&state);
+            let queued = submit(Box::new(move || {
+                let waker = {
+                    let mut guard = wake_state.lock().unwrap();
+                    guard.ready = true;
+                    guard.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }));
+            if !queued {
+                return std::task::Poll::Ready(());
+            }
+            self.state = Some(state);
+            return std::task::Poll::Pending;
+        }
+        if self.yielded {
+            std::task::Poll::Ready(())
+        } else {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}
+
 pub trait JobRunner: MaybeSend + MaybeSync + 'static {
     fn submit(&self, job: Job) -> bool;
 
@@ -259,6 +352,10 @@ pub trait JobRunner: MaybeSend + MaybeSync + 'static {
 
     #[cfg(target_arch = "wasm32")]
     fn spawn(&self, job: AsyncJob) -> bool;
+
+    fn turn_yielder(&self) -> TurnYielder {
+        TurnYielder::immediate()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

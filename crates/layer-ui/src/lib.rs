@@ -432,7 +432,13 @@ pub const FILE_MENU: MenuSpec = MenuSpec {
             CommandId::ExportDocument,
             CommandId::ExportAgain,
         ],
-        &[CommandId::DocumentProperties, CommandId::RepairSourceProfile, CommandId::Drawings, CommandId::CloseDocument],
+        &[
+            CommandId::DocumentProperties,
+            CommandId::ImportReport,
+            CommandId::RepairSourceProfile,
+            CommandId::Drawings,
+            CommandId::CloseDocument,
+        ],
     ],
 };
 pub const WORKSPACE_MENU_LABEL: &str = "Window";
@@ -562,6 +568,7 @@ command_ids! {
     ImportImage,
     PasteImage,
     DocumentProperties,
+    ImportReport,
     AssignProfile,
     ConvertColorSpace,
     ChangeBitDepth,
@@ -904,7 +911,7 @@ impl CommandId {
             Self::Histogram => "stats",
             Self::Waveform => "waveform",
             Self::ImportImage | Self::RasterizeSource | Self::RasterizeLayer | Self::ConvertToObject => "image",
-            Self::AssignProfile | Self::ConvertColorSpace | Self::ChangeBitDepth | Self::DocumentProperties | Self::RepairSourceProfile => "info",
+            Self::AssignProfile | Self::ConvertColorSpace | Self::ChangeBitDepth | Self::DocumentProperties | Self::ImportReport | Self::RepairSourceProfile => "info",
             Self::NewDocument => "new-document",
             Self::OpenDocument => "open-document",
             Self::SaveDocument => "save-document",
@@ -1218,6 +1225,7 @@ impl CommandId {
             Self::ImportImage => MessageId::COMMAND_IMPORT_IMAGE,
             Self::PasteImage => MessageId::COMMAND_PASTE_IMAGE,
             Self::DocumentProperties => MessageId::COMMAND_DOCUMENT_PROPERTIES,
+            Self::ImportReport => MessageId::COMMAND_IMPORT_REPORT,
             Self::AssignProfile => MessageId::COMMAND_ASSIGN_PROFILE,
             Self::ConvertColorSpace => MessageId::COMMAND_CONVERT_COLOR_SPACE,
             Self::ChangeBitDepth => MessageId::COMMAND_CHANGE_BIT_DEPTH,
@@ -1595,6 +1603,7 @@ pub struct LayerState {
     pub mask_id: Option<u64>,
     pub fill_color: Option<LayerFillColor>,
     pub paper: Option<LayerPaper>,
+    pub import_note_label: Option<std::sync::Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -2170,6 +2179,7 @@ pub enum UiAction {
     ExportDialog { id: u32, action: ExportDialogAction },
     RespondExportDialog { id: u32, export: bool },
     RespondDocumentProperties { id: u32, appearance: bool },
+    ImportReport { action: ImportReportAction },
     ImportPrompt { id: u32, action: ImportPromptAction },
     SourceDialog { id: u32, action: SourceDialogAction },
     ColorChangeDialog { id: u32, action: ColorChangeDialogAction },
@@ -2450,6 +2460,13 @@ pub mod native_copy;
 pub use native_copy::{NativeCopy, NativeCaption, RecoveryCopy, ShortcutCopy};
 pub mod document_properties;
 pub use document_properties::{DocumentPropertiesPublished, DocumentPropertiesView, document_properties};
+pub mod import_report;
+pub use import_report::{
+    IMPORT_REPORT_DIALOG_SIZE, ImportCompareBarView, ImportReportAction, ImportReportLayerEntry,
+    ImportReportRowView, ImportReportSectionView, ImportReportView, LayerImportNoteView,
+    PSD_ERROR_PLACE_NO_IMAGE, PSD_ERROR_TOO_LARGE, encode_psd_import_error, localize_psd_error,
+    psd_import_error_message_id,
+};
 pub use layer_color::{DocumentInfo, InspectedDocumentInfo};
 pub mod color_feature_error;
 pub use color_feature_error::ColorFeatureError;

@@ -352,3 +352,145 @@ documents-package-damaged-body = Part of this file is damaged.
 documents-flats-name = Flats
 documents-undo-tab-reorder = Undo Tab Reorder
 documents-redo-tab-reorder = Redo Tab Reorder
+
+documents-import-report-title = Imported with changes
+documents-import-report-subtitle = “{ $name }” · { $count ->
+    [one] { $count } layer
+   *[other] { $count } layers
+    }
+documents-import-report-clean-notice = Imported “{ $name }” with all layers.
+documents-import-report-place-no-image = Open Photoshop files as a drawing, or drop them on Drawings to import them.
+documents-import-report-saved-image = Saved PSD image
+documents-import-report-no-saved-image = This file has no saved image
+documents-import-report-compare = Compare
+documents-import-report-use-flattened = Use Flattened Image
+documents-import-report-comparing = Showing the saved PSD image
+documents-import-report-back = Back to Report
+documents-import-report-clear-notes = Clear Notes
+documents-import-report-dismiss = Dismiss
+documents-import-report-notes-label = Import notes
+documents-import-report-hidden = hidden
+documents-import-report-not-imported-heading = Not imported
+documents-import-report-not-imported-sub = the picture changes
+documents-import-report-converted-heading = Converted
+documents-import-report-converted-sub = kept, but not as it was
+documents-import-report-layer-count = { $count ->
+    [one] { $count } layer
+   *[other] { $count } layers
+    }
+documents-import-report-also-not-imported = Also not imported: { $items }
+documents-import-report-note-single = { $item } wasn’t imported.
+documents-import-report-note-two = { $first } and { $second } weren’t imported.
+documents-import-report-note-multiple = { $items } weren’t imported.
+documents-import-report-layer-styles = Layer styles
+documents-import-report-style-drop-shadow = Drop Shadow
+documents-import-report-style-inner-shadow = Inner Shadow
+documents-import-report-style-outer-glow = Outer Glow
+documents-import-report-style-inner-glow = Inner Glow
+documents-import-report-style-bevel-emboss = Bevel & Emboss
+documents-import-report-style-satin = Satin
+documents-import-report-style-color-overlay = Color Overlay
+documents-import-report-style-gradient-overlay = Gradient Overlay
+documents-import-report-style-pattern-overlay = Pattern Overlay
+documents-import-report-style-stroke = Stroke
+documents-import-report-blend-if = Blend If
+documents-import-report-knockout = Knockout
+documents-import-report-transparency-shapes-layer = Transparency Shapes Layer off
+documents-import-report-fill-opacity-special = Fill opacity in special blend mode
+documents-import-report-blend-dissolve = Dissolve (imported as Normal)
+documents-import-report-blend-darker-color = Darker Color (imported as Darken)
+documents-import-report-blend-lighter-color = Lighter Color (imported as Lighten)
+documents-import-report-blend-unknown = Unsupported blend mode (imported as Normal)
+documents-import-report-text-without-pixels = Text without stored pixels
+documents-import-report-smart-object-without-pixels = Smart object without stored pixels
+documents-import-report-unsupported-adjustment = Unsupported adjustment
+documents-import-report-unsupported-fill = Unsupported fill layer
+documents-import-report-unrecognized-data = Unrecognized Photoshop data
+documents-import-report-unrecognized-data-kept = Unrecognized Photoshop data, kept pixels
+documents-import-report-damaged-layers = Damaged layers skipped
+documents-import-report-damaged-masks = Damaged layer masks skipped
+documents-import-report-damaged-channels = Damaged channels skipped
+documents-import-report-smart-filter-mask = Smart filter mask not applied
+documents-import-report-clipping-dropped = Clipping mask not applied
+documents-import-report-channel-restrictions = Channel blending restrictions
+documents-import-report-text-pixels = Text, saved as pixels
+documents-import-report-smart-object-pixels = Smart object, saved as pixels
+documents-import-report-shape-pixels = Shape layer, saved as pixels
+documents-import-report-vector-mask-pixels = Vector mask, painted into layer mask
+documents-import-report-mask-feather-density = Mask feather or density, applied to mask
+documents-import-report-3d-pixels = 3D layer, saved as pixels
+documents-import-report-video-pixels = Video layer, saved as pixels
+documents-import-report-frame-pixels = Frame layer, saved as pixels
+documents-import-report-solid-fill-pixels = Solid fill, saved as pixels
+documents-import-report-pattern-fill-pixels = Pattern fill, saved as pixels
+documents-import-report-gradient-fill-pixels = Gradient fill, saved as pixels
+documents-import-report-clipped-adjustment = Clipped adjustments, grouped to match
+documents-import-report-fill-base = Fill layer clip bases, grouped to match
+documents-import-report-pass-through = Pass Through groups, drawn as Normal
+documents-import-report-deep-group = Deeply nested groups, saved as pixels
+documents-import-report-fill-opacity-combined = Fill opacity combined into Opacity
+documents-import-report-artboard = Artboards, imported as groups
+documents-import-report-color-converted = Color converted ({ $from } to { $to }); colors may shift
+documents-import-report-hdr-lut-approx = 32-bit color profile approximated ({ $profile }); colors may shift
+documents-import-report-flattened-mode = { $mode } file, imported as one layer
+documents-import-report-close-match-curves = Curves adjustment (close match)
+documents-import-report-close-match-hsl = Hue/Saturation adjustment (close match)
+documents-import-report-close-match-bc = Brightness/Contrast adjustment (close match)
+documents-import-report-close-match-legacy-bc = Legacy Brightness/Contrast adjustment (close match)
+documents-import-report-close-match-posterize = Posterize adjustment (close match)
+documents-import-report-close-match-threshold = Threshold adjustment (close match)
+documents-import-report-close-match-color-lookup = Color Lookup adjustment (close match)
+documents-import-report-adjustment-clamped = Adjustment values clamped
+documents-import-report-damaged-salvaged = Damaged file salvaged from flattened image
+documents-import-extra-layer-comps = { $count ->
+    [one] { $count } layer comp
+   *[other] { $count } layer comps
+    }
+documents-import-extra-paths = { $count ->
+    [one] { $count } saved path
+   *[other] { $count } saved paths
+    }
+documents-import-extra-slices = { $count ->
+    [one] { $count } slice
+   *[other] { $count } slices
+    }
+documents-import-extra-notes = { $count ->
+    [one] { $count } note
+   *[other] { $count } notes
+    }
+documents-import-extra-samplers = { $count ->
+    [one] { $count } color sampler
+   *[other] { $count } color samplers
+    }
+documents-import-extra-timeline = { $count ->
+    [one] { $count } timeline
+   *[other] { $count } timelines
+    }
+documents-import-extra-spot-channels = { $count ->
+    [one] { $count } spot channel
+   *[other] { $count } spot channels
+    }
+documents-import-extra-labels = { $count ->
+    [one] { $count } color label
+   *[other] { $count } color labels
+    }
+documents-import-extra-locks = { $count ->
+    [one] { $count } pixel or position lock
+   *[other] { $count } pixel or position locks
+    }
+documents-import-extra-linked = { $count ->
+    [one] { $count } linked layer
+   *[other] { $count } linked layers
+    }
+documents-import-extra-guides = { $count ->
+    [one] { $count } extra guide
+   *[other] { $count } extra guides
+    }
+documents-import-error-too-large = Too large for this device
+documents-import-error-damaged = The file is damaged
+documents-import-error-cmyk-untagged = CMYK file without a color profile
+documents-import-report-clean-title = Import Report
+documents-import-report-note-blend-dissolve = Dissolve was imported as Normal.
+documents-import-report-note-blend-darker-color = Darker Color was imported as Darken.
+documents-import-report-note-blend-lighter-color = Lighter Color was imported as Lighten.
+documents-import-report-note-blend-unknown = Unsupported blend mode was imported as Normal.

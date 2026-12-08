@@ -265,8 +265,9 @@ impl DocumentRequest {
     pub fn file_types(&self, localization: &Localizer) -> (std::sync::Arc<str>, Vec<&'static str>) {
         match self {
             Self::Open => (localization.text(MessageId::DOCUMENTS_OPEN_PHOTOS_FILTER),
-                std::iter::once("capy").chain(layer_color::photo::extensions()).collect()),
-            Self::Place => (localization.text(MessageId::DOCUMENTS_DELIVERY_IMAGES), layer_color::photo::extensions().collect()),
+                ["capy", "psd", "psb"].into_iter().chain(layer_color::photo::extensions()).collect()),
+            Self::Place => (localization.text(MessageId::DOCUMENTS_DELIVERY_IMAGES),
+                layer_color::photo::extensions().chain(["psd", "psb"]).collect()),
             _ => {
                 let (name, extension) = self.filter(localization);
                 (name, vec![extension])
@@ -493,14 +494,19 @@ pub(super) struct DocumentFiles {
     import_prompt: Option<crate::import_prompt::ImportPrompt>,
     source_dialog: Option<crate::source_dialog::SourceDialog>,
     color_dialog: Option<crate::color_change_dialog::ColorChangeDialog>,
+    pub(super) saved_composite: Option<layer_psd::SavedComposite>,
+    pub(super) psd_source_name: Option<String>,
+    pub(super) pending_import: bool,
+    pub(super) import_report: crate::import_report::ImportReportState,
 }
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
-        let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
+        let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,saved_composite:_,psd_source_name:_,pending_import,import_report:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,revision:_,location,origin,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
             unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
-            saved_rasters:saved_rasters.persisted(),gallery:origin.is_gallery().then(||origin.clone())}
+            saved_rasters:saved_rasters.persisted(),gallery:origin.is_gallery().then(||origin.clone()),
+            pending_import:*pending_import && matches!(origin, DocumentOrigin::GalleryPending)}
     }
 }
 
@@ -1011,6 +1017,268 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (id, info) = self.files.properties.as_ref()?;
         Some(crate::DocumentPropertiesPublished { id: *id, view: crate::document_properties(info, self.localization()) })
     }
+    pub fn saved_composite(&self) -> Option<&layer_psd::SavedComposite> {
+        self.files.saved_composite.as_ref()
+    }
+    pub fn set_pending_import(&mut self, pending: bool) {
+        self.files.pending_import =
+            pending && matches!(self.state.document_file.origin, DocumentOrigin::GalleryPending);
+    }
+    pub fn is_pending_import(&self) -> bool {
+        self.files.pending_import
+            && matches!(self.state.document_file.origin, DocumentOrigin::GalleryPending)
+    }
+    pub fn import_report_view(&self) -> Option<crate::ImportReportView> {
+        if !self.files.import_report.open {
+            return None;
+        }
+        let doc = self.engine.document();
+        if let Some(report) = doc.import_report() {
+            return Some(crate::import_report::build_import_report_view(
+                doc,
+                report,
+                &self.files.import_report,
+                self.files.saved_composite.is_some(),
+                self.localization(),
+            ));
+        }
+        if self.files.saved_composite.is_some() {
+            let source_name = self
+                .files
+                .psd_source_name
+                .as_deref()
+                .unwrap_or_else(|| self.state.document_file.title());
+            let clean = layer_core::authored::ImportReportRecord {
+                composition: doc.artwork.root,
+                source_name: source_name.into(),
+                items: Vec::new(),
+                extras: layer_core::authored::ImportDocumentExtras::default(),
+                has_saved_composite: true,
+            };
+            return Some(crate::import_report::build_import_report_view(
+                doc,
+                &clean,
+                &self.files.import_report,
+                true,
+                self.localization(),
+            ));
+        }
+        None
+    }
+    pub fn import_compare_bar(&self) -> Option<crate::ImportCompareBarView> {
+        crate::import_report::build_import_compare_bar(&self.files.import_report, self.localization())
+    }
+    pub(super) fn clear_import_compare_preview(&mut self) -> bool {
+        let was_comparing = std::mem::replace(&mut self.files.import_report.comparing, false);
+        if was_comparing {
+            self.engine.set_scene_preview(None);
+        }
+        was_comparing
+    }
+    fn show_import_compare_preview(&mut self) -> Result<(), String> {
+        let composite = self
+            .files
+            .saved_composite
+            .as_ref()
+            .ok_or_else(|| {
+                self.localization()
+                    .text(MessageId::DOCUMENTS_IMPORT_REPORT_NO_SAVED_IMAGE)
+                    .to_string()
+            })?;
+        let remapped = layer_core::Image::import_foreign(&[layer_core::Image::from(
+            composite.image.clone(),
+        )])
+        .map_err(|err| error(layer_core::DocumentError::InvalidArtwork(err)))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            self.localization()
+                .text(MessageId::DOCUMENTS_IMPORT_REPORT_NO_SAVED_IMAGE)
+                .to_string()
+        })?;
+        let doc = self.engine.document();
+        let mut artwork = doc.artwork.clone();
+        let existing_handles: Vec<_> = artwork.occurrences.iter().map(|(h, _, _)| h).collect();
+        for handle in existing_handles {
+            if let Some(occ) = artwork.occurrences.get_mut(handle) {
+                occ.visible = false;
+            }
+        }
+        let paint_handle = artwork
+            .paint
+            .insert(
+                PortableId::random(),
+                layer_core::authored::PaintSource {
+                    color_mode: layer_core::color::LayerColorMode::FullColor,
+                    domain: remapped.extent,
+                    raster: layer_core::raster::RasterRevision::default(),
+                    base: Some(layer_core::authored::PaintBase::new(remapped)),
+                    operations: std::sync::Arc::default(),
+                },
+            )
+            .map_err(error)?;
+        let layer_name = self
+            .localization()
+            .text(MessageId::DOCUMENTS_IMPORT_REPORT_SAVED_IMAGE);
+        let occ_handle = artwork
+            .occurrences
+            .insert(
+                PortableId::random(),
+                layer_core::authored::Occurrence::new(
+                    layer_core::authored::OccurrenceContent::Paint(paint_handle),
+                    layer_name,
+                ),
+            )
+            .map_err(error)?;
+        let root_stack = doc.composition().result;
+        artwork
+            .stacks
+            .get_mut(root_stack)
+            .ok_or_else(|| "Missing root stack".to_string())?
+            .entries
+            .insert(0, occ_handle);
+        let mut preview = Document::from_artwork(artwork)
+            .map_err(error)?
+            .with_memory(doc.memory().clone());
+        preview.owner = doc.owner;
+        preview.revision = doc.revision;
+        self.engine.set_scene_preview(Some(layer_engine::ScenePreview {
+            above: occ_handle,
+            scene: std::sync::Arc::new(preview.scene().snapshot()),
+            full_replace: true,
+        }));
+        Ok(())
+    }
+    pub fn finish_psd_open(
+        &mut self,
+        source_name: String,
+        saved_composite: Option<layer_psd::SavedComposite>,
+    ) -> UiChange {
+        let _ = self.clear_import_compare_preview();
+        self.files.saved_composite = saved_composite;
+        self.files.psd_source_name = Some(source_name.clone());
+        self.files.import_report.reset();
+        if let Some(report) = self.engine.document().import_report().cloned()
+            && !report.is_clean()
+        {
+            self.files.import_report.open_sheet(&report);
+        } else {
+            let stem = source_name
+                .rsplit_once('.')
+                .map_or(source_name.as_str(), |(stem, _)| stem);
+            self.raise_psd_imported_clean_notice(stem.to_string());
+        }
+        self.refresh_document();
+        self.refresh_commands();
+        self.changed(
+            regions::DOCUMENT | regions::COMMANDS | regions::HOST,
+            false,
+        )
+    }
+    pub(super) fn import_report_action(
+        &mut self,
+        action: crate::ImportReportAction,
+    ) -> Result<(u32, bool), String> {
+        use crate::ImportReportAction as A;
+        match action {
+            A::Open => {
+                let was_comparing = self.clear_import_compare_preview();
+                if let Some(report) = self.engine.document().import_report().cloned() {
+                    self.files.import_report.open_sheet(&report);
+                } else if self.files.saved_composite.is_some() {
+                    self.files.import_report.open = true;
+                } else {
+                    return Err(self.localization().text(MessageId::COMMON_ACTION_FAILED).to_string());
+                }
+                Ok((regions::HOST, was_comparing))
+            }
+            A::Close => {
+                self.files.import_report.open = false;
+                let was_comparing = self.clear_import_compare_preview();
+                Ok((regions::HOST, was_comparing))
+            }
+            A::ToggleRow { group, index } => {
+                self.files.import_report.toggle_row(group, index);
+                Ok((regions::HOST, false))
+            }
+            A::SelectLayer { layer } => {
+                let handle = occurrence_handle(layer)?;
+                let mut cur = self.engine.document().scene().parent(handle);
+                while let Some(parent) = cur {
+                    self.layer_interaction.collapsed.remove(&parent);
+                    cur = self.engine.document().scene().parent(parent);
+                }
+                self.layer_action(LayerAction::Select { id: layer, mask: false })?;
+                self.files.import_report.open = false;
+                let was_comparing = self.clear_import_compare_preview();
+                self.refresh_document();
+                self.refresh_commands();
+                Ok((regions::DOCUMENT | regions::COMMANDS | regions::HOST, was_comparing))
+            }
+            A::StartCompare => {
+                self.show_import_compare_preview()?;
+                self.files.import_report.open = false;
+                self.files.import_report.comparing = true;
+                Ok((regions::HOST, true))
+            }
+            A::StopCompare => {
+                let was_comparing = self.clear_import_compare_preview();
+                if let Some(report) = self.engine.document().import_report().cloned() {
+                    self.files.import_report.open_sheet(&report);
+                } else if self.files.saved_composite.is_some() {
+                    self.files.import_report.open = true;
+                }
+                Ok((regions::HOST, was_comparing))
+            }
+            A::UseFlattenedImage => {
+                let composite = self
+                    .files
+                    .saved_composite
+                    .clone()
+                    .ok_or_else(|| self.localization().text(MessageId::DOCUMENTS_IMPORT_REPORT_NO_SAVED_IMAGE).to_string())?;
+                let layer_name = self.localization().text(MessageId::DOCUMENTS_IMPORT_REPORT_SAVED_IMAGE);
+                let edit = self
+                    .engine
+                    .document()
+                    .use_flattened_image_edit(
+                        layer_core::Image::from(composite.image),
+                        composite.color,
+                        composite.blend,
+                        layer_name,
+                    )
+                    .map_err(error)?;
+                let _ = self.clear_import_compare_preview();
+                self.engine.apply_edit(edit).map_err(error)?;
+                self.files.import_report.open = false;
+                self.refresh_document();
+                self.refresh_commands();
+                Ok((regions::DOCUMENT | regions::COMMANDS | regions::HOST, true))
+            }
+            A::DismissLayerNote { layer } => {
+                let handle = occurrence_handle(layer)?;
+                let edit = self
+                    .engine
+                    .document()
+                    .dismiss_import_note_edit(handle)
+                    .map_err(error)?;
+                self.engine.apply_edit(edit).map_err(error)?;
+                self.refresh_document();
+                self.refresh_commands();
+                Ok((regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
+            }
+            A::ClearNotes => {
+                let edit = self
+                    .engine
+                    .document()
+                    .clear_import_notes_edit()
+                    .map_err(error)?;
+                self.engine.apply_edit(edit).map_err(error)?;
+                self.refresh_document();
+                self.refresh_commands();
+                Ok((regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
+            }
+        }
+    }
     pub fn export_dialog_confirmed(&self, id: u32) -> bool {
         self.files.export_dialog.as_ref().is_some_and(|(request, state)| *request == id && state.confirmed())
     }
@@ -1211,6 +1479,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn set_document_origin(&mut self, origin: DocumentOrigin) -> Result<UiChange, String> {
         origin.validate()?;
+        if !matches!(origin, DocumentOrigin::GalleryPending) {
+            self.files.pending_import = false;
+        }
         self.state.document_file.origin = origin;
         self.refresh_commands();
         Ok(self.changed(regions::DOCUMENT | regions::COMMANDS, false))
@@ -1264,6 +1535,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.saved_checkpoint = token.checkpoint.edit_checkpoint;
         self.files.saved_rasters = token.rasters;
         self.files.unpublished = false;
+        self.files.pending_import = false;
         self.state.document_file.recovered = false;
         self.state.document_file.origin = origin;
         if let Some(location) = location {
@@ -1289,6 +1561,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         origin.validate()?;
         if let Some(location) = &location {
             location.validate().map_err(|error| error.message(self.localization()))?;
+        }
+        if !matches!(origin, DocumentOrigin::GalleryPending) {
+            self.files.pending_import = false;
         }
         self.state.document_file.origin = origin;
         if let Some(location) = location {

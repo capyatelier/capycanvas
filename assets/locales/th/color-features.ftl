@@ -399,21 +399,30 @@ color-features-export-format-psd = Photoshop (PSD)
 color-features-export-format-psb = เอกสารขนาดใหญ่ของ Photoshop (PSB)
 color-features-export-psd-changes-title = การเปลี่ยนแปลงใน PSD
 color-features-export-psd-new-changes-title = การเปลี่ยนแปลงใหม่ตั้งแต่การส่งออกครั้งล่าสุด
-color-features-export-psd-kept-as-layers = เก็บทุกอย่างไว้เป็นเลเยอร์
-color-features-export-psd-wet-paint = { $layer }: บันทึกสีเปียกเป็นพิกเซลแห้ง
-color-features-export-psd-vector = { $layer }: บันทึกเลเยอร์เวกเตอร์เป็นพิกเซล
-color-features-export-psd-image-object = { $layer }: บันทึกเลเยอร์ภาพเป็นพิกเซล
-color-features-export-psd-paper = { $layer }: บันทึกเลเยอร์กระดาษเป็นพิกเซล
-color-features-export-psd-generator = { $layer }: บันทึก { $effect } เป็นพิกเซล
-color-features-export-psd-filter-layer = { $layer }: ผสาน { $effect } เข้ากับเลเยอร์
-color-features-export-psd-filter-below = { $layer }: ผสาน { $effect } กับเลเยอร์ด้านล่าง (ซ่อนต้นฉบับไว้)
-color-features-export-psd-close-match = { $layer }: { $adjustment } ใกล้เคียงต้นฉบับ
-color-features-export-psd-linear-blend = เลเยอร์ PSD 8 และ 16 บิตผสานแบบรับรู้ สีอาจต่างไปเล็กน้อย
-color-features-export-psd-float16 = เขียนทศนิยม 16 บิตเป็นทศนิยม 32 บิต
+color-features-export-psd-kept-as-layers = ทุกอย่างจะถูกเก็บไว้เป็นเลเยอร์
+color-features-export-psd-wet-paint = สีเปียกบน { $layer } จะถูกบันทึกเป็นพิกเซลแห้ง
+color-features-export-psd-vector = รูปร่างเวกเตอร์บน { $layer } จะถูกบันทึกเป็นพิกเซล
+color-features-export-psd-image-object = ภาพบน { $layer } จะถูกบันทึกเป็นพิกเซล
+color-features-export-psd-paper = { $layer } จะถูกบันทึกเป็นพิกเซล
+color-features-export-psd-generator = { $effect } บน { $layer } จะถูกบันทึกเป็นพิกเซล
+color-features-export-psd-generator-same = { $effect } จะถูกบันทึกเป็นพิกเซล
+color-features-export-psd-filter-layer = { $effect } บน { $layer } จะถูกรวมเข้ากับเลเยอร์นั้น
+color-features-export-psd-filter-layer-same = { $effect } จะถูกรวมเข้ากับเลเยอร์นั้น
+color-features-export-psd-filter-below = { $effect } บน { $layer } จะถูกรวมกับเลเยอร์ด้านล่าง โดยเก็บต้นฉบับไว้แบบซ่อน
+color-features-export-psd-filter-below-same = { $effect } จะถูกรวมกับเลเยอร์ด้านล่าง โดยเก็บต้นฉบับไว้แบบซ่อน
+color-features-export-psd-close-match = { $adjustment } บน { $layer } ให้ผลลัพธ์ใกล้เคียงใน Photoshop
+color-features-export-psd-close-match-same = { $adjustment } ให้ผลลัพธ์ใกล้เคียงใน Photoshop
+color-features-export-psd-linear-blend = เลเยอร์ PSD แบบ 8 และ 16 บิตจะผสมสีต่างออกไปใน Photoshop สีอาจเปลี่ยนเล็กน้อย
+color-features-export-psd-float16 = โฟลต 16 บิตจะถูกบันทึกเป็นโฟลต 32 บิต
 color-features-export-psd-large-psb = บันทึกเป็นเอกสารขนาดใหญ่ (.psb)
-color-features-export-psd-alpha-limit = ส่วนที่เลือกที่บันทึกไว้ { $count } รายการเกินขีดจำกัด 52 แชนเนลของ Photoshop และถูกข้ามไป
-color-features-export-psd-paper-relief = { $layer }: พื้นผิวนูนของกระดาษถูกรวมกับเลเยอร์ที่วาด (เก็บต้นฉบับไว้แบบซ่อน)
-color-features-export-psd-mask-merged = { $layer }: มาสก์เลเยอร์ถูกรวมเข้ากับฟิลเตอร์
-color-features-export-psd-mask-inverted = { $layer }: มาสก์กลับด้านถูกบันทึกลงในพิกเซลของมาสก์
-color-features-export-psd-color-mode = { $layer }: เลเยอร์ระดับสีเทาหรือทูโทนถูกบันทึกเป็น RGB
-color-features-export-psd-guides-dropped = เส้นไกด์ที่ไม่ตั้งฉาก { $count } เส้นถูกข้ามไป (Photoshop รองรับเฉพาะเส้นไกด์แนวนอนและแนวตั้ง)
+color-features-export-psd-alpha-limit = { $count ->
+   *[other] การเลือกที่บันทึกไว้ { $count } รายการเกินขีดจำกัด 52 แชนเนลของ Photoshop และจะไม่ถูกบันทึก
+}
+color-features-export-psd-paper-relief = พื้นผิวกระดาษบน { $layer } จะถูกรวมกับเลเยอร์ที่วาด โดยเก็บต้นฉบับไว้แบบซ่อน
+color-features-export-psd-paper-relief-same = พื้นผิวกระดาษจะถูกรวมกับเลเยอร์ที่วาด โดยเก็บต้นฉบับไว้แบบซ่อน
+color-features-export-psd-mask-merged = มาสก์เลเยอร์บน { $layer } จะถูกรวมเข้ากับฟิลเตอร์
+color-features-export-psd-mask-inverted = มาสก์แบบกลับด้านบน { $layer } จะถูกบันทึกเป็นมาสก์ปกติ
+color-features-export-psd-color-mode = { $layer } จะถูกบันทึกเป็นสี RGB
+color-features-export-psd-guides-dropped = { $count ->
+   *[other] เส้นนำแนวเอียง { $count } เส้นจะไม่ถูกบันทึก Photoshop รองรับเฉพาะเส้นนำแนวนอนและแนวตั้ง
+}

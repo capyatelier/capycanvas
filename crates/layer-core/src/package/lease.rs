@@ -96,6 +96,14 @@ impl PackageRange {
     pub(crate) fn poll(&self)->Result<RangeState,String> {
         self.healthy()?;self.lease.0.reads.poll(self.identity.offset,self.identity.original.bytes as usize)
     }
+    pub(crate) fn poll_ready_backing(&self)->Result<Option<ByteRange>,String> {
+        self.healthy()?;
+        if self.identity.filtered {return Ok(None);}
+        match self.lease.0.backing.poll(self.identity.offset,self.identity.original.bytes as usize)? {
+            RangeState::Ready(bytes)=>{crate::tile_io::verify_crc(&bytes,Some(self.identity.original.crc32)).map_err(|error|self.fail(error))?;Ok(Some(bytes))},
+            RangeState::Pending=>Ok(None),
+        }
+    }
     pub(crate) async fn read(&self)->Result<ByteRange,String> {
         self.read_interest()?.await
     }

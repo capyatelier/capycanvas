@@ -4404,3 +4404,348 @@ fn f10_zero_area_smart_object_and_named_lost_channels() {
         out_dmg_rgb.report.items
     );
 }
+
+#[test]
+fn oversized_4097_byte_layer_name_with_blend_if_saves_and_reopens_cleanly() {
+    let long_name = "L".repeat(layer_core::MAX_NAME_BYTES + 1);
+    let mut b = PsdBuilder::new(8, 8);
+    let mut spec = LayerSpec::new(
+        &long_name,
+        0,
+        0,
+        8,
+        8,
+        PixelData::Rgba8([200, 40, 40, 255].repeat(64)),
+    );
+    spec.extra_blocks.push(TaggedBlock::knockout(1));
+    b.push_layer(spec);
+    b.composite(PixelData::Rgba8([200, 40, 40, 255].repeat(64)));
+    let mut file = PsdFile::from_bytes(&b.to_bytes().unwrap()).unwrap();
+    file.layer_info.as_mut().unwrap().layers[0]
+        .blending_ranges
+        .data = vec![0x10, 0x20, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff];
+    let psd_bytes = file.to_bytes().unwrap();
+
+    let outcome = default_import(&psd_bytes);
+    let report = outcome.document.import_report().expect("import report");
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|item| item.kind == ReportKind::BlendIf),
+        "expected BlendIf item in report"
+    );
+    for item in &report.items {
+        if let Some(name) = &item.layer_name {
+            assert!(name.len() <= layer_core::MAX_NAME_BYTES);
+        }
+    }
+
+    let editor = layer_core::Editor::new(outcome.document);
+    let capture = editor.capture(1, Default::default()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let prepared = layer_core::package::codec::PreparedPackage::prepare(&capture, None, &cancel)
+        .expect("package save must accept imported report");
+    let mut capy_bytes = Vec::new();
+    prepared.write(&mut capy_bytes, &cancel).unwrap();
+    let backing = layer_core::package::ImmutableBacking::new(std::sync::Arc::new(
+        std::sync::Arc::<[u8]>::from(capy_bytes),
+    ))
+    .unwrap();
+    let reopened =
+        layer_core::package::codec::open(backing, layer_core::ProjectLimits::default(), &cancel)
+            .unwrap();
+    assert!(matches!(
+        reopened,
+        layer_core::package::codec::OpenOutcome::Candidate { .. }
+    ));
+}
+
+#[test]
+fn flattened_reader_skips_huge_layer_section_within_tight_memory_budget() {
+    let mut b = PsdBuilder::new(8, 8);
+    b.push_layer(LayerSpec::new(
+        "Layer",
+        0,
+        0,
+        8,
+        8,
+        PixelData::Rgba8([10, 20, 220, 255].repeat(64)),
+    ));
+    b.composite(PixelData::Rgba8([30, 180, 90, 255].repeat(64)));
+    let mut file = PsdFile::from_bytes(&b.to_bytes().unwrap()).unwrap();
+    let big_junk = vec![0x5Au8; 2 * 1024 * 1024];
+    file.global_blocks.push(TaggedBlock::new(*b"JUNK", big_junk));
+    let psd_bytes = file.to_bytes().unwrap();
+    assert!(psd_bytes.len() > 2 * 1024 * 1024);
+
+    let budget = MemoryBudget::new();
+    let headroom = budget.import_headroom_bytes();
+    let _drain = budget
+        .admit_import(headroom.saturating_sub(512 * 1024))
+        .unwrap();
+    assert!(budget.import_headroom_bytes() < psd_bytes.len() as u64);
+    let limits = PsdImportLimits {
+        memory_budget: Some(budget),
+        ..PsdImportLimits::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mut cursor = std::io::Cursor::new(&psd_bytes);
+    let composite =
+        crate::import_psd_flattened_image_from_reader(&mut cursor, &limits, &cancel)
+            .expect("seekable reader must skip large layer section without exceeding budget");
+    assert_eq!(composite.image.extent, [8, 8]);
+}
+
+#[test]
+fn memory_admission_covers_psd_head_and_seeks_past_unused_resources() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingSource {
+        data: Vec<u8>,
+        bytes_read: Arc<AtomicUsize>,
+    }
+    impl psd_format::ReadAt for CountingSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> psd_format::Result<()> {
+            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
+            self.data.as_slice().read_at(offset, buf)
+        }
+    }
+
+    let make_base = || {
+        let mut b = PsdBuilder::new(8, 8);
+        b.push_layer(LayerSpec::new(
+            "Layer",
+            0,
+            0,
+            8,
+            8,
+            PixelData::Rgba8([10, 20, 220, 255].repeat(64)),
+        ));
+        b.composite(PixelData::Rgba8([30, 180, 90, 255].repeat(64)));
+        PsdFile::from_bytes(&b.to_bytes().unwrap()).unwrap()
+    };
+
+    let tight_limits = || {
+        let budget = MemoryBudget::new();
+        let headroom = budget.import_headroom_bytes();
+        let drain = budget
+            .admit_import(headroom.saturating_sub(1024 * 1024))
+            .unwrap();
+        let limits = PsdImportLimits {
+            memory_budget: Some(budget),
+            ..PsdImportLimits::default()
+        };
+        (limits, drain)
+    };
+
+    let cancel = AtomicBool::new(false);
+
+    let mut oversized_used = make_base();
+    oversized_used
+        .resources
+        .push(ImageResource::new(res_ids::XMP, vec![b'x'; 2 * 1024 * 1024]));
+    let used_bytes = oversized_used.to_bytes().unwrap();
+    let (limits, _drain) = tight_limits();
+    let read_count = Arc::new(AtomicUsize::new(0));
+    let source = psd_format::Source::new(CountingSource {
+        data: used_bytes,
+        bytes_read: Arc::clone(&read_count),
+    });
+    let err = crate::import_psd_source(source, "huge-xmp.psd", &limits, &cancel)
+        .expect_err("oversized used resource must be rejected before allocation");
+    assert!(matches!(err, PsdImportError::MemoryLimitExceeded { .. }), "{err:?}");
+    assert!(
+        read_count.load(Ordering::Relaxed) < 4096,
+        "oversized used resource body must not be read, read {} bytes",
+        read_count.load(Ordering::Relaxed)
+    );
+
+    let mut oversized_unused = make_base();
+    oversized_unused
+        .resources
+        .push(ImageResource::new(res_ids::THUMBNAIL, vec![0xAA; 2 * 1024 * 1024]));
+    oversized_unused
+        .resources
+        .push(ImageResource::new(2000, vec![0xBB; 512 * 1024]));
+    oversized_unused
+        .resources
+        .push(ImageResource::new(res_ids::TIMELINE_INFO, vec![0xCC; 512 * 1024]));
+    let unused_bytes = oversized_unused.to_bytes().unwrap();
+    let (limits, _drain2) = tight_limits();
+    let read_count = Arc::new(AtomicUsize::new(0));
+    let source = psd_format::Source::new(CountingSource {
+        data: unused_bytes.clone(),
+        bytes_read: Arc::clone(&read_count),
+    });
+    let outcome = crate::import_psd_source(source, "huge-thumb.psd", &limits, &cancel)
+        .expect("unused oversized resources must be skipped without exceeding headroom");
+    assert!(
+        read_count.load(Ordering::Relaxed) < 64 * 1024,
+        "unused resources must be seeked past, read {} bytes",
+        read_count.load(Ordering::Relaxed)
+    );
+    assert_eq!(outcome.report.extras.paths, 1);
+    assert_eq!(outcome.report.extras.timeline, 1);
+
+    let mut cursor = std::io::Cursor::new(&unused_bytes);
+    let flat = crate::import_psd_flattened_image_from_reader(&mut cursor, &limits, &cancel)
+        .expect("flattened reader must skip oversized unused resources");
+    assert_eq!(flat.image.extent, [8, 8]);
+
+    let mut bad_header_with_huge_res = make_base();
+    bad_header_with_huge_res
+        .resources
+        .push(ImageResource::new(res_ids::XMP, vec![b'z'; 2 * 1024 * 1024]));
+    let mut bad_bytes = bad_header_with_huge_res.to_bytes().unwrap();
+    let oversized_dim = layer_core::MAX_EXTENT + 1;
+    bad_bytes[14..18].copy_from_slice(&oversized_dim.to_be_bytes());
+    bad_bytes[18..22].copy_from_slice(&oversized_dim.to_be_bytes());
+    let read_count = Arc::new(AtomicUsize::new(0));
+    let source = psd_format::Source::new(CountingSource {
+        data: bad_bytes,
+        bytes_read: Arc::clone(&read_count),
+    });
+    let err = crate::import_psd_source(source, "bad-dim.psd", &PsdImportLimits::default(), &cancel)
+        .expect_err("oversized header dimensions must fail before reading resource section");
+    assert!(matches!(err, PsdImportError::UnsupportedDimension { .. }), "{err:?}");
+    assert!(
+        read_count.load(Ordering::Relaxed) <= 64,
+        "header preflight must run before reading resources, read {} bytes",
+        read_count.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn head_color_mode_and_retained_resources_share_one_memory_budget() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingSource {
+        data: Vec<u8>,
+        bytes_read: Arc<AtomicUsize>,
+    }
+    impl psd_format::ReadAt for CountingSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> psd_format::Result<()> {
+            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
+            self.data.as_slice().read_at(offset, buf)
+        }
+    }
+
+    struct CountingReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        bytes_read: Arc<AtomicUsize>,
+    }
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    impl Seek for CountingReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    let make_base = || {
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new(
+            "Layer",
+            0,
+            0,
+            4,
+            4,
+            PixelData::Rgba8([10, 20, 220, 255].repeat(16)),
+        ));
+        b.composite(PixelData::Rgba8([30, 180, 90, 255].repeat(16)));
+        PsdFile::from_bytes(&b.to_bytes().unwrap()).unwrap()
+    };
+
+    let make_limits = |headroom_bytes: u64| {
+        let budget = MemoryBudget::new();
+        let headroom = budget.import_headroom_bytes();
+        let drain = budget
+            .admit_import(headroom.saturating_sub(headroom_bytes))
+            .unwrap();
+        let limits = PsdImportLimits {
+            memory_budget: Some(budget),
+            ..PsdImportLimits::default()
+        };
+        (limits, drain)
+    };
+
+    let cancel = AtomicBool::new(false);
+    let mut combined_xmp = make_base();
+    combined_xmp.color_mode_data = vec![0x11; 768 * 1024];
+    combined_xmp
+        .resources
+        .push(ImageResource::new(res_ids::XMP, vec![b'x'; 768 * 1024]));
+    let combined_xmp_bytes = combined_xmp.to_bytes().unwrap();
+
+    let (limits_1m, _drain1) = make_limits(1024 * 1024);
+    let read_count = Arc::new(AtomicUsize::new(0));
+    let source = psd_format::Source::new(CountingSource {
+        data: combined_xmp_bytes.clone(),
+        bytes_read: Arc::clone(&read_count),
+    });
+    let err = crate::import_psd_source(source, "combined-head.psd", &limits_1m, &cancel)
+        .expect_err("768 KiB color-mode + 768 KiB XMP must exceed 1 MiB shared headroom");
+    assert!(matches!(err, PsdImportError::MemoryLimitExceeded { .. }), "{err:?}");
+    assert!(
+        read_count.load(Ordering::Relaxed) < 800 * 1024,
+        "exceeding retained resource body must not be read, read {} bytes",
+        read_count.load(Ordering::Relaxed)
+    );
+
+    let err_bytes = crate::import_psd_bytes(&combined_xmp_bytes, "combined-head.psd", &limits_1m, &cancel)
+        .expect_err("import_psd_bytes must also reject combined head over headroom");
+    assert!(
+        matches!(err_bytes, PsdImportError::MemoryLimitExceeded { .. }),
+        "{err_bytes:?}"
+    );
+
+    let mut combined_icc = make_base();
+    combined_icc.color_mode_data = vec![0x11; 768 * 1024];
+    combined_icc
+        .resources
+        .push(ImageResource::new(res_ids::ICC_PROFILE, vec![0x33; 768 * 1024]));
+    let combined_icc_bytes = combined_icc.to_bytes().unwrap();
+    let (limits_flat, _drain2) = make_limits(1024 * 1024 + crate::limits::estimate_merged_working_bytes(&combined_icc.header));
+    let flat_reads = Arc::new(AtomicUsize::new(0));
+    let mut flat_reader = CountingReader {
+        inner: std::io::Cursor::new(combined_icc_bytes.clone()),
+        bytes_read: Arc::clone(&flat_reads),
+    };
+    let err_flat = crate::import_psd_flattened_image_from_reader(&mut flat_reader, &limits_flat, &cancel)
+        .expect_err("flattened reader must share one budget across color-mode and retained resources");
+    assert!(
+        matches!(err_flat, PsdImportError::MemoryLimitExceeded { .. }),
+        "{err_flat:?}"
+    );
+    assert!(
+        flat_reads.load(Ordering::Relaxed) < 800 * 1024,
+        "flattened reader must refuse before reading exceeding resource body, read {} bytes",
+        flat_reads.load(Ordering::Relaxed)
+    );
+
+    let err_flat_bytes = crate::import_psd_flattened_image(&combined_icc_bytes, &limits_flat, &cancel)
+        .expect_err("flattened bytes path must reject combined head over headroom");
+    assert!(
+        matches!(err_flat_bytes, PsdImportError::MemoryLimitExceeded { .. }),
+        "{err_flat_bytes:?}"
+    );
+}

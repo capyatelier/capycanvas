@@ -410,22 +410,33 @@ color-features-export-format-svg = Vector SVG
 color-features-export-format-psd = Photoshop (PSD)
 color-features-export-format-psb = Documento grande de Photoshop (PSB)
 color-features-export-psd-changes-title = Cambios en PSD
-color-features-export-psd-new-changes-title = Nuevos cambios desde la última exportación
+color-features-export-psd-new-changes-title = Cambios nuevos desde la última exportación
 color-features-export-psd-kept-as-layers = Todo se conserva como capas.
-color-features-export-psd-wet-paint = { $layer }: pintura húmeda guardada como píxeles secos
-color-features-export-psd-vector = { $layer }: capa vectorial guardada como píxeles
-color-features-export-psd-image-object = { $layer }: capa de imagen guardada como píxeles
-color-features-export-psd-paper = { $layer }: capa de papel guardada como píxeles
-color-features-export-psd-generator = { $layer }: { $effect } guardado como píxeles
-color-features-export-psd-filter-layer = { $layer }: { $effect } combinado en la capa
-color-features-export-psd-filter-below = { $layer }: { $effect } combinado con capas inferiores (originales ocultos)
-color-features-export-psd-close-match = { $layer }: { $adjustment } es una aproximación cercana
-color-features-export-psd-linear-blend = Las capas PSD de 8 y 16 bits se mezclan perceptualmente; los colores pueden variar ligeramente.
-color-features-export-psd-float16 = El punto flotante de 16 bits se escribe como 32 bits.
+color-features-export-psd-wet-paint = La pintura húmeda de { $layer } se guarda como píxeles secos.
+color-features-export-psd-vector = Las formas vectoriales de { $layer } se guardan como píxeles.
+color-features-export-psd-image-object = La imagen de { $layer } se guarda como píxeles.
+color-features-export-psd-paper = { $layer } se guarda como píxeles.
+color-features-export-psd-generator = { $effect } en { $layer } se guarda como píxeles.
+color-features-export-psd-generator-same = { $effect } se guarda como píxeles.
+color-features-export-psd-filter-layer = { $effect } en { $layer } se combina con su capa.
+color-features-export-psd-filter-layer-same = { $effect } se combina con su capa.
+color-features-export-psd-filter-below = { $effect } en { $layer } se combina con las capas inferiores. Las originales se conservan ocultas.
+color-features-export-psd-filter-below-same = { $effect } se combina con las capas inferiores. Las originales se conservan ocultas.
+color-features-export-psd-close-match = { $adjustment } en { $layer } es una coincidencia cercana en Photoshop.
+color-features-export-psd-close-match-same = { $adjustment } es una coincidencia cercana en Photoshop.
+color-features-export-psd-linear-blend = Las capas PSD de 8 y 16 bits se mezclan de forma distinta en Photoshop. Los colores pueden variar ligeramente.
+color-features-export-psd-float16 = El formato flotante de 16 bits se guarda como flotante de 32 bits.
 color-features-export-psd-large-psb = Guardado como documento grande (.psb).
-color-features-export-psd-alpha-limit = { $count } selecciones guardadas superan el límite de 52 canales de Photoshop y se omiten.
-color-features-export-psd-paper-relief = { $layer }: relieve del papel combinado con las capas pintadas (los originales se mantienen ocultos)
-color-features-export-psd-mask-merged = { $layer }: máscara de capa combinada con el filtro
-color-features-export-psd-mask-inverted = { $layer }: máscara invertida aplicada a los píxeles de la máscara
-color-features-export-psd-color-mode = { $layer }: capa en escala de grises o dos tonos guardada como RGB
-color-features-export-psd-guides-dropped = Se omiten { $count } guías no ortogonales (Photoshop solo admite guías horizontales y verticales).
+color-features-export-psd-alpha-limit = { $count ->
+    [one] 1 selección guardada supera el límite de 52 canales de Photoshop y no se guardará.
+   *[other] { $count } selecciones guardadas superan el límite de 52 canales de Photoshop y no se guardarán.
+}
+color-features-export-psd-paper-relief = El relieve de papel en { $layer } se combina con las capas pintadas. Las originales se conservan ocultas.
+color-features-export-psd-paper-relief-same = El relieve de papel se combina con las capas pintadas. Las originales se conservan ocultas.
+color-features-export-psd-mask-merged = La máscara de capa en { $layer } se combina con el filtro.
+color-features-export-psd-mask-inverted = La máscara invertida en { $layer } se guarda como máscara normal.
+color-features-export-psd-color-mode = { $layer } se guarda en color RGB.
+color-features-export-psd-guides-dropped = { $count ->
+    [one] 1 guía inclinada no se guardará. Photoshop solo admite guías horizontales y verticales.
+   *[other] { $count } guías inclinadas no se guardarán. Photoshop solo admite guías horizontales y verticales.
+}

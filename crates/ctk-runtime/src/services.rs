@@ -132,6 +132,7 @@ pub trait PlatformFile: Send + Sync + 'static {
     }
     fn ensure_readable(&self, done: Completion<()>) { done(Ok(())); }
     fn as_any(&self) -> Option<&dyn std::any::Any> { None }
+    fn worker_blob_id(&self) -> Option<u64> { None }
     fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
         let result = self
             .write()

@@ -685,3 +685,4 @@ workspace-tool-description-import-brushes = นำเข้าไฟล์แป
 workspace-tool-description-export-brush-set = ส่งออกชุดแปรงที่ใช้งานอยู่
 workspace-tool-brush-set-description = สลับไปยังชุดแปรงนี้โดยตรง
 workspace-refusal-brushes-changed-in-another-window = แปรงถูกเปลี่ยนแปลงในหน้าต่างอื่น โปรดลองอีกครั้ง
+workspace-tool-description-import-report = ตรวจสอบสิ่งที่เปลี่ยนแปลงหรือไม่ได้นำเข้าจากไฟล์ต้นฉบับ

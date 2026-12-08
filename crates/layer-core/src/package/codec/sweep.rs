@@ -118,6 +118,40 @@ pub(super) fn generate(directory: &Path) {
     }
     let selection = layers.selections.insert(PortableId::random(), SavedSelection {selection:Selection::pixels(Arc::new(SelectionPixels::new([8,1], [0,0,8,1], vec![0x43214321]).unwrap()))}).unwrap();
     occurrence(&mut layers, OccurrenceContent::Selection(selection), "Packed coverage");
+    {
+        use crate::authored::{ImportDocumentExtras, ImportNoteRecord, ImportReportItem, ImportReportKind, ImportReportRecord, ImportStyleKind};
+        let noted = layers.occurrences.iter().next().unwrap();
+        let report = ImportReportRecord {
+            composition: layers.root,
+            source_name: "Sweep.psd".into(),
+            items: vec![
+                ImportReportItem {
+                    kind: ImportReportKind::LayerStyle { style: ImportStyleKind::DropShadow },
+                    occurrence_id: Some(noted.1),
+                    layer_name: Some("Title".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::TextAsPixels,
+                    occurrence_id: Some(noted.1),
+                    layer_name: Some("Title".into()),
+                    hidden: true,
+                    fonts: vec!["Inter".into()],
+                },
+            ],
+            extras: ImportDocumentExtras { layer_comps: 1, paths: 1, ..Default::default() },
+            has_saved_composite: true,
+        };
+        layers.import_reports.insert(PortableId::random(), report).unwrap();
+        layers.import_notes.insert(
+            PortableId::random(),
+            ImportNoteRecord {
+                occurrence: noted.0,
+                items: vec![ImportReportKind::LayerStyle { style: ImportStyleKind::DropShadow }],
+            },
+        ).unwrap();
+    }
     save(directory, "layers.capy", &layers);
 
     for (n, depth) in [SampleDepth::U8, SampleDepth::U16, SampleDepth::F16, SampleDepth::F32].into_iter().enumerate() {

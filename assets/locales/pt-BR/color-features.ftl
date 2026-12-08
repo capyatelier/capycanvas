@@ -412,20 +412,31 @@ color-features-export-format-psb = Documento grande do Photoshop (PSB)
 color-features-export-psd-changes-title = Alterações no PSD
 color-features-export-psd-new-changes-title = Novas alterações desde a última exportação
 color-features-export-psd-kept-as-layers = Tudo é mantido como camadas.
-color-features-export-psd-wet-paint = { $layer }: tinta úmida salva como pixels secos
-color-features-export-psd-vector = { $layer }: camada vetorial salva como pixels
-color-features-export-psd-image-object = { $layer }: camada de imagem salva como pixels
-color-features-export-psd-paper = { $layer }: camada de papel salva como pixels
-color-features-export-psd-generator = { $layer }: { $effect } salvo como pixels
-color-features-export-psd-filter-layer = { $layer }: { $effect } mesclado na camada
-color-features-export-psd-filter-below = { $layer }: { $effect } mesclado com as camadas abaixo (originais mantidos ocultos)
-color-features-export-psd-close-match = { $layer }: { $adjustment } é uma correspondência aproximada
-color-features-export-psd-linear-blend = Camadas PSD de 8 e 16 bits mesclam de forma perceptual; as cores podem variar ligeiramente.
-color-features-export-psd-float16 = Ponto flutuante de 16 bits é gravado como 32 bits.
+color-features-export-psd-wet-paint = A tinta úmida em { $layer } é salva como pixels secos.
+color-features-export-psd-vector = As formas vetoriais em { $layer } são salvas como pixels.
+color-features-export-psd-image-object = A imagem em { $layer } é salva como pixels.
+color-features-export-psd-paper = { $layer } é salva como pixels.
+color-features-export-psd-generator = { $effect } em { $layer } é salvo como pixels.
+color-features-export-psd-generator-same = { $effect } é salvo como pixels.
+color-features-export-psd-filter-layer = { $effect } em { $layer } é mesclado na camada.
+color-features-export-psd-filter-layer-same = { $effect } é mesclado na camada.
+color-features-export-psd-filter-below = { $effect } em { $layer } é mesclado com as camadas abaixo. Os originais permanecem ocultos.
+color-features-export-psd-filter-below-same = { $effect } é mesclado com as camadas abaixo. Os originais permanecem ocultos.
+color-features-export-psd-close-match = { $adjustment } em { $layer } é uma correspondência próxima no Photoshop.
+color-features-export-psd-close-match-same = { $adjustment } é uma correspondência próxima no Photoshop.
+color-features-export-psd-linear-blend = Camadas PSD de 8 e 16 bits se mesclam de forma diferente no Photoshop. As cores podem variar um pouco.
+color-features-export-psd-float16 = Ponto flutuante de 16 bits é salvo como ponto flutuante de 32 bits.
 color-features-export-psd-large-psb = Salvo como Documento Grande (.psb).
-color-features-export-psd-alpha-limit = { $count } seleções salvas excedem o limite de 52 canais do Photoshop e foram omitidas.
-color-features-export-psd-paper-relief = { $layer }: relevo do papel mesclado às camadas pintadas (originais mantidos ocultos)
-color-features-export-psd-mask-merged = { $layer }: máscara de camada mesclada ao filtro
-color-features-export-psd-mask-inverted = { $layer }: máscara invertida aplicada aos pixels da máscara
-color-features-export-psd-color-mode = { $layer }: camada em tons de cinza ou dois tons salva como RGB
-color-features-export-psd-guides-dropped = { $count } guias não ortogonais foram omitidas (o Photoshop oferece suporte apenas a guias horizontais e verticais).
+color-features-export-psd-alpha-limit = { $count ->
+    [one] 1 seleção salva excede o limite de 52 canais do Photoshop e não será salva.
+   *[other] { $count } seleções salvas excedem o limite de 52 canais do Photoshop e não serão salvas.
+}
+color-features-export-psd-paper-relief = O relevo do papel em { $layer } é mesclado com as camadas pintadas. Os originais permanecem ocultos.
+color-features-export-psd-paper-relief-same = O relevo do papel é mesclado com as camadas pintadas. Os originais permanecem ocultos.
+color-features-export-psd-mask-merged = A máscara de camada em { $layer } é mesclada no filtro.
+color-features-export-psd-mask-inverted = A máscara invertida em { $layer } é salva como máscara normal.
+color-features-export-psd-color-mode = { $layer } é salva em cor RGB.
+color-features-export-psd-guides-dropped = { $count ->
+    [one] 1 guia inclinada não será salva. O Photoshop aceita apenas guias horizontais e verticais.
+   *[other] { $count } guias inclinadas não serão salvas. O Photoshop aceita apenas guias horizontais e verticais.
+}

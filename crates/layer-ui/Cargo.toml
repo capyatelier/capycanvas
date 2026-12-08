@@ -33,3 +33,4 @@ layer-render-wgpu = { path = "../layer-render-wgpu" }
 pollster = "0.4"
 fluent-syntax = "0.12"
 layer-core = { path = "../layer-core", features = ["test-support"] }
+psd-format = { path = "../psd-format" }

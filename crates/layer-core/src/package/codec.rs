@@ -21,8 +21,10 @@ pub struct PackageSummary {
     pub document_id: Option<PortableId>,
     pub canvas_size: Option<[u32; 2]>,
     pub preview: Option<Preview>,
+    pub import_report: Option<crate::authored::ImportReportSummary>,
 }
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum OpenOutcome {
     Candidate { artwork: Artwork, source: ImmutableBacking, preview: Option<Preview>, memory: crate::DocumentMemory },
     Preserved { source: ImmutableBacking, outputs: Vec<OutputInfo>, preview: Option<Preview>, reason: String },
@@ -82,7 +84,7 @@ pub(crate) fn admit_metadata(artwork:&Artwork,limits:crate::ProjectLimits)->Resu
     }
     let (mut objects,mut inventory)=super::artwork_records::encode_with_inventory(artwork,&AtomicBool::new(false),ResourceInventory::for_transfer())?;
     let metadata=metadata(artwork,&mut inventory)?;
-    let live=objects.iter().filter_map(|r|r["id"].as_str()?.parse().ok()).collect();
+    let live=objects.iter().filter(|r|r["ancillary"]!=true).filter_map(|r|r["id"].as_str()?.parse().ok()).collect();
     let (extensions,opaque)=artwork.extensions.edited_retained(&live)?;
     objects.extend(extensions);
     let opaque=inventory.with_opaque(opaque)?;
@@ -134,7 +136,7 @@ impl PreparedPackage {
             let output=objects.iter_mut().find(|record|record["id"]==json!(default)).ok_or("Missing captured output")?;
             output["data"]["representation"]=json!({"member":"preview.png","size":preview.size(),"color":"srgb"});
         }
-        let live=objects.iter().map(|record|record["id"].as_str().ok_or("Missing object identity")?.parse().map_err(str::to_string)).collect::<Result<_,String>>()?;
+        let live=objects.iter().filter(|record|record["ancillary"]!=true).map(|record|record["id"].as_str().ok_or("Missing object identity")?.parse().map_err(str::to_string)).collect::<Result<_,String>>()?;
         let (extensions,opaque)=artwork.extensions.edited_retained(&live)?;
         objects.extend(extensions);
         objects.sort_by(|a,b|a["id"].as_str().cmp(&b["id"].as_str()));
@@ -301,23 +303,27 @@ pub async fn read_summary_async(source: &ImmutableBacking, limits: crate::Projec
     active(cancelled)?;
     let value = match super::parse_json(&bytes, ManifestLimits::default().traversal_nodes) {
         Ok(value) => value,
-        Err(_) => return Ok(PackageSummary { document_id: None, canvas_size: None, preview }),
+        Err(_) => return Ok(PackageSummary { document_id: None, canvas_size: None, preview, import_report: None }),
     };
     if value.get("format").and_then(Value::as_str) != Some("capy.canvas") || value.get("version").and_then(Value::as_u64) != Some(1) {
-        return Ok(PackageSummary { document_id: None, canvas_size: None, preview });
+        return Ok(PackageSummary { document_id: None, canvas_size: None, preview, import_report: None });
     }
     let document_id = value.get("document").and_then(Value::as_str).and_then(|id| id.parse().ok());
     let root_id = value.get("root").and_then(|v| resources::reference_id(v).ok());
     let default_output_id = value.get("default_output").and_then(|v| resources::reference_id(v).ok());
     let mut canvas_size = None;
     let mut found_output = default_output_id.is_none();
+    let mut occurrence_ids = std::collections::HashSet::new();
+    let mut note_targets: Vec<(PortableId, usize)> = Vec::new();
+    let mut raw_report = None;
     if let Some(objects) = value.get("objects").and_then(Value::as_array) {
         for record in objects {
             let Some(id) = record.get("id").and_then(Value::as_str).and_then(|id| id.parse::<PortableId>().ok()) else { continue };
-            if canvas_size.is_none() && Some(id) == root_id && record.get("type").and_then(Value::as_str) == Some("capy.composition/2") {
+            let record_type = record.get("type").and_then(Value::as_str);
+            if canvas_size.is_none() && Some(id) == root_id && record_type == Some("capy.composition/2") {
                 canvas_size = parse_composition_size(&record["data"]["size"]);
             }
-            if !found_output && Some(id) == default_output_id && record.get("type").and_then(Value::as_str) == Some("capy.output/2") {
+            if !found_output && Some(id) == default_output_id && record_type == Some("capy.output/2") {
                 found_output = true;
                 if let Some(current) = preview.as_ref() {
                     let expected = json!({"member": "preview.png", "size": current.size(), "color": "srgb"});
@@ -326,13 +332,57 @@ pub async fn read_summary_async(source: &ImmutableBacking, limits: crate::Projec
                     }
                 }
             }
-            if canvas_size.is_some() && found_output { break; }
+            match record_type {
+                Some("capy.occurrence/3") => {
+                    occurrence_ids.insert(id);
+                }
+                Some("capy.import-note/1") => {
+                    if let Some(data) = record.get("data")
+                        && let Some(occ_ref) = data.get("occurrence").and_then(|v| resources::reference_id(v).ok())
+                        && let Ok(items) = crate::authored::decode_import_note_items(data)
+                        && !items.is_empty()
+                    {
+                        note_targets.push((occ_ref, items.len()));
+                    }
+                }
+                Some("capy.import-report/1") if raw_report.is_none() => {
+                    if let Some(data) = record.get("data")
+                        && let Some(comp_ref) = data.get("composition").and_then(|v| resources::reference_id(v).ok())
+                        && Some(comp_ref) == root_id
+                        && let Ok(decoded) = crate::authored::decode_import_report_data(data)
+                    {
+                        raw_report = Some(decoded);
+                    }
+                }
+                _ => {}
+            }
         }
     }
     if default_output_id.is_some() && !found_output {
         preview = None;
     }
-    Ok(PackageSummary { document_id, canvas_size, preview })
+    let active_note_count = note_targets.iter().filter(|(occ_ref, _)| occurrence_ids.contains(occ_ref)).count();
+    let import_report = raw_report.map(|decoded| {
+        let not_imported_count = decoded
+            .items
+            .iter()
+            .filter(|item| item.kind.group() == crate::authored::ImportReportGroup::NotImported)
+            .count();
+        let converted_count = decoded
+            .items
+            .iter()
+            .filter(|item| item.kind.group() == crate::authored::ImportReportGroup::Converted)
+            .count();
+        crate::authored::ImportReportSummary {
+            source_name: decoded.source_name,
+            not_imported_count,
+            converted_count,
+            extras_count: decoded.extras.total(),
+            active_note_count,
+            has_saved_composite: decoded.has_saved_composite,
+        }
+    });
+    Ok(PackageSummary { document_id, canvas_size, preview, import_report })
 }
 
 fn parse_composition_size(value: &Value) -> Option<[u32; 2]> {

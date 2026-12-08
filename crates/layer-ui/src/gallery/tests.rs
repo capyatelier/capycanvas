@@ -88,6 +88,47 @@ fn naming_validates_cross_platform_rules_and_collisions() {
 }
 
 #[test]
+fn pending_import_schedule_writes_only_on_save_and_leave_and_discards_on_close() {
+    let mut pending = GallerySaveSchedule::for_pending_import(1);
+    assert!(!pending.is_staged_untouched());
+    assert!(pending.is_pending_import_untouched());
+    assert!(!pending.is_dirty(1));
+    assert_eq!(pending.next_due_ms(1), None);
+    assert_eq!(pending.request_write(GallerySaveTrigger::CloseTab, 1, 500_000), GalleryWriteDisposition::Skip);
+    assert_eq!(pending.request_write(GallerySaveTrigger::SwitchTab, 1, 500_000), GalleryWriteDisposition::Skip);
+    assert_eq!(pending.request_write(GallerySaveTrigger::IdlePause, 1, 500_000), GalleryWriteDisposition::Skip);
+    assert_eq!(pending.request_write(GallerySaveTrigger::Background, 1, 500_000), GalleryWriteDisposition::Skip);
+    assert_eq!(pending.request_write(GallerySaveTrigger::Quit, 1, 500_000), GalleryWriteDisposition::Skip);
+    assert_eq!(pending.request_write(GallerySaveTrigger::ManualSave, 1, 100), GalleryWriteDisposition::WriteNow);
+    assert_eq!(pending.leave_action(1, 100), GalleryLeaveAction::KeepTabAndSave);
+
+    pending.note_edit(1, 1000);
+    assert!(pending.is_pending_import_untouched());
+    assert_eq!(pending.request_write(GallerySaveTrigger::CloseTab, 1, 2000), GalleryWriteDisposition::Skip);
+
+    pending.note_edit(2, 10_000);
+    assert!(!pending.is_pending_import_untouched());
+    assert!(pending.is_dirty(2));
+    assert_eq!(pending.next_due_ms(2), Some(10_000 + GALLERY_IDLE_SAVE_MS));
+    assert_eq!(pending.request_write(GallerySaveTrigger::CloseTab, 2, 10_001), GalleryWriteDisposition::WriteNow);
+    assert_eq!(pending.request_write(GallerySaveTrigger::Background, 2, 10_001), GalleryWriteDisposition::WriteNow);
+    assert_eq!(pending.request_write(GallerySaveTrigger::Quit, 2, 10_001), GalleryWriteDisposition::WriteNow);
+
+    let mut raster = GallerySaveSchedule::for_pending_import(1);
+    raster.note_raster_edit(1, 5_000);
+    assert!(!raster.is_pending_import_untouched());
+    assert!(raster.is_dirty(1));
+    assert_eq!(raster.next_due_ms(1), Some(5_000 + GALLERY_IDLE_SAVE_MS));
+    assert_eq!(raster.request_write(GallerySaveTrigger::CloseTab, 1, 5_001), GalleryWriteDisposition::WriteNow);
+
+    let mut saved = GallerySaveSchedule::for_pending_import(1);
+    saved.begin_write(1);
+    assert!(!saved.is_pending_import_untouched());
+    assert_eq!(saved.finish_write(1, true, 1, 200), None);
+    assert_eq!(saved.leave_action(1, 300), GalleryLeaveAction::KeepTabClean);
+}
+
+#[test]
 fn save_schedule_coalesces_pauses_and_discards_untouched_blanks_on_leave() {
     let mut staged = GallerySaveSchedule::for_staged_blank(1);
     assert!(staged.is_staged_untouched());

@@ -1,6 +1,6 @@
 use super::{DrawingTabStore, OwnerSender};
 use crate::{HostServices, OwnerMsg};
-use ctk_runtime::platform::{JobLane, LoopHost, MaybeSend, Outcome, ShellHandle};
+use ctk_runtime::platform::{JobLane, LoopHost, MaybeSend, Outcome, ShellHandle, WorkerLane};
 use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformFile, PlatformServices, ServiceError};
 use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
@@ -26,6 +26,7 @@ use std::{collections::{HashMap, HashSet}, future::Future, path::{Path, PathBuf}
 mod clipboard;
 mod color;
 mod profiles;
+mod psd_worker;
 
 type Session = UiSession<layer_canvas_host::render_thread::RenderWorker>;
 type Tabs = DrawingTabStore<layer_canvas_host::render_thread::RenderWorker>;
@@ -361,7 +362,27 @@ pub struct HostCompletion {
     result: ResultKind,
 }
 
-type OpenedDrawing = (layer_core::Document, Option<DocumentLocation>, Option<DestinationFingerprint>);
+pub(super) struct OpenedPsd {
+    pub(super) source_name: String,
+    pub(super) saved_composite: Option<layer_psd::SavedComposite>,
+}
+
+pub(super) struct OpenedDrawing {
+    pub(super) project: layer_core::Document,
+    pub(super) location: Option<DocumentLocation>,
+    pub(super) fingerprint: Option<DestinationFingerprint>,
+    pub(super) psd: Option<OpenedPsd>,
+}
+
+impl OpenedDrawing {
+    pub(super) fn plain(
+        project: layer_core::Document,
+        location: Option<DocumentLocation>,
+        fingerprint: Option<DestinationFingerprint>,
+    ) -> Self {
+        Self { project, location, fingerprint, psd: None }
+    }
+}
 
 pub(super) enum Opened {
     Drawing(Box<OpenedDrawing>),
@@ -420,6 +441,8 @@ fn requester<'a>(tabs: &'a mut Tabs, active: &'a mut Session, id: RequestId) -> 
 pub(super) struct HostRequests {
     worker: JobLane,
     previews: JobLane,
+    psd_worker: Option<WorkerLane>,
+    psd_worker_job: std::cell::Cell<Option<RequestId>>,
     owner: OwnerSender,
     comp: CompSender,
     services: Arc<dyn HostServices>,
@@ -446,7 +469,7 @@ pub(super) struct HostRequests {
 impl HostRequests {
     pub(super) fn new(host: &dyn LoopHost, files: JobLane, owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>,
         platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
-        Ok(Self { worker: files, previews: host.job_lane("capy-export-previews")?, owner, comp, services, platform,
+        Ok(Self { worker: files, previews: host.job_lane("capy-export-previews")?, psd_worker: host.worker_lane("capy-psd").ok(), psd_worker_job: std::cell::Cell::new(None), owner, comp, services, platform,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_brushes: None })
     }
@@ -546,6 +569,9 @@ impl HostRequests {
     }
 
     fn retire(&mut self, id: &RequestId) -> Option<CaptureControl> {
+        if self.psd_worker_job.get() == Some(*id) {
+            self.psd_worker_job.set(None);
+        }
         self.progress.remove(id);
         self.running.remove(id)
     }
@@ -561,19 +587,54 @@ impl HostRequests {
     fn open(&mut self, file: FileHandle, policy: PhotoOpenPolicy, localization: Arc<Localizer>, origin: OpenOrigin) {
         let ask = matches!(origin, OpenOrigin::Request(_));
         let (owner, services) = (self.owner.clone(), self.services.clone());
-        let control = match &origin { OpenOrigin::Request(batch) => self.running.get(&batch.id).cloned().unwrap_or_default(), OpenOrigin::External(_) => CaptureControl::default() };
+        let control = match &origin {
+            OpenOrigin::Request(batch) => {
+                if cfg!(target_arch = "wasm32") && self.psd_worker.is_some() {
+                    self.psd_worker_job.set(Some(batch.id));
+                }
+                self.running.get(&batch.id).cloned().unwrap_or_default()
+            }
+            OpenOrigin::External(_) => CaptureControl::default(),
+        };
+        let psd_worker = if cfg!(target_arch = "wasm32") { self.psd_worker.clone() } else { None };
+        let yielder = self.worker.turn_yielder();
+        let cancel_check = control.clone();
         self.opening += 1;
-        self.worker.request_async(|| false, move || async move {
-            let _ = file.ensure_readable().await;
-            read_open(file, services.photo_decoder(), policy, &localization, control.cancellation_flag(), ask)
-        }, move |outcome| {
-            let result = match outcome {
-                Outcome::Done(result) => result,
-                Outcome::Cancelled => Err("The file was not opened".into()),
-                Outcome::Failed(error) => Err(error),
-            };
-            owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
-        });
+        self.worker.request_async(
+            move || cancel_check.is_cancelled(),
+            move || async move {
+                if let Some(lane) = psd_worker
+                    && psd_worker::is_psd_file_async(&file).await?
+                {
+                    let source_name = if file.name().is_empty() {
+                        "Drawing.psd".to_owned()
+                    } else {
+                        file.name().to_owned()
+                    };
+                    let req = psd_worker::encode_open_request(&source_name)?;
+                    let input_file = psd_worker::worker_input_file(&file);
+                    return match lane.call_file(psd_worker::psd_open_file_worker_job, req, input_file).await {
+                        Outcome::Done(output) => {
+                            psd_worker::decode_open_response_async(output, source_name, control, yielder)
+                                .await
+                                .map(|drawing| Opened::Drawing(Box::new(drawing)))
+                        }
+                        Outcome::Cancelled => Err("The file was not opened".into()),
+                        Outcome::Failed(error) => Err(error),
+                    };
+                }
+                let _ = file.ensure_readable().await;
+                read_open(file, services.photo_decoder(), policy, &localization, control.cancellation_flag(), ask)
+            },
+            move |outcome| {
+                let result = match outcome {
+                    Outcome::Done(result) => result,
+                    Outcome::Cancelled => Err("The file was not opened".into()),
+                    Outcome::Failed(error) => Err(error),
+                };
+                owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
+            },
+        );
     }
 
     fn load(&mut self, origin: OpenOrigin, job: impl FnOnce(&dyn HostServices, &AtomicBool) -> Result<Opened, String> + MaybeSend + 'static) {
@@ -636,7 +697,7 @@ impl HostRequests {
                     let mut imported = *imported;
                     imported.interpret(profile)?;
                     let fingerprint = imported.destination_fingerprint(cancelled)?;
-                    Ok(Opened::Drawing(Box::new((imported.project, location, fingerprint))))
+                    Ok(Opened::Drawing(Box::new(OpenedDrawing::plain(imported.project, location, fingerprint))))
                 });
                 Ok(0)
             }
@@ -655,11 +716,25 @@ impl HostRequests {
             (Some(Parked::Images { mut images, rest, context, job }), D::Interpret(profile)) => {
                 self.running.insert(id, job.clone());
                 self.track(id, session);
-                self.submit_async(id, move || async move {
-                    for src in &rest { if let clipboard::ImageSource::File(file) = src { let _ = file.ensure_readable().await; } }
-                    let images = images.interpret(profile, job.is_cancelled()).and_then(|()| clipboard::read_images(*images, rest, job.cancellation_flag()));
-                    ResultKind::Clip(clipboard::ClipResult::Imported(images, context))
-                });
+                if cfg!(target_arch = "wasm32")
+                    && let Some(lane) = self.psd_worker.clone()
+                {
+                    let yielder = self.worker.turn_yielder();
+                    self.psd_worker_job.set(Some(id));
+                    self.submit_async(id, move || async move {
+                        let images = match images.interpret(profile, job.is_cancelled()) {
+                            Ok(()) => clipboard::read_images_async(*images, rest, Some(lane), job, yielder).await,
+                            Err(err) => Err(err),
+                        };
+                        ResultKind::Clip(clipboard::ClipResult::Imported(images, context))
+                    });
+                } else {
+                    self.submit_async(id, move || async move {
+                        for src in &rest { if let clipboard::ImageSource::File(file) = src { let _ = file.ensure_readable().await; } }
+                        let images = images.interpret(profile, job.is_cancelled()).and_then(|()| clipboard::read_images(*images, rest, job.cancellation_flag()));
+                        ResultKind::Clip(clipboard::ClipResult::Imported(images, context))
+                    });
+                }
                 Ok(0)
             }
             (Some(Parked::Images { .. }), _) => Ok(session.complete_document_request(id.request, Ok(false))?.regions),
@@ -767,7 +842,8 @@ impl HostRequests {
         self.opening -= 1;
         let mut batch = match origin {
             OpenOrigin::External(reply) => {
-                let _ = reply.send(result);
+                let localized = result.map_err(|err| layer_ui::localize_psd_error(err, active.localization()));
+                let _ = reply.send(localized);
                 return Ok(None);
             }
             OpenOrigin::Request(batch) => batch,
@@ -1346,13 +1422,24 @@ impl HostRequests {
         let localization = session.localization().clone();
         self.running.insert(id, CaptureControl::default());
         let batch = OpenBatch { id, rest: Vec::new().into_iter(), error: None, name: Some(order.name.clone()) };
-        self.load(OpenOrigin::Request(batch), move |_, _| order.project(order.paper.fallback(), &localization).map(|drawing| Opened::Drawing(Box::new((drawing, None, None)))));
+        self.load(OpenOrigin::Request(batch), move |_, _| order.project(order.paper.fallback(), &localization).map(|drawing| Opened::Drawing(Box::new(OpenedDrawing::plain(drawing, None, None)))));
         Ok(0)
     }
 
     pub(super) fn cancel(&self, job: u64) -> bool {
-        self.progress.iter().find(|(_, progress)| progress.job == job)
-            .and_then(|(id, _)| self.running.get(id)).inspect(|job| job.cancel()).is_some()
+        let Some((id, _)) = self.progress.iter().find(|(_, progress)| progress.job == job) else {
+            return false;
+        };
+        let Some(control) = self.running.get(id) else {
+            return false;
+        };
+        control.cancel();
+        if self.psd_worker_job.get() == Some(*id)
+            && let Some(lane) = &self.psd_worker
+        {
+            lane.cancel();
+        }
+        true
     }
 
     fn save(&self, session: &mut Session, id: RequestId, destination: SaveDestination, job: CaptureControl) {
@@ -1894,7 +1981,16 @@ pub(super) fn read_open(file: FileHandle, decoder: Option<layer_host::photo_read
             let location = imported.source.adoption_location(file_location(&file, localization).ok());
             if ask && imported.interpretation_required(policy).is_some() { return Ok(Opened::Interpret(Box::new(imported), location)); }
             let fingerprint = imported.destination_fingerprint(cancelled)?;
-            Ok(Opened::Drawing(Box::new((imported.project, location, fingerprint))))
+            let psd = (imported.source == layer_ui::ImportSource::Psd).then(|| OpenedPsd {
+                source_name: imported.psd_source_name.unwrap_or_else(|| name.to_string()),
+                saved_composite: imported.saved_composite,
+            });
+            Ok(Opened::Drawing(Box::new(OpenedDrawing {
+                project: imported.project,
+                location,
+                fingerprint,
+                psd,
+            })))
         }
     }
 }
@@ -2095,7 +2191,7 @@ mod tests {
             )
             .expect("saved non-local package must reopen through the same handle");
             let Opened::Drawing(opened) = reopened else { panic!("expected master drawing") };
-            let (reopened_doc, reopened_loc, reopened_fp) = *opened;
+            let OpenedDrawing { project: reopened_doc, location: reopened_loc, fingerprint: reopened_fp, .. } = *opened;
             assert_eq!(reopened_doc.artwork.id, doc_id);
             assert_eq!(reopened_doc.artwork.occurrences.len(), expected_layers);
             assert_eq!(reopened_loc.as_ref().map(|l| l.uri.as_str()), Some(uri));

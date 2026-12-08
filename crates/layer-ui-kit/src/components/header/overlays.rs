@@ -25,6 +25,8 @@ const COPY_ERROR_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 301);
 const WORKSPACE_STATUS_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 310;
 const FORM_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 400;
 const COLOR_STRIP_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 320);
+const IMPORT_COMPARE_BACK_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 321);
+const IMPORT_COMPARE_BAR_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 322);
 const FLOATING_PANEL_MIN_WIDTH: f32 = 200.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +48,7 @@ pub enum OverlayPart<A, I = ()> {
     ProgressCancel { job: u64 },
     LaunchCover,
     ColorStrip,
+    ImportCompareBack,
 }
 impl<A, I: Hash> OverlayPart<A, I> {
     pub fn gesture_offers(&self, source: ctk::PointerSource) -> Option<ctk::GestureOffers> {
@@ -81,6 +84,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::Form(_) => Some(ctk::a11y::keyed_node(FORM_NODE_BASE, self.part_key())),
             Self::ProgressCancel { .. } => Some(a11y::PROGRESS_CANCEL_NODE_ID),
             Self::ColorStrip => Some(COLOR_STRIP_NODE_ID),
+            Self::ImportCompareBack => Some(IMPORT_COMPARE_BACK_NODE_ID),
             _ => None,
         }
     }
@@ -106,6 +110,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::ProgressCancel { job } => hash_key((15u8, *job)),
             Self::LaunchCover => hash_key(17u8),
             Self::ColorStrip => hash_key(19u8),
+            Self::ImportCompareBack => hash_key(21u8),
         }
     }
 }
@@ -131,6 +136,7 @@ pub struct CanvasOverlayView<'a> {
     pub open_menu: Option<CanvasBarMenuId>,
     pub notice_transform: TransformId,
     pub strip: Option<ColorStrip<'a>>,
+    pub import_compare: Option<&'a layer_ui::ImportCompareBarView>,
 }
 
 pub struct ColorStrip<'a> {
@@ -276,6 +282,25 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         bounds = bounds.union(rect);
         corner
     });
+
+    if let Some(compare) = view.import_compare {
+        let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
+        let actions = [NoticeActionSpec { label: &compare.back_label, accent: true, enabled: true }];
+        let rect = paint_status_banner(out, theme, StatusBanner { message: &compare.label, actions: &actions, error: false }, placement, glass, |out, _, btn_rect| {
+            controls.button(OverlayPart::ImportCompareBack, true)
+                .bind(out, owner, btn_rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
+                    || labeled_button("import-compare-back", compare.back_label.as_ref(), btn_rect))
+        });
+        out.a11y_owned(
+            Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
+            IMPORT_COMPARE_BAR_NODE_ID,
+            owner,
+            || ctk::a11y::label_node("import-compare-bar", compare.label.as_ref(), rect),
+        );
+        bounds = bounds.union(rect);
+        out.record_damage(rect);
+        stacked = Some(rect);
+    }
 
     if let Some(hint) = view.file_drop {
         let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
@@ -663,7 +688,8 @@ impl PageChrome {
         let margin = if page.style == FormStyle::Preferences { f.page_margin } else { f.sheet_margin };
         let title = if plain && !page.title.is_empty() { page_title_style(theme).line_height + f.page_title_gap } else { 0.0 };
         let footer_top = if page.intent.frame == layer_ui::DialogFrame::Plain { theme.metrics.spacing.separator + f.footer_rule_pad } else { f.footer_pad[0] };
-        if plain { Self { plain, header: 0.0, pad: f.page_pad, title, footer_top } } else { Self { plain, header: f.header_height, pad: [margin; 3], title, footer_top } }
+        let header_h = if page.subtitle.is_some_and(|s| !s.is_empty()) { f.header_height.max(54.0) } else { f.header_height };
+        if plain { Self { plain, header: 0.0, pad: f.page_pad, title, footer_top } } else { Self { plain, header: header_h, pad: [margin; 3], title, footer_top } }
     }
 
     fn buttons<'p, 'a, I, K>(&self, page: &'p PageDialog<'a, I, K>) -> Vec<&'p PageButton<'a, I>> {

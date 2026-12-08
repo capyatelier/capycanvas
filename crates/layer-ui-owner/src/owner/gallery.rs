@@ -949,6 +949,8 @@ impl OwnerRuntime {
             DocumentOrigin::GalleryPending => {
                 let schedule = if has_unsaved {
                     GallerySaveSchedule::for_recovered_dirty(None, cp, now_ms)
+                } else if session.is_pending_import() {
+                    GallerySaveSchedule::for_pending_import(cp)
                 } else {
                     GallerySaveSchedule::for_staged_blank(cp)
                 };
@@ -1041,6 +1043,41 @@ impl OwnerRuntime {
         self.gallery.canvas_idle = false;
         self.clear_gallery_hero_textures();
         self.ensure_pending_gallery_tile(tab_id, leaving_ms);
+        self.gallery.state.select_mode = false;
+        self.gallery.state.selected.clear();
+        self.gallery.state.rename = None;
+        self.decide_launch_screen(Some(ScreenMode::Canvas));
+        self.publish_gallery_transition_now();
+    }
+
+    pub(super) fn on_pending_import_adopted_gallery(&mut self) {
+        if !self.gallery.is_enabled() {
+            return;
+        }
+        let tab_id = self.drawing_tabs.selected();
+        if let Ok(change) = self.session.set_document_origin(DocumentOrigin::GalleryPending) {
+            self.session.defer_publication(change);
+        }
+        self.session.set_pending_import(true);
+        self.gallery.state.creating_new = false;
+        self.gallery.pending_new_stack = None;
+        self.gallery
+            .state
+            .pending_drawings
+            .retain(|d| d.open_tab.is_some());
+        let identity = DocumentIdentity::of_session(&self.session);
+        let rev = self.session.engine().document().revision;
+        let cp = self.session.document_checkpoint();
+        self.set_gallery_tab(
+            tab_id,
+            GalleryTab::pending(
+                identity,
+                rev,
+                None,
+                GallerySaveSchedule::for_pending_import(cp),
+            ),
+        );
+        self.gallery.canvas_idle = false;
         self.gallery.state.select_mode = false;
         self.gallery.state.selected.clear();
         self.gallery.state.rename = None;
@@ -2515,7 +2552,7 @@ impl OwnerRuntime {
                 let super::requests::Opened::Drawing(drawing) = opened else {
                     return Err(localization.text(MessageId::COMMON_ACTION_FAILED).to_string());
                 };
-                let (document, location, fingerprint) = *drawing;
+                let super::requests::OpenedDrawing { project: document, location, fingerprint, .. } = *drawing;
                 let fingerprint = fingerprint.or_else(|| {
                     local_path
                         .as_deref()
@@ -3541,7 +3578,7 @@ async fn import_image_as_capy(
     let super::requests::Opened::Drawing(drawing) = opened else {
         return Err(localization.text(MessageId::COMMON_ACTION_FAILED).to_string());
     };
-    let (document, _, _) = *drawing;
+    let document = drawing.project;
     let capture = layer_core::Editor::new(document)
         .capture(1, Default::default())
         .map_err(|e| format!("{e:?}"))?;
@@ -6251,6 +6288,217 @@ mod tests {
             owner.runtime().gallery.state.screen == ScreenMode::Canvas
                 && owner.session().engine().document().composition().size == [2160, 2160]
         }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_psd_open_discards_untouched_close_saves_on_leave_and_manual_save_and_keeps_web_fallback() {
+        use psd_format::{LayerSpec, PixelData, PsdBuilder, TaggedBlock};
+
+        let make_psd = |path: &std::path::Path| {
+            let mut builder = PsdBuilder::new(8, 8);
+            let mut styled = LayerSpec::new(
+                "Knockout",
+                0,
+                0,
+                8,
+                8,
+                PixelData::Rgba8([200, 40, 40, 255].repeat(64)),
+            );
+            styled.extra_blocks.push(TaggedBlock::knockout(1));
+            builder.push_layer(styled);
+            builder.composite(PixelData::Rgba8([200, 40, 40, 255].repeat(64)));
+            std::fs::write(path, builder.to_bytes().unwrap()).unwrap();
+        };
+
+        let (dir, roots) = temp_roots("pending-psd-open");
+        let primary = dir.join("primary");
+        let fallback = dir.join("fallback");
+        let cache = dir.join("cache");
+        let _ = std::fs::create_dir_all(&primary);
+        let _ = std::fs::create_dir_all(&fallback);
+        let _ = std::fs::create_dir_all(&cache);
+        let psd_path = dir.join("Sketch.psd");
+        make_psd(&psd_path);
+
+        let backend = make_recovery_backend(&primary, &fallback, &cache, true);
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+
+        let open_psd = |owner: &mut OwnerFixture, path: &std::path::Path| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            owner.send(OwnerMsg::OpenPath(path.to_path_buf(), tx));
+            let received = std::cell::RefCell::new(None);
+            assert!(settle_until(owner, |_| {
+                if received.borrow().is_none()
+                    && let Ok(res) = rx.try_recv()
+                {
+                    *received.borrow_mut() = Some(res);
+                }
+                received.borrow().is_some()
+            }));
+            received.into_inner().unwrap().expect("PSD open must succeed");
+        };
+        let capy_count = |folder: &std::path::Path| -> usize {
+            std::fs::read_dir(folder)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("capy"))
+                .count()
+        };
+
+        open_psd(&mut owner, &psd_path);
+        assert!(owner.session().import_report_view().is_some());
+        assert_eq!(owner.session().state().document_file.origin, DocumentOrigin::GalleryPending);
+        assert_eq!(owner.session().state().document_file.unsaved_name.as_deref(), Some("Sketch"));
+        assert_eq!(capy_count(&primary), 0, "opening a PSD untouched must not write to Drawings");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.canvas_idle));
+        assert_eq!(capy_count(&primary), 0, "closing an untouched PSD must write nothing to Drawings");
+
+        open_psd(&mut owner, &psd_path);
+        assert!(owner.session().import_report_view().is_some());
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                && !owner.runtime().gallery_has_pending_flush_writes()
+                && capy_count(&primary) == 1
+        }));
+
+        let saved_capy = std::fs::read_dir(&primary)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("capy"))
+            .expect("saved .capy after LeaveToGallery");
+        let bytes: Arc<[u8]> = Arc::from(std::fs::read(&saved_capy).unwrap());
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(bytes)).unwrap();
+        let summary = layer_core::package::codec::read_summary(
+            &backing,
+            Default::default(),
+            &AtomicBool::new(false),
+        )
+        .expect("read saved summary");
+        let report_summary = summary.import_report.expect("saved .capy carries capy.import-report/1");
+        assert_eq!(report_summary.source_name, "Sketch.psd");
+        assert_eq!(report_summary.active_note_count, 1);
+
+        open_psd(&mut owner, &psd_path);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |owner| {
+            !owner.runtime().gallery_has_pending_flush_writes() && capy_count(&primary) == 2
+        }));
+
+        open_psd(&mut owner, &psd_path);
+        let tabs_before_close = owner.runtime().drawing_tabs.order().len();
+        let layer_id = owner.session().state().layers[0].id;
+        owner.dispatch(UiAction::ImportReport {
+            action: layer_ui::ImportReportAction::DismissLayerNote { layer: layer_id },
+        });
+        owner.deliver();
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().drawing_tabs.order().len() < tabs_before_close
+                && !owner.runtime().gallery_has_pending_flush_writes()
+                && capy_count(&primary) == 3
+        }));
+
+        let mut web_owner = OwnerFixture::with_storage_detached([1280, 800], None);
+        web_owner.deliver();
+        assert!(!web_owner.runtime().gallery.is_enabled());
+        open_psd(&mut web_owner, &psd_path);
+        assert!(web_owner.session().import_report_view().is_some());
+        assert_eq!(web_owner.session().state().document_file.origin, DocumentOrigin::External);
+        assert!(web_owner.session().state().document_file.location.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovered_untouched_pending_psd_import_saves_on_leave_to_drawings() {
+        let (dir, roots) = temp_roots("recover-pending-psd");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let psd_path = dir.join("Poster.psd");
+        let mut builder = psd_format::PsdBuilder::new(16, 16);
+        builder.push_layer(psd_format::LayerSpec::new(
+            "Background",
+            0,
+            0,
+            16,
+            16,
+            psd_format::PixelData::Rgba8([200, 40, 40, 255].repeat(256)),
+        ));
+        let mut layer = psd_format::LayerSpec::new(
+            "FX",
+            0,
+            0,
+            16,
+            16,
+            psd_format::PixelData::Rgba8([40, 200, 40, 255].repeat(256)),
+        );
+        layer.extra_blocks.push(psd_format::TaggedBlock::knockout(1));
+        builder.push_layer(layer);
+        builder.composite(psd_format::PixelData::Rgba8([10, 200, 200, 255].repeat(256)));
+        std::fs::write(&psd_path, builder.to_bytes().unwrap()).unwrap();
+
+        {
+            let mut run1 = OwnerFixture::with_gallery(
+                [1200, 800],
+                roots.clone(),
+                make_recovery_backend(&primary, &fallback, &cache, true),
+            );
+            assert!(settle_until(&mut run1, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
+            }));
+            let (tx, rx) = std::sync::mpsc::channel();
+            run1.send(OwnerMsg::OpenPath(psd_path.clone(), tx));
+            let received = std::cell::RefCell::new(None);
+            assert!(settle_until(&mut run1, |_| {
+                if received.borrow().is_none()
+                    && let Ok(res) = rx.try_recv()
+                {
+                    *received.borrow_mut() = Some(res);
+                }
+                received.borrow().is_some()
+            }));
+            received.into_inner().unwrap().expect("PSD open must succeed");
+            assert_eq!(run1.session().state().document_file.origin, DocumentOrigin::GalleryPending);
+            assert!(run1.session().is_pending_import());
+            assert!(capy_files_in(&primary).is_empty());
+            wait_recovery_current(&mut run1, &roots, 1);
+            assert!(capy_files_in(&primary).is_empty());
+            drop(run1);
+        }
+
+        {
+            let mut run2 = OwnerFixture::with_gallery(
+                [1200, 800],
+                roots.clone(),
+                make_recovery_backend(&primary, &fallback, &cache, true),
+            );
+            assert!(settle_until(&mut run2, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+                    && owner.session().is_pending_import()
+            }));
+            assert!(capy_files_in(&primary).is_empty());
+            run2.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+            assert!(settle_until(&mut run2, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                    && !owner.runtime().gallery_has_pending_flush_writes()
+                    && capy_files_in(&primary).len() == 1
+            }));
+            drop(run2);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

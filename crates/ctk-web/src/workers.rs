@@ -1,6 +1,11 @@
-use ctk_loop::{Outcome, PendingJobs, WorkerDone, WorkerJob, WorkerLane, WorkerReply, WorkerRunner};
+use ctk_loop::{
+    Outcome, PendingJobs, WorkerBuffer, WorkerByteSource, WorkerDone, WorkerFileDone,
+    WorkerFileJob, WorkerFileOutput, WorkerInputFile, WorkerJob, WorkerLane, WorkerReadAt,
+    WorkerReply, WorkerRunner,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Once};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -58,12 +63,45 @@ impl WorkerRunner for WebWorkers {
             None => Some((done, "The worker lane stopped".to_owned())),
             Some(lane) => {
                 let id = lane.jobs.issue(done);
-                lane.post(self.0, id, job, input).err().and_then(|error| lane.jobs.withdraw(id).map(|done| (done, error)))
+                lane.post(self.0, id, job as usize, input, None).err().and_then(|error| lane.jobs.withdraw(id).map(|done| (done, error)))
             }
         });
         if let Some((done, error)) = refused {
             done(Outcome::Failed(error));
         }
+    }
+
+    fn submit_file(&self, job: WorkerFileJob, input: Vec<u8>, file: WorkerInputFile, done: WorkerFileDone) {
+        let (blob, owner) = match file {
+            WorkerInputFile::PlatformBlob(platform_blob) => match crate::files::worker_blob(platform_blob.id()) {
+                Some(file) => (file, platform_blob),
+                None => {
+                    done(Outcome::Failed("The selected file is no longer available".into()));
+                    return;
+                }
+            },
+            WorkerInputFile::Reader(_) => {
+                done(Outcome::Failed("Browser workers require a platform file handle".into()));
+                return;
+            }
+        };
+        let refused = LANES.with(|lanes| match lanes.borrow_mut().get_mut(&self.0) {
+            None => Some((done, "The worker lane stopped".to_owned())),
+            Some(lane) => {
+                let id = lane.jobs.issue_file(done);
+                lane.post(self.0, id, job as usize, input, Some(&blob))
+                    .err()
+                    .and_then(|error| lane.jobs.withdraw_file(id).map(|done| (done, error)))
+            }
+        });
+        drop(owner);
+        if let Some((done, error)) = refused {
+            done(Outcome::Failed(error));
+        }
+    }
+
+    fn cancel(&self) {
+        settle(self.0, WorkerReply::Cancelled);
     }
 }
 
@@ -78,7 +116,14 @@ impl Drop for WebWorkers {
 }
 
 impl Lane {
-    fn post(&mut self, lane: u32, id: u32, job: WorkerJob, input: Vec<u8>) -> Result<(), String> {
+    fn post(
+        &mut self,
+        lane: u32,
+        id: u32,
+        job: usize,
+        input: Vec<u8>,
+        file: Option<&web_sys::File>,
+    ) -> Result<(), String> {
         if self.worker.is_none() {
             self.worker = Some(start(lane, &self.name)?);
         }
@@ -88,8 +133,11 @@ impl Lane {
         drop(input);
         let message = js_sys::Object::new();
         set(&message, "id", &id.into())?;
-        set(&message, "job", &(job as usize as f64).into())?;
+        set(&message, "job", &(job as f64).into())?;
         set(&message, "input", &bytes)?;
+        if let Some(file) = file {
+            set(&message, "file", file.as_ref())?;
+        }
         worker.post_message_with_transfer(&message, &js_sys::Array::of1(&bytes.buffer())).map_err(describe)
     }
 }
@@ -119,13 +167,69 @@ fn start(lane: u32, name: &str) -> Result<Started, String> {
     Ok(Started { worker, _on_message: on_message, _on_message_error: on_message_error, _on_error: on_error })
 }
 
+struct WebWorkerBuffer(js_sys::Uint8Array);
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+unsafe impl Send for WebWorkerBuffer {}
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+unsafe impl Sync for WebWorkerBuffer {}
+
+impl WorkerByteSource for WebWorkerBuffer {
+    fn byte_len(&self) -> u64 {
+        u64::from(self.0.byte_length())
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> Result<Arc<[u8]>, String> {
+        let start = u32::try_from(offset).map_err(|_| "Worker buffer offset overflow".to_owned())?;
+        let count = u32::try_from(len).map_err(|_| "Worker buffer length overflow".to_owned())?;
+        let end = start
+            .checked_add(count)
+            .filter(|&end| end <= self.0.byte_length())
+            .ok_or_else(|| "Worker buffer range out of bounds".to_owned())?;
+        Ok(Arc::from(self.0.subarray(start, end).to_vec()))
+    }
+}
+
 fn receive(lane: u32, data: JsValue) {
-    let output = get(&data, "output").dyn_into::<js_sys::Uint8Array>().ok();
-    let outcome = match output {
-        Some(output) => Outcome::Done(output.to_vec()),
-        None => Outcome::Failed(get(&data, "error").as_string().unwrap_or_else(|| "The worker job failed".into())),
+    let id = get(&data, "id").as_f64();
+    let reply = if let Ok(meta) = get(&data, "meta").dyn_into::<js_sys::Uint8Array>() {
+        let buffers_value = get(&data, "buffers");
+        if !js_sys::Array::is_array(&buffers_value) {
+            WorkerReply::file_answer(id, Outcome::Failed("The worker returned invalid transfer buffers".into()))
+        } else {
+            let array = js_sys::Array::from(&buffers_value);
+            let mut buffers = Vec::with_capacity(array.length() as usize);
+            let mut valid = true;
+            for item in array.iter() {
+                match item.dyn_into::<js_sys::Uint8Array>() {
+                    Ok(bytes) => buffers.push(WorkerBuffer::from_external(Arc::new(WebWorkerBuffer(bytes)))),
+                    Err(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid {
+                WorkerReply::file_answer(
+                    id,
+                    Outcome::Done(WorkerFileOutput {
+                        meta: meta.to_vec(),
+                        buffers,
+                    }),
+                )
+            } else {
+                WorkerReply::file_answer(id, Outcome::Failed("The worker returned a non-binary transfer buffer".into()))
+            }
+        }
+    } else {
+        let output = get(&data, "output").dyn_into::<js_sys::Uint8Array>().ok();
+        let outcome = match output {
+            Some(output) => Outcome::Done(output.to_vec()),
+            None => Outcome::Failed(get(&data, "error").as_string().unwrap_or_else(|| "The worker job failed".into())),
+        };
+        WorkerReply::answer(id, outcome)
     };
-    settle(lane, WorkerReply::answer(get(&data, "id").as_f64(), outcome));
+    settle(lane, reply);
     if get(&data, "fatal").is_truthy() {
         settle(lane, WorkerReply::Stopped("The worker stopped".into()));
     }
@@ -159,12 +263,185 @@ fn bootstrap_url() -> Result<String, String> {
     })
 }
 
+const WEB_BLOB_CACHE_BYTES: usize = 64 * 1024;
+const WEB_BLOB_MAX_SLICE_BYTES: usize = 16 * 1024 * 1024;
+
+struct WebBlobState {
+    blob: web_sys::Blob,
+    reader: web_sys::FileReaderSync,
+    pos: u64,
+    cache_offset: u64,
+    cache: Vec<u8>,
+}
+
+impl WebBlobState {
+    fn read_slice(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Blob offset overflow"))?;
+        let slice = self
+            .blob
+            .slice_with_f64_and_f64(offset as f64, end as f64)
+            .map_err(|error| io::Error::other(describe(error)))?;
+        let buffer = self
+            .reader
+            .read_as_array_buffer(&slice)
+            .map_err(|error| io::Error::other(describe(error)))?;
+        Ok(js_sys::Uint8Array::new(&buffer).to_vec())
+    }
+
+    fn read_at_into(&mut self, file_len: u64, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || offset >= file_len {
+            return Ok(0);
+        }
+        let avail = (file_len - offset).min(buf.len() as u64) as usize;
+        let cache_end = self.cache_offset.saturating_add(self.cache.len() as u64);
+        if offset >= self.cache_offset && offset.saturating_add(avail as u64) <= cache_end {
+            let start = (offset - self.cache_offset) as usize;
+            buf[..avail].copy_from_slice(&self.cache[start..start + avail]);
+            return Ok(avail);
+        }
+        if avail <= WEB_BLOB_CACHE_BYTES {
+            let fill = WEB_BLOB_CACHE_BYTES.min((file_len - offset) as usize);
+            let data = self.read_slice(offset, fill)?;
+            let take = avail.min(data.len());
+            buf[..take].copy_from_slice(&data[..take]);
+            self.cache_offset = offset;
+            self.cache = data;
+            return Ok(take);
+        }
+        let mut done = 0usize;
+        while done < avail {
+            let step = (avail - done).min(WEB_BLOB_MAX_SLICE_BYTES);
+            let data = self.read_slice(offset + done as u64, step)?;
+            if data.is_empty() {
+                break;
+            }
+            let take = data.len().min(avail - done);
+            buf[done..done + take].copy_from_slice(&data[..take]);
+            done += take;
+        }
+        Ok(done)
+    }
+}
+
+struct WebBlobReader {
+    len: u64,
+    state: RefCell<WebBlobState>,
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+unsafe impl Send for WebBlobReader {}
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+unsafe impl Sync for WebBlobReader {}
+
+impl WebBlobReader {
+    fn new(blob: web_sys::Blob) -> Result<Self, String> {
+        let size = blob.size();
+        let len = if size.is_finite() && size >= 0.0 {
+            size as u64
+        } else {
+            return Err("Invalid file size".into());
+        };
+        let reader = web_sys::FileReaderSync::new().map_err(describe)?;
+        Ok(Self {
+            len,
+            state: RefCell::new(WebBlobState {
+                blob,
+                reader,
+                pos: 0,
+                cache_offset: 0,
+                cache: Vec::new(),
+            }),
+        })
+    }
+}
+
+impl Read for WebBlobReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let state = self.state.get_mut();
+        let pos = state.pos;
+        let n = state.read_at_into(self.len, pos, buf)?;
+        state.pos = state.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for WebBlobReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let state = self.state.get_mut();
+        let next = match style {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(delta) => self.len.checked_add_signed(delta),
+            SeekFrom::Current(delta) => state.pos.checked_add_signed(delta),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Seek before start of file"))?;
+        state.pos = next;
+        Ok(next)
+    }
+}
+
+impl WorkerReadAt for WebBlobReader {
+    fn byte_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if offset.checked_add(buf.len() as u64).is_none_or(|end| end > self.len) {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Read past end of file"));
+        }
+        let mut state = self.state.borrow_mut();
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = state.read_at_into(self.len, offset + done as u64, &mut buf[done..])?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Unexpected end of file"));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
 #[wasm_bindgen]
 pub fn ctk_run_worker_job(job: usize, input: Vec<u8>) -> Result<Vec<u8>, JsValue> {
     static REPORT_PANICS: Once = Once::new();
     REPORT_PANICS.call_once(crate::report_panics);
     let job = unsafe { std::mem::transmute::<usize, WorkerJob>(job) };
     job(input).map_err(|error| JsValue::from_str(&error))
+}
+
+#[wasm_bindgen]
+pub fn ctk_run_worker_file_job(
+    job: usize,
+    input: Vec<u8>,
+    file: web_sys::Blob,
+) -> Result<JsValue, JsValue> {
+    static REPORT_PANICS: Once = Once::new();
+    REPORT_PANICS.call_once(crate::report_panics);
+    let reader = WebBlobReader::new(file).map_err(|error| JsValue::from_str(&error))?;
+    let job = unsafe { std::mem::transmute::<usize, WorkerFileJob>(job) };
+    let output = job(input, Box::new(reader)).map_err(|error| JsValue::from_str(&error))?;
+    let meta = js_sys::Uint8Array::from(output.meta.as_slice());
+    let buffers = js_sys::Array::new();
+    for buffer in output.buffers {
+        let array = match buffer.as_slice() {
+            Some(slice) => js_sys::Uint8Array::from(slice),
+            None => {
+                let len = usize::try_from(buffer.byte_len())
+                    .map_err(|_| JsValue::from_str("Worker buffer exceeds address space"))?;
+                let bytes = buffer
+                    .read_range(0, len)
+                    .map_err(|error| JsValue::from_str(&error))?;
+                js_sys::Uint8Array::from(&bytes[..])
+            }
+        };
+        buffers.push(&array);
+    }
+    let result = js_sys::Object::new();
+    set(&result, "meta", &meta).map_err(|error| JsValue::from_str(&error))?;
+    set(&result, "buffers", &buffers).map_err(|error| JsValue::from_str(&error))?;
+    Ok(result.into())
 }
 
 fn get(object: &JsValue, key: &str) -> JsValue {

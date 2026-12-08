@@ -8,11 +8,47 @@
 //! owned data. For untrusted files with large resource sections, [`HeadView`] borrows the input
 //! and parses resource records lazily.
 
-use crate::error::Result;
+use crate::error::{PsdError, Result};
 use crate::header::Header;
 use crate::io::Reader;
 use crate::resources::{self, ImageResource, ResourceIter};
 use crate::source::Source;
+
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadReadLimits {
+    pub max_retained_bytes: u64,
+    pub max_resource_section_bytes: u64,
+    pub max_resource_records: usize,
+}
+
+impl HeadReadLimits {
+    #[allow(missing_docs)]
+    pub const fn unbounded() -> Self {
+        Self {
+            max_retained_bytes: u64::MAX,
+            max_resource_section_bytes: u64::MAX,
+            max_resource_records: usize::MAX,
+        }
+    }
+}
+
+fn source_eof(offset: u64, needed: u64, len: u64) -> PsdError {
+    let available = len.saturating_sub(offset);
+    PsdError::UnexpectedEof {
+        offset: usize::try_from(offset).unwrap_or(usize::MAX),
+        needed: usize::try_from(needed.saturating_sub(available)).unwrap_or(usize::MAX),
+    }
+}
+
+fn read_source_array<const N: usize>(source: &Source, offset: u64, end: u64) -> Result<[u8; N]> {
+    if offset.checked_add(N as u64).is_none_or(|stop| stop > end) {
+        return Err(source_eof(offset, N as u64, end));
+    }
+    let mut buf = [0u8; N];
+    source.get().read_at(offset, &mut buf)?;
+    Ok(buf)
+}
 
 /// Length of the file header.
 const HEADER_LEN: u64 = 26;
@@ -93,21 +129,127 @@ impl Head {
     /// Reads the head from `source`: three reads that end with the image resources. Nothing
     /// after them is read.
     pub fn from_source(source: &Source) -> Result<Self> {
-        let fixed = source.read_vec(0, HEADER_LEN + 4)?;
+        Self::from_source_filtered(source, HeadReadLimits::unbounded(), |_, _| true)
+    }
+
+    #[allow(missing_docs)]
+    pub fn from_source_filtered(
+        source: &Source,
+        limits: HeadReadLimits,
+        mut keep: impl FnMut(u16, u64) -> bool,
+    ) -> Result<Self> {
+        let total_len = source.get().len();
+        let fixed = read_source_array::<30>(source, 0, total_len)?;
         let mut r = Reader::new(&fixed);
         let header = Header::read(&mut r)?;
         let cmd_len = u64::from(r.u32()?);
-        let mut color_mode_data = source.read_vec(HEADER_LEN + 4, cmd_len + 4)?;
-        let res_len = color_mode_data.last_chunk::<4>().map_or(0, |b| u64::from(u32::from_be_bytes(*b)));
-        color_mode_data.truncate(color_mode_data.len().saturating_sub(4));
-        let res_offset = HEADER_LEN + 8 + cmd_len;
-        let res = source.read_vec(res_offset, res_len)?;
-        let mut r = Reader::new(&res);
-        let mut resources = Vec::new();
-        while !r.is_empty() {
-            resources.push(ImageResource::read(&mut r)?);
+        let mut retained_bytes = cmd_len;
+        if retained_bytes > limits.max_retained_bytes {
+            return Err(PsdError::LimitExceeded("color mode data exceeds memory budget"));
         }
-        Ok(Head { header, color_mode_data, resources, layer_section_offset: res_offset + res_len })
+        let cmd_offset = HEADER_LEN + 4;
+        let res_len_offset = cmd_offset
+            .checked_add(cmd_len)
+            .ok_or_else(|| source_eof(cmd_offset, cmd_len, total_len))?;
+        let res_offset = res_len_offset
+            .checked_add(4)
+            .ok_or_else(|| source_eof(res_len_offset, 4, total_len))?;
+        if res_offset > total_len {
+            return Err(source_eof(cmd_offset, cmd_len.saturating_add(4), total_len));
+        }
+        let color_mode_data = if cmd_len > 0 {
+            source.read_vec(cmd_offset, cmd_len)?
+        } else {
+            Vec::new()
+        };
+        let res_len = u64::from(u32::from_be_bytes(read_source_array::<4>(
+            source,
+            res_len_offset,
+            total_len,
+        )?));
+        if res_len > limits.max_resource_section_bytes {
+            return Err(PsdError::LimitExceeded("image resources section exceeds memory budget"));
+        }
+        let res_end = res_offset
+            .checked_add(res_len)
+            .ok_or_else(|| source_eof(res_offset, res_len, total_len))?;
+        if res_end > total_len {
+            return Err(source_eof(res_offset, res_len, total_len));
+        }
+        let mut resources = Vec::new();
+        let mut pos = res_offset;
+        let mut record_count = 0usize;
+        while pos < res_end {
+            if record_count >= limits.max_resource_records {
+                return Err(PsdError::LimitExceeded("image resource record count"));
+            }
+            let prefix = read_source_array::<7>(source, pos, res_end)?;
+            let signature = [prefix[0], prefix[1], prefix[2], prefix[3]];
+            if !matches!(&signature, b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR") {
+                return Err(PsdError::InvalidSignature {
+                    expected: "8BIM resource",
+                    found: signature,
+                });
+            }
+            let id = u16::from_be_bytes([prefix[4], prefix[5]]);
+            let name_len = u64::from(prefix[6]);
+            let name_offset = pos + 7;
+            let name_total = 1 + name_len;
+            let name_pad = (2 - name_total % 2) % 2;
+            let data_len_offset = name_offset
+                .checked_add(name_len)
+                .and_then(|v| v.checked_add(name_pad))
+                .ok_or_else(|| source_eof(name_offset, name_len + name_pad, res_end))?;
+            let data_len = u64::from(u32::from_be_bytes(read_source_array::<4>(
+                source,
+                data_len_offset,
+                res_end,
+            )?));
+            let data_offset = data_len_offset + 4;
+            let data_end = data_offset
+                .checked_add(data_len)
+                .ok_or_else(|| source_eof(data_offset, data_len, res_end))?;
+            if data_end > res_end {
+                return Err(source_eof(data_offset, data_len, res_end));
+            }
+            if keep(id, data_len) {
+                let entry_bytes = (std::mem::size_of::<ImageResource>() as u64)
+                    .saturating_add(name_len)
+                    .saturating_add(data_len);
+                let next_retained = retained_bytes
+                    .checked_add(entry_bytes)
+                    .filter(|&total| total <= limits.max_retained_bytes)
+                    .ok_or(PsdError::LimitExceeded("image resources exceed memory budget"))?;
+                let name = if name_len > 0 {
+                    source.read_vec(name_offset, name_len)?
+                } else {
+                    Vec::new()
+                };
+                let data = if data_len > 0 {
+                    source.read_vec(data_offset, data_len)?
+                } else {
+                    Vec::new()
+                };
+                retained_bytes = next_retained;
+                resources.push(ImageResource {
+                    signature,
+                    id,
+                    name,
+                    data,
+                });
+            }
+            pos = data_end;
+            if data_len % 2 == 1 && pos < res_end {
+                pos += 1;
+            }
+            record_count += 1;
+        }
+        Ok(Head {
+            header,
+            color_mode_data,
+            resources,
+            layer_section_offset: res_end,
+        })
     }
 
     /// The first image resource with `id` (see [`crate::resources::ids`]).
@@ -121,6 +263,12 @@ impl Header {
     /// any prefix of at least 26 bytes).
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         Header::read(&mut Reader::new(data))
+    }
+
+    #[allow(missing_docs)]
+    pub fn from_source(source: &Source) -> Result<Self> {
+        let fixed = read_source_array::<26>(source, 0, source.get().len())?;
+        Header::from_bytes(&fixed)
     }
 }
 
@@ -284,5 +432,47 @@ mod tests {
         long_res[30 + cmd_len..34 + cmd_len].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(Head::from_bytes(&long_res).is_err());
         assert!(Head::from_source(&Source::new(long_res)).is_err());
+    }
+
+    #[test]
+    fn from_source_filtered_charges_color_mode_and_resources_to_one_budget() {
+        let mut file = testgen::small(Version::Psd, Compression::Rle);
+        file.color_mode_data = vec![0x11; 700];
+        file.resources.clear();
+        file.resources.push(ImageResource::new(crate::resources::ids::XMP, vec![0x22; 700]));
+        let bytes = file.to_bytes().unwrap();
+
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        struct Counting {
+            data: Vec<u8>,
+            bytes_read: Arc<AtomicU64>,
+        }
+        impl ReadAt for Counting {
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+                self.bytes_read.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                self.data.as_slice().read_at(offset, buf)
+            }
+        }
+
+        let source = Source::new(Counting {
+            data: bytes,
+            bytes_read: Arc::clone(&bytes_read),
+        });
+        let limits = HeadReadLimits {
+            max_retained_bytes: 1024,
+            max_resource_section_bytes: u64::MAX,
+            max_resource_records: usize::MAX,
+        };
+        let err = Head::from_source_filtered(&source, limits, |_, _| true)
+            .expect_err("combined color-mode data and resource must exceed shared budget");
+        assert!(matches!(err, PsdError::LimitExceeded(_)), "{err:?}");
+        assert!(
+            bytes_read.load(Ordering::Relaxed) < 900,
+            "exceeding resource payload must not be read, read {} bytes",
+            bytes_read.load(Ordering::Relaxed)
+        );
     }
 }

@@ -657,58 +657,85 @@ pub fn format_psd_export_change(
 ) -> String {
     use crate::MessageId as M;
     use layer_psd::ExportChangeKind as K;
-    let layer = item.layer_name.as_deref().unwrap_or("");
+    let layer = item.layer_name.as_deref().unwrap_or("").trim();
     let with_layer = |id: M| {
         let mut args = crate::FluentArgs::new();
         args.set("layer", layer);
         localizer.format(id, &args)
     };
-    let with_effect = |id: M, effect: &str| {
+    let with_effect = |id: M, same_id: M, effect: &str| {
+        let effect = effect.trim();
         let mut args = crate::FluentArgs::new();
-        args.set("layer", layer);
         args.set("effect", effect);
-        localizer.format(id, &args)
+        if layer.is_empty() || layer.eq_ignore_ascii_case(effect) {
+            localizer.format(same_id, &args)
+        } else {
+            args.set("layer", layer);
+            localizer.format(id, &args)
+        }
     };
-    let with_adj = |adjustment: &str| {
+    let with_adj = |adjustment_id: M| {
+        let adjustment = localizer.text(adjustment_id);
+        let adjustment = adjustment.trim();
         let mut args = crate::FluentArgs::new();
-        args.set("layer", layer);
         args.set("adjustment", adjustment);
-        localizer.format(M::COLOR_FEATURES_EXPORT_PSD_CLOSE_MATCH, &args)
+        if layer.is_empty() || layer.eq_ignore_ascii_case(adjustment) {
+            localizer.format(M::COLOR_FEATURES_EXPORT_PSD_CLOSE_MATCH_SAME, &args)
+        } else {
+            args.set("layer", layer);
+            localizer.format(M::COLOR_FEATURES_EXPORT_PSD_CLOSE_MATCH, &args)
+        }
     };
     match &item.kind {
         K::WetPaintDry => with_layer(M::COLOR_FEATURES_EXPORT_PSD_WET_PAINT),
         K::VectorAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_VECTOR),
         K::ImageObjectAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_IMAGE_OBJECT),
         K::PaperAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_PAPER),
-        K::PaperReliefMerged => with_layer(M::COLOR_FEATURES_EXPORT_PSD_PAPER_RELIEF),
+        K::PaperReliefMerged => {
+            let paper = localizer.text(M::RESOURCES_FILTER_PAPER);
+            if layer.is_empty()
+                || layer.eq_ignore_ascii_case(paper.trim())
+                || layer.eq_ignore_ascii_case("Paper")
+            {
+                localizer.text(M::COLOR_FEATURES_EXPORT_PSD_PAPER_RELIEF_SAME).to_string()
+            } else {
+                with_layer(M::COLOR_FEATURES_EXPORT_PSD_PAPER_RELIEF)
+            }
+        }
         K::LayerMaskMerged => with_layer(M::COLOR_FEATURES_EXPORT_PSD_MASK_MERGED),
         K::MaskInversionBaked => with_layer(M::COLOR_FEATURES_EXPORT_PSD_MASK_INVERTED),
         K::LayerColorModeToRgb => with_layer(M::COLOR_FEATURES_EXPORT_PSD_COLOR_MODE),
-        K::GeneratorAsPixels { effect_name, .. } => {
-            with_effect(M::COLOR_FEATURES_EXPORT_PSD_GENERATOR, effect_name)
-        }
-        K::FilterMergedIntoLayer { effect_name, .. } => {
-            with_effect(M::COLOR_FEATURES_EXPORT_PSD_FILTER_LAYER, effect_name)
-        }
-        K::FilterMergedWithBelow { effect_name, .. } => {
-            with_effect(M::COLOR_FEATURES_EXPORT_PSD_FILTER_BELOW, effect_name)
-        }
-        K::CloseMatchCurves => with_adj("Curves"),
-        K::CloseMatchHueSaturation => with_adj("Hue/Saturation"),
-        K::CloseMatchBrightnessContrast => with_adj("Brightness/Contrast"),
-        K::CloseMatchPosterize => with_adj("Posterize"),
-        K::CloseMatchThreshold => with_adj("Threshold"),
+        K::GeneratorAsPixels { effect_name, .. } => with_effect(
+            M::COLOR_FEATURES_EXPORT_PSD_GENERATOR,
+            M::COLOR_FEATURES_EXPORT_PSD_GENERATOR_SAME,
+            effect_name,
+        ),
+        K::FilterMergedIntoLayer { effect_name, .. } => with_effect(
+            M::COLOR_FEATURES_EXPORT_PSD_FILTER_LAYER,
+            M::COLOR_FEATURES_EXPORT_PSD_FILTER_LAYER_SAME,
+            effect_name,
+        ),
+        K::FilterMergedWithBelow { effect_name, .. } => with_effect(
+            M::COLOR_FEATURES_EXPORT_PSD_FILTER_BELOW,
+            M::COLOR_FEATURES_EXPORT_PSD_FILTER_BELOW_SAME,
+            effect_name,
+        ),
+        K::CloseMatchCurves => with_adj(M::RESOURCES_FILTER_CURVES),
+        K::CloseMatchHueSaturation => with_adj(M::RESOURCES_FILTER_HUE_SATURATION),
+        K::CloseMatchBrightnessContrast => with_adj(M::RESOURCES_FILTER_BRIGHTNESS_CONTRAST),
+        K::CloseMatchPosterize => with_adj(M::RESOURCES_FILTER_POSTERIZE),
+        K::CloseMatchThreshold => with_adj(M::RESOURCES_FILTER_THRESHOLD),
         K::Float16PromotedTo32 => localizer.text(M::COLOR_FEATURES_EXPORT_PSD_FLOAT16).to_string(),
         K::LinearBlendSpace => localizer.text(M::COLOR_FEATURES_EXPORT_PSD_LINEAR_BLEND).to_string(),
         K::LargeDocumentPsb => localizer.text(M::COLOR_FEATURES_EXPORT_PSD_LARGE_PSB).to_string(),
         K::AlphaChannelLimitDropped { dropped, .. } => {
             let mut args = crate::FluentArgs::new();
-            args.set("count", dropped.to_string());
+            args.set("count", *dropped);
             localizer.format(M::COLOR_FEATURES_EXPORT_PSD_ALPHA_LIMIT, &args)
         }
         K::NonOrthogonalGuidesDropped { dropped } => {
             let mut args = crate::FluentArgs::new();
-            args.set("count", dropped.to_string());
+            args.set("count", *dropped);
             localizer.format(M::COLOR_FEATURES_EXPORT_PSD_GUIDES_DROPPED, &args)
         }
     }

@@ -114,6 +114,7 @@ struct HeadlessCanvasShared {
     driver: HeadlessPresentationDriver,
     presents: AtomicU64,
     last_extent: Mutex<[u32; 2]>,
+    last_frame: Mutex<Option<ctk_headless::OffscreenFrameSnapshot>>,
 }
 
 #[derive(Clone)]
@@ -129,6 +130,11 @@ impl HeadlessCanvasHandle {
     pub fn last_extent(&self) -> [u32; 2] {
         *self.shared.last_extent.lock().unwrap()
     }
+
+    pub fn readback_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
+        let frame = self.shared.last_frame.lock().unwrap().clone()?;
+        Some((frame.extent, frame.readback_bgra8()))
+    }
 }
 
 struct HeadlessCanvasParent {
@@ -141,6 +147,7 @@ impl HeadlessCanvasParent {
             driver,
             presents: AtomicU64::new(0),
             last_extent: Mutex::new([0, 0]),
+            last_frame: Mutex::new(None),
         });
         (
             Arc::new(Self {
@@ -212,6 +219,22 @@ impl HeadlessCanvasSurface {
 impl CanvasSurface for HeadlessCanvasSurface {
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         Some(self.shared.driver.format())
+    }
+
+    fn on_offscreen_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        extent: [u32; 2],
+    ) {
+        *self.shared.last_frame.lock().unwrap() = Some(ctk_headless::OffscreenFrameSnapshot::new(
+            device.clone(),
+            queue.clone(),
+            texture.clone(),
+            extent,
+            Vec::new(),
+        ));
     }
 
     fn on_offscreen_present(&mut self, extent: [u32; 2]) {
@@ -991,6 +1014,10 @@ impl HeadlessApp {
     pub fn readback_main_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
         let frame = self.presentation().last_main_frame()?;
         Some((frame.extent, frame.readback_bgra8()))
+    }
+
+    pub fn readback_canvas_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
+        self.canvas().readback_bgra8()
     }
 
     pub fn into_parts(self) -> (GpuApp, HeadlessController) {

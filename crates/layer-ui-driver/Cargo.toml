@@ -38,3 +38,4 @@ layer-host = { path = "../layer-host" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 libc = "0.2"
+psd-format = { path = "../psd-format" }

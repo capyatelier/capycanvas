@@ -700,3 +700,4 @@ workspace-tool-description-import-brushes = Import brush files into the Brush Li
 workspace-tool-description-export-brush-set = Export the active brush set
 workspace-tool-brush-set-description = Switch directly to this brush set
 workspace-refusal-brushes-changed-in-another-window = Brushes changed in another window. Try again.
+workspace-tool-description-import-report = Review what changed or was not imported from the original file

@@ -10,17 +10,32 @@ pub struct TransferLayout {
     compositions: Vec<PortableId>, stacks: Vec<PortableId>, occurrences: Vec<PortableId>,
     paint: Vec<PortableId>, coverage: Vec<PortableId>, effects: Vec<PortableId>,
     objects:Vec<PortableId>, #[serde(default)] vectors:Vec<PortableId>, selections: Vec<PortableId>, guides: Vec<PortableId>, outputs: Vec<PortableId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] import_reports: Vec<PortableId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] import_notes: Vec<PortableId>,
 }
 impl TransferLayout {
     pub(crate) fn capture(art: &Artwork)->Self {
         fn slots<T>(store:&Store<T>)->Vec<PortableId>{(0..store.capacity()).map(|i|store.id(Handle::from_index(i as u32)).unwrap()).collect()}
-        Self {compositions:slots(&art.compositions),stacks:slots(&art.stacks),occurrences:slots(&art.occurrences),paint:slots(&art.paint),coverage:slots(&art.coverage),effects:slots(&art.effects),objects:slots(&art.objects),vectors:slots(&art.vectors),selections:slots(&art.selections),guides:slots(&art.guides),outputs:slots(&art.outputs)}
+        Self {compositions:slots(&art.compositions),stacks:slots(&art.stacks),occurrences:slots(&art.occurrences),paint:slots(&art.paint),coverage:slots(&art.coverage),effects:slots(&art.effects),objects:slots(&art.objects),vectors:slots(&art.vectors),selections:slots(&art.selections),guides:slots(&art.guides),outputs:slots(&art.outputs),import_reports:slots(&art.import_reports),import_notes:slots(&art.import_notes)}
     }
     pub(crate) fn install(&self,art:&mut Artwork)->super::values::DecodeResult<()> {
         fn slots<T>(store:&mut Store<T>,ids:&[PortableId])->super::values::DecodeResult<()>{for id in ids {store.reserve(*id)?;}Ok(())}
         slots(&mut art.compositions,&self.compositions)?;slots(&mut art.stacks,&self.stacks)?;slots(&mut art.occurrences,&self.occurrences)?;
         slots(&mut art.paint,&self.paint)?;slots(&mut art.coverage,&self.coverage)?;slots(&mut art.effects,&self.effects)?;
-        slots(&mut art.objects,&self.objects)?;slots(&mut art.vectors,&self.vectors)?;slots(&mut art.selections,&self.selections)?;slots(&mut art.guides,&self.guides)?;slots(&mut art.outputs,&self.outputs)
+        slots(&mut art.objects,&self.objects)?;slots(&mut art.vectors,&self.vectors)?;slots(&mut art.selections,&self.selections)?;slots(&mut art.guides,&self.guides)?;slots(&mut art.outputs,&self.outputs)?;
+        slots(&mut art.import_reports,&self.import_reports)?;slots(&mut art.import_notes,&self.import_notes)
+    }
+    pub(crate) fn add_promoted_import_slots(&mut self, reports: &[PortableId], notes: &[PortableId]) {
+        for id in reports {
+            if !self.import_reports.contains(id) {
+                self.import_reports.push(*id);
+            }
+        }
+        for id in notes {
+            if !self.import_notes.contains(id) {
+                self.import_notes.push(*id);
+            }
+        }
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,7 +166,7 @@ impl PreparedTransfer {
     fn from_inventory(capture:&ArtworkCapture,selection:&Option<crate::Selection>,cancel:&AtomicBool,(mut objects,mut inventory):(Vec<Value>,ResourceInventory),mut ranges:BTreeMap<PortableId,super::lease::TransferRange>)->Result<Self,String> {
         let art=&capture.artwork;
         let working_selection=selection.as_ref().map(|selection|super::selection_records::encode_selection(selection,&mut inventory)).transpose()?;
-        let live=objects.iter().map(|r|r["id"].as_str().ok_or("Missing object ID")?.parse().map_err(str::to_string)).collect::<Result<BTreeSet<_>,String>>()?;
+        let live=objects.iter().filter(|r|r["ancillary"]!=true).map(|r|r["id"].as_str().ok_or("Missing object ID")?.parse().map_err(str::to_string)).collect::<Result<BTreeSet<_>,String>>()?;
         let (extensions,retained)=art.extensions.edited_retained(&live)?;objects.extend(extensions);
         let opaque=inventory.with_opaque(retained)?;
         let mut roots=crate::RootInventory::default();roots.artwork(art);
@@ -326,7 +341,7 @@ impl PreparedTransfer {
         let mut artwork=artwork_records::decode_with_layout(&manifest,&mut reader,Some(&self.descriptor.layout)).map_err(|e|e.to_string())?;
         let working_selection=self.descriptor.working_selection.as_ref().map(|value|super::selection_records::decode_selection(value,&mut reader)).transpose().map_err(|e|e.to_string())?;
         let slotted=artwork_records::slot_resources(&artwork);
-        let extensions=Extensions {records:manifest.objects.iter().filter(|(_,r)|r["ancillary"]==true).map(|(id,r)|(*id,r.clone())).collect(),
+        let extensions=Extensions {records:manifest.objects.iter().filter(|(_,r)|r["ancillary"]==true && !r["type"].as_str().is_some_and(super::manifest::known_object)).map(|(id,r)|(*id,r.clone())).collect(),
             resources:std::mem::take(&mut reader.opaque).into_iter().filter(|(id,_)|!slotted.contains(id)).collect()};
         artwork.extensions=Arc::new(extensions);
         crate::Document::from_artwork(artwork.clone()).map_err(|e|e.to_string())?.validate(limits)?;

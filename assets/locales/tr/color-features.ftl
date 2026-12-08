@@ -409,23 +409,34 @@ color-features-color-file-exists = Bu adla bir dosya zaten var. Başka bir ad se
 color-features-export-format-svg = SVG vektör
 color-features-export-format-psd = Photoshop (PSD)
 color-features-export-format-psb = Photoshop Büyük Belge (PSB)
-color-features-export-psd-changes-title = PSD’deki değişiklikler
+color-features-export-psd-changes-title = PSD Değişiklikleri
 color-features-export-psd-new-changes-title = Son dışa aktarmadan bu yana yeni değişiklikler
 color-features-export-psd-kept-as-layers = Her şey katman olarak korunur.
-color-features-export-psd-wet-paint = { $layer }: ıslak boya kuru piksel olarak kaydedildi
-color-features-export-psd-vector = { $layer }: vektör katmanı piksel olarak kaydedildi
-color-features-export-psd-image-object = { $layer }: görüntü katmanı piksel olarak kaydedildi
-color-features-export-psd-paper = { $layer }: kağıt katmanı piksel olarak kaydedildi
-color-features-export-psd-generator = { $layer }: { $effect } piksel olarak kaydedildi
-color-features-export-psd-filter-layer = { $layer }: { $effect } katmanla birleştirildi
-color-features-export-psd-filter-below = { $layer }: { $effect } alttaki katmanlarla birleştirildi (asılları gizli tutuldu)
-color-features-export-psd-close-match = { $layer }: { $adjustment } yakın bir eşleşmedir
-color-features-export-psd-linear-blend = 8 ve 16 bit PSD katmanları algısal olarak karışır; renkler hafifçe değişebilir.
-color-features-export-psd-float16 = 16 bit kayan nokta, 32 bit kayan nokta olarak yazılır.
+color-features-export-psd-wet-paint = { $layer } üzerindeki ıslak boya kuru piksel olarak kaydedilir.
+color-features-export-psd-vector = { $layer } üzerindeki vektör şekilleri piksel olarak kaydedilir.
+color-features-export-psd-image-object = { $layer } üzerindeki görsel piksel olarak kaydedilir.
+color-features-export-psd-paper = { $layer } piksel olarak kaydedilir.
+color-features-export-psd-generator = { $layer } üzerindeki { $effect } piksel olarak kaydedilir.
+color-features-export-psd-generator-same = { $effect } piksel olarak kaydedilir.
+color-features-export-psd-filter-layer = { $layer } üzerindeki { $effect } kendi katmanıyla birleştirilir.
+color-features-export-psd-filter-layer-same = { $effect } kendi katmanıyla birleştirilir.
+color-features-export-psd-filter-below = { $layer } üzerindeki { $effect } alttaki katmanlarla birleştirilir. Özgün katmanlar gizli olarak korunur.
+color-features-export-psd-filter-below-same = { $effect } alttaki katmanlarla birleştirilir. Özgün katmanlar gizli olarak korunur.
+color-features-export-psd-close-match = { $layer } üzerindeki { $adjustment } Photoshop’ta yakın bir sonuç verir.
+color-features-export-psd-close-match-same = { $adjustment } Photoshop’ta yakın bir sonuç verir.
+color-features-export-psd-linear-blend = 8 ve 16 bit PSD katmanları Photoshop’ta farklı karışır. Renkler hafifçe değişebilir.
+color-features-export-psd-float16 = 16 bit kayan nokta, 32 bit kayan nokta olarak kaydedilir.
 color-features-export-psd-large-psb = Büyük Belge (.psb) olarak kaydedilir.
-color-features-export-psd-alpha-limit = { $count } kayıtlı seçim Photoshop’un 52 kanal sınırını aşıyor ve atlanıyor.
-color-features-export-psd-paper-relief = { $layer }: kağıt kabartması boyalı katmanlarla birleştirildi (orijinaller gizli olarak korunur)
-color-features-export-psd-mask-merged = { $layer }: katman maskesi filtreyle birleştirildi
-color-features-export-psd-mask-inverted = { $layer }: ters çevrilmiş maske maske piksellerine işlendi
-color-features-export-psd-color-mode = { $layer }: gri tonlamalı veya iki tonlu katman RGB olarak kaydedildi
-color-features-export-psd-guides-dropped = { $count } dik olmayan kılavuz atlandı (Photoshop yalnızca yatay ve dikey kılavuzları destekler).
+color-features-export-psd-alpha-limit = { $count ->
+    [one] Kaydedilmiş 1 seçim Photoshop’un 52 kanal sınırını aşıyor ve kaydedilmeyecek.
+   *[other] Kaydedilmiş { $count } seçim Photoshop’un 52 kanal sınırını aşıyor ve kaydedilmeyecek.
+}
+color-features-export-psd-paper-relief = { $layer } üzerindeki kâğıt kabartması boyalı katmanlarla birleştirilir. Özgün katmanlar gizli olarak korunur.
+color-features-export-psd-paper-relief-same = Kâğıt kabartması boyalı katmanlarla birleştirilir. Özgün katmanlar gizli olarak korunur.
+color-features-export-psd-mask-merged = { $layer } üzerindeki katman maskesi filtreyle birleştirilir.
+color-features-export-psd-mask-inverted = { $layer } üzerindeki ters çevrilmiş maske normal maske olarak kaydedilir.
+color-features-export-psd-color-mode = { $layer } RGB renginde kaydedilir.
+color-features-export-psd-guides-dropped = { $count ->
+    [one] Açılı 1 kılavuz kaydedilmeyecek. Photoshop yalnızca yatay ve dikey kılavuzları destekler.
+   *[other] Açılı { $count } kılavuz kaydedilmeyecek. Photoshop yalnızca yatay ve dikey kılavuzları destekler.
+}

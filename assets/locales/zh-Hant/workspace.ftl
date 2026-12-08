@@ -723,3 +723,4 @@ workspace-tool-description-import-brushes = 將筆刷檔案匯入筆刷庫
 workspace-tool-description-export-brush-set = 匯出目前的筆刷組
 workspace-tool-brush-set-description = 直接切換至此筆刷組
 workspace-refusal-brushes-changed-in-another-window = 筆刷已在其他視窗中變更，請再試一次。
+workspace-tool-description-import-report = 檢視原檔案中已轉換或未匯入的內容

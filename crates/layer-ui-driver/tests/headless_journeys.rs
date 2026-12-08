@@ -4446,3 +4446,487 @@ fn brush_settings_stamp_mixing_section_journey() {
     }
 }
 
+#[test]
+fn psd_import_report_compare_flattened_and_layer_notes_in_light_and_dark() {
+    use psd_format::{BlendMode, LayerSpec, PixelData, PsdBuilder, TaggedBlock};
+
+    let dir = unique_workspaces_dir("psd-import-report-journey");
+    let psd_path = dir.join("HeroPoster.psd");
+    let mut builder = PsdBuilder::new(128, 128);
+    builder.push_layer(LayerSpec::new(
+        "Base Red",
+        0,
+        0,
+        128,
+        128,
+        PixelData::Rgba8([220, 30, 30, 255].repeat(128 * 128)),
+    ));
+    let mut styled = LayerSpec::new(
+        "Knockout Layer",
+        0,
+        0,
+        128,
+        128,
+        PixelData::Rgba8([220, 30, 30, 255].repeat(128 * 128)),
+    );
+    styled.extra_blocks.push(TaggedBlock::knockout(1));
+    styled.fill_opacity = Some(128);
+    builder.push_layer(styled);
+    let mut hidden = LayerSpec::new(
+        "Hidden Dissolve",
+        0,
+        0,
+        128,
+        128,
+        PixelData::Rgba8([20, 200, 40, 255].repeat(128 * 128)),
+    );
+    hidden.blend_mode = BlendMode::Dissolve;
+    hidden.visible = false;
+    builder.push_layer(hidden);
+    let mut composite_rgba = Vec::with_capacity(128 * 128 * 4);
+    for y in 0..128 {
+        for x in 0..128 {
+            if x < 64 {
+                composite_rgba.extend_from_slice(&[0, 220, 235, 255]);
+            } else if y < 64 {
+                composite_rgba.extend_from_slice(&[245, 220, 20, 255]);
+            } else {
+                composite_rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    builder.composite(PixelData::Rgba8(composite_rgba));
+    std::fs::write(&psd_path, builder.to_bytes().unwrap()).unwrap();
+
+    let clean_psd_path = dir.join("Clean.psd");
+    let mut clean_builder = PsdBuilder::new(64, 64);
+    clean_builder.push_layer(LayerSpec::new(
+        "Layer 1",
+        0,
+        0,
+        64,
+        64,
+        PixelData::Rgba8([180, 60, 120, 255].repeat(64 * 64)),
+    ));
+    clean_builder.composite(PixelData::Rgba8([0, 210, 225, 255].repeat(64 * 64)));
+    std::fs::write(&clean_psd_path, clean_builder.to_bytes().unwrap()).unwrap();
+
+    let shots_dir = std::env::var_os("CAPY_M3_SHOTS_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = shots_dir.as_ref() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let save_shot = |headless: &HeadlessApp, name: &str| {
+        let Some(dir) = shots_dir.as_ref() else { return };
+        let (ext, main_bgra) = headless.readback_main_bgra8().unwrap();
+        let canvas = headless.readback_canvas_bgra8().filter(|(cext, _)| *cext == ext);
+        let mut rgba = Vec::with_capacity(main_bgra.len());
+        if let Some((_, canvas_bgra)) = canvas {
+            for (fg, bg) in main_bgra.as_chunks::<4>().0.iter().zip(canvas_bgra.as_chunks::<4>().0) {
+                let fa = u16::from(fg[3]);
+                let inv = 255 - fa;
+                let r = (u16::from(fg[2]) + (u16::from(bg[2]) * inv + 127) / 255).min(255) as u8;
+                let g = (u16::from(fg[1]) + (u16::from(bg[1]) * inv + 127) / 255).min(255) as u8;
+                let b = (u16::from(fg[0]) + (u16::from(bg[0]) * inv + 127) / 255).min(255) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        } else {
+            for px in main_bgra.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        let file = std::fs::File::create(dir.join(format!("{name}.png"))).unwrap();
+        let mut encoder = png::Encoder::new(file, ext[0], ext[1]);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+    };
+    let sample_doc_rgb = |headless: &HeadlessApp, doc_x: f32, doc_y: f32| -> (u8, u8, u8) {
+        let (ext, bgra) = headless.readback_canvas_bgra8().expect("canvas readback");
+        let cam = &snapshot(headless).camera;
+        let [a, b_m, c_m, d, tx, ty] = cam.document_to_surface();
+        let px = ((a * doc_x + c_m * doc_y + tx).round().clamp(0.0, (ext[0] - 1) as f32)) as u32;
+        let py = ((b_m * doc_x + d * doc_y + ty).round().clamp(0.0, (ext[1] - 1) as f32)) as u32;
+        let idx = ((py * ext[0] + px) * 4) as usize;
+        (bgra[idx + 2], bgra[idx + 1], bgra[idx])
+    };
+
+    for theme in [Theme::Dark, Theme::Light] {
+        let tag = match theme { Theme::Dark => "dark", Theme::Light => "light" };
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default().with_initial_size([1440, 900]),
+        )
+        .expect("launch headless app");
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        let app = headless.app();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        app.switch_workspace("illustrator").unwrap();
+        app.sync_ui();
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
+
+        let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| {
+            headless.wait_until(Duration::from_secs(30), || {
+                headless.advance_frame();
+                app.shared
+                    .model
+                    .snapshot
+                    .load()
+                    .as_ref()
+                    .as_ref()
+                    .is_some_and(|s| done(s))
+            })
+        };
+        let sync_present = || {
+            app.sync_ui();
+            headless.wait_settled(Duration::from_secs(10)).unwrap();
+        };
+        let wait_label = |label: &str| {
+            let mut found = None;
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    app.sync_ui();
+                    headless.advance_frame();
+                    found = headless.accessibility().latest_tree().and_then(|tree| {
+                        tree.nodes
+                            .iter()
+                            .find(|(_, n)| {
+                                n.role() == accesskit::Role::Button && n.label() == Some(label)
+                            })
+                            .map(|(id, _)| *id)
+                    });
+                    found.is_some()
+                }),
+                "{theme:?}: missing accessibility node '{label}'"
+            );
+            found.unwrap()
+        };
+        let click_label = |label: &str| {
+            let id = wait_label(label);
+            assert!(headless.accessibility().send_action(ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: id,
+                data: None,
+            }));
+        };
+        let wait_author = |author: &str| {
+            let mut found = None;
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    app.sync_ui();
+                    headless.advance_frame();
+                    found = headless.accessibility().latest_tree().and_then(|tree| {
+                        tree.nodes
+                            .iter()
+                            .find(|(_, n)| n.author_id() == Some(author))
+                            .map(|(id, _)| *id)
+                    });
+                    found.is_some()
+                }),
+                "{theme:?}: missing author node '{author}'"
+            );
+            found.unwrap()
+        };
+        let click_author = |author: &str| {
+            let id = wait_author(author);
+            assert!(headless.accessibility().send_action(ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: id,
+                data: None,
+            }));
+        };
+
+        app.open_photo(psd_path.clone()).unwrap();
+        assert!(settled(&|s| s.import_report.is_some()), "{theme:?}: report opens after PSD open");
+        sync_present();
+        save_shot(&headless, &format!("desktop-{tag}-1-report"));
+
+        let snap = snapshot(&headless);
+        let report = snap.import_report.as_ref().unwrap();
+        assert!(report.has_saved_image_actions);
+        assert!(report.can_clear_notes);
+        let knockout_id = snap
+            .document
+            .layers
+            .iter()
+            .find(|l| l.label == "Knockout Layer")
+            .expect("Knockout Layer")
+            .id;
+        let hidden_id = snap
+            .document
+            .layers
+            .iter()
+            .find(|l| l.label == "Hidden Dissolve")
+            .expect("Hidden Dissolve")
+            .id;
+
+        click_label("Compare");
+        assert!(
+            settled(&|s| s.import_compare.is_some()),
+            "{theme:?}: Compare activates saved PSD preview"
+        );
+        wait_author("import-compare-back");
+        sync_present();
+        save_shot(&headless, &format!("desktop-{tag}-2-compare"));
+
+        let (r, g, b) = sample_doc_rgb(&headless, 32.0, 64.0);
+        assert!(b > 170 && g > 170 && r < 90, "{theme:?}: Compare left must be cyan, got rgb=({r},{g},{b})");
+        let (r, g, b) = sample_doc_rgb(&headless, 96.0, 32.0);
+        assert!(r > 180 && g > 160 && b < 90, "{theme:?}: Compare top-right must be yellow, got rgb=({r},{g},{b})");
+        let (r, g, b) = sample_doc_rgb(&headless, 96.0, 96.0);
+        assert!(
+            (i32::from(r) - i32::from(g)).abs() < 25 && (i32::from(g) - i32::from(b)).abs() < 25,
+            "{theme:?}: transparent saved composite pixel must show neutral checkerboard instead of red artwork, got rgb=({r},{g},{b})"
+        );
+
+        app.dispatch(UiAction::Invoke { command: CommandId::FlipHorizontal }).unwrap();
+        assert!(settled(&|s| s.camera.flipped[0]), "{theme:?}: canvas flips horizontally during Compare");
+        sync_present();
+        let (r, g, b) = sample_doc_rgb(&headless, 32.0, 64.0);
+        assert!(b > 170 && g > 170 && r < 90, "{theme:?}: flipped Compare doc(32,64) must stay cyan, got rgb=({r},{g},{b})");
+        let (r, g, b) = sample_doc_rgb(&headless, 96.0, 32.0);
+        assert!(r > 180 && g > 160 && b < 90, "{theme:?}: flipped Compare doc(96,32) must stay yellow, got rgb=({r},{g},{b})");
+        app.dispatch(UiAction::Invoke { command: CommandId::FlipHorizontal }).unwrap();
+        assert!(settled(&|s| !s.camera.flipped[0]));
+
+        app.dispatch(UiAction::Invoke { command: CommandId::RotateRight }).unwrap();
+        assert!(settled(&|s| s.camera.rotation.abs() > 0.01), "{theme:?}: canvas rotates during Compare");
+        sync_present();
+        let (r, g, b) = sample_doc_rgb(&headless, 32.0, 64.0);
+        assert!(b > 170 && g > 170 && r < 90, "{theme:?}: rotated Compare doc(32,64) must stay cyan, got rgb=({r},{g},{b})");
+        let (r, g, b) = sample_doc_rgb(&headless, 96.0, 32.0);
+        assert!(r > 180 && g > 160 && b < 90, "{theme:?}: rotated Compare doc(96,32) must stay yellow, got rgb=({r},{g},{b})");
+        app.dispatch(UiAction::Invoke { command: CommandId::ResetView }).unwrap();
+        assert!(settled(&|s| s.camera.rotation.abs() < 0.01));
+        sync_present();
+
+        click_author("import-compare-back");
+        assert!(
+            settled(&|s| s.import_compare.is_none() && s.import_report.is_some()),
+            "{theme:?}: Back to Report returns to Import Report"
+        );
+        sync_present();
+
+        click_label("Compare");
+        assert!(settled(&|s| s.import_compare.is_some()));
+        sync_present();
+        headless.press_escape();
+        assert!(
+            settled(&|s| s.import_compare.is_none() && s.import_report.is_some()),
+            "{theme:?}: Escape exits Compare back to Import Report"
+        );
+        sync_present();
+
+        click_label("Knockout Layer");
+        assert!(
+            settled(&|s| s.import_report.is_none()
+                && s.document.layer_properties.import_note.as_ref().is_some_and(|n| n.layer == knockout_id)),
+            "{theme:?}: tapping layer name in report selects it and shows Properties note"
+        );
+        sync_present();
+        assert_eq!(
+            snapshot(&headless).document.layer_properties.import_note.as_ref().unwrap().summary,
+            "Knockout wasn’t imported."
+        );
+        save_shot(&headless, &format!("desktop-{tag}-3-props-knockout"));
+
+        app.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::Select { id: hidden_id, mask: false },
+        })
+        .unwrap();
+        assert!(settled(&|s| s.document.layer_properties.import_note.as_ref().is_some_and(|n| n.layer == hidden_id)));
+        sync_present();
+        assert_eq!(
+            snapshot(&headless).document.layer_properties.import_note.as_ref().unwrap().summary,
+            "Dissolve was imported as Normal."
+        );
+        save_shot(&headless, &format!("desktop-{tag}-4-props-dissolve"));
+
+        app.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::Select { id: knockout_id, mask: false },
+        })
+        .unwrap();
+        assert!(settled(&|s| s.document.layer_properties.import_note.as_ref().is_some_and(|n| n.layer == knockout_id)));
+        sync_present();
+
+        let knockout_badge = format!("layer-{knockout_id}-import-note");
+        let hidden_badge = format!("layer-{hidden_id}-import-note");
+        wait_author(knockout_badge.as_str());
+        let tree = headless.accessibility().latest_tree().unwrap();
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.author_id() == Some(knockout_badge.as_str()) && n.label() == Some("Import notes")
+            }),
+            "{theme:?}: layer thumbnail import mark must expose 'Import notes'"
+        );
+        wait_author("property-import-report");
+
+        click_author("property-import-note-dismiss");
+        assert!(
+            settled(&|s| s.document.layer_properties.import_note.is_none()),
+            "{theme:?}: Dismiss removes only that layer's note"
+        );
+        sync_present();
+        let after_dismiss = headless.accessibility().latest_tree().unwrap();
+        assert!(
+            !after_dismiss.nodes.iter().any(|(_, n)| n.author_id() == Some(knockout_badge.as_str())),
+            "{theme:?}: dismissed layer mark must disappear"
+        );
+        assert!(
+            after_dismiss.nodes.iter().any(|(_, n)| {
+                n.author_id() == Some(hidden_badge.as_str()) && n.label() == Some("Import notes")
+            }),
+            "{theme:?}: other affected layer keeps its 'Import notes' mark"
+        );
+
+        app.dispatch(UiAction::Invoke { command: CommandId::ImportReport }).unwrap();
+        assert!(settled(&|s| s.import_report.is_some()));
+        sync_present();
+
+        click_label("Clear Notes");
+        assert!(
+            settled(&|s| s.import_report.as_ref().is_some_and(|r| !r.can_clear_notes)
+                && s.document.layers.iter().all(|l| l.import_note_label.is_none())),
+            "{theme:?}: Clear Notes removes all layer marks while keeping report open"
+        );
+        sync_present();
+
+        let before_layers = snapshot(&headless).document.layers.len();
+        assert!(before_layers >= 3);
+        click_label("Use Flattened Image");
+        assert!(
+            settled(&|s| s.import_report.is_none() && s.document.layers.len() == 1),
+            "{theme:?}: Use Flattened Image replaces layers with 1 flattened layer"
+        );
+        app.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        assert!(
+            settled(&|s| s.document.layers.len() == before_layers),
+            "{theme:?}: Undo restores all original layers"
+        );
+
+        app.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "gaussian_blur".into() } }).unwrap();
+        assert!(settled(&|s| s.document.layers.len() == before_layers + 1));
+        app.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+        assert!(settled(&|s| s.export_dialog.is_some()));
+        let export_id = snapshot(&headless).export_dialog.as_ref().unwrap().id;
+        app.dispatch(UiAction::ExportDialog {
+            id: export_id,
+            action: layer_ui::ExportDialogAction::Edit {
+                action: layer_ui::ExportDraftAction::Format(layer_ui::ExportFormat::Psd),
+            },
+        })
+        .unwrap();
+        assert!(settled(&|s| s.export_dialog.as_ref().is_some_and(|e| e.view.show_psd_changes)));
+        sync_present();
+        let export_changes = snapshot(&headless).export_dialog.as_ref().unwrap().view.psd_changes.clone();
+        assert!(
+            export_changes.iter().any(|c| c == "Gaussian Blur is merged with the layers below. The originals are kept, hidden."),
+            "{theme:?}: expected de-duplicated Gaussian Blur export change, got {export_changes:?}"
+        );
+        save_shot(&headless, &format!("desktop-{tag}-5-export-psd"));
+        headless.press_escape();
+        assert!(settled(&|s| s.export_dialog.is_none()));
+
+        app.open_photo(clean_psd_path.clone()).unwrap();
+        assert!(settled(&|s| s.import_report.is_none() && s.host.notice.is_some()));
+        app.dispatch(UiAction::Invoke { command: CommandId::ImportReport }).unwrap();
+        assert!(settled(&|s| s.import_report.as_ref().is_some_and(|r| r.sections.is_empty() && r.has_saved_image_actions)));
+        sync_present();
+        save_shot(&headless, &format!("desktop-{tag}-6-clean-report"));
+
+        headless.close();
+
+        let phone = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([390, 844])
+                .with_scale(2.0)
+                .with_form_factor(ctk_runtime::platform::FormFactor::Phone),
+        )
+        .expect("launch headless phone");
+        phone.wait_ready(Duration::from_secs(30)).unwrap();
+        let papp = phone.app();
+        papp.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        papp.sync_ui();
+        phone.wait_settled(Duration::from_secs(10)).unwrap();
+        let p_settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| {
+            phone.wait_until(Duration::from_secs(30), || {
+                phone.advance_frame();
+                papp.shared
+                    .model
+                    .snapshot
+                    .load()
+                    .as_ref()
+                    .as_ref()
+                    .is_some_and(|s| done(s))
+            })
+        };
+        let p_click_label = |label: &str| {
+            let mut found = None;
+            assert!(
+                phone.wait_until(Duration::from_secs(10), || {
+                    papp.sync_ui();
+                    phone.advance_frame();
+                    found = phone.accessibility().latest_tree().and_then(|tree| {
+                        tree.nodes
+                            .iter()
+                            .find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some(label))
+                            .map(|(id, _)| *id)
+                    });
+                    found.is_some()
+                }),
+                "phone {theme:?}: missing button '{label}'"
+            );
+            assert!(phone.accessibility().send_action(ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: found.unwrap(),
+                data: None,
+            }));
+        };
+        papp.open_photo(psd_path.clone()).unwrap();
+        assert!(p_settled(&|s| s.import_report.is_some()), "phone {theme:?}: report opens");
+        papp.sync_ui();
+        phone.wait_settled(Duration::from_secs(10)).unwrap();
+        save_shot(&phone, &format!("phone-{tag}-1-report"));
+
+        p_click_label("Compare");
+        assert!(p_settled(&|s| s.import_compare.is_some()), "phone {theme:?}: Compare opens");
+        papp.sync_ui();
+        phone.wait_settled(Duration::from_secs(10)).unwrap();
+        let (r, g, b) = sample_doc_rgb(&phone, 32.0, 64.0);
+        assert!(b > 170 && g > 170 && r < 90, "phone {theme:?}: Compare left must be cyan, got rgb=({r},{g},{b})");
+        let (r, g, b) = sample_doc_rgb(&phone, 96.0, 96.0);
+        assert!(
+            (i32::from(r) - i32::from(g)).abs() < 25 && (i32::from(g) - i32::from(b)).abs() < 25,
+            "phone {theme:?}: transparent saved composite pixel must show checkerboard, got rgb=({r},{g},{b})"
+        );
+        save_shot(&phone, &format!("phone-{tag}-2-compare"));
+
+        phone.press_escape();
+        assert!(p_settled(&|s| s.import_compare.is_none() && s.import_report.is_some()));
+        p_click_label("Done");
+        assert!(p_settled(&|s| s.import_report.is_none()));
+        let phone_hidden_id = snapshot(&phone)
+            .document
+            .layers
+            .iter()
+            .find(|l| l.label == "Hidden Dissolve")
+            .unwrap()
+            .id;
+        papp.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::Select { id: phone_hidden_id, mask: false },
+        })
+        .unwrap();
+        assert!(p_settled(&|s| s.document.layer_properties.disclosure.summary == "Dissolve was imported as Normal."));
+        papp.dispatch(UiAction::Phone {
+            action: layer_ui::PhoneAction::Panel { panel: Panel::Layers },
+        })
+        .unwrap();
+        papp.sync_ui();
+        phone.wait_settled(Duration::from_secs(10)).unwrap();
+        save_shot(&phone, &format!("phone-{tag}-3-drawer-footer"));
+        phone.close();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

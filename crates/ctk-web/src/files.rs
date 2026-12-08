@@ -1,5 +1,6 @@
 use ctk_runtime::services::{Completion, FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformFile, ReadSeek, ServiceError};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::io::{self, Cursor, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,7 @@ use wasm_bindgen_futures::JsFuture;
 
 thread_local! {
     static HANDLES: RefCell<Vec<JsValue>> = const { RefCell::new(Vec::new()) };
+    static BLOBS: RefCell<BTreeMap<u64, web_sys::File>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT_FILE: Cell<u64> = const { Cell::new(1) };
 }
 
@@ -24,21 +26,42 @@ fn get_handle(index: usize) -> Option<JsValue> {
     HANDLES.with(|handles| handles.borrow().get(index).cloned())
 }
 
+pub(crate) fn worker_blob(id: u64) -> Option<web_sys::File> {
+    BLOBS.with(|blobs| blobs.borrow().get(&id).cloned())
+}
+
 struct WebFile {
     name: String,
     uri: String,
     size: u64,
     bytes: Arc<Mutex<Option<Arc<[u8]>>>>,
     file: Option<usize>,
+    blob_id: Option<u64>,
     handle: Option<usize>,
+}
+
+impl Drop for WebFile {
+    fn drop(&mut self) {
+        if let Some(blob_id) = self.blob_id {
+            BLOBS.with(|blobs| {
+                blobs.borrow_mut().remove(&blob_id);
+            });
+        }
+    }
 }
 
 impl WebFile {
     fn handle(name: String, size: u64, bytes: Option<Arc<[u8]>>, file: Option<web_sys::File>, handle: Option<JsValue>) -> FileHandle {
         let id = NEXT_FILE.with(|next| next.replace(next.get() + 1));
+        let blob_id = file.as_ref().map(|blob| {
+            BLOBS.with(|blobs| {
+                blobs.borrow_mut().insert(id, blob.clone());
+            });
+            id
+        });
         let file = file.map(|file| push_handle(file.into()));
         let handle = handle.map(push_handle);
-        FileHandle::new(Self { uri: format!("web-file:{id}/{name}"), name, size, bytes: Arc::new(Mutex::new(bytes)), file, handle })
+        FileHandle::new(Self { uri: format!("web-file:{id}/{name}"), name, size, bytes: Arc::new(Mutex::new(bytes)), file, blob_id, handle })
     }
     fn file_object(&self) -> Option<web_sys::File> {
         self.file.and_then(get_handle).and_then(|value| value.dyn_into().ok())
@@ -58,6 +81,9 @@ impl PlatformFile for WebFile {
     fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
         let bytes = self.bytes.lock().unwrap().clone().ok_or_else(|| io::Error::other("Web file bytes were not loaded"))?;
         Ok(Box::new(Cursor::new(bytes)))
+    }
+    fn worker_blob_id(&self) -> Option<u64> {
+        self.blob_id
     }
     fn read_prefix(&self, max_bytes: usize, done: Completion<Vec<u8>>) {
         if let Some(bytes) = self.bytes.lock().unwrap().clone() { return done(Ok(bytes[..bytes.len().min(max_bytes)].to_vec())); }

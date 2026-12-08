@@ -78,6 +78,7 @@ pub enum TextRole {
     BodySecondary,
     Caption,
     CaptionSecondary,
+    CaptionWarning,
     Small,
     SmallSecondary,
     Tiny,
@@ -99,6 +100,7 @@ impl TextRole {
             Self::BodySecondary => (body(t.body), c.secondary_text),
             Self::Caption => (body(t.caption), c.text),
             Self::CaptionSecondary => (body(t.caption), c.secondary_text),
+            Self::CaptionWarning => (body(t.caption), c.warning),
             Self::Small => (body(t.sm), c.text),
             Self::SmallSecondary => (body(t.sm), c.secondary_text),
             Self::Tiny => (body(t.xs), c.text),
@@ -115,8 +117,20 @@ pub fn paint_text<T, O>(
     role: TextRole,
     align: TextAlign,
 ) {
+    paint_text_lines(ctx, theme, rect, text, role, align, Some(1));
+}
+
+pub fn paint_text_lines<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    text: &str,
+    role: TextRole,
+    align: TextAlign,
+    max_lines: Option<u32>,
+) {
     let (style, color) = role.resolve(theme);
-    paint_text_styled(ctx, rect, text, style, color, align, Some(1));
+    paint_text_styled(ctx, rect, text, style, color, align, max_lines);
 }
 
 pub fn paint_text_styled<T, O>(

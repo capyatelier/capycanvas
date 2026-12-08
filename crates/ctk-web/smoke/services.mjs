@@ -14,12 +14,13 @@ const out = join(target, 'ctk-web-services');
 execFileSync('cargo', ['build', '--locked', '--target', 'wasm32-unknown-unknown', '-p', 'ctk-web', '--example', 'services'], {cwd: root, stdio: 'inherit'});
 execFileSync(process.env.LAYER_WASM_BINDGEN || 'wasm-bindgen', ['--target', 'web', '--out-dir', out,
   join(target, 'wasm32-unknown-unknown/debug/examples/services.wasm')], {stdio: 'inherit'});
-await writeFile(join(out, 'index.html'), `<!doctype html><button id="go" style="width:200px;height:100px">go</button>
+await writeFile(join(out, 'index.html'), `<!doctype html><button id="go" style="width:200px;height:100px">go</button><button id="psd" style="width:200px;height:100px">psd</button>
 <script type="module">import init, * as services from './services.js';
 delete window.showOpenFilePicker; delete window.showSaveFilePicker;
 Object.defineProperty(window, 'launchQueue', {value: {setConsumer(consumer) { window.launch = consumer; }}, configurable: true});
 window.services = init().then(() => services);
-document.querySelector('#go').addEventListener('click', () => { window.run = window.services.then(s => s.web5_open_and_save('written by the smoke')); });</script>`);
+document.querySelector('#go').addEventListener('click', () => { window.run = window.services.then(s => s.web5_open_and_save('written by the smoke')); });
+document.querySelector('#psd').addEventListener('click', () => { window.psdRun = window.services.then(s => s.web_psd_worker_retains_dropped_file(new URL('./services.js', location.href).href)); });</script>`);
 
 const types = {'.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm'};
 const server = createServer(async (request, response) => {
@@ -32,6 +33,11 @@ await once(server, 'listening');
 const scratch = await mkdtemp(join(tmpdir(), 'ctk-web-services-'));
 const opened = join(scratch, 'opened.txt');
 await writeFile(opened, 'picked by the smoke');
+const psdFile = join(scratch, 'picked.psd');
+const psdHeader = Buffer.alloc(32);
+psdHeader.write('8BPS', 0, 'ascii');
+psdHeader.writeUInt16BE(1, 4);
+await writeFile(psdFile, psdHeader);
 
 let chooser;
 const cdp = await launchChrome(['--ozone-platform=wayland', '--enable-gpu', '--enable-unsafe-webgpu'], {timeout: 120000, onEvent: event => {
@@ -80,6 +86,13 @@ try {
     return opened;
   })`);
   assert.equal(launched, '1 launched.capy:launched by the OS:true', 'a file the OS launches the app with opens through the launch queue');
+
+  const pickedPsd = new Promise(resolve => { chooser = resolve; });
+  await cdp.call('Runtime.evaluate', {expression: "document.querySelector('#psd').click()", userGesture: true});
+  const psdChooser = await pickedPsd;
+  await cdp.call('DOM.setFileInputFiles', {files: [psdFile], backendNodeId: psdChooser.backendNodeId});
+  const psdResult = await cdp.evaluate('window.psdRun');
+  assert.equal(psdResult, 'picked.psd:psd-meta:8BPS:32', 'worker file input retains dropped FileHandle and transfers buffers');
   assert.deepEqual(cdp.errors, []);
   console.log('Services smoke: clipboard PNG and app clip round-trip, an opened file reads, a saved file downloads, a launched file opens');
 } finally {

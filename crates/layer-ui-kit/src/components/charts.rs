@@ -141,12 +141,119 @@ fn property_header_rows<'a>(width: f32, m: &CapyMetrics, parts: impl Iterator<It
     rows
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PropertyImportNoteRects {
+    pub box_rect: Rect,
+    pub badge: Rect,
+    pub text: Rect,
+    pub report: Rect,
+    pub dismiss: Rect,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_property_import_note<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rects: PropertyImportNoteRects,
+    summary: &str,
+    report_label: &str,
+    report_state: Interaction,
+    dismiss_label: &str,
+    dismiss_state: Interaction,
+) -> (Rect, Rect) {
+    let m = &theme.metrics;
+    let c = &theme.palette;
+    let radii = ctk_scene::Radii::uniform(m.radius.control);
+    ctx.declare(rects.box_rect)
+        .fill(c.warning.with_alpha(if c.dark { 0.16 } else { 0.12 }))
+        .radii(radii)
+        .shape(m.radius.corner_shape)
+        .border(ctk::Border::new(c.warning.with_alpha(0.45), 1.0))
+        .finish();
+    let badge_ink = if c.dark { c.panel_opaque } else { c.accent_fg };
+    ctx.declare(rects.badge)
+        .fill(c.warning)
+        .circle()
+        .finish();
+    ctx.declare(rects.badge)
+        .text("!", ctk::TypeStyle { size: 10.0, line_height: 10.0, weight: 700.0 }, badge_ink, TextAlign::Center)
+        .finish();
+    ctx.declare(rects.text)
+        .text(summary, m.typography.caption, c.view_foreground, TextAlign::Start)
+        .text_truncate(ctk_scene::TextTruncate::Ellipsis)
+        .max_lines(Some(2))
+        .finish();
+    let link_pad = m.spacing.xs;
+    let _ = paint_flat_button_background(ctx, theme, rects.report, report_state);
+    let report_style = ctk::TypeStyle { weight: 600.0, ..m.typography.caption };
+    let report_text = Rect::new(
+        rects.report.x + link_pad,
+        rects.report.y + ((rects.report.height - report_style.line_height) * 0.5).round(),
+        (rects.report.width - link_pad * 2.0).max(0.0),
+        report_style.line_height,
+    );
+    ctx.declare(report_text)
+        .text(report_label, report_style, c.standalone_accent, TextAlign::Start)
+        .text_truncate(ctk_scene::TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+    let _ = paint_flat_button_background(ctx, theme, rects.dismiss, dismiss_state);
+    let dismiss_text = Rect::new(
+        rects.dismiss.x + link_pad,
+        rects.dismiss.y + ((rects.dismiss.height - m.typography.caption.line_height) * 0.5).round(),
+        (rects.dismiss.width - link_pad * 2.0).max(0.0),
+        m.typography.caption.line_height,
+    );
+    ctx.declare(dismiss_text)
+        .text(dismiss_label, m.typography.caption, c.secondary_text, TextAlign::Start)
+        .text_truncate(ctk_scene::TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+    (report_text, dismiss_text)
+}
+
+pub fn wrapped_caption_lines(text: &str, max_width: f32, style: ctk::TypeStyle, max_lines: usize) -> usize {
+    if text.is_empty() || max_lines <= 1 || max_width <= 0.0 {
+        return 1;
+    }
+    if super::controls::measure_text_width_shared(text, style).ceil() <= max_width {
+        return 1;
+    }
+    let space_w = super::controls::measure_text_width_shared(" ", style);
+    let mut lines = 1usize;
+    let mut line_w = 0.0_f32;
+    for word in text.split_whitespace() {
+        let word_w = super::controls::measure_text_width_shared(word, style).ceil();
+        if line_w > 0.0 && line_w + space_w + word_w > max_width {
+            lines += 1;
+            if lines >= max_lines {
+                return max_lines;
+            }
+            line_w = word_w;
+        } else {
+            line_w = if line_w > 0.0 { line_w + space_w + word_w } else { word_w };
+        }
+    }
+    lines.min(max_lines)
+}
+
+fn property_import_note_height(note: &layer_ui::LayerImportNoteView, content_width: f32, m: &CapyMetrics) -> f32 {
+    let pad = m.spacing.sm;
+    let badge_sz = 14.0_f32;
+    let text_w = (content_width - pad * 2.0 - badge_sz - m.spacing.xs).max(1.0);
+    let lines = wrapped_caption_lines(&note.summary, text_w, m.typography.caption, 2);
+    let text_h = (m.typography.caption.line_height * lines as f32).max(badge_sz);
+    let link_h = m.typography.caption.line_height + m.spacing.xs;
+    pad * 2.0 + text_h + m.spacing.xs + link_h
+}
+
 pub struct PropertyPanelLayout<'a> {
     pub viewport: Rect,
     pub title: Rect,
     pub layer_type: Option<Rect>,
     pub add_filter: Option<Rect>,
     pub actions: Vec<(PropertyHeaderPart<'a>, Rect)>,
+    pub import_note: Option<PropertyImportNoteRects>,
     pub controls: Rect,
     pub choice_label_width: f32,
     pub content_height: f32,
@@ -154,7 +261,7 @@ pub struct PropertyPanelLayout<'a> {
 impl<'a> PropertyPanelLayout<'a> {
     pub fn measured_height(props: &LayerPropertiesView, content_width: f32, m: &CapyMetrics) -> f32 {
         let rows = property_header_rows(content_width, m, props.header_parts(), |_, _| {});
-        properties_content_height(props, m, rows)
+        properties_content_height(props, content_width, m, rows)
     }
 
     pub fn compute(viewport: Rect, props: &'a LayerPropertiesView, theme: &CapyTheme) -> Option<Self> {
@@ -173,12 +280,45 @@ impl<'a> PropertyPanelLayout<'a> {
         let actions_y = type_y + if layer_type.is_some() || add_filter.is_some() { row_step } else { 0. };
         let mut actions = Vec::new();
         let action_rows = property_header_rows(content.width, m, props.header_parts(), |part, r| actions.push((part, r.translate(content.x, actions_y))));
-        let controls = Rect::new(content.x, actions_y + action_rows as f32 * row_step, content.width, 0.);
-        let content_height = properties_content_height(props, m, action_rows).max(viewport.height);
+        let note_y = actions_y + action_rows as f32 * row_step;
+        let (import_note, controls_y) = if let Some(note) = props.import_note.as_ref() {
+            let pad = m.spacing.sm;
+            let badge_sz = 14.0_f32;
+            let inner_x = content.x + pad;
+            let text_x = inner_x + badge_sz + m.spacing.xs;
+            let text_w = (content.max_x() - pad - text_x).max(1.0);
+            let lines = wrapped_caption_lines(&note.summary, text_w, m.typography.caption, 2);
+            let text_h = (m.typography.caption.line_height * lines as f32).max(badge_sz);
+            let link_h = m.typography.caption.line_height + m.spacing.xs;
+            let box_h = pad * 2.0 + text_h + m.spacing.xs + link_h;
+            let box_rect = Rect::new(content.x, note_y, content.width, box_h);
+            let badge = Rect::new(
+                inner_x,
+                box_rect.y + pad + (m.typography.caption.line_height - badge_sz) * 0.5,
+                badge_sz,
+                badge_sz,
+            );
+            let text = Rect::new(text_x, box_rect.y + pad, text_w, text_h);
+            let link_y = text.max_y() + m.spacing.xs;
+            let link_pad = m.spacing.xs;
+            let link_style = ctk::TypeStyle { weight: 600.0, ..m.typography.caption };
+            let report_w = (super::controls::measure_text_width_shared(&note.report_label, link_style).ceil() + link_pad * 2.0)
+                .min(text_w + link_pad);
+            let report = Rect::new((text_x - link_pad).max(inner_x), link_y, report_w, link_h);
+            let dismiss_x = report.max_x() + m.spacing.xs;
+            let dismiss_w = (super::controls::measure_text_width_shared(&note.dismiss_label, m.typography.caption).ceil() + link_pad * 2.0)
+                .min((box_rect.max_x() - pad - dismiss_x).max(0.0));
+            let dismiss = Rect::new(dismiss_x, link_y, dismiss_w, link_h);
+            (Some(PropertyImportNoteRects { box_rect, badge, text, report, dismiss }), box_rect.max_y() + m.spacing.sm)
+        } else {
+            (None, note_y)
+        };
+        let controls = Rect::new(content.x, controls_y, content.width, 0.);
+        let content_height = properties_content_height(props, content.width, m, action_rows).max(viewport.height);
         let choice_label_width = props.controls.iter().filter(|c| matches!(c.kind, PropertyKind::Choice { .. }))
             .map(|c| super::controls::measure_text_width_shared(&c.label, m.typography.body).ceil())
             .fold(0., f32::max).min((content.width - m.control_height - m.spacing.sm).max(0.));
-        Some(Self { viewport, title, layer_type, add_filter, actions, controls, choice_label_width, content_height })
+        Some(Self { viewport, title, layer_type, add_filter, actions, import_note, controls, choice_label_width, content_height })
     }
 }
 
@@ -246,12 +386,14 @@ pub fn visit_property_controls(
     y - rect.y
 }
 
-fn properties_content_height(props: &LayerPropertiesView, m: &CapyMetrics, action_rows: usize) -> f32 {
+fn properties_content_height(props: &LayerPropertiesView, content_width: f32, m: &CapyMetrics, action_rows: usize) -> f32 {
     let has_type = !props.layer_type.is_empty() || props.add_filter.is_some();
     let row_gap = m.spacing.sm;
+    let note_height = props.import_note.as_ref().map_or(0.0, |note| property_import_note_height(note, content_width, m) + row_gap);
     let trailing_gap = if props.controls.last().is_some_and(|c| matches!(c.kind, PropertyKind::Curve | PropertyKind::Gradient)) { 0. } else { row_gap };
     2. * m.spacing.panel_inset + m.typography.title.line_height + row_gap
         + (m.control_height + row_gap) * (usize::from(has_type) + action_rows) as f32
+        + note_height
         + visit_property_controls(props, m, Rect::ZERO, |_, _, _, _| {}) - trailing_gap
 }
 
@@ -1474,7 +1616,7 @@ pub fn paint_navigator_frame<T, O>(
     })
 }
 
-pub(crate) fn paint_flat_button_background<T, O>(
+pub fn paint_flat_button_background<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, state: Interaction,
 ) -> Color {
     let c = &theme.palette;
@@ -2223,7 +2365,7 @@ mod tests {
         assert_eq!(rows[2].y, rows[1].max_y());
         assert_eq!(rows[3].y, rows[2].max_y() + prm::SECTION_HEIGHT);
         assert_eq!(rows[3].max_y() - rect.y, extent);
-        assert_eq!(properties_content_height(&props, m, 2),
+        assert_eq!(properties_content_height(&props, 260.0, m, 2),
             2. * m.spacing.panel_inset + m.typography.title.line_height + 2. * (m.control_height + m.spacing.sm) + extent);
     }
 

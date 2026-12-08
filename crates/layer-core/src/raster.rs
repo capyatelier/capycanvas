@@ -304,6 +304,7 @@ impl TileBlob {
     #[cfg(not(target_arch="wasm32"))]
     pub fn compressed_on_worker(&self)->Result<crate::package::ByteRange,String> {self.compressed.read_on_worker()}
     pub fn memory_compressed(&self)->Result<Option<Arc<[u8]>>,String> {self.compressed.memory()}
+    pub fn ready_compressed(&self)->Result<Option<crate::package::ByteRange>,String> {self.compressed.ready_bytes()}
     pub fn poll_compressed(&self)->Result<crate::package::RangeState,String> {self.compressed.poll()}
     pub async fn read_compressed(&self)->Result<crate::package::ByteRange,String> {self.compressed.read().await}
     pub fn read_interest(&self)->Result<Option<crate::tile_io::ReadWait>,String> {self.compressed.read_interest()}
@@ -326,7 +327,7 @@ impl TileBlob {
             #[cfg(not(target_arch="wasm32"))]
             {self.decode_on_worker()}
             #[cfg(target_arch="wasm32")]
-            {self.decode_bytes_on_worker(&self.memory_compressed()?.ok_or("Image input bytes were not supplied to the worker")?)}
+            {self.decode_bytes_on_worker(&self.ready_compressed()?.ok_or("Image input bytes were not supplied to the worker")?)}
         })
     }
     pub fn decode_async_on_worker(&self)->crate::package::store_io::FileFuture<'_,Vec<u8>> {
@@ -423,6 +424,22 @@ impl TileBlob {
         bytes: Arc<[u8]>,
     ) -> Result<Self, String> {
         Self::from_verified_resource_with_encoded_fingerprint(resource_id,descriptor,bytes,None)
+    }
+    pub fn from_backed_range(
+        resource_id: crate::authored::PortableId,
+        descriptor: PixelDescriptor,
+        lease: &crate::package::PackageLease,
+        offset: u64,
+        length: u64,
+        crc32: u32,
+        encoded_fingerprint: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
+        let range = lease.range(offset, length, crc32, descriptor, false)?;
+        let mut tile = Self::from_package_range(resource_id, descriptor, range)?;
+        if let Some(hash) = encoded_fingerprint {
+            tile.content_identity = Some(TileContentIdentity::Encoded(hash));
+        }
+        Ok(tile)
     }
     pub fn from_verified_resource_with_encoded_fingerprint(
         resource_id: crate::authored::PortableId,

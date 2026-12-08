@@ -1320,6 +1320,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::DrawingBrush => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_DRAWING_BRUSH).to_string(),
                 CommandId::Sculpt => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SCULPT).to_string(),
                 CommandId::DocumentProperties => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_DOCUMENT_PROPERTIES).to_string(),
+                CommandId::ImportReport => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_IMPORT_REPORT).to_string(),
                 CommandId::SdrRendition => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SDR_RENDITION).to_string(),
                 CommandId::PreviewSdr => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_PREVIEW_SDR).to_string(),
                 CommandId::SoftProofSetup => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SOFT_PROOF_SETUP).to_string(),

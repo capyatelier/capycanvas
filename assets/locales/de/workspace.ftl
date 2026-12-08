@@ -700,3 +700,4 @@ workspace-tool-description-import-brushes = Importiert Pinseldateien in die Pins
 workspace-tool-description-export-brush-set = Exportiert das aktive Pinselset
 workspace-tool-brush-set-description = Direkt zu diesem Pinselset wechseln
 workspace-refusal-brushes-changed-in-another-window = Pinsel wurden in einem anderen Fenster geändert. Versuchen Sie es erneut.
+workspace-tool-description-import-report = Prüfen, was aus der Originaldatei geändert oder nicht importiert wurde

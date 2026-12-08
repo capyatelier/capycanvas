@@ -8,8 +8,9 @@ pub use ctk::style::text_measure::SharedFonts;
 pub use ctk_render::ChromeWorkingSpace;
 pub use ctk_loop::{
     AsyncJob, ExitNotice, Handled, Job, JobLane, JobRunner, LocalFuture, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker,
-    MaybeSend, MaybeSync, Outcome, RuntimeClock, ShellJoin, StartGate, StdMonotonicClock, Teardown, ThreadLoopHost, WakerFactory,
-    report_error,
+    MaybeSend, MaybeSync, Outcome, RuntimeClock, ShellJoin, StartGate, StdMonotonicClock, Teardown, ThreadLoopHost, TurnYielder, WakerFactory,
+    WorkerBlob, WorkerBuffer, WorkerByteSource, WorkerFileCall, WorkerFileDone, WorkerFileJob, WorkerFileOpener, WorkerFileOutput,
+    WorkerInputFile, WorkerJob, WorkerLane, WorkerReadAt, WorkerRunner, report_error,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use ctk_loop::{CondvarWaker, SteppedLoopHost};

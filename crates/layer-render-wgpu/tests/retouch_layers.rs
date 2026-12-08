@@ -73,7 +73,7 @@ fn separation_preview(engine: &Engine, above: OccurrenceHandle, effect: &EffectI
     let mut preview = doc.clone();
     preview.apply(edit).unwrap();
     preview.revision = doc.revision;
-    layer_engine::ScenePreview { above, scene: std::sync::Arc::new(preview.scene().snapshot()) }
+    layer_engine::ScenePreview { above, scene: std::sync::Arc::new(preview.scene().snapshot()), full_replace: false }
 }
 
 /// The exported composite as encoded codes at the document's depth.

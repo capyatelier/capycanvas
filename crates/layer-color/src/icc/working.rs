@@ -225,7 +225,7 @@ impl WorkingDecoder {
             #[cfg(not(target_arch="wasm32"))]
             {cache.decode_on_worker(tile)}
             #[cfg(target_arch="wasm32")]
-            {cache.decode_bytes_on_worker(tile,&tile.memory_compressed()?.ok_or("ICC input bytes were not supplied to the worker")?)}
+            {cache.decode_bytes_on_worker(tile,&tile.ready_compressed()?.ok_or("ICC input bytes were not supplied to the worker")?)}
         })
     }
     pub fn decode_tile_with(&self,source:&SourceImage,coordinate:[u32;2],output:&mut [[f32;4]],

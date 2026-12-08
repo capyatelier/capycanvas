@@ -700,3 +700,4 @@ workspace-tool-description-import-brushes = Importa archivos de pinceles en la b
 workspace-tool-description-export-brush-set = Exporta el conjunto de pinceles activo
 workspace-tool-brush-set-description = Cambia directamente a este conjunto de pinceles
 workspace-refusal-brushes-changed-in-another-window = Los pinceles cambiaron en otra ventana. Inténtalo de nuevo.
+workspace-tool-description-import-report = Revisar qué cambió o no se importó del archivo original

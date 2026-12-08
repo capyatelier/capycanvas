@@ -1123,6 +1123,11 @@ impl Document {
         edits.push(Edit::Stack(RecordChange::replace(&self.artwork.stacks, nested, Some(Stack::default()))?));
         edits.push(Edit::Stack(RecordChange::replace(&self.artwork.stacks, stack, Some(containing))?));
         edits.push(Edit::Occurrence(RecordChange::replace(&self.artwork.occurrences, id, None)?));
+        for (note_handle, _, note) in self.artwork.import_notes.iter() {
+            if note.occurrence == id {
+                edits.push(Edit::ImportNote(RecordChange::remove(&self.artwork.import_notes, note_handle)?));
+            }
+        }
         let mut working = self.working.clone();
         if working.layer_selection.remove(&id) { working.layer_selection.extend(children); }
         if working.occurrence == Some(id) {
@@ -1231,6 +1236,11 @@ impl Document {
         edits.extend(self.effect_edits(effects.into_iter().map(|h| RecordChange::remove(&self.artwork.effects, h)).collect::<Result<_, _>>()?)?);
         for h in selections {
             edits.push(Edit::SavedSelection(RecordChange::remove(&self.artwork.selections, h)?));
+        }
+        for (note_handle, _, note) in self.artwork.import_notes.iter() {
+            if ids.contains(&note.occurrence) {
+                edits.push(Edit::ImportNote(RecordChange::remove(&self.artwork.import_notes, note_handle)?));
+            }
         }
         Ok(edits)
     }

@@ -410,22 +410,35 @@ color-features-export-format-svg = Вектор SVG
 color-features-export-format-psd = Photoshop (PSD)
 color-features-export-format-psb = Большой документ Photoshop (PSB)
 color-features-export-psd-changes-title = Изменения в PSD
-color-features-export-psd-new-changes-title = Новые изменения с последнего экспорта
+color-features-export-psd-new-changes-title = Новые изменения после последнего экспорта
 color-features-export-psd-kept-as-layers = Всё сохраняется в виде слоёв.
-color-features-export-psd-wet-paint = { $layer }: влажная краска сохранена как сухие пиксели
-color-features-export-psd-vector = { $layer }: векторный слой сохранён как пиксели
-color-features-export-psd-image-object = { $layer }: слой изображения сохранён как пиксели
-color-features-export-psd-paper = { $layer }: слой бумаги сохранён как пиксели
-color-features-export-psd-generator = { $layer }: { $effect } сохранён как пиксели
-color-features-export-psd-filter-layer = { $layer }: { $effect } объединён со слоем
-color-features-export-psd-filter-below = { $layer }: { $effect } объединён со слоями ниже (исходные скрыты)
-color-features-export-psd-close-match = { $layer }: { $adjustment } — близкое соответствие
-color-features-export-psd-linear-blend = 8- и 16-битные слои PSD смешиваются перцептивно; цвета могут слегка измениться.
-color-features-export-psd-float16 = 16-битный float записывается как 32-битный float.
+color-features-export-psd-wet-paint = Влажная краска на слое { $layer } сохраняется как сухие пиксели.
+color-features-export-psd-vector = Векторные фигуры на слое { $layer } сохраняются как пиксели.
+color-features-export-psd-image-object = Изображение на слое { $layer } сохраняется как пиксели.
+color-features-export-psd-paper = Слой { $layer } сохраняется как пиксели.
+color-features-export-psd-generator = { $effect } на слое { $layer } сохраняется как пиксели.
+color-features-export-psd-generator-same = { $effect } сохраняется как пиксели.
+color-features-export-psd-filter-layer = { $effect } на слое { $layer } объединяется со своим слоем.
+color-features-export-psd-filter-layer-same = { $effect } объединяется со своим слоем.
+color-features-export-psd-filter-below = { $effect } на слое { $layer } объединяется с нижележащими слоями. Исходные слои остаются скрытыми.
+color-features-export-psd-filter-below-same = { $effect } объединяется с нижележащими слоями. Исходные слои остаются скрытыми.
+color-features-export-psd-close-match = { $adjustment } на слое { $layer } даёт близкий результат в Photoshop.
+color-features-export-psd-close-match-same = { $adjustment } даёт близкий результат в Photoshop.
+color-features-export-psd-linear-blend = 8- и 16-битные слои PSD смешиваются в Photoshop иначе. Цвета могут слегка измениться.
+color-features-export-psd-float16 = 16-битный формат с плавающей точкой сохраняется как 32-битный.
 color-features-export-psd-large-psb = Сохраняется как большой документ (.psb).
-color-features-export-psd-alpha-limit = { $count } сохранённых выделений превышают лимит Photoshop в 52 канала и опущены.
-color-features-export-psd-paper-relief = { $layer }: рельеф бумаги объединён с нарисованными слоями (исходные слои оставлены скрытыми)
-color-features-export-psd-mask-merged = { $layer }: маска слоя объединена с фильтром
-color-features-export-psd-mask-inverted = { $layer }: инвертированная маска запечена в пиксели маски
-color-features-export-psd-color-mode = { $layer }: слой в градациях серого или двухцветный слой сохранён как RGB
-color-features-export-psd-guides-dropped = { $count } неортогональных направляющих опущены (Photoshop поддерживает только горизонтальные и вертикальные направляющие).
+color-features-export-psd-alpha-limit = { $count ->
+    [one] 1 сохранённое выделение превышает лимит Photoshop в 52 канала и не будет сохранено.
+    [few] { $count } сохранённых выделения превышают лимит Photoshop в 52 канала и не будут сохранены.
+   *[other] { $count } сохранённых выделений превышают лимит Photoshop в 52 канала и не будут сохранены.
+}
+color-features-export-psd-paper-relief = Рельеф бумаги на слое { $layer } объединяется с раскрашенными слоями. Исходные слои остаются скрытыми.
+color-features-export-psd-paper-relief-same = Рельеф бумаги объединяется с раскрашенными слоями. Исходные слои остаются скрытыми.
+color-features-export-psd-mask-merged = Маска слоя { $layer } объединяется с фильтром.
+color-features-export-psd-mask-inverted = Инвертированная маска слоя { $layer } сохраняется как обычная маска.
+color-features-export-psd-color-mode = Слой { $layer } сохраняется в цвете RGB.
+color-features-export-psd-guides-dropped = { $count ->
+    [one] 1 наклонная направляющая не будет сохранена. Photoshop поддерживает только горизонтальные и вертикальные направляющие.
+    [few] { $count } наклонные направляющие не будут сохранены. Photoshop поддерживает только горизонтальные и вертикальные направляющие.
+   *[other] { $count } наклонных направляющих не будут сохранены. Photoshop поддерживает только горизонтальные и вертикальные направляющие.
+}

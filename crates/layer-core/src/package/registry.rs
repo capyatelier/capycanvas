@@ -8,45 +8,50 @@ pub enum RecordRole { Object, Resource }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordKind {
     Composition, Stack, Occurrence, PaintSource, Image, ImageObject, VectorObject,
-    CoverageSource, Effect, Selection, Guides, Output, RasterTile, SelectionCoverage, VectorItems, Icc, Wgsl, PhotoMetadata, Lut3d,
+    CoverageSource, Effect, Selection, Guides, Output, ImportReport, ImportNote, RasterTile, SelectionCoverage, VectorItems, Icc, Wgsl, PhotoMetadata, Lut3d,
 }
 pub struct RecordDescriptor {
     pub kind: RecordKind,
     pub type_id: &'static str,
     pub role: RecordRole,
+    pub ancillary: bool,
+    pub copy_safe: bool,
     pub contexts: &'static [RecordContext],
     pub data_fields: &'static [&'static str],
     pub ignored_reference_fields: &'static [&'static str],
 }
 macro_rules! records {
-    ($($kind:ident, $id:literal, $role:ident, [$($field:literal),*], [$($ignored:literal),*];)*) => {
+    ($($kind:ident, $id:literal, $role:ident, $ancillary:literal, $copy_safe:literal, [$($field:literal),*], [$($ignored:literal),*];)*) => {
         pub static RECORDS: &[RecordDescriptor] = &[$(RecordDescriptor {
             kind: RecordKind::$kind, type_id: $id, role: RecordRole::$role,
+            ancillary: $ancillary, copy_safe: $copy_safe,
             contexts: &[RecordContext::Portable, RecordContext::Private],
             data_fields: &[$($field),*], ignored_reference_fields: &[$($ignored),*],
         }),*];
     };
 }
 records! {
-    Composition, "capy.composition/2", Object, ["size", "result", "color", "blend", "resolution"], [];
-    Stack, "capy.stack/1", Object, ["entries"], [];
-    Occurrence, "capy.occurrence/3", Object, ["content", "name", "visible", "locked", "alpha_locked", "reference", "opacity", "blend", "attachment", "offset", "mask"], [];
-    PaintSource, "capy.paint-source/2", Object, ["domain", "tiles", "material", "base", "color_mode"], [];
-    Image, "capy.image/1", Object, ["extent", "interpretation", "tiles", "resolution"], [];
-    ImageObject, "capy.image-object/1", Object, ["image", "affine", "interpolation"], [];
-    VectorObject, "capy.vector-object/1", Object, ["items", "next_item", "slots", "fallback"], [];
-    CoverageSource, "capy.coverage-source/2", Object, ["domain", "tiles", "material", "default_coverage"], [];
-    Effect, "capy.effect/2", Object, ["builtin", "version", "program", "values", "spatial"], [];
-    Selection, "capy.selection/1", Object, ["shape", "affine", "inverted"], [];
-    Guides, "capy.guides/1", Object, ["rulers"], [];
-    Output, "capy.output/2", Object, ["source", "name", "context", "sdr", "proof", "representation"], ["representation"];
-    RasterTile, "capy.raster-tile/1", Resource, ["channels", "depth", "transfer", "alpha"], [];
-    SelectionCoverage, "capy.selection-coverage/1", Resource, ["depth", "extent", "bounds", "chunk"], [];
-    VectorItems, "capy.vector-items/1", Resource, ["records", "decoded_bytes"], [];
-    Icc, "capy.icc/1", Resource, ["decoded_bytes"], [];
-    Wgsl, "capy.wgsl/1", Resource, ["decoded_bytes"], [];
-    PhotoMetadata, "capy.photo-metadata/1", Resource, ["kind", "decoded_bytes"], [];
-    Lut3d, "capy.lut3d/1", Resource, ["size", "domain", "title", "decoded_bytes"], [];
+    Composition, "capy.composition/2", Object, false, false, ["size", "result", "color", "blend", "resolution"], [];
+    Stack, "capy.stack/1", Object, false, false, ["entries"], [];
+    Occurrence, "capy.occurrence/3", Object, false, false, ["content", "name", "visible", "locked", "alpha_locked", "reference", "opacity", "blend", "attachment", "offset", "mask"], [];
+    PaintSource, "capy.paint-source/2", Object, false, false, ["domain", "tiles", "material", "base", "color_mode"], [];
+    Image, "capy.image/1", Object, false, false, ["extent", "interpretation", "tiles", "resolution"], [];
+    ImageObject, "capy.image-object/1", Object, false, false, ["image", "affine", "interpolation"], [];
+    VectorObject, "capy.vector-object/1", Object, false, false, ["items", "next_item", "slots", "fallback"], [];
+    CoverageSource, "capy.coverage-source/2", Object, false, false, ["domain", "tiles", "material", "default_coverage"], [];
+    Effect, "capy.effect/2", Object, false, false, ["builtin", "version", "program", "values", "spatial"], [];
+    Selection, "capy.selection/1", Object, false, false, ["shape", "affine", "inverted"], [];
+    Guides, "capy.guides/1", Object, false, false, ["rulers"], [];
+    Output, "capy.output/2", Object, false, false, ["source", "name", "context", "sdr", "proof", "representation"], ["representation"];
+    ImportReport, "capy.import-report/1", Object, true, true, ["composition", "source_name", "items", "extras", "has_saved_composite"], [];
+    ImportNote, "capy.import-note/1", Object, true, true, ["occurrence", "items"], [];
+    RasterTile, "capy.raster-tile/1", Resource, false, false, ["channels", "depth", "transfer", "alpha"], [];
+    SelectionCoverage, "capy.selection-coverage/1", Resource, false, false, ["depth", "extent", "bounds", "chunk"], [];
+    VectorItems, "capy.vector-items/1", Resource, false, false, ["records", "decoded_bytes"], [];
+    Icc, "capy.icc/1", Resource, false, false, ["decoded_bytes"], [];
+    Wgsl, "capy.wgsl/1", Resource, false, false, ["decoded_bytes"], [];
+    PhotoMetadata, "capy.photo-metadata/1", Resource, false, false, ["kind", "decoded_bytes"], [];
+    Lut3d, "capy.lut3d/1", Resource, false, false, ["size", "domain", "title", "decoded_bytes"], [];
 }
 pub fn descriptor(type_id: &str) -> Option<&'static RecordDescriptor> { RECORDS.iter().find(|record| record.type_id == type_id) }
 impl RecordKind {

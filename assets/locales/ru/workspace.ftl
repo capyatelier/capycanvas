@@ -703,3 +703,4 @@ workspace-tool-description-import-brushes = Импортирует файлы к
 workspace-tool-description-export-brush-set = Экспортирует текущий набор кистей
 workspace-tool-brush-set-description = Переключает прямо на этот набор кистей
 workspace-refusal-brushes-changed-in-another-window = Кисти изменены в другом окне. Повторите попытку.
+workspace-tool-description-import-report = Просмотреть изменения и неимпортированные элементы исходного файла

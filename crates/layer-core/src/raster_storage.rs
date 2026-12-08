@@ -74,7 +74,7 @@ impl Bytes {
             #[cfg(not(target_arch="wasm32"))]
             {self.read_on_worker().map(crate::package::ByteRange::into_arc)}
             #[cfg(target_arch="wasm32")]
-            {self.memory()?.ok_or_else(||"Tile integrity must be prepared before storage".into())}
+            {self.ready_bytes()?.map(|bytes|Arc::from(&*bytes)).ok_or_else(||"Tile integrity must be prepared before storage".into())}
         })
     }
     pub(crate) fn digest(&self,cancelled:&std::sync::atomic::AtomicBool)->Result<[u8;32],String> {
@@ -82,7 +82,7 @@ impl Bytes {
             #[cfg(not(target_arch="wasm32"))]
             {self.read_on_worker().map(crate::package::ByteRange::into_arc)}
             #[cfg(target_arch="wasm32")]
-            {self.memory()?.ok_or_else(||"Tile bytes must be prepared before hashing".into())}
+            {self.ready_bytes()?.map(|bytes|Arc::from(&*bytes)).ok_or_else(||"Tile bytes must be prepared before hashing".into())}
         })
     }
     pub(crate) async fn digest_async(&self,cancelled:&std::sync::atomic::AtomicBool)->Result<[u8;32],String> {
@@ -109,6 +109,14 @@ impl Bytes {
     pub(crate) fn backing_owner(&self)->Option<(u64,usize)> {self.package.as_ref().map(|package|package.backing_owner())}
     pub(crate) fn memory(&self) -> Result<Option<Arc<[u8]>>,String> {
         Ok(match self.snapshot()? {Value::Memory(bytes)=>Some(bytes),_=>None})
+    }
+    pub(crate) fn ready_bytes(&self)->Result<Option<crate::package::ByteRange>,String> {
+        self.healthy()?;
+        match self.snapshot()? {
+            Value::Memory(bytes)=>Ok(Some(crate::package::ByteRange::new(bytes,0..self.len)?)),
+            Value::Package(range)=>range.poll_ready_backing(),
+            Value::Store(_)=>Ok(None),
+        }
     }
     pub(crate) fn read_interest(&self)->Result<Option<crate::tile_io::ReadWait>,String> {
         self.healthy()?;

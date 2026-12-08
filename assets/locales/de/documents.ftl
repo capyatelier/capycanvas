@@ -352,3 +352,145 @@ documents-package-damaged-body = Ein Teil dieser Datei ist beschädigt.
 documents-flats-name = Grundfarben
 documents-undo-tab-reorder = Tab-Anordnung rückgängig machen
 documents-redo-tab-reorder = Tab-Anordnung wiederholen
+
+documents-import-report-title = Mit Änderungen importiert
+documents-import-report-subtitle = „{ $name }“ · { $count ->
+    [one] { $count } Ebene
+   *[other] { $count } Ebenen
+    }
+documents-import-report-clean-notice = „{ $name }“ mit allen Ebenen importiert.
+documents-import-report-place-no-image = Öffnen Sie Photoshop-Dateien als Zeichnung oder ziehen Sie sie auf Zeichnungen, um sie zu importieren.
+documents-import-report-saved-image = Gespeichertes PSD-Bild
+documents-import-report-no-saved-image = Diese Datei hat kein gespeichertes Bild
+documents-import-report-compare = Vergleichen
+documents-import-report-use-flattened = Reduziertes Bild verwenden
+documents-import-report-comparing = Gespeichertes PSD-Bild wird angezeigt
+documents-import-report-back = Zurück zum Bericht
+documents-import-report-clear-notes = Hinweise löschen
+documents-import-report-dismiss = Ausblenden
+documents-import-report-notes-label = Importhinweise
+documents-import-report-hidden = ausgeblendet
+documents-import-report-not-imported-heading = Nicht importiert
+documents-import-report-not-imported-sub = das Bild ändert sich
+documents-import-report-converted-heading = Konvertiert
+documents-import-report-converted-sub = erhalten, aber in anderer Form
+documents-import-report-layer-count = { $count ->
+    [one] { $count } Ebene
+   *[other] { $count } Ebenen
+    }
+documents-import-report-also-not-imported = Ebenfalls nicht importiert: { $items }
+documents-import-report-note-single = { $item } wurde nicht importiert.
+documents-import-report-note-two = { $first } und { $second } wurden nicht importiert.
+documents-import-report-note-multiple = { $items } wurden nicht importiert.
+documents-import-report-layer-styles = Ebenenstile
+documents-import-report-style-drop-shadow = Schlagschatten
+documents-import-report-style-inner-shadow = Schatten nach innen
+documents-import-report-style-outer-glow = Schein nach außen
+documents-import-report-style-inner-glow = Schein nach innen
+documents-import-report-style-bevel-emboss = Abgeflachte Kante und Relief
+documents-import-report-style-satin = Glanz
+documents-import-report-style-color-overlay = Farbüberlagerung
+documents-import-report-style-gradient-overlay = Verlaufsüberlagerung
+documents-import-report-style-pattern-overlay = Musterüberlagerung
+documents-import-report-style-stroke = Kontur
+documents-import-report-blend-if = Farbbereich
+documents-import-report-knockout = Aussparung
+documents-import-report-transparency-shapes-layer = Transparenz formt Ebene aus
+documents-import-report-fill-opacity-special = Flächendeckkraft im Sondermodus
+documents-import-report-blend-dissolve = Sprenkeln (als Normal importiert)
+documents-import-report-blend-darker-color = Dunklere Farbe (als Abdunkeln importiert)
+documents-import-report-blend-lighter-color = Hellere Farbe (als Aufhellen importiert)
+documents-import-report-blend-unknown = Nicht unterstützter Mischmodus (als Normal importiert)
+documents-import-report-text-without-pixels = Text ohne gespeicherte Pixel
+documents-import-report-smart-object-without-pixels = Smartobjekt ohne gespeicherte Pixel
+documents-import-report-unsupported-adjustment = Nicht unterstützte Korrektur
+documents-import-report-unsupported-fill = Nicht unterstützte Füllebene
+documents-import-report-unrecognized-data = Unbekannte Photoshop-Daten
+documents-import-report-unrecognized-data-kept = Unbekannte Photoshop-Daten, Pixel behalten
+documents-import-report-damaged-layers = Beschädigte Ebenen übersprungen
+documents-import-report-damaged-masks = Beschädigte Ebenenmasken übersprungen
+documents-import-report-damaged-channels = Beschädigte Kanäle übersprungen
+documents-import-report-smart-filter-mask = Smartfilter-Maske nicht angewendet
+documents-import-report-clipping-dropped = Schnittmaske nicht angewendet
+documents-import-report-channel-restrictions = Kanal-Mischbeschränkungen
+documents-import-report-text-pixels = Text, als Pixel gespeichert
+documents-import-report-smart-object-pixels = Smartobjekt, als Pixel gespeichert
+documents-import-report-shape-pixels = Formebene, als Pixel gespeichert
+documents-import-report-vector-mask-pixels = Vektormaske, in Ebenenmaske übertragen
+documents-import-report-mask-feather-density = Maskenkante oder -dichte auf Maske angewendet
+documents-import-report-3d-pixels = 3D-Ebene, als Pixel gespeichert
+documents-import-report-video-pixels = Videoebene, als Pixel gespeichert
+documents-import-report-frame-pixels = Rahmenebene, als Pixel gespeichert
+documents-import-report-solid-fill-pixels = Farbfläche, als Pixel gespeichert
+documents-import-report-pattern-fill-pixels = Musterfüllung, als Pixel gespeichert
+documents-import-report-gradient-fill-pixels = Verlaufsfüllung, als Pixel gespeichert
+documents-import-report-clipped-adjustment = Schnittmasken-Korrekturen, passend gruppiert
+documents-import-report-fill-base = Füllebenen als Schnittbasis, passend gruppiert
+documents-import-report-pass-through = Hindurchwirken-Gruppen als Normal gezeichnet
+documents-import-report-deep-group = Tief verschachtelte Gruppen, als Pixel gespeichert
+documents-import-report-fill-opacity-combined = Flächendeckkraft mit Deckkraft kombiniert
+documents-import-report-artboard = Zeichenflächen, als Gruppen importiert
+documents-import-report-color-converted = Farbe konvertiert ({ $from } zu { $to }); Farben können abweichen
+documents-import-report-hdr-lut-approx = 32-Bit-Farbprofil angenähert ({ $profile }); Farben können abweichen
+documents-import-report-flattened-mode = { $mode }-Datei, als eine Ebene importiert
+documents-import-report-close-match-curves = Gradationskurven (nahe Annäherung)
+documents-import-report-close-match-hsl = Farbton/Sättigung (nahe Annäherung)
+documents-import-report-close-match-bc = Helligkeit/Kontrast (nahe Annäherung)
+documents-import-report-close-match-legacy-bc = Helligkeit/Kontrast (älter, nahe Annäherung)
+documents-import-report-close-match-posterize = Tontrennung (nahe Annäherung)
+documents-import-report-close-match-threshold = Schwellenwert (nahe Annäherung)
+documents-import-report-close-match-color-lookup = Color Lookup (nahe Annäherung)
+documents-import-report-adjustment-clamped = Korrekturwerte begrenzt
+documents-import-report-damaged-salvaged = Beschädigte Datei aus reduziertem Bild wiederhergestellt
+documents-import-extra-layer-comps = { $count ->
+    [one] { $count } Ebenenkomposition
+   *[other] { $count } Ebenenkompositionen
+    }
+documents-import-extra-paths = { $count ->
+    [one] { $count } gespeicherter Pfad
+   *[other] { $count } gespeicherte Pfade
+    }
+documents-import-extra-slices = { $count ->
+    [one] { $count } Slice
+   *[other] { $count } Slices
+    }
+documents-import-extra-notes = { $count ->
+    [one] { $count } Notiz
+   *[other] { $count } Notizen
+    }
+documents-import-extra-samplers = { $count ->
+    [one] { $count } Farbaufnehmer
+   *[other] { $count } Farbaufnehmer
+    }
+documents-import-extra-timeline = { $count ->
+    [one] { $count } Zeitleiste
+   *[other] { $count } Zeitleisten
+    }
+documents-import-extra-spot-channels = { $count ->
+    [one] { $count } Volltonkanal
+   *[other] { $count } Volltonkanäle
+    }
+documents-import-extra-labels = { $count ->
+    [one] { $count } Farbmarkierung
+   *[other] { $count } Farbmarkierungen
+    }
+documents-import-extra-locks = { $count ->
+    [one] { $count } Pixel- oder Positionssperre
+   *[other] { $count } Pixel- oder Positionssperren
+    }
+documents-import-extra-linked = { $count ->
+    [one] { $count } verbundene Ebene
+   *[other] { $count } verbundene Ebenen
+    }
+documents-import-extra-guides = { $count ->
+    [one] { $count } zusätzliche Hilfslinie
+   *[other] { $count } zusätzliche Hilfslinien
+    }
+documents-import-error-too-large = Zu groß für dieses Gerät
+documents-import-error-damaged = Die Datei ist beschädigt
+documents-import-error-cmyk-untagged = CMYK-Datei ohne Farbprofil
+documents-import-report-clean-title = Importbericht
+documents-import-report-note-blend-dissolve = Sprenkeln wurde als Normal importiert.
+documents-import-report-note-blend-darker-color = Dunklere Farbe wurde als Abdunkeln importiert.
+documents-import-report-note-blend-lighter-color = Hellere Farbe wurde als Aufhellen importiert.
+documents-import-report-note-blend-unknown = Nicht unterstützter Mischmodus wurde als Normal importiert.

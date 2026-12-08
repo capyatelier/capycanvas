@@ -1,11 +1,12 @@
 use ctk::text_edit::KeyModifiers;
 use ctk::{PointerPhase, StableTransformPool, TextFieldEvent};
 use ctk_scene::Rect;
+use layer_core::authored::ImportReportGroup;
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     BrushLibraryAction, BrushLibrarySheetView, CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
     ColorLibraryAction, DeleteSetMode, DialogIntent, DialogPrimary, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, SimplifyPathsView, NumericControl, NumericKind, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
-    DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ImportPromptAction, ImportPromptView, PackageAction, SourceDialogAction, SourceDialogView, ColorChangeChoices, ColorChangeDialogAction, ColorChangeDialogView, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
+    DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ImportPromptAction, ImportPromptView, ImportReportAction, ImportReportView, PackageAction, SourceDialogAction, SourceDialogView, ColorChangeChoices, ColorChangeDialogAction, ColorChangeDialogView, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
     PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, ToolPickerView, ToolbarManagerView, UiAction, UiSnapshot, WorkspaceView,
@@ -34,7 +35,7 @@ pub enum DialogItem {
     Relative, Anchor, Constrain, Resample, Radius,
     ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
-    ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportConversion, ExportIntent, ExportPreset, ExportPresetStatus, ExportPresetOperation(u8), ExportPresetName,
+    ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportConversion, ExportIntent, ExportPreset, ExportPresetStatus, ExportPresetOperation(u8), ExportPresetName, ExportPsdChange(usize),
     PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport, SourceProfile, ChangeResult, ChangeIntent, ChangeDither, ProfileAdd, ProfileSearch, ProfileRows, ProfileLibrary,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, WorkspaceActions, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice, PromptHeader(DialogHeaderAction), RowName,
@@ -51,6 +52,8 @@ pub enum DialogItem {
     PaletteName,
     PaperChoices, PaperAction(usize), PaperImport, PaperName,
     Calibration(crate::calibration::CalibrationItem),
+    ImportReportSavedImage, ImportReportRow(ImportReportGroup, usize),
+    ImportReportLayers(ImportReportGroup, usize), ImportReportExtras(ImportReportGroup), ImportReportClearNotes,
 }
 
 mod color_form;
@@ -104,6 +107,7 @@ pub(crate) enum OpenDialog<'a> {
     ToolbarPrompt(&'a layer_ui::ToolbarPromptView),
     PaperPicker(&'a PaperPickerDialogView),
     BrushLibrarySheet(&'a BrushLibrarySheetView),
+    ImportReport(&'a ImportReportView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -147,7 +151,7 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn beneath(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).nth(1) }
 
     fn stack(snap: &'a UiSnapshot) -> impl Iterator<Item = Self> {
-        let open: [fn(&'a UiSnapshot) -> Option<Self>; 21] = [
+        let open: [fn(&'a UiSnapshot) -> Option<Self>; 22] = [
             |snap| snap.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()).map(Self::BrushLibrarySheet),
             |snap| snap.toolbar_prompt.as_deref().map(Self::ToolbarPrompt),
             |snap| snap.profile_manager.as_deref().map(Self::ProfileManager),
@@ -162,6 +166,7 @@ impl<'a> OpenDialog<'a> {
             |snap| snap.document.layer_tools.image_size.as_ref().map(Self::ImageSize),
             |snap| snap.export_dialog.as_deref().map(Self::Export),
             |snap| snap.document_properties.as_deref().map(Self::Properties),
+            |snap| snap.import_report.as_deref().map(Self::ImportReport),
             |snap| snap.workspace_manager.as_deref().filter(|view| view.dialog_open()).map(Self::Workspace),
             |snap| snap.document.layer_tools.selection_resize.as_ref().map(Self::Refine),
             |snap| snap.document.layer_tools.frequency_separation.as_ref().map(Self::Separation),
@@ -194,7 +199,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage),
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_)
                 | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_)
-                | Self::BrushLibrarySheet(_) => 0,
+                | Self::BrushLibrarySheet(_) | Self::ImportReport(_) => 0,
             Self::Export(export) => u8::from(export.view.page != ExportDialogPage::Root),
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
             Self::ColorEditor(view, _) => u8::from(view.form.editor.route == ColorEditorRoute::Swatches),
@@ -227,6 +232,7 @@ impl<'a> OpenDialog<'a> {
             Self::ToolbarPrompt(view) => ctk::hash_key(("toolbar-prompt", view.name.is_some())),
             Self::PaperPicker(view) => ctk::hash_key(("paper-picker", view.rename.is_some())),
             Self::BrushLibrarySheet(sheet) => ctk::hash_key(("brush-library-sheet", std::mem::discriminant(*sheet))),
+            Self::ImportReport(_) => ctk::hash_key("import-report"),
         }
     }
 
@@ -278,7 +284,7 @@ impl<'a> OpenDialog<'a> {
                     ExportDialogPage::Color | ExportDialogPage::Presets => Vec::new(),
                 }
             }
-            Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => Vec::new(),
+            Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) => Vec::new(),
             Self::ProfileManager(view) => view.search.iter().map(|(query, _)| (DialogItem::ProfileSearch, FormValue::Search(query))).collect(),
             Self::Workspace(view) => workspace::field_values(view),
             Self::PalettePrompt(view) => view.name.as_deref().map(|name| (DialogItem::PaletteName, FormValue::Draft(name))).into_iter().collect(),
@@ -319,7 +325,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch)),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) | Self::PaperPicker(_) => None,
-            Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => None,
+            Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) => None,
             Self::ProfileManager(_) => Some(DialogItem::ProfileSearch),
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
             Self::ColorEditor(..) => Some(DialogItem::ColorSearch),
@@ -345,6 +351,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Export(export), _) => self.header(if export.view.page == ExportDialogPage::Root { DialogHeaderAction::Cancel } else { DialogHeaderAction::Back },
                 single_pane),
             (Self::Properties(_), _) => self.header(DialogHeaderAction::Close, single_pane),
+            (Self::ImportReport(_), _) => self.header(DialogHeaderAction::Close, single_pane),
             (Self::ColorEditor(..), DialogEscape::ClearSearch) => Some(color(ColorEditorAction::Search { text: String::new() })),
             (Self::ColorEditor(..), DialogEscape::Back) => Some(color(ColorEditorAction::Back)),
             (Self::ColorEditor(..), DialogEscape::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
@@ -451,6 +458,7 @@ impl<'a> OpenDialog<'a> {
                 BrushLibrarySheetView::ExportAbr { target, .. } => Some(brush_library(BrushLibraryAction::ConfirmExportAbr { target: target.clone() })),
             },
             (Self::BrushLibrarySheet(_), _) => Some(brush_library(BrushLibraryAction::CloseSheet)),
+            (Self::ImportReport(_), _) => Some(UiAction::ImportReport { action: ImportReportAction::Close }),
         }
     }
 
@@ -656,6 +664,7 @@ impl<'a> OpenDialog<'a> {
                     Some(Activation::Action(brush_library(BrushLibraryAction::ToggleRestoreTile { set: rows.get(index)?.set }))),
                 _ => None,
             },
+            (Self::ImportReport(view), item, target) => import_report_activation(view, item, target),
             _ => None,
         }
     }
@@ -825,6 +834,8 @@ impl<'a> OpenDialog<'a> {
             }
             Self::Properties(properties) =>
                 (properties.view.dialog, &*properties.view.title, layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, properties_form(&properties.view)),
+            Self::ImportReport(view) =>
+                (view.dialog, &*view.title, layer_ui::IMPORT_REPORT_DIALOG_SIZE, None, import_report_form(view)),
             Self::Workspace(view) => workspace::page(view, fields, single_pane)?,
             Self::ColorEditor(view, display) => {
                 let title = if view.sheet.is_some() && view.form.editor.route == ColorEditorRoute::Swatches { "" } else { &*view.form.copy.edit };
@@ -962,7 +973,7 @@ impl<'a> OpenDialog<'a> {
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && export.view.page != ExportDialogPage::Root { header.end = Some(DialogHeaderAction::Close); }
-        let done = |action| single_pane && action == DialogHeaderAction::Close && intent.primary == Some(layer_ui::DialogPrimary::Close);
+        let done = |action| (single_pane || matches!(self, Self::ImportReport(_))) && action == DialogHeaderAction::Close && intent.primary == Some(layer_ui::DialogPrimary::Close);
         let button = |action: DialogHeaderAction| {
             let item = FormPart { item: DialogItem::Header(action), target: FormTarget::Activate };
             let (label, enabled, class) = match self {
@@ -1030,10 +1041,27 @@ impl<'a> OpenDialog<'a> {
                     }],
                 },
             ),
+            Self::ImportReport(view) => {
+                let lead = if view.sections.is_empty() && !view.can_clear_notes {
+                    Form { blocks: Vec::new() }
+                } else {
+                    let mut clear = cell(
+                        DialogItem::ImportReportClearNotes,
+                        &view.clear_notes_label,
+                        FormControl::FlatAction(&view.clear_notes_label),
+                        Caption::Hidden,
+                        0.0,
+                    );
+                    clear.row.enabled = view.can_clear_notes;
+                    Form { blocks: vec![cells(vec![clear])] }
+                };
+                (start, end, PageFooter { lead, buttons: Vec::new() })
+            }
             _ => (start, end, PageFooter::default()),
         };
         let subtitle: Option<&str> = match self {
             Self::BrushLibrarySheet(BrushLibrarySheetView::AddBrushes { set_label, .. }) => Some(set_label.as_ref()),
+            Self::ImportReport(view) => Some(view.subtitle.as_str()),
             _ => None,
         };
         let name: &str = match self {
@@ -1044,7 +1072,7 @@ impl<'a> OpenDialog<'a> {
             _ => title,
         };
         let height = match self {
-            Self::ColorEditor(..) => PageHeight::Content,
+            Self::ColorEditor(..) | Self::ImportReport(_) => PageHeight::Content,
             Self::Workspace(_) if !footer.buttons.is_empty() => PageHeight::Content,
             Self::BrushLibrarySheet(
                 BrushLibrarySheetView::RestoreBackup { .. }
@@ -1159,6 +1187,7 @@ impl<'a> OpenDialog<'a> {
                 BrushLibrarySheetView::AboutBrush { .. } => (close, true, CapyButton::Standard),
                 BrushLibrarySheetView::ExportAbr { confirm_label, .. } => (confirm_label, true, CapyButton::Accent),
             },
+            (Self::ImportReport(view), _) => (&view.done_label, true, CapyButton::Standard),
         }
     }
 }
@@ -1316,6 +1345,99 @@ fn properties_form(view: &layer_ui::DocumentPropertiesView) -> Form<'_, DialogIt
     Form { blocks: view.rows.iter().map(property_row).chain(sources).chain(view.sources.iter().map(property_row)).collect() }
 }
 
+fn import_report_activation(view: &ImportReportView, item: DialogItem, target: FormTarget) -> Option<Activation> {
+    use DialogItem as D;
+    let act = |action| Some(Activation::Action(UiAction::ImportReport { action }));
+    match (item, target) {
+        (D::ImportReportSavedImage, FormTarget::Option(0)) if view.has_saved_image_actions => act(ImportReportAction::StartCompare),
+        (D::ImportReportSavedImage, FormTarget::Option(1)) if view.has_saved_image_actions => act(ImportReportAction::UseFlattenedImage),
+        (D::ImportReportRow(group, index), _) => {
+            let row = view.sections.iter().find(|s| s.group == group)?.rows.get(index)?;
+            (!row.layers.is_empty()).then(|| Activation::Action(UiAction::ImportReport { action: ImportReportAction::ToggleRow { group, index } }))
+        }
+        (D::ImportReportLayers(group, index), FormTarget::Option(layer_index)) => {
+            let layer = view.sections.iter().find(|s| s.group == group)?.rows.get(index)?.layers.get(layer_index)?.layer?;
+            act(ImportReportAction::SelectLayer { layer })
+        }
+        (D::ImportReportClearNotes, _) if view.can_clear_notes => act(ImportReportAction::ClearNotes),
+        _ => None,
+    }
+}
+
+fn import_report_form(view: &ImportReportView) -> Form<'_, DialogItem> {
+    use DialogItem as D;
+    let mut blocks = Vec::new();
+    if view.has_saved_image_actions {
+        blocks.push(FormBlock::Row(FormRow {
+            id: D::ImportReportSavedImage,
+            label: &view.saved_image_label,
+            description: "",
+            control: FormControl::Actions(vec![
+                FormAction { label: &view.compare_label, icon: "", text: true, flat: false, enabled: true },
+                FormAction { label: &view.use_flattened_label, icon: "", text: true, flat: false, enabled: true },
+            ]),
+            enabled: true,
+        }));
+    } else if !view.file_had_saved_image {
+        blocks.push(FormBlock::Row(FormRow {
+            id: D::ImportReportSavedImage,
+            label: &view.no_saved_image_label,
+            description: "",
+            control: FormControl::WrappedValue(""),
+            enabled: false,
+        }));
+    }
+    for section in &view.sections {
+        if !blocks.is_empty() {
+            blocks.push(FormBlock::Break);
+        }
+        blocks.push(FormBlock::GroupHeader {
+            warning: section.group == ImportReportGroup::NotImported,
+            heading: &section.heading,
+            hint: &section.subtitle,
+        });
+        for (row_index, item) in section.rows.iter().enumerate() {
+            if item.layers.is_empty() {
+                blocks.push(FormBlock::Row(FormRow {
+                    id: D::ImportReportRow(section.group, row_index),
+                    label: &item.title,
+                    description: "",
+                    control: FormControl::WrappedValue(&item.count_label),
+                    enabled: true,
+                }));
+            } else {
+                blocks.push(FormBlock::Row(FormRow {
+                    id: D::ImportReportRow(section.group, row_index),
+                    label: &item.title,
+                    description: "",
+                    control: FormControl::ExpanderDetail { value: &item.count_label, open: item.expanded },
+                    enabled: true,
+                }));
+                if item.expanded {
+                    blocks.push(FormBlock::Links {
+                        id: D::ImportReportLayers(section.group, row_index),
+                        entries: item.layers.iter().map(|layer| FormEntry {
+                            detail: &layer.detail,
+                            enabled: layer.layer.is_some(),
+                            ..entry(&layer.name)
+                        }).collect(),
+                    });
+                }
+            }
+        }
+        if let Some(extras) = section.extras_line.as_deref() {
+            blocks.push(FormBlock::Row(FormRow {
+                id: D::ImportReportExtras(section.group),
+                label: extras,
+                description: "",
+                control: FormControl::WrappedValue(""),
+                enabled: false,
+            }));
+        }
+    }
+    Form { blocks }
+}
+
 fn chosen<'a, T: PartialEq>(choices: &'a [ExportChoice<T>], current: &T) -> &'a str {
     choices.iter().find(|choice| &choice.value == current).map_or("", |choice| &choice.label)
 }
@@ -1351,12 +1473,25 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
                 root_blocks.push(Some(FormBlock::Break));
                 root_blocks.push(Some(FormBlock::Heading(&view.psd_changes_title)));
                 if let Some(empty) = view.psd_changes_empty.as_deref() {
-                    root_blocks.push(Some(FormBlock::Note(empty)));
+                    root_blocks.push(Some(FormBlock::Row(FormRow {
+                        id: D::ExportPsdChange(0),
+                        label: empty,
+                        description: "",
+                        control: FormControl::WrappedValue(""),
+                        enabled: true,
+                    })));
                 } else {
-                    for line in &view.psd_changes {
-                        root_blocks.push(Some(FormBlock::Note(line)));
+                    for (index, line) in view.psd_changes.iter().enumerate() {
+                        root_blocks.push(Some(FormBlock::Row(FormRow {
+                            id: D::ExportPsdChange(index),
+                            label: line,
+                            description: "",
+                            control: FormControl::WrappedValue(""),
+                            enabled: true,
+                        })));
                     }
                 }
+                root_blocks.push(Some(FormBlock::Break));
             }
             root_blocks.extend([
                 shown(view.show_size_page, described(D::ExportPage(0), &copy.size, &view.size_subtitle, FormControl::Next)),

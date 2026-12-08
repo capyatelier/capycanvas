@@ -694,3 +694,4 @@ workspace-tool-description-import-brushes = Nhập tệp cọ vào Thư viện c
 workspace-tool-description-export-brush-set = Xuất bộ cọ đang chọn
 workspace-tool-brush-set-description = Chuyển trực tiếp sang bộ cọ này
 workspace-refusal-brushes-changed-in-another-window = Cọ đã thay đổi ở cửa sổ khác. Hãy thử lại.
+workspace-tool-description-import-report = Xem những gì đã thay đổi hoặc chưa được nhập từ tệp gốc

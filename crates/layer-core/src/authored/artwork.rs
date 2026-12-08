@@ -15,6 +15,8 @@ pub type CoverageHandle = Handle<CoverageSource>;
 pub type EffectHandle = Handle<EffectApplication>;
 pub type SelectionHandle = Handle<SavedSelection>;
 pub type OutputHandle = Handle<Output>;
+pub type ImportReportHandle = Handle<super::ImportReportRecord>;
+pub type ImportNoteHandle = Handle<super::ImportNoteRecord>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Artwork {
@@ -31,6 +33,8 @@ pub struct Artwork {
     pub selections: Store<SavedSelection>,
     pub guides: Store<Guides>,
     pub outputs: Store<Output>,
+    pub import_reports: Store<super::ImportReportRecord>,
+    pub import_notes: Store<super::ImportNoteRecord>,
     pub default_output: OutputHandle,
     pub metadata: Arc<PhotoMetadata>,
     pub extensions: Arc<super::Extensions>,
@@ -217,7 +221,7 @@ impl Artwork {
             sdr:SdrRendition::default(), proof:None })?;
         Ok(Self { id:PortableId::random(), root, compositions, stacks, outputs, default_output,
             occurrences:Store::default(), paint:Store::default(), objects:Store::default(), vectors:Store::default(), coverage:Store::default(), effects:Store::default(),
-            selections:Store::default(), guides:Store::default(), metadata:Arc::new(PhotoMetadata::default()), extensions:Arc::default() })
+            selections:Store::default(), guides:Store::default(), import_reports:Store::default(), import_notes:Store::default(), metadata:Arc::new(PhotoMetadata::default()), extensions:Arc::default() })
     }
     pub fn capture(&self, checkpoint: CaptureCheckpoint) -> Result<ArtworkCapture, &'static str> {
         if checkpoint.document != self.id { return Err("Capture belongs to a different drawing"); }
@@ -271,6 +275,14 @@ impl Artwork {
         for (_,identity,_) in self.selections.iter() {insert(identity,Shape::Selection)?;}
         for (_,identity,_) in self.guides.iter() {insert(identity,Shape::Guides)?;}
         for (_,identity,output) in self.outputs.iter() {insert(identity,Shape::Output {composition:id(&self.compositions,output.composition)?})?;}
+        for (_,identity,report) in self.import_reports.iter() {
+            let composition = id(&self.compositions, report.composition)?;
+            insert(identity, Shape::ImportReport { composition, references: vec![composition] })?;
+        }
+        for (_,identity,note) in self.import_notes.iter() {
+            let occurrence = id(&self.occurrences, note.occurrence)?;
+            insert(identity, Shape::ImportNote { occurrence, references: vec![occurrence] })?;
+        }
         shape.outputs=self.outputs.iter().map(|(_,identity,_)|identity).collect();
         let mut roots=crate::RootInventory {authored_only:true,..Default::default()};roots.artwork(self);
         shape.resources=roots.resource_ids();

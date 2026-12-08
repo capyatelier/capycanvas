@@ -1,7 +1,7 @@
 use crate::clock::{WebClock, now_ns};
 use ctk_loop::{
     AsyncJob, Delivery, ExitNotice, FrameKind, FramePeriod, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock,
-    ShellJoin, Trigger, WorkerLane,
+    ShellJoin, Trigger, TurnYielder, WorkerLane,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -119,18 +119,26 @@ impl LoopHost for FrameLoopHost {
     }
 }
 
+fn submit_frame_job(job: Job) -> bool {
+    JOBS.with(|jobs| jobs.borrow_mut().push_back(job));
+    wake();
+    true
+}
+
 struct FrameLane;
 
 impl JobRunner for FrameLane {
     fn submit(&self, job: Job) -> bool {
-        JOBS.with(|jobs| jobs.borrow_mut().push_back(job));
-        wake();
-        true
+        submit_frame_job(job)
     }
 
     fn spawn(&self, job: AsyncJob) -> bool {
         wasm_bindgen_futures::spawn_local(job());
         true
+    }
+
+    fn turn_yielder(&self) -> TurnYielder {
+        TurnYielder::via_submit(submit_frame_job)
     }
 }
 

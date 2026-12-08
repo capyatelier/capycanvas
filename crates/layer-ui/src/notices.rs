@@ -8,6 +8,9 @@ use layer_engine::StrokeRefusal;
 use serde::Serialize;
 
 pub fn refusal_message(error: &str) -> Option<MessageId> {
+    if let Some(id) = crate::import_report::psd_import_error_message_id(error) {
+        return Some(id);
+    }
     match error {
         layer_core::MEMORY_BUDGET_EXCEEDED => Some(MessageId::DOCUMENTS_REFUSAL_ADMISSION_BUDGET),
         crate::DRAWING_MEMORY_EXCEEDED => Some(MessageId::DOCUMENTS_TOO_LARGE_MEMORY),
@@ -48,6 +51,7 @@ enum NoticeCopy {
     Vector { layer: OccurrenceHandle, name: std::sync::Arc<str>, reason: VectorRefusal },
     Rasterizing { label: MessageId, names: Vec<std::sync::Arc<str>> },
     BrushTypeDropped { brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>> },
+    PsdImportedClean { name: String },
 }
 
 #[derive(Clone)]
@@ -100,6 +104,11 @@ impl NoticeCopy {
                 args.set("type", localization.text(brush_type.label()).to_string());
                 args.set("dropped", dropped.iter().map(|s| s.as_ref()).collect::<Vec<_>>().join(", "));
                 return localization.format(MessageId::BRUSH_SETTINGS_TYPE_DROPPED, &args);
+            }
+            Self::PsdImportedClean { name } => {
+                let mut args = FluentArgs::new();
+                args.set("name", name.as_str());
+                return localization.format(MessageId::DOCUMENTS_IMPORT_REPORT_CLEAN_NOTICE, &args);
             }
         }.to_string()
     }
@@ -251,6 +260,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn raise_message_notice(&mut self, message: MessageId) {
         self.raise_notice(self.localization().text(message).to_string(), Vec::new());
         self.notices.copy = Some(NoticeCopy::Message(message));
+    }
+
+    pub fn raise_psd_imported_clean_notice(&mut self, name: String) {
+        let copy = NoticeCopy::PsdImportedClean { name };
+        let text = copy.text(self.localization(), &self.tools);
+        self.raise_notice(text, Vec::new());
+        self.notices.copy = Some(copy);
     }
 
     pub fn raise_request_failure(&mut self, error: String) {

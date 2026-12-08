@@ -120,7 +120,11 @@ impl ImportIntent {
         })
     }
     pub fn is_drawing_path(path: &std::path::Path) -> bool {
-        path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("capy"))
+        path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("capy")
+                || extension.eq_ignore_ascii_case("psd")
+                || extension.eq_ignore_ascii_case("psb")
+        })
     }
     pub fn is_brush_path(path: &std::path::Path) -> bool {
         path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {
@@ -156,11 +160,12 @@ pub enum ImportSource {
     #[default]
     Master,
     Photo,
+    Psd,
 }
 impl ImportSource {
     pub fn input_bytes_limit(self, project: ProjectLimits, photo: layer_color::photo::DecodeLimits) -> u64 {
         match self {
-            Self::Master => project.metadata_bytes.saturating_add(project.asset_bytes).saturating_add(project.raster_bytes),
+            Self::Master | Self::Psd => project.metadata_bytes.saturating_add(project.asset_bytes).saturating_add(project.raster_bytes),
             Self::Photo => photo.codec_bytes as u64,
         }
     }
@@ -169,11 +174,14 @@ impl ImportSource {
         Err(match self {
             Self::Master => "Package stream exceeds admission limit",
             Self::Photo => "The encoded image exceeds the codec budget",
+            Self::Psd => crate::import_report::PSD_ERROR_TOO_LARGE,
         }.into())
     }
     pub fn identify(prefix: &[u8], intent: ImportIntent) -> Result<Self, String> {
         let source = if prefix.starts_with(b"PK\x03\x04") {
             Self::Master
+        } else if prefix.starts_with(b"8BPS") {
+            Self::Psd
         } else {
             Self::Photo
         };
@@ -186,7 +194,7 @@ impl ImportSource {
     pub fn adoption_location(self, selected: Option<DocumentLocation>) -> Option<DocumentLocation> {
         match self {
             Self::Master => selected,
-            Self::Photo => None,
+            Self::Photo | Self::Psd => None,
         }
     }
 }
@@ -218,6 +226,8 @@ struct NativeOrigin {
 pub struct ImportedDocument {
     pub project: Document,
     pub source: ImportSource,
+    pub saved_composite: Option<layer_psd::SavedComposite>,
+    pub psd_source_name: Option<String>,
     native: Option<NativeOrigin>,
 }
 #[expect(clippy::large_enum_variant, reason = "Import completion moves its owned document without boxing the result")]
@@ -230,7 +240,15 @@ impl ImportedDocument {
         let Some(native)=&self.native else {return Ok(None);};
         crate::session_recovery::DestinationFingerprint::read(layer_core::package::transport::BackingReader::new(&native.source,cancelled)).map(Some)
     }
-    pub fn new(project: Document, source: ImportSource) -> Self { Self { project, source, native: None } }
+    pub fn new(project: Document, source: ImportSource) -> Self {
+        Self {
+            project,
+            source,
+            saved_composite: None,
+            psd_source_name: None,
+            native: None,
+        }
+    }
     pub fn preserve_unsupported(&self, reason: impl Into<String>) -> Option<layer_core::package::codec::OpenOutcome> {
         let native = self.native.as_ref()?;
         Some(layer_core::package::codec::OpenOutcome::Preserved {
@@ -299,7 +317,17 @@ pub fn read_import_with_decoder<R:Read+Seek>(
     photo_limits:layer_color::photo::DecodeLimits,cancelled:&AtomicBool,
     decode:impl FnOnce(BufReader<R>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
 )->Result<ImportOutcome,String> {
-    read_import_input(ImportInput {reader:input,backing:None},intent,policy,name,project_limits,photo_limits,cancelled,decode)
+    read_import_input(
+        ImportInput {reader:input,backing:None},
+        intent,
+        policy,
+        name,
+        project_limits,
+        photo_limits,
+        cancelled,
+        decode,
+        layer_psd::import_psd_reader,
+    )
 }
 pub fn read_import_backing(
     backing: layer_core::package::ImmutableBacking,
@@ -311,10 +339,56 @@ pub fn read_import_backing(
     cancelled: &AtomicBool,
 ) -> Result<ImportOutcome, String> {
     let reader=layer_core::package::transport::BackingReader::new(&backing,cancelled);
-    read_import_input(ImportInput {reader,backing:Some(backing.clone())},intent,policy,name,project_limits,photo_limits,cancelled,read_photo_reserved)
+    let psd_backing = backing.clone();
+    read_import_input(
+        ImportInput {reader,backing:Some(backing.clone())},
+        intent,
+        policy,
+        name,
+        project_limits,
+        photo_limits,
+        cancelled,
+        read_photo_reserved,
+        move |_reader, psd_name, psd_limits, cancel| {
+            let source = layer_psd::Source::new(BackingPsdSource { backing: psd_backing });
+            layer_psd::import_psd_source(source, psd_name, psd_limits, cancel)
+        },
+    )
 }
 fn read_photo_reserved<R:Read+Seek>(input:BufReader<R>,limits:layer_color::photo::DecodeLimits,cancelled:&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String> {
     layer_color::photo::read_photo_reserved(input,limits,cancelled,&layer_core::MemoryBudget::process())
+}
+struct BackingPsdSource {
+    backing: layer_core::package::ImmutableBacking,
+}
+impl layer_psd::ReadAt for BackingPsdSource {
+    fn len(&self) -> u64 {
+        self.backing.byte_len()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), layer_psd::PsdError> {
+        let total = self.backing.byte_len();
+        if offset.checked_add(buf.len() as u64).is_none_or(|end| end > total) {
+            return Err(layer_psd::PsdError::UnexpectedEof {
+                offset: usize::try_from(offset).unwrap_or(usize::MAX),
+                needed: buf.len(),
+            });
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut reader = layer_core::package::transport::BackingReader::new(&self.backing, &cancelled);
+        reader
+            .seek(std::io::SeekFrom::Start(offset))
+            .map_err(|e| layer_psd::PsdError::Read(e.to_string()))?;
+        reader.read_exact(buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                layer_psd::PsdError::UnexpectedEof {
+                    offset: usize::try_from(offset).unwrap_or(usize::MAX),
+                    needed: buf.len(),
+                }
+            } else {
+                layer_psd::PsdError::Read(e.to_string())
+            }
+        })
+    }
 }
 struct ImportInput<R> {reader:R,backing:Option<layer_core::package::ImmutableBacking>}
 #[expect(clippy::too_many_arguments,reason="The decoder supplies transport while import policy stays shared")]
@@ -327,6 +401,7 @@ fn read_import_input<R:Read+Seek>(
     photo_limits: layer_color::photo::DecodeLimits,
     cancelled:&AtomicBool,
     decode:impl FnOnce(BufReader<R>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
+    open_psd:impl FnOnce(BufReader<R>,&str,&layer_psd::PsdImportLimits,&AtomicBool)->Result<layer_psd::PsdImportOutcome,layer_psd::PsdImportError>,
 ) -> Result<ImportOutcome, String> {
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("Image import cancelled".into());
@@ -335,6 +410,8 @@ fn read_import_input<R:Read+Seek>(
     let source = ImportSource::identify(reader.fill_buf().map_err(|e| e.to_string())?, intent)?;
     if let Some(backing)=&input.backing {source.admit_input_bytes(backing.byte_len(),project_limits,photo_limits)?;}
     let mut native = None;
+    let mut saved_composite = None;
+    let mut psd_source_name = None;
     let project = match source {
         ImportSource::Master => {
             let limit = source.input_bytes_limit(project_limits, photo_limits);
@@ -376,11 +453,40 @@ fn read_import_input<R:Read+Seek>(
             document.reserve_import()?;
             document
         }
+        ImportSource::Psd => {
+            let mut psd_limits = layer_psd::PsdImportLimits {
+                project: project_limits,
+                memory_budget: Some(layer_core::MemoryBudget::process()),
+                ..layer_psd::PsdImportLimits::default()
+            };
+            let limit = source.input_bytes_limit(project_limits, photo_limits);
+            psd_limits.max_file_bytes = psd_limits.max_file_bytes.min(limit);
+            if intent == ImportIntent::Place {
+                let composite = layer_psd::import_psd_flattened_image_from_reader(&mut reader, &psd_limits, cancelled)
+                    .map_err(|err| crate::import_report::encode_psd_import_error(&err, true))?;
+                let stem = name.rsplit_once('.').map_or(name.as_ref(), |(stem, _)| stem);
+                let mut document = policy.photo_project((*composite.image).clone(), Default::default(), stem.into())?;
+                document.reserve_import()?;
+                document
+            } else {
+                let outcome = open_psd(reader, name.as_ref(), &psd_limits, cancelled)
+                    .map_err(|err| crate::import_report::encode_psd_import_error(&err, false))?;
+                saved_composite = outcome.saved_composite;
+                psd_source_name = Some(name.to_string());
+                outcome.document
+            }
+        }
     };
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("Image import cancelled".into());
     }
-    let imported = ImportedDocument { project, source, native };
+    let imported = ImportedDocument {
+        project,
+        source,
+        saved_composite,
+        psd_source_name,
+        native,
+    };
     if let Err(reason) = imported.project.admit(project_limits).and_then(|_| layer_color::validate_document_color(&imported.project)) {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("Image import cancelled".into()); }
         return match imported.preserve_unsupported(reason.clone()) {
@@ -599,7 +705,22 @@ impl ImageImportBatch {
         };
         #[cfg(target_arch="wasm32")]
         let limits=self.limits;
-        let mut photo=decode(BufReader::new(input),limits,cancelled).inspect_err(|_| {
+        let mut reader = BufReader::new(input);
+        let prefix = reader.fill_buf().map_err(|e| e.to_string())?;
+        if prefix.starts_with(b"8BPS") {
+            let psd_limits = layer_psd::PsdImportLimits {
+                memory_budget: Some(self.budget.clone()),
+                ..layer_psd::PsdImportLimits::default()
+            };
+            let composite = layer_psd::import_psd_flattened_image_from_reader(&mut reader, &psd_limits, cancelled)
+                .map_err(|err| crate::import_report::encode_psd_import_error(&err, true))?;
+            return self.append(
+                name.to_string(),
+                (*composite.image).clone(),
+                cancelled.load(std::sync::atomic::Ordering::Acquire),
+            );
+        }
+        let mut photo=decode(reader,limits,cancelled).inspect_err(|_| {
             if cancelled.load(std::sync::atomic::Ordering::Acquire) { self.invalidate(); }
         })?;
         let name = photo.display_name(name);
@@ -900,7 +1021,7 @@ mod tests {
         builder.finish().unwrap()
     }
     fn open(bytes: &[u8], intent: ImportIntent, policy: PhotoOpenPolicy, name: &str) -> Result<ImportedDocument, String> {
-        match read_import(std::io::Cursor::new(bytes), intent, policy,
+        match read_import(std::io::Cursor::new(bytes.to_vec()), intent, policy,
             photo_name(name, &crate::Localizer::shared(crate::UiLanguage::English)),
             Default::default(), photo_limits(), &Default::default())? {
             ImportOutcome::Editable(document) => Ok(document),
@@ -1061,7 +1182,7 @@ mod tests {
         let limits = ProjectLimits { layers: 1, ..Default::default() };
         document.validate_integrity().unwrap();
         assert!(document.admit(limits).is_err());
-        let outcome = read_import(std::io::Cursor::new(&bytes), ImportIntent::Open, Default::default(), "".into(), limits, photo_limits(), &AtomicBool::new(false)).unwrap();
+        let outcome = read_import(std::io::Cursor::new(bytes.clone()), ImportIntent::Open, Default::default(), "".into(), limits, photo_limits(), &AtomicBool::new(false)).unwrap();
         let ImportOutcome::Package(OpenOutcome::Preserved { source, preview: representation, outputs, .. }) = outcome else { panic!("valid package over aggregate admission must remain preserved") };
         assert_eq!(representation.unwrap().encoded(), preview.encoded());
         assert_eq!(outputs[0].id, document.artwork.outputs.id(document.artwork.default_output).unwrap());
@@ -1083,12 +1204,12 @@ mod tests {
             InputMember { name: "preview.png", length: preview.encoded().len() as u64, crc32: checksum(preview.encoded()), input: &mut preview_reader },
         ];
         let mut corrupted = Vec::new(); write_archive(&mut corrupted, &mut members, ProjectLimits::default().metadata_bytes as usize).unwrap();
-        let outcome = read_import(std::io::Cursor::new(&corrupted), ImportIntent::Open, Default::default(), "".into(), Default::default(), photo_limits(), &AtomicBool::new(false)).unwrap();
+        let outcome = read_import(std::io::Cursor::new(corrupted.clone()), ImportIntent::Open, Default::default(), "".into(), Default::default(), photo_limits(), &AtomicBool::new(false)).unwrap();
         let ImportOutcome::Package(OpenOutcome::RecoveredView { source, preview: representation, .. }) = outcome else { panic!("invalid required payload must recover only its verified representation") };
         assert_eq!(representation.encoded(), preview.encoded());
         let mut copied = Vec::new(); layer_core::package::codec::copy_original(&source, &mut copied, &AtomicBool::new(false)).unwrap();
         assert_eq!(copied, corrupted);
-        assert!(read_import(std::io::Cursor::new(&corrupted), ImportIntent::Open, Default::default(), "".into(), Default::default(), photo_limits(), &AtomicBool::new(true)).is_err());
+        assert!(read_import(std::io::Cursor::new(corrupted), ImportIntent::Open, Default::default(), "".into(), Default::default(), photo_limits(), &AtomicBool::new(true)).is_err());
     }
     #[test]
     fn native_candidate_retains_original_bytes_until_execution_admission() {
@@ -1121,14 +1242,14 @@ mod tests {
         document.validate(Default::default()).unwrap();
         assert!(layer_color::validate_document_color(&document).is_err());
         let bytes = native_bytes(&document);
-        let outcome = read_import(std::io::Cursor::new(&bytes), ImportIntent::Open, policy, "".into(), Default::default(), photo_limits(), &AtomicBool::new(false)).unwrap();
+        let outcome = read_import(std::io::Cursor::new(bytes.clone()), ImportIntent::Open, policy, "".into(), Default::default(), photo_limits(), &AtomicBool::new(false)).unwrap();
         let ImportOutcome::Package(layer_core::package::codec::OpenOutcome::Preserved { source, preview, outputs, reason }) = outcome else { panic!("unsupported execution must preserve native artwork") };
         assert!(preview.is_none());
         assert!(!reason.is_empty());
         assert_eq!(outputs.len(), document.artwork.outputs.len());
         let mut copied = Vec::new(); layer_core::package::codec::copy_original(&source, &mut copied, &AtomicBool::new(false)).unwrap();
         assert_eq!(copied, bytes);
-        assert!(read_import(std::io::Cursor::new(&bytes), ImportIntent::Open, policy, "".into(), Default::default(), photo_limits(), &AtomicBool::new(true)).is_err());
+        assert!(read_import(std::io::Cursor::new(bytes), ImportIntent::Open, policy, "".into(), Default::default(), photo_limits(), &AtomicBool::new(true)).is_err());
     }
     #[test]
     fn photo_creation_and_reinterpretation_keep_supplied_names_and_source_pixels() {
@@ -1342,5 +1463,131 @@ mod tests {
             .unwrap();
         assert!(batch.take_sources(true).is_err());
         assert!(batch.take_sources(false).is_err());
+    }
+
+    #[test]
+    fn place_psd_preserves_dotted_name_and_skips_huge_layer_section_within_budget() {
+        let mut builder = psd_format::PsdBuilder::new(8, 8);
+        builder.push_layer(psd_format::LayerSpec::new(
+            "Layer",
+            0,
+            0,
+            8,
+            8,
+            psd_format::PixelData::Rgba8([10, 20, 220, 255].repeat(64)),
+        ));
+        builder.composite(psd_format::PixelData::Rgba8([30, 180, 90, 255].repeat(64)));
+        let mut file = psd_format::PsdFile::from_bytes(&builder.to_bytes().unwrap()).unwrap();
+        file.global_blocks
+            .push(psd_format::TaggedBlock::new(*b"JUNK", vec![0x5Au8; 2 * 1024 * 1024]));
+        let psd_bytes = file.to_bytes().unwrap();
+        assert!(psd_bytes.len() > 2 * 1024 * 1024);
+
+        let budget = layer_core::MemoryBudget::new();
+        let headroom = budget.import_headroom_bytes();
+        let _drain = budget
+            .admit_import(headroom.saturating_sub(512 * 1024))
+            .unwrap();
+        assert!(budget.import_headroom_bytes() < psd_bytes.len() as u64);
+
+        let mut batch = ImageImportBatch::with_budget(
+            Default::default(),
+            RgbSpace::Srgb,
+            photo_limits(),
+            budget,
+        );
+        batch
+            .read(
+                std::io::Cursor::new(&psd_bytes),
+                "cover.final",
+                &AtomicBool::new(false),
+            )
+            .expect("seekable PSD placement must skip large layer section within budget");
+        let prepared = batch.take_sources(false).unwrap();
+        assert_eq!(prepared.sources.len(), 1);
+        assert_eq!(prepared.sources[0].0, "cover.final");
+    }
+
+    #[test]
+    fn native_open_psd_larger_than_headroom_succeeds_through_seekable_reader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingReadSeek {
+            inner: std::io::Cursor<Vec<u8>>,
+            bytes_read: Arc<AtomicUsize>,
+        }
+        impl Read for CountingReadSeek {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl Seek for CountingReadSeek {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let mut builder = psd_format::PsdBuilder::new(8, 8);
+        builder.push_layer(psd_format::LayerSpec::new(
+            "Layer",
+            0,
+            0,
+            8,
+            8,
+            psd_format::PixelData::Rgba8([10, 20, 220, 255].repeat(64)),
+        ));
+        builder.composite(psd_format::PixelData::Rgba8([30, 180, 90, 255].repeat(64)));
+        let mut file = psd_format::PsdFile::from_bytes(&builder.to_bytes().unwrap()).unwrap();
+        file.resources.push(psd_format::ImageResource::new(
+            psd_format::resources::ids::THUMBNAIL,
+            vec![0xAAu8; 3 * 1024 * 1024],
+        ));
+        let psd_bytes = file.to_bytes().unwrap();
+        assert!(psd_bytes.len() > 3 * 1024 * 1024);
+
+        let limits = ProjectLimits {
+            raster_bytes: 2 * 1024 * 1024,
+            ..ProjectLimits::for_import()
+        };
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReadSeek {
+            inner: std::io::Cursor::new(psd_bytes.clone()),
+            bytes_read: Arc::clone(&bytes_read),
+        };
+        let outcome = read_import(
+            reader,
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("huge-thumb.psd"),
+            limits,
+            photo_limits(),
+            &AtomicBool::new(false),
+        )
+        .expect("native Open must stream seekable PSD without buffering skipped resources");
+        let ImportOutcome::Editable(imported) = outcome else {
+            panic!("expected editable PSD outcome");
+        };
+        assert_eq!(imported.source, ImportSource::Psd);
+        assert_eq!(imported.project.composition().size, [8, 8]);
+        assert!(
+            bytes_read.load(Ordering::Relaxed) < 256 * 1024,
+            "seekable open must skip 3 MiB thumbnail resource, read {} bytes",
+            bytes_read.load(Ordering::Relaxed)
+        );
+
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(psd_bytes))).unwrap();
+        let backing_outcome = read_import_backing(
+            backing,
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("huge-thumb.psd"),
+            limits,
+            photo_limits(),
+            &AtomicBool::new(false),
+        )
+        .expect("backing Open must also stream PSD within budget");
+        assert!(matches!(backing_outcome, ImportOutcome::Editable(_)));
     }
 }

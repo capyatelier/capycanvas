@@ -409,20 +409,29 @@ color-features-export-format-psb = Photoshop ビッグドキュメント (PSB)
 color-features-export-psd-changes-title = PSD での変更点
 color-features-export-psd-new-changes-title = 前回の書き出し以降の新しい変更点
 color-features-export-psd-kept-as-layers = すべてレイヤーとして保持されます。
-color-features-export-psd-wet-paint = { $layer }: ウェット絵具を乾いたピクセルとして保存
-color-features-export-psd-vector = { $layer }: ベクターレイヤーをピクセルとして保存
-color-features-export-psd-image-object = { $layer }: 画像レイヤーをピクセルとして保存
-color-features-export-psd-paper = { $layer }: 紙レイヤーをピクセルとして保存
-color-features-export-psd-generator = { $layer }: { $effect } をピクセルとして保存
-color-features-export-psd-filter-layer = { $layer }: { $effect } をレイヤーに統合
-color-features-export-psd-filter-below = { $layer }: { $effect } を下のレイヤーと統合（元のレイヤーは非表示で保持）
-color-features-export-psd-close-match = { $layer }: { $adjustment } は近似一致です
-color-features-export-psd-linear-blend = 8 / 16 ビット PSD レイヤーは知覚的に合成されるため、色がわずかに変化することがあります。
-color-features-export-psd-float16 = 16 ビット浮動小数点は 32 ビット浮動小数点として書き出されます。
+color-features-export-psd-wet-paint = { $layer } のウェット絵具は乾いたピクセルとして保存されます。
+color-features-export-psd-vector = { $layer } のベクター図形はピクセルとして保存されます。
+color-features-export-psd-image-object = { $layer } の画像はピクセルとして保存されます。
+color-features-export-psd-paper = { $layer } はピクセルとして保存されます。
+color-features-export-psd-generator = { $layer } の { $effect } はピクセルとして保存されます。
+color-features-export-psd-generator-same = { $effect } はピクセルとして保存されます。
+color-features-export-psd-filter-layer = { $layer } の { $effect } は対象レイヤーに統合されます。
+color-features-export-psd-filter-layer-same = { $effect } は対象レイヤーに統合されます。
+color-features-export-psd-filter-below = { $layer } の { $effect } は下のレイヤーと統合されます。元のレイヤーは非表示で残ります。
+color-features-export-psd-filter-below-same = { $effect } は下のレイヤーと統合されます。元のレイヤーは非表示で残ります。
+color-features-export-psd-close-match = { $layer } の { $adjustment } は Photoshop で近い見た目になります。
+color-features-export-psd-close-match-same = { $adjustment } は Photoshop で近い見た目になります。
+color-features-export-psd-linear-blend = 8 / 16 ビット PSD レイヤーは Photoshop で合成方法が異なるため、色がわずかに変化することがあります。
+color-features-export-psd-float16 = 16 ビット浮動小数点は 32 ビット浮動小数点として保存されます。
 color-features-export-psd-large-psb = ビッグドキュメント（.psb）として保存されます。
-color-features-export-psd-alpha-limit = { $count } 件の保存済み選択範囲が Photoshop の 52 チャンネル上限を超えるため省略されます。
-color-features-export-psd-paper-relief = { $layer }: 紙の凹凸を描画レイヤーと統合（元のレイヤーは非表示で保持）
-color-features-export-psd-mask-merged = { $layer }: レイヤーマスクをフィルターと統合
-color-features-export-psd-mask-inverted = { $layer }: 反転マスクをマスクピクセルに焼き込み
-color-features-export-psd-color-mode = { $layer }: グレースケールまたは 2 階調レイヤーを RGB として保存
-color-features-export-psd-guides-dropped = 水平・垂直以外のガイド { $count } 本は省略されます（Photoshop は水平・垂直ガイドのみ対応）。
+color-features-export-psd-alpha-limit = { $count ->
+   *[other] 保存済み選択範囲 { $count } 件は Photoshop の 52 チャンネル上限を超えるため保存されません。
+}
+color-features-export-psd-paper-relief = { $layer } の紙の凹凸は描画レイヤーと統合されます。元のレイヤーは非表示で残ります。
+color-features-export-psd-paper-relief-same = 紙の凹凸は描画レイヤーと統合されます。元のレイヤーは非表示で残ります。
+color-features-export-psd-mask-merged = { $layer } のレイヤーマスクはフィルターに統合されます。
+color-features-export-psd-mask-inverted = { $layer } の反転マスクは通常のマスクとして保存されます。
+color-features-export-psd-color-mode = { $layer } は RGB カラーで保存されます。
+color-features-export-psd-guides-dropped = { $count ->
+   *[other] 斜めのガイド { $count } 本は保存されません。Photoshop は水平と垂直のガイドのみ対応しています。
+}

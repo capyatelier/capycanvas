@@ -13,6 +13,7 @@ use crate::theme::{CapyTextInput, CapyTheme, LIST_ROW_TINT};
 
 pub const LAYER_TYPE_BADGE_SIZE: f32 = 14.0;
 pub const LAYER_TYPE_BADGE_ICON: f32 = 12.0;
+pub const LAYER_IMPORT_NOTE_BADGE_SIZE: f32 = 12.0;
 pub const LAYER_ROW_COL_GAP: f32 = 4.0;
 pub const LAYER_VIS_COL_WIDTH: f32 = 22.0;
 pub const LAYER_SEL_COL_WIDTH: f32 = 20.0;
@@ -39,7 +40,17 @@ pub struct LayerThumbSpec<'a> {
     pub ring: (u64, LayerRowControl),
     pub type_badge_icon: Option<&'a str>,
     pub pass_through_icon: Option<&'a str>,
+    pub import_note: bool,
     pub state: Interaction,
+}
+
+pub fn layer_import_note_badge_rect(thumb: Rect) -> Rect {
+    Rect::new(
+        thumb.max_x() - LAYER_IMPORT_NOTE_BADGE_SIZE,
+        thumb.y,
+        LAYER_IMPORT_NOTE_BADGE_SIZE,
+        LAYER_IMPORT_NOTE_BADGE_SIZE,
+    )
 }
 
 pub fn layer_depth_indent(depth: u32) -> f32 {
@@ -338,8 +349,16 @@ impl<'a> LayerRowView<'a> {
         }
         let lock = self.slots.lock;
         if (layer.locked || layer.alpha_locked) && !visible(lock).is_empty() {
-            ctx.a11y_owned_scrolled(Some(ids.row), child("lock"), owner, lock, clip, || labeled_node(
+            ctx.a11y_owned_scrolled(Some(ids.row), child("lock"), owner.clone(), lock, clip, || labeled_node(
                 Role::Image, author("lock"), loc.text(if layer.locked { MessageId::NATIVE_LAYERS_LOCKED } else { MessageId::NATIVE_LAYERS_ALPHA_LOCKED }).as_ref(), Some(visible(lock))));
+        }
+        if let Some(label) = layer.import_note_label.as_deref() {
+            let badge = layer_import_note_badge_rect(self.slots.thumb);
+            let bounds = visible(badge);
+            if !bounds.is_empty() {
+                ctx.a11y_owned_scrolled(Some(ids.row), child("import-note"), owner, badge, clip, || labeled_node(
+                    Role::Image, author("import-note"), label, Some(bounds)));
+            }
         }
     }
 
@@ -378,8 +397,12 @@ impl<'a> LayerRowView<'a> {
             ring: (layer.id, C::Content),
             type_badge_icon: wants_thumb.then(|| folder_icon.or_else(|| (!layer.selection_layer).then_some(layer.content_icon.as_deref()).flatten())).flatten(),
             pass_through_icon: layer.pass_through.then_some("layer-group-pass-through-symbolic"),
+            import_note: layer.import_note_label.is_some(),
             state: interaction.get(C::Content),
         });
+        if let Some(label) = layer.import_note_label.as_deref() {
+            element(E::Icon, layer_import_note_badge_rect(slots.thumb), Some(label));
+        }
         if let Some(r) = slots.load {
             let icon = "layer-selection-load-symbolic";
             paint_layer_icon(ctx, theme, r, icon, ic.md, Tone::Row, interaction.get(C::Load));
@@ -560,6 +583,17 @@ pub fn paint_layer_thumbnail<T, O>(
         ctx.declare(badge).fill(c.text_input_fill).radii(Radii::uniform(2.0)).finish();
         ctx.declare(badge.inset(Edges::all(1.0))).icon_id(IconId::intern(icon), ink, Some(LAYER_TYPE_BADGE_ICON)).finish();
     }
+    if spec.import_note {
+        let badge = layer_import_note_badge_rect(spec.rect);
+        let ink = if c.dark { c.panel_opaque } else { c.accent_fg };
+        ctx.declare(badge)
+            .fill(c.warning)
+            .circle()
+            .finish();
+        ctx.declare(badge)
+            .text("!", ctk::TypeStyle { size: 9.0, line_height: 9.0, weight: 700.0 }, ink, TextAlign::Center)
+            .finish();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -715,7 +749,13 @@ pub struct BubbleCardLayout {
 }
 impl BubbleCardLayout {
     pub fn compute(body: Rect, full: bool, properties: bool, has_summary: bool, m: &CapyMetrics) -> Self {
-        let content = Rect::new(body.x, body.y, body.width, (body.height - layer_ui::LayerDrawerSizing::FOOTER_HEIGHT).max(0.));
+        Self::compute_with_summary_lines(body, full, properties, usize::from(has_summary), m)
+    }
+
+    pub fn compute_with_summary_lines(body: Rect, full: bool, properties: bool, summary_lines: usize, m: &CapyMetrics) -> Self {
+        let extra = summary_lines.saturating_sub(1) as f32 * m.typography.caption.line_height;
+        let footer_h = layer_ui::LayerDrawerSizing::FOOTER_HEIGHT + extra;
+        let content = Rect::new(body.x, body.y, body.width, (body.height - footer_h).max(0.));
         let footer = Rect::new(body.x, content.max_y(), body.width, body.height - content.height);
         let divider = Rect::new(footer.x, footer.y, footer.width, 1.0);
         let mut disclosure = Rect::new(footer.x, footer.y + 1.0, footer.width, (footer.height - 1.0).max(0.));
@@ -734,10 +774,10 @@ impl BubbleCardLayout {
         });
         let width = (chevron.x - m.spacing.sm - x).max(0.0);
         let label_height = m.typography.body.line_height;
-        let summary_height = if has_summary { m.typography.caption.line_height } else { 0.0 };
+        let summary_height = if summary_lines > 0 { m.typography.caption.line_height * summary_lines as f32 } else { 0.0 };
         let y = disclosure.y + (disclosure.height - label_height - summary_height) * 0.5;
         Self { content, divider, add, disclosure, chevron, icon, label: Rect::new(x, y, width, label_height),
-            summary: has_summary.then(|| Rect::new(x, y + label_height, width, summary_height)),
+            summary: (summary_lines > 0).then(|| Rect::new(x, y + label_height, width, summary_height)),
             align: if full { TextAlign::Start } else { TextAlign::End } }
     }
 }
@@ -918,6 +958,7 @@ mod tests {
             pass_through: false, reference: false, group: true, object: false, can_drop_below: true, bottom_paper: false,
             drag_from_handle: true, drag_from_body: &[], depth: 0, collapsed: false, blend: 0,
             blend_label: String::new(), paint_revision: 0, mask_revision: 0, mask_id: None, fill_color: None, paper: None,
+            import_note_label: None,
         }
     }
 
@@ -987,6 +1028,7 @@ mod tests {
                 ring: (1, LayerRowControl::Content),
                 type_badge_icon: Some("layer-folder-symbolic"),
                 pass_through_icon: None,
+                import_note: false,
                 state: Interaction::default(),
             });
         });
@@ -1084,6 +1126,41 @@ mod tests {
         layer.depth = 1;
         let s1 = LayerRowSlots::for_layer(row, &layer, m);
         assert!((s1.thumb.x - s0.thumb.x - 8.0).abs() < 0.01);
+    }
 
+    #[test]
+    fn thumbnail_import_note_renders_amber_circle_badge_in_light_and_dark() {
+        for dark in [false, true] {
+            let theme = if dark { CapyTheme::dark_default() } else { CapyTheme::light_default() };
+            let thumb = Rect::new(10.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
+            let mut comps = Components::new();
+            comps.push(TestComp(Some(|ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
+                paint_layer_thumbnail(ctx, t, &LayerThumbSpec {
+                    rect: thumb,
+                    texture_id: Some(7),
+                    fill_color: None,
+                    fallback_icon: None,
+                    editing: false,
+                    ring: (1, LayerRowControl::Content),
+                    type_badge_icon: Some("layer-folder-symbolic"),
+                    pass_through_icon: None,
+                    import_note: true,
+                    state: Interaction::default(),
+                });
+            })));
+            let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0);
+            let mut splice = asm.splice_target();
+            comps.build_scene(&theme, [400.0, 400.0], 1.0, &mut splice);
+            let badge = layer_import_note_badge_rect(thumb);
+            assert!(asm.list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::QuadSdf { rect, fill, shape: ctk_scene::ShapeKind::Circle, .. }
+                    if *rect == badge && *fill == theme.palette.warning.0
+            )));
+            assert!(asm.list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::TextRun(run) if run.text.as_ref() == "!" && run.rect == badge
+            )));
+        }
     }
 }

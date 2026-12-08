@@ -397,23 +397,34 @@ color-features-color-file-exists = Esiste già un file con questo nome. Scegli u
 color-features-export-format-svg = Vettoriale SVG
 color-features-export-format-psd = Photoshop (PSD)
 color-features-export-format-psb = Documento grande Photoshop (PSB)
-color-features-export-psd-changes-title = Modifiche in PSD
+color-features-export-psd-changes-title = Modifiche nel PSD
 color-features-export-psd-new-changes-title = Nuove modifiche dall’ultima esportazione
-color-features-export-psd-kept-as-layers = Tutto è mantenuto come livelli.
-color-features-export-psd-wet-paint = { $layer }: colore umido salvato come pixel asciutti
-color-features-export-psd-vector = { $layer }: livello vettoriale salvato come pixel
-color-features-export-psd-image-object = { $layer }: livello immagine salvato come pixel
-color-features-export-psd-paper = { $layer }: livello carta salvato come pixel
-color-features-export-psd-generator = { $layer }: { $effect } salvato come pixel
-color-features-export-psd-filter-layer = { $layer }: { $effect } unito al livello
-color-features-export-psd-filter-below = { $layer }: { $effect } unito ai livelli sottostanti (originali mantenuti nascosti)
-color-features-export-psd-close-match = { $layer }: { $adjustment } è una corrispondenza vicina
-color-features-export-psd-linear-blend = I livelli PSD a 8 e 16 bit si fondono in modo percettivo; i colori possono variare leggermente.
-color-features-export-psd-float16 = La virgola mobile a 16 bit viene scritta a 32 bit.
+color-features-export-psd-kept-as-layers = Tutto viene mantenuto come livelli.
+color-features-export-psd-wet-paint = Il colore bagnato su { $layer } viene salvato come pixel asciutti.
+color-features-export-psd-vector = Le forme vettoriali su { $layer } vengono salvate come pixel.
+color-features-export-psd-image-object = L’immagine su { $layer } viene salvata come pixel.
+color-features-export-psd-paper = { $layer } viene salvato come pixel.
+color-features-export-psd-generator = { $effect } su { $layer } viene salvato come pixel.
+color-features-export-psd-generator-same = { $effect } viene salvato come pixel.
+color-features-export-psd-filter-layer = { $effect } su { $layer } viene unito nel suo livello.
+color-features-export-psd-filter-layer-same = { $effect } viene unito nel suo livello.
+color-features-export-psd-filter-below = { $effect } su { $layer } viene unito ai livelli sottostanti. Gli originali restano nascosti.
+color-features-export-psd-filter-below-same = { $effect } viene unito ai livelli sottostanti. Gli originali restano nascosti.
+color-features-export-psd-close-match = { $adjustment } su { $layer } è una corrispondenza ravvicinata in Photoshop.
+color-features-export-psd-close-match-same = { $adjustment } è una corrispondenza ravvicinata in Photoshop.
+color-features-export-psd-linear-blend = I livelli PSD a 8 e 16 bit si fondono diversamente in Photoshop. I colori possono variare leggermente.
+color-features-export-psd-float16 = La virgola mobile a 16 bit viene salvata a 32 bit.
 color-features-export-psd-large-psb = Salvato come documento grande (.psb).
-color-features-export-psd-alpha-limit = { $count } selezioni salvate superano il limite di 52 canali di Photoshop e vengono omesse.
-color-features-export-psd-paper-relief = { $layer }: rilievo della carta unito ai livelli dipinti (originali mantenuti nascosti)
-color-features-export-psd-mask-merged = { $layer }: maschera di livello unita al filtro
-color-features-export-psd-mask-inverted = { $layer }: maschera invertita applicata ai pixel della maschera
-color-features-export-psd-color-mode = { $layer }: livello in scala di grigi o due toni salvato come RGB
-color-features-export-psd-guides-dropped = { $count } guide non ortogonali vengono omesse (Photoshop supporta solo guide orizzontali e verticali).
+color-features-export-psd-alpha-limit = { $count ->
+    [one] 1 selezione salvata supera il limite di 52 canali di Photoshop e non verrà salvata.
+   *[other] { $count } selezioni salvate superano il limite di 52 canali di Photoshop e non verranno salvate.
+}
+color-features-export-psd-paper-relief = Il rilievo della carta su { $layer } viene unito ai livelli dipinti. Gli originali restano nascosti.
+color-features-export-psd-paper-relief-same = Il rilievo della carta viene unito ai livelli dipinti. Gli originali restano nascosti.
+color-features-export-psd-mask-merged = La maschera di livello su { $layer } viene unita al filtro.
+color-features-export-psd-mask-inverted = La maschera invertita su { $layer } viene salvata come maschera normale.
+color-features-export-psd-color-mode = { $layer } viene salvato in colore RGB.
+color-features-export-psd-guides-dropped = { $count ->
+    [one] 1 guida inclinata non verrà salvata. Photoshop supporta solo guide orizzontali e verticali.
+   *[other] { $count } guide inclinate non verranno salvate. Photoshop supporta solo guide orizzontali e verticali.
+}

@@ -33,7 +33,7 @@ pub struct OffscreenFrameSnapshot {
 }
 
 impl OffscreenFrameSnapshot {
-    pub(crate) fn new(
+    pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
         texture: wgpu::Texture,

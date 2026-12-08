@@ -153,6 +153,20 @@ fn tile_storage_bytes(w: u64, h: u64, bpp: u64) -> u64 {
     tiles_x.saturating_mul(tiles_y).saturating_mul(tile_bytes)
 }
 
+pub fn head_retained_bytes(
+    color_mode_data: &[u8],
+    resources: &[psd_format::ImageResource],
+) -> u64 {
+    let mut total = color_mode_data.len() as u64;
+    for resource in resources {
+        total = total
+            .saturating_add(std::mem::size_of::<psd_format::ImageResource>() as u64)
+            .saturating_add(resource.name.len() as u64)
+            .saturating_add(resource.data.len() as u64);
+    }
+    total
+}
+
 pub fn estimate_import_bytes(file: &PsdFile) -> u64 {
     let source_bps: u64 = match file.header.depth {
         1 | 8 => 1,
@@ -167,7 +181,7 @@ pub fn estimate_import_bytes(file: &PsdFile) -> u64 {
     let source_color_channels = u64::from(file.header.color_mode.color_channels().unwrap_or(3));
     let bpp = source_bps.saturating_mul(output_channels);
     let coverage_bps: u64 = if file.header.depth <= 8 { 1 } else { 2 };
-    let mut retained = 0u64;
+    let mut retained = head_retained_bytes(&file.color_mode_data, &file.resources);
     let mut peak_scratch = 0u64;
 
     let merged_pixels = u64::from(file.header.width).saturating_mul(u64::from(file.header.height));

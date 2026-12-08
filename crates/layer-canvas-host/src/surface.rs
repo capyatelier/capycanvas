@@ -119,6 +119,13 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         None
     }
+    fn on_offscreen_frame(
+        &mut self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _texture: &wgpu::Texture,
+        _extent: [u32; 2],
+    ) {}
     fn on_offscreen_present(&mut self, _extent: [u32; 2]) {}
     fn on_surface_configured(&mut self) {}
     fn attached(&self) -> bool {

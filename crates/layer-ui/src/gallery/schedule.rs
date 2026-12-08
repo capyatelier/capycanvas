@@ -51,6 +51,14 @@ pub enum GalleryLeaveAction {
     KeepTabClean,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UntouchedKind {
+    #[default]
+    None,
+    StagedBlank,
+    PendingImport,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GallerySaveSchedule {
     last_written_checkpoint: Option<u64>,
@@ -58,7 +66,7 @@ pub struct GallerySaveSchedule {
     last_edit_ms: Option<u64>,
     in_flight_checkpoint: Option<u64>,
     pending_trigger: Option<GallerySaveTrigger>,
-    staged_untouched: bool,
+    untouched: UntouchedKind,
 }
 
 impl GallerySaveSchedule {
@@ -69,7 +77,7 @@ impl GallerySaveSchedule {
             last_edit_ms: None,
             in_flight_checkpoint: None,
             pending_trigger: None,
-            staged_untouched: false,
+            untouched: UntouchedKind::None,
         }
     }
 
@@ -80,7 +88,18 @@ impl GallerySaveSchedule {
             last_edit_ms: None,
             in_flight_checkpoint: None,
             pending_trigger: None,
-            staged_untouched: true,
+            untouched: UntouchedKind::StagedBlank,
+        }
+    }
+
+    pub fn for_pending_import(checkpoint: u64) -> Self {
+        Self {
+            last_written_checkpoint: None,
+            last_edit_checkpoint: Some(checkpoint),
+            last_edit_ms: None,
+            in_flight_checkpoint: None,
+            pending_trigger: None,
+            untouched: UntouchedKind::PendingImport,
         }
     }
 
@@ -91,7 +110,7 @@ impl GallerySaveSchedule {
             last_edit_ms: Some(now_ms),
             in_flight_checkpoint: None,
             pending_trigger: None,
-            staged_untouched: false,
+            untouched: UntouchedKind::None,
         }
     }
 
@@ -107,12 +126,16 @@ impl GallerySaveSchedule {
             last_edit_ms: Some(now_ms),
             in_flight_checkpoint: None,
             pending_trigger: None,
-            staged_untouched: false,
+            untouched: UntouchedKind::None,
         }
     }
 
     pub fn is_staged_untouched(&self) -> bool {
-        self.staged_untouched
+        self.untouched == UntouchedKind::StagedBlank
+    }
+
+    pub fn is_pending_import_untouched(&self) -> bool {
+        self.untouched == UntouchedKind::PendingImport
     }
 
     pub fn is_in_flight(&self) -> bool {
@@ -124,7 +147,7 @@ impl GallerySaveSchedule {
     }
 
     pub fn is_dirty(&self, current_checkpoint: u64) -> bool {
-        if self.staged_untouched {
+        if self.untouched != UntouchedKind::None {
             return false;
         }
         self.last_written_checkpoint != Some(current_checkpoint)
@@ -132,14 +155,14 @@ impl GallerySaveSchedule {
 
     pub fn note_edit(&mut self, checkpoint: u64, now_ms: u64) {
         if self.last_edit_checkpoint != Some(checkpoint) {
-            self.staged_untouched = false;
+            self.untouched = UntouchedKind::None;
             self.last_edit_checkpoint = Some(checkpoint);
             self.last_edit_ms = Some(now_ms);
         }
     }
 
     pub fn note_raster_edit(&mut self, checkpoint: u64, now_ms: u64) {
-        self.staged_untouched = false;
+        self.untouched = UntouchedKind::None;
         self.last_edit_checkpoint = Some(checkpoint);
         if self.last_written_checkpoint == Some(checkpoint) {
             self.last_written_checkpoint = None;
@@ -155,8 +178,15 @@ impl GallerySaveSchedule {
     }
 
     fn trigger_qualifies(&self, trigger: GallerySaveTrigger, current_checkpoint: u64, now_ms: u64) -> bool {
-        if self.staged_untouched {
-            return matches!(trigger, GallerySaveTrigger::ManualSave);
+        match self.untouched {
+            UntouchedKind::StagedBlank => return matches!(trigger, GallerySaveTrigger::ManualSave),
+            UntouchedKind::PendingImport => {
+                return matches!(
+                    trigger,
+                    GallerySaveTrigger::ManualSave | GallerySaveTrigger::LeaveToGallery
+                );
+            }
+            UntouchedKind::None => {}
         }
         if self.last_written_checkpoint == Some(current_checkpoint) {
             return false;
@@ -204,7 +234,7 @@ impl GallerySaveSchedule {
     }
 
     pub fn leave_action(&mut self, current_checkpoint: u64, now_ms: u64) -> GalleryLeaveAction {
-        if self.staged_untouched && self.in_flight_checkpoint.is_none() {
+        if self.untouched == UntouchedKind::StagedBlank && self.in_flight_checkpoint.is_none() {
             return GalleryLeaveAction::DiscardBlankTab;
         }
         match self.request_write(GallerySaveTrigger::LeaveToGallery, current_checkpoint, now_ms) {
@@ -217,7 +247,7 @@ impl GallerySaveSchedule {
     }
 
     pub fn begin_write(&mut self, checkpoint: u64) {
-        self.staged_untouched = false;
+        self.untouched = UntouchedKind::None;
         self.in_flight_checkpoint = Some(checkpoint);
         self.pending_trigger = None;
     }

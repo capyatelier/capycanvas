@@ -250,6 +250,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 .filter(|id| !(menu == M::View && self.proof_panel_command(*id)))
                                 .filter(|id| !(menu == M::View && self.state.platform == Platform::Windows
                                     && *id == CommandId::SdrRendition))
+                                .filter(|id| *id != CommandId::ImportReport || self.engine.document().import_report().is_some())
                                 .filter(|id| !matches!(id, CommandId::SdrRendition | CommandId::PreviewSdr) || self.engine.document().composition().color.depth.is_float())
                                 .filter(|id| {
                                     !(menu == M::View

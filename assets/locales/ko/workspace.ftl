@@ -723,3 +723,4 @@ workspace-tool-description-import-brushes = 브러시 파일을 브러시 라이
 workspace-tool-description-export-brush-set = 현재 브러시 세트를 내보냅니다
 workspace-tool-brush-set-description = 이 브러시 세트로 바로 전환합니다
 workspace-refusal-brushes-changed-in-another-window = 다른 창에서 브러시가 변경되었습니다. 다시 시도하세요.
+workspace-tool-description-import-report = 원본 파일에서 변경되었거나 가져오지 못한 항목을 확인합니다

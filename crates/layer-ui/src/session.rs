@@ -2731,6 +2731,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// drawers, then what the canvas bar edits or an enabled Escape binding,
     /// then open columns.
     fn escape_one(&mut self, modifiers: Modifiers) -> Result<Option<UiChange>, String> {
+        if self.files.import_report.comparing {
+            let (regions, needs_present) = self.import_report_action(ImportReportAction::StopCompare)?;
+            return Ok(Some(self.changed(regions, needs_present)));
+        }
         if self.phone_layout().is_some() && (self.state.phone.menu || self.state.phone.hidden) {
             if self.state.phone.menu {
                 return self.dispatch(UiAction::Phone { action: PhoneAction::MenuBack { route: self.state.phone.menu_navigation.current() } }).map(Some);
@@ -2883,6 +2887,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::RasterizeLayer | CommandId::ConvertToObject => self.conversion_refusal(id).is_none(),
             CommandId::ExportAgain => self.files.last_export.is_some() && self.require_action_idle().is_ok() && !self.state.document_file.busy,
+            CommandId::ImportReport => {
+                (self.engine.document().import_report().is_some()
+                    || self.files.saved_composite.is_some())
+                    && self.require_action_idle().is_ok()
+                    && !self.state.document_file.busy
+            }
             CommandId::AssignProfile | CommandId::ConvertColorSpace | CommandId::ChangeBitDepth | CommandId::ImportImage | CommandId::PasteAsNewImage | CommandId::DocumentProperties | CommandId::NewDocument | CommandId::OpenDocument | CommandId::ExportDocument => {
                 self.require_action_idle().is_ok() && !self.state.document_file.busy
             }
@@ -4930,6 +4940,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if appearance { regions |= self.dispatch(UiAction::Invoke { command: CommandId::SoftProofSetup })?.regions; }
                 (regions, false)
             }
+            UiAction::ImportReport { action } => self.import_report_action(action)?,
             UiAction::CompleteRequest { id, error } => {
                 let failed_paper = error.as_ref().and_then(|_| {
                     self.state.requests.iter().find_map(|r| match &r.kind {
@@ -5976,6 +5987,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.request_document(DocumentRequest::Properties)?;
                 Ok((DOCUMENT | HOST, false))
             }
+            CommandId::ImportReport => Ok(self.import_report_action(ImportReportAction::Open)?),
             CommandId::Fullscreen => {
                 self.request(HostRequestKind::SetFullscreen {
                     fullscreen: !self.state.fullscreen,
@@ -7891,6 +7903,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Some(LayerFillColor { key: key.to_string(), color: fx.constant_color()?, opaque: parameter.opaque })
             }),
             paper: scene.effect(id).and_then(|fx| effects::layer_paper(fx, &self.papers, !locked, &self.state.localization)),
+            import_note_label: doc
+                .import_note(id)
+                .filter(|note| !note.items.is_empty())
+                .map(|_| self.state.localization.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOTES_LABEL)),
             opacity: l.opacity,
             selected: !self.selection_masks.quick() && selected.contains(&id),
             load_selection_tooltip: "Use this layer as the current selection; keep the saved layer unchanged",
@@ -8156,7 +8172,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 alpha_locked: false, locked: false, relationship: None, right_swipe: None, pass_through: false, reference: false, group: false, object: false,
                 can_drop_below: false, bottom_paper: false, drag_from_handle: false, drag_from_body: &[], depth: 0, collapsed: false, blend: layer_core::LayerBlend::Normal.code(),
                 blend_label: effects::blend_label(layer_core::LayerBlend::Normal, &self.state.localization).to_string(),
-                paint_revision: self.selection_masks.preview_revision(None), mask_revision: 0, mask_id: None, fill_color: None, paper: None,
+                paint_revision: self.selection_masks.preview_revision(None), mask_revision: 0, mask_id: None, fill_color: None, paper: None, import_note_label: None,
             };
             self.state.layer_tools.editing_layer = Some(row.clone());
             self.state.layers.insert(0, row);

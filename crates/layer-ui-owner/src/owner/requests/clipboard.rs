@@ -1,6 +1,6 @@
-use super::{HostCompletion, HostRequests, OpenBatch, OpenOrigin, RequestId, ResultKind, Session};
+use super::{HostCompletion, HostRequests, OpenBatch, OpenOrigin, RequestId, ResultKind, Session, psd_worker};
 use crate::OwnerMsg;
-use ctk_runtime::platform::MaybeSend;
+use ctk_runtime::platform::{MaybeSend, Outcome, TurnYielder, WorkerLane};
 use ctk_runtime::services::{AppData, ClipboardSource, Completion, DataKinds, DataPayload, FileHandle, ServiceError};
 use layer_ui::{DocumentDeliveryMessage, DocumentRequest, ImagePlacementContext, PasteMode, PixelClip, PreparedImages, RetainedClipboard};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -32,6 +32,42 @@ fn unsupported_clipboard(localization: &layer_ui::Localizer) -> String {
 
 fn encode_limit() -> usize {
     layer_color::photo::PhotoMemoryBudget::from_limit(layer_core::MemoryBudget::process().import_headroom_bytes()).encode_bytes
+}
+
+pub(super) async fn read_images_async(
+    mut images: layer_ui::ImageImportBatch,
+    sources: Vec<ImageSource>,
+    psd_worker: Option<WorkerLane>,
+    cancelled: CaptureControl,
+    yielder: TurnYielder,
+) -> Result<Imported, String> {
+    let mut sources = sources.into_iter();
+    while let Some(source) = sources.next() {
+        match source {
+            ImageSource::File(file) => {
+                let name = std::path::Path::new(file.name()).file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+                if let Some(lane) = psd_worker.as_ref()
+                    && psd_worker::is_psd_file_async(&file).await?
+                {
+                    let input_file = psd_worker::worker_input_file(&file);
+                    match lane.call_file(psd_worker::psd_place_file_worker_job, Vec::new(), input_file).await {
+                        Outcome::Done(output) => {
+                            let composite = psd_worker::decode_place_response_async(output, &cancelled, yielder).await?;
+                            images.append(name, (*composite.image).clone(), cancelled.is_cancelled())?;
+                        }
+                        Outcome::Cancelled => return Err("Image import cancelled".into()),
+                        Outcome::Failed(error) => return Err(error),
+                    }
+                } else {
+                    let _ = file.ensure_readable().await;
+                    images.read(file.read().map_err(|error| error.to_string())?, &name, cancelled.cancellation_flag())?;
+                }
+            }
+            ImageSource::Png(bytes) => images.read(std::io::Cursor::new(bytes), "Clipboard image", cancelled.cancellation_flag())?,
+        }
+        if images.pending_source().is_some() { return Ok(Imported::Ask(Box::new(images), sources.collect())); }
+    }
+    images.take_sources(cancelled.is_cancelled()).map(Imported::Ready)
 }
 
 pub(super) fn read_images(mut images: layer_ui::ImageImportBatch, sources: Vec<ImageSource>, cancelled: &AtomicBool) -> Result<Imported, String> {
@@ -86,6 +122,16 @@ impl HostRequests {
         let images = layer_ui::ImageImportBatch::new(session.state().settings.photo_open, session.engine().document().composition().color.space,
             layer_ui::photo_decode_limits());
         let cancelled = self.running.get(&id).cloned().unwrap_or_default();
+        if cfg!(target_arch = "wasm32")
+            && let Some(lane) = self.psd_worker.clone()
+        {
+            let yielder = self.worker.turn_yielder();
+            self.psd_worker_job.set(Some(id));
+            self.submit_async(id, move || async move {
+                ResultKind::Clip(ClipResult::Imported(read_images_async(images, sources, Some(lane), cancelled, yielder).await, context))
+            });
+            return;
+        }
         self.submit_async(id, move || async move {
             for source in &sources { if let ImageSource::File(file) = source { let _ = file.ensure_readable().await; } }
             ResultKind::Clip(ClipResult::Imported(read_images(images, sources, cancelled.cancellation_flag()), context))
@@ -143,7 +189,7 @@ impl HostRequests {
                     DocumentRequest::Paste { mode: PasteMode::NewImage } => {
                         let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
                         self.load(OpenOrigin::Request(OpenBatch::single(id)),
-                            move |_, _| layer_ui::clipboard_document(images, policy, &localization).map(|document| super::Opened::Drawing(Box::new((document, None, None)))));
+                            move |_, _| layer_ui::clipboard_document(images, policy, &localization).map(|document| super::Opened::Drawing(Box::new(super::OpenedDrawing::plain(document, None, None)))));
                         return Ok(None);
                     }
                     DocumentRequest::Paste { .. } => session.paste_layer_sources(images, mode, &context)?,
@@ -168,7 +214,7 @@ impl HostRequests {
         };
         if mode == PasteMode::NewImage {
             let localization = session.localization().clone();
-            self.load(OpenOrigin::Request(OpenBatch::single(id)), move |_, _| clip.document(&localization).map(|document| super::Opened::Drawing(Box::new((document, None, None)))));
+            self.load(OpenOrigin::Request(OpenBatch::single(id)), move |_, _| clip.document(&localization).map(|document| super::Opened::Drawing(Box::new(super::OpenedDrawing::plain(document, None, None)))));
             return Ok(None);
         }
         let color = session.engine().document().composition().color;

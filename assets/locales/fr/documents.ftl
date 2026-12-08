@@ -352,3 +352,145 @@ documents-package-damaged-body = Une partie de ce fichier est endommagée.
 documents-flats-name = Aplats
 documents-undo-tab-reorder = Annuler la réorganisation des onglets
 documents-redo-tab-reorder = Rétablir la réorganisation des onglets
+
+documents-import-report-title = Importé avec des modifications
+documents-import-report-subtitle = « { $name } » · { $count ->
+    [one] { $count } calque
+   *[other] { $count } calques
+    }
+documents-import-report-clean-notice = « { $name } » importé avec tous les calques.
+documents-import-report-place-no-image = Ouvrez les fichiers Photoshop comme un dessin ou déposez-les dans Dessins pour les importer.
+documents-import-report-saved-image = Image PSD enregistrée
+documents-import-report-no-saved-image = Ce fichier n’a pas d’image enregistrée
+documents-import-report-compare = Comparer
+documents-import-report-use-flattened = Utiliser l’image aplatie
+documents-import-report-comparing = Affichage de l’image PSD enregistrée
+documents-import-report-back = Retour au rapport
+documents-import-report-clear-notes = Effacer les notes
+documents-import-report-dismiss = Ignorer
+documents-import-report-notes-label = Notes d’importation
+documents-import-report-hidden = masqué
+documents-import-report-not-imported-heading = Non importé
+documents-import-report-not-imported-sub = l’image change
+documents-import-report-converted-heading = Converti
+documents-import-report-converted-sub = conservé sous une autre forme
+documents-import-report-layer-count = { $count ->
+    [one] { $count } calque
+   *[other] { $count } calques
+    }
+documents-import-report-also-not-imported = Également non importé : { $items }
+documents-import-report-note-single = { $item } n’a pas été importé.
+documents-import-report-note-two = { $first } et { $second } n’ont pas été importés.
+documents-import-report-note-multiple = { $items } n’ont pas été importés.
+documents-import-report-layer-styles = Styles de calque
+documents-import-report-style-drop-shadow = Ombre portée
+documents-import-report-style-inner-shadow = Ombre interne
+documents-import-report-style-outer-glow = Lueur externe
+documents-import-report-style-inner-glow = Lueur interne
+documents-import-report-style-bevel-emboss = Biseautage et estampage
+documents-import-report-style-satin = Satin
+documents-import-report-style-color-overlay = Incrustation couleur
+documents-import-report-style-gradient-overlay = Incrustation en dégradé
+documents-import-report-style-pattern-overlay = Incrustation de motif
+documents-import-report-style-stroke = Contour
+documents-import-report-blend-if = Comparaison sur
+documents-import-report-knockout = Perçage
+documents-import-report-transparency-shapes-layer = Transparence des formes de calque désactivée
+documents-import-report-fill-opacity-special = Opacité du fond en mode spécial
+documents-import-report-blend-dissolve = Fondu (importé en Normal)
+documents-import-report-blend-darker-color = Couleur plus foncée (importé en Obscurcir)
+documents-import-report-blend-lighter-color = Couleur plus claire (importé en Éclaircir)
+documents-import-report-blend-unknown = Mode de fusion non pris en charge (importé en Normal)
+documents-import-report-text-without-pixels = Texte sans pixels enregistrés
+documents-import-report-smart-object-without-pixels = Objet dynamique sans pixels enregistrés
+documents-import-report-unsupported-adjustment = Réglage non pris en charge
+documents-import-report-unsupported-fill = Calque de remplissage non pris en charge
+documents-import-report-unrecognized-data = Données Photoshop non reconnues
+documents-import-report-unrecognized-data-kept = Données Photoshop non reconnues, pixels conservés
+documents-import-report-damaged-layers = Calques endommagés ignorés
+documents-import-report-damaged-masks = Masques de calque endommagés ignorés
+documents-import-report-damaged-channels = Couches endommagées ignorées
+documents-import-report-smart-filter-mask = Masque de filtre dynamique non appliqué
+documents-import-report-clipping-dropped = Masque d’écrêtage non appliqué
+documents-import-report-channel-restrictions = Restrictions de fusion de couches
+documents-import-report-text-pixels = Texte, enregistré en pixels
+documents-import-report-smart-object-pixels = Objet dynamique, enregistré en pixels
+documents-import-report-shape-pixels = Calque de forme, enregistré en pixels
+documents-import-report-vector-mask-pixels = Masque vectoriel, peint dans le masque de calque
+documents-import-report-mask-feather-density = Contour progressif ou densité du masque appliqués
+documents-import-report-3d-pixels = Calque 3D, enregistré en pixels
+documents-import-report-video-pixels = Calque vidéo, enregistré en pixels
+documents-import-report-frame-pixels = Calque de cadre, enregistré en pixels
+documents-import-report-solid-fill-pixels = Couleur unie, enregistrée en pixels
+documents-import-report-pattern-fill-pixels = Remplissage de motif, enregistré en pixels
+documents-import-report-gradient-fill-pixels = Dégradé, enregistré en pixels
+documents-import-report-clipped-adjustment = Réglages écrêtés, groupés pour correspondre
+documents-import-report-fill-base = Bases de remplissage écrêtées, groupées pour correspondre
+documents-import-report-pass-through = Groupes Transfert, dessinés en Normal
+documents-import-report-deep-group = Groupes très imbriqués, enregistrés en pixels
+documents-import-report-fill-opacity-combined = Opacité du fond combinée à l’opacité
+documents-import-report-artboard = Plans de travail, importés comme groupes
+documents-import-report-color-converted = Couleur convertie ({ $from } vers { $to }) ; les couleurs peuvent varier
+documents-import-report-hdr-lut-approx = Profil colorimétrique 32 bits approximé ({ $profile }) ; les couleurs peuvent varier
+documents-import-report-flattened-mode = Fichier { $mode }, importé sur un seul calque
+documents-import-report-close-match-curves = Réglage Courbes (correspondance proche)
+documents-import-report-close-match-hsl = Réglage Teinte/Saturation (correspondance proche)
+documents-import-report-close-match-bc = Réglage Luminosité/Contraste (correspondance proche)
+documents-import-report-close-match-legacy-bc = Ancien réglage Luminosité/Contraste (correspondance proche)
+documents-import-report-close-match-posterize = Réglage Isohélie (correspondance proche)
+documents-import-report-close-match-threshold = Réglage Seuil (correspondance proche)
+documents-import-report-close-match-color-lookup = Réglage Correspondance de couleur (correspondance proche)
+documents-import-report-adjustment-clamped = Valeurs de réglage écrêtées
+documents-import-report-damaged-salvaged = Fichier endommagé récupéré depuis l’image aplatie
+documents-import-extra-layer-comps = { $count ->
+    [one] { $count } composition de calques
+   *[other] { $count } compositions de calques
+    }
+documents-import-extra-paths = { $count ->
+    [one] { $count } tracé enregistré
+   *[other] { $count } tracés enregistrés
+    }
+documents-import-extra-slices = { $count ->
+    [one] { $count } tranche
+   *[other] { $count } tranches
+    }
+documents-import-extra-notes = { $count ->
+    [one] { $count } annotation
+   *[other] { $count } annotations
+    }
+documents-import-extra-samplers = { $count ->
+    [one] { $count } échantillonneur de couleur
+   *[other] { $count } échantillonneurs de couleur
+    }
+documents-import-extra-timeline = { $count ->
+    [one] { $count } montage
+   *[other] { $count } montages
+    }
+documents-import-extra-spot-channels = { $count ->
+    [one] { $count } couche de ton direct
+   *[other] { $count } couches de ton direct
+    }
+documents-import-extra-labels = { $count ->
+    [one] { $count } étiquette de couleur
+   *[other] { $count } étiquettes de couleur
+    }
+documents-import-extra-locks = { $count ->
+    [one] { $count } verrouillage de pixels ou de position
+   *[other] { $count } verrouillages de pixels ou de position
+    }
+documents-import-extra-linked = { $count ->
+    [one] { $count } calque lié
+   *[other] { $count } calques liés
+    }
+documents-import-extra-guides = { $count ->
+    [one] { $count } repère supplémentaire
+   *[other] { $count } repères supplémentaires
+    }
+documents-import-error-too-large = Trop volumineux pour cet appareil
+documents-import-error-damaged = Le fichier est endommagé
+documents-import-error-cmyk-untagged = Fichier CMJN sans profil colorimétrique
+documents-import-report-clean-title = Rapport d’importation
+documents-import-report-note-blend-dissolve = Fondu a été importé en Normal.
+documents-import-report-note-blend-darker-color = Couleur plus foncée a été importé en Obscurcir.
+documents-import-report-note-blend-lighter-color = Couleur plus claire a été importé en Éclaircir.
+documents-import-report-note-blend-unknown = Un mode de fusion non pris en charge a été importé en Normal.

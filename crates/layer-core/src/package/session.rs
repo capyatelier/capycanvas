@@ -324,7 +324,7 @@ pub(crate) fn validate_history_checkpoints(current:u64,next:u64,undo:impl IntoIt
 
 fn difference(before:&Document,after:&Document)->Result<Edit,String> {
     for artwork in [&before.artwork,&after.artwork] {
-        let Artwork {id:_,root:_,compositions:_,stacks:_,occurrences:_,paint:_,coverage:_,effects:_,objects:_,vectors:_,selections:_,guides:_,outputs:_,default_output:_,metadata:_,extensions:_}=artwork;
+        let Artwork {id:_,root:_,compositions:_,stacks:_,occurrences:_,paint:_,coverage:_,effects:_,objects:_,vectors:_,selections:_,guides:_,outputs:_,import_reports:_,import_notes:_,default_output:_,metadata:_,extensions:_}=artwork;
     }
     if before.artwork.id!=after.artwork.id || before.artwork.root!=after.artwork.root || before.artwork.default_output!=after.artwork.default_output
         || before.artwork.metadata!=after.artwork.metadata || before.artwork.extensions!=after.artwork.extensions {return Err("Inconsistent session history roots".into());}
@@ -341,7 +341,7 @@ fn difference(before:&Document,after:&Document)->Result<Edit,String> {
         }};
     }
     store!(compositions,Composition);store!(stacks,Stack);store!(occurrences,Occurrence);store!(paint,Paint);store!(coverage,Coverage);
-    store!(effects,Effect);store!(objects,ImageObject);store!(vectors,Vector);store!(selections,SavedSelection);store!(guides,Guides);store!(outputs,Output);
+    store!(effects,Effect);store!(objects,ImageObject);store!(vectors,Vector);store!(selections,SavedSelection);store!(guides,Guides);store!(outputs,Output);store!(import_reports,ImportReport);store!(import_notes,ImportNote);
     let mut working=after.working.clone();working.generation=before.working.generation;
     if before.working!=working {edits.push(Edit::Working(after.working.clone()));}
     Ok(Edit::Batch(edits))
@@ -361,7 +361,7 @@ fn intern_artwork(art:&mut Artwork,state:&StateRecord,objects:&[ObjectVersion],d
                 Some(RecordKind::Composition)=>reuse!(compositions),Some(RecordKind::Stack)=>reuse!(stacks),Some(RecordKind::Occurrence)=>reuse!(occurrences),
                 Some(RecordKind::PaintSource)=>reuse!(paint),Some(RecordKind::CoverageSource)=>reuse!(coverage),Some(RecordKind::Effect)=>reuse!(effects),
                 Some(RecordKind::ImageObject)=>reuse!(objects),Some(RecordKind::VectorObject)=>reuse!(vectors),Some(RecordKind::Image)=>{},
-                Some(RecordKind::Selection)=>reuse!(selections),Some(RecordKind::Guides)=>reuse!(guides),Some(RecordKind::Output)=>reuse!(outputs),_=>return Err("Unsupported interned session record".into()),
+                Some(RecordKind::Selection)=>reuse!(selections),Some(RecordKind::Guides)=>reuse!(guides),Some(RecordKind::Output)=>reuse!(outputs),Some(RecordKind::ImportReport)=>reuse!(import_reports),Some(RecordKind::ImportNote)=>reuse!(import_notes),_=>return Err("Unsupported interned session record".into()),
             }
         }else {owners[*index]=Some(documents.len());}
     }
@@ -473,10 +473,45 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     }
     if end!=resource_pack.byte_len() {return Err("Unindexed session resource bytes".into());}
     }
-    let mut extensions=crate::authored::Extensions {records:record.extension_records.clone(),resources:BTreeMap::new()};
-    for (id,value) in &extensions.records {
-        if value["id"]!=json!(id) || value["ancillary"]!=true || value["type"].as_str().is_none_or(str::is_empty) {return Err("Invalid preserved session record".into());}
+    let mut promoted_reports = Vec::new();
+    let mut promoted_notes = Vec::new();
+    let mut opaque_records = BTreeMap::new();
+    for (id,value) in &record.extension_records {
+        if value["id"]!=json!(id) || value["ancillary"]!=true {return Err("Invalid preserved session record".into());}
+        match value["type"].as_str() {
+            Some("capy.import-report/1") => {
+                let Some(data) = value.get("data") else { return Err("Invalid preserved session record".into()); };
+                let comp_ref = data
+                    .get("composition")
+                    .and_then(|v| v.get("ref"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<PortableId>().ok())
+                    .ok_or("Invalid preserved session record")?;
+                let decoded = crate::authored::decode_import_report_data(data).map_err(|e| e.to_string())?;
+                promoted_reports.push((*id, comp_ref, decoded));
+            }
+            Some("capy.import-note/1") => {
+                let Some(data) = value.get("data") else { return Err("Invalid preserved session record".into()); };
+                let occ_ref = data
+                    .get("occurrence")
+                    .and_then(|v| v.get("ref"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<PortableId>().ok())
+                    .ok_or("Invalid preserved session record")?;
+                let items = crate::authored::decode_import_note_items(data).map_err(|e| e.to_string())?;
+                promoted_notes.push((*id, occ_ref, items));
+            }
+            Some(kind) if !kind.is_empty() && !super::manifest::known_object(kind) => {
+                opaque_records.insert(*id, value.clone());
+            }
+            _ => return Err("Invalid preserved session record".into()),
+        }
     }
+    let mut layout = record.layout.clone();
+    let promoted_report_ids: Vec<PortableId> = promoted_reports.iter().map(|(id, _, _)| *id).collect();
+    let promoted_note_ids: Vec<PortableId> = promoted_notes.iter().map(|(id, _, _)| *id).collect();
+    layout.add_promoted_import_slots(&promoted_report_ids, &promoted_note_ids);
+    let mut extensions=crate::authored::Extensions {records:opaque_records,resources:BTreeMap::new()};
     for id in &record.extension_resources {
         active(cancel)?;
         let resource=resource_records.get(id).ok_or("Missing preserved session resource")?;
@@ -495,7 +530,38 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
         if let Some(store)=store {reader.store=Some(store);reader.admission=store.admission.clone();reader.waits=true;}
         reader.private=true;reader.trusted_programs=programs.clone();reader.install_cache(cache);
         if documents.is_empty() {profiles=decode_profiles(&record.metadata_profiles,&mut reader)?;}
-        let mut artwork=artwork_records::decode_with_layout(&manifest,&mut reader,Some(&record.layout))?;
+        let mut artwork=artwork_records::decode_with_layout(&manifest,&mut reader,Some(&layout))?;
+        for (id, comp_ref, decoded) in &promoted_reports {
+            if let Some(composition) = artwork.compositions.resolve(*comp_ref)
+                && let Some(slot) = artwork.import_reports.allocated(*id)
+                && artwork.import_reports.get(slot).is_none()
+            {
+                artwork.import_reports.install(
+                    slot,
+                    crate::authored::ImportReportRecord {
+                        composition,
+                        source_name: decoded.source_name.clone(),
+                        items: decoded.items.clone(),
+                        extras: decoded.extras.clone(),
+                        has_saved_composite: decoded.has_saved_composite,
+                    },
+                )?;
+            }
+        }
+        for (id, occ_ref, items) in &promoted_notes {
+            if let Some(occurrence) = artwork.occurrences.resolve(*occ_ref)
+                && let Some(slot) = artwork.import_notes.allocated(*id)
+                && artwork.import_notes.get(slot).is_none()
+            {
+                artwork.import_notes.install(
+                    slot,
+                    crate::authored::ImportNoteRecord {
+                        occurrence,
+                        items: items.clone(),
+                    },
+                )?;
+            }
+        }
         artwork.extensions=extensions.clone();
         intern_artwork(&mut artwork,state,&record.objects,&documents,&mut owners)?;
         let mut document=Document::from_artwork(artwork).map_err(|e|e.to_string())?;
@@ -813,6 +879,59 @@ mod tests {
         let crate::color::ColorProfile::Icc(bytes)=&opened.metadata.profiles[0] else{panic!()};assert_eq!(bytes.id(),id);assert_eq!(bytes.len(),crate::color::source::MAX_PROFILE_BYTES);
         drop(opened);pollster::block_on(store.retire()).unwrap();drop(store);pollster::block_on(collect_unreferenced_stores(&root,&Default::default(),&cancel));
         assert!(!resource_path.exists());std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn previous_reader_recovery_with_opaque_import_report_and_notes_promotes_on_upgrade() {
+        let mut original = editor();
+        let occ = original.document.scene().order()[0];
+        let occ_id = original.document.artwork.occurrences.id(occ).unwrap();
+        let comp_id = original.document.artwork.compositions.id(original.document.artwork.root).unwrap();
+        rename(&mut original, "Edited In Older Reader");
+        let saved = prepared(&original);
+        let mut raw_meta: Value = serde_json::from_slice(saved.metadata()).unwrap();
+        let report_id = PortableId::random();
+        let note_id = PortableId::random();
+        let report_record = json!({
+            "id": report_id,
+            "type": "capy.import-report/1",
+            "ancillary": true,
+            "data": {
+                "composition": { "ref": comp_id },
+                "source_name": "Legacy.psd",
+                "items": [{
+                    "kind": "knockout",
+                    "occurrence_id": occ_id,
+                    "layer_name": "Ink"
+                }],
+                "has_saved_composite": true
+            },
+            "edit_policy": { "on_edit": "copy" }
+        });
+        let note_record = json!({
+            "id": note_id,
+            "type": "capy.import-note/1",
+            "ancillary": true,
+            "data": {
+                "occurrence": { "ref": occ_id },
+                "items": [{ "kind": "knockout" }]
+            },
+            "edit_policy": { "on_edit": "copy" }
+        });
+        raw_meta["extension_records"] = json!({
+            report_id.to_string(): report_record,
+            note_id.to_string(): note_record,
+        });
+        let mut restored = saved.load_metadata(raw_meta).expect("upgrade from older reader recovery must succeed");
+        let report = restored.editor.document().import_report().expect("promoted import report");
+        assert_eq!(report.source_name, "Legacy.psd");
+        assert_eq!(report.items.len(), 1);
+        assert!(restored.editor.document().import_note(occ).is_some());
+        assert!(restored.editor.document().artwork.extensions.records.is_empty());
+        restored.editor.undo().unwrap();
+        assert!(restored.editor.document().import_report().is_some());
+        assert!(restored.editor.document().import_note(occ).is_some());
+        restored.editor.redo().unwrap();
+        assert!(restored.editor.document().import_note(occ).is_some());
     }
 }
 

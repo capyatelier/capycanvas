@@ -6,13 +6,143 @@ use std::task::{Context, Poll, Waker};
 
 pub type WorkerJob = fn(Vec<u8>) -> Result<Vec<u8>, String>;
 
+pub trait WorkerReadAt: std::io::Read + std::io::Seek + Send + Sync + 'static {
+    fn byte_len(&self) -> u64;
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type WorkerFileOpener = Box<dyn FnOnce() -> std::io::Result<Box<dyn WorkerReadAt>> + Send>;
+#[cfg(target_arch = "wasm32")]
+pub type WorkerFileOpener = Box<dyn FnOnce() -> std::io::Result<Box<dyn WorkerReadAt>>>;
+
+pub struct WorkerBlob {
+    id: u64,
+    _owner: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl WorkerBlob {
+    pub fn new(id: u64, owner: impl std::any::Any + Send + Sync + 'static) -> Self {
+        Self { id, _owner: Arc::new(owner) }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+pub enum WorkerInputFile {
+    PlatformBlob(WorkerBlob),
+    Reader(WorkerFileOpener),
+}
+
+pub trait WorkerByteSource: Send + Sync + 'static {
+    fn byte_len(&self) -> u64;
+    fn read_range(&self, offset: u64, len: usize) -> Result<Arc<[u8]>, String>;
+}
+
+#[derive(Clone)]
+pub struct WorkerBuffer(WorkerBufferKind);
+
+#[derive(Clone)]
+enum WorkerBufferKind {
+    Arc(Arc<[u8]>),
+    Vec(Arc<Vec<u8>>),
+    External(Arc<dyn WorkerByteSource>),
+}
+
+impl std::fmt::Debug for WorkerBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerBuffer").field("len", &self.byte_len()).finish()
+    }
+}
+
+impl WorkerBuffer {
+    pub fn from_arc(bytes: Arc<[u8]>) -> Self {
+        Self(WorkerBufferKind::Arc(bytes))
+    }
+
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(WorkerBufferKind::Vec(Arc::new(bytes)))
+    }
+
+    pub fn from_external(source: Arc<dyn WorkerByteSource>) -> Self {
+        Self(WorkerBufferKind::External(source))
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        match &self.0 {
+            WorkerBufferKind::Arc(bytes) => bytes.len() as u64,
+            WorkerBufferKind::Vec(bytes) => bytes.len() as u64,
+            WorkerBufferKind::External(source) => source.byte_len(),
+        }
+    }
+
+    pub fn as_slice(&self) -> Option<&[u8]> {
+        match &self.0 {
+            WorkerBufferKind::Arc(bytes) => Some(bytes),
+            WorkerBufferKind::Vec(bytes) => Some(bytes.as_slice()),
+            WorkerBufferKind::External(_) => None,
+        }
+    }
+
+    pub fn shared_arc(&self) -> Option<Arc<[u8]>> {
+        match &self.0 {
+            WorkerBufferKind::Arc(bytes) => Some(Arc::clone(bytes)),
+            WorkerBufferKind::Vec(_) | WorkerBufferKind::External(_) => None,
+        }
+    }
+
+    pub fn read_range(&self, offset: u64, len: usize) -> Result<Arc<[u8]>, String> {
+        let end = offset.checked_add(len as u64).ok_or_else(|| "Worker buffer range overflow".to_owned())?;
+        if end > self.byte_len() {
+            return Err("Worker buffer range out of bounds".into());
+        }
+        if len == 0 {
+            return Ok(Arc::from([]));
+        }
+        match &self.0 {
+            WorkerBufferKind::Arc(bytes) => {
+                let start = usize::try_from(offset).map_err(|_| "Worker buffer offset overflow".to_owned())?;
+                if start == 0 && len == bytes.len() {
+                    Ok(Arc::clone(bytes))
+                } else {
+                    Ok(Arc::from(&bytes[start..start + len]))
+                }
+            }
+            WorkerBufferKind::Vec(bytes) => {
+                let start = usize::try_from(offset).map_err(|_| "Worker buffer offset overflow".to_owned())?;
+                Ok(Arc::from(&bytes[start..start + len]))
+            }
+            WorkerBufferKind::External(source) => source.read_range(offset, len),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct WorkerFileOutput {
+    pub meta: Vec<u8>,
+    pub buffers: Vec<WorkerBuffer>,
+}
+
+pub type WorkerFileJob = fn(Vec<u8>, Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String>;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub type WorkerDone = Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>;
 #[cfg(target_arch = "wasm32")]
 pub type WorkerDone = Box<dyn FnOnce(Outcome<Vec<u8>>)>;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub type WorkerFileDone = Box<dyn FnOnce(Outcome<WorkerFileOutput>) + Send>;
+#[cfg(target_arch = "wasm32")]
+pub type WorkerFileDone = Box<dyn FnOnce(Outcome<WorkerFileOutput>)>;
+
 pub trait WorkerRunner: MaybeSend + MaybeSync + 'static {
     fn submit(&self, job: WorkerJob, input: Vec<u8>, done: WorkerDone);
+    fn submit_file(&self, _job: WorkerFileJob, _input: Vec<u8>, _file: WorkerInputFile, done: WorkerFileDone) {
+        done(Outcome::Failed("Seekable worker file jobs are unavailable".into()));
+    }
+    fn cancel(&self) {}
 }
 
 pub type WorkerLane = Arc<dyn WorkerRunner>;
@@ -52,6 +182,42 @@ impl dyn WorkerRunner {
         });
         WorkerCall(reply)
     }
+
+    pub fn request_file(
+        &self,
+        cancelled: impl Fn() -> bool + MaybeSend + 'static,
+        job: WorkerFileJob,
+        input: Vec<u8>,
+        file: WorkerInputFile,
+        done: impl FnOnce(Outcome<WorkerFileOutput>) + MaybeSend + 'static,
+    ) {
+        let completion = Completion(Some(done), std::marker::PhantomData);
+        if cancelled() {
+            return completion.finish(Outcome::Cancelled);
+        }
+        self.submit_file(job, input, file, Box::new(move |outcome| {
+            completion.finish(match outcome {
+                Outcome::Done(_) if cancelled() => Outcome::Cancelled,
+                outcome => outcome,
+            })
+        }));
+    }
+
+    pub fn call_file(&self, job: WorkerFileJob, input: Vec<u8>, file: WorkerInputFile) -> WorkerFileCall {
+        let reply = Arc::new(Mutex::new(FileReply::default()));
+        let sender = reply.clone();
+        self.request_file(|| false, job, input, file, move |outcome| {
+            let waker = {
+                let mut reply = sender.lock().unwrap();
+                reply.outcome = Some(outcome);
+                reply.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+        WorkerFileCall(reply)
+    }
 }
 
 #[derive(Default)]
@@ -77,10 +243,35 @@ impl Future for WorkerCall {
     }
 }
 
+#[derive(Default)]
+struct FileReply {
+    outcome: Option<Outcome<WorkerFileOutput>>,
+    waker: Option<Waker>,
+}
+
+pub struct WorkerFileCall(Arc<Mutex<FileReply>>);
+
+impl Future for WorkerFileCall {
+    type Output = Outcome<WorkerFileOutput>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut reply = self.0.lock().unwrap();
+        match reply.outcome.take() {
+            Some(outcome) => Poll::Ready(outcome),
+            None => {
+                reply.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
 pub enum WorkerReply {
     Answer(u32, Outcome<Vec<u8>>),
+    FileAnswer(u32, Outcome<WorkerFileOutput>),
     Unreadable(String),
     Stopped(String),
+    Cancelled,
 }
 
 impl WorkerReply {
@@ -90,23 +281,61 @@ impl WorkerReply {
             None => Self::Unreadable("The worker sent a reply without its job".into()),
         }
     }
+
+    pub fn file_answer(id: Option<f64>, outcome: Outcome<WorkerFileOutput>) -> Self {
+        match id.filter(|id| id.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(id)) {
+            Some(id) => Self::FileAnswer(id as u32, outcome),
+            None => Self::Unreadable("The worker sent a reply without its job".into()),
+        }
+    }
+}
+
+enum PendingDone {
+    Bytes(WorkerDone),
+    File(WorkerFileDone),
+}
+
+enum SettledCall {
+    Bytes(WorkerDone, Outcome<Vec<u8>>),
+    File(WorkerFileDone, Outcome<WorkerFileOutput>),
+}
+
+impl PendingDone {
+    fn fail(self, error: String) -> SettledCall {
+        match self {
+            Self::Bytes(done) => SettledCall::Bytes(done, Outcome::Failed(error)),
+            Self::File(done) => SettledCall::File(done, Outcome::Failed(error)),
+        }
+    }
+
+    fn cancel(self) -> SettledCall {
+        match self {
+            Self::Bytes(done) => SettledCall::Bytes(done, Outcome::Cancelled),
+            Self::File(done) => SettledCall::File(done, Outcome::Cancelled),
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct PendingJobs {
-    pending: std::collections::BTreeMap<u32, WorkerDone>,
+    pending: std::collections::BTreeMap<u32, PendingDone>,
     next_id: u32,
 }
 
 #[must_use]
 pub struct Settled {
-    calls: Vec<(WorkerDone, Outcome<Vec<u8>>)>,
+    calls: Vec<SettledCall>,
     pub stopped: bool,
 }
 
 impl Settled {
     pub fn deliver(self) {
-        for (done, outcome) in self.calls { done(outcome); }
+        for call in self.calls {
+            match call {
+                SettledCall::Bytes(done, outcome) => done(outcome),
+                SettledCall::File(done, outcome) => done(outcome),
+            }
+        }
     }
 }
 
@@ -114,19 +343,83 @@ impl PendingJobs {
     pub fn issue(&mut self, done: WorkerDone) -> u32 {
         let id = self.next_id;
         self.next_id = id.wrapping_add(1);
-        self.pending.insert(id, done);
+        self.pending.insert(id, PendingDone::Bytes(done));
+        id
+    }
+
+    pub fn issue_file(&mut self, done: WorkerFileDone) -> u32 {
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1);
+        self.pending.insert(id, PendingDone::File(done));
         id
     }
 
     pub fn withdraw(&mut self, id: u32) -> Option<WorkerDone> {
-        self.pending.remove(&id)
+        match self.pending.remove(&id) {
+            Some(PendingDone::Bytes(done)) => Some(done),
+            Some(other) => {
+                self.pending.insert(id, other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub fn withdraw_file(&mut self, id: u32) -> Option<WorkerFileDone> {
+        match self.pending.remove(&id) {
+            Some(PendingDone::File(done)) => Some(done),
+            Some(other) => {
+                self.pending.insert(id, other);
+                None
+            }
+            None => None,
+        }
     }
 
     pub fn settle(&mut self, reply: WorkerReply) -> Settled {
         match reply {
-            WorkerReply::Answer(id, outcome) => Settled { calls: self.pending.remove(&id).map(|done| (done, outcome)).into_iter().collect(), stopped: false },
+            WorkerReply::Answer(id, outcome) => {
+                let calls = match self.pending.remove(&id) {
+                    Some(PendingDone::Bytes(done)) => vec![SettledCall::Bytes(done, outcome)],
+                    Some(PendingDone::File(done)) => match outcome {
+                        Outcome::Done(_) => vec![SettledCall::File(
+                            done,
+                            Outcome::Failed("The worker returned an unexpected reply format".into()),
+                        )],
+                        Outcome::Cancelled => vec![SettledCall::File(done, Outcome::Cancelled)],
+                        Outcome::Failed(error) => vec![SettledCall::File(done, Outcome::Failed(error))],
+                    },
+                    None => Vec::new(),
+                };
+                Settled { calls, stopped: false }
+            }
+            WorkerReply::FileAnswer(id, outcome) => {
+                let calls = match self.pending.remove(&id) {
+                    Some(PendingDone::File(done)) => vec![SettledCall::File(done, outcome)],
+                    Some(PendingDone::Bytes(done)) => match outcome {
+                        Outcome::Done(_) => vec![SettledCall::Bytes(
+                            done,
+                            Outcome::Failed("The worker returned an unexpected reply format".into()),
+                        )],
+                        Outcome::Cancelled => vec![SettledCall::Bytes(done, Outcome::Cancelled)],
+                        Outcome::Failed(error) => vec![SettledCall::Bytes(done, Outcome::Failed(error))],
+                    },
+                    None => Vec::new(),
+                };
+                Settled { calls, stopped: false }
+            }
             WorkerReply::Unreadable(error) | WorkerReply::Stopped(error) => Settled {
-                calls: std::mem::take(&mut self.pending).into_values().map(|done| (done, Outcome::Failed(error.clone()))).collect(),
+                calls: std::mem::take(&mut self.pending)
+                    .into_values()
+                    .map(|done| done.fail(error.clone()))
+                    .collect(),
+                stopped: true,
+            },
+            WorkerReply::Cancelled => Settled {
+                calls: std::mem::take(&mut self.pending)
+                    .into_values()
+                    .map(PendingDone::cancel)
+                    .collect(),
                 stopped: true,
             },
         }
@@ -147,6 +440,28 @@ impl WorkerRunner for LaneWorkers {
                 Outcome::Failed(error) => Outcome::Failed(error),
             })
         });
+    }
+
+    fn submit_file(&self, job: WorkerFileJob, input: Vec<u8>, file: WorkerInputFile, done: WorkerFileDone) {
+        self.0.request(
+            || false,
+            move || match file {
+                WorkerInputFile::Reader(open) => {
+                    let reader = open().map_err(|error| error.to_string())?;
+                    job(input, reader)
+                }
+                WorkerInputFile::PlatformBlob(_) => {
+                    Err("Platform file blobs require a browser worker".into())
+                }
+            },
+            move |outcome| {
+                done(match outcome {
+                    Outcome::Done(result) => result.map_or_else(Outcome::Failed, Outcome::Done),
+                    Outcome::Cancelled => Outcome::Cancelled,
+                    Outcome::Failed(error) => Outcome::Failed(error),
+                })
+            },
+        );
     }
 }
 
@@ -223,5 +538,23 @@ mod tests {
         jobs.withdraw(refused).unwrap()(Outcome::Failed("postMessage threw".into()));
         assert_eq!(*log.lock().unwrap(), vec![(1, Outcome::Failed("postMessage threw".into()))]);
         assert_eq!(jobs.len(), 1);
+    }
+
+    #[test]
+    fn cancelling_worker_lane_settles_every_pending_job_as_cancelled_and_stops_lane() {
+        let log = Arc::default();
+        let mut jobs = PendingJobs::default();
+        let first = jobs.issue(recorder(&log, 0));
+        jobs.issue(recorder(&log, 1));
+        let settled = jobs.settle(WorkerReply::Cancelled);
+        assert!(settled.stopped);
+        settled.deliver();
+        assert!(jobs.is_empty());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(0, Outcome::Cancelled), (1, Outcome::Cancelled)]
+        );
+        jobs.settle(WorkerReply::Answer(first, Outcome::Done(vec![1]))).deliver();
+        assert_eq!(log.lock().unwrap().len(), 2);
     }
 }

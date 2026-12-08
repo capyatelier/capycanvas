@@ -10,11 +10,11 @@
 use crate::compression::Compression;
 use crate::error::{PsdError, Result};
 use crate::file::{GlobalLayerMask, LayerInfoPlacement, PsdFile};
-use crate::header::{Header, Version};
+use crate::head::Head;
+use crate::header::Version;
 use crate::image_data::ImageData;
 use crate::io::Reader;
 use crate::layer::{LayerInfo, LayerRecord};
-use crate::resources::ImageResource;
 use crate::source::{Source, Stored};
 use crate::tagged::{TaggedBlock, is_sig, uses_long_length};
 
@@ -180,19 +180,44 @@ impl PsdFile {
         want: impl FnOnce(&PsdFile, Option<Compression>, u64) -> Result<bool>,
         recover: impl FnOnce(&PsdFile) -> bool,
     ) -> Result<(Self, Option<Result<Vec<u8>>>)> {
+        let head = Head::from_source(&source)?;
+        Self::from_source_with_head_deferring_info(source, head, defer, want, recover)
+    }
+
+    #[allow(missing_docs)]
+    pub fn from_source_with_head_preflight(
+        source: Source,
+        head: Head,
+        want: impl FnOnce(&PsdFile) -> Result<bool>,
+        recover: impl FnOnce(&PsdFile) -> bool,
+    ) -> Result<(Self, Option<Result<Vec<u8>>>)> {
+        Self::from_source_with_head_deferring_info(
+            source,
+            head,
+            |_, _| false,
+            |file, _, _| want(file),
+            recover,
+        )
+    }
+
+    #[allow(missing_docs)]
+    pub fn from_source_with_head_deferring_info(
+        source: Source,
+        head: Head,
+        defer: impl Fn(&[u8; 4], u64) -> bool,
+        want: impl FnOnce(&PsdFile, Option<Compression>, u64) -> Result<bool>,
+        recover: impl FnOnce(&PsdFile) -> bool,
+    ) -> Result<(Self, Option<Result<Vec<u8>>>)> {
         let mut c = Cursor::new(&source);
-        let header = Header::read(&mut Reader::new(&c.bytes(26)?))?;
+        c.skip(head.layer_section_offset)?;
+        let Head {
+            header,
+            color_mode_data,
+            resources,
+            ..
+        } = head;
         let version = header.version;
         let psb = version.is_psb();
-        let cmd_len = c.u32()?;
-        let color_mode_data = c.bytes(u64::from(cmd_len))?;
-        let res_len = c.u32()?;
-        let res = c.bytes(u64::from(res_len))?;
-        let mut rr = Reader::new(&res);
-        let mut resources = Vec::new();
-        while !rr.is_empty() {
-            resources.push(ImageResource::read(&mut rr)?);
-        }
 
         let lm_len = c.len_field(psb)?;
         let mut s = c.sub(lm_len)?;

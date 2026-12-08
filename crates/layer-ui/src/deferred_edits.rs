@@ -102,7 +102,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
         UiAction::Invoke { command: Copy | CopyMerged | CopyPixels | FlatAllAreas | StampVisible | CopySelectionToLayer } => Some(Reads),
         UiAction::Invoke { command } => (matches!(command, RasterizeLayer | ConvertToObject | Crop | CropFitContent | StraightenToGuide)
             || super::command_catalog::document_action(*command) && !matches!(command, SdrRendition | PreviewSdr | SoftProofSetup | SoftProof
-                | DocumentProperties | ImportImage | PasteImage | PasteAsNewImage | PasteInPlace | PasteAtView | PasteAtCursor | PasteInto
+                | DocumentProperties | ImportReport | ImportImage | PasteImage | PasteAsNewImage | PasteInPlace | PasteAtView | PasteAtCursor | PasteInto
                 | NewDocument | OpenDocument | ExportDocument | ExportAgain | UseReferenceBelow | SelectAll | Deselect | InvertSelection
                 | GrowSelection | ShrinkSelection | FeatherSelection | BorderSelection | SmoothSelection | TransformSelectionOutline
                 | NewDodgeBurnLayer | BlendPerceptual | BlendLinear | LoadSelectionLayer | InvertSelectionLayer | InvertLayerMask
@@ -146,6 +146,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
         UiAction::SimplifyPaths { action } => matches!(action, SimplifyPathsAction::Apply).then_some(Writes),
         UiAction::ChooseSnappedShape { .. } => Some(Writes),
         UiAction::Tonal { .. } => Some(Reads),
+        UiAction::ImportReport { action } => matches!(action, ImportReportAction::UseFlattenedImage).then_some(Writes),
         _ => None,
     }
 }

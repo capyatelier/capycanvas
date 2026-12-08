@@ -74,8 +74,9 @@ work are bounded before adoption independently of device pixel admission.
 
 An object is `{"id":"…","type":"capy.stack/1","data":{…}}`. Optional
 `ancillary` and `copy_safe` flags default to false. A known type's flags must
-match its registration, and every current type is required artwork, so known
-types reject either flag. An unknown type marked `copy_safe` without `ancillary`
+match its registration: required artwork types reject either flag, while
+registered ancillary types (`capy.import-report/1` and `capy.import-note/1`)
+require `ancillary:true` and `copy_safe:true`. An unknown type marked `copy_safe` without `ancillary`
 is unknown required artwork. Required artwork, required resources and photo
 metadata cannot depend on ancillary records. An ancillary record that names
 another ancillary record is accepted but never retained after an edit. Unknown
@@ -107,6 +108,8 @@ as unsupported and is preserved; there is no conversion reader.
 | `capy.selection/1` | Required `shape`; optional `affine` and `inverted`. Pixels use coverage resources; contours keep their geometry. |
 | `capy.guides/1` | Authored ruler geometry and reference markings. |
 | `capy.output/2` | Required `source` composition endpoint; `name`, `context`, SDR rendition, proof intent and disposable optional `representation`; unfamiliar caches are ignored. Export requests own delivery size. |
+| `capy.import-report/1` | Registered ancillary, copy-safe record (`ancillary:true`, `copy_safe:true`). Required `composition` reference and `source_name`; optional `items`, `extras`, and `has_saved_composite`. Item `occurrence_id` values are literal portable ID strings so deleting one layer keeps the report. Unknown fields and unknown item kinds from newer versions are skipped without marking the package unsupported. |
+| `capy.import-note/1` | Registered ancillary, copy-safe record (`ancillary:true`, `copy_safe:true`). Required `occurrence` reference and optional `items` list of Not imported kinds for that layer; removed when dismissed or when the occurrence is deleted, so older readers drop only the deleted layer's note. Unknown fields and unknown item kinds from newer versions are skipped without marking the package unsupported. |
 
 `content` is one of `{"paint":{"ref":"…"}}`,
 `{"object":{"ref":"…"}}` (one image or vector object), `{"stack":{"ref":"…"}}`, `{"effect":{"ref":"…"}}`,
@@ -160,7 +163,7 @@ The common frozen defaults are:
 | Output context | Animated effect opening phase zero. |
 | Output representation | Unavailable; unfamiliar or unusable cached representations are ignored. |
 
-Except for the disposable output `representation`, unknown fields, variants, parameter keys, choice values, ports, resource encodings
+Except for the disposable output `representation` and registered ancillary records (`capy.import-report/1`, `capy.import-note/1`), unknown fields, variants, parameter keys, choice values, ports, resource encodings
 or evaluation contracts in a required record make the entire artwork unsupported.
 Do not deserialize them away. Malformed data for understood fields is invalid.
 Invalid is reserved for data that can never become valid: malformed JSON, IDs,

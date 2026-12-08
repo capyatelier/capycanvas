@@ -29,8 +29,12 @@ pub use export_report::{
     analyze_psd_export,
 };
 pub use import::{
-    import_psd_bytes, import_psd_flattened_image, import_psd_source, sniff_psd,
+    import_psd_bytes, import_psd_flattened_image, import_psd_flattened_image_from_reader,
+    import_psd_reader, import_psd_source, sniff_psd,
 };
+#[cfg(any(unix, windows))]
+pub use psd_format::FileSource;
+pub use psd_format::{PsdError, ReadAt, Source};
 pub use limits::PsdImportLimits;
 pub use report::{
     DocumentExtrasCounts, ImportReport, PsdImportOutcome, ReportGroup, ReportItem, ReportKind,

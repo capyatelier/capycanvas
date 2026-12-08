@@ -415,6 +415,7 @@ pub struct LayerPropertiesView {
     /// Linear input/output range for HDR curve axes; absent for encoded curves.
     pub curve_max: Option<f32>,
     pub curve_white: Option<f32>,
+    pub import_note: Option<crate::import_report::LayerImportNoteView>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropertyHeaderPart<'a> {
@@ -481,6 +482,7 @@ pub struct PropertyDisclosure {
     pub label: String,
     pub return_label: String,
     pub summary: String,
+    pub import_note_warning: bool,
 }
 impl PropertyDisclosure {
     pub const HEIGHT: f32 = 48.;
@@ -565,15 +567,20 @@ pub(super) fn property_disclosure(doc: &Document, view: &LayerPropertiesView, l:
         }
     }
     fields.truncate(2);
-    let summary = match fields.as_slice() {
-        [first, second] => {
-            let mut args = FluentArgs::new(); args.set("first", first.as_str()); args.set("second", second.as_str());
-            l.format(MessageId::RESOURCES_PROPERTY_SUMMARY_PAIR, &args)
-        }
-        [first] => first.clone(),
-        _ => String::new(),
+    let (summary, import_note_warning) = if let Some(note) = &view.import_note {
+        (note.summary.clone(), true)
+    } else {
+        let summary = match fields.as_slice() {
+            [first, second] => {
+                let mut args = FluentArgs::new(); args.set("first", first.as_str()); args.set("second", second.as_str());
+                l.format(MessageId::RESOURCES_PROPERTY_SUMMARY_PAIR, &args)
+            }
+            [first] => first.clone(),
+            _ => String::new(),
+        };
+        (summary, false)
     };
-    PropertyDisclosure {label, return_label:l.text(MessageId::RESOURCES_LAYER_ALL_LAYERS).to_string(), summary}
+    PropertyDisclosure {label, return_label:l.text(MessageId::RESOURCES_LAYER_ALL_LAYERS).to_string(), summary, import_note_warning}
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PropertyActionView { pub label: String, pub icon: Option<String>, pub group: Option<PropertyActionGroup>, pub action: EffectAction }
@@ -762,8 +769,11 @@ pub(super) fn properties(doc: &Document, painting: layer_core::SelectionPaintBeh
         l.format(MessageId::RESOURCES_PROPERTIES_LAYER_TITLE, &args)
     } else { layer.name.to_string() };
     let layer_type = if layer_type.as_ref() == layer.name.as_ref() { String::new() } else { layer_type.to_string() };
-    let header = LayerPropertiesView { title, name: layer.name.to_string(), layer_type, ..Default::default() };
     let token = occurrence_token(handle);
+    let import_note = doc
+        .import_note(handle)
+        .and_then(|note| crate::import_report::format_layer_import_note(token, note, l));
+    let header = LayerPropertiesView { title, name: layer.name.to_string(), layer_type, import_note, ..Default::default() };
     if scene.effect(handle).is_some() && property_effect(doc, handle).is_none() {
         return LayerPropertiesView {layer: Some(token), enabled: !doc.is_locked(handle), ..header};
     }
@@ -772,6 +782,7 @@ pub(super) fn properties(doc: &Document, painting: layer_core::SelectionPaintBeh
         let mut view = super::selection_properties::properties(token, &header.name, &properties, painting, !doc.is_locked(handle), l);
         view.title = header.title;
         view.layer_type = header.layer_type;
+        view.import_note = header.import_note;
         return view;
     }
     let mut controls = Vec::new();

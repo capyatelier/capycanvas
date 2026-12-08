@@ -723,3 +723,4 @@ workspace-tool-description-import-brushes = 将画笔文件导入画笔库
 workspace-tool-description-export-brush-set = 导出当前画笔组
 workspace-tool-brush-set-description = 直接切换到此画笔组
 workspace-refusal-brushes-changed-in-another-window = 画笔已在另一窗口中更改，请重试。
+workspace-tool-description-import-report = 查看原文件中已转换或未导入的内容

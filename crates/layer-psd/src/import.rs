@@ -8,8 +8,8 @@ use crate::{
         classify_section_type, is_special_fill_opacity_blend,
     },
     limits::{
-        PsdImportLimits, check_cancelled, effective_memory_budget, preflight_file,
-        preflight_flattened_bytes, preflight_header,
+        PsdImportLimits, check_cancelled, effective_memory_budget, estimate_merged_working_bytes,
+        preflight_file, preflight_flattened_bytes, preflight_header,
     },
     pixels::{
         decode_alpha_channels_as_selections, decode_flattened_paint_source, decode_layer_mask,
@@ -29,7 +29,8 @@ use layer_core::{
     RulerGeometry, Stack,
 };
 use psd_format::{
-    BlockData, Head, LayerRecord, PsdFile, Source, VersionedDescriptor, annotations,
+    BlockData, Head, HeadReadLimits, HeadView, Header, ImageResource, LayerRecord, PsdFile,
+    Source, VersionedDescriptor, annotations,
     descriptor::Value as DescriptorValue,
     guides as psd_guides,
     resources::ids as res_ids,
@@ -37,6 +38,223 @@ use psd_format::{
 use std::sync::{Arc, atomic::AtomicBool};
 
 const MAX_RULERS: usize = 1024;
+const MAX_RESOURCE_RECORDS: usize = 65_536;
+
+#[derive(Default)]
+struct SkippedResourceExtras {
+    paths: u32,
+    timeline: bool,
+}
+
+fn keep_import_resource(id: u16, data_len: u64, skipped: &mut SkippedResourceExtras) -> bool {
+    match id {
+        res_ids::TIMELINE_INFO => {
+            skipped.timeline = true;
+            false
+        }
+        1025 | 2000..=2997 | 2999 => {
+            if data_len > 0 {
+                skipped.paths = skipped.paths.saturating_add(1);
+            }
+            false
+        }
+        1005 | 1006 | 1007 | 1026 | 1028 | 1032 | 1038 | 1039 | 1045 | 1047 | 1050 | 1053
+        | 1057 | 1058 | 1060 | 1065 | 1067 | 1073 | 1077 | 1092 | 1097 => true,
+        _ => false,
+    }
+}
+
+fn keep_flattened_resource(id: u16) -> bool {
+    matches!(id, 1005 | 1006 | 1039 | 1045 | 1047 | 1057)
+}
+
+fn head_read_limits(limits: &PsdImportLimits) -> (HeadReadLimits, u64) {
+    let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
+    (
+        HeadReadLimits {
+            max_retained_bytes: budget,
+            max_resource_section_bytes: limits.max_file_bytes,
+            max_resource_records: MAX_RESOURCE_RECORDS,
+        },
+        budget,
+    )
+}
+
+fn preflight_head_view(view: &HeadView<'_>, limits: &PsdImportLimits) -> Result<(), PsdImportError> {
+    let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
+    let cm_len = view.color_mode_data.len() as u64;
+    if cm_len > budget {
+        return Err(PsdImportError::MemoryLimitExceeded {
+            estimated_bytes: cm_len,
+            budget_bytes: budget,
+        });
+    }
+    let mut retained = cm_len;
+    let mut skipped = SkippedResourceExtras::default();
+    for item in view.resources_limited(MAX_RESOURCE_RECORDS) {
+        let resource = item.map_err(PsdImportError::Parse)?;
+        let len = resource.data.len() as u64;
+        if keep_import_resource(resource.id, len, &mut skipped) {
+            let entry_bytes = (std::mem::size_of::<ImageResource>() as u64)
+                .saturating_add(resource.name.len() as u64)
+                .saturating_add(len);
+            retained = retained.saturating_add(entry_bytes);
+            if retained > budget {
+                return Err(PsdImportError::MemoryLimitExceeded {
+                    estimated_bytes: retained,
+                    budget_bytes: budget,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_filtered_resources_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    res_len: u64,
+    max_section_bytes: u64,
+    budget: u64,
+    cancelled: &AtomicBool,
+) -> Result<Vec<ImageResource>, PsdImportError> {
+    use std::io::SeekFrom;
+    if res_len > max_section_bytes {
+        return Err(PsdImportError::MemoryLimitExceeded {
+            estimated_bytes: res_len,
+            budget_bytes: max_section_bytes,
+        });
+    }
+    let start = reader
+        .stream_position()
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    let end = start
+        .checked_add(res_len)
+        .ok_or(PsdImportError::Parse(psd_format::PsdError::UnexpectedEof {
+            offset: usize::try_from(start).unwrap_or(usize::MAX),
+            needed: usize::try_from(res_len).unwrap_or(usize::MAX),
+        }))?;
+    let mut kept = Vec::new();
+    let mut pos = start;
+    let mut retained = 0u64;
+    let mut record_count = 0usize;
+    while pos < end {
+        check_cancelled(cancelled)?;
+        if record_count >= MAX_RESOURCE_RECORDS {
+            return Err(PsdImportError::Parse(psd_format::PsdError::LimitExceeded(
+                "image resource record count",
+            )));
+        }
+        if pos + 7 > end {
+            return Err(PsdImportError::Parse(psd_format::PsdError::UnexpectedEof {
+                offset: usize::try_from(pos).unwrap_or(usize::MAX),
+                needed: 7,
+            }));
+        }
+        let mut prefix = [0u8; 7];
+        read_exact_checked(reader, &mut prefix)?;
+        let signature = [prefix[0], prefix[1], prefix[2], prefix[3]];
+        if !matches!(&signature, b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR") {
+            return Err(PsdImportError::Parse(
+                psd_format::PsdError::InvalidSignature {
+                    expected: "8BIM resource",
+                    found: signature,
+                },
+            ));
+        }
+        let id = u16::from_be_bytes([prefix[4], prefix[5]]);
+        let name_len = usize::from(prefix[6]);
+        let name_pad = (2 - (1 + name_len) % 2) % 2;
+        let header_tail = (name_len + name_pad + 4) as u64;
+        if pos + 7 + header_tail > end {
+            return Err(PsdImportError::Parse(psd_format::PsdError::UnexpectedEof {
+                offset: usize::try_from(pos + 7).unwrap_or(usize::MAX),
+                needed: usize::try_from(header_tail).unwrap_or(usize::MAX),
+            }));
+        }
+        let mut name_buf = [0u8; 255];
+        if name_len > 0 {
+            read_exact_checked(reader, &mut name_buf[..name_len])?;
+        }
+        if name_pad > 0 {
+            let mut pad = [0u8; 1];
+            read_exact_checked(reader, &mut pad)?;
+        }
+        let mut len_bytes = [0u8; 4];
+        read_exact_checked(reader, &mut len_bytes)?;
+        let data_len = u64::from(u32::from_be_bytes(len_bytes));
+        let data_start = pos + 7 + header_tail;
+        let data_end = data_start
+            .checked_add(data_len)
+            .filter(|&stop| stop <= end)
+            .ok_or(PsdImportError::Parse(psd_format::PsdError::UnexpectedEof {
+                offset: usize::try_from(data_start).unwrap_or(usize::MAX),
+                needed: usize::try_from(data_len).unwrap_or(usize::MAX),
+            }))?;
+        if keep_flattened_resource(id) {
+            let entry_bytes = (std::mem::size_of::<ImageResource>() as u64)
+                .saturating_add(name_len as u64)
+                .saturating_add(data_len);
+            let next_retained = retained.saturating_add(entry_bytes);
+            if next_retained > budget {
+                return Err(PsdImportError::MemoryLimitExceeded {
+                    estimated_bytes: next_retained,
+                    budget_bytes: budget,
+                });
+            }
+            let data = read_section_bounded(
+                reader,
+                data_len,
+                budget.saturating_sub(retained.saturating_add(
+                    (std::mem::size_of::<ImageResource>() as u64).saturating_add(name_len as u64),
+                )),
+                cancelled,
+            )?;
+            retained = next_retained;
+            kept.push(ImageResource {
+                signature,
+                id,
+                name: name_buf[..name_len].to_vec(),
+                data,
+            });
+        } else {
+            reader
+                .seek(SeekFrom::Start(data_end))
+                .map_err(|e| PsdImportError::Io(e.to_string()))?;
+        }
+        pos = data_end;
+        if data_len % 2 == 1 && pos < end {
+            pos += 1;
+            reader
+                .seek(SeekFrom::Start(pos))
+                .map_err(|e| PsdImportError::Io(e.to_string()))?;
+        }
+        record_count += 1;
+    }
+    reader
+        .seek(SeekFrom::Start(end))
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    Ok(kept)
+}
+
+fn encode_resources_section(resources: &[ImageResource]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for res in resources {
+        out.extend_from_slice(&res.signature);
+        out.extend_from_slice(&res.id.to_be_bytes());
+        let name_len = res.name.len().min(255);
+        out.push(name_len as u8);
+        out.extend_from_slice(&res.name[..name_len]);
+        if (1 + name_len) % 2 == 1 {
+            out.push(0);
+        }
+        out.extend_from_slice(&(res.data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&res.data);
+        if res.data.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+    out
+}
 
 pub fn sniff_psd(bytes: &[u8]) -> bool {
     bytes.len() >= 6
@@ -61,12 +279,17 @@ pub fn import_psd_bytes(
         });
     }
 
-    let head = Head::from_bytes(bytes).map_err(PsdImportError::Parse)?;
-    preflight_header(&head.header, limits)?;
-    let icc = head
-        .resource(res_ids::ICC_PROFILE)
-        .map(|r| r.data.as_slice());
-    let color_plan = PsdColorPlan::from_header_and_icc(&head.header, icc)?;
+    let header = Header::from_bytes(bytes).map_err(PsdImportError::Parse)?;
+    preflight_header(&header, limits)?;
+    let head_view = HeadView::from_bytes(bytes).map_err(PsdImportError::Parse)?;
+    preflight_head_view(&head_view, limits)?;
+    let icc_owned = head_view
+        .resources_limited(MAX_RESOURCE_RECORDS)
+        .find_map(|res| match res {
+            Ok(r) if r.id == res_ids::ICC_PROFILE => Some(r.data),
+            _ => None,
+        });
+    let color_plan = PsdColorPlan::from_header_and_icc(&header, icc_owned)?;
 
     let mut salvaged = false;
     let mut preflight_error: Option<PsdImportError> = None;
@@ -95,7 +318,7 @@ pub fn import_psd_bytes(
             if let Some(err) = preflight_error.take() {
                 return Err(err);
             }
-            preflight_flattened_bytes(bytes.len() as u64, &head.header, limits)?;
+            preflight_flattened_bytes(bytes.len() as u64, &header, limits)?;
             match PsdFile::from_bytes_salvaging(bytes) {
                 Ok((file, Some(_))) => {
                     salvaged = true;
@@ -120,6 +343,7 @@ pub fn import_psd_bytes(
         salvaged,
         decoded_merged.as_deref(),
         merged_damaged,
+        &SkippedResourceExtras::default(),
         cancelled,
     )
 }
@@ -131,32 +355,68 @@ pub fn import_psd_source(
     cancelled: &AtomicBool,
 ) -> Result<PsdImportOutcome, PsdImportError> {
     check_cancelled(cancelled)?;
-    if source.get().len() > limits.max_file_bytes {
+    let source_len = source.get().len();
+    if source_len < 6 {
+        return Err(PsdImportError::NotPsd);
+    }
+    let mut magic = [0u8; 6];
+    source
+        .get()
+        .read_at(0, &mut magic)
+        .map_err(PsdImportError::Parse)?;
+    if !sniff_psd(&magic) {
+        return Err(PsdImportError::NotPsd);
+    }
+    if source_len > limits.max_file_bytes {
         return Err(PsdImportError::MemoryLimitExceeded {
-            estimated_bytes: source.get().len(),
+            estimated_bytes: source_len,
             budget_bytes: limits.max_file_bytes,
         });
     }
-    let head = Head::from_source(&source).map_err(PsdImportError::Parse)?;
-    preflight_header(&head.header, limits)?;
+    let header = Header::from_source(&source).map_err(PsdImportError::Parse)?;
+    preflight_header(&header, limits)?;
+
+    let (head_limits, head_budget) = head_read_limits(limits);
+    let mut skipped_extras = SkippedResourceExtras::default();
+    let mut largest_kept_resource = 0u64;
+    let head = Head::from_source_filtered(&source, head_limits, |id, data_len| {
+        if keep_import_resource(id, data_len, &mut skipped_extras) {
+            largest_kept_resource = largest_kept_resource.max(data_len);
+            true
+        } else {
+            false
+        }
+    })
+    .map_err(|err| match err {
+        psd_format::PsdError::LimitExceeded(_) => PsdImportError::MemoryLimitExceeded {
+            estimated_bytes: largest_kept_resource.max(head_budget.saturating_add(1)),
+            budget_bytes: head_budget,
+        },
+        other => PsdImportError::Parse(other),
+    })?;
     let icc = head
         .resource(res_ids::ICC_PROFILE)
         .map(|r| r.data.as_slice());
     let color_plan = PsdColorPlan::from_header_and_icc(&head.header, icc)?;
 
+    let need_merged = |parsed: &PsdFile| {
+        color_plan.flattened_mode_label.is_none()
+            || parsed.header.color_mode.color_channels().is_some_and(|cc| {
+                usize::from(parsed.header.channels)
+                    > usize::from(cc) + usize::from(parsed.merged_has_alpha())
+            })
+    };
+    let mut salvaged = false;
     let mut preflight_error: Option<PsdImportError> = None;
-    let (file, decoded_merged, merged_damaged) = match PsdFile::from_source_and_merged_preflight(
-        source,
+    let (file, decoded_merged, merged_damaged) = match PsdFile::from_source_with_head_preflight(
+        source.clone(),
+        head,
         |parsed| {
             if let Err(err) = preflight_file(parsed, limits, cancelled) {
                 preflight_error = Some(err);
                 return Err(psd_format::PsdError::Unsupported("preflight".into()));
             }
-            Ok(color_plan.flattened_mode_label.is_none()
-                || parsed.header.color_mode.color_channels().is_some_and(|cc| {
-                    usize::from(parsed.header.channels)
-                        > usize::from(cc) + usize::from(parsed.merged_has_alpha())
-                }))
+            Ok(need_merged(parsed))
         },
         |parsed| !parsed.layers().is_empty(),
     ) {
@@ -167,7 +427,29 @@ pub fn import_psd_source(
             if let Some(preflight) = preflight_error.take() {
                 return Err(preflight);
             }
-            return Err(PsdImportError::Parse(err));
+            let budget = preflight_flattened_bytes(source_len, &header, limits)?;
+            let combined = source_len.saturating_add(estimate_merged_working_bytes(&header));
+            if combined > budget {
+                return Err(PsdImportError::MemoryLimitExceeded {
+                    estimated_bytes: combined,
+                    budget_bytes: budget,
+                });
+            }
+            let raw = source
+                .read_vec(0, source_len)
+                .map_err(PsdImportError::Parse)?;
+            match PsdFile::from_bytes_salvaging(&raw) {
+                Ok((file, Some(_))) => {
+                    salvaged = true;
+                    let merged = if need_merged(&file) {
+                        file.decode_merged().ok()
+                    } else {
+                        None
+                    };
+                    (file, merged, false)
+                }
+                _ => return Err(PsdImportError::Parse(err)),
+            }
         }
     };
 
@@ -177,11 +459,202 @@ pub fn import_psd_source(
         source_name,
         &color_plan,
         limits,
-        false,
+        salvaged,
         decoded_merged.as_deref(),
         merged_damaged,
+        &skipped_extras,
         cancelled,
     )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ChannelReadAtState {
+    req_tx: std::sync::mpsc::SyncSender<(u64, Vec<u8>)>,
+    rep_rx: std::sync::mpsc::Receiver<(psd_format::Result<()>, Vec<u8>)>,
+    scratch: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ChannelReadAt {
+    state: std::sync::Mutex<ChannelReadAtState>,
+    len: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl psd_format::ReadAt for ChannelReadAt {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> psd_format::Result<()> {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.len)
+        {
+            return Err(psd_format::PsdError::UnexpectedEof {
+                offset: usize::try_from(offset).unwrap_or(usize::MAX),
+                needed: buf.len(),
+            });
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        const CHUNK: usize = 64 * 1024;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| psd_format::PsdError::Read("PSD reader poisoned".into()))?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let want = (buf.len() - done).min(CHUNK);
+            let mut chunk = std::mem::take(&mut guard.scratch);
+            chunk.resize(want, 0);
+            guard
+                .req_tx
+                .send((offset + done as u64, chunk))
+                .map_err(|_| psd_format::PsdError::Read("PSD reader closed".into()))?;
+            let (res, returned) = guard
+                .rep_rx
+                .recv()
+                .map_err(|_| psd_format::PsdError::Read("PSD reader closed".into()))?;
+            guard.scratch = returned;
+            res?;
+            buf[done..done + want].copy_from_slice(&guard.scratch[..want]);
+            done += want;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn import_psd_reader<R: std::io::Read + std::io::Seek>(
+    mut reader: R,
+    source_name: &str,
+    limits: &PsdImportLimits,
+    cancelled: &AtomicBool,
+) -> Result<PsdImportOutcome, PsdImportError> {
+    check_cancelled(cancelled)?;
+    let len = reader
+        .seek(std::io::SeekFrom::End(0))
+        .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
+    if len < 6 {
+        return Err(PsdImportError::NotPsd);
+    }
+    if len > limits.max_file_bytes {
+        return Err(PsdImportError::MemoryLimitExceeded {
+            estimated_bytes: len,
+            budget_bytes: limits.max_file_bytes,
+        });
+    }
+    reader
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
+    let probe_len = (len as usize).min(26);
+    let mut probe = [0u8; 26];
+    reader.read_exact(&mut probe[..probe_len]).map_err(|err| {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            PsdImportError::Cancelled
+        } else {
+            PsdImportError::Parse(psd_format::PsdError::Read(err.to_string()))
+        }
+    })?;
+    if !sniff_psd(&probe[..probe_len]) {
+        return Err(PsdImportError::NotPsd);
+    }
+    if probe_len >= 26 {
+        let header = Header::from_bytes(&probe).map_err(PsdImportError::Parse)?;
+        preflight_header(&header, limits)?;
+    }
+
+    let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(1);
+    let (rep_tx, rep_rx) = std::sync::mpsc::sync_channel::<(psd_format::Result<()>, Vec<u8>)>(1);
+    let source = Source::new(ChannelReadAt {
+        state: std::sync::Mutex::new(ChannelReadAtState {
+            req_tx,
+            rep_rx,
+            scratch: Vec::new(),
+        }),
+        len,
+    });
+
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || import_psd_source(source, source_name, limits, cancelled));
+        while let Ok((offset, mut chunk)) = req_rx.recv() {
+            let res = (|| -> psd_format::Result<()> {
+                reader
+                    .seek(std::io::SeekFrom::Start(offset))
+                    .map_err(|e| psd_format::PsdError::Read(e.to_string()))?;
+                reader.read_exact(&mut chunk).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        psd_format::PsdError::UnexpectedEof {
+                            offset: usize::try_from(offset).unwrap_or(usize::MAX),
+                            needed: chunk.len(),
+                        }
+                    } else {
+                        psd_format::PsdError::Read(e.to_string())
+                    }
+                })
+            })();
+            if rep_tx.send((res, chunk)).is_err() {
+                break;
+            }
+        }
+        drop(rep_tx);
+        match worker.join() {
+            Ok(outcome) => outcome,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    });
+    if result.is_err() {
+        check_cancelled(cancelled)?;
+    }
+    result
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn import_psd_reader<R: std::io::Read + std::io::Seek>(
+    mut reader: R,
+    source_name: &str,
+    limits: &PsdImportLimits,
+    cancelled: &AtomicBool,
+) -> Result<PsdImportOutcome, PsdImportError> {
+    check_cancelled(cancelled)?;
+    let len = reader
+        .seek(std::io::SeekFrom::End(0))
+        .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
+    if len < 6 {
+        return Err(PsdImportError::NotPsd);
+    }
+    if len > limits.max_file_bytes {
+        return Err(PsdImportError::MemoryLimitExceeded {
+            estimated_bytes: len,
+            budget_bytes: limits.max_file_bytes,
+        });
+    }
+    reader
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
+    let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        check_cancelled(cancelled)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
+        if n == 0 {
+            break;
+        }
+        let next = raw.len() as u64 + n as u64;
+        if next > budget {
+            return Err(PsdImportError::MemoryLimitExceeded {
+                estimated_bytes: next,
+                budget_bytes: budget,
+            });
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    import_psd_bytes(&raw, source_name, limits, cancelled)
 }
 
 pub fn import_psd_flattened_image(
@@ -199,12 +672,37 @@ pub fn import_psd_flattened_image(
             budget_bytes: limits.max_file_bytes,
         });
     }
-    let head = Head::from_bytes(bytes).map_err(PsdImportError::Parse)?;
-    let budget = preflight_flattened_bytes(bytes.len() as u64, &head.header, limits)?;
-    let icc = head
-        .resource(res_ids::ICC_PROFILE)
-        .map(|r| r.data.as_slice());
-    let color_plan = PsdColorPlan::from_header_and_icc(&head.header, icc)?;
+    let header = Header::from_bytes(bytes).map_err(PsdImportError::Parse)?;
+    let budget = preflight_flattened_bytes(bytes.len() as u64, &header, limits)?;
+    let head_view = HeadView::from_bytes(bytes).map_err(PsdImportError::Parse)?;
+    let head_budget = budget.saturating_sub(estimate_merged_working_bytes(&header));
+    let mut head_retained = head_view.color_mode_data.len() as u64;
+    if head_retained > head_budget {
+        return Err(PsdImportError::MemoryLimitExceeded {
+            estimated_bytes: head_retained,
+            budget_bytes: head_budget,
+        });
+    }
+    let mut icc = None;
+    for item in head_view.resources_limited(MAX_RESOURCE_RECORDS) {
+        let resource = item.map_err(PsdImportError::Parse)?;
+        if keep_flattened_resource(resource.id) {
+            let entry_bytes = (std::mem::size_of::<ImageResource>() as u64)
+                .saturating_add(resource.name.len() as u64)
+                .saturating_add(resource.data.len() as u64);
+            head_retained = head_retained.saturating_add(entry_bytes);
+            if head_retained > head_budget {
+                return Err(PsdImportError::MemoryLimitExceeded {
+                    estimated_bytes: head_retained,
+                    budget_bytes: head_budget,
+                });
+            }
+            if resource.id == res_ids::ICC_PROFILE && icc.is_none() {
+                icc = Some(resource.data);
+            }
+        }
+    }
+    let color_plan = PsdColorPlan::from_header_and_icc(&header, icc)?;
 
     let want_merged = color_plan.flattened_mode_label.is_none();
     let mut preflight_error: Option<PsdImportError> = None;
@@ -243,6 +741,348 @@ pub fn import_psd_flattened_image(
         .ok_or(PsdImportError::NoMergedImage)
 }
 
+fn read_exact_checked(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    buf: &mut [u8],
+) -> Result<(), PsdImportError> {
+    reader
+        .read_exact(buf)
+        .map_err(|err| PsdImportError::Io(err.to_string()))
+}
+
+fn read_section_bounded(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    len: u64,
+    budget: u64,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, PsdImportError> {
+    if len > budget {
+        return Err(PsdImportError::MemoryLimitExceeded {
+            estimated_bytes: len,
+            budget_bytes: budget,
+        });
+    }
+    let target = usize::try_from(len).map_err(|_| PsdImportError::MemoryLimitExceeded {
+        estimated_bytes: len,
+        budget_bytes: budget,
+    })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(target)
+        .map_err(|_| PsdImportError::MemoryLimitExceeded {
+            estimated_bytes: len,
+            budget_bytes: budget,
+        })?;
+    let mut remaining = target;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        check_cancelled(cancelled)?;
+        let want = remaining.min(chunk.len());
+        let n = reader
+            .read(&mut chunk[..want])
+            .map_err(|err| PsdImportError::Io(err.to_string()))?;
+        if n == 0 {
+            let pos = usize::try_from(reader.stream_position().unwrap_or(0)).unwrap_or(usize::MAX);
+            return Err(PsdImportError::Parse(psd_format::PsdError::UnexpectedEof {
+                offset: pos,
+                needed: remaining,
+            }));
+        }
+        out.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
+    Ok(out)
+}
+
+fn read_len_field(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    psb: bool,
+) -> Result<u64, PsdImportError> {
+    if psb {
+        let mut buf = [0u8; 8];
+        read_exact_checked(reader, &mut buf)?;
+        Ok(u64::from_be_bytes(buf))
+    } else {
+        let mut buf = [0u8; 4];
+        read_exact_checked(reader, &mut buf)?;
+        Ok(u64::from(u32::from_be_bytes(buf)))
+    }
+}
+
+fn is_psb_64bit_block(key: [u8; 4]) -> bool {
+    matches!(
+        &key,
+        b"LMsk"
+            | b"Lr16"
+            | b"Lr32"
+            | b"Layr"
+            | b"Mt16"
+            | b"Mt32"
+            | b"Mtrn"
+            | b"Alph"
+            | b"FMsk"
+            | b"lnk2"
+            | b"FEid"
+            | b"FXid"
+            | b"PxSD"
+            | b"cinf"
+    )
+}
+
+struct ScannedLayerTransparency {
+    has_layer_info: bool,
+    merged_alpha: bool,
+    has_marker: bool,
+    in_global_block: bool,
+}
+
+fn scan_layer_section_transparency(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    section_start: u64,
+    section_len: u64,
+    psb: bool,
+    cancelled: &AtomicBool,
+) -> Result<ScannedLayerTransparency, PsdImportError> {
+    use std::io::SeekFrom;
+    let mut result = ScannedLayerTransparency {
+        has_layer_info: false,
+        merged_alpha: false,
+        has_marker: false,
+        in_global_block: false,
+    };
+    let section_end = section_start
+        .checked_add(section_len)
+        .ok_or(PsdImportError::Parse(psd_format::PsdError::UnexpectedEof {
+            offset: usize::try_from(section_start).unwrap_or(usize::MAX),
+            needed: usize::try_from(section_len).unwrap_or(usize::MAX),
+        }))?;
+    if section_len == 0 {
+        return Ok(result);
+    }
+    let len_bytes = if psb { 8u64 } else { 4u64 };
+    if section_len < len_bytes {
+        reader
+            .seek(SeekFrom::Start(section_end))
+            .map_err(|e| PsdImportError::Io(e.to_string()))?;
+        return Ok(result);
+    }
+    let layer_info_len = read_len_field(reader, psb)?;
+    let layer_info_start = reader
+        .stream_position()
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    let padded_layer_info = layer_info_len.saturating_add(layer_info_len & 1);
+    let after_layer_info = layer_info_start
+        .checked_add(padded_layer_info)
+        .filter(|&end| end <= section_end)
+        .unwrap_or(section_end);
+    if layer_info_len >= 2 && layer_info_start + 2 <= section_end {
+        result.has_layer_info = true;
+        let mut count_bytes = [0u8; 2];
+        read_exact_checked(reader, &mut count_bytes)?;
+        if i16::from_be_bytes(count_bytes) < 0 {
+            result.merged_alpha = true;
+        }
+    }
+    reader
+        .seek(SeekFrom::Start(after_layer_info))
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+
+    let pos = reader
+        .stream_position()
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    if pos + 4 <= section_end {
+        let mut mask_len_bytes = [0u8; 4];
+        read_exact_checked(reader, &mut mask_len_bytes)?;
+        let mask_len = u64::from(u32::from_be_bytes(mask_len_bytes));
+        let after_mask = (pos + 4)
+            .checked_add(mask_len)
+            .filter(|&end| end <= section_end)
+            .unwrap_or(section_end);
+        reader
+            .seek(SeekFrom::Start(after_mask))
+            .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    }
+
+    loop {
+        check_cancelled(cancelled)?;
+        let pos = reader
+            .stream_position()
+            .map_err(|e| PsdImportError::Io(e.to_string()))?;
+        if pos + 12 > section_end {
+            break;
+        }
+        let mut sig_key = [0u8; 8];
+        read_exact_checked(reader, &mut sig_key)?;
+        if &sig_key[0..4] != b"8BIM" && &sig_key[0..4] != b"8B64" {
+            break;
+        }
+        let key: [u8; 4] = [sig_key[4], sig_key[5], sig_key[6], sig_key[7]];
+        let wide = psb && is_psb_64bit_block(key);
+        let len_size = if wide { 8u64 } else { 4u64 };
+        if pos + 8 + len_size > section_end {
+            break;
+        }
+        let block_len = read_len_field(reader, wide)?;
+        let data_start = reader
+            .stream_position()
+            .map_err(|e| PsdImportError::Io(e.to_string()))?;
+        let padded = block_len.saturating_add((4 - (block_len % 4)) % 4);
+        let Some(next_pos) = data_start.checked_add(padded) else {
+            break;
+        };
+        if next_pos > section_end {
+            break;
+        }
+        if matches!(&key, b"Mtrn" | b"Mt16" | b"Mt32") {
+            result.has_marker = true;
+        } else if matches!(&key, b"Lr16" | b"Lr32") {
+            result.has_layer_info = true;
+            result.in_global_block = true;
+            if block_len >= 2 {
+                let mut count_bytes = [0u8; 2];
+                read_exact_checked(reader, &mut count_bytes)?;
+                if i16::from_be_bytes(count_bytes) < 0 {
+                    result.merged_alpha = true;
+                }
+            }
+        }
+        reader
+            .seek(SeekFrom::Start(next_pos))
+            .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    }
+
+    reader
+        .seek(SeekFrom::Start(section_end))
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    Ok(result)
+}
+
+pub fn import_psd_flattened_image_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    limits: &PsdImportLimits,
+    cancelled: &AtomicBool,
+) -> Result<SavedComposite, PsdImportError> {
+    use std::io::SeekFrom;
+    check_cancelled(cancelled)?;
+    let start = reader
+        .stream_position()
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    let total_end = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    let total_len = total_end.saturating_sub(start);
+    if total_len < 26 {
+        return Err(PsdImportError::NotPsd);
+    }
+    let mut header_bytes = [0u8; 26];
+    read_exact_checked(reader, &mut header_bytes)?;
+    if !sniff_psd(&header_bytes) {
+        return Err(PsdImportError::NotPsd);
+    }
+    let version = u16::from_be_bytes([header_bytes[4], header_bytes[5]]);
+    let psb = match version {
+        1 => false,
+        2 => true,
+        _ => return Err(PsdImportError::NotPsd),
+    };
+    let mut probe = Vec::with_capacity(38);
+    probe.extend_from_slice(&header_bytes);
+    probe.extend_from_slice(&[0u8; 12]);
+    let probe_head = Head::from_bytes(&probe).map_err(PsdImportError::Parse)?;
+    let budget = preflight_flattened_bytes(0, &probe_head.header, limits)?;
+    let working_est = crate::limits::estimate_merged_working_bytes(&probe_head.header);
+    let buffer_budget = budget.saturating_sub(working_est);
+
+    let mut cm_len_bytes = [0u8; 4];
+    read_exact_checked(reader, &mut cm_len_bytes)?;
+    let cm_len = u64::from(u32::from_be_bytes(cm_len_bytes));
+    let cm_data = read_section_bounded(reader, cm_len, buffer_budget, cancelled)?;
+
+    let mut res_len_bytes = [0u8; 4];
+    read_exact_checked(reader, &mut res_len_bytes)?;
+    let res_len = u64::from(u32::from_be_bytes(res_len_bytes));
+    let kept_resources = read_filtered_resources_from_reader(
+        reader,
+        res_len,
+        limits.max_file_bytes,
+        buffer_budget.saturating_sub(cm_data.len() as u64),
+        cancelled,
+    )?;
+    let res_data = encode_resources_section(&kept_resources);
+    let kept_res_len_bytes = (res_data.len() as u32).to_be_bytes();
+
+    let mut head_buf = Vec::with_capacity(26 + 4 + cm_data.len() + 4 + res_data.len());
+    head_buf.extend_from_slice(&header_bytes);
+    head_buf.extend_from_slice(&cm_len_bytes);
+    head_buf.extend_from_slice(&cm_data);
+    head_buf.extend_from_slice(&kept_res_len_bytes);
+    head_buf.extend_from_slice(&res_data);
+    let head = Head::from_bytes(&head_buf).map_err(PsdImportError::Parse)?;
+    if let Some(res) = head.resource(res_ids::VERSION_INFO)
+        && let Some(Ok(psd_format::ResourceData::VersionInfo(v))) = res.parsed()
+        && !v.has_real_merged_data
+    {
+        return Err(PsdImportError::NoMergedImage);
+    }
+
+    let layer_len = read_len_field(reader, psb)?;
+    let layer_start = reader
+        .stream_position()
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    let transparency =
+        scan_layer_section_transparency(reader, layer_start, layer_len, psb, cancelled)?;
+
+    let image_pos = reader
+        .stream_position()
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    let image_len = total_end.saturating_sub(image_pos);
+    let remaining_budget = buffer_budget.saturating_sub(head_buf.len() as u64);
+    let image_data = read_section_bounded(reader, image_len, remaining_budget, cancelled)?;
+
+    let mut synthetic_layer = Vec::new();
+    if transparency.has_marker || transparency.merged_alpha {
+        if psb {
+            synthetic_layer.extend_from_slice(&0u64.to_be_bytes());
+        } else {
+            synthetic_layer.extend_from_slice(&0u32.to_be_bytes());
+        }
+        synthetic_layer.extend_from_slice(&0u32.to_be_bytes());
+        synthetic_layer.extend_from_slice(b"8BIM");
+        synthetic_layer.extend_from_slice(b"Mtrn");
+        if psb {
+            synthetic_layer.extend_from_slice(&0u64.to_be_bytes());
+        } else {
+            synthetic_layer.extend_from_slice(&0u32.to_be_bytes());
+        }
+    } else if transparency.has_layer_info && !transparency.in_global_block {
+        if psb {
+            synthetic_layer.extend_from_slice(&2u64.to_be_bytes());
+        } else {
+            synthetic_layer.extend_from_slice(&2u32.to_be_bytes());
+        }
+        synthetic_layer.extend_from_slice(&0i16.to_be_bytes());
+        synthetic_layer.extend_from_slice(&0u32.to_be_bytes());
+    }
+
+    let mut compact = Vec::with_capacity(
+        head_buf.len() + if psb { 8 } else { 4 } + synthetic_layer.len() + image_data.len(),
+    );
+    compact.extend_from_slice(&head_buf);
+    if psb {
+        compact.extend_from_slice(&(synthetic_layer.len() as u64).to_be_bytes());
+    } else {
+        compact.extend_from_slice(&(synthetic_layer.len() as u32).to_be_bytes());
+    }
+    compact.extend_from_slice(&synthetic_layer);
+    compact.extend_from_slice(&image_data);
+    drop(head_buf);
+    drop(image_data);
+
+    import_psd_flattened_image(&compact, limits, cancelled)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_parsed_file(
     file: &PsdFile,
@@ -252,6 +1092,7 @@ fn import_parsed_file(
     mut salvaged: bool,
     decoded_merged: Option<&[u8]>,
     merged_damaged: bool,
+    skipped_extras: &SkippedResourceExtras,
     cancelled: &AtomicBool,
 ) -> Result<PsdImportOutcome, PsdImportError> {
     check_cancelled(cancelled)?;
@@ -289,7 +1130,7 @@ fn import_parsed_file(
     }
 
     let mut report = ImportReport {
-        source_name: source_name.to_string(),
+        source_name: layer_core::authored::bound_report_string(source_name),
         items: Vec::new(),
         extras: DocumentExtrasCounts {
             dropped_guides,
@@ -319,6 +1160,10 @@ fn import_parsed_file(
     }
 
     collect_document_extras(file, &mut report.extras);
+    report.extras.paths = report.extras.paths.saturating_add(skipped_extras.paths);
+    if skipped_extras.timeline {
+        report.extras.timeline = report.extras.timeline.max(1);
+    }
 
     let max_source_bytes =
         usize::try_from(limits.project.asset_bytes.min(budget_bytes)).unwrap_or(usize::MAX);
@@ -415,6 +1260,31 @@ fn import_parsed_file(
         .get_mut(root_stack)
         .ok_or_else(|| PsdImportError::DocumentValidation("Missing root stack".into()))?
         .entries = root_entries_front_to_back;
+
+    if !report.is_clean() {
+        artwork
+            .import_reports
+            .insert(PortableId::random(), report.to_record(artwork.root))
+            .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+        for occ_id in report.marked_occurrence_ids() {
+            let Some(occ_handle) = artwork.occurrences.resolve(occ_id) else {
+                continue;
+            };
+            let note_items = report.notes_for_occurrence(occ_id);
+            if !note_items.is_empty() {
+                artwork
+                    .import_notes
+                    .insert(
+                        PortableId::random(),
+                        layer_core::authored::ImportNoteRecord {
+                            occurrence: occ_handle,
+                            items: note_items,
+                        },
+                    )
+                    .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+            }
+        }
+    }
 
     let mut document = Document::from_artwork(artwork)
         .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;

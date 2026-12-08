@@ -7,7 +7,7 @@ pub(super) fn document_action(command: CommandId) -> bool {
         CommandId::SdrRendition | CommandId::PreviewSdr | CommandId::SoftProofSetup | CommandId::SoftProof | CommandId::RepairSourceProfile
         | CommandId::RasterizeSource | CommandId::AssignProfile | CommandId::ConvertColorSpace | CommandId::ChangeBitDepth | CommandId::ImportImage
         | CommandId::PasteImage | CommandId::PasteAsNewImage | CommandId::PasteInPlace | CommandId::PasteAtView | CommandId::PasteAtCursor
-        | CommandId::PasteInto | CommandId::Copy | CommandId::Cut | CommandId::CopyMerged | CommandId::CopyPixels | CommandId::DocumentProperties
+        | CommandId::PasteInto | CommandId::Copy | CommandId::Cut | CommandId::CopyMerged | CommandId::CopyPixels | CommandId::DocumentProperties | CommandId::ImportReport
         | CommandId::NewDocument | CommandId::OpenDocument | CommandId::ExportDocument | CommandId::ExportAgain | CommandId::UseReferenceBelow
         | CommandId::SelectAll | CommandId::Deselect | CommandId::InvertSelection | CommandId::ClearLayer | CommandId::FillSelection | CommandId::FlatAllAreas
         | CommandId::ClearSelected | CommandId::ClearOutside | CommandId::CopySelectionToLayer | CommandId::CutSelectionToLayer

@@ -703,3 +703,4 @@ workspace-tool-description-import-brushes = Importe arquivos de pincéis na bibl
 workspace-tool-description-export-brush-set = Exporte o conjunto de pincéis ativo
 workspace-tool-brush-set-description = Alterne diretamente para este conjunto de pincéis
 workspace-refusal-brushes-changed-in-another-window = Os pincéis mudaram em outra janela. Tente novamente.
+workspace-tool-description-import-report = Ver o que mudou ou não foi importado do arquivo original

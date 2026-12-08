@@ -228,7 +228,7 @@ fn each<T:Clone>(all:&mut Vec<Mutation>,artwork:&Artwork,store:&Store<T>,spare:O
 
 pub(super) fn mutations(scene:&BaseScene)->Vec<Mutation> {
     let (artwork,spares)=(&scene.artwork,&scene.spares);
-    let Artwork {id:_,root:_,compositions,stacks,occurrences,paint,objects,vectors,coverage,effects,selections:_,guides:_,outputs,default_output:_,metadata:_,extensions:_}=artwork;
+    let Artwork {id:_,root:_,compositions,stacks,occurrences,paint,objects,vectors,coverage,effects,selections:_,guides:_,outputs,default_output:_,metadata:_,import_reports:_,import_notes:_,extensions:_}=artwork;
     let color=compositions.get(artwork.root).unwrap().color;
     let mut all=Vec::new();
     each(&mut all,artwork,compositions,None,|artwork|&mut artwork.compositions,|value|composition(value,spares));

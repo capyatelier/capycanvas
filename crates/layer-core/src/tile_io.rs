@@ -53,6 +53,7 @@ impl RangeReader for FileReader {
 pub(crate) const RESOURCE_CHECKSUM_FAILED:&str="Recovery resource checksum failed";
 pub(crate) const MALFORMED_TILE:&str="Package tile is malformed";
 pub(crate) fn damaged(error:&str)->bool {error==RESOURCE_CHECKSUM_FAILED || error==MALFORMED_TILE}
+pub fn crc32(bytes:&[u8])->u32 {crc32fast::hash(bytes)}
 pub fn verify_crc(bytes:&[u8],expected:Option<u32>)->Result<(),String> {
     if expected.is_some_and(|expected|crc32fast::hash(bytes)!=expected) {return Err(RESOURCE_CHECKSUM_FAILED.into());}
     Ok(())

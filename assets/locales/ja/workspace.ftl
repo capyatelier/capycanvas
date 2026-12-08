@@ -723,3 +723,4 @@ workspace-tool-description-import-brushes = ブラシファイルをブラシラ
 workspace-tool-description-export-brush-set = 現在のブラシセットを書き出します
 workspace-tool-brush-set-description = このブラシセットへ直接切り替えます
 workspace-refusal-brushes-changed-in-another-window = 別のウィンドウでブラシが変更されました。やり直してください。
+workspace-tool-description-import-report = 元のファイルから変換された項目や読み込まれなかった項目を確認します

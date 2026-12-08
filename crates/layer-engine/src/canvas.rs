@@ -296,6 +296,7 @@ fn plain_color(raster: &layer_core::raster::RasterRevision) -> bool {
 pub struct ScenePreview {
     pub above: layer_core::authored::OccurrenceHandle,
     pub scene: Arc<layer_core::SceneSnapshot>,
+    pub full_replace: bool,
 }
 
 impl<B: CanvasRenderer> CanvasEngine<B> {
@@ -2135,14 +2136,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         } else {
             None
         };
+        let full_replace = self.scene_preview.as_ref().is_some_and(|preview| preview.full_replace);
         let scene = self.scene_preview.as_ref().map_or_else(|| self.editor.document().scene(), |preview| preview.scene.view());
         let packet = FramePacket {
             time_seconds: frame.time,
             view: self.view(),
             document_extent: [self.editor.document().composition().size[0], self.editor.document().composition().size[1]],
             scene,
-            inspect_mask: self.editor.document().working.inspect_mask,
-            selection_overlays: Some(&self.editor.document().working.selection_overlays),
+            inspect_mask: if full_replace { None } else { self.editor.document().working.inspect_mask },
+            selection_overlays: if full_replace { None } else { Some(&self.editor.document().working.selection_overlays) },
             dabs: &self.dabs,
             dab_batches,
             restore_rasters: &self.restore_rasters,
@@ -2152,9 +2154,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             composite_all: self.composite_all,
             blend_space: self.editor.document().composition().blend,
         };
-        let selection = self.display_selection().map(|s| s.into_owned());
-        self.backend.set_vector_selection(self.editor.document().working.vector_items.as_ref());
-        self.backend.set_working_layer(self.editor.document().working.occurrence);
+        let selection = (!full_replace).then(|| self.display_selection().map(|s| s.into_owned())).flatten();
+        self.backend.set_vector_selection(if full_replace { None } else { self.editor.document().working.vector_items.as_ref() });
+        self.backend.set_working_layer(if full_replace { None } else { self.editor.document().working.occurrence });
         self.backend.prepare_liquify(self.liquify_targets());
         let result = self
             .backend

@@ -409,23 +409,34 @@ color-features-color-file-exists = Un fichier portant ce nom existe déjà. Choi
 color-features-export-format-svg = Vecteur SVG
 color-features-export-format-psd = Photoshop (PSD)
 color-features-export-format-psb = Document volumineux Photoshop (PSB)
-color-features-export-psd-changes-title = Modifications en PSD
-color-features-export-psd-new-changes-title = Nouvelles modifications depuis le dernier export
-color-features-export-psd-kept-as-layers = Tout est conservé sous forme de calques.
-color-features-export-psd-wet-paint = { $layer } : peinture humide enregistrée en pixels secs
-color-features-export-psd-vector = { $layer } : calque vectoriel enregistré en pixels
-color-features-export-psd-image-object = { $layer } : calque d’image enregistré en pixels
-color-features-export-psd-paper = { $layer } : calque de papier enregistré en pixels
-color-features-export-psd-generator = { $layer } : { $effect } enregistré en pixels
-color-features-export-psd-filter-layer = { $layer } : { $effect } fusionné dans le calque
-color-features-export-psd-filter-below = { $layer } : { $effect } fusionné avec les calques inférieurs (originaux masqués)
-color-features-export-psd-close-match = { $layer } : { $adjustment } est une correspondance proche
-color-features-export-psd-linear-blend = Les calques PSD 8 et 16 bits se mélangent de manière perceptuelle ; les couleurs peuvent légèrement varier.
-color-features-export-psd-float16 = La virgule flottante 16 bits est enregistrée en 32 bits.
+color-features-export-psd-changes-title = Changements dans le PSD
+color-features-export-psd-new-changes-title = Nouveaux changements depuis le dernier export
+color-features-export-psd-kept-as-layers = Tout est conservé en calques.
+color-features-export-psd-wet-paint = La peinture humide sur { $layer } est enregistrée en pixels secs.
+color-features-export-psd-vector = Les formes vectorielles sur { $layer } sont enregistrées en pixels.
+color-features-export-psd-image-object = L’image sur { $layer } est enregistrée en pixels.
+color-features-export-psd-paper = { $layer } est enregistré en pixels.
+color-features-export-psd-generator = { $effect } sur { $layer } est enregistré en pixels.
+color-features-export-psd-generator-same = { $effect } est enregistré en pixels.
+color-features-export-psd-filter-layer = { $effect } sur { $layer } est fusionné dans son calque.
+color-features-export-psd-filter-layer-same = { $effect } est fusionné dans son calque.
+color-features-export-psd-filter-below = { $effect } sur { $layer } est fusionné avec les calques en dessous. Les originaux sont conservés masqués.
+color-features-export-psd-filter-below-same = { $effect } est fusionné avec les calques en dessous. Les originaux sont conservés masqués.
+color-features-export-psd-close-match = { $adjustment } sur { $layer } reste très proche dans Photoshop.
+color-features-export-psd-close-match-same = { $adjustment } reste très proche dans Photoshop.
+color-features-export-psd-linear-blend = Les calques PSD 8 et 16 bits se mélangent différemment dans Photoshop. Les couleurs peuvent légèrement varier.
+color-features-export-psd-float16 = Les flottants 16 bits sont enregistrés en flottants 32 bits.
 color-features-export-psd-large-psb = Enregistré en document volumineux (.psb).
-color-features-export-psd-alpha-limit = { $count } sélections enregistrées dépassent la limite de 52 couches de Photoshop et sont omises.
-color-features-export-psd-paper-relief = { $layer } : relief du papier fusionné avec les calques peints (originaux conservés masqués)
-color-features-export-psd-mask-merged = { $layer } : masque de calque fusionné avec le filtre
-color-features-export-psd-mask-inverted = { $layer } : masque inversé appliqué aux pixels du masque
-color-features-export-psd-color-mode = { $layer } : calque en niveaux de gris ou bichromie enregistré en RVB
-color-features-export-psd-guides-dropped = { $count } repères non orthogonaux sont omis (Photoshop ne prend en charge que les repères horizontaux et verticaux).
+color-features-export-psd-alpha-limit = { $count ->
+    [one] 1 sélection enregistrée dépasse la limite de 52 couches de Photoshop et ne sera pas enregistrée.
+   *[other] { $count } sélections enregistrées dépassent la limite de 52 couches de Photoshop et ne seront pas enregistrées.
+}
+color-features-export-psd-paper-relief = Le relief du papier sur { $layer } est fusionné avec les calques peints. Les originaux sont conservés masqués.
+color-features-export-psd-paper-relief-same = Le relief du papier est fusionné avec les calques peints. Les originaux sont conservés masqués.
+color-features-export-psd-mask-merged = Le masque de fusion sur { $layer } est fusionné dans le filtre.
+color-features-export-psd-mask-inverted = Le masque inversé sur { $layer } est enregistré comme masque normal.
+color-features-export-psd-color-mode = { $layer } est enregistré en couleur RVB.
+color-features-export-psd-guides-dropped = { $count ->
+    [one] 1 repère incliné ne sera pas enregistré. Photoshop prend uniquement en charge les repères horizontaux et verticaux.
+   *[other] { $count } repères inclinés ne seront pas enregistrés. Photoshop prend uniquement en charge les repères horizontaux et verticaux.
+}

@@ -7,8 +7,11 @@ use serde_json::{Map, Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 fn record(id:PortableId, kind:&str, data:Value)->Value {
-    let kind=super::registry::descriptor(kind).expect("Registered authored record").type_id;
-    json!({"id":id,"type":kind,"data":data})
+    let descriptor=super::registry::descriptor(kind).expect("Registered authored record");
+    let mut object=json!({"id":id,"type":descriptor.type_id,"data":data});
+    if descriptor.ancillary {object["ancillary"]=Value::Bool(true);}
+    if descriptor.copy_safe {object["copy_safe"]=Value::Bool(true);}
+    object
 }
 fn record_fields<'a>(kind:&str,value:&'a Value)->DecodeResult<&'a Map<String,Value>> {
     fields(value,super::registry::descriptor(kind).ok_or("Missing record adapter")?.data_fields)
@@ -275,6 +278,12 @@ pub(crate) fn encode_change(art:&Artwork,edit:&crate::Edit,resources:&mut Resour
         if let Some(proof)=&output.proof {data.insert("proof".into(),v::encode_proof(proof,|profile|resources.profile(profile))?);}
         Ok(record(identity,"capy.output/2",Value::Object(data)))
         },
+        crate::Edit::ImportReport(change)=>{let identity=change.id;let report=change.value.as_ref().ok_or("Cannot encode removed record")?;
+            Ok(record(identity,"capy.import-report/1",encode_import_report_data(id(&art.compositions,report.composition)?,report)?))
+        },
+        crate::Edit::ImportNote(change)=>{let identity=change.id;let note=change.value.as_ref().ok_or("Cannot encode removed record")?;
+            Ok(record(identity,"capy.import-note/1",encode_import_note_data(id(&art.occurrences,note.occurrence)?,note)?))
+        },
         crate::Edit::Working(_)|crate::Edit::Batch(_)|crate::Edit::SetRaster{..}=>Err("Expected an authored record change".into()),
     }
 }
@@ -304,6 +313,8 @@ pub(crate) fn encode_with_inventory(art:&Artwork,cancel:&AtomicBool,mut resource
     for (handle,id,value) in art.guides.iter() {records.push(encode_change(art,&crate::Edit::Guides(crate::RecordChange {handle,id,value:Some(value.clone())}),&mut resources,cancel)?);}
     for (handle,id,value) in art.occurrences.iter() {records.push(encode_change(art,&crate::Edit::Occurrence(crate::RecordChange {handle,id,value:Some(value.clone())}),&mut resources,cancel)?);}
     for (handle,id,value) in art.outputs.iter() {records.push(encode_change(art,&crate::Edit::Output(crate::RecordChange {handle,id,value:Some(value.clone())}),&mut resources,cancel)?);}
+    for (handle,id,value) in art.import_reports.iter() {records.push(encode_change(art,&crate::Edit::ImportReport(crate::RecordChange {handle,id,value:Some(value.clone())}),&mut resources,cancel)?);}
+    for (handle,id,value) in art.import_notes.iter() {records.push(encode_change(art,&crate::Edit::ImportNote(crate::RecordChange {handle,id,value:Some(value.clone())}),&mut resources,cancel)?);}
     art.metadata.validate()?;
     for (kind,block) in ["exif","xmp","iptc"].into_iter().zip(art.metadata.blocks()) {if let Some(bytes)=block {resources.bytes("capy.photo-metadata/1",bytes,json!({"kind":kind}))?;}}
     if cancel.load(Ordering::Relaxed) {return Err("Package operation cancelled".into());}
@@ -312,9 +323,16 @@ pub(crate) fn encode_with_inventory(art:&Artwork,cancel:&AtomicBool,mut resource
 }
 
 fn payload(record:&Value)->DecodeResult<(&str,&Value)> {
-    let data=fields(record,&["id","type","data","ancillary","copy_safe"])?;
-    if bool_field(data,"ancillary",false)? || bool_field(data,"copy_safe",false)? {return Err("Known artwork cannot be ancillary".into());}
-    Ok((v::string(v::required(data,"type")?)?,v::required(data,"data")?))
+    let raw=record.as_object().ok_or("Expected a JSON object")?;
+    let kind=v::string(v::required(raw,"type")?)?;
+    let descriptor=super::registry::descriptor(kind).ok_or("Missing record adapter")?;
+    if !descriptor.ancillary {
+        fields(record,&["id","type","data","ancillary","copy_safe"])?;
+    }
+    let ancillary=bool_field(raw,"ancillary",false)?;
+    let copy_safe=bool_field(raw,"copy_safe",false)?;
+    if ancillary!=descriptor.ancillary || copy_safe!=descriptor.copy_safe {return Err("Invalid ancillary flags".into());}
+    Ok((kind,v::required(raw,"data")?))
 }
 fn preserved_vector(record:&Value,reader:&mut ResourceReader<'_>)->DecodeResult<bool> {
     let data=&record["data"];
@@ -352,6 +370,8 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
             "capy.selection/1"=>{if let Some(handle)=art.selections.allocated(*identity) {art.selections.remove(handle);}},
             "capy.guides/1"=>{if let Some(handle)=art.guides.allocated(*identity) {art.guides.remove(handle);}},
             "capy.output/2"=>{if let Some(handle)=art.outputs.allocated(*identity) {art.outputs.remove(handle);}},
+            "capy.import-report/1"=>{if let Some(handle)=art.import_reports.allocated(*identity) {art.import_reports.remove(handle);}},
+            "capy.import-note/1"=>{if let Some(handle)=art.import_notes.allocated(*identity) {art.import_notes.remove(handle);}},
             _=>{},
         }
     }
@@ -364,8 +384,10 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
         }
         let context=if reader.private {super::registry::RecordContext::Private}else{super::registry::RecordContext::Portable};
         super::registry::validate_context(record,context)?;
-        let (kind,data)=payload(record)?;record_fields(kind,data)?;known.push((*identity,kind,data));
-        match kind {"capy.composition/2"=>{reserve(&mut art.compositions,*identity,true)?;},"capy.stack/1"=>{reserve(&mut art.stacks,*identity,true)?;},"capy.occurrence/3"=>{reserve(&mut art.occurrences,*identity,true)?;},"capy.paint-source/2"=>{reserve(&mut art.paint,*identity,true)?;},"capy.coverage-source/2"=>{reserve(&mut art.coverage,*identity,true)?;},"capy.effect/2"=>{reserve(&mut art.effects,*identity,true)?;},"capy.image-object/1"=>{reserve(&mut art.objects,*identity,true)?;},"capy.vector-object/1"=>{if preserved_vector(record,reader)? {reserve(&mut art.objects,*identity,true)?;} else {reserve(&mut art.vectors,*identity,true)?;}},"capy.image/1"=>{},"capy.selection/1"=>{reserve(&mut art.selections,*identity,true)?;},"capy.guides/1"=>{reserve(&mut art.guides,*identity,true)?;},"capy.output/2"=>{reserve(&mut art.outputs,*identity,true)?;},_=>unreachable!()}
+        let (kind,data)=payload(record)?;
+        if !super::registry::descriptor(kind).is_some_and(|d|d.ancillary) {record_fields(kind,data)?;}
+        known.push((*identity,kind,data));
+        match kind {"capy.composition/2"=>{reserve(&mut art.compositions,*identity,true)?;},"capy.stack/1"=>{reserve(&mut art.stacks,*identity,true)?;},"capy.occurrence/3"=>{reserve(&mut art.occurrences,*identity,true)?;},"capy.paint-source/2"=>{reserve(&mut art.paint,*identity,true)?;},"capy.coverage-source/2"=>{reserve(&mut art.coverage,*identity,true)?;},"capy.effect/2"=>{reserve(&mut art.effects,*identity,true)?;},"capy.image-object/1"=>{reserve(&mut art.objects,*identity,true)?;},"capy.vector-object/1"=>{if preserved_vector(record,reader)? {reserve(&mut art.objects,*identity,true)?;} else {reserve(&mut art.vectors,*identity,true)?;}},"capy.image/1"=>{},"capy.selection/1"=>{reserve(&mut art.selections,*identity,true)?;},"capy.guides/1"=>{reserve(&mut art.guides,*identity,true)?;},"capy.output/2"=>{reserve(&mut art.outputs,*identity,true)?;},"capy.import-report/1"=>{reserve(&mut art.import_reports,*identity,true)?;},"capy.import-note/1"=>{reserve(&mut art.import_notes,*identity,true)?;},_=>unreachable!()}
 
     }
     for (identity,kind,value) in &known {if *kind=="capy.composition/2" {
@@ -479,6 +501,22 @@ pub(crate) fn decode_records_into(art:&mut Artwork,objects:&BTreeMap<PortableId,
         let output=Output {composition,name:name(data)?,context,sdr:data.get("sdr").map(v::parse_sdr).transpose()?.unwrap_or(SdrRendition {exposure:0.,contrast:1.,headroom:2.3004484,highlight_color:0.3,balance:0.}),proof:data.get("proof").map(|v|v::parse_proof(v,|profile|reader.profile(profile))).transpose()?};
         art.outputs.install(art.outputs.allocated(*identity).unwrap(),output)?;
     }}
+    for (identity,kind,value) in &known {match *kind {
+        "capy.import-report/1"=>{
+            let data=value.as_object().ok_or("Expected import report data object")?;
+            let composition=handle(&art.compositions,v::required(data,"composition")?)?;
+            let decoded=decode_import_report_data(value)?;
+            let report=ImportReportRecord {composition,source_name:decoded.source_name,items:decoded.items,extras:decoded.extras,has_saved_composite:decoded.has_saved_composite};
+            art.import_reports.install(art.import_reports.allocated(*identity).unwrap(),report)?;
+        },
+        "capy.import-note/1"=>{
+            let data=value.as_object().ok_or("Expected import note data object")?;
+            let occurrence=handle(&art.occurrences,v::required(data,"occurrence")?)?;
+            let items=decode_import_note_items(value)?;
+            art.import_notes.install(art.import_notes.allocated(*identity).unwrap(),ImportNoteRecord {occurrence,items})?;
+        },
+        _=>{},
+    }}
     Ok(())
 }
 
@@ -487,7 +525,7 @@ pub fn decode(manifest:&Manifest,reader:&mut ResourceReader<'_>)->DecodeResult<A
 }
 pub(crate) fn decode_with_layout(manifest:&Manifest,reader:&mut ResourceReader<'_>,layout:Option<&super::transfer::TransferLayout>)->DecodeResult<Artwork> {
     let mut art=Artwork::new([1,1])?;
-    art.id=manifest.document; art.compositions=Store::default();art.stacks=Store::default();art.occurrences=Store::default();art.paint=Store::default();art.coverage=Store::default();art.effects=Store::default();art.objects=Store::default();art.vectors=Store::default();art.selections=Store::default();art.guides=Store::default();art.outputs=Store::default();
+    art.id=manifest.document; art.compositions=Store::default();art.stacks=Store::default();art.occurrences=Store::default();art.paint=Store::default();art.coverage=Store::default();art.effects=Store::default();art.objects=Store::default();art.vectors=Store::default();art.selections=Store::default();art.guides=Store::default();art.outputs=Store::default();art.import_reports=Store::default();art.import_notes=Store::default();
     if let Some(layout)=layout {layout.install(&mut art)?;}
     for (identity,record) in &manifest.objects {
         match record["type"].as_str().ok_or("Missing object type")? {
@@ -503,6 +541,8 @@ pub(crate) fn decode_with_layout(manifest:&Manifest,reader:&mut ResourceReader<'
             "capy.guides/1"=>{reserve(&mut art.guides,*identity,layout.is_some())?;},
             "capy.occurrence/3"=>{reserve(&mut art.occurrences,*identity,layout.is_some())?;},
             "capy.output/2"=>{reserve(&mut art.outputs,*identity,layout.is_some())?;},
+            "capy.import-report/1"=>{reserve(&mut art.import_reports,*identity,layout.is_some())?;},
+            "capy.import-note/1"=>{reserve(&mut art.import_notes,*identity,layout.is_some())?;},
             kind if record["ancillary"].as_bool()!=Some(true)=>return Err(DecodeError::Unsupported(format!("Unknown authored object {kind}"))),
             _=>{},
         }

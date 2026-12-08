@@ -351,6 +351,18 @@ impl Document {
         let mut copies = BTreeMap::new();
         let mut effects = BTreeMap::new();
         for id in &roots {copy_occurrence(&self.artwork, &mut artwork, *id, &mut edits, &mut copies, &mut effects)?;}
+        for (_, _, note) in self.artwork.import_notes.iter() {
+            if let Some(&copied_occ) = copies.get(&note.occurrence) {
+                let change = insert(
+                    &mut artwork.import_notes,
+                    super::ImportNoteRecord {
+                        occurrence: copied_occ,
+                        items: note.items.clone(),
+                    },
+                )?;
+                edits.push(Edit::ImportNote(change));
+            }
+        }
         let duplicated=selected_roots.iter().map(|id|copies[id]).collect();
         let stacks: BTreeSet<_> = roots.iter().map(|h| scene.stack(*h).unwrap()).collect();
         for h in stacks {
@@ -861,5 +873,49 @@ mod tests {
         assert_eq!(doc.clipping_base(clipped), Some(base));
         doc.apply(undo).unwrap();
         assert_eq!(doc.artwork, before);
+    }
+
+    #[test]
+    fn duplicate_layer_and_group_preserve_import_notes_in_same_undo_batch() {
+        let mut doc = document();
+        let original = doc.scene().order()[0];
+        doc.artwork
+            .import_notes
+            .insert(
+                PortableId::random(),
+                super::super::ImportNoteRecord {
+                    occurrence: original,
+                    items: vec![
+                        super::super::ImportReportKind::Knockout,
+                        super::super::ImportReportKind::BlendIf,
+                    ],
+                },
+            )
+            .unwrap();
+        assert!(doc.import_note(original).is_some());
+
+        let (dup_edit, copies) = doc.duplicate_layers_edit(&[original]).unwrap();
+        let undo_dup = doc.apply(dup_edit).unwrap();
+        let copy = copies[0];
+        assert_eq!(
+            doc.import_note(copy).map(|n| n.items.clone()),
+            Some(vec![
+                super::super::ImportReportKind::Knockout,
+                super::super::ImportReportKind::BlendIf,
+            ])
+        );
+
+        let del_edit = doc.delete_layers_edit(&[original]).unwrap();
+        let undo_del = doc.apply(del_edit).unwrap();
+        assert!(doc.import_note(original).is_none());
+        assert!(doc.import_note(copy).is_some());
+
+        doc.apply(undo_del).unwrap();
+        assert!(doc.import_note(original).is_some());
+        assert!(doc.import_note(copy).is_some());
+
+        doc.apply(undo_dup).unwrap();
+        assert!(doc.import_note(original).is_some());
+        assert_eq!(doc.artwork.import_notes.iter().count(), 1);
     }
 }

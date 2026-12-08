@@ -1274,3 +1274,4 @@ workspace-tool-description-import-brushes = Impor berkas kuas ke Pustaka Kuas
 workspace-tool-description-export-brush-set = Ekspor set kuas aktif
 workspace-tool-brush-set-description = Beralih langsung ke set kuas ini
 workspace-refusal-brushes-changed-in-another-window = Kuas berubah di jendela lain. Coba lagi.
+workspace-tool-description-import-report = Tinjau perubahan atau bagian yang tidak diimpor dari file asli

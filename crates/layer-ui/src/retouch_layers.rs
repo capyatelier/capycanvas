@@ -116,7 +116,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let mut preview = Document::from_artwork(artwork).map_err(error)?.with_memory(doc.memory().clone());
             preview.owner = doc.owner;
             preview.revision = doc.revision;
-            self.engine.set_scene_preview(Some(ScenePreview { above: draft.target, scene: std::sync::Arc::new(preview.scene().snapshot()) }));
+            self.engine.set_scene_preview(Some(ScenePreview { above: draft.target, scene: std::sync::Arc::new(preview.scene().snapshot()), full_replace: false }));
         }
         self.state.layer_tools.frequency_separation = self.frequency_separation_view();
         Ok(())
@@ -126,6 +126,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.require_document_idle()?;
         refused(self.separation_refusal())?;
         if self.refuse_object_content() { return Ok(()); }
+        let _ = self.clear_import_compare_preview();
         let parameter = SeparationFilters::radius_parameter(&self.effect_catalog).ok_or("High Pass is missing")?;
         let numeric = effects::number_control(parameter).ok_or("High Pass has no radius")?;
         let radius = DEFAULT_RADIUS.clamp(numeric.min as f32, numeric.max as f32);

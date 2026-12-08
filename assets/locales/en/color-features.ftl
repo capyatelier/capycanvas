@@ -412,20 +412,31 @@ color-features-export-format-psb = Photoshop Large Document (PSB)
 color-features-export-psd-changes-title = Changes in PSD
 color-features-export-psd-new-changes-title = New changes since last export
 color-features-export-psd-kept-as-layers = Everything is kept as layers.
-color-features-export-psd-wet-paint = { $layer }: wet paint saved as dry pixels
-color-features-export-psd-vector = { $layer }: vector layer saved as pixels
-color-features-export-psd-image-object = { $layer }: image layer saved as pixels
-color-features-export-psd-paper = { $layer }: paper layer saved as pixels
-color-features-export-psd-generator = { $layer }: { $effect } saved as pixels
-color-features-export-psd-filter-layer = { $layer }: { $effect } merged into layer
-color-features-export-psd-filter-below = { $layer }: { $effect } merged with layers below (originals kept hidden)
-color-features-export-psd-close-match = { $layer }: { $adjustment } is a close match
-color-features-export-psd-linear-blend = 8- and 16-bit PSD layers blend perceptually; colors may shift slightly.
-color-features-export-psd-float16 = 16-bit float is written as 32-bit float.
+color-features-export-psd-wet-paint = Wet paint on { $layer } is saved as dry pixels.
+color-features-export-psd-vector = Vector shapes on { $layer } are saved as pixels.
+color-features-export-psd-image-object = Image on { $layer } is saved as pixels.
+color-features-export-psd-paper = { $layer } is saved as pixels.
+color-features-export-psd-generator = { $effect } on { $layer } is saved as pixels.
+color-features-export-psd-generator-same = { $effect } is saved as pixels.
+color-features-export-psd-filter-layer = { $effect } on { $layer } is merged into its layer.
+color-features-export-psd-filter-layer-same = { $effect } is merged into its layer.
+color-features-export-psd-filter-below = { $effect } on { $layer } is merged with the layers below. The originals are kept, hidden.
+color-features-export-psd-filter-below-same = { $effect } is merged with the layers below. The originals are kept, hidden.
+color-features-export-psd-close-match = { $adjustment } on { $layer } is a close match in Photoshop.
+color-features-export-psd-close-match-same = { $adjustment } is a close match in Photoshop.
+color-features-export-psd-linear-blend = 8- and 16-bit PSD layers blend differently in Photoshop. Colors may shift slightly.
+color-features-export-psd-float16 = 16-bit float is saved as 32-bit float.
 color-features-export-psd-large-psb = Saved as a Large Document (.psb).
-color-features-export-psd-alpha-limit = { $count } saved selections exceed Photoshop’s 52-channel limit and are omitted.
-color-features-export-psd-paper-relief = { $layer }: paper relief merged with painted layers (originals kept hidden)
-color-features-export-psd-mask-merged = { $layer }: layer mask merged with filter
-color-features-export-psd-mask-inverted = { $layer }: inverted mask baked into mask pixels
-color-features-export-psd-color-mode = { $layer }: grayscale or two-tone layer saved as RGB
-color-features-export-psd-guides-dropped = { $count } non-orthogonal guides are omitted (Photoshop supports only horizontal and vertical guides).
+color-features-export-psd-alpha-limit = { $count ->
+    [one] 1 saved selection exceeds Photoshop’s 52-channel limit and won’t be saved.
+   *[other] { $count } saved selections exceed Photoshop’s 52-channel limit and won’t be saved.
+}
+color-features-export-psd-paper-relief = Paper relief on { $layer } is merged with the painted layers. The originals are kept, hidden.
+color-features-export-psd-paper-relief-same = Paper relief is merged with the painted layers. The originals are kept, hidden.
+color-features-export-psd-mask-merged = The layer mask on { $layer } is merged into the filter.
+color-features-export-psd-mask-inverted = The inverted mask on { $layer } is saved as a regular mask.
+color-features-export-psd-color-mode = { $layer } is saved in RGB color.
+color-features-export-psd-guides-dropped = { $count ->
+    [one] 1 angled guide won’t be saved. Photoshop supports only horizontal and vertical guides.
+   *[other] { $count } angled guides won’t be saved. Photoshop supports only horizontal and vertical guides.
+}

@@ -113,7 +113,8 @@ impl Extensions {
     }
     fn locations(manifest:&Manifest,backing:&ImmutableBacking,cancelled:&AtomicBool)->DecodeResult<Self> {
         check(cancelled)?;
-        let records: BTreeMap<_, _> = manifest.objects.iter().filter(|(_, record)| record["ancillary"] == true)
+        let records: BTreeMap<_, _> = manifest.objects.iter()
+            .filter(|(_, record)| record["ancillary"] == true && !record["type"].as_str().is_some_and(crate::package::manifest::known_object))
             .map(|(id, record)| (*id, record.clone())).collect();
         let mut needed = BTreeSet::new();
         let mut pending = Vec::new();

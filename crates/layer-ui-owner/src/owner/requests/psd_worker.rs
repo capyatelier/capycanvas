@@ -1,0 +1,1186 @@
+use super::{OpenedDrawing, OpenedPsd};
+use ctk_runtime::platform::{
+    TurnYielder, WorkerBlob, WorkerBuffer, WorkerFileOutput, WorkerInputFile, WorkerReadAt,
+};
+use ctk_runtime::services::{FileHandle, ReadSeek};
+use layer_core::{
+    BlendSpace, Document, Editor, ImageResolution, MemoryBudget, PortableId, ProjectLimits,
+    color::{
+        ColorProfile, DocumentColor, RgbSpace, SampleDepth,
+        source::{SourceChannels, SourceImage, SourceInterpretation},
+    },
+    package::{
+        ByteRange, ByteSource, ImmutableBacking, MAX_RANGE_BYTES, PackageLease, RangeState,
+        codec::{OpenOutcome, PreparedPackage, open_async as open_package_async},
+        store_io::FileFuture,
+    },
+    raster::TileBlob,
+    tile_io,
+};
+use layer_psd::{PsdError, PsdImportLimits, ReadAt, SavedComposite, Source};
+use layer_render_wgpu::snapshot::CaptureControl;
+use std::{
+    collections::BTreeMap,
+    io::{self, Read, Seek, SeekFrom, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const COMPOSITE_YIELD_INTERVAL: usize = 64;
+
+type SavedCompositeWireHeader = (
+    [u32; 2],
+    Option<ImageResolution>,
+    DocumentColor,
+    BlendSpace,
+    SourceChannels,
+    SampleDepth,
+    bool,
+    Option<RgbSpace>,
+);
+
+struct SeekableHandleReader {
+    inner: Mutex<Box<dyn ReadSeek>>,
+    len: u64,
+}
+
+impl SeekableHandleReader {
+    fn open(file: &FileHandle) -> io::Result<Self> {
+        let mut reader = file.read()?;
+        let len = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(0))?;
+        Ok(Self {
+            inner: Mutex::new(reader),
+            len,
+        })
+    }
+}
+
+impl Read for SeekableHandleReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.get_mut().map_err(|_| io::Error::other("Reader poisoned"))?.read(buf)
+    }
+}
+
+impl Seek for SeekableHandleReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.get_mut().map_err(|_| io::Error::other("Reader poisoned"))?.seek(pos)
+    }
+}
+
+impl WorkerReadAt for SeekableHandleReader {
+    fn byte_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if offset.checked_add(buf.len() as u64).is_none_or(|end| end > self.len) {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Read past end of file"));
+        }
+        let mut guard = self.inner.lock().map_err(|_| io::Error::other("Reader poisoned"))?;
+        guard.seek(SeekFrom::Start(offset))?;
+        guard.read_exact(buf)
+    }
+}
+
+struct WorkerSource(Box<dyn WorkerReadAt>);
+
+impl ReadAt for WorkerSource {
+    fn len(&self) -> u64 {
+        self.0.byte_len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PsdError> {
+        self.0.read_exact_at(offset, buf).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                PsdError::UnexpectedEof {
+                    offset: usize::try_from(offset).unwrap_or(usize::MAX),
+                    needed: buf.len(),
+                }
+            } else {
+                PsdError::Read(error.to_string())
+            }
+        })
+    }
+}
+
+struct ChunkedBufferWriter {
+    chunks: Vec<WorkerBuffer>,
+    current: Vec<u8>,
+    total: u64,
+}
+
+impl ChunkedBufferWriter {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            current: Vec::new(),
+            total: 0,
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.total
+    }
+
+    fn finish(mut self) -> Vec<WorkerBuffer> {
+        if !self.current.is_empty() {
+            self.chunks.push(WorkerBuffer::from_vec(self.current));
+        }
+        self.chunks
+    }
+}
+
+impl Write for ChunkedBufferWriter {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        let written = buf.len();
+        while !buf.is_empty() {
+            let room = MAX_RANGE_BYTES - self.current.len();
+            let take = buf.len().min(room);
+            self.current.extend_from_slice(&buf[..take]);
+            self.total = self
+                .total
+                .checked_add(take as u64)
+                .ok_or_else(|| io::Error::other("Worker output length overflow"))?;
+            buf = &buf[take..];
+            if self.current.len() == MAX_RANGE_BYTES {
+                let full = std::mem::take(&mut self.current);
+                self.chunks.push(WorkerBuffer::from_vec(full));
+            }
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct WorkerChunkedSource {
+    chunks: Vec<WorkerBuffer>,
+    length: u64,
+    step_open: AtomicBool,
+    cancel: Option<CaptureControl>,
+    yielder: Option<TurnYielder>,
+}
+
+impl WorkerChunkedSource {
+    fn new(chunks: Vec<WorkerBuffer>) -> Result<Self, String> {
+        let mut length = 0u64;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let len = chunk.byte_len();
+            if len == 0
+                || len > MAX_RANGE_BYTES as u64
+                || (index + 1 < chunks.len() && len != MAX_RANGE_BYTES as u64)
+            {
+                return Err("Invalid worker transfer chunk".into());
+            }
+            length = length
+                .checked_add(len)
+                .ok_or_else(|| "Worker transfer length overflow".to_owned())?;
+        }
+        Ok(Self {
+            chunks,
+            length,
+            step_open: AtomicBool::new(false),
+            cancel: None,
+            yielder: None,
+        })
+    }
+
+    fn new_stepped(
+        chunks: Vec<WorkerBuffer>,
+        cancel: CaptureControl,
+        yielder: TurnYielder,
+    ) -> Result<Self, String> {
+        let mut source = Self::new(chunks)?;
+        source.step_open = AtomicBool::new(true);
+        source.cancel = Some(cancel);
+        source.yielder = Some(yielder);
+        Ok(source)
+    }
+
+    fn finish_open(&self) {
+        self.step_open.store(false, Ordering::Relaxed);
+    }
+
+    fn read_slice(&self, offset: u64, len: usize) -> Result<ByteRange, String> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| "Worker buffer range overflow".to_owned())?;
+        if len > MAX_RANGE_BYTES || end > self.length {
+            return Err("Worker buffer range exceeds backing".into());
+        }
+        if len == 0 {
+            return ByteRange::new(Arc::from([]), 0..0).map_err(str::to_string);
+        }
+        let chunk_size = MAX_RANGE_BYTES as u64;
+        let index = usize::try_from(offset / chunk_size)
+            .map_err(|_| "Worker buffer offset overflow".to_owned())?;
+        let start = (offset % chunk_size) as usize;
+        let chunk = &self.chunks[index];
+        let chunk_len = chunk.byte_len() as usize;
+        if start + len <= chunk_len {
+            if let Some(arc) = chunk.shared_arc() {
+                return ByteRange::new(arc, start..start + len).map_err(str::to_string);
+            }
+            let bytes = chunk.read_range(start as u64, len)?;
+            return ByteRange::new(bytes, 0..len).map_err(str::to_string);
+        }
+        let first_len = chunk_len - start;
+        let second_len = len - first_len;
+        let first = chunk.read_range(start as u64, first_len)?;
+        let second = self.chunks[index + 1].read_range(0, second_len)?;
+        let mut combined = Vec::with_capacity(len);
+        combined.extend_from_slice(&first);
+        combined.extend_from_slice(&second);
+        ByteRange::new(Arc::from(combined), 0..len).map_err(str::to_string)
+    }
+}
+
+impl ByteSource for WorkerChunkedSource {
+    fn byte_len(&self) -> u64 {
+        self.length
+    }
+
+    fn poll(&self, offset: u64, len: usize) -> Result<RangeState, String> {
+        self.read_slice(offset, len).map(RangeState::Ready)
+    }
+
+    fn wait(&self, offset: u64, len: usize) -> FileFuture<'_, ByteRange> {
+        Box::pin(async move {
+            if self.step_open.load(Ordering::Relaxed) {
+                if self.cancel.as_ref().is_some_and(CaptureControl::is_cancelled) {
+                    return Err("Package operation cancelled".into());
+                }
+                if let Some(yielder) = self.yielder {
+                    yielder.yield_turn().await;
+                }
+                if self.cancel.as_ref().is_some_and(CaptureControl::is_cancelled) {
+                    return Err("Package operation cancelled".into());
+                }
+            }
+            self.read_slice(offset, len)
+        })
+    }
+}
+
+fn push_slice(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    let len = u32::try_from(bytes.len()).map_err(|_| "Worker payload exceeds transfer limit".to_owned())?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn take_slice<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    if input.len() < 4 {
+        return Err("Truncated worker payload".into());
+    }
+    let len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
+    *input = &input[4..];
+    if input.len() < len {
+        return Err("Truncated worker payload".into());
+    }
+    let (head, tail) = input.split_at(len);
+    *input = tail;
+    Ok(head)
+}
+
+fn take_u32(input: &mut &[u8]) -> Result<u32, String> {
+    if input.len() < 4 {
+        return Err("Truncated worker payload".into());
+    }
+    let value = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+    *input = &input[4..];
+    Ok(value)
+}
+
+fn take_u64(input: &mut &[u8]) -> Result<u64, String> {
+    if input.len() < 8 {
+        return Err("Truncated worker payload".into());
+    }
+    let value = u64::from_le_bytes([
+        input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
+    ]);
+    *input = &input[8..];
+    Ok(value)
+}
+
+fn take_fixed<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], String> {
+    if input.len() < N {
+        return Err("Truncated worker payload".into());
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&input[..N]);
+    *input = &input[N..];
+    Ok(out)
+}
+
+fn take_buffers(
+    iter: &mut std::vec::IntoIter<WorkerBuffer>,
+    count: usize,
+) -> Result<Vec<WorkerBuffer>, String> {
+    let mut taken = Vec::with_capacity(count);
+    for _ in 0..count {
+        taken.push(
+            iter.next()
+                .ok_or_else(|| "Truncated worker transfer buffers".to_owned())?,
+        );
+    }
+    Ok(taken)
+}
+
+fn encode_saved_composite(
+    meta: &mut Vec<u8>,
+    buffers: &mut Vec<WorkerBuffer>,
+    composite: &SavedComposite,
+) -> Result<(), String> {
+    let interp = &composite.image.interpretation;
+    let (builtin_profile, icc): (Option<RgbSpace>, &[u8]) = match &interp.profile {
+        ColorProfile::Builtin(space) => (Some(*space), &[]),
+        ColorProfile::Icc(bytes) => (None, &bytes[..]),
+    };
+    let header: SavedCompositeWireHeader = (
+        composite.image.extent,
+        composite.image.resolution,
+        composite.color,
+        composite.blend,
+        interp.channels,
+        interp.depth,
+        interp.profile_assumed,
+        builtin_profile,
+    );
+    let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    push_slice(meta, &header_bytes)?;
+    push_slice(meta, icc)?;
+    let tile_count = u32::try_from(composite.image.tiles.len())
+        .map_err(|_| "Saved composite exceeds tile transfer limit".to_owned())?;
+    meta.extend_from_slice(&tile_count.to_le_bytes());
+
+    let mut tile_writer = ChunkedBufferWriter::new();
+    let mut tile_records = Vec::with_capacity(composite.image.tiles.len() * 68);
+    for (&[tx, ty], tile) in &composite.image.tiles {
+        #[cfg(not(target_arch = "wasm32"))]
+        let compressed = match tile.memory_compressed()? {
+            Some(bytes) => bytes,
+            None => Arc::from(&*tile.compressed_on_worker()?),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let compressed = tile
+            .ready_compressed()?
+            .ok_or_else(|| "Saved composite tile is unavailable in worker memory".to_owned())?;
+        let offset = tile_writer.position();
+        let len = u32::try_from(compressed.len())
+            .map_err(|_| "Saved composite tile exceeds transfer limit".to_owned())?;
+        let crc = tile_io::crc32(&compressed);
+        tile_writer
+            .write_all(&compressed)
+            .map_err(|e| e.to_string())?;
+        tile_records.extend_from_slice(&tx.to_le_bytes());
+        tile_records.extend_from_slice(&ty.to_le_bytes());
+        tile_records.extend_from_slice(&tile.resource_id().bytes());
+        match tile.encoded_fingerprint() {
+            Some(digest) => {
+                tile_records.push(1);
+                tile_records.extend_from_slice(&digest);
+            }
+            None => tile_records.push(0),
+        }
+        tile_records.extend_from_slice(&offset.to_le_bytes());
+        tile_records.extend_from_slice(&len.to_le_bytes());
+        tile_records.extend_from_slice(&crc.to_le_bytes());
+    }
+    let tile_chunks = tile_writer.finish();
+    let chunk_count = u32::try_from(tile_chunks.len())
+        .map_err(|_| "Saved composite exceeds transfer chunk limit".to_owned())?;
+    meta.extend_from_slice(&chunk_count.to_le_bytes());
+    meta.extend_from_slice(&tile_records);
+    buffers.extend(tile_chunks);
+    Ok(())
+}
+
+async fn decode_saved_composite_async(
+    meta: &mut &[u8],
+    buffers: &mut std::vec::IntoIter<WorkerBuffer>,
+    cancel: &CaptureControl,
+    yielder: TurnYielder,
+    cancel_message: &str,
+) -> Result<SavedComposite, String> {
+    if cancel.is_cancelled() {
+        return Err(cancel_message.into());
+    }
+    let header_bytes = take_slice(meta)?;
+    let (
+        extent,
+        resolution,
+        color,
+        blend,
+        channels,
+        depth,
+        profile_assumed,
+        builtin_profile,
+    ): SavedCompositeWireHeader = serde_json::from_slice(header_bytes).map_err(|e| e.to_string())?;
+    let icc_bytes = take_slice(meta)?;
+    let profile = match builtin_profile {
+        Some(space) => ColorProfile::Builtin(space),
+        None => ColorProfile::Icc(icc_bytes.to_vec().into()),
+    };
+    let interpretation = SourceInterpretation {
+        channels,
+        depth,
+        profile,
+        profile_assumed,
+    };
+    let descriptor = interpretation.descriptor();
+    let tile_count = take_u32(meta)? as usize;
+    let chunk_count = take_u32(meta)? as usize;
+    let tile_chunks = take_buffers(buffers, chunk_count)?;
+    let backing = ImmutableBacking::new(Arc::new(WorkerChunkedSource::new(tile_chunks)?))
+        .map_err(str::to_string)?;
+    let lease = PackageLease::new(backing);
+    let max_bytes = usize::try_from(ProjectLimits::default().asset_bytes).unwrap_or(usize::MAX);
+    let mut total_compressed = 0usize;
+    let mut tiles = BTreeMap::new();
+    for index in 0..tile_count {
+        if index > 0 && index % COMPOSITE_YIELD_INTERVAL == 0 {
+            if cancel.is_cancelled() {
+                return Err(cancel_message.into());
+            }
+            yielder.yield_turn().await;
+            if cancel.is_cancelled() {
+                return Err(cancel_message.into());
+            }
+        }
+        let tx = take_u32(meta)?;
+        let ty = take_u32(meta)?;
+        let resource_id = PortableId::from_bytes(take_fixed::<16>(meta)?);
+        let has_fingerprint = take_fixed::<1>(meta)?[0];
+        let fingerprint = if has_fingerprint != 0 {
+            Some(take_fixed::<32>(meta)?)
+        } else {
+            None
+        };
+        let offset = take_u64(meta)?;
+        let len = take_u32(meta)?;
+        let crc = take_u32(meta)?;
+        total_compressed = total_compressed
+            .checked_add(len as usize)
+            .filter(|bytes| *bytes <= max_bytes)
+            .ok_or_else(|| "Saved composite exceeds asset limit".to_owned())?;
+        let blob = TileBlob::from_backed_range(
+            resource_id,
+            descriptor,
+            &lease,
+            offset,
+            u64::from(len),
+            crc,
+            fingerprint,
+        )?;
+        if tiles.insert([tx, ty], Arc::new(blob)).is_some() {
+            return Err("Duplicate tile in saved composite".into());
+        }
+    }
+    let image = SourceImage {
+        extent,
+        resolution,
+        interpretation,
+        tiles,
+    };
+    image.validate()?;
+    Ok(SavedComposite {
+        image: Arc::new(image),
+        color,
+        blend,
+    })
+}
+
+pub(super) async fn is_psd_file_async(file: &FileHandle) -> Result<bool, String> {
+    let prefix = file.read_prefix(6).await.map_err(|e| e.to_string())?;
+    Ok(layer_psd::sniff_psd(&prefix))
+}
+
+pub(super) fn worker_input_file(file: &FileHandle) -> WorkerInputFile {
+    if let Some(blob_id) = file.worker_blob_id() {
+        return WorkerInputFile::PlatformBlob(WorkerBlob::new(blob_id, file.clone()));
+    }
+    let file = file.clone();
+    WorkerInputFile::Reader(Box::new(move || {
+        Ok(Box::new(SeekableHandleReader::open(&file)?) as Box<dyn WorkerReadAt>)
+    }))
+}
+
+pub(super) fn encode_open_request(source_name: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(4 + source_name.len());
+    push_slice(&mut out, source_name.as_bytes())?;
+    Ok(out)
+}
+
+pub(super) fn psd_open_file_worker_job(
+    input: Vec<u8>,
+    file: Box<dyn WorkerReadAt>,
+) -> Result<WorkerFileOutput, String> {
+    let mut slice = input.as_slice();
+    let name_bytes = take_slice(&mut slice)?;
+    let source_name = std::str::from_utf8(name_bytes).map_err(|e| e.to_string())?;
+    let limits = PsdImportLimits {
+        memory_budget: Some(MemoryBudget::process()),
+        ..PsdImportLimits::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let source = Source::new(WorkerSource(file));
+    let outcome = layer_psd::import_psd_source(source, source_name, &limits, &cancel)
+        .map_err(|err| layer_ui::encode_psd_import_error(&err, false))?;
+    let editor = Editor::new(outcome.document);
+    let capture = editor.capture(1, Default::default()).map_err(|e| e.to_string())?;
+    let prepared = PreparedPackage::prepare(&capture, None, &cancel)?;
+    let mut package_writer = ChunkedBufferWriter::new();
+    prepared.write(&mut package_writer, &cancel)?;
+    let mut buffers = package_writer.finish();
+    let package_chunk_count = u32::try_from(buffers.len())
+        .map_err(|_| "Package output exceeds transfer chunk limit".to_owned())?;
+    let mut meta = Vec::with_capacity(64);
+    meta.extend_from_slice(&package_chunk_count.to_le_bytes());
+    match outcome.saved_composite.as_ref() {
+        Some(composite) => {
+            meta.push(1);
+            encode_saved_composite(&mut meta, &mut buffers, composite)?;
+        }
+        None => meta.push(0),
+    }
+    Ok(WorkerFileOutput { meta, buffers })
+}
+
+pub(super) async fn decode_open_response_async(
+    output: WorkerFileOutput,
+    source_name: String,
+    cancel: CaptureControl,
+    yielder: TurnYielder,
+) -> Result<OpenedDrawing, String> {
+    const CANCELLED: &str = "The file was not opened";
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    let mut meta = output.meta.as_slice();
+    let package_chunk_count = take_u32(&mut meta)? as usize;
+    let has_composite = *meta
+        .first()
+        .ok_or_else(|| "Truncated worker payload".to_owned())?;
+    meta = &meta[1..];
+    let mut buffer_iter = output.buffers.into_iter();
+    let package_chunks = take_buffers(&mut buffer_iter, package_chunk_count)?;
+    let saved_composite = if has_composite != 0 {
+        Some(
+            decode_saved_composite_async(&mut meta, &mut buffer_iter, &cancel, yielder, CANCELLED)
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    yielder.yield_turn().await;
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+
+    let package_source = Arc::new(WorkerChunkedSource::new_stepped(
+        package_chunks,
+        cancel.clone(),
+        yielder,
+    )?);
+    let backing = ImmutableBacking::new(package_source.clone()).map_err(str::to_string)?;
+    let open_outcome =
+        open_package_async(backing, ProjectLimits::default(), cancel.cancellation_flag()).await;
+    package_source.finish_open();
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    let project = match open_outcome? {
+        OpenOutcome::Candidate {
+            artwork, memory, ..
+        } => Document::from_artwork(artwork)
+            .map_err(|e| e.to_string())?
+            .with_memory(memory),
+        OpenOutcome::Preserved { reason, .. }
+        | OpenOutcome::Failure { reason, .. }
+        | OpenOutcome::RecoveredView { reason, .. } => {
+            return Err(reason);
+        }
+    };
+
+    yielder.yield_turn().await;
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    project.admit(ProjectLimits::default())?;
+
+    yielder.yield_turn().await;
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    layer_color::validate_document_color(&project)?;
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    Ok(OpenedDrawing {
+        project,
+        location: None,
+        fingerprint: None,
+        psd: Some(OpenedPsd {
+            source_name,
+            saved_composite,
+        }),
+    })
+}
+
+pub(super) fn psd_place_file_worker_job(
+    _input: Vec<u8>,
+    mut file: Box<dyn WorkerReadAt>,
+) -> Result<WorkerFileOutput, String> {
+    let limits = PsdImportLimits {
+        memory_budget: Some(MemoryBudget::process()),
+        ..PsdImportLimits::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let composite = layer_psd::import_psd_flattened_image_from_reader(&mut file, &limits, &cancel)
+        .map_err(|err| layer_ui::encode_psd_import_error(&err, true))?;
+    let mut meta = Vec::new();
+    let mut buffers = Vec::new();
+    encode_saved_composite(&mut meta, &mut buffers, &composite)?;
+    Ok(WorkerFileOutput { meta, buffers })
+}
+
+pub(super) async fn decode_place_response_async(
+    output: WorkerFileOutput,
+    cancel: &CaptureControl,
+    yielder: TurnYielder,
+) -> Result<SavedComposite, String> {
+    let mut meta = output.meta.as_slice();
+    let mut buffers = output.buffers.into_iter();
+    decode_saved_composite_async(&mut meta, &mut buffers, cancel, yielder, "Image import cancelled")
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owner::requests::clipboard::{ImageSource, Imported, read_images_async};
+    use ctk_runtime::platform::{
+        LoopHost, Outcome, ThreadLoopHost, WorkerByteSource, WorkerFileDone, WorkerFileJob,
+        WorkerJob, WorkerRunner,
+    };
+    use ctk_runtime::services::{PlatformFile, ReadSeek};
+    use layer_render_wgpu::snapshot::CaptureControl;
+    use psd_format::{BlendMode, LayerSpec, PixelData, PsdBuilder, TaggedBlock};
+    use std::collections::BTreeSet;
+    use std::future::Future;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    struct BytesFile {
+        name: String,
+        bytes: Vec<u8>,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    impl BytesFile {
+        fn new(name: impl Into<String>, bytes: Vec<u8>) -> (Self, Arc<AtomicUsize>) {
+            let read_calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    name: name.into(),
+                    bytes,
+                    read_calls: Arc::clone(&read_calls),
+                },
+                read_calls,
+            )
+        }
+    }
+
+    impl PlatformFile for BytesFile {
+        fn name(&self) -> &str { &self.name }
+        fn uri(&self) -> &str { &self.name }
+        fn local_path(&self) -> Option<&std::path::Path> { None }
+        fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Cursor::new(self.bytes.clone())))
+        }
+        fn read_prefix(
+            &self,
+            max_bytes: usize,
+            done: ctk_runtime::services::Completion<Vec<u8>>,
+        ) {
+            let take = max_bytes.min(self.bytes.len());
+            done(Ok(self.bytes[..take].to_vec()));
+        }
+        fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+        }
+    }
+
+    fn sample_psd(with_composite: bool) -> Vec<u8> {
+        let mut builder = PsdBuilder::new(8, 8);
+        let mut layer = LayerSpec::new(
+            "FX",
+            0,
+            0,
+            8,
+            8,
+            PixelData::Rgba8([200, 40, 40, 255].repeat(64)),
+        );
+        layer.blend_mode = BlendMode::Dissolve;
+        layer.extra_blocks.push(TaggedBlock::knockout(1));
+        builder.push_layer(layer);
+        if with_composite {
+            builder.composite(PixelData::Rgba8([10, 200, 180, 255].repeat(64)));
+        }
+        builder.to_bytes().unwrap()
+    }
+
+    fn multi_tile_psd() -> Vec<u8> {
+        let (w, h) = (512u32, 512u32);
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push(((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xff) as u8);
+                pixels.push(((x.wrapping_mul(13) + y.wrapping_mul(53)) & 0xff) as u8);
+                pixels.push(((x ^ y.wrapping_mul(29)) & 0xff) as u8);
+                pixels.push(255);
+            }
+        }
+        let mut builder = PsdBuilder::new(w, h);
+        builder.push_layer(LayerSpec::new("Paint", 0, 0, w, h, PixelData::Rgba8(pixels.clone())));
+        builder.composite(PixelData::Rgba8(pixels));
+        builder.to_bytes().unwrap()
+    }
+
+    #[test]
+    fn psd_open_worker_job_round_trips_document_report_notes_and_saved_composite() {
+        let (file, read_calls) = BytesFile::new("Poster.psd", sample_psd(true));
+        let handle = FileHandle::new(file);
+        assert!(pollster::block_on(is_psd_file_async(&handle)).unwrap());
+        assert_eq!(read_calls.load(Ordering::Relaxed), 0);
+        let req = encode_open_request("Poster.psd").unwrap();
+        let lane = ThreadLoopHost::default().worker_lane("test-psd-open").unwrap();
+        let out = match pollster::block_on(lane.call_file(
+            psd_open_file_worker_job,
+            req,
+            worker_input_file(&handle),
+        )) {
+            Outcome::Done(output) => output,
+            Outcome::Cancelled => panic!("unexpected cancel"),
+            Outcome::Failed(err) => panic!("worker open failed: {err}"),
+        };
+        assert_eq!(read_calls.load(Ordering::Relaxed), 1);
+        let opened = pollster::block_on(decode_open_response_async(
+            out,
+            "Poster.psd".into(),
+            CaptureControl::default(),
+            TurnYielder::immediate(),
+        ))
+        .unwrap();
+        let report = opened.project.import_report().expect("import report preserved");
+        assert_eq!(report.source_name, "Poster.psd");
+        assert!(opened.project.has_import_notes());
+        let composite = opened.psd.unwrap().saved_composite.expect("saved composite preserved");
+        assert_eq!(composite.image.extent, [8, 8]);
+        assert_eq!(composite.image.tiles.len(), 1);
+        let mut row = vec![0u8; composite.image.row_bytes()];
+        composite.image.rows().read(0, &mut row).unwrap();
+        assert_eq!(&row[..4], &[10, 200, 180, 255]);
+    }
+
+    #[test]
+    fn psd_place_worker_job_round_trips_composite_preserves_dotted_name_and_cancels() {
+        let lane = ThreadLoopHost::default().worker_lane("test-psd-place").unwrap();
+        let (file, read_calls) = BytesFile::new("cover.final.psd", sample_psd(true));
+        let handle = FileHandle::new(file);
+        let batch = layer_ui::ImageImportBatch::new(
+            Default::default(),
+            RgbSpace::Srgb,
+            layer_ui::photo_decode_limits(),
+        );
+        let imported = pollster::block_on(read_images_async(
+            batch,
+            vec![ImageSource::File(handle)],
+            Some(lane.clone()),
+            CaptureControl::default(),
+            TurnYielder::immediate(),
+        ))
+        .unwrap();
+        assert_eq!(read_calls.load(Ordering::Relaxed), 1);
+        let Imported::Ready(prepared) = imported else {
+            panic!("expected ready image");
+        };
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].0, "cover.final");
+
+        let (no_comp_file, _) = BytesFile::new("no-comp.psd", sample_psd(false));
+        let no_comp_handle = FileHandle::new(no_comp_file);
+        match pollster::block_on(lane.call_file(
+            psd_place_file_worker_job,
+            Vec::new(),
+            worker_input_file(&no_comp_handle),
+        )) {
+            Outcome::Failed(err) => assert_eq!(err, layer_ui::PSD_ERROR_PLACE_NO_IMAGE),
+            other => panic!("expected missing composite error, got {other:?}"),
+        }
+
+        struct CancelRunner;
+        impl WorkerRunner for CancelRunner {
+            fn submit(&self, _: WorkerJob, _: Vec<u8>, done: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {
+                done(Outcome::Cancelled);
+            }
+            fn submit_file(
+                &self,
+                _: WorkerFileJob,
+                _: Vec<u8>,
+                _: WorkerInputFile,
+                done: WorkerFileDone,
+            ) {
+                done(Outcome::Cancelled);
+            }
+        }
+        let (cancel_file, cancel_reads) = BytesFile::new("cancel.psd", sample_psd(true));
+        let cancel_handle = FileHandle::new(cancel_file);
+        let batch = layer_ui::ImageImportBatch::new(
+            Default::default(),
+            RgbSpace::Srgb,
+            layer_ui::photo_decode_limits(),
+        );
+        let err = match pollster::block_on(read_images_async(
+            batch,
+            vec![ImageSource::File(cancel_handle)],
+            Some(Arc::new(CancelRunner)),
+            CaptureControl::default(),
+            TurnYielder::immediate(),
+        )) {
+            Ok(_) => panic!("expected cancellation"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "Image import cancelled");
+        assert_eq!(cancel_reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn web_open_worker_input_keeps_platform_blob_alive_after_caller_drops_handle() {
+        struct BlobRegistryFile {
+            id: u64,
+            registry: Arc<Mutex<BTreeSet<u64>>>,
+        }
+        impl Drop for BlobRegistryFile {
+            fn drop(&mut self) {
+                self.registry.lock().unwrap().remove(&self.id);
+            }
+        }
+        impl PlatformFile for BlobRegistryFile {
+            fn name(&self) -> &str { "web.psd" }
+            fn uri(&self) -> &str { "web-file:1/web.psd" }
+            fn local_path(&self) -> Option<&std::path::Path> { None }
+            fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "worker-only"))
+            }
+            fn write(&self) -> io::Result<Box<dyn io::Write + Send>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "read-only"))
+            }
+            fn worker_blob_id(&self) -> Option<u64> {
+                Some(self.id)
+            }
+        }
+        struct RegistryCheckingRunner {
+            registry: Arc<Mutex<BTreeSet<u64>>>,
+        }
+        impl WorkerRunner for RegistryCheckingRunner {
+            fn submit(&self, _: WorkerJob, _: Vec<u8>, done: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {
+                done(Outcome::Failed("unused".into()));
+            }
+            fn submit_file(
+                &self,
+                _: WorkerFileJob,
+                _: Vec<u8>,
+                file: WorkerInputFile,
+                done: WorkerFileDone,
+            ) {
+                match file {
+                    WorkerInputFile::PlatformBlob(blob) => {
+                        let present = self.registry.lock().unwrap().contains(&blob.id());
+                        if present {
+                            done(Outcome::Done(WorkerFileOutput {
+                                meta: vec![1],
+                                buffers: Vec::new(),
+                            }));
+                        } else {
+                            done(Outcome::Failed(
+                                "The selected file is no longer available".into(),
+                            ));
+                        }
+                    }
+                    WorkerInputFile::Reader(_) => {
+                        done(Outcome::Failed("expected platform blob".into()));
+                    }
+                }
+            }
+        }
+
+        let registry = Arc::new(Mutex::new(BTreeSet::from([42u64])));
+        let handle = FileHandle::new(BlobRegistryFile {
+            id: 42,
+            registry: Arc::clone(&registry),
+        });
+        let input_file = worker_input_file(&handle);
+        drop(handle);
+        assert!(
+            registry.lock().unwrap().contains(&42),
+            "WorkerInputFile must retain the FileHandle after the caller drops its handle"
+        );
+        let runner: Arc<dyn WorkerRunner> = Arc::new(RegistryCheckingRunner {
+            registry: Arc::clone(&registry),
+        });
+        let outcome = pollster::block_on(runner.call_file(
+            psd_open_file_worker_job,
+            Vec::new(),
+            input_file,
+        ));
+        assert!(matches!(outcome, Outcome::Done(_)));
+        assert!(
+            !registry.lock().unwrap().contains(&42),
+            "blob entry must be released once submission completes and WorkerInputFile drops"
+        );
+    }
+
+    #[test]
+    fn worker_decode_hands_over_composite_tiles_and_package_without_full_buffer_copies() {
+        struct SpyBuffer {
+            bytes: Vec<u8>,
+            bytes_read: Arc<AtomicUsize>,
+        }
+        impl WorkerByteSource for SpyBuffer {
+            fn byte_len(&self) -> u64 {
+                self.bytes.len() as u64
+            }
+            fn read_range(&self, offset: u64, len: usize) -> Result<Arc<[u8]>, String> {
+                let start = offset as usize;
+                self.bytes_read.fetch_add(len, Ordering::Relaxed);
+                Ok(Arc::from(&self.bytes[start..start + len]))
+            }
+        }
+
+        let wrap_external = |buffers: Vec<WorkerBuffer>| -> (Vec<WorkerBuffer>, Arc<AtomicUsize>, usize) {
+            let bytes_read = Arc::new(AtomicUsize::new(0));
+            let mut total = 0usize;
+            let wrapped = buffers
+                .into_iter()
+                .map(|buf| {
+                    let bytes = buf.as_slice().unwrap().to_vec();
+                    total += bytes.len();
+                    WorkerBuffer::from_external(Arc::new(SpyBuffer {
+                        bytes,
+                        bytes_read: Arc::clone(&bytes_read),
+                    }))
+                })
+                .collect();
+            (wrapped, bytes_read, total)
+        };
+
+        let lane = ThreadLoopHost::default().worker_lane("test-psd-zero-copy").unwrap();
+        let (place_file, _) = BytesFile::new("big.psd", multi_tile_psd());
+        let place_handle = FileHandle::new(place_file);
+        let Outcome::Done(place_out) = pollster::block_on(lane.call_file(
+            psd_place_file_worker_job,
+            Vec::new(),
+            worker_input_file(&place_handle),
+        )) else {
+            panic!("expected place output");
+        };
+        let (place_buffers, place_read, place_total) = wrap_external(place_out.buffers);
+        assert!(place_total > 100_000, "fixture should carry substantial compressed tile data");
+        let place_composite = pollster::block_on(decode_place_response_async(
+            WorkerFileOutput {
+                meta: place_out.meta,
+                buffers: place_buffers,
+            },
+            &CaptureControl::default(),
+            TurnYielder::immediate(),
+        ))
+        .unwrap();
+        assert_eq!(
+            place_read.load(Ordering::Relaxed),
+            0,
+            "decoding placed composite must hand over tiles lazily without per-tile copies"
+        );
+        let mut row = vec![0u8; place_composite.image.row_bytes()];
+        place_composite.image.rows().read(0, &mut row).unwrap();
+        assert_eq!(&row[..4], &[0, 0, 0, 255]);
+        assert!(place_read.load(Ordering::Relaxed) > 0);
+
+        let (open_file, _) = BytesFile::new("big.psd", multi_tile_psd());
+        let open_handle = FileHandle::new(open_file);
+        let req = encode_open_request("big.psd").unwrap();
+        let Outcome::Done(open_out) = pollster::block_on(lane.call_file(
+            psd_open_file_worker_job,
+            req,
+            worker_input_file(&open_handle),
+        )) else {
+            panic!("expected open output");
+        };
+        let mut meta_peek = open_out.meta.as_slice();
+        let pkg_chunks = take_u32(&mut meta_peek).unwrap() as usize;
+        let mut open_iter = open_out.buffers.into_iter();
+        let pkg_raw = take_buffers(&mut open_iter, pkg_chunks).unwrap();
+        let comp_raw: Vec<_> = open_iter.collect();
+        let (pkg_wrapped, pkg_read, pkg_total) = wrap_external(pkg_raw);
+        let (comp_wrapped, comp_read, comp_total) = wrap_external(comp_raw);
+        assert!(pkg_total > 100_000);
+        assert!(comp_total > 100_000);
+        let mut all_wrapped = pkg_wrapped;
+        all_wrapped.extend(comp_wrapped);
+
+        let opened = pollster::block_on(decode_open_response_async(
+            WorkerFileOutput {
+                meta: open_out.meta,
+                buffers: all_wrapped,
+            },
+            "big.psd".into(),
+            CaptureControl::default(),
+            TurnYielder::immediate(),
+        ))
+        .unwrap();
+        assert_eq!(
+            comp_read.load(Ordering::Relaxed),
+            0,
+            "saved composite tiles must not be copied during worker open decode"
+        );
+        assert!(
+            pkg_read.load(Ordering::Relaxed) < pkg_total / 4,
+            "opening package must read metadata only without copying full package ({} of {} bytes read)",
+            pkg_read.load(Ordering::Relaxed),
+            pkg_total
+        );
+        let paint = opened.project.artwork.paint.iter().next().unwrap().2;
+        let raster = paint.raster.wait_data().unwrap();
+        let first_tile = raster.tiles.values().next().unwrap().wait_backing().unwrap();
+        assert!(!first_tile.decode_on_worker().unwrap().is_empty());
+    }
+
+    #[test]
+    fn decode_open_response_async_yields_across_steps_and_honors_mid_open_cancel() {
+        let lane = ThreadLoopHost::default().worker_lane("test-psd-cancel-steps").unwrap();
+        let (file, _) = BytesFile::new("big.psd", multi_tile_psd());
+        let handle = FileHandle::new(file);
+        let req = encode_open_request("big.psd").unwrap();
+        let Outcome::Done(out) = pollster::block_on(lane.call_file(
+            psd_open_file_worker_job,
+            req,
+            worker_input_file(&handle),
+        )) else {
+            panic!("expected open output");
+        };
+        let cancel = CaptureControl::default();
+        let mut fut = Box::pin(decode_open_response_async(
+            out,
+            "big.psd".into(),
+            cancel.clone(),
+            TurnYielder::immediate(),
+        ));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+            "package open must yield between steps so Cancel and UI input can run"
+        );
+        cancel.cancel();
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(err)) => assert_eq!(err, "The file was not opened"),
+            Poll::Ready(Ok(_)) => panic!("cancelled open must not complete"),
+            Poll::Pending => panic!("cancelled open should stop on the next step"),
+        }
+    }
+
+    #[test]
+    fn psd_open_worker_rejects_oversized_header_without_reading_bulk_pixels() {
+        let mut fake = vec![0u8; 4 * 1024 * 1024];
+        fake[0..4].copy_from_slice(b"8BPS");
+        fake[4..6].copy_from_slice(&2u16.to_be_bytes());
+        fake[12..14].copy_from_slice(&4u16.to_be_bytes());
+        let oversized = layer_core::MAX_EXTENT + 1;
+        fake[14..18].copy_from_slice(&oversized.to_be_bytes());
+        fake[18..22].copy_from_slice(&oversized.to_be_bytes());
+        fake[22..24].copy_from_slice(&8u16.to_be_bytes());
+        fake[24..26].copy_from_slice(&3u16.to_be_bytes());
+
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: u64,
+            bytes_read: Arc<AtomicUsize>,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let start = usize::try_from(self.pos).unwrap_or(self.data.len()).min(self.data.len());
+                let avail = (self.data.len() - start).min(buf.len());
+                buf[..avail].copy_from_slice(&self.data[start..start + avail]);
+                self.pos += avail as u64;
+                self.bytes_read.fetch_add(avail, Ordering::Relaxed);
+                Ok(avail)
+            }
+        }
+        impl Seek for CountingReader {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(offset) => Some(offset),
+                    SeekFrom::End(delta) => (self.data.len() as u64).checked_add_signed(delta),
+                    SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+                }
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek"))?;
+                self.pos = next;
+                Ok(next)
+            }
+        }
+        struct CountingFile {
+            data: Vec<u8>,
+            bytes_read: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for CountingFile {
+            fn name(&self) -> &str { "huge.psb" }
+            fn uri(&self) -> &str { "huge.psb" }
+            fn local_path(&self) -> Option<&std::path::Path> { None }
+            fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
+                Ok(Box::new(CountingReader {
+                    data: self.data.clone(),
+                    pos: 0,
+                    bytes_read: Arc::clone(&self.bytes_read),
+                }))
+            }
+            fn read_prefix(
+                &self,
+                max_bytes: usize,
+                done: ctk_runtime::services::Completion<Vec<u8>>,
+            ) {
+                done(Ok(self.data[..max_bytes.min(self.data.len())].to_vec()));
+            }
+            fn write(&self) -> io::Result<Box<dyn std::io::Write + Send>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let handle = FileHandle::new(CountingFile {
+            data: fake,
+            bytes_read: Arc::clone(&bytes_read),
+        });
+        let lane = ThreadLoopHost::default().worker_lane("test-psd-huge").unwrap();
+        let req = encode_open_request("huge.psb").unwrap();
+        let outcome = pollster::block_on(lane.call_file(
+            psd_open_file_worker_job,
+            req,
+            worker_input_file(&handle),
+        ));
+        assert!(matches!(outcome, Outcome::Failed(_)));
+        assert!(
+            bytes_read.load(Ordering::Relaxed) < 64 * 1024,
+            "preflight should stop after header/resources without reading the 4 MiB body, read {}",
+            bytes_read.load(Ordering::Relaxed)
+        );
+    }
+}

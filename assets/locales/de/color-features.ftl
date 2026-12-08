@@ -412,20 +412,31 @@ color-features-export-format-psb = Photoshop-Großdokument (PSB)
 color-features-export-psd-changes-title = Änderungen in PSD
 color-features-export-psd-new-changes-title = Neue Änderungen seit dem letzten Export
 color-features-export-psd-kept-as-layers = Alles bleibt als Ebenen erhalten.
-color-features-export-psd-wet-paint = { $layer }: nasse Farbe als trockene Pixel gespeichert
-color-features-export-psd-vector = { $layer }: Vektorebene als Pixel gespeichert
-color-features-export-psd-image-object = { $layer }: Bildebene als Pixel gespeichert
-color-features-export-psd-paper = { $layer }: Papierebene als Pixel gespeichert
-color-features-export-psd-generator = { $layer }: { $effect } als Pixel gespeichert
-color-features-export-psd-filter-layer = { $layer }: { $effect } mit Ebene zusammengeführt
-color-features-export-psd-filter-below = { $layer }: { $effect } mit darunterliegenden Ebenen zusammengeführt (Originale ausgeblendet erhalten)
-color-features-export-psd-close-match = { $layer }: { $adjustment } ist eine nahe Entsprechung
-color-features-export-psd-linear-blend = 8- und 16-Bit-PSD-Ebenen mischen wahrnehmungsbezogen; Farben können leicht abweichen.
-color-features-export-psd-float16 = 16-Bit-Gleitkomma wird als 32-Bit-Gleitkomma geschrieben.
+color-features-export-psd-wet-paint = Nasse Farbe auf { $layer } wird als trockene Pixel gespeichert.
+color-features-export-psd-vector = Vektorformen auf { $layer } werden als Pixel gespeichert.
+color-features-export-psd-image-object = Das Bild auf { $layer } wird als Pixel gespeichert.
+color-features-export-psd-paper = { $layer } wird als Pixel gespeichert.
+color-features-export-psd-generator = { $effect } auf { $layer } wird als Pixel gespeichert.
+color-features-export-psd-generator-same = { $effect } wird als Pixel gespeichert.
+color-features-export-psd-filter-layer = { $effect } auf { $layer } wird mit der Ebene zusammengeführt.
+color-features-export-psd-filter-layer-same = { $effect } wird mit der Ebene zusammengeführt.
+color-features-export-psd-filter-below = { $effect } auf { $layer } wird mit den Ebenen darunter zusammengeführt. Die Originale bleiben ausgeblendet erhalten.
+color-features-export-psd-filter-below-same = { $effect } wird mit den Ebenen darunter zusammengeführt. Die Originale bleiben ausgeblendet erhalten.
+color-features-export-psd-close-match = { $adjustment } auf { $layer } entspricht dem Ergebnis in Photoshop annähernd.
+color-features-export-psd-close-match-same = { $adjustment } entspricht dem Ergebnis in Photoshop annähernd.
+color-features-export-psd-linear-blend = 8- und 16-Bit-PSD-Ebenen mischen in Photoshop anders. Farben können leicht abweichen.
+color-features-export-psd-float16 = 16-Bit-Gleitkomma wird als 32-Bit-Gleitkomma gespeichert.
 color-features-export-psd-large-psb = Als Großdokument (.psb) gespeichert.
-color-features-export-psd-alpha-limit = { $count } gespeicherte Auswahlen überschreiten das 52-Kanal-Limit von Photoshop und werden ausgelassen.
-color-features-export-psd-paper-relief = { $layer }: Papierrelief mit gemalten Ebenen zusammengeführt (Originale ausgeblendet erhalten)
-color-features-export-psd-mask-merged = { $layer }: Ebenenmaske mit Filter zusammengeführt
-color-features-export-psd-mask-inverted = { $layer }: invertierte Maske in Maskenpixel gebacken
-color-features-export-psd-color-mode = { $layer }: Graustufen- oder Zweiton-Ebene als RGB gespeichert
-color-features-export-psd-guides-dropped = { $count } nicht-orthogonale Hilfslinien werden ausgelassen (Photoshop unterstützt nur horizontale und vertikale Hilfslinien).
+color-features-export-psd-alpha-limit = { $count ->
+    [one] 1 gespeicherte Auswahl überschreitet das 52-Kanal-Limit von Photoshop und wird nicht gespeichert.
+   *[other] { $count } gespeicherte Auswahlen überschreiten das 52-Kanal-Limit von Photoshop und werden nicht gespeichert.
+}
+color-features-export-psd-paper-relief = Das Papierrelief auf { $layer } wird mit den gemalten Ebenen zusammengeführt. Die Originale bleiben ausgeblendet erhalten.
+color-features-export-psd-paper-relief-same = Das Papierrelief wird mit den gemalten Ebenen zusammengeführt. Die Originale bleiben ausgeblendet erhalten.
+color-features-export-psd-mask-merged = Die Ebenenmaske auf { $layer } wird in den Filter übernommen.
+color-features-export-psd-mask-inverted = Die invertierte Maske auf { $layer } wird als normale Maske gespeichert.
+color-features-export-psd-color-mode = { $layer } wird in RGB-Farbe gespeichert.
+color-features-export-psd-guides-dropped = { $count ->
+    [one] 1 schräge Hilfslinie wird nicht gespeichert. Photoshop unterstützt nur horizontale und vertikale Hilfslinien.
+   *[other] { $count } schräge Hilfslinien werden nicht gespeichert. Photoshop unterstützt nur horizontale und vertikale Hilfslinien.
+}

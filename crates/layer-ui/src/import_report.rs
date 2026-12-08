@@ -1,0 +1,1088 @@
+use crate::{DialogIntent, DialogPrimary, Localizer, MessageId, occurrence_token};
+use fluent_bundle::FluentArgs;
+use layer_core::{
+    Document,
+    authored::{
+        ImportDocumentExtras, ImportNoteRecord, ImportReportGroup, ImportReportItem,
+        ImportReportKind, ImportReportRecord, ImportStyleKind, ImportSubstitutedBlend,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+pub const IMPORT_REPORT_DIALOG_SIZE: [f32; 2] = [464.0, 520.0];
+
+pub const PSD_ERROR_PLACE_NO_IMAGE: &str = "capy:psd:place-no-image";
+pub const PSD_ERROR_TOO_LARGE: &str = "capy:psd:too-large";
+pub const PSD_ERROR_DAMAGED: &str = "capy:psd:damaged";
+pub const PSD_ERROR_CMYK_UNTAGGED: &str = "capy:psd:cmyk-untagged";
+
+pub fn encode_psd_import_error(err: &layer_psd::PsdImportError, place: bool) -> String {
+    match err {
+        layer_psd::PsdImportError::Cancelled => "Image import cancelled".into(),
+        layer_psd::PsdImportError::NoMergedImage if place => PSD_ERROR_PLACE_NO_IMAGE.into(),
+        layer_psd::PsdImportError::MemoryLimitExceeded { .. }
+        | layer_psd::PsdImportError::UnsupportedDimension { .. }
+        | layer_psd::PsdImportError::UnsupportedLayerCount { .. } => PSD_ERROR_TOO_LARGE.into(),
+        layer_psd::PsdImportError::UntaggedCmyk => PSD_ERROR_CMYK_UNTAGGED.into(),
+        layer_psd::PsdImportError::NotPsd
+        | layer_psd::PsdImportError::Parse(_)
+        | layer_psd::PsdImportError::UnsupportedDepth(_)
+        | layer_psd::PsdImportError::UnsupportedColorMode(_)
+        | layer_psd::PsdImportError::UnsupportedColorProfile(_)
+        | layer_psd::PsdImportError::NoMergedImage
+        | layer_psd::PsdImportError::DocumentValidation(_)
+        | layer_psd::PsdImportError::Io(_) => PSD_ERROR_DAMAGED.into(),
+    }
+}
+
+pub fn psd_import_error_message_id(error: &str) -> Option<MessageId> {
+    match error {
+        PSD_ERROR_PLACE_NO_IMAGE => Some(MessageId::DOCUMENTS_IMPORT_REPORT_PLACE_NO_IMAGE),
+        PSD_ERROR_TOO_LARGE => Some(MessageId::DOCUMENTS_IMPORT_ERROR_TOO_LARGE),
+        PSD_ERROR_DAMAGED => Some(MessageId::DOCUMENTS_IMPORT_ERROR_DAMAGED),
+        PSD_ERROR_CMYK_UNTAGGED => Some(MessageId::DOCUMENTS_IMPORT_ERROR_CMYK_UNTAGGED),
+        _ => None,
+    }
+}
+
+pub fn localize_psd_error(error: String, l: &Localizer) -> String {
+    match psd_import_error_message_id(&error) {
+        Some(id) => l.text(id).to_string(),
+        None => error,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportReportAction {
+    Open,
+    Close,
+    ToggleRow {
+        group: ImportReportGroup,
+        index: usize,
+    },
+    SelectLayer {
+        layer: u64,
+    },
+    StartCompare,
+    StopCompare,
+    UseFlattenedImage,
+    ClearNotes,
+    DismissLayerNote {
+        layer: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LayerImportNoteView {
+    pub layer: u64,
+    pub summary: String,
+    pub report_label: Arc<str>,
+    pub dismiss_label: Arc<str>,
+    pub accessible_label: Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportReportLayerEntry {
+    pub name: String,
+    pub detail: String,
+    pub hidden: bool,
+    pub hidden_label: Arc<str>,
+    pub layer: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportReportRowView {
+    pub title: String,
+    pub count_label: String,
+    pub expanded: bool,
+    pub layers: Vec<ImportReportLayerEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportReportSectionView {
+    pub group: ImportReportGroup,
+    pub heading: Arc<str>,
+    pub subtitle: Arc<str>,
+    pub rows: Vec<ImportReportRowView>,
+    pub extras_line: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportCompareBarView {
+    pub label: Arc<str>,
+    pub back_label: Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportReportView {
+    pub dialog: DialogIntent,
+    pub title: Arc<str>,
+    pub subtitle: String,
+    pub done_label: Arc<str>,
+    pub saved_image_label: Arc<str>,
+    pub no_saved_image_label: Arc<str>,
+    pub has_saved_image_actions: bool,
+    pub file_had_saved_image: bool,
+    pub compare_label: Arc<str>,
+    pub use_flattened_label: Arc<str>,
+    pub sections: Vec<ImportReportSectionView>,
+    pub clear_notes_label: Arc<str>,
+    pub can_clear_notes: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImportReportState {
+    pub open: bool,
+    pub comparing: bool,
+    pub expanded: BTreeSet<(ImportReportGroup, usize)>,
+    pub initialized_expanded: bool,
+}
+
+impl ImportReportState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn open_sheet(&mut self, report: &ImportReportRecord) {
+        self.open = true;
+        self.comparing = false;
+        if !self.initialized_expanded {
+            self.initialized_expanded = true;
+            if report
+                .items_in(ImportReportGroup::NotImported)
+                .any(|item| item.layer_name.is_some() || item.occurrence_id.is_some())
+            {
+                self.expanded.insert((ImportReportGroup::NotImported, 0));
+            }
+        }
+    }
+
+    pub fn toggle_row(&mut self, group: ImportReportGroup, index: usize) {
+        if !self.expanded.remove(&(group, index)) {
+            self.expanded.insert((group, index));
+        }
+    }
+}
+
+pub fn style_label(style: ImportStyleKind, l: &Localizer) -> Arc<str> {
+    l.text(match style {
+        ImportStyleKind::DropShadow => MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_DROP_SHADOW,
+        ImportStyleKind::InnerShadow => MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_INNER_SHADOW,
+        ImportStyleKind::OuterGlow => MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_OUTER_GLOW,
+        ImportStyleKind::InnerGlow => MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_INNER_GLOW,
+        ImportStyleKind::BevelEmboss => MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_BEVEL_EMBOSS,
+        ImportStyleKind::Satin => MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_SATIN,
+        ImportStyleKind::ColorOverlay => MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_COLOR_OVERLAY,
+        ImportStyleKind::GradientOverlay => {
+            MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_GRADIENT_OVERLAY
+        }
+        ImportStyleKind::PatternOverlay => {
+            MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_PATTERN_OVERLAY
+        }
+        ImportStyleKind::Stroke => MessageId::DOCUMENTS_IMPORT_REPORT_STYLE_STROKE,
+    })
+}
+
+fn substituted_blend_label(original: ImportSubstitutedBlend, l: &Localizer) -> Arc<str> {
+    l.text(match original {
+        ImportSubstitutedBlend::Dissolve => MessageId::DOCUMENTS_IMPORT_REPORT_BLEND_DISSOLVE,
+        ImportSubstitutedBlend::DarkerColor => {
+            MessageId::DOCUMENTS_IMPORT_REPORT_BLEND_DARKER_COLOR
+        }
+        ImportSubstitutedBlend::LighterColor => {
+            MessageId::DOCUMENTS_IMPORT_REPORT_BLEND_LIGHTER_COLOR
+        }
+        ImportSubstitutedBlend::Unknown => MessageId::DOCUMENTS_IMPORT_REPORT_BLEND_UNKNOWN,
+    })
+}
+
+fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, String, String) {
+    let t = |id: MessageId| l.text(id).to_string();
+    match kind {
+        ImportReportKind::LayerStyle { style } => (
+            "layer_style".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_LAYER_STYLES),
+            style_label(*style, l).to_string(),
+        ),
+        ImportReportKind::BlendIf => (
+            "blend_if".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_BLEND_IF),
+            String::new(),
+        ),
+        ImportReportKind::Knockout => (
+            "knockout".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_KNOCKOUT),
+            String::new(),
+        ),
+        ImportReportKind::TransparencyShapesLayerOff => (
+            "transparency_shapes_layer_off".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_TRANSPARENCY_SHAPES_LAYER),
+            String::new(),
+        ),
+        ImportReportKind::FillOpacitySpecialBlend { blend } => (
+            "fill_opacity_special_blend".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_FILL_OPACITY_SPECIAL),
+            blend.clone(),
+        ),
+        ImportReportKind::BlendModeSubstituted { original } => (
+            format!("blend_mode_substituted:{}", original.as_wire()),
+            substituted_blend_label(*original, l).to_string(),
+            String::new(),
+        ),
+        ImportReportKind::TextWithoutPixels => (
+            "text_without_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_WITHOUT_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::SmartObjectWithoutPixels => (
+            "smart_object_without_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_SMART_OBJECT_WITHOUT_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::UnsupportedAdjustment { key } => (
+            "unsupported_adjustment".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_UNSUPPORTED_ADJUSTMENT),
+            key.clone(),
+        ),
+        ImportReportKind::UnsupportedFillWithoutPixels { key } => (
+            "unsupported_fill_without_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_UNSUPPORTED_FILL),
+            key.clone(),
+        ),
+        ImportReportKind::UnrecognizedLayerData { key } => (
+            "unrecognized_layer_data".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_UNRECOGNIZED_DATA),
+            key.clone(),
+        ),
+        ImportReportKind::UnrecognizedLayerDataKeptPixels { key } => (
+            "unrecognized_layer_data_kept_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_UNRECOGNIZED_DATA_KEPT),
+            key.clone(),
+        ),
+        ImportReportKind::DamagedLayerSkipped => (
+            "damaged_layer_skipped".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_DAMAGED_LAYERS),
+            String::new(),
+        ),
+        ImportReportKind::DamagedMaskSkipped => (
+            "damaged_mask_skipped".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_DAMAGED_MASKS),
+            String::new(),
+        ),
+        ImportReportKind::DamagedChannelsSkipped { count, channels } => {
+            let detail = if channels.is_empty() {
+                count.to_string()
+            } else {
+                channels.join(", ")
+            };
+            (
+                "damaged_channels_skipped".into(),
+                t(MessageId::DOCUMENTS_IMPORT_REPORT_DAMAGED_CHANNELS),
+                detail,
+            )
+        }
+        ImportReportKind::SmartFilterMaskNotApplied => (
+            "smart_filter_mask_not_applied".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_SMART_FILTER_MASK),
+            String::new(),
+        ),
+        ImportReportKind::ClippingDropped => (
+            "clipping_dropped".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLIPPING_DROPPED),
+            String::new(),
+        ),
+        ImportReportKind::ChannelRestrictions => (
+            "channel_restrictions".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CHANNEL_RESTRICTIONS),
+            String::new(),
+        ),
+        ImportReportKind::TextAsPixels => (
+            "text_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_TEXT_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::SmartObjectAsPixels => (
+            "smart_object_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_SMART_OBJECT_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::ShapeAsPixels => (
+            "shape_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_SHAPE_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::VectorMaskAsPixels => (
+            "vector_mask_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_VECTOR_MASK_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::MaskFeatherOrDensityApplied => (
+            "mask_feather_or_density_applied".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_MASK_FEATHER_DENSITY),
+            String::new(),
+        ),
+        ImportReportKind::ThreeDAsPixels => (
+            "three_d_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_3D_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::VideoAsPixels => (
+            "video_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_VIDEO_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::FrameAsPixels => (
+            "frame_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_FRAME_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::SolidFillAsPixels => (
+            "solid_fill_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_SOLID_FILL_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::PatternFillAsPixels => (
+            "pattern_fill_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_PATTERN_FILL_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::GradientFillAsPixels => (
+            "gradient_fill_as_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_GRADIENT_FILL_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::ClippedAdjustmentGrouped => (
+            "clipped_adjustment_grouped".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLIPPED_ADJUSTMENT),
+            String::new(),
+        ),
+        ImportReportKind::FillBaseGrouped => (
+            "fill_base_grouped".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_FILL_BASE),
+            String::new(),
+        ),
+        ImportReportKind::PassThroughIsolated => (
+            "pass_through_isolated".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_PASS_THROUGH),
+            String::new(),
+        ),
+        ImportReportKind::DeepGroupFlattened => (
+            "deep_group_flattened".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_DEEP_GROUP),
+            String::new(),
+        ),
+        ImportReportKind::FillOpacityCombined => (
+            "fill_opacity_combined".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_FILL_OPACITY_COMBINED),
+            String::new(),
+        ),
+        ImportReportKind::ArtboardAsGroup => (
+            "artboard_as_group".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_ARTBOARD),
+            String::new(),
+        ),
+        ImportReportKind::ColorConverted { from, to } => {
+            let mut args = FluentArgs::new();
+            args.set("from", from.as_str());
+            args.set("to", to.as_str());
+            (
+                format!("color_converted:{from}:{to}"),
+                l.format(MessageId::DOCUMENTS_IMPORT_REPORT_COLOR_CONVERTED, &args),
+                String::new(),
+            )
+        }
+        ImportReportKind::HdrLutProfileApproximated { profile } => {
+            let mut args = FluentArgs::new();
+            args.set("profile", profile.as_str());
+            (
+                format!("hdr_lut_profile_approximated:{profile}"),
+                l.format(MessageId::DOCUMENTS_IMPORT_REPORT_HDR_LUT_APPROX, &args),
+                String::new(),
+            )
+        }
+        ImportReportKind::FlattenedColorMode { mode } => {
+            let mut args = FluentArgs::new();
+            args.set("mode", mode.as_str());
+            (
+                format!("flattened_color_mode:{mode}"),
+                l.format(MessageId::DOCUMENTS_IMPORT_REPORT_FLATTENED_MODE, &args),
+                String::new(),
+            )
+        }
+        ImportReportKind::CloseMatchCurves => (
+            "close_match_curves".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_CURVES),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchHueSaturation => (
+            "close_match_hue_saturation".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_HSL),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchBrightnessContrast => (
+            "close_match_brightness_contrast".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_BC),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchLegacyBrightnessContrast => (
+            "close_match_legacy_brightness_contrast".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_LEGACY_BC),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchPosterize => (
+            "close_match_posterize".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_POSTERIZE),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchThreshold => (
+            "close_match_threshold".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_THRESHOLD),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchColorLookup => (
+            "close_match_color_lookup".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_COLOR_LOOKUP),
+            String::new(),
+        ),
+        ImportReportKind::AdjustmentRangeClamped { adjustment } => (
+            "adjustment_range_clamped".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_ADJUSTMENT_CLAMPED),
+            adjustment.clone(),
+        ),
+        ImportReportKind::DamagedLayersSalvaged => (
+            "damaged_layers_salvaged".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_DAMAGED_SALVAGED),
+            String::new(),
+        ),
+    }
+}
+
+fn note_phrase(kind: &ImportReportKind, l: &Localizer) -> String {
+    match kind {
+        ImportReportKind::LayerStyle { style } => style_label(*style, l).to_string(),
+        _ => kind_row_key_and_title(kind, l).1,
+    }
+}
+
+fn substituted_blend_note_sentence(original: ImportSubstitutedBlend, l: &Localizer) -> String {
+    l.text(match original {
+        ImportSubstitutedBlend::Dissolve => MessageId::DOCUMENTS_IMPORT_REPORT_NOTE_BLEND_DISSOLVE,
+        ImportSubstitutedBlend::DarkerColor => {
+            MessageId::DOCUMENTS_IMPORT_REPORT_NOTE_BLEND_DARKER_COLOR
+        }
+        ImportSubstitutedBlend::LighterColor => {
+            MessageId::DOCUMENTS_IMPORT_REPORT_NOTE_BLEND_LIGHTER_COLOR
+        }
+        ImportSubstitutedBlend::Unknown => MessageId::DOCUMENTS_IMPORT_REPORT_NOTE_BLEND_UNKNOWN,
+    })
+    .to_string()
+}
+
+pub fn format_layer_import_note(
+    layer: u64,
+    note: &ImportNoteRecord,
+    l: &Localizer,
+) -> Option<LayerImportNoteView> {
+    if note.items.is_empty() {
+        return None;
+    }
+    let mut phrases = Vec::new();
+    let mut sentences = Vec::new();
+    for item in &note.items {
+        if let ImportReportKind::BlendModeSubstituted { original } = item {
+            let sentence = substituted_blend_note_sentence(*original, l);
+            if !sentences.contains(&sentence) {
+                sentences.push(sentence);
+            }
+            continue;
+        }
+        let phrase = note_phrase(item, l);
+        if !phrases.contains(&phrase) {
+            phrases.push(phrase);
+        }
+    }
+    let missing = match phrases.as_slice() {
+        [] => None,
+        [single] => {
+            let mut args = FluentArgs::new();
+            args.set("item", single.as_str());
+            Some(l.format(MessageId::DOCUMENTS_IMPORT_REPORT_NOTE_SINGLE, &args))
+        }
+        [first, second] => {
+            let mut args = FluentArgs::new();
+            args.set("first", first.as_str());
+            args.set("second", second.as_str());
+            Some(l.format(MessageId::DOCUMENTS_IMPORT_REPORT_NOTE_TWO, &args))
+        }
+        many => {
+            let joined = many.join(", ");
+            let mut args = FluentArgs::new();
+            args.set("items", joined.as_str());
+            Some(l.format(MessageId::DOCUMENTS_IMPORT_REPORT_NOTE_MULTIPLE, &args))
+        }
+    };
+    let mut parts = Vec::new();
+    if let Some(missing) = missing {
+        parts.push(missing);
+    }
+    parts.extend(sentences);
+    if parts.is_empty() {
+        return None;
+    }
+    let summary = parts.join(" ");
+    Some(LayerImportNoteView {
+        layer,
+        summary,
+        report_label: l.text(MessageId::COMMAND_IMPORT_REPORT),
+        dismiss_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_DISMISS),
+        accessible_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOTES_LABEL),
+    })
+}
+
+pub fn format_extras_line(extras: &ImportDocumentExtras, l: &Localizer) -> Option<String> {
+    if extras.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (count, message) in [
+        (extras.layer_comps, MessageId::DOCUMENTS_IMPORT_EXTRA_LAYER_COMPS),
+        (extras.paths, MessageId::DOCUMENTS_IMPORT_EXTRA_PATHS),
+        (extras.slices, MessageId::DOCUMENTS_IMPORT_EXTRA_SLICES),
+        (extras.notes, MessageId::DOCUMENTS_IMPORT_EXTRA_NOTES),
+        (extras.samplers, MessageId::DOCUMENTS_IMPORT_EXTRA_SAMPLERS),
+        (extras.timeline, MessageId::DOCUMENTS_IMPORT_EXTRA_TIMELINE),
+        (
+            extras.spot_channels,
+            MessageId::DOCUMENTS_IMPORT_EXTRA_SPOT_CHANNELS,
+        ),
+        (extras.labels, MessageId::DOCUMENTS_IMPORT_EXTRA_LABELS),
+        (
+            extras.pixel_and_position_locks,
+            MessageId::DOCUMENTS_IMPORT_EXTRA_LOCKS,
+        ),
+        (extras.linked_layers, MessageId::DOCUMENTS_IMPORT_EXTRA_LINKED),
+        (extras.dropped_guides, MessageId::DOCUMENTS_IMPORT_EXTRA_GUIDES),
+    ] {
+        if count > 0 {
+            let mut args = FluentArgs::new();
+            args.set("count", count);
+            parts.push(l.format(message, &args));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(", ");
+    let mut args = FluentArgs::new();
+    args.set("items", joined.as_str());
+    Some(l.format(MessageId::DOCUMENTS_IMPORT_REPORT_ALSO_NOT_IMPORTED, &args))
+}
+
+struct PendingLayer {
+    name: String,
+    details: Vec<String>,
+    hidden: bool,
+    layer: Option<u64>,
+}
+
+struct PendingRow {
+    title: String,
+    document_details: Vec<String>,
+    layers: Vec<PendingLayer>,
+    layer_indices: BTreeMap<(Option<layer_core::PortableId>, String), usize>,
+}
+
+fn build_rows<'a>(
+    doc: &Document,
+    items: impl Iterator<Item = &'a ImportReportItem>,
+    group: ImportReportGroup,
+    expanded: &BTreeSet<(ImportReportGroup, usize)>,
+    l: &Localizer,
+) -> Vec<ImportReportRowView> {
+    let mut order: Vec<String> = Vec::new();
+    let mut buckets: BTreeMap<String, PendingRow> = BTreeMap::new();
+
+    for item in items {
+        let (key, title, kind_detail) = kind_row_key_and_title(&item.kind, l);
+        let bucket = buckets.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            PendingRow {
+                title,
+                document_details: Vec::new(),
+                layers: Vec::new(),
+                layer_indices: BTreeMap::new(),
+            }
+        });
+
+        let resolved_handle = item
+            .occurrence_id
+            .and_then(|id| doc.artwork.occurrences.resolve(id))
+            .filter(|&h| doc.scene().occurrence(h).is_some());
+        let live_name = resolved_handle
+            .and_then(|h| doc.scene().occurrence(h))
+            .map(|occ| occ.name.to_string());
+        let display_name = live_name.or_else(|| item.layer_name.clone());
+
+        if let Some(name) = display_name {
+            let layer_key = (item.occurrence_id, name.clone());
+            let entry_index = match bucket.layer_indices.get(&layer_key).copied() {
+                Some(index) => index,
+                None => {
+                    let index = bucket.layers.len();
+                    bucket.layers.push(PendingLayer {
+                        name,
+                        details: Vec::new(),
+                        hidden: item.hidden,
+                        layer: resolved_handle.map(occurrence_token),
+                    });
+                    bucket.layer_indices.insert(layer_key, index);
+                    index
+                }
+            };
+            let entry = &mut bucket.layers[entry_index];
+            entry.hidden |= item.hidden;
+            if !kind_detail.is_empty() && !entry.details.contains(&kind_detail) {
+                entry.details.push(kind_detail);
+            }
+            for font in &item.fonts {
+                if !font.is_empty() && !entry.details.contains(font) {
+                    entry.details.push(font.clone());
+                }
+            }
+        } else if !kind_detail.is_empty() && !bucket.document_details.contains(&kind_detail) {
+            bucket.document_details.push(kind_detail);
+        }
+    }
+
+    let hidden_label = l.text(MessageId::DOCUMENTS_IMPORT_REPORT_HIDDEN);
+    order
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, key)| {
+            let bucket = buckets.remove(&key)?;
+            let count_label = if !bucket.layers.is_empty() {
+                let mut args = FluentArgs::new();
+                args.set("count", bucket.layers.len());
+                l.format(MessageId::DOCUMENTS_IMPORT_REPORT_LAYER_COUNT, &args)
+            } else if !bucket.document_details.is_empty() {
+                bucket.document_details.join(", ")
+            } else {
+                String::new()
+            };
+            let layers: Vec<_> = bucket
+                .layers
+                .into_iter()
+                .map(|entry| {
+                    let joined = entry.details.join(", ");
+                    let detail = if entry.hidden {
+                        if joined.is_empty() {
+                            hidden_label.to_string()
+                        } else {
+                            format!("{joined} · {hidden_label}")
+                        }
+                    } else {
+                        joined
+                    };
+                    ImportReportLayerEntry {
+                        name: entry.name,
+                        detail,
+                        hidden: entry.hidden,
+                        hidden_label: hidden_label.clone(),
+                        layer: entry.layer,
+                    }
+                })
+                .collect();
+            let is_expanded = !layers.is_empty() && expanded.contains(&(group, index));
+            Some(ImportReportRowView {
+                title: bucket.title,
+                count_label,
+                expanded: is_expanded,
+                layers,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn build_import_report_view(
+    doc: &Document,
+    report: &ImportReportRecord,
+    state: &ImportReportState,
+    has_saved_composite_in_memory: bool,
+    l: &Localizer,
+) -> ImportReportView {
+    let layer_count = doc.scene().order().len();
+    let mut subtitle_args = FluentArgs::new();
+    subtitle_args.set("name", report.source_name.as_str());
+    subtitle_args.set("count", layer_count);
+    let subtitle = l.format(MessageId::DOCUMENTS_IMPORT_REPORT_SUBTITLE, &subtitle_args);
+
+    let not_imported_rows = build_rows(
+        doc,
+        report.items_in(ImportReportGroup::NotImported),
+        ImportReportGroup::NotImported,
+        &state.expanded,
+        l,
+    );
+    let extras_line = format_extras_line(&report.extras, l);
+    let converted_rows = build_rows(
+        doc,
+        report.items_in(ImportReportGroup::Converted),
+        ImportReportGroup::Converted,
+        &state.expanded,
+        l,
+    );
+
+    let mut sections = Vec::new();
+    if !not_imported_rows.is_empty() || extras_line.is_some() {
+        sections.push(ImportReportSectionView {
+            group: ImportReportGroup::NotImported,
+            heading: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOT_IMPORTED_HEADING),
+            subtitle: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOT_IMPORTED_SUB),
+            rows: not_imported_rows,
+            extras_line,
+        });
+    }
+    if !converted_rows.is_empty() {
+        sections.push(ImportReportSectionView {
+            group: ImportReportGroup::Converted,
+            heading: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_CONVERTED_HEADING),
+            subtitle: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_CONVERTED_SUB),
+            rows: converted_rows,
+            extras_line: None,
+        });
+    }
+
+    let title = if sections.is_empty() {
+        l.text(MessageId::DOCUMENTS_IMPORT_REPORT_CLEAN_TITLE)
+    } else {
+        l.text(MessageId::DOCUMENTS_IMPORT_REPORT_TITLE)
+    };
+    ImportReportView {
+        dialog: DialogIntent::editor(Some(DialogPrimary::Close)),
+        title,
+        subtitle,
+        done_label: l.text(MessageId::COMMON_DONE),
+        saved_image_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_SAVED_IMAGE),
+        no_saved_image_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NO_SAVED_IMAGE),
+        has_saved_image_actions: has_saved_composite_in_memory,
+        file_had_saved_image: report.has_saved_composite,
+        compare_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_COMPARE),
+        use_flattened_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_USE_FLATTENED),
+        sections,
+        clear_notes_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_CLEAR_NOTES),
+        can_clear_notes: doc.has_import_notes(),
+    }
+}
+
+pub(crate) fn build_import_compare_bar(
+    state: &ImportReportState,
+    l: &Localizer,
+) -> Option<ImportCompareBarView> {
+    state.comparing.then(|| ImportCompareBarView {
+        label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_COMPARING),
+        back_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_BACK),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CommandId, ImportIntent, ImportOutcome, Modifiers, PhotoOpenPolicy, Platform, UiAction,
+        UiInput, UiLanguage, UiSession, photo_decode_limits, read_import_with_decoder,
+        refusal_message,
+    };
+    use psd_format::{BlendMode, LayerSpec, PixelData, PsdBuilder, TaggedBlock};
+    use std::io::Cursor;
+    use std::sync::atomic::AtomicBool;
+
+    fn sample_psd_bytes(with_changes: bool, with_composite: bool) -> Vec<u8> {
+        let mut builder = PsdBuilder::new(8, 8);
+        builder.push_layer(LayerSpec::new(
+            "Background",
+            0,
+            0,
+            8,
+            8,
+            PixelData::Rgba8([200, 40, 40, 255].repeat(64)),
+        ));
+        if with_changes {
+            let mut styled = LayerSpec::new(
+                "Shadow Layer",
+                0,
+                0,
+                8,
+                8,
+                PixelData::Rgba8([40, 200, 40, 255].repeat(64)),
+            );
+            styled.extra_blocks.push(TaggedBlock::knockout(1));
+            styled.fill_opacity = Some(128);
+            builder.push_layer(styled);
+
+            let mut hidden = LayerSpec::new(
+                "Hidden Dissolve",
+                0,
+                0,
+                8,
+                8,
+                PixelData::Rgba8([40, 40, 200, 255].repeat(64)),
+            );
+            hidden.blend_mode = BlendMode::Dissolve;
+            hidden.visible = false;
+            builder.push_layer(hidden);
+        }
+        if with_composite {
+            builder.composite(PixelData::Rgba8([0, 220, 220, 255].repeat(64)));
+        }
+        builder.to_bytes().unwrap()
+    }
+
+    fn open_psd_session(bytes: &[u8], name: &str) -> UiSession<crate::session::test_support::Recorder> {
+        let en = Localizer::shared(UiLanguage::English);
+        let outcome = read_import_with_decoder(
+            Cursor::new(bytes.to_vec()),
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from(name),
+            Default::default(),
+            photo_decode_limits(),
+            &AtomicBool::new(false),
+            |_, _, _| Err("photo decoder must not run for PSD".into()),
+        )
+        .unwrap_or_else(|e| panic!("PSD open failed: {e}"));
+        let ImportOutcome::Editable(imported) = outcome else {
+            panic!("expected editable PSD import");
+        };
+        assert_eq!(imported.source, crate::ImportSource::Psd);
+        let mut session = crate::session::test_support::launched(
+            UiSession::from_project_localized(
+                crate::session::test_support::Recorder::default(),
+                imported.project,
+                None,
+                [1280, 800],
+                Platform::Gtk,
+                en,
+            )
+            .unwrap(),
+        );
+        let change = session.finish_psd_open(
+            imported.psd_source_name.unwrap_or_else(|| name.to_owned()),
+            imported.saved_composite,
+        );
+        assert_ne!(change.regions, 0);
+        session
+    }
+
+    #[test]
+    fn psd_open_report_lifecycle_compare_escape_flattened_undo_dismiss_clear_and_clean_notice() {
+        let bytes = sample_psd_bytes(true, true);
+        let mut session = open_psd_session(&bytes, "Hero.psd");
+
+        let report = session.import_report_view().expect("report opens when PSD has changes");
+        assert!(report.subtitle.contains("Hero.psd"));
+        assert!(report.has_saved_image_actions);
+        assert!(report.file_had_saved_image);
+        assert!(report.can_clear_notes);
+        assert!(report.sections.iter().any(|s| s.group == ImportReportGroup::NotImported));
+        assert!(report.sections.iter().any(|s| s.group == ImportReportGroup::Converted));
+        let not_imp = report
+            .sections
+            .iter()
+            .find(|s| s.group == ImportReportGroup::NotImported)
+            .unwrap();
+        assert!(not_imp.rows[0].expanded);
+        assert!(
+            not_imp
+                .rows
+                .iter()
+                .flat_map(|r| &r.layers)
+                .any(|l| l.name == "Hidden Dissolve" && l.hidden && l.detail.contains("hidden"))
+        );
+
+        let shadow_layer = session
+            .state()
+            .layers
+            .iter()
+            .find(|l| l.label == "Shadow Layer")
+            .unwrap()
+            .clone();
+        assert_eq!(shadow_layer.import_note_label.as_deref(), Some("Import notes"));
+
+        let c = session
+            .dispatch(UiAction::ImportReport {
+                action: ImportReportAction::ToggleRow {
+                    group: ImportReportGroup::NotImported,
+                    index: 0,
+                },
+            })
+            .unwrap();
+        assert_ne!(c.regions, 0);
+        assert!(!session.import_report_view().unwrap().sections[0].rows[0].expanded);
+
+        let c = session
+            .dispatch(UiAction::ImportReport {
+                action: ImportReportAction::StartCompare,
+            })
+            .unwrap();
+        assert_ne!(c.regions, 0);
+        assert!(c.canvas_wake);
+        assert!(session.import_report_view().is_none());
+        assert!(session.import_compare_bar().is_some());
+
+        let reply = session
+            .input(UiInput::Key {
+                latin: None,
+                key: "Escape".into(),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::default(),
+                divider: None,
+                editing: false,
+            })
+            .unwrap();
+        assert!(reply.handled);
+        assert!(session.import_compare_bar().is_none());
+        assert!(session.import_report_view().is_some());
+
+        let c = session
+            .dispatch(UiAction::ImportReport {
+                action: ImportReportAction::StartCompare,
+            })
+            .unwrap();
+        assert!(c.canvas_wake);
+        assert!(session.import_compare_bar().is_some());
+        let c = session
+            .dispatch(UiAction::ImportReport {
+                action: ImportReportAction::StopCompare,
+            })
+            .unwrap();
+        assert!(c.canvas_wake);
+        assert!(session.import_compare_bar().is_none());
+        assert!(session.import_report_view().is_some());
+
+        let c = session
+            .dispatch(UiAction::ImportReport {
+                action: ImportReportAction::SelectLayer { layer: shadow_layer.id },
+            })
+            .unwrap();
+        assert_ne!(c.regions, 0);
+        assert!(session.import_report_view().is_none());
+        let props = &session.state().layer_properties;
+        let note = props.import_note.as_ref().expect("selected affected layer has properties note");
+        assert_eq!(note.layer, shadow_layer.id);
+        assert!(!note.summary.is_empty());
+        assert!(props.disclosure.import_note_warning);
+        assert_eq!(props.disclosure.summary, note.summary);
+
+        let c = session
+            .dispatch(UiAction::ImportReport {
+                action: ImportReportAction::DismissLayerNote { layer: shadow_layer.id },
+            })
+            .unwrap();
+        assert_ne!(c.regions, 0);
+        assert!(session.state().layer_properties.import_note.is_none());
+        assert!(!session.state().layer_properties.disclosure.import_note_warning);
+        assert!(session.command(CommandId::ImportReport).enabled);
+        let hidden_layer = session
+            .state()
+            .layers
+            .iter()
+            .find(|l| l.label == "Hidden Dissolve")
+            .unwrap();
+        assert_eq!(hidden_layer.import_note_label.as_deref(), Some("Import notes"));
+
+        let c = session.dispatch(UiAction::Invoke { command: CommandId::ImportReport }).unwrap();
+        assert_ne!(c.regions, 0);
+        assert!(session.import_report_view().unwrap().can_clear_notes);
+        let c = session
+            .dispatch(UiAction::ImportReport { action: ImportReportAction::ClearNotes })
+            .unwrap();
+        assert_ne!(c.regions, 0);
+        assert!(!session.import_report_view().unwrap().can_clear_notes);
+        assert!(session.state().layers.iter().all(|l| l.import_note_label.is_none()));
+        assert!(session.command(CommandId::ImportReport).enabled);
+
+        let layers_before = session.state().layers.len();
+        assert!(layers_before >= 3);
+        let c = session
+            .dispatch(UiAction::ImportReport { action: ImportReportAction::UseFlattenedImage })
+            .unwrap();
+        assert_ne!(c.regions, 0);
+        assert!(session.import_report_view().is_none());
+        assert_eq!(session.state().layers.len(), 1);
+
+        let c = session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        assert_ne!(c.regions, 0);
+        assert_eq!(session.state().layers.len(), layers_before);
+
+        let clean_bytes = sample_psd_bytes(false, true);
+        let mut clean = open_psd_session(&clean_bytes, "Clean.psd");
+        assert!(clean.import_report_view().is_none());
+        let notice = clean.state().notice.as_ref().expect("clean import shows toast");
+        assert!(notice.text.contains("Clean"));
+        assert!(clean.command(CommandId::ImportReport).enabled);
+        let c = clean.dispatch(UiAction::Invoke { command: CommandId::ImportReport }).unwrap();
+        assert_ne!(c.regions, 0);
+        let clean_report = clean.import_report_view().expect("clean report opens on demand");
+        assert!(clean_report.sections.is_empty());
+        assert!(clean_report.has_saved_image_actions);
+        let c = clean
+            .dispatch(UiAction::ImportReport { action: ImportReportAction::StartCompare })
+            .unwrap();
+        assert!(c.canvas_wake);
+        assert!(clean.import_compare_bar().is_some());
+        let c = clean
+            .dispatch(UiAction::ImportReport { action: ImportReportAction::StopCompare })
+            .unwrap();
+        assert!(c.canvas_wake);
+        assert!(clean.import_report_view().is_some());
+    }
+
+    #[test]
+    fn psd_without_saved_image_hides_compare_and_refuses_place_while_saved_image_places() {
+        let no_comp = sample_psd_bytes(true, false);
+        let session = open_psd_session(&no_comp, "NoSaved.psd");
+        let report = session.import_report_view().expect("report opens");
+        assert!(!report.has_saved_image_actions);
+        assert!(!report.file_had_saved_image);
+        assert!(!report.no_saved_image_label.is_empty());
+
+        let place_err = match read_import_with_decoder(
+            Cursor::new(no_comp),
+            ImportIntent::Place,
+            PhotoOpenPolicy::default(),
+            Arc::from("NoSaved.psd"),
+            Default::default(),
+            photo_decode_limits(),
+            &AtomicBool::new(false),
+            |_, _, _| Err("photo decoder must not run".into()),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected Place refusal when PSD has no saved composite"),
+        };
+        assert_eq!(place_err, PSD_ERROR_PLACE_NO_IMAGE);
+        assert_eq!(
+            refusal_message(&place_err),
+            Some(MessageId::DOCUMENTS_IMPORT_REPORT_PLACE_NO_IMAGE)
+        );
+
+        let with_comp = sample_psd_bytes(true, true);
+        let placed = read_import_with_decoder(
+            Cursor::new(with_comp),
+            ImportIntent::Place,
+            PhotoOpenPolicy::default(),
+            Arc::from("WithSaved.psd"),
+            Default::default(),
+            photo_decode_limits(),
+            &AtomicBool::new(false),
+            |_, _, _| Err("photo decoder must not run".into()),
+        )
+        .unwrap_or_else(|e| panic!("PSD place with saved image failed: {e}"));
+        assert!(matches!(placed, ImportOutcome::Editable(_)));
+    }
+}

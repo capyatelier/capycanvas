@@ -1,7 +1,8 @@
 #![cfg(target_arch = "wasm32")]
 
+use ctk_loop::{LoopHost, Outcome, WorkerBlob, WorkerBuffer, WorkerFileOutput, WorkerInputFile, WorkerReadAt};
 use ctk_runtime::services::{AppData, ClipboardSource, DataKinds, DataPayload, FileChoice, FileChooserMode, FileChooserRequest, FileFilter, PlatformServices};
-use ctk_web::WebServices;
+use ctk_web::{FrameLoopHost, WebServices};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -67,4 +68,54 @@ pub fn web7_listen_for_launched_files() -> js_sys::Promise {
             }
         });
     })
+}
+
+fn worker_read_psd_job(
+    input: Vec<u8>,
+    file: Box<dyn WorkerReadAt>,
+) -> Result<WorkerFileOutput, String> {
+    let len = file.byte_len();
+    let take = usize::try_from(len.min(16)).map_err(|e| e.to_string())?;
+    let mut head = vec![0u8; take];
+    file.read_exact_at(0, &mut head).map_err(|e| e.to_string())?;
+    Ok(WorkerFileOutput {
+        meta: input,
+        buffers: vec![WorkerBuffer::from_vec(head), WorkerBuffer::from_vec(len.to_le_bytes().to_vec())],
+    })
+}
+
+#[wasm_bindgen]
+pub async fn web_psd_worker_retains_dropped_file(glue: String) -> Result<String, JsValue> {
+    ctk_web::set_glue_url(&glue);
+    let services = WebServices::new(Vec::new());
+    let req = FileChooserRequest {
+        mode: FileChooserMode::Open { multiple: false },
+        title: Arc::from("PSD"),
+        accept_label: Arc::from("Open"),
+        filters: vec![FileFilter { name: Arc::from("PSD"), extensions: vec!["psd"] }],
+        folder: None,
+    };
+    let opened = completed(|done| { let _ = services.choose_files(req, Box::new(done)); }).await;
+    let Ok(FileChoice::Selected(files)) = opened else {
+        return Err(JsValue::from_str(&format!("psd open: {opened:?}")));
+    };
+    let file = files.into_iter().next().ok_or_else(|| JsValue::from_str("missing psd file"))?;
+    let name = file.name().to_owned();
+    let blob_id = file.worker_blob_id().ok_or_else(|| JsValue::from_str("missing worker blob id"))?;
+    let input_file = WorkerInputFile::PlatformBlob(WorkerBlob::new(blob_id, file.clone()));
+    drop(file);
+    let lane = FrameLoopHost.worker_lane("services-psd").map_err(|e| JsValue::from_str(&e))?;
+    match lane.call_file(worker_read_psd_job, b"psd-meta".to_vec(), input_file).await {
+        Outcome::Done(output) => {
+            let meta = String::from_utf8_lossy(&output.meta).into_owned();
+            let head = output.buffers.first().ok_or_else(|| JsValue::from_str("missing head buffer"))?
+                .read_range(0, 6).map_err(|e| JsValue::from_str(&e))?;
+            let len_bytes = output.buffers.get(1).ok_or_else(|| JsValue::from_str("missing len buffer"))?
+                .read_range(0, 8).map_err(|e| JsValue::from_str(&e))?;
+            let len = u64::from_le_bytes(len_bytes.as_ref().try_into().map_err(|_| JsValue::from_str("bad len"))?);
+            Ok(format!("{name}:{meta}:{}:{len}", String::from_utf8_lossy(&head[..4])))
+        }
+        Outcome::Cancelled => Err(JsValue::from_str("cancelled")),
+        Outcome::Failed(error) => Err(JsValue::from_str(&error)),
+    }
 }

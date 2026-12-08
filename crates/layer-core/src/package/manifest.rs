@@ -83,11 +83,15 @@ fn shape(record: &Value, refs: &[PortableId], context: RecordContext, reasons: &
     let copy_safe = boolean(fields, "copy_safe")?;
     let name = kind(record)?;
     let descriptor = registry::descriptor(name).filter(|record| record.role == RecordRole::Object);
-    if descriptor.is_some() && (ancillary || copy_safe) { return Err("Invalid ancillary flags".into()); }
+    if let Some(descriptor) = descriptor
+        && (ancillary != descriptor.ancillary || copy_safe != descriptor.copy_safe)
+    {
+        return Err("Invalid ancillary flags".into());
+    }
     if extras(fields, &["id", "type", "data", "ancillary", "copy_safe"]) && !ancillary { reasons.insert("Unknown object record field"); }
     let unknown = || Shape::Unknown { ancillary, references: refs.to_vec() };
     let Some(descriptor) = descriptor else { return Ok(unknown()); };
-    if extras(data, descriptor.data_fields) { reasons.insert("Unknown object data field"); }
+    if !descriptor.ancillary && extras(data, descriptor.data_fields) { reasons.insert("Unknown object data field"); }
     match registry::validate_context(record, context) {
         Err(DecodeError::Unsupported(_)) => { reasons.insert("Unsupported authored record context"); },
         Err(DecodeError::Invalid(reason) | DecodeError::Io(reason)) => return Err(reason),
@@ -129,6 +133,8 @@ fn shape(record: &Value, refs: &[PortableId], context: RecordContext, reasons: &
         RecordKind::Selection => Shape::Selection,
         RecordKind::Guides => Shape::Guides,
         RecordKind::Output => Shape::Output { composition: endpoint(required(data, "source")?, &["color"], reasons)? },
+        RecordKind::ImportReport => Shape::ImportReport { composition: reference(required(data, "composition")?)?, references: refs.to_vec() },
+        RecordKind::ImportNote => Shape::ImportNote { occurrence: reference(required(data, "occurrence")?)?, references: refs.to_vec() },
         _ => unreachable!(),
     })
 }
@@ -304,7 +310,7 @@ impl Manifest {
         for (id, record) in &objects {
             let refs = references(record, limits.traversal_nodes)?;
             let shape = shape(record, &refs, context, &mut reasons)?;
-            let ancillary = matches!(shape, Shape::Unknown { ancillary: true, .. });
+            let ancillary = shape.ancillary();
             let slotted = match (&shape, record["data"].get("slots")) {
                 (Shape::VectorObject { .. }, Some(slots)) => references(slots, limits.traversal_nodes)?,
                 _ => Vec::new(),
@@ -328,7 +334,7 @@ impl Manifest {
                 }
             }
         }
-        let ancillary_record = |id: &PortableId| matches!(graph.objects.get(id), Some(Shape::Unknown { ancillary: true, .. }));
+        let ancillary_record = |id: &PortableId| graph.objects.get(id).is_some_and(Shape::ancillary);
         let required_records = objects.iter().filter(|(id, _)| !ancillary_record(id)).map(|(_, record)| record)
             .chain(resources.iter().filter(|(id, _)| required_resources.contains(id) || !ancillary_resources.contains(id)).map(|(_, record)| &record.value))
             .chain(metadata.iter());

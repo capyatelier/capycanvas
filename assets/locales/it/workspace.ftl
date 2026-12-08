@@ -697,3 +697,4 @@ workspace-tool-description-import-brushes = Importa file di pennelli nella libre
 workspace-tool-description-export-brush-set = Esporta il set di pennelli attivo
 workspace-tool-brush-set-description = Passa direttamente a questo set di pennelli
 workspace-refusal-brushes-changed-in-another-window = I pennelli sono stati modificati in un'altra finestra. Riprova.
+workspace-tool-description-import-report = Controlla cosa è cambiato o non è stato importato dal file originale

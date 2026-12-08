@@ -8,11 +8,13 @@ use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::EffectValue;
 use layer_ui::{
     ContactPhase, ContextMenu, CurveEditorAction, CurveEditorTarget, EffectAction,
-    MessageId, Panel, PaperPickerAction, PropertyHeaderPart, PropertyKind, PropertyColorTarget, UiAction,
+    ImportReportAction, MessageId, Panel, PaperPickerAction, PropertyHeaderPart, PropertyKind,
+    PropertyColorTarget, UiAction,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_contact, curve_key, curve_remove};
 use layer_ui_kit::components::charts::{
-    visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_toggle,
+    visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_import_note,
+    paint_property_toggle,
 };
 use layer_ui_kit::components::controls::{TextRole, ToolNumberStyle};
 use super::tool_settings::BoundNumber;
@@ -122,6 +124,42 @@ impl PanelModule for PropertiesPanel {
                     ctx.control_button(rect, &a.label, true, st);
                     bind_panel_button(ctx, rect, key, UiAction::Effect { action: a.action.clone() }, &a.label, PanelButtonOptions { enabled: props.enabled, ..Default::default() });
                 }
+            }
+
+            if let (Some(note), Some(nr)) = (&props.import_note, layout.import_note) {
+                let report_key = hash_key(("property-import-report", note.layer));
+                let report_st = ctx.action_state(report_key, true);
+                let dismiss_key = hash_key(("property-import-note-dismiss", note.layer));
+                let dismiss_st = ctx.action_state(dismiss_key, true);
+                let (report_text, dismiss_text) = paint_property_import_note(
+                    &mut ctx.paint,
+                    ctx.theme,
+                    nr,
+                    &note.summary,
+                    &note.report_label,
+                    report_st,
+                    &note.dismiss_label,
+                    dismiss_st,
+                );
+                ctx.record(ElementKind::TextRun, nr.text, Some(&note.summary));
+                ctx.record(ElementKind::TextRun, report_text, Some(note.report_label.as_ref()));
+                bind_panel_button(
+                    ctx,
+                    nr.report,
+                    report_key,
+                    UiAction::ImportReport { action: ImportReportAction::Open },
+                    &note.report_label,
+                    PanelButtonOptions { author_id: Some("property-import-report"), enabled: true, ..Default::default() },
+                );
+                ctx.record(ElementKind::TextRun, dismiss_text, Some(note.dismiss_label.as_ref()));
+                bind_panel_button(
+                    ctx,
+                    nr.dismiss,
+                    dismiss_key,
+                    UiAction::ImportReport { action: ImportReportAction::DismissLayerNote { layer: note.layer } },
+                    &note.dismiss_label,
+                    PanelButtonOptions { author_id: Some("property-import-note-dismiss"), enabled: true, ..Default::default() },
+                );
             }
 
             let mut curve_seq = 0;

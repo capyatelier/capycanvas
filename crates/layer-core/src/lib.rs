@@ -2062,6 +2062,8 @@ impl Document {
             Edit::SavedSelection(c) => change!(selections, SavedSelection, c),
             Edit::Guides(c) => change!(guides, Guides, c),
             Edit::Output(c) => change!(outputs, Output, c),
+            Edit::ImportReport(c) => change!(import_reports, ImportReport, c),
+            Edit::ImportNote(c) => change!(import_notes, ImportNote, c),
             Edit::Working(w) => Edit::Working(std::mem::replace(&mut self.working, w)),
             Edit::SetRaster { target, revision } => {
                 let raster = self
@@ -2314,6 +2316,8 @@ pub enum Edit {
     SavedSelection(RecordChange<SavedSelection>),
     Guides(RecordChange<Guides>),
     Output(RecordChange<Output>),
+    ImportReport(RecordChange<authored::ImportReportRecord>),
+    ImportNote(RecordChange<authored::ImportNoteRecord>),
     Working(WorkingState),
     Batch(Vec<Edit>),
     SetRaster {
@@ -2362,7 +2366,7 @@ impl Edit {
     }
     pub fn changes_image(&self,document:&Document)->bool {
         match self {
-            Self::Guides(_)|Self::Output(_)|Self::SavedSelection(_)=>false,
+            Self::Guides(_)|Self::Output(_)|Self::SavedSelection(_)|Self::ImportReport(_)|Self::ImportNote(_)=>false,
             Self::Working(w)=>w.inspect_mask!=document.working.inspect_mask,
             Self::Composition(c)=>c.value.as_ref().zip(document.artwork.compositions.get(c.handle)).is_none_or(|(a,b)|a.size!=b.size||a.color!=b.color||a.blend!=b.blend||a.result!=b.result),
             Self::Occurrence(c)=>c.value.as_ref().zip(document.artwork.occurrences.get(c.handle)).is_none_or(|(a,b)|a.content!=b.content||a.visible!=b.visible||a.opacity!=b.opacity||a.blend!=b.blend||a.attachment!=b.attachment||a.offset!=b.offset||a.mask!=b.mask),
@@ -2424,6 +2428,8 @@ impl Edit {
                 c.value.is_none() || document.artwork.selections.get(c.handle).is_none()
             }
             Self::Guides(c) => c.value.is_none() || document.artwork.guides.get(c.handle).is_none(),
+            Self::ImportReport(c) => c.value.is_none() || document.artwork.import_reports.get(c.handle).is_none(),
+            Self::ImportNote(c) => c.value.is_none() || document.artwork.import_notes.get(c.handle).is_none(),
             Self::Output(c) => c
                 .value
                 .as_ref()
@@ -2487,7 +2493,7 @@ impl Edit {
             Self::SavedSelection(c)=>previous!(selections,SavedSelection,c),
             Self::Output(c)=>previous!(outputs,Output,c),
             Self::Working(_)=>Self::Working(document.working.clone()),
-            Self::Composition(_)|Self::Stack(_)|Self::Guides(_)=>return false,
+            Self::Composition(_)|Self::Stack(_)|Self::Guides(_)|Self::ImportReport(_)|Self::ImportNote(_)=>return false,
         };
         let mut before=RootInventory::default();previous.roots(&mut before);
         let mut after=RootInventory::default();self.roots(&mut after);
@@ -2495,7 +2501,7 @@ impl Edit {
     }
     fn has_assets(&self) -> bool {
         match self {
-            Self::Composition(_) | Self::Stack(_) | Self::Guides(_) | Self::Occurrence(_) => false,
+            Self::Composition(_) | Self::Stack(_) | Self::Guides(_) | Self::Occurrence(_) | Self::ImportReport(_) | Self::ImportNote(_) => false,
             Self::Working(w) => w.selection.is_some(),
             Self::Batch(es) => es.iter().any(Self::has_assets),
             _ => true,
@@ -2506,6 +2512,8 @@ impl Edit {
             Self::Composition(c)=>out.record_ids.push(c.id),
             Self::Stack(c)=>out.record_ids.push(c.id),
             Self::Guides(c)=>out.record_ids.push(c.id),
+            Self::ImportReport(c)=>out.record_ids.push(c.id),
+            Self::ImportNote(c)=>out.record_ids.push(c.id),
             Self::Paint(c) => {
                 out.record_ids.push(c.id);
                 if let Some(s) = &c.value {
@@ -2871,6 +2879,8 @@ fn edit_metadata(edit: &Edit) -> usize {
                 .map(|(_, g)| json_len(g).saturating_mul(4))
                 .sum()
         }),
+        Edit::ImportReport(c) => c.value.as_ref().map_or(0, authored::ImportReportRecord::metadata_bytes),
+        Edit::ImportNote(c) => c.value.as_ref().map_or(0, authored::ImportNoteRecord::metadata_bytes),
         Edit::ImageObject(_)=>0,
         Edit::Vector(c)=>c.value.as_ref().map_or(0,|o|o.chunks().len().saturating_mul(64)),
         Edit::Output(c) => c.value.as_ref().map_or(0, |o| {
@@ -3527,6 +3537,8 @@ fn artwork_metadata(artwork: &Artwork) -> usize {
         .chain(artwork.outputs.iter().map(|(_, _, v)| {
             std::mem::size_of::<Output>() + v.name.len() + v.context.phases.len() * 16
         }))
+        .chain(artwork.import_reports.iter().map(|(_, _, v)| v.metadata_bytes()))
+        .chain(artwork.import_notes.iter().map(|(_, _, v)| v.metadata_bytes()))
         .fold(0usize, usize::saturating_add);
     fixed.saturating_add(extra).saturating_add(extension_metadata(&artwork.extensions))
 }

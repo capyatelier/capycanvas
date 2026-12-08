@@ -27,10 +27,12 @@ pub type OverlayPart = layer_ui_kit::components::header::overlays::OverlayPart<U
 pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().snapshot.is_some_and(|s| {
         s.canvas_bar.is_some() || s.host.host_error.is_some() || s.host.notice.is_some()
+            || s.import_compare.is_some()
             || s.workspace_manager.as_ref().is_some_and(|view| view.status.is_some())
             || s.color_editor.as_ref().is_some_and(|view| view.strip.is_some())
     }) || ctx.state().file_drop.current().is_some_and(|hint| hint.label.is_some())
 }
+
 fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
     match state.popups.open_menu_key()? {
         AppPopupKey::CanvasBarMenu { id, .. } => Some(*id),
@@ -61,6 +63,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let error_copied = inputs.read(|ctx| ctx.state().copied == Some(crate::panels::CopyTarget::HostError));
     let workspace = inputs.read_ref(|ctx| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref());
     let file_drop = inputs.read(|ctx| ctx.state().file_drop.current().and_then(|hint| hint.label.clone()));
+    let import_compare = inputs.read_ref(|ctx| ctx.frame().snapshot?.import_compare.as_deref());
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
     let picked = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.color_editor.as_deref())
         .and_then(|editor| Some((editor.strip.clone()?, editor.form.copy.picking_strip.clone()))));
@@ -78,7 +81,8 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         bar, presentation, has_more, open_menu, notice_transform,
         strip: strip.zip(placement.as_ref()).map(|((strip, tip), (area, avoid, corner))| ColorStrip {
             view: &strip.view, colors: strip.colors.map(|color| FormSwatch::rgb(color, None).color), tip, area: *area, avoid, corner: *corner,
-        }) };
+        }),
+        import_compare: import_compare.as_ref(), };
     let (parts, corner) = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
     if let Some(corner) = corner { inputs.publish(corner, |ctx, corner| ctx.state().strip_corner.set(corner)); }
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
@@ -133,6 +137,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
         OverlayPart::RestartCanvas if snap.host.host_error.is_some() => Some(AppIntent::Session(SessionCommand::RestartCanvas)),
         OverlayPart::CopyError => Some(AppIntent::Copy { text: snap.host.host_error.clone()?, target: crate::panels::CopyTarget::HostError }),
         OverlayPart::ColorStrip if snap.brush.color_picker.editor => Some(AppIntent::from(UiAction::ColorPicker { action: layer_ui::ColorPickerAction::Toggle })),
+        OverlayPart::ImportCompareBack if snap.import_compare.is_some() => Some(AppIntent::from(UiAction::ImportReport { action: layer_ui::ImportReportAction::StopCompare })),
         OverlayPart::WorkspaceStatusAction { retry } => {
             let status = snap.workspace_manager.as_ref()?.status.as_ref()?;
             let input = if *retry { status.retry.then_some(WorkspaceInput::Retry)? } else { WorkspaceInput::Form { action: status.action.as_ref()?.action.clone() } };
@@ -420,7 +425,7 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
     let hit = overlay_hit(ctx, node)?;
     ctx.parts().with_overlay(hit, |part| match part {
         OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas
-            | OverlayPart::CopyError | OverlayPart::WorkspaceStatusAction { .. } =>
+            | OverlayPart::CopyError | OverlayPart::WorkspaceStatusAction { .. } | OverlayPart::ImportCompareBack =>
             canvas_part_intent(state, ctx.hits(), part, hit).map_or_else(Update::consumed, Update::intent),
         _ => popup_part_update(ctx, part, hit),
     })
@@ -968,5 +973,184 @@ mod tests {
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 4_000));
         let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], BAR_READY_NS + 5_000));
         assert!(up_inside.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::CanvasBarEdit { .. })))));
+    }
+
+    #[test]
+    fn import_report_sheet_compare_overlay_properties_note_and_folded_footer_paint_and_dispatch() {
+        use layer_core::authored::{
+            ImportDocumentExtras, ImportNoteRecord, ImportReportItem, ImportReportKind,
+            ImportReportRecord, ImportStyleKind,
+        };
+        use layer_ui::{ImportCompareBarView, ImportReportAction};
+
+        let base = make_session();
+        let occ_handle = base.engine().document().scene().order()[0];
+        let occ_id = base.engine().document().artwork.occurrences.id(occ_handle).unwrap();
+        let layer_token = base.state().layers[0].id;
+        let mut doc = base.engine().document().clone();
+        let report = ImportReportRecord {
+            composition: doc.artwork.root,
+            source_name: "Poster.psd".into(),
+            items: vec![ImportReportItem {
+                kind: ImportReportKind::LayerStyle { style: ImportStyleKind::DropShadow },
+                occurrence_id: Some(occ_id),
+                layer_name: Some("Ink".into()),
+                hidden: false,
+                fonts: Vec::new(),
+            }],
+            extras: ImportDocumentExtras {
+                layer_comps: 2,
+                ..ImportDocumentExtras::default()
+            },
+            has_saved_composite: true,
+        };
+        let note = ImportNoteRecord {
+            occurrence: occ_handle,
+            items: vec![ImportReportKind::LayerStyle { style: ImportStyleKind::DropShadow }],
+        };
+        doc.artwork.import_reports.insert(layer_core::PortableId::random(), report).unwrap();
+        doc.artwork.import_notes.insert(layer_core::PortableId::random(), note).unwrap();
+        let mut session = UiSession::from_project_localized(
+            DummyRenderer::default(),
+            doc,
+            None,
+            [1400, 900],
+            Platform::Gtk,
+            base.localization().clone(),
+        )
+        .unwrap();
+        let inherited = session.inherit_window_state(&base).unwrap();
+        assert_ne!(inherited.regions, 0);
+        let change = session.finish_psd_open("Poster.psd".into(), None);
+        assert_ne!(change.regions, 0);
+
+        for dark in [false, true] {
+            let mut snap = snapshot_of(&mut session);
+            if let Some(report_view) = snap.import_report.as_mut() {
+                let rv = Arc::make_mut(report_view);
+                rv.has_saved_image_actions = true;
+            }
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(Arc::new(snap), 1_000);
+            let built = host.build_scene([1400.0, 900.0], 1.0, Some(dark), 2_000);
+            assert!(built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::TextRun(run) if run.text.as_ref() == "Imported with changes"
+            )));
+            assert!(built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::TextRun(run) if run.text.as_ref() == "Compare"
+            )));
+            assert!(built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::TextRun(run) if run.text.as_ref() == "Use Flattened Image"
+            )));
+            assert!(built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::TextRun(run) if run.text.as_ref() == "Clear Notes"
+            )));
+
+            let tree = host.build_accessibility_tree();
+            let find_node = |label: &str| {
+                tree.nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label))
+                    .map(|(id, n)| (*id, n.bounds().unwrap()))
+            };
+            let (compare_id, _) = find_node("Compare").expect("Compare button");
+            let compare_out = host.apply_accessibility_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: compare_id,
+                    data: None,
+                },
+                3_000,
+            );
+            assert!(compare_out.ui_actions().any(|a| *a == UiAction::ImportReport {
+                action: ImportReportAction::StartCompare
+            }));
+
+            let (clear_id, _) = find_node("Clear Notes").expect("Clear Notes button");
+            let clear_out = host.apply_accessibility_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: clear_id,
+                    data: None,
+                },
+                4_000,
+            );
+            assert!(clear_out.ui_actions().any(|a| *a == UiAction::ImportReport {
+                action: ImportReportAction::ClearNotes
+            }));
+
+            let mut compare_snap = snapshot_of(&mut session);
+            compare_snap.import_report = None;
+            compare_snap.import_compare = Some(Arc::new(ImportCompareBarView {
+                label: "Showing the saved PSD image".into(),
+                back_label: "Back to Report".into(),
+            }));
+            host.update_snapshot(Arc::new(compare_snap), 5_000);
+            let cmp_built = host.build_scene([1400.0, 900.0], 1.0, Some(dark), 6_000);
+            assert!(cmp_built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::TextRun(run) if run.text.as_ref() == "Showing the saved PSD image"
+            )));
+            let cmp_tree = host.build_accessibility_tree();
+            let back_node = cmp_tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some("import-compare-back"))
+                .map(|(id, _)| *id)
+                .expect("Back to Report button");
+            let back_out = host.apply_accessibility_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: back_node,
+                    data: None,
+                },
+                7_000,
+            );
+            assert!(back_out.ui_actions().any(|a| *a == UiAction::ImportReport {
+                action: ImportReportAction::StopCompare
+            }));
+
+            let prop_report = cmp_tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some("property-import-report"));
+            let prop_dismiss = cmp_tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some("property-import-note-dismiss"));
+            if let (Some((rep_id, _)), Some((dis_id, _))) = (prop_report, prop_dismiss) {
+                let rep_out = host.apply_accessibility_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: *rep_id,
+                        data: None,
+                    },
+                    8_000,
+                );
+                assert!(rep_out.ui_actions().any(|a| *a == UiAction::ImportReport {
+                    action: ImportReportAction::Open
+                }));
+                let dis_out = host.apply_accessibility_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: *dis_id,
+                        data: None,
+                    },
+                    9_000,
+                );
+                assert!(dis_out.ui_actions().any(|a| *a == UiAction::ImportReport {
+                    action: ImportReportAction::DismissLayerNote { layer: layer_token }
+                }));
+            }
+        }
     }
 }

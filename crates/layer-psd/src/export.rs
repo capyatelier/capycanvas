@@ -608,7 +608,7 @@ fn decode_tile_blob(blob: &TileBlob) -> Result<Vec<u8>, PsdExportError> {
     #[cfg(target_arch = "wasm32")]
     {
         let compressed = blob
-            .memory_compressed()
+            .ready_compressed()
             .map_err(PsdExportError::InvalidArtwork)?
             .ok_or_else(|| {
                 PsdExportError::InvalidArtwork("tile bytes were not supplied to worker".into())

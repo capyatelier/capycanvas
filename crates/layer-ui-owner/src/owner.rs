@@ -3924,13 +3924,21 @@ impl OwnerLoopState {
                     Ok(_) => Ok(None),
                     Err(error) => Err(error),
                 };
+                let mut psd_change = None;
                 let result = result.and_then(|drawing| {
-                    let Some((project, location, fingerprint)) = drawing.filter(|_| !cancelled) else { return Ok([0, 0]) };
+                    let Some(requests::OpenedDrawing { project, location, fingerprint, psd }) = drawing.filter(|_| !cancelled) else { return Ok([0, 0]) };
                     if !admitted {
                         return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.rt.localization).to_string());
                     }
                     let size = self.rt.adopt_project(project, location.clone(), false)?;
-                    if let Some(name) = origin.drawing_name() {
+                    if let Some(psd) = psd {
+                        let stem = psd.source_name.rsplit_once('.').map_or(psd.source_name.as_str(), |(stem, _)| stem);
+                        self.rt.session.name_new_drawing(stem);
+                        if self.rt.gallery.is_enabled() {
+                            self.rt.on_pending_import_adopted_gallery();
+                        }
+                        psd_change = Some(self.rt.session.finish_psd_open(psd.source_name, psd.saved_composite));
+                    } else if let Some(name) = origin.drawing_name() {
                         self.rt.session.name_new_drawing(name);
                         if location.is_none() {
                             self.rt.on_new_drawing_adopted_gallery();
@@ -3943,9 +3951,19 @@ impl OwnerLoopState {
                 });
                 match self.rt.requests.opened(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, result) {
                     Ok(Some(change)) => {
-                        self.rt.publish_snapshot(change, SnapshotSource::Action);
+                        let merged = match psd_change {
+                            Some(extra) => change.merged(extra),
+                            None => change,
+                        };
+                        self.rt.publish_snapshot(merged, SnapshotSource::Action);
                     }
-                    Ok(None) => self.rt.publish_progress(),
+                    Ok(None) => {
+                        if let Some(extra) = psd_change {
+                            self.rt.publish_snapshot(extra, SnapshotSource::Action);
+                        } else {
+                            self.rt.publish_progress();
+                        }
+                    }
                     Err(error) => self.rt.surface_host_error(error),
                 }
                 self.rt.drain_queued_requests();
@@ -6568,7 +6586,7 @@ mod tests {
         assert!(read_open(FileHandle::local(png_path), None, Default::default(), &localization, &AtomicBool::new(false), true).is_err());
         let Ok(Opened::Drawing(drawing)) =
             read_open(FileHandle::local(capy_path), None, Default::default(), &localization, &AtomicBool::new(false), true) else { panic!("an editable drawing") };
-        let (opened, location, fingerprint) = *drawing;
+        let requests::OpenedDrawing { project: opened, location, fingerprint, .. } = *drawing;
         assert_eq!(opened.composition().size, [320, 240]);
         assert_eq!(location.as_ref().map(|l| l.name.as_str()), Some("sample.capy"));
         assert!(fingerprint.is_some());

@@ -3845,8 +3845,14 @@ impl Worker {
                     if let Some(surface_texture) = surface_texture.take() { queue.present(surface_texture); }
                 })
             }
-            AcquiredCanvasTarget::Offscreen(_) => {
+            AcquiredCanvasTarget::Offscreen(texture) => {
                 chrome.commit_configure(frame.geometry, frame.physical);
+                self.child.on_offscreen_frame(
+                    self.renderer.device(),
+                    self.renderer.queue(),
+                    &texture,
+                    [view.width_px, view.height_px],
+                );
                 self.child.on_offscreen_present([view.width_px, view.height_px]);
                 true
             }
@@ -4069,10 +4075,16 @@ impl Worker {
                 }
                 presented
             }
-            AcquiredCanvasTarget::Offscreen(_) => {
+            AcquiredCanvasTarget::Offscreen(texture) => {
                 if let Some((chrome, frame)) = &composed {
                     chrome.commit_configure(frame.geometry, [camera.width_px, camera.height_px]);
                 }
+                self.child.on_offscreen_frame(
+                    self.renderer.device(),
+                    self.renderer.queue(),
+                    &texture,
+                    [camera.width_px, camera.height_px],
+                );
                 self.child.on_offscreen_present([camera.width_px, camera.height_px]);
                 true
             }

@@ -18,6 +18,8 @@ pub enum Shape {
     Selection,
     Guides,
     Output { composition: PortableId },
+    ImportReport { composition: PortableId, references: Vec<PortableId> },
+    ImportNote { occurrence: PortableId, references: Vec<PortableId> },
     Unknown { ancillary: bool, references: Vec<PortableId> },
 }
 impl Shape {
@@ -29,7 +31,7 @@ impl Shape {
             Self::ImageObject { .. } => 1,
             Self::VectorObject { fallback } => usize::from(fallback.is_some()),
             Self::Occurrence { mask, .. } => 1 + usize::from(mask.is_some()),
-            Self::Unknown { references, .. } => references.len(),
+            Self::ImportReport { references, .. } | Self::ImportNote { references, .. } | Self::Unknown { references, .. } => references.len(),
             _ => 0,
         }
     }
@@ -45,11 +47,13 @@ impl Shape {
                     std::iter::once(*id).chain(*mask).collect(),
             },
             Self::Output { composition } => vec![*composition],
-            Self::Unknown { references, .. } => references.clone(),
+            Self::ImportReport { references, .. } | Self::ImportNote { references, .. } | Self::Unknown { references, .. } => references.clone(),
             _ => Vec::new(),
         }
     }
-    fn ancillary(&self) -> bool { matches!(self, Self::Unknown { ancillary: true, .. }) }
+    pub fn ancillary(&self) -> bool {
+        matches!(self, Self::Unknown { ancillary: true, .. } | Self::ImportReport { .. } | Self::ImportNote { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,7 +99,7 @@ impl GraphShape {
             if !seen_outputs.insert(*id) { return Err("Duplicate output".into()); }
             match self.objects.get(id).ok_or("Missing output")? {
                 Shape::Output { .. } | Shape::Unknown { ancillary: false, .. } => {},
-                Shape::Unknown { ancillary: true, .. } => return Err("Ancillary output".into()),
+                shape if shape.ancillary() => return Err("Ancillary output".into()),
                 _ => { reasons.insert("Unsupported output type"); },
             }
         }
@@ -153,6 +157,12 @@ impl GraphShape {
                 Shape::Output { composition } => {
                     expect(*composition, |s| matches!(s, Shape::Composition { .. }));
                     if *composition != root { reasons.insert("Output has an independent composition"); }
+                }
+                Shape::ImportReport { composition, .. } => {
+                    expect(*composition, |s| matches!(s, Shape::Composition { .. }));
+                }
+                Shape::ImportNote { occurrence, .. } => {
+                    expect(*occurrence, |s| matches!(s, Shape::Occurrence { .. }));
                 }
                 Shape::Unknown { ancillary: false, .. } => { reasons.insert("Unknown authored type"); }
                 _ => (),

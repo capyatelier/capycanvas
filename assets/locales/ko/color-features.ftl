@@ -409,20 +409,29 @@ color-features-export-format-psb = Photoshop 대용량 문서 (PSB)
 color-features-export-psd-changes-title = PSD 변경 사항
 color-features-export-psd-new-changes-title = 마지막 내보내기 이후 새 변경 사항
 color-features-export-psd-kept-as-layers = 모든 항목이 레이어로 유지됩니다.
-color-features-export-psd-wet-paint = { $layer }: 젖은 물감을 마른 픽셀로 저장
-color-features-export-psd-vector = { $layer }: 벡터 레이어를 픽셀로 저장
-color-features-export-psd-image-object = { $layer }: 이미지 레이어를 픽셀로 저장
-color-features-export-psd-paper = { $layer }: 종이 레이어를 픽셀로 저장
-color-features-export-psd-generator = { $layer }: { $effect } 효과를 픽셀로 저장
-color-features-export-psd-filter-layer = { $layer }: { $effect } 효과를 레이어에 병합
-color-features-export-psd-filter-below = { $layer }: { $effect } 효과를 아래 레이어와 병합(원본은 숨김 유지)
-color-features-export-psd-close-match = { $layer }: { $adjustment } 조정은 근사 일치입니다
-color-features-export-psd-linear-blend = 8비트 및 16비트 PSD 레이어는 지각적으로 혼합되어 색상이 약간 달라질 수 있습니다.
+color-features-export-psd-wet-paint = { $layer }의 젖은 물감은 마른 픽셀로 저장됩니다.
+color-features-export-psd-vector = { $layer }의 벡터 도형은 픽셀로 저장됩니다.
+color-features-export-psd-image-object = { $layer }의 이미지는 픽셀로 저장됩니다.
+color-features-export-psd-paper = { $layer }은(는) 픽셀로 저장됩니다.
+color-features-export-psd-generator = { $layer }의 { $effect }은(는) 픽셀로 저장됩니다.
+color-features-export-psd-generator-same = { $effect }은(는) 픽셀로 저장됩니다.
+color-features-export-psd-filter-layer = { $layer }의 { $effect }은(는) 해당 레이어에 병합됩니다.
+color-features-export-psd-filter-layer-same = { $effect }은(는) 해당 레이어에 병합됩니다.
+color-features-export-psd-filter-below = { $layer }의 { $effect }은(는) 아래 레이어와 병합됩니다. 원본은 숨겨진 상태로 유지됩니다.
+color-features-export-psd-filter-below-same = { $effect }은(는) 아래 레이어와 병합됩니다. 원본은 숨겨진 상태로 유지됩니다.
+color-features-export-psd-close-match = { $layer }의 { $adjustment }은(는) Photoshop에서 거의 비슷하게 보입니다.
+color-features-export-psd-close-match-same = { $adjustment }은(는) Photoshop에서 거의 비슷하게 보입니다.
+color-features-export-psd-linear-blend = 8비트 및 16비트 PSD 레이어는 Photoshop에서 다르게 혼합됩니다. 색상이 약간 달라질 수 있습니다.
 color-features-export-psd-float16 = 16비트 부동소수점은 32비트 부동소수점으로 저장됩니다.
-color-features-export-psd-large-psb = 대용량 문서(.psb)로 저장됩니다.
-color-features-export-psd-alpha-limit = 저장된 선택 영역 { $count }개가 Photoshop의 52채널 제한을 초과하여 제외됩니다.
-color-features-export-psd-paper-relief = { $layer }: 종이 질감 입체감을 페인트 레이어와 병합(원본은 숨김 상태로 유지)
-color-features-export-psd-mask-merged = { $layer }: 레이어 마스크를 필터와 병합
-color-features-export-psd-mask-inverted = { $layer }: 반전된 마스크를 마스크 픽셀에 반영
-color-features-export-psd-color-mode = { $layer }: 그레이스케일 또는 투톤 레이어를 RGB로 저장
-color-features-export-psd-guides-dropped = 수직·수평이 아닌 안내선 { $count }개는 제외됩니다(Photoshop은 수평 및 수직 안내선만 지원합니다).
+color-features-export-psd-large-psb = 대형 문서(.psb)로 저장됩니다.
+color-features-export-psd-alpha-limit = { $count ->
+   *[other] 저장된 선택 영역 { $count }개는 Photoshop의 52채널 제한을 넘어 저장되지 않습니다.
+}
+color-features-export-psd-paper-relief = { $layer }의 종이 질감은 그림 레이어와 병합됩니다. 원본은 숨겨진 상태로 유지됩니다.
+color-features-export-psd-paper-relief-same = 종이 질감은 그림 레이어와 병합됩니다. 원본은 숨겨진 상태로 유지됩니다.
+color-features-export-psd-mask-merged = { $layer }의 레이어 마스크는 필터에 병합됩니다.
+color-features-export-psd-mask-inverted = { $layer }의 반전된 마스크는 일반 마스크로 저장됩니다.
+color-features-export-psd-color-mode = { $layer }은(는) RGB 색상으로 저장됩니다.
+color-features-export-psd-guides-dropped = { $count ->
+   *[other] 기울어진 안내선 { $count }개는 저장되지 않습니다. Photoshop은 가로 및 세로 안내선만 지원합니다.
+}
