@@ -10,6 +10,13 @@ use std::time::{Duration, Instant};
 
 pub const PREPARE_DEADLINE: Duration = Duration::from_secs(120);
 
+pub fn canvas_presentable(session: &UiSession<Renderer>) -> bool {
+    session.engine().showing_drawing()
+        && session.engine().backend().0.as_ref().is_some_and(|gpu| {
+            gpu.has_presentable_frame() && gpu.paper_lighting_ready()
+        })
+}
+
 pub struct OpenEnvironment {
     pub admission: layer_ui::DocumentAdmission,
     pub platform: layer_ui::Platform,
@@ -146,9 +153,9 @@ impl OpenEnvironment {
             UiSession::from_project_localized(Renderer(Some(gpu)), project, None, self.viewport, self.platform, self.localization.clone())?;
         loop {
             check()?;
-            candidate.frame_deferring_publication(0, 0)?;
-            if candidate.can_park_document() {break;}
             candidate.renderer_mut().0.as_mut().ok_or("Canvas unavailable")?.poll_startup().map_err(|error|error.to_string())?;
+            candidate.frame_deferring_publication(0, 0)?;
+            if candidate.can_park_document() && canvas_presentable(&candidate) {break;}
             if Instant::now()>=deadline {return Err("Project canvas preparation timed out".into());}
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -302,6 +309,48 @@ mod tests {
         let stop_after_validation=||{checks.set(checks.get()+1);checks.get()>1};
         assert_eq!(environment.prepare(project,stop_after_validation).err().as_deref(),Some("Document operation cancelled"));
         drop((environment,session));
+        layer_render_wgpu::finish_shader_compiler_shutdown();
+    }
+
+    #[test]
+    fn prepared_candidate_is_presentable_with_lit_paper_on_a_warm_gpu() {
+        let english = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let gpu = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let session = UiSession::from_project_localized(
+            Renderer(Some(gpu.into())),
+            layer_ui::new_drawing(64, 48, &english).unwrap(),
+            None,
+            [64, 64],
+            layer_ui::Platform::Mac,
+            english.clone(),
+        )
+        .unwrap();
+        let admission = layer_ui::DocumentSessions::<()>::default().admission(&session.retained_document_tiles());
+        let mut environment = OpenEnvironment::capture(&session, admission, RendererOptions::default()).unwrap();
+        environment.asset_writer = None;
+        let mut project = layer_ui::NewDocumentOptions { extent: [64, 64], ..Default::default() }.project(&english).unwrap();
+        let layer_core::SourceTarget::Paint(target) = project.working.target.unwrap() else { panic!() };
+        let descriptor = project.composition().color.paint_descriptor();
+        let pixels = [23, 47, 83, 255].repeat((layer_core::raster::TILE_SIZE * layer_core::raster::TILE_SIZE) as usize);
+        let tile = layer_core::raster::RasterTile::backed(layer_core::raster::TileBlob::encode(descriptor, &pixels).unwrap());
+        project.artwork.paint.get_mut(target).unwrap().raster = layer_core::raster::RasterRevision::backed(layer_core::raster::RasterData {
+            tiles: [(layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [0; 2] }, tile)].into(),
+            ..Default::default()
+        });
+        let warm = environment.prepare(project.clone(), || false).unwrap();
+        drop(warm);
+        let candidate = environment.prepare(project, || false).unwrap();
+        let gpu = candidate.engine().backend().0.as_ref().unwrap();
+        let mut presenter = layer_render_wgpu::ViewportPresenter::for_surface(
+            gpu,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            layer_render_wgpu::SdrSurfaceColor::Srgb,
+        )
+        .unwrap();
+        pollster::block_on(presenter.prepare(gpu)).unwrap();
+        assert!(canvas_presentable(&candidate));
+        assert!(presenter.pipelines_ready(gpu));
+        drop((presenter, candidate, environment, session));
         layer_render_wgpu::finish_shader_compiler_shutdown();
     }
 }

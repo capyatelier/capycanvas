@@ -192,8 +192,10 @@ impl Attempt {
         candidate.set_document_replacement(false);
         let deadline = std::time::Instant::now() + layer_host::open::PREPARE_DEADLINE;
         loop {
+            candidate.renderer_mut().0.as_mut().ok_or("The canvas is unavailable")?.poll_startup().map_err(|error| error.to_string())?;
             candidate.frame_deferring_publication(0, 0)?;
-            if candidate.can_park_document() && candidate.retained_document_tiles().try_blobs()?.is_some() { return Ok(candidate); }
+            if candidate.can_park_document() && layer_host::open::canvas_presentable(&candidate)
+                && candidate.retained_document_tiles().try_blobs()?.is_some() { return Ok(candidate); }
             if std::time::Instant::now() >= deadline { return Err("The saved drawing could not finish preparing".into()); }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }

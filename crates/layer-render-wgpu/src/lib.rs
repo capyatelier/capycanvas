@@ -1775,6 +1775,9 @@ impl WgpuRasterizer {
         }
     }
     pub fn has_presentable_frame(&self) -> bool { self.presentation_page(None).is_some() }
+    pub fn paper_lighting_ready(&self) -> bool {
+        (self.paper_lighting.is_none() && self.paper_overlay.is_none()) || self.paper_shade().is_some()
+    }
     fn activate_presentation(&mut self, scene: layer_core::SceneView<'_>) {
         let document = (scene.owner(), scene.artwork().id);
         if self.presentation.document != Some(document) {
