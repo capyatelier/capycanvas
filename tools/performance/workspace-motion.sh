@@ -49,7 +49,9 @@ export GSETTINGS_SCHEMA_DIR="$motion_schema_dir" GSETTINGS_BACKEND=memory
 export WAYLAND_DISPLAY=layer-bench-motion
 export LAYER_NATIVE_INPUT_DIR="$motion_run_dir/input"
 export CAPY_STORAGE_DIR="$motion_run_dir/storage"
+export LAYER_TEST_ARTIFACTS="${LAYER_TEST_ARTIFACTS:-$motion_run_dir/artifacts}"
 mkdir "$LAYER_NATIVE_INPUT_DIR" "$CAPY_STORAGE_DIR"
+mkdir -p "$LAYER_TEST_ARTIFACTS"
 unset DISPLAY
 printf 'Workspace test logs: %s\n' "$motion_run_dir"
 motion_pin=()

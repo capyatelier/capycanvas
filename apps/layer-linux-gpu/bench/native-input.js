@@ -78,12 +78,8 @@ const nativeTest = ARGV.find(a => a.startsWith('--native-test='))?.slice('--nati
 if (nativeTest && !/^[a-z0-9_]+$/.test(nativeTest)) throw new Error('Use one exact native test name');
 if (!nativeTest) throw new Error('Pass --native-test=<name>');
 const motionCadence = [
-    'native_workspace_motion_input', 'native_workspace_tab_motion_input',
-    'native_workspace_drop_sizes', 'native_workspace_drag_edges',
-    'native_color_panel_input', 'native_column_stack_input', 'native_workspace_resize_input',
-    'native_column_panel_bridge_input',
-    'native_column_panel_bridge_motion',
-    'native_column_panel_bridge_transitions',
+    'native_window_resize_presentations', 'native_pen_contact_crosses_panel_without_stall',
+    'native_l1a_workspace_motion', 'native_l1b_widgets_motion',
 ].includes(nativeTest);
 const nativeTestTimeout = Number(GLib.getenv('LAYER_NATIVE_TEST_TIMEOUT_MS') ?? 180000);
 if (!Number.isFinite(nativeTestTimeout) || nativeTestTimeout <= 0) throw new Error('LAYER_NATIVE_TEST_TIMEOUT_MS must be positive and finite');
@@ -171,7 +167,6 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
     const interval = Number(GLib.getenv('LAYER_NATIVE_EVENT_MS') || (motionCadence ? 4 : 60));
     if (!Number.isInteger(interval) || interval < 1 || interval > 1000)
         throw Error('LAYER_NATIVE_EVENT_MS must be an integer from 1 to 1000');
-    const tracing = GLib.getenv('LAYER_NATIVE_INPUT_TRACE') === '1';
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, interval, () => {
         if (GLib.get_monotonic_time() < resumeAt) return GLib.SOURCE_CONTINUE;
         if (Gio.File.new_for_path(`${output}/finished`).query_exists(null)) {
@@ -189,12 +184,12 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             trace = [];
         }
         if (index === events.length) {
-            if (tracing) GLib.file_set_contents(`${output}/trace-${step}.json`, JSON.stringify(trace));
+            GLib.file_set_contents(`${output}/trace-${step}.json`, JSON.stringify(trace));
             GLib.file_set_contents(`${output}/done-${step++}`, 'done');
             events = null;
         } else {
             const event = events[index++];
-            if (tracing) trace.push({ns: GLib.get_monotonic_time() * 1000, event});
+            trace.push({ns: GLib.get_monotonic_time() * 1000, event});
             if ('capture_window' in event || event.capture || event.record_window || event.record_start || event.record_stop) {
                 try {
                     if (event.record_stop) stopRecording();

@@ -103,7 +103,7 @@ def build(version):
 def pass_environment(build, entry, profile, scratch, out, inputs, steps, viewport, scale, timeout_s, stress=None, gpu=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith(("CAPY_", "LAYER_", "WAYLAND_", "XDG_"))}
     env.update(TMPDIR=str(scratch), XDG_RUNTIME_DIR=str(scratch / "run"), GVFS_DISABLE_FUSE="1", LAYER_NATIVE_TEST_EXECUTABLE=build["executable"], LAYER_NATIVE_EVENT_MS=str(EVENT_MS),
-               LAYER_NATIVE_INPUT_TRACE="1", LAYER_NATIVE_TEST_TIMEOUT_MS=str(timeout_s * 1000), LAYER_MOTION_VIEWPORT=viewport,
+               LAYER_NATIVE_TEST_TIMEOUT_MS=str(timeout_s * 1000), LAYER_MOTION_VIEWPORT=viewport,
                LAYER_MOTION_SCALE=str(scale), LAYER_MOTION_REFRESH="120", LAYER_PACING_GPU_TIMESTAMPS="0",
                XDG_CONFIG_HOME=str(profile / "config"), XDG_CACHE_HOME=str(profile / "cache"), XDG_STATE_HOME=str(profile / "state"),
                __GL_SHADER_DISK_CACHE="1", __GL_SHADER_DISK_CACHE_PATH=str(profile / "nvidia"), __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="1",

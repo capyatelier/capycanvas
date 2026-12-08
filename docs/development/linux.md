@@ -105,12 +105,12 @@ Run pen journeys with `--tablet`. Useful settings:
 | `--native-storage` | Gives the test the run's SQLite workspace directory instead of in-memory workspaces. |
 | `--native-recovery` | Gives the test the run's session directory, so drawings are checkpointed and restored. |
 | `LAYER_NATIVE_TEST_EXECUTABLE` | Absolute path of an already built test executable; skips the rebuild. |
-| `LAYER_NATIVE_EVENT_MS` | Interval between injected events: 4 for workspace motion tests, 60 otherwise. Scoped motion tests need `4`. |
+| `LAYER_NATIVE_EVENT_MS` | Interval between injected events: 4 for the journeys that measure motion at 120 Hz, 60 otherwise. |
 | `LAYER_NATIVE_TEST_TIMEOUT_MS` | Watchdog for one test, 180000 by default. |
 | `LAYER_MOTION_MIN_HZ` | Presentation floor for scoped motion tests; use `114` on the 120 Hz monitor. |
 | `CAPY_NATIVE_TEST_THEME` | Sets fixture windows to `light` or `dark`; run affected journeys once with each. |
 | `LAYER_MOTION_VIEWPORT`, `LAYER_MOTION_SCALE` | Private monitor size (default `1600x1000`) and scale, for example `3200x2000` and `2`. |
-| `LAYER_TEST_ARTIFACTS` | Absolute directory for captures and reports, where a test writes them. |
+| `LAYER_TEST_ARTIFACTS` | Absolute directory for captures and reports, where a test writes them; `artifacts` in the run directory by default. |
 
 [`tools/performance/delivered-binary-smoke.sh`](../../tools/performance/delivered-binary-smoke.sh)
 runs a built binary on a private display with throwaway home folders. The
