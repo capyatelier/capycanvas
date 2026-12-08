@@ -1602,6 +1602,32 @@ fn a_finger_or_pen_fling_into_a_list_end_carries_on_screen_into_the_overshoot_an
 }
 
 #[test]
+fn a_finger_or_pen_drag_that_catches_a_fling_or_an_edge_spring_starts_where_it_shows() {
+    for (pen, start, steps, frames) in [(false, 60.0, [-12.0, -18.0, -24.0, -30.0], 6), (true, 60.0, [-12.0, -18.0, -24.0, -30.0], 6),
+        (false, 400.0, [-20.0, -40.0, -60.0, -80.0], 6), (true, 150.0, [20.0, 40.0, 60.0, 80.0], 14), (false, 150.0, [20.0, 40.0, 60.0, 80.0], 14)] {
+        let mut list = PresentedList::brushes(pen, start);
+        let mut t = 1_000_000_000;
+        let _ = list.drag(&steps, &mut t);
+        t += 8_000_000;
+        list.contact(ContactPhase::Up, steps[3], t);
+        let mut shown = Vec::new();
+        for frame in 1..=frames { if frame % 4 == 0 { list.rebuild(t); } t += 8_333_333; shown.push(list.present(t)); }
+        let caught = *shown.last().unwrap();
+        list.contact(ContactPhase::Down, 0.0, t + 1_000_000);
+        let mut moved = Vec::new();
+        for dy in [8.0, 16.0, 24.0, 32.0] {
+            t += 8_333_333;
+            list.contact(ContactPhase::Move, dy, t);
+            moved.push(list.present(t));
+        }
+        assert!(moved[0] < caught && caught - moved[0] < 12.0 && moved.windows(2).all(|pair| pair[1] < pair[0]),
+            "pen {pen} from {start}: a finger moving down 8 px takes the list over from where the motion showed it, {caught}, and moves it down: {shown:?} then {moved:?}");
+        let path = list.release(32.0, &mut t);
+        assert!(!list.comp.is_active() && path.last().is_some_and(|y| *y >= 0.0), "pen {pen} from {start}: {path:?}");
+    }
+}
+
+#[test]
 fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
     let mut session = test_session();
     let _ = session.dispatch(UiAction::Customize {

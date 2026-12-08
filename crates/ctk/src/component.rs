@@ -1591,6 +1591,7 @@ struct ScrollDragState {
 pub struct ScrollView {
     key: ScrollAreaKey,
     offset_y: f32,
+    overshoot: f32,
     built_offset_y: f32,
     rebuild_threshold: f32,
     drag: Option<ScrollDragState>,
@@ -1604,7 +1605,7 @@ pub type ScrollController = ScrollView;
 impl ScrollView {
     pub fn new(key: ScrollAreaKey) -> Self {
         Self {
-            key, offset_y: 0.0, built_offset_y: 0.0,
+            key, offset_y: 0.0, overshoot: 0.0, built_offset_y: 0.0,
             rebuild_threshold: 44.0, drag: None, thumb_drag: None, revision: 0, bound: None,
         }
     }
@@ -1627,6 +1628,7 @@ impl ScrollView {
     pub fn sync_offset(&mut self, offset_y: f32, max_scroll_y: Option<f32>) -> bool {
         let clamped = max_scroll_y.map_or(offset_y.max(0.0), |m| offset_y.clamp(0.0, m.max(0.0)));
         self.offset_y = clamped;
+        self.overshoot = if self.drag.is_some() { 0.0 } else { offset_y - clamped };
         let needs_rebuild = (clamped - self.built_offset_y).abs() >= self.rebuild_threshold;
         if needs_rebuild { self.revision = self.revision.wrapping_add(1); }
         needs_rebuild
@@ -1757,6 +1759,8 @@ impl ScrollView {
         max_scroll_y: f32,
         event: &PointerEvent,
     ) -> Update<Msg> {
+        let overshoot = std::mem::take(&mut self.overshoot);
+        self.offset_y += overshoot;
         let mut settle = crate::DragSettle::at(self.offset_y);
         settle.press(event.device_ns);
         let axis = self.bound.map_or(Axis::Vertical, |b| b.axis);
@@ -1771,7 +1775,8 @@ impl ScrollView {
             moved: false,
             now_ns: event.now_ns,
         });
-        Update::consumed().with_scroll_capture(self.key)
+        let update = Update::consumed().with_scroll_capture(self.key);
+        if overshoot == 0.0 { update } else { update.with_effect(Effect::ScrollTo(self.key, self.offset_y)) }
     }
 
     pub(crate) fn move_drag<Msg>(&mut self, event: &PointerEvent) -> Update<Msg> {
@@ -1803,7 +1808,7 @@ impl ScrollView {
         let Some(drag) = self.drag.take() else { return Update::ignored() };
         let mut resp = Update::consumed()
             .with_release();
-        if drag.moved {
+        if drag.moved || self.offset_y != self.offset_y.clamp(0.0, drag.max_scroll_y.max(0.0)) {
             let velocity_y = drag.settle.velocity(release_ns);
             self.start_settle(drag, velocity_y, now_ns, &mut resp);
             self.revision = self.revision.wrapping_add(1);
