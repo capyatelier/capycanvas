@@ -39,6 +39,29 @@ impl PlatformFile for WebFile {
     fn write(&self) -> io::Result<Box<dyn Write + Send>> {
         Ok(Box::new(WebWriter { name: self.name.clone(), handle: self.handle, bytes: Vec::new() }))
     }
+    fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
+        let handle = self
+            .handle
+            .and_then(|index| HANDLES.with(|handles| handles.borrow().get(index).cloned()));
+        let name = self.name.clone();
+        match handle {
+            Some(handle) => {
+                wasm_bindgen_futures::spawn_local(async move {
+                    let array = js_sys::Uint8Array::from(bytes.as_slice());
+                    let result = write_handle(&handle, &array)
+                        .await
+                        .map_err(|error| ServiceError::Failed(format!("{error:?}")));
+                    done(result);
+                });
+            }
+            None => {
+                let array = js_sys::Uint8Array::from(bytes.as_slice());
+                let result = download(&name, &array)
+                    .map_err(|error| ServiceError::Failed(format!("{error:?}")));
+                done(result);
+            }
+        }
+    }
 }
 
 struct WebWriter {

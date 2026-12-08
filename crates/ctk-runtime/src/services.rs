@@ -118,6 +118,42 @@ pub trait PlatformFile: Send + Sync + 'static {
     fn local_path(&self) -> Option<&Path>;
     fn read(&self) -> io::Result<Box<dyn ReadSeek>>;
     fn write(&self) -> io::Result<Box<dyn Write + Send>>;
+    fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
+        let result = self
+            .write()
+            .and_then(|mut output| {
+                output.write_all(&bytes)?;
+                output.flush()
+            })
+            .map_err(|error| ServiceError::Failed(error.to_string()));
+        done(result);
+    }
+}
+
+struct CommitState {
+    result: Option<Result<(), ServiceError>>,
+    waker: Option<std::task::Waker>,
+}
+
+pub struct CommitFuture {
+    state: Arc<Mutex<CommitState>>,
+}
+
+impl std::future::Future for CommitFuture {
+    type Output = Result<(), ServiceError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(result) = guard.result.take() {
+            std::task::Poll::Ready(result)
+        } else {
+            guard.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -126,6 +162,24 @@ pub struct FileHandle(Arc<dyn PlatformFile>);
 impl FileHandle {
     pub fn new(file: impl PlatformFile) -> Self { Self(Arc::new(file)) }
     pub fn local(path: impl Into<PathBuf>) -> Self { Self::new(LocalFile::new(path.into())) }
+    pub fn commit_bytes(&self, bytes: Vec<u8>) -> CommitFuture {
+        let state = Arc::new(Mutex::new(CommitState { result: None, waker: None }));
+        let complete = Arc::clone(&state);
+        self.0.commit_bytes(
+            bytes,
+            Box::new(move |result| {
+                let waker = {
+                    let mut guard = complete.lock().unwrap();
+                    guard.result = Some(result);
+                    guard.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }),
+        );
+        CommitFuture { state }
+    }
 }
 
 impl From<PathBuf> for FileHandle {
@@ -414,5 +468,36 @@ mod tests {
         assert_eq!(payload.kinds(), DataKinds::TEXT | DataKinds::PNG);
         assert_eq!(payload.clone().accepted(DataKinds::TEXT | DataKinds::FILES), Some(DataPayload::text("caption")));
         assert_eq!(payload.accepted(DataKinds::FILES), None);
+    }
+
+    #[test]
+    fn commit_bytes_future_waits_for_async_completion() {
+        type PendingCommit = Arc<Mutex<Option<(Vec<u8>, Completion<()>)>>>;
+        struct DeferredFile {
+            pending: PendingCommit,
+        }
+        impl PlatformFile for DeferredFile {
+            fn name(&self) -> &str { "Deferred.capy" }
+            fn uri(&self) -> &str { "web-file:1/Deferred.capy" }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> io::Result<Box<dyn ReadSeek>> { Err(io::Error::other("unused")) }
+            fn write(&self) -> io::Result<Box<dyn Write + Send>> { Err(io::Error::other("unused")) }
+            fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
+                *self.pending.lock().unwrap() = Some((bytes, done));
+            }
+        }
+        let pending = Arc::new(Mutex::new(None));
+        let handle = FileHandle::new(DeferredFile { pending: Arc::clone(&pending) });
+        let mut fut = handle.commit_bytes(b"payload".to_vec());
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(std::future::Future::poll(std::pin::Pin::new(&mut fut), &mut cx).is_pending());
+        let (written, done) = pending.lock().unwrap().take().unwrap();
+        assert_eq!(written, b"payload");
+        done(Ok(()));
+        assert_eq!(
+            std::future::Future::poll(std::pin::Pin::new(&mut fut), &mut cx),
+            std::task::Poll::Ready(Ok(()))
+        );
     }
 }

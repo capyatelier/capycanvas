@@ -66,6 +66,7 @@ async fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
             Ok(ticket) => {
                 let restored = window.restore(&ticket).await.map(|restored| restored.map(|restored| {
                     let observed = restored.restore.state.location.as_ref()
+                        .filter(|location| super::requests::is_local_location(location))
                         .and_then(|location| DestinationFingerprint::observe_path(&super::requests::location_path(location), restored.restore.state.destination.as_ref()));
                     (Box::new(restored), observed)
                 }));

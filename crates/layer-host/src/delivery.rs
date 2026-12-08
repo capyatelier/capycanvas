@@ -60,6 +60,12 @@ pub async fn deliver(gpu: SnapshotGpu, capture: ArtworkCapture, recipe: ExportRe
     crate::export::write_capture(&gpu, capture, &recipe, &path, control, publish)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn deliver_bytes(gpu: SnapshotGpu, capture: ArtworkCapture, recipe: ExportRecipe, control: CaptureControl,
+) -> Result<(Vec<u8>, u64), ColorFeatureError> {
+    crate::export::write_capture_to_bytes(&gpu, capture, &recipe, control)
+}
+
 #[cfg(target_arch = "wasm32")]
 pub async fn compare(_gpu: SnapshotGpu, _capture: ArtworkCapture, _recipe: ExportRecipe, _control: CaptureControl, _shown: Option<Option<bool>>,
 ) -> Result<Comparison, ColorFeatureError> {
@@ -84,6 +90,12 @@ pub async fn compare_color(_gpu: SnapshotGpu, _original: layer_core::Document, _
 pub async fn deliver(_gpu: SnapshotGpu, _capture: ArtworkCapture, _recipe: ExportRecipe, _path: std::path::PathBuf, _control: CaptureControl,
     _publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<u64, ColorFeatureError> {
+    Err("Exporting in the browser needs its worker".into())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn deliver_bytes(_gpu: SnapshotGpu, _capture: ArtworkCapture, _recipe: ExportRecipe, _control: CaptureControl,
+) -> Result<(Vec<u8>, u64), ColorFeatureError> {
     Err("Exporting in the browser needs its worker".into())
 }
 

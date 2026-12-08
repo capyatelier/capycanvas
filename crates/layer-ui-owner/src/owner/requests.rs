@@ -98,9 +98,14 @@ struct PreviewJob {
 
 type FileJob = Box<dyn FnOnce(Option<FileHandle>) -> ResultKind + Send>;
 
+pub(super) enum SaveTarget {
+    Path(PathBuf),
+    Handle(FileHandle),
+}
+
 pub(super) struct SaveDestination {
     location: DocumentLocation,
-    path: PathBuf,
+    target: SaveTarget,
     expectation: Option<DestinationExpectation>,
 }
 
@@ -108,24 +113,57 @@ impl SaveDestination {
     pub(super) fn existing(expected: DestinationExpectation) -> Self {
         let location = expected.location.clone();
         let path = location_path(&location);
-        Self { location, path, expectation: Some(expected) }
+        Self { location, target: SaveTarget::Path(path), expectation: Some(expected) }
     }
 
     fn reusable(expected: DestinationExpectation) -> Option<Self> {
+        if !is_local_location(&expected.location) {
+            return None;
+        }
         let existing = Self::existing(expected);
-        (existing.path.is_absolute() && existing.expectation.as_ref().is_some_and(|e| e.can_reuse_path(&existing.path)))
+        let SaveTarget::Path(path) = &existing.target else { return None };
+        (path.is_absolute() && existing.expectation.as_ref().is_some_and(|e| e.can_reuse_path(path)))
             .then_some(existing)
     }
 
     fn writable(location: DocumentLocation) -> Option<Self> {
+        if !is_local_location(&location) {
+            return None;
+        }
         let path = location_path(&location);
-        (path.is_absolute() && std::fs::OpenOptions::new().write(true).open(&path).is_ok()).then_some(Self { location, path, expectation: None })
+        (path.is_absolute() && std::fs::OpenOptions::new().write(true).open(&path).is_ok())
+            .then_some(Self { location, target: SaveTarget::Path(path), expectation: None })
     }
 
-    fn chosen(file: &FileHandle, localization: &Localizer) -> Result<Self, String> {
-        let location = native_location(file, localization)?;
-        Ok(Self { location, path: file.local_path().map(Path::to_path_buf).unwrap_or_default(), expectation: None })
+    pub(super) fn chosen(file: &FileHandle, localization: &Localizer) -> Result<Self, String> {
+        let location = file_location(file, localization)?;
+        let target = match file.local_path() {
+            Some(path) => SaveTarget::Path(path.to_path_buf()),
+            None => SaveTarget::Handle(file.clone()),
+        };
+        Ok(Self { location, target, expectation: None })
     }
+
+    pub(super) fn extension(&self) -> &str {
+        match &self.target {
+            SaveTarget::Path(path) => path.extension().and_then(|v| v.to_str()).unwrap_or(""),
+            SaveTarget::Handle(_) => Path::new(&self.location.name)
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or(""),
+        }
+    }
+}
+
+pub(super) fn is_local_location(location: &DocumentLocation) -> bool {
+    let uri = location.uri.as_str();
+    if uri.starts_with("file://") || uri.starts_with("\\\\") {
+        return true;
+    }
+    if let Some((scheme, _)) = uri.split_once(':') {
+        return scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic();
+    }
+    Path::new(uri).is_absolute()
 }
 
 pub(super) fn location_path(location: &DocumentLocation) -> PathBuf {
@@ -134,6 +172,7 @@ pub(super) fn location_path(location: &DocumentLocation) -> PathBuf {
 
 fn document_folder(session: &Session) -> Option<FileHandle> {
     session.state().document_file.location.as_ref()
+        .filter(|location| is_local_location(location))
         .and_then(|location| location_path(location).parent().map(Path::to_path_buf))
         .filter(|folder| folder.is_absolute()).map(FileHandle::local)
 }
@@ -205,7 +244,7 @@ fn preset_store(services: &dyn HostServices, localization: &Localizer) -> Result
     services.export_presets()?.ok_or_else(|| ColorFeatureError::Diagnostic(localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string()))
 }
 
-async fn write_export(gpu: SnapshotGpu, order: ExportOrder, path: PathBuf, control: CaptureControl, presets: Option<ExportPresetStore>, localization: Arc<Localizer>,
+async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, control: CaptureControl, presets: Option<ExportPresetStore>, localization: Arc<Localizer>,
 ) -> ResultKind {
     let ExportOrder { mut source, context, recipe, remember } = order;
     let cancel = localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string();
@@ -214,11 +253,20 @@ async fn write_export(gpu: SnapshotGpu, order: ExportOrder, path: PathBuf, contr
         None => Ok(()),
     };
     let result = match installed {
-        Ok(()) => {
-            let publish = || if control.is_cancelled() { Err(cancel) } else { Ok(()) };
-            layer_host::delivery::deliver(gpu, source.capture, recipe, path, control.clone(), publish).await
-                .map(drop).map_err(|reason| reason.message(&localization))
-        }
+        Ok(()) => match target {
+            SaveTarget::Path(path) => {
+                let publish = || if control.is_cancelled() { Err(cancel) } else { Ok(()) };
+                layer_host::delivery::deliver(gpu, source.capture, recipe, path, control.clone(), publish).await
+                    .map(drop).map_err(|reason| reason.message(&localization))
+            }
+            SaveTarget::Handle(file) => {
+                match layer_host::delivery::deliver_bytes(gpu, source.capture, recipe, control.clone()).await {
+                    Ok((_, _)) if control.is_cancelled() => Err(cancel),
+                    Ok((bytes, _)) => file.commit_bytes(bytes).await.map_err(|error| error.to_string()),
+                    Err(reason) => Err(reason.message(&localization)),
+                }
+            }
+        },
         Err(error) => Err(error),
     };
     let remembered = match (&result, remember, presets) {
@@ -716,7 +764,7 @@ impl HostRequests {
     fn begin_export(&mut self, id: RequestId, session: &mut Session, destination: SaveDestination, job: CaptureControl) -> Result<(), String> {
         let order = self.exports.remove(&id).ok_or("Export was not prepared")?;
         let DocumentRequest::Export { owner, .. } = *session.document_request(id.request)? else { return Err("Not an export".into()) };
-        let extension = destination.path.extension().and_then(|v| v.to_str()).unwrap_or("");
+        let extension = destination.extension();
         if !order.recipe.format.accepts_extension(extension) {
             return Err(layer_ui::DocumentDeliveryMessage::ExportExtension { extension: order.recipe.format.extension().into() }
                 .message(session.localization()));
@@ -727,7 +775,7 @@ impl HostRequests {
         let localization = session.localization().clone();
         self.running.insert(id, job.clone());
         self.track(id, session);
-        self.submit_async(id, move || write_export(gpu, order, destination.path, job, presets, localization));
+        self.submit_async(id, move || write_export(gpu, order, destination.target, job, presets, localization));
         Ok(())
     }
 
@@ -953,10 +1001,10 @@ impl HostRequests {
         self.submit_async(id, move || async move {
             let saved = match capture {
                 Ok((save, context, gpu)) => match context.resolve().await {
-                    Ok(context) => save.write(job.cancellation_flag(), |capture, cancelled| {
+                    Ok(context) => save.write_async(job.cancellation_flag(), |capture, cancelled| {
                         layer_canvas_host::render_thread::install_context(context, capture)?;
                         Ok(gpu.and_then(|gpu| gpu.package_preview(capture, cancelled)))
-                    }),
+                    }).await,
                     Err(error) => Err(error),
                 },
                 Err(error) => Err(error),
@@ -1231,15 +1279,27 @@ fn write_file(file: &FileHandle, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-fn native_location(file: &FileHandle, localization: &Localizer) -> Result<DocumentLocation, String> {
-    let path = file.local_path().filter(|path| path.to_str().is_some() && path.file_name().and_then(|name| name.to_str()).is_some());
-    path.map(|_| DocumentLocation { uri: file.uri().to_owned(), name: file.name().to_owned() })
-        .ok_or_else(|| layer_ui::DocumentHostError::ChooseDeviceFile.message(localization))
+fn file_location(file: &FileHandle, localization: &Localizer) -> Result<DocumentLocation, String> {
+    if let Some(path) = file.local_path() {
+        let valid = path.to_str().is_some() && path.file_name().and_then(|name| name.to_str()).is_some();
+        if !valid {
+            return Err(layer_ui::DocumentHostError::ChooseDeviceFile.message(localization));
+        }
+    }
+    let location = DocumentLocation { uri: file.uri().to_owned(), name: file.name().to_owned() };
+    let valid = !location.uri.is_empty()
+        && !location.name.is_empty()
+        && !location.uri.chars().any(char::is_control)
+        && !location.name.chars().any(char::is_control);
+    if !valid {
+        return Err(layer_ui::DocumentHostError::ChooseDeviceFile.message(localization));
+    }
+    Ok(location)
 }
 
 pub(super) struct CapturedSave {
     project: layer_core::ArtworkCapture,
-    path: PathBuf,
+    target: SaveTarget,
     location: DocumentLocation,
     expectation: Option<DestinationExpectation>,
     localization: Arc<Localizer>,
@@ -1247,35 +1307,82 @@ pub(super) struct CapturedSave {
 
 impl CapturedSave {
     pub(super) fn new<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32, destination: SaveDestination) -> Result<Self, String> {
-        let SaveDestination { location, expectation, path } = destination;
+        let SaveDestination { location, expectation, target } = destination;
         let project = session.capture_project_save(id, location.clone())?;
-        Ok(Self { project, path, location, expectation, localization: session.localization().clone() })
+        Ok(Self { project, target, location, expectation, localization: session.localization().clone() })
     }
 
-    pub(super) fn write(mut self, cancelled: &AtomicBool, prepare: impl FnOnce(&mut layer_core::ArtworkCapture, &AtomicBool)
-        -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
+    #[cfg(test)]
+    pub(super) fn write(
+        self,
+        cancelled: &AtomicBool,
+        prepare: impl FnOnce(&mut layer_core::ArtworkCapture, &AtomicBool)
+            -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
     ) -> Result<(DocumentLocation, DestinationFingerprint), String> {
-        let path = &self.path;
-        if !path.is_absolute() { return Err(self.localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string()); }
+        pollster::block_on(self.write_async(cancelled, prepare))
+    }
+
+    pub(super) async fn write_async(
+        mut self,
+        cancelled: &AtomicBool,
+        prepare: impl FnOnce(&mut layer_core::ArtworkCapture, &AtomicBool)
+            -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
+    ) -> Result<(DocumentLocation, DestinationFingerprint), String> {
         let preview = prepare(&mut self.project, cancelled)?;
         let package = layer_core::package::codec::PreparedPackage::prepare(&self.project, preview, cancelled)?;
-        let mut fingerprint = None;
-        layer_core::package::session_store::atomic_publish(path, |file| {
-            let mut writer = layer_ui::FingerprintWriter::new(file);
-            package.write(&mut writer, cancelled)?;
-            fingerprint = Some(writer.finish());
-            Ok(())
-        }, || {
-            if cancelled.load(Ordering::Relaxed) { return Err(self.localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string()); }
-            if let Some(expected) = &self.expectation {
-                let observed = DestinationFingerprint::observe_path(path, expected.fingerprint.as_ref());
-                if !expected.matches(observed.as_ref()) {
-                    return Err(layer_ui::DocumentDeliveryMessage::DestinationChanged.message(&self.localization).to_string());
+        match self.target {
+            SaveTarget::Path(path) => {
+                if !path.is_absolute() {
+                    return Err(self.localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string());
                 }
+                let mut fingerprint = None;
+                layer_core::package::session_store::atomic_publish(&path, |file| {
+                    let mut writer = layer_ui::FingerprintWriter::new(file);
+                    package.write(&mut writer, cancelled)?;
+                    fingerprint = Some(writer.finish());
+                    Ok(())
+                }, || {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(self.localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string());
+                    }
+                    if let Some(expected) = &self.expectation {
+                        let observed = DestinationFingerprint::observe_path(&path, expected.fingerprint.as_ref());
+                        if !expected.matches(observed.as_ref()) {
+                            return Err(layer_ui::DocumentDeliveryMessage::DestinationChanged.message(&self.localization).to_string());
+                        }
+                    }
+                    Ok(())
+                })?;
+                Ok((self.location, fingerprint.ok_or("Missing saved package fingerprint")?))
             }
-            Ok(())
-        })?;
-        Ok((self.location, fingerprint.ok_or("Missing saved package fingerprint")?))
+            SaveTarget::Handle(file) => {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(self.localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string());
+                }
+                if let Some(expected) = &self.expectation
+                    && expected.required
+                {
+                    let observed = expected
+                        .fingerprint
+                        .as_ref()
+                        .and_then(|fp| file.read().ok().and_then(|reader| fp.observe(reader)));
+                    if !expected.matches(observed.as_ref()) {
+                        return Err(layer_ui::DocumentDeliveryMessage::DestinationChanged.message(&self.localization).to_string());
+                    }
+                }
+                let mut bytes = Vec::new();
+                let fingerprint = {
+                    let mut writer = layer_ui::FingerprintWriter::new(&mut bytes);
+                    package.write(&mut writer, cancelled)?;
+                    writer.finish()
+                };
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(self.localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string());
+                }
+                file.commit_bytes(bytes).await.map_err(|error| error.to_string())?;
+                Ok((self.location, fingerprint))
+            }
+        }
     }
 }
 
@@ -1315,7 +1422,7 @@ pub(super) fn read_open(file: FileHandle, decoder: Option<layer_host::photo_read
             if ask { Ok(Opened::Package(view, file)) } else { Err(view.reason().to_owned()) }
         }
         layer_ui::ImportOutcome::Editable(imported) => {
-            let location = imported.source.adoption_location(native_location(&file, localization).ok());
+            let location = imported.source.adoption_location(file_location(&file, localization).ok());
             if ask && imported.interpretation_required(policy).is_some() { return Ok(Opened::Interpret(Box::new(imported), location)); }
             let fingerprint = imported.destination_fingerprint(cancelled)?;
             Ok(Opened::Drawing(Box::new((imported.project, location, fingerprint))))
@@ -1330,4 +1437,286 @@ fn write_package(view: &layer_ui::PackageView, original: &FileHandle, destinatio
     let cancelled = AtomicBool::new(false);
     layer_core::package::session_store::atomic_publish(path, |file| if preview { view.export_preview(file, &cancelled) } else { view.copy_original(file, &cancelled) },
         || Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owner::tests::DummyRenderer;
+    use ctk_runtime::services::{Completion, PlatformFile, ReadSeek};
+    use layer_ui::{CommandId, Platform, UiLanguage};
+    use std::io::{Cursor, Write};
+    use std::sync::Mutex;
+
+    type DeferredCommit = Arc<Mutex<Option<(Vec<u8>, Completion<()>)>>>;
+
+    struct MemoryHandle {
+        name: String,
+        uri: String,
+        bytes: Arc<Mutex<Vec<u8>>>,
+        fail_commit: Option<String>,
+        deferred: Option<DeferredCommit>,
+    }
+
+    impl MemoryHandle {
+        fn pair(uri: &str, name: &str, initial: &[u8]) -> (FileHandle, Arc<Mutex<Vec<u8>>>) {
+            let bytes = Arc::new(Mutex::new(initial.to_vec()));
+            let handle = FileHandle::new(Self {
+                name: name.to_owned(),
+                uri: uri.to_owned(),
+                bytes: Arc::clone(&bytes),
+                fail_commit: None,
+                deferred: None,
+            });
+            (handle, bytes)
+        }
+
+        fn failing(uri: &str, name: &str, initial: &[u8], reason: &str) -> (FileHandle, Arc<Mutex<Vec<u8>>>) {
+            let bytes = Arc::new(Mutex::new(initial.to_vec()));
+            let handle = FileHandle::new(Self {
+                name: name.to_owned(),
+                uri: uri.to_owned(),
+                bytes: Arc::clone(&bytes),
+                fail_commit: Some(reason.to_owned()),
+                deferred: None,
+            });
+            (handle, bytes)
+        }
+
+        fn deferred(
+            uri: &str,
+            name: &str,
+            initial: &[u8],
+        ) -> (FileHandle, Arc<Mutex<Vec<u8>>>, DeferredCommit) {
+            let bytes = Arc::new(Mutex::new(initial.to_vec()));
+            let deferred = Arc::new(Mutex::new(None));
+            let handle = FileHandle::new(Self {
+                name: name.to_owned(),
+                uri: uri.to_owned(),
+                bytes: Arc::clone(&bytes),
+                fail_commit: None,
+                deferred: Some(Arc::clone(&deferred)),
+            });
+            (handle, bytes, deferred)
+        }
+    }
+
+    impl PlatformFile for MemoryHandle {
+        fn name(&self) -> &str { &self.name }
+        fn uri(&self) -> &str { &self.uri }
+        fn local_path(&self) -> Option<&Path> { None }
+        fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+            Ok(Box::new(Cursor::new(self.bytes.lock().unwrap().clone())))
+        }
+        fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+            struct Sink(Arc<Mutex<Vec<u8>>>, Vec<u8>);
+            impl Write for Sink {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.1.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    *self.0.lock().unwrap() = self.1.clone();
+                    Ok(())
+                }
+            }
+            Ok(Box::new(Sink(Arc::clone(&self.bytes), Vec::new())))
+        }
+        fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
+            if let Some(reason) = &self.fail_commit {
+                done(Err(ServiceError::Failed(reason.clone())));
+                return;
+            }
+            if let Some(slot) = &self.deferred {
+                *slot.lock().unwrap() = Some((bytes, done));
+                return;
+            }
+            *self.bytes.lock().unwrap() = bytes;
+            done(Ok(()));
+        }
+    }
+
+    fn save_request_id(session: &UiSession<DummyRenderer>) -> u32 {
+        session
+            .state()
+            .requests
+            .iter()
+            .find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } }))
+            .expect("save request")
+            .id
+    }
+
+    #[test]
+    fn save_as_accepts_writable_nonlocal_handle() {
+        let temp_dir = std::env::temp_dir().join(format!("capy-requests-nonlocal-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let _ = layer_core::temp_files::set_directory(temp_dir);
+        let localization = Localizer::shared(UiLanguage::English);
+        let cases = [
+            ("content://com.android.externalstorage.documents/document/primary%3ADocuments%2FSketch.capy", "Sketch.capy", Platform::Android),
+            ("web-file:1/Sketch.capy", "Sketch.capy", Platform::Web),
+        ];
+
+        for (uri, name, platform) in cases {
+            let mut session = UiSession::from_project_localized(
+                DummyRenderer,
+                layer_ui::new_drawing(64, 64, &localization).unwrap(),
+                None,
+                [800, 600],
+                platform,
+                localization.clone(),
+            )
+            .unwrap();
+            let doc_id = session.engine().document().artwork.id;
+            session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+            let expected_layers = session.engine().document().artwork.occurrences.len();
+            assert!(session.state().document_file.modified);
+
+            session.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs }).unwrap();
+            let id = save_request_id(&session);
+
+            let (handle, bytes, deferred) = MemoryHandle::deferred(uri, name, &[]);
+            assert!(handle.local_path().is_none());
+            let destination = SaveDestination::chosen(&handle, &localization)
+                .expect("non-local handle must be accepted by SaveDestination::chosen");
+            let save = CapturedSave::new(&mut session, id, destination).unwrap();
+
+            let cancelled = AtomicBool::new(false);
+            let mut fut = std::pin::pin!(save.write_async(&cancelled, |_, _| Ok(None)));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+
+            assert!(
+                Future::poll(fut.as_mut(), &mut cx).is_pending(),
+                "write_async must wait for async commit before completing ({uri})"
+            );
+            assert!(
+                session.state().document_file.modified,
+                "dirty flag must stay set until commit resolves ({uri})"
+            );
+
+            let (committed_bytes, done) = deferred.lock().unwrap().take().expect("commit queued");
+            assert!(!committed_bytes.is_empty());
+            *bytes.lock().unwrap() = committed_bytes.clone();
+            done(Ok(()));
+
+            let result = match Future::poll(fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(res) => res,
+                std::task::Poll::Pending => panic!("commit finished but future stayed pending"),
+            };
+            let (saved_loc, fingerprint) = result.as_ref().expect("save succeeded");
+            assert_eq!(saved_loc.uri, uri);
+            assert_eq!(saved_loc.name, name);
+            assert_eq!(fingerprint.bytes, committed_bytes.len() as u64);
+
+            finish_save(&mut session, id, result, &cancelled).unwrap();
+            assert!(!session.state().document_file.modified);
+            assert_eq!(
+                session.state().document_file.location.as_ref().map(|l| l.uri.as_str()),
+                Some(uri)
+            );
+
+            let reopened = read_open(
+                handle,
+                None,
+                PhotoOpenPolicy::default(),
+                &localization,
+                &cancelled,
+                false,
+            )
+            .expect("saved non-local package must reopen through the same handle");
+            let Opened::Drawing(opened) = reopened else { panic!("expected master drawing") };
+            let (reopened_doc, reopened_loc, reopened_fp) = *opened;
+            assert_eq!(reopened_doc.artwork.id, doc_id);
+            assert_eq!(reopened_doc.artwork.occurrences.len(), expected_layers);
+            assert_eq!(reopened_loc.as_ref().map(|l| l.uri.as_str()), Some(uri));
+            assert_eq!(reopened_fp.map(|fp| fp.bytes), Some(committed_bytes.len() as u64));
+        }
+    }
+
+    #[test]
+    fn save_as_nonlocal_cancel_and_failed_commit_preserve_previous_bytes_and_dirty_state() {
+        let localization = Localizer::shared(UiLanguage::English);
+
+        let mut cancel_session = UiSession::from_project_localized(
+            DummyRenderer,
+            layer_ui::new_drawing(64, 64, &localization).unwrap(),
+            None,
+            [800, 600],
+            Platform::Android,
+            localization.clone(),
+        )
+        .unwrap();
+        cancel_session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        cancel_session.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs }).unwrap();
+        let cancel_id = save_request_id(&cancel_session);
+        let (cancel_handle, cancel_bytes) =
+            MemoryHandle::pair("content://doc/Cancel.capy", "Cancel.capy", b"previous-version");
+        let cancel_dest = SaveDestination::chosen(&cancel_handle, &localization).unwrap();
+        let cancel_flag = AtomicBool::new(false);
+        let cancel_result = CapturedSave::new(&mut cancel_session, cancel_id, cancel_dest).and_then(|save| {
+            pollster::block_on(save.write_async(&cancel_flag, |_, flag| {
+                flag.store(true, Ordering::Relaxed);
+                Ok(None)
+            }))
+        });
+        assert!(cancel_result.is_err());
+        finish_save(&mut cancel_session, cancel_id, cancel_result, &cancel_flag).unwrap();
+        assert!(cancel_session.state().document_file.modified);
+        assert!(cancel_session.state().host_error.is_none());
+        assert_eq!(&*cancel_bytes.lock().unwrap(), b"previous-version");
+
+        let mut fail_session = UiSession::from_project_localized(
+            DummyRenderer,
+            layer_ui::new_drawing(64, 64, &localization).unwrap(),
+            None,
+            [800, 600],
+            Platform::Web,
+            localization.clone(),
+        )
+        .unwrap();
+        fail_session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        fail_session.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs }).unwrap();
+        let fail_id = save_request_id(&fail_session);
+        let (fail_handle, fail_bytes) =
+            MemoryHandle::failing("web-file:2/Fail.capy", "Fail.capy", b"previous-web", "Quota exceeded");
+        let fail_dest = SaveDestination::chosen(&fail_handle, &localization).unwrap();
+        let fail_flag = AtomicBool::new(false);
+        let fail_result = CapturedSave::new(&mut fail_session, fail_id, fail_dest)
+            .and_then(|save| pollster::block_on(save.write_async(&fail_flag, |_, _| Ok(None))));
+        assert!(fail_result.is_err());
+        finish_save(&mut fail_session, fail_id, fail_result, &fail_flag).unwrap();
+        assert!(fail_session.state().document_file.modified);
+        assert!(fail_session.state().host_error.is_some());
+        assert_eq!(&*fail_bytes.lock().unwrap(), b"previous-web");
+    }
+
+    #[test]
+    fn nonlocal_handles_work_for_export_extensions_and_never_probe_as_local_paths() {
+        let localization = Localizer::shared(UiLanguage::English);
+        let (png_handle, _) = MemoryHandle::pair("content://doc/Export.png", "Export.png", &[]);
+        let dest = SaveDestination::chosen(&png_handle, &localization).unwrap();
+        assert_eq!(dest.extension(), "png");
+        assert!(!is_local_location(&dest.location));
+        assert!(SaveDestination::writable(dest.location.clone()).is_none());
+        assert!(SaveDestination::reusable(DestinationExpectation {
+            location: dest.location,
+            fingerprint: None,
+            required: false,
+        })
+        .is_none());
+
+        assert!(is_local_location(&DocumentLocation {
+            uri: "file:///home/user/Art.capy".into(),
+            name: "Art.capy".into(),
+        }));
+        assert!(is_local_location(&DocumentLocation {
+            uri: r"C:\Users\Artist\Art.capy".into(),
+            name: "Art.capy".into(),
+        }));
+        assert!(!is_local_location(&DocumentLocation {
+            uri: "web-file:9/Art.capy".into(),
+            name: "Art.capy".into(),
+        }));
+    }
 }

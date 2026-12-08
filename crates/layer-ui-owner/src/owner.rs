@@ -5046,7 +5046,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct DummyRenderer;
+    pub(super) struct DummyRenderer;
 
     impl layer_render::CanvasRenderer for DummyRenderer {
         type Error = std::io::Error;
@@ -5775,10 +5775,11 @@ mod tests {
         let id = session.state().requests.iter().find(|r| is_save(r)).unwrap().id;
         let destination = requests::SaveDestination::existing(session.save_destination_expectation().unwrap());
         let job = AtomicBool::new(false);
-        let result = requests::CapturedSave::new(&mut session, id, destination).and_then(|save| save.write(&job, |_, cancelled| {
-            cancelled.store(true, Ordering::Relaxed);
-            Ok(None)
-        }));
+        let result = requests::CapturedSave::new(&mut session, id, destination)
+            .and_then(|save| pollster::block_on(save.write_async(&job, |_, cancelled| {
+                cancelled.store(true, Ordering::Relaxed);
+                Ok(None)
+            })));
         assert!(result.is_err(), "the writer stops on the job's own token");
         requests::finish_save(&mut session, id, result, &job).unwrap();
         assert!(!session.state().requests.iter().any(is_save));

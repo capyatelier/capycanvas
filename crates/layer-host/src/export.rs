@@ -68,6 +68,22 @@ pub fn write_presets(path: &std::path::Path, expected: &layer_ui::ExportPresets,
         .map_err(ColorFeatureError::from)
 }
 
+fn prepare_capture_renderer(
+    gpu: &SnapshotGpu,
+    capture: layer_core::authored::ArtworkCapture,
+    recipe: &ExportRecipe,
+    control: CaptureControl,
+) -> Result<SnapshotRenderer, ColorFeatureError> {
+    let composition = capture.composition();
+    recipe.validate_for_composition(composition)?;
+    let extent = recipe.output_extent(composition.size)?;
+    let metadata = recipe.delivery_metadata_for_artwork(&capture.artwork)?;
+    let mut renderer = gpu.capture(capture, control).map_err(|e| e.to_string())?;
+    renderer.set_output_extent(extent)?;
+    renderer.set_output_metadata(metadata)?;
+    Ok(renderer)
+}
+
 /// Renders one frozen delivery and publishes it only after `publish` agrees.
 pub fn write_capture(
     gpu: &SnapshotGpu,
@@ -77,19 +93,25 @@ pub fn write_capture(
     control: CaptureControl,
     publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<u64, ColorFeatureError> {
-    let composition = capture.composition();
-    recipe.validate_for_composition(composition)?;
-    let extent = recipe.output_extent(composition.size)?;
-    let metadata = recipe.delivery_metadata_for_artwork(&capture.artwork)?;
-    let mut renderer = gpu.capture(capture, control).map_err(|e| e.to_string())?;
-    renderer.set_output_extent(extent)?;
-    renderer.set_output_metadata(metadata)?;
+    let mut renderer = prepare_capture_renderer(gpu, capture, recipe, control)?;
     let mut clipped = 0;
     layer_core::package::session_store::atomic_publish(path, |file| {
         clipped = write_recipe(&mut renderer, file, recipe).map_err(|reason| reason.diagnostic())?.clipped_channels;
         Ok(())
     }, publish)?;
     Ok(clipped)
+}
+
+pub fn write_capture_to_bytes(
+    gpu: &SnapshotGpu,
+    capture: layer_core::authored::ArtworkCapture,
+    recipe: &ExportRecipe,
+    control: CaptureControl,
+) -> Result<(Vec<u8>, u64), ColorFeatureError> {
+    let mut renderer = prepare_capture_renderer(gpu, capture, recipe, control)?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    let clipped = write_recipe(&mut renderer, &mut cursor, recipe)?.clipped_channels;
+    Ok((cursor.into_inner(), clipped))
 }
 
 pub struct RecipePreview {
