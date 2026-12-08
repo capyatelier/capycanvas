@@ -482,6 +482,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                         vec![layer_render::RegionSource::Scene {snapshot:doc.snapshot(),scope:SceneScope::Raw(target)}]
                     } else if let Some(handle) = doc.working.occurrence.filter(|handle| doc.scene().holds_objects(*handle)) {
                         vec![layer_render::RegionSource::Scene {snapshot:doc.snapshot(),scope:SceneScope::RawObjects(handle)}]
+                    } else if let Some(handle) = doc.working.occurrence.filter(|handle| doc.scene().occurrence(*handle).is_some_and(|o| o.kind() == LayerKind::Group)) {
+                        let members = doc.layer_subtrees(&[handle]);
+                        if !members.iter().any(|h| *h != handle && doc.scene().occurrence(*h).is_some_and(|o| o.is_artwork())) { return None; }
+                        let scope = SceneScope::Members(doc.scene().order().iter().copied().filter(|h| members.contains(h)).collect::<Vec<_>>().into());
+                        let mut snapshot = doc.snapshot();
+                        if doc.scene().occurrence(handle).is_some_and(|o| !o.visible) {
+                            std::sync::Arc::make_mut(&mut snapshot).artwork.occurrences.get_mut(handle).unwrap().visible = true;
+                        }
+                        vec![layer_render::RegionSource::Scene {snapshot, scope}]
                     } else {
                         let handle = doc.working.occurrence.filter(|handle| doc.scene().effect(*handle).is_some_and(|effect| effect.constant_color().is_some()))?;
                         let mut snapshot = doc.snapshot();

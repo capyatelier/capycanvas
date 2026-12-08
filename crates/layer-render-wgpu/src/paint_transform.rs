@@ -97,7 +97,77 @@ impl PreparedTransformCommit {
     }
 }
 
-pub(super) struct PaintTransforms([ImageTransformState; 2]);
+struct CachedMesh {
+    mesh: Arc<layer_core::MeshMap>,
+    outer: layer_core::Projective,
+    display: Option<f32>,
+    geometry: Arc<mesh::MeshGeometry>,
+}
+#[derive(Default)]
+struct MeshCache([Option<CachedMesh>; 2]);
+impl MeshCache {
+    fn lookup(&self, map: &layer_core::LayerPlacement, display: Option<f32>) -> Option<mesh::PlacedMesh> {
+        let mesh = map.mesh.as_ref()?;
+        let cached = self.0[usize::from(display.is_some())].as_ref()?;
+        if cached.display != display || (!Arc::ptr_eq(&cached.mesh, mesh) && *cached.mesh != **mesh) {
+            return None;
+        }
+        let offset = translation_between(mesh, cached.outer, map.outer)?;
+        Some(mesh::PlacedMesh::new(cached.geometry.clone(), offset))
+    }
+    fn get(&mut self, map: &layer_core::LayerPlacement, display: Option<f32>) -> mesh::PlacedMesh {
+        if let Some(placed) = self.lookup(map, display) {
+            return placed;
+        }
+        let mesh = map.mesh.as_ref().unwrap();
+        let geometry = Arc::new(mesh::MeshGeometry::new(mesh, map.outer, display));
+        self.0[usize::from(display.is_some())] = Some(CachedMesh {
+            mesh: mesh.clone(),
+            outer: map.outer,
+            display,
+            geometry: geometry.clone(),
+        });
+        mesh::PlacedMesh::from_geometry(geometry)
+    }
+}
+fn translation_between(
+    mesh: &layer_core::MeshMap,
+    base: layer_core::Projective,
+    other: layer_core::Projective,
+) -> Option<[f32; 2]> {
+    if base == other {
+        return Some([0., 0.]);
+    }
+    let sample = mesh.frame.map(layer_core::Point { x: 0.5, y: 0.5 });
+    let a = base.map(sample)?;
+    let b = other.map(sample)?;
+    let delta = [(b.x - a.x).round(), (b.y - a.y).round()];
+    let shift = layer_core::Projective::from_affine(layer_core::Affine::translation(
+        layer_core::Point { x: delta[0], y: delta[1] },
+    ));
+    (base.then(shift) == Some(other)).then_some(delta)
+}
+struct SharedMesh {
+    cache: MeshCache,
+    buffers: MeshBuffers,
+    charge: crate::residency::Charge,
+}
+impl Default for SharedMesh {
+    fn default() -> Self {
+        Self {
+            cache: MeshCache::default(),
+            buffers: MeshBuffers::default(),
+            charge: Arc::<crate::residency::Tier>::default().charge(0),
+        }
+    }
+}
+impl SharedMesh {
+    fn account(&mut self) {
+        self.charge.resize(self.buffers.storage_bytes());
+    }
+}
+
+pub(super) struct PaintTransforms(Vec<ImageTransformState>, Arc<crate::residency::Tier>, SharedMesh);
 #[derive(Clone)]
 pub(crate) struct PreparedRegion(Region);
 #[derive(Clone)]
@@ -111,7 +181,6 @@ enum Region {
         valid: Arc<std::sync::atomic::AtomicBool>,
     },
     Draw {
-        source: SourceTarget,
         values: Box<[u8; resample::UNIFORM_BYTES as usize]>,
         sampling: [wgpu::TextureView; 2],
         destination: wgpu::TextureView,
@@ -147,13 +216,13 @@ impl PreparedRegion {
                 submission::CacheWrite::shared(valid.clone()).track(encoder);
                 let lease = allocation.clone(); encoder.hold(lease);
             },
-            Region::Draw { source, sampling, destination, texels, mesh, kept, .. } => {
+            Region::Draw { sampling, destination, texels, mesh, kept, .. } => {
                 let mut transforms = r.transforms.take().unwrap();
                 let result: Result<(), GpuRasterError> = (|| {
                     let mesh = if let Some(geometry) = mesh {
-                        let state = transforms.0.iter_mut().find(|state|state.preview.as_ref().is_some_and(|preview|preview.target==*source)).unwrap();
-                        state.display_mesh.upload(r, encoder, geometry)?;
-                        Some((&state.display_mesh,geometry.range_for_region(layer_core::Rect::UNBOUNDED)))
+                        transforms.2.buffers.upload(r, encoder, geometry)?;
+                        transforms.2.account();
+                        Some((&transforms.2.buffers,geometry.range_for_region(layer_core::Rect::UNBOUNDED)))
                     } else { None };
                     let pass = &r.scene_pipelines.resample;
                     let binding = pass.mesh_binding_at(&r.device, uniforms, offset, sampling);
@@ -180,16 +249,32 @@ impl PaintTransforms {
     pub fn from_recipes(recipes: &Recipes) -> Self {
         let [color, scalar, visibility] = recipes.passes.each_ref().map(|p| PixelTransform::from_kernels(p.clone()));
         let primary = ImageTransformState::with_passes(color, scalar, visibility, mesh::Positions::from_pipelines(recipes.positions.clone()));
-        let companion = primary.fork();
-        Self([primary, companion])
+        Self(vec![primary], Arc::default(), SharedMesh::default())
     }
     pub(super) fn placement_pass(&self, scalar: bool) -> PixelTransform {
         if scalar { self.0[0].scalar.fork() } else { self.0[0].color.fork() }
     }
     pub fn new(device: &PipelineDevice) -> Self {
         let primary = ImageTransformState::new(device);
-        let companion = primary.fork();
-        Self([primary, companion])
+        Self(vec![primary], Arc::default(), SharedMesh::default())
+    }
+    fn ensure_slots(&mut self, count: usize) {
+        while self.0.len() < count {
+            let mut state = self.0[0].fork();
+            state.charge = self.1.charge(0);
+            state.account();
+            self.0.push(state);
+        }
+    }
+    fn trim_idle(&mut self) {
+        while self.0.len() > 1 {
+            let state = self.0.last().unwrap();
+            if state.preview.is_none() && state.preparing.is_none() && state.standby.is_none() && state.retired_native.is_empty() {
+                self.0.pop();
+            } else {
+                break;
+            }
+        }
     }
     pub fn pipelines(&self) -> [Deferred<wgpu::RenderPipeline>; 5] {
         let [color, scalar, visibility] = self.0[0].pipelines();
@@ -224,7 +309,7 @@ impl PaintTransforms {
             state.extend_pipelines(target,transform,taps,wet,required);
         };
         for state in &self.0 {
-            if let Some(previous)=&state.preview { require(previous.target,&previous.drawn(),preview_taps(previous)); }
+            if let Some(previous)=&state.preview { require(previous.target,&previous.drawn(state.moving),preview_taps(previous,state.moving)); }
         }
         let mut selected = false;
         let mut mesh = false;
@@ -237,12 +322,11 @@ impl PaintTransforms {
             }
         }
         if let Some(preview) = preview {
-            let companion = preview.companion(packet.scene);
-            for preview in std::iter::once(preview).chain(companion.as_ref()) {
-                selected |= preview.selection.is_some();
-                require(preview.target, &preview.drawn(), preview_taps(preview));
+            for entry in &preview.targets {
+                selected |= entry.selection.is_some();
+                require(entry.target, &entry.drawn(preview.moving), preview_taps(entry, preview.moving));
             }
-            mesh |= preview.transform.placement.mesh.is_some();
+            mesh |= preview.has_mesh();
         }
         if mesh { required.render.extend(self.mesh_pipelines()); }
         if preview.is_some() { required.compute.extend(self.display_pipelines()); }
@@ -252,7 +336,7 @@ impl PaintTransforms {
         let mut required=compile::Needs::default();
         for state in self.0.iter().filter(|state|!state.native_preview) {
             if let Some(preview)=&state.preview {
-                state.extend_pipelines(preview.target,&preview.drawn(),preview_taps(preview),state.sources[1].is_some(),&mut required);
+                state.extend_pipelines(preview.target,&preview.drawn(state.moving),preview_taps(preview,state.moving),state.sources[1].is_some(),&mut required);
             }
         }
         required
@@ -261,16 +345,24 @@ impl PaintTransforms {
         for t in &mut self.0 {
             t.begin_frame();
         }
+        self.trim_idle();
     }
     pub(crate) fn charged(mut self: Box<Self>, tier: &Arc<crate::residency::Tier>) -> Box<Self> {
+        self.1 = tier.clone();
         for state in &mut self.0 { state.charge = tier.charge(0); state.account(); }
+        self.2.charge = tier.charge(0);
+        self.2.account();
         self
     }
-    pub(crate) fn charged_bytes(&self) -> u64 { self.0.iter().map(|state| state.charge.bytes()).sum() }
+    pub(crate) fn charged_bytes(&self) -> u64 {
+        self.0.iter().map(|state| state.charge.bytes()).sum::<u64>() + self.2.charge.bytes()
+    }
     pub fn preparation_bytes(&self,known:&mut RetainedTextures)->u64 {
-        self.0.iter().map(|state|state.preparation_bytes(known)).sum()
+        self.0.iter().map(|state|state.preparation_bytes(known)).sum::<u64>() + self.2.buffers.storage_bytes()
     }
 
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize { self.0.len() }
     pub fn has_preview(&self) -> bool {
         self.0.iter().any(ImageTransformState::has_preview)
     }
@@ -282,6 +374,7 @@ impl PaintTransforms {
         for t in &mut self.0 {
             t.discard_preview();
         }
+        self.trim_idle();
     }
     pub fn apply(
         &mut self,
@@ -292,7 +385,7 @@ impl PaintTransforms {
         operation: &layer_core::RasterOperation,
     ) -> Result<(), GpuRasterError> {
         let plan=r.accepted_transform_plan(layer,index)?;
-        self.0[0].apply(r, encoder, layer, operation, r.target_extent(layer), plan)
+        self.0[0].apply(r, encoder, layer, operation, r.target_extent(layer), plan, &mut self.2.cache)
     }
     pub(crate) fn prepare_commit(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->Result<Option<PreparedTransformCommit>,GpuRasterError> {
         let states=self.0.iter().filter(|state|state.has_preview()).collect::<Vec<_>>();
@@ -307,13 +400,13 @@ impl PaintTransforms {
             if [RasterPlane::Color,RasterPlane::WatercolorWetness].into_iter().any(|plane|capture.matches_source(plane,&current)!=Some(true)) {return Ok(None);}
             let preview=state.preview.as_ref().unwrap();
             let layer=r.paint_layers.iter().find(|layer|layer.id==target).ok_or(GpuRasterError::NotReady)?;
-            let regions=state.plan.channel_regions(&preview.drawn(),r.target_extent(target));
+            let regions=state.plan.channel_regions(&preview.drawn(state.moving),r.target_extent(target));
             for channel in 0..2 {
                 if state.sources[channel].is_none() {continue;}
                 let plane=if channel==0 {RasterPlane::Color}else {RasterPlane::WatercolorWetness};
                 let coordinates=regions[channel].into_iter().flat_map(page_coordinates).collect::<std::collections::BTreeSet<_>>();
                 for coordinate in coordinates {
-                    let version=state.native_version(capture,&preview.drawn(),r.target_extent(target),plane,coordinate,preview_taps(preview))?;
+                    let version=state.native_version(capture,&preview.drawn(state.moving),r.target_extent(target),plane,coordinate,preview_taps(preview,state.moving))?;
                     if channel==0 {
                         let Some(page)=layer.pages.iter().find(|page|page.coordinate==coordinate) else {return Ok(None)};
                         if page.active().read(&version,None).is_none() {return Ok(None);}
@@ -332,8 +425,8 @@ impl PaintTransforms {
         }
         Ok(Some(result))
     }
-    pub(crate) fn shown_previews(&self) -> impl Iterator<Item = &layer_render::TransformPreview> {
-        self.0.iter().filter_map(|state| state.preview.as_ref())
+    pub(crate) fn shown_targets(&self) -> impl Iterator<Item = (bool, &layer_render::TransformTarget)> {
+        self.0.iter().filter_map(|state| state.preview.as_ref().map(|preview| (state.moving, preview)))
     }
     pub(crate) fn authored_color_page(
         &self,
@@ -353,25 +446,30 @@ impl PaintTransforms {
             .filter(move |state| state.preview.as_ref().is_some_and(|preview| preview.target == target))
             .flat_map(|state| state.sources[0].iter().flat_map(|source| source.pages.keys().copied()))
     }
-    pub(crate) fn declared_capture(&self,r:&WgpuRasterizer,scene:SceneView<'_>,desired:&layer_render::TransformPreview)->Result<crate::scene::Capture,GpuRasterError> {
+    pub(crate) fn declared_capture(&self,r:&WgpuRasterizer,scene:SceneView<'_>,moving:bool,desired:&layer_render::TransformTarget)->Result<crate::scene::Capture,GpuRasterError> {
         let versions=r.raster_versions(scene,desired.target)?;
         let state=self.0.iter().find(|state|state.preview.as_ref().is_some_and(|preview|preview.target==desired.target)
-            || state.prepared_preview.as_ref().is_some_and(|(preview,_,_)|preview.target==desired.target));
-        let mesh=state.and_then(|state|state.mesh.as_ref()).filter(|(placement,_,_)|*placement==desired.drawn().placement).map(|(_,_,mesh)|mesh.clone());
+            || state.prepared_preview.as_ref().is_some_and(|(_,preview,_,_)|preview.target==desired.target));
+        let taps=preview_taps(desired,moving);
         if let Some(capture)=state.and_then(|state|state.capture.as_ref()).filter(|capture|capture.matches_context(scene)
             && [RasterPlane::Color,RasterPlane::Mask,RasterPlane::WatercolorWetness].into_iter().all(|plane|capture.matches_source(plane,&versions)==Some(true))) {
-            return Ok(capture.with_preview(desired.clone(),mesh).with_taps(preview_taps(desired)));
+            if capture.desired_preview()==desired && capture.moving()==moving {
+                return Ok(capture.clone().with_taps(taps));
+            }
+            let mesh=self.2.cache.lookup(&desired.drawn(moving).placement,None);
+            return Ok(capture.with_preview(desired.clone(),moving,mesh).with_taps(taps));
         }
-        Ok(crate::scene::Capture::new(scene.snapshot(),versions,desired.clone(),mesh).with_taps(preview_taps(desired)))
+        let mesh=self.2.cache.lookup(&desired.drawn(moving).placement,None);
+        Ok(crate::scene::Capture::new(scene.snapshot(),versions,desired.clone(),moving,mesh).with_taps(taps))
     }
     pub(crate) fn requested_version_for_capture(&self,r:&WgpuRasterizer,wanted:&crate::scene::Capture,plane:RasterPlane,coordinate:[u32;2])->Result<layer_core::raster::ContentVersion,GpuRasterError> {
         let desired=wanted.desired_preview();
         let state=self.0.iter().find(|state|state.preview.as_ref().is_some_and(|preview|preview.target==desired.target && preview.selection==desired.selection)
-            || state.prepared_preview.as_ref().is_some_and(|(preview,_,_)|preview.target==desired.target && preview.selection==desired.selection))
+            || state.prepared_preview.as_ref().is_some_and(|(_,preview,_,_)|preview.target==desired.target && preview.selection==desired.selection))
             .ok_or(GpuRasterError::NotReady)?;
         let held=state.capture.as_ref().ok_or(GpuRasterError::NotReady)?;
         if held.matches_source(plane,wanted.source_versions())!=Some(true) {return Err(GpuRasterError::NotReady);}
-        state.native_version(wanted,&desired.drawn(),r.target_extent(desired.target),plane,coordinate,preview_taps(desired))
+        state.native_version(wanted,&desired.drawn(wanted.moving()),r.target_extent(desired.target),plane,coordinate,preview_taps(desired,wanted.moving()))
     }
     pub(crate) fn read_native<'a>(&self,r:&'a WgpuRasterizer,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],wanted:&crate::scene::Capture,receipt:Option<&submission::Submission>)
         ->Result<NativeRead<'a>,GpuRasterError> {
@@ -390,51 +488,64 @@ impl PaintTransforms {
         r: &mut WgpuRasterizer,
         encoder: &mut crate::submission::CommandEncoder,
     ) -> Result<Vec<(SourceTarget, PixelRect)>, GpuRasterError> {
-        let mut damage = Vec::with_capacity(2);
+        let mut damage = Vec::with_capacity(self.0.len());
+        let meshes = &mut self.2.cache;
         for t in &mut self.0 {
-            damage.extend(t.cancel_preview(r, encoder)?);
+            damage.extend(t.cancel_preview(r, encoder, meshes)?);
         }
+        self.trim_idle();
         Ok(damage)
     }
     pub fn cancel_preparation(&mut self) {
         for state in &mut self.0 {state.preparing=None;}
+        self.trim_idle();
     }
     pub(crate) fn cancel_restores(&self,r:&WgpuRasterizer)->Vec<(SourceTarget,TileKey)> {
         let mut pages:Vec<_>=self.0.iter().flat_map(|state|state.cancel_restores(r)).collect();
         pages.sort_unstable();pages
     }
     pub fn prepare_cancel(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder)->Result<(),GpuRasterError> {
-        self.0.iter_mut().try_for_each(|state|state.prepare_cancel(r,encoder))
+        let meshes = &mut self.2.cache;
+        self.0.iter_mut().try_for_each(|state|state.prepare_cancel(r,encoder,meshes))
     }
     pub fn prepare_preview(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,
         next:&layer_render::TransformPreview,scene:SceneView<'_>,level:u32,fine:bool)->Result<(),GpuRasterError> {
-        let local=|next:&layer_render::TransformPreview,extent| if fine {1} else {input_level(level,next,extent)};
-        let previews=[Some(next.clone()),next.companion(scene)];
-        let projected=previews.iter().flatten().filter(|next|!next.target.is_coverage()).try_fold(0u64,|bytes,next| {
-            let level=local(next,scene.target_extent(next.target));
-            display_plans(scene,next.target,level,self.input_requirements(next,level,scene).1)
+        let local=|entry:&layer_render::TransformTarget,extent| if fine {1} else {input_level(level,entry,extent)};
+        let projected=next.targets.iter().filter(|entry|!entry.target.is_coverage()).try_fold(0u64,|bytes,entry| {
+            let level=local(entry,scene.target_extent(entry.target));
+            let allocated=self.0.iter().any(|state| {
+                let holder=if state.holds_source(next.transaction,entry,Some(scene)) {Some(state)} else {
+                    state.preparing.as_deref().filter(|candidate|candidate.prepared_preview.as_ref().is_some_and(|(tx,old,owner,revision)|
+                        *owner==scene.owner() && *revision==scene.revision() && *tx==next.transaction && old.target==entry.target && old.selection==entry.selection))
+                };
+                holder.is_some_and(|holder|!holder.reducible() || holder.reduced.as_ref().is_some_and(|input|input.fine.is_none() && input.level<=level))
+            });
+            if allocated {return Ok(bytes);}
+            display_plans(scene,entry.target,level,self.input_requirements(next.transaction,entry,level,scene).1)
                 .try_fold(bytes,|bytes,plan|bytes.checked_add(plan.pixel_bytes_through(display_mips::MAX_LEVEL))).ok_or(GpuRasterError::SizeOverflow)
         })?;
         let restore=r.projected_restore_bytes().checked_add(projected).ok_or(GpuRasterError::SizeOverflow)?;
         r.admit_preparation_with_transforms(restore,r.bake_preflight.as_ref().map_or(0,|bake|bake.projected_bytes()),Some(self))?;
-        for (state,next) in self.0.iter_mut().zip(previews) {
-            let Some(next)=next else {state.preparing=None;continue;};
-            if next.target.is_coverage() {state.preparing=None;continue;}
-            let same=state.holds_source(&next,Some(scene));
-            let extent=scene.target_extent(next.target);
+        self.ensure_slots(next.targets.len());
+        for (i, state) in self.0.iter_mut().enumerate() {
+            let Some(entry) = next.targets.get(i) else { state.preparing=None; continue; };
+            if entry.target.is_coverage() {state.preparing=None;continue;}
+            let same=state.holds_source(next.transaction,entry,Some(scene));
+            let extent=scene.target_extent(entry.target);
             let source=if same {state.preparing=None;&mut *state}else {
-                let prepared=state.preparing.as_ref().is_some_and(|state|state.prepared_preview.as_ref().is_some_and(|(old,owner,revision)|*owner==scene.owner() && *revision==scene.revision()
-                    && old.transaction==next.transaction && old.target==next.target && old.selection==next.selection));
+                let prepared=state.preparing.as_ref().is_some_and(|state|state.prepared_preview.as_ref().is_some_and(|(tx,old,owner,revision)|*owner==scene.owner() && *revision==scene.revision()
+                    && *tx==next.transaction && old.target==entry.target && old.selection==entry.selection));
                 if !prepared {
                     let mut candidate=state.fork();
-                    candidate.capture_source(r,encoder,next.target,scene.paint_base(next.target),next.selection.as_ref(),(extent,Some(scene)),None)?;
-                    candidate.prepared_preview=Some((next.clone(),scene.owner(),scene.revision()));
+                    candidate.capture_source(r,encoder,entry.target,scene.paint_base(entry.target),entry.selection.as_ref(),(extent,Some(scene)),None)?;
+                    candidate.prepared_preview=Some((next.transaction,entry.clone(),scene.owner(),scene.revision()));
                     state.preparing=Some(Box::new(candidate));
                 }
                 state.preparing.as_mut().unwrap()
             };
-            source.prepare_reduced(r,encoder,next.selection.as_ref(),Some((scene,next.target)),extent,local(&next,extent))?;
+            source.prepare_reduced(r,encoder,entry.selection.as_ref(),Some((scene,entry.target)),extent,local(entry,extent))?;
         }
+        self.trim_idle();
         Ok(())
     }
     pub fn update_preview(
@@ -443,77 +554,110 @@ impl PaintTransforms {
     ) -> Result<Vec<(SourceTarget, PixelRect)>, GpuRasterError> {
         let mut damage = Vec::new();
         let capacity=r.scale_display.as_ref().and_then(|cache|cache.evaluation.fine_capacity());
-        let nexts = [Some(next.clone()), next.companion(scene)];
-        let native = |r: &WgpuRasterizer, next: &layer_render::TransformPreview| level.is_none() || r.layer_masks.definitions.contains_key(&next.target);
-        let mut updates = Vec::with_capacity(nexts.len());
-        for (state, next) in self.0.iter_mut().zip(&nexts) {
+        let native = |r: &WgpuRasterizer, target: SourceTarget| level.is_none() || r.layer_masks.definitions.contains_key(&target);
+        self.ensure_slots(next.targets.len());
+        let mut updates = Vec::with_capacity(self.0.len());
+        let meshes = &mut self.2.cache;
+        for (i, state) in self.0.iter_mut().enumerate() {
             state.fine_steps=BATCH_ORIGINAL_TILES;
             state.fine_progress.retain(|progress|progress.valid.load(std::sync::atomic::Ordering::Acquire));
-            updates.push(next.as_ref().map(|next| state.plan_preview(r, encoder, next, Some((scene, next.target)), r.target_extent(next.target), native(r, next))).transpose()?);
+            updates.push(next.targets.get(i).map(|entry| {
+                state.plan_preview(r, encoder, next.transaction, next.moving, entry, Some((scene, entry.target)), r.target_extent(entry.target), native(r, entry.target), meshes)
+            }).transpose()?);
         }
-        for ((state, next), update) in self.0.iter_mut().zip(nexts).zip(updates) {
-            if let (Some(next), Some(update)) = (next, update) {
-                let extent = r.target_extent(next.target);
-                let native = native(r, &next);
-                damage.extend(state.draw_preview(r, encoder, &next, native, update)?);
+        for ((i, state), update) in self.0.iter_mut().enumerate().zip(updates) {
+            if let (Some(entry), Some(update)) = (next.targets.get(i), update) {
+                let extent = r.target_extent(entry.target);
+                let native = native(r, entry.target);
+                damage.extend(state.draw_preview(r, encoder, next.transaction, next.moving, entry, native, update, meshes)?);
                 if !native && capacity.is_some() && state.native_retirement_pending() {continue;}
                 if let Some(level) = level.filter(|_| !native) {
                     if let Some(capacity)=capacity {
-                        state.prepare_fine_input(r,extent,crate::scene::page_phase(scene.target_offset(next.target)),next.selection.as_ref(),capacity)?;
+                        state.prepare_fine_input(r,extent,crate::scene::page_phase(scene.target_offset(entry.target)),entry.selection.as_ref(),capacity)?;
                     } else {
-                        let local = input_level(level, &next, extent);
-                        state.prepare_reduced(r, encoder, next.selection.as_ref(), Some((scene, next.target)), extent, local)?;
+                        let local = input_level(level, entry, extent);
+                        state.prepare_reduced(r, encoder, entry.selection.as_ref(), Some((scene, entry.target)), extent, local)?;
                     }
                 } else if state.reduced.as_ref().is_some_and(|input|input.fine.is_some()) {state.reduced=None;}
-            } else { damage.extend(state.cancel_preview(r, encoder)?); }
+            } else { damage.extend(state.cancel_preview(r, encoder, meshes)?); }
         }
+        self.trim_idle();
         Ok(damage)
     }
     pub fn prepare_standby(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder,
-        packet: FramePacket<'_>, id: SourceTarget, selection: &layer_core::Selection, display: scene::scale::Request,
+        packet: FramePacket<'_>, pixels: &[(SourceTarget, layer_core::Selection)], display: scene::scale::Request,
     ) -> Result<Option<frame_demand::UnitWait>, GpuRasterError> {
         use frame_demand::{Input, Producer, UnitWait};
         let scene = packet.scene;
-        if !matches!(id, SourceTarget::Paint(_)) || scene.raster(id).is_none() { return Ok(None); }
-        if self.0[0].preview.is_some() { return Ok(None); }
+        if pixels.is_empty() || self.0.iter().any(|state| state.preview.is_some()) { return Ok(None); }
+        let eligible: Vec<_> = pixels.iter().enumerate()
+            .filter(|(_, (id, _))| matches!(id, SourceTarget::Paint(_)) && scene.raster(*id).is_some())
+            .collect();
+        if eligible.is_empty() { return Ok(None); }
         {
             let mip = r.display_pipelines.get_or_insert_with(|| r.recipes.display.clone());
             let compute = [self.0[0].color.display_pipeline(), mip.reduce.clone(), mip.fused_reduce.clone()].into_iter()
                 .chain(r.selection_clip.pipelines().into_iter().cloned()).collect();
             let mut pipelines = compile::Needs { render: vec![r.scene_pipelines.source.pipeline.clone()], compute, styles: Vec::new() };
-            let drag = layer_render::TransformPreview { transaction: 0, moving: true, target: id, selection: Some(selection.clone()),
-                transform: layer_core::ImageTransform { placement: layer_core::LayerPlacement { interpolation: layer_core::Interpolation::Nearest,
-                    ..layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(layer_core::Point { x: 1., y: 0. })) }, ..Default::default() } };
+            let transform = layer_core::ImageTransform { placement: layer_core::LayerPlacement { interpolation: layer_core::Interpolation::Nearest,
+                ..layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(layer_core::Point { x: 1., y: 0. })) }, ..Default::default() };
+            let drag = layer_render::TransformPreview {
+                transaction: 0,
+                moving: true,
+                targets: eligible.iter().map(|(_, (id, selection))| layer_render::TransformTarget {
+                    target: *id, selection: Some(selection.clone()), transform: transform.clone(),
+                }).collect(),
+            };
             self.require_frame(r, packet, Some(&drag), &mut pipelines);
             pipelines.render.extend(r.transform_preview_pipelines(packet, &drag, display).cloned());
             if !pipelines.require(&r.compilation, startup::OTHER) {
                 return Ok(Some(UnitWait::input(Producer::Compile(Arc::new(pipelines)))));
             }
         }
-        let local = sampling::selection_level(display.plan.level, Some(selection), r.target_extent(id));
-        let standby = Standby::of(scene, id, selection);
-        if self.0[0].standby.as_ref() != Some(&standby) {
-            let projected = display_plans(scene, id, local, scene_windows(scene, id, Some(selection)))
-                .try_fold(0u64, |bytes, plan| bytes.checked_add(plan.pixel_bytes_through(display_mips::MAX_LEVEL))).ok_or(GpuRasterError::SizeOverflow)?;
+        let mut projected = 0u64;
+        for &(i, (id, selection)) in &eligible {
+            let local = sampling::selection_level(display.plan.level, Some(selection), r.target_extent(*id));
+            let standby = Standby::of(scene, *id, selection);
+            if self.0.get(i).and_then(|state| state.standby.as_ref()) != Some(&standby) {
+                projected = display_plans(scene, *id, local, scene_windows(scene, *id, Some(selection)))
+                    .try_fold(projected, |bytes, plan| bytes.checked_add(plan.pixel_bytes_through(display_mips::MAX_LEVEL)))
+                    .ok_or(GpuRasterError::SizeOverflow)?;
+            }
+        }
+        if projected > 0 {
             let preparation = [r.projected_restore_bytes(), r.bake_preflight.as_ref().map_or(0, |bake| bake.projected_bytes())].into_iter()
                 .try_fold(projected, u64::checked_add).ok_or(GpuRasterError::SizeOverflow)?;
             if !r.preparation_fits(preparation, Some(self))? { return Ok(None); }
         }
-        let state = &mut self.0[0];
-        let result=(|| {
-            let extent = r.target_extent(id);
-            if state.standby.as_ref() != Some(&standby) {
-                state.capture_source(r, encoder, id, None, Some(selection), (extent,None), None)?;
-                state.standby = Some(standby);
+        self.ensure_slots(pixels.len());
+        let mut pending = None;
+        for &(i, (id, selection)) in &eligible {
+            let local = sampling::selection_level(display.plan.level, Some(selection), r.target_extent(*id));
+            let standby = Standby::of(scene, *id, selection);
+            let state = &mut self.0[i];
+            let result = (|| {
+                let extent = r.target_extent(*id);
+                if state.standby.as_ref() != Some(&standby) {
+                    state.capture_source(r, encoder, *id, None, Some(selection), (extent, None), None)?;
+                    state.standby = Some(standby);
+                }
+                state.prepare_reduced(r, encoder, Some(selection), Some((scene, *id)), extent, local)
+            })();
+            match result {
+                Ok(()) => {}
+                Err(error) if error.is_preparation_pending() => {
+                    pending.get_or_insert_with(|| UnitWait::pending(&error, Producer::Class(Input::Decode)));
+                }
+                Err(error) => return Err(error),
             }
-            state.prepare_reduced(r, encoder, Some(selection), Some((scene, id)), extent, local)
-        })();
-        match result {Err(error) if error.is_preparation_pending()=>Ok(Some(UnitWait::pending(&error, Producer::Class(Input::Decode)))),result=>result.map(|()|None)}
+        }
+        Ok(pending)
     }
     pub fn release_standby(&mut self) {
         for state in &mut self.0 {
             if state.preview.is_none() && state.standby.is_some() { state.release_snapshot(); }
         }
+        self.trim_idle();
     }
     pub fn standby_requirements(&self, scene: SceneView<'_>, id: SourceTarget, selection: &layer_core::Selection, requested: u32) -> (u32, [PixelRect; 2]) {
         let key = Standby::of(scene, id, selection);
@@ -523,10 +667,10 @@ impl PaintTransforms {
             |state| state.input_windows(Some(selection), scene, id)))
     }
     pub fn display_source(&self, id: SourceTarget) -> bool {
-        self.0.iter().any(|t| t.preview.as_ref().is_some_and(|p| p.target == id) && !t.native_preview)
+        self.0.iter().any(|t| t.preview.as_ref().is_some_and(|p| p.target == id) && !t.native_preview && t.reducible())
     }
-    pub fn fine_compatible(&self,preview:&layer_render::TransformPreview)->bool {
-        self.0.iter().find(|state|state.displayable(preview)).is_none_or(|state|state.reduced.as_ref()
+    pub fn fine_compatible(&self,transaction:u64,preview:&layer_render::TransformTarget)->bool {
+        self.0.iter().find(|state|state.displayable(transaction,preview)).is_none_or(|state|state.reduced.as_ref()
             .is_none_or(|input|input.fine.is_some() || input.level==1))
     }
     pub fn finish_frame(&mut self) {
@@ -538,19 +682,19 @@ impl PaintTransforms {
         }
     }
     pub fn waiting_for_display_input(&self,capacity:Option<usize>)->bool {
-        self.0.iter().any(|state|state.preview.is_some() && !state.native_preview
+        self.0.iter().any(|state|state.preview.is_some() && !state.native_preview && state.reducible()
             && (state.reduced.is_none() || capacity.is_some_and(|capacity|state.native_retirement_pending()
                 || state.reduced.as_ref().and_then(|input|input.fine.as_ref()).is_none_or(|fine|fine.capacity!=capacity))))
     }
     pub fn fine_progress_bytes(&self)->u64 {
         self.0.iter().flat_map(|state|&state.fine_progress).map(|p|p.allocation.bytes).sum()
     }
-    pub fn fine_capacity(&self,preview:&layer_render::TransformPreview)->Option<usize> {
-        self.0.iter().find(|state|state.displayable(preview)).and_then(|state|state.reduced.as_ref())
+    pub fn fine_capacity(&self,transaction:u64,preview:&layer_render::TransformTarget)->Option<usize> {
+        self.0.iter().find(|state|state.displayable(transaction,preview)).and_then(|state|state.reduced.as_ref())
             .and_then(|input|input.fine.as_ref()).map(|fine|fine.capacity)
     }
-    pub fn input_requirements(&self, preview: &layer_render::TransformPreview, requested: u32, scene: SceneView<'_>) -> (u32, [PixelRect; 2]) {
-        let state = self.0.iter().find(|t| t.displayable(preview));
+    pub fn input_requirements(&self, transaction: u64, preview: &layer_render::TransformTarget, requested: u32, scene: SceneView<'_>) -> (u32, [PixelRect; 2]) {
+        let state = self.0.iter().find(|t| t.displayable(transaction, preview));
         let level = state.and_then(|t| t.reduced.as_ref()).map_or(requested, |input| input.level.min(requested));
         (level, state.map_or_else(|| scene_windows(scene, preview.target, preview.selection.as_ref()),
             |state| state.input_windows(preview.selection.as_ref(), scene, preview.target)))
@@ -564,17 +708,19 @@ impl PaintTransforms {
         if !self.materialization_needs().require(&r.compilation,startup::DOCUMENT) {return Err(GpuRasterError::NotReady);}
         let scene = scene.with_offset64(region.min.map(|value| -(value as f64)));
         let local = PixelRect::full(region.size()?);
+        let meshes = &mut self.2.cache;
         for state in self.0.iter_mut().filter(|t| !t.native_preview && t.preview.is_some()) {
             let preview = state.preview.clone().unwrap();
+            let moving = state.moving;
             let extent = r.target_extent(preview.target);
             let bounds = PixelRect::full(extent);
             let placement=scene::placement::Placement::identity(bounds,scene.target_offset(preview.target));
             let jobs=placement.footprints(local)?;
             let pages: std::collections::BTreeSet<_> = jobs.into_iter().flat_map(|job| job.sources).collect();
             let retired: Vec<_> = state.queried.difference(&pages).copied().map(page_rect).collect();
-            state.render_source(r, encoder, preview.target, &Default::default(), pixel_transform::PREVIEW_TAPS, &retired,TransformWrite::Restore(preview_taps(&preview)))?;
+            state.render_source(r, encoder, preview.target, &Default::default(), pixel_transform::PREVIEW_TAPS, &retired,TransformWrite::Restore(preview_taps(&preview,moving)), meshes)?;
             let missing: Vec<_> = pages.difference(&state.queried).map(|c| page_rect(*c).intersect(bounds)).collect();
-            state.render_source(r, encoder, preview.target, &preview.drawn(), preview_taps(&preview), &missing,TransformWrite::Preview)?;
+            state.render_source(r, encoder, preview.target, &preview.drawn(moving), preview_taps(&preview,moving), &missing,TransformWrite::Preview, meshes)?;
             let retained: Vec<_> = pages.iter().copied().map(page_rect).collect();
             state.retain_pages(r, preview.target, &retained, Some(&preview.transform));
             state.queried = pages;
@@ -588,9 +734,10 @@ impl PaintTransforms {
         display: pixel_transform::DisplayLevel, target: display_mips::Plan, region: DocRect, fine_budget:u64,
     ) -> Result<PreparedRegion, GpuRasterError> {
         let fine_budget=fine_budget.saturating_sub(self.fine_progress_bytes());
+        let shared = &mut self.2;
         let state = self.0.iter_mut().find(|t| t.preview.as_ref().is_some_and(|p| p.target == id)).unwrap();
-        let preview = state.preview.clone().unwrap();
-        state.prepare_region(r, encoder, &preview, r.target_extent(id), placement, output, display, target, region, fine_budget)
+        let (transaction, moving, preview) = (state.transaction, state.moving, state.preview.clone().unwrap());
+        state.prepare_region(r, encoder, transaction, moving, &preview, r.target_extent(id), placement, output, display, target, region, fine_budget, shared)
     }
 
 }
@@ -606,9 +753,11 @@ struct ImageTransformState {
     has_selection: bool,
     plan: Plan,
     original_pages: [Vec<[u32; 2]>; 2],
-    preview: Option<layer_render::TransformPreview>,
+    transaction: u64,
+    moving: bool,
+    preview: Option<layer_render::TransformTarget>,
     capture:Option<crate::scene::Capture>,
-    prepared_preview: Option<(layer_render::TransformPreview,u64,u64)>,
+    prepared_preview: Option<(u64,layer_render::TransformTarget,u64,u64)>,
     preparing:Option<Box<ImageTransformState>>,
     preview_regions: [PixelRect; 2],
     native_preview: bool,
@@ -622,10 +771,6 @@ struct ImageTransformState {
     atlases: [Option<Atlas>; 2],
     /// Mesh positions for each window of pages a warp draws.
     positions: mesh::Positions,
-    display_mesh: MeshBuffers,
-    /// The warp mesh last tessellated, the display tolerance it was
-    /// tessellated within, if any, and its geometry.
-    mesh: Option<(layer_core::LayerPlacement, Option<f32>, Arc<mesh::MeshGeometry>)>,
     charge: crate::residency::Charge,
 }
 
@@ -668,7 +813,9 @@ impl Plan {
     }
 }
 struct FineProgress {
-    preview:layer_render::TransformPreview,
+    transaction:u64,
+    moving:bool,
+    preview:layer_render::TransformTarget,
     destination:wgpu::TextureView,
     output:wgpu::TextureView,
     target:display_mips::Plan,
@@ -730,7 +877,7 @@ struct PreviewDraw {
 
 struct SourcePlan {
     index: Option<usize>,
-    mesh: Option<Arc<mesh::MeshGeometry>>,
+    mesh: Option<mesh::PlacedMesh>,
     support: [[PixelRect; 2]; 2],
     coordinates: std::collections::BTreeSet<[u32; 2]>,
     initialize: std::collections::BTreeSet<[u32; 2]>,
@@ -798,9 +945,9 @@ fn resample_map_at(transform:&layer_core::ImageTransform,placement:layer_core::A
 pub(crate) fn fine_bytes(capacity:usize,kept:bool)->u64 {fine::FineInputs::bytes(capacity,kept)}
 /// Taps per axis a preview's pages average over a minified pixel: the exact
 /// count once it stops moving, since Apply may keep those pages.
-fn preview_taps(preview: &layer_render::TransformPreview) -> u32 {
-    let exact = pixel_transform::exact_taps(&preview.drawn());
-    if preview.moving { exact.min(pixel_transform::PREVIEW_TAPS) } else { exact }
+fn preview_taps(preview: &layer_render::TransformTarget, moving: bool) -> u32 {
+    let exact = pixel_transform::exact_taps(&preview.drawn(moving));
+    if moving { exact.min(pixel_transform::PREVIEW_TAPS) } else { exact }
 }
 
 /// Whether `selection` fully covers every pixel of `bounds`, so a transform
@@ -997,6 +1144,8 @@ impl ImageTransformState {
             has_selection: false,
             plan: Plan::EMPTY,
             original_pages: Default::default(),
+            transaction: 0,
+            moving: false,
             preview: None,
             capture:None,
             prepared_preview: None,
@@ -1011,9 +1160,7 @@ impl ImageTransformState {
             standby: None,
             spares: PreviewPages::default(),
             atlases: Default::default(),
-            display_mesh: MeshBuffers::default(),
             positions,
-            mesh: None,
             charge: Arc::<crate::residency::Tier>::default().charge(0),
         }
     }
@@ -1042,7 +1189,6 @@ impl ImageTransformState {
             + self.preparing.as_ref().map_or(0,|state|state.storage_bytes())
             + self.atlases.iter().flatten().map(Atlas::storage_bytes).sum::<u64>()
             + self.positions.storage_bytes()
-            + self.display_mesh.storage_bytes()
             + self.color.storage_bytes()
             + self.selection.as_ref().map_or(0, wgpu::Buffer::size)
             + self.scalar.storage_bytes()
@@ -1069,6 +1215,7 @@ impl ImageTransformState {
             .filter(|page|known.insert(page.texture.clone())).map(|page|texture_bytes(&page.texture)).sum::<u64>()
             + self.preparing.as_ref().map_or(0,|state|state.preparation_bytes(known))
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         r: &mut WgpuRasterizer,
@@ -1077,6 +1224,7 @@ impl ImageTransformState {
         operation: &layer_core::RasterOperation,
         extent: [u32; 2],
         plan: Plan,
+        meshes: &mut MeshCache,
     ) -> Result<(), GpuRasterError> {
         let layer_core::RasterOperationKind::Transform(transform) = &operation.kind else {
             unreachable!()
@@ -1097,7 +1245,7 @@ impl ImageTransformState {
             .affected_regions(plan.cut)
             .map(|b| pixel_rect(b, extent));
         let taps = pixel_transform::exact_taps(transform);
-        let result = self.render_source(r, encoder, layer, transform, taps, &regions,TransformWrite::Authored);
+        let result = self.render_source(r, encoder, layer, transform, taps, &regions,TransformWrite::Authored, meshes);
         let keeps_base = transform.source_base.is_none() && r.tiled_sources.contains_key(&layer);
         if result.is_ok() && !keeps_base && self.moves_everything(operation.coverage.selection.as_ref()) {
             let placed = regions[1];
@@ -1243,8 +1391,9 @@ impl ImageTransformState {
         taps: u32,
         regions: &[PixelRect],
         scope:TransformWrite,
+        meshes: &mut MeshCache,
     ) -> Result<(), GpuRasterError> {
-        let plan = self.plan_source(r, encoder, layer, transform, regions)?;
+        let plan = self.plan_source(r, encoder, layer, transform, regions, meshes)?;
         self.draw_source(r, encoder, layer, transform, taps, plan,scope,None)
     }
     /// Every job a render needs, with the original pages they read decoded,
@@ -1256,12 +1405,13 @@ impl ImageTransformState {
         layer: SourceTarget,
         transform: &layer_core::ImageTransform,
         regions: &[PixelRect],
+        meshes: &mut MeshCache,
     ) -> Result<Option<SourcePlan>, GpuRasterError> {
         if self.sources[0].is_none() || regions.iter().all(|b| b.is_empty()) {
             return Ok(None);
         }
         let index = r.paint_layers.iter().position(|l| l.id == layer);
-        let mesh = transform.placement.mesh.as_ref().map(|_| self.mesh_geometry(&transform.placement, None));
+        let mesh = transform.placement.mesh.as_ref().map(|_| meshes.get(&transform.placement, None));
         let support = self.plan.channel_regions(transform, r.target_extent(layer));
         let coordinates: std::collections::BTreeSet<_> = regions
             .iter()
@@ -1293,7 +1443,7 @@ impl ImageTransformState {
             for &coordinate in &channel_pages[channel] {
                 let expected=if self.background.is_none() && (self.native_preview || self.queried.contains(&coordinate)) {
                     if let Some((capture,preview))=self.capture.as_ref().zip(self.preview.as_ref()) {
-                        self.native_version(capture,&preview.drawn(),r.target_extent(layer),plane,coordinate,preview_taps(preview))?
+                        self.native_version(capture,&preview.drawn(self.moving),r.target_extent(layer),plane,coordinate,preview_taps(preview,self.moving))?
                     }else {r.current_raster_version(layer,plane,coordinate)?}
                 }else {r.current_raster_version(layer,plane,coordinate)?};
                 let current=if self.background.is_some() {r.layer_masks.pages.get(&(layer,coordinate)).is_some_and(|page|page.read(&expected,Some(&receipt)).is_ok())}
@@ -1331,7 +1481,8 @@ impl ImageTransformState {
         layer:SourceTarget,transform:&layer_core::ImageTransform,taps:u32,plan:Option<SourcePlan>,preview:bool,declared:Option<&crate::scene::Capture>,
     )->Result<(),GpuRasterError> {
         let Some(SourcePlan {mesh,channels,initialize,leases:_leases,..})=plan else {return Ok(())};
-        if let Some(geometry)=&mesh {self.positions.upload(r,encoder,geometry)?;}
+        if let Some(placed)=&mesh {self.positions.upload(r,encoder,&placed.geometry)?;}
+        let mesh_offset = mesh.as_ref().map_or([0.; 2], |placed| placed.offset);
         let receipt=encoder.submission();
         let background=self.background.ok_or(GpuRasterError::Invariant("prepared draw mask source state is inconsistent"))?;
         for (channel,ChannelPlan {pages,windows:planned}) in channels.into_iter().enumerate() {
@@ -1342,7 +1493,7 @@ impl ImageTransformState {
                 let current=r.layer_masks.pages.get(&(layer,coordinate)).filter(|page|page.read(intent.version(),Some(&receipt)).is_ok());
                 let (page,version)=if preview {
                     if let Some(previous)=r.layer_masks.previews.get(&(layer,coordinate)).filter(|entry|entry.matches(intent.version())
-                        && self.preview.as_ref().zip(self.capture.as_ref()).is_some_and(|(previous,capture)|self.native_version(capture,&previous.drawn(),r.target_extent(layer),RasterPlane::Mask,coordinate,preview_taps(previous)).is_ok_and(|expected|entry.version.matches(&expected)==Some(true)))).cloned() {(previous.page,previous.version)}
+                        && self.preview.as_ref().zip(self.capture.as_ref()).is_some_and(|(previous,capture)|self.native_version(capture,&previous.drawn(self.moving),r.target_extent(layer),RasterPlane::Mask,coordinate,preview_taps(previous,self.moving)).is_ok_and(|expected|entry.version.matches(&expected)==Some(true)))).cloned() {(previous.page,previous.version)}
                     else {
                         let mut page=layer_masks::MaskPage::new(&r.device,&r.raster_tiers.paint);
                         let mut version=intent.version().clone();
@@ -1401,7 +1552,7 @@ impl ImageTransformState {
                 let written=page.revise(version,actual)?.completed(complete).publish(name);
                 *version=written.version().clone();Ok(())
             };
-            let result=self.draw_windows(r,encoder,channel,transform,taps,&windows,self.has_selection,Some(&mut copied));
+            let result=self.draw_windows(r,encoder,channel,transform,taps,&windows,self.has_selection,mesh_offset,Some(&mut copied));
             let receipt=encoder.submission();
             for (coordinate,(page,version,intent)) in outputs {
                 if result.is_ok() {
@@ -1449,7 +1600,8 @@ impl ImageTransformState {
         }
         let Some(SourcePlan {index,mesh,support,coordinates,initialize,channels,leases:_leases})=plan else {return Ok(())};
         let index=index.ok_or(GpuRasterError::MissingPaintLayer(layer))?;
-        if let Some(geometry)=&mesh {self.positions.upload(r,encoder,geometry)?;}
+        if let Some(placed)=&mesh {self.positions.upload(r,encoder,&placed.geometry)?;}
+        let mesh_offset = mesh.as_ref().map_or([0.; 2], |placed| placed.offset);
         let receipt=encoder.submission();
         let mut cleared:[std::collections::BTreeMap<[u32;2],layer_core::raster::ContentVersion>;2]=Default::default();
         let full:[std::collections::BTreeSet<[u32;2]>;2]=std::array::from_fn(|channel|channels[channel].windows.iter().flat_map(|window|&window.pages)
@@ -1488,8 +1640,8 @@ impl ImageTransformState {
                 let existing=if let Some(version)=cleared[channel].get(&coordinate) {version.clone()}
                     else if matches!(scope,TransformWrite::Authored) {input.version().clone()}
                     else if let Some(capture)=self.capture.as_ref().filter(|_|self.native_preview || self.queried.contains(&coordinate)) {
-                        let quality=match scope {TransformWrite::Restore(taps)=>taps,_=>self.preview.as_ref().map_or(taps,preview_taps)};
-                        let previous=self.preview.as_ref().map(|preview|preview.drawn()).unwrap_or_else(||std::borrow::Cow::Owned(Default::default()));
+                        let quality=match scope {TransformWrite::Restore(taps)=>taps,_=>self.preview.as_ref().map_or(taps,|p|preview_taps(p,self.moving))};
+                        let previous=self.preview.as_ref().map(|preview|preview.drawn(self.moving)).unwrap_or_else(||std::borrow::Cow::Owned(Default::default()));
                         self.native_version(capture,&previous,r.target_extent(layer),plane,coordinate,quality)?
                     } else {input.version().clone()};
                 let name=match scope {
@@ -1514,7 +1666,7 @@ impl ImageTransformState {
                 let output=outputs.get_mut(&coordinate).ok_or(GpuRasterError::Invariant("planned transform output is missing"))?;
                 output.written=Some(output.encoding.take().ok_or(GpuRasterError::Invariant("transform encoding already consumed"))?.completed(complete).publish(actual));Ok(())
             };
-            self.draw_windows(r,encoder,channel,transform,taps,&windows,self.has_selection,Some(&mut copied))?;
+            self.draw_windows(r,encoder,channel,transform,taps,&windows,self.has_selection,mesh_offset,Some(&mut copied))?;
             for (coordinate,output) in outputs {
                 let written=output.written.ok_or(GpuRasterError::Invariant("transform output was not encoded"))?;
                 if matches!(scope,TransformWrite::Authored) {
@@ -1542,7 +1694,7 @@ impl ImageTransformState {
         r: &WgpuRasterizer,
         channel: usize,
         transform: &layer_core::ImageTransform,
-        mesh: Option<&Arc<mesh::MeshGeometry>>,
+        mesh: Option<&mesh::PlacedMesh>,
         targets: Vec<([u32; 2], Target<T>)>,
         read: PixelRect,
     ) -> Result<Vec<Window<T>>, GpuRasterError> {
@@ -1613,6 +1765,7 @@ impl ImageTransformState {
         taps: u32,
         windows: &[Window],
         selected: bool,
+        mesh_offset: [f32; 2],
         mut copied:Option<&mut dyn FnMut([u32;2],&crate::submission::Submission,bool)->Result<(),GpuRasterError>>,
     ) -> Result<(), GpuRasterError> {
         let format = self.atlas_format(r, channel);
@@ -1663,7 +1816,7 @@ impl ImageTransformState {
         for window in windows {
             let origin = window.origin.map(|v| v * PAGE_SIZE);
             if meshed {
-                self.positions.draw(r, encoder, window.origin)?;
+                self.positions.draw_at(r, encoder, window.origin, mesh_offset)?;
             }
             let snapshot = self.sources[channel].as_ref().unwrap();
             let receipt=encoder.submission();
@@ -1784,7 +1937,7 @@ impl ImageTransformState {
             {
                 let mut captures=std::mem::take(&mut self.captures[0]);
                 let mut copied=|coordinate,receipt:&crate::submission::Submission,complete|captures.get_mut(&coordinate).ok_or(GpuRasterError::Invariant("planned transform capture is missing"))?.written(receipt,complete);
-                let result=self.draw_windows(r,encoder,0,&identity,pixel_transform::PREVIEW_TAPS,&copies,false,Some(&mut copied));
+                let result=self.draw_windows(r,encoder,0,&identity,pixel_transform::PREVIEW_TAPS,&copies,false,[0.;2],Some(&mut copied));
                 self.captures[0]=captures;result?;
             }
             let snapshot = self.sources[0].as_mut().unwrap();
@@ -1802,17 +1955,6 @@ impl ImageTransformState {
         let reusable=self.captures[channel].remove(&coordinate);
         let capture=source.pages.get(&coordinate).unwrap().copy_named(r,encoder,reusable)?;
         self.captures[channel].insert(coordinate,capture.clone());source.pages.insert(coordinate,capture);Ok(())
-    }
-    fn mesh_geometry(&mut self, map: &layer_core::LayerPlacement, display: Option<f32>) -> Arc<mesh::MeshGeometry> {
-        if let Some((cached, within, geometry)) = &self.mesh
-            && *within == display
-            && cached == map
-        {
-            return geometry.clone();
-        }
-        let geometry = Arc::new(mesh::MeshGeometry::new(map.mesh.as_ref().unwrap(), map.outer, display));
-        self.mesh = Some((map.clone(), display, geometry.clone()));
-        geometry
     }
     fn release_snapshot(&mut self) {
         self.capture=None;
@@ -1882,9 +2024,9 @@ impl ImageTransformState {
             return None;
         }
         let operation = packet.scene.operations(preview.target)?.get(index as usize)?;
-        if !matches!(&operation.kind, layer_core::RasterOperationKind::Transform(t) if t == preview.drawn().as_ref())
+        if !matches!(&operation.kind, layer_core::RasterOperationKind::Transform(t) if t == preview.drawn(self.moving).as_ref())
             || operation.coverage.selection != preview.selection
-            || preview_taps(preview) != pixel_transform::exact_taps(&preview.drawn())
+            || preview_taps(preview, self.moving) != pixel_transform::exact_taps(&preview.drawn(self.moving))
         {
             return None;
         }
@@ -1896,6 +2038,7 @@ impl ImageTransformState {
         &mut self,
         r: &mut WgpuRasterizer,
         encoder: &mut crate::submission::CommandEncoder,
+        meshes: &mut MeshCache,
     ) -> Result<Option<(SourceTarget, PixelRect)>, GpuRasterError> {
         let Some(previous) = self.preview.clone() else {
             return Ok(None);
@@ -1905,7 +2048,7 @@ impl ImageTransformState {
         // to restore, and cancellation must not turn deletion into a GPU error.
         if previous.target.is_coverage() {r.layer_masks.previews.retain(|(target,_),_|*target!=previous.target);}
         else if let Some((target, restored)) = self.cancel_regions(r) {
-            self.render_source(r, encoder, target, &Default::default(), pixel_transform::PREVIEW_TAPS, &restored,TransformWrite::Restore(preview_taps(&previous)))?;
+            self.render_source(r, encoder, target, &Default::default(), pixel_transform::PREVIEW_TAPS, &restored,TransformWrite::Restore(preview_taps(&previous, self.moving)), meshes)?;
         }
         self.retain_pages(r, previous.target, &[], None);
         self.preview=None;
@@ -1930,44 +2073,52 @@ impl ImageTransformState {
             .flat_map(|channel| self.original_pages[channel].iter().filter(|c| restored.contains(*c)).map(move |c| (target, TileKey { plane: planes[channel], coordinate: *c })))
             .collect()
     }
-    pub fn prepare_cancel(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder) -> Result<(), GpuRasterError> {
+    pub fn prepare_cancel(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, meshes: &mut MeshCache) -> Result<(), GpuRasterError> {
         let Some((target, restored)) = self.cancel_regions(r) else { return Ok(()); };
-        self.plan_source(r, encoder, target, &Default::default(), &restored).map(drop)
+        self.plan_source(r, encoder, target, &Default::default(), &restored, meshes).map(drop)
     }
+    #[expect(clippy::too_many_arguments, reason = "Transform preview planning takes transaction metadata, source scene, extent, and preview mode explicitly")]
     fn plan_preview(
         &mut self,
         r: &mut WgpuRasterizer,
         encoder: &mut crate::submission::CommandEncoder,
-        next: &layer_render::TransformPreview,
+        transaction: u64,
+        moving: bool,
+        next: &layer_render::TransformTarget,
         layer: Option<(SceneView<'_>, SourceTarget)>, extent: [u32; 2], native: bool,
+        meshes: &mut MeshCache,
     ) -> Result<PreviewUpdate, GpuRasterError> {
-        if let Some(candidate)=self.preparing.take().filter(|candidate|candidate.prepared_preview.as_ref().is_some_and(|(prepared,owner,revision)|layer.is_some_and(|(scene,_)|scene.owner()==*owner && scene.revision()==*revision)
-            && prepared.transaction==next.transaction && prepared.target==next.target && prepared.selection==next.selection)) {
-            let mut damage=self.cancel_preview(r,encoder)?.into_iter().collect::<Vec<_>>();
+        if let Some(mut candidate)=self.preparing.take().filter(|candidate|candidate.prepared_preview.as_ref().is_some_and(|(tx,prepared,owner,revision)|layer.is_some_and(|(scene,_)|scene.owner()==*owner && scene.revision()==*revision)
+            && *tx==transaction && prepared.target==next.target && prepared.selection==next.selection)) {
+            let mut damage=self.cancel_preview(r,encoder,meshes)?.into_iter().collect::<Vec<_>>();
+            candidate.charge = std::mem::replace(&mut self.charge, Arc::<crate::residency::Tier>::default().charge(0));
             *self = *candidate;
-            let mut update=self.plan_preview(r,encoder,next,layer,extent,native)?;
+            self.account();
+            let mut update=self.plan_preview(r,encoder,transaction,moving,next,layer,extent,native,meshes)?;
             damage.append(&mut update.damage);
             update.damage=damage;
             return Ok(update);
         }
-        let same_source = ( self.holds_source(next, layer.map(|(scene, _)| scene))
-            || self.prepared_preview.as_ref().is_some_and(|(p,owner,revision)|layer.is_some_and(|(scene,_)|scene.owner()==*owner && scene.revision()==*revision)
-            && p.transaction==next.transaction && p.target==next.target && p.selection==next.selection)) && self.capture.as_ref().is_none_or(|capture|layer.is_some_and(|(scene,_)|
+        let same_source = ( self.holds_source(transaction, next, layer.map(|(scene, _)| scene))
+            || self.prepared_preview.as_ref().is_some_and(|(tx,p,owner,revision)|layer.is_some_and(|(scene,_)|scene.owner()==*owner && scene.revision()==*revision)
+            && *tx==transaction && p.target==next.target && p.selection==next.selection)) && self.capture.as_ref().is_none_or(|capture|layer.is_some_and(|(scene,_)|
                 capture.matches_context(scene) && r.raster_versions(scene,next.target).is_ok_and(|current|
                     [RasterPlane::Color,RasterPlane::Mask,RasterPlane::WatercolorWetness].into_iter().all(|plane|capture.matches_source(plane,&current)==Some(true)))));
-        if same_source && self.preview.as_ref()==Some(next) && self.native_preview==native {
+        if same_source && self.transaction==transaction && self.moving==moving && self.preview.as_ref()==Some(next) && self.native_preview==native {
             return Ok(PreviewUpdate {damage:Vec::new(),draw:None});
         }
         self.standby = None;
         let mut damage = Vec::with_capacity(2);
         if !same_source {
-            damage.extend(self.cancel_preview(r, encoder)?);
+            damage.extend(self.cancel_preview(r, encoder, meshes)?);
             self.capture_source(r, encoder, next.target, None, next.selection.as_ref(), (extent,None), None)?;
-            self.prepared_preview = layer.map(|(scene, _)| (next.clone(), scene.owner(), scene.revision()));
+            self.prepared_preview = layer.map(|(scene, _)| (transaction, next.clone(), scene.owner(), scene.revision()));
         }
         if self.capture.is_none() {
             let scene=layer.map(|(scene,_)|scene).ok_or(GpuRasterError::Invariant("prepared plan preview state is inconsistent"))?;
-            self.capture=Some(crate::scene::Capture::new(scene.snapshot(),r.current_raster_versions(next.target)?,next.clone(),None));
+            let drawn = next.drawn(moving);
+            let mesh = drawn.placement.mesh.is_some().then(|| meshes.get(&drawn.placement, None));
+            self.capture=Some(crate::scene::Capture::new(scene.snapshot(),r.current_raster_versions(next.target)?,next.clone(),moving,mesh));
         }
         let regions = next
             .transform
@@ -1978,36 +2129,45 @@ impl ImageTransformState {
         } else { PixelRect::EMPTY };
         let affected = [cut, self.preview_regions[1], regions[1]];
         let source = if native {
-            self.plan_source(r, encoder, next.target, &next.drawn(), &affected)?
+            self.plan_source(r, encoder, next.target, &next.drawn(moving), &affected, meshes)?
         } else if self.native_preview || !self.queried.is_empty() {
             let restored: Vec<_> = if self.native_preview { self.preview_regions.to_vec() } else { self.queried.iter().copied().map(page_rect).collect() };
-            self.plan_source(r, encoder, next.target, &Default::default(), &restored)?
+            self.plan_source(r, encoder, next.target, &Default::default(), &restored, meshes)?
         } else { None };
         Ok(PreviewUpdate { damage, draw: Some(PreviewDraw { regions, affected, source }) })
     }
+    #[expect(clippy::too_many_arguments, reason = "Transform preview draw takes transaction metadata, target, preview mode, and planned update explicitly")]
     fn draw_preview(
         &mut self,
         r: &mut WgpuRasterizer,
         encoder: &mut crate::submission::CommandEncoder,
-        next: &layer_render::TransformPreview,
+        transaction: u64,
+        moving: bool,
+        next: &layer_render::TransformTarget,
         native: bool,
         update: PreviewUpdate,
+        meshes: &mut MeshCache,
     ) -> Result<Vec<(SourceTarget, PixelRect)>, GpuRasterError> {
         let PreviewUpdate { mut damage, draw } = update;
         let Some(PreviewDraw { regions, affected, source }) = draw else { return Ok(damage) };
+        let taps = preview_taps(next, moving);
         if native {
-            let capture=self.capture.as_ref().ok_or(GpuRasterError::Invariant("prepared draw preview state is inconsistent"))?.with_preview(next.clone(),source.as_ref().and_then(|plan|plan.mesh.clone())).with_taps(preview_taps(next));
-            if self.background.is_some() {self.draw_mask_source(r,encoder,next.target,&next.drawn(),preview_taps(next),source,true,Some(&capture))?;}
-            else {self.draw_source(r,encoder,next.target,&next.drawn(),preview_taps(next),source,TransformWrite::Preview,Some(&capture))?;}
+            let capture=self.capture.as_ref().ok_or(GpuRasterError::Invariant("prepared draw preview state is inconsistent"))?.with_preview(next.clone(),moving,source.as_ref().and_then(|plan|plan.mesh.clone())).with_taps(taps);
+            if self.background.is_some() {self.draw_mask_source(r,encoder,next.target,&next.drawn(moving),taps,source,true,Some(&capture))?;}
+            else {self.draw_source(r,encoder,next.target,&next.drawn(moving),taps,source,TransformWrite::Preview,Some(&capture))?;}
             self.capture=Some(capture);
             self.retain_pages(r,next.target,&regions,Some(&next.transform));
         } else if self.native_preview || !self.queried.is_empty() {
             if self.background.is_some() {r.layer_masks.previews.retain(|(target,_),_|*target!=next.target);}
-            else {self.draw_source(r, encoder, next.target, &Default::default(), pixel_transform::PREVIEW_TAPS, source,TransformWrite::Restore(self.preview.as_ref().map_or(pixel_transform::PREVIEW_TAPS,preview_taps)),None)?;}
+            else {self.draw_source(r, encoder, next.target, &Default::default(), pixel_transform::PREVIEW_TAPS, source,TransformWrite::Restore(self.preview.as_ref().map_or(pixel_transform::PREVIEW_TAPS,|p|preview_taps(p,self.moving))),None)?;}
             self.retain_pages(r, next.target, &[], None);
         }
         if !native {
-            if let Some(capture)=&self.capture {self.capture=Some(capture.with_preview(next.clone(),None).with_taps(preview_taps(next)));}
+            if let Some(capture)=&self.capture {
+                let drawn = next.drawn(moving);
+                let mesh = drawn.placement.mesh.is_some().then(|| meshes.get(&drawn.placement, None));
+                self.capture=Some(capture.with_preview(next.clone(),moving,mesh).with_taps(taps));
+            }
             self.retire_native_spares(r,encoder);
         }
         self.native_preview = native;
@@ -2018,7 +2178,9 @@ impl ImageTransformState {
                 .into_iter()
                 .fold(PixelRect::EMPTY, PixelRect::union),
         ));
-        if self.preview.as_ref()!=Some(next) {self.fine_progress.clear();}
+        if self.transaction != transaction || self.moving != moving || self.preview.as_ref() != Some(next) {self.fine_progress.clear();}
+        self.transaction = transaction;
+        self.moving = moving;
         self.preview = Some(next.clone());
         self.preview_regions = regions;
         Ok(damage)
@@ -2035,18 +2197,18 @@ impl ImageTransformState {
     }
     /// Whether this state already holds `next`'s originals: those of its
     /// active transaction, or the moving pixels prepared for its selection.
-    fn holds_source(&self, next: &layer_render::TransformPreview, scene: Option<SceneView<'_>>) -> bool {
+    fn holds_source(&self, transaction: u64, next: &layer_render::TransformTarget, scene: Option<SceneView<'_>>) -> bool {
         match &self.preview {
-            Some(p) => p.transaction == next.transaction && p.target == next.target && p.selection == next.selection,
+            Some(p) => self.transaction == transaction && p.target == next.target && p.selection == next.selection,
             None => scene.zip(next.selection.as_ref())
                 .is_some_and(|(scene, selection)| self.standby.as_ref() == Some(&Standby::of(scene, next.target, selection))),
         }
     }
     /// Whether this transaction's captured originals can draw `next` into a
     /// display level.
-    fn displayable(&self, next: &layer_render::TransformPreview) -> bool {
+    fn displayable(&self, transaction: u64, next: &layer_render::TransformTarget) -> bool {
         self.preview.as_ref().is_some_and(|p| {
-            p.transaction == next.transaction
+            self.transaction == transaction
                 && p.target == next.target
                 && p.selection == next.selection
         }) && self.reducible()
@@ -2055,22 +2217,23 @@ impl ImageTransformState {
     #[expect(clippy::too_many_arguments, reason = "Transform previews keep source level, preview geometry, and output sampling regions explicit")]
     fn prepare_region(
         &mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder,
-        next: &layer_render::TransformPreview, extent: [u32; 2], placement: layer_core::Affine,
+        transaction: u64, moving: bool, next: &layer_render::TransformTarget, extent: [u32; 2], placement: layer_core::Affine,
         level: &wgpu::TextureView, display: pixel_transform::DisplayLevel, target: display_mips::Plan, region: DocRect,
-        fine_budget:u64,
+        fine_budget:u64, shared: &mut SharedMesh,
     ) -> Result<PreparedRegion, GpuRasterError> {
+        let side = display.side;
+        let texels = texel_rect(target.doc_bounds.local(region), side);
+        let placed = if next.transform.placement.mesh.is_some() {
+            let tolerance = 0.5 * side as f32 / placement.magnification().max(1e-6);
+            Some(shared.cache.get(&next.transform.placement, Some(tolerance)))
+        } else { None };
+        let mesh_offset = placed.as_ref().map_or([0.; 2], |m| m.offset);
         if self.reduced.as_ref().is_some_and(|input|input.fine.is_some()) {
             if self.native_retirement_pending() {return Err(GpuRasterError::NotReady);}
             self.prepare_fine_reduced(r,encoder,next.selection.as_ref(),extent)?;
-            let side=display.side;
-            let texels=texel_rect(target.doc_bounds.local(region),side);
-            let values=self.display_record(next,extent,placement,display,target,texels)?;
+            let values=self.display_record(next,extent,placement,display,target,texels,mesh_offset)?;
             let capacity=self.reduced.as_ref().unwrap().fine.as_ref().unwrap().capacity;
-            let geometry=if next.transform.placement.mesh.is_some() {
-                let tolerance=0.5*side as f32/placement.magnification().max(1e-6);
-                Some(self.mesh_geometry(&next.transform.placement,Some(tolerance)))
-            } else {None};
-            let index=if let Some(index)=self.fine_progress.iter().position(|p|p.preview==*next && p.destination==*level
+            let index=if let Some(index)=self.fine_progress.iter().position(|p|p.transaction==transaction && p.moving==moving && p.preview==*next && p.destination==*level
                 && p.target==target && p.region==region && p.values==values && p.valid.load(std::sync::atomic::Ordering::Acquire)) {index}
             else {
                 let bytes=texture_bytes(level.texture());
@@ -2078,7 +2241,7 @@ impl ImageTransformState {
                 let bounds=PixelRect::new(texels[0],texels[1],texels[0]+texels[2],texels[1]+texels[3]);
                 let phase=self.reduced.as_ref().unwrap().phase;
                 let keeps=self.reduced.as_ref().unwrap().kept.is_some();
-                let triangles=next.transform.placement.mesh.as_ref().map(|_|self.mesh.as_ref().unwrap().2.sampling_triangles().collect());
+                let triangles=placed.as_ref().map(|m|m.sampling_triangles().collect());
                 let demand=fine_demand::Demand::new(values,keeps,phase,triangles);
                 let texture=r.device.create_texture(&wgpu::TextureDescriptor {label:Some("pending transform region"),
                     size:level.texture().size(),mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,
@@ -2086,7 +2249,7 @@ impl ImageTransformState {
                     view_formats:&[]});
                 let output=texture.create_view(&Default::default());
                 let allocation=Arc::new(region_batches::Allocation {bytes,retired:r.retired_display_bytes.clone(),pending:Default::default()});
-                self.fine_progress.push(FineProgress {preview:next.clone(),destination:level.clone(),output,target,region,allocation,values,demand,
+                self.fine_progress.push(FineProgress {transaction,moving,preview:next.clone(),destination:level.clone(),output,target,region,allocation,values,demand,
                     regions:region_batches::Regions::new(bounds),valid:Arc::new(std::sync::atomic::AtomicBool::new(true))});
                 self.fine_progress.len()-1
             };
@@ -2100,9 +2263,9 @@ impl ImageTransformState {
                 self.reduced.as_mut().unwrap().fine.as_mut().unwrap().require(batch.pages.clone())?;
                 let required=batch.pages.iter().copied().collect::<Vec<_>>();
                 self.fill_fine_pages(r,encoder,&required,extent)?;
-                if let Some(geometry)=&geometry {self.display_mesh.upload(r,encoder,geometry)?;}
+                if let Some(placed)=&placed {shared.buffers.upload(r,encoder,&placed.geometry)?; shared.account();}
                 self.reduced.as_mut().unwrap().draw(r,&pass,encoder,&output,&values,texels,
-                    next.transform.placement.mesh.as_ref().map(|_|&self.display_mesh))?;
+                    placed.as_ref().map(|_|&shared.buffers))?;
                 let progress=&mut self.fine_progress[index];
                 crate::submission::CacheWrite::shared(progress.valid.clone()).track(encoder);
                 let lease=progress.allocation.clone();encoder.hold(lease);
@@ -2114,18 +2277,13 @@ impl ImageTransformState {
                 size:wgpu::Extent3d {width:texels[2],height:texels[3],depth_or_array_layers:1},
                 allocation:progress.allocation.clone(),valid:progress.valid.clone()}));
         }
-        let side = display.side;
-        let texels = texel_rect(target.doc_bounds.local(region), side);
-        let values = self.display_record(next, extent, placement, display, target, texels)?;
-        let mesh=if next.transform.placement.mesh.is_some() {
-            let tolerance = 0.5 * side as f32 / placement.magnification().max(1e-6);
-            Some(self.mesh_geometry(&next.transform.placement, Some(tolerance)))
-        } else {None};
+        let values = self.display_record(next, extent, placement, display, target, texels, mesh_offset)?;
         let input=self.reduced.as_ref().unwrap();
-        Ok(PreparedRegion(Region::Draw {source:next.target,values:Box::new(values),sampling:input.sampling.clone(),destination:level.clone(),texels,mesh,kept:input.kept.is_some()}))
+        Ok(PreparedRegion(Region::Draw {values:Box::new(values),sampling:input.sampling.clone(),destination:level.clone(),texels,mesh:placed.map(|m|m.geometry),kept:input.kept.is_some()}))
     }
-    fn display_record(&self, next: &layer_render::TransformPreview, extent: [u32; 2], placement: layer_core::Affine,
-        display: pixel_transform::DisplayLevel, target: display_mips::Plan, texels: [u32; 4],
+    #[expect(clippy::too_many_arguments, reason = "Display uniform packing keeps source placement, display target, and mesh offset explicit")]
+    fn display_record(&self, next: &layer_render::TransformTarget, extent: [u32; 2], placement: layer_core::Affine,
+        display: pixel_transform::DisplayLevel, target: display_mips::Plan, texels: [u32; 4], mesh_offset: [f32; 2],
     ) -> Result<[u8; resample::UNIFORM_BYTES as usize], GpuRasterError> {
         let inputs = self.reduced.as_ref().unwrap();
         let display_level = display.side.trailing_zeros();
@@ -2138,7 +2296,7 @@ impl ImageTransformState {
             source: display_mips::Plan::at([extent[0]+inputs.phase[0],extent[1]+inputs.phase[1]],inputs.level),
             origins: [&inputs.image,inputs.kept.as_ref().unwrap_or(&inputs.image)].map(display_mips::Image::origin),
             max_lod: inputs.image.last_level()-inputs.level, outside: 0.,
-            keep_source: next.transform.keep_source, identity: next.transform.is_identity() })
+            keep_source: next.transform.keep_source, identity: next.transform.is_identity(), mesh_offset })
     }
     /// Draw `part` of `drawn`, whose corners lie on texel corners, by
     /// evaluating every layer pixel of every texel from the captured originals,
@@ -2555,7 +2713,9 @@ mod prepared_region_tests {
         let mesh=layer_core::MeshMap::from_affine(layer_core::Rect::from_extent([64;2]),[2;2],
             layer_core::Affine::translation(layer_core::Point {x,y:0.})).unwrap();
         let mut transforms=r.transforms.take().unwrap();
-        transforms.0[0].preview=Some(layer_render::TransformPreview {transaction:1,moving:false,target,selection:None,
+        transforms.0[0].transaction = 1;
+        transforms.0[0].moving = false;
+        transforms.0[0].preview = Some(layer_render::TransformTarget {target,selection:None,
             transform:layer_core::ImageTransform {placement:layer_core::LayerPlacement {mesh:Some(Arc::new(mesh)),..Default::default()},..Default::default()}});
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
         let region=transforms.prepare_region(r,&mut encoder,target,layer_core::Affine::IDENTITY,destination,
@@ -2587,7 +2747,7 @@ mod prepared_region_tests {
         let a=create_target(&r.device,[64;2],wgpu::TextureFormat::Rgba32Float,"first prepared mesh");
         let b=create_target(&r.device,[64;2],wgpu::TextureFormat::Rgba32Float,"second prepared mesh");
         let first=prepare(&mut r,target,0.,&a.1);let second=prepare(&mut r,target,16.,&b.1);
-        assert_eq!(r.transforms.as_ref().unwrap().0[0].display_mesh.storage_bytes(),0);
+        assert_eq!(r.transforms.as_ref().unwrap().2.buffers.storage_bytes(),0);
         encode(&mut r,&[first,second]).submit(&r.queue);crate::test_support::complete(&r);
         let first=pixel(&r,&a.0);let second=pixel(&r,&b.0);
         assert!(first[0]>0.99 && first[3]>0.99,"first geometry: {first:?}");

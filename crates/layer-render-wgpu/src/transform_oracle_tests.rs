@@ -266,9 +266,10 @@ impl Oracle {
 /// Every Float32 texel of the layer's pages, by layer pixel.
 fn pages(r: &WgpuRasterizer, scene: SceneView<'_>, desired: &layer_render::TransformPreview) -> Vec<([u32; 2], [f32; 4])> {
     let transforms = r.transforms.as_ref().unwrap();
-    let capture = transforms.declared_capture(r, scene, desired).unwrap();
+    let entry = &desired.targets[0];
+    let capture = transforms.declared_capture(r, scene, desired.moving, entry).unwrap();
     let mut texels = Vec::new();
-    for page in &r.paint_layers.iter().find(|layer| layer.id == desired.target).unwrap().pages {
+    for page in &r.paint_layers.iter().find(|layer| layer.id == entry.target).unwrap().pages {
         let expected = transforms.requested_version_for_capture(r, &capture, layer_core::raster::RasterPlane::Color, page.coordinate).unwrap();
         let bytes = page_bytes(r, &page.active().read(expected, None).unwrap().value().texture);
         let origin = page.coordinate.map(|v| v * PAGE_SIZE);
@@ -335,15 +336,15 @@ fn native_transforms_match_an_independent_oracle_for_every_filter_and_map() {
         ] {
             for map in &maps {
                 transaction += 1;
-                let preview = layer_render::TransformPreview {
+                let preview = layer_render::TransformPreview::single(
                     transaction,
-                    moving: false,
-                    target: target(&layer),
-                    selection: selection.clone(),
-                    transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..map.clone() },
+                    false,
+                    target(&layer),
+                    selection.clone(),
+                    ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..map.clone() },
                         ..Default::default()
                     },
-                };
+                );
                 r.set_transform_preview(Some(&preview)).unwrap();
                 crate::test_support::submit_settled(&mut r, FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) });
                 let h = map.projective().unwrap().0.map(f64::from);
@@ -381,13 +382,13 @@ fn transforms_that_keep_their_source_place_the_moved_copy_over_the_original() {
                 source_from_owner: None,
                 source_base: None,
                 };
-                r.set_transform_preview(Some(&layer_render::TransformPreview {
+                r.set_transform_preview(Some(&layer_render::TransformPreview::single(
                     transaction,
-                    moving: false,
-                    target: target(&layer),
-                    selection: selection.clone(),
+                    false,
+                    target(&layer),
+                    selection.clone(),
                     transform,
-                }))
+                )))
                 .unwrap();
                 crate::test_support::submit_settled(&mut r, FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) });
                 let h = Projective::from_affine(affine).0.map(f64::from);
@@ -413,11 +414,11 @@ fn minified_native_transforms_average_the_pixel_footprint() {
         .enumerate()
     {
         for scale in [1. / 3., 0.25] {
-            r.set_transform_preview(Some(&layer_render::TransformPreview {
-                transaction: transaction as u64 * 2 + u64::from(scale < 0.3) + 1,
-                moving: false,
-                target: target(&layer),
-                selection: Some(
+            r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+                transaction as u64 * 2 + u64::from(scale < 0.3) + 1,
+                false,
+                target(&layer),
+                Some(
                     Selection::polygon(vec![
                         Point::default(),
                         Point { x: 300., y: 0. },
@@ -426,7 +427,7 @@ fn minified_native_transforms_average_the_pixel_footprint() {
                     ])
                     .unwrap(),
                 ),
-                transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..LayerPlacement::from_affine(Affine::around(
+                ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..LayerPlacement::from_affine(Affine::around(
                         Point::default(),
                         [scale; 2],
                         0.1,
@@ -434,7 +435,7 @@ fn minified_native_transforms_average_the_pixel_footprint() {
                     )) },
                     ..Default::default()
                 },
-            }))
+            )))
             .unwrap();
             crate::test_support::submit_settled(&mut r, FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) });
             let values: Vec<f32> = pages(&r, layer.scene(), r.transform_preview.as_ref().unwrap())
@@ -460,15 +461,15 @@ fn bicubic_and_lanczos_mask_transforms_keep_scalar_coverage_within_the_unit_inte
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let layer = masked(EXTENT, [[20., 20.], [60., 20.], [60., 60.], [20., 60.]]);
         crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(layer.scene(), EXTENT) });
-        r.set_transform_preview(Some(&layer_render::TransformPreview {
-            transaction: 1,
-            moving: false,
-            target: mask_target(&layer),
-            selection: None,
-            transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..LayerPlacement::from_affine(Affine([3.7, 0.3, -0.2, 3.9, 1.5, 0.5])) },
+        r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+            1,
+            false,
+            mask_target(&layer),
+            None,
+            ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..LayerPlacement::from_affine(Affine([3.7, 0.3, -0.2, 3.9, 1.5, 0.5])) },
                 ..Default::default()
             },
-        }))
+        )))
         .unwrap();
         crate::test_support::submit_settled(&mut r, FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) });
         let values: Vec<f32> = mask_values(&r, mask_target(&layer)).into_values().flatten().collect();
@@ -605,7 +606,7 @@ fn folded_warp_jobs_bind_the_filtered_samples_between_branches() {
     let geometry = Arc::new(crate::paint_transform::mesh::MeshGeometry::new(&mesh, Projective::IDENTITY, None));
     let transform = ImageTransform { placement: LayerPlacement { mesh:Some(Arc::new(mesh)), interpolation:Interpolation::Linear,
         ..Default::default() }, ..Default::default() };
-    let splitter = crate::paint_transform::snapshot::Splitter::new(bounds,&transform,Some(geometry.clone()),|_|true).unwrap();
+    let splitter = crate::paint_transform::snapshot::Splitter::new(bounds,&transform,Some(geometry.clone().into()),|_|true).unwrap();
     let mut jobs = Vec::new();
     splitter.split(bounds,&mut jobs).unwrap();
     let (positions,_) = mesh_positions(&geometry,extent);
@@ -700,15 +701,15 @@ fn native_mesh_transforms_match_the_cpu_tessellation_including_folds() {
                 Interpolation::Lanczos,
             ] {
                 transaction += 1;
-                r.set_transform_preview(Some(&layer_render::TransformPreview {
+                r.set_transform_preview(Some(&layer_render::TransformPreview::single(
                     transaction,
-                    moving: false,
-                    target: target(&layer),
-                    selection: selection.clone(),
-                    transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..layer_core::LayerPlacement { mesh: Some(Arc::new(mesh.clone())), ..Default::default() } },
+                    false,
+                    target(&layer),
+                    selection.clone(),
+                    ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..layer_core::LayerPlacement { mesh: Some(Arc::new(mesh.clone())), ..Default::default() } },
                         ..Default::default()
                     },
-                }))
+                )))
                 .unwrap();
                 crate::test_support::submit_settled(&mut r, FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) });
                 let texels = pages(&r, layer.scene(), r.transform_preview.as_ref().unwrap());
@@ -763,15 +764,15 @@ fn mask_warps_seeded_from_an_affine_match_the_affine() {
                 let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
                 let layer = masked(EXTENT, [[20., 20.], [150., 30.], [120., 160.], [30., 110.]]);
                 crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(layer.scene(), EXTENT) });
-                r.set_transform_preview(Some(&layer_render::TransformPreview {
-                    transaction: 1,
-                    moving: false,
-                    target: mask_target(&layer),
-                    selection: None,
-                    transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..map.clone() },
+                r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+                    1,
+                    false,
+                    mask_target(&layer),
+                    None,
+                    ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..map.clone() },
                         ..Default::default()
                     },
-                }))
+                )))
                 .unwrap();
                 crate::test_support::submit_settled(&mut r, FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) });
                 mask_values(&r, mask_target(&layer))
@@ -873,7 +874,7 @@ fn a_zone_plate_reduced_to_an_eighth_matches_an_area_reduction() {
         let page = r.paint_layers[0].pages.iter().find(|p| p.coordinate == [0, 0]).unwrap();
         let expected = if let Some(desired) = desired {
             let transforms = r.transforms.as_ref().unwrap();
-            let capture = transforms.declared_capture(r, scene, desired).unwrap();
+            let capture = transforms.declared_capture(r, scene, desired.moving, &desired.targets[0]).unwrap();
             transforms.requested_version_for_capture(r, &capture, layer_core::raster::RasterPlane::Color, page.coordinate).unwrap()
         } else { r.raster_version_for(scene, target(&layer), layer_core::raster::RasterPlane::Color, page.coordinate).unwrap() };
         let bytes = page_bytes(r, &page.active().read(expected, None).unwrap().value().texture);
@@ -884,13 +885,13 @@ fn a_zone_plate_reduced_to_an_eighth_matches_an_area_reduction() {
             })
             .collect::<Vec<_>>()
     };
-    r.set_transform_preview(Some(&layer_render::TransformPreview {
-        transaction: 1,
-        moving: true,
-        target: target(&layer),
-        selection: None,
-        transform: transform.clone(),
-    }))
+    r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+        1,
+        true,
+        target(&layer),
+        None,
+        transform.clone(),
+    )))
     .unwrap();
     submit(&mut r, &layer, &[], false);
     let preview = largest_difference(reduced(&r, layer.scene(), r.transform_preview.as_ref()).into_iter(), &expected);

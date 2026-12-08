@@ -50,27 +50,28 @@ impl Reads {
 pub(crate) struct Capture {
     source: SceneSnapshot,
     versions: raster::contents::Versions,
-    preview: layer_render::TransformPreview,
+    preview: layer_render::TransformTarget,
+    moving: bool,
     definition: ContentVersion,
     authored: ContentVersion,
     cut: ContentVersion,
     taps:u32,
-    mesh: Option<Arc<paint_transform::mesh::MeshGeometry>>,
+    mesh: Option<paint_transform::mesh::PlacedMesh>,
 }
 impl Capture {
-    pub fn new(source:SceneSnapshot,versions:raster::contents::Versions,preview:layer_render::TransformPreview,
-        mesh:Option<Arc<paint_transform::mesh::MeshGeometry>>)->Self {
+    pub fn new(source:SceneSnapshot,versions:raster::contents::Versions,preview:layer_render::TransformTarget,moving:bool,
+        mesh:Option<paint_transform::mesh::PlacedMesh>)->Self {
         let context=recipe(&(source.view().composition().color,source.view().color_mode(preview.target)));
-        let definition=ContentVersion::derive(context,&[transform_version(&preview)]);
-        let authored=ContentVersion::derive(context,&[transform_version(&layer_render::TransformPreview {moving:false,..preview.clone()})]);
-        let cut=ContentVersion::derive(context,&[cut_version(&preview)]);
-        let taps=crate::pixel_transform::exact_taps(&preview.drawn());
-        let mesh=mesh.or_else(||preview.drawn().placement.mesh.as_ref().map(|mesh|
-            Arc::new(paint_transform::mesh::MeshGeometry::new(mesh,preview.drawn().placement.outer,None))));
-        Self {source,versions,preview,definition,authored,cut,taps,mesh}
+        let definition=ContentVersion::derive(context,&[transform_version(&preview,moving)]);
+        let authored=ContentVersion::derive(context,&[transform_version(&preview,false)]);
+        let cut=ContentVersion::derive(context,&[cut_version(&preview,moving)]);
+        let taps=crate::pixel_transform::exact_taps(&preview.drawn(moving));
+        let mesh=mesh.or_else(||preview.drawn(moving).placement.mesh.as_ref().map(|mesh|
+            paint_transform::mesh::PlacedMesh::from_geometry(Arc::new(paint_transform::mesh::MeshGeometry::new(mesh,preview.drawn(moving).placement.outer,None)))));
+        Self {source,versions,preview,moving,definition,authored,cut,taps,mesh}
     }
-    pub fn with_preview(&self,preview:layer_render::TransformPreview,mesh:Option<Arc<paint_transform::mesh::MeshGeometry>>)->Self {
-        Self::new(self.source.clone(),self.versions.clone(),preview,mesh).with_taps(self.taps)
+    pub fn with_preview(&self,preview:layer_render::TransformTarget,moving:bool,mesh:Option<paint_transform::mesh::PlacedMesh>)->Self {
+        Self::new(self.source.clone(),self.versions.clone(),preview,moving,mesh).with_taps(self.taps)
     }
     pub fn with_taps(mut self,taps:u32)->Self {self.taps=taps;self}
     pub fn original(&self,plane:RasterPlane,coordinate:[u32;2])->ContentVersion {self.versions.tile(plane,coordinate)}
@@ -88,7 +89,8 @@ impl Capture {
         ContentVersion::derive(0x63617074757265,&inputs)
     }
     pub fn source_versions(&self)->&raster::contents::Versions {&self.versions}
-    pub fn desired_preview(&self)->&layer_render::TransformPreview {&self.preview}
+    pub fn desired_preview(&self)->&layer_render::TransformTarget {&self.preview}
+    pub fn moving(&self)->bool {self.moving}
     pub fn matches_source(&self,plane:RasterPlane,current:&raster::contents::Versions)->Option<bool> {self.versions.root(plane).matches(&current.root(plane))}
     pub fn version(&self,plane:RasterPlane,region:DocRect,taps:u32)->Result<ContentVersion,GpuRasterError> {
         Ok(ContentVersion::derive(recipe(&(taps,raster::contents::index(plane))),&[self.region_version(plane,region.translated(self.source.view().target_offset(self.preview.target)),false)?]))
@@ -106,7 +108,7 @@ impl Capture {
             inputs.push(self.versions.root(plane));
         } else {
             let region=region.translated(scene.target_offset(target).map(|value|-value)).to_rect();
-            let needed=paint_transform::snapshot::source_region(&self.preview.drawn(),region,extent,self.mesh.clone())?;
+            let needed=paint_transform::snapshot::source_region(&self.preview.drawn(self.moving),region,extent,self.mesh.clone())?;
             inputs.push(self.versions.region(plane,needed));
             if self.preview.selection.is_some() || self.preview.transform.keep_source {
                 inputs.push(self.versions.region(plane,pixel_rect(region,extent)));
@@ -245,22 +247,20 @@ impl Prepared {
         }
         let mut needed=Vec::new();
         if let Some(desired)=r.transform_preview.as_ref() {
-            let mut add = |desired: &layer_render::TransformPreview| -> Result<(), GpuRasterError> {
-                if declared.captures.contains_key(&desired.target) { return Ok(()); }
-                match r.transforms.as_ref().ok_or(GpuRasterError::NotReady).and_then(|transforms| transforms.declared_capture(r, packet.scene, desired)) {
-                    Ok(capture) => { declared.captures.insert(desired.target, capture); Ok(()) }
-                    Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_)) => { needed.push(desired.target); Ok(()) }
+            let mut add = |moving, target: &layer_render::TransformTarget| -> Result<(), GpuRasterError> {
+                if declared.captures.contains_key(&target.target) { return Ok(()); }
+                match r.transforms.as_ref().ok_or(GpuRasterError::NotReady).and_then(|transforms| transforms.declared_capture(r, packet.scene, moving, target)) {
+                    Ok(capture) => { declared.captures.insert(target.target, capture); Ok(()) }
+                    Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_)) => { needed.push(target.target); Ok(()) }
                     Err(error) => Err(error),
                 }
             };
             if r.refused_transform.as_ref() == Some(desired) {
                 if let Some(transforms) = r.transforms.as_ref() {
-                    for shown in transforms.shown_previews() { add(shown)?; }
+                    for (moving, target) in transforms.shown_targets() { add(moving, target)?; }
                 }
             } else {
-                for desired in [Some(desired.clone()), desired.companion(packet.scene)].into_iter().flatten() {
-                    add(&desired)?;
-                }
+                for target in &desired.targets { add(desired.moving, target)?; }
             }
         }
         if declared.preview.is_none() {
@@ -637,21 +637,21 @@ fn path_version(path:&layer_core::authored::vector::PathItem)->ContentVersion {
     }
     ContentVersion::derive(name.0,&[path.geometry.content_version()])
 }
-fn cut_version(preview:&layer_render::TransformPreview)->ContentVersion {
-    let transform=preview.drawn();let mut name=Recipe::new();let mut inputs=Vec::new();
+fn cut_version(preview:&layer_render::TransformTarget,moving:bool)->ContentVersion {
+    let transform=preview.drawn(moving);let mut name=Recipe::new();let mut inputs=Vec::new();
     name.add(&(preview.target,transform.keep_source,transform.source_from_owner.map(|map|map.0.map(f32::to_bits))));
     if let Some(base)=&transform.source_base {let mut base_name=Recipe::new();base_name.add(&base.offset);base_name.tag(&base.policy);inputs.push(ContentVersion::derive(base_name.0,&[base.image.content_version()]));}
     if let Some(selection)=&preview.selection {inputs.push(selection.content_version());}
     ContentVersion::derive(name.0,&inputs)
 }
-fn transform_version(preview:&layer_render::TransformPreview)->ContentVersion {
-    let transform=preview.drawn();let mut name=Recipe::new();
+fn transform_version(preview:&layer_render::TransformTarget,moving:bool)->ContentVersion {
+    let transform=preview.drawn(moving);let mut name=Recipe::new();
     name.floats(transform.placement.outer.0);name.tag(&transform.placement.interpolation);name.add(&transform.placement.mesh.is_some());
     if let Some(mesh)=&transform.placement.mesh {
         name.floats(mesh.frame.0);for breaks in &mesh.breakpoints {name.add(&breaks.len());name.floats(breaks.iter().copied());}
         name.add(&mesh.net.len());for point in mesh.net.iter() {name.floats([point.x,point.y]);}
     }
-    ContentVersion::derive(name.0,&[cut_version(preview)])
+    ContentVersion::derive(name.0,&[cut_version(preview,moving)])
 }
 fn preview_version(packet:FramePacket<'_>,batch:&DabBatch,captured:Option<&ContentVersion>)->Result<Option<ContentVersion>,GpuRasterError> {
     #[cfg(test)] crate::test_support::PassCounts {preview_definitions:1,..Default::default()}.record();
@@ -1130,7 +1130,7 @@ fn operation_version(operation:&layer_core::RasterOperation,captured:Option<&Inp
     match &operation.kind {
         O::ColorMode(mode)=>name.add(mode),O::ApplyMask|O::Coverage=>{},O::Erase {alpha_locked}=>name.add(alpha_locked),
         O::Transform(transform)=>{
-            let preview=layer_render::TransformPreview {transaction:0,moving:false,target:SourceTarget::Coverage(coverage.target),selection:None,transform:transform.clone()};inputs.push(transform_version(&preview));
+            let preview=layer_render::TransformTarget {target:SourceTarget::Coverage(coverage.target),selection:None,transform:transform.clone()};inputs.push(transform_version(&preview,false));
         },
         O::Figure(figure)=>{name.tag(&figure.shape);name.tag(&figure.paint);name.floats([figure.start.x,figure.start.y,figure.end.x,figure.end.y,figure.width]);for color in figure.colors {name.floats(color);}name.add(&(figure.alpha_locked,figure.erase));},
         O::Fill {texture:fill_texture,color,alpha_locked,edges,underfill}=>{
@@ -1432,8 +1432,8 @@ pub(super) mod tests {
     #[test]
     fn captured_transforms_read_regional_versions_from_the_held_source() {
         let (mut document,target)=document();let key=|x|TileKey {plane:RasterPlane::Color,coordinate:[x,0]};let mut data=RasterData::default();data.tiles.insert(key(0),tile());data.tiles.insert(key(3),tile());install(&mut document,target,data.clone());
-        let preview=layer_render::TransformPreview {transaction:1,moving:false,target,selection:None,transform:layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x:256.,y:0.}))};
-        let capture=|document:&Document|Capture::new(document.scene().snapshot(),prepared(document).versions(target).unwrap().clone(),preview.clone(),None);
+        let preview=layer_render::TransformTarget {target,selection:None,transform:layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x:256.,y:0.}))};
+        let capture=|document:&Document|Capture::new(document.scene().snapshot(),prepared(document).versions(target).unwrap().clone(),preview.clone(),false,None);
         let node=source(target);let region=PixelRect::new(256,0,512,256).into();let prepare=|document:&Document| {let mut declared=Declared::default();declared.captures.insert(target,capture(document));Prepared::from_scene(packet(document.scene(),document.composition().size),declared).unwrap()};
         let initial=prepare(&document);let before=initial.expected(&node,region,0,0).unwrap();
         data.tiles.insert(key(3),tile());install(&mut document,target,data.clone());

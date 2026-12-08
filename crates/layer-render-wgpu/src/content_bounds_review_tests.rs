@@ -296,17 +296,17 @@ fn transferred_bounds_request_keeps_accumulated_alpha_animation_phase_after_paus
 
 
 fn target_bytes(renderer: &mut WgpuRasterizer, scene: layer_core::SceneView<'_>, target: SourceTarget,
-    desired: Option<&layer_render::TransformPreview>) -> Vec<u8> {
+    desired: Option<(bool, &layer_render::TransformTarget)>) -> Vec<u8> {
     if desired.is_none() {
         if target.is_coverage() {return crate::test_support::mask_page_bytes(renderer,target,[0;2]);}
         let tile=crate::test_support::submit_encoded(renderer,|r,encoder|crate::test_support::query_ready(r,encoder,|r,encoder|r.raw_layer_tile(target,[0;2],crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh,encoder).map(|tile|tile.map(crate::source_access::Sampled::uncertified)))).unwrap();
         return crate::layer_tests::page_bytes(renderer,&tile.texture);
     }
-    let desired=desired.unwrap();
+    let (moving, desired) = desired.unwrap();
     let plane = if target.is_coverage() { RasterPlane::Mask } else { RasterPlane::Color };
     assert_eq!(desired.target, target);
     let transforms = renderer.transforms.as_ref().unwrap();
-    let capture = transforms.declared_capture(renderer, scene, desired).unwrap();
+    let capture = transforms.declared_capture(renderer, scene, moving, desired).unwrap();
     let expected=transforms.requested_version_for_capture(renderer, &capture, plane, [0, 0]).unwrap();
     if target.is_coverage() {
         let page=&renderer.layer_masks.previews[&(target,[0;2])].page;
@@ -354,18 +354,29 @@ fn identity_warp_preserves_linked_companion_pixels_outside_primary_tight_bounds(
         frame(&mut renderer, true);
         let original = target_bytes(&mut renderer, document.scene(), companion, None);
         let original_primary = target_bytes(&mut renderer, document.scene(), primary, None);
-        let preview = layer_render::TransformPreview {
-            transaction: 1, moving: false, target: primary, selection: None,
-            transform: layer_core::ImageTransform { placement: layer_core::LayerPlacement { interpolation: layer_core::Interpolation::Nearest, ..layer_core::LayerPlacement { mesh: Some(Arc::new(layer_core::MeshMap::identity(prepared, [3, 3]).unwrap())), ..Default::default() } },
-                ..Default::default()
+        let preview = layer_render::TransformPreview::with_targets(
+            document.scene(),
+            1,
+            false,
+            layer_render::TransformTarget {
+                target: primary,
+                selection: None,
+                transform: layer_core::ImageTransform {
+                    placement: layer_core::LayerPlacement {
+                        interpolation: layer_core::Interpolation::Nearest,
+                        ..layer_core::LayerPlacement { mesh: Some(Arc::new(layer_core::MeshMap::identity(prepared, [3, 3]).unwrap())), ..Default::default() }
+                    },
+                    ..Default::default()
+                },
             },
-        };
-        let linked = preview.companion(document.scene()).unwrap();
-        assert_eq!(linked.target, companion);
+            [companion],
+        )
+        .unwrap();
+        assert_eq!(preview.targets[1].target, companion);
         renderer.set_transform_preview(Some(&preview)).unwrap();
         frame(&mut renderer, false);
-        let warped = target_bytes(&mut renderer, document.scene(), companion, Some(&linked));
-        let warped_primary = target_bytes(&mut renderer, document.scene(), primary, Some(&preview));
+        let warped = target_bytes(&mut renderer, document.scene(), companion, Some((preview.moving, &preview.targets[1])));
+        let warped_primary = target_bytes(&mut renderer, document.scene(), primary, Some((preview.moving, &preview.targets[0])));
         renderer.set_transform_preview(None).unwrap();
         frame(&mut renderer, false);
         assert!(target_bytes(&mut renderer, document.scene(), companion, None) == original, "Cancel restores exact companion pixels");

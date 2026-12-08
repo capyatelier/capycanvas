@@ -1446,7 +1446,7 @@ mod replacement_tests {
         let frame=crate::test_support::packet(document.scene(),extent);
         crate::memory::memory_tests::legacy_scene_frame(&mut renderer,frame);
         let id=document.scene().source_target(document.scene().order()[0]).unwrap();
-        renderer.set_transform_preview(Some(&layer_render::TransformPreview {transaction:1,target:id,moving:true,selection:None,transform:Default::default()})).unwrap();
+        renderer.set_transform_preview(Some(&layer_render::TransformPreview::single(1,true,id,None,Default::default()))).unwrap();
         let mut scene=Scene::new(&renderer).unwrap();scene.scale_sources.prepare(&renderer,frame,&[]);
         let mut cache=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,0,PixelRect::new(0,0,512,512)),evaluation:Evaluation::Tiled(2)},document.scene().order().len());
         crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);

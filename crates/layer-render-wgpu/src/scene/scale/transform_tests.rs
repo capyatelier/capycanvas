@@ -23,10 +23,10 @@ fn navigator_visibility_preserves_keyed_transform_presentation() {
         else if let Some(presenter) = &mut presenter {
             presenter.set_overviews(&r, if visible { std::slice::from_ref(&overview) } else { &[] });
         }
-        r.set_transform_preview(Some(&layer_render::TransformPreview {
-            transaction: 1, target: source_at(&doc,0), moving: true, selection: None,
-            transform: ImageTransform::affine(Affine::translation(Point { x, y: 0. })),
-        })).unwrap();
+        r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+            1, true, source_at(&doc,0), None,
+            ImageTransform::affine(Affine::translation(Point { x, y: 0. })),
+        ))).unwrap();
         submit_published(&mut r, frame);
         assert_keyed_presentation(&r);
         assert!(display_pixels(&r).iter().flatten().any(|value| *value != 0.));
@@ -79,8 +79,8 @@ fn keyed_transforms_present_rotated_views_and_navigators() {
         submit_published(&mut r, frame); submit_published(&mut exact, frame);
         frame.composite_all = false;
         for map in [LayerPlacement::from_affine(Affine([0.8, 0.12, -0.1, 0.9, 40., 0.])), LayerPlacement::from_projective(projective)] {
-            let preview = layer_render::TransformPreview { transaction: 1, target: source_at(&doc,0), moving: true,
-                selection: selected.then(|| selection.clone()), transform: ImageTransform { placement: map, ..Default::default() } };
+            let preview = layer_render::TransformPreview::single(1, true, source_at(&doc,0),
+                selected.then(|| selection.clone()), ImageTransform { placement: map, ..Default::default() });
             frame.time_seconds += 0.1;
             let work = r.metrics.composited_pixels;
             for renderer in [&mut r, &mut exact] {
@@ -150,8 +150,8 @@ fn pass_through_children_above_a_transform_keep_shared_display_composition() {
         frame.composite_all = false;
         let original = display_pixels(&r);
         for step in 1..4 {
-            let transform = layer_render::TransformPreview { transaction: 1, target: moving, moving: step < 3, selection: None,
-                transform: ImageTransform::affine(Affine::translation(Point { x: 8. * step as f32, y: -4. })) };
+            let transform = layer_render::TransformPreview::single(1, step < 3, moving, None,
+                ImageTransform::affine(Affine::translation(Point { x: 8. * step as f32, y: -4. })));
             for renderer in [&mut r, &mut exact] {
                 renderer.set_transform_preview(Some(&transform)).unwrap(); crate::test_support::submit_ready(renderer, frame).unwrap();
             }
@@ -215,8 +215,8 @@ fn transform_sources_compose_with_the_stack_without_native_preview_during_motion
             submit_published(&mut r, frame); submit_published(&mut exact, frame);
             let original = display_pixels(&r);
             for (step, map) in maps.iter().enumerate() {
-                let preview = layer_render::TransformPreview { transaction: 1, target: id, moving: true,
-                    selection: selection.clone(), transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Bicubic, ..map.clone() }, ..Default::default() } };
+                let preview = layer_render::TransformPreview::single(1, true, id,
+                    selection.clone(), ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Bicubic, ..map.clone() }, ..Default::default() });
                 for renderer in [&mut r, &mut exact] {
                     renderer.set_transform_preview(Some(&preview)).unwrap(); crate::test_support::submit_ready(renderer, frame).unwrap();
                 }
@@ -259,10 +259,10 @@ fn transform_queries_keep_only_the_native_tiles_the_requested_window_reads() {
     frame.view.document_to_surface = [0.125, 0., 0., 0.125, 0., 0.];
     frame.composite_all = false;
     crate::test_support::submit_ready(&mut r, frame).unwrap();
-    r.set_transform_preview(Some(&layer_render::TransformPreview {
-        transaction: 1, target: source_at(&doc,0), moving: false, selection: None,
-        transform: ImageTransform::affine(Affine::translation(Point { x: 13.5, y: -5.25 })),
-    })).unwrap();
+    r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+        1, false, source_at(&doc,0), None,
+        ImageTransform::affine(Affine::translation(Point { x: 13.5, y: -5.25 })),
+    ))).unwrap();
     crate::test_support::submit_ready(&mut r, frame).unwrap();
     let mut capture = artwork::Capture::default();
     while r.next_frame()==layer_render::FrameDemand::Work { r.wait_idle().unwrap(); crate::test_support::submit_ready(&mut r, frame).unwrap(); }
@@ -290,10 +290,10 @@ fn transform_zoom_release_and_commit_preserve_native_pixels() {
     let extent = doc.composition().size;
     let selection = Selection::polygon([[150.,50.],[350.,50.],[350.,200.],[150.,200.]]
         .map(|[x,y]| Point { x,y }).to_vec()).unwrap();
-    let mut preview = layer_render::TransformPreview { transaction: 1, target: source_at(&doc,0),
-        moving: true, selection: Some(selection.clone()),
-        transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Bicubic, ..LayerPlacement::from_affine(
-            Affine::around(Point { x: 250., y: 125. }, [3.2,2.1], 0.31, Point { x: 7., y: -3. })) }, ..Default::default() } };
+    let mut preview = layer_render::TransformPreview::single(1, true, source_at(&doc,0),
+        Some(selection.clone()),
+        ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Bicubic, ..LayerPlacement::from_affine(
+            Affine::around(Point { x: 250., y: 125. }, [3.2,2.1], 0.31, Point { x: 7., y: -3. })) }, ..Default::default() });
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let mut exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     exact.test.reference = true;
@@ -323,7 +323,7 @@ fn transform_zoom_release_and_commit_preserve_native_pixels() {
     let mut coverage=CoverageSnapshot::reveal_all(doc.artwork.coverage.next_handle(),extent, [0, 0]);
     coverage.source.default_coverage=0.;coverage.selection=Some(selection);
     let operation = layer_core::RasterOperation { placement: Affine::IDENTITY, coverage,
-        kind: layer_core::RasterOperationKind::Transform(preview.transform) };
+        kind: layer_core::RasterOperationKind::Transform(preview.targets[0].transform.clone()) };
     let batch = layer_render::DabBatch { kind: layer_render::DabBatchKind::RasterOperation(0), dab_count: 0,
         ..dab_batch(source_at(&doc,0), crate::layer_tests::preset_style(DefaultBrushPreset::GPen), operation.bounds(extent)) };
     Arc::make_mut(&mut paint_mut(&mut doc,0).operations).push(operation);
@@ -355,8 +355,13 @@ fn transformed_group_children_keep_clipping_and_linked_mask_semantics() {
         submit_published(&mut r, frame); submit_published(&mut exact, frame);
         let original = display_pixels(&r);
         for offset in [9.,-13.] {
-            let preview = layer_render::TransformPreview { transaction: 1, target: id, moving: true, selection: None,
-                transform: ImageTransform::affine(Affine::translation(Point { x: offset, y: 5. })) };
+            let primary = layer_render::TransformTarget {
+                target: id,
+                selection: None,
+                transform: ImageTransform::affine(Affine::translation(Point { x: offset, y: 5. })),
+            };
+            let other = linked.then_some(if mask_target { paint } else { SourceTarget::Coverage(mask) });
+            let preview = layer_render::TransformPreview::with_targets(doc.scene(), 1, true, primary, other).unwrap();
             for renderer in [&mut r, &mut exact] {
                 renderer.set_transform_preview(Some(&preview)).unwrap(); crate::test_support::submit_ready(renderer, frame).unwrap();
             }
@@ -382,9 +387,9 @@ fn retained_transform_detail_still_filters_the_current_output_footprint() {
     let original = display_pixels(&r);
     let mut work = 0;
     for (step, scale) in [4.,1.,4.,1.].into_iter().enumerate() {
-        r.set_transform_preview(Some(&layer_render::TransformPreview { transaction: 1, target: source_at(&doc,0),
-            moving: true, selection: None, transform: ImageTransform::affine(
-                Affine::around(Point { x: 32., y: 16. }, [scale;2], 0., Point::default())) })).unwrap();
+        r.set_transform_preview(Some(&layer_render::TransformPreview::single(1, true, source_at(&doc,0),
+            None, ImageTransform::affine(
+                Affine::around(Point { x: 32., y: 16. }, [scale;2], 0., Point::default()))))).unwrap();
         crate::test_support::submit_ready(&mut r, frame).unwrap();
         if step == 0 { work = r.test.reduced_pages.get(); }
         else { assert_eq!(r.test.reduced_pages.get(), work, "the immutable source is not recaptured on scale oscillations"); }
@@ -406,17 +411,17 @@ fn whole_image_selections_reserve_one_transform_input_pyramid() {
     let mut frame = packet(doc.scene(), extent);
     frame.composite_all = false; frame.view.document_to_surface = [0.1597,0.,0.,0.1597,0.,0.];
     let plan = display_mips::Plan::at(extent, 2);
-    let mut preview = layer_render::TransformPreview { transaction: 1, target: source_at(&doc,0),
-        moving: true, selection: None, transform: ImageTransform::affine(Affine([4.,0.,0.,4.,0.,0.])) };
+    let mut preview = layer_render::TransformPreview::single(1, true, source_at(&doc,0),
+        None, ImageTransform::affine(Affine([4.,0.,0.,4.,0.,0.])));
     r.set_transform_preview(Some(&preview)).unwrap();
     r.begin_frame_memory(frame);
     assert_eq!(request(&r, frame).ok().map(|q| q.plan.level), Some(2));
-    preview.selection = Some(Selection::polygon([[0.,0.],[4248.,0.],[4248.,2832.],[0.,2832.]]
+    preview.targets[0].selection = Some(Selection::polygon([[0.,0.],[4248.,0.],[4248.,2832.],[0.,2832.]]
         .map(|[x,y]| Point { x,y }).to_vec()).unwrap());
     r.set_transform_preview(Some(&preview)).unwrap();
     r.begin_frame_memory(frame);
     assert_eq!(request(&r, frame).ok().map(|q| q.plan.level), Some(2));
-    preview.selection = Some(Selection::polygon([[0.,0.],[2124.,0.],[2124.,2832.],[0.,2832.]]
+    preview.targets[0].selection = Some(Selection::polygon([[0.,0.],[2124.,0.],[2124.,2832.],[0.,2832.]]
         .map(|[x,y]| Point { x,y }).to_vec()).unwrap());
     r.set_transform_preview(Some(&preview)).unwrap();
     r.begin_frame_memory(frame);
@@ -429,10 +434,11 @@ fn whole_image_selections_reserve_one_transform_input_pyramid() {
         pollster::block_on(r.compilation.prepare_all([&r.recipes.display.reduce, &r.recipes.display.fused_reduce]
             .into_iter().chain(r.selection_clip.pipelines()))).unwrap();
         let mut transforms = crate::paint_transform::PaintTransforms::new(&r.device);
-        let preview = layer_render::TransformPreview { selection, ..preview.clone() };
-        let level = crate::paint_transform::input_level(plan.level, &preview, extent);
+        let mut preview = preview.clone();
+        preview.targets[0].selection = selection;
+        let level = crate::paint_transform::input_level(plan.level, &preview.targets[0], extent);
         let full = PixelRect::full(extent);
-        assert_eq!(transforms.input_requirements(&preview, level, doc.scene()), (level, [full, if kept { full } else { PixelRect::EMPTY }]),
+        assert_eq!(transforms.input_requirements(preview.transaction, &preview.targets[0], level, doc.scene()), (level, [full, if kept { full } else { PixelRect::EMPTY }]),
             "{label}: transform input requirements");
         let pyramid = display_mips::Plan::at(extent, level).pixel_bytes_through(display_mips::MAX_LEVEL);
         let _budget = crate::memory::memory_tests::display_frame_with_budget(&mut r, frame, pyramid);
@@ -478,12 +484,12 @@ fn moved_copies_reconstruct_original_coverage_for_every_map() {
             LayerPlacement::from_projective(projective), layer_core::LayerPlacement { mesh: Some(Arc::new(mesh.clone())), ..Default::default() }, LayerPlacement::default()];
         for map in maps {
             for keep_source in [false,true] {
-                let preview = layer_render::TransformPreview { transaction: 1, target: id, moving: true,
-                    selection: selection.clone(), transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Bicubic, ..map.clone() }, keep_source, source_from_owner:None, source_base:None } };
+                let preview = layer_render::TransformPreview::single(1, true, id,
+                    selection.clone(), ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Bicubic, ..map.clone() }, keep_source, source_from_owner:None, source_base:None });
                 for renderer in [&mut r,&mut exact] {
                     renderer.set_transform_preview(Some(&preview)).unwrap(); crate::test_support::submit_ready(renderer, frame).unwrap();
                 }
-                if preview.transform.is_identity() {
+                if preview.is_identity() {
                     let actual=display_pixels(&r);
                     let largest = crate::test_support::max_error(&actual, &original_display);
                     let mismatches:Vec<_>=actual.iter().zip(&original_display).enumerate().filter(|(_, (a,b))|a.iter().zip(b.iter()).any(|(a,b)|(a-b).abs()>1e-5)).take(8).collect();
@@ -495,7 +501,7 @@ fn moved_copies_reconstruct_original_coverage_for_every_map() {
                 assert_eq!(r.test.source_captures.get(),1);
             }
         }
-        r.prepare_moving_pixels(None); r.set_transform_preview(None).unwrap(); crate::test_support::submit_ready(&mut r, frame).unwrap();
+        r.prepare_moving_pixels(Vec::new()); r.set_transform_preview(None).unwrap(); crate::test_support::submit_ready(&mut r, frame).unwrap();
         assert_eq!(r.readback_srgb_rgba8().unwrap(),original);
     }
 }
@@ -515,7 +521,7 @@ fn optional_transform_inputs_park_until_the_compiler_wakes_the_owner() {
     crate::test_support::submit_settled(&mut r,frame);
     while wake.try_recv().is_ok() {}
     r.shader_idle(false,false);
-    r.prepare_moving_pixels(Some((id,selection)));
+    r.prepare_moving_pixels(vec![(id,selection)]);
     frame.time_seconds+=0.1;
     crate::test_support::submit_published(&mut r,frame);
     let ready=std::time::Instant::now()+READBACK_TIMEOUT;
@@ -555,13 +561,13 @@ fn choosing_move_compiles_every_pipeline_its_first_drag_frame_draws_with() {
     let mut frame=packet(doc.scene(),extent);
     frame.composite_all=false;frame.view.document_to_surface=[0.25,0.,0.,0.25,0.,0.];
     crate::test_support::submit_settled(&mut r,frame);
-    r.prepare_moving_pixels(Some((id,selection.clone())));
+    r.prepare_moving_pixels(vec![(id,selection.clone())]);
     frame.time_seconds+=0.1;
     crate::test_support::submit_settled(&mut r,frame);
     let _paused=r.compilation.batch();
-    let drag=layer_render::TransformPreview {transaction:1,target:id,moving:true,selection:Some(selection),
-        transform:ImageTransform {placement:LayerPlacement {interpolation:Interpolation::Nearest,
-            ..LayerPlacement::from_affine(Affine::translation(Point {x:24.,y:0.}))},..Default::default()}};
+    let drag=layer_render::TransformPreview::single(1,true,id,Some(selection),
+        ImageTransform {placement:LayerPlacement {interpolation:Interpolation::Nearest,
+            ..LayerPlacement::from_affine(Affine::translation(Point {x:24.,y:0.}))},..Default::default()});
     r.set_transform_preview(Some(&drag)).unwrap();
     let mut required=crate::compile::Needs::default();
     r.transforms.as_ref().unwrap().require_frame(&r,frame,Some(&drag),&mut required);
@@ -585,7 +591,7 @@ fn move_transactions_adopt_prepared_inputs_and_invalidate_them_on_restore() {
     submit_published(&mut r, frame); submit_published(&mut exact, frame);
     let original = r.readback_srgb_rgba8().unwrap();
     r.background_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    r.prepare_moving_pixels(Some((id,part.clone())));
+    r.prepare_moving_pixels(vec![(id,part.clone())]);
     let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
     while !r.raster_dependencies_ready(frame, None) {
         assert!(std::time::Instant::now() < deadline);
@@ -602,19 +608,19 @@ fn move_transactions_adopt_prepared_inputs_and_invalidate_them_on_restore() {
     let paint_pages=|r:&WgpuRasterizer|r.paint_layers.iter().map(|l|l.pages.len()).sum::<usize>();
     let prepared=paint_pages(&r);
     for offset in [0.,64.,-32.] {
-        let preview=layer_render::TransformPreview {transaction:7,target: id,moving:true,selection:Some(part.clone()),
-            transform:ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Nearest, ..LayerPlacement::from_affine(Affine::translation(Point {x:offset,y:0.})) },keep_source:true,source_from_owner:None,source_base:None}};
+        let preview=layer_render::TransformPreview::single(7,true,id,Some(part.clone()),
+            ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Nearest, ..LayerPlacement::from_affine(Affine::translation(Point {x:offset,y:0.})) },keep_source:true,source_from_owner:None,source_base:None});
         for renderer in [&mut r,&mut exact] {renderer.set_transform_preview(Some(&preview)).unwrap();crate::test_support::submit_ready(renderer, frame).unwrap();}
         assert_eq!(r.test.source_captures.get(),captures);
         assert_eq!(r.test.reduced_pages.get(),reduced);
         assert_eq!(paint_pages(&r),prepared,"a move preview adds no paint pages");
         assert_eq!(r.readback_srgb_rgba8().unwrap(),exact.readback_srgb_rgba8().unwrap());
     }
-    r.prepare_moving_pixels(None);r.set_transform_preview(None).unwrap();crate::test_support::submit_ready(&mut r, frame).unwrap();
+    r.prepare_moving_pixels(Vec::new());r.set_transform_preview(None).unwrap();crate::test_support::submit_ready(&mut r, frame).unwrap();
     assert_eq!(r.readback_srgb_rgba8().unwrap(),original);
     paint_mut(&mut doc,0).raster =layer_core::raster::RasterRevision::pending();
     frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view.document_to_surface=[0.25,0.,0.,0.25,0.,0.];
-    r.prepare_moving_pixels(Some((id,part.clone())));crate::test_support::submit_ready(&mut r, frame).unwrap();
+    r.prepare_moving_pixels(vec![(id,part.clone())]);crate::test_support::submit_ready(&mut r, frame).unwrap();
     let captures=r.test.source_captures.get();let reduced=r.test.reduced_pages.get();
     assert!(captures>1);
     let restored=[(id,paint_at(&doc,0).raster.clone())];
@@ -630,8 +636,8 @@ fn native_previews_waiting_for_photo_tiles_draw_and_recompose_once_they_decode()
     let doc = document_at([769,513]);
     let extent = doc.composition().size;
     let mut frame = packet(doc.scene(),extent);
-    let preview = layer_render::TransformPreview {transaction:1,target:source_at(&doc,0),moving:false,selection:None,
-        transform:ImageTransform::affine(Affine::around(Point {x:384.,y:256.},[0.8,0.9],0.15,Point::default()))};
+    let preview = layer_render::TransformPreview::single(1,false,source_at(&doc,0),None,
+        ImageTransform::affine(Affine::around(Point {x:384.,y:256.},[0.8,0.9],0.15,Point::default())));
     let [mut waiting,mut decoded] = [(),()].map(|_| {
         let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         r.test.reference = true;
@@ -666,9 +672,9 @@ fn moving_pixels_invalidate_the_cut_only_when_its_coverage_changes() {
         submit_published(&mut r, frame); submit_published(&mut exact, frame);
         for (step,(offset,keep_source)) in [(384.,false),(416.,false),(416.,true),
             (448.,true),(448.,false),(0.,false)].into_iter().enumerate() {
-            let preview = layer_render::TransformPreview {transaction:1,target: source_at(&doc,0),
-                moving:true,selection:Some(selection.clone()),transform:ImageTransform { placement: LayerPlacement::from_affine(Affine::translation(Point {x:offset,y:0.})),
-                    keep_source,..Default::default()}};
+            let preview = layer_render::TransformPreview::single(1,true,source_at(&doc,0),
+                Some(selection.clone()),ImageTransform { placement: LayerPlacement::from_affine(Affine::translation(Point {x:offset,y:0.})),
+                    keep_source,..Default::default()});
             let revision=r.composite_revision;
             for renderer in [&mut r,&mut exact] {
                 renderer.set_transform_preview(Some(&preview)).unwrap();crate::test_support::submit_ready(renderer, frame).unwrap();
@@ -720,8 +726,8 @@ fn retained_committed_pages_are_independent_of_mutable_source_pixels() {
 fn native_previews_larger_than_the_decoded_floor_draw_from_resumed_original_captures() {
     let doc = document_at([4097,2049]);
     let extent = doc.composition().size;
-    let preview = layer_render::TransformPreview {transaction:1,target:source_at(&doc,0),moving:false,selection:None,
-        transform:ImageTransform::affine(Affine::around(Point {x:2048.,y:1024.},[0.8,0.9],0.15,Point::default()))};
+    let preview = layer_render::TransformPreview::single(1,false,source_at(&doc,0),None,
+        ImageTransform::affine(Affine::around(Point {x:2048.,y:1024.},[0.8,0.9],0.15,Point::default())));
     let [floor,reference] = [64,1024].map(|slots| {
         let mut r = crate::memory::memory_tests::renderer_for_restore(&doc);
         r.test.reference = true;
@@ -754,7 +760,7 @@ fn selection_standby_waits_for_cold_samples_without_deferring_the_ready_frame() 
     samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
     crate::test_support::evict_sources(&mut r);
     assert!(page_coordinates(PixelRect::full(extent)).all(|coordinate|r.source_tiles.borrow().prepared_view(&source,coordinate).is_none()));
-    r.prepare_moving_pixels(Some((id,part)));frame.composite_all=false;
+    r.prepare_moving_pixels(vec![(id,part)]);frame.composite_all=false;
     let submitted=r.submitted_updates();let result=r.submit_when_ready(frame,None);
     assert!(!matches!(result,std::task::Poll::Pending),"the committed picture must not require the optional standby samples");
     store.gate.entered();

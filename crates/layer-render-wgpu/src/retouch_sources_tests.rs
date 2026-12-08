@@ -966,13 +966,14 @@ fn a_transform_that_moves_pixels_a_cold_donor_left_behind_onto_a_clean_page_is_n
     committed_miss(&mut fixture,&style);
     fixture.r.retouch.as_mut().unwrap().take_miss();
     assert!(!committed_complete(&fixture.r,TARGET,[0,0]),"the committed dab left its page incomplete");
-    let preview=layer_render::TransformPreview {transaction:1,moving:false,target:TARGET,selection:None,
-        transform:layer_core::ImageTransform::affine(layer_core::Affine::translation(Point {x:256.,y:0.}))};
+    let preview=layer_render::TransformPreview::single(1,false,TARGET,None,
+        layer_core::ImageTransform::affine(layer_core::Affine::translation(Point {x:256.,y:0.})));
     fixture.r.set_transform_preview(Some(&preview)).unwrap();
     let (r,packet)=fixture.frame();
     crate::test_support::submit_settled(r,packet);
     let transforms=r.transforms.as_ref().unwrap();
-    let capture=transforms.declared_capture(r,packet.scene,r.transform_preview.as_ref().unwrap()).unwrap();
+    let desired=r.transform_preview.as_ref().unwrap();
+    let capture=transforms.declared_capture(r,packet.scene,desired.moving,&desired.targets[0]).unwrap();
     let expected=transforms.requested_version_for_capture(r,&capture,layer_core::raster::RasterPlane::Color,[1,0]).unwrap();
     let page=r.paint_layers.iter().find(|l|l.id==TARGET).and_then(|l|l.pages.iter().find(|p|p.coordinate==[1,0])).expect("the moved pixels land on a resident page");
     assert!(!page.active().read(expected,None).expect("the moved page is readable").complete(),

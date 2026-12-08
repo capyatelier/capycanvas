@@ -923,14 +923,17 @@ pub(super) fn effect_baseline(document: &Document, occurrence: OccurrenceHandle)
 #[derive(Clone, PartialEq)]
 enum PropertyBaseline {
     Effect {value: EffectBaseline},
-    Occurrence {handle: OccurrenceHandle, value: Occurrence},
+    Occurrences {primary: OccurrenceHandle, values: Vec<(OccurrenceHandle, Occurrence)>},
     Paths {handle: OccurrenceHandle, value: layer_core::authored::vector::VectorObject},
     SelectionDisplay {occurrence: OccurrenceHandle, handle: SelectionHandle, value: Option<layer_core::SelectionMaskProperties>},
 }
 impl PropertyBaseline {
-    fn capture(document: &Document, handle: OccurrenceHandle, key: &str, layer_opacity: bool) -> Result<Self, String> {
+    fn capture(document: &Document, handle: OccurrenceHandle, targets: &[OccurrenceHandle], key: &str, layer_opacity: bool) -> Result<Self, String> {
         if layer_opacity {
-            return Ok(Self::Occurrence {handle, value: document.scene().occurrence(handle).ok_or("Unknown occurrence")?.clone()});
+            let values = targets.iter().map(|&h| {
+                Ok((h, document.scene().occurrence(h).ok_or("Unknown occurrence")?.clone()))
+            }).collect::<Result<Vec<_>, String>>()?;
+            return Ok(Self::Occurrences {primary: handle, values});
         }
         if super::vector_properties::is_path_property(key) {
             Ok(Self::Paths {handle, value: document.scene().vector_layer(handle).ok_or("Select a vector layer")?.clone()})
@@ -940,17 +943,25 @@ impl PropertyBaseline {
         } else if let Ok(value) = effect_baseline(document, handle) {
             Ok(Self::Effect {value})
         } else {
-            Ok(Self::Occurrence {handle, value: document.scene().occurrence(handle).ok_or("Unknown occurrence")?.clone()})
+            Ok(Self::Occurrences {primary: handle, values: vec![(handle, document.scene().occurrence(handle).ok_or("Unknown occurrence")?.clone())]})
         }
     }
     fn occurrence(&self) -> OccurrenceHandle {
-        match self {Self::Effect {value,..} => value.occurrence, Self::Occurrence {handle,..} | Self::Paths {handle,..} => *handle, Self::SelectionDisplay {occurrence,..} => *occurrence}
+        match self {Self::Effect {value,..} => value.occurrence, Self::Occurrences {primary,..} => *primary, Self::Paths {handle,..} => *handle, Self::SelectionDisplay {occurrence,..} => *occurrence}
+    }
+    fn targets(&self) -> Vec<OccurrenceHandle> {
+        match self {
+            Self::Occurrences {values,..} => values.iter().map(|(h,_)| *h).collect(),
+            _ => vec![self.occurrence()],
+        }
     }
     fn edit(&self, document: &Document) -> Result<Edit, String> {
         let art = &document.artwork;
         match self {
             Self::Effect {value} => Ok(Edit::Effect(RecordChange::replace(&art.effects, value.effect, Some(value.application.clone())).map_err(str::to_string)?)),
-            Self::Occurrence {handle, value} => Ok(Edit::Occurrence(RecordChange::replace(&art.occurrences, *handle, Some(value.clone())).map_err(str::to_string)?)),
+            Self::Occurrences {values,..} => Ok(Edit::Batch(values.iter().map(|(handle, value)| {
+                RecordChange::replace(&art.occurrences, *handle, Some(value.clone())).map(Edit::Occurrence).map_err(str::to_string)
+            }).collect::<Result<Vec<_>, _>>()?)),
             Self::Paths {handle, value} => document.vector_object_edit(*handle, value.clone()).map_err(|e| e.to_string()),
             Self::SelectionDisplay {handle, value, ..} => {
                 let mut working=document.working.clone();
@@ -1075,8 +1086,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if phase == ContactPhase::Down {
             self.require_idle()?;
             let handle = occurrence_handle(layer)?;
-            let original = PropertyBaseline::capture(self.engine.document(), handle, &key, layer_opacity)?;
-            if self.engine.document().is_locked(handle) {
+            let targets = if layer_opacity { self.opacity_targets(handle)? } else { vec![handle] };
+            let original = PropertyBaseline::capture(self.engine.document(), handle, &targets, &key, layer_opacity)?;
+            if targets.iter().any(|h| self.engine.document().is_locked(*h)) {
                 return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string());
             }
             let document = self.engine.document();
@@ -1131,7 +1143,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if phase == ContactPhase::Up {
             let gesture = self.effect_gesture.take().unwrap();
             if gesture.detached_curve_point {self.property_editor.clear_selection(&gesture.key);}
-            let edited = PropertyBaseline::capture(self.engine.document(), gesture.original.occurrence(), &gesture.key, gesture.layer_opacity)?;
+            let targets = gesture.original.targets();
+            let edited = PropertyBaseline::capture(self.engine.document(), gesture.original.occurrence(), &targets, &gesture.key, gesture.layer_opacity)?;
             let changed = edited != gesture.original;
             let original_edit = gesture.original.edit(self.engine.document())?;
             self.engine.preview_edit(original_edit).map_err(error)?;

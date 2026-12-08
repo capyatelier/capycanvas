@@ -4371,7 +4371,7 @@ mod tests {
                 frame(&mut host);
             }
             if command == layer_ui::CommandId::ScaleRotate {
-                accepted = host.session.engine().transform_preview().map(|preview| preview.transform.placement.clone());
+                accepted = host.session.engine().transform_preview().map(|preview| preview.targets[0].transform.placement.clone());
             }
         }
         let selected = |host: &NativeHost, command| host.session.state().commands.iter().any(|c| c.id == command && c.selected);
@@ -4386,8 +4386,8 @@ mod tests {
         }
         let accepted = accepted.unwrap();
         let preview = host.session.engine().transform_preview().unwrap();
-        assert_eq!(preview.transform.placement.outer, accepted.outer, "Warp keeps the accepted pose");
-        assert!(preview.transform.placement.mesh.is_none(), "the untouched grid leaves the transform unchanged");
+        assert_eq!(preview.targets[0].transform.placement.outer, accepted.outer, "Warp keeps the accepted pose");
+        assert!(preview.targets[0].transform.placement.mesh.is_none(), "the untouched grid leaves the transform unchanged");
     }
 
     #[test]
@@ -4436,7 +4436,7 @@ mod tests {
             frame(&mut host);
         }
         frame(&mut host);
-        let map = host.session.engine().transform_preview().unwrap().transform.clone();
+        let map = host.session.engine().transform_preview().unwrap().targets[0].transform.clone();
         let projective = map.projective().expect("the corner drag retains a homography");
         let moved = projective.map(Point { x: 256., y: 0. }).unwrap();
         assert!(

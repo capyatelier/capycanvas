@@ -863,26 +863,54 @@ impl<R: CanvasRenderer> UiSession<R> {
         if previous.is_some() && self.engine.document().working.selection.is_none() { self.selection_masks.reselect = previous; }
         Ok(())
     }
+    pub(super) fn bulk_row_targets(&self, handle: OccurrenceHandle) -> Vec<OccurrenceHandle> {
+        let selected = self.selected_layers();
+        if selected.len() > 1 && selected.contains(&handle) {
+            self.engine.document().scene().order().iter().copied().filter(|h| selected.contains(h)).collect()
+        } else { vec![handle] }
+    }
+    pub(super) fn opacity_targets(&self, handle: OccurrenceHandle) -> Result<Vec<OccurrenceHandle>, String> {
+        let doc = self.engine.document();
+        let targets = self.bulk_row_targets(handle);
+        if targets.len() == 1 && doc.scene().occurrence(handle).ok_or("Unknown layer")?.kind() == LayerKind::Selection {
+            return Err("Selection layers have coverage, not artwork opacity".into());
+        }
+        let targets: Vec<_> = targets.into_iter()
+            .filter(|h| doc.scene().occurrence(*h).is_some_and(|o| o.kind() != LayerKind::Selection)).collect();
+        if targets.iter().any(|h| doc.is_locked(*h)) { return Err("This layer is locked".into()); }
+        Ok(targets)
+    }
     pub(super) fn set_layer_opacity(
         &mut self,
         id: Option<u64>,
         opacity: f32,
-    ) -> Result<OccurrenceHandle, String> {
+    ) -> Result<Vec<OccurrenceHandle>, String> {
         NumericControl::percent().validate(opacity, MessageId::TOOL_SETTING_OPACITY).map_err(|reason| reason.message(self.localization()))?;
         if id.is_none() && self.selection_masks.quick() {
             return Err("Return to artwork before changing layer opacity".into());
         }
         let id = id.map(occurrence_handle).transpose()?.or(self.engine.document().working.occurrence).ok_or("Unknown layer")?;
-        let mut occurrence = self.engine.document().scene().occurrence(id).ok_or("Unknown layer")?.clone();
-        if occurrence.kind() == LayerKind::Selection { return Err("Selection layers have coverage, not artwork opacity".into()); }
-        if self.engine.document().is_locked(id) { return Err("This layer is locked".into()); }
-        if self.effect_gesture.is_some() {
-            occurrence.opacity = opacity;
-            self.engine.preview_edit(self.occurrence_change(id, occurrence)?).map_err(error)?;
-        } else {
-            self.engine.set_layer_opacity(id, opacity).map_err(error)?;
+        let targets = self.opacity_targets(id)?;
+        if targets.len() == 1 && self.effect_gesture.is_none() {
+            self.engine.set_layer_opacity(targets[0], opacity).map_err(error)?;
+            return Ok(targets);
         }
-        Ok(id)
+        let doc = self.engine.document();
+        let edits: Vec<_> = targets.iter().filter_map(|&handle| {
+            let mut occurrence = doc.scene().occurrence(handle)?.clone();
+            if occurrence.opacity == opacity { return None; }
+            occurrence.opacity = opacity;
+            Some(self.occurrence_change(handle, occurrence))
+        }).collect::<Result<_, _>>()?;
+        if !edits.is_empty() {
+            let edit = Edit::Batch(edits);
+            if self.effect_gesture.is_some() {
+                self.engine.preview_edit(edit).map_err(error)?;
+            } else {
+                self.layer_edit(edit)?;
+            }
+        }
+        Ok(targets)
     }
     pub(super) fn copied_mask_use(&self, handle: OccurrenceHandle) -> Result<layer_core::authored::MaskUse, String> {
         let (snapshot, origin) = self.layer_interaction.clipboard_mask.as_ref().ok_or_else(||
@@ -1211,12 +1239,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             LayerAction::Lock { id, value } => {
-                let id = occurrence_handle(id)?;
                 let doc = self.engine.document();
-                if doc.scene().parent(id).is_some_and(|p| doc.is_locked(p)) { return Err("This layer is protected".into()); }
-                let mut layer = doc.scene().occurrence(id).ok_or("Unknown layer")?.clone();
-                layer.locked = value;
-                self.layer_edit(self.occurrence_change(id, layer)?)?;
+                let targets = self.bulk_row_targets(occurrence_handle(id)?);
+                let target_set: BTreeSet<_> = targets.iter().copied().collect();
+                for &handle in &targets {
+                    let mut parent = doc.scene().parent(handle);
+                    while let Some(p) = parent {
+                        if doc.scene().occurrence(p).is_some_and(|o| o.locked) && (value || !target_set.contains(&p)) { return Err("This layer is protected".into()); }
+                        parent = doc.scene().parent(p);
+                    }
+                }
+                let edits: Vec<_> = targets.iter().filter_map(|&handle| {
+                    let mut layer = match doc.scene().occurrence(handle) { Some(l) => l.clone(), None => return Some(Err("Unknown layer".into())) };
+                    if layer.locked == value { return None; }
+                    layer.locked = value;
+                    Some(self.occurrence_change(handle, layer))
+                }).collect::<Result<_, String>>()?;
+                if !edits.is_empty() { self.layer_edit(Edit::Batch(edits))?; }
             }
             LayerAction::Reference { id } => {
                 let mut references = self.engine.document().scene().references();
@@ -1300,19 +1339,68 @@ impl<R: CanvasRenderer> UiSession<R> {
             LayerAction::Blend { id, value } => {
                 let blend = LayerBlend::from_code(value).ok_or("Unknown blend mode")?;
                 let handle = occurrence_handle(id)?;
+                let targets = self.bulk_row_targets(handle);
+                if targets.len() == 1 {
+                    let doc = self.engine.document();
+                    if doc.scene().occurrence(handle).is_some_and(|o| o.kind() == LayerKind::Group) {
+                        self.layer_edit(doc.group_blend_edit(handle, blend).map_err(error)?)?;
+                    } else {
+                        let mut layer = self.editable_layer(id)?;
+                        if blend == layer.blend { return Ok(()); }
+                        layer.blend = blend;
+                        self.layer_edit(self.occurrence_change(handle, layer)?)?;
+                    }
+                    return Ok(());
+                }
+                let mut candidate = self.engine.document().clone();
+                let mut edits = Vec::new();
+                for target in targets {
+                    let Some(mut occurrence) = candidate.scene().occurrence(target).cloned() else { continue };
+                    if occurrence.kind() == LayerKind::Selection || (blend == LayerBlend::PassThrough && occurrence.kind() != LayerKind::Group) { continue; }
+                    if candidate.is_locked(target) { return Err("This layer is locked".into()); }
+                    let edit = if occurrence.kind() == LayerKind::Group {
+                        candidate.group_blend_edit(target, blend).map_err(error)?
+                    } else if occurrence.blend != blend {
+                        occurrence.blend = blend;
+                        Edit::Occurrence(RecordChange::replace(&candidate.artwork.occurrences, target, Some(occurrence))?)
+                    } else { continue };
+                    if edit != Edit::Batch(Vec::new()) {
+                        candidate.apply(edit.clone()).map_err(error)?;
+                        edits.push(edit);
+                    }
+                }
+                if !edits.is_empty() { self.layer_edit(Edit::Batch(edits))?; }
+            }
+            LayerAction::Clear { id } => {
+                let handle = occurrence_handle(id)?;
                 let doc = self.engine.document();
-                if doc.scene().occurrence(handle).is_some_and(|o| o.kind() == LayerKind::Group) {
-                    self.layer_edit(doc.group_blend_edit(handle, blend).map_err(error)?)?;
+                if self.selected_layers().len() > 1 && self.selected_layers().contains(&handle) {
+                    self.clear_selected_layers()?;
+                } else if doc.scene().occurrence(handle).is_some_and(|o| o.kind() == LayerKind::Group) {
+                    let leaves = doc.paint_leaves(&[handle]).map_err(|r| notices::drawing_refusal_text(r, self.localization()).to_string())?;
+                    if leaves.iter().any(|h| doc.scene().occurrence(*h).is_some_and(|o| o.alpha_locked)) {
+                        return Err(self.localization().text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_ALPHA_LOCK_KEEPS_TRANSPARENCY_UNLOCK_THE_LAYER_FIRST).to_string());
+                    }
+                    self.clear_paint_layers(&leaves)?;
                 } else {
-                    let mut layer = self.editable_layer(id)?;
-                    if blend == layer.blend { return Ok(()); }
-                    layer.blend = blend;
-                    self.layer_edit(self.occurrence_change(handle, layer)?)?;
+                    let layer = self.editable_layer(id)?;
+                    match layer.content {
+                        OccurrenceContent::Vector(vector) => self.layer_edit(Edit::Vector(RecordChange::replace(
+                            &self.engine.document().artwork.vectors, vector, Some(layer_core::authored::vector::VectorObject::from_records(Vec::new())))?))?,
+                        OccurrenceContent::Paint(_) => {
+                            if layer.alpha_locked { return Err(self.localization().text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_ALPHA_LOCK_KEEPS_TRANSPARENCY_UNLOCK_THE_LAYER_FIRST).to_string()); }
+                            self.clear_paint_layers(&[handle])?;
+                        }
+                        _ => {
+                            if self.engine.document().working.occurrence == Some(handle) && self.refuse_object_content() { return Ok(()); }
+                            return Err("Choose a paint layer".into());
+                        }
+                    }
                 }
             }
             other => {
                 let token = match &other {
-                    LayerAction::Rename { id, .. } | LayerAction::Clear { id } | LayerAction::AlphaLock { id, .. }
+                    LayerAction::Rename { id, .. } | LayerAction::AlphaLock { id, .. }
                     | LayerAction::ToggleAlphaLock { id }
                     | LayerAction::AddMask { id, .. } | LayerAction::DeleteMask { id } | LayerAction::ApplyMask { id }
                     | LayerAction::EnableMask { id, .. } | LayerAction::LinkMask { id, .. } | LayerAction::ShowMask { id, .. }
@@ -1328,18 +1416,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     LayerAction::Rename { name, .. } => {
                         if name.trim().is_empty() || name.chars().count() > 128 { return Err("Use a name of 1–128 characters".into()); }
                         layer.name = name.into(); self.state.layer_tools.rename_layer = None;
-                    }
-                    LayerAction::Clear { .. } if let OccurrenceContent::Vector(handle) = layer.content => {
-                        edits.push(Edit::Vector(RecordChange::replace(&self.engine.document().artwork.vectors, handle, Some(layer_core::authored::vector::VectorObject::from_records(Vec::new())))?));
-                    }
-                    LayerAction::Clear { .. } => {
-                        let OccurrenceContent::Paint(handle) = layer.content else {
-                            if self.engine.document().working.occurrence == Some(id) && self.refuse_object_content() { return Ok(()); }
-                            return Err("Choose a paint layer".into());
-                        };
-                        let mut source = self.engine.document().artwork.paint.get(handle).ok_or("Unknown source")?.clone();
-                        source.raster = Default::default(); source.operations = Arc::default(); source.base = None;
-                        edits.push(Edit::Paint(RecordChange::replace(&self.engine.document().artwork.paint, handle, Some(source))?));
                     }
                     lock @ (LayerAction::AlphaLock { .. } | LayerAction::ToggleAlphaLock { .. }) => {
                         if layer.kind() != LayerKind::Paint { return Err("Alpha lock needs a paint layer".into()); }
@@ -1484,14 +1560,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         if layer.kind() == LayerKind::Selection { return self.selection_layer_menu(handle); }
         let mut args = FluentArgs::new(); args.set("name", layer.name.as_ref());
         let title = self.localization().format(if mask { MessageId::RESOURCES_LAYER_MENU_MASK_TITLE } else if layer.kind() == LayerKind::Group { MessageId::RESOURCES_LAYER_MENU_GROUP_TITLE } else { MessageId::RESOURCES_LAYER_MENU_LAYER_TITLE }, &args);
-        Ok(ContextMenu { title, sections: self.layer_menu_sections(id, mask, filters)? }
+        Ok(ContextMenu { title, sections: self.layer_menu_sections(id, mask, filters, false)? }
             .with_shortcuts_localized(&self.state.settings, self.state.platform, self.localization()))
     }
     pub(super) fn application_layer_sections(&self) -> Vec<Vec<ContextMenuItem>> {
         let doc = self.engine.document();
         let active = doc.working.occurrence;
         let mask = doc.working.target.is_some_and(SourceTarget::is_coverage);
-        let mut sections = active.and_then(|h| self.layer_menu_sections(occurrence_token(h), mask, false).ok()).unwrap_or_default();
+        let mut sections = active.and_then(|h| self.layer_menu_sections(occurrence_token(h), mask, false, true).ok()).unwrap_or_default();
         if mask || active.and_then(|h| doc.scene().occurrence(h)).is_none_or(|l| l.kind() == LayerKind::Selection) {
             sections.insert(0, vec![self.new_layer_submenu(active)]);
         }
@@ -1521,7 +1597,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         ContextMenuItem::submenu(l.text(MessageId::RESOURCES_LAYER_MENU_NEW).as_ref(), sections)
     }
-    pub(super) fn layer_menu_sections(&self, id: u64, mask: bool, filters: bool) -> Result<Vec<Vec<ContextMenuItem>>, String> {
+    pub(super) fn layer_menu_sections(&self, id: u64, mask: bool, filters: bool, application: bool) -> Result<Vec<Vec<ContextMenuItem>>, String> {
         use LayerAction as A;
         if id == 0 && self.selection_masks.quick() { return Ok(self.quick_mask_menu().sections); }
         let doc = self.engine.document();
@@ -1670,7 +1746,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 organization.push(item(self.localization().text(MessageId::RESOURCES_LAYER_MENU_UNGROUP).as_ref(), A::Ungroup { id }));
             }
             let mask_menu = if l.mask.is_some() {
-                let mut sections = self.layer_menu_sections(id, true, false)?;
+                let mut sections = self.layer_menu_sections(id, true, false, false)?;
                 sections[0][0] = routed(self.localization().text(MessageId::RESOURCES_LAYER_MENU_EDIT_MASK).as_ref(), CommandId::EditLayerMask, A::Select { id, mask: true });
                 sections
             } else {
@@ -1750,7 +1826,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             let mut destructive = Vec::new();
-            if paint {
+            if application {
+                let clear = self.published_command(CommandId::ClearLayer);
+                if paint || clear.enabled {
+                    destructive.push(ContextMenuItem {
+                        enabled: clear.enabled,
+                        ..ContextMenuItem::command(clear.label.as_ref(), UiAction::Invoke { command: CommandId::ClearLayer })
+                    });
+                }
+            } else if paint {
                 destructive.push(item(CommandId::ClearLayer.localized_label(self.localization()).as_ref(), A::Clear { id }));
             }
             destructive.push(item(

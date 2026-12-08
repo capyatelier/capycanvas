@@ -74,7 +74,7 @@ pub(super) struct ContentBounds {
     bake: Option<PixelBake>,
     remap: Option<CanvasRemap>,
     pub(super) moving: Option<PendingMove>,
-    wet: Option<(ContentUse, layer_engine::WetCapture, Option<SourceTarget>)>,
+    wet: Option<(ContentUse, layer_engine::WetCapture, Vec<SourceTarget>)>,
 }
 impl ContentBounds {
     pub(super) fn busy(&self) -> bool { self.job.is_some() || self.wet.is_some() || self.baking() }
@@ -261,10 +261,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_auto_levels();self.yield_histogram();
         self.require_content_idle(purpose)?;
         refused(self.content_bounds_refusal(purpose))?;
-        let target = self.transform_target();
-        let writes: Vec<_> = target.into_iter().chain(self.bounds_targets()).collect();
+        let targets = self.transform_targets().unwrap_or_default();
+        let writes: Vec<_> = targets.iter().copied().chain(self.bounds_targets()).collect();
         if matches!(purpose, ContentUse::Transform | ContentUse::Move) && let Some(capture) = self.handoff_for(Some(&writes), &[])? {
-            self.content_bounds.wet = Some((purpose, capture, target));
+            self.content_bounds.wet = Some((purpose, capture, targets));
             return Ok(());
         }
         let doc = self.engine.document();
@@ -321,6 +321,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.layer_transforming() {
             return doc.layer_move_targets(&self.transform_roots()).unwrap_or_default().into_iter()
                 .filter_map(|h| doc.scene().paint_source(h).and_then(|_| doc.scene().source_target(h))).collect();
+        }
+        if self.transform_roots().len() <= 1 && matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
+            return doc.active_target().into_iter().chain(self.bounds_companion()).collect();
+        }
+        if let Ok(targets) = self.transform_targets() {
+            let scene = doc.scene();
+            let result: Vec<_> = targets.into_iter().filter(|t| {
+                matches!(t, SourceTarget::Paint(_))
+                    || scene.source_owner(*t).and_then(|o| scene.occurrence(o)).is_some_and(|o| o.kind() == layer_core::LayerKind::Paint)
+            }).collect();
+            if !result.is_empty() {
+                return result;
+            }
         }
         doc.active_target().into_iter().chain(self.bounds_companion()).collect()
     }
@@ -380,24 +393,32 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn measured_target_bounds(&self) -> Option<Rect> {
         let doc = self.engine.document();
-        let measured = |id| {
-            let request = ContentBoundsRequest::new(doc, ContentScope::Target(id));
-            self.content_bounds.cache.get(&request).or_else(|| request.known_bounds())
-        };
         let targets = self.bounds_targets();
         if self.layer_transforming() && (targets.len() != 1 || self.transform_roots() != targets.iter().filter_map(|t| doc.scene().source_owner(*t)).collect::<Vec<_>>()) {
-            return targets.into_iter().try_fold(Rect::EMPTY, |bounds, id|
-                Some(bounds.union(measured(id)?.translated(layer_core::offsets::point(doc.target_offset(id))))));
+            return self.measured_union_bounds(&targets, [0; 2]);
         }
-        let target = targets.first().copied()?;
-        let bounds = measured(target)?;
-        if bounds.is_empty() { return Some(bounds); }
-        if Some(target) != doc.active_target() { return Some(bounds); }
-        let Some(companion) = self.bounds_companion() else { return Some(bounds); };
-        let [from, into] = [doc.target_offset(companion), doc.target_offset(doc.active_target()?)];
-        let to = layer_core::Affine::translation(layer_core::offsets::point(layer_core::offsets::checked_sub(from, into)?));
-        let other = measured(companion)?;
-        Some(if other.is_empty() { bounds } else { bounds.union(to.bounds(other)) })
+        let primary = targets.first().copied()?;
+        self.measured_union_bounds(&targets, doc.target_offset(primary))
+    }
+    pub(super) fn measured_transform_bounds(&self, primary: SourceTarget) -> Option<Rect> {
+        let doc = self.engine.document();
+        let targets = self.bounds_targets();
+        self.measured_union_bounds(&targets, doc.target_offset(primary))
+    }
+    fn measured_union_bounds(&self, targets: &[SourceTarget], origin: [i64; 2]) -> Option<Rect> {
+        if targets.is_empty() {
+            return None;
+        }
+        let doc = self.engine.document();
+        let mut union = Rect::EMPTY;
+        for &id in targets {
+            let request = ContentBoundsRequest::new(doc, ContentScope::Target(id));
+            let bounds = self.content_bounds.cache.get(&request).or_else(|| request.known_bounds())?;
+            if bounds.is_empty() { continue; }
+            let shift = layer_core::offsets::checked_sub(doc.target_offset(id), origin)?;
+            union = union.union(bounds.translated(layer_core::offsets::point(shift)));
+        }
+        Some(union)
     }
 
     fn bounds_companion(&self) -> Option<SourceTarget> {
@@ -438,7 +459,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let l = self.localization().clone();
         let Some(bake) = self.content_bounds.bake.as_mut() else { return 0; };
         let changed = bake.epoch != self.state.document_file.epoch || bake.revision != self.engine.document().revision
-            || self.engine.document().active_target() != Some(bake.plan.target);
+            || bake.plan.targets.iter().any(|entry| self.engine.document().layer_transform_refusal(entry.target).is_some());
         let result = if changed {
             if bake.submitted { self.engine.backend_mut().cancel_snapshot(); }
             Err(l.text(MessageId::COMMANDS_TRANSFORM_PIXELS_DRAWING_CHANGED).to_string())
@@ -458,7 +479,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let result = result.and_then(|result| {
             let layer_render::SnapshotResult::TransformPixels(edit) = result else { return Err(l.text(MessageId::COMMANDS_TRANSFORM_PIXELS_UNEXPECTED_RESULT).to_string()); };
             if !same_destination(&edit, &bake.plan.output) { return Err(l.text(MessageId::COMMANDS_TRANSFORM_PIXELS_LAYER_CHANGED).to_string()); }
-            if let Some(reason) = self.engine.document().layer_transform_refusal(bake.plan.target) { return Err(reason.to_string()); }
+            for entry in &bake.plan.targets {
+                if let Some(reason) = self.engine.document().layer_transform_refusal(entry.target) { return Err(reason.to_string()); }
+            }
             self.source_edit_candidates(&edit, Default::default())?;
             self.engine.apply_edit(edit).map_err(error)?;
             self.refresh_document();
@@ -473,10 +496,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn poll_content_bounds(&mut self) -> u32 {
         if self.content_bounds.remap.is_some() { return self.poll_canvas_remap(); }
         if self.content_bounds.baking() { return self.poll_transform_pixels(); }
-        if let Some((purpose, capture, target)) = self.content_bounds.wet {
-            if self.engine.wet_capture(capture).is_none() { return 0; }
-            self.content_bounds.wet = None;
-            if self.transform_target() != target {
+        if let Some((purpose, capture, targets)) = self.content_bounds.wet.take() {
+            if self.engine.wet_capture(capture).is_none() {
+                self.content_bounds.wet = Some((purpose, capture, targets));
+                return 0;
+            }
+            if self.transform_targets().unwrap_or_default() != targets {
                 self.engine.cancel_wet_capture(capture);
                 self.content_bounds.moving = None;
             } else if let Err(message) = self.with_wet_capture(capture, |session| session.request_content_bounds(purpose)) {

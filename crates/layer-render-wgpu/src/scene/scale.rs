@@ -259,7 +259,7 @@ impl RegionRecords {
 pub(crate) enum Evaluation { Display, Tiled(usize), Native }
 impl Evaluation {pub fn fine_capacity(self)->Option<usize> {match self {Self::Tiled(capacity)=>Some(capacity),_=>None}}}
 fn fine_source(evaluation:Evaluation,preview:Option<&layer_render::TransformPreview>,id:SourceTarget)->bool {
-    evaluation.fine_capacity().is_some() && preview.is_some_and(|preview|preview.target==id)
+    evaluation.fine_capacity().is_some() && preview.is_some_and(|preview|preview.contains(id))
 }
 
 #[derive(Clone, Copy)]
@@ -329,17 +329,18 @@ fn fine_request_capacity(r:&WgpuRasterizer,packet:FramePacket<'_>,plan:display_m
     #[cfg(test)]
     if r.test.exact_display || r.test.reference {return None;}
     let preview=r.transform_preview.as_ref()?;
-    if plan.level==0 || plan.bounds!=PixelRect::full(plan.extent) || packet.scene.target_extent(preview.target)!=plan.extent
-        || !matches!(preview.target,SourceTarget::Paint(_)) || preview.companion(packet.scene).is_some()
-        || r.layer_masks.definitions.contains_key(&preview.target)
-        || !r.transforms.as_ref()?.fine_compatible(preview) {return None;}
-    let owner=packet.scene.source_owner(preview.target)?;
+    let [entry] = preview.targets.as_slice() else {return None;};
+    if plan.level==0 || plan.bounds!=PixelRect::full(plan.extent) || packet.scene.target_extent(entry.target)!=plan.extent
+        || !matches!(entry.target,SourceTarget::Paint(_))
+        || r.layer_masks.definitions.contains_key(&entry.target)
+        || !r.transforms.as_ref()?.fine_compatible(preview.transaction,entry) {return None;}
+    let owner=packet.scene.source_owner(entry.target)?;
     if !packet.scene.visible(owner) || packet.scene.effect(owner).is_some() {return None;}
-    let extent=packet.scene.target_extent(preview.target);
-    if paint_transform::display_plans(packet.scene,preview.target,1,r.transforms.as_ref()?.input_requirements(preview,1,packet.scene).1)
+    let extent=packet.scene.target_extent(entry.target);
+    if paint_transform::display_plans(packet.scene,entry.target,1,r.transforms.as_ref()?.input_requirements(preview.transaction,entry,1,packet.scene).1)
         .any(|plan|plan.size.into_iter().any(|n|n>r.device.limits().max_texture_dimension_2d)) {return None;}
-    if let Some(capacity)=r.transforms.as_ref()?.fine_capacity(preview) {return (capacity<=48).then_some(capacity);}
-    let kept=paint_transform::keeps_pixels(preview.selection.as_ref(),PixelRect::full(extent));
+    if let Some(capacity)=r.transforms.as_ref()?.fine_capacity(preview.transaction,entry) {return (capacity<=48).then_some(capacity);}
+    let kept=paint_transform::keeps_pixels(entry.selection.as_ref(),PixelRect::full(extent));
     let available=r.memory.display_grant()
         .saturating_sub(r.composition_storage_bytes()+r.navigator.storage_bytes());
     (1..=page_coordinates(PixelRect::full(extent)).count().clamp(1,48)).rev()
@@ -568,15 +569,17 @@ fn use_tiles(_r:&WgpuRasterizer,_plan:display_mips::Plan,packet:FramePacket<'_>,
 fn transform_plans<'a>(r: &'a WgpuRasterizer, plan: display_mips::Plan, scene: SceneView<'a>)
     -> impl Iterator<Item = display_mips::Plan> + 'a {
     let active = r.transform_preview.iter().filter(move |_| plan.level > 0)
-        .flat_map(move |preview| std::iter::once(preview.clone()).chain(preview.companion(scene)))
-        .map(move |preview| {
-            let level = paint_transform::input_level(plan.level, &preview, scene.target_extent(preview.target));
+        .flat_map(|preview| preview.targets.iter().map(move |entry| (preview.transaction, entry)))
+        .filter(|(_, entry)| !entry.target.is_coverage())
+        .map(move |(transaction, entry)| {
+            let level = paint_transform::input_level(plan.level, entry, scene.target_extent(entry.target));
             let (level, windows) = r.transforms.as_ref().map_or_else(
-                || (level, paint_transform::scene_windows(scene, preview.target, preview.selection.as_ref())),
-                |transforms| transforms.input_requirements(&preview, level, scene));
-            (preview.target, level, windows)
+                || (level, paint_transform::scene_windows(scene, entry.target, entry.selection.as_ref())),
+                |transforms| transforms.input_requirements(transaction, entry, level, scene));
+            (entry.target, level, windows)
         });
-    let standby = r.moving_pixels.as_ref().filter(|_| r.transform_preview.is_none() && plan.level > 0)
+    let standby = r.moving_pixels.iter().filter(move |_| r.transform_preview.is_none() && plan.level > 0)
+        .filter(move |(target, _)| matches!(target, SourceTarget::Paint(_)) && scene.raster(*target).is_some())
         .map(move |(target, selection)| {
             let level = paint_transform::sampling::selection_level(plan.level, Some(selection), scene.target_extent(*target));
             let (level, windows) = r.transforms.as_ref().unwrap().standby_requirements(scene, *target, selection, level);
@@ -1724,7 +1727,7 @@ impl Placed {
             moved: &self.transform, kept: &self.transform,
             clip: layer_core::Affine([scale, 0., 0., scale, -(target.doc_bounds.min[0] as f32), -(target.doc_bounds.min[1] as f32)]), extent: [output.bounds.width(), output.bounds.height()], texels,
             display: pixel_transform::DisplayLevel { side, opacity: self.opacity, extent: output.extent, backdrop: self.backdrop, encode: self.encode },
-            target, source: self.plan, origins: [[0; 2]; 2], max_lod: 0, outside: self.outside, keep_source: false, identity: false,
+            target, source: self.plan, origins: [[0; 2]; 2], max_lod: 0, outside: self.outside, keep_source: false, identity: false, mesh_offset: [0.; 2],
         })
     }
 }

@@ -4,6 +4,7 @@ use crate::authored::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeKind {
     Down,
+    Selected,
     Group,
     Range { first: OccurrenceHandle, last: OccurrenceHandle },
     Visible,
@@ -16,6 +17,7 @@ pub enum MergeKind {
 pub enum MergeDown {
     /// Merge into the layer below.
     Layer,
+    Selected,
     /// A clipping base, or an adjustment clipped to one, bakes its stack.
     ClippingStack,
     /// An unclipped adjustment applies to the layer below only.
@@ -178,7 +180,17 @@ impl Document {
         let index = siblings.iter().position(|s| *s == h)?;
         siblings[index + 1..].iter().copied().find(|h| scene.occurrence(*h).is_some_and(|o| o.is_artwork()))
     }
+    pub fn merge_down_kind(&self) -> MergeKind {
+        if self.layer_roots(&self.working.layer_selection).len() > 1 {
+            MergeKind::Selected
+        } else {
+            MergeKind::Down
+        }
+    }
     pub fn merge_down(&self) -> MergeDown {
+        if self.layer_roots(&self.working.layer_selection).len() > 1 {
+            return MergeDown::Selected;
+        }
         let Some(h) = self.working.occurrence else {
             return MergeDown::Layer;
         };
@@ -280,6 +292,23 @@ impl Document {
             group: false,
         };
         match kind {
+            MergeKind::Selected => {
+                let roots = self.layer_roots(&self.working.layer_selection);
+                if roots.len() < 2 {
+                    return Err(MergeRefusal::NoLayerBelow);
+                }
+                if roots.iter().any(|h| !self.layer_is_visible(*h)) {
+                    return Err(MergeRefusal::Hidden);
+                }
+                m.members = self.checked(self.layer_subtrees(&roots))?;
+                if scene.order().iter().any(|h| {
+                    scene.clipping_base(*h).into_iter().chain(scene.effect_owner(*h))
+                        .any(|owner| m.members.contains(h) != m.members.contains(&owner))
+                }) {
+                    return Err(MergeRefusal::BelowClipped);
+                }
+                m.anchor = roots.first().copied();
+            }
             MergeKind::Range { first, last } => {
                 if first == last || scene.occurrence(first).is_none() || scene.occurrence(last).is_none() {
                     return Err(MergeRefusal::NoLayerBelow);
@@ -472,7 +501,7 @@ impl Document {
         result.offset = offsets::checked_sub(offsets::exact(origin).ok_or(MergeRefusal::TooLarge)?, parent_origin).ok_or(MergeRefusal::TooLarge)?;
         if let Some(h) = m.anchor {
             let anchor = scene.occurrence(h).unwrap();
-            result.attachment = anchor.attachment;
+            result.attachment = if kind == MergeKind::Selected { Attachment::None } else { anchor.attachment };
             result.alpha_locked = kind == MergeKind::Down && anchor.kind() == LayerKind::Paint && anchor.alpha_locked;
             if m.group {
                 result.opacity = anchor.opacity;

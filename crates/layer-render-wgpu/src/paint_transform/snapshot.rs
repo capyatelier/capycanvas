@@ -97,7 +97,7 @@ impl TileSnapshot {
     pub fn splitter(
         &self,
         transform: &layer_core::ImageTransform,
-        mesh: Option<std::sync::Arc<super::mesh::MeshGeometry>>,
+        mesh: Option<super::mesh::PlacedMesh>,
         source: PixelRect,
     ) -> Result<Splitter<impl Fn([u32; 2]) -> bool + '_>, GpuRasterError> {
         Splitter::reading(self.bounds, self.bounds.intersect(source), transform, mesh, |c| self.contains(c))
@@ -213,7 +213,7 @@ impl<F: Fn([u32; 2]) -> bool> Splitter<F> {
     pub fn new(
         bounds: PixelRect,
         transform: &layer_core::ImageTransform,
-        mesh: Option<std::sync::Arc<super::mesh::MeshGeometry>>,
+        mesh: Option<super::mesh::PlacedMesh>,
         contains: F,
     ) -> Result<Self, GpuRasterError> {
         Self::reading(bounds, bounds, transform, mesh, contains)
@@ -222,7 +222,7 @@ impl<F: Fn([u32; 2]) -> bool> Splitter<F> {
         bounds: PixelRect,
         source: PixelRect,
         transform: &layer_core::ImageTransform,
-        mesh: Option<std::sync::Arc<super::mesh::MeshGeometry>>,
+        mesh: Option<super::mesh::PlacedMesh>,
         contains: F,
     ) -> Result<Self, GpuRasterError> {
         Ok(Self {
@@ -358,7 +358,7 @@ enum SourceKind {
         bounds: [f64; 4],
     },
     /// Triangles of the tessellated mesh, binned by destination page.
-    Mesh(std::sync::Arc<super::mesh::MeshGeometry>, Option<Box<SourceMap>>),
+    Mesh(super::mesh::PlacedMesh, Option<Box<SourceMap>>),
 }
 impl SourceMap {
     fn footprints_rect(&self, region: layer_core::Rect, mut visit: impl FnMut([f64; 4]) -> bool) {
@@ -378,7 +378,7 @@ impl SourceMap {
     fn new(
         transform: &layer_core::ImageTransform,
         bounds: PixelRect,
-        mesh: Option<std::sync::Arc<super::mesh::MeshGeometry>>,
+        mesh: Option<super::mesh::PlacedMesh>,
     ) -> Result<Self, GpuRasterError> {
         let invalid = GpuRasterError::InvalidTransform("Transform must be finite and invertible");
         let support = f64::from(sampling_support(transform));
@@ -531,9 +531,9 @@ impl SourceMap {
     }
 }
 
-pub(crate) fn source_region(transform: &layer_core::ImageTransform, region: layer_core::Rect, extent: [u32; 2], mesh: Option<std::sync::Arc<super::mesh::MeshGeometry>>) -> Result<PixelRect, GpuRasterError> {
-    let mesh = mesh.or_else(|| transform.placement.mesh.as_ref().map(|mesh| std::sync::Arc::new(
-        super::mesh::MeshGeometry::new(mesh, transform.placement.outer, None))));
+pub(crate) fn source_region(transform: &layer_core::ImageTransform, region: layer_core::Rect, extent: [u32; 2], mesh: Option<impl Into<super::mesh::PlacedMesh>>) -> Result<PixelRect, GpuRasterError> {
+    let mesh = mesh.map(Into::into).or_else(|| transform.placement.mesh.as_ref().map(|mesh| super::mesh::PlacedMesh::from_geometry(std::sync::Arc::new(
+        super::mesh::MeshGeometry::new(mesh, transform.placement.outer, None)))));
     let map = SourceMap::new(transform, PixelRect::full(extent), mesh)?;
     Ok(map.footprint_rect(region).map_or(PixelRect::EMPTY, |[x0,y0,x1,y1]| pixel_rect(
         layer_core::Rect { min: layer_core::Point { x:(x0-map.support) as f32, y:(y0-map.support) as f32 },
@@ -882,7 +882,7 @@ mod tests {
                         let geometry = std::sync::Arc::new(super::super::mesh::MeshGeometry::new(&mesh, layer_core::Projective::IDENTITY, None));
                         let transform = layer_core::ImageTransform { placement:layer_core::LayerPlacement {
                             mesh:Some(std::sync::Arc::new(mesh)), ..Default::default() }, ..Default::default() };
-                        let splitter = Splitter::new(bounds,&transform,Some(geometry),|_|true).unwrap();
+                        let splitter = Splitter::new(bounds,&transform,Some(geometry.into()),|_|true).unwrap();
                         let mut jobs = Vec::new();
                         for y in (0..extent[1]).step_by(512) {
                             for x in (0..extent[0]).step_by(512) {

@@ -222,6 +222,7 @@ command-copy-pixels = ピクセルをコピー
 command-paste-in-place = 元の位置に貼り付け
 command-paste-into = 選択範囲内に貼り付け
 command-merge-down = 下のレイヤーと結合
+command-merge-selected = 選択中のレイヤーを結合
 command-merge-visible = 表示中のレイヤーを結合
 command-flatten-image = 画像を統合
 command-stamp-visible = 表示中の画像を新規レイヤーに結合
@@ -603,7 +604,7 @@ commands-transform-too-squeezed = これ以上ピクセルを縮めることは�
 commands-transform-pixels-layer-changed = 変形結果のレイヤーが一致しません。
 
 commands-transform-single-warp = メッシュ変形するペイントまたは写真レイヤーを1つ選択してください
-commands-transform-groups-move-only = グループや複数のレイヤーは整数ピクセル単位で移動します。拡大・縮小、回転、メッシュ変形するにはペイントレイヤーを1つ変形してください
+commands-transform-groups-move-only = 拡大・縮小、回転、メッシュ変形するには、ペイントレイヤーのみ、またはオブジェクトレイヤーのみを選択してください
 commands-original-size-select-images = 元のサイズに戻す画像を選んでください
 commands-warp-reset-grid = グリッドをリセットすると、現在の変形を置き換えます
 command-warp-split-vertical = 垂直に分割

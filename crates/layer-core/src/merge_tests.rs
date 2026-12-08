@@ -494,3 +494,77 @@ fn merge_down_keeps_paths_only_when_the_upper_vector_layer_holds_nothing_unknown
         assert_eq!(doc.merge_rasterizes(MergeKind::Down), if merges { Vec::new() } else { vec![layer, lower] }, "content the merge can't keep turns into pixels after the notice");
     }
 }
+
+#[test]
+fn merge_selected_anchors_at_the_topmost_selected_root_across_gaps_and_groups() {
+    let mut doc = document(&["Top", "Keep1", "Mid", "Keep2", "Bot"]);
+    let (top, mid, bot) = (id(&doc, "Top"), id(&doc, "Mid"), id(&doc, "Bot"));
+    activate(&mut doc, "Bot");
+    doc.working.layer_selection = BTreeSet::from([top, mid, bot]);
+    assert_eq!(doc.merge_down_kind(), MergeKind::Selected);
+    assert_eq!(doc.merge_down(), MergeDown::Selected);
+    assert_eq!(baked(&doc, MergeKind::Selected), ["Top", "Mid", "Bot"]);
+    let before = doc.clone();
+    let undo = merged(&mut doc, MergeKind::Selected);
+    assert_eq!(names(&doc), ["Top", "Keep1", "Keep2", "Paper"]);
+    assert_eq!(doc.scene().occurrence(doc.working.occurrence.unwrap()).unwrap().attachment, Attachment::None);
+    doc.apply(undo).unwrap();
+    restored(&before, &doc);
+
+    let mut grouped = document(&["GroupA", "A1", "A2", "Between", "GroupB", "B1", "B2"]);
+    let group_a = nest(&mut grouped, "GroupA", &["A1", "A2"]);
+    let group_b = nest(&mut grouped, "GroupB", &["B1", "B2"]);
+    let (a1, a2, b1) = (id(&grouped, "A1"), id(&grouped, "A2"), id(&grouped, "B1"));
+    activate(&mut grouped, "B1");
+    grouped.working.layer_selection = BTreeSet::from([a2, b1]);
+    assert_eq!(baked(&grouped, MergeKind::Selected), ["A2", "B1"]);
+    let before_leaves = grouped.clone();
+    let undo_leaves = merged(&mut grouped, MergeKind::Selected);
+    let merged_leaf = grouped.working.occurrence.unwrap();
+    assert_eq!(grouped.scene().parent(merged_leaf), Some(group_a));
+    assert_eq!(names(&grouped), ["GroupA", "A1", "A2", "Between", "GroupB", "B2", "Paper"]);
+    grouped.apply(undo_leaves).unwrap();
+    restored(&before_leaves, &grouped);
+
+    activate(&mut grouped, "GroupB");
+    grouped.working.layer_selection = BTreeSet::from([a1, group_b]);
+    assert_eq!(baked(&grouped, MergeKind::Selected), ["A1", "GroupB", "B1", "B2"]);
+    let before_group = grouped.clone();
+    let undo_group = merged(&mut grouped, MergeKind::Selected);
+    let merged_group = grouped.working.occurrence.unwrap();
+    assert_eq!(grouped.scene().parent(merged_group), Some(group_a));
+    assert_eq!(names(&grouped), ["GroupA", "A1", "A2", "Between", "Paper"]);
+    grouped.apply(undo_group).unwrap();
+    restored(&before_group, &grouped);
+}
+
+#[test]
+fn merge_selected_refuses_single_hidden_locked_selection_and_split_clipping_members() {
+    let mut doc = document(&["Top", "Clip", "Base", "Bottom"]);
+    let (top, clip, base, bottom) = (id(&doc, "Top"), id(&doc, "Clip"), id(&doc, "Base"), id(&doc, "Bottom"));
+    doc.working.layer_selection = BTreeSet::from([top]);
+    assert_eq!(doc.merge_refusal(MergeKind::Selected), Some(MergeRefusal::NoLayerBelow));
+
+    for case in 0..5 {
+        let mut doc = doc.clone();
+        doc.working.layer_selection = BTreeSet::from([top, bottom]);
+        let expected = match case {
+            0 => { occurrence_mut(&mut doc, "Bottom").visible = false; MergeRefusal::Hidden }
+            1 => { occurrence_mut(&mut doc, "Top").locked = true; MergeRefusal::Locked }
+            2 => { saved(&mut doc, "Bottom", Selection::empty()); MergeRefusal::SelectionLayersInside }
+            3 => {
+                occurrence_mut(&mut doc, "Clip").attachment = Attachment::Clip;
+                refresh(&mut doc);
+                doc.working.layer_selection = BTreeSet::from([clip, bottom]);
+                MergeRefusal::BelowClipped
+            }
+            _ => {
+                occurrence_mut(&mut doc, "Clip").attachment = Attachment::Clip;
+                refresh(&mut doc);
+                doc.working.layer_selection = BTreeSet::from([base, bottom]);
+                MergeRefusal::BelowClipped
+            }
+        };
+        assert_eq!(doc.merge_refusal(MergeKind::Selected), Some(expected), "case {case}");
+    }
+}

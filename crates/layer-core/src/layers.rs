@@ -795,6 +795,45 @@ impl Document {
         for h in members.iter().copied().collect::<Vec<_>>() {let mut parent=scene.parent(h);while let Some(h)=parent{members.insert(h);parent=scene.parent(h);}}
         members
     }
+    pub fn paint_leaves(&self, roots: &[OccurrenceHandle]) -> Result<Vec<OccurrenceHandle>, DrawingRefusal> {
+        if roots.is_empty() {
+            return Err(DrawingRefusal::NoLayer);
+        }
+        let scene = self.scene();
+        for &h in roots {
+            scene.occurrence(h).ok_or(DrawingRefusal::NoLayer)?;
+        }
+        let roots = self.layer_roots(&roots.iter().copied().collect());
+        let mut members = BTreeSet::new();
+        for &root in &roots {
+            if scene.occurrence(root).is_some_and(|o| o.kind() == LayerKind::Effect)
+                && !scene.effect(root).is_some_and(|e| e.program.kind == EffectKind::Generator)
+            {
+                return Err(DrawingRefusal::EffectWithoutBase);
+            }
+            let mut has_paint = false;
+            for h in std::iter::once(root).chain(scene.descendants(root)) {
+                let o = scene.occurrence(h).ok_or(DrawingRefusal::NoLayer)?;
+                match o.kind() {
+                    LayerKind::Paint => has_paint = true,
+                    LayerKind::Group => {}
+                    LayerKind::Object if matches!(o.content, OccurrenceContent::Vector(_)) => return Err(DrawingRefusal::Vector),
+                    LayerKind::Object => return Err(DrawingRefusal::Object),
+                    LayerKind::Selection => return Err(DrawingRefusal::SelectionLayer),
+                    LayerKind::Effect if scene.effect(h).is_some_and(|e| e.program.kind == EffectKind::Generator) => return Err(DrawingRefusal::Fill),
+                    LayerKind::Effect => continue,
+                }
+                if self.is_locked(h) {
+                    return Err(DrawingRefusal::Locked);
+                }
+                members.insert(h);
+            }
+            if !has_paint {
+                return Err(DrawingRefusal::Group);
+            }
+        }
+        Ok(scene.order().iter().copied().filter(|h| members.contains(h) && scene.occurrence(*h).is_some_and(|o| o.kind() == LayerKind::Paint)).collect())
+    }
     pub fn layer_move_targets(&self, roots: &[OccurrenceHandle]) -> Result<Vec<OccurrenceHandle>, DocumentError> {
         if roots.is_empty() {
             return Err(DocumentError::InvalidLayerOperation("Select artwork to transform"));

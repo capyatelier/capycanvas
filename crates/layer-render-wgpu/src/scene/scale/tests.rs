@@ -1485,8 +1485,8 @@ fn deferred_transform_preview_samples_the_final_surface_without_a_canvas_image()
         pixels(r, &texture)
     };
     for placement in [[1., 0., 0., 1., -153.25, -51.5], [0.5, 0.1, -0.15, 0.6, 30., 5.], [-0.6, 0.1, 0.15, 0.5, 570., 7.]] {
-        let preview = layer_render::TransformPreview { transaction: 1, target: source_at(&doc, 0), moving: false, selection: None,
-            transform: layer_core::ImageTransform::affine(layer_core::Affine(placement)) };
+        let preview = layer_render::TransformPreview::single(1, false, source_at(&doc, 0), None,
+            layer_core::ImageTransform::affine(layer_core::Affine(placement)));
         for renderer in [&mut r, &mut exact] { renderer.set_transform_preview(Some(&preview)).unwrap(); }
         for camera in [[0.25, 0., 0., 0.25, 8.25, 7.5], [0.19, 0., 0., 0.19, 8.25, 7.5], [0.13, 0., 0., 0.13, 8.25, 7.5],
             [0.17, 0.075, -0.075, 0.17, 37.5, 6.25], [0.14, -0.06, 0.02, 0.24, 8.25, 42.5]] {
@@ -1551,8 +1551,8 @@ fn deferred_transform_preview_navigator_preserves_coarse_artwork() {
         pixels(r, &texture)
     };
     for (step, placement) in [[1., 0., 0., 1., -153.25, -51.5], [0.5, 0.1, -0.15, 0.6, 30., 5.], [-0.6, 0.1, 0.15, 0.5, 570., 7.]].into_iter().enumerate() {
-        let preview = layer_render::TransformPreview { transaction: 1, target: source_at(&doc, 0), moving: false, selection: None,
-            transform: layer_core::ImageTransform::affine(layer_core::Affine(placement)) };
+        let preview = layer_render::TransformPreview::single(1, false, source_at(&doc, 0), None,
+            layer_core::ImageTransform::affine(layer_core::Affine(placement)));
         for renderer in [&mut r, &mut exact] { renderer.set_transform_preview(Some(&preview)).unwrap(); }
         let mut frame = packet(doc.scene(), doc.composition().size);
         frame.time_seconds = step as f32 * 0.1;
@@ -2593,7 +2593,7 @@ fn analytic_display_resample(transform: layer_core::Projective) {
         let values=crate::scene::resample::Resample::values(crate::scene::resample::Request {moved:&moved,kept:&ImageTransform::default(),
             clip:layer_core::Affine::IDENTITY,extent,texels,
             display:pixel_transform::DisplayLevel {side:1,extent,opacity:0.65,backdrop:[0.1,0.05,0.15,0.5],encode},
-            target:plan,source:plan,origins:[[0;2];2],max_lod:0,outside:0.,keep_source:false,identity:false}).unwrap();
+            target:plan,source:plan,origins:[[0;2];2],max_lod:0,outside:0.,keep_source:false,identity:false,mesh_offset:[0.;2]}).unwrap();
         let uniforms=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:None,contents:&values,usage:wgpu::BufferUsages::UNIFORM});
         let compute=(transform.0[6..]==[0.,0.,1.]).then(||crate::test_support::page_texture(&r,wgpu::TextureFormat::Rgba32Float));
         let fragment=crate::test_support::page_texture(&r,wgpu::TextureFormat::Rgba32Float);
@@ -2715,12 +2715,12 @@ fn first_tiled_transform_draw_waits_for_its_fine_resample_entries() {
     let mut frame = packet(doc.scene(), extent);
     frame.view = layer_render::ViewState { width_px: 1920, height_px: 1080,
         document_to_surface: [0.27, 0., 0., 0.27, 0., 0.] };
-    let preview = layer_render::TransformPreview { transaction: 1, moving: true,
-        target: crate::layer_tests::placement::target(&doc), selection: None,
-        transform: layer_core::ImageTransform { placement: layer_core::LayerPlacement::from_projective(
+    let preview = layer_render::TransformPreview::single(1, true,
+        crate::layer_tests::placement::target(&doc), None,
+        layer_core::ImageTransform { placement: layer_core::LayerPlacement::from_projective(
             layer_core::Projective::rect_to_quad(layer_core::Rect::from_extent(extent),
                 [[900., 150.], [5140., 100.], [5900., 3920.], [150., 3940.]]
-                    .map(|[x, y]| layer_core::Point { x, y })).unwrap()), ..Default::default() } };
+                    .map(|[x, y]| layer_core::Point { x, y })).unwrap()), ..Default::default() });
     crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);
     assert!(r.scene_pipelines.fine_resample.mesh(wgpu::TextureFormat::Rgba32Float).iter().all(|p| !p.ready()));
     assert!(!r.raster_dependencies_ready(frame, Some(&preview)), "the first fine draw must wait for its cold pipelines");
@@ -2753,10 +2753,10 @@ fn fitted_projective_preview_reuses_coarse_pixels_and_bounds_fine_source_ownersh
     frame.view.document_to_surface=[0.27,0.,0.,0.27,0.,0.];
     crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();r.wait_idle().unwrap();
     frame.composite_all=false;
-    let mut preview=layer_render::TransformPreview {transaction:1,moving:true,target:id,selection:None,
-        transform:layer_core::ImageTransform::affine(layer_core::Affine([0.9,0.,0.,0.9,0.,0.]))};
+    let mut preview=layer_render::TransformPreview::single(1,true,id,None,
+        layer_core::ImageTransform::affine(layer_core::Affine([0.9,0.,0.,0.9,0.,0.])));
     r.set_transform_preview(Some(&preview)).unwrap();frame.time_seconds+=1./60.;crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();r.wait_idle().unwrap();
-    preview.transform.placement=layer_core::LayerPlacement::from_projective(layer_core::Projective::rect_to_quad(
+    preview.targets[0].transform.placement=layer_core::LayerPlacement::from_projective(layer_core::Projective::rect_to_quad(
         layer_core::Rect {min:Default::default(),max:layer_core::Point {x:6000.,y:4000.}},
         [[900.,150.],[5140.,100.],[5900.,3920.],[150.,3940.]].map(|[x,y]|layer_core::Point {x,y})).unwrap());
     let bounded_owned=|r:&WgpuRasterizer| {
@@ -2776,7 +2776,7 @@ fn fitted_projective_preview_reuses_coarse_pixels_and_bounds_fine_source_ownersh
     }
     assert!(r.next_frame()!=layer_render::FrameDemand::Work,"immutable fine inputs finish without canceling current-pose progress: {preparation_trace:?}");
     for _ in 0..20 {
-        preview.transform.placement=preview.transform.placement.post(layer_core::Projective::from_affine(layer_core::Affine([1.,0.,0.,1.,1.25,0.5]))).unwrap();
+        preview.targets[0].transform.placement=preview.targets[0].transform.placement.post(layer_core::Projective::from_affine(layer_core::Affine([1.,0.,0.,1.,1.25,0.5]))).unwrap();
         let previous=r.composite_revision;
         r.set_transform_preview(Some(&preview)).unwrap();frame.time_seconds+=1./60.;crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();
         assert!(bounded_owned(&r)<=crate::memory::CACHE_BYTES,"pending composition/fine owners stay within608MiB: {}",bounded_owned(&r));
@@ -2792,7 +2792,7 @@ fn fitted_projective_preview_reuses_coarse_pixels_and_bounds_fine_source_ownersh
         +r.retired_display_bytes.used();
     assert!(owned<=crate::memory::CACHE_BYTES,"bounded composition/fine-source owners stay within608MiB: {owned}");
     let accepted=r.composite_revision;
-    preview.transform.placement=layer_core::LayerPlacement::from_projective(layer_core::Projective::rect_to_quad(
+    preview.targets[0].transform.placement=layer_core::LayerPlacement::from_projective(layer_core::Projective::rect_to_quad(
         layer_core::Rect {min:Default::default(),max:layer_core::Point {x:6000.,y:4000.}},
         [[2900.,100.],[3100.,100.],[5990.,3990.],[10.,3990.]].map(|[x,y]|layer_core::Point {x,y})).unwrap());
     r.set_transform_preview(Some(&preview)).unwrap();frame.time_seconds+=1./60.;crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();
@@ -2818,7 +2818,7 @@ fn fine_memory_admission_cannot_override_a_visible_native_effect() {
     let mut doc=Document::new(PortableId::random(),6000,4000,layer_core::DocumentNames {paint:"paint".into(),paper:"Paper".into()});
     assert!(!requires_native_effects(doc.scene(),0),"ordinary Paper does not require native filter evaluation");
     let target=crate::layer_tests::placement::target(&doc);
-    let preview=layer_render::TransformPreview {transaction:1,moving:true,target,selection:None,transform:Default::default()};
+    let preview=layer_render::TransformPreview::single(1,true,target,None,Default::default());
     assert!(fine_source(Evaluation::Tiled(48),Some(&preview),target));
     assert!(!fine_source(Evaluation::Display,Some(&preview),target));
     assert!(!fine_source(Evaluation::Native,Some(&preview),target));

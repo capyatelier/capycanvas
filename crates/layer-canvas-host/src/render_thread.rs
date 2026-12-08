@@ -855,7 +855,7 @@ enum Command {
     AdoptColor(u64),
     DiscardColor(u64, mpsc::Sender<()>),
     MovingLayer(Option<OccurrenceHandle>),
-    MovingPixels(Option<(SourceTarget, layer_core::Selection)>),
+    MovingPixels(Vec<(SourceTarget, layer_core::Selection)>),
     Retouch(Option<layer_render::RetouchPreparation>),
     Liquify(Option<SourceTarget>),
     DiscardWash(SourceTarget),
@@ -1019,7 +1019,7 @@ pub struct RenderWorker {
     canvas_transition: layer_render::CanvasFade,
     canvas_transition_dirty: bool,
     moving_layer: Option<OccurrenceHandle>,
-    moving_pixels: Option<(SourceTarget, layer_core::Selection)>,
+    moving_pixels: Vec<(SourceTarget, layer_core::Selection)>,
     initialized: bool,
     pub display_headroom: f32,
     pub display_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
@@ -1341,7 +1341,7 @@ impl RenderWorker {
             canvas_transition: Default::default(),
             canvas_transition_dirty: false,
             moving_layer: None,
-            moving_pixels: None,
+            moving_pixels: Vec::new(),
             initialized: false,
             display_headroom: 1.,
             display_encoding: None,
@@ -1775,7 +1775,7 @@ impl CanvasRenderer for RenderWorker {
             self.moving_layer = layer;
         }
     }
-    fn prepare_moving_pixels(&mut self, pixels: Option<(SourceTarget, layer_core::Selection)>) {
+    fn prepare_moving_pixels(&mut self, pixels: Vec<(SourceTarget, layer_core::Selection)>) {
         if self.moving_pixels != pixels && self.send(Command::MovingPixels(pixels.clone())).is_ok() {
             self.moving_pixels = pixels;
         }

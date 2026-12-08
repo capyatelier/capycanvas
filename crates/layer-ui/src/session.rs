@@ -2967,7 +2967,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::FlattenImage
             | CommandId::StampVisible => {
                 self.require_action_idle().is_ok()
-                    && merges::merge_kind(id).is_some_and(|kind| self.merge_refusal(kind).is_none())
+                    && merges::merge_kind(document, id).is_some_and(|kind| self.merge_refusal(kind).is_none())
             }
             CommandId::BlendPerceptual | CommandId::BlendLinear => {
                 self.require_action_idle().is_ok() && !self.state.document_file.busy && self.blending_refusal().is_none()
@@ -2996,13 +2996,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::TransformSelectionOutline => {
                 self.require_action_idle().is_ok() && self.outline_refusal().is_none()
             }
-            CommandId::ClearLayer | CommandId::FillSelection => {
+            CommandId::ClearLayer => self.require_action_idle().is_ok() && self.clear_layer_refusal().is_none(),
+            CommandId::FillSelection => {
                 let vector = active.is_some_and(|handle| scene.vector_layer(handle).is_some());
                 self.require_action_idle().is_ok()
                     && (editable || self.object_content())
                     && !matches!(document.working.target, Some(SourceTarget::Coverage(_)))
                     && !document.is_locked(active.unwrap_or_default())
-                    && (id == CommandId::ClearLayer || (document.working.selection.is_some() && !vector))
+                    && document.working.selection.is_some()
+                    && !vector
             }
             CommandId::UndoWorkspace => {
                 !self.state.customization.header_editing && self.workspace_history.can_undo()
@@ -3796,16 +3798,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     EffectAction::LayerOpacity { layer, opacity }
                         if self.selection_masks.target().is_none() =>
                     {
-                        Some(vec![self.set_layer_opacity(Some(layer), opacity)?])
+                        Some(self.set_layer_opacity(Some(layer), opacity)?)
                     }
                     EffectAction::Gesture { phase: ContactPhase::Move, action }
                         if matches!(action.as_ref(), EffectAction::LayerOpacity { .. })
                             && self.selection_masks.target().is_none() =>
                     {
                         let EffectAction::LayerOpacity { layer, .. } = *action else { unreachable!() };
-                        let handle = occurrence_handle(layer)?;
+                        let rows = self.opacity_targets(occurrence_handle(layer)?)?;
                         self.effect_action(EffectAction::Gesture { phase: ContactPhase::Move, action })?;
-                        self.effect_gesture.is_some().then(|| vec![handle])
+                        self.effect_gesture.is_some().then_some(rows)
                     }
                     other => {
                         self.effect_action(other)?;
@@ -4506,7 +4508,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::SetLayerOpacity { id, opacity } => {
                 self.require_idle()?;
-                changed_layer_rows = Some(vec![self.set_layer_opacity(id, opacity)?]);
+                changed_layer_rows = Some(self.set_layer_opacity(id, opacity)?);
                 (0, true)
             }
             UiAction::MovePanel {
@@ -6046,7 +6048,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::MergeVisible
             | CommandId::FlattenImage
             | CommandId::StampVisible => {
-                self.merge(merges::merge_kind(command).ok_or("Unknown merge")?)?;
+                let kind = merges::merge_kind(self.engine.document(), command).ok_or("Unknown merge")?;
+                self.merge(kind)?;
                 Ok((DOCUMENT | BRUSH | COMMANDS, true))
             }
             CommandId::BlendPerceptual | CommandId::BlendLinear => {
@@ -6285,14 +6288,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::FlatAllAreas => {
                 self.flat_all_areas()?;Ok((COMMANDS,false))
             }
-            CommandId::ClearLayer
-            | CommandId::FillSelection
+            CommandId::ClearLayer => {
+                self.clear_selected_layers()?;
+                Ok((DOCUMENT, true))
+            }
+            CommandId::FillSelection
             | CommandId::Deselect
             | CommandId::InvertSelection => {
                 self.layer_action(match command {
-                    CommandId::ClearLayer => LayerAction::Clear {
-                        id: occurrence_token(self.engine.document().working.occurrence.ok_or("Select a layer")?),
-                    },
                     CommandId::FillSelection => LayerAction::FillSelection,
                     CommandId::Deselect => LayerAction::Deselect,
                     _ => LayerAction::InvertSelection,
@@ -10989,7 +10992,7 @@ mod tests {
             assert!(s.command(CommandId::ScaleRotate).enabled);
             invoke(&mut s, CommandId::ScaleRotate);
             s.frame(2, 2).unwrap();
-            assert_eq!(s.renderer_mut().transform.as_ref().unwrap().target, mask);
+            assert_eq!(s.renderer_mut().transform.as_ref().unwrap().targets[0].target, mask);
             s.dispatch(UiAction::SetToolSetting { id: "transform_x".into(), value: 24. }).unwrap();
             invoke(&mut s, CommandId::ApplyTransform);
             s.frame(2, 2).unwrap();
@@ -11027,7 +11030,7 @@ mod tests {
         })
         .unwrap();
         s.frame(2, 2).unwrap();
-        let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.clone().unwrap().transform;
+        let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.as_ref().unwrap().targets[0].transform.clone();
         let settled = preview(&mut s);
         for interrupt in [None, Some(PenPhase::Cancel)] {
             s.transform_pen(event(&s, 1, PenPhase::Down, 1.), Point { x: 200., y: 180. })
@@ -11087,7 +11090,7 @@ mod tests {
         s.frame(2, 2).unwrap();
         let preview = s.renderer_mut().transform.clone().unwrap();
         assert_eq!(s.engine.document().revision, original.revision);
-        assert!(!preview.transform.is_identity());
+        assert!(!preview.is_identity());
         let mut overlay = Vec::new();
         s.append_layer_overlay(&mut overlay);
         assert_eq!(overlay.iter().filter(|s| s.marker == 2.).count(), 9);
@@ -11097,7 +11100,7 @@ mod tests {
         let op = &s.engine.backend().pending_operations.last().unwrap().1;
         assert_eq!(
             op.kind,
-            layer_core::RasterOperationKind::Transform(preview.transform)
+            layer_core::RasterOperationKind::Transform(preview.targets[0].transform.clone())
         );
         assert_ne!(s.engine.document().working.selection.as_ref(), Some(&selection));
         invoke(&mut s, CommandId::Undo);
@@ -14069,6 +14072,10 @@ mod tests {
         let mut row = app.layer_menu(occurrence_token(doc.working.occurrence.unwrap()), matches!(doc.working.target,Some(SourceTarget::Coverage(_)))).unwrap();
         let filter = row.sections[0].remove(1);
         assert_eq!(filter.label, app.localization().text(MessageId::RESOURCES_LAYER_ADD_FILTER).as_ref());
+        let clear_label = CommandId::ClearLayer.localized_label(app.localization());
+        let row_clear = row.sections.iter_mut().flatten().find(|item| item.label == clear_label.as_ref()).unwrap();
+        assert_eq!(row_clear.action, Some(UiAction::Layer { action: LayerAction::Clear { id: occurrence_token(doc.working.occurrence.unwrap()) } }));
+        row_clear.action = Some(UiAction::Invoke { command: CommandId::ClearLayer });
         assert_eq!(serialize(app.application_menu(ApplicationMenu::Layer)), serialize(row));
         assert_eq!(
             serialize(app.application_menu(ApplicationMenu::Window)),

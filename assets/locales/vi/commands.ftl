@@ -222,6 +222,7 @@ command-copy-pixels = Sao chép điểm ảnh
 command-paste-in-place = Dán đúng vị trí
 command-paste-into = Dán vào
 command-merge-down = Gộp xuống
+command-merge-selected = Gộp lớp đã chọn
 command-merge-visible = Gộp lớp hiển thị
 command-flatten-image = Gộp phẳng ảnh
 command-stamp-visible = Tạo lớp gộp hiển thị
@@ -603,7 +604,7 @@ commands-transform-too-squeezed = Không thể ép các điểm ảnh nhỏ đ�
 commands-transform-pixels-layer-changed = Lớp được biến đổi đã thay đổi
 
 commands-transform-single-warp = Chọn một lớp vẽ hoặc ảnh để uốn cong
-commands-transform-groups-move-only = Nhóm và nhiều lớp chỉ di chuyển theo số pixel nguyên; hãy biến đổi một lớp vẽ để co giãn, xoay hoặc uốn cong
+commands-transform-groups-move-only = Hãy chọn các lớp vẽ, hoặc chỉ các lớp đối tượng, để co giãn, xoay hoặc uốn cong
 commands-original-size-select-images = Chọn hình ảnh để khôi phục kích thước gốc
 commands-warp-reset-grid = Đặt lại lưới để thay hình uốn cong hiện tại
 

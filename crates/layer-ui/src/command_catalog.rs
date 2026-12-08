@@ -570,7 +570,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let artwork = !document.working.target.is_some_and(layer_core::SourceTarget::is_coverage);
         let alias = |action: UiAction| {
             let command = match &action {
-                UiAction::Layer { action: LayerAction::Clear { id } } if *id == active && artwork => CommandId::ClearLayer,
                 UiAction::Layer { action: LayerAction::DeleteSelected } => CommandId::DeleteLayer,
                 UiAction::Layer { action: LayerAction::Delete { id } }
                     if *id == active && self.selected_layers().len() == 1 && document.working.occurrence.is_some_and(|h| self.selected_layers().contains(&h)) => CommandId::DeleteLayer,
@@ -1174,7 +1173,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             C::DiscardPaintEdits => self.discard_paint_edits_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
             C::MergeDown | C::MergeGroup | C::MergeVisible | C::FlattenImage | C::StampVisible => {
-                super::merges::merge_kind(command).and_then(|kind| self.merge_refusal(kind)).unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET))
+                super::merges::merge_kind(document, command).and_then(|kind| self.merge_refusal(kind)).unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET))
             }
             C::BlendPerceptual | C::BlendLinear => self.blending_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
             C::NewDodgeBurnLayer => self.dodge_burn_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
@@ -1245,9 +1244,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::TransformAgain => self.transform_again_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_APPLY_OR_CANCEL_THE_TRANSFORM_FIRST)),
             C::TransformSnapping => l.text(MessageId::COMMANDS_START_A_TRANSFORM_FIRST),
             C::ScaleRotate if self.defers(&UiAction::Invoke { command }) => l.text(MessageId::COMMANDS_WAIT_FOR_CURRENT_EDIT),
-            C::ScaleRotate => l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK),
-            C::ClearLayer | C::FillSelection if !paint => l.text(MessageId::COMMANDS_SELECT_A_PAINT_LAYER),
-            C::ClearLayer | C::FillSelection if document.working.target.is_some_and(layer_core::SourceTarget::is_coverage) => l.text(MessageId::COMMANDS_RETURN_TO_THE_LAYER_S_ARTWORK_FIRST),
+            C::ScaleRotate => self.transform_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)),
+            C::ClearLayer => self.clear_layer_refusal().unwrap_or_else(|| l.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)),
+            C::FillSelection if !paint => l.text(MessageId::COMMANDS_SELECT_A_PAINT_LAYER),
+            C::FillSelection if document.working.target.is_some_and(layer_core::SourceTarget::is_coverage) => l.text(MessageId::COMMANDS_RETURN_TO_THE_LAYER_S_ARTWORK_FIRST),
             C::BringToFront | C::BringForward | C::SendBackward | C::SendToBack | C::JoinPaths | C::ClosePath | C::SplitPath | C::ReversePath
             | C::MakeCompoundPath | C::ReleaseCompoundPath => l.text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER),
             C::FinishPath | C::CancelPath => l.text(MessageId::COMMANDS_DRAW_PATHS_ON_A_VECTOR_LAYER),

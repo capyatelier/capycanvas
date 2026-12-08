@@ -69,7 +69,7 @@ impl ChangedCells {
         let admission=(cache.plan,cache.working_bytes());
         if unchanged && self.admission==Some(admission) && !packet.reset_layers && !packet.composite_all
             && packet.restore_rasters.is_empty() && packet.dabs.is_empty() && packet.dab_batches.is_empty()
-            && r.transform_damage.is_empty() && r.document_damage.is_empty() && r.transform_preview.is_none() && r.moving_layer.is_none() && r.moving_pixels.is_none()
+            && r.transform_damage.is_empty() && r.document_damage.is_empty() && r.transform_preview.is_none() && r.moving_layer.is_none() && r.moving_pixels.is_empty()
             && r.preview_layer_id.is_none()
             && !r.stamp.has_any_overlay() {return;}
         self.admission=None;

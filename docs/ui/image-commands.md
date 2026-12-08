@@ -28,14 +28,18 @@ position; releasing commits that position as one undo step.
 
 ## Layer transforms
 
-Move shifts a paint layer, object layer or group by whole pixels; a linked mask
+Move shifts paint layers, object layers or groups by whole pixels; a linked mask
 follows its owner and an unlinked mask stays in place. **Transform**, with
-Distort, Perspective and Warp, works on one paint layer: applying it resamples
-the layer's current pixels once, including content outside the canvas and paint
-wetness, together with a linked mask. Exact flips and quarter turns move samples
-without resampling. A Distort or Warp only needs to be valid over the content it
-moves. Groups and several layers move by whole pixels only, and object layers
-transform their images instead ([object layers](image-objects.md)).
+Distort, Perspective and Warp, works on one or several paint layers and groups
+of paint layers: they share one bounding box and one warp mesh, and applying it
+resamples every member's current pixels once, including hidden paint, content
+outside the canvas and paint wetness, together with linked masks and group
+linked masks, in one undo step. Exact flips and quarter turns move samples
+without resampling on a single layer. A Distort or Warp only needs to be valid
+over the content it moves. Mixed selections containing object, vector, effect or
+selection layers refuse Transform and move by whole pixels only, while
+all-object selections transform their images instead
+([object layers](image-objects.md)).
 
 The work runs in the background with Cancel on the canvas bar. A failed or
 canceled transform changes nothing; one Undo restores the layer and its mask.
@@ -140,6 +144,7 @@ place.
 - **Tests:**
   - shared: `crates/layer-core/src/canvas_geometry_tests.rs` (exact turns and flips,
     Image Size, resolution, tile predictions);
-    `crates/layer-ui/src/image_size_tests.rs` and `image_geometry_tests.rs`; the
-    pixels in `crates/layer-render-wgpu/tests/canvas_geometry.rs` and
+    `crates/layer-ui/src/image_size_tests.rs`, `image_geometry_tests.rs` and
+    `multilayer_tests.rs`; the pixels in
+    `crates/layer-render-wgpu/tests/canvas_geometry.rs` and
     `crates/layer-render-wgpu/src/content_bounds_tests.rs`.

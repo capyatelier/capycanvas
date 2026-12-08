@@ -78,7 +78,7 @@ mod warp;
 pub use warp::{MeshMap, Tessellation};
 mod project;
 mod transform_pixels;
-pub use transform_pixels::{TransformPixelsPlan, TransformPixelsRefusal, TransformPixelsScope};
+pub use transform_pixels::{TransformPixelsPlan, TransformPixelsRefusal, TransformPixelsScope, TransformPixelsTarget};
 mod canvas_geometry;
 pub mod sample_remap;
 pub use canvas_geometry::{CanvasGeometry, CanvasGeometryError, CanvasGeometryPlan, CanvasRect, ImageOrientation, BaseRemap, RemapPlan, RemapResult, RemapSpec};

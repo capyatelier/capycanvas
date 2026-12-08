@@ -469,7 +469,7 @@ highlight; hosts that explain disabled controls on tap or hold do so here too.
 
 Canvas gestures that would change nothing say why through `UiState.notice`,
 published under `regions::HOST`:
-- Move on a locked layer, and Move over a selection on a group,
+- Move on a locked layer, and Move over a selection on an empty or non-paint group,
   an effect layer or a layer with no pixels;
 - Fill, Gradient, Figure, Lasso Fill and Enclose and Fill with no compatible paint or vector target;
 - brushes with no paint target, and erasing under alpha lock;
@@ -814,6 +814,12 @@ or isolated group instead places it nearest that owner, before its existing
 effects. Its preview uses the owner's masked content at that insertion point.
 
 ### Layer blend menu
+
+Changing Lock, Opacity or Blend Mode from a row in the current multi-layer
+selection applies to every selected row in one undo step; visibility stays per
+row. When more than one layer root is selected, Merge Down becomes **Merge
+Selected** and merges the selected roots (including non-adjacent rows and rows
+across groups) at the topmost selected root's position in one undo step.
 
 The Layers header's blend control shows the active layer's `blend_label` and
 opens `UiSession::layer_blend_menu(id)`: the modes of `LayerBlend::MENU` in its

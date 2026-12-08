@@ -200,19 +200,17 @@ fn drag(r: &mut WgpuRasterizer, work: &Workload<'_>, cases: &[Case]) -> f64 {
         let mut completed = Vec::new();
         r.telemetry = telemetry::Telemetry::new(r.device(), r.queue());
         r.set_telemetry_enabled(true);
-        let mut preview = layer_render::TransformPreview {
-            transaction: transaction as u64 + 1,
-            moving: true,
-            target: work.target,
-            selection: Some(selection.clone()),
-            transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..map(0.) }, ..Default::default() },
-        };
+        let mut preview = layer_render::TransformPreview::single(
+            transaction as u64 + 1,
+            true,
+            work.target,
+            Some(selection.clone()),
+            ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..map(0.) }, ..Default::default() },
+        );
         if work.native {
-            let still = layer_render::TransformPreview {
-                moving: false,
-                transform: ImageTransform::default(),
-                ..preview.clone()
-            };
+            let mut still = preview.clone();
+            still.moving = false;
+            still.targets[0].transform = ImageTransform::default();
             let start = frames(r, work, &still, 65);
             eprintln!(
                 "{label} {name}: transform start {} frames, {:.3}ms in all, longest {:.3}ms",
@@ -222,7 +220,7 @@ fn drag(r: &mut WgpuRasterizer, work: &Workload<'_>, cases: &[Case]) -> f64 {
             );
         }
         for i in 0..FRAMES {
-            preview.transform.placement = map(i as f32 * work.step);
+            preview.targets[0].transform.placement = map(i as f32 * work.step);
             let start = Instant::now();
             r.set_transform_preview(Some(&preview)).unwrap();
             submit(r, work, false);
@@ -432,4 +430,130 @@ fn native_photo_transform_latency() {
         worst < 8.333,
         "a native photo transform drag exceeds the 120 Hz budget"
     );
+}
+
+fn tiled_paint_data(seed: u32) -> RasterData {
+    let mut data = RasterData::default();
+    for ty in 0..EXTENT[1].div_ceil(PAGE_SIZE) {
+        for tx in 0..EXTENT[0].div_ceil(PAGE_SIZE) {
+            let pixels: Vec<_> = (0..PAGE_SIZE * PAGE_SIZE)
+                .flat_map(|i| {
+                    let (x, y) = (tx * PAGE_SIZE + i % PAGE_SIZE, ty * PAGE_SIZE + i / PAGE_SIZE);
+                    [((x + seed * 37) % 200) as u8, ((y + seed * 53) % 220) as u8, ((x ^ y ^ seed) % 256) as u8, 220]
+                })
+                .collect();
+            data.tiles.insert(
+                TileKey { plane: RasterPlane::Color, coordinate: [tx, ty] },
+                RasterTile::backed(TileBlob::encode(DocumentColor::default().paint_descriptor(), &pixels).unwrap()),
+            );
+        }
+    }
+    data
+}
+
+#[test]
+#[ignore = "hardware 4-layer 24-megapixel paint transform benchmark; release, serial"]
+fn four_layer_paint_transform_latency() {
+    let mut doc = paint_document(EXTENT, "L0");
+    let mut layers = vec![doc.scene().order()[0]];
+    let mut targets = vec![target(&doc)];
+    let root = doc.composition().result;
+    for i in 1..4u32 {
+        let (occ, t) = crate::test_support::add_paint(&mut doc.artwork, format!("L{i}"), EXTENT);
+        layers.push(occ);
+        targets.push(t);
+    }
+    doc.artwork.stacks.get_mut(root).unwrap().entries = layers;
+    for (i, &t) in targets.iter().enumerate() {
+        let SourceTarget::Paint(h) = t else { unreachable!() };
+        doc.artwork.paint.get_mut(h).unwrap().raster = RasterRevision::backed(tiled_paint_data(i as u32));
+    }
+    let doc = Document::from_artwork(doc.artwork).unwrap();
+    let zoom = (1920. / EXTENT[0] as f32).min(1080. / EXTENT[1] as f32);
+    let view = ViewState { width_px: 1920, height_px: 1080, document_to_surface: [zoom, 0., 0., zoom, 0., 0.] };
+    let work = Workload { label: "paint4", scene: doc.scene(), target: targets[0], view, step: 0.04, native: false };
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let base_packet = FramePacket { view: work.view, reset_layers: false, composite_all: false, ..packet(work.scene, EXTENT) };
+    crate::test_support::submit_settled(&mut r, FramePacket { reset_layers: true, composite_all: true, ..base_packet });
+
+    let [w, h] = EXTENT.map(|v| v as f32);
+    let selection = Selection::polygon(vec![
+        Point { x: 0., y: 0. }, Point { x: w, y: 0. }, Point { x: w, y: h }, Point { x: 0., y: h },
+    ]).unwrap();
+
+    for (label, active_targets) in [("1-layer standby first-move", &targets[..1]), ("4-layer standby first-move", &targets[..])] {
+        r.prepare_moving_pixels(active_targets.iter().map(|&t| (t, selection.clone())).collect());
+        crate::test_support::submit_settled(&mut r, base_packet);
+        r.wait_idle().unwrap();
+        let captures_before = r.test.source_captures.get();
+        let drag_preview = layer_render::TransformPreview::with_targets(
+            doc.scene(),
+            900 + active_targets.len() as u64,
+            true,
+            layer_render::TransformTarget {
+                target: active_targets[0],
+                selection: Some(selection.clone()),
+                transform: ImageTransform {
+                    placement: LayerPlacement { interpolation: Interpolation::Nearest, ..LayerPlacement::from_affine(Affine::translation(Point { x: 8., y: 4. })) },
+                    ..Default::default()
+                },
+            },
+            active_targets[1..].iter().copied(),
+        ).unwrap();
+        let start = Instant::now();
+        r.set_transform_preview(Some(&drag_preview)).unwrap();
+        crate::test_support::submit_ready(&mut r, base_packet).unwrap();
+        r.wait_idle().unwrap();
+        let first_move = start.elapsed().as_secs_f64() * 1000.;
+        let extra_captures = r.test.source_captures.get() - captures_before;
+        eprintln!("{label}: first-move {first_move:.3}ms (extra source captures: {extra_captures})");
+        r.set_transform_preview(None).unwrap();
+        r.prepare_moving_pixels(Vec::new());
+        crate::test_support::submit_settled(&mut r, base_packet);
+        r.wait_idle().unwrap();
+    }
+
+    let cases: [Case; 4] = [CASES[0], CASES[3], CASES[4], CASES[7]];
+    for (tx, &(name, map, interpolation)) in cases.iter().enumerate() {
+        let mut cpu = Vec::new();
+        let mut completed = Vec::new();
+        r.telemetry = telemetry::Telemetry::new(r.device(), r.queue());
+        r.set_telemetry_enabled(true);
+        let make = |moving: bool, placement: LayerPlacement| {
+            layer_render::TransformPreview::with_targets(
+                doc.scene(),
+                tx as u64 + 1,
+                moving,
+                layer_render::TransformTarget {
+                    target: targets[0],
+                    selection: Some(selection.clone()),
+                    transform: ImageTransform { placement: LayerPlacement { interpolation, ..placement }, ..Default::default() },
+                },
+                targets[1..].iter().copied(),
+            ).unwrap()
+        };
+        for i in 0..FRAMES {
+            let preview = make(true, map(i as f32 * work.step));
+            let start = Instant::now();
+            r.set_transform_preview(Some(&preview)).unwrap();
+            submit(&mut r, &work, false);
+            let submitted = start.elapsed().as_secs_f64() * 1000.;
+            r.wait_idle().unwrap();
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            if i == 0 {
+                eprintln!("paint4 {name}: first frame {elapsed:.3}ms");
+            } else if i >= WARMUP {
+                cpu.push(submitted);
+                completed.push(elapsed);
+            }
+        }
+        let gpu: Vec<_> = r.telemetry().gpu.ordered().into_iter().map(f64::from).collect();
+        let (cpu, gpu, completed) = (percentiles(cpu), percentiles(gpu), percentiles(completed));
+        let release = frames(&mut r, &work, &make(false, map((FRAMES - 1) as f32 * work.step)), 1);
+        let settled = release.iter().copied().fold(0f64, f64::max);
+        eprintln!("paint4 {name} 6000x4000 x4: CPU submit p50/p95/p99 {cpu:.3?}ms, GPU execution {gpu:.3?}ms, completion {completed:.3?}ms; release {} frames, longest {settled:.3}ms", release.len());
+        r.set_transform_preview(None).unwrap();
+        submit(&mut r, &work, false);
+        r.wait_idle().unwrap();
+    }
 }

@@ -26,7 +26,42 @@ pub(crate) struct MeshGeometry {
     /// Window triangles followed by the unique triangles in drawing order.
     indices: Vec<u32>,
     original: Range<u32>,
-    footprint: std::sync::OnceLock<(layer_core::Rect,Option<[f64;4]>)>,
+    footprint: std::sync::Mutex<std::collections::HashMap<[u32; 4], Option<[f64; 4]>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PlacedMesh {
+    pub geometry: Arc<MeshGeometry>,
+    pub offset: [f32; 2],
+}
+impl From<Arc<MeshGeometry>> for PlacedMesh {
+    fn from(geometry: Arc<MeshGeometry>) -> Self {
+        Self::from_geometry(geometry)
+    }
+}
+impl PlacedMesh {
+    pub fn new(geometry: Arc<MeshGeometry>, offset: [f32; 2]) -> Self {
+        Self { geometry, offset }
+    }
+    pub fn from_geometry(geometry: Arc<MeshGeometry>) -> Self {
+        Self { geometry, offset: [0., 0.] }
+    }
+    fn local(&self, region: layer_core::Rect) -> layer_core::Rect {
+        layer_core::Rect {
+            min: layer_core::Point { x: region.min.x - self.offset[0], y: region.min.y - self.offset[1] },
+            max: layer_core::Point { x: region.max.x - self.offset[0], y: region.max.y - self.offset[1] },
+        }
+    }
+    pub fn footprint_rect(&self, region: layer_core::Rect) -> Option<[f64; 4]> {
+        self.geometry.footprint_rect(self.local(region))
+    }
+    pub fn footprints_rect(&self, region: layer_core::Rect, visit: impl FnMut([f64; 4]) -> bool) {
+        self.geometry.footprints_rect(self.local(region), visit)
+    }
+    pub fn sampling_triangles(&self) -> impl Iterator<Item = [[f32; 5]; 3]> + '_ {
+        let [dx, dy] = self.offset;
+        self.geometry.sampling_triangles().map(move |tri| tri.map(|[x, y, u, v, w]| [x + dx, y + dy, u, v, w]))
+    }
 }
 
 impl MeshGeometry {
@@ -197,7 +232,10 @@ impl MeshGeometry {
     /// the region, or None when no triangle reaches it. Positions interpolate
     /// linearly across each triangle, so its clipped corners bound them.
     pub fn footprint_rect(&self, region: layer_core::Rect) -> Option<[f64; 4]> {
-        if let Some((query,result))=self.footprint.get() && *query==region {return *result;}
+        let key = [region.min.x.to_bits(), region.min.y.to_bits(), region.max.x.to_bits(), region.max.y.to_bits()];
+        if let Some(&result) = self.footprint.lock().unwrap().get(&key) {
+            return result;
+        }
         let _span=crate::performance_trace::Span::new(c"Capy mesh footprint");
         let mut found = [
             f64::INFINITY,
@@ -210,7 +248,7 @@ impl MeshGeometry {
             true
         });
         let result=(found[0]<=found[2]).then_some(found);
-        let _=self.footprint.set((region,result));
+        self.footprint.lock().unwrap().insert(key, result);
         result
     }
     pub fn visit_triangles_rect(&self,region:layer_core::Rect,mut visit:impl FnMut([[f32;5];3],&[[f32;5]])->bool)->bool {
@@ -608,9 +646,29 @@ impl Positions {
         encoder: &mut crate::submission::CommandEncoder,
         page: [u32; 2],
     ) -> Result<(), GpuRasterError> {
-        let triangles=self.buffers.uploaded.as_ref().map_or(0..0,|(g,_)|g.window(page.map(|v| v as i32)));
-        let origin=page.map(|v|(v*PAGE_SIZE) as f32-1.);
-        self.draw_window(r,encoder,triangles,origin,layer_core::Affine::IDENTITY,1.)
+        self.draw_at(r, encoder, page, [0., 0.])
+    }
+    pub fn draw_at(
+        &mut self,
+        r: &mut WgpuRasterizer,
+        encoder: &mut crate::submission::CommandEncoder,
+        page: [u32; 2],
+        offset: [f32; 2],
+    ) -> Result<(), GpuRasterError> {
+        let origin = page.map(|v| (v * PAGE_SIZE) as f32 - 1.);
+        let triangles = self.buffers.uploaded.as_ref().map_or(0..0, |(g, _)| {
+            if offset == [0., 0.] {
+                g.window(page.map(|v| v as i32))
+            } else {
+                let span = (WINDOW_PAGES * PAGE_SIZE + 2) as f32;
+                g.range_for_region(layer_core::Rect {
+                    min: layer_core::Point { x: origin[0] - offset[0], y: origin[1] - offset[1] },
+                    max: layer_core::Point { x: origin[0] + span - offset[0], y: origin[1] + span - offset[1] },
+                })
+            }
+        });
+        let to_window = layer_core::Affine::translation(layer_core::Point { x: offset[0], y: offset[1] });
+        self.draw_window(r, encoder, triangles, origin, to_window, 1.)
     }
     fn draw_window(
         &mut self,
@@ -731,7 +789,7 @@ mod tests {
         assert!(partial[0]>=original[0] && partial[1]>=original[1] && partial[2]<=original[2] && partial[3]<=original[3]);
         assert_eq!(geometry.footprint_rect(whole),Some(original));
         assert_eq!(geometry.footprint_rect(small),Some(partial));
-        assert_eq!(geometry.footprint.get().unwrap().0,whole);
+        assert!(geometry.footprint.lock().unwrap().contains_key(&[whole.min.x.to_bits(),whole.min.y.to_bits(),whole.max.x.to_bits(),whole.max.y.to_bits()]));
         let next=warped(700.);
         assert_ne!(next.footprint_rect(whole),Some(original));
         assert_eq!(geometry.footprint_rect(whole),Some(original));

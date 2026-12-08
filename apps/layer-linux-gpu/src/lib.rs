@@ -155,6 +155,8 @@ mod desktop_entry_tests {
 #[cfg(test)]
 mod a11y_tests;
 #[cfg(test)]
+mod multilayer_smoke_tests;
+#[cfg(test)]
 mod resize_tests;
 
 #[cfg(test)]

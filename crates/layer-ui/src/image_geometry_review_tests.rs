@@ -229,14 +229,14 @@ fn linked_transform_waits_for_both_actual_bounds_and_warp_covers_the_registered_
         assert_eq!(s.measured_target_bounds(), Some(expected));
         s.set_transform_mode(super::operation::TransformMode::Warp).unwrap();
         s.frame(102, 102).unwrap();
-        assert!(s.engine.backend().transform.as_ref().unwrap().transform.placement.mesh.is_none(), "entering Warp keeps the accepted transform");
+        assert!(s.engine.backend().transform.as_ref().unwrap().targets[0].transform.placement.mesh.is_none(), "entering Warp keeps the accepted transform");
         s.set_warp_cells(layer_core::MeshMap::PRESETS[1]).unwrap();
         s.frame(103, 103).unwrap();
         let preview = s.engine.backend().transform.as_ref().unwrap();
-        let mesh = preview.transform.placement.mesh.as_ref().expect("a Warp grid emits a mesh");
+        let mesh = preview.targets[0].transform.placement.mesh.as_ref().expect("a Warp grid emits a mesh");
         assert_eq!(mesh.frame.bounds(layer_core::Rect::from_extent([1, 1])), expected,
             "the mesh domain contains both independently measured targets in primary-local coordinates");
-        let paired = preview.companion(s.engine.document().scene()).unwrap();
+        let paired = preview.target(companion).unwrap();
         for point in other.corners() {
             assert!(paired.transform.map(point).is_some(), "the registered companion remains inside the warp domain");
         }

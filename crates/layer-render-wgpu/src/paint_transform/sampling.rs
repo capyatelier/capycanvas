@@ -3,7 +3,7 @@ use layer_core::Rect;
 #[cfg(test)]
 use layer_core::{Affine, LayerPlacement};
 
-pub(crate) fn input_level(level: u32, preview: &layer_render::TransformPreview, extent: [u32; 2]) -> u32 {
+pub(crate) fn input_level(level: u32, preview: &layer_render::TransformTarget, extent: [u32; 2]) -> u32 {
     let bounds = Rect::from_extent(extent);
     let bounds = preview.selection.as_ref().map_or(bounds, |s| bounds.intersect(s.bounds()));
     let rate = preview.transform.magnification(bounds);
@@ -31,7 +31,7 @@ mod tests {
             .move_node(5, Point { x: 120., y: -40. }).unwrap();
         for map in [LayerPlacement::from_affine(enlarged), LayerPlacement::from_projective(perspective), layer_core::LayerPlacement { mesh: Some(Arc::new(mesh)), ..Default::default() }] {
             let rate = map.magnification(bounds);
-            let preview = layer_render::TransformPreview { transaction: 1, target: SourceTarget::Paint(layer_core::PaintHandle::from_index(1)), moving: true,
+            let preview = layer_render::TransformTarget { target: SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
                 selection: None, transform: layer_core::ImageTransform { placement: map.clone(), ..Default::default() } };
             let local = input_level(4, &preview, extent);
             for y in 1..20 { for x in 1..20 {

@@ -617,8 +617,8 @@ fn settled_composition_reuses_every_zoom_and_refines_only_changed_pages() {
     frame.view.document_to_surface = [1., 0., 0., 1., 0., 0.];
     crate::test_support::submit_ready(&mut r, frame).unwrap();
     assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
-    let mut preview = layer_render::TransformPreview { transaction: 1, target: source_at(&doc, 0),
-        moving: true, selection: None, transform: layer_core::ImageTransform::affine(Affine::translation(Point { x: 23., y: 17. })) };
+    let mut preview = layer_render::TransformPreview::single(1, true, source_at(&doc, 0),
+        None, layer_core::ImageTransform::affine(Affine::translation(Point { x: 23., y: 17. })));
     frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
     for moving in [true, false] {
         preview.moving = moving;
@@ -786,9 +786,9 @@ fn native_filter_windows_share_display_storage_and_preserve_halos_during_navigat
 fn idle_display_refines_an_overview_created_during_transform_motion() {
     let doc = document_at([1541, 771]);
     let extent = doc.composition().size;
-    let mut preview = layer_render::TransformPreview { transaction: 1, target: source_at(&doc, 0),
-        moving: true, selection: None, transform: layer_core::ImageTransform::affine(
-            Affine::around(Point { x: 770., y: 385. }, [0.8, 0.9], 0.15, Point::default())) };
+    let mut preview = layer_render::TransformPreview::single(1, true, source_at(&doc, 0),
+        None, layer_core::ImageTransform::affine(
+            Affine::around(Point { x: 770., y: 385. }, [0.8, 0.9], 0.15, Point::default())));
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     let mut exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     exact.test.reference = true;
@@ -843,8 +843,8 @@ fn idle_display_refines_paused_transform_windows_and_reuses_exact_overlap() {
     for space in layer_core::BlendSpace::ALL {
         let doc = document_at([1541, 771]);
         let extent = doc.composition().size;
-        let preview = layer_render::TransformPreview { transaction: 1, target: source_at(&doc, 0), moving: false, selection: None,
-            transform: layer_core::ImageTransform::affine(Affine::around(Point { x: 770., y: 385. }, [0.9, 0.8], 0.17, Point::default())) };
+        let preview = layer_render::TransformPreview::single(1, false, source_at(&doc, 0), None,
+            layer_core::ImageTransform::affine(Affine::around(Point { x: 770., y: 385. }, [0.9, 0.8], 0.17, Point::default())));
         let mut r = crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
         let mut exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         exact.test.reference = true;

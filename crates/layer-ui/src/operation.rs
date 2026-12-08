@@ -130,11 +130,20 @@ struct Drag {
 /// `bounds` is the source rectangle. An `outline` transaction moves only that
 /// document selection's placement, never pixels. A `pixel_move` is a Move-tool
 /// drag of the selected pixels by whole layer pixels, applied on release.
+#[derive(Default)]
+struct ResolvedTransform {
+    preview_targets: Vec<SourceTarget>,
+    bake_targets: Vec<SourceTarget>,
+    roots: Vec<OccurrenceHandle>,
+    has_pixels: bool,
+}
 struct Transaction {
     placement: Option<Placement>,
     previous: LayerCanvasTool,
     serial: u64,
-    target: Option<SourceTarget>,
+    targets: Vec<SourceTarget>,
+    bake_targets: Vec<SourceTarget>,
+    roots: Vec<OccurrenceHandle>,
     selection: Option<Selection>,
     transform: ImageTransform,
     moving: bool,
@@ -172,9 +181,9 @@ pub(super) struct Operation {
     pub last_transform: Option<Projective>,
     /// Move drags of selected pixels leave the originals in place.
     pub leave_copy: bool,
-    /// The target and layer-local selection the renderer prepares a Move
+    /// The targets and layer-local selections the renderer prepares a Move
     /// drag of.
-    moving_pixels: Option<(SourceTarget, Selection)>,
+    moving_pixels: Vec<(SourceTarget, Selection)>,
     pub changed: bool,
 }
 impl Operation {
@@ -345,33 +354,65 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         !matches!(doc.working.target, Some(SourceTarget::Coverage(_))) && doc.working.selection.is_none()
     }
+    fn resolve_transform(&self) -> Result<ResolvedTransform, MessageId> {
+        let doc = self.engine.document();
+        let scene = doc.scene();
+        let roots = self.transform_roots();
+        if roots.len() <= 1 && matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
+            let target = doc.working.target.unwrap();
+            let owner = doc.target_owner(target).ok_or(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)?;
+            if doc.is_locked(owner) { return Err(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED); }
+            let o = scene.occurrence(owner).ok_or(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)?;
+            let mask = o.mask.as_ref().ok_or(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)?;
+            let mut preview_targets = vec![target];
+            if mask.linked && let Some(paint @ SourceTarget::Paint(_)) = scene.source_target(owner) { preview_targets.push(paint); }
+            return Ok(ResolvedTransform { preview_targets, bake_targets: vec![target], roots, has_pixels: true });
+        }
+        let leaves = doc.paint_leaves(&roots).map_err(|reason| match reason {
+            layer_core::DrawingRefusal::Locked | layer_core::DrawingRefusal::BaseLocked => MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED,
+            layer_core::DrawingRefusal::NoLayer | layer_core::DrawingRefusal::Group => MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK,
+            _ => MessageId::COMMANDS_TRANSFORM_GROUPS_MOVE_ONLY,
+        })?;
+        let mut preview_targets = Vec::with_capacity(leaves.len());
+        let mut bake_targets = Vec::with_capacity(leaves.len());
+        let mut has_pixels = false;
+        for &h in &leaves {
+            let paint = scene.source_target(h).ok_or(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)?;
+            preview_targets.push(paint);
+            bake_targets.push(paint);
+            if let Some(mask) = scene.occurrence(h).and_then(|o| o.mask.as_ref()).filter(|m| m.linked) {
+                preview_targets.push(SourceTarget::Coverage(mask.source));
+            }
+            has_pixels |= scene.paint_source(h).is_some_and(|p| p.base.is_some() || !p.raster.is_empty() || !p.operations.is_empty());
+        }
+        let group_masks: Vec<_> = scene.order().iter().copied()
+            .filter(|h| roots.iter().any(|&r| *h == r || layer_core::descends_from(scene, *h, Some(r))))
+            .filter_map(|h| scene.occurrence(h).filter(|o| o.kind() == LayerKind::Group).and_then(|o| o.mask.as_ref()).filter(|m| m.linked))
+            .map(|m| SourceTarget::Coverage(m.source))
+            .collect();
+        preview_targets.extend(group_masks.iter().copied());
+        bake_targets.extend(group_masks);
+        Ok(ResolvedTransform { preview_targets, bake_targets, roots, has_pixels })
+    }
+    pub(super) fn transform_targets(&self) -> Result<Vec<SourceTarget>, MessageId> {
+        self.resolve_transform().map(|resolved| resolved.preview_targets)
+    }
     fn transform_writes_wet(&self) -> bool {
         let wet = self.engine.wet_washes();
-        !self.wet_waits.captured && self.transform_target().into_iter().chain(self.bounds_targets()).any(|target| wet.iter().any(|(washed, _)| *washed == target))
-    }
-    pub(super) fn transform_target(&self) -> Option<SourceTarget> {
-        let doc = self.engine.document();
-        if !self.layer_transforming() { return doc.active_target(); }
-        let roots = self.transform_roots();
-        (roots.len() == 1).then(|| doc.scene().source_target(roots[0])).flatten().filter(|t| matches!(t, SourceTarget::Paint(_)))
+        !self.wet_waits.captured
+            && self.transform_targets().unwrap_or_default().into_iter().chain(self.bounds_targets())
+                .any(|target| wet.iter().any(|(washed, _)| *washed == target))
     }
     pub(super) fn can_transform(&self) -> bool {
-        let doc = self.engine.document();
-        let Some(target) = self.transform_target() else { return false; };
-        let Some(owner) = doc.target_owner(target) else { return false; };
-        !doc.is_locked(owner) && match target {
-            SourceTarget::Coverage(_) => doc.scene().occurrence(owner).is_some_and(|o| o.mask.is_some()),
-            _ => self.layer_transforming() || doc.scene().paint_source(owner).is_some_and(|p| p.base.is_some() || !p.raster.is_empty() || !p.operations.is_empty()),
-        }
+        self.resolve_transform().is_ok_and(|resolved| self.layer_transforming() || resolved.has_pixels)
     }
     pub(super) fn transform_refusal(&self) -> Option<Arc<str>> {
-        let doc = self.engine.document();
-        let roots = self.transform_roots();
-        if self.layer_transforming() && (roots.len() > 1 || roots.iter().any(|h| doc.scene().occurrence(*h).is_some_and(|o| o.kind() != LayerKind::Paint))) {
-            return Some(self.localization().text(MessageId::COMMANDS_TRANSFORM_GROUPS_MOVE_ONLY));
+        let l = self.localization();
+        match self.resolve_transform() {
+            Ok(resolved) if self.layer_transforming() || resolved.has_pixels => None,
+            Ok(_) => Some(l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)),
+            Err(message) => Some(l.text(message)),
         }
-        if roots.len() > 1 { return Some("Clear the pixel selection to transform several layers".into()); }
-        (!self.can_transform()).then(|| "Select unlocked paint content or a layer mask".into())
     }
     pub(super) fn begin_transform(&mut self) -> Result<(), String> {
         self.require_idle()?;
@@ -404,18 +445,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 _ => MessageId::COMMANDS_MOVE_LAYERS_NOT_TOGETHER,
             });
         }
-        let handle = doc.working.occurrence?;
-        let layer = doc.scene().occurrence(handle)?;
-        if doc.is_locked(handle) {
-            Some(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED)
-        } else if !self.moves_selected_pixels() {
-            None
-        } else if !matches!(doc.working.target, Some(SourceTarget::Coverage(_))) && layer.kind() != LayerKind::Paint {
-            Some(MessageId::COMMANDS_MOVE_PIXELS_NEEDS_PAINT)
-        } else if !self.can_transform() {
-            Some(MessageId::COMMANDS_MOVE_NO_PIXELS)
-        } else {
-            None
+        if !self.moves_selected_pixels() {
+            let handle = doc.working.occurrence?;
+            return doc.is_locked(handle).then_some(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED);
+        }
+        match self.resolve_transform() {
+            Ok(resolved) if resolved.has_pixels => None,
+            Ok(_) => Some(MessageId::COMMANDS_MOVE_NO_PIXELS),
+            Err(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED) => Some(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED),
+            Err(_) => Some(MessageId::COMMANDS_MOVE_PIXELS_NEEDS_PAINT),
         }
     }
     /// Start dragging the selected pixels with Move from `p`, in document
@@ -450,12 +488,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// A transform of the active target's pixels, bounded by the selection.
     fn pixel_transaction(&self) -> Result<Transaction, String> {
         let doc = self.engine.document();
-        let target = self.transform_target().ok_or("Select a paint layer or mask first")?;
-        let basis = Affine::translation(layer_core::offsets::point(doc.target_offset(target)));
+        let resolved = self.resolve_transform().map_err(|msg| self.localization().text(msg).to_string())?;
+        let primary = resolved.preview_targets[0];
+        let basis = Affine::translation(layer_core::offsets::point(doc.target_offset(primary)));
         let inverse = basis.inverse().ok_or("Invalid layer placement")?;
         let selection = doc.working.selection.as_ref().map(|s| s.transformed(inverse)).transpose().map_err(error)?;
         let serial = self.operation.serial.wrapping_add(1);
-        let mut t = Transaction::new(serial, Some(target), selection, doc.revision, basis, self.measured_target_bounds().ok_or("The content bounds are still being measured")?, Pose::identity());
+        let bounds = self.measured_transform_bounds(primary).ok_or("The content bounds are still being measured")?;
+        let mut t = Transaction::new(serial, resolved, selection, doc.revision, basis, bounds, Pose::identity());
         t.geometry.interpolation = self.operation.interpolation;
         t.start = t.geometry.clone();
         t.accepted = t.geometry.clone();
@@ -502,7 +542,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         bounds.max.x = bounds.max.x.max(bounds.min.x + 1.);
         bounds.max.y = bounds.max.y.max(bounds.min.y + 1.);
         let serial = self.operation.serial.wrapping_add(1);
-        let t = Transaction::new(serial, doc.active_target(), None, doc.revision, Affine::IDENTITY, bounds, Pose::identity());
+        let t = Transaction::new(serial, ResolvedTransform::default(), None, doc.revision, Affine::IDENTITY, bounds, Pose::identity());
         self.operation.serial = serial;
         self.operation.current = Some(Transaction { outline: Some(selection), previous, ..t });
         self.layer_interaction.tool = LayerCanvasTool::Transform;
@@ -548,7 +588,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn commit_layer_transform(&mut self) -> Result<(), String> {
         let t = self.operation.current.as_ref().ok_or("Start a transform first")?;
         let map = t.map().ok_or("Invalid transform")?;
-        let target = t.target.ok_or("Select a paint layer")?;
+        let primary = *t.targets.first().ok_or("Select a paint layer")?;
+        let bake_targets = t.bake_targets.clone();
+        let roots = t.roots.clone();
         let source = t.source;
         let world = Projective::from_affine(t.basis.inverse().ok_or("Invalid transform basis")?).then(map.outer)
             .and_then(|map| map.then(Projective::from_affine(t.basis)));
@@ -556,13 +598,25 @@ impl<R: CanvasRenderer> UiSession<R> {
             .and_then(|a| layer_core::offsets::exact(Point { x: a.0[4], y: a.0[5] })) {
             if delta != [0; 2] {
                 let mut candidate = self.engine.document().clone();
-                let edit = candidate.translate_target_edit(target, delta).map_err(error)?;
-                candidate.apply(edit.clone()).map_err(error)?;
-                let owner = candidate.target_owner(target).ok_or("The transformed layer was removed")?;
-                let targets: Vec<_> = candidate.scene().source_target(owner).into_iter()
-                    .chain(candidate.scene().mask(owner).map(|(mask, _)| SourceTarget::Coverage(mask.source))).collect();
+                let (edit, sources) = if matches!(primary, SourceTarget::Coverage(_)) {
+                    let edit = candidate.translate_target_edit(primary, delta).map_err(error)?;
+                    candidate.apply(edit.clone()).map_err(error)?;
+                    let owner = candidate.target_owner(primary).ok_or("The transformed layer was removed")?;
+                    let targets: Vec<_> = candidate.scene().source_target(owner).into_iter()
+                        .chain(candidate.scene().mask(owner).map(|(mask, _)| SourceTarget::Coverage(mask.source))).collect();
+                    (edit, targets)
+                } else {
+                    let members = candidate.layer_move_targets(&roots).map_err(error)?;
+                    let edit = candidate.move_layers_edit(&roots, delta).map_err(error)?;
+                    candidate.apply(edit.clone()).map_err(error)?;
+                    let sources: Vec<_> = members.iter().flat_map(|h| [
+                        candidate.scene().source_target(*h),
+                        candidate.scene().occurrence(*h).and_then(|o| o.mask.as_ref()).map(|m| SourceTarget::Coverage(m.source)),
+                    ]).flatten().collect();
+                    (edit, sources)
+                };
                 let mut edits = vec![edit];
-                edits.extend(candidate.paint_extent_plan(&targets, layer_core::ProjectLimits::default()).map_err(error)?);
+                edits.extend(candidate.paint_extent_plan(&sources, layer_core::ProjectLimits::default()).map_err(error)?);
                 self.layer_edit(layer_core::Edit::Batch(edits))?;
                 self.operation.last_transform = world;
             }
@@ -570,10 +624,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         self.operation.last_transform = map.mesh.is_none().then_some(world).flatten();
-        if let Some(started) = self.start_exact_layer_transform(target, &map) {
+        if let [target] = bake_targets.as_slice()
+            && let Some(started) = self.start_exact_layer_transform(*target, &map)
+        {
             return started;
         }
-        let plan = self.engine.document().layer_transform_plan(target, &map, Some(source), Default::default())?;
+        let plan = self.engine.document().layer_transforms_plan(&bake_targets, &map, Some(source), Default::default())?;
         self.start_layer_transform(plan)
     }
     pub(super) fn apply_transform_selection(
@@ -685,7 +741,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             t.revision = self.engine.document().revision;
         } else {
-            let (preview, source) = (t.preview(), t.source);
+            let (preview, source) = (t.preview(self.engine.document().scene()), t.source);
             if preview.as_ref().is_some_and(|preview| !self.preview_fits(preview, source)) {
                 return Err(self.localization().text(MessageId::COMMANDS_TRANSFORM_TOO_SQUEEZED).to_string());
             }
@@ -700,16 +756,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(())
     }
-    /// Whether the renderer can draw `preview` and its linked companion from
-    /// the pages around `content`, in the preview target's pixels, and a
-    /// whole-layer Apply accepts it.
+    /// Whether the renderer can draw `preview` and its targets from the pages
+    /// around `content`, in the primary target's pixels, and a whole-layer
+    /// Apply accepts it.
     fn preview_fits(&self, preview: &TransformPreview, content: Rect) -> bool {
         let doc = self.engine.document();
+        let Some(primary) = preview.primary() else { return false; };
         let page = layer_core::raster::TILE_SIZE as f32;
-        let companion = preview.companion(doc.scene());
-        std::iter::once(preview).chain(companion.as_ref()).all(|p| {
+        preview.targets.iter().all(|p| {
             let extent = doc.target_extent(p.target);
-            let [from, into] = [preview.target, p.target].map(|t| doc.target_offset(t));
+            let [from, into] = [primary.target, p.target].map(|t| doc.target_offset(t));
             let local = content.translated(layer_core::offsets::point([from[0] - into[0], from[1] - into[1]]));
             let pages = Rect { min: Point { x: (local.min.x / page).floor() * page, y: (local.min.y / page).floor() * page },
                 max: Point { x: (local.max.x / page).ceil() * page, y: (local.max.y / page).ceil() * page } };
@@ -890,10 +946,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.layer_transforming() { return Some(l.text(MessageId::COMMANDS_TRANSFORM_AGAIN_WHOLE_LAYER)); }
         let doc = self.engine.document();
         let roots = self.transform_roots();
-        if let Err(reason) = doc.layer_move_targets(&roots) { return Some(reason.to_string().into()); }
         let translation = delta.as_affine().filter(|a| a.0[..4] == Affine::IDENTITY.0[..4]).is_some();
-        (!translation && (roots.len() != 1 || doc.scene().occurrence(roots[0]).is_some_and(|o| o.kind() != LayerKind::Paint)))
-            .then(|| l.text(MessageId::COMMANDS_TRANSFORM_GROUPS_MOVE_ONLY))
+        if translation {
+            return doc.layer_move_targets(&roots).err().map(|reason| reason.to_string().into());
+        }
+        self.resolve_transform().err().map(|msg| l.text(msg))
     }
     pub(super) fn transform_again(&mut self) -> Result<(), String> {
         self.require_document_idle()?;
@@ -911,14 +968,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             edits.extend(candidate.paint_extent_plan(&sources, layer_core::ProjectLimits::default()).map_err(error)?);
             return self.layer_edit(layer_core::Edit::Batch(edits));
         }
-        let target = doc.scene().source_target(roots[0]).ok_or("Select a paint layer")?;
-        let basis = Projective::from_affine(Affine::translation(layer_core::offsets::point(doc.target_offset(target))));
+        let resolved = self.resolve_transform().map_err(|msg| self.localization().text(msg).to_string())?;
+        let primary = resolved.bake_targets[0];
+        let basis = Projective::from_affine(Affine::translation(layer_core::offsets::point(doc.target_offset(primary))));
         let local = basis.then(delta).and_then(|map| map.then(basis.inverse()?)).ok_or("Invalid transform")?;
         let map = LayerPlacement { interpolation: self.operation.interpolation.unwrap_or_default(), ..LayerPlacement::from_projective(local) };
-        if let Some(started) = self.start_exact_layer_transform(target, &map) {
+        if let [target] = resolved.bake_targets.as_slice()
+            && let Some(started) = self.start_exact_layer_transform(*target, &map)
+        {
             return started;
         }
-        let plan = self.engine.document().layer_transform_plan(target, &map, None, Default::default())?;
+        let plan = self.engine.document().layer_transforms_plan(&resolved.bake_targets, &map, None, Default::default())?;
         self.start_layer_transform(plan)
     }
     pub(super) fn set_transform_reference(&mut self, reference: CanvasAnchor) -> Result<(), String> {
@@ -1078,18 +1138,21 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Let the renderer prepare, while the canvas is idle, the Move drag of
     /// the selected pixels that the next press would start.
     pub(super) fn sync_moving_pixels(&mut self) {
-        let doc = self.engine.document();
-        let target = doc.active_target();
-        let next = (self.moves_selected_pixels() && self.move_refusal().is_none())
+        let next: Vec<_> = (self.moves_selected_pixels() && self.move_refusal().is_none())
             .then(|| {
-                let target = target?;
-                Some((target, doc.working.selection.as_ref()?.translated(layer_core::offsets::point(doc.target_offset(target).map(|v| -v)))))
+                let doc = self.engine.document();
+                let selection = doc.working.selection.as_ref()?;
+                let resolved = self.resolve_transform().ok()?;
+                Some(resolved.preview_targets.into_iter().map(|target| {
+                    (target, selection.translated(layer_core::offsets::point(doc.target_offset(target).map(|v| -v))))
+                }).collect())
             })
-            .flatten();
+            .flatten()
+            .unwrap_or_default();
         if self.operation.moving_pixels != next {
             self.engine.backend_mut().prepare_moving_pixels(next.clone());
             self.operation.moving_pixels = next;
-            if self.operation.moving_pixels.is_some() && self.measured_target_bounds().is_none()
+            if !self.operation.moving_pixels.is_empty() && self.measured_target_bounds().is_none()
                 && !self.content_bounds.busy() {
                 let _ = self.request_content_bounds(super::image_geometry::ContentUse::PrepareMove);
             }
@@ -1399,16 +1462,29 @@ pub(super) fn inside_convex(quad: &[Point; 4], p: Point) -> bool {
     sides.iter().all(|s| *s >= 0.) || sides.iter().all(|s| *s <= 0.)
 }
 impl Transaction {
-    fn preview(&self) -> Option<TransformPreview> {
-        Some(TransformPreview { transaction: self.serial, moving: self.moving, target: self.target?, selection: self.selection.clone(), transform: self.transform.clone() })
+    fn preview(&self, scene: layer_core::SceneView<'_>) -> Option<TransformPreview> {
+        let primary = *self.targets.first()?;
+        TransformPreview::with_targets(
+            scene,
+            self.serial,
+            self.moving,
+            layer_render::TransformTarget {
+                target: primary,
+                selection: self.selection.clone(),
+                transform: self.transform.clone(),
+            },
+            self.targets[1..].iter().copied(),
+        )
     }
-    fn new(serial: u64, target: Option<SourceTarget>, selection: Option<Selection>, revision: u64, basis: Affine, bounds: Rect, pose: Pose) -> Self {
+    fn new(serial: u64, resolved: ResolvedTransform, selection: Option<Selection>, revision: u64, basis: Affine, bounds: Rect, pose: Pose) -> Self {
         let geometry = Geometry { pose, exact_affine: None, inner: None, mesh: None, frame: bounds, pivot: center(bounds), interpolation: None, nodes: BTreeSet::new() };
         Self {
             placement: None,
             previous: LayerCanvasTool::Move,
             serial,
-            target,
+            targets: resolved.preview_targets,
+            bake_targets: resolved.bake_targets,
+            roots: resolved.roots,
             selection,
             transform: ImageTransform::default(),
             moving: false,
@@ -1857,7 +1933,8 @@ mod tests {
             min: Point { x: 20., y: 40. },
             max: Point { x: 240., y: 190. },
         };
-        Transaction::new(1, Some(SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1))), None, 0, Affine::translation(Point { x: 7., y: 11. }), bounds, Pose::identity())
+        let target = SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1));
+        Transaction::new(1, ResolvedTransform { preview_targets: vec![target], bake_targets: vec![target], ..Default::default() }, None, 0, Affine::translation(Point { x: 7., y: 11. }), bounds, Pose::identity())
     }
     fn near(a: Point, b: Point) {
         assert!((a.x - b.x).hypot(a.y - b.y) < 0.001, "{a:?} != {b:?}");

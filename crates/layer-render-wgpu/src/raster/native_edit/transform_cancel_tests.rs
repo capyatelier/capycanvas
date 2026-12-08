@@ -81,8 +81,8 @@ fn cancelling_a_persistent_rectangle_transform_preserves_unselected_ink_across_r
     let working=live.document().working.clone();
     let revision=live.document().scene().revision();
     for (step,moving) in std::iter::once((0,false)).chain((1..=12).map(|step|(step,true))).chain([(12,false)]) {
-        live.set_transform_preview(Some(layer_render::TransformPreview {transaction:1,moving,target:id,
-            selection:Some(selection.clone()),transform:ImageTransform::affine(Affine::translation(Point {x:25.*step as f32/zoom,y:0.}))})).unwrap();
+        live.set_transform_preview(Some(layer_render::TransformPreview::single(1,moving,id,
+            Some(selection.clone()),ImageTransform::affine(Affine::translation(Point {x:25.*step as f32/zoom,y:0.}))))).unwrap();
         flush(&mut live);
         live.backend_mut().after_present();
     }

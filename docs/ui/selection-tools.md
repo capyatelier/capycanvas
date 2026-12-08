@@ -99,7 +99,8 @@ paint the loop's entire interior. Enclose and Fill paints all eligible regions
 in one undo step; an empty result makes no edit. Escape, focus loss, a tool
 change or pointer cancellation discards the unfinished loop.
 
-Lines from selects Reference layers, All visible layers or This layer. Fill,
+Lines from selects Reference layers, All visible layers or This layer (when a
+group is active, This layer samples the group's layers). Fill,
 Enclose and Fill and Auto select default to references when any layer is marked,
 otherwise to all visible layers; each tool remembers an explicit source choice.
 The reference checklist includes paint, vector, text and group layers. Checking

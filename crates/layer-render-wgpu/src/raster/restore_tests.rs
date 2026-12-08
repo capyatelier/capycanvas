@@ -463,10 +463,10 @@ fn renderer_recreation_restores_pixels_without_changing_artwork_revision() {
     assert!(renderer.composite_revision>composite_revision,"restored storage must publish composition pixels");
     assert_eq!(renderer.artwork_revision,artwork_revision,"composing restored storage is not an artwork edit");
     let target=target(&document);
-    renderer.set_transform_preview(Some(&layer_render::TransformPreview {
-        transaction:1,target,moving:false,selection:None,
-        transform:layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x:16.,y:0.})),
-    })).unwrap();
+    renderer.set_transform_preview(Some(&layer_render::TransformPreview::single(
+        1,false,target,None,
+        layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x:16.,y:0.})),
+    ))).unwrap();
     crate::test_support::submit_published(&mut renderer,frame);
     assert!(renderer.artwork_revision>artwork_revision,"a real transform preview still changes artwork during a reset");
     let preview_revision=renderer.artwork_revision;

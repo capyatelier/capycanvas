@@ -44,10 +44,10 @@ impl VariantFixture {
             self.renderer.prepare_moving_layer(Some(owner));
         } else {
             assert_eq!(mode, 2);
-            self.renderer.set_transform_preview(Some(&layer_render::TransformPreview {
-                transaction: 1, target: SourceTarget::Paint(source), moving: true, selection: None,
-                transform: ImageTransform::affine(Affine::translation(Point { x: 10., y: 0. })),
-            })).unwrap();
+            self.renderer.set_transform_preview(Some(&layer_render::TransformPreview::single(
+                1, true, SourceTarget::Paint(source), None,
+                ImageTransform::affine(Affine::translation(Point { x: 10., y: 0. })),
+            ))).unwrap();
         }
         crate::test_support::submit_settled(&mut self.renderer, layer_render::FramePacket {
             view: self.view, ..crate::test_support::packet(self.document.scene(), self.document.composition().size)

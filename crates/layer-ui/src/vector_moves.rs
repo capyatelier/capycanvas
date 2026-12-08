@@ -48,8 +48,11 @@ impl VectorMoves {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
+    fn single_vector_layer(&self) -> Option<OccurrenceHandle> {
+        self.editing_vector_layer().filter(|_| self.engine.document().layer_roots(self.selected_layers()).len() <= 1)
+    }
     fn vector_move_layer(&self) -> Option<OccurrenceHandle> {
-        self.editing_vector_layer().filter(|_| self.layer_interaction.tool == LayerCanvasTool::Move)
+        self.single_vector_layer().filter(|_| self.layer_interaction.tool == LayerCanvasTool::Move)
     }
     pub(super) fn vector_move_touch_target(&self, point: [f64; 2]) -> bool {
         let Some(layer) = self.vector_move_layer().filter(|layer| !self.engine.document().is_locked(*layer)) else { return false };
@@ -62,7 +65,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         object.paths().any(|(_, path)| path.pickable() && path.hit([point[0] - ox, point[1] - oy], slop))
     }
     pub(super) fn selected_vector_items(&self) -> Option<&VectorItemSelection> {
-        let layer = self.editing_vector_layer()?;
+        let layer = self.single_vector_layer()?;
         self.engine.document().working.vector_items.as_ref().filter(|selection| selection.layer == layer)
     }
     pub(super) fn select_vector_items(&mut self, layer: OccurrenceHandle, items: BTreeSet<ItemId>) -> Result<Arc<BTreeSet<ItemId>>, String> {
@@ -300,7 +303,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
     pub(super) fn vector_command_enabled(&self, id: CommandId) -> Option<bool> {
-        let layer = self.editing_vector_layer()?;
+        let layer = self.single_vector_layer()?;
         let idle = self.require_document_idle().is_ok();
         let selected = self.selected_vector_items().is_some();
         Some(match id {
@@ -324,11 +327,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
     pub(super) fn vector_command_selected(&self, id: CommandId) -> bool {
-        id == CommandId::ScaleRotate && self.editing_vector_layer().is_some()
+        id == CommandId::ScaleRotate && self.single_vector_layer().is_some()
             && matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints)
     }
     pub(super) fn vector_disabled_reason(&self, id: CommandId) -> Option<Arc<str>> {
-        let layer = self.editing_vector_layer()?;
+        let layer = self.single_vector_layer()?;
         if self.vector_command_enabled(id)? || self.require_document_idle().is_err() { return None; }
         let l = self.localization();
         Some(l.text(if self.engine.document().is_locked(layer) { MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED }
@@ -349,7 +352,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .then(|| self.localization().text(MessageId::COMMANDS_DELETE_SELECTED_PATHS))
     }
     pub(super) fn vector_command(&mut self, id: CommandId) -> Option<Result<(), String>> {
-        let layer = self.editing_vector_layer()?;
+        let layer = self.single_vector_layer()?;
         if !self.vector_command_enabled(id)? {
             return Some(Err(self.vector_disabled_reason(id).map_or_else(|| self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string(), |reason| reason.to_string())));
         }

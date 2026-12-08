@@ -397,13 +397,13 @@ fn cold_native_transform_snapshots_keep_original_tiles_through_preview_and_cance
     let mut cold = renderer(&p, 0);
     let original = image(&cold);
     for offset in [Point { x: 17., y: -11. }, Point { x: -31., y: 9. }] {
-        let preview = layer_render::TransformPreview {
-            transaction: 1,
-            moving: false,
-            target: id,
-            selection: None,
-            transform: layer_core::ImageTransform::affine(layer_core::Affine::translation(offset)),
-        };
+        let preview = layer_render::TransformPreview::single(
+            1,
+            false,
+            id,
+            None,
+            layer_core::ImageTransform::affine(layer_core::Affine::translation(offset)),
+        );
         for r in [&mut resident, &mut cold] {
             r.set_transform_preview(Some(&preview)).unwrap();
             settle(r, packet(&p, false));
@@ -913,13 +913,13 @@ fn cold_native_operations_publish_complete_color_and_restore_exact_history() {
         };
         for (r, p) in [(&mut resident, &mut a), (&mut cold, &mut b)] {
             if let RasterOperationKind::Transform(transform) = &operation.kind {
-                r.set_transform_preview(Some(&layer_render::TransformPreview {
-                    transaction: 8,
-                    moving: false,
-                    target: id,
-                    selection: None,
-                    transform: transform.clone(),
-                }))
+                r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+                    8,
+                    false,
+                    id,
+                    None,
+                    transform.clone(),
+                )))
                 .unwrap();
                 crate::test_support::submit_ready(r, packet(p, false)).unwrap();
                 r.set_transform_preview(None).unwrap();
@@ -1072,13 +1072,13 @@ fn thumbnails_keep_authored_pixels_while_native_transform_preview_enters_new_pag
         ..Default::default()
     });
     let id = target(&doc);
-    let preview = layer_render::TransformPreview {
-        transaction: 1,
-        target: id,
-        moving: false,
-        selection: None,
-        transform: layer_core::ImageTransform::affine(layer_core::Affine([-1., 0., 0., 1., 405., 0.])),
-    };
+    let preview = layer_render::TransformPreview::single(
+        1,
+        false,
+        id,
+        None,
+        layer_core::ImageTransform::affine(layer_core::Affine([-1., 0., 0., 1., 405., 0.])),
+    );
     let frame = FramePacket { view: crate::test_support::view(extent), composite_all: true, ..crate::test_support::packet(doc.scene(), extent) };
 
     let mut native = ColdRenderer::new(doc.composition().color).presenting(frame, RESIDENT);
@@ -1098,6 +1098,114 @@ fn thumbnails_keep_authored_pixels_while_native_transform_preview_enters_new_pag
     complete(&gpu_only);
     assert!(gpu_only.paint_layers.iter().find(|l| l.id == id).unwrap().pages.iter().any(|p| p.coordinate == [1, 0]));
     assert_eq!(thumbnail(&mut gpu_only, id), expected_gpu);
+}
+
+#[test]
+fn aligned_two_layer_flip_horizontal_and_multi_layer_clear_update_canvas_and_thumbnails() {
+    use layer_core::authored::*;
+    let extent = [800, 600];
+    let mut artwork = Artwork::new(extent).unwrap();
+    let descriptor = DocumentColor::default().paint_descriptor();
+    let solid_rect = |rect: [u32; 4], color: [u8; 4]| {
+        let mut tiles = std::collections::BTreeMap::new();
+        for c in page_coordinates(PixelRect::new(rect[0], rect[1], rect[2], rect[3])) {
+            let page = page_rect(c);
+            let pixels: Vec<u8> = (0..PAGE_SIZE * PAGE_SIZE).flat_map(|i| {
+                let [x, y] = [page.min_x() + i % PAGE_SIZE, page.min_y() + i / PAGE_SIZE];
+                if (rect[0]..rect[2]).contains(&x) && (rect[1]..rect[3]).contains(&y) { color } else { [0; 4] }
+            }).collect();
+            tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: c }, RasterTile::backed(TileBlob::encode(descriptor, &pixels).unwrap()));
+        }
+        RasterRevision::backed(RasterData { tiles: tiles.into(), ..Default::default() })
+    };
+    let specs = [
+        ("Paint 0", [100, 140, 190, 240], [220, 40, 40, 255]),
+        ("Paint 1", [215, 140, 305, 240], [40, 200, 60, 255]),
+        ("Yellow", [330, 140, 420, 240], [220, 200, 40, 255]),
+        ("Blue", [445, 140, 535, 240], [40, 80, 220, 255]),
+    ];
+    let mut rows = Vec::new();
+    let mut paints = Vec::new();
+    for (name, rect, color) in specs {
+        let handle = artwork.paint.insert(PortableId::random(), PaintSource {
+            color_mode: layer_core::color::LayerColorMode::FullColor,
+            domain: extent,
+            raster: solid_rect(rect, color),
+            base: None,
+            operations: Arc::default(),
+        }).unwrap();
+        paints.push(handle);
+        rows.push(artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(handle), name)).unwrap());
+    }
+    let root = artwork.compositions.get(artwork.root).unwrap().result;
+    artwork.stacks.get_mut(root).unwrap().entries = rows.clone();
+    let mut doc = Document::from_artwork(artwork).unwrap();
+    doc.working.occurrence = Some(rows[3]);
+    doc.working.target = Some(SourceTarget::Paint(paints[3]));
+
+    fn frame(doc: &Document, extent: [u32; 2], composite_all: bool) -> FramePacket<'_> {
+        FramePacket {
+            view: crate::test_support::view(extent),
+            composite_all,
+            ..crate::test_support::packet(doc.scene(), extent)
+        }
+    }
+    let mut r = ColdRenderer::new(doc.composition().color).presenting(frame(&doc, extent, true), RESIDENT);
+    let targets: Vec<_> = paints.iter().copied().map(SourceTarget::Paint).collect();
+    let before_thumbs: Vec<_> = targets.iter().map(|&id| thumbnail(&mut r, id)).collect();
+
+    let flip = layer_core::ImageTransform::affine(layer_core::Affine([-1., 0., 0., 1., 405., 0.]));
+    let preview = layer_render::TransformPreview {
+        transaction: 1,
+        moving: false,
+        targets: vec![
+            layer_render::TransformTarget { target: targets[0], selection: None, transform: flip.clone() },
+            layer_render::TransformTarget { target: targets[1], selection: None, transform: flip },
+        ],
+    };
+    r.set_transform_preview(Some(&preview)).unwrap();
+    crate::test_support::submit_ready(&mut r, frame(&doc, extent, false)).unwrap();
+    complete(&r);
+    assert!(r.paint_layers.iter().find(|l| l.id == targets[0]).unwrap().pages.iter().any(|p| p.coordinate == [1, 0]));
+    assert_eq!(thumbnail(&mut r, targets[0]), before_thumbs[0]);
+    assert_eq!(thumbnail(&mut r, targets[1]), before_thumbs[1]);
+
+    r.set_transform_preview(None).unwrap();
+    crate::test_support::submit_ready(&mut r, frame(&doc, extent, false)).unwrap();
+    complete(&r);
+
+    let pixels_at = |r: &WgpuRasterizer, rect: [u32; 4]| -> [f32; 4] {
+        let pixels = crate::test_support::float_pixels(r, crate::test_support::document_texture(r));
+        let (x, y) = ((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2);
+        pixels[(y * extent[0] + x) as usize]
+    };
+    for (_, rect, _) in &specs {
+        assert!(pixels_at(&r, *rect)[3] > 0.99);
+    }
+
+    let edits: Vec<_> = paints[..3].iter().map(|&handle| {
+        let mut source = doc.artwork.paint.get(handle).unwrap().clone();
+        source.raster = Default::default();
+        source.operations = Arc::default();
+        source.base = None;
+        layer_core::Edit::Paint(RecordChange::replace(&doc.artwork.paint, handle, Some(source)).unwrap())
+    }).collect();
+    doc.apply(layer_core::Edit::Batch(edits)).unwrap();
+    crate::test_support::submit_published(&mut r, frame(&doc, extent, false));
+    complete(&r);
+
+    for (_, rect, _) in &specs[..3] {
+        let p = pixels_at(&r, *rect);
+        assert!(p[3] < 1e-4, "cleared rect {rect:?} must be transparent immediately, got {p:?}");
+    }
+    let kept = pixels_at(&r, specs[3].1);
+    assert!(kept[2] > 0.5 && kept[3] > 0.99, "unchecked active Blue stays painted, got {kept:?}");
+
+    for &cleared in &targets[..3] {
+        let thumb = thumbnail(&mut r, cleared);
+        assert_ne!(thumb, before_thumbs[targets.iter().position(|t| *t == cleared).unwrap()]);
+    }
+    assert_eq!(thumbnail(&mut r, targets[3]), before_thumbs[3]);
 }
 
 #[test]

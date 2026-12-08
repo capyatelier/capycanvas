@@ -556,10 +556,10 @@ fn pass_through_edits_and_mode_changes_match_full_recomposition() {
     }
     for layer in [lower_id, photo] {
         for moving in [true, false] {
-            let transform = layer_render::TransformPreview {
-                transaction: 1, target:layer, moving, selection: None,
-                transform: layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point { x: 23.5, y: -11.25 })),
-            };
+            let transform = layer_render::TransformPreview::single(
+                1, moving, layer, None,
+                layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point { x: 23.5, y: -11.25 })),
+            );
             reference.scene = None;
             for (r, all) in [(&mut incremental, false), (&mut reference, true)] {
                 r.set_transform_preview(Some(&transform)).unwrap();

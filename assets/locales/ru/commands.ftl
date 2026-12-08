@@ -222,6 +222,7 @@ command-copy-pixels = Копировать пиксели
 command-paste-in-place = Вставить на место
 command-paste-into = Вставить внутрь
 command-merge-down = Объединить с нижним
+command-merge-selected = Объединить выбранные
 command-merge-visible = Объединить видимые
 command-flatten-image = Свести изображение
 command-stamp-visible = Снимок видимых слоёв
@@ -608,7 +609,7 @@ commands-transform-too-squeezed = Нельзя сжать пиксели так 
 commands-transform-pixels-layer-changed = Трансформированный слой изменился
 
 commands-transform-single-warp = Выберите один рисованный слой или фотографию для деформации
-commands-transform-groups-move-only = Группы и несколько слоёв перемещаются на целые пиксели; чтобы масштабировать, повернуть или деформировать, трансформируйте один рисованный слой
+commands-transform-groups-move-only = Выберите рисованные слои или только слои-объекты, чтобы масштабировать, повернуть или деформировать их
 commands-original-size-select-images = Выберите изображения, чтобы вернуть их исходный размер
 commands-warp-reset-grid = Сбросьте сетку для замены текущей формы деформации
 

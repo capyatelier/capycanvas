@@ -52,13 +52,13 @@ impl Placement {
     pub fn identity(bounds:PixelRect,offset:[i64;2])->Arc<Self> {
         Arc::new(Self {transform:Default::default(),mesh:None,bounds,offset,frame:scale::SourceFrame::at(offset,[0;2]),scene_offset:[0.;2]})
     }
-    pub fn capture(plan:&layer_core::TransformPixelsPlan,scene:SceneView<'_>,planes:&[RasterPlane])->Vec<(RasterPlane,Arc<Self>)> {
-        let target=plan.paint.map(SourceTarget::Paint).unwrap_or(plan.target);
+    pub fn capture(plan:&layer_core::TransformPixelsTarget,scene:SceneView<'_>,planes:&[RasterPlane])->Vec<(RasterPlane,Arc<Self>)> {
+        let target=plan.capture_target();
         planes.iter().map(|&plane| {
             let source=if plane==RasterPlane::Mask {plan.coverage.map(SourceTarget::Coverage).unwrap_or(plan.target)}else {target};
-            let mut transform=plan.plane_geometry(source);
+            let mut transform=plan.plane_geometry(scene,source);
             transform.placement.interpolation=plan.geometry.placement.interpolation;
-            let bounds=pixel_rect(plan.plane_domain(source),scene.target_extent(source));
+            let bounds=pixel_rect(plan.plane_domain(scene,source),scene.target_extent(source));
             let mesh=transform.placement.mesh.as_ref().map(|mesh|Arc::new(paint_transform::mesh::MeshGeometry::new(mesh,transform.placement.outer,None)));
             (plane,Arc::new(Self {transform,mesh,bounds,offset:[0;2],frame:scale::SourceFrame::at([0;2],[0;2]),scene_offset:[0.;2]}))
         }).collect()
@@ -86,7 +86,7 @@ impl Placement {
     }
     pub fn footprints_where(&self,region:PixelRect,contains:impl Fn([u32;2])->bool)->Result<Vec<paint_transform::snapshot::Footprint>,GpuRasterError> {
         let mut pieces=Vec::new();
-        Splitter::new(self.bounds,&self.transform,self.mesh.clone(),|coordinate|!page_rect(coordinate).intersect(self.bounds).is_empty() && contains(coordinate))?
+        Splitter::new(self.bounds,&self.transform,self.mesh.clone().map(Into::into),|coordinate|!page_rect(coordinate).intersect(self.bounds).is_empty() && contains(coordinate))?
             .placed().shifted(self.offset).split(region,&mut pieces)?;
         Ok(pieces)
     }
@@ -203,12 +203,12 @@ impl Scene {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture_raw_tile(
         &mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, coordinate: [u32; 2],
-        plan: &layer_core::TransformPixelsPlan, placements:&[(RasterPlane,Arc<Placement>)], encoder: &mut crate::submission::CommandEncoder,
+        plan: &layer_core::TransformPixelsTarget, placements:&[(RasterPlane,Arc<Placement>)], encoder: &mut crate::submission::CommandEncoder,
      accepted:&mut sources::AcceptedInputs) -> Result<(Vec<(layer_core::raster::RasterPlane, layer_core::raster::RasterTile)>, crate::raster::NativeCapture), GpuRasterError> {
         use layer_core::raster::RasterTile;
         #[cfg(test)]
         let _record=sources::record_reads(accepted);
-        let target = plan.paint.map(SourceTarget::Paint).unwrap_or(plan.target);
+        let target = plan.capture_target();
         self.clear_material_pages();
         self.placement_display = false;
         let mut inputs = Vec::new();

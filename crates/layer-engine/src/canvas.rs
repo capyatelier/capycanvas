@@ -714,24 +714,28 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         &mut self,
         preview: Option<layer_render::TransformPreview>,
     ) -> Result<(), DocumentError> {
-        let companion = preview
-            .as_ref()
-            .and_then(|p| p.companion(self.document().scene()));
-        self.require_handed_off(preview.iter().chain(companion.iter()).map(|p| p.target))?;
-        for p in preview.iter().chain(companion.iter()) {
-            let doc = self.document();
-            if self.has_active_stroke()
-                || doc.target_owner(p.target).is_some_and(|owner| doc.is_locked(owner))
-                || doc.target_raster(p.target).is_none()
-                || p.transform.validate().is_err()
-                || p.selection.as_ref().is_some_and(|s| {
-                    s.affine.inverse().is_none()
-                        || p.transform.as_affine().is_some_and(|a| s.transformed(a).is_err())
-                })
-            {
+        if let Some(preview) = preview.as_ref() {
+            if !preview.has_unique_targets() {
                 return Err(DocumentError::InvalidLayerOperation(
                     "Select an unlocked paint layer and finish the stroke",
                 ));
+            }
+            self.require_handed_off(preview.targets.iter().map(|entry| entry.target))?;
+            for entry in &preview.targets {
+                let doc = self.document();
+                if self.has_active_stroke()
+                    || doc.target_owner(entry.target).is_some_and(|owner| doc.is_locked(owner))
+                    || doc.target_raster(entry.target).is_none()
+                    || entry.transform.validate().is_err()
+                    || entry.selection.as_ref().is_some_and(|s| {
+                        s.affine.inverse().is_none()
+                            || entry.transform.as_affine().is_some_and(|a| s.transformed(a).is_err())
+                    })
+                {
+                    return Err(DocumentError::InvalidLayerOperation(
+                        "Select an unlocked paint layer and finish the stroke",
+                    ));
+                }
             }
         }
         self.transform_preview = preview;
@@ -782,13 +786,16 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .transform_preview
             .clone()
             .ok_or(DocumentError::InvalidLayerOperation("No transform to apply"))?;
-        if preview.transform.is_identity() {
+        if preview.is_identity() {
             self.transform_preview = None;
             return Ok(false);
         }
-        let basis = self.document().local_to_document(preview.target);
-        let selection = match (resampled, &preview.selection) {
-            (Some(pixels), _) if pixels.extent() != self.document().target_extent(preview.target) => {
+        let primary = preview
+            .primary()
+            .ok_or(DocumentError::InvalidLayerOperation("No transform to apply"))?;
+        let basis = self.document().local_to_document(primary.target);
+        let selection = match (resampled, &primary.selection) {
+            (Some(pixels), _) if pixels.extent() != self.document().target_extent(primary.target) => {
                 return Err(DocumentError::InvalidLayerOperation(
                     "The resampled selection belongs to another layer",
                 ));
@@ -801,26 +808,25 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .transformed(basis)?,
             ),
             (None, Some(selection)) if self.selection_display.is_none() => {
-                Some(selection.mapped(&preview.transform.placement)?.transformed(basis)?)
+                Some(selection.mapped(&primary.transform.placement)?.transformed(basis)?)
             }
             (None, _) => self.display_selection().map(|s| s.into_owned()),
         };
-        let companion = preview.companion(self.document().scene());
-        let mut operations = Vec::with_capacity(2);
-        for target in std::iter::once(preview).chain(companion) {
+        let mut operations = Vec::with_capacity(preview.targets.len());
+        for entry in preview.targets {
             let mut coverage = layer_core::CoverageSnapshot::reveal_all(
                 self.allocate_coverage_handle(),
-                self.document().target_extent(target.target),
+                self.document().target_extent(entry.target),
                 [0; 2],
             );
-            coverage.source.default_coverage = f32::from(target.selection.is_none());
-            coverage.selection = target.selection;
+            coverage.source.default_coverage = f32::from(entry.selection.is_none());
+            coverage.selection = entry.selection;
             operations.push((
-                target.target,
+                entry.target,
                 layer_core::RasterOperation {
                     placement: layer_core::Affine::IDENTITY,
                     coverage,
-                    kind: layer_core::RasterOperationKind::Transform(target.transform.clone()),
+                    kind: layer_core::RasterOperationKind::Transform(entry.transform),
                 },
             ));
         }
@@ -836,19 +842,20 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         request_id: u64,
     ) -> Option<layer_render::RegionRequest> {
         let preview = self.transform_preview.as_ref()?;
-        let selection = preview.selection.as_ref().filter(|s| {
-            !preview.transform.is_identity()
+        let primary = preview.primary()?;
+        let selection = primary.selection.as_ref().filter(|s| {
+            !preview.is_identity()
                 && self.selection_display.is_none()
-                && s.needs_resample(&preview.transform.placement)
+                && s.needs_resample(&primary.transform.placement)
         })?;
         Some(layer_render::RegionRequest { fill_areas: None, colour_mode: Default::default(), fill: None, reference_count: None, paper: None,
             enclosure: None, contiguous: false,
             selection: None,
             request_id,
             source: layer_render::RegionSource::TransformedSelection {
-                target: preview.target,
+                target: primary.target,
                 selection: std::sync::Arc::new(selection.clone()),
-                map: preview.transform.placement.clone(),
+                map: primary.transform.placement.clone(),
             },
             position: [0, 0],
             tolerance: 0.,
@@ -868,10 +875,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return selection.as_ref().map(std::borrow::Cow::Borrowed);
         }
         if let Some(preview) = &self.transform_preview {
+            let primary = preview.primary()?;
             let mapped = self.transform_selection.get_or_init(|| {
-                preview.selection.as_ref()?.mapped(&preview.transform.placement).ok()
+                primary.selection.as_ref()?.mapped(&primary.transform.placement).ok()
             });
-            let basis = self.document().local_to_document(preview.target);
+            let basis = self.document().local_to_document(primary.target);
             return mapped.as_ref()?.transformed(basis).ok().map(std::borrow::Cow::Owned);
         }
         self.document()
@@ -5643,15 +5651,15 @@ mod tests {
         let (mut producer, mut engine) = engine("preview", 128, 128);
         engine.render_frame().unwrap();
         let initial = engine.document().clone();
-        let mut preview = layer_render::TransformPreview {
-            transaction: 1,
-            moving: false,
-            target: initial.working.target.unwrap(),
-            selection: None,
-            transform: layer_core::ImageTransform::default(),
-        };
+        let mut preview = layer_render::TransformPreview::single(
+            1,
+            false,
+            initial.working.target.unwrap(),
+            None,
+            layer_core::ImageTransform::default(),
+        );
         for x in [12., 100., -23.] {
-            preview.transform.placement = layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(Point { x, y: 4. }));
+            preview.targets[0].transform.placement = layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(Point { x, y: 4. }));
             engine.set_transform_preview(Some(preview.clone())).unwrap();
             engine.render_frame().unwrap();
             assert_eq!(engine.backend.transform.as_ref(), Some(&preview));
@@ -5700,25 +5708,34 @@ mod tests {
             } else {
                 doc.working.target.unwrap()
             };
-            let origin = layer_core::offsets::point(doc.target_offset(target));
-            let preview = layer_render::TransformPreview {
-                transaction: 1,
-                moving: false,
-                target,
-                selection: doc.working.selection.as_ref().map(|s| {
-                    s.translated(Point {
-                        x: -origin.x,
-                        y: -origin.y,
-                    })
-                }),
-                transform: ImageTransform::affine(Affine::around(
-                    Point { x: 30., y: 30. },
-                    [1.2, 0.7],
-                    0.2,
-                    Point { x: 5., y: 8. },
-                )),
+            let other = if primary_mask {
+                doc.working.target.unwrap()
+            } else {
+                SourceTarget::Coverage(mask_handle)
             };
-            let companion = preview.companion(doc.scene()).unwrap();
+            let origin = layer_core::offsets::point(doc.target_offset(target));
+            let preview = layer_render::TransformPreview::with_targets(
+                doc.scene(),
+                1,
+                false,
+                layer_render::TransformTarget {
+                    target,
+                    selection: doc.working.selection.as_ref().map(|s| {
+                        s.translated(Point {
+                            x: -origin.x,
+                            y: -origin.y,
+                        })
+                    }),
+                    transform: ImageTransform::affine(Affine::around(
+                        Point { x: 30., y: 30. },
+                        [1.2, 0.7],
+                        0.2,
+                        Point { x: 5., y: 8. },
+                    )),
+                },
+                [other],
+            )
+            .unwrap();
             let (_, mut engine) =
                 engine_with(RecordingRenderer::default(), doc, view(128, 128), TRANSFORM);
             engine.render_frame().unwrap();
@@ -5726,7 +5743,7 @@ mod tests {
             let moved = engine.display_selection().unwrap().into_owned();
             assert!(engine.commit_transform(None).unwrap());
             let document = engine.document();
-            for p in [&preview, &companion] {
+            for p in &preview.targets {
                 let ops = document.target_operations(p.target).unwrap();
                 assert_eq!(ops.len(), 1);
                 assert_eq!(ops[0].kind, RasterOperationKind::Transform(p.transform.clone()));
@@ -5767,18 +5784,18 @@ mod tests {
         doc.working.selection = Some(selection.clone());
         let (_, mut engine) =
             engine_with(RecordingRenderer::default(), doc, view(128, 128), TRANSFORM);
-        let preview = layer_render::TransformPreview {
-            transaction: 1,
-            moving: false,
-            target: layer,
-            selection: Some(selection.translated(Point { x: -12., y: -7. })),
-            transform: ImageTransform::affine(Affine::around(
+        let preview = layer_render::TransformPreview::single(
+            1,
+            false,
+            layer,
+            Some(selection.translated(Point { x: -12., y: -7. })),
+            ImageTransform::affine(Affine::around(
                 Point { x: 28., y: 33. },
                 [1.5, 0.7],
                 0.5,
                 Point { x: 3., y: -2. },
             )),
-        };
+        );
         engine.set_transform_preview(Some(preview.clone())).unwrap();
         let placed = engine.display_selection().unwrap().into_owned();
         assert_ne!(placed, selection);
@@ -5791,10 +5808,10 @@ mod tests {
         assert!(engine.transform_preview.is_none());
         assert_eq!(engine.document().working.selection.as_ref(), Some(&placed));
         let operation = &engine.document().target_operations(layer).unwrap()[0];
-        assert_eq!(operation.coverage.selection, preview.selection);
+        assert_eq!(operation.coverage.selection, preview.targets[0].selection);
         assert_eq!(
             operation.kind,
-            layer_core::RasterOperationKind::Transform(preview.transform.clone())
+            layer_core::RasterOperationKind::Transform(preview.targets[0].transform.clone())
         );
         assert!(engine.undo().unwrap());
         assert_eq!(engine.document().working.selection.as_ref(), Some(&selection));
@@ -5809,17 +5826,16 @@ mod tests {
         assert!(engine.redo().unwrap());
         assert_eq!(engine.document().working.selection.as_ref(), Some(&placed));
         let mut inverted = preview.clone();
-        inverted.selection.as_mut().unwrap().inverted = true;
+        inverted.targets[0].selection.as_mut().unwrap().inverted = true;
         engine.set_transform_preview(Some(inverted)).unwrap();
         assert!(engine.commit_transform(None).unwrap());
         assert!(engine.document().working.selection.as_ref().unwrap().inverted);
         assert!(engine.undo().unwrap());
         assert_eq!(engine.document().working.selection.as_ref(), Some(&placed));
+        let mut identity = preview.clone();
+        identity.targets[0].transform = Default::default();
         engine
-            .set_transform_preview(Some(layer_render::TransformPreview {
-                transform: Default::default(),
-                ..preview
-            }))
+            .set_transform_preview(Some(identity))
             .unwrap();
         assert!(
             !engine.commit_transform(None).unwrap(),
@@ -5852,13 +5868,13 @@ mod tests {
             Point { x: 0., y: 70. },
         ];
         let map = LayerPlacement::from_projective(Projective::rect_to_quad(source, quad).unwrap());
-        let preview = layer_render::TransformPreview {
-            transaction: 1,
-            moving: false,
-            target: layer,
-            selection: Some(selection.clone()),
-            transform: ImageTransform { placement: map.clone(), ..Default::default() },
-        };
+        let preview = layer_render::TransformPreview::single(
+            1,
+            false,
+            layer,
+            Some(selection.clone()),
+            ImageTransform { placement: map.clone(), ..Default::default() },
+        );
         engine.set_transform_preview(Some(preview.clone())).unwrap();
         let expected = selection.mapped(&map).unwrap();
         assert_eq!(engine.display_selection().as_deref(), Some(&expected));
@@ -5869,11 +5885,10 @@ mod tests {
         let pixels = Selection::pixels(std::sync::Arc::new(
             SelectionPixels::new([128, 128], [0, 0, 8, 8], vec![0; 16 * 128]).unwrap(),
         ));
+        let mut pixel_preview = preview.clone();
+        pixel_preview.targets[0].selection = Some(pixels);
         engine
-            .set_transform_preview(Some(layer_render::TransformPreview {
-                selection: Some(pixels),
-                ..preview
-            }))
+            .set_transform_preview(Some(pixel_preview))
             .unwrap();
         assert!(engine.display_selection().is_none(), "no outline until coverage is resampled");
         assert_eq!(
@@ -5905,7 +5920,7 @@ mod tests {
         assert!(engine.can_redo(), "a mismatched result leaves history untouched");
         for inverted in [false, true] {
             let mut preview = pending.clone();
-            preview.selection.as_mut().unwrap().inverted = inverted;
+            preview.targets[0].selection.as_mut().unwrap().inverted = inverted;
             engine.set_transform_preview(Some(preview)).unwrap();
             assert!(engine.commit_transform(Some(moved.clone())).unwrap());
             let mut expected = Selection::pixels(moved.clone());
@@ -5915,10 +5930,8 @@ mod tests {
             assert!(engine.undo().unwrap());
             assert_eq!(engine.document().working.selection, before, "pixels and selection are one step");
         }
-        let contours = layer_render::TransformPreview {
-            selection: Some(selection.clone()),
-            ..pending
-        };
+        let mut contours = pending;
+        contours.targets[0].selection = Some(selection.clone());
         engine.set_transform_preview(Some(contours)).unwrap();
         assert!(engine.transform_selection_request(42).is_none(), "contours map on the CPU");
     }

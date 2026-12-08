@@ -74,7 +74,7 @@ pub(crate) struct Recorder {
     pub(crate) moving_layer: Option<OccurrenceHandle>,
     pub(crate) image_affine_requests:std::cell::RefCell<Vec<(layer_core::ImageObjectHandle,layer_core::Affine64,layer_render::ViewState)>>,
     pub(crate) image_affine_error:Option<BackendError>,
-    pub(crate) moving_pixels: Option<(SourceTarget, layer_core::Selection)>,
+    pub(crate) moving_pixels: Vec<(SourceTarget, layer_core::Selection)>,
     pub(crate) overlay: Option<layer_render::SelectionOverlay>,
     pub(crate) filter_preview: Option<FilterPreviewRequest>,
     pub(crate) filter_preview_ready: Option<Result<FilterPreviewImage, BackendError>>,
@@ -191,7 +191,7 @@ impl CanvasRenderer for Recorder {
     fn prepare_moving_layer(&mut self, layer: Option<OccurrenceHandle>) {
         self.moving_layer = layer;
     }
-    fn prepare_moving_pixels(&mut self, pixels: Option<(SourceTarget, layer_core::Selection)>) {
+    fn prepare_moving_pixels(&mut self, pixels: Vec<(SourceTarget, layer_core::Selection)>) {
         self.moving_pixels = pixels;
     }
     fn paint_selection(&mut self,update:&layer_render::SelectionPaint)->Result<bool,Self::Error> {

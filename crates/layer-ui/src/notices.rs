@@ -46,7 +46,7 @@ enum NoticeCopy {
     Drawing(DrawingRefusal), Stroke(StrokeRefusal), Message(MessageId), Reference { message: MessageId, name: std::sync::Arc<str> },
     Object { layer: OccurrenceHandle, name: std::sync::Arc<str> }, Flatten { hidden: usize, names: Vec<std::sync::Arc<str>> },
     Vector { layer: OccurrenceHandle, name: std::sync::Arc<str>, reason: VectorRefusal },
-    Rasterizing { command: CommandId, names: Vec<std::sync::Arc<str>> },
+    Rasterizing { label: MessageId, names: Vec<std::sync::Arc<str>> },
     DeletedBrush { name: std::sync::Arc<str> },
     BrushTypeDropped { brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>> },
 }
@@ -117,7 +117,7 @@ impl NoticeCopy {
             (_, NoticeActionId::CloneSource) => CommandId::CloneSourceArm.localized_label(localization).to_string(),
             (_, NoticeActionId::UseReference) => CommandId::UseReferenceBelow.localized_label(localization).to_string(),
             (_, NoticeActionId::Flatten) => CommandId::FlattenImage.localized_label(localization).to_string(),
-            (Self::Rasterizing { command, .. }, NoticeActionId::Merge) => command.localized_label(localization).to_string(),
+            (Self::Rasterizing { label, .. }, NoticeActionId::Merge) => localization.text(*label).to_string(),
             (_, NoticeActionId::Merge) => String::new(),
             (_, NoticeActionId::AddMask) => localization.text(MessageId::OBJECTS_ACTION_ADD_MASK).to_string(),
             (_, NoticeActionId::EditMask) => localization.text(MessageId::OBJECTS_ACTION_EDIT_MASK).to_string(),
@@ -586,14 +586,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn offer_rasterizing_merge(&mut self, kind: layer_core::MergeKind, names: Vec<std::sync::Arc<str>>) {
-        let command = match kind {
-            layer_core::MergeKind::Down | layer_core::MergeKind::Range { .. } => CommandId::MergeDown,
-            layer_core::MergeKind::Group => CommandId::MergeGroup,
-            layer_core::MergeKind::Visible => CommandId::MergeVisible,
-            layer_core::MergeKind::Flatten => CommandId::FlattenImage,
-            layer_core::MergeKind::Stamp => CommandId::StampVisible,
+        let label = match kind {
+            layer_core::MergeKind::Down | layer_core::MergeKind::Range { .. } => CommandId::MergeDown.message_id(),
+            layer_core::MergeKind::Selected => MessageId::COMMAND_MERGE_SELECTED,
+            layer_core::MergeKind::Group => CommandId::MergeGroup.message_id(),
+            layer_core::MergeKind::Visible => CommandId::MergeVisible.message_id(),
+            layer_core::MergeKind::Flatten => CommandId::FlattenImage.message_id(),
+            layer_core::MergeKind::Stamp => CommandId::StampVisible.message_id(),
         };
-        let copy = NoticeCopy::Rasterizing { command, names };
+        let copy = NoticeCopy::Rasterizing { label, names };
         let action = self.notice_choice(&copy, NoticeActionId::Merge, NoticeRun::Bake(kind), None);
         self.raise_notice(copy.text(self.localization(), &self.tools), vec![action]);
         self.notices.copy = Some(copy);

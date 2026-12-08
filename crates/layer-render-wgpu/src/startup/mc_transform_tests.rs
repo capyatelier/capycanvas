@@ -33,13 +33,13 @@ fn first_rotate_binds_the_transform_recipe_declared_before_input() {
         }
         renderer.shader_idle(false, false);
         let first_use = renderer.compilation.batch();
-        let preview = layer_render::TransformPreview {
-            transaction: 1, moving: true,
-            target: crate::layer_tests::placement::target(&document), selection: None,
-            transform: layer_core::ImageTransform::affine(layer_core::Affine::around(
+        let preview = layer_render::TransformPreview::single(
+            1, true,
+            crate::layer_tests::placement::target(&document), None,
+            layer_core::ImageTransform::affine(layer_core::Affine::around(
                 layer_core::Point { x: 64., y: 64. }, [scale; 2], 0.3,
                 layer_core::Point { x: 0., y: 0. })),
-        };
+        );
         renderer.set_transform_preview(Some(&preview)).unwrap();
         assert!(renderer.raster_dependencies_ready(packet, Some(&preview)), "a warmed first rotation cannot defer");
         renderer.submit(packet).unwrap();
@@ -52,9 +52,10 @@ fn first_rotate_binds_the_transform_recipe_declared_before_input() {
         assert_eq!(compile::tests::queued_recipes(&renderer.compilation), 0);
         drop(first_use);
         renderer.wait_idle().unwrap();
-        let plan = document.layer_transform_plan(preview.target, &preview.transform.placement,
+        let plan = document.layer_transform_plan(preview.targets[0].target, &preview.targets[0].transform.placement,
             None, Default::default()).unwrap();
-        let geometry = plan.plane_geometry(plan.target);
+        let entry = &plan.targets[0];
+        let geometry = entry.plane_geometry(plan.scene.view(), entry.target);
         assert!(!geometry.is_identity() && geometry.as_affine().is_some());
         assert_eq!(geometry.placement.interpolation, layer_core::Interpolation::Linear);
         assert_eq!(crate::pixel_transform::exact_taps(&geometry) > 1, scale < 1.);
@@ -62,7 +63,7 @@ fn first_rotate_binds_the_transform_recipe_declared_before_input() {
         assert!(placement.ready(), "first rotate Apply must not compile its color affine placement recipe synchronously");
         assert!(declared_compute.contains(&placement.identity()),
             "first rotate Apply recipe {} is absent from transform preparation {declared_compute:?}", placement.identity());
-        let center = [64 - plan.origin[0], 64 - plan.origin[1]].map(|n| u32::try_from(n).unwrap());
+        let center = [64 - entry.origin[0], 64 - entry.origin[1]].map(|n| u32::try_from(n).unwrap());
         let output = pollster::block_on(renderer.snapshot_gpu().transform_pixels(plan, Default::default())).unwrap();
         document.apply(output).unwrap();
         let paint = crate::layer_tests::placement::paint(&document);

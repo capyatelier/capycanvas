@@ -303,6 +303,11 @@ mod transform_pixels {
     include!("transform_pixels_tests.rs");
 }
 
+mod multilayer {
+    use super::*;
+    include!("multilayer_tests.rs");
+}
+
 #[test]
 fn snapping_request_failures_cache_empty_without_history_or_retry_loops() {
     for retry in [false, true] {

@@ -25,7 +25,7 @@ fn resample_color(t:vec2<u32>,mesh:bool,keeps:bool,source:vec2<f32>,dx:vec2<f32>
 struct MeshVertex { @builtin(position) position:vec4<f32>, @location(0) source:vec2<f32> }
 @vertex fn mesh_vertex(@location(0) destination:vec2<f32>, @location(1) source:vec2<f32>, @location(2) weight:f32)->MeshVertex {
     let x=resample.clip_x;let y=resample.clip_y;
-    let p=destination-vec2(x.z,y.z);
+    let p=destination+resample.encoding.yz-vec2(x.z,y.z);
     let output=vec2(y.y*p.x-x.y*p.y,x.x*p.y-y.x*p.x)/(x.x*y.y-x.y*y.x);
     let normalized=output/ceil(resample.target_extent.xy);
     return MeshVertex(vec4((normalized.x*2.-1.)*weight,(1.-normalized.y*2.)*weight,0.,weight),source);

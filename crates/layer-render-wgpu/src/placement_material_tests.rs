@@ -344,8 +344,8 @@ fn snapshot_affine_material_transform_preserves_raw_codes_masks_and_world_regist
         occurrence_mut(&mut expected).opacity = 0.7;
         let before = document.clone();
         let plan = document.layer_transform_plan(target(&document), &nearest(map), None, Default::default()).unwrap();
-        assert_eq!(plan.origin, [-80, -40]);
-        assert_eq!(plan.extent, [592, 552]);
+        assert_eq!(plan.targets[0].origin, [-80, -40]);
+        assert_eq!(plan.targets[0].extent, [592, 552]);
         let cancelled = crate::snapshot::CaptureControl::default();
         cancelled.cancel();
         let cancellation = pollster::block_on(renderer.snapshot_gpu().transform_pixels(plan.clone(), cancelled)).unwrap_err();
@@ -417,8 +417,8 @@ fn boundary_material_transform_and_visible_bounds_match_independent_expanded_cap
             "material appearance support must not change raw Target bounds");
         let plan = document.layer_transform_plan(target(&document), &nearest(map), None, Default::default()).unwrap();
         if size == 128 {
-            assert_eq!(plan.origin, [0, 0]);
-            assert_eq!(plan.extent, [256, 128]);
+            assert_eq!(plan.targets[0].origin, [0, 0]);
+            assert_eq!(plan.targets[0].extent, [256, 128]);
         }
         let edit = pollster::block_on(renderer.snapshot_gpu().transform_pixels(plan, Default::default())).unwrap();
         let mut baked = document.clone(); baked.apply(edit).unwrap();
@@ -490,8 +490,8 @@ fn snapshot_magnified_nonuniform_photo_transform_matches_its_bicubic_preview() {
     let mut renderer = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
     renderer.test.reference = true;
     render(&mut renderer, &document, &[], true);
-    renderer.set_transform_preview(Some(&layer_render::TransformPreview { transaction: 1, target: target(&document), moving: false,
-        selection: None, transform: ImageTransform { placement: map, ..Default::default() } })).unwrap();
+    renderer.set_transform_preview(Some(&layer_render::TransformPreview::single(1, false, target(&document),
+        None, ImageTransform { placement: map, ..Default::default() }))).unwrap();
     let expected = render(&mut renderer, &document, &[], false);
     renderer.set_transform_preview(None).unwrap();
     let edit = pollster::block_on(renderer.snapshot_gpu().transform_pixels(plan, Default::default())).unwrap();
@@ -531,8 +531,8 @@ fn snapshot_transform_enlargement_preserves_mask_defaults_and_finite_native_over
         ..Default::default() });
     set_mask(&mut document, mask);
     let plan = document.layer_transform_plan(target(&document), &nearest(map), None, Default::default()).unwrap();
-    assert_eq!(plan.scene.view().target_extent(plan.target), EXTENT);
-    assert_eq!(plan.extent, [592, 552]);
+    assert_eq!(plan.scene.view().target_extent(plan.targets[0].target), EXTENT);
+    assert_eq!(plan.targets[0].extent, [592, 552]);
     let renderer = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
     let edit = pollster::block_on(renderer.snapshot_gpu().transform_pixels(plan, Default::default())).unwrap();
     let mut baked = document.clone(); baked.apply(edit).unwrap();
@@ -906,9 +906,9 @@ fn nonlinear_material_transform_maps_raw_planes_with_preview_commit_and_destinat
             render(&mut transformed, &source, &[], true);
             let source_planes = raw_planes(&mut transformed, &source);
             let transform = ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Nearest, ..map.clone() }, ..Default::default() };
-            transformed.set_transform_preview(Some(&layer_render::TransformPreview {
-                transaction: 1, target: target(&source), moving: false, selection: None, transform: transform.clone(),
-            })).unwrap();
+            transformed.set_transform_preview(Some(&layer_render::TransformPreview::single(
+                1, false, target(&source), None, transform.clone(),
+            ))).unwrap();
             let preview = render(&mut transformed, &source, &[], false);
             transformed.set_transform_preview(None).unwrap();
             render(&mut transformed, &source, &[], false);
@@ -953,7 +953,7 @@ fn nonlinear_material_source_footprints_cover_destination_neighbors_with_portabl
         let slots = 16 - usize::from(geometry.is_some());
         for interpolation in [Interpolation::Nearest, Interpolation::Linear, Interpolation::Bicubic, Interpolation::Lanczos] {
             let transform = ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..map.clone() }, ..Default::default() };
-            let splitter = Splitter::new(PixelRect::full(source_extent), &transform, geometry.clone(), |c| c[0] < 32 && c[1] < 32).unwrap();
+            let splitter = Splitter::new(PixelRect::full(source_extent), &transform, geometry.clone().map(Into::into), |c| c[0] < 32 && c[1] < 32).unwrap();
             let mut jobs = Vec::new();
             splitter.split(PixelRect::new(192, 192, 320, 320), &mut jobs).unwrap();
             assert!(jobs.len() > 1 && jobs.len() <= 256, "{label} {interpolation:?}: a wide source footprint splits into bounded regions");
@@ -1016,7 +1016,7 @@ fn independent_projective_group_mask_transform_preserves_owner_and_default_domai
     let geometry = map.then(Projective::from_affine(Affine::translation(Point {x:-32.,y:-14.}))).unwrap().0.map(f64::from);
     let plan = document.layer_transform_plan(SourceTarget::Coverage(source_mask.target),
         &LayerPlacement { interpolation:Interpolation::Nearest, ..LayerPlacement::from_projective(map) }, None,Default::default()).unwrap();
-    assert_eq!(plan.scope,layer_core::TransformPixelsScope::Mask);
+    assert_eq!(plan.targets[0].scope,layer_core::TransformPixelsScope::Mask);
     let edit = pollster::block_on(renderer.snapshot_gpu().transform_pixels(plan,Default::default())).unwrap();
     let mut baked = document.clone(); baked.apply(edit).unwrap();
     let mut before_owner = occurrence(&owner).clone(); before_owner.mask = None;
@@ -1066,15 +1066,26 @@ fn linked_outer_mesh_mask_transform_uses_winning_owner_uv_and_preserves_no_hit_d
         set_mask(&mut owner, mask.clone());
         let document = owner.clone();
         render(&mut renderer,&owner,&[],true);
-        renderer.set_transform_preview(Some(&layer_render::TransformPreview { transaction:1, target:target(&owner), moving:false,
-            selection:None, transform:ImageTransform { placement:placement.clone(), ..Default::default() } })).unwrap();
+        let linked_preview = layer_render::TransformPreview::with_targets(
+            owner.scene(),
+            1,
+            false,
+            layer_render::TransformTarget {
+                target: target(&owner),
+                selection: None,
+                transform: ImageTransform { placement: placement.clone(), ..Default::default() },
+            },
+            [SourceTarget::Coverage(mask.use_.source)],
+        )
+        .unwrap();
+        renderer.set_transform_preview(Some(&linked_preview)).unwrap();
         let preview = render(&mut renderer,&owner,&[],false);
         renderer.set_transform_preview(None).unwrap();
         let source: Planes = paint(&owner).raster.wait_data().unwrap().tiles.iter().map(|(key,tile)|
             (*key,tile.wait_backing().unwrap().decode_on_worker().unwrap())).collect();
         let plan = document.layer_transform_plan(target(&owner),&placement, None,Default::default()).unwrap();
-        assert_eq!(plan.target,target(&owner));
-        assert_eq!(plan.scope,layer_core::TransformPixelsScope::Paint {linked_mask:true});
+        assert_eq!(plan.targets[0].target,target(&owner));
+        assert_eq!(plan.targets[0].scope,layer_core::TransformPixelsScope::Paint {linked_mask:true});
         let edit = pollster::block_on(renderer.snapshot_gpu().transform_pixels(plan,Default::default())).unwrap();
     let mut baked = document.clone(); baked.apply(edit).unwrap();
         let actual: Planes = paint(&baked).raster.wait_data().unwrap().tiles.iter().map(|(key,tile)|

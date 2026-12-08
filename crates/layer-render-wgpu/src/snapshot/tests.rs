@@ -1503,7 +1503,7 @@ fn a_perspective_folding_beyond_the_stroke_resamples_only_the_stroke() {
         [[100., 100.], [160., 119.], [160., 121.], [100., 140.]].map(|[x, y]| Point { x, y })).unwrap());
     assert!(document.layer_transform_plan(SourceTarget::Paint(paint), &map, None, Default::default()).is_err());
     let plan = document.layer_transform_plan(SourceTarget::Paint(paint), &map, Some(stroke), Default::default()).unwrap();
-    let origin = plan.origin;
+    let origin = plan.targets[0].origin;
     let output = pollster::block_on(gpu().transform_pixels(plan, Default::default())).unwrap();
     document.apply(output).unwrap();
     let data = document.target_raster(SourceTarget::Paint(paint)).unwrap().wait_data().unwrap();
@@ -1545,9 +1545,9 @@ fn projective_layer_transforms_keep_linked_coverage_paired_with_paint_and_source
     ).unwrap());
     map.interpolation = layer_core::Interpolation::Nearest;
     let plan = document.layer_transform_plan(SourceTarget::Paint(paint), &map, None, Default::default()).unwrap();
-    assert_eq!(plan.target, SourceTarget::Paint(paint));
-    assert_eq!(plan.paint, Some(paint));
-    assert_eq!(plan.coverage, Some(coverage));
+    assert_eq!(plan.targets[0].target, SourceTarget::Paint(paint));
+    assert_eq!(plan.targets[0].paint, Some(paint));
+    assert_eq!(plan.targets[0].coverage, Some(coverage));
     let output = pollster::block_on(gpu().transform_pixels(plan, Default::default())).unwrap();
     document.apply(output).unwrap();
     let bytes = |target, plane| {
@@ -1582,31 +1582,32 @@ fn sparse_transform_capture_keeps_filter_edges_and_watercolor_metadata_without_e
         [layer_core::Interpolation::Nearest, layer_core::Interpolation::Linear, layer_core::Interpolation::Bicubic, layer_core::Interpolation::Lanczos].map(move |interpolation| (affine, interpolation))) {
         let map = layer_core::LayerPlacement { interpolation, ..layer_core::LayerPlacement::from_affine(affine) };
         let plan = document.layer_transform_plan(SourceTarget::Paint(paint), &map, None, Default::default()).unwrap();
-        let mut snapshot = gpu().capture_scene(plan.scene.clone(), SceneScope::Raw(plan.target), Default::default()).unwrap();
-        snapshot.set_raw_plan(plan.clone());
-        snapshot.extent = plan.extent;
-        snapshot.offset = layer_core::offsets::point(plan.origin.map(|v| -v));
-        snapshot.renderer.ensure_document_metadata(plan.extent, snapshot.scene.view().with_scope(&snapshot.scope).with_offset(snapshot.offset)).unwrap();
+        let entry = &plan.targets[0];
+        let mut snapshot = gpu().capture_scene(plan.scene.clone(), SceneScope::Raw(entry.target), Default::default()).unwrap();
+        snapshot.set_raw_plan(entry.clone());
+        snapshot.extent = entry.extent;
+        snapshot.offset = layer_core::offsets::point(entry.origin.map(|v| -v));
+        snapshot.renderer.ensure_document_metadata(entry.extent, snapshot.scene.view().with_scope(&snapshot.scope).with_offset(snapshot.offset)).unwrap();
         assert_eq!(snapshot.raw_plan.as_ref().unwrap().planes(), [RasterPlane::Color]);
         assert_eq!(snapshot.renderer.native_edit.as_ref().unwrap().private_pipelines(color.depth, Default::default(), &snapshot.raw_plan.as_ref().unwrap().planes()).len(), 1);
         let coordinates = snapshot.raw_coordinates().unwrap();
-        assert!(coordinates.len() < page_coordinates(PixelRect::full(plan.extent)).count() / 2, "{interpolation:?}: {coordinates:?}");
+        assert!(coordinates.len() < page_coordinates(PixelRect::full(entry.extent)).count() / 2, "{interpolation:?}: {coordinates:?}");
         let mut transformed = document.clone();
         transformed.apply(pollster::block_on(gpu().transform_pixels(plan.clone(), Default::default())).unwrap()).unwrap();
         let output = transformed.target_raster(SourceTarget::Paint(paint)).unwrap().wait_data().unwrap();
         assert_eq!(output.watercolor, data.watercolor);
         assert!(output.tiles.keys().all(|key| key.plane == RasterPlane::Color));
-        for coordinate in page_coordinates(PixelRect::full(plan.extent)) {
-            let region = page_rect(coordinate).intersect(PixelRect::full(plan.extent));
+        for coordinate in page_coordinates(PixelRect::full(entry.extent)) {
+            let region = page_rect(coordinate).intersect(PixelRect::full(entry.extent));
             let placements = snapshot.raw_plan.as_ref().unwrap().sources.clone();
             let mut accepted=None;
             let (tiles, capture) = pollster::block_on(snapshot.with_region_gpu([region.min_x(), region.min_y(), region.width(), region.height()], 8 * 1024 * 1024,
                 |r, packet, _, encoder| {
                     let mut scene = r.scene.take().unwrap_or_else(|| scene::Scene::new(r).unwrap());
                     let result=(|| {
-                        if accepted.is_none() {accepted=Some(scene.declare_raw_capture(r,packet,plan.paint.map(SourceTarget::Paint).unwrap_or(plan.target),&placements,coordinate)?.accept_query(r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh)?);}
+                        if accepted.is_none() {accepted=Some(scene.declare_raw_capture(r,packet,entry.capture_target(),&placements,coordinate)?.accept_query(r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh)?);}
                         accepted.as_ref().unwrap().clone().track(encoder);
-                        scene.capture_raw_tile(r,packet,coordinate,&plan,&placements,encoder,accepted.as_mut().unwrap())
+                        scene.capture_raw_tile(r,packet,coordinate,entry,&placements,encoder,accepted.as_mut().unwrap())
                     })();
                     r.scene = Some(scene); result
                 })).unwrap();
@@ -1635,25 +1636,26 @@ fn default_one_masks_keep_zero_tiles_and_skip_no_authored_coverage() {
     refresh(&mut document);
     let map = layer_core::LayerPlacement { interpolation: layer_core::Interpolation::Nearest, ..layer_core::LayerPlacement::from_affine(Affine::translation(Point { x: 256., y: 0. })) };
     let plan = document.layer_transform_plan(SourceTarget::Coverage(handle), &map, None, Default::default()).unwrap();
-    let mut snapshot = gpu.capture_scene(plan.scene.clone(), SceneScope::Raw(plan.target), Default::default()).unwrap();
-    snapshot.set_raw_plan(plan.clone());
-    snapshot.extent = plan.extent;
-    snapshot.offset = layer_core::offsets::point(plan.origin.map(|v| -v));
-    snapshot.renderer.ensure_document_metadata(plan.extent, snapshot.scene.view().with_scope(&snapshot.scope).with_offset(snapshot.offset)).unwrap();
+    let entry = &plan.targets[0];
+    let mut snapshot = gpu.capture_scene(plan.scene.clone(), SceneScope::Raw(entry.target), Default::default()).unwrap();
+    snapshot.set_raw_plan(entry.clone());
+    snapshot.extent = entry.extent;
+    snapshot.offset = layer_core::offsets::point(entry.origin.map(|v| -v));
+    snapshot.renderer.ensure_document_metadata(entry.extent, snapshot.scene.view().with_scope(&snapshot.scope).with_offset(snapshot.offset)).unwrap();
     assert_eq!(snapshot.raw_plan.as_ref().unwrap().planes(), [RasterPlane::Mask]);
-    assert_eq!(snapshot.raw_coordinates().unwrap().len(), page_coordinates(PixelRect::full(plan.extent)).count());
+    assert_eq!(snapshot.raw_coordinates().unwrap().len(), page_coordinates(PixelRect::full(entry.extent)).count());
     assert_eq!(snapshot.renderer.native_edit.as_ref().unwrap().private_pipelines(document.composition().color.depth, Default::default(), &snapshot.raw_plan.as_ref().unwrap().planes()).len(), 1);
     let placements=snapshot.raw_plan.as_ref().unwrap().sources.clone();
     for coordinate in [[0, 0], [2, 1]] {
         let mut accepted=None;
-        let region = page_rect(coordinate).intersect(PixelRect::full(plan.extent));
+        let region = page_rect(coordinate).intersect(PixelRect::full(entry.extent));
         let (tiles, capture) = pollster::block_on(snapshot.with_region_gpu([region.min_x(), region.min_y(), region.width(), region.height()], 8 * 1024 * 1024,
             |r, packet, _, encoder| {
                 let mut scene = r.scene.take().unwrap_or_else(|| scene::Scene::new(r).unwrap());
                 let result=(|| {
-                        if accepted.is_none() {accepted=Some(scene.declare_raw_capture(r,packet,plan.paint.map(SourceTarget::Paint).unwrap_or(plan.target),&placements,coordinate)?.accept_query(r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh)?);}
+                        if accepted.is_none() {accepted=Some(scene.declare_raw_capture(r,packet,entry.capture_target(),&placements,coordinate)?.accept_query(r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh)?);}
                         accepted.as_ref().unwrap().clone().track(encoder);
-                        scene.capture_raw_tile(r,packet,coordinate,&plan,&placements,encoder,accepted.as_mut().unwrap())
+                        scene.capture_raw_tile(r,packet,coordinate,entry,&placements,encoder,accepted.as_mut().unwrap())
                     })();
                 r.scene = Some(scene); result
             })).unwrap();

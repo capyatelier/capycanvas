@@ -5,7 +5,8 @@ impl PaintTransforms {
     }
     pub(crate) fn hold_spare(&mut self, page: LayerPage) { self.0[0].spares.paint.push(page); }
     pub(crate) fn storage_bytes(&self) -> u64 {
-        self.0.iter().map(ImageTransformState::storage_bytes).sum::<u64>() - 3 * 48
+        self.0.iter().map(ImageTransformState::storage_bytes).sum::<u64>()
+            - self.0.len().saturating_sub(1) as u64 * 3 * 48
     }
 }
 
@@ -52,8 +53,9 @@ fn preview_pixels(r: &mut WgpuRasterizer, state: &mut ImageTransformState, previ
         let target = display_mips::Plan::window(extent, level, PixelRect::full(extent));
         let output = create_target(&r.device, target.size, wgpu::TextureFormat::Rgba32Float, "transform preview from a reduced input");
         let display = pixel_transform::DisplayLevel { side: 1 << level, opacity: 1., extent, backdrop: [0.; 4], encode: false };
+        let mut shared = SharedMesh::default();
         let region = crate::test_support::submit_encoded(r, |r, encoder|
-            state.prepare_region(r, encoder, preview, layer_extent, placement, &output.1, display, target, target.doc_bounds, 0)).unwrap();
+            state.prepare_region(r, encoder, preview.transaction, preview.moving, &preview.targets[0], layer_extent, placement, &output.1, display, target, target.doc_bounds, 0, &mut shared)).unwrap();
         super::prepared_region_tests::encode(r, &[region]).submit(&r.queue);
         crate::test_support::complete(r);
         crate::test_support::floats(&crate::layer_tests::page_bytes(r, &output.0))
@@ -82,11 +84,11 @@ fn cropped_against_full_extent(extent: [u32; 2], pages: &[[u32; 2]], offset: [i6
         .into_iter().chain(r.selection_clip.pipelines()))).unwrap();
     pollster::block_on(r.compilation.prepare_all(r.scene_pipelines.resample.mesh(wgpu::TextureFormat::Rgba32Float).iter())).unwrap();
     let [x, y] = pages[0].map(|v| (v * PAGE_SIZE + PAGE_SIZE / 2) as f32);
-    let preview = layer_render::TransformPreview { transaction: 1, target, moving: true, selection: selection.clone(),
-        transform: layer_core::ImageTransform::affine(layer_core::Affine::around(layer_core::Point { x, y }, [0.9; 2], 0.3,
-            layer_core::Point { x: 37.5, y: -21.25 })) };
+    let preview = layer_render::TransformPreview::single(1, true, target, selection.clone(),
+        layer_core::ImageTransform::affine(layer_core::Affine::around(layer_core::Point { x, y }, [0.9; 2], 0.3,
+            layer_core::Point { x: 37.5, y: -21.25 })));
     reduce_until_ready(&mut r, "the cropped transform input reduces", |r, encoder| transforms.prepare_preview(r, encoder, &preview, scene, level, false));
-    let predicted = transforms.input_requirements(&preview, level, scene).1;
+    let predicted = transforms.input_requirements(preview.transaction, &preview.targets[0], level, scene).1;
     let state = transforms.0[0].preparing.as_mut().unwrap();
     let cropped = preview_pixels(&mut r, state, &preview, extent, layer_extent, offset);
     let input = state.reduced.take().unwrap();

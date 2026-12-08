@@ -3,11 +3,35 @@ use layer_core::raster::{RasterRevision, TileKey};
 
 impl SnapshotGpu {
     pub async fn transform_pixels(&self, plan: layer_core::TransformPixelsPlan, control: CaptureControl) -> Result<layer_core::Edit, String> {
-        let target = plan.paint.map(SourceTarget::Paint).unwrap_or(plan.target);
-        let mut snapshot = SnapshotRenderer::construct(plan.scene.clone(), SceneScope::Raw(target), control.clone(), self).map_err(|e| e.to_string())?;
+        fn install(edit: &mut layer_core::Edit, paint: Option<layer_core::authored::PaintHandle>, coverage: Option<layer_core::authored::CoverageHandle>, color: &RasterRevision, mask: &RasterRevision) {
+            match edit {
+                layer_core::Edit::Paint(change) if Some(change.handle) == paint => {
+                    if let Some(source) = &mut change.value { source.raster = color.clone(); }
+                },
+                layer_core::Edit::Coverage(change) if Some(change.handle) == coverage => {
+                    if let Some(source) = &mut change.value { source.raster = mask.clone(); }
+                },
+                layer_core::Edit::Batch(edits) => for edit in edits { install(edit, paint, coverage, color, mask); }, _ => {}
+            }
+        }
+        let mut output = plan.output;
+        for entry in &plan.targets {
+            let (color, mask) = self.transform_target_pixels(&plan.scene, entry, control.clone()).await?;
+            install(&mut output, entry.paint, entry.coverage, &color, &mask);
+        }
+        Ok(output)
+    }
+    async fn transform_target_pixels(
+        &self,
+        scene: &Arc<SceneSnapshot>,
+        plan: &layer_core::TransformPixelsTarget,
+        control: CaptureControl,
+    ) -> Result<(RasterRevision, RasterRevision), String> {
+        let target = plan.capture_target();
+        let mut snapshot = SnapshotRenderer::construct(scene.clone(), SceneScope::Raw(target), control.clone(), self).map_err(|e| e.to_string())?;
         if let Some(handle) = plan.coverage {
             let target = SourceTarget::Coverage(handle);
-            let data = plan.scene.view().raster(target).ok_or("Missing linked coverage")?.wait_data_cancellable(control.cancellation_flag())?;
+            let data = scene.view().raster(target).ok_or("Missing linked coverage")?.wait_data_cancellable(control.cancellation_flag())?;
             snapshot.backing.insert(target, data);
         }
         let extent = plan.extent;
@@ -20,8 +44,8 @@ impl SnapshotGpu {
         let mut mask = RasterData::default();
         let mut empty = std::collections::BTreeMap::new();
         for &(plane,_) in &placements {
-            if plane == RasterPlane::Mask && plan.coverage.and_then(|h| plan.scene.view().coverage(h)).map_or(0., |c| c.default_coverage) != 0. { continue; }
-            let descriptor = plane.descriptor_for(snapshot.color(), plan.scene.view().color_mode(target));
+            if plane == RasterPlane::Mask && plan.coverage.and_then(|h| scene.view().coverage(h)).map_or(0., |c| c.default_coverage) != 0. { continue; }
+            let descriptor = plane.descriptor_for(snapshot.color(), scene.view().color_mode(target));
             let tile = layer_core::raster::TileBlob::encode(descriptor, &vec![0; descriptor.byte_len([PAGE_SIZE; 2]).unwrap()])?;
             let bytes = tile.read_compressed().await?;
             empty.insert(plane, tile.content_digest_bytes_on_worker(&bytes)?);
@@ -41,7 +65,7 @@ impl SnapshotGpu {
                         if accepted.is_none() {accepted=Some(scene.declare_raw_capture(r,packet,target,&placements,coordinate)?.for_unit(unit)?.accept_query(r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh)?);}
                         let inputs=accepted.as_mut().ok_or(GpuRasterError::Invariant("accepted raw capture sources are missing"))?;
                         inputs.check_unit(unit)?;inputs.clone().track(encoder);
-                        let result=scene.capture_raw_tile(r,packet,coordinate,&plan,&placements,encoder,inputs);
+                        let result=scene.capture_raw_tile(r,packet,coordinate,plan,&placements,encoder,inputs);
                         if result.is_ok() {accepted.take().unwrap().track(encoder);}
                         result
                     })();
@@ -61,19 +85,6 @@ impl SnapshotGpu {
             }
         }
         control.check().map_err(|e| e.to_string())?;
-        fn install(edit: &mut layer_core::Edit, paint: Option<layer_core::authored::PaintHandle>, coverage: Option<layer_core::authored::CoverageHandle>, color: &RasterRevision, mask: &RasterRevision) {
-            match edit {
-                layer_core::Edit::Paint(change) if Some(change.handle) == paint => {
-                    if let Some(source) = &mut change.value { source.raster = color.clone(); }
-                },
-                layer_core::Edit::Coverage(change) if Some(change.handle) == coverage => {
-                    if let Some(source) = &mut change.value { source.raster = mask.clone(); }
-                },
-                layer_core::Edit::Batch(edits) => for edit in edits { install(edit, paint, coverage, color, mask); }, _ => {}
-            }
-        }
-        let mut output = plan.output;
-        install(&mut output, plan.paint, plan.coverage, &RasterRevision::backed(color), &RasterRevision::backed(mask));
-        Ok(output)
+        Ok((RasterRevision::backed(color), RasterRevision::backed(mask)))
     }
 }

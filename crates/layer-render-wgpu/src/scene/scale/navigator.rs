@@ -247,10 +247,10 @@ mod tests {
         assert!(worst.0<=1,"repeated Navigator picture exceeds one stored-format ULP: worst(ulp,xy,channel,actual,expected)={worst:?}");
     }
     fn pose(r: &mut WgpuRasterizer, doc: &Document, x: f32) {
-        r.set_transform_preview(Some(&layer_render::TransformPreview {
-            transaction: 1, target: doc.working.target.unwrap(), moving: true, selection: None,
-            transform: ImageTransform::affine(Affine::translation(Point { x, y: 0. })),
-        })).unwrap();
+        r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+            1, true, doc.working.target.unwrap(), None,
+            ImageTransform::affine(Affine::translation(Point { x, y: 0. })),
+        ))).unwrap();
     }
 
     #[test]
@@ -299,7 +299,7 @@ mod tests {
             crate::test_support::submit_ready(&mut r, frame).unwrap();
             assert_eq!(r.navigator.revision, revision + 2 + step);
         }
-        r.prepare_moving_pixels(None);
+        r.prepare_moving_pixels(Vec::new());
         r.set_transform_preview(None).unwrap();
         crate::test_support::submit_ready(&mut r, frame).unwrap();
         crate::test_support::submit_ready(&mut r, frame).unwrap();

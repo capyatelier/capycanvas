@@ -588,8 +588,8 @@ fn a_shown_fill_or_transform_commit_whose_capture_window_misses_with_nothing_evi
         settle(&mut engine, target);
         let shown = fill(&mut engine, [1., 0., 0., 1.]);
         if apply {
-            engine.set_transform_preview(Some(layer_render::TransformPreview {transaction: 1, target, moving: false, selection: None,
-                transform: layer_core::ImageTransform::affine(Affine([0.5, 0., 0., 1., 256., 0.]))})).unwrap();
+            engine.set_transform_preview(Some(layer_render::TransformPreview::single(1, false, target, None,
+                layer_core::ImageTransform::affine(Affine([0.5, 0., 0., 1., 256., 0.]))))).unwrap();
             show(&mut engine, |r| r.transforms.as_ref().is_some_and(|transforms| transforms.has_preview()));
         } else {
             engine.set_fill_preview(Some(layer_render::FillPreview {transaction: 1, revision: 0, target, operation: shown.clone()}));
@@ -828,15 +828,15 @@ fn the_first_showing_frame_uses_the_active_drawings_display_grant() {
 fn raster_readiness_preserves_the_installed_transform_preview() {
     let doc = document();
     let mut r = renderer(doc.composition().color, layer_core::DeviceMemoryFacts {budget_bytes: Some(2 << 30), ..Default::default()}).unwrap();
-    let mut preview = layer_render::TransformPreview {transaction: 1, target: doc.active_target().unwrap(),
-        moving: true, selection: None,
-        transform: layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x: 32., y: 0.}))};
+    let mut preview = layer_render::TransformPreview::single(1, true, doc.active_target().unwrap(),
+        None,
+        layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x: 32., y: 0.})));
     r.set_transform_preview(Some(&preview)).unwrap();
     r.raster_dependencies_ready(packet(doc.scene(), [512; 2]), None);
     assert_eq!(r.transform_preview.as_ref(), Some(&preview));
     let installed = preview.clone();
     preview.transaction = 2;
-    preview.transform = layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x: 64., y: 0.}));
+    preview.targets[0].transform = layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x: 64., y: 0.}));
     r.raster_dependencies_ready(packet(doc.scene(), [512; 2]), Some(&preview));
     assert_eq!(r.transform_preview.as_ref(), Some(&installed));
 }
@@ -991,10 +991,10 @@ fn an_import_draining_headroom_preserves_image_and_effect_frame_working_memory()
     assert!(bytes.as_chunks::<16>().0.iter().all(|pixel| (rgba(pixel)[3] - 1.).abs() < 1e-6));
     assert!(bytes.as_chunks::<16>().0.iter().all(|pixel| rgba(pixel)[0] > 0.5));
     assert!(rgba(&bytes[..16])[0] > rgba(&bytes[bytes.len()-16..])[0]);
-    r.set_transform_preview(Some(&layer_render::TransformPreview {
-        transaction: 1, target: layer_core::SourceTarget::Paint(paint), moving: true, selection: None,
-        transform: layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x: 12., y: 0.})),
-    })).unwrap();
+    r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+        1, true, layer_core::SourceTarget::Paint(paint), None,
+        layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point {x: 12., y: 0.})),
+    ))).unwrap();
     submit_published(&mut r, frame);
     complete(&r);
     assert!(r.has_presentable_frame());
@@ -1363,10 +1363,10 @@ fn changed_resident_color_restores_lazily_under_a_tight_cache_without_losing_his
         let offset = ((SIZE[1] / 2 * SIZE[0] + x) * 4) as usize;
         assert_eq!(&baseline[offset..offset + 4], &[0, 0, 255, 255]);
     }
-    engine.set_transform_preview(Some(layer_render::TransformPreview { transaction: 1, target: temporary,
-        moving: false, selection: Some(selection), transform: layer_core::ImageTransform::affine(Affine([
+    engine.set_transform_preview(Some(layer_render::TransformPreview::single(1, false, temporary,
+        Some(selection), layer_core::ImageTransform::affine(Affine([
             0.5, 0., 0., 1., EXTENT[0] as f32 * 0.25, 0.,
-        ])) })).unwrap();
+        ]))))).unwrap();
     publish(&mut engine);
     assert_eq!(engine.document().artwork, before.artwork);
     assert_eq!(capture(&mut presenter, &engine), baseline);

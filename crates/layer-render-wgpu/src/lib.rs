@@ -1116,7 +1116,7 @@ pub struct WgpuRasterizer {
     wash_work: Option<watercolor::WashWork>,
     wash_flights: watercolor::WashFlights,
     wash_budget: watercolor::WashBudget,
-    moving_pixels: Option<(SourceTarget, layer_core::Selection)>,
+    moving_pixels: Vec<(SourceTarget, layer_core::Selection)>,
     moving_layer: Option<OccurrenceHandle>,
     #[cfg(test)]
     test: TestHooks,
@@ -1562,7 +1562,7 @@ impl WgpuRasterizer {
             wash_work: None,
             wash_flights: Default::default(),
             wash_budget: watercolor::WashBudget::new(Arc::new(process_ns)),
-            moving_pixels: None,
+            moving_pixels: Vec::new(),
             moving_layer: None,
             #[cfg(test)]
             test: Default::default(),
@@ -4006,7 +4006,7 @@ impl CanvasRenderer for WgpuRasterizer {
         object_sampling::preflight_object_affine(scene, object, affine, view, self.device.limits().max_storage_buffer_binding_size)
     }
 
-    fn prepare_moving_pixels(&mut self, pixels: Option<(SourceTarget, layer_core::Selection)>) {
+    fn prepare_moving_pixels(&mut self, pixels: Vec<(SourceTarget, layer_core::Selection)>) {
         if self.moving_pixels != pixels { self.transforms.as_mut().unwrap().release_standby(); }
         self.moving_pixels = pixels;
     }
@@ -4047,7 +4047,7 @@ impl CanvasRenderer for WgpuRasterizer {
         &mut self,
         preview: Option<&layer_render::TransformPreview>,
     ) -> Result<(), Self::Error> {
-        if preview.is_some_and(|p| p.transform.validate().is_err()) {
+        if preview.is_some_and(|p| !p.has_unique_targets() || p.targets.iter().any(|entry| entry.transform.validate().is_err())) {
             return Err(GpuRasterError::InvalidTransform(
                 "Invalid preview transform",
             ));
@@ -4469,7 +4469,7 @@ impl WgpuRasterizer {
         self.activate_presentation(packet.scene);
         source_access::fail_orphaned_roots(packet.scene);
         if self.retained_transition_frame(packet, preview) { return true; }
-        if preview.is_some_and(|preview| preview.transform.validate().is_err()) { return true; }
+        if preview.is_some_and(|preview| !preview.has_unique_targets() || preview.targets.iter().any(|entry| entry.transform.validate().is_err())) { return true; }
         let installed = preview.map(|preview| self.transform_preview.replace(preview.clone()));
         self.wet_plan = self.plan_wet(packet, settling);
         self.register_tiled_sources(packet.scene);
@@ -4519,7 +4519,7 @@ impl WgpuRasterizer {
             && preview.is_none() && self.transform_preview.is_none()
             && self.fill_preview.as_ref().map(layer_render::FillPreview::key)==self.fill_preview_drawn()
             && self.transform_damage.is_empty()
-            && self.moving_layer.is_none() && self.moving_pixels.is_none()
+            && self.moving_layer.is_none() && self.moving_pixels.is_empty()
             && self.vector_preview.as_ref().map(|p| (p.owner, p.revision)) == self.vector_preview_shown.map(|(owner, revision, _)| (owner, revision))
             && self.vector_motion.as_ref() == self.vector_motion_drawn.as_ref().map(|(motion, _)| motion)
             && self.vector_motion_paths.as_ref().filter(|_| self.vector_motion.is_some()).map(Arc::as_ptr) == self.vector_motion_paths_drawn.as_ref().map(Arc::as_ptr)
@@ -5659,11 +5659,12 @@ impl WgpuRasterizer {
         }
         if self.transform_preview.is_none() && !reset && packet.dabs.is_empty()
             && packet.dab_batches.is_empty() && packet.restore_rasters.is_empty()
-            && let Some((layer, selection)) = self.moving_pixels.clone()
+            && !self.moving_pixels.is_empty()
             && let Ok(Some(display)) = self.reduced_transform_request(packet)
         {
+            let pixels = self.moving_pixels.clone();
             let mut transforms = self.transforms.take().unwrap();
-            let result = transforms.prepare_standby(self, &mut encoder, packet, layer, &selection, display);
+            let result = transforms.prepare_standby(self, &mut encoder, packet, &pixels, display);
             self.transforms = Some(transforms);
             self.transform_sources = result?;
         }

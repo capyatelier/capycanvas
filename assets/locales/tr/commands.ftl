@@ -222,6 +222,7 @@ command-copy-pixels = Pikselleri kopyala
 command-paste-in-place = Yerine yapıştır
 command-paste-into = İçine yapıştır
 command-merge-down = Alttakiyle birleştir
+command-merge-selected = Seçilenleri birleştir
 command-merge-visible = Görünenleri birleştir
 command-flatten-image = Görüntüyü düzleştir
 command-stamp-visible = Görünenlerden yeni katman oluştur
@@ -603,7 +604,7 @@ commands-transform-too-squeezed = Pikseller bu kadar sıkıştırılamaz
 commands-transform-pixels-layer-changed = Dönüştürülen katman değişti
 
 commands-transform-single-warp = Çarpıtmak için tek bir boya veya fotoğraf katmanı seçin
-commands-transform-groups-move-only = Gruplar ve birden çok katman tam piksel adımlarıyla taşınır; ölçeklemek, döndürmek veya çarpıtmak için tek bir boya katmanını dönüştürün
+commands-transform-groups-move-only = Ölçeklemek, döndürmek veya çarpıtmak için yalnızca boya katmanlarını veya yalnızca nesne katmanlarını seçin
 commands-original-size-select-images = Özgün boyutlarına döndürmek için görselleri seçin
 commands-warp-reset-grid = Geçerli çarpıtma şeklini değiştirmek için Izgarayı sıfırla'yı kullanın
 

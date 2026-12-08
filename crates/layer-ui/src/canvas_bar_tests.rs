@@ -498,7 +498,7 @@ fn transform_flips_quarter_turns_and_reset_keep_the_box_centred() {
     s.dispatch(UiAction::SetToolSetting { id: "transform_skew".into(), value: 0.2 }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "transform_x".into(), value: 25. }).unwrap();
     s.frame(2, 2).unwrap();
-    let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.clone().unwrap().transform.as_affine().unwrap();
+    let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.clone().unwrap().targets[0].transform.as_affine().unwrap();
     let settled = preview(&mut s);
     let [x0, y0, x1, y1] = s.transform_document_bounds().unwrap();
     let centre = Point { x: (x0 + x1) * 0.5, y: (y0 + y1) * 0.5 };
@@ -543,7 +543,7 @@ fn flipping_a_photo_layer_commits_one_resample_of_its_current_pixels() {
     invoke(&mut s, CommandId::TransformRotateRight);
     invoke(&mut s, CommandId::ApplyTransform);
     let Some(layer_render::SnapshotRequest::TransformPixels(plan)) = s.engine.backend().snapshot_requests.last() else { panic!("a resample job") };
-    let [a, b, c, d, _, _] = plan.map.as_affine().unwrap().0;
+    let [a, b, c, d, _, _] = plan.targets[0].map.as_affine().unwrap().0;
     assert!(a.abs() < 1e-4 && d.abs() < 1e-4 && (b * c) > 0.9, "a mirrored quarter turn: {a} {b} {c} {d}");
     assert_eq!(s.engine.document(), &placed, "the document changes only when the resampled pixels arrive");
 }
@@ -712,7 +712,7 @@ fn distort_moves_corners_folds_back_and_resets() {
     let mut s = filled_selection_session();
     invoke(&mut s, CommandId::ScaleRotate);
     s.frame(2, 2).unwrap();
-    let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.clone().unwrap().transform.placement;
+    let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.as_ref().unwrap().targets[0].transform.placement.clone();
     invoke(&mut s, CommandId::TransformDistort);
     assert!(s.command(CommandId::TransformDistort).selected);
     let bar = s.state.canvas_bar.clone().unwrap();
@@ -775,7 +775,7 @@ fn photo_distort_and_warp_preserve_retained_source_and_geometry() {
 fn changing_transform_modes_keeps_the_accepted_transform() {
     let mut s = transformed_photo("mode cycle");
     s.frame(3, 3).unwrap();
-    let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.clone().unwrap().transform;
+    let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.as_ref().unwrap().targets[0].transform.clone();
     let accepted = preview(&mut s);
     for command in [CommandId::TransformDistort, CommandId::TransformWarp, CommandId::TransformFree] {
         invoke(&mut s, command);
@@ -802,7 +802,7 @@ fn interpolation_follows_the_mode_until_chosen_and_stays_chosen() {
     let mut s = filled_selection_session();
     invoke(&mut s, CommandId::ScaleRotate);
     s.frame(2, 2).unwrap();
-    let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.clone().unwrap().transform.placement.interpolation;
+    let preview = |s: &mut UiSession<Recorder>| s.renderer_mut().transform.clone().unwrap().targets[0].transform.placement.interpolation;
     assert_eq!(preview(&mut s), Interpolation::Linear);
     assert_eq!(
         interpolation_menu(&s).unwrap().iter().map(|i| (i.label.as_str(), i.selected)).collect::<Vec<_>>(),
@@ -974,7 +974,7 @@ fn a_failed_apply_leaves_the_transform_ready_to_apply_again() {
 }
 
 fn preview_map(s: &mut UiSession<Recorder>) -> layer_core::LayerPlacement {
-    s.renderer_mut().transform.clone().unwrap().transform.placement
+    s.renderer_mut().transform.as_ref().unwrap().targets[0].transform.placement.clone()
 }
 
 fn close(a: Point, b: Point, tolerance: f32) -> bool {
@@ -1832,7 +1832,7 @@ fn warp_selected_nodes_follow_one_pen_drag_without_repeating_shared_controls() {
 fn transform_mode_and_grid_controls_do_not_wait_for_unrelated_backing() {
     let mut s = filled_selection_session();
     invoke(&mut s, CommandId::ScaleRotate);
-    let pose = s.engine.transform_preview().unwrap().transform.placement.outer;
+    let pose = s.engine.transform_preview().unwrap().targets[0].transform.placement.outer;
     let artwork = s.engine.document().artwork.clone();
     let checkpoint = s.engine.checkpoint();
     s.renderer_mut().settling = true;
@@ -1842,7 +1842,7 @@ fn transform_mode_and_grid_controls_do_not_wait_for_unrelated_backing() {
         assert!(s.command(command).selected);
         assert!(s.deferred_edits.is_empty());
         assert!(s.engine.raster_backing_pending());
-        assert_eq!(s.engine.transform_preview().unwrap().transform.placement.outer, pose);
+        assert_eq!(s.engine.transform_preview().unwrap().targets[0].transform.placement.outer, pose);
         assert_eq!(s.engine.document().artwork, artwork);
         assert_eq!(s.engine.checkpoint(), checkpoint);
     }

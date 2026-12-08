@@ -208,10 +208,10 @@ fn nesting(scene: SceneView<'_>) -> u64 {
 }
 
 struct RawPlan {
-    plan:layer_core::TransformPixelsPlan,
+    plan:layer_core::TransformPixelsTarget,
     sources:Vec<(RasterPlane,Arc<scene::placement::Placement>)>,
 }
-impl std::ops::Deref for RawPlan {type Target=layer_core::TransformPixelsPlan;fn deref(&self)->&Self::Target {&self.plan}}
+impl std::ops::Deref for RawPlan {type Target=layer_core::TransformPixelsTarget;fn deref(&self)->&Self::Target {&self.plan}}
 impl RawPlan {fn planes(&self)->Vec<RasterPlane> {self.sources.iter().map(|(plane,_)|*plane).collect()}}
 
 pub struct SnapshotRenderer {
@@ -239,8 +239,8 @@ pub struct SnapshotRenderer {
     control: CaptureControl,
 }
 impl SnapshotRenderer {
-    fn set_raw_plan(&mut self, plan: layer_core::TransformPixelsPlan) {
-        let target = plan.paint.map(SourceTarget::Paint).unwrap_or(plan.target);
+    fn set_raw_plan(&mut self, plan: layer_core::TransformPixelsTarget) {
+        let target = plan.capture_target();
         let planes = match plan.scope {
             layer_core::TransformPixelsScope::Mask => vec![RasterPlane::Mask],
             layer_core::TransformPixelsScope::Paint { linked_mask } => {

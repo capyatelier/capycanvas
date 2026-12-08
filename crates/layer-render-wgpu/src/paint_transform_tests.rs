@@ -94,12 +94,12 @@ fn reduced_selection_standby_prepares_its_pipelines_without_encoding_on_the_fram
     let bytes = transforms.storage_bytes();
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
     let display = crate::scene::scale::Request { plan: crate::display_mips::Plan::at(extent, 1), evaluation: crate::scene::scale::Evaluation::Display };
-    transforms.prepare_standby(&mut r, &mut encoder, packet(document.scene(), extent), target(&document), &selection, display).unwrap();
+    transforms.prepare_standby(&mut r, &mut encoder, packet(document.scene(), extent), &[(target(&document), selection.clone())], display).unwrap();
     assert_eq!(transforms.storage_bytes(), bytes, "Cold standby dependencies must finish before capture or reduction");
     assert_eq!(encoder.pass_count(),0,"cold standby declares dependencies without encoding");
     r.shader_idle(true, false);
     crate::test_support::wait_until("Standby compilation timed out", || {
-        transforms.prepare_standby(&mut r, &mut encoder, packet(document.scene(), extent), target(&document), &selection, display).unwrap();
+        transforms.prepare_standby(&mut r, &mut encoder, packet(document.scene(), extent), &[(target(&document), selection.clone())], display).unwrap();
         if transforms.storage_bytes() > bytes { return Ok(()); }
         r.poll_startup().unwrap();
         Err(())
@@ -135,7 +135,7 @@ fn a_standby_beyond_the_preparation_grant_is_skipped_without_allocating() {
     let bytes = transforms.storage_bytes();
     let display = crate::scene::scale::Request { plan: crate::display_mips::Plan::at(extent, 1), evaluation: crate::scene::scale::Evaluation::Display };
     crate::test_support::wait_until("Standby compilation timed out", || {
-        if transforms.prepare_standby(&mut r, &mut encoder, packet(document.scene(), extent), target(&document), &selection, display).unwrap().is_none() { return Ok(()); }
+        if transforms.prepare_standby(&mut r, &mut encoder, packet(document.scene(), extent), &[(target(&document), selection.clone())], display).unwrap().is_none() { return Ok(()); }
         r.poll_startup().unwrap();
         Err(())
     });
@@ -157,13 +157,13 @@ fn deleting_a_transform_preview_target_discards_it_without_restoring_missing_pix
         &[batch(target(&layer))],
         true,
     );
-    r.set_transform_preview(Some(&layer_render::TransformPreview {
-        transaction: 1,
-        moving: false,
-        target: target(&layer),
-        selection: None,
-        transform: ImageTransform::affine(Affine::translation(Point { x: 20., y: 0. })),
-    }))
+    r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+        1,
+        false,
+        target(&layer),
+        None,
+        ImageTransform::affine(Affine::translation(Point { x: 20., y: 0. })),
+    )))
     .unwrap();
     paint_mut(&mut layer).raster = Default::default();
     submit(
@@ -214,19 +214,20 @@ fn bicubic_and_lanczos_transforms_clamp_overshoot_at_every_sample_depth() {
             });
         };
         frame(&mut r);
-        r.set_transform_preview(Some(&layer_render::TransformPreview {
-            transaction: 1,
-            moving: false,
-            target: target(&layer),
-            selection: None,
-            transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..LayerPlacement::from_affine(Affine([3.7, 0.3, -0.2, 3.9, 1.5, 0.5])) },
+        r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+            1,
+            false,
+            target(&layer),
+            None,
+            ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..LayerPlacement::from_affine(Affine([3.7, 0.3, -0.2, 3.9, 1.5, 0.5])) },
                 ..Default::default()
             },
-        }))
+        )))
         .unwrap();
         frame(&mut r);
         let transforms=r.transforms.as_ref().unwrap();
-        let capture=transforms.declared_capture(&r,layer.scene(),r.transform_preview.as_ref().unwrap()).unwrap();
+        let desired=r.transform_preview.as_ref().unwrap();
+        let capture=transforms.declared_capture(&r,layer.scene(),desired.moving,&desired.targets[0]).unwrap();
         let mut brightest = 0f32;
         for page in &r.paint_layers[0].pages {
             let expected=transforms.requested_version_for_capture(&r,&capture,RasterPlane::Color,page.coordinate).unwrap();
@@ -254,15 +255,15 @@ fn moving_bicubic_previews_draw_bilinearly_and_only_still_previews_commit_in_pla
     d.radii = [70.; 2];
     frame(&mut r, layer.scene(), extent, &[d], &[batch(target(&layer))], false);
     let affine = Affine::around(d.center, [2.3, 1.7], 0.4, Point { x: 60., y: 30. });
-    let preview = |interpolation, moving, transaction| layer_render::TransformPreview {
+    let preview = |interpolation, moving, transaction| layer_render::TransformPreview::single(
         transaction,
         moving,
-        target: target(&layer),
-        selection: None,
-        transform: ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..LayerPlacement::from_affine(affine) },
+        target(&layer),
+        None,
+        ImageTransform { placement: layer_core::LayerPlacement { interpolation, ..LayerPlacement::from_affine(affine) },
             ..Default::default()
         },
-    };
+    );
     let mut shown = Vec::new();
     for (interpolation, moving) in [
         (Interpolation::Linear, false),
@@ -281,7 +282,7 @@ fn moving_bicubic_previews_draw_bilinearly_and_only_still_previews_commit_in_pla
         frame(&mut r, layer.scene(), extent, &[], &[], false);
         let captures = r.test.source_captures.get();
         let mut op = operation(extent, Affine::IDENTITY, None);
-        op.kind = RasterOperationKind::Transform(preview.transform.clone());
+        op.kind = RasterOperationKind::Transform(preview.targets[0].transform.clone());
         let apply = DabBatch {
             damage: op.bounds(extent),
             ..op_batch(target(&layer), 0, &op)
@@ -322,13 +323,13 @@ fn an_unplannable_preview_keeps_the_last_pose_without_stopping_the_canvas() {
     let original = r.readback_srgb_rgba8().unwrap();
     let preview = |corner: [f32; 2]| {
         let quad = [corner, [2048., 0.], [2048., 2048.], [0., 2048.]].map(|[x, y]| Point { x, y });
-        layer_render::TransformPreview {
-            transaction: 1,
-            moving: true,
-            target: target(&layer),
-            selection: None,
-            transform: ImageTransform { placement: LayerPlacement::from_projective(layer_core::Projective::rect_to_quad(source, quad).unwrap()), ..Default::default() },
-        }
+        layer_render::TransformPreview::single(
+            1,
+            true,
+            target(&layer),
+            None,
+            ImageTransform { placement: LayerPlacement::from_projective(layer_core::Projective::rect_to_quad(source, quad).unwrap()), ..Default::default() },
+        )
     };
     let accepted = preview([400., 300.]);
     r.set_transform_preview(Some(&accepted)).unwrap();
@@ -337,7 +338,7 @@ fn an_unplannable_preview_keeps_the_last_pose_without_stopping_the_canvas() {
     let shown = r.readback_srgb_rgba8().unwrap();
     assert!(shown != original);
     let refused = preview([1022.9555, 1022.9555]);
-    assert!(!refused.transform.fits_source_pages(source, source));
+    assert!(!refused.targets[0].transform.fits_source_pages(source, source));
     for _ in 0..2 {
         r.set_transform_preview(Some(&refused)).unwrap();
         frame(&mut r, layer.scene(), extent, &[], &[], false);
@@ -382,15 +383,15 @@ fn live_previews_match_replay(maps: fn(Rect) -> Vec<LayerPlacement>, keep_source
         Point { x: 60., y: 300. },
     ])
     .unwrap();
-    let mut preview = layer_render::TransformPreview {
-        transaction: 1,
-        moving: false,
-        target: target(&layer),
-        selection: Some(selection.clone()),
-        transform: ImageTransform::default(),
-    };
+    let mut preview = layer_render::TransformPreview::single(
+        1,
+        false,
+        target(&layer),
+        Some(selection.clone()),
+        ImageTransform::default(),
+    );
     for (n, map) in maps(source).into_iter().enumerate() {
-        preview.transform = ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Linear, ..map },
+        preview.targets[0].transform = ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Linear, ..map },
             keep_source,
             source_from_owner: None,
             source_base: None,
@@ -400,7 +401,7 @@ fn live_previews_match_replay(maps: fn(Rect) -> Vec<LayerPlacement>, keep_source
         assert_ne!(r.readback_srgb_rgba8().unwrap(), original, "map {n} moves pixels");
         let mut expected = layer.clone();
         let mut op = operation(extent, Affine::IDENTITY, Some(selection.clone()));
-        op.kind = RasterOperationKind::Transform(preview.transform.clone());
+        op.kind = RasterOperationKind::Transform(preview.targets[0].transform.clone());
         Arc::make_mut(&mut paint_mut(&mut expected).operations).push(op.clone());
         let operation = DabBatch {
             damage: op.bounds(extent),
@@ -421,8 +422,8 @@ fn live_previews_match_replay(maps: fn(Rect) -> Vec<LayerPlacement>, keep_source
     frame(&mut r, layers, extent, &[], &[], false);
     let before_commit = r.readback_srgb_rgba8().unwrap();
     let captures = r.test.source_captures.get();
-    let mut op = operation(extent, Affine::IDENTITY, preview.selection.clone());
-    op.kind = RasterOperationKind::Transform(preview.transform.clone());
+    let mut op = operation(extent, Affine::IDENTITY, preview.targets[0].selection.clone());
+    op.kind = RasterOperationKind::Transform(preview.targets[0].transform.clone());
     let operation = DabBatch {
         damage: op.bounds(extent),
         ..op_batch(target(&layer), 0, &op)
@@ -701,9 +702,9 @@ fn default_canvas_folded_warp_survives_motion_cancel_commit_and_replay() {
     let original = r.readback_srgb_rgba8().unwrap();
     let mesh = layer_core::MeshMap::identity(Rect::from_extent(extent),[3,3]).unwrap()
         .move_node(5,Point {x:-800.,y:-800.}).unwrap();
-    let mut preview = layer_render::TransformPreview {transaction:1,moving:true,target:target(&layer),selection:None,
-        transform:ImageTransform {placement:LayerPlacement {mesh:Some(Arc::new(mesh)),interpolation:Interpolation::Bicubic,
-            ..Default::default()},..Default::default()}};
+    let mut preview = layer_render::TransformPreview::single(1,true,target(&layer),None,
+        ImageTransform {placement:LayerPlacement {mesh:Some(Arc::new(mesh)),interpolation:Interpolation::Bicubic,
+            ..Default::default()},..Default::default()});
     for moving in [true,false] {
         preview.moving = moving;
         r.set_transform_preview(Some(&preview)).unwrap();
@@ -718,7 +719,7 @@ fn default_canvas_folded_warp_survives_motion_cancel_commit_and_replay() {
     frame(&mut r,layer.scene(),extent,&[],&[],false);
     let warped = r.readback_srgb_rgba8().unwrap();
     let mut op = operation(extent,Affine::IDENTITY,None);
-    op.kind = RasterOperationKind::Transform(preview.transform);
+    op.kind = RasterOperationKind::Transform(preview.targets[0].transform.clone());
     let batch = DabBatch {damage:op.bounds(extent),..op_batch(target(&layer),0,&op)};
     Arc::make_mut(&mut paint_mut(&mut layer).operations).push(op);
     r.set_transform_preview(None).unwrap();
@@ -747,13 +748,13 @@ fn mask_warps_commit_and_replay_as_previewed() {
         let transform = ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Bicubic, ..layer_core::LayerPlacement { mesh: Some(std::sync::Arc::new(mesh)), ..Default::default() } },
             ..Default::default()
         };
-        r.set_transform_preview(Some(&layer_render::TransformPreview {
-            transaction: 1,
-            moving: false,
-            target: mask_target(&layer),
-            selection: None,
-            transform: transform.clone(),
-        }))
+        r.set_transform_preview(Some(&layer_render::TransformPreview::single(
+            1,
+            false,
+            mask_target(&layer),
+            None,
+            transform.clone(),
+        )))
         .unwrap();
         frame(&mut r, &layer, &[], false);
         let previewed = mask_values(&r, mask_target(&layer));
@@ -858,8 +859,8 @@ fn mask_transform_preview_and_cancel_preserve_selected_persistent_names() {
     let original=mask_values(&r,target);
     assert!(!original.is_empty());
     let selected=original.keys().map(|coordinate|(*coordinate,r.current_mask_version(target,*coordinate).unwrap())).collect::<Vec<_>>();
-    let preview=layer_render::TransformPreview {transaction:1,moving:false,target,selection:None,
-        transform:ImageTransform {placement:LayerPlacement::from_affine(Affine::translation(Point {x:31.,y:17.})),..Default::default()}};
+    let preview=layer_render::TransformPreview::single(1,false,target,None,
+        ImageTransform {placement:LayerPlacement::from_affine(Affine::translation(Point {x:31.,y:17.})),..Default::default()});
     r.set_transform_preview(Some(&preview)).unwrap();
     crate::test_support::submit_settled(&mut r,packet(document.scene(),extent));
     assert!(!r.layer_masks.previews.is_empty());
@@ -873,4 +874,126 @@ fn mask_transform_preview_and_cancel_preserve_selected_persistent_names() {
     assert!(r.layer_masks.previews.is_empty());
     assert_eq!(mask_values(&r,target),original);
     for (coordinate,version) in selected {assert_eq!(r.current_mask_version(target,coordinate).unwrap().matches(&version),Some(true));}
+}
+
+#[test]
+fn multi_target_preview_warp_cancel_and_bake_match_each_member_at_its_own_offset() {
+    use layer_core::MeshMap;
+    let extent = [384u32, 256];
+    let mut document = paint_document(extent, "L1");
+    let l1_occ = occurrence_id(&document);
+    let t1 = target(&document);
+    let mut mask = reveal_all(extent, [8, 4]);
+    mask.source.default_coverage = 0.;
+    crate::test_support::materialize_mask(
+        &mut mask.source,
+        Selection::polygon(vec![Point { x: 32., y: 36. }, Point { x: 92., y: 36. }, Point { x: 92., y: 96. }, Point { x: 32., y: 96. }]).unwrap(),
+        document.composition().color,
+    );
+    mask.use_.linked = true;
+    set_mask(&mut document, mask);
+    let m1 = mask_target(&document);
+
+    let (l2_occ, t2) = crate::test_support::add_paint(&mut document.artwork, "L2", extent);
+    let (l3_occ, t3) = crate::test_support::add_paint(&mut document.artwork, "L3", extent);
+    let (l4_occ, t4) = crate::test_support::add_paint(&mut document.artwork, "Empty", extent);
+    document.artwork.occurrences.get_mut(l2_occ).unwrap().offset = [32, -16];
+    document.artwork.occurrences.get_mut(l3_occ).unwrap().offset = [-20, 24];
+    let root = document.composition().result;
+    document.artwork.stacks.get_mut(root).unwrap().entries = vec![l1_occ, l2_occ, l3_occ, l4_occ];
+    let mut document = Document::from_artwork(document.artwork).unwrap();
+
+    let desc = document.composition().color.paint_descriptor();
+    let solid_tile = |color: [u8; 4], rect: [u32; 4]| {
+        let mut pixels = vec![0u8; (PAGE_SIZE * PAGE_SIZE * 4) as usize];
+        for y in rect[1]..rect[3] {
+            for x in rect[0]..rect[2] {
+                let i = ((y * PAGE_SIZE + x) * 4) as usize;
+                pixels[i..i + 4].copy_from_slice(&color);
+            }
+        }
+        let tile = layer_core::raster::RasterTile::backed(
+            layer_core::raster::TileBlob::encode(desc, &pixels).unwrap(),
+        );
+        let mut data = layer_core::raster::RasterData::default();
+        data.tiles.insert(layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [0, 0] }, tile);
+        layer_core::raster::RasterRevision::backed(data)
+    };
+    for (t, color, rect) in [
+        (t1, [240, 20, 20, 255], [40, 40, 100, 100]),
+        (t2, [20, 240, 20, 255], [100, 80, 160, 140]),
+        (t3, [20, 20, 240, 255], [180, 140, 240, 200]),
+    ] {
+        let SourceTarget::Paint(h) = t else { unreachable!() };
+        document.artwork.paint.get_mut(h).unwrap().raster = solid_tile(color, rect);
+    }
+    document = Document::from_artwork(document.artwork).unwrap();
+
+    let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    let render = |r: &mut WgpuRasterizer, doc: &Document, view: ViewState, reset: bool| {
+        crate::test_support::submit_settled(r, FramePacket { view, reset_layers: reset, composite_all: true, ..packet(doc.scene(), extent) });
+        r.readback_srgb_rgba8().unwrap()
+    };
+    let native_view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let reduced_view = ViewState { width_px: extent[0] / 4, height_px: extent[1] / 4, document_to_surface: [0.25, 0., 0., 0.25, 0., 0.] };
+
+    let original = render(&mut r, &document, native_view, true);
+    let mesh = MeshMap::identity(Rect::from_extent(extent), [3, 3]).unwrap()
+        .move_node(5, Point { x: 24., y: 18. }).unwrap();
+    let placement = LayerPlacement {
+        interpolation: Interpolation::Bicubic,
+        mesh: Some(Arc::new(mesh)),
+        outer: layer_core::Projective::from_affine(Affine::translation(Point { x: 30., y: 20. })),
+    };
+    let preview = layer_render::TransformPreview::with_targets(
+        document.scene(),
+        1,
+        false,
+        layer_render::TransformTarget {
+            target: t1,
+            selection: None,
+            transform: ImageTransform { placement: placement.clone(), ..Default::default() },
+        },
+        [m1, t2, t3, t4],
+    ).unwrap();
+    assert_eq!(preview.targets.len(), 5);
+
+    r.set_transform_preview(Some(&preview)).unwrap();
+    let previewed = render(&mut r, &document, native_view, false);
+    assert_ne!(previewed, original);
+    let _reduced = render(&mut r, &document, reduced_view, false);
+    assert!(!r.transforms.as_ref().unwrap().waiting_for_display_input(None), "empty layer and mask must not stall reduced display");
+
+    r.set_transform_preview(None).unwrap();
+    let cancelled = render(&mut r, &document, native_view, false);
+    assert_eq!(cancelled, original, "cancel restores every member");
+    assert_eq!(r.transforms.as_ref().unwrap().slot_count(), 1, "idle trailing slots are trimmed after cancel");
+
+    let plan = document.layer_transforms_plan(&[t1, t2, t3, t4], &placement, None, Default::default()).unwrap();
+    assert_eq!(plan.targets.len(), 4);
+    let edit = pollster::block_on(r.snapshot_gpu().transform_pixels(plan, Default::default())).unwrap();
+    let mut baked = document.clone();
+    baked.apply(edit).unwrap();
+    let committed = render(&mut r, &baked, native_view, true);
+    let mut worst = (0u8, 0u32, 0u32, [0u8; 4], [0u8; 4]);
+    let mut moved_colors = [0usize; 3];
+    for y in 0..extent[1] {
+        for x in 0..extent[0] {
+            let i = ((y * extent[0] + x) * 4) as usize;
+            let a: [u8; 4] = previewed[i..i + 4].try_into().unwrap();
+            let b: [u8; 4] = committed[i..i + 4].try_into().unwrap();
+            let premul = |p: [u8; 4]| [0, 1, 2].map(|c| ((u16::from(p[c]) * u16::from(p[3]) + 127) / 255) as u8);
+            let pa = premul(a);
+            let pb = premul(b);
+            let d = (0..3).map(|c| pa[c].abs_diff(pb[c])).chain([a[3].abs_diff(b[3])]).max().unwrap();
+            if d > worst.0 { worst = (d, x, y, a, b); }
+            if b[3] == 255 {
+                for c in 0..3 {
+                    if b[c] > 200 && b[(c + 1) % 3] < 50 && b[(c + 2) % 3] < 50 { moved_colors[c] += 1; }
+                }
+            }
+        }
+    }
+    assert!(moved_colors.iter().all(|&count| count > 2000), "all 3 painted layers moved and baked: {moved_colors:?}");
+    assert!(worst.0 <= 2, "live multi-target warp preview matches GPU bake: worst {worst:?}");
 }

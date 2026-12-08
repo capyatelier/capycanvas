@@ -4,9 +4,9 @@
 use super::*;
 use layer_core::{MergeDown, MergeKind, MergeRefusal};
 
-pub(super) fn merge_kind(command: CommandId) -> Option<MergeKind> {
+pub(super) fn merge_kind(document: &layer_core::Document, command: CommandId) -> Option<MergeKind> {
     Some(match command {
-        CommandId::MergeDown => MergeKind::Down,
+        CommandId::MergeDown => document.merge_down_kind(),
         CommandId::MergeGroup => MergeKind::Group,
         CommandId::MergeVisible => MergeKind::Visible,
         CommandId::FlattenImage => MergeKind::Flatten,
@@ -44,6 +44,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn merge_down_label(&self) -> std::sync::Arc<str> {
         match self.engine.document().merge_down() {
             MergeDown::Layer => CommandId::MergeDown.localized_label(self.localization()),
+            MergeDown::Selected => self.localization().text(MessageId::COMMAND_MERGE_SELECTED),
             MergeDown::ClippingStack => self.localization().text(MessageId::COMMAND_MERGE_CLIPPED_LAYERS),
             MergeDown::ApplyEffect => self.localization().text(MessageId::COMMAND_APPLY_EFFECT_TO_LAYER_BELOW),
         }
@@ -92,8 +93,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn merge_menu_items(&self, handle: layer_core::authored::OccurrenceHandle) -> Vec<ContextMenuItem> {
         let doc = self.engine.document();
         let Some(layer) = doc.scene().occurrence(handle) else { return Vec::new(); };
-        let active = [if layer.kind() == LayerKind::Group { CommandId::MergeGroup } else { CommandId::MergeDown }];
-        let own = Some(handle) == doc.working.occurrence;
+        let multiple = doc.layer_roots(self.selected_layers()).len() > 1 && self.selected_layers().contains(&handle);
+        let active = [if !multiple && layer.kind() == LayerKind::Group { CommandId::MergeGroup } else { CommandId::MergeDown }];
+        let own = multiple || Some(handle) == doc.working.occurrence;
         let active = if own { &active[..] } else { &[] };
         active
             .iter()

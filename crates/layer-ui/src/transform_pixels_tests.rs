@@ -140,7 +140,10 @@ fn completed_bake(plan: &layer_core::TransformPixelsPlan) -> layer_core::Edit {
         }
     }
     let mut output = plan.output.clone();
-    complete(&mut output,plan.scene.view().composition().color,plan.paint,plan.coverage);
+    let color = plan.scene.view().composition().color;
+    for entry in &plan.targets {
+        complete(&mut output, color, entry.paint, entry.coverage);
+    }
     output
 }
 fn corrupt_bake_destination(edit: &mut layer_core::Edit) {
@@ -178,8 +181,9 @@ fn a_distorted_stroke_commits_though_its_perspective_folds_beyond_the_layer() {
     }
     s.dispatch(UiAction::Invoke { command: CommandId::ApplyTransform }).unwrap();
     let plan = frozen_plan(&s);
-    assert_eq!(plan.source, Some(layer_core::Rect { min: Point { x: 100., y: 100. }, max: Point { x: 160., y: 140. } }));
-    assert!(plan.extent.iter().all(|n| *n <= 4000), "the output covers the moved content, not the folded layer: {:?}", plan.extent);
+    let entry = &plan.targets[0];
+    assert_eq!(entry.source, Some(layer_core::Rect { min: Point { x: 100., y: 100. }, max: Point { x: 160., y: 140. } }));
+    assert!(entry.extent.iter().all(|n| *n <= 4000), "the output covers the moved content, not the folded layer: {:?}", entry.extent);
 }
 
 #[test]
@@ -209,7 +213,8 @@ fn a_distort_corner_stops_where_its_pixels_would_squeeze_past_one_pass() {
     assert_eq!(s.operation.quad()[0], back, "moving back out draws again");
     s.dispatch(UiAction::Invoke { command: CommandId::ApplyTransform }).unwrap();
     let plan = frozen_plan(&s);
-    assert!(plan.geometry.fits_source_pages(layer_core::Rect::from_extent([2048, 2048]), layer_core::Rect::from_extent(plan.extent)));
+    let entry = &plan.targets[0];
+    assert!(entry.geometry.fits_source_pages(layer_core::Rect::from_extent([2048, 2048]), layer_core::Rect::from_extent(entry.extent)));
 }
 
 #[test]

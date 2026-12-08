@@ -76,7 +76,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if bounds.is_empty() { return Err("The layers have no pixels to transform".into()); }
         let rollback = Edit::Batch(replacement_edits(doc, &members)?);
         let basis = if single { Affine::translation(layer_core::offsets::point(doc.layer_offset(active))) } else { Affine::IDENTITY };
-        let mut transaction = Transaction::new(self.operation.serial.wrapping_add(1), members.iter().find_map(|(h, _)| doc.scene().source_target(*h)), None,
+        let mut transaction = Transaction::new(self.operation.serial.wrapping_add(1), ResolvedTransform::default(), None,
             doc.revision, basis, bounds, Pose::identity());
         transaction.source = source_frame(doc, active);
         transaction.layer_move = true;

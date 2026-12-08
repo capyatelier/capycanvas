@@ -17,6 +17,7 @@ pub(crate) struct Request<'a> {
     pub outside: f32,
     pub keep_source: bool,
     pub identity: bool,
+    pub mesh_offset: [f32; 2],
 }
 
 #[derive(Clone)]
@@ -106,7 +107,7 @@ impl Resample {
     pub fn mesh(&self, format: wgpu::TextureFormat) -> &[Deferred<wgpu::RenderPipeline>; 6] { &self.meshes[variant(format)] }
     pub fn area(&self, format: wgpu::TextureFormat) -> &Deferred<wgpu::ComputePipeline> { &self.areas[variant(format)] }
     pub fn values(request: Request<'_>) -> Result<[u8; UNIFORM_BYTES as usize], GpuRasterError> {
-        let Request { moved, kept, clip, extent, texels, display, target, source, origins, max_lod, outside, keep_source, identity } = request;
+        let Request { moved, kept, clip, extent, texels, display, target, source, origins, max_lod, outside, keep_source, identity, mesh_offset } = request;
         let origin = target.doc_bounds.min.map(|n| n as f32 / display.side as f32);
         let local = |[x, y, z]: [f32; 3]| [x, y, z + x * origin[0] + y * origin[1]];
         let rows = |transform: &layer_core::ImageTransform| pixel_transform::inverse_rows(transform)
@@ -139,6 +140,8 @@ impl Resample {
         }
         values[224..228].copy_from_slice(&pixel_transform::exact_taps(moved).min(pixel_transform::PREVIEW_TAPS).to_le_bytes());
         values[240..244].copy_from_slice(&f32::from(display.encode).to_le_bytes());
+        values[244..248].copy_from_slice(&mesh_offset[0].to_le_bytes());
+        values[248..252].copy_from_slice(&mesh_offset[1].to_le_bytes());
         Ok(values)
     }
     pub fn binding(&self, device: &wgpu::Device, uniforms: &wgpu::Buffer, offset: u64,

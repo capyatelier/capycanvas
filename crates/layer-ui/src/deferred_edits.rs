@@ -157,13 +157,21 @@ fn wet_writes(document: &layer_core::Document, action: &UiAction) -> Option<Vec<
     let (active, selected) = (document.working.occurrence.into_iter(), document.working.layer_selection.iter().copied());
     let layers: Vec<_> = match action {
         UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => return wet_writes(document, action),
-        UiAction::Invoke { command: command @ (MergeDown | MergeGroup | MergeVisible | FlattenImage) } => return merged(super::merges::merge_kind(*command)?),
+        UiAction::Invoke { command: command @ (MergeDown | MergeGroup | MergeVisible | FlattenImage) } => return merged(super::merges::merge_kind(document, *command)?),
         UiAction::Layer { action: LayerAction::Flatten } => return merged(layer_core::MergeKind::Flatten),
-        UiAction::Invoke { command: Cut } => active.chain(selected).collect(),
-        UiAction::Invoke { command: ClearLayer | FillSelection | ClearSelected | ClearOutside | CutSelectionToLayer | DiscardPaintEdits | LiquifyAdjust | LiquifyReset
+        UiAction::Invoke { command: Cut | ClearLayer | ClearSelected | ClearOutside } => active.chain(selected).collect(),
+        UiAction::Invoke { command: FillSelection | CutSelectionToLayer | DiscardPaintEdits | LiquifyAdjust | LiquifyReset
             | ApplyLayerMask | RasterizeLayer | ConvertToObject | RasterizeSource | RepairSourceProfile } | UiAction::Layer { action: LayerAction::FillSelection } => active.collect(),
         UiAction::Layer { action: LayerAction::DeleteSelected } => selected.collect(),
-        UiAction::Layer { action: LayerAction::Clear { id } | LayerAction::RasterizeSource { id } | LayerAction::ColorMode { id, .. } | LayerAction::ApplyMask { id }
+        UiAction::Layer { action: LayerAction::Clear { id } } => {
+            let handle = occurrence_handle(*id).ok()?;
+            if document.working.layer_selection.len() > 1 && document.working.layer_selection.contains(&handle) {
+                selected.collect()
+            } else {
+                vec![handle]
+            }
+        }
+        UiAction::Layer { action: LayerAction::RasterizeSource { id } | LayerAction::ColorMode { id, .. } | LayerAction::ApplyMask { id }
             | LayerAction::RepairSourceProfile { id } | LayerAction::Delete { id } } => vec![occurrence_handle(*id).ok()?],
         _ => return None,
     };
@@ -315,7 +323,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn poll_wet_refusals(&mut self) -> u32 {
         let refused = self.engine.take_wet_refusals();
         if refused.is_empty() { return 0; }
-        let moved = self.transform_target().into_iter().chain(self.bounds_targets()).any(|target| refused.contains(&target));
+        let moved = self.transform_targets().unwrap_or_default().into_iter().chain(self.bounds_targets()).any(|target| refused.contains(&target));
         if moved && self.operation.transforming() && let Err(cause) = self.cancel_transform() { self.notify(cause); }
         self.notify(self.localization().text(MessageId::DOCUMENTS_ERROR_STALE_CANDIDATE).to_string());
         regions::DOCUMENT | regions::COMMANDS

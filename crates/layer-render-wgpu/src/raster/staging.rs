@@ -877,7 +877,7 @@ impl WgpuRasterizer {
     pub(crate) fn transform_preview_pipelines(&self,packet:FramePacket<'_>,preview:&layer_render::TransformPreview,request:scene::scale::Request)
         ->impl Iterator<Item=&Deferred<wgpu::RenderPipeline>> {
         let pipelines=if request.evaluation.fine_capacity().is_some() {&self.scene_pipelines.fine_resample} else {&self.scene_pipelines.resample};
-        let entries:&'static [usize]=if preview.transform.placement.mesh.is_some() {&[0,1,2,3]} else {&[4,5]};
+        let entries:&'static [usize]=if preview.has_mesh() {&[0,1,2,3]} else {&[4,5]};
         let window=Some(self.display_precision(packet.scene).format()).filter(|format|*format!=wgpu::TextureFormat::Rgba32Float);
         std::iter::once(wgpu::TextureFormat::Rgba32Float).chain(window).flat_map(move|format|entries.iter().map(move|&i|&pipelines.mesh(format)[i]))
     }

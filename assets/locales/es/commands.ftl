@@ -222,6 +222,7 @@ command-copy-pixels = Copiar píxeles
 command-paste-in-place = Pegar en su posición
 command-paste-into = Pegar dentro
 command-merge-down = Combinar hacia abajo
+command-merge-selected = Combinar seleccionadas
 command-merge-visible = Combinar visibles
 command-flatten-image = Acoplar imagen
 command-stamp-visible = Crear capa de visibles
@@ -606,7 +607,7 @@ commands-transform-too-squeezed = Los píxeles no se pueden comprimir tanto
 commands-transform-pixels-layer-changed = La capa transformada cambió
 
 commands-transform-single-warp = Selecciona una capa de pintura o foto para deformar
-commands-transform-groups-move-only = Los grupos y varias capas se mueven en píxeles enteros; transforma una sola capa de pintura para escalarla, rotarla o deformarla
+commands-transform-groups-move-only = Selecciona capas de pintura, o capas de objeto por separado, para escalar, rotar o deformar
 commands-original-size-select-images = Selecciona imágenes para restaurar su tamaño original
 commands-warp-reset-grid = Usa Restablecer cuadrícula para reemplazar la forma de deformación actual
 

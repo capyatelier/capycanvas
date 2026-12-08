@@ -222,6 +222,7 @@ command-copy-pixels = Pixel kopieren
 command-paste-in-place = An gleicher Stelle einfügen
 command-paste-into = In Auswahl einfügen
 command-merge-down = Mit darunterliegender Ebene vereinen
+command-merge-selected = Ausgewählte Ebenen vereinen
 command-merge-visible = Sichtbare Ebenen vereinen
 command-flatten-image = Bild reduzieren
 command-stamp-visible = Sichtbares auf neue Ebene kopieren
@@ -606,7 +607,7 @@ commands-transform-too-squeezed = So stark lassen sich die Pixel nicht zusammend
 commands-transform-pixels-layer-changed = Die transformierte Ebene wurde geändert
 
 commands-transform-single-warp = Eine einzelne Mal- oder Fotoebene zum Verformen auswählen
-commands-transform-groups-move-only = Gruppen und mehrere Ebenen werden um ganze Pixel verschoben; eine einzelne Malebene transformieren, um sie zu skalieren, zu drehen oder zu verformen
+commands-transform-groups-move-only = Malebenen oder Objektebenen für sich auswählen, um sie zu skalieren, zu drehen oder zu verformen
 commands-original-size-select-images = Bilder auswählen, um ihre Originalgröße wiederherzustellen
 commands-warp-reset-grid = Raster zurücksetzen wählen, um die aktuelle Verformung zu ersetzen
 

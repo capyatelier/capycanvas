@@ -240,8 +240,19 @@ impl Graph {
             revision: self.revision, blend_space: self.blend_space, objects:self.objects.clone(), active: self.active, inputs: None }
     }
     pub fn prepare(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, sources: &Sources, plan: display_mips::Plan, _held: bool) -> Result<(), GpuRasterError> {
+        let multi_preview = r.transform_preview.as_ref().is_some_and(|preview| {
+            let mut owners = preview.targets.iter().filter_map(|entry| packet.scene.source_owner(entry.target));
+            owners.next().is_some_and(|first| owners.any(|owner| owner != first))
+        });
         let mut stroked = packet.dab_batches.iter().map(|batch| packet.scene.source_owner(batch.target));
-        let active = match stroked.next() { Some(Some(owner)) if stroked.all(|other| other == Some(owner)) => Some(owner), _ => r.pivot.or(self.active) };
+        let active = if multi_preview {
+            None
+        } else {
+            match stroked.next() {
+                Some(Some(owner)) if stroked.all(|other| other == Some(owner)) => Some(owner),
+                _ => r.pivot.or(self.active),
+            }
+        };
         let inputs = Inputs::new(packet, sources, plan, active);
         if self.inputs.as_ref() == Some(&inputs) { return Ok(()); }
         #[cfg(test)] crate::test_support::PassCounts {graph_prepares:1,..Default::default()}.record();

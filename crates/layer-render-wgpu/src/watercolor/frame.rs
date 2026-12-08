@@ -188,7 +188,7 @@ impl WgpuRasterizer {
         if let Some((_, root)) = packet.restore_rasters.iter().find(|(restored, _)| *restored == target) {
             let revision = root.identity();
             let resume = self.wet.restore_input(target, revision, packet.scene.target_extent(target)).is_some_and(|saved| {
-                !self.transform_preview.iter().any(|p| p.target == target || p.companion(packet.scene).is_some_and(|c| c.target == target))
+                !self.transform_preview.iter().any(|p| p.contains(target))
                     && packet.dab_batches.iter().find(|b| b.target == target && b.kind != DabBatchKind::Preview)
                         .is_none_or(|batch| simulated(batch) && saved.state.context == Context::of(&batch.style))
             });
@@ -272,7 +272,7 @@ impl WgpuRasterizer {
             let mark = marks.entry(target).or_insert_with(|| self.wet.watermark(target));
             *mark = mark.map(|mark| Watermark { closed: true, ..mark });
         };
-        let moved = self.transform_preview.iter().flat_map(|preview| [Some(preview.target), preview.companion(packet.scene).map(|companion| companion.target)]).flatten();
+        let moved = self.transform_preview.iter().flat_map(|preview| preview.targets.iter().map(|entry| entry.target));
         for target in moved.collect::<Vec<_>>() { backstop(&mut plan, &mut outputs, &mut marks, &mut washes, 0, target); }
         let mut legacy = BTreeSet::new();
         let mut coalescing: Option<(SourceTarget, Context)> = None;

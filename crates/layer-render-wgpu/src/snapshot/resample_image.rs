@@ -72,13 +72,13 @@ impl SnapshotGpu {
         document.artwork.stacks.get_mut(stack).unwrap().entries.truncate(1);
         let target = SourceTarget::Paint(paint);
         let placement = layer_core::LayerPlacement { interpolation, ..layer_core::LayerPlacement::from_affine(layer_core::Affine(to_image.0.map(|v| v as f32))) };
-        let plan = layer_core::TransformPixelsPlan {
-            target, scope: layer_core::TransformPixelsScope::Paint { linked_mask: false }, scene: document.snapshot(),
-            output: layer_core::Edit::Batch(Vec::new()), map: placement.clone(), source: None,
+        let plan = layer_core::TransformPixelsTarget {
+            target, scope: layer_core::TransformPixelsScope::Paint { linked_mask: false },
+            map: placement.clone(), source: None,
             geometry: layer_core::ImageTransform { placement, ..Default::default() },
             origin: [0; 2], extent, paint: Some(paint), coverage: None,
         };
-        let mut snapshot = SnapshotRenderer::construct(plan.scene.clone(), SceneScope::Raw(target), control.clone(), self).map_err(|e| e.to_string())?;
+        let mut snapshot = SnapshotRenderer::construct(document.snapshot(), SceneScope::Raw(target), control.clone(), self).map_err(|e| e.to_string())?;
         snapshot.extent = extent;
         snapshot.set_raw_plan(plan.clone());
         let placements = snapshot.raw_plan.as_ref().unwrap().sources.clone();

@@ -336,8 +336,8 @@ impl WgpuRasterizer {
             emit("floor", crate::scene::scale::Floor::demand(self))?;
             emit("raster names", self.scale_display.as_ref().is_some_and(|cache| cache.waiting_for_name(self)).then_some(Blocked(Input::Name)))?;
             emit("transform sources", self.transform_preview.as_ref().and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self)))?;
-            emit("transform standby", self.moving_pixels.as_ref().filter(|_| self.transform_preview.is_none())
-                .and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self)))?;
+            emit("transform standby", (!self.moving_pixels.is_empty() && self.transform_preview.is_none())
+                .then_some(()).and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self)))?;
             emit("moving images", self.moving_images_outstanding())?;
             emit("decodes", gated(self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.pending())))?;
             emit("objects", if self.moving_layer.is_none() { scene_objects() } else { None })?;

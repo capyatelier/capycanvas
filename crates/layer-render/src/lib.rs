@@ -55,7 +55,6 @@ impl DrawnInk {
 pub enum SubmissionTurn<E> { Ready(ReadySubmission), Held, Refused(Refusal, E) }
 
 #[derive(Clone, Debug)]
-#[expect(clippy::large_enum_variant, reason = "Snapshot handoffs move captured plans without per-request boxing")]
 pub enum SnapshotRequest {
     LevelsStatistics(layer_core::ArtworkQuery),
     ArtworkStatistics(layer_core::ArtworkStatisticsRequest),
@@ -978,7 +977,38 @@ impl RegionOutput {
     pub fn request_id(&self)->u64 {match self {Self::Mask(result)=>result.request_id,Self::FlatAreas {request_id,..}=>*request_id}}
 }
 
-/// Absolute, disposable transform of one immutable layer-local source. Keep the
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformTarget {
+    pub target: SourceTarget,
+    pub selection: Option<layer_core::Selection>,
+    pub transform: layer_core::ImageTransform,
+}
+impl TransformTarget {
+    /// The transform the renderer draws for this preview.
+    pub fn drawn(&self, moving: bool) -> std::borrow::Cow<'_, layer_core::ImageTransform> {
+        if moving
+            && matches!(self.transform.placement.interpolation, layer_core::Interpolation::Bicubic | layer_core::Interpolation::Lanczos)
+        {
+            std::borrow::Cow::Owned(layer_core::ImageTransform {
+                placement: layer_core::LayerPlacement { interpolation: layer_core::Interpolation::Linear, ..self.transform.placement.clone() },
+                ..self.transform.clone()
+            })
+        } else {
+            std::borrow::Cow::Borrowed(&self.transform)
+        }
+    }
+    pub fn conjugated(&self, scene: SceneView<'_>, target: SourceTarget) -> Option<Self> {
+        let [from, into] = [self.target, target].map(|t| scene.target_offset(t));
+        let to = layer_core::Affine::translation(layer_core::offsets::point([from[0] - into[0], from[1] - into[1]]));
+        Some(Self {
+            target,
+            selection: self.selection.as_ref().map(|s| s.transformed(to)).transpose().ok()?,
+            transform: self.transform.conjugate(to)?,
+        })
+    }
+}
+
+/// Absolute, disposable transform of immutable layer-local sources. Keep the
 /// transaction id and selection fixed while dragging; a new id captures anew.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransformPreview {
@@ -987,36 +1017,42 @@ pub struct TransformPreview {
     /// Lanczos transform bilinearly until the preview stops moving; Apply then
     /// resamples at the requested filter unless a still preview was drawn.
     pub moving: bool,
-    pub target: SourceTarget,
-    pub selection: Option<layer_core::Selection>,
-    pub transform: layer_core::ImageTransform,
+    pub targets: Vec<TransformTarget>,
 }
 impl TransformPreview {
-    /// The transform the renderer draws for this preview.
-    pub fn drawn(&self) -> std::borrow::Cow<'_, layer_core::ImageTransform> {
-        if self.moving
-            && matches!(self.transform.placement.interpolation, layer_core::Interpolation::Bicubic | layer_core::Interpolation::Lanczos)
-        {
-            std::borrow::Cow::Owned(layer_core::ImageTransform { placement: layer_core::LayerPlacement { interpolation: layer_core::Interpolation::Linear, ..self.transform.placement.clone() },
-                ..self.transform.clone()
-            })
-        } else {
-            std::borrow::Cow::Borrowed(&self.transform)
-        }
+    pub fn single(
+        transaction: u64,
+        moving: bool,
+        target: SourceTarget,
+        selection: Option<layer_core::Selection>,
+        transform: layer_core::ImageTransform,
+    ) -> Self {
+        Self { transaction, moving, targets: vec![TransformTarget { target, selection, transform }] }
     }
-    /// A linked paint/mask pair shares one world-space transform, but each has
-    /// its own local origin and immutable selection. Other layer kinds have no
-    /// raster pigment target to transform alongside their mask.
-    pub fn companion(&self, scene: SceneView<'_>) -> Option<Self> {
-        let owner=scene.source_owner(self.target)?;
-        let occurrence=scene.occurrence(owner)?;
-        let mask=occurrence.mask.as_ref().filter(|m|m.linked)?;
-        let paint=match occurrence.content {layer_core::authored::OccurrenceContent::Paint(h)=>SourceTarget::Paint(h),_=>return None};
-        let target=if self.target==paint{SourceTarget::Coverage(mask.source)}else{paint};
-        let [from,into]=[self.target,target].map(|t|scene.target_offset(t));
-        let to=layer_core::Affine::translation(layer_core::offsets::point([from[0]-into[0],from[1]-into[1]]));
-        Some(Self {transaction:self.transaction,moving:self.moving,target,
-            selection:self.selection.as_ref().map(|s|s.transformed(to)).transpose().ok()?,transform:self.transform.conjugate(to)?})
+    pub fn with_targets(
+        scene: SceneView<'_>,
+        transaction: u64,
+        moving: bool,
+        primary: TransformTarget,
+        others: impl IntoIterator<Item = SourceTarget>,
+    ) -> Option<Self> {
+        let mut targets = vec![primary];
+        for target in others {
+            if targets.iter().any(|existing| existing.target == target) {
+                continue;
+            }
+            targets.push(targets[0].conjugated(scene, target)?);
+        }
+        Some(Self { transaction, moving, targets })
+    }
+    pub fn primary(&self) -> Option<&TransformTarget> { self.targets.first() }
+    pub fn target(&self, target: SourceTarget) -> Option<&TransformTarget> { self.targets.iter().find(|entry| entry.target == target) }
+    pub fn contains(&self, target: SourceTarget) -> bool { self.target(target).is_some() }
+    pub fn has_mesh(&self) -> bool { self.targets.iter().any(|entry| entry.transform.placement.mesh.is_some()) }
+    pub fn is_identity(&self) -> bool { self.targets.iter().all(|entry| entry.transform.is_identity()) }
+    pub fn has_unique_targets(&self) -> bool {
+        !self.targets.is_empty()
+            && self.targets.iter().enumerate().all(|(i, entry)| !self.targets[..i].iter().any(|other| other.target == entry.target))
     }
 }
 
@@ -1168,7 +1204,7 @@ pub trait CanvasRenderer {
     /// The layer and the selection of it, in its own pixels, whose pixels a
     /// Move drag may move next. The renderer may prepare that drag while
     /// idle. None when no such drag is expected.
-    fn prepare_moving_pixels(&mut self, _pixels: Option<(SourceTarget, layer_core::Selection)>) {}
+    fn prepare_moving_pixels(&mut self, _pixels: Vec<(SourceTarget, layer_core::Selection)>) {}
     /// A retouching tool's target, source and focus points, or None when no
     /// retouching tool is selected. Never blocks.
     fn prepare_retouch(&mut self, _retouch: Option<&RetouchPreparation>) {}
@@ -1431,10 +1467,8 @@ mod tests {
             Point { x: 6., y: 8. },
         ])
         .unwrap();
-        for primary in [pigment,SourceTarget::Coverage(mask)] {
-            let request = TransformPreview {
-                transaction: 7,
-                moving: false,
+        for (primary, secondary) in [(pigment, SourceTarget::Coverage(mask)), (SourceTarget::Coverage(mask), pigment)] {
+            let base = TransformTarget {
                 target: primary,
                 selection: Some(selection.clone()),
                 transform: ImageTransform::affine(Affine::around(
@@ -1444,8 +1478,10 @@ mod tests {
                     Point { x: 2., y: -6. },
                 )),
             };
-            let other = request.companion(document.scene()).unwrap();
-            assert_ne!(other.target, primary);
+            let request = TransformPreview::with_targets(document.scene(), 7, false, base.clone(), [secondary]).unwrap();
+            assert_eq!(request.targets.len(), 2);
+            let other = &request.targets[1];
+            assert_eq!(other.target, secondary);
             let a = layer_core::offsets::point(document.scene().target_offset(primary));
             let b = layer_core::offsets::point(document.scene().target_offset(other.target));
             let delta = Point {
@@ -1454,7 +1490,7 @@ mod tests {
             };
             assert_eq!(other.selection, Some(selection.translated(delta)));
             for point in [Point::default(), Point { x: 50., y: 90. }] {
-                let p = request.transform.as_affine().unwrap().map(point);
+                let p = base.transform.as_affine().unwrap().map(point);
                 let q = other.transform.as_affine().unwrap().map(Point {
                     x: point.x + delta.x,
                     y: point.y + delta.y,
@@ -1463,15 +1499,9 @@ mod tests {
                 assert!((p.y + a.y - q.y - b.y).abs() < 0.0001);
             }
         }
-        document.artwork.occurrences.get_mut(paint).unwrap().mask.as_mut().unwrap().linked=false;
-        let request = TransformPreview {
-            transaction: 1,
-            moving: false,
-            target: pigment,
-            selection: None,
-            transform: Default::default(),
-        };
-        assert!(request.companion(document.scene()).is_none());
+        let single = TransformPreview::single(1, false, pigment, None, Default::default());
+        assert_eq!(single.targets.len(), 1);
+        assert!(single.has_unique_targets());
     }
 
     #[test]

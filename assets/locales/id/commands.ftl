@@ -420,6 +420,7 @@ command-paste-in-place = Tempel di Tempat
 command-paste-into = Tempel ke Dalam
 
 command-merge-down = Gabungkan ke Bawah
+command-merge-selected = Gabungkan yang Dipilih
 
 command-merge-visible = Gabungkan yang Terlihat
 
@@ -1174,7 +1175,7 @@ commands-transform-pixels-layer-changed = Lapisan yang ditransformasi berubah
 
 
 commands-transform-single-warp = Pilih satu lapisan cat atau foto untuk dilengkungkan
-commands-transform-groups-move-only = Grup dan beberapa lapisan berpindah per piksel utuh; transformasikan satu lapisan cat untuk mengubah ukuran, memutar, atau melengkungkannya
+commands-transform-groups-move-only = Pilih lapisan cat, atau lapisan objek saja, untuk mengubah ukuran, memutar, atau melengkungkan
 
 commands-original-size-select-images = Pilih gambar untuk memulihkan ukuran aslinya
 

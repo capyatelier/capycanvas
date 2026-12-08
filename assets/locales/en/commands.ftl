@@ -222,6 +222,7 @@ command-copy-pixels = Copy Pixels
 command-paste-in-place = Paste in Place
 command-paste-into = Paste Into
 command-merge-down = Merge Down
+command-merge-selected = Merge Selected
 command-merge-visible = Merge Visible
 command-flatten-image = Flatten Image
 command-stamp-visible = Stamp Visible
@@ -606,7 +607,7 @@ commands-transform-too-squeezed = The pixels can't be squeezed this far
 commands-transform-pixels-layer-changed = The transformed layer changed
 
 commands-transform-single-warp = Select one paint or photo layer to warp
-commands-transform-groups-move-only = Groups and several layers move by whole pixels; transform one paint layer to scale, rotate or warp it
+commands-transform-groups-move-only = Select paint layers, or object layers on their own, to scale, rotate or warp
 commands-original-size-select-images = Select images to restore their original size
 commands-warp-reset-grid = Reset Grid to replace the current warp shape
 

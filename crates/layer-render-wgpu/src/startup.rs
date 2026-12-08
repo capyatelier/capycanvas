@@ -1702,9 +1702,9 @@ mod gpu_tests {
         let target = document.scene().targets().find(|target| matches!(target, SourceTarget::Paint(_))).unwrap();
         let mesh = layer_core::MeshMap::identity(layer_core::Rect::from_extent([128; 2]), [3, 3]).unwrap()
             .move_node(1, layer_core::Point { x: 0., y: 40. }).unwrap();
-        let warp = layer_render::TransformPreview { transaction: 1, moving: false, target, selection: None,
-            transform: layer_core::ImageTransform { placement: layer_core::LayerPlacement { mesh: Some(Arc::new(mesh)),
-                ..Default::default() }, ..Default::default() } };
+        let warp = layer_render::TransformPreview::single(1, false, target, None,
+            layer_core::ImageTransform { placement: layer_core::LayerPlacement { mesh: Some(Arc::new(mesh)),
+                ..Default::default() }, ..Default::default() });
         let packet = || crate::test_support::packet(document.scene(), [128; 2]);
         assert!(!renderer.raster_dependencies_ready(packet(), Some(&warp)), "first warp use must wait for its cold dependencies");
         crate::test_support::wait_startup(&mut renderer, deadline, |_| meshes.iter().all(|p| p.ready()),
@@ -1746,9 +1746,9 @@ mod gpu_tests {
         let mut packet = crate::test_support::packet(document.scene(), extent);
         packet.view = layer_render::ViewState { width_px: 128, height_px: 128,
             document_to_surface: [0.25, 0., 0., 0.25, 0., 0.] };
-        let mut preview = layer_render::TransformPreview { transaction: 1, moving: true,
-            target: crate::layer_tests::placement::target(&document), selection: None,
-            transform: layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point { x: 1.25, y: 0.5 })) };
+        let mut preview = layer_render::TransformPreview::single(1, true,
+            crate::layer_tests::placement::target(&document), None,
+            layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point { x: 1.25, y: 0.5 })));
         renderer.set_transform_preview(Some(&preview)).unwrap();
         let request = scene::scale::request(&renderer, packet).unwrap();
         assert!(request.plan.level > 0);
@@ -1761,20 +1761,21 @@ mod gpu_tests {
         crate::test_support::submit_published(&mut renderer, packet);
         cold(&renderer);
         assert!(matches!(renderer.scale_display.as_ref().unwrap().evaluation, scene::scale::Evaluation::Display));
-        let previous = preview.drawn().into_owned();
+        let previous = preview.targets[0].drawn(preview.moving).into_owned();
         let mesh = layer_core::MeshMap::identity(layer_core::Rect::from_extent(extent), [3, 3]).unwrap()
             .move_node(1, layer_core::Point { x: 0., y: 40. }).unwrap();
-        preview.transform.placement = layer_core::LayerPlacement { mesh: Some(Arc::new(mesh)), ..Default::default() };
+        preview.targets[0].transform.placement = layer_core::LayerPlacement { mesh: Some(Arc::new(mesh)), ..Default::default() };
         renderer.set_transform_preview(Some(&preview)).unwrap();
         let mut required = Needs::default();
         let transforms = renderer.transforms.as_ref().unwrap();
         transforms.require_frame(&renderer, packet, Some(&preview), &mut required);
         let pass = transforms.placement_pass(false);
         let identity = pass.render_pipeline(&Default::default(), pixel_transform::PREVIEW_TAPS);
+        let drawn = preview.targets[0].drawn(preview.moving);
         let mut expected: Vec<_> = [
             pass.render_pipeline(&previous, pixel_transform::exact_taps(&previous).min(pixel_transform::PREVIEW_TAPS)),
             identity.clone(),
-            pass.render_pipeline(&preview.drawn(), pixel_transform::exact_taps(&preview.drawn()).min(pixel_transform::PREVIEW_TAPS)),
+            pass.render_pipeline(&drawn, pixel_transform::exact_taps(&drawn).min(pixel_transform::PREVIEW_TAPS)),
             identity,
         ].into_iter().chain(transforms.mesh_pipelines()).map(|pipeline| pipeline.identity()).collect();
         let mut actual: Vec<_> = required.render.iter().map(Deferred::identity).collect();
@@ -1811,9 +1812,9 @@ mod gpu_tests {
         let mut packet = crate::test_support::packet(document.scene(), extent);
         packet.view = layer_render::ViewState { width_px: 128, height_px: 128,
             document_to_surface: [0.25, 0., 0., 0.25, 0., 0.] };
-        let mut preview = layer_render::TransformPreview { transaction: 1, moving: true,
-            target: crate::layer_tests::placement::target(&document), selection: None,
-            transform: layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point { x: 1.25, y: 0.5 })) };
+        let mut preview = layer_render::TransformPreview::single(1, true,
+            crate::layer_tests::placement::target(&document), None,
+            layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point { x: 1.25, y: 0.5 })));
         renderer.set_transform_preview(Some(&preview)).unwrap();
         while !renderer.raster_dependencies_ready(packet, Some(&preview)) {
             renderer.poll_startup().unwrap();
@@ -1823,7 +1824,7 @@ mod gpu_tests {
         crate::test_support::submit_published(&mut renderer, packet);
         let mesh = layer_core::MeshMap::identity(layer_core::Rect::from_extent(extent), [3, 3]).unwrap()
             .move_node(1, layer_core::Point { x: 0., y: 40. }).unwrap();
-        preview.transform.placement = layer_core::LayerPlacement { mesh: Some(Arc::new(mesh)), ..Default::default() };
+        preview.targets[0].transform.placement = layer_core::LayerPlacement { mesh: Some(Arc::new(mesh)), ..Default::default() };
         renderer.set_transform_preview(Some(&preview)).unwrap();
         let mut placement = Needs::default();
         renderer.transforms.as_ref().unwrap().require_frame(&renderer, packet, Some(&preview), &mut placement);
@@ -1860,9 +1861,9 @@ mod gpu_tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.brush_ready, format_args!("Transform preparation timed out"));
         let target = document.scene().targets().find(|target| matches!(target, SourceTarget::Paint(_))).unwrap();
-        let mut preview = layer_render::TransformPreview { transaction: 1, moving: true, target, selection: None,
-            transform: layer_core::ImageTransform { placement: layer_core::LayerPlacement { interpolation: layer_core::Interpolation::Bicubic,
-                ..layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(layer_core::Point { x: 0.25, y: 0.5 })) }, ..Default::default() } };
+        let mut preview = layer_render::TransformPreview::single(1, true, target, None,
+            layer_core::ImageTransform { placement: layer_core::LayerPlacement { interpolation: layer_core::Interpolation::Bicubic,
+                ..layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(layer_core::Point { x: 0.25, y: 0.5 })) }, ..Default::default() });
         preview.moving = false;
         let mut required = Needs::default();
         renderer.transforms.as_ref().unwrap().require_frame(&renderer, crate::test_support::packet(document.scene(), [128; 2]), Some(&preview), &mut required);
@@ -1886,7 +1887,7 @@ mod gpu_tests {
             assert_eq!(required.render.len(), 2);
             assert_eq!(required.render[1].identity(), identity.identity());
         }
-        preview.transform.placement.outer.0[2] += 12.;
+        preview.targets[0].transform.placement.outer.0[2] += 12.;
         assert!(renderer.raster_dependencies_ready(crate::test_support::packet(document.scene(), [128; 2]), Some(&preview)), "numeric edits reuse the prepared variant");
     }
 

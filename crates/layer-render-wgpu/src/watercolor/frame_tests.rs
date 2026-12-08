@@ -1081,8 +1081,8 @@ fn a_transform_after_its_handoff_moves_the_wash_as_stored_paint_and_cancel_resto
     let still = FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) };
     crate::test_support::submit_settled(&mut r, still);
     let before = crate::scene::scale::tests::display_pixels(&r);
-    let preview = layer_render::TransformPreview { transaction: 1, moving: false, target, selection: None,
-        transform: layer_core::ImageTransform { placement: layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(Point { x: 256., y: 0. })), ..Default::default() } };
+    let preview = layer_render::TransformPreview::single(1, false, target, None,
+        layer_core::ImageTransform { placement: layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(Point { x: 256., y: 0. })), ..Default::default() });
     r.set_transform_preview(Some(&preview)).unwrap();
     crate::test_support::submit_settled(&mut r, still);
     assert!(r.wet_status().unowned.is_empty(), "the handed-off wash is not a backstop");
@@ -1105,15 +1105,15 @@ fn a_transform_prepared_over_a_live_wash_is_not_adopted_before_the_wash_hands_of
     draw(&mut r, &mut layer, wash(), 1, blue([128., 128.], 60.), false);
     let target = target(&layer);
     r.wet.target_mut(target).unwrap().ended = true;
-    let preview = layer_render::TransformPreview { transaction: 1, moving: false, target, selection: None,
-        transform: layer_core::ImageTransform { placement: layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(Point { x: 256., y: 0. })), ..Default::default() } };
+    let preview = layer_render::TransformPreview::single(1, false, target, None,
+        layer_core::ImageTransform { placement: layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(Point { x: 256., y: 0. })), ..Default::default() });
     r.set_transform_preview(Some(&preview)).unwrap();
     idle(&mut r, &layer);
     let wet = r.wet.target_mut(target).unwrap();
     (wet.ended, wet.state.projection) = (false, wet.state.projection + 1);
     assert!(stale(&r, target) > 0, "the wash has stepped past its last write");
     let transform = layer_core::RasterOperation { placement: layer_core::Affine::IDENTITY, coverage: layer_core::CoverageSnapshot::reveal_all(layer.artwork.coverage.next_handle(), EXTENT, [0; 2]),
-        kind: layer_core::RasterOperationKind::Transform(preview.transform.clone()) };
+        kind: layer_core::RasterOperationKind::Transform(preview.targets[0].transform.clone()) };
     let apply = DabBatch { kind: layer_render::DabBatchKind::RasterOperation(0), dab_count: 0, damage: transform.bounds(EXTENT), ..batch(target) };
     std::sync::Arc::make_mut(&mut paint_mut(&mut layer).operations).push(transform);
     r.set_transform_preview(None).unwrap();

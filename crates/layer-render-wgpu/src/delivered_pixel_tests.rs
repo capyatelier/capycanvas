@@ -40,9 +40,9 @@ fn sweep(doc: &layer_core::Document) -> layer_core::authored::OccurrenceHandle {
 }
 
 fn transform_target(doc: &layer_core::Document, occurrence: layer_core::authored::OccurrenceHandle) -> layer_render::TransformPreview {
-    layer_render::TransformPreview { transaction: 1, target: doc.scene().source_target(occurrence).unwrap(), moving: false, selection: None,
-        transform: layer_core::ImageTransform::affine(layer_core::Affine::around(layer_core::Point { x: 128., y: 128. }, [0.83, 0.91], 0.27,
-            layer_core::Point { x: 7.25, y: -3.5 })) }
+    layer_render::TransformPreview::single(1, false, doc.scene().source_target(occurrence).unwrap(), None,
+        layer_core::ImageTransform::affine(layer_core::Affine::around(layer_core::Point { x: 128., y: 128. }, [0.83, 0.91], 0.27,
+            layer_core::Point { x: 7.25, y: -3.5 })))
 }
 
 fn transform(doc: &layer_core::Document) -> layer_render::TransformPreview {

@@ -60,7 +60,7 @@ mod move_pixels_checks {
         assert_eq!(s.state.layer_tools.tool, LayerCanvasTool::Move, "Move stays the tool");
         let preview = s.renderer_mut().transform.clone().expect("the drag previews the moved pixels");
         assert!(preview.moving);
-        assert_eq!(preview.transform, moved([30., 12.], false), "whole pixels, sampled exactly");
+        assert_eq!(preview.targets[0].transform, moved([30., 12.], false), "whole pixels, sampled exactly");
         let actions: Vec<_> = s.state.tool_actions.iter().map(|a| a.command).collect();
         assert_eq!(actions, [CommandId::MoveLeaveCopy, CommandId::TransformSnapping], "Tool Options stay Move's");
         let mut overlay = Vec::new();
@@ -104,7 +104,7 @@ mod move_pixels_checks {
             alt(&mut s, !held);
             send(&mut s, 2, PenPhase::Move, [240., 190.]);
             s.frame(2, 2).unwrap();
-            assert_eq!(s.renderer_mut().transform.clone().unwrap().transform, moved([40., -10.], keep_source), "latched at the press");
+            assert_eq!(s.renderer_mut().transform.clone().unwrap().targets[0].transform, moved([40., -10.], keep_source), "latched at the press");
             send(&mut s, 3, PenPhase::Up, [240., 190.]);
             alt(&mut s, false);
             s.frame(3, 3).unwrap();
@@ -207,22 +207,22 @@ mod move_pixels_checks {
         let mut s = filled_selection_session();
         let paint = s.engine.document().working.target.unwrap();
         let hint = |s: &mut UiSession<Recorder>| s.renderer_mut().moving_pixels.clone();
-        assert_eq!(hint(&mut s), None, "only under Move");
+        assert!(hint(&mut s).is_empty(), "only under Move");
         invoke(&mut s, CommandId::Move);
         s.frame(2, 2).unwrap();
         let selection = s.engine.document().working.selection.clone().unwrap();
-        assert_eq!(hint(&mut s), Some((paint, selection)));
+        assert_eq!(hint(&mut s), vec![(paint, selection)]);
         drag(&mut s, [200., 200.], [230., 190.]);
         let moved = s.engine.document().working.selection.clone().unwrap();
         s.frame(5, 5).unwrap();
-        assert_eq!(hint(&mut s), Some((paint, moved)), "the moved selection is prepared next");
+        assert_eq!(hint(&mut s), vec![(paint, moved)], "the moved selection is prepared next");
         s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: 1, value: true } }).unwrap();
         s.frame(6, 6).unwrap();
-        assert_eq!(hint(&mut s), None, "nothing to prepare where Move refuses");
+        assert!(hint(&mut s).is_empty(), "nothing to prepare where Move refuses");
         s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: 1, value: false } }).unwrap();
         invoke(&mut s, CommandId::Lasso);
         s.frame(7, 7).unwrap();
-        assert_eq!(hint(&mut s), None);
+        assert!(hint(&mut s).is_empty());
     }
 
     #[test]

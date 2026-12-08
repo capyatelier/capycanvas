@@ -508,8 +508,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 failed |= root.publish(Err(DocumentError::WetLayer(target).to_string())).is_ok();
             }
             if self.active_stroke.as_ref().is_some_and(|active| active.target == target) { self.cancel_active(); }
-            let scene = self.document().scene();
-            if self.transform_preview.as_ref().is_some_and(|preview| preview.target == target || preview.companion(scene).is_some_and(|companion| companion.target == target)) {
+            if self.transform_preview.as_ref().is_some_and(|preview| preview.contains(target)) {
                 self.transform_preview = None;
             }
             self.wet.refusals.push(target);

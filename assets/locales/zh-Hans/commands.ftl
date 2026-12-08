@@ -222,6 +222,7 @@ command-copy-pixels = 复制像素
 command-paste-in-place = 原位粘贴
 command-paste-into = 粘贴入选区
 command-merge-down = 向下合并
+command-merge-selected = 合并所选图层
 command-merge-visible = 合并可见图层
 command-flatten-image = 拼合图像
 command-stamp-visible = 盖印可见图层
@@ -603,7 +604,7 @@ commands-transform-too-squeezed = 无法将像素压缩到这种程度
 commands-transform-pixels-layer-changed = 变换结果的图层不匹配
 
 commands-transform-single-warp = 请选择一个绘画或照片图层进行网格变形
-commands-transform-groups-move-only = 组和多个图层只能按整像素移动；要缩放、旋转或进行网格变形，请变换单个绘画图层
+commands-transform-groups-move-only = 请仅选择绘画图层，或仅选择对象图层，以进行缩放、旋转或网格变形
 commands-original-size-select-images = 请选择图像以恢复其原始大小
 commands-warp-reset-grid = 重置网格以替换当前变形形状
 command-warp-split-vertical = 垂直拆分

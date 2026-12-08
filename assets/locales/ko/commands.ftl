@@ -222,6 +222,7 @@ command-copy-pixels = 픽셀 복사
 command-paste-in-place = 제자리에 붙여넣기
 command-paste-into = 선택 영역 안에 붙여넣기
 command-merge-down = 아래 레이어와 병합
+command-merge-selected = 선택한 레이어 병합
 command-merge-visible = 보이는 레이어 병합
 command-flatten-image = 이미지 병합
 command-stamp-visible = 보이는 내용 병합 복사
@@ -603,7 +604,7 @@ commands-transform-too-squeezed = 픽셀을 이 이상 압축할 수 없습니�
 commands-transform-pixels-layer-changed = 변형 결과의 레이어가 일치하지 않습니다.
 
 commands-transform-single-warp = 뒤틀 페인트 또는 사진 레이어 하나를 선택하세요
-commands-transform-groups-move-only = 그룹과 여러 레이어는 픽셀 단위로만 이동합니다. 크기 조절, 회전 또는 뒤틀기를 하려면 페인트 레이어 하나를 변형하세요
+commands-transform-groups-move-only = 크기 조절, 회전 또는 뒤틀기를 하려면 페인트 레이어만 또는 오브젝트 레이어만 선택하세요
 commands-original-size-select-images = 원래 크기로 되돌릴 이미지를 선택하세요
 commands-warp-reset-grid = 격자를 초기화하면 현재 뒤틀기 모양이 바뀝니다
 command-warp-split-vertical = 세로 분할
