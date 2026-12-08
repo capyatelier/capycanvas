@@ -147,33 +147,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_vector_move();
                 let Some(layer) = self.vector_move_layer() else { return Ok(false) };
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
-                if let Some(gesture) = self.begin_vector_transform(layer, point) {
-                    self.vector_moves.gesture = Some(gesture);
-                    return Ok(true);
-                }
                 let doc = self.engine.document();
                 let object = doc.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
                 let offset = doc.scene().occurrence_offset64(layer);
                 let local = [point[0] - offset[0], point[1] - offset[1]];
-                let hit = self.vector_moves.index.borrow_mut().hit(object, local, HIT_SLOP * self.document_per_surface_pixel());
+                let reach = HIT_SLOP * self.document_per_surface_pixel();
+                let hit = self.vector_moves.index.borrow_mut().hit(object, local, reach);
                 let adding = self.interaction.modifiers.shift;
+                let double_click = !adding && hit.is_some_and(|id| self.vector_moves.click.as_ref().is_some_and(|click| {
+                    click.layer == layer && click.item == id
+                        && (point[0] - click.point[0]).hypot(point[1] - click.point[1]) <= reach
+                        && event.timestamp_ns.saturating_sub(click.at_ns) <= DOUBLE_CLICK_NS
+                }));
                 let selected: BTreeSet<ItemId> = self.selected_vector_items().map(|s| (*s.items).clone()).unwrap_or_default();
-                let Some(id) = hit else {
-                    self.vector_moves.gesture = Some(Gesture::Marquee { layer, start: point, end: point, adding });
-                    return Ok(true);
-                };
-                let prior = self.vector_moves.click.replace(PathClick {
-                    layer,
-                    item: id,
-                    point,
-                    at_ns: event.timestamp_ns,
-                    narrowed_from: (selected.contains(&id) && !adding && !self.interaction.modifiers.alt && selected.len() > 1).then(|| selected.clone()),
-                });
-                let double_selection = prior.filter(|click| click.layer == layer && click.item == id
-                    && (point[0] - click.point[0]).hypot(point[1] - click.point[1]) <= HIT_SLOP * self.document_per_surface_pixel()
-                    && event.timestamp_ns.saturating_sub(click.at_ns) <= DOUBLE_CLICK_NS);
-                if let Some(click) = double_selection && !adding {
-                    self.vector_moves.click = None;
+                if double_click && let (Some(id), Some(click)) = (hit, self.vector_moves.click.take()) {
                     let edit_items = if let Some(whole) = click.narrowed_from.filter(|whole| whole.contains(&id)) {
                         whole
                     } else if selected.contains(&id) {
@@ -184,6 +171,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.select_vector_items(layer, edit_items)?;
                     return self.object_tool(LayerCanvasTool::EditPoints).map(|()| true);
                 }
+                if let Some(gesture) = self.begin_vector_transform(layer, point) {
+                    self.vector_moves.click = None;
+                    self.vector_moves.gesture = Some(gesture);
+                    return Ok(true);
+                }
+                let Some(id) = hit else {
+                    self.vector_moves.gesture = Some(Gesture::Marquee { layer, start: point, end: point, adding });
+                    return Ok(true);
+                };
+                self.vector_moves.click = Some(PathClick {
+                    layer,
+                    item: id,
+                    point,
+                    at_ns: event.timestamp_ns,
+                    narrowed_from: (selected.contains(&id) && !adding && !self.interaction.modifiers.alt && selected.len() > 1).then(|| selected.clone()),
+                });
                 let narrow = (selected.contains(&id) && !adding && !self.interaction.modifiers.alt && selected.len() > 1).then_some(id);
                 let items = match (selected.contains(&id), adding) {
                     (true, false) => selected,

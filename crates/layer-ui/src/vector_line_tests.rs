@@ -4033,3 +4033,68 @@ fn holding_a_vector_pen_stroke_snaps_to_shape_and_edit_shape_swaps_close_fits() 
     assert!((undone.shape.as_deref().unwrap().size[0] - undone.shape.as_deref().unwrap().size[1]).abs() < 1e-3, "undo reverts swap in one step");
     assert!(s.state.canvas_bar.is_none(), "undo clears recent snap bar");
 }
+
+fn make_stroke_path(id: u64, anchors: &[layer_core::authored::vector::Anchor], width: f64) -> layer_core::authored::vector::PathItem {
+    use layer_core::authored::vector::*;
+    let geometry = PathGeometry::new(vec![Subpath::new(anchors, false)]).unwrap();
+    let style = Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(layer_core::color::RgbColor::BLACK), width))]);
+    PathItem::new(ItemId(id), Arc::new(geometry), Arc::new(style))
+}
+
+#[test]
+fn mouse_double_click_and_touch_double_tap_on_unselected_path_open_edit_points() {
+    use layer_core::authored::vector::{Anchor, AnchorKind, ItemId, Record, VectorObject};
+    let (mut s, handle) = vector_session();
+    let arch = make_stroke_path(
+        1,
+        &[
+            Anchor::new([220., 400.], [0., 0.], [60., -120.], AnchorKind::CORNER),
+            Anchor::new([420., 400.], [-60., -120.], [0., 0.], AnchorKind::CORNER),
+        ],
+        10.,
+    );
+    let apex = arch.geometry.segments().next().unwrap().point(0.5);
+    let object = VectorObject::from_records(vec![Record::Path(arch)]);
+    let edit = s.engine.document().vector_object_edit(handle, object).unwrap();
+    s.engine.apply_edit(edit).unwrap();
+    s.refresh_document();
+
+    let send_click = |s: &mut UiSession<Recorder>, kind: PointerKind, tool: layer_engine::ToolKind, at_surface: layer_core::Point, seq: u64| {
+        let t0 = seq * 10_000_000;
+        let t1 = (seq + 1) * 10_000_000;
+        let pos = [at_surface.x, at_surface.y];
+        let down = s.input(test_support::pointer_input(1, ContactPhase::Down, kind, PointerButton::Primary, pos, t0)).unwrap();
+        assert!(down.paint, "{kind:?} press on path routes to vector Move");
+        let mut e = event(s, seq, PenPhase::Down, 0.5);
+        e.tool = tool;
+        e.surface_position = at_surface;
+        s.pen(e);
+        s.frame(t0, t0).unwrap();
+        let mut up = event(s, seq + 1, PenPhase::Up, 0.);
+        up.tool = tool;
+        up.surface_position = at_surface;
+        s.pen(up);
+        s.frame(t1, t1).unwrap();
+        s.input(test_support::pointer_input(1, ContactPhase::Up, kind, PointerButton::Primary, pos, t1)).unwrap();
+    };
+
+    for (i, (kind, tool)) in [
+        (PointerKind::Mouse, layer_engine::ToolKind::Mouse),
+        (PointerKind::Touch, layer_engine::ToolKind::Finger),
+    ].into_iter().enumerate() {
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(handle, std::collections::BTreeSet::new()).unwrap();
+        s.refresh_document();
+        assert!(s.selected_vector_items().is_none());
+
+        let base_seq = 100 * (i as u64 + 1);
+        let at = surface_at(&s, apex);
+        send_click(&mut s, kind, tool, at, base_seq);
+        assert!(s.selected_vector_items().is_some(), "{kind:?} first tap selects path");
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+
+        send_click(&mut s, kind, tool, at, base_seq + 12);
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints, "{kind:?} double click on arch apex opens Edit points");
+        assert!(s.selected_vector_items().is_some_and(|sel| sel.items.contains(&ItemId(1))));
+    }
+}
