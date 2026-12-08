@@ -529,7 +529,7 @@ fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
     let mut host = WorkspaceHost::new();
     let viewport = [1600., 1000.];
     let send = |session: &mut UiSession<DummyRenderer>, grab, phase, position| {
-        session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
+        session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport, velocity: None } }).unwrap();
     };
     let source = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } };
     for (phase, pos) in [(ContactPhase::Down, [120., 200.]), (ContactPhase::Move, [400., 300.]), (ContactPhase::Up, [400., 300.])] {
@@ -1540,9 +1540,9 @@ impl PresentedList {
     }
 
     fn release(&mut self, dy: f32, t: &mut u64) -> Vec<f32> {
-        *t += 8_000_000;
+        *t += 8_333_333;
         self.contact(ContactPhase::Up, dy, *t);
-        let mut path = Vec::new();
+        let mut path = vec![self.present(*t)];
         for frame in 1..=180u64 {
             if frame % 4 == 0 { self.rebuild(*t); }
             *t += 8_333_333;
@@ -4301,6 +4301,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
             phase: ContactPhase::Down,
             position: [120.0, 200.0],
             viewport,
+            velocity: None,
         },
     });
     let _ = session.dispatch(UiAction::Bubble {
@@ -4309,6 +4310,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
             phase: ContactPhase::Move,
             position: [400.0, 300.0],
             viewport,
+            velocity: None,
         },
     });
     let _ = session.dispatch(UiAction::Bubble {
@@ -4317,6 +4319,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
             phase: ContactPhase::Up,
             position: [400.0, 300.0],
             viewport,
+            velocity: None,
         },
     });
     let b_snap = snap_from(&mut session, None, 20);
@@ -7564,7 +7567,7 @@ fn unmount_of_dragged_bubble_clears_capture_drag_cursor_and_transform() {
         (ContactPhase::Up, [400.0, 300.0]),
     ] {
         let _ = session.dispatch(UiAction::Bubble {
-            action: BubbleAction::Drag { grab, phase, position: pos, viewport },
+            action: BubbleAction::Drag { grab, phase, position: pos, viewport, velocity: None },
         });
     }
     let with_bubble = snap_from(&mut session, None, 2);
@@ -15033,7 +15036,7 @@ fn claim_rig() -> ClaimRig {
     scenes.push((PalettesRoomy, palettes(&mut roomy, roomy_viewport), roomy_viewport));
     let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: 1 } };
     for (phase, position) in [(ContactPhase::Down, [120., 200.]), (ContactPhase::Move, [700., 360.]), (ContactPhase::Up, [700., 360.])] {
-        session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
+        session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None } }).unwrap();
     }
     scenes.push((Bubble, snap_with_n_layers(&apply_host_measurements(&mut session, viewport, 1., 2), 40), viewport));
     let probe = ClaimRig { scenes: scenes.clone(), scale: 1.0, policy: ctk::GesturePolicy::logical(1.) }.host(Workspace);
@@ -16375,4 +16378,199 @@ fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_s
         !narrow_scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-brush-stroke-symbolic")),
         "narrow strip chips remain text-only"
     );
+}
+
+#[test]
+fn every_momentum_user_decelerates_monotonically_from_the_release_frame_without_pause() {
+    use crate::overlays::OverlayPart as OP;
+    use ctk::{PointerEvent, PointerPhase as Phase};
+
+    const FRAME_60: u64 = 16_666_667;
+    let assert_monotonic = |label: &str, last_drag: f32, post: &[f32], dir: f32| {
+        let mut prev = last_drag;
+        let mut deltas = Vec::new();
+        for &value in post {
+            deltas.push((value - prev) * dir);
+            prev = value;
+        }
+        let moving = deltas.iter().rposition(|&d| d.abs() > 1e-2).map_or(0, |i| i + 1);
+        assert!(moving >= 3, "{label}: expected post-release motion, got {deltas:?}");
+        assert!(deltas[0] > 0.0, "{label}: release frame paused or reversed: {deltas:?}");
+        for i in 0..moving {
+            assert!(deltas[i] > 0.0, "{label}: zero or backwards frame at {i}: {deltas:?}");
+            if i > 0 && (i + 1 < moving || deltas[i] > 0.35) {
+                assert!(deltas[i] < deltas[i - 1] + 0.05, "{label}: step {i} did not decrease: {deltas:?}");
+            }
+        }
+        assert!(deltas[moving - 1] < deltas[0], "{label}: displacement did not decrease: {deltas:?}");
+    };
+
+    for pen in [false, true] {
+        let mut list = PresentedList::brushes(pen, 0.0);
+        let mut t = 1_000_000_000u64;
+        let steps: Vec<f32> = (1..=6).map(|i| -8.0 * i as f32).collect();
+        let drag = list.drag(&steps, &mut t);
+        let last_drag = drag.last().unwrap().1;
+        let post = list.release(-48.0, &mut t);
+        assert_monotonic(if pen { "scroll fling (pen)" } else { "scroll fling (finger)" }, last_drag, &post, 1.0);
+    }
+
+    {
+        let viewport = [1600.0, 1000.0];
+        let mut session = test_session();
+        let panel = Panel::Layers;
+        let group = session.state().workspace.layout.panel_group(panel).unwrap();
+        let column = session.state().workspace.layout.column_for_group(group).unwrap();
+        for action in [
+            CustomizationAction::SetColumnDrawers { column, drawers: true },
+            CustomizationAction::SetColumnCollapsed { group: column, collapsed: true },
+        ] {
+            session.dispatch(UiAction::Customize { action }).unwrap();
+        }
+        let mut host = WorkspaceHost::new();
+        let mut snapshot = snap_from(&mut session, None, 1);
+        let mut seq = 1u64;
+        let mut t = 1_000_000_000u64;
+        let mut step_frame = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, snapshot: &mut Arc<UiSnapshot>, actions: Vec<UiAction>, at: u64| {
+            for action in actions { session.dispatch(action).unwrap(); }
+            seq += 1;
+            *snapshot = snap_from(session, Some(snapshot), seq);
+            host.update_snapshot(snapshot.clone(), at);
+            let _ = host.build_scene(viewport, 1.0, Some(true), at);
+        };
+        step_frame(&mut host, &mut session, &mut snapshot, Vec::new(), t);
+        let icon = host.target_rect(TargetQuery::Collapsed(panel)).unwrap();
+        let from = [icon.x + icon.width * 0.5, icon.y + icon.height * 0.5];
+        let inward = (host.resolved_layout().unwrap().work_area.x + host.resolved_layout().unwrap().work_area.width * 0.5 - from[0]).signum();
+        let ev = |phase, x: f32, at: u64| PointerEvent::touch(13, phase, [x, from[1]], viewport, at);
+        const FRAME_120: u64 = 8_333_333;
+        let _ = host.dispatch_pointer(ev(Phase::Down, from[0], t));
+        t += FRAME_120;
+        let claimed: Vec<_> = host.dispatch_pointer(ev(Phase::Move, from[0] + inward * 32.0, t)).into_ui_actions().collect();
+        step_frame(&mut host, &mut session, &mut snapshot, claimed, t);
+        let mut x = from[0] + inward * 32.0;
+        let mut last_width = 0.0;
+        for _ in 0..5 {
+            t += FRAME_120;
+            x += inward * 32.0;
+            let moved: Vec<_> = host.dispatch_pointer(ev(Phase::Move, x, t)).into_ui_actions().collect();
+            step_frame(&mut host, &mut session, &mut snapshot, moved, t);
+            last_width = host.target_rect(TargetQuery::Drawer).unwrap().width;
+        }
+        t += FRAME_120;
+        let released: Vec<_> = host.dispatch_pointer(ev(Phase::Up, x, t)).into_ui_actions().collect();
+        step_frame(&mut host, &mut session, &mut snapshot, released, t);
+        let mut widths = vec![host.target_rect(TargetQuery::Drawer).unwrap().width];
+        for _ in 0..60 {
+            t += FRAME_120;
+            step_frame(&mut host, &mut session, &mut snapshot, Vec::new(), t);
+            widths.push(host.target_rect(TargetQuery::Drawer).unwrap().width);
+            if !host.has_animating_drawers() { break; }
+        }
+        assert_monotonic("drawer swipe open", last_width, &widths, 1.0);
+    }
+
+    {
+        let viewport = [1440.0, 720.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Invoke { command: CommandId::FrequencySeparation }).unwrap();
+        let mut host = WorkspaceHost::new();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let mut t = 1_000_000_000u64;
+        let settled_scene = host.build_scene(viewport, 1.0, Some(true), t);
+        let card_rect = host.latest_layout().hits.iter().find_map(|(r, h)| {
+            host.latest_layout().parts.with_overlay(*h, |p| (*p == OP::DialogCard).then_some(*r)).flatten()
+        }).expect("bottom sheet card");
+        let card_y_in = |scene: &ctk_scene::SceneTransaction| -> Option<f32> {
+            scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, .. } if (rect.width - card_rect.width).abs() < 2.0 && (rect.height - card_rect.height).abs() < 2.0 =>
+                    Some(cmd.world_bounds(&scene.transforms).y),
+                _ => None,
+            }).next()
+        };
+        let rest_y = card_y_in(&settled_scene.scene).expect("sheet card draw cmd");
+        let start = [card_rect.x + card_rect.width * 0.5, card_rect.y + 40.0];
+        let _ = host.touch_event(31, ContactPhase::Down, start, viewport, t);
+        let mut y = start[1];
+        let mut last_y = rest_y;
+        for _ in 0..4 {
+            t += FRAME_60;
+            y += 28.0;
+            let _ = host.touch_event(31, ContactPhase::Move, [start[0], y], viewport, t);
+            let built = host.build_scene(viewport, 1.0, Some(true), t);
+            last_y = card_y_in(&built.scene).expect("held sheet y");
+        }
+        t += FRAME_60;
+        let up = host.touch_event(31, ContactPhase::Up, [start[0], y], viewport, t);
+        let actions: Vec<_> = up.into_ui_actions().collect();
+        assert!(!actions.is_empty(), "sheet fling emits dismiss action");
+        let rel = host.build_scene(viewport, 1.0, Some(true), t);
+        let mut ys = vec![card_y_in(&rel.scene).expect("release frame sheet y")];
+        for action in actions { session.dispatch(action).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap, t + FRAME_60);
+        for _ in 0..30 {
+            t += FRAME_60;
+            let built = host.build_scene(viewport, 1.0, Some(true), t);
+            match card_y_in(&built.scene) {
+                Some(cy) => ys.push(cy),
+                None => break,
+            }
+        }
+        assert_monotonic("bottom sheet dismiss", last_y, &ys, 1.0);
+    }
+
+    {
+        let viewport = [411.0, 869.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [411, 869], WorkspacePreset::Painter);
+        session.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
+        session.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Page { page: layer_ui::SettingsPage::Touch } }).unwrap();
+        let mut host = WorkspaceHost::new();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let mut t = 1_000_000_000u64;
+        let _ = host.build_scene(viewport, 1.0, Some(true), t);
+        let body = host.latest_layout().hits.iter().find_map(|(r, h)| {
+            host.latest_layout().parts.with_overlay(*h, |p| matches!(p, OP::DialogBody(_)).then_some(*r)).flatten()
+        }).expect("settings subpage body");
+        let page_x = |scene: &ctk_scene::SceneTransaction| -> Option<f32> {
+            scene.display_list.commands.iter().filter_map(|cmd| {
+                let tx = cmd.transform();
+                let x = scene.transforms.get(tx)?.translation[0];
+                (x > 1.0 && x < viewport[0] + 1.0).then_some(x)
+            }).max_by(f32::total_cmp)
+        };
+        let start = [body.x + 24.0, body.y + body.height * 0.5];
+        let _ = host.touch_event(41, ContactPhase::Down, start, viewport, t);
+        let mut x = start[0];
+        let mut last_x = 0.0;
+        for _ in 0..6 {
+            t += FRAME_60;
+            x += 45.0;
+            let _ = host.touch_event(41, ContactPhase::Move, [x, start[1]], viewport, t);
+            let built = host.build_scene(viewport, 1.0, Some(true), t);
+            last_x = page_x(&built.scene).expect("held subpage x");
+        }
+        t += FRAME_60;
+        let up = host.touch_event(41, ContactPhase::Up, [x, start[1]], viewport, t);
+        let actions: Vec<_> = up.into_ui_actions().collect();
+        assert!(!actions.is_empty(), "nav swipe emits back action");
+        let rel = host.build_scene(viewport, 1.0, Some(true), t);
+        let mut xs = vec![page_x(&rel.scene).expect("release frame subpage x")];
+        for action in actions { session.dispatch(action).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap, t + FRAME_60);
+        for _ in 0..30 {
+            t += FRAME_60;
+            let built = host.build_scene(viewport, 1.0, Some(true), t);
+            match page_x(&built.scene) {
+                Some(px) => xs.push(px),
+                None => break,
+            }
+        }
+        assert_monotonic("nav swipe back", last_x, &xs, 1.0);
+    }
 }

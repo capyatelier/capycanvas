@@ -33,6 +33,11 @@ pub const FADED_BUBBLE: f32 = 0.2;
 pub const SECOND_FINGER_REACH: f32 = 90.;
 pub const BUBBLE_HOMING_ALPHA: f32 = 0.55;
 pub const BUBBLE_HOMING_SCALE: f32 = 0.82;
+pub const BUBBLE_EDGE_INSET: f32 = 8.0;
+pub const BUBBLE_GLIDE_DECELERATION: f32 = 9.048477;
+pub const BUBBLE_GLIDE_MAX_SPEED: f32 = 1080.0;
+pub const BUBBLE_GLIDE_STOP_SPEED: f32 = 12.0;
+pub const BUBBLE_GLIDE_REBOUND: f32 = 0.25;
 pub const BUBBLE_LIFTED_SCALE: f32 = 1.04;
 pub const BUBBLE_DISABLED_ALPHA: f32 = 0.45;
 pub const BUBBLE_RING_DISABLED_ALPHA: f32 = 0.4;
@@ -1172,7 +1177,14 @@ impl BubbleGrab {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BubbleAction {
-    Drag { grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2] },
+    Drag {
+        grab: BubbleGrab,
+        phase: ContactPhase,
+        position: [f32; 2],
+        viewport: [f32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        velocity: Option<[f32; 2]>,
+    },
     Tap { id: u32, position: [f32; 2] },
     Ring { id: u32, phase: ContactPhase, position: [f32; 2] },
     Wheel { id: u32, phase: ContactPhase, part: ColorWheelPart, position: [f32; 2] },
@@ -1561,6 +1573,32 @@ pub struct BubblePresentation {
     pub bead_colors: Vec<Option<[f32; 4]>>,
     pub stamp_color: Option<[f32; 4]>,
     pub rings: Vec<BubbleRingGeometry>,
+}
+
+impl BubblePresentation {
+    pub fn center_bounds(&self, area: Bounds) -> [[f32; 2]; 2] {
+        let [near, far] = if let Some(card) = &self.view.card {
+            let half = [card.size[0] * 0.5, card.size[1] * 0.5];
+            [[-half[0], -half[1]], half]
+        } else if let Some(halo) = self.view.halo {
+            let half = halo * 0.5;
+            [[-half; 2], [half; 2]]
+        } else if let Some(color) = &self.color {
+            let b = color.bounds;
+            [[b.x, b.y], [b.x + b.width, b.y + b.height]]
+        } else {
+            let half = match self.view.kind {
+                BubbleKind::Color => [self.reach; 2],
+                BubbleKind::Layers => [TOOL_BUBBLE * 0.5; 2],
+                BubbleKind::History => [HISTORY_BUBBLE[0] * 0.5, HISTORY_BUBBLE[1] * 0.5],
+                _ => [self.view.diameter * 0.5; 2],
+            };
+            [[-half[0], -half[1]], half]
+        };
+        let lo = [area.x + BUBBLE_EDGE_INSET - near[0], area.y + BUBBLE_EDGE_INSET - near[1]];
+        let hi = [area.x + area.width - BUBBLE_EDGE_INSET - far[0], area.y + area.height - BUBBLE_EDGE_INSET - far[1]];
+        [lo, hi]
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

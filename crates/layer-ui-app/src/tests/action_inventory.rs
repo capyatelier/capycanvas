@@ -109,7 +109,7 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             let viewport = scene.viewport;
             let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: 1 } };
             for (phase, position) in [(ContactPhase::Down, [px(120), px(200)]), (ContactPhase::Move, [px(700), px(360)]), (ContactPhase::Up, [px(700), px(360)])] {
-                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
+                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None } }).unwrap();
             }
             scene
         }
@@ -126,7 +126,7 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             let _ = scene.session.finish_workspace_startup();
             let viewport = scene.viewport;
             for (phase, position) in [(ContactPhase::Down, [px(120), px(200)]), (ContactPhase::Move, [px(720), px(450)]), (ContactPhase::Up, [px(720), px(450)])] {
-                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
+                scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None } }).unwrap();
             }
             scene
         }

@@ -346,7 +346,7 @@ impl PhoneMenuComponent {
         let content = PhoneMenuContent {
             view, frame: &frame, route: &route, parent: parent.as_ref(), reveal, close_width: view.close_width,
             page: ctk::DialogPage { key: page.0, direction: self.direction, transform: ctk_scene::TransformId::ROOT },
-            page_swipe: if self.carried { ctk::PageSwipe::Back { left: true } } else { ctk::PageSwipe::Rest }, page_key: PropertyTarget::PageLayer,
+            page_swipe: if self.carried { ctk::PageSwipe::Carried } else { ctk::PageSwipe::Rest }, page_key: PropertyTarget::PageLayer,
             viewport: f.viewport, capy_hit: bounds_to_rect(layout.capy_target), scroll: self.nav.scroll(), scrollbars: f.scrollbars, pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::PhoneMenu.key()),
         };
         let (mode, backdrop) = ctx.state().glass.surface_state(GlassSurfaceId::Header, false);

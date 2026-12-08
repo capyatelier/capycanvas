@@ -2698,7 +2698,7 @@ fn bubbles_answer_a_held_finger_with_their_menu_and_follow_two_fingers() {
     let spot = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
     let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
     for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
-        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: [1200., 900.] } }).unwrap();
+        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: [1200., 900.], velocity: None } }).unwrap();
     }
     let id = {
         let mut found = None;
@@ -3088,7 +3088,7 @@ fn a_bubble_pulled_out_past_a_window_edge_leaves_before_release_and_workspace_un
     let spot = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
     let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
     for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
-        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: size } }).unwrap();
+        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: size, velocity: None } }).unwrap();
     }
     let bubble = |headless: &HeadlessApp| snapshot(headless).layout.workspace.layout.bubbles.bubbles.first().map(|b| b.id);
     assert!(headless.wait_until(timeout, || { headless.advance_frame(); bubble(&headless).is_some() }), "the bubble reaches the canvas");

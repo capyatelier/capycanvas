@@ -2377,7 +2377,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let Some(grab) = torn else { return Ok(false) };
         for phase in [ContactPhase::Down, ContactPhase::Up] {
-            let dragged = self.drag_bubble(grab, phase, position, viewport)?;
+            let dragged = self.drag_bubble(grab, phase, position, viewport, None)?;
             self.defer_publication(dragged);
         }
         Ok(true)

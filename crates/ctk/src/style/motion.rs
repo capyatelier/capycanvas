@@ -187,6 +187,7 @@ pub(crate) trait TransitionResolver {
     fn resolve_value(&self, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32;
     fn current_value(&self, key: u64, target: f32, now_ns: u64) -> f32;
     fn resolve_settle(&self, key: u64, target: f32, held: bool, spring: crate::SpringParams, now_ns: u64) -> f32;
+    fn present_settle(&self, key: u64, settle: crate::DragSettle, now_ns: u64) -> f32;
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame;
     fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>);
     fn remember_ring(&self, key: u64, ring: RingShape);
@@ -384,11 +385,13 @@ impl<O: Clone> ControlTransitions<O> {
         self.values.retain(|_, motion| motion.state(now_ns).is_some());
         self.settles.values_mut().for_each(|settle| { settle.finish(now_ns); });
         self.settles.retain(|_, settle| settle.is_moving() || settle.is_held());
-        let settling = !self.settles.is_empty();
+        let settling = self.settles.values().any(crate::DragSettle::is_moving);
         let active = self.tweens.step(now_ns) | !self.values.is_empty() | self.surfaces.step(now_ns) | exiting | settling;
         let lists = &self.lists;
+        let settles = &self.settles;
         self.active_owners.retain(|key, _| self.tweens.contains_key(key) || self.values.contains_key(key) || self.surfaces.contains_key(key)
-            || lists.get(key).is_some_and(|list| !list.exits.is_empty()));
+            || lists.get(key).is_some_and(|list| !list.exits.is_empty())
+            || settles.get(key).is_some_and(crate::DragSettle::is_moving));
         active
     }
 
@@ -417,13 +420,27 @@ impl<O: Clone> ControlTransitions<O> {
         let settle = self.settles.entry(key).or_insert_with(|| crate::DragSettle::at(target));
         let spec = crate::settle::free_spec(spring);
         if held {
-            if !settle.is_held() { settle.press(now_ns); }
-            settle.drag(&spec, target, now_ns, reduced);
+            if !settle.is_held() { settle.press_at(now_ns, now_ns); }
+            settle.drag_at(&spec, target, now_ns, now_ns, reduced);
         } else {
             settle.retarget(&spec, target, now_ns, reduced);
         }
         if settle.settling(now_ns) { self.active_owners.insert(key, owner.clone()); }
         settle.sample(now_ns)
+    }
+
+    pub fn present_settle_for(&mut self, owner: &O, key: u64, settle: crate::DragSettle, now_ns: u64) -> f32 {
+        self.key_owners.insert(key, owner.clone());
+        let settle = if self.reduced_motion { settle.reduced() } else { settle };
+        let value = settle.sample(now_ns);
+        if settle.settling(now_ns) {
+            self.settles.insert(key, settle);
+            self.active_owners.insert(key, owner.clone());
+        } else {
+            self.settles.remove(&key);
+            self.active_owners.remove(&key);
+        }
+        value
     }
 
     pub(crate) fn sync_list_for(&mut self, owner: &O, list: u64, keys: &[u64], fade: Transition, now_ns: u64) -> Option<Vec<u64>> {
@@ -526,6 +543,12 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return target };
         this.resolve_settle_for(&owner, crate::tree::hash_key((&owner, key)), target, held, spring, now_ns)
+    }
+
+    fn present_settle(&self, key: u64, settle: crate::DragSettle, now_ns: u64) -> f32 {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return settle.sample(now_ns) };
+        this.present_settle_for(&owner, crate::tree::hash_key((&owner, key)), settle, now_ns)
     }
 
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame {

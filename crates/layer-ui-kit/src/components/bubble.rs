@@ -1,6 +1,6 @@
 mod contact;
 mod motion;
-pub use contact::{BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction};
+pub use contact::{BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, bubble_glide_spec};
 pub use motion::BubbleMotionFrame;
 
 use accesskit::{NodeId, Role};

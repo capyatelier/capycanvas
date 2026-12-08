@@ -48,9 +48,9 @@ pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) 
 pub(crate) struct DrawerSwipe { pub(crate) id: DrawerId, pub(crate) panel: Panel, origin: f32, inward: f32, travel: f32, settle: ctk::DragSettle }
 
 impl DrawerSwipe {
-    pub(crate) fn press(id: DrawerId, panel: Panel, origin: f32, inward: f32, now_ns: u64) -> Self {
+    pub(crate) fn press(id: DrawerId, panel: Panel, origin: f32, inward: f32, device_ns: u64, now_ns: u64) -> Self {
         let mut settle = ctk::DragSettle::at(0.0);
-        settle.press(now_ns);
+        settle.press_at(device_ns, now_ns);
         Self { id, panel, origin, inward, travel: f32::MAX, settle }
     }
 
@@ -59,14 +59,15 @@ impl DrawerSwipe {
             snaps: ctk::SnapPoints::Points(vec![0.0, self.travel]), spring: CAPY_METRICS.motion.navigation, fling_velocity: self.travel * 0.5, deceleration: 0.0 }
     }
 
-    pub(crate) fn drag(&mut self, x: f32, now_ns: u64, reduced: bool) {
+    pub(crate) fn drag(&mut self, x: f32, device_ns: u64, now_ns: u64, reduced: bool) {
         let spec = self.spec();
-        self.settle.drag(&spec, (x - self.origin) * self.inward, now_ns, reduced);
+        self.settle.drag_at(&spec, (x - self.origin) * self.inward, device_ns, now_ns, reduced);
     }
 
-    pub(crate) fn release(&mut self, now_ns: u64, reduced: bool) -> bool {
+    pub(crate) fn release(&mut self, x: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> bool {
         let spec = self.spec();
-        self.settle.release(&spec, now_ns, reduced) > 0.0
+        let raw = x.map(|pos| (pos - self.origin) * self.inward);
+        self.settle.release_at(&spec, raw, device_ns, now_ns, reduced) > 0.0
     }
 
     pub(crate) fn held(&self) -> bool { self.settle.is_held() }

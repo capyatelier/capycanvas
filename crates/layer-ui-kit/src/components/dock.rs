@@ -152,11 +152,11 @@ impl DockLayoutMotion {
         let spec = column_give_spec();
         match give {
             Some(ColumnGive { groups, moving_edge, under }) => {
-                if !self.give.settle.is_held() { self.give.settle.press(now_ns); }
-                self.give.settle.drag(&spec, -under, now_ns, reduced);
+                if !self.give.settle.is_held() { self.give.settle.press_at(now_ns, now_ns); }
+                self.give.settle.drag_at(&spec, -under, now_ns, now_ns, reduced);
                 (self.give.groups, self.give.edge) = (groups, Some(moving_edge));
             }
-            None if self.give.settle.is_held() => { self.give.settle.release(&spec, now_ns, reduced); }
+            None if self.give.settle.is_held() => { self.give.settle.release_at(&spec, None, now_ns, now_ns, reduced); }
             None => { self.give.settle.finish(now_ns); }
         }
     }

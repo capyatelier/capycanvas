@@ -268,6 +268,11 @@ impl OwnerFixture {
         self.worker.handle_commands();
     }
 
+    pub(super) fn render_wake(&mut self) -> Option<u64> {
+        self.clock.advance_frame();
+        self.body.render()
+    }
+
     pub(super) fn signal(&self, work: Box<dyn FnOnce() + Send>) {
         self.body.app().rt.signals.push(OwnerSignal::Local(work));
     }

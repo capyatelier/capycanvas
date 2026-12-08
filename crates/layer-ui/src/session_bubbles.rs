@@ -184,6 +184,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.bubble_state.desk.placements()
     }
 
+    pub fn bubbles_moving(&self) -> bool {
+        self.bubble_state.desk.moving()
+    }
+
     pub fn step_bubbles(&mut self, now_ns: u64) -> bool {
         self.sync_bubbles();
         self.bubble_state.desk.advance(now_ns)
@@ -281,7 +285,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return bounds;
         }
         let area = self.bubble_canvas(viewport);
-        let bounds = inset(area, 8.);
+        let bounds = inset(area, BUBBLE_EDGE_INSET);
         self.bubble_state.bounds = Some((key, bounds));
         bounds
     }
@@ -796,7 +800,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn bubble_action(&mut self, action: BubbleAction) -> Result<UiChange, String> {
         match action {
-            BubbleAction::Drag { grab, phase, position, viewport } => self.drag_bubble(grab, phase, position, viewport),
+            BubbleAction::Drag { grab, phase, position, viewport, velocity } => self.drag_bubble(grab, phase, position, viewport, velocity),
             BubbleAction::Tap { id, position } => self.tap_bubble(id, position),
             BubbleAction::Ring { id, phase, position } => self.bubble_ring(id, phase, position),
             BubbleAction::Wheel { id, phase, part, position } => self.bubble_color(id, phase, Some(part), position),
@@ -1300,7 +1304,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
-    pub(crate) fn drag_bubble(&mut self, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> Result<UiChange, String> {
+    pub(crate) fn drag_bubble(&mut self, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>) -> Result<UiChange, String> {
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid drag position".into());
@@ -1308,7 +1312,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if phase == ContactPhase::Down {
             if let BubbleGrab::Rim { id } = grab && self.bubble_state.wheel.is_some_and(|wheel| wheel.id == id) {
                 let restored = self.cancel_bubble_wheel()?.unwrap_or_default();
-                return Ok(restored.merged(self.drag_bubble(grab, phase, position, viewport)?));
+                return Ok(restored.merged(self.drag_bubble(grab, phase, position, viewport, None)?));
             }
             if self.bubble_state.moving() || self.workspace_drag.is_some() {
                 return Err("Another item is already moving".into());
@@ -1366,12 +1370,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     self.bubble_state.desk.drag(center);
                     let viewport = self.bubble_viewport();
-                    for (id, rest) in self.bubble_state.desk.settled() {
+                    for (id, rest) in self.bubble_state.desk.settled_with_velocity(velocity) {
                         if let Ok(bubble) = self.state.workspace.layout.bubbles.get_mut(id) {
                             bubble.place(rest, viewport);
                         }
                     }
-                    self.bubble_state.desk.release();
+                    self.bubble_state.desk.release_with_velocity(velocity);
                     self.workspace_history.finish(&self.state.workspace);
                     if drag.pulled {
                         change = change.merged(self.open_pulled(drag.id)?);

@@ -566,10 +566,6 @@ pub(crate) fn build_scene_inner(
         optimistic_sdr = state.panels.optimistic_sdr();
         scene_component_keys(state, snap, resolved_owned.as_deref().unwrap())
     } else if let Some(snap) = snapshot.as_ref() {
-        let old_motion = state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble).collect();
-        state.bubbles.interaction.step_layout_motion(&snap.bubbles, &snap.bubble_placements, snap.acked_action_seq, &snap.faded_bubbles, now_ns, reduced);
-        motion_settled |= state.shell.glass.settle_finished_motion(old_motion,
-            state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble));
         header_geom = Some(Arc::new(resolve_header_geometry_with_order(
             snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status), state.window_control_order,
         )));
@@ -583,6 +579,11 @@ pub(crate) fn build_scene_inner(
         resolved = presented;
         bridges = Arc::new(contours);
         state.shell.glass.settle_finished_motion(previous_motion, state.workspace.animating_surfaces());
+        let old_motion = state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble).collect();
+        state.bubbles.interaction.set_work_area(crate::bubbles::bubble_work_area(Some(snap), Some(&resolved), viewport));
+        state.bubbles.interaction.step_layout_motion(&snap.bubbles, &snap.bubble_placements, snap.acked_action_seq, &snap.faded_bubbles, now_ns, reduced);
+        motion_settled |= state.shell.glass.settle_finished_motion(old_motion,
+            state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble));
         if let Some(inv) = inventory.as_deref_mut() {
             let w = resolved.work_area;
             (inv.viewport, inv.scale, inv.work_area) = (viewport, scale, [w.x, w.y, w.width, w.height]);

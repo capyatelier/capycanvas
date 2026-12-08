@@ -243,7 +243,7 @@ fn scene_actions(app: &HeadlessApp, scene: &str, size: [u32; 2]) -> Result<Vec<U
             let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: preset as u32 } };
             let at = [viewport[0] * (0.4 + 0.2 * i as f32), viewport[1] * 0.5];
             [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up].map(|phase| UiAction::Bubble {
-                action: BubbleAction::Drag { grab, phase, position: at, viewport },
+                action: BubbleAction::Drag { grab, phase, position: at, viewport, velocity: None },
             })
         }).collect(),
         other => return Err(format!("unknown scene {other}")),

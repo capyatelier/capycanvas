@@ -2,8 +2,66 @@ use crate::anim::{AnimProp, Curve, SpringParams};
 
 const COAST_STOP_VELOCITY: f32 = 8.0;
 const RELEASE_WINDOW_NS: u64 = 50_000_000;
+const RELEASE_LEAD_MAX_NS: u64 = 25_000_000;
+const RELEASE_MOVE_EPSILON: f32 = 1e-4;
 pub const RUBBER_BAND: f32 = 0.55;
 pub const CAROUSEL_SPRING: SpringParams = SpringParams::new(1.0, 0.5, 500.0);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReleaseHandoff {
+    pub from: [f32; 2],
+    pub velocity: [f32; 2],
+    pub start_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DragVelocity {
+    position: [f32; 2],
+    device_ns: u64,
+    velocity: [f32; 2],
+    has_sample: bool,
+}
+
+impl DragVelocity {
+    fn start(position: [f32; 2], device_ns: u64) -> Self {
+        Self { position, device_ns, velocity: [0.0; 2], has_sample: false }
+    }
+
+    fn move_to(&mut self, position: [f32; 2], device_ns: u64) -> [f32; 2] {
+        let dt = device_ns.saturating_sub(self.device_ns);
+        if dt > 0 {
+            let inst = [0, 1].map(|axis| (position[axis] - self.position[axis]) * 1e9 / dt as f32);
+            self.velocity = if self.has_sample {
+                [0, 1].map(|axis| self.velocity[axis] * 0.4 + inst[axis] * 0.6)
+            } else {
+                inst
+            };
+            self.position = position;
+            self.device_ns = device_ns;
+            self.has_sample = true;
+        }
+        self.velocity
+    }
+
+    fn velocity_at(&self, device_ns: u64) -> [f32; 2] {
+        if !self.has_sample || device_ns.saturating_sub(self.device_ns) > RELEASE_WINDOW_NS {
+            [0.0; 2]
+        } else {
+            self.velocity
+        }
+    }
+
+    fn release(&mut self, next: Option<[f32; 2]>, shown: [f32; 2], device_ns: u64, now_ns: u64) -> ReleaseHandoff {
+        if let Some(pos) = next && (pos[0] - shown[0]).hypot(pos[1] - shown[1]) > RELEASE_MOVE_EPSILON {
+            self.move_to(pos, device_ns);
+            return ReleaseHandoff { from: pos, velocity: self.velocity_at(device_ns), start_ns: now_ns };
+        }
+        let velocity = self.velocity_at(device_ns);
+        let moving = velocity[0].hypot(velocity[1]) > 0.0;
+        let lead = if moving { device_ns.saturating_sub(self.device_ns).min(RELEASE_LEAD_MAX_NS) } else { 0 };
+        ReleaseHandoff { from: shown, velocity, start_ns: now_ns.saturating_sub(lead) }
+    }
+}
 
 pub fn free_spec(spring: SpringParams) -> SettleSpec {
     SettleSpec { free: [f32::MIN, f32::MAX], below: Zone::Free, above: Zone::Free, detents: Vec::new(), snaps: SnapPoints::Range,
@@ -93,30 +151,27 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DragSettle { phase: Phase, committed: Option<Detent>, finger: (f32, u64, f32) }
+pub struct DragSettle { phase: Phase, committed: Option<Detent>, finger: DragVelocity }
 
 impl Default for DragSettle {
     fn default() -> Self { Self::at(0.0) }
 }
 
 impl DragSettle {
-    pub fn at(offset: f32) -> Self { Self { phase: Phase::Rest(offset), committed: None, finger: (offset, 0, 0.0) } }
+    pub fn at(offset: f32) -> Self { Self { phase: Phase::Rest(offset), committed: None, finger: DragVelocity::start([offset, 0.0], 0) } }
 
     pub fn is_held(&self) -> bool { matches!(self.phase, Phase::Held { .. }) }
     pub fn committed(&self) -> Option<Detent> { self.committed }
 
-    pub fn press(&mut self, now_ns: u64) -> f32 {
+    pub fn press_at(&mut self, device_ns: u64, now_ns: u64) -> f32 {
         let offset = self.sample(now_ns);
-        (self.phase, self.committed, self.finger) = (Phase::Held { offset }, None, (offset, now_ns, 0.0));
+        (self.phase, self.committed, self.finger) = (Phase::Held { offset }, None, DragVelocity::start([offset, 0.0], device_ns));
         offset
     }
 
-    pub fn drag(&mut self, spec: &SettleSpec, raw: f32, now_ns: u64, reduced: bool) -> f32 {
+    pub fn drag_at(&mut self, spec: &SettleSpec, raw: f32, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
         let shown = spec.present(raw);
-        let (last, at, velocity) = self.finger;
-        let dt = now_ns.saturating_sub(at);
-        let velocity = if dt == 0 { velocity } else { velocity * 0.4 + (shown - last) * 1e9 / dt as f32 * 0.6 };
-        if dt > 0 { self.finger = (shown, now_ns, velocity); }
+        let velocity = self.finger.move_to([shown, 0.0], device_ns)[0];
         if let Some(detent) = self.committed {
             if !detent.released(raw) { return self.target(); }
             self.committed = None;
@@ -129,18 +184,23 @@ impl DragSettle {
         shown
     }
 
-    pub fn velocity(&self, now_ns: u64) -> f32 {
-        let (_, at, velocity) = self.finger;
-        if now_ns.saturating_sub(at) > RELEASE_WINDOW_NS { 0.0 } else { velocity }
+    pub fn velocity(&self, device_ns: u64) -> f32 {
+        self.finger.velocity_at(device_ns)[0]
     }
 
-    pub fn release(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) -> f32 {
+    pub fn release_handoff(&mut self, spec: &SettleSpec, raw: Option<f32>, device_ns: u64, now_ns: u64) -> ReleaseHandoff {
+        let shown = self.sample(now_ns);
+        let next = raw.map(|value| [spec.present(value), 0.0]);
+        self.finger.release(next, [shown, 0.0], device_ns, now_ns)
+    }
+
+    pub fn release_at(&mut self, spec: &SettleSpec, raw: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
         if self.committed.take().is_some() {
             if reduced { self.phase = Phase::Rest(self.target()); }
             return self.target();
         }
-        let (offset, velocity) = (self.sample(now_ns), self.velocity(now_ns));
-        self.settle_from(spec, offset, velocity, now_ns, reduced)
+        let handoff = self.release_handoff(spec, raw, device_ns, now_ns);
+        self.settle_from(spec, handoff.from[0], handoff.velocity[0], handoff.start_ns, reduced)
     }
 
     pub fn settle_from(&mut self, spec: &SettleSpec, offset: f32, velocity: f32, now_ns: u64, reduced: bool) -> f32 {
@@ -185,8 +245,16 @@ impl DragSettle {
 
     pub fn retarget(&mut self, spec: &SettleSpec, target: f32, now_ns: u64, reduced: bool) {
         if self.target() == target && !self.is_held() { return; }
-        let (from, velocity) = (self.sample(now_ns), if self.is_held() { self.velocity(now_ns) } else { self.motion_velocity(now_ns) });
-        self.spring_to(spec, from, target, if (target - from) * velocity > 0.0 { velocity } else { 0.0 }, now_ns, reduced);
+        let (from, velocity, start_ns) = if self.is_held() {
+            let shown = self.sample(now_ns);
+            let handoff = self.finger.release(None, [shown, 0.0], now_ns, now_ns);
+            (handoff.from[0], handoff.velocity[0], handoff.start_ns)
+        } else {
+            (self.sample(now_ns), self.motion_velocity(now_ns), now_ns)
+        };
+        let carried = if (target - from) * velocity > 0.0 { velocity } else { 0.0 };
+        let start_ns = if carried != 0.0 { start_ns } else { now_ns };
+        self.spring_to(spec, from, target, carried, start_ns, reduced);
     }
 
     pub fn snap(&mut self, offset: f32) { self.phase = Phase::Rest(offset); }
@@ -264,6 +332,209 @@ impl DragSettle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlideSpec {
+    pub bounds: Option<[[f32; 2]; 2]>,
+    pub deceleration: f32,
+    pub max_speed: f32,
+    pub stop_speed: f32,
+    pub rebound: f32,
+}
+
+impl GlideSpec {
+    pub fn clamp(&self, point: [f32; 2]) -> [f32; 2] {
+        let Some([lo, hi]) = self.bounds else { return point };
+        [0, 1].map(|axis| if lo[axis] > hi[axis] { (lo[axis] + hi[axis]) * 0.5 } else { point[axis].clamp(lo[axis], hi[axis]) })
+    }
+
+    fn cap_velocity(&self, velocity: [f32; 2]) -> [f32; 2] {
+        let speed = velocity[0].hypot(velocity[1]);
+        if self.max_speed > 0.0 && speed > self.max_speed {
+            let scale = self.max_speed / speed;
+            [velocity[0] * scale, velocity[1] * scale]
+        } else {
+            velocity
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GlideSegment {
+    from: [f32; 2],
+    velocity: [f32; 2],
+    start_ns: u64,
+    end_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GlidePhase {
+    Rest([f32; 2]),
+    Held([f32; 2]),
+    Coast { segments: [GlideSegment; 4], count: u8, deceleration: f32, target: [f32; 2] },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragGlide {
+    phase: GlidePhase,
+    finger: DragVelocity,
+}
+
+impl DragGlide {
+    pub fn at(position: [f32; 2]) -> Self {
+        Self { phase: GlidePhase::Rest(position), finger: DragVelocity::start(position, 0) }
+    }
+
+    pub fn is_held(&self) -> bool { matches!(self.phase, GlidePhase::Held(_)) }
+    pub fn is_moving(&self) -> bool { matches!(self.phase, GlidePhase::Coast { .. }) }
+
+    pub fn press_at(&mut self, device_ns: u64, now_ns: u64) -> [f32; 2] {
+        let position = self.sample(now_ns);
+        self.phase = GlidePhase::Held(position);
+        self.finger = DragVelocity::start(position, device_ns);
+        position
+    }
+
+    pub fn drag_at(&mut self, spec: &GlideSpec, raw: [f32; 2], device_ns: u64, _now_ns: u64) -> [f32; 2] {
+        let shown = spec.clamp(raw);
+        self.finger.move_to(shown, device_ns);
+        self.phase = GlidePhase::Held(shown);
+        shown
+    }
+
+    pub fn release_at(&mut self, spec: &GlideSpec, raw: Option<[f32; 2]>, device_ns: u64, now_ns: u64, reduced: bool) -> ReleaseHandoff {
+        let shown = spec.clamp(self.sample(now_ns));
+        let next = raw.map(|point| spec.clamp(point));
+        let mut handoff = self.finger.release(next, shown, device_ns, now_ns);
+        handoff.velocity = if reduced { [0.0; 2] } else { spec.cap_velocity(handoff.velocity) };
+        self.glide_from(spec, handoff.from, handoff.velocity, handoff.start_ns, reduced);
+        handoff
+    }
+
+    pub fn glide_from(&mut self, spec: &GlideSpec, from: [f32; 2], velocity: [f32; 2], start_ns: u64, reduced: bool) {
+        let mut pos = spec.clamp(from);
+        let mut vel = if reduced { [0.0; 2] } else { spec.cap_velocity(velocity) };
+        let k = spec.deceleration;
+        let stop = spec.stop_speed.max(1e-3);
+        if reduced || k <= 0.0 || vel[0].hypot(vel[1]) < stop {
+            self.phase = GlidePhase::Rest(pos);
+            return;
+        }
+        let empty = GlideSegment { from: pos, velocity: [0.0; 2], start_ns, end_ns: start_ns };
+        let mut segments = [empty; 4];
+        let mut count = 0usize;
+        let mut t0 = start_ns;
+        let mut target = pos;
+        while count < segments.len() {
+            if let Some([lo, hi]) = spec.bounds {
+                for axis in 0..2 {
+                    if lo[axis] >= hi[axis] {
+                        vel[axis] = 0.0;
+                    } else if (pos[axis] >= hi[axis] && vel[axis] > 0.0)
+                        || (pos[axis] <= lo[axis] && vel[axis] < 0.0)
+                    {
+                        vel[axis] *= -spec.rebound;
+                        if vel[axis].abs() < 1e-3 { vel[axis] = 0.0; }
+                    }
+                }
+            }
+            let speed = vel[0].hypot(vel[1]);
+            if speed < stop { break; }
+            let stop_s = (speed / stop).ln() / k;
+            let rest = [0, 1].map(|axis| pos[axis] + vel[axis] / k * (1.0 - stop / speed));
+            let hit = if let Some([lo, hi]) = spec.bounds {
+                let mut earliest: Option<(f32, usize, f32)> = None;
+                for axis in 0..2 {
+                    if lo[axis] >= hi[axis] { continue; }
+                    let edge = if vel[axis] > 0.0 && rest[axis] > hi[axis] { Some(hi[axis]) }
+                        else if vel[axis] < 0.0 && rest[axis] < lo[axis] { Some(lo[axis]) }
+                        else { None };
+                    if let Some(edge) = edge {
+                        let decay = 1.0 - (edge - pos[axis]) * k / vel[axis];
+                        if decay > 0.0 && decay < 1.0 {
+                            let dt = -decay.ln() / k;
+                            if dt < stop_s && earliest.is_none_or(|(best, _, _)| dt < best) {
+                                earliest = Some((dt, axis, edge));
+                            }
+                        }
+                    }
+                }
+                earliest
+            } else { None };
+            match hit {
+                Some((dt, axis, edge)) => {
+                    let decay = (-k * dt).exp();
+                    let end_ns = t0.saturating_add((dt * 1e9) as u64);
+                    segments[count] = GlideSegment { from: pos, velocity: vel, start_ns: t0, end_ns };
+                    count += 1;
+                    pos = [0, 1].map(|i| pos[i] + vel[i] / k * (1.0 - decay));
+                    pos[axis] = edge;
+                    pos = spec.clamp(pos);
+                    vel = [vel[0] * decay, vel[1] * decay];
+                    vel[axis] *= -spec.rebound;
+                    if vel[axis].abs() < 1e-3 { vel[axis] = 0.0; }
+                    target = pos;
+                    t0 = end_ns;
+                }
+                None => {
+                    let end_ns = t0.saturating_add((stop_s * 1e9) as u64);
+                    segments[count] = GlideSegment { from: pos, velocity: vel, start_ns: t0, end_ns };
+                    count += 1;
+                    target = spec.clamp(rest);
+                    break;
+                }
+            }
+        }
+        self.phase = if count == 0 {
+            GlidePhase::Rest(target)
+        } else {
+            GlidePhase::Coast { segments, count: count as u8, deceleration: k, target }
+        };
+    }
+
+    pub fn target(&self) -> [f32; 2] {
+        match self.phase {
+            GlidePhase::Rest(pos) | GlidePhase::Held(pos) => pos,
+            GlidePhase::Coast { target, .. } => target,
+        }
+    }
+
+    pub fn end_ns(&self) -> u64 {
+        match self.phase {
+            GlidePhase::Coast { segments, count, .. } if count > 0 => segments[count as usize - 1].end_ns,
+            _ => 0,
+        }
+    }
+
+    pub fn settling(&self, now_ns: u64) -> bool {
+        match self.phase {
+            GlidePhase::Coast { segments, count, .. } => count > 0 && now_ns < segments[count as usize - 1].end_ns,
+            GlidePhase::Rest(_) | GlidePhase::Held(_) => false,
+        }
+    }
+
+    pub fn sample(&self, now_ns: u64) -> [f32; 2] {
+        match self.phase {
+            GlidePhase::Rest(pos) | GlidePhase::Held(pos) => pos,
+            GlidePhase::Coast { segments, count, deceleration, target } => {
+                let slice = &segments[..count as usize];
+                if slice.is_empty() || now_ns >= slice[slice.len() - 1].end_ns {
+                    return target;
+                }
+                let seg = slice.iter().find(|seg| now_ns < seg.end_ns).unwrap_or(&slice[slice.len() - 1]);
+                let t = now_ns.saturating_sub(seg.start_ns) as f32 * 1e-9;
+                let factor = (1.0 - (-deceleration * t).exp()) / deceleration;
+                [seg.from[0] + seg.velocity[0] * factor, seg.from[1] + seg.velocity[1] * factor]
+            }
+        }
+    }
+
+    pub fn finish(&mut self, now_ns: u64) -> bool {
+        if !self.is_moving() || self.settling(now_ns) { return false; }
+        self.phase = GlidePhase::Rest(self.target());
+        true
+    }
+}
+
 pub const SWIPE_FLING_VELOCITY: f32 = 300.0;
 pub const SWIPE_OVERSHOOT: f32 = 0.1;
 
@@ -299,36 +570,37 @@ impl SwipeTrack {
         if !self.tracking() { return SwipeStep::Ignored; }
         match event.phase {
             P::Down => SwipeStep::Held,
-            P::Move => { self.drag(spec, along, event.now_ns, reduced); SwipeStep::Moved }
-            P::Up => {
-                self.drag(spec, along, event.now_ns, reduced);
-                SwipeStep::Released(self.release(spec, event.now_ns, reduced) == Some(true))
-            }
+            P::Move => { self.drag_at(spec, along, event.device_ns, event.now_ns, reduced); SwipeStep::Moved }
+            P::Up => SwipeStep::Released(self.release_at(spec, Some(along), event.device_ns, event.now_ns, reduced) == Some(true)),
             P::Cancel | P::Leave => {
-                self.release(spec, event.now_ns, true);
+                self.release_at(spec, None, event.device_ns, event.now_ns, true);
                 SwipeStep::Released(false)
             }
         }
     }
 
-    pub fn press(&mut self, along: f32, now_ns: u64) {
-        let offset = self.settle.press(now_ns);
+    pub fn press_at(&mut self, along: f32, device_ns: u64, now_ns: u64) {
+        let offset = self.settle.press_at(device_ns, now_ns);
         self.origin = Some(along - offset);
     }
 
-    pub fn drag(&mut self, spec: &SwipeSpec, along: f32, now_ns: u64, reduced: bool) -> bool {
+    pub fn drag_at(&mut self, spec: &SwipeSpec, along: f32, device_ns: u64, now_ns: u64, reduced: bool) -> bool {
         let Some(origin) = self.origin else { return false };
-        self.settle.drag(&spec.settle(), along - origin, now_ns, reduced);
+        self.settle.drag_at(&spec.settle(), along - origin, device_ns, now_ns, reduced);
         true
     }
 
-    pub fn release(&mut self, spec: &SwipeSpec, now_ns: u64, reduced: bool) -> Option<bool> {
-        self.origin.take()?;
-        Some(self.settle.release(&spec.settle(), now_ns, reduced) >= spec.travel)
+    pub fn release_at(&mut self, spec: &SwipeSpec, along: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> Option<bool> {
+        let origin = self.origin.take()?;
+        let raw = along.map(|value| value - origin);
+        Some(self.settle.release_at(&spec.settle(), raw, device_ns, now_ns, reduced) >= spec.travel)
     }
 
     pub fn tracking(&self) -> bool { self.origin.is_some() }
     pub fn offset(&self) -> f32 { self.settle.target() }
+    pub fn settle(&self) -> DragSettle { self.settle }
+    pub fn sample(&self, now_ns: u64) -> f32 { self.settle.sample(now_ns) }
+    pub fn settling(&self, now_ns: u64) -> bool { self.settle.settling(now_ns) }
 }
 
 #[cfg(test)]
@@ -389,9 +661,12 @@ mod tests {
         assert_eq!(spec.target(100.0, 600.0), Some(200.0));
         assert_eq!(spec.target(260.0, 600.0), Some(200.0), "past the last snap a fling settles on it");
         let mut settle = DragSettle::at(0.0);
-        settle.press(0);
-        for (i, at) in [10.0, 22.0, 34.0].iter().enumerate() { settle.drag(&spec, *at, (i as u64 + 1) * 10 * MS, false); }
-        assert_eq!(settle.release(&spec, 31 * MS, false), 80.0, "the drag's own velocity picks the snap");
+        settle.press_at(0, 0);
+        for (i, at) in [10.0, 22.0, 34.0].iter().enumerate() {
+            let t = (i as u64 + 1) * 10 * MS;
+            settle.drag_at(&spec, *at, t, t, false);
+        }
+        assert_eq!(settle.release_at(&spec, None, 31 * MS, 31 * MS, false), 80.0, "the drag's own velocity picks the snap");
     }
 
     #[test]
@@ -435,9 +710,9 @@ mod tests {
     fn a_column_gives_a_little_below_its_minimum_commits_closed_at_the_crossover_mid_drag_and_reopens_only_past_its_hysteresis() {
         let spec = column();
         let mut settle = DragSettle::at(300.0);
-        settle.press(0);
+        settle.press_at(0, 0);
         let mut t = 0;
-        let mut drag = |settle: &mut DragSettle, raw: f32| { t += 8 * MS; (settle.drag(&spec, raw, t, false), t) };
+        let mut drag = |settle: &mut DragSettle, raw: f32| { t += 8 * MS; (settle.drag_at(&spec, raw, t, t, false), t) };
         let gives: Vec<f32> = [240.0, 220.0, 190.0, 160.0, 151.0].iter().map(|raw| 240.0 - drag(&mut settle, *raw).0).collect();
         assert!(gives.windows(2).all(|pair| pair[1] > pair[0]) && gives.iter().all(|give| *give < 16.0), "a heavy, limited give below the minimum: {gives:?}");
         assert_eq!(settle.committed(), None);
@@ -448,19 +723,147 @@ mod tests {
         let (reopened, _) = drag(&mut settle, 205.0);
         assert!(settle.committed().is_none() && reopened > 220.0, "dragging back past the hysteresis point reopens it: {reopened}");
         let (_, at) = drag(&mut settle, 140.0);
-        assert_eq!(settle.release(&spec, at + MS, false), 0.0, "a release while committed closes it");
+        assert_eq!(settle.release_at(&spec, None, at + MS, at + MS, false), 0.0, "a release while committed closes it");
     }
 
     #[test]
     fn low_motion_snaps_releases_and_edge_overshoot_while_a_drag_still_follows_the_finger() {
         let spec = scroll();
         let mut settle = DragSettle::at(0.0);
-        settle.press(0);
-        assert!(settle.drag(&spec, -150.0, 10 * MS, true) < 0.0, "overdrag still shows under low motion");
-        assert_eq!(settle.release(&spec, 11 * MS, true), 0.0);
+        settle.press_at(0, 0);
+        assert!(settle.drag_at(&spec, -150.0, 10 * MS, 10 * MS, true) < 0.0, "overdrag still shows under low motion");
+        assert_eq!(settle.release_at(&spec, None, 11 * MS, 11 * MS, true), 0.0);
         assert_eq!((settle.sample(11 * MS), settle.settling(11 * MS)), (0.0, false));
         settle.fling(&spec, 900.0, 3000.0, 20 * MS, true);
         let path: Vec<f32> = (0..200).map(|i| settle.sample(20 * MS + i * 5 * MS)).collect();
         assert!(path.iter().all(|x| *x <= 1000.0) && *path.last().unwrap() == 1000.0, "a low motion fling stops at the edge without overshoot");
+    }
+
+    #[test]
+    fn release_handoff_starts_on_the_release_frame_with_monotonically_decreasing_steps_for_1d_and_2d_motion() {
+        let assert_strictly_decreasing = |label: &str, last_drag: f32, post: &[f32], dir: f32| {
+            let mut prev = last_drag;
+            let mut deltas = Vec::new();
+            for &pos in post {
+                deltas.push((pos - prev) * dir);
+                prev = pos;
+            }
+            let moving = deltas.iter().rposition(|&d| d.abs() > 1e-3).map_or(0, |i| i + 1);
+            assert!(moving >= 3, "{label}: expected post-release motion, got {deltas:?}");
+            assert!(deltas[0] > 0.0, "{label}: release frame paused or reversed: {deltas:?}");
+            for i in 0..moving {
+                assert!(deltas[i] > 0.0, "{label}: zero or backwards frame at {i}: {deltas:?}");
+                if i > 0 && (i + 1 < moving || deltas[i] > 0.3) {
+                    assert!(deltas[i] < deltas[i - 1] + 1e-3, "{label}: step {i} did not decrease: {deltas:?}");
+                }
+            }
+            assert!(deltas[moving - 1] < deltas[0], "{label}: speed did not decay: {deltas:?}");
+        };
+
+        let dev_base = 900_000 * MS;
+        let now_base = 1_000 * MS;
+        for frame_ns in [16_666_667u64, 8_333_333u64] {
+            let scroll_spec = scroll();
+            let mut settle = DragSettle::at(200.0);
+            settle.press_at(dev_base, now_base);
+            let step = 20.0 * (frame_ns as f32 / 16_666_667.0);
+            let mut pos = 200.0;
+            for i in 1..=6u64 {
+                pos += step;
+                let shown = settle.drag_at(&scroll_spec, pos, dev_base + i * frame_ns, now_base + i * frame_ns, false);
+                assert!((shown - pos).abs() < 1e-3);
+            }
+            let up_dev = dev_base + 7 * frame_ns;
+            let up_now = now_base + 7 * frame_ns;
+            let handoff = settle.release_handoff(&scroll_spec, Some(pos), up_dev, up_now);
+            assert!((handoff.velocity[0] - 1200.0).abs() < 2.0, "duplicate-pos Up keeps full speed: {handoff:?}");
+            settle.settle_from(&scroll_spec, handoff.from[0], handoff.velocity[0], handoff.start_ns, false);
+            let post: Vec<f32> = (0..120).map(|i| settle.sample(up_now + i * frame_ns)).collect();
+            assert_strictly_decreasing("1d scroll coast", pos, &post, 1.0);
+
+            let glide_spec = GlideSpec {
+                bounds: Some([[36.0, 36.0], [1564.0, 964.0]]),
+                deceleration: 9.048477,
+                max_speed: 1080.0,
+                stop_speed: 12.0,
+                rebound: 0.25,
+            };
+            let mut glide = DragGlide::at([720.0, 450.0]);
+            glide.press_at(dev_base, now_base);
+            let mut gpos = [720.0, 450.0];
+            for i in 1..=6u64 {
+                gpos[0] -= step;
+                glide.drag_at(&glide_spec, gpos, dev_base + i * frame_ns, now_base + i * frame_ns);
+            }
+            let gh = glide.release_at(&glide_spec, Some(gpos), up_dev, up_now, false);
+            assert!((gh.velocity[0] + 1080.0).abs() < 1.0, "clamped release speed: {gh:?}");
+            let gpost: Vec<f32> = (0..120).map(|i| glide.sample(up_now + i * frame_ns)[0]).collect();
+            assert_strictly_decreasing("2d bubble glide", gpos[0], &gpost, -1.0);
+
+            let caught_at = up_now + 2 * frame_ns;
+            let mid = glide.sample(caught_at);
+            let taken = glide.press_at(up_dev + 2 * frame_ns, caught_at);
+            assert_eq!(taken, mid, "catching mid-glide starts at the exact shown position");
+
+            let mut wall_glide = DragGlide::at([1500.0, 450.0]);
+            wall_glide.press_at(dev_base, now_base);
+            for i in 1..=4u64 {
+                wall_glide.drag_at(&glide_spec, [1500.0 + i as f32 * 15.0, 450.0], dev_base + i * frame_ns, now_base + i * frame_ns);
+            }
+            let _ = wall_glide.release_at(&glide_spec, Some([1560.0, 450.0]), dev_base + 5 * frame_ns, now_base + 5 * frame_ns, false);
+            for i in 0..80 {
+                let p = wall_glide.sample(now_base + (5 + i) * frame_ns);
+                assert!(p[0] >= 36.0 - 1e-3 && p[0] <= 1564.0 + 1e-3, "wall-bounded glide stays inside bounds: {p:?}");
+            }
+
+            let mut flush_wall = DragGlide::at([1520.0, 450.0]);
+            flush_wall.press_at(dev_base, now_base);
+            flush_wall.drag_at(&glide_spec, [1590.0, 450.0], dev_base + frame_ns, now_base + frame_ns);
+            flush_wall.drag_at(&glide_spec, [1590.0, 450.0], dev_base + 2 * frame_ns, now_base + 2 * frame_ns);
+            let _ = flush_wall.release_at(&glide_spec, Some([1590.0, 450.0]), dev_base + 3 * frame_ns, now_base + 3 * frame_ns, false);
+            for i in 0..80 {
+                let p = flush_wall.sample(now_base + (3 + i) * frame_ns);
+                assert!(p[0] >= 36.0 - 1e-3 && p[0] <= 1564.0 + 1e-3, "flush-wall release stays inside bounds: {p:?}");
+            }
+
+            let mut reduced_glide = DragGlide::at([720.0, 450.0]);
+            reduced_glide.press_at(dev_base, now_base);
+            reduced_glide.drag_at(&glide_spec, [680.0, 450.0], dev_base + frame_ns, now_base + frame_ns);
+            let rh = reduced_glide.release_at(&glide_spec, Some([680.0, 450.0]), dev_base + 2 * frame_ns, now_base + 2 * frame_ns, true);
+            assert_eq!(rh.velocity, [0.0, 0.0]);
+            assert!(!reduced_glide.settling(now_base + 2 * frame_ns));
+            assert_eq!(reduced_glide.sample(now_base + 10 * frame_ns), [680.0, 450.0]);
+
+            let swipe_spec = SwipeSpec::new(400.0, SpringParams::new(1.0, 1.0, 1000.0));
+            let mut track = SwipeTrack::default();
+            track.press_at(100.0, dev_base, now_base);
+            let swipe_steps = (100 * MS / frame_ns).max(6);
+            let fast_step = 252.0 / swipe_steps as f32;
+            let mut sx = 100.0;
+            for i in 1..=swipe_steps {
+                sx += fast_step;
+                let mv = crate::PointerEvent::from_source(
+                    crate::PointerSource::Touch { id: 1 },
+                    crate::PointerPhase::Move,
+                    [sx, 200.0],
+                    [400.0, 800.0],
+                    now_base + i * frame_ns,
+                ).with_device_ns(dev_base + i * frame_ns);
+                assert_eq!(track.pointer(&swipe_spec, &mv, sx, false), SwipeStep::Moved);
+            }
+            let last_swipe_offset = track.sample(now_base + swipe_steps * frame_ns);
+            let swipe_up_dev = dev_base + (swipe_steps + 1) * frame_ns;
+            let swipe_up_now = now_base + (swipe_steps + 1) * frame_ns;
+            let up_ev = crate::PointerEvent::from_source(
+                crate::PointerSource::Touch { id: 1 },
+                crate::PointerPhase::Up,
+                [sx, 200.0],
+                [400.0, 800.0],
+                swipe_up_now,
+            ).with_device_ns(swipe_up_dev);
+            assert_eq!(track.pointer(&swipe_spec, &up_ev, sx, false), SwipeStep::Released(true));
+            let spost: Vec<f32> = (0..80).map(|i| track.sample(swipe_up_now + i * frame_ns)).collect();
+            assert_strictly_decreasing("swipe track spring", last_swipe_offset, &spost, 1.0);
+        }
     }
 }

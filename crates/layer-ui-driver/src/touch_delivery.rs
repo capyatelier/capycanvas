@@ -242,7 +242,7 @@ pub fn run_native_touch_delivery(launch_app: AppLauncher) {
     let at = canvas(0.5, 0.45).map(|v| v as f32);
     for grab in tiles {
         for (phase, position) in [(ContactPhase::Down, [at[0] - 300.0, at[1]]), (ContactPhase::Move, at), (ContactPhase::Up, at)] {
-            let _ = smoke.app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport } });
+            let _ = smoke.app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport, velocity: None } });
         }
         if smoke.query().bubble_count == 1 { break; }
     }

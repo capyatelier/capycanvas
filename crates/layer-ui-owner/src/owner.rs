@@ -4010,17 +4010,6 @@ impl ModelApp for OwnerLoopState {
         let pump_now = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(pump_now);
         self.rt.flush_deferred_ui_snapshot(false);
-        if !self.rt.session.state().workspace.layout.bubbles.bubbles.is_empty() {
-            let bubble_now = self.rt.now_ns();
-            if self.rt.session.step_bubbles(bubble_now) {
-                let change = UiChange {
-                    revision: self.rt.session.state().revision,
-                    regions: layer_ui::regions::BUBBLES,
-                    ..Default::default()
-                };
-                self.rt.publish_snapshot(change, SnapshotSource::Action);
-            }
-        }
         if self.rt.session.renderer_mut().grant_ready_chrome().unwrap_or(false) {
             self.rt.needs_present = true;
             self.tick.immediate_expedite = true;
@@ -4120,6 +4109,21 @@ impl ModelApp for OwnerLoopState {
             if remaining.is_zero() { self.rt.checkpoint_recovery(); } else { next.at(now_wait.saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64)); }
         }
         if let Some(deadline) = self.rt.status.poll(now_wait) { next.at(deadline); }
+        if !self.rt.session.state().workspace.layout.bubbles.bubbles.is_empty() && self.rt.session.bubbles_moving() {
+            let before = self.rt.session.bubble_placements();
+            let still_moving = self.rt.session.step_bubbles(now_wait);
+            if self.rt.session.bubble_placements() != before {
+                let change = UiChange {
+                    revision: self.rt.session.state().revision,
+                    regions: layer_ui::regions::BUBBLES,
+                    ..Default::default()
+                };
+                self.rt.publish_snapshot(change, SnapshotSource::Action);
+            }
+            if still_moving {
+                next.at(now_wait.saturating_add(period_ns));
+            }
+        }
         next
     }
 
@@ -8173,5 +8177,45 @@ mod tests {
         assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed), "closing finishes once the held recovery job ends");
         drop(owner);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn bubble_release_schedules_owner_wakes_until_desk_settles_without_extra_messages() {
+        use layer_ui::{BubbleAction, BubbleGrab, ContactPhase, ToolVariant};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        let viewport = [1200.0, 800.0];
+        let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } };
+        for (phase, pos) in [(ContactPhase::Down, [700.0, 400.0]), (ContactPhase::Move, [700.0, 400.0]), (ContactPhase::Up, [700.0, 400.0])] {
+            owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: pos, viewport, velocity: None } });
+        }
+        owner.turn();
+        let id = owner.runtime().session.state().workspace.layout.bubbles.bubbles[0].id;
+        let bgrab = BubbleGrab::Bubble { id };
+        owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bgrab, phase: ContactPhase::Down, position: [700.0, 400.0], viewport, velocity: None } });
+        owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bgrab, phase: ContactPhase::Move, position: [620.0, 400.0], viewport, velocity: None } });
+        owner.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab: bgrab, phase: ContactPhase::Up, position: [620.0, 400.0], viewport, velocity: Some([-900.0, 0.0]) } });
+        owner.deliver();
+        while owner.ui.try_recv().is_ok() {}
+        let mut published_xs = Vec::new();
+        let mut wake_frames = 0usize;
+        for _ in 0..120 {
+            let wake = owner.render_wake();
+            while let Ok(msg) = owner.ui.try_recv() {
+                if let UiMsg::Snapshot(snap) = msg
+                    && let Some(p) = snap.bubble_placements.iter().find(|p| p.id == id)
+                {
+                    published_xs.push(p.center[0]);
+                }
+            }
+            if wake.is_some() { wake_frames += 1; }
+            if !owner.runtime().session.bubbles_moving() { break; }
+        }
+        assert!(!owner.runtime().session.bubbles_moving(), "desk settled via scheduled owner wakes");
+        assert!(wake_frames >= 10, "owner kept scheduling wakes without extra inbox messages: {wake_frames}");
+        assert!(published_xs.len() >= 10, "owner published bubble placement snapshots while gliding: {published_xs:?}");
+        assert!(published_xs.windows(2).all(|w| w[1] < w[0]), "published positions moved monotonically leftward: {published_xs:?}");
+        assert!(*published_xs.last().unwrap() < 560.0, "bubble glided well past 620.0: {published_xs:?}");
+        let final_center = owner.runtime().session.state().workspace.layout.bubbles.bubbles[0].center(viewport)[0];
+        assert!((*published_xs.last().unwrap() - final_center).abs() < 0.05, "final landed frame was published");
     }
 }

@@ -301,7 +301,7 @@ mod tests {
             let mut retained = read(&mut host);
             for (phase, position) in [(ContactPhase::Down, [800., 20.]), (ContactPhase::Move, [640., 520.])] {
                 host.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
-                    grab: BubbleGrab::Header { id: 2 }, phase, position, viewport: [1600., 1000.],
+                    grab: BubbleGrab::Header { id: 2 }, phase, position, viewport: [1600., 1000.], velocity: None,
                 }}).unwrap();
             }
             let update = host.take_model_update_bytes().unwrap().expect("canvas entry publishes the new native model");
@@ -309,7 +309,7 @@ mod tests {
             assert_eq!(retained["bubbles"].as_array().unwrap().len(), 1);
             assert!(retained["bubbles"][0]["view"]["card"].is_object());
             host.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
-                grab: BubbleGrab::Header { id: 2 }, phase: ContactPhase::Cancel, position: [640., 520.], viewport: [1600., 1000.],
+                grab: BubbleGrab::Header { id: 2 }, phase: ContactPhase::Cancel, position: [640., 520.], viewport: [1600., 1000.], velocity: None,
             }}).unwrap();
             apply(&mut retained, read(&mut host));
             assert!(retained["bubbles"].as_array().unwrap().is_empty(), "cancellation retires the published bubble");
@@ -338,7 +338,7 @@ mod tests {
             }] }).unwrap();
             for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
                 host.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
-                    grab: BubbleGrab::Header { id: layers_header }, phase, position: [640., 520.], viewport: [1600., 1000.],
+                    grab: BubbleGrab::Header { id: layers_header }, phase, position: [640., 520.], viewport: [1600., 1000.], velocity: None,
                 }}).unwrap();
             }
             if drawer {

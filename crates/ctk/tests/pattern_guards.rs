@@ -466,3 +466,35 @@ fn g16_web_pointer_uses_client_coordinates_and_all_hosts_normalize_contacts() {
         assert!(!uses.is_empty(), "G16 host {host} must normalize contact input through content_input::ContactNormalizer");
     }
 }
+
+fn single_clock_settle_calls(line: &str) -> usize {
+    count(line, &[
+        "track.press(", "track.drag(", "track.release(",
+        "settle.press(", "settle.drag(", "settle.release(",
+    ])
+}
+
+fn split_owner_swipe_settle(line: &str) -> usize {
+    usize::from(line.contains("settle_value(") && (line.contains("\"sheet-pull\"") || line.contains("\"swipe\"")))
+}
+
+#[test]
+fn g17_drag_release_handoff_uses_shared_dual_clock_ctk_primitives() {
+    let single_clock = scan_in(&APP_AND_KIT, single_clock_settle_calls);
+    assert_allowed("G17 single-clock DragSettle or SwipeTrack calls; use *_at or SwipeTrack::pointer", single_clock, &[]);
+    let split_owner = scan_in(&["ctk", "layer-ui-kit", "layer-ui-app"], split_owner_swipe_settle);
+    assert_allowed("G17 split-owner SwipeTrack through settle_value; pass DragSettle to present_settle", split_owner, &[]);
+    let bubble_frozen = scan_in(&["layer-ui-kit"], |line| usize::from(line.contains("drag.release(")));
+    assert_allowed("G17 frozen bubble OptimisticDrag::release; use ctk::DragGlide", bubble_frozen, &[]);
+    for planted in [
+        "track.press(origin[0], now_ns);",
+        "swipe.track.drag(&swipe.spec, at[0], now_ns, reduced)",
+        "self.settle.release(&spec, now_ns, reduced)",
+    ] {
+        assert_eq!(single_clock_settle_calls(planted), 1, "{planted}");
+    }
+    assert_eq!(split_owner_swipe_settle("out.settle_value((\"sheet-pull\", dialog.0), target, held, spring);"), 1);
+    assert_eq!(split_owner_swipe_settle("ctx.settle_value((self.stack, \"swipe\"), target, held, motion.navigation);"), 1);
+    assert_eq!(single_clock_settle_calls("self.settle.release_at(&spec, raw, device_ns, now_ns, reduced)"), 0);
+    assert_eq!(split_owner_swipe_settle("out.present_settle((\"sheet-pull\", dialog.0), settle);"), 0);
+}

@@ -2925,7 +2925,7 @@ impl DockLayout {
             viewport[0],
         )
     }
-    pub(crate) fn free_area(&self, viewport: [f32; 2]) -> Bounds {
+    pub fn free_area(&self, viewport: [f32; 2]) -> Bounds {
         let top = self.header_presentation.height.max(crate::HEADER_HEIGHT);
         Bounds {
             x: WORKSPACE_SPACING,

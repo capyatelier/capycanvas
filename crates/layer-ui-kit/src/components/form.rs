@@ -2609,16 +2609,16 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn scroll_views_mut(&mut self) -> [&mut ScrollView; 3] { [&mut self.scroll, &mut self.layer_scroll, &mut self.strip_scroll] }
     pub fn page(&self, transform: TransformId) -> ctk::DialogPage { ctk::DialogPage { key: self.page.0, direction: self.direction, transform } }
 
-    pub fn press_swipe(&mut self, origin: [f32; 2], travel: f32, sheet: bool, now_ns: u64) {
+    pub fn press_swipe(&mut self, origin: [f32; 2], travel: f32, sheet: bool, device_ns: u64, now_ns: u64) {
         let motion = crate::theme::CAPY_METRICS.motion;
         let spec = if sheet { ctk::SwipeSpec::new(travel, motion.bottom_sheet).overshooting() } else { ctk::SwipeSpec::new(travel, motion.navigation) };
         let mut track = ctk::SwipeTrack::default();
-        track.press(origin[usize::from(sheet)], now_ns);
+        track.press_at(origin[usize::from(sheet)], device_ns, now_ns);
         self.swipe = Some(PageSwipeBack { track, spec, vertical: sheet, page: self.page.0, back: None });
     }
 
-    pub fn drag_swipe(&mut self, at: [f32; 2], now_ns: u64, reduced: bool) -> bool {
-        self.swipe.as_mut().is_some_and(|swipe| swipe.track.drag(&swipe.spec, at[usize::from(swipe.vertical)], now_ns, reduced))
+    pub fn drag_swipe(&mut self, at: [f32; 2], device_ns: u64, now_ns: u64, reduced: bool) -> bool {
+        self.swipe.as_mut().is_some_and(|swipe| swipe.track.drag_at(&swipe.spec, at[usize::from(swipe.vertical)], device_ns, now_ns, reduced))
     }
 
     pub fn swipe_pointer(&mut self, event: &ctk::PointerEvent, reduced: bool) -> ctk::SwipeStep {
@@ -2631,11 +2631,13 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn swiping(&self) -> bool { self.swipe.is_some_and(|swipe| swipe.track.tracking()) }
 
     pub fn page_swipe(&self) -> ctk::PageSwipe {
-        match self.swipe.map(|swipe| (swipe, swipe.back)) {
+        match self.swipe {
             None => ctk::PageSwipe::Rest,
-            Some((swipe, None)) => ctk::PageSwipe::Held(swipe.track.offset()),
-            Some((_, Some(false))) => ctk::PageSwipe::Home,
-            Some((swipe, Some(true))) => ctk::PageSwipe::Back { left: swipe.page != self.page.0 },
+            Some(swipe) => ctk::PageSwipe::Active {
+                settle: swipe.track.settle(),
+                back: swipe.back,
+                left: swipe.page != self.page.0,
+            },
         }
     }
     pub fn layer_scroll(&self) -> &ScrollView { &self.layer_scroll }

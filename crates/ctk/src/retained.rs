@@ -114,14 +114,50 @@ pub(crate) struct PaintOverlay {
     pub start: PaintPosition, pub end: PaintPosition, pub generation: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SurfaceExit {
+    Transition { to: SurfaceFrame, transition: Transition },
+    SlideSettle { settle: crate::DragSettle, captured: f32, travel: f32 },
+    FadeSettle { settle: crate::DragSettle, travel: f32 },
+}
+
+impl SurfaceExit {
+    fn reach(self) -> f32 {
+        match self {
+            Self::Transition { to, .. } => to.offset[0].abs().max(to.offset[1].abs()),
+            Self::SlideSettle { captured, travel, .. } => (travel - captured).max(0.0),
+            Self::FadeSettle { .. } => 0.0,
+        }
+    }
+
+    fn frame(self, start_ns: u64, now_ns: u64) -> Option<SurfaceFrame> {
+        match self {
+            Self::Transition { to, transition } =>
+                crate::style::motion::exit_frame(to, transition, now_ns.saturating_sub(start_ns)),
+            Self::SlideSettle { settle, captured, travel } => {
+                let y = settle.sample(now_ns);
+                (y < travel && settle.settling(now_ns)).then_some(SurfaceFrame {
+                    opacity: 1.0, scale: 1.0, offset: [0.0, y - captured],
+                })
+            }
+            Self::FadeSettle { settle, travel } => {
+                let y = settle.sample(now_ns);
+                (y < travel && settle.settling(now_ns)).then_some(SurfaceFrame {
+                    opacity: (1.0 - y / travel.max(1.0)).clamp(0.0, 1.0), scale: 1.0, offset: [0.0, 0.0],
+                })
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PaintedSurface {
-    pub key: u64, pub commands: std::ops::Range<usize>, pub base: TransformId, pub exit: SurfaceFrame, pub transition: Transition, pub pivot: [f32; 2],
+    pub key: u64, pub commands: std::ops::Range<usize>, pub base: TransformId, pub exit: SurfaceExit, pub pivot: [f32; 2],
 }
 
 pub(crate) struct RetiredSurface<K> {
     pub owner: K, pub bounds: Rect, pub key: u64, start_ns: u64,
-    base: TransformId, to: SurfaceFrame, transition: Transition, pivot: [f32; 2],
+    base: TransformId, exit: SurfaceExit, pivot: [f32; 2],
     commands: Vec<DrawCmd>, clips: Vec<ClipNode>, effects: Vec<(EffectId, f32)>, transforms: Vec<SubtreeTransform>,
 }
 
@@ -141,9 +177,9 @@ impl<K> RetiredSurface<K> {
             }
             cmd
         }).collect();
-        let reach = surface.exit.offset[0].abs().max(surface.exit.offset[1].abs());
+        let reach = surface.exit.reach();
         Self {
-            owner, key: surface.key, start_ns: now_ns, base: surface.base, to: surface.exit, transition: surface.transition, pivot: surface.pivot,
+            owner, key: surface.key, start_ns: now_ns, base: surface.base, exit: surface.exit, pivot: surface.pivot,
             bounds: subtree.content_damage_base.iter().fold(subtree.base_rect, |bounds, rect| bounds.union(*rect)).expand(reach),
             commands, clips: subtree.clips.clone(), effects: subtree.effects.iter().map(|&(parent, opacity)| (effect(parent), opacity)).collect(),
             transforms: subtree.transforms.iter().filter(|st| st.id != surface.base).copied().collect(),
@@ -151,7 +187,7 @@ impl<K> RetiredSurface<K> {
     }
 
     pub(crate) fn frame(&self, now_ns: u64) -> Option<SurfaceFrame> {
-        crate::style::motion::exit_frame(self.to, self.transition, now_ns.saturating_sub(self.start_ns))
+        self.exit.frame(self.start_ns, now_ns)
     }
 
     pub(crate) fn splice<T, O>(&self, frame: SurfaceFrame, target: &mut SubtreeSpliceTarget<'_, T, O>) {

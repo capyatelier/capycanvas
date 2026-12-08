@@ -349,6 +349,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         transitions.resolve_settle(hash_key(("settle", key)), target, held, spring, self.now_ns)
     }
 
+    pub fn present_settle(&mut self, key: impl Hash, settle: crate::DragSettle) -> f32 {
+        let Some(transitions) = self.transitions else { return settle.sample(self.now_ns) };
+        self.out.mark_used_interaction();
+        transitions.present_settle(hash_key(("settle", key)), settle, self.now_ns)
+    }
+
     pub fn restart_value(&mut self, key: impl Hash, from: f32, target: f32, transition: Option<Transition>) -> f32 {
         self.resolve_value(key, Some(from), target, transition)
     }
@@ -373,6 +379,13 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn surface<R>(
         &mut self, key: impl Hash, motion: crate::SurfaceMotion, transform: TransformId, pivot: [f32; 2], f: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        self.surface_with_exit(key, motion, transform, pivot, None, f)
+    }
+
+    pub(crate) fn surface_with_exit<R>(
+        &mut self, key: impl Hash, motion: crate::SurfaceMotion, transform: TransformId, pivot: [f32; 2],
+        exit: Option<crate::retained::SurfaceExit>, f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         let key = hash_key(("surface", key));
         let frame = self.transitions.map_or(crate::SurfaceFrame::SETTLED, |transitions| {
             self.out.mark_used_interaction();
@@ -392,7 +405,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             result
         };
         let commands = start..self.out.list.commands.len();
-        if !commands.is_empty() { self.out.surfaces.push(PaintedSurface { key, commands, base, exit: motion.to, transition: motion.exit, pivot }); }
+        if !commands.is_empty() {
+            let exit = exit.unwrap_or(crate::retained::SurfaceExit::Transition { to: motion.to, transition: motion.exit });
+            self.out.surfaces.push(PaintedSurface { key, commands, base, exit, pivot });
+        }
         result
     }
 

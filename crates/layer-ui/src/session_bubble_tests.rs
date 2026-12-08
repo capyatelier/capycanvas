@@ -52,7 +52,7 @@ fn reopening_layers_card_sizes_current_rows_from_intrinsic_measurements() {
 }
 
 fn contact<R: CanvasRenderer>(s: &mut UiSession<R>, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
-    act(s, BubbleAction::Drag { grab, phase, position, viewport: VIEW })
+    act(s, BubbleAction::Drag { grab, phase, position, viewport: VIEW, velocity: None })
 }
 
 #[test]
@@ -914,9 +914,9 @@ fn bubble_edge_dismissal_requires_outward_motion_in_an_unchanged_viewport() {
     contact(&mut s, grab, ContactPhase::Cancel, [0., 0.]).unwrap();
     assert_eq!(s.state.workspace, before, "cancellation coordinates cannot dismiss a bubble");
     contact(&mut s, grab, ContactPhase::Down, FAR).unwrap();
-    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Move, position: FAR, viewport: [600., 400.] }).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Move, position: FAR, viewport: [600., 400.], velocity: None }).unwrap();
     assert_eq!(s.bubbles().len(), 1, "resizing the viewport cannot dismiss a stationary contact");
-    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Cancel, position: FAR, viewport: [600., 400.] }).unwrap();
+    act(&mut s, BubbleAction::Drag { grab, phase: ContactPhase::Cancel, position: FAR, viewport: [600., 400.], velocity: None }).unwrap();
     assert_eq!(s.state.workspace, before);
 }
 
@@ -1839,7 +1839,7 @@ fn dragging_an_open_palette_closes_it_and_reopening_at_the_edge_stays_inside() {
     let before=s.state.workspace.clone();
     let from=s.bubble_placements().into_iter().find(|p|p.id==id).unwrap().center;
     let grab=BubbleGrab::Bubble {id};
-    let drag=|s:&mut UiSession<Recorder>,phase,position| act(s,BubbleAction::Drag {grab,phase,position,viewport}).unwrap();
+    let drag=|s:&mut UiSession<Recorder>,phase,position| act(s,BubbleAction::Drag {grab,phase,position,viewport,velocity:None}).unwrap();
     drag(&mut s,ContactPhase::Down,from);
     assert!(view(&s,id).pill.is_none(),"Dragging closes the palette; its always-published pill rectangle is not a visible surface");
     let edge=[work.x+work.width-12.,work.y+work.height-12.];

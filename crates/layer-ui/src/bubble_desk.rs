@@ -4,7 +4,8 @@ const FRICTION: f32 = 0.963;
 const RETURN: f32 = 0.054;
 const PUSH_SPEED: f32 = 0.12;
 const MAX_SPEED: f32 = 4.5;
-const REBOUND: f32 = 0.25;
+const REBOUND: f32 = BUBBLE_GLIDE_REBOUND;
+const DESK_VEL_FACTOR: f32 = (1.0 - FRICTION) / BUBBLE_GLIDE_DECELERATION;
 const STEP_NS: u64 = 4_166_667;
 const CATCH_UP: f32 = 0.1;
 
@@ -193,13 +194,20 @@ impl Desk {
         }
     }
     pub(crate) fn release(&mut self) {
+        self.release_with_velocity(None);
+    }
+    pub(crate) fn release_with_velocity(&mut self, velocity: Option<[f32; 2]>) {
         let still = self.still;
         let target = self.target.take();
         if let Some(id) = self.grabbed.take()
             && let Some(body) = self.body_mut(id)
         {
             body.rest = target.unwrap_or(body.pos);
-            body.vel = if still { [0.; 2] } else { capped(body.vel) };
+            let raw = match velocity {
+                Some(vel) if vel.into_iter().all(f32::is_finite) => scale(vel, DESK_VEL_FACTOR),
+                _ => body.vel,
+            };
+            body.vel = if still { [0.; 2] } else { capped(raw) };
             body.kicked = length(body.vel) > 0.05;
         }
         self.moved = true;
@@ -266,9 +274,13 @@ impl Desk {
         }
         self.moving()
     }
+    #[cfg(test)]
     pub(crate) fn settled(&self) -> Vec<(u32, [f32; 2])> {
+        self.settled_with_velocity(None)
+    }
+    pub(crate) fn settled_with_velocity(&self, velocity: Option<[f32; 2]>) -> Vec<(u32, [f32; 2])> {
         let mut desk = self.clone();
-        desk.release();
+        desk.release_with_velocity(velocity);
         for _ in 0..2400 {
             if !desk.bodies.iter().any(|b| b.kicked) {
                 break;

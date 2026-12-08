@@ -226,14 +226,14 @@ pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<L
         state.dialogs.scroll().viewport().width
     };
     if travel <= 0.0 { return None; }
-    let (origin, down_ns, pressed) = (ev.pos, ev.now_ns, leaf.clone());
+    let (origin, down_device_ns, down_ns, pressed) = (ev.pos, ev.device_ns, ev.now_ns, leaf.clone());
     let (axis_wanted, along) = if sheet { (ctk::GestureAxis::Vertical, 1) } else { (ctk::GestureAxis::Horizontal, 0) };
     Some(ctk::DirectionalClaim { track: Box::new(move |ctx, ev, axis| {
         if axis != axis_wanted || ev.pos[along] <= origin[along] { return ctk::ClaimProgress::Declined; }
         let state = ctx.state_mut();
         let reduced = state.motion.reduced_motion();
-        state.dialogs.press_swipe(origin, travel, sheet, down_ns);
-        state.dialogs.drag_swipe(ev.pos, ev.now_ns, reduced);
+        state.dialogs.press_swipe(origin, travel, sheet, down_device_ns, down_ns);
+        state.dialogs.drag_swipe(ev.pos, ev.device_ns, ev.now_ns, reduced);
         ctk::ClaimProgress::Accepted((pressed.clone(), rect))
     }) })
 }

@@ -68,6 +68,8 @@ pub struct ContactGesture<'a, T, K> {
     pub pair: Option<PairMotion>,
     pub policy: Policy,
     pub first: bool,
+    pub now_ns: u64,
+    pub device_ns: u64,
 }
 impl<T, K> ContactGesture<'_, T, K> {
     pub fn original_pair(&self) -> Option<[impl Iterator<Item = &T>; 2]> {
@@ -113,13 +115,13 @@ impl<C: Component> MountedContacts<C> {
             self.paths.first()?.iter().any(|(_, offers)| offers.admits(Intent::Hold, self.paths.len())))
             .then(|| self.recognizer.repeat_deadline()).flatten()
     }
-    fn event(&self, intent: Intent, phase: PointerPhase, first: bool) -> ContactGesture<'_, C::Target, C::Key> {
-        ContactGesture { intent, phase, first, policy: self.policy, paths: &self.paths,
+    fn event(&self, intent: Intent, phase: PointerPhase, first: bool, now_ns: u64, device_ns: u64) -> ContactGesture<'_, C::Target, C::Key> {
+        ContactGesture { intent, phase, first, now_ns, device_ns, policy: self.policy, paths: &self.paths,
             pair: self.recognizer.pair_motion().or_else(|| self.recognizer.released_pair(self.policy)) }
     }
     pub(super) fn cancel(&self, ctx: &mut C::EventCtx<'_>, entries: &mut [C], index: &HashMap<C::Key, usize>) -> Update<C::Msg> {
         if self.paths.len() > 1 && let Some(((hit, rect), intent)) = &self.winner && let Some(&i) = index.get(&hit.owner) {
-            return entries[i].handle(ctx, Some(hit), *rect, ComponentInput::ContactGesture(&self.event(*intent, PointerPhase::Cancel, false)));
+            return entries[i].handle(ctx, Some(hit), *rect, ComponentInput::ContactGesture(&self.event(*intent, PointerPhase::Cancel, false, 0, 0)));
         }
         Update::ignored()
     }
@@ -193,7 +195,7 @@ impl<C: Component> Components<C> {
             let first = g.winner.is_none();
             if first { g.select(intent); }
             if (!g.hold_drag || g.holds()) && let Some(((hit, rect), _)) = &g.winner && self.target_is_live(&hit.target) {
-                let ev = g.event(intent, PointerPhase::Move, first);
+                let ev = g.event(intent, PointerPhase::Move, first, now_ns, now_ns);
                 let input = if g.paths.len() == 1 && let Some(down) = &g.down {
                     let pos = g.recognizer.contact_position(contact_id(g.source)).unwrap_or(down.pos);
                     ComponentInput::LongPress(LongPressEvent { source: g.source, pos, modifiers: down.modifiers, now_ns })
@@ -327,7 +329,7 @@ impl<C: Component> Components<C> {
             if let Some(((hit, rect), intent)) = &g.winner {
                 if g.paths.len() > 1 {
                     if phase == Phase::Move || ended {
-                        let ev = g.event(*intent, event.phase, first);
+                        let ev = g.event(*intent, event.phase, first, event.now_ns, event.device_ns);
                         out.merge(self.route_input(&hit.owner, ctx, Some(hit), *rect, ComponentInput::ContactGesture(&ev)));
                     }
                 } else if *intent != Intent::Hold || g.hold_drag && (g.down.is_none() || phase == Phase::Move && g.recognizer.moved()) {

@@ -770,9 +770,10 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
     let layout = frame.layout(heights(frame.content_width()));
     let travel = (viewport[1] - layout.card.y).max(1.0);
     let pull = page.stack.map(|(_, swipe)| swipe).filter(|_| sheet).and_then(|swipe| {
-        let target = match swipe { ctk::PageSwipe::Rest => return None, ctk::PageSwipe::Held(offset) => offset, ctk::PageSwipe::Home => 0.0, ctk::PageSwipe::Back { .. } => travel };
-        let offset = out.settle_value(("sheet-pull", dialog.0), target, matches!(swipe, ctk::PageSwipe::Held(_)), theme.metrics.motion.bottom_sheet);
-        Some((page.pool.id_for((page.slider_key)(hash_key(("sheet-pull", dialog.0)))), offset))
+        let ctk::PageSwipe::Active { settle, back, .. } = swipe else { return None };
+        let offset = out.present_settle(("sheet-pull", dialog.0), settle);
+        let dismiss = (back == Some(true)).then_some((settle, travel));
+        Some(ctk::DialogPull { transform: page.pool.id_for((page.slider_key)(hash_key(("sheet-pull", dialog.0)))), offset, dismiss })
     });
     let motion = DialogMotion { pull, ..motion };
     let own = &responses[..usize::from(page.start.is_some()) + usize::from(page.end.is_some())];

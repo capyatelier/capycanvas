@@ -103,10 +103,17 @@ impl DialogFrame {
 pub enum Presented { Floating, Panel, Slide, Page, BottomSheet }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DialogPull {
+    pub transform: TransformId,
+    pub offset: f32,
+    pub dismiss: Option<(crate::DragSettle, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DialogMotion {
     pub transform: TransformId,
     pub present: Presented,
-    pub pull: Option<(TransformId, f32)>,
+    pub pull: Option<DialogPull>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +135,11 @@ impl DialogPage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PageSwipe { Rest, Held(f32), Home, Back { left: bool } }
+pub enum PageSwipe {
+    Rest,
+    Carried,
+    Active { settle: crate::DragSettle, back: Option<bool>, left: bool },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StackTransition { Over, Sheet, Slide { vertical: bool } }
@@ -208,8 +219,8 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         let memory = ctx.page_stack(self.stack, self.page.key, self.page.direction);
         let extent = self.extent(pane);
         let page_motion = match (self.transition, self.swipe) {
-            (StackTransition::Slide { .. }, PageSwipe::Back { .. }) => PageMotion::Rest,
-            (StackTransition::Over | StackTransition::Sheet, PageSwipe::Rest) | (StackTransition::Slide { .. }, _) => {
+            (StackTransition::Slide { .. }, PageSwipe::Carried | PageSwipe::Active { back: Some(true), .. }) => PageMotion::Rest,
+            (StackTransition::Over | StackTransition::Sheet, PageSwipe::Rest | PageSwipe::Carried) | (StackTransition::Slide { .. }, _) => {
                 let curve = self.transition.progress(motion);
                 let key = (self.stack, "pages");
                 let progress = if memory.changed { ctx.restart_value(key, 0.0, 1.0, Some(curve)) } else { ctx.transition_value(key, 1.0, Some(curve)) };
@@ -222,14 +233,13 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                     (StackTransition::Slide { .. }, Some(direction)) => PageMotion::Slide(direction, progress),
                 }
             }
-            (StackTransition::Over | StackTransition::Sheet, swipe) => {
-                let target = match swipe { PageSwipe::Rest | PageSwipe::Home => 0.0, PageSwipe::Held(offset) => offset, PageSwipe::Back { .. } => extent };
-                let offset = ctx.settle_value((self.stack, "swipe"), target, matches!(swipe, PageSwipe::Held(_)), motion.navigation);
+            (StackTransition::Over | StackTransition::Sheet, PageSwipe::Active { settle, back, left }) => {
+                let offset = ctx.present_settle((self.stack, "swipe"), settle);
                 let covered = 1.0 - offset / extent;
-                match swipe {
-                    PageSwipe::Back { left: true } if offset < extent => PageMotion::Uncover(covered),
-                    PageSwipe::Held(_) | PageSwipe::Back { left: false } => PageMotion::Cover(covered),
-                    PageSwipe::Home if offset > 0.0 => PageMotion::Cover(covered),
+                match (back, left) {
+                    (Some(true), true) if offset < extent => PageMotion::Uncover(offset / extent),
+                    (None, _) | (Some(true), false) => PageMotion::Cover(covered),
+                    (Some(false), _) if offset > 0.0 => PageMotion::Cover(covered),
                     _ => PageMotion::Rest,
                 }
             }
@@ -316,17 +326,22 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
             Presented::Page => style.motion.page_slide(self.layout.card.max_y()),
             Presented::BottomSheet => style.motion.bottom_sheet((self.viewport[1] - self.layout.card.y).max(0.0), ctx.reduced_motion()),
         };
+        let dismiss = self.motion.pull.and_then(|pull| pull.dismiss.map(|(settle, travel)| (settle, pull.offset, travel)));
         if self.modal {
             if style.scrim.0[3] > 0.0 {
-                ctx.surface(("scrim", self.dialog), motion.faded(), self.motion.transform, [0.0; 2], |ctx| ctx.declare(screen).fill(style.scrim).finish());
+                let scrim_exit = dismiss.map(|(settle, _, travel)| crate::retained::SurfaceExit::FadeSettle { settle, travel });
+                ctx.surface_with_exit(("scrim", self.dialog), motion.faded(), self.motion.transform, [0.0; 2], scrim_exit, |ctx| {
+                    ctx.declare(screen).fill(style.scrim).finish()
+                });
             }
             ctx.hit_unconditional(screen, self.scrim);
         }
         let DialogLayout { card, header, body, footer, body_overflow } = self.layout;
         let pivot = if self.motion.present == Presented::Floating { [self.viewport[0] * 0.5, self.viewport[1] * 0.5] } else { [card.x + card.width * 0.5, card.y + card.height * 0.5] };
         let modal = self.modal;
-        let pull = self.motion.pull.map(|(id, y)| (id, [0.0, y]));
-        ctx.surface(self.dialog, motion, self.motion.transform, pivot, |ctx| ctx.translated(pull, |ctx| {
+        let pull = self.motion.pull.map(|pull| (pull.transform, [0.0, pull.offset]));
+        let card_exit = dismiss.map(|(settle, captured, travel)| crate::retained::SurfaceExit::SlideSettle { settle, captured, travel });
+        ctx.surface_with_exit(self.dialog, motion, self.motion.transform, pivot, card_exit, |ctx| ctx.translated(pull, |ctx| {
             ctx.box_shadows(card, Radii::uniform(style.radius), style.shape, &style.shadows);
             ctx.declare(card)
                 .radius(style.radius).shape(style.shape).fill(style.surface_fill).border(style.surface_border)
@@ -1032,5 +1047,163 @@ mod tests {
         assert_eq!(search.sync(false, None, "", 13.0), Some(false));
         assert!(!search.field().is_open());
         assert_eq!(search.sync(false, None, "", 13.0), None);
+    }
+
+    #[test]
+    fn page_stack_swipe_back_and_retired_bottom_sheet_continue_monotonically_from_the_release_frame() {
+        use std::cell::RefCell;
+        use ctk_scene::Color;
+        use crate::{
+            BuildInputs, Component, Components, DefaultDialogClass, DefaultTheme, PaintCtx, PointerEvent,
+            PointerPhase, PointerSource, SceneAssembly, SwipeSpec, SwipeStep, SwipeTrack,
+        };
+        use crate::style::{ControlTransitions, MotionTokens};
+
+        const FRAME: u64 = 16_666_667;
+        let motion = MotionTokens::DEFAULT;
+        let pane = Rect::new(0.0, 0.0, 400.0, 600.0);
+        let pool = StableTransformPool::<u64>::new();
+        let look = StackLook { dim: Color::rgba(0.0, 0.0, 0.0, 0.25), radius: 0.0 };
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let build_stack = |page: u64, dir: std::cmp::Ordering, swipe: PageSwipe, now_ns: u64| {
+            transitions.borrow_mut().step(now_ns, |_| {});
+            transitions.borrow_mut().set_current_owner(Some(1));
+            let mut builder = crate::SubtreeBuilder::<(), u8>::new([400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty());
+            let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
+            let stack = PageStack {
+                stack: 7, page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
+                swipe, transition: StackTransition::Over, look, pool: &pool, key: |k| k,
+            };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(pane).fill(Color::WHITE).finish());
+            transitions.borrow_mut().set_current_owner(None);
+            let offset = |role: &str| builder.transforms.iter().find(|t| t.id == pool.id_for(crate::hash_key((7u64, role)))).map(|t| t.translation);
+            (offset("layer"), offset("leaving"))
+        };
+
+        let _ = build_stack(1, std::cmp::Ordering::Equal, PageSwipe::Rest, 0);
+        let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 1_000_000_000);
+        let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 2_000_000_000);
+
+        let spec = SwipeSpec::new(400.0, motion.navigation);
+        let mut track = SwipeTrack::default();
+        let t0 = 3_000_000_000u64;
+        track.press_at(40.0, t0, t0);
+        let mut x = 40.0;
+        let mut last_drag_x = 0.0;
+        for step in 1..=6u64 {
+            x += 45.0;
+            let now = t0 + step * FRAME;
+            let mv = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Move, [x, 200.0], [400.0, 600.0], now).with_device_ns(now);
+            assert_eq!(track.pointer(&spec, &mv, x, false), SwipeStep::Moved);
+            let (layer, _) = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Active { settle: track.settle(), back: None, left: false }, now);
+            last_drag_x = layer.expect("held layer")[0];
+        }
+        let up_ns = t0 + 7 * FRAME;
+        let up = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Up, [x, 200.0], [400.0, 600.0], up_ns).with_device_ns(up_ns);
+        assert_eq!(track.pointer(&spec, &up, x, false), SwipeStep::Released(true));
+        let (release_layer, _) = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Active { settle: track.settle(), back: Some(true), left: false }, up_ns);
+        let mut positions = vec![release_layer.expect("release frame moves layer")[0]];
+        for frame in 1..=30u64 {
+            let now = up_ns + frame * FRAME;
+            let (_, leaving) = build_stack(1, std::cmp::Ordering::Less, PageSwipe::Active { settle: track.settle(), back: Some(true), left: true }, now);
+            match leaving {
+                Some(t) => positions.push(t[0]),
+                None => break,
+            }
+        }
+        let mut prev = last_drag_x;
+        let deltas: Vec<f32> = positions.iter().map(|&p| { let d = p - prev; prev = p; d }).collect();
+        assert!(deltas.len() >= 3 && deltas[0] > 0.0, "nav swipe-back moves on release frame without pause: {deltas:?}");
+        for i in 0..deltas.len() {
+            assert!(deltas[i] > 0.0, "nav swipe-back paused or reversed across page pop at {i}: {deltas:?} (positions {positions:?})");
+            if i > 0 {
+                assert!(deltas[i] < deltas[i - 1] + 1e-3, "nav swipe-back step {i} did not decrease: {deltas:?}");
+            }
+        }
+
+        struct SheetCtx { open: bool, pull: Option<DialogPull> }
+        struct SheetComp { pool: StableTransformPool<u8> }
+        impl Component for SheetComp {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = SheetCtx;
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+                let ctx = inputs.current_frame();
+                if !ctx.open { return; }
+                let theme = DefaultTheme::dark();
+                let frame = DialogFrame { area: Rect::new(0.0, 0.0, 400.0, 600.0), width: 400.0, align: DialogAlign::Bottom, inset: 12.0, gap: 0.0 };
+                let layout = frame.layout([0.0, 376.0, 0.0]);
+                let surface = self.pool.id_for(1);
+                DialogSurface {
+                    class: DefaultDialogClass::Modal, viewport: [400.0, 600.0], layout, role: Role::Dialog, author: "sheet", label: "Sheet", description: "",
+                    parent: NodeId(1), dialog: NodeId(2), initial_focus: NodeId(2), modal: true, scrim: 1, card: 2, owner: 1,
+                    motion: DialogMotion { transform: surface, present: Presented::BottomSheet, pull: ctx.pull },
+                }.paint(out, &theme, |_, _, _, _| {});
+            }
+        }
+        let mut comps = Components::<SheetComp>::new();
+        comps.sync_order(&[1], |_| SheetComp { pool: StableTransformPool::new() });
+        let mut damage = crate::tree::PodDamageTracker::new();
+        let comp_motion = crate::CompositorMotionState::new();
+        let pull_pool = StableTransformPool::<u8>::new();
+        let pull_tx = pull_pool.id_for(2);
+        let mut build_sheet = |open: bool, pull: Option<DialogPull>, now_ns: u64| {
+            let mut assembly = SceneAssembly::<u8, u8>::new(ctk_scene::TransformTree::new(), [400.0, 600.0], 1.0, 0.0);
+            let mut target = assembly.splice_target();
+            comps.build_selected(&SheetCtx { open, pull }, ([400.0, 600.0], 1.0), now_ns, &mut target, |_| true, |_, _, _| {});
+            assembly.finalize([400.0, 600.0], 0.0, 1, true, now_ns, &mut damage, &comp_motion).0
+        };
+        let sheet_y = |scene: &ctk_scene::SceneTransaction| -> Option<f32> {
+            scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::QuadSdf { rect, .. } if rect.height < 500.0 && rect.height > 300.0 =>
+                    Some(cmd.world_bounds(&scene.transforms).y),
+                _ => None,
+            }).next()
+        };
+        let _ = build_sheet(true, None, 0);
+        let base_scene = build_sheet(true, None, 2_000_000_000);
+        let rest_y = sheet_y(&base_scene).expect("mounted sheet card");
+
+        let sheet_spec = SwipeSpec::new(400.0, motion.bottom_sheet).overshooting();
+        let mut sheet_track = SwipeTrack::default();
+        sheet_track.press_at(300.0, t0, t0);
+        let mut sy = 300.0;
+        let mut last_card_y = rest_y;
+        for step in 1..=5u64 {
+            sy += 38.0;
+            let now = t0 + step * FRAME;
+            let mv = PointerEvent::from_source(PointerSource::Touch { id: 2 }, PointerPhase::Move, [200.0, sy], [400.0, 600.0], now).with_device_ns(now);
+            assert_eq!(sheet_track.pointer(&sheet_spec, &mv, sy, false), SwipeStep::Moved);
+            let offset = sheet_track.sample(now);
+            let built = build_sheet(true, Some(DialogPull { transform: pull_tx, offset, dismiss: None }), now);
+            last_card_y = sheet_y(&built).expect("held sheet");
+        }
+        let sup_ns = t0 + 6 * FRAME;
+        let sup = PointerEvent::from_source(PointerSource::Touch { id: 2 }, PointerPhase::Up, [200.0, sy], [400.0, 600.0], sup_ns).with_device_ns(sup_ns);
+        assert_eq!(sheet_track.pointer(&sheet_spec, &sup, sy, false), SwipeStep::Released(true));
+        let settle = sheet_track.settle();
+        let rel_offset = settle.sample(sup_ns);
+        let rel_scene = build_sheet(true, Some(DialogPull { transform: pull_tx, offset: rel_offset, dismiss: Some((settle, 400.0)) }), sup_ns);
+        let mut card_ys = vec![sheet_y(&rel_scene).expect("release frame sheet")];
+        for frame in 1..=30u64 {
+            let now = sup_ns + frame * FRAME;
+            let retired = build_sheet(false, None, now);
+            match sheet_y(&retired) {
+                Some(y) => card_ys.push(y),
+                None => break,
+            }
+        }
+        let mut prev_y = last_card_y;
+        let y_deltas: Vec<f32> = card_ys.iter().map(|&y| { let d = y - prev_y; prev_y = y; d }).collect();
+        assert!(y_deltas.len() >= 3 && y_deltas[0] > 0.0, "sheet release frame moves immediately without pause: {y_deltas:?}");
+        for i in 0..y_deltas.len() {
+            assert!(y_deltas[i] > 0.0, "sheet paused or reversed across retirement at {i}: {y_deltas:?} (ys {card_ys:?})");
+            if i > 0 {
+                assert!(y_deltas[i] < y_deltas[i - 1] + 1e-3, "sheet step {i} did not decrease across retirement: {y_deltas:?}");
+            }
+        }
     }
 }

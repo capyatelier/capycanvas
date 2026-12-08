@@ -1692,7 +1692,7 @@ impl ScrollView {
                 _ => Update::ignored(),
             },
             PointerPhase::Move => self.move_drag(event),
-            PointerPhase::Up => self.end_drag(event.device_ns, event.now_ns),
+            PointerPhase::Up => self.end_drag(event),
             PointerPhase::Cancel | PointerPhase::Leave => self.cancel_drag(),
         }
     }
@@ -1726,15 +1726,19 @@ impl ScrollView {
     fn start_settle<Msg>(
         &mut self,
         drag: ScrollDragState,
+        from: f32,
         velocity_y: f32,
+        start_ns: u64,
         now_ns: u64,
         resp: &mut Update<Msg>,
     ) {
         let (reach, mut settle, velocity_y) = (self.reach(), drag.settle, velocity_y.clamp(-4000.0, 4000.0));
-        settle.settle_from(&scroll_settle_spec(drag.max_scroll_y, reach), self.offset_y, velocity_y, now_ns, false);
-        match drag.transform_id.filter(|_| settle.is_moving() && drag.max_scroll_y > 0.0) {
+        settle.settle_from(&scroll_settle_spec(drag.max_scroll_y, reach), from, velocity_y, start_ns, false);
+        let shown = settle.sample(now_ns);
+        self.sync_offset(shown, Some(drag.max_scroll_y));
+        match drag.transform_id.filter(|_| settle.settling(now_ns) && drag.max_scroll_y > 0.0) {
             Some(transform) => resp.push_effect(Effect::StartFling(ScrollFlingAnim {
-                key: self.key, scroll_id: drag.scroll_id, transform, offset_y: self.offset_y, velocity_y,
+                key: self.key, scroll_id: drag.scroll_id, transform, offset_y: shown, velocity_y,
                 max_scroll_y: drag.max_scroll_y, reach, settle, settled_max: drag.max_scroll_y,
             })),
             None => self.apply_offset(settle.target(), drag.max_scroll_y, resp),
@@ -1766,7 +1770,7 @@ impl ScrollView {
         let overshoot = std::mem::take(&mut self.overshoot);
         self.offset_y += overshoot;
         let mut settle = crate::DragSettle::at(self.offset_y);
-        settle.press(event.device_ns);
+        settle.press_at(event.device_ns, event.now_ns);
         let axis = self.bound.map_or(Axis::Vertical, |b| b.axis);
         self.drag = Some(ScrollDragState {
             axis,
@@ -1793,7 +1797,7 @@ impl ScrollView {
         if !drag.moved && dy_total.abs() < event.slop() { return resp; }
         (drag.moved, drag.now_ns) = (true, event.now_ns);
         let max = drag.max_scroll_y;
-        let shown = drag.settle.drag(&scroll_settle_spec(max, reach), drag.start_raw_y + dy_total, device_ns, false);
+        let shown = drag.settle.drag_at(&scroll_settle_spec(max, reach), drag.start_raw_y + dy_total, device_ns, event.now_ns, false);
         self.offset_y = shown;
         let needs_rebuild = (shown.clamp(0.0, max.max(0.0)) - self.built_offset_y).abs() >= self.rebuild_threshold;
         if needs_rebuild { self.revision = self.revision.wrapping_add(1); }
@@ -1802,19 +1806,22 @@ impl ScrollView {
         resp
     }
 
-    pub(crate) fn end_drag<Msg>(&mut self, release_ns: u64, now_ns: u64) -> Update<Msg> {
+    pub(crate) fn end_drag<Msg>(&mut self, event: &PointerEvent) -> Update<Msg> {
         if self.thumb_drag.take().is_some() {
             self.revision = self.revision.wrapping_add(1);
             return Update::consumed()
                 .with_release()
                 .with_rebuild();
         }
-        let Some(drag) = self.drag.take() else { return Update::ignored() };
+        let Some(mut drag) = self.drag.take() else { return Update::ignored() };
         let mut resp = Update::consumed()
             .with_release();
         if drag.moved || self.offset_y != self.offset_y.clamp(0.0, drag.max_scroll_y.max(0.0)) {
-            let velocity_y = drag.settle.velocity(release_ns);
-            self.start_settle(drag, velocity_y, now_ns, &mut resp);
+            let reach = self.reach();
+            let spec = scroll_settle_spec(drag.max_scroll_y, reach);
+            let raw = drag.moved.then(|| drag.start_raw_y + (drag.origin_y - drag.axis.along(event.pos)));
+            let handoff = drag.settle.release_handoff(&spec, raw, event.device_ns, event.now_ns);
+            self.start_settle(drag, handoff.from[0], handoff.velocity[0], handoff.start_ns, event.now_ns, &mut resp);
             self.revision = self.revision.wrapping_add(1);
             resp.rebuild = true;
         }
@@ -1830,8 +1837,8 @@ impl ScrollView {
         let Some(drag) = self.drag.take() else { return Update::ignored() };
         let mut resp = Update::consumed().with_release();
         if self.offset_y != self.offset_y.clamp(0.0, drag.max_scroll_y.max(0.0)) {
-            let now_ns = drag.now_ns;
-            self.start_settle(drag, 0.0, now_ns, &mut resp);
+            let (from, now_ns) = (self.offset_y, drag.now_ns);
+            self.start_settle(drag, from, 0.0, now_ns, now_ns, &mut resp);
             resp.rebuild = true;
         }
         resp

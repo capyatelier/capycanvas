@@ -102,14 +102,14 @@ impl WorkspacePart {
 pub(crate) fn reg(table: &mut PartTable<WorkspacePart>, mount: MountId, part: WorkspacePart) -> LocalHit {
     table.register_hit(mount, part.part_key(), part)
 }
-fn release_drawer_swipe(state: &mut HostState, now_ns: u64) -> Option<CustomizationAction> {
+fn release_drawer_swipe(state: &mut HostState, x: Option<f32>, device_ns: u64, now_ns: u64) -> Option<CustomizationAction> {
     let reduced = state.motion.reduced_motion();
     let swipe = state.drawer_swipe.as_mut().filter(|swipe| swipe.held())?;
     if !swipe.placed() {
         state.drawer_swipe = None;
         return None;
     }
-    if swipe.release(now_ns, reduced) { return None; }
+    if swipe.release(x, device_ns, now_ns, reduced) { return None; }
     let crate::hit::DrawerId::Column { group, .. } = swipe.id else { return None };
     Some(CustomizationAction::ToggleColumnDrawer { group, panel: swipe.panel })
 }
@@ -300,7 +300,7 @@ impl WorkspaceController {
         let mut edge = resolved.edge_grab_at(origin, kind, contact);
         if edge.is_none() && inward.is_none() { return None; }
         let original = ctx.layout_arc();
-        let down_ns = ev.now_ns;
+        let (down_device_ns, down_ns) = (ev.device_ns, ev.now_ns);
         Some(ctk::DirectionalClaim { track: Box::new(move |ctx, ev, axis| {
             if !ctx.state().snapshot.as_ref().is_some_and(|s| s.edge_workspace_revision == revision) { return P::Cancelled; }
             let dx = ev.pos[0] - origin[0];
@@ -311,8 +311,8 @@ impl WorkspaceController {
                     let state = ctx.state_mut();
                     let reduced = state.motion.reduced_motion();
                     state.drawer_swipe = (!reduced && state.snapshot.as_ref().is_some_and(|snap| crate::drawers::find_drawer(snap, id).is_none())).then(|| {
-                        let mut swipe = crate::drawers::DrawerSwipe::press(id, panel, origin[0], inward, down_ns);
-                        swipe.drag(ev.pos[0], ev.now_ns, reduced);
+                        let mut swipe = crate::drawers::DrawerSwipe::press(id, panel, origin[0], inward, down_device_ns, down_ns);
+                        swipe.drag(ev.pos[0], ev.device_ns, ev.now_ns, reduced);
                         swipe
                     });
                 }
@@ -469,9 +469,11 @@ impl WorkspaceController {
                 if up { state.workspace.edge_drag = None; }
                 let reduced = state.motion.reduced_motion();
                 if let Some(swipe) = state.drawer_swipe.as_mut().filter(|swipe| swipe.held()) {
-                    swipe.drag(ev.pos[0], ev.now_ns, reduced);
-                    if !up { return Update::consumed().with_rebuild(); }
-                    return release_drawer_swipe(state, ev.now_ns).map_or_else(Update::consumed, cust).with_release().with_rebuild();
+                    if !up {
+                        swipe.drag(ev.pos[0], ev.device_ns, ev.now_ns, reduced);
+                        return Update::consumed().with_rebuild();
+                    }
+                    return release_drawer_swipe(state, Some(ev.pos[0]), ev.device_ns, ev.now_ns).map_or_else(Update::consumed, cust).with_release().with_rebuild();
                 }
                 let Some(drag) = state.workspace.drag.as_mut().filter(|d| !d.is_released()) else {
                     return Update::ignored();
@@ -507,7 +509,7 @@ impl WorkspaceController {
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 state.workspace.edge_drag = None;
-                let closing = release_drawer_swipe(state, ev.now_ns);
+                let closing = release_drawer_swipe(state, None, ev.device_ns, ev.now_ns);
                 let mut update = state.workspace.cancel_interaction(ev, &layout.tabs, state.shell.next_action_seq());
                 if let Some(action) = closing { update.push_intent(AppIntent::from(UiAction::Customize { action })); }
                 update
@@ -1386,7 +1388,7 @@ mod tests {
     fn a_drawer_swiped_from_its_icon_follows_the_finger_and_settles_open_or_closed_by_position_and_speed() {
         use ctk::{PointerEvent, PointerPhase as Phase};
         let viewport = [1600., 1000.];
-        for (reach, step_ms, open) in [(0.8, 16, true), (0.3, 60, false), (0.25, 2, true)] {
+        for (reach, step_ms, open) in [(0.8, 16, true), (0.3, 90, false), (0.25, 2, true)] {
             let mut session = make_session();
             let panel = Panel::Layers;
             let group = session.state().workspace.layout.panel_group(panel).unwrap();
