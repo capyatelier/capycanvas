@@ -727,7 +727,17 @@ impl Cache {
         let (plan,frame)=(contact.plan,contact.source);
         let patch=Patch::of(contact,tiled,frame);
         let span=display_mips::cell_span(plan.level);
-        let mut reduced=contact.reduced_tiles(std::iter::empty());reduced.extend(&contact.refill);
+        let kept_phased:BTreeSet<_>=contact.next.as_ref().map_or_default(|(_,changed,predicted,_)| {
+            let changed_phased:BTreeSet<_>=contact.phased(changed).collect();
+            contact.predicted.iter()
+                .filter(|tile|predicted.contains(*tile) && r.liquify.as_ref().is_some_and(|liquify|liquify.preview_unchanged(target,**tile)))
+                .flat_map(|tile|phased_tiles(*tile,contact.source.phase))
+                .filter(|tile|!changed_phased.contains(tile))
+                .collect()
+        });
+        let mut reduced=contact.reduced_tiles(std::iter::empty());
+        reduced.retain(|tile|!kept_phased.contains(tile));
+        reduced.extend(&contact.refill);
         let mut inputs=std::mem::take(&mut contact.inputs);
         let cells=std::mem::take(&mut contact.cells);
         let stale=std::mem::take(&mut contact.stale);
