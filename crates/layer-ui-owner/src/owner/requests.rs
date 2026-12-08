@@ -661,7 +661,7 @@ impl HostRequests {
     }
 
     fn begin_dialog(&mut self, id: RequestId, session: &mut Session, source: DocumentExport, presets: ExportPresets) -> Result<UiChange, String> {
-        let capabilities = ExportDialogCapabilities { profile_import: true, formats: vec![ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Jpeg,
+        let capabilities = ExportDialogCapabilities { profile_import: true, formats: vec![ExportFormat::Png, ExportFormat::Svg, ExportFormat::Tiff, ExportFormat::Jpeg,
             ExportFormat::Webp, ExportFormat::PngHdr, ExportFormat::JpegHdr, ExportFormat::AvifHdr, ExportFormat::Exr] };
         let profiles = layer_ui::ExportForm::new_localized(session.engine().document(), session.localization()).profiles;
         session.begin_export_dialog(id.request, ExportDialogContext::new(source, capabilities, profiles), presets)?;

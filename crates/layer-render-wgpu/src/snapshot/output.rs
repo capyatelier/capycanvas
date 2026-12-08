@@ -99,6 +99,34 @@ impl SnapshotRenderer {
         self.output_extent = extent;
         Ok(())
     }
+    pub fn scene(&self) -> &Arc<SceneSnapshot> {
+        &self.scene
+    }
+    pub fn output_extent(&self) -> [u32; 2] {
+        self.output_extent
+    }
+    pub fn output_resolution(&self) -> Option<layer_core::ImageResolution> {
+        self.output_metadata.resolution
+    }
+    pub fn render_scoped_png(
+        &self,
+        scene: Arc<SceneSnapshot>,
+        scope: SceneScope,
+        extent: [u32; 2],
+    ) -> Result<Vec<u8>, String> {
+        let gpu = self.renderer.snapshot_gpu();
+        let mut scoped = gpu.capture_scene(scene, scope, self.control.clone()).map_err(|e| e.to_string())?;
+        scoped.set_output_extent(extent)?;
+        let target = SourceInterpretation {
+            channels: SourceChannels::Rgba,
+            depth: layer_core::color::SampleDepth::U8,
+            profile: layer_core::color::ColorProfile::Builtin(layer_core::color::RgbSpace::Srgb),
+            profile_assumed: false,
+        };
+        let mut png = std::io::Cursor::new(Vec::new());
+        scoped.write_png(&mut png, &target, layer_core::color::OutputEncoding::default(), None)?;
+        Ok(png.into_inner())
+    }
     /// Profiled output writes a copy. Callers publish their temporary file only
     /// after success; cancellation, codec or capture failure may leave it partial.
     pub fn write_png(

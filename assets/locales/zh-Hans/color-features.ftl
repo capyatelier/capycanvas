@@ -403,3 +403,4 @@ color-proof-invalid-rendition = SDR呈现设置无效
 color-proof-invalid-value = 校样值无效
 color-features-color-applying = 正在应用色彩更改…
 color-features-color-file-exists = 已存在同名文件。请选择其他名称。
+color-features-export-format-svg = SVG 矢量

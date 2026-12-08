@@ -1,0 +1,743 @@
+use layer_core::authored::vector::{Cap, FillRule, Join, PaintEntry, PathGeometry, PathItem, Stroke, VectorObject};
+use layer_core::authored::{OccurrenceContent, OccurrenceHandle, SceneIndex, SceneScope, SceneSnapshot, SceneView};
+use layer_core::color::{RgbColor, RgbSpace};
+use layer_core::{EffectKind, ImageResolution, LayerBlend, ResolutionUnit};
+use layer_render_wgpu::snapshot::SnapshotRenderer;
+use layer_ui::{ExportBackground, ExportRecipe};
+use std::fmt::Write as _;
+use std::io::Write;
+use std::sync::Arc;
+
+const STROKE_OUTLINE_TOLERANCE: f64 = 0.25;
+
+fn fmt_num(v: f64) -> String {
+    let v = if v.abs() < 1e-4 { 0. } else { v };
+    let rounded = (v * 1000.).round() / 1000.;
+    let mut s = format!("{rounded:.3}");
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    if s == "-0" || s.is_empty() {
+        "0".into()
+    } else {
+        s
+    }
+}
+
+fn fmt_opacity(v: f64) -> String {
+    let clamped = v.clamp(0., 1.);
+    let rounded = (clamped * 10_000.).round() / 10_000.;
+    let mut s = format!("{rounded:.4}");
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    if s.is_empty() { "0".into() } else { s }
+}
+
+fn srgb_hex_alpha(color: RgbColor) -> Option<(String, f64)> {
+    let [r, g, b, a] = color.encoded_in(RgbSpace::Srgb).ok()?;
+    let byte = |c: f32| (c.clamp(0., 1.) * 255.).round() as u8;
+    Some((format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b)), f64::from(a.clamp(0., 1.))))
+}
+
+fn css_blend_mode(blend: LayerBlend) -> Option<&'static str> {
+    match blend {
+        LayerBlend::Multiply => Some("multiply"),
+        LayerBlend::Screen => Some("screen"),
+        LayerBlend::Overlay => Some("overlay"),
+        LayerBlend::Darken => Some("darken"),
+        LayerBlend::Lighten => Some("lighten"),
+        LayerBlend::ColorDodge => Some("color-dodge"),
+        LayerBlend::ColorBurn => Some("color-burn"),
+        LayerBlend::HardLight => Some("hard-light"),
+        LayerBlend::SoftLight => Some("soft-light"),
+        LayerBlend::Difference => Some("difference"),
+        LayerBlend::Exclusion => Some("exclusion"),
+        LayerBlend::Hue => Some("hue"),
+        LayerBlend::Saturation => Some("saturation"),
+        LayerBlend::Color => Some("color"),
+        LayerBlend::Luminosity => Some("luminosity"),
+        _ => None,
+    }
+}
+
+fn cap_attr(cap: Cap) -> &'static str {
+    match cap {
+        Cap::Butt => "butt",
+        Cap::Round => "round",
+        Cap::Square => "square",
+    }
+}
+
+fn join_attr(join: Join) -> &'static str {
+    match join {
+        Join::Miter => "miter",
+        Join::Round => "round",
+        Join::Bevel => "bevel",
+    }
+}
+
+fn fill_rule_attr(rule: FillRule) -> &'static str {
+    match rule {
+        FillRule::NonZero => "nonzero",
+        FillRule::EvenOdd => "evenodd",
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn geometry_path_d(geometry: &PathGeometry) -> String {
+    let mut d = String::new();
+    for subpath in geometry.subpaths() {
+        if subpath.is_empty() {
+            continue;
+        }
+        if !d.is_empty() {
+            d.push(' ');
+        }
+        let first = subpath.anchor(0).point();
+        let _ = write!(d, "M {} {}", fmt_num(first[0]), fmt_num(first[1]));
+        let seg_count = subpath.segment_count();
+        if seg_count == 0 {
+            let _ = write!(d, " L {} {}", fmt_num(first[0]), fmt_num(first[1]));
+            continue;
+        }
+        for i in 0..seg_count {
+            let seg = subpath.segment(i);
+            let closing = subpath.closed && i + 1 == seg_count;
+            if seg.is_line() {
+                if !closing {
+                    let _ = write!(d, " L {} {}", fmt_num(seg.to[0]), fmt_num(seg.to[1]));
+                }
+            } else {
+                let _ = write!(
+                    d,
+                    " C {} {} {} {} {} {}",
+                    fmt_num(seg.control[0][0]),
+                    fmt_num(seg.control[0][1]),
+                    fmt_num(seg.control[1][0]),
+                    fmt_num(seg.control[1][1]),
+                    fmt_num(seg.to[0]),
+                    fmt_num(seg.to[1]),
+                );
+            }
+        }
+        if subpath.closed {
+            d.push_str(" Z");
+        }
+    }
+    d
+}
+
+fn rings_path_d(rings: &[Vec<[f64; 2]>]) -> String {
+    let mut d = String::new();
+    for ring in rings {
+        if ring.len() < 3 {
+            continue;
+        }
+        if !d.is_empty() {
+            d.push(' ');
+        }
+        let _ = write!(d, "M {} {}", fmt_num(ring[0][0]), fmt_num(ring[0][1]));
+        for p in &ring[1..] {
+            let _ = write!(d, " L {} {}", fmt_num(p[0]), fmt_num(p[1]));
+        }
+        d.push_str(" Z");
+    }
+    d
+}
+
+fn write_stroke_attrs(out: &mut String, stroke: &Stroke, hex: &str, alpha: f64) {
+    let _ = write!(out, " stroke=\"{hex}\"");
+    if alpha < 0.9999 {
+        let _ = write!(out, " stroke-opacity=\"{}\"", fmt_opacity(alpha));
+    }
+    let _ = write!(
+        out,
+        " stroke-width=\"{}\" stroke-linecap=\"{}\" stroke-linejoin=\"{}\"",
+        fmt_num(stroke.width),
+        cap_attr(stroke.cap),
+        join_attr(stroke.join),
+    );
+    if stroke.join == Join::Miter && (stroke.miter_limit - 4.).abs() > 1e-4 {
+        let _ = write!(out, " stroke-miterlimit=\"{}\"", fmt_num(stroke.miter_limit));
+    }
+}
+
+fn emit_path_item(out: &mut String, item: &PathItem) {
+    if item.hidden {
+        return;
+    }
+    let d = geometry_path_d(&item.geometry);
+    if d.is_empty() {
+        return;
+    }
+    if let [PaintEntry::Fill(fill), PaintEntry::Stroke(stroke)] = item.style.entries.as_ref()
+        && stroke.profile.is_none()
+        && stroke.width > 0.
+        && let (Some((f_hex, f_alpha)), Some((s_hex, s_alpha))) = (
+            fill.paint.rgb().and_then(srgb_hex_alpha),
+            stroke.paint.rgb().and_then(srgb_hex_alpha),
+        )
+    {
+        let _ = write!(out, "<path d=\"{d}\" fill=\"{f_hex}\"");
+        if f_alpha < 0.9999 {
+            let _ = write!(out, " fill-opacity=\"{}\"", fmt_opacity(f_alpha));
+        }
+        let _ = write!(out, " fill-rule=\"{}\"", fill_rule_attr(item.fill_rule));
+        write_stroke_attrs(out, stroke, &s_hex, s_alpha);
+        out.push_str("/>\n");
+        return;
+    }
+    for entry in item.style.entries.iter() {
+        match entry {
+            PaintEntry::Fill(fill) => {
+                let Some((hex, alpha)) = fill.paint.rgb().and_then(srgb_hex_alpha) else { continue };
+                if alpha <= 0. {
+                    continue;
+                }
+                let _ = write!(out, "<path d=\"{d}\" fill=\"{hex}\"");
+                if alpha < 0.9999 {
+                    let _ = write!(out, " fill-opacity=\"{}\"", fmt_opacity(alpha));
+                }
+                let _ = writeln!(out, " fill-rule=\"{}\" stroke=\"none\"/>", fill_rule_attr(item.fill_rule));
+            }
+            PaintEntry::Stroke(stroke) if stroke.width > 0. => {
+                let Some((hex, alpha)) = stroke.paint.rgb().and_then(srgb_hex_alpha) else { continue };
+                if alpha <= 0. {
+                    continue;
+                }
+                if stroke.profile.is_some() {
+                    let rings = item.stroke_outline(stroke, STROKE_OUTLINE_TOLERANCE);
+                    let outline_d = rings_path_d(&rings);
+                    if outline_d.is_empty() {
+                        continue;
+                    }
+                    let _ = write!(out, "<path d=\"{outline_d}\" fill=\"{hex}\"");
+                    if alpha < 0.9999 {
+                        let _ = write!(out, " fill-opacity=\"{}\"", fmt_opacity(alpha));
+                    }
+                    out.push_str(" fill-rule=\"nonzero\" stroke=\"none\"/>\n");
+                } else {
+                    let _ = write!(out, "<path d=\"{d}\" fill=\"none\"");
+                    write_stroke_attrs(out, stroke, &hex, alpha);
+                    out.push_str("/>\n");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_vector_layer(out: &mut String, vector: &VectorObject, offset: [f64; 2], opacity: f32, blend: LayerBlend) {
+    out.push_str("<g");
+    if offset[0].abs() > 1e-4 || offset[1].abs() > 1e-4 {
+        let _ = write!(out, " transform=\"translate({},{})\"", fmt_num(offset[0]), fmt_num(offset[1]));
+    }
+    if opacity < 0.9999 {
+        let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(opacity)));
+    }
+    if let Some(mode) = css_blend_mode(blend) {
+        let _ = write!(out, " style=\"mix-blend-mode:{mode}\"");
+    }
+    out.push_str(">\n");
+    for (_, item) in vector.paths().rev() {
+        emit_path_item(out, item);
+    }
+    out.push_str("</g>\n");
+}
+
+fn collect_subtree_members(scene: SceneView<'_>, root: OccurrenceHandle, out: &mut Vec<OccurrenceHandle>) {
+    if !out.contains(&root) {
+        out.push(root);
+    }
+    for &desc in &scene.descendants(root) {
+        if !out.contains(&desc) {
+            out.push(desc);
+        }
+        for att in scene.attached(desc) {
+            if !out.contains(&att) {
+                collect_subtree_members(scene, att, out);
+            }
+        }
+    }
+    for att in scene.attached(root) {
+        if !out.contains(&att) {
+            collect_subtree_members(scene, att, out);
+        }
+    }
+}
+
+fn emit_raster_image(
+    out: &mut String,
+    renderer: &SnapshotRenderer,
+    members: Vec<OccurrenceHandle>,
+    neutralize: Option<OccurrenceHandle>,
+    extents: [[u32; 2]; 2],
+    opacity: f32,
+    blend: LayerBlend,
+) -> Result<(), String> {
+    let [doc_extent, out_extent] = extents;
+    let base = renderer.scene();
+    let scoped_scene = if let Some(target) = neutralize {
+        let mut artwork = base.artwork.clone();
+        if let Some(occ) = artwork.occurrences.get_mut(target) {
+            occ.opacity = 1.0;
+            occ.blend = LayerBlend::Normal;
+        }
+        let index = Arc::new(SceneIndex::build(&artwork)?);
+        let mut snap = SceneSnapshot::new(artwork, index, base.owner, base.revision, base.context.clone());
+        snap.memory = base.memory.clone();
+        Arc::new(snap)
+    } else {
+        base.clone()
+    };
+    let png = renderer.render_scoped_png(scoped_scene, SceneScope::Members(members.into()), out_extent)?;
+    let encoded = base64_encode(&png);
+    let _ = write!(out, "<image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"", doc_extent[0], doc_extent[1]);
+    if opacity < 0.9999 {
+        let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(opacity)));
+    }
+    if let Some(mode) = css_blend_mode(blend) {
+        let _ = write!(out, " style=\"mix-blend-mode:{mode}\"");
+    }
+    let _ = writeln!(out, " href=\"data:image/png;base64,{encoded}\"/>");
+    Ok(())
+}
+
+fn has_visible_modifiers(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
+    scene.mask(h).is_some_and(|(m, _)| m.enabled)
+        || scene.attached_effects(h).iter().any(|&e| scene.occurrence(e).is_some_and(|o| o.visible))
+        || scene.clipped(h).iter().any(|&c| scene.occurrence(c).is_some_and(|o| o.visible))
+}
+
+fn is_standalone_adjustment(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
+    scene.attachment_target(h).is_none()
+        && scene.effect(h).is_some_and(|e| e.program.kind == EffectKind::Adjustment)
+}
+
+fn emit_stack(
+    out: &mut String,
+    renderer: &SnapshotRenderer,
+    scene: SceneView<'_>,
+    parent: Option<OccurrenceHandle>,
+    doc_extent: [u32; 2],
+    out_extent: [u32; 2],
+) -> Result<(), String> {
+    let entries: Vec<OccurrenceHandle> = scene
+        .children(parent)
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&h| {
+            scene.attachment_target(h).is_none()
+                && scene.occurrence(h).is_some_and(|o| o.visible && !matches!(o.content, OccurrenceContent::Selection(_)))
+        })
+        .collect();
+
+    let start = if let Some(last_adj) = entries.iter().rposition(|&h| is_standalone_adjustment(scene, h)) {
+        let mut members = Vec::new();
+        for &h in &entries[..=last_adj] {
+            collect_subtree_members(scene, h, &mut members);
+        }
+        emit_raster_image(out, renderer, members, None, [doc_extent, out_extent], 1.0, LayerBlend::Normal)?;
+        last_adj + 1
+    } else {
+        0
+    };
+
+    for &h in &entries[start..] {
+        let Some(occ) = scene.occurrence(h) else { continue };
+        let modifiers = has_visible_modifiers(scene, h);
+        match occ.content {
+            OccurrenceContent::Vector(vh) if !modifiers => {
+                if let Some(vector) = scene.artwork().vectors.get(vh) {
+                    emit_vector_layer(out, vector, scene.occurrence_offset64(h), occ.opacity, occ.blend);
+                }
+            }
+            OccurrenceContent::Stack(_) if !modifiers && !(occ.blend == LayerBlend::PassThrough && occ.opacity < 0.9999) => {
+                let mut styles = Vec::new();
+                if let Some(mode) = css_blend_mode(occ.blend) {
+                    styles.push(format!("mix-blend-mode:{mode}"));
+                }
+                if occ.blend != LayerBlend::PassThrough {
+                    styles.push("isolation:isolate".into());
+                }
+                out.push_str("<g");
+                if occ.opacity < 0.9999 {
+                    let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(occ.opacity)));
+                }
+                if !styles.is_empty() {
+                    let _ = write!(out, " style=\"{}\"", styles.join(";"));
+                }
+                out.push_str(">\n");
+                emit_stack(out, renderer, scene, Some(h), doc_extent, out_extent)?;
+                out.push_str("</g>\n");
+            }
+            OccurrenceContent::Effect(_) if !modifiers && scene.effect(h).and_then(|e| e.constant_color()).is_some() => {
+                let color = scene.effect(h).and_then(|e| e.constant_color()).unwrap();
+                if let Some((hex, alpha)) = srgb_hex_alpha(color) && alpha > 0. {
+                    let _ = write!(out, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"{hex}\"", doc_extent[0], doc_extent[1]);
+                    if alpha < 0.9999 {
+                        let _ = write!(out, " fill-opacity=\"{}\"", fmt_opacity(alpha));
+                    }
+                    if occ.opacity < 0.9999 {
+                        let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(occ.opacity)));
+                    }
+                    if let Some(mode) = css_blend_mode(occ.blend) {
+                        let _ = write!(out, " style=\"mix-blend-mode:{mode}\"");
+                    }
+                    out.push_str("/>\n");
+                }
+            }
+            OccurrenceContent::Selection(_) => {}
+            _ => {
+                let mut members = Vec::new();
+                collect_subtree_members(scene, h, &mut members);
+                let bake_opacity = matches!(occ.content, OccurrenceContent::Stack(_)) && occ.blend == LayerBlend::PassThrough;
+                let (neutralize, opacity, blend) = if bake_opacity {
+                    (None, 1.0, LayerBlend::Normal)
+                } else {
+                    (Some(h), occ.opacity, occ.blend)
+                };
+                emit_raster_image(out, renderer, members, neutralize, [doc_extent, out_extent], opacity, blend)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn svg_dimensions(out_extent: [u32; 2], resolution: Option<ImageResolution>) -> (String, String) {
+    match resolution {
+        Some(res) => {
+            let (unit, scale) = match res.unit {
+                ResolutionUnit::Inch => ("in", 1.),
+                ResolutionUnit::Centimetre => ("cm", 1.),
+                ResolutionUnit::Metre => ("mm", 1000.),
+            };
+            let dims = [0, 1].map(|axis| {
+                let [num, den] = res.density[axis];
+                let per_unit = f64::from(num) / f64::from(den);
+                format!("{}{unit}", fmt_num(f64::from(out_extent[axis]) / per_unit * scale))
+            });
+            (dims[0].clone(), dims[1].clone())
+        }
+        None => (out_extent[0].to_string(), out_extent[1].to_string()),
+    }
+}
+
+pub fn write_svg(
+    renderer: &mut SnapshotRenderer,
+    mut output: impl Write,
+    recipe: &ExportRecipe,
+) -> Result<layer_color::OutputStatistics, String> {
+    let scene_snap = renderer.scene().clone();
+    let scene = scene_snap.view();
+    let doc_extent = scene.composition().size;
+    let out_extent = renderer.output_extent();
+    let resolution = renderer.output_resolution();
+    let (width_attr, height_attr) = svg_dimensions(out_extent, resolution);
+
+    let mut svg = String::new();
+    let _ = writeln!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width_attr}\" height=\"{height_attr}\" viewBox=\"0 0 {} {}\">",
+        doc_extent[0], doc_extent[1]
+    );
+    match recipe.background {
+        ExportBackground::White => {
+            let _ = writeln!(svg, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"#ffffff\"/>", doc_extent[0], doc_extent[1]);
+        }
+        ExportBackground::Black => {
+            let _ = writeln!(svg, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"#000000\"/>", doc_extent[0], doc_extent[1]);
+        }
+        ExportBackground::Preserve => {}
+    }
+    emit_stack(&mut svg, renderer, scene, None, doc_extent, out_extent)?;
+    svg.push_str("</svg>\n");
+    output.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(layer_color::OutputStatistics::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NativeHost, Renderer, export::ExportTask};
+    use layer_core::authored::vector::{
+        Anchor, Cap, Fill, ItemId, Join, LiveShape, Paint, PaintEntry, PathGeometry, PathItem, Record,
+        ShapeKind, Stroke, Style, Subpath, VectorObject, WidthKnot, WidthProfile,
+    };
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::{BlendSpace, Document, DocumentNames, Editor, ImageResolution, LayerBlend};
+    use layer_render_wgpu::WgpuRasterizer;
+    use layer_ui::{CommandId, ExportDraftAction, ExportFormat, ExportRecipe, ExportResolution, LayerAction, UiAction, UiSession};
+    use std::io::Cursor;
+
+    fn group_has_image(group: &resvg::usvg::Group) -> bool {
+        group.children().iter().any(|node| match node {
+            resvg::usvg::Node::Image(_) => true,
+            resvg::usvg::Node::Group(sub) => group_has_image(sub),
+            _ => false,
+        })
+    }
+
+    fn render_tree_group(
+        group: &resvg::usvg::Group,
+        root_tx: resvg::tiny_skia::Transform,
+        parent_tx: resvg::tiny_skia::Transform,
+        pixmap: &mut resvg::tiny_skia::PixmapMut,
+    ) {
+        use resvg::tiny_skia::{BlendMode, Pixmap, PixmapPaint, Transform};
+        use resvg::usvg;
+
+        for node in group.children() {
+            match node {
+                usvg::Node::Image(img) if img.is_visible() => {
+                    if let usvg::ImageKind::PNG(data) = img.kind() {
+                        let decoded = Pixmap::decode_png(data).expect("embedded PNG decodes");
+                        let paint = PixmapPaint {
+                            opacity: 1.0,
+                            blend_mode: BlendMode::SourceOver,
+                            quality: resvg::tiny_skia::FilterQuality::Bilinear,
+                        };
+                        let tx = root_tx.pre_concat(img.abs_transform());
+                        pixmap.draw_pixmap(0, 0, decoded.as_ref(), &paint, tx, None);
+                    }
+                }
+                usvg::Node::Group(sub) => {
+                    if group_has_image(sub) {
+                        let child_parent_tx = parent_tx.pre_concat(sub.transform());
+                        if sub.opacity().get() >= 0.9999 && sub.blend_mode() == usvg::BlendMode::Normal {
+                            render_tree_group(sub, root_tx, child_parent_tx, pixmap);
+                        } else {
+                            let mut sub_pix = Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
+                            render_tree_group(sub, root_tx, child_parent_tx, &mut sub_pix.as_mut());
+                            let paint = PixmapPaint {
+                                opacity: sub.opacity().get(),
+                                blend_mode: match sub.blend_mode() {
+                                    usvg::BlendMode::Multiply => BlendMode::Multiply,
+                                    usvg::BlendMode::Screen => BlendMode::Screen,
+                                    _ => BlendMode::SourceOver,
+                                },
+                                quality: resvg::tiny_skia::FilterQuality::Nearest,
+                            };
+                            pixmap.draw_pixmap(0, 0, sub_pix.as_ref(), &paint, Transform::identity(), None);
+                        }
+                    } else if let Some(bbox) = node.abs_layer_bounding_box() {
+                        let tx = root_tx.pre_concat(parent_tx).pre_translate(bbox.x(), bbox.y());
+                        resvg::render_node(node, tx, pixmap);
+                    }
+                }
+                _ => {
+                    if let Some(bbox) = node.abs_layer_bounding_box() {
+                        let tx = root_tx.pre_concat(parent_tx).pre_translate(bbox.x(), bbox.y());
+                        resvg::render_node(node, tx, pixmap);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_svg(svg: &str, width: u32, height: u32) -> resvg::tiny_skia::Pixmap {
+        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("SVG parses with usvg");
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).unwrap();
+        let sx = width as f32 / tree.size().width();
+        let sy = height as f32 / tree.size().height();
+        let root_tx = resvg::tiny_skia::Transform::from_scale(sx, sy);
+        render_tree_group(tree.root(), root_tx, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        pixmap
+    }
+
+    #[test]
+    fn svg_export_preserves_vectors_paint_blend_opacity_masks_hidden_and_units_and_matches_render() {
+        let mut document = Document::new(
+            layer_core::authored::PortableId::random(),
+            128,
+            96,
+            DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        crate::test_support::composition_mut(&mut document).blend = BlendSpace::Perceptual;
+        crate::test_support::composition_mut(&mut document).resolution = Some(ImageResolution::ppi(64));
+
+        let mut editor = Editor::new(document);
+        let blue = Paint::color(RgbColor::new(RgbSpace::Srgb, [0.1, 0.3, 0.85, 1.0]).unwrap());
+        let orange = Paint::color(RgbColor::new(RgbSpace::Srgb, [0.95, 0.45, 0.1, 1.0]).unwrap());
+        let green = Paint::color(RgbColor::new(RgbSpace::Srgb, [0.1, 0.7, 0.25, 1.0]).unwrap());
+
+        let rect_shape = LiveShape { kind: ShapeKind::Rectangle { radii: [0.; 4] }, center: [64., 48.], size: [72., 48.], rotation: 0. };
+        let mut rect_stroke = Stroke::new(orange.clone(), 6.0);
+        rect_stroke.cap = Cap::Square;
+        rect_stroke.join = Join::Bevel;
+        rect_stroke.miter_limit = 6.0;
+        let rect_item = PathItem {
+            shape: Some(Arc::new(rect_shape)),
+            ..PathItem::new(
+                ItemId(1),
+                Arc::new(rect_shape.geometry().unwrap()),
+                Arc::new(Style::new(vec![
+                    PaintEntry::Fill(Fill { paint: blue, unknown: None }),
+                    PaintEntry::Stroke(rect_stroke),
+                ])),
+            )
+        };
+
+        let mut profile_stroke = Stroke::new(green, 10.0);
+        profile_stroke.cap = Cap::Round;
+        profile_stroke.join = Join::Round;
+        profile_stroke.profile = Some(Arc::new(
+            WidthProfile::new(vec![
+                WidthKnot::new(0, 0.0, 0.2, 0.2),
+                WidthKnot::new(0, 0.5, 1.0, 1.0),
+                WidthKnot::new(0, 1.0, 0.3, 0.3),
+            ])
+            .unwrap(),
+        ));
+        let line_item = PathItem::new(
+            ItemId(2),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([16., 76.]), Anchor::corner([112., 76.])], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(profile_stroke)])),
+        );
+
+        let mut hidden_item = PathItem::new(
+            ItemId(3),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([0., 0.]), Anchor::corner([128., 96.])], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: orange, unknown: None })])),
+        );
+        hidden_item.hidden = true;
+
+        let object = VectorObject::from_records(vec![Record::Path(line_item), Record::Path(rect_item), Record::Path(hidden_item)]);
+        let (_, edit) = editor.document().create_vector_layer_edit("Vector", object, None, 0).unwrap();
+        editor.perform(edit).unwrap();
+
+        let hidden_shape = LiveShape { kind: ShapeKind::Rectangle { radii: [0.; 4] }, center: [64., 48.], size: [128., 96.], rotation: 0. };
+        let hidden_path = PathItem::new(
+            ItemId(10),
+            Arc::new(hidden_shape.geometry().unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+                paint: Paint::color(RgbColor::new(RgbSpace::Srgb, [1., 0., 1., 1.]).unwrap()),
+                unknown: None,
+            })])),
+        );
+        let (_, edit) = editor.document().create_vector_layer_edit("Hidden", VectorObject::from_records(vec![Record::Path(hidden_path)]), None, 0).unwrap();
+        editor.perform(edit).unwrap();
+
+        let mask_rect = LiveShape { kind: ShapeKind::Rectangle { radii: [0.; 4] }, center: [104., 22.], size: [24., 24.], rotation: 0. };
+        let mask_path = PathItem::new(
+            ItemId(20),
+            Arc::new(mask_rect.geometry().unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Fill(Fill {
+                paint: Paint::color(RgbColor::new(RgbSpace::Srgb, [0.8, 0.1, 0.2, 1.]).unwrap()),
+                unknown: None,
+            })])),
+        );
+        let (_, edit) = editor.document().create_vector_layer_edit("Masked", VectorObject::from_records(vec![Record::Path(mask_path)]), None, 0).unwrap();
+        editor.perform(edit).unwrap();
+
+        let document = editor.document().clone();
+        let gpu = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let mut host = NativeHost::new(layer_ui::Platform::Mac).unwrap();
+        *host.session = UiSession::new(
+            Renderer(Some(gpu.into())),
+            document,
+            [128, 96],
+            layer_ui::Platform::Mac,
+        )
+        .unwrap();
+
+        let layer_id = |host: &NativeHost, name: &str| host.session.state().layers.iter().find(|l| l.label == name).unwrap().id;
+        let vec_token = layer_id(&host, "Vector");
+        host.session.dispatch(UiAction::SetLayerOpacity { id: Some(vec_token), opacity: 0.8 }).unwrap();
+        host.session.dispatch(UiAction::Layer { action: LayerAction::Blend { id: vec_token, value: LayerBlend::Multiply as u32 } }).unwrap();
+        let hidden_token = layer_id(&host, "Hidden");
+        host.session.dispatch(UiAction::SetLayerVisibility { id: hidden_token, visible: false }).unwrap();
+        let masked_token = layer_id(&host, "Masked");
+        host.session.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: masked_token, replace: false } }).unwrap();
+
+        let paint_source = {
+            let interpretation = layer_core::color::source::SourceInterpretation {
+                channels: layer_core::color::source::SourceChannels::Rgba,
+                depth: layer_core::color::SampleDepth::U8,
+                profile: layer_core::color::ColorProfile::Builtin(RgbSpace::Srgb),
+                profile_assumed: false,
+            };
+            let mut builder = layer_core::color::source::SourceBuilder::new([32, 24], interpretation, 1 << 20).unwrap();
+            let row: Vec<u8> = [40u8, 120, 220, 255].repeat(32);
+            for _ in 0..24 {
+                builder.push_row(&row).unwrap();
+            }
+            builder.finish().unwrap()
+        };
+        host.session.import_layer_source("Painted", paint_source).unwrap();
+
+        host.session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+        let request = host.session.state().requests.last().unwrap().id;
+        let mut task = ExportTask::capture(&host.session, request, "Art.capy", RgbSpace::Srgb).unwrap();
+
+        let svg_recipe = ExportRecipe::web_share().draft_canonical(ExportDraftAction::Format(ExportFormat::Svg)).recipe;
+        task.configure(svg_recipe).unwrap();
+        let mut svg_bytes = Cursor::new(Vec::new());
+        task.write(&mut svg_bytes, Default::default()).unwrap();
+        let svg = String::from_utf8(svg_bytes.into_inner()).unwrap();
+
+        assert!(svg.contains("width=\"2in\" height=\"1.5in\" viewBox=\"0 0 128 96\""), "physical units + viewBox:\n{svg}");
+        assert!(svg.contains("stroke-linecap=\"square\""), "constant stroke cap:\n{svg}");
+        assert!(svg.contains("stroke-linejoin=\"bevel\""), "constant stroke join:\n{svg}");
+        assert!(svg.contains("fill-rule=\"nonzero\""), "fill rule:\n{svg}");
+        assert!(svg.contains("mix-blend-mode:multiply"), "CSS blend mode:\n{svg}");
+        assert!(svg.contains("opacity=\"0.8\""), "layer opacity:\n{svg}");
+        assert!(svg.contains("data:image/png;base64,"), "embedded PNG for paint and masked layer:\n{svg}");
+        assert!(!svg.contains("#ff00ff"), "hidden layer omitted");
+
+        let svg_pix = render_svg(&svg, 128, 96);
+
+        let png_recipe = ExportRecipe::web_share();
+        task.configure(png_recipe).unwrap();
+        let mut png_bytes = Cursor::new(Vec::new());
+        task.write(&mut png_bytes, Default::default()).unwrap();
+        let ref_pix = resvg::tiny_skia::Pixmap::decode_png(&png_bytes.into_inner()).unwrap();
+
+        assert_eq!(svg_pix.data().len(), ref_pix.data().len());
+        let mut diff_sum = 0u64;
+        let mut large_diffs = 0usize;
+        for (a, b) in svg_pix.data().as_chunks::<4>().0.iter().zip(ref_pix.data().as_chunks::<4>().0) {
+            let max_ch = (0..4).map(|i| a[i].abs_diff(b[i])).max().unwrap();
+            diff_sum += u64::from(max_ch);
+            if max_ch > 18 {
+                large_diffs += 1;
+            }
+        }
+        let mean_diff = diff_sum as f64 / (128. * 96.);
+        assert!(mean_diff < 2.5, "mean pixel channel diff too high: {mean_diff:.2}");
+        assert!(large_diffs < (128 * 96) / 25, "too many mismatched pixels ({large_diffs})");
+
+        let px_recipe = ExportRecipe {
+            resolution: ExportResolution::Omit,
+            ..ExportRecipe::web_share().draft_canonical(ExportDraftAction::Format(ExportFormat::Svg)).recipe
+        };
+        task.configure(px_recipe).unwrap();
+        let mut px_bytes = Cursor::new(Vec::new());
+        task.write(&mut px_bytes, Default::default()).unwrap();
+        let px_svg = String::from_utf8(px_bytes.into_inner()).unwrap();
+        assert!(px_svg.contains("width=\"128\" height=\"96\" viewBox=\"0 0 128 96\""), "pixel dimensions:\n{px_svg}");
+    }
+}

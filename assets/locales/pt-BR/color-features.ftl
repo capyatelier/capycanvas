@@ -406,3 +406,4 @@ color-proof-invalid-rendition = Configurações de aparência SDR inválidas
 color-proof-invalid-value = Valor de prova inválido
 color-features-color-applying = Aplicando alteração de cor…
 color-features-color-file-exists = Já existe um arquivo com esse nome. Escolha outro nome.
+color-features-export-format-svg = Vetor SVG

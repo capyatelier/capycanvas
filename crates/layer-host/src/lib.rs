@@ -7,6 +7,8 @@ pub mod browser_memory;
 pub mod clipboard;
 #[cfg(not(target_arch="wasm32"))]
 pub mod export;
+#[cfg(not(target_arch="wasm32"))]
+mod svg_export;
 pub mod gpu;
 #[cfg(not(target_arch="wasm32"))]
 pub mod handles;

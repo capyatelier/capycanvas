@@ -17,6 +17,7 @@ pub enum ExportFormat {
     AvifHdr,
     AvifHdrMapped,
     Png,
+    Svg,
     Tiff,
     Jpeg,
     Webp,
@@ -25,7 +26,8 @@ impl ExportFormat {
     pub fn localized_name(self, localizer: &crate::Localizer) -> std::sync::Arc<str> {
         use crate::MessageId as M;
         localizer.text(match self { Self::Exr => M::COLOR_FEATURES_EXPORT_FORMAT_EXR,
-            Self::Png => M::COLOR_FEATURES_EXPORT_FORMAT_PNG, Self::Tiff => M::COLOR_FEATURES_EXPORT_FORMAT_TIFF,
+            Self::Png => M::COLOR_FEATURES_EXPORT_FORMAT_PNG, Self::Svg => M::COLOR_FEATURES_EXPORT_FORMAT_SVG,
+            Self::Tiff => M::COLOR_FEATURES_EXPORT_FORMAT_TIFF,
             Self::Jpeg => M::COLOR_FEATURES_EXPORT_FORMAT_JPEG, Self::Webp => M::COLOR_FEATURES_EXPORT_FORMAT_WEBP,
             Self::PngHdr => M::COLOR_FEATURES_EXPORT_FORMAT_PQ, Self::PngHdrMapped => M::COLOR_FEATURES_EXPORT_FORMAT_PQ_CLIPPED,
             Self::JpegHdr => M::COLOR_FEATURES_EXPORT_FORMAT_JPEG_HDR,
@@ -52,6 +54,7 @@ impl ExportFormat {
         match self {
             Self::Exr => &["exr"],
             Self::Png | Self::PngHdr | Self::PngHdrMapped => &["png"],
+            Self::Svg => &["svg"],
             Self::Tiff => &["tif", "tiff"],
             Self::Jpeg | Self::JpegHdr | Self::JpegHdrMapped => &["jpg", "jpeg"],
             Self::AvifHdr | Self::AvifHdrMapped => &["avif"],
@@ -65,6 +68,7 @@ impl ExportFormat {
         match self {
             Self::Exr => "OpenEXR · 32-bit float",
             Self::Png => "PNG image",
+            Self::Svg => "SVG vector",
             Self::PngHdr => "HDR PNG · BT.2020 PQ",
             Self::PngHdrMapped => "HDR PNG · clipped to PQ range",
             Self::Tiff => "TIFF image",
@@ -77,7 +81,7 @@ impl ExportFormat {
     /// SDR formats that can carry a delivery profile with these channels.
     fn sdr_choices(channels: ProfileChannels) -> Vec<Self> {
         match channels {
-            ProfileChannels::Rgb => vec![Self::Png, Self::Tiff, Self::Jpeg, Self::Webp],
+            ProfileChannels::Rgb => vec![Self::Png, Self::Svg, Self::Tiff, Self::Jpeg, Self::Webp],
             ProfileChannels::Gray => vec![Self::Png, Self::Tiff, Self::Jpeg],
             ProfileChannels::Cmyk => vec![Self::Tiff, Self::Jpeg],
         }
@@ -369,6 +373,9 @@ impl ExportRecipe {
                     value.tiff_density()?;
                 }
                 ExportFormat::Exr | ExportFormat::AvifHdr | ExportFormat::AvifHdrMapped => (),
+                ExportFormat::Svg => {
+                    value.validate()?;
+                }
                 ExportFormat::Jpeg | ExportFormat::JpegHdr | ExportFormat::JpegHdrMapped => {
                     value.jfif_density()?;
                 }
@@ -429,7 +436,7 @@ impl ExportMetadataView {
     }
     pub fn localized_for(format: ExportFormat, keep: MetadataKeep, localizer: &crate::Localizer) -> Self {
         use crate::MessageId as M;
-        let available = format != ExportFormat::Exr;
+        let available = !matches!(format, ExportFormat::Exr | ExportFormat::Svg);
         Self {
             label: localizer.text(M::COLOR_FEATURES_EXPORT_METADATA),
             choices: MetadataKeep::ALL.into_iter().map(|value| MetadataChoice { value,
@@ -438,7 +445,7 @@ impl ExportMetadataView {
                     MetadataKeep::None => M::COLOR_FEATURES_EXPORT_METADATA_NONE }) }).collect(),
             remove_location: localizer.text(M::COLOR_FEATURES_EXPORT_REMOVE_LOCATION),
             location: available && keep == MetadataKeep::All, available,
-            note: (!available).then(|| localizer.text(M::COLOR_FEATURES_EXPORT_METADATA_EXR)),
+            note: (format == ExportFormat::Exr).then(|| localizer.text(M::COLOR_FEATURES_EXPORT_METADATA_EXR)),
         }
     }
 }
@@ -547,7 +554,12 @@ impl ExportRecipe {
             self.format = if cmyk { ExportFormat::Tiff } else { ExportFormat::Png };
         }
         let jpeg = self.format == ExportFormat::Jpeg;
-        let eight_bit = jpeg || self.format == ExportFormat::Webp;
+        let svg = self.format == ExportFormat::Svg;
+        let eight_bit = jpeg || svg || self.format == ExportFormat::Webp;
+        if svg {
+            self.profile = ExportProfile::builtin(RgbSpace::Srgb);
+            self.encoding = Default::default();
+        }
         if eight_bit { self.depth = SampleDepth::U8; }
         if (jpeg || cmyk) && self.background == ExportBackground::Preserve { self.background = ExportBackground::White; }
         if self.depth != SampleDepth::U8 { self.encoding.dither = OutputDither::None; }
@@ -559,11 +571,12 @@ impl ExportRecipe {
         let choices = ExportFormat::sdr_choices(self.profile.channels);
         let cmyk = self.profile.channels == ProfileChannels::Cmyk;
         let jpeg = self.format == ExportFormat::Jpeg;
-        let eight_bit = jpeg || self.format == ExportFormat::Webp;
+        let svg = self.format == ExportFormat::Svg;
+        let eight_bit = jpeg || svg || self.format == ExportFormat::Webp;
         let formats: Vec<_> = if self.format.is_hdr() { vec![ExportFormat::JpegHdr, ExportFormat::AvifHdr, ExportFormat::PngHdr, ExportFormat::Exr] } else { choices };
         let depths: Vec<_> = if self.format == ExportFormat::Exr { vec![SampleDepth::F32] } else if self.format.is_hdr() { vec![SampleDepth::U16] } else if eight_bit { vec![SampleDepth::U8] } else { vec![SampleDepth::U8, SampleDepth::U16] };
         let backgrounds: Vec<_> = if self.format.gainmap()==Some(layer_color::photo::GainMapFormat::Jpeg) { vec![ExportBackground::Preserve, ExportBackground::White, ExportBackground::Black] } else if self.format.is_hdr() { vec![ExportBackground::Preserve] } else if jpeg || cmyk { vec![ExportBackground::White, ExportBackground::Black] } else { vec![ExportBackground::Preserve, ExportBackground::White, ExportBackground::Black] };
-        let dithers: Vec<_> = if self.depth == SampleDepth::U8 { vec![OutputDither::None, OutputDither::Stochastic8] } else { vec![OutputDither::None] };
+        let dithers: Vec<_> = if self.depth == SampleDepth::U8 && !svg { vec![OutputDither::None, OutputDither::Stochastic8] } else { vec![OutputDither::None] };
         let ppi = match self.resolution {ExportResolution::Ppi(value)=>value,_=>300};
         let choices = ExportChoices::new_localized(&formats, &depths, &backgrounds, &dithers,
             &[RenderingIntent::RelativeColorimetric,RenderingIntent::Perceptual,RenderingIntent::Saturation,RenderingIntent::AbsoluteColorimetric],
@@ -670,7 +683,7 @@ mod tests {
             let localizer = crate::Localizer::shared(language);
             for depth in [SampleDepth::U8, SampleDepth::U16, SampleDepth::F16, SampleDepth::F32] {
                 let color = DocumentColor { space: RgbSpace::Srgb, depth };
-                for format in [ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp,
+                for format in [ExportFormat::Png, ExportFormat::Svg, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp,
                     ExportFormat::Exr, ExportFormat::PngHdr, ExportFormat::PngHdrMapped,
                     ExportFormat::JpegHdr, ExportFormat::JpegHdrMapped, ExportFormat::AvifHdr, ExportFormat::AvifHdrMapped] {
                     let recipe = ExportRecipe { format, ..ExportRecipe::web_share() };
@@ -829,7 +842,7 @@ mod tests {
             assert!(!integer.formats.contains(&format));
         }
         let sdr = ExportRecipe::web_share().draft_canonical(ExportDraftAction::Refresh);
-        assert_eq!(sdr.formats, [ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp]);
+        assert_eq!(sdr.formats, [ExportFormat::Png, ExportFormat::Svg, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp]);
         assert_eq!(sdr.depths, [SampleDepth::U8, SampleDepth::U16]);
     }
 
@@ -865,7 +878,7 @@ mod tests {
         assert_eq!(webp.recipe.background, ExportBackground::Preserve);
         assert_eq!(webp.backgrounds, [ExportBackground::Preserve, ExportBackground::White, ExportBackground::Black]);
         assert_eq!(webp.dithers, [layer_core::color::OutputDither::None, layer_core::color::OutputDither::Stochastic8]);
-        assert_eq!(webp.formats, [ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp]);
+        assert_eq!(webp.formats, [ExportFormat::Png, ExportFormat::Svg, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp]);
         assert_eq!(webp.recipe.interpretation().channels, SourceChannels::Rgba);
         webp.recipe.validate().unwrap();
         assert_eq!((ExportFormat::Webp.extension(), ExportFormat::Webp.name()), ("webp", "WebP · lossless"));

@@ -769,3 +769,4 @@ color-proof-invalid-rendition = Pengaturan tampilan SDR tidak valid
 color-proof-invalid-value = Nilai Simulasi Cetak tidak valid
 color-features-color-applying = Menerapkan perubahan warna…
 color-features-color-file-exists = File dengan nama itu sudah ada. Pilih nama lain.
+color-features-export-format-svg = Vektor SVG

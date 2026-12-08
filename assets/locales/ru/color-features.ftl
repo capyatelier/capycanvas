@@ -406,3 +406,4 @@ color-proof-invalid-rendition = Недопустимые настройки от
 color-proof-invalid-value = Недопустимое значение цветопробы
 color-features-color-applying = Применение изменения цвета…
 color-features-color-file-exists = Файл с таким именем уже существует. Выберите другое имя.
+color-features-export-format-svg = Вектор SVG

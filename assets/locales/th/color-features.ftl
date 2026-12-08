@@ -394,3 +394,4 @@ color-proof-invalid-rendition = การตั้งค่าการแสด
 color-proof-invalid-value = ค่าปรู๊ฟสีไม่ถูกต้อง
 color-features-color-applying = กำลังใช้การเปลี่ยนสี…
 color-features-color-file-exists = มีไฟล์ชื่อนี้อยู่แล้ว เลือกชื่ออื่น
+color-features-export-format-svg = เวกเตอร์ SVG

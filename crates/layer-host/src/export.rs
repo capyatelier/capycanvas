@@ -22,6 +22,7 @@ pub fn write_recipe(
     match recipe.format {
         ExportFormat::Exr => renderer.write_exr(output),
         ExportFormat::Png => renderer.write_png(output, &target, recipe.encoding, matte),
+        ExportFormat::Svg => crate::svg_export::write_svg(renderer, output, recipe),
         ExportFormat::Tiff => renderer.write_tiff(output, &target, recipe.encoding, matte),
         ExportFormat::Jpeg => renderer.write_jpeg(
             output,

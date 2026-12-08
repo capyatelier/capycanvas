@@ -410,7 +410,7 @@ impl ExportDialogState {
             })).collect();
         let draft=self.fields.clone().with_profile(profile.clone()).draft_localized(ExportDraftAction::Refresh,localizer);
         let formats=draft.formats.into_iter().filter(|format|self.context.capabilities.supports(*format))
-            .map(|value|ExportChoice {value,label:match value {ExportFormat::Png=>"PNG".into(),ExportFormat::Tiff=>"TIFF".into(),ExportFormat::Jpeg=>"JPEG".into(),format=>format.localized_name(localizer)}}).collect();
+            .map(|value|ExportChoice {value,label:match value {ExportFormat::Png=>"PNG".into(),ExportFormat::Svg=>"SVG".into(),ExportFormat::Tiff=>"TIFF".into(),ExportFormat::Jpeg=>"JPEG".into(),format=>format.localized_name(localizer)}}).collect();
         let outputs=[(ExportDialogOutput::Sdr,Arc::<str>::from("SDR")),(ExportDialogOutput::Native,copy.hdr_native.clone()),
             (ExportDialogOutput::Jpeg,copy.format_jpeg_hdr.clone()),(ExportDialogOutput::Avif,copy.format_avif_hdr.clone()),(ExportDialogOutput::Exr,copy.format_exr.clone())]
             .into_iter().filter(|(value,_)|self.supports_output(*value)).map(|(value,label)|ExportChoice {value,label}).collect::<Vec<_>>();
@@ -473,11 +473,11 @@ impl ExportDialogState {
             bounds:self.bounds,enlarge:self.enlarge,ppi:self.ppi,flatten:self.flatten,dither:self.dither,clip:self.clip,
             show_output,show_size:matches!(self.fields.size,ExportSize::Fit {..}),show_ppi:matches!(self.fields.resolution,ExportResolution::Ppi(_)),
             show_color:!hdr||(jpeg&&(transparent||self.flatten)),show_background:!hdr||jpeg,show_depth:!hdr&&draft.depths.len()>1,depth_enabled:draft.depths.len()>1,show_conversion:!hdr,conversion_open:self.conversion,
-            show_dither:!hdr&&self.fields.depth==SampleDepth::U8,show_quality:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif)||(!hdr&&self.fields.format==ExportFormat::Jpeg),
+            show_dither:!hdr&&draft.dithers.len()>1,show_quality:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif)||(!hdr&&self.fields.format==ExportFormat::Jpeg),
             show_flatten:jpeg&&(transparent||self.flatten),show_rendition:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif),
             show_clip:hdr&&self.output!=ExportDialogOutput::Exr&&(self.clip||self.preview.range_exceeded),
             show_metadata:show_metadata&&metadata.available,show_location:show_metadata&&metadata.location,show_metadata_note:show_metadata&&metadata.note.is_some(),metadata,
-            show_print_profile:!hdr&&self.context.source.output().proof.is_some(),print_profile_name:self.context.source.output().proof.as_ref().map(|proof|proof.name.clone()),
+            show_print_profile:!hdr&&self.fields.format!=ExportFormat::Svg&&self.context.source.output().proof.is_some(),print_profile_name:self.context.source.output().proof.as_ref().map(|proof|proof.name.clone()),
             profile_ready:self.profile_error.is_none(),profile_import:self.context.capabilities.profile_import,
             jpeg_note:!hdr&&self.fields.format==ExportFormat::Jpeg,precision_note,compression_note:!hdr&&self.fields.format==ExportFormat::Jpeg,
             size_summary,size_subtitle,color_title,color_subtitle,preset:self.preset,destination:self.destination,preset_names,preset_enabled,preset_labels,

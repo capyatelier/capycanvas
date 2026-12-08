@@ -1964,6 +1964,7 @@ dependencies = [
  "layer-web-store",
  "percent-encoding",
  "pollster",
+ "resvg",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",

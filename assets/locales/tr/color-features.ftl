@@ -406,3 +406,4 @@ color-proof-invalid-rendition = Geçersiz SDR görünüm ayarları
 color-proof-invalid-value = Geçersiz Renk provası değeri
 color-features-color-applying = Renk değişikliği uygulanıyor…
 color-features-color-file-exists = Bu adla bir dosya zaten var. Başka bir ad seçin.
+color-features-export-format-svg = SVG vektör
