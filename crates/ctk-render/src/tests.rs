@@ -112,7 +112,12 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
 }
 
 fn headless_device() -> (wgpu::Device, wgpu::Queue) {
-    static SHARED: std::sync::OnceLock<(wgpu::Device, wgpu::Queue)> = std::sync::OnceLock::new();
+    let (_, device, queue) = headless_gpu();
+    (device, queue)
+}
+
+fn headless_gpu() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+    static SHARED: std::sync::OnceLock<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> = std::sync::OnceLock::new();
     SHARED
         .get_or_init(|| {
             let instance =
@@ -126,7 +131,7 @@ fn headless_device() -> (wgpu::Device, wgpu::Queue) {
             let features = adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY
                     | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("ctk-render test device"),
                 required_features: features,
                 required_limits: adapter.limits(),
@@ -134,9 +139,16 @@ fn headless_device() -> (wgpu::Device, wgpu::Queue) {
                 trace: Default::default(),
                 experimental_features: Default::default(),
             }))
-            .expect("device creation failed")
+            .expect("device creation failed");
+            (adapter, device, queue)
         })
         .clone()
+}
+
+#[test]
+fn gpu_tests_open_one_vulkan_instance() {
+    assert_eq!(include_str!("tests.rs").matches(concat!("Instance", "::new(wgpu")).count(), 1,
+        "another instance's adapter scan races the shared device's object names inside the Vulkan loader");
 }
 
 fn create_target(device: &wgpu::Device, extent: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
@@ -3583,9 +3595,7 @@ fn a_canvas_that_cannot_open_its_gpu_wakes_the_waiting_compositor_once_with_the_
 
 #[test]
 fn the_gpu_the_canvas_opens_is_the_device_the_waiting_compositor_takes() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("hardware GPU adapter required");
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let (adapter, device, queue) = headless_gpu();
     let chrome = crate::ComposedChrome::default();
     let (wake, wakes) = counting_wake();
     assert!(matches!(chrome.canvas_gpu(&wake), Ok(None)));
