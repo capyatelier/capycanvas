@@ -818,3 +818,61 @@ correction documented in [vendor/README.md](vendor/README.md#icc-lab-table-encod
 Its original [BSD-3-Clause license](vendor/moxcms/LICENSE.md) and
 [Apache-2.0 license](vendor/moxcms/LICENSE-APACHE.md) are retained. Recipients may
 choose either license. No external ICC profile is redistributed with this fix.
+
+### PSD and PSB format reader and writer (`crates/psd-format`) — MIT OR Apache-2.0
+
+`crates/psd-format` is adapted from `craft-psd` in
+<https://github.com/storytold/craft-libs> at revision
+`045a899254c1b3e1dea563784073f74c5bf6e9e4`, retaining the PSD and PSB modules
+and omitting brush, action, swatch, gradient, pattern-library, and animation
+readers. Its MIT license option follows.
+
+```text
+Copyright (c) 2026 ArtCraft Team and the craft-libs contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### PSD import and export mapping (`crates/layer-psd`) — MIT OR Apache-2.0
+
+`crates/layer-psd` adapts PSD/PSB import and export mapping logic from
+PhotoCraft's `crates/io` at revision
+`4a67487a6500f5cdf0c1b50b2ebbbf555277d9b0`. Its MIT license option follows.
+
+```text
+Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

@@ -1,0 +1,4406 @@
+use crate::{
+    DocumentExtrasCounts, ImportReport, PsdImportError, PsdImportLimits, ReportGroup, ReportKind,
+    StyleKind, SubstitutedBlend, import_psd_bytes, import_psd_flattened_image, import_psd_source,
+    sniff_psd,
+};
+use layer_core::{
+    Attachment, BlendSpace, LayerBlend, MemoryBudget, OccurrenceContent, ResolutionUnit,
+    authored::vector::{PaintEntry, ShapeKind},
+    color::{ColorProfile, LayerColorMode, RgbSpace, SampleDepth},
+    raster::{RasterPlane, TileKey},
+};
+use psd_format::{
+    BlendMode, ChannelData, ColorMode, Compression, Descriptor, GroupSpec, Header, ImageData,
+    ImageResource, LayerInfo, LayerMask, LayerRecord, LayerSpec, MaskData, MaskParameters,
+    PixelData, PsdBuilder, PsdFile, Rect, ResolutionInfo, SectionType, Source, TaggedBlock,
+    Version, VersionedDescriptor,
+    annotations::{self, Text as AnnotationText},
+    channel_resources::DisplayInfo,
+    descriptor::{Id, UnicodeString, Value as DVal},
+    guides,
+    layer::{CHANNEL_TRANSPARENCY, CHANNEL_USER_MASK},
+    path::{PathData, PathRecord, f64_to_fixed, selector},
+    resources::ids as res_ids,
+};
+use std::sync::atomic::AtomicBool;
+
+fn default_import(bytes: &[u8]) -> crate::PsdImportOutcome {
+    import_psd_bytes(
+        bytes,
+        "test.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .expect("import should succeed")
+}
+
+fn rgb_desc(r: f64, g: f64, b: f64) -> Descriptor {
+    Descriptor::new("RGBC")
+        .with("Rd  ", DVal::Double(r))
+        .with("Grn ", DVal::Double(g))
+        .with("Bl  ", DVal::Double(b))
+}
+
+fn soco_block(r: f64, g: f64, b: f64) -> TaggedBlock {
+    let desc = Descriptor::new("null").with("Clr ", DVal::Descriptor(rgb_desc(r, g, b)));
+    TaggedBlock::new(*b"SoCo", VersionedDescriptor::new(desc).to_bytes())
+}
+
+fn make_rect_path(left: f64, top: f64, right: f64, bottom: f64, operation: i16) -> PathData {
+    let mut records = Vec::new();
+    let mut len_data = [0u8; 24];
+    len_data[0..2].copy_from_slice(&4u16.to_be_bytes());
+    len_data[2..4].copy_from_slice(&(operation as u16).to_be_bytes());
+    records.push(PathRecord {
+        selector: selector::CLOSED_LENGTH,
+        data: len_data,
+    });
+    for (x, y) in [(left, top), (right, top), (right, bottom), (left, bottom)] {
+        let mut data = [0u8; 24];
+        let xf = f64_to_fixed(x).to_be_bytes();
+        let yf = f64_to_fixed(y).to_be_bytes();
+        for k in 0..3 {
+            data[k * 8..k * 8 + 4].copy_from_slice(&yf);
+            data[k * 8 + 4..k * 8 + 8].copy_from_slice(&xf);
+        }
+        records.push(PathRecord {
+            selector: selector::CLOSED_KNOT_UNLINKED,
+            data,
+        });
+    }
+    PathData { records }
+}
+
+fn vmsk_block(path: &PathData, flags: u32) -> TaggedBlock {
+    let mut data = Vec::new();
+    data.extend_from_slice(&3u32.to_be_bytes());
+    data.extend_from_slice(&flags.to_be_bytes());
+    data.extend_from_slice(&path.to_bytes());
+    TaggedBlock::new(*b"vmsk", data)
+}
+
+fn synthetic_cmyk_icc() -> Vec<u8> {
+    let mut lut = Vec::new();
+    lut.extend_from_slice(b"mft2");
+    lut.extend_from_slice(&0u32.to_be_bytes());
+    lut.push(4);
+    lut.push(3);
+    lut.push(2);
+    lut.push(0);
+    for v in [0x0001_0000i32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x0001_0000] {
+        lut.extend_from_slice(&v.to_be_bytes());
+    }
+    lut.extend_from_slice(&2u16.to_be_bytes());
+    lut.extend_from_slice(&2u16.to_be_bytes());
+    for _ in 0..4 {
+        lut.extend_from_slice(&0u16.to_be_bytes());
+        lut.extend_from_slice(&u16::MAX.to_be_bytes());
+    }
+    for ci in 0..2 {
+        for mi in 0..2 {
+            for yi in 0..2 {
+                for ki in 0..2 {
+                    let c = f64::from(ci);
+                    let m = f64::from(mi);
+                    let y = f64::from(yi);
+                    let k = f64::from(ki);
+                    let r = (1.0 - c) * (1.0 - k);
+                    let g = (1.0 - m) * (1.0 - k);
+                    let b = (1.0 - y) * (1.0 - k);
+                    let xyz = layer_core::color::rgb::apply(RgbSpace::Srgb.to_xyz(), [r, g, b]);
+                    for &comp in &xyz {
+                        let fixed = (comp * 32768.0).round().clamp(0.0, 65535.0) as u16;
+                        lut.extend_from_slice(&fixed.to_be_bytes());
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..3 {
+        lut.extend_from_slice(&0u16.to_be_bytes());
+        lut.extend_from_slice(&u16::MAX.to_be_bytes());
+    }
+
+    let mut wtpt = Vec::new();
+    wtpt.extend_from_slice(b"XYZ ");
+    wtpt.extend_from_slice(&0u32.to_be_bytes());
+    for v in [0.9642f64, 1.0, 0.8249] {
+        let fixed = (v * 65536.0).round() as i32;
+        wtpt.extend_from_slice(&fixed.to_be_bytes());
+    }
+
+    let mut desc = Vec::new();
+    desc.extend_from_slice(b"desc");
+    desc.extend_from_slice(&0u32.to_be_bytes());
+    let name = b"Test CMYK\0";
+    desc.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    desc.extend_from_slice(name);
+    desc.extend_from_slice(&[0u8; 75]);
+
+    let mut cprt = Vec::new();
+    cprt.extend_from_slice(b"text");
+    cprt.extend_from_slice(&0u32.to_be_bytes());
+    cprt.extend_from_slice(b"Test\0");
+
+    let tags: [([u8; 4], &[u8]); 4] = [
+        (*b"desc", &desc),
+        (*b"cprt", &cprt),
+        (*b"wtpt", &wtpt),
+        (*b"A2B0", &lut),
+    ];
+
+    let header_len = 128usize;
+    let table_len = 4 + tags.len() * 12;
+    let mut offset = header_len + table_len;
+    let mut offsets = Vec::new();
+    for (_, payload) in &tags {
+        let aligned = (offset + 3) & !3;
+        offsets.push((aligned, payload.len()));
+        offset = aligned + payload.len();
+    }
+    let total_size = (offset + 3) & !3;
+
+    let mut profile = vec![0u8; total_size];
+    profile[0..4].copy_from_slice(&(total_size as u32).to_be_bytes());
+    profile[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+    profile[12..16].copy_from_slice(b"prtr");
+    profile[16..20].copy_from_slice(b"CMYK");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    profile[36..40].copy_from_slice(b"acsp");
+    for (i, v) in [0.9642f64, 1.0, 0.8249].into_iter().enumerate() {
+        let fixed = (v * 65536.0).round() as i32;
+        profile[68 + i * 4..72 + i * 4].copy_from_slice(&fixed.to_be_bytes());
+    }
+    profile[header_len..header_len + 4].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (i, ((sig, payload), (off, len))) in tags.iter().zip(offsets).enumerate() {
+        let entry = header_len + 4 + i * 12;
+        profile[entry..entry + 4].copy_from_slice(sig);
+        profile[entry + 4..entry + 8].copy_from_slice(&(off as u32).to_be_bytes());
+        profile[entry + 8..entry + 12].copy_from_slice(&(len as u32).to_be_bytes());
+        profile[off..off + len].copy_from_slice(payload);
+    }
+    profile
+}
+
+fn single_layer_file_with_blocks(
+    width: u32,
+    height: u32,
+    name: &str,
+    blocks: Vec<TaggedBlock>,
+    with_pixels: bool,
+) -> PsdFile {
+    let mut rec = LayerRecord {
+        name: name.as_bytes().to_vec(),
+        blocks,
+        ..LayerRecord::default()
+    };
+    rec.blocks.push(TaggedBlock::unicode_name(name));
+    if with_pixels {
+        let n = (width * height) as usize;
+        rec.rect = Rect::from_xywh(0, 0, width, height);
+        for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
+            let data = vec![200u8; n];
+            rec.channels.push(
+                ChannelData::encode(id, Compression::Raw, &data, width as usize, height as usize, 8, Version::Psd)
+                    .unwrap(),
+            );
+        }
+    }
+    let header = Header {
+        version: Version::Psd,
+        reserved: [0; 6],
+        channels: 4,
+        height,
+        width,
+        depth: 8,
+        color_mode: ColorMode::Rgb,
+    };
+    let merged = vec![200u8; (width * height * 4) as usize];
+    let image_data = ImageData::encode(Compression::Raw, &merged, &header).unwrap();
+    PsdFile {
+        header,
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            merged_alpha: true,
+            layers: vec![rec],
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data,
+        write_as_psb: false,
+    }
+}
+
+#[test]
+fn pixel_layers_groups_masks_clipping_and_off_canvas_are_clean() {
+    let mut builder = PsdBuilder::new(8, 8);
+    let mut base = LayerSpec::new("OffCanvasBase", -4, -3, 10, 10, PixelData::Rgba8(vec![120; 10 * 10 * 4]));
+    base.blend_mode = BlendMode::Multiply;
+    base.opacity = 204;
+    base.mask = Some(psd_format::MaskSpec {
+        rect: Rect::from_xywh(-2, -1, 4, 4),
+        default_color: 0,
+        data: vec![255; 16],
+        disabled: false,
+    });
+    builder.push_layer(base);
+
+    let mut clipped = LayerSpec::new("ClippedTop", 1, 2, 4, 4, PixelData::Rgba8(vec![255; 4 * 4 * 4]));
+    clipped.clipping = true;
+    clipped.blend_mode = BlendMode::LinearDodge;
+    builder.push_layer(clipped);
+
+    let mut group = GroupSpec::new("GroupPassThrough");
+    group.blend_mode = BlendMode::PassThrough;
+    group.opacity = 128;
+    builder.begin_group(group);
+    let mut child = LayerSpec::new("Inner", 0, 0, 2, 2, PixelData::Rgba8(vec![50; 16]));
+    child.visible = false;
+    builder.push_layer(child);
+    builder.end_group().unwrap();
+
+    builder.composite(PixelData::Rgba8(vec![255; 8 * 8 * 4]));
+    let bytes = builder.to_bytes().unwrap();
+    assert!(sniff_psd(&bytes));
+
+    let outcome = default_import(&bytes);
+    assert!(outcome.report.is_clean(), "unexpected items: {:?}", outcome.report);
+    assert!(outcome.report.has_saved_composite);
+    assert!(outcome.saved_composite.is_some());
+
+    let doc = &outcome.document;
+    assert_eq!(doc.composition().size, [8, 8]);
+    assert_eq!(doc.composition().blend, BlendSpace::Perceptual);
+    assert_eq!(doc.composition().color.space, RgbSpace::Srgb);
+    assert_eq!(doc.composition().color.depth, SampleDepth::U8);
+
+    let root = doc.artwork.stacks.get(doc.composition().result).unwrap();
+    assert_eq!(root.entries.len(), 3);
+    let group_occ = doc.artwork.occurrences.get(root.entries[0]).unwrap();
+    assert_eq!(group_occ.name.as_ref(), "GroupPassThrough");
+    assert_eq!(group_occ.blend, LayerBlend::PassThrough);
+
+    let clipped_occ = doc.artwork.occurrences.get(root.entries[1]).unwrap();
+    assert_eq!(clipped_occ.name.as_ref(), "ClippedTop");
+    assert_eq!(clipped_occ.attachment, Attachment::Clip);
+    assert_eq!(clipped_occ.blend, LayerBlend::Add);
+    assert_eq!(clipped_occ.offset, [1, 2]);
+
+    let base_occ = doc.artwork.occurrences.get(root.entries[2]).unwrap();
+    assert_eq!(base_occ.name.as_ref(), "OffCanvasBase");
+    assert_eq!(base_occ.offset, [-4, -3]);
+    let mask = base_occ.mask.as_ref().unwrap();
+    assert!(mask.linked);
+    assert_eq!(mask.offset, [2, 2]);
+    let OccurrenceContent::Paint(ph) = base_occ.content else {
+        panic!("expected paint");
+    };
+    let paint = doc.artwork.paint.get(ph).unwrap();
+    assert_eq!(paint.domain, [10, 10]);
+}
+
+#[test]
+fn all_24_exact_blend_modes_and_3_substituted_modes_map_accurately() {
+    let exact_modes = [
+        (BlendMode::Normal, LayerBlend::Normal),
+        (BlendMode::Darken, LayerBlend::Darken),
+        (BlendMode::Multiply, LayerBlend::Multiply),
+        (BlendMode::ColorBurn, LayerBlend::ColorBurn),
+        (BlendMode::LinearBurn, LayerBlend::LinearBurn),
+        (BlendMode::Lighten, LayerBlend::Lighten),
+        (BlendMode::Screen, LayerBlend::Screen),
+        (BlendMode::ColorDodge, LayerBlend::ColorDodge),
+        (BlendMode::LinearDodge, LayerBlend::Add),
+        (BlendMode::Overlay, LayerBlend::Overlay),
+        (BlendMode::SoftLight, LayerBlend::SoftLight),
+        (BlendMode::HardLight, LayerBlend::HardLight),
+        (BlendMode::VividLight, LayerBlend::VividLight),
+        (BlendMode::LinearLight, LayerBlend::LinearLight),
+        (BlendMode::PinLight, LayerBlend::PinLight),
+        (BlendMode::HardMix, LayerBlend::HardMix),
+        (BlendMode::Difference, LayerBlend::Difference),
+        (BlendMode::Exclusion, LayerBlend::Exclusion),
+        (BlendMode::Subtract, LayerBlend::Subtract),
+        (BlendMode::Divide, LayerBlend::Divide),
+        (BlendMode::Hue, LayerBlend::Hue),
+        (BlendMode::Saturation, LayerBlend::Saturation),
+        (BlendMode::Color, LayerBlend::Color),
+        (BlendMode::Luminosity, LayerBlend::Luminosity),
+    ];
+
+    let mut builder = PsdBuilder::new(2, 2);
+    for (idx, &(psd_blend, _)) in exact_modes.iter().enumerate() {
+        let mut spec = LayerSpec::new(
+            format!("B{idx}"),
+            0,
+            0,
+            2,
+            2,
+            PixelData::Rgba8(vec![128; 16]),
+        );
+        spec.blend_mode = psd_blend;
+        builder.push_layer(spec);
+    }
+    builder.composite(PixelData::Rgba8(vec![128; 16]));
+    let outcome = default_import(&builder.to_bytes().unwrap());
+    assert!(outcome.report.is_clean());
+    let root = outcome
+        .document
+        .artwork
+        .stacks
+        .get(outcome.document.composition().result)
+        .unwrap();
+    for (idx, &(_, expected)) in exact_modes.iter().enumerate() {
+        let occ = outcome
+            .document
+            .artwork
+            .occurrences
+            .get(root.entries[exact_modes.len() - 1 - idx])
+            .unwrap();
+        assert_eq!(occ.blend, expected);
+    }
+
+    let mut sub_builder = PsdBuilder::new(2, 2);
+    for (name, mode) in [
+        ("D", BlendMode::Dissolve),
+        ("DC", BlendMode::DarkerColor),
+        ("LC", BlendMode::LighterColor),
+        ("UK", BlendMode::Unknown(*b"xxxx")),
+    ] {
+        let mut spec = LayerSpec::new(name, 0, 0, 2, 2, PixelData::Rgba8(vec![128; 16]));
+        spec.blend_mode = mode;
+        sub_builder.push_layer(spec);
+    }
+    sub_builder.composite(PixelData::Rgba8(vec![128; 16]));
+    let sub_outcome = default_import(&sub_builder.to_bytes().unwrap());
+    assert!(sub_outcome.report.has_not_imported());
+    let kinds: Vec<_> = sub_outcome.report.items.iter().map(|i| &i.kind).collect();
+    assert!(kinds.contains(&&ReportKind::BlendModeSubstituted {
+        original: SubstitutedBlend::Dissolve
+    }));
+    assert!(kinds.contains(&&ReportKind::BlendModeSubstituted {
+        original: SubstitutedBlend::DarkerColor
+    }));
+    assert!(kinds.contains(&&ReportKind::BlendModeSubstituted {
+        original: SubstitutedBlend::LighterColor
+    }));
+    assert!(kinds.contains(&&ReportKind::BlendModeSubstituted {
+        original: SubstitutedBlend::Unknown
+    }));
+}
+
+#[test]
+fn depths_16bit_full_range_gray_and_32bit_float_hdr_preserve_values() {
+    let mut b16 = PsdBuilder::new(2, 1).depth(16);
+    let px16 = vec![65535u16, 32768, 0, 65535, 1000, 2000, 3000, 65535];
+    b16.push_layer(LayerSpec::new("L16", 0, 0, 2, 1, PixelData::Rgba16(px16.clone())));
+    b16.composite(PixelData::Rgba16(px16));
+    let out16 = default_import(&b16.to_bytes().unwrap());
+    assert!(out16.report.is_clean());
+    assert_eq!(out16.document.composition().color.depth, SampleDepth::U16);
+    assert_eq!(out16.document.composition().blend, BlendSpace::Perceptual);
+    let root = out16
+        .document
+        .artwork
+        .stacks
+        .get(out16.document.composition().result)
+        .unwrap();
+    let occ = out16.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    let OccurrenceContent::Paint(ph) = occ.content else {
+        panic!("expected paint");
+    };
+    let data = out16.document.artwork.paint.get(ph).unwrap().raster.try_data().unwrap().unwrap();
+    let tile = data
+        .tiles
+        .get(&TileKey {
+            plane: RasterPlane::Color,
+            coordinate: [0, 0],
+        })
+        .unwrap()
+        .wait_backing()
+        .unwrap()
+        .decode_on_worker()
+        .unwrap();
+    assert_eq!(u16::from_le_bytes([tile[0], tile[1]]), 65535);
+    assert_eq!(u16::from_le_bytes([tile[2], tile[3]]), 32768);
+    assert_eq!(u16::from_le_bytes([tile[6], tile[7]]), 65535);
+
+    let mut bgray = PsdBuilder::new(2, 1).color_mode(ColorMode::Grayscale).depth(16);
+    bgray.push_layer(LayerSpec::new(
+        "Gray16",
+        0,
+        0,
+        2,
+        1,
+        PixelData::GrayA16(vec![50000, 65535, 10000, 32768]),
+    ));
+    bgray.composite(PixelData::GrayA16(vec![50000, 65535, 10000, 32768]));
+    let out_gray = default_import(&bgray.to_bytes().unwrap());
+    assert!(out_gray.report.is_clean());
+    let g_root = out_gray
+        .document
+        .artwork
+        .stacks
+        .get(out_gray.document.composition().result)
+        .unwrap();
+    let g_occ = out_gray.document.artwork.occurrences.get(g_root.entries[0]).unwrap();
+    let OccurrenceContent::Paint(g_ph) = g_occ.content else {
+        panic!("expected paint");
+    };
+    assert_eq!(
+        out_gray.document.artwork.paint.get(g_ph).unwrap().color_mode,
+        LayerColorMode::Grayscale
+    );
+
+    let hdr_header = Header {
+        version: Version::Psd,
+        reserved: [0; 6],
+        channels: 4,
+        height: 1,
+        width: 2,
+        depth: 32,
+        color_mode: ColorMode::Rgb,
+    };
+    let mut hdr_rec = LayerRecord {
+        name: b"Hdr".to_vec(),
+        rect: Rect::from_xywh(0, 0, 2, 1),
+        blocks: vec![TaggedBlock::unicode_name("Hdr")],
+        ..LayerRecord::default()
+    };
+    let planes32: [[f32; 2]; 4] = [[2.5, 0.0], [0.5, 4.0], [0.1, 0.0], [1.0, 0.5]];
+    let mut merged32 = Vec::new();
+    for (idx, plane) in planes32.iter().enumerate() {
+        let bytes: Vec<u8> = plane.iter().flat_map(|v| v.to_be_bytes()).collect();
+        merged32.extend_from_slice(&bytes);
+        let ch_id = if idx == 3 { CHANNEL_TRANSPARENCY } else { idx as i16 };
+        hdr_rec.channels.push(
+            ChannelData::encode(ch_id, Compression::Raw, &bytes, 2, 1, 32, Version::Psd).unwrap(),
+        );
+    }
+    let image_data = ImageData::encode(Compression::Raw, &merged32, &hdr_header).unwrap();
+    let hdr_file = PsdFile {
+        header: hdr_header,
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            merged_alpha: true,
+            layers: vec![hdr_rec],
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::GlobalBlock {
+            index: 0,
+            signature: *b"8BIM",
+            key: *b"Lr32",
+            padding: None,
+        },
+        global_layer_mask: Some(psd_format::GlobalLayerMask::photoshop_default()),
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data,
+        write_as_psb: false,
+    };
+    let out32 = default_import(&hdr_file.to_bytes().unwrap());
+    assert!(out32.report.is_clean());
+    assert_eq!(out32.document.composition().color.depth, SampleDepth::F32);
+    assert_eq!(out32.document.composition().blend, BlendSpace::Linear);
+}
+
+#[test]
+fn builtin_icc_profiles_match_cleanly_while_cmyk_lab_and_custom_convert_or_refuse() {
+    for space in RgbSpace::ALL {
+        let icc = layer_color::profile_bytes(&ColorProfile::Builtin(space)).unwrap();
+        let mut b = PsdBuilder::new(2, 2).icc_profile(icc);
+        b.push_layer(LayerSpec::new("L", 0, 0, 2, 2, PixelData::Rgba8(vec![180; 16])));
+        b.composite(PixelData::Rgba8(vec![180; 16]));
+        let outcome = default_import(&b.to_bytes().unwrap());
+        assert!(outcome.report.is_clean(), "{space:?}: {:?}", outcome.report);
+        assert_eq!(outcome.document.composition().color.space, space);
+    }
+
+    let mut cmyk_untagged = PsdBuilder::new(2, 2).color_mode(ColorMode::Cmyk);
+    cmyk_untagged.push_layer(LayerSpec::new(
+        "C",
+        0,
+        0,
+        2,
+        2,
+        PixelData::Cmyka8([0, 0, 0, 0, 255].repeat(4)),
+    ));
+    cmyk_untagged.composite(PixelData::Cmyka8([0, 0, 0, 0, 255].repeat(4)));
+    let err = import_psd_bytes(
+        &cmyk_untagged.to_bytes().unwrap(),
+        "cmyk.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PsdImportError::UntaggedCmyk));
+
+    let mut cmyk_tagged = PsdBuilder::new(2, 2)
+        .color_mode(ColorMode::Cmyk)
+        .icc_profile(synthetic_cmyk_icc());
+    cmyk_tagged.push_layer(LayerSpec::new(
+        "C",
+        0,
+        0,
+        2,
+        2,
+        PixelData::Cmyka8([0, 0, 0, 0, 255].repeat(4)),
+    ));
+    cmyk_tagged.composite(PixelData::Cmyka8([0, 0, 0, 0, 255].repeat(4)));
+    let out_cmyk = default_import(&cmyk_tagged.to_bytes().unwrap());
+    assert_eq!(out_cmyk.document.composition().color.space, RgbSpace::ProPhoto);
+    assert!(
+        out_cmyk
+            .report
+            .items
+            .iter()
+            .any(|i| matches!(i.kind, ReportKind::ColorConverted { .. }))
+    );
+
+    let lab_header = Header {
+        version: Version::Psd,
+        reserved: [0; 6],
+        channels: 3,
+        height: 2,
+        width: 2,
+        depth: 16,
+        color_mode: ColorMode::Lab,
+    };
+    let mut lab_merged = Vec::new();
+    for val in [32768u16, 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768] {
+        lab_merged.extend_from_slice(&val.to_be_bytes());
+    }
+    let lab_image = ImageData::encode(Compression::Raw, &lab_merged, &lab_header).unwrap();
+    let lab_file = PsdFile {
+        header: lab_header,
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: None,
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: lab_image,
+        write_as_psb: false,
+    };
+    let out_lab = default_import(&lab_file.to_bytes().unwrap());
+    assert_eq!(out_lab.document.composition().color.space, RgbSpace::ProPhoto);
+    assert_eq!(out_lab.document.composition().color.depth, SampleDepth::U16);
+    assert!(
+        out_lab
+            .report
+            .items
+            .iter()
+            .any(|i| matches!(i.kind, ReportKind::ColorConverted { ref from, .. } if from == "Lab"))
+    );
+
+    let mut bad_icc = PsdBuilder::new(2, 2).icc_profile(vec![1, 2, 3, 4, 5]);
+    bad_icc.push_layer(LayerSpec::new("L", 0, 0, 2, 2, PixelData::Rgba8(vec![100; 16])));
+    bad_icc.composite(PixelData::Rgba8(vec![100; 16]));
+    let icc_err = import_psd_bytes(
+        &bad_icc.to_bytes().unwrap(),
+        "bad.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(icc_err, PsdImportError::UnsupportedColorProfile(_)));
+}
+
+#[test]
+fn all_16_adjustments_and_fills_map_with_expected_report_kinds() {
+    let mut curv_data = vec![0u8, 0, 4];
+    curv_data.extend_from_slice(&1u32.to_be_bytes());
+    curv_data.extend_from_slice(&0u16.to_be_bytes());
+    curv_data.extend_from_slice(&3u16.to_be_bytes());
+    for (y, x) in [(0u16, 0u16), (160, 128), (255, 255)] {
+        curv_data.extend_from_slice(&y.to_be_bytes());
+        curv_data.extend_from_slice(&x.to_be_bytes());
+    }
+
+    let cged_modern = VersionedDescriptor::new(
+        Descriptor::new("null")
+            .with("Brgh", DVal::Integer(20))
+            .with("Cntr", DVal::Integer(15))
+            .with("useLegacy", DVal::Boolean(false)),
+    )
+    .to_bytes();
+
+    let cged_extended = VersionedDescriptor::new(
+        Descriptor::new("null")
+            .with("Cntr", DVal::Integer(10))
+            .with("unknownLightKey", DVal::Double(0.5)),
+    )
+    .to_bytes();
+
+    let vib_data = VersionedDescriptor::new(
+        Descriptor::new("null")
+            .with("vibrance", DVal::Integer(35))
+            .with("Strt", DVal::Integer(-10)),
+    )
+    .to_bytes();
+
+    let mut blnc_data = Vec::new();
+    for v in [10i16, -5, 2, 0, 15, -10, -4, 6, 8] {
+        blnc_data.extend_from_slice(&v.to_be_bytes());
+    }
+    blnc_data.push(1);
+
+    let blwh_data = VersionedDescriptor::new(
+        Descriptor::new("null")
+            .with("Rd  ", DVal::Integer(50))
+            .with("Yllw", DVal::Integer(70))
+            .with("Grn ", DVal::Integer(40))
+            .with("Cyn ", DVal::Integer(60))
+            .with("Bl  ", DVal::Integer(20))
+            .with("Mgnt", DVal::Integer(80))
+            .with("useTint", DVal::Boolean(true))
+            .with("tintColor", DVal::Descriptor(rgb_desc(225.0, 211.0, 179.0))),
+    )
+    .to_bytes();
+
+    let mut phfl_data = vec![0, 3];
+    for v in [15548i32, 12029, 0] {
+        phfl_data.extend_from_slice(&v.to_be_bytes());
+    }
+    phfl_data.extend_from_slice(&25u32.to_be_bytes());
+    phfl_data.push(1);
+
+    let mut mixr_data = vec![0, 1, 0, 1];
+    for v in [40i16, 40, 20, 0, 5] {
+        mixr_data.extend_from_slice(&v.to_be_bytes());
+    }
+    mixr_data.resize(44, 0);
+
+    let cube = b"TITLE \"Warm\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    let mut clrl_data = vec![0, 1];
+    clrl_data.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("colorLookup")
+                .with("LUT3DFileName", DVal::Text(UnicodeString::new("Warm.cube")))
+                .with(
+                    "LUTFormat",
+                    DVal::Enumerated {
+                        type_id: Id::new("LUTFormatType"),
+                        value: Id::new("LUTFormatCUBE"),
+                    },
+                )
+                .with("LUT3DFileData", DVal::RawData(cube.to_vec())),
+        )
+        .to_bytes(),
+    );
+
+    let mut grdm_data = vec![0, 1, 0, 0];
+    grdm_data.extend_from_slice(&0u32.to_be_bytes());
+    grdm_data.extend_from_slice(&2u16.to_be_bytes());
+    for (loc, c) in [(0u32, 0u16), (4096, 65535)] {
+        grdm_data.extend_from_slice(&loc.to_be_bytes());
+        grdm_data.extend_from_slice(&50u32.to_be_bytes());
+        grdm_data.extend_from_slice(&0u16.to_be_bytes());
+        grdm_data.extend_from_slice(&c.to_be_bytes());
+        grdm_data.extend_from_slice(&c.to_be_bytes());
+        grdm_data.extend_from_slice(&c.to_be_bytes());
+        grdm_data.extend_from_slice(&0u16.to_be_bytes());
+        grdm_data.extend_from_slice(&0u16.to_be_bytes());
+    }
+    grdm_data.extend_from_slice(&0u16.to_be_bytes());
+
+    let mut selc_data = vec![0, 1, 0, 1];
+    selc_data.resize(84, 0);
+    selc_data[12..14].copy_from_slice(&25i16.to_be_bytes());
+
+    let grad_desc = Descriptor::new("Grdn")
+        .with(
+            "GrdF",
+            DVal::Enumerated {
+                type_id: Id::new("GrdF"),
+                value: Id::new("CstS"),
+            },
+        )
+        .with("Intr", DVal::Double(4096.0))
+        .with(
+            "Clrs",
+            DVal::List(vec![
+                DVal::Descriptor(
+                    Descriptor::new("Clrt")
+                        .with("Lctn", DVal::Integer(0))
+                        .with("Mdpn", DVal::Integer(50))
+                        .with("Clr ", DVal::Descriptor(rgb_desc(255.0, 0.0, 0.0))),
+                ),
+                DVal::Descriptor(
+                    Descriptor::new("Clrt")
+                        .with("Lctn", DVal::Integer(4096))
+                        .with("Mdpn", DVal::Integer(50))
+                        .with("Clr ", DVal::Descriptor(rgb_desc(0.0, 0.0, 255.0))),
+                ),
+            ]),
+        )
+        .with("Trns", DVal::List(Vec::new()));
+
+    let gdfl_linear = VersionedDescriptor::new(
+        Descriptor::new("null")
+            .with(
+                "Type",
+                DVal::Enumerated {
+                    type_id: Id::new("GrdT"),
+                    value: Id::new("Lnr "),
+                },
+            )
+            .with(
+                "Angl",
+                DVal::UnitFloat {
+                    unit: *b"#Ang",
+                    value: 45.0,
+                },
+            )
+            .with(
+                "Scl ",
+                DVal::UnitFloat {
+                    unit: *b"#Prc",
+                    value: 100.0,
+                },
+            )
+            .with("Grad", DVal::Descriptor(grad_desc.clone())),
+    )
+    .to_bytes();
+
+    let gdfl_angle = VersionedDescriptor::new(
+        Descriptor::new("null")
+            .with(
+                "Type",
+                DVal::Enumerated {
+                    type_id: Id::new("GrdT"),
+                    value: Id::new("Angl"),
+                },
+            )
+            .with("Grad", DVal::Descriptor(grad_desc)),
+    )
+    .to_bytes();
+
+    type AdjCase<'a> = (&'a str, TaggedBlock, Option<&'a str>, Option<ReportKind>, bool);
+    let cases: Vec<AdjCase<'_>> = vec![
+        ("Levels", psd_format::adjust::levels_block(10, 240, 0, 255, 110), Some("levels"), None, false),
+        ("Curves", TaggedBlock::new(*b"curv", curv_data), Some("curves"), Some(ReportKind::CloseMatchCurves), false),
+        ("BCModern", TaggedBlock::new(*b"CgEd", cged_modern), Some("brightness_contrast"), Some(ReportKind::CloseMatchBrightnessContrast), false),
+        ("BCLegacy", psd_format::adjust::brightness_contrast_block(10, 5), Some("brightness_contrast"), Some(ReportKind::CloseMatchLegacyBrightnessContrast), false),
+        ("BCExtended", TaggedBlock::new(*b"CgEd", cged_extended), None, Some(ReportKind::UnsupportedAdjustment { key: "CgEd".into() }), false),
+        ("Exposure", psd_format::adjust::exposure_block(1.0, 0.05, 1.2), Some("exposure"), None, false),
+        ("Vibrance", TaggedBlock::new(*b"vibA", vib_data), Some("vibrance"), None, false),
+        ("HueSat", psd_format::adjust::hue_saturation_block(15, 20, -5), Some("hue_saturation"), Some(ReportKind::CloseMatchHueSaturation), false),
+        ("ColorBalance", TaggedBlock::new(*b"blnc", blnc_data), Some("color_balance"), None, false),
+        ("BlackWhite", TaggedBlock::new(*b"blwh", blwh_data), Some("black_white"), None, false),
+        ("PhotoFilter", TaggedBlock::new(*b"phfl", phfl_data), Some("photo_filter"), None, false),
+        ("ChannelMixer", TaggedBlock::new(*b"mixr", mixr_data), Some("channel_mixer"), None, false),
+        ("ColorLookup", TaggedBlock::new(*b"clrL", clrl_data), Some("color_lookup"), None, false),
+        ("Invert", TaggedBlock::new(*b"nvrt", Vec::new()), Some("invert"), None, false),
+        ("Posterize", TaggedBlock::new(*b"post", 4u16.to_be_bytes().to_vec()), Some("posterize"), Some(ReportKind::CloseMatchPosterize), false),
+        ("Threshold", TaggedBlock::new(*b"thrs", 128u16.to_be_bytes().to_vec()), Some("threshold"), Some(ReportKind::CloseMatchThreshold), false),
+        ("GradientMap", TaggedBlock::new(*b"grdm", grdm_data), Some("gradient_map"), None, false),
+        ("SelectiveColor", TaggedBlock::new(*b"selc", selc_data), Some("selective_color"), None, false),
+        ("SolidColor", soco_block(255.0, 128.0, 0.0), Some("solid_color"), None, false),
+        ("GradientLinear", TaggedBlock::new(*b"GdFl", gdfl_linear), Some("gradient_fill"), None, false),
+        ("GradientAngle", TaggedBlock::new(*b"GdFl", gdfl_angle), None, Some(ReportKind::GradientFillAsPixels), true),
+        ("PatternPixels", TaggedBlock::new(*b"PtFl", Vec::new()), None, Some(ReportKind::PatternFillAsPixels), true),
+        ("PatternNoPixels", TaggedBlock::new(*b"PtFl", Vec::new()), None, Some(ReportKind::UnsupportedFillWithoutPixels { key: "PtFl".into() }), false),
+    ];
+
+    for (name, block, expected_effect, expected_report, with_pixels) in cases {
+        let file = single_layer_file_with_blocks(4, 4, name, vec![block], with_pixels);
+        let outcome = default_import(&file.to_bytes().unwrap());
+        if let Some(effect_id) = expected_effect {
+            let root = outcome
+                .document
+                .artwork
+                .stacks
+                .get(outcome.document.composition().result)
+                .unwrap();
+            assert_eq!(root.entries.len(), 1, "{name}");
+            let occ = outcome.document.artwork.occurrences.get(root.entries[0]).unwrap();
+            let OccurrenceContent::Effect(eh) = occ.content else {
+                panic!("{name}: expected effect");
+            };
+            let eff = outcome.document.artwork.effects.get(eh).unwrap();
+            assert_eq!(eff.program.id.as_ref(), effect_id, "{name}");
+        }
+        if let Some(kind) = expected_report {
+            assert!(
+                outcome.report.items.iter().any(|i| i.kind == kind),
+                "{name}: expected {kind:?}, got {:?}",
+                outcome.report.items
+            );
+        } else {
+            assert!(
+                outcome.report.is_clean(),
+                "{name}: expected clean, got {:?}",
+                outcome.report.items
+            );
+        }
+    }
+}
+
+#[test]
+fn clipped_adjustment_fill_base_and_passthrough_isolation_produce_valid_groups() {
+    let mut base = LayerRecord {
+        name: b"Base".to_vec(),
+        rect: Rect::from_xywh(0, 0, 4, 4),
+        blend_mode: BlendMode::Multiply,
+        opacity: 200,
+        blocks: vec![TaggedBlock::unicode_name("Base")],
+        ..LayerRecord::default()
+    };
+    for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
+        base.channels.push(
+            ChannelData::encode(id, Compression::Raw, &[200u8; 16], 4, 4, 8, Version::Psd)
+                .unwrap(),
+        );
+    }
+
+    let mut clipped_paint = LayerRecord {
+        name: b"Clipped1".to_vec(),
+        rect: Rect::from_xywh(0, 0, 4, 4),
+        clipping: 1,
+        blocks: vec![TaggedBlock::unicode_name("Clipped1")],
+        ..LayerRecord::default()
+    };
+    for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
+        clipped_paint.channels.push(
+            ChannelData::encode(id, Compression::Raw, &[100u8; 16], 4, 4, 8, Version::Psd)
+                .unwrap(),
+        );
+    }
+
+    let clipped_adj = LayerRecord {
+        name: b"ClippedInvert".to_vec(),
+        clipping: 1,
+        blocks: vec![
+            TaggedBlock::unicode_name("ClippedInvert"),
+            TaggedBlock::new(*b"nvrt", Vec::new()),
+        ],
+        ..LayerRecord::default()
+    };
+
+    let mut later_clipped = LayerRecord {
+        name: b"LaterClipped".to_vec(),
+        rect: Rect::from_xywh(0, 0, 4, 4),
+        clipping: 1,
+        blocks: vec![TaggedBlock::unicode_name("LaterClipped")],
+        ..LayerRecord::default()
+    };
+    for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
+        later_clipped.channels.push(
+            ChannelData::encode(id, Compression::Raw, &[150u8; 16], 4, 4, 8, Version::Psd)
+                .unwrap(),
+        );
+    }
+
+    let fill_base = LayerRecord {
+        name: b"FillBase".to_vec(),
+        blocks: vec![
+            TaggedBlock::unicode_name("FillBase"),
+            soco_block(255.0, 0.0, 0.0),
+        ],
+        ..LayerRecord::default()
+    };
+    let mut clipped_to_fill = LayerRecord {
+        name: b"OnFill".to_vec(),
+        rect: Rect::from_xywh(0, 0, 4, 4),
+        clipping: 1,
+        blocks: vec![TaggedBlock::unicode_name("OnFill")],
+        ..LayerRecord::default()
+    };
+    for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
+        clipped_to_fill.channels.push(
+            ChannelData::encode(id, Compression::Raw, &[255u8; 16], 4, 4, 8, Version::Psd)
+                .unwrap(),
+        );
+    }
+
+    let pt_end = LayerRecord {
+        name: b"</Layer group>".to_vec(),
+        blocks: vec![TaggedBlock::section_divider(
+            SectionType::BoundingDivider,
+            None,
+            None,
+        )],
+        ..LayerRecord::default()
+    };
+    let pt_start = LayerRecord {
+        name: b"PTGroup".to_vec(),
+        blocks: vec![
+            TaggedBlock::unicode_name("PTGroup"),
+            TaggedBlock::section_divider(SectionType::OpenFolder, Some(BlendMode::PassThrough), None),
+            TaggedBlock::fill_opacity(128),
+        ],
+        ..LayerRecord::default()
+    };
+
+    let header = Header {
+        version: Version::Psd,
+        reserved: [0; 6],
+        channels: 4,
+        height: 4,
+        width: 4,
+        depth: 8,
+        color_mode: ColorMode::Rgb,
+    };
+    let image_data = ImageData::encode(Compression::Raw, &[255u8; 64], &header).unwrap();
+    let file = PsdFile {
+        header,
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            merged_alpha: true,
+            layers: vec![
+                base,
+                clipped_paint,
+                clipped_adj,
+                later_clipped,
+                fill_base,
+                clipped_to_fill,
+                pt_end,
+                pt_start,
+            ],
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data,
+        write_as_psb: false,
+    };
+
+    let outcome = default_import(&file.to_bytes().unwrap());
+    let kinds: Vec<_> = outcome.report.items.iter().map(|i| &i.kind).collect();
+    assert!(kinds.contains(&&ReportKind::ClippedAdjustmentGrouped));
+    assert!(kinds.contains(&&ReportKind::FillBaseGrouped));
+    assert!(kinds.contains(&&ReportKind::PassThroughIsolated));
+    assert!(kinds.contains(&&ReportKind::FillOpacityCombined));
+}
+
+#[test]
+fn styles_blending_flags_and_fill_opacity_special_modes_are_reported() {
+    let enabled_sub = || {
+        DVal::Descriptor(
+            Descriptor::new("null")
+                .with("enab", DVal::Boolean(true))
+                .with("present", DVal::Boolean(true)),
+        )
+    };
+    let lfx_desc = Descriptor::new("null")
+        .with("masterFXSwitch", DVal::Boolean(true))
+        .with("DrSh", enabled_sub())
+        .with("IrSh", enabled_sub())
+        .with("OrGl", enabled_sub())
+        .with("IrGl", enabled_sub())
+        .with("ebbl", enabled_sub())
+        .with("ChFX", enabled_sub())
+        .with("SoFi", enabled_sub())
+        .with("GrFl", enabled_sub())
+        .with("patternFill", enabled_sub())
+        .with("FrFX", enabled_sub());
+    let mut lfx2 = 0u32.to_be_bytes().to_vec();
+    lfx2.extend_from_slice(&VersionedDescriptor::new(lfx_desc).to_bytes());
+
+    let mut file = single_layer_file_with_blocks(
+        4,
+        4,
+        "StyledLayer",
+        vec![
+            TaggedBlock::new(*b"lfx2", lfx2),
+            TaggedBlock::knockout(1),
+            TaggedBlock::transparency_shapes(false),
+            TaggedBlock::new(*b"brst", 0u32.to_be_bytes().to_vec()),
+            TaggedBlock::fill_opacity(128),
+        ],
+        true,
+    );
+    let layer = &mut file.layer_info.as_mut().unwrap().layers[0];
+    layer.blend_mode = BlendMode::ColorBurn;
+    layer.blending_ranges.data = vec![0x10, 0x20, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff];
+
+    let outcome = default_import(&file.to_bytes().unwrap());
+    assert!(outcome.report.has_not_imported());
+    let kinds: Vec<_> = outcome.report.items.iter().map(|i| &i.kind).collect();
+    for style in [
+        StyleKind::DropShadow,
+        StyleKind::InnerShadow,
+        StyleKind::OuterGlow,
+        StyleKind::InnerGlow,
+        StyleKind::BevelEmboss,
+        StyleKind::Satin,
+        StyleKind::ColorOverlay,
+        StyleKind::GradientOverlay,
+        StyleKind::PatternOverlay,
+        StyleKind::Stroke,
+    ] {
+        assert!(kinds.contains(&&ReportKind::LayerStyle { style }), "missing {style:?}");
+    }
+    assert!(kinds.contains(&&ReportKind::BlendIf));
+    assert!(kinds.contains(&&ReportKind::Knockout));
+    assert!(kinds.contains(&&ReportKind::TransparencyShapesLayerOff));
+    assert!(kinds.contains(&&ReportKind::ChannelRestrictions));
+    assert!(kinds.contains(&&ReportKind::FillOpacitySpecialBlend {
+        blend: "Color Burn".into()
+    }));
+    assert_eq!(outcome.report.marked_occurrence_ids().len(), 1);
+}
+
+#[test]
+fn shapes_become_native_vectors_with_live_shapes_or_fall_back_to_pixels() {
+    let rect_path = make_rect_path(0.25, 0.25, 0.75, 0.75, 1);
+    let vstk = VersionedDescriptor::new(
+        Descriptor::new("strokeStyle")
+            .with("fillEnabled", DVal::Boolean(true))
+            .with("strokeEnabled", DVal::Boolean(true))
+            .with("strokeStyleLineWidth", DVal::Double(2.0))
+            .with(
+                "strokeStyleLineAlignment",
+                DVal::Enumerated {
+                    type_id: Id::new("strokeStyleLineAlignment"),
+                    value: Id::new("strokeStyleAlignCenter"),
+                },
+            )
+            .with(
+                "strokeStyleContent",
+                DVal::Descriptor(
+                    Descriptor::new("solidColorLayer")
+                        .with("Clr ", DVal::Descriptor(rgb_desc(0.0, 0.0, 0.0))),
+                ),
+            ),
+    )
+    .to_bytes();
+
+    let vogk_desc = Descriptor::new("null").with(
+        "keyDescriptorList",
+        DVal::List(vec![DVal::Descriptor(
+            Descriptor::new("null")
+                .with("keyOriginType", DVal::Integer(1))
+                .with(
+                    "keyOriginShapeBBox",
+                    DVal::Descriptor(
+                        Descriptor::new("unitRect")
+                            .with("Top ", DVal::Double(2.0))
+                            .with("Left", DVal::Double(2.0))
+                            .with("Btom", DVal::Double(6.0))
+                            .with("Rght", DVal::Double(6.0)),
+                    ),
+                ),
+        )]),
+    );
+    let mut vogk = 1u32.to_be_bytes().to_vec();
+    vogk.extend_from_slice(&VersionedDescriptor::new(vogk_desc).to_bytes());
+
+    let native_file = single_layer_file_with_blocks(
+        8,
+        8,
+        "RectShape",
+        vec![
+            vmsk_block(&rect_path, 0),
+            soco_block(255.0, 0.0, 0.0),
+            TaggedBlock::new(*b"vstk", vstk),
+            TaggedBlock::new(*b"vogk", vogk),
+        ],
+        true,
+    );
+    let native_out = default_import(&native_file.to_bytes().unwrap());
+    assert!(native_out.report.is_clean(), "{:?}", native_out.report);
+    let root = native_out
+        .document
+        .artwork
+        .stacks
+        .get(native_out.document.composition().result)
+        .unwrap();
+    let occ = native_out.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    let OccurrenceContent::Vector(vh) = occ.content else {
+        panic!("expected vector occurrence");
+    };
+    let vector = native_out.document.artwork.vectors.get(vh).unwrap();
+    let (_, path_item) = vector.paths().next().unwrap();
+    assert_eq!(path_item.style.entries.len(), 2);
+    assert!(matches!(path_item.style.entries[0], PaintEntry::Fill(_)));
+    assert!(matches!(path_item.style.entries[1], PaintEntry::Stroke(_)));
+    assert!(matches!(
+        path_item.shape.as_deref().map(|s| s.kind),
+        Some(ShapeKind::Rectangle { .. })
+    ));
+
+    let dashed_vstk = VersionedDescriptor::new(
+        Descriptor::new("strokeStyle")
+            .with("fillEnabled", DVal::Boolean(true))
+            .with("strokeEnabled", DVal::Boolean(true))
+            .with("strokeStyleLineDashSet", DVal::List(vec![DVal::Double(4.0)]))
+            .with(
+                "strokeStyleContent",
+                DVal::Descriptor(
+                    Descriptor::new("solidColorLayer")
+                        .with("Clr ", DVal::Descriptor(rgb_desc(0.0, 0.0, 0.0))),
+                ),
+            ),
+    )
+    .to_bytes();
+    let fallback_file = single_layer_file_with_blocks(
+        8,
+        8,
+        "DashedShape",
+        vec![
+            vmsk_block(&rect_path, 0),
+            soco_block(0.0, 255.0, 0.0),
+            TaggedBlock::new(*b"vstk", dashed_vstk),
+        ],
+        true,
+    );
+    let fallback_out = default_import(&fallback_file.to_bytes().unwrap());
+    assert!(
+        fallback_out
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::ShapeAsPixels)
+    );
+}
+
+#[test]
+fn text_smart_filter_mask_3d_video_frame_vector_mask_and_feather_are_handled() {
+    let engine_bytes = b"<< /EngineDict << /StyleRun << /RunArray [ << /StyleSheet << /StyleSheetData << /Font 0 >> >> >> ] >> >> /ResourceDict << /FontSet [ << /Name (Inter-Bold) >> ] >> >>";
+    let mut tysh = Vec::new();
+    tysh.extend_from_slice(&1u16.to_be_bytes());
+    tysh.extend_from_slice(&[0u8; 48]);
+    tysh.extend_from_slice(&50u16.to_be_bytes());
+    tysh.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("TxLr").with("EngineData", DVal::RawData(engine_bytes.to_vec())),
+        )
+        .to_bytes(),
+    );
+
+    let text_with_px = single_layer_file_with_blocks(
+        4,
+        4,
+        "Title",
+        vec![TaggedBlock::new(*b"TySh", tysh.clone())],
+        true,
+    );
+    let out_text = default_import(&text_with_px.to_bytes().unwrap());
+    let text_item = out_text
+        .report
+        .items
+        .iter()
+        .find(|i| i.kind == ReportKind::TextAsPixels)
+        .unwrap();
+    assert_eq!(text_item.fonts, vec!["Inter-Bold".to_string()]);
+
+    let text_no_px = single_layer_file_with_blocks(
+        4,
+        4,
+        "MissingText",
+        vec![TaggedBlock::new(*b"TySh", tysh)],
+        false,
+    );
+    let out_no_px = default_import(&text_no_px.to_bytes().unwrap());
+    let miss_item = out_no_px
+        .report
+        .items
+        .iter()
+        .find(|i| i.kind == ReportKind::TextWithoutPixels)
+        .unwrap();
+    assert_eq!(miss_item.fonts, vec!["Inter-Bold".to_string()]);
+    assert!(miss_item.occurrence_id.is_none());
+
+    let mut sold_bytes = b"soLD".to_vec();
+    sold_bytes.extend_from_slice(&4u32.to_be_bytes());
+    let sold_desc = Descriptor::new("placedLayer")
+        .with("placed", DVal::Text(UnicodeString::new("smart-1")))
+        .with(
+            "filterFX",
+            DVal::Descriptor(
+                Descriptor::new("filterFXStyle")
+                    .with("enab", DVal::Boolean(true))
+                    .with("filterMaskEnable", DVal::Boolean(true))
+                    .with("filterMaskExtendWithWhite", DVal::Boolean(false))
+                    .with(
+                        "filterFXList",
+                        DVal::List(vec![DVal::Descriptor(
+                            Descriptor::new("filterFX").with("enab", DVal::Boolean(true)),
+                        )]),
+                    ),
+            ),
+        );
+    sold_bytes.extend_from_slice(&VersionedDescriptor::new(sold_desc).to_bytes());
+
+    let mut smart_file = single_layer_file_with_blocks(
+        2,
+        1,
+        "Smart",
+        vec![TaggedBlock::new(*b"SoLd", sold_bytes)],
+        true,
+    );
+    let fe = psd_format::filter_effects::FilterEffects {
+        version: 1,
+        items: vec![psd_format::filter_effects::FilterEffectsItem {
+            id: "smart-1".into(),
+            version: 1,
+            rect: Rect::from_xywh(0, 0, 2, 1),
+            depth: 8,
+            max_channels: 3,
+            slots: vec![
+                Some(
+                    psd_format::filter_effects::EffectsPlane::encode(
+                        Compression::Raw,
+                        &[10, 10],
+                        2,
+                        1,
+                        8,
+                    )
+                    .unwrap(),
+                ),
+                Some(
+                    psd_format::filter_effects::EffectsPlane::encode(
+                        Compression::Raw,
+                        &[20, 20],
+                        2,
+                        1,
+                        8,
+                    )
+                    .unwrap(),
+                ),
+                Some(
+                    psd_format::filter_effects::EffectsPlane::encode(
+                        Compression::Raw,
+                        &[30, 30],
+                        2,
+                        1,
+                        8,
+                    )
+                    .unwrap(),
+                ),
+                None,
+                Some(
+                    psd_format::filter_effects::EffectsPlane::encode(
+                        Compression::Raw,
+                        &[255, 255],
+                        2,
+                        1,
+                        8,
+                    )
+                    .unwrap(),
+                ),
+            ],
+            mask: Some((
+                Rect::from_xywh(0, 0, 2, 1),
+                psd_format::filter_effects::EffectsPlane::encode(
+                    Compression::Raw,
+                    &[255, 0],
+                    2,
+                    1,
+                    8,
+                )
+                .unwrap(),
+            )),
+        }],
+    };
+    smart_file
+        .global_blocks
+        .push(TaggedBlock::new(*b"FEid", fe.to_bytes()));
+    let out_smart = default_import(&smart_file.to_bytes().unwrap());
+    assert!(
+        out_smart
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::SmartObjectAsPixels)
+    );
+    let s_root = out_smart
+        .document
+        .artwork
+        .stacks
+        .get(out_smart.document.composition().result)
+        .unwrap();
+    let s_occ = out_smart.document.artwork.occurrences.get(s_root.entries[0]).unwrap();
+    let OccurrenceContent::Paint(s_ph) = s_occ.content else {
+        panic!("expected paint");
+    };
+    let tile = out_smart
+        .document
+        .artwork
+        .paint
+        .get(s_ph)
+        .unwrap()
+        .raster
+        .try_data()
+        .unwrap()
+        .unwrap()
+        .tiles
+        .get(&TileKey {
+            plane: RasterPlane::Color,
+            coordinate: [0, 0],
+        })
+        .unwrap()
+        .wait_backing()
+        .unwrap()
+        .decode_on_worker()
+        .unwrap();
+    assert_eq!(&tile[0..4], &[200, 200, 200, 200]);
+    assert_eq!(&tile[4..8], &[10, 20, 30, 255]);
+
+    for (key, expected) in [
+        (*b"l3d ", ReportKind::ThreeDAsPixels),
+        (*b"vdeo", ReportKind::VideoAsPixels),
+        (*b"frgb", ReportKind::FrameAsPixels),
+    ] {
+        let f = single_layer_file_with_blocks(2, 2, "Special", vec![TaggedBlock::new(key, vec![0; 4])], true);
+        let o = default_import(&f.to_bytes().unwrap());
+        assert!(o.report.items.iter().any(|i| i.kind == expected));
+    }
+
+    let mut mask_file = single_layer_file_with_blocks(
+        8,
+        8,
+        "Masked",
+        vec![vmsk_block(&make_rect_path(0.25, 0.25, 0.75, 0.75, 1), 0)],
+        true,
+    );
+    let rec = &mut mask_file.layer_info.as_mut().unwrap().layers[0];
+    rec.mask = MaskData::Mask(LayerMask {
+        rect: Rect::from_xywh(0, 0, 8, 8),
+        default_color: 0,
+        flags: LayerMask::FLAG_PARAMETERS,
+        parameters: Some(MaskParameters {
+            flags: 3,
+            user_density: Some(128),
+            user_feather: Some(1.5),
+            vector_density: None,
+            vector_feather: None,
+        }),
+        real: None,
+        trailing: Vec::new(),
+        real_first: true,
+    });
+    rec.channels.push(
+        ChannelData::encode(CHANNEL_USER_MASK, Compression::Raw, &[255u8; 64], 8, 8, 8, Version::Psd)
+            .unwrap(),
+    );
+    let out_mask = default_import(&mask_file.to_bytes().unwrap());
+    let mkinds: Vec<_> = out_mask.report.items.iter().map(|i| &i.kind).collect();
+    assert!(mkinds.contains(&&ReportKind::VectorMaskAsPixels));
+    assert!(mkinds.contains(&&ReportKind::MaskFeatherOrDensityApplied));
+
+    let unknown_no_px = single_layer_file_with_blocks(
+        2,
+        2,
+        "Mystery",
+        vec![TaggedBlock::new(*b"ZzZz", vec![1, 2, 3, 4])],
+        false,
+    );
+    let out_unk = default_import(&unknown_no_px.to_bytes().unwrap());
+    assert!(
+        out_unk
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::UnrecognizedLayerData { key: "ZzZz".into() })
+    );
+}
+
+#[test]
+fn flattened_color_modes_bitmap_indexed_duotone_and_multichannel_import_cleanly() {
+    let bm_header = Header {
+        version: Version::Psd,
+        reserved: [0; 6],
+        channels: 1,
+        height: 2,
+        width: 8,
+        depth: 1,
+        color_mode: ColorMode::Bitmap,
+    };
+    let bm_img = ImageData::encode(Compression::Raw, &[0b1010_0000, 0b0101_0000], &bm_header).unwrap();
+    let bm = PsdFile {
+        header: bm_header,
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: None,
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: bm_img,
+        write_as_psb: false,
+    };
+    let out_bm = default_import(&bm.to_bytes().unwrap());
+    assert!(out_bm.report.items.iter().any(|i| {
+        i.kind == ReportKind::FlattenedColorMode {
+            mode: "Bitmap".into(),
+        }
+    }));
+
+    let idx_header = Header {
+        version: Version::Psd,
+        reserved: [0; 6],
+        channels: 1,
+        height: 1,
+        width: 2,
+        depth: 8,
+        color_mode: ColorMode::Indexed,
+    };
+    let mut palette = vec![0u8; 768];
+    palette[0] = 255;
+    palette[256] = 0;
+    palette[512] = 0;
+    palette[1] = 0;
+    palette[257] = 255;
+    palette[513] = 0;
+    let idx_img = ImageData::encode(Compression::Raw, &[0, 1], &idx_header).unwrap();
+    let idx = PsdFile {
+        header: idx_header,
+        color_mode_data: palette,
+        resources: vec![ImageResource::new(1047, 1u16.to_be_bytes().to_vec())],
+        layer_info: None,
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: idx_img,
+        write_as_psb: false,
+    };
+    let out_idx = default_import(&idx.to_bytes().unwrap());
+    assert!(out_idx.report.items.iter().any(|i| {
+        i.kind == ReportKind::FlattenedColorMode {
+            mode: "Indexed".into(),
+        }
+    }));
+    let idx_root = out_idx
+        .document
+        .artwork
+        .stacks
+        .get(out_idx.document.composition().result)
+        .unwrap();
+    let idx_occ = out_idx.document.artwork.occurrences.get(idx_root.entries[0]).unwrap();
+    let OccurrenceContent::Paint(idx_ph) = idx_occ.content else {
+        panic!("expected paint");
+    };
+    let tile = out_idx
+        .document
+        .artwork
+        .paint
+        .get(idx_ph)
+        .unwrap()
+        .raster
+        .try_data()
+        .unwrap()
+        .unwrap()
+        .tiles
+        .get(&TileKey {
+            plane: RasterPlane::Color,
+            coordinate: [0, 0],
+        })
+        .unwrap()
+        .wait_backing()
+        .unwrap()
+        .decode_on_worker()
+        .unwrap();
+    assert_eq!(&tile[0..4], &[255, 0, 0, 255]);
+    assert_eq!(tile[7], 0);
+
+    for (mode, label, ch) in [
+        (ColorMode::Duotone, "Duotone", 1u16),
+        (ColorMode::Multichannel, "Multichannel", 3u16),
+    ] {
+        let h = Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: ch,
+            height: 2,
+            width: 2,
+            depth: 8,
+            color_mode: mode,
+        };
+        let img = ImageData::encode(Compression::Raw, &vec![128u8; 4 * usize::from(ch)], &h).unwrap();
+        let f = PsdFile {
+            header: h,
+            color_mode_data: Vec::new(),
+            resources: Vec::new(),
+            layer_info: None,
+            layer_info_placement: psd_format::LayerInfoPlacement::Section,
+            global_layer_mask: None,
+            global_blocks: Vec::new(),
+            layer_mask_trailing: Vec::new(),
+            image_data: img,
+            write_as_psb: false,
+        };
+        let out = default_import(&f.to_bytes().unwrap());
+        assert!(out.report.items.iter().any(|i| {
+            i.kind == ReportKind::FlattenedColorMode {
+                mode: label.into(),
+            }
+        }));
+    }
+}
+
+#[test]
+fn guides_resolution_metadata_locks_alpha_selections_and_all_extras_counts_work() {
+    let mut b = PsdBuilder::new(16, 16);
+    let l0 = LayerSpec::new("LockedFull", 0, 0, 4, 4, PixelData::Rgba8(vec![200; 64]));
+    b.push_layer(l0);
+    b.composite(PixelData::Rgba8(vec![200; 16 * 16 * 4]));
+    let mut file = PsdFile::from_bytes(&b.to_bytes().unwrap()).unwrap();
+
+    let mut merged = file.decode_merged().unwrap();
+    merged.extend(vec![180u8; 16 * 16]);
+    merged.extend(vec![255u8; 16 * 16]);
+    file.header.channels = 6;
+    file.image_data = ImageData::encode(Compression::Raw, &merged, &file.header).unwrap();
+
+    let layer = &mut file.layer_info.as_mut().unwrap().layers[0];
+    layer.blocks.push(TaggedBlock::protection(0x8000_0001));
+    layer.blocks.push(TaggedBlock::sheet_color(2));
+
+    let mut pos_locked = LayerRecord {
+        name: b"PosLocked".to_vec(),
+        rect: Rect::from_xywh(0, 0, 2, 2),
+        blocks: vec![
+            TaggedBlock::unicode_name("PosLocked"),
+            TaggedBlock::protection(0x0000_0004),
+        ],
+        ..LayerRecord::default()
+    };
+    for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
+        pos_locked.channels.push(
+            ChannelData::encode(id, Compression::Raw, &[100u8; 4], 2, 2, 8, Version::Psd)
+                .unwrap(),
+        );
+    }
+    file.layer_info.as_mut().unwrap().layers.push(pos_locked);
+
+    let mut guide_bytes = guides::header_v1(576, 576, 2).to_vec();
+    guide_bytes.extend_from_slice(&guides::GuideV1 { location: 256, direction: 0 }.to_bytes());
+    guide_bytes.extend_from_slice(&guides::GuideV1 { location: 128, direction: 1 }.to_bytes());
+    file.resources.push(ImageResource::new(res_ids::GUIDES, guide_bytes));
+    file.resources.push(ImageResource::new(
+        res_ids::RESOLUTION_INFO,
+        ResolutionInfo::from_dpi(300.0).to_bytes(),
+    ));
+    file.resources.push(ImageResource::new(res_ids::XMP, b"<x:xmpmeta/>".to_vec()));
+    file.resources.push(ImageResource::new(1028, vec![0x1c, 0x02, 0x00, 0x00, 0x02, 0x00, 0x04]));
+
+    let mut disp = 1u32.to_be_bytes().to_vec();
+    disp.extend_from_slice(
+        &DisplayInfo {
+            space: 0,
+            components: [65535, 0, 0, 0],
+            opacity: 50,
+            kind: 0,
+        }
+        .to_bytes(),
+    );
+    disp.extend_from_slice(
+        &DisplayInfo {
+            space: 0,
+            components: [0, 65535, 0, 0],
+            opacity: 100,
+            kind: 2,
+        }
+        .to_bytes(),
+    );
+    file.resources.push(ImageResource::new(1077, disp));
+    file.resources.push(ImageResource::new(
+        res_ids::ALPHA_NAMES,
+        psd_format::channel_resources::pascal_names(["SelectionA", "PantoneSpot"]),
+    ));
+
+    let comps = VersionedDescriptor::new(
+        Descriptor::new("null").with("list", DVal::List(vec![DVal::Integer(1), DVal::Integer(2)])),
+    )
+    .to_bytes();
+    file.resources.push(ImageResource::new(1065, comps));
+    file.resources.push(ImageResource::new(2000, vec![0; 26]));
+    file.resources.push(ImageResource::new(1050, vec![0; 32]));
+    file.resources.push(ImageResource::new(1073, [0u32, 3].into_iter().flat_map(u32::to_be_bytes).collect()));
+    file.resources.push(ImageResource::new(res_ids::TIMELINE_INFO, vec![0; 16]));
+    file.resources.push(ImageResource::new(
+        res_ids::LAYER_GROUP_INFO,
+        [1u16, 1].into_iter().flat_map(u16::to_be_bytes).collect(),
+    ));
+    let anno_rec = annotations::write_text(
+        &AnnotationText {
+            open: 0,
+            flags: 0,
+            optional_blocks: 1,
+            icon: [0, 0, 10, 10],
+            popup: [0, 0, 50, 50],
+            color_space: 0,
+            color: [65535, 65535, 0, 0],
+            author: b"Author",
+            name: b"Note1",
+            modified: b"D:2026",
+            data_length: 5,
+            data_key: *b"txtC",
+            data: b"Hello",
+        },
+        annotations::Limits::default(),
+    )
+    .unwrap();
+    file.global_blocks.push(TaggedBlock::new(
+        *b"Anno",
+        annotations::write(&[&anno_rec], annotations::Limits::default()).unwrap(),
+    ));
+
+    let outcome = default_import(&file.to_bytes().unwrap());
+    let doc = &outcome.document;
+
+    let res = doc.composition().resolution.unwrap();
+    assert_eq!(res.unit, ResolutionUnit::Inch);
+    assert_eq!(res.density, [[300, 1], [300, 1]]);
+    assert!(doc.artwork.metadata.xmp.is_some());
+    assert!(doc.artwork.metadata.iptc.is_some());
+    assert_eq!(doc.artwork.guides.iter().next().unwrap().2.rulers.len(), 2);
+
+    assert_eq!(doc.artwork.selections.len(), 1);
+    let root = doc.artwork.stacks.get(doc.composition().result).unwrap();
+    let sel_occ = doc
+        .artwork
+        .occurrences
+        .get(*root.entries.last().unwrap())
+        .unwrap();
+    assert_eq!(sel_occ.name.as_ref(), "SelectionA");
+    assert_eq!(doc.working.selection_overlays.visibility.get(root.entries.last().unwrap()), Some(&false));
+
+    let locked_occ = doc.artwork.occurrences.get(root.entries[1]).unwrap();
+    assert!(locked_occ.locked);
+    assert!(locked_occ.alpha_locked);
+
+    assert_eq!(
+        outcome.report.extras,
+        DocumentExtrasCounts {
+            layer_comps: 2,
+            paths: 1,
+            slices: 1,
+            notes: 1,
+            samplers: 3,
+            timeline: 1,
+            spot_channels: 1,
+            labels: 1,
+            pixel_and_position_locks: 1,
+            linked_layers: 2,
+            dropped_guides: 0,
+        }
+    );
+}
+
+#[test]
+fn placeholder_composite_limits_budget_cancellation_and_source_import_work() {
+    let mut b = PsdBuilder::new(4, 4);
+    b.push_layer(LayerSpec::new("L", 0, 0, 4, 4, PixelData::Rgba8(vec![200; 64])));
+    b.composite(PixelData::Rgba8(vec![200; 64]));
+    let mut file = PsdFile::from_bytes(&b.to_bytes().unwrap()).unwrap();
+
+    let mut vinfo = Vec::new();
+    vinfo.extend_from_slice(&1u32.to_be_bytes());
+    vinfo.push(0);
+    vinfo.extend_from_slice(&0u32.to_be_bytes());
+    vinfo.extend_from_slice(&0u32.to_be_bytes());
+    vinfo.extend_from_slice(&1u32.to_be_bytes());
+    file.resources.retain(|r| r.id != res_ids::VERSION_INFO);
+    file.resources.push(ImageResource::new(res_ids::VERSION_INFO, vinfo));
+
+    let placeholder_bytes = file.to_bytes().unwrap();
+    let outcome = default_import(&placeholder_bytes);
+    assert!(!outcome.report.has_saved_composite);
+    assert!(outcome.saved_composite.is_none());
+
+    let flat_err = import_psd_flattened_image(
+        &placeholder_bytes,
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(flat_err, PsdImportError::NoMergedImage));
+    assert_eq!(
+        flat_err.to_string(),
+        "Open Photoshop files as a drawing, or drop them on Drawings to import them."
+    );
+
+    let real_bytes = b.to_bytes().unwrap();
+    let flat_ok = import_psd_flattened_image(
+        &real_bytes,
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(flat_ok.image.extent, [4, 4]);
+
+    let src = Source::new(real_bytes.clone());
+    let from_src = import_psd_source(
+        src,
+        "stream.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(from_src.document.composition().size, [4, 4]);
+    assert!(from_src.report.is_clean());
+
+    let cancelled = AtomicBool::new(true);
+    let cancel_err = import_psd_bytes(
+        &real_bytes,
+        "cancel.psd",
+        &PsdImportLimits::default(),
+        &cancelled,
+    )
+    .unwrap_err();
+    assert!(matches!(cancel_err, PsdImportError::Cancelled));
+
+    let mut small_dim = PsdImportLimits::default();
+    small_dim.project.dimension = 2;
+    let dim_err = import_psd_bytes(&real_bytes, "dim.psd", &small_dim, &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(matches!(dim_err, PsdImportError::UnsupportedDimension { .. }));
+
+    let mut small_layers = PsdImportLimits::default();
+    small_layers.project.layers = 0;
+    let layer_err = import_psd_bytes(
+        &real_bytes,
+        "layers.psd",
+        &small_layers,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(layer_err, PsdImportError::UnsupportedLayerCount { .. }));
+
+    let budget = MemoryBudget::new();
+    let _drain = budget.admit_import(budget.import_headroom_bytes()).unwrap();
+    let mem_limits = PsdImportLimits {
+        memory_budget: Some(budget),
+        ..PsdImportLimits::default()
+    };
+    let mem_err = import_psd_bytes(&real_bytes, "mem.psd", &mem_limits, &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(matches!(mem_err, PsdImportError::MemoryLimitExceeded { .. }));
+
+    let not_psd = import_psd_bytes(
+        b"PNG\r\n\x1a\n",
+        "not.png",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(not_psd, PsdImportError::NotPsd));
+}
+
+#[test]
+fn report_json_round_trips_and_groups_every_kind() {
+    let report = ImportReport {
+        source_name: "hero.psb".into(),
+        items: vec![
+            crate::ReportItem {
+                kind: ReportKind::LayerStyle {
+                    style: StyleKind::DropShadow,
+                },
+                occurrence_id: Some(layer_core::PortableId::random()),
+                layer_name: Some("Shadow".into()),
+                hidden: false,
+                fonts: Vec::new(),
+            },
+            crate::ReportItem {
+                kind: ReportKind::TextAsPixels,
+                occurrence_id: Some(layer_core::PortableId::random()),
+                layer_name: Some("Title".into()),
+                hidden: true,
+                fonts: vec!["Helvetica".into()],
+            },
+        ],
+        extras: DocumentExtrasCounts {
+            layer_comps: 1,
+            ..DocumentExtrasCounts::default()
+        },
+        has_saved_composite: true,
+    };
+    assert_eq!(report.items_in(ReportGroup::NotImported).count(), 1);
+    assert_eq!(report.items_in(ReportGroup::Converted).count(), 1);
+    assert!(report.has_not_imported());
+    assert!(!report.is_clean());
+    assert_eq!(report.marked_occurrence_ids().len(), 1);
+    let occ_id = report.items[0].occurrence_id.unwrap();
+    assert_eq!(
+        report.notes_for_occurrence(occ_id),
+        vec![ReportKind::LayerStyle {
+            style: StyleKind::DropShadow
+        }]
+    );
+
+    let json = serde_json::to_string(&report).unwrap();
+    let restored: ImportReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored, report);
+}
+
+#[test]
+fn damaged_layer_section_salvages_and_deep_groups_flatten() {
+    let mut b = PsdBuilder::new(4, 4);
+    b.push_layer(LayerSpec::new("Good", 0, 0, 4, 4, PixelData::Rgba8(vec![200; 64])));
+    b.composite(PixelData::Rgba8(vec![200; 64]));
+    let mut raw = b.to_bytes().unwrap();
+
+    let layer_sec_offset = psd_format::Head::from_bytes(&raw).unwrap().layer_section_offset as usize;
+    let sig_pos = raw[layer_sec_offset..]
+        .windows(4)
+        .position(|w| w == b"8BIM")
+        .unwrap()
+        + layer_sec_offset;
+    raw[sig_pos..sig_pos + 4].copy_from_slice(b"XXXX");
+    let salvaged = default_import(&raw);
+    assert!(
+        salvaged
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::DamagedLayersSalvaged)
+    );
+
+    let mut deep_layers = Vec::new();
+    for _ in 0..8 {
+        deep_layers.push(LayerRecord {
+            name: b"</Layer group>".to_vec(),
+            blocks: vec![TaggedBlock::section_divider(
+                SectionType::BoundingDivider,
+                None,
+                None,
+            )],
+            ..LayerRecord::default()
+        });
+    }
+    let mut leaf = LayerRecord {
+        name: b"DeepLeaf".to_vec(),
+        rect: Rect::from_xywh(0, 0, 2, 2),
+        blocks: vec![TaggedBlock::unicode_name("DeepLeaf")],
+        ..LayerRecord::default()
+    };
+    for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
+        leaf.channels.push(
+            ChannelData::encode(id, Compression::Raw, &[200u8; 4], 2, 2, 8, Version::Psd)
+                .unwrap(),
+        );
+    }
+    deep_layers.push(leaf);
+    for i in 0..8 {
+        deep_layers.push(LayerRecord {
+            name: format!("G{i}").into_bytes(),
+            blocks: vec![
+                TaggedBlock::unicode_name(&format!("G{i}")),
+                TaggedBlock::section_divider(SectionType::OpenFolder, Some(BlendMode::Normal), None),
+            ],
+            ..LayerRecord::default()
+        });
+    }
+    let header = Header {
+        version: Version::Psd,
+        reserved: [0; 6],
+        channels: 4,
+        height: 4,
+        width: 4,
+        depth: 8,
+        color_mode: ColorMode::Rgb,
+    };
+    let deep_img = ImageData::encode(Compression::Raw, &[200u8; 64], &header).unwrap();
+    let deep_file = PsdFile {
+        header,
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            merged_alpha: true,
+            layers: deep_layers,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: deep_img,
+        write_as_psb: false,
+    };
+    let shallow_limits = PsdImportLimits {
+        max_nesting_depth: 7,
+        ..PsdImportLimits::default()
+    };
+    let out_deep = import_psd_bytes(
+        &deep_file.to_bytes().unwrap(),
+        "deep.psd",
+        &shallow_limits,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(
+        out_deep
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::DeepGroupFlattened)
+    );
+}
+
+#[test]
+fn artboards_psb_damaged_layer_lut_formats_and_txt2_fonts_work() {
+    let artboard_end = LayerRecord {
+        name: b"</Layer group>".to_vec(),
+        blocks: vec![TaggedBlock::section_divider(
+            SectionType::BoundingDivider,
+            None,
+            None,
+        )],
+        ..LayerRecord::default()
+    };
+    let artboard_start = LayerRecord {
+        name: b"Artboard 1".to_vec(),
+        blocks: vec![
+            TaggedBlock::unicode_name("Artboard 1"),
+            TaggedBlock::section_divider(SectionType::OpenFolder, Some(BlendMode::Normal), None),
+            TaggedBlock::new(*b"artb", vec![0; 8]),
+        ],
+        ..LayerRecord::default()
+    };
+    let mut damaged = LayerRecord {
+        name: b"BrokenLayer".to_vec(),
+        rect: Rect::from_xywh(0, 0, 4, 4),
+        blocks: vec![TaggedBlock::unicode_name("BrokenLayer")],
+        ..LayerRecord::default()
+    };
+    damaged.channels.push(ChannelData::new(0, Some(Compression::Rle), vec![0xff, 0xff]));
+    damaged.channels.push(ChannelData::new(1, Some(Compression::Rle), vec![0xff, 0xff]));
+    damaged.channels.push(ChannelData::new(2, Some(Compression::Rle), vec![0xff, 0xff]));
+
+    let header = Header {
+        version: Version::Psb,
+        reserved: [0; 6],
+        channels: 4,
+        height: 4,
+        width: 4,
+        depth: 8,
+        color_mode: ColorMode::Rgb,
+    };
+    let img = ImageData::encode(Compression::Raw, &[255u8; 64], &header).unwrap();
+    let psb = PsdFile {
+        header,
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            merged_alpha: true,
+            layers: vec![damaged, artboard_end, artboard_start],
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: img,
+        write_as_psb: false,
+    };
+    let psb_bytes = psb.to_bytes().unwrap();
+    assert!(sniff_psd(&psb_bytes));
+    let out = default_import(&psb_bytes);
+    let kinds: Vec<_> = out.report.items.iter().map(|i| &i.kind).collect();
+    assert!(kinds.contains(&&ReportKind::ArtboardAsGroup));
+    assert!(kinds.contains(&&ReportKind::DamagedLayerSkipped));
+
+    let lut_3dl = b"0 1023\n0 0 0\n0 0 4095\n0 4095 0\n0 4095 4095\n4095 0 0\n4095 0 4095\n4095 4095 0\n4095 4095 4095\n";
+    let mut clrl_3dl = vec![0, 1];
+    clrl_3dl.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("colorLookup")
+                .with("LUT3DFileName", DVal::Text(UnicodeString::new("Film.3dl")))
+                .with(
+                    "LUTFormat",
+                    DVal::Enumerated {
+                        type_id: Id::new("LUTFormatType"),
+                        value: Id::new("LUTFormat3DL"),
+                    },
+                )
+                .with("LUT3DFileData", DVal::RawData(lut_3dl.to_vec())),
+        )
+        .to_bytes(),
+    );
+    let f_3dl = single_layer_file_with_blocks(
+        2,
+        2,
+        "Lut3dl",
+        vec![TaggedBlock::new(*b"clrL", clrl_3dl)],
+        false,
+    );
+    let out_3dl = default_import(&f_3dl.to_bytes().unwrap());
+    assert!(out_3dl.report.is_clean());
+
+    let mut look_hex = String::new();
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                for v in [r as f32, g as f32, b as f32] {
+                    look_hex.push_str(&format!("{:08x}", v.to_bits().swap_bytes()));
+                }
+            }
+        }
+    }
+    let look_xml = format!("<look><LUT><size>2</size><data>{look_hex}</data></LUT></look>");
+    let mut clrl_look = vec![0, 1];
+    clrl_look.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("colorLookup")
+                .with("LUT3DFileName", DVal::Text(UnicodeString::new("Look.look")))
+                .with(
+                    "LUTFormat",
+                    DVal::Enumerated {
+                        type_id: Id::new("LUTFormatType"),
+                        value: Id::new("LUTFormatLOOK"),
+                    },
+                )
+                .with("LUT3DFileData", DVal::RawData(look_xml.into_bytes())),
+        )
+        .to_bytes(),
+    );
+    let f_look = single_layer_file_with_blocks(
+        2,
+        2,
+        "LutLook",
+        vec![TaggedBlock::new(*b"clrL", clrl_look)],
+        false,
+    );
+    let out_look = default_import(&f_look.to_bytes().unwrap());
+    assert!(out_look.report.is_clean());
+
+    let engine_no_fontset = b"<< /EngineDict << /StyleRun << /RunArray [ << /StyleSheet << /StyleSheetData << /Font 0 >> >> >> ] >> >> >>";
+    let mut tysh = Vec::new();
+    tysh.extend_from_slice(&1u16.to_be_bytes());
+    tysh.extend_from_slice(&[0u8; 48]);
+    tysh.extend_from_slice(&50u16.to_be_bytes());
+    tysh.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("TxLr")
+                .with("EngineData", DVal::RawData(engine_no_fontset.to_vec())),
+        )
+        .to_bytes(),
+    );
+    let mut f_txt2 = single_layer_file_with_blocks(
+        2,
+        2,
+        "GlobalFontText",
+        vec![TaggedBlock::new(*b"TySh", tysh)],
+        true,
+    );
+    f_txt2.global_blocks.push(TaggedBlock::new(
+        *b"Txt2",
+        b"<< /DocumentResources << /FontSet [ << /Name (SourceSerif4) >> ] >> >>".to_vec(),
+    ));
+    let out_txt2 = default_import(&f_txt2.to_bytes().unwrap());
+    let txt_item = out_txt2
+        .report
+        .items
+        .iter()
+        .find(|i| i.kind == ReportKind::TextAsPixels)
+        .unwrap();
+    assert_eq!(txt_item.fonts, vec!["SourceSerif4".to_string()]);
+}
+
+fn synthetic_nonlinear_rgb_lut_icc() -> Vec<u8> {
+    let mut lut = Vec::new();
+    lut.extend_from_slice(b"mft2");
+    lut.extend_from_slice(&0u32.to_be_bytes());
+    lut.push(3);
+    lut.push(3);
+    lut.push(3);
+    lut.push(0);
+    for v in [0x0001_0000i32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x0001_0000] {
+        lut.extend_from_slice(&v.to_be_bytes());
+    }
+    lut.extend_from_slice(&2u16.to_be_bytes());
+    lut.extend_from_slice(&2u16.to_be_bytes());
+    for _ in 0..3 {
+        lut.extend_from_slice(&0u16.to_be_bytes());
+        lut.extend_from_slice(&u16::MAX.to_be_bytes());
+    }
+    for ri in 0..3usize {
+        for gi in 0..3usize {
+            for bi in 0..3usize {
+                let rgb = if ri == 1 && gi == 1 && bi == 1 {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [ri as f64 / 2.0, gi as f64 / 2.0, bi as f64 / 2.0]
+                };
+                let xyz = layer_core::color::rgb::apply(RgbSpace::ProPhoto.to_xyz(), rgb);
+                for &comp in &xyz {
+                    let fixed = (comp * 32768.0).round().clamp(0.0, 65535.0) as u16;
+                    lut.extend_from_slice(&fixed.to_be_bytes());
+                }
+            }
+        }
+    }
+    for _ in 0..3 {
+        lut.extend_from_slice(&0u16.to_be_bytes());
+        lut.extend_from_slice(&u16::MAX.to_be_bytes());
+    }
+
+    let mut wtpt = Vec::new();
+    wtpt.extend_from_slice(b"XYZ ");
+    wtpt.extend_from_slice(&0u32.to_be_bytes());
+    for v in [0.9642f64, 1.0, 0.8249] {
+        wtpt.extend_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
+    }
+
+    let mut desc = Vec::new();
+    desc.extend_from_slice(b"desc");
+    desc.extend_from_slice(&0u32.to_be_bytes());
+    let name = b"Nonlinear LUT RGB\0";
+    desc.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    desc.extend_from_slice(name);
+    desc.extend_from_slice(&[0u8; 75]);
+
+    let mut cprt = Vec::new();
+    cprt.extend_from_slice(b"text");
+    cprt.extend_from_slice(&0u32.to_be_bytes());
+    cprt.extend_from_slice(b"Test\0");
+
+    let tags: [([u8; 4], &[u8]); 4] = [
+        (*b"desc", &desc),
+        (*b"cprt", &cprt),
+        (*b"wtpt", &wtpt),
+        (*b"A2B0", &lut),
+    ];
+
+    let header_len = 128usize;
+    let table_len = 4 + tags.len() * 12;
+    let mut offset = header_len + table_len;
+    let mut offsets = Vec::new();
+    for (_, payload) in &tags {
+        let aligned = (offset + 3) & !3;
+        offsets.push((aligned, payload.len()));
+        offset = aligned + payload.len();
+    }
+    let total_size = (offset + 3) & !3;
+
+    let mut profile = vec![0u8; total_size];
+    profile[0..4].copy_from_slice(&(total_size as u32).to_be_bytes());
+    profile[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+    profile[12..16].copy_from_slice(b"mntr");
+    profile[16..20].copy_from_slice(b"RGB ");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    profile[36..40].copy_from_slice(b"acsp");
+    for (i, v) in [0.9642f64, 1.0, 0.8249].into_iter().enumerate() {
+        profile[68 + i * 4..72 + i * 4]
+            .copy_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
+    }
+    profile[header_len..header_len + 4].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (i, ((sig, payload), (off, len))) in tags.iter().zip(offsets).enumerate() {
+        let entry = header_len + 4 + i * 12;
+        profile[entry..entry + 4].copy_from_slice(sig);
+        profile[entry + 4..entry + 8].copy_from_slice(&(off as u32).to_be_bytes());
+        profile[entry + 8..entry + 12].copy_from_slice(&(len as u32).to_be_bytes());
+        profile[off..off + len].copy_from_slice(payload);
+    }
+    profile
+}
+
+fn synthetic_linear_gray_icc() -> Vec<u8> {
+    let mut ktrc = Vec::new();
+    ktrc.extend_from_slice(b"curv");
+    ktrc.extend_from_slice(&0u32.to_be_bytes());
+    ktrc.extend_from_slice(&0u32.to_be_bytes());
+
+    let mut wtpt = Vec::new();
+    wtpt.extend_from_slice(b"XYZ ");
+    wtpt.extend_from_slice(&0u32.to_be_bytes());
+    for v in [0.9642f64, 1.0, 0.8249] {
+        wtpt.extend_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
+    }
+
+    let mut desc = Vec::new();
+    desc.extend_from_slice(b"desc");
+    desc.extend_from_slice(&0u32.to_be_bytes());
+    let name = b"Linear Gray\0";
+    desc.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    desc.extend_from_slice(name);
+    desc.extend_from_slice(&[0u8; 75]);
+
+    let mut cprt = Vec::new();
+    cprt.extend_from_slice(b"text");
+    cprt.extend_from_slice(&0u32.to_be_bytes());
+    cprt.extend_from_slice(b"Test\0");
+
+    let tags: [([u8; 4], &[u8]); 4] = [
+        (*b"desc", &desc),
+        (*b"cprt", &cprt),
+        (*b"wtpt", &wtpt),
+        (*b"kTRC", &ktrc),
+    ];
+    let header_len = 128usize;
+    let table_len = 4 + tags.len() * 12;
+    let mut offset = header_len + table_len;
+    let mut offsets = Vec::new();
+    for (_, payload) in &tags {
+        let aligned = (offset + 3) & !3;
+        offsets.push((aligned, payload.len()));
+        offset = aligned + payload.len();
+    }
+    let total_size = (offset + 3) & !3;
+
+    let mut profile = vec![0u8; total_size];
+    profile[0..4].copy_from_slice(&(total_size as u32).to_be_bytes());
+    profile[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+    profile[12..16].copy_from_slice(b"mntr");
+    profile[16..20].copy_from_slice(b"GRAY");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    profile[36..40].copy_from_slice(b"acsp");
+    for (i, v) in [0.9642f64, 1.0, 0.8249].into_iter().enumerate() {
+        profile[68 + i * 4..72 + i * 4]
+            .copy_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
+    }
+    profile[header_len..header_len + 4].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (i, ((sig, payload), (off, len))) in tags.iter().zip(offsets).enumerate() {
+        let entry = header_len + 4 + i * 12;
+        profile[entry..entry + 4].copy_from_slice(sig);
+        profile[entry + 4..entry + 8].copy_from_slice(&(off as u32).to_be_bytes());
+        profile[entry + 8..entry + 12].copy_from_slice(&(len as u32).to_be_bytes());
+        profile[off..off + len].copy_from_slice(payload);
+    }
+    profile
+}
+
+fn make_rect_records(
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    operation: i16,
+    ccw: bool,
+) -> Vec<PathRecord> {
+    let mut records = Vec::new();
+    let mut len_data = [0u8; 24];
+    len_data[0..2].copy_from_slice(&4u16.to_be_bytes());
+    len_data[2..4].copy_from_slice(&(operation as u16).to_be_bytes());
+    records.push(PathRecord {
+        selector: selector::CLOSED_LENGTH,
+        data: len_data,
+    });
+    let corners = if ccw {
+        [(left, top), (left, bottom), (right, bottom), (right, top)]
+    } else {
+        [(left, top), (right, top), (right, bottom), (left, bottom)]
+    };
+    for (x, y) in corners {
+        let mut data = [0u8; 24];
+        let xf = f64_to_fixed(x).to_be_bytes();
+        let yf = f64_to_fixed(y).to_be_bytes();
+        for k in 0..3 {
+            data[k * 8..k * 8 + 4].copy_from_slice(&yf);
+            data[k * 8 + 4..k * 8 + 8].copy_from_slice(&xf);
+        }
+        records.push(PathRecord {
+            selector: selector::CLOSED_KNOT_UNLINKED,
+            data,
+        });
+    }
+    records
+}
+
+fn effect_param<'a>(
+    eff: &'a layer_core::EffectApplication,
+    key: &str,
+) -> Option<&'a layer_core::EffectValue> {
+    let idx = eff
+        .program
+        .parameters
+        .iter()
+        .position(|p| p.key.as_ref() == key)?;
+    eff.values.get(idx)
+}
+
+fn sample_mask_u8(
+    doc: &layer_core::Document,
+    occ: &layer_core::Occurrence,
+    doc_x: i64,
+    doc_y: i64,
+) -> u8 {
+    let mask_use = occ.mask.as_ref().expect("occurrence has mask");
+    let cov = doc.artwork.coverage.get(mask_use.source).unwrap();
+    let origin = if mask_use.linked {
+        [
+            occ.offset[0] + mask_use.offset[0],
+            occ.offset[1] + mask_use.offset[1],
+        ]
+    } else {
+        mask_use.offset
+    };
+    let lx = doc_x - origin[0];
+    let ly = doc_y - origin[1];
+    let default_q = (cov.default_coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if lx < 0 || ly < 0 || lx >= i64::from(cov.domain[0]) || ly >= i64::from(cov.domain[1]) {
+        return default_q;
+    }
+    let tx = (lx as u32) / layer_core::raster::TILE_SIZE;
+    let ty = (ly as u32) / layer_core::raster::TILE_SIZE;
+    let rx = (lx as usize) % (layer_core::raster::TILE_SIZE as usize);
+    let ry = (ly as usize) % (layer_core::raster::TILE_SIZE as usize);
+    let key = TileKey {
+        plane: RasterPlane::Mask,
+        coordinate: [tx, ty],
+    };
+    let Some(data) = cov.raster.try_data().map(|r| r.unwrap()) else {
+        return default_q;
+    };
+    let Some(tile) = data.tiles.get(&key) else {
+        return default_q;
+    };
+    let raw = tile.wait_backing().unwrap().decode_on_worker().unwrap();
+    raw[ry * (layer_core::raster::TILE_SIZE as usize) + rx]
+}
+
+#[test]
+fn b1_decoded_memory_admission_checks_smart_union_flattened_and_default_budget() {
+    let default_limits = PsdImportLimits::default();
+    let finite_budget = crate::limits::effective_memory_budget(&default_limits);
+    assert!(finite_budget > 0 && finite_budget <= default_limits.project.raster_bytes);
+
+    let mut sold_bytes = b"soLD".to_vec();
+    sold_bytes.extend_from_slice(&4u32.to_be_bytes());
+    let sold_desc = Descriptor::new("placedLayer")
+        .with("placed", DVal::Text(UnicodeString::new("far-smart")))
+        .with(
+            "filterFX",
+            DVal::Descriptor(
+                Descriptor::new("filterFXStyle")
+                    .with("enab", DVal::Boolean(true))
+                    .with("filterMaskEnable", DVal::Boolean(true))
+                    .with(
+                        "filterFXList",
+                        DVal::List(vec![DVal::Descriptor(
+                            Descriptor::new("filterFX").with("enab", DVal::Boolean(true)),
+                        )]),
+                    ),
+            ),
+        );
+    sold_bytes.extend_from_slice(&VersionedDescriptor::new(sold_desc).to_bytes());
+    let mut smart_file = single_layer_file_with_blocks(
+        64,
+        64,
+        "FarSmart",
+        vec![TaggedBlock::new(*b"SoLd", sold_bytes)],
+        true,
+    );
+    if let Some(li) = smart_file.layer_info.as_mut() {
+        let rec = &mut li.layers[0];
+        rec.rect = Rect::from_xywh(0, 0, 2, 2);
+        for ch in &mut rec.channels {
+            ch.data = vec![200; 4];
+            ch.compression = Some(Compression::Raw);
+        }
+    }
+    let plane_2x2 = |val: u8| {
+        psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[val; 4], 2, 2, 8)
+            .unwrap()
+    };
+    let fe = psd_format::filter_effects::FilterEffects {
+        version: 1,
+        items: vec![psd_format::filter_effects::FilterEffectsItem {
+            id: "far-smart".into(),
+            version: 1,
+            rect: Rect::from_xywh(3000, 3000, 2, 2),
+            depth: 8,
+            max_channels: 3,
+            slots: vec![
+                Some(plane_2x2(10)),
+                Some(plane_2x2(20)),
+                Some(plane_2x2(30)),
+                None,
+                Some(plane_2x2(255)),
+            ],
+            mask: Some((Rect::from_xywh(0, 0, 2, 2), plane_2x2(128))),
+        }],
+    };
+    smart_file
+        .global_blocks
+        .push(TaggedBlock::new(*b"FEid", fe.to_bytes()));
+    let smart_bytes = smart_file.to_bytes().unwrap();
+
+    let mut dim_limits = PsdImportLimits::default();
+    dim_limits.project.dimension = 2048;
+    let dim_err = import_psd_bytes(&smart_bytes, "far.psd", &dim_limits, &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(matches!(dim_err, PsdImportError::UnsupportedDimension { .. }));
+
+    let mut tight_mem = PsdImportLimits::default();
+    tight_mem.project.raster_bytes = 2 * 1024 * 1024;
+    let mem_err = import_psd_bytes(&smart_bytes, "far.psd", &tight_mem, &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(matches!(mem_err, PsdImportError::MemoryLimitExceeded { .. }));
+
+    let mut flat_b = PsdBuilder::new(64, 64);
+    flat_b.push_layer(LayerSpec::new(
+        "L",
+        0,
+        0,
+        64,
+        64,
+        PixelData::Rgba8(vec![180; 64 * 64 * 4]),
+    ));
+    flat_b.composite(PixelData::Rgba8(vec![180; 64 * 64 * 4]));
+    let flat_bytes = flat_b.to_bytes().unwrap();
+
+    let tiny_file_limit = PsdImportLimits {
+        max_file_bytes: 32,
+        ..PsdImportLimits::default()
+    };
+    let file_err = import_psd_flattened_image(&flat_bytes, &tiny_file_limit, &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(matches!(file_err, PsdImportError::MemoryLimitExceeded { .. }));
+
+    let mut tiny_mem_limit = PsdImportLimits::default();
+    tiny_mem_limit.project.raster_bytes = 1024;
+    let flat_mem_err =
+        import_psd_flattened_image(&flat_bytes, &tiny_mem_limit, &AtomicBool::new(false))
+            .unwrap_err();
+    assert!(matches!(
+        flat_mem_err,
+        PsdImportError::MemoryLimitExceeded { .. }
+    ));
+}
+
+#[test]
+fn b2_padded_soco_descriptor_imports_and_corrupt_soco_falls_back_to_pixels() {
+    let mut padded_soco =
+        VersionedDescriptor::new(Descriptor::new("null").with("Clr ", DVal::Descriptor(rgb_desc(255.0, 64.0, 0.0))))
+            .to_bytes();
+    padded_soco.extend_from_slice(&[0u8, 0u8]);
+    let padded_file = single_layer_file_with_blocks(
+        4,
+        4,
+        "PaddedFill",
+        vec![TaggedBlock::new(*b"SoCo", padded_soco)],
+        false,
+    );
+    let out = default_import(&padded_file.to_bytes().unwrap());
+    assert!(out.report.is_clean());
+    let root = out
+        .document
+        .artwork
+        .stacks
+        .get(out.document.composition().result)
+        .unwrap();
+    assert_eq!(root.entries.len(), 1);
+    let occ = out.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    assert!(matches!(occ.content, OccurrenceContent::Effect(_)));
+
+    let corrupt_with_px = single_layer_file_with_blocks(
+        4,
+        4,
+        "CorruptFill",
+        vec![TaggedBlock::new(*b"SoCo", vec![0, 0, 0, 16, 0xff, 0xff])],
+        true,
+    );
+    let out_fb = default_import(&corrupt_with_px.to_bytes().unwrap());
+    let root_fb = out_fb
+        .document
+        .artwork
+        .stacks
+        .get(out_fb.document.composition().result)
+        .unwrap();
+    assert_eq!(root_fb.entries.len(), 1);
+    let occ_fb = out_fb
+        .document
+        .artwork
+        .occurrences
+        .get(root_fb.entries[0])
+        .unwrap();
+    assert!(matches!(occ_fb.content, OccurrenceContent::Paint(_)));
+    assert!(
+        out_fb
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::SolidFillAsPixels)
+    );
+}
+
+#[test]
+fn b3_masks_evaluate_enabled_inversion_and_damaged_channels_independently() {
+    let left_half = make_rect_path(0.0, 0.0, 0.5, 1.0, 1);
+    let mut disabled_user_file = single_layer_file_with_blocks(
+        8,
+        8,
+        "DisabledUserWithVector",
+        vec![vmsk_block(&left_half, 0)],
+        true,
+    );
+    if let Some(li) = disabled_user_file.layer_info.as_mut() {
+        let rec = &mut li.layers[0];
+        rec.mask = MaskData::Mask(LayerMask {
+            rect: Rect::from_xywh(0, 0, 8, 8),
+            default_color: 0,
+            flags: 2,
+            parameters: None,
+            real: None,
+            trailing: Vec::new(),
+            real_first: true,
+        });
+        rec.channels.push(
+            ChannelData::encode(CHANNEL_USER_MASK, Compression::Raw, &[0u8; 64], 8, 8, 8, Version::Psd)
+                .unwrap(),
+        );
+    }
+    let out_dis = default_import(&disabled_user_file.to_bytes().unwrap());
+    let root_dis = out_dis
+        .document
+        .artwork
+        .stacks
+        .get(out_dis.document.composition().result)
+        .unwrap();
+    let occ_dis = out_dis
+        .document
+        .artwork
+        .occurrences
+        .get(root_dis.entries[0])
+        .unwrap();
+    let mask_dis = occ_dis.mask.as_ref().unwrap();
+    assert!(mask_dis.enabled);
+    assert!(!mask_dis.inverted);
+    assert_eq!(sample_mask_u8(&out_dis.document, occ_dis, 1, 4), 255);
+    assert_eq!(sample_mask_u8(&out_dis.document, occ_dis, 6, 4), 0);
+
+    let mut inv_user_pixels = vec![0u8; 64];
+    for y in 0..4 {
+        for x in 0..8 {
+            inv_user_pixels[y * 8 + x] = 255;
+        }
+    }
+    let mut inv_user_file = single_layer_file_with_blocks(
+        8,
+        8,
+        "InvertedUserWithVector",
+        vec![vmsk_block(&left_half, 0)],
+        true,
+    );
+    if let Some(li) = inv_user_file.layer_info.as_mut() {
+        let rec = &mut li.layers[0];
+        rec.mask = MaskData::Mask(LayerMask {
+            rect: Rect::from_xywh(0, 0, 8, 8),
+            default_color: 0,
+            flags: 4,
+            parameters: None,
+            real: None,
+            trailing: Vec::new(),
+            real_first: true,
+        });
+        rec.channels.push(
+            ChannelData::encode(
+                CHANNEL_USER_MASK,
+                Compression::Raw,
+                &inv_user_pixels,
+                8,
+                8,
+                8,
+                Version::Psd,
+            )
+            .unwrap(),
+        );
+    }
+    let out_inv = default_import(&inv_user_file.to_bytes().unwrap());
+    let root_inv = out_inv
+        .document
+        .artwork
+        .stacks
+        .get(out_inv.document.composition().result)
+        .unwrap();
+    let occ_inv = out_inv
+        .document
+        .artwork
+        .occurrences
+        .get(root_inv.entries[0])
+        .unwrap();
+    assert!(!occ_inv.mask.as_ref().unwrap().inverted);
+    assert_eq!(sample_mask_u8(&out_inv.document, occ_inv, 1, 6), 255);
+    assert_eq!(sample_mask_u8(&out_inv.document, occ_inv, 6, 6), 0);
+    assert_eq!(sample_mask_u8(&out_inv.document, occ_inv, 1, 1), 0);
+
+    let mut dmg_mask_file = single_layer_file_with_blocks(8, 8, "DamagedMask", Vec::new(), true);
+    if let Some(li) = dmg_mask_file.layer_info.as_mut() {
+        let rec = &mut li.layers[0];
+        rec.mask = MaskData::Mask(LayerMask {
+            rect: Rect::from_xywh(0, 0, 8, 8),
+            default_color: 255,
+            flags: 0,
+            parameters: None,
+            real: None,
+            trailing: Vec::new(),
+            real_first: true,
+        });
+        rec.channels.push(ChannelData {
+            id: CHANNEL_USER_MASK,
+            compression: Some(Compression::Rle),
+            data: vec![0xff, 0xff],
+            stored: None,
+        });
+    }
+    let out_dmg = default_import(&dmg_mask_file.to_bytes().unwrap());
+    let root_dmg = out_dmg
+        .document
+        .artwork
+        .stacks
+        .get(out_dmg.document.composition().result)
+        .unwrap();
+    let occ_dmg = out_dmg
+        .document
+        .artwork
+        .occurrences
+        .get(root_dmg.entries[0])
+        .unwrap();
+    assert!(occ_dmg.mask.is_none());
+    assert!(
+        out_dmg
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::DamagedMaskSkipped)
+    );
+}
+
+#[test]
+fn b4_vector_mask_intersect_compound_hole_and_off_canvas_feather_bounds() {
+    let mut intersect_records = make_rect_records(0.0, 0.0, 1.0, 1.0, 1, false);
+    intersect_records.extend(make_rect_records(0.25, 0.25, 0.75, 0.75, 3, false));
+    let intersect_file = single_layer_file_with_blocks(
+        16,
+        16,
+        "Intersect",
+        vec![vmsk_block(&PathData { records: intersect_records }, 0)],
+        true,
+    );
+    let out_int = default_import(&intersect_file.to_bytes().unwrap());
+    let root_int = out_int
+        .document
+        .artwork
+        .stacks
+        .get(out_int.document.composition().result)
+        .unwrap();
+    let occ_int = out_int
+        .document
+        .artwork
+        .occurrences
+        .get(root_int.entries[0])
+        .unwrap();
+    assert_eq!(sample_mask_u8(&out_int.document, occ_int, 8, 1), 0);
+    assert_eq!(sample_mask_u8(&out_int.document, occ_int, 8, 14), 0);
+    assert_eq!(sample_mask_u8(&out_int.document, occ_int, 8, 8), 255);
+
+    let mut hole_records = make_rect_records(0.125, 0.125, 0.875, 0.875, 1, false);
+    hole_records.extend(make_rect_records(0.3125, 0.3125, 0.6875, 0.6875, -1, true));
+    let hole_file = single_layer_file_with_blocks(
+        16,
+        16,
+        "Donut",
+        vec![vmsk_block(&PathData { records: hole_records }, 0)],
+        true,
+    );
+    let out_hole = default_import(&hole_file.to_bytes().unwrap());
+    let root_hole = out_hole
+        .document
+        .artwork
+        .stacks
+        .get(out_hole.document.composition().result)
+        .unwrap();
+    let occ_hole = out_hole
+        .document
+        .artwork
+        .occurrences
+        .get(root_hole.entries[0])
+        .unwrap();
+    assert_eq!(sample_mask_u8(&out_hole.document, occ_hole, 3, 8), 255);
+    assert_eq!(sample_mask_u8(&out_hole.document, occ_hole, 8, 8), 0);
+
+    let offcanvas_path = make_rect_path(-1.0, 0.125, -0.25, 0.625, 1);
+    let mut offcanvas_file = single_layer_file_with_blocks(
+        16,
+        16,
+        "OffCanvasFeather",
+        vec![vmsk_block(&offcanvas_path, 0)],
+        true,
+    );
+    if let Some(li) = offcanvas_file.layer_info.as_mut() {
+        li.layers[0].mask = MaskData::Mask(LayerMask {
+            rect: Rect::default(),
+            default_color: 255,
+            flags: 8 | LayerMask::FLAG_PARAMETERS,
+            parameters: Some(MaskParameters {
+                flags: 8,
+                user_density: None,
+                user_feather: None,
+                vector_density: None,
+                vector_feather: Some(2.0),
+            }),
+            real: None,
+            trailing: Vec::new(),
+            real_first: true,
+        });
+    }
+    let out_off = default_import(&offcanvas_file.to_bytes().unwrap());
+    let root_off = out_off
+        .document
+        .artwork
+        .stacks
+        .get(out_off.document.composition().result)
+        .unwrap();
+    let occ_off = out_off
+        .document
+        .artwork
+        .occurrences
+        .get(root_off.entries[0])
+        .unwrap();
+    let mask_use = occ_off.mask.as_ref().unwrap();
+    assert!(mask_use.offset[0] <= -22);
+    assert!(sample_mask_u8(&out_off.document, occ_off, -10, 6) > 200);
+    let halo = sample_mask_u8(&out_off.document, occ_off, -17, 6);
+    assert!(halo > 0 && halo < 255, "expected feathered halo, got {halo}");
+}
+
+#[test]
+fn b5_color_lookup_lut3d_fields_grayscale_levels_and_cmyk_adjustments() {
+    let cube = b"TITLE \"Real\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    let mut clrl_real = vec![0, 1];
+    clrl_real.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("colorLookup")
+                .with("LUT3DFileName", DVal::Text(UnicodeString::new("Real.cube")))
+                .with(
+                    "LUTFormat",
+                    DVal::Enumerated {
+                        type_id: Id::new("LUTFormatType"),
+                        value: Id::new("LUTFormatCUBE"),
+                    },
+                )
+                .with("LUT3DFileData", DVal::RawData(cube.to_vec())),
+        )
+        .to_bytes(),
+    );
+    let out_real = default_import(
+        &single_layer_file_with_blocks(
+            4,
+            4,
+            "LutReal",
+            vec![TaggedBlock::new(*b"clrL", clrl_real)],
+            false,
+        )
+        .to_bytes()
+        .unwrap(),
+    );
+    assert!(out_real.report.is_clean());
+
+    let mut clrl_profile_only = vec![0, 1];
+    clrl_profile_only.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("colorLookup").with("profile", DVal::RawData(cube.to_vec())),
+        )
+        .to_bytes(),
+    );
+    let out_prof = default_import(
+        &single_layer_file_with_blocks(
+            4,
+            4,
+            "LutProfile",
+            vec![TaggedBlock::new(*b"clrL", clrl_profile_only)],
+            false,
+        )
+        .to_bytes()
+        .unwrap(),
+    );
+    assert!(out_prof.report.items.iter().any(|i| {
+        i.kind == ReportKind::UnsupportedAdjustment {
+            key: "clrL".into(),
+        }
+    }));
+
+    let mut gray_levl = vec![0u8, 2];
+    for rec in [
+        [0i16, 255, 0, 255, 100],
+        [51, 255, 0, 255, 100],
+        [0, 255, 0, 255, 100],
+        [0, 255, 0, 255, 100],
+    ] {
+        for v in rec {
+            gray_levl.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let gray_file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 1,
+            height: 4,
+            width: 4,
+            depth: 8,
+            color_mode: ColorMode::Grayscale,
+        },
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            layers: vec![LayerRecord {
+                name: b"GrayLevels".to_vec(),
+                blocks: vec![
+                    TaggedBlock::unicode_name("GrayLevels"),
+                    TaggedBlock::new(*b"levl", gray_levl),
+                ],
+                ..LayerRecord::default()
+            }],
+            merged_alpha: false,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, vec![128; 16]),
+        write_as_psb: false,
+    };
+    let out_gray = default_import(&gray_file.to_bytes().unwrap());
+    let root_g = out_gray
+        .document
+        .artwork
+        .stacks
+        .get(out_gray.document.composition().result)
+        .unwrap();
+    let occ_g = out_gray
+        .document
+        .artwork
+        .occurrences
+        .get(root_g.entries[0])
+        .unwrap();
+    let OccurrenceContent::Effect(eff_h) = occ_g.content else {
+        panic!("expected levels effect");
+    };
+    let eff = out_gray.document.artwork.effects.get(eff_h).unwrap();
+    for k in ["red_black", "green_black", "blue_black"] {
+        let Some(layer_core::EffectValue::Number(v)) = effect_param(eff, k) else {
+            panic!("missing {k}");
+        };
+        assert!((*v - 51.0 / 255.0).abs() < 1e-3, "{k} was {v}");
+    }
+
+    let mut cmyk_levl = vec![0u8, 2];
+    for rec in [
+        [0i16, 255, 0, 255, 100],
+        [0, 255, 0, 255, 100],
+        [0, 255, 0, 255, 100],
+        [0, 255, 0, 255, 100],
+        [40, 220, 0, 255, 100],
+    ] {
+        for v in rec {
+            cmyk_levl.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let mut cmyk_mixr = vec![0, 1, 0, 0];
+    for row in [
+        [100i16, 0, 0, 0, 0],
+        [0, 100, 0, 0, 0],
+        [0, 0, 100, 0, 0],
+        [0, 0, 0, 50, 10],
+    ] {
+        for v in row {
+            cmyk_mixr.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let cmyk_file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 4,
+            height: 4,
+            width: 4,
+            depth: 8,
+            color_mode: ColorMode::Cmyk,
+        },
+        color_mode_data: Vec::new(),
+        resources: vec![ImageResource::new(res_ids::ICC_PROFILE, synthetic_cmyk_icc())],
+        layer_info: Some(LayerInfo {
+            layers: vec![
+                LayerRecord {
+                    name: b"CmykLevels".to_vec(),
+                    blocks: vec![
+                        TaggedBlock::unicode_name("CmykLevels"),
+                        TaggedBlock::new(*b"levl", cmyk_levl),
+                    ],
+                    ..LayerRecord::default()
+                },
+                LayerRecord {
+                    name: b"CmykMixer".to_vec(),
+                    blocks: vec![
+                        TaggedBlock::unicode_name("CmykMixer"),
+                        TaggedBlock::new(*b"mixr", cmyk_mixr),
+                    ],
+                    ..LayerRecord::default()
+                },
+            ],
+            merged_alpha: false,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, vec![255; 64]),
+        write_as_psb: false,
+    };
+    let out_cmyk = default_import(&cmyk_file.to_bytes().unwrap());
+    assert!(out_cmyk.report.items.iter().any(|i| {
+        i.kind == ReportKind::UnsupportedAdjustment {
+            key: "levl".into(),
+        }
+    }));
+    assert!(out_cmyk.report.items.iter().any(|i| {
+        i.kind == ReportKind::UnsupportedAdjustment {
+            key: "mixr".into(),
+        }
+    }));
+}
+
+#[test]
+fn sf6_lab_merged_composite_unmattes_white_in_lab_space() {
+    let mut lab_merged = Vec::new();
+    lab_merged.extend_from_slice(&[127u8; 4]);
+    lab_merged.extend_from_slice(&[128u8; 4]);
+    lab_merged.extend_from_slice(&[128u8; 4]);
+    lab_merged.extend_from_slice(&[128u8; 4]);
+    let lab_layer = LayerRecord {
+        rect: Rect::from_xywh(0, 0, 2, 2),
+        channels: vec![
+            ChannelData::encode(0, Compression::Raw, &[0u8; 4], 2, 2, 8, Version::Psd).unwrap(),
+            ChannelData::encode(1, Compression::Raw, &[128u8; 4], 2, 2, 8, Version::Psd).unwrap(),
+            ChannelData::encode(2, Compression::Raw, &[128u8; 4], 2, 2, 8, Version::Psd).unwrap(),
+            ChannelData::encode(CHANNEL_TRANSPARENCY, Compression::Raw, &[128u8; 4], 2, 2, 8, Version::Psd).unwrap(),
+        ],
+        name: b"LabBlack".to_vec(),
+        blocks: vec![TaggedBlock::unicode_name("LabBlack")],
+        ..LayerRecord::default()
+    };
+    let lab_file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 4,
+            height: 2,
+            width: 2,
+            depth: 8,
+            color_mode: ColorMode::Lab,
+        },
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            layers: vec![lab_layer],
+            merged_alpha: true,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, lab_merged),
+        write_as_psb: false,
+    };
+    let lab_bytes = lab_file.to_bytes().unwrap();
+    let out = default_import(&lab_bytes);
+    let saved = out.saved_composite.expect("has saved composite");
+    let raw = saved
+        .image
+        .tiles
+        .get(&[0, 0])
+        .unwrap()
+        .decode_on_worker()
+        .unwrap();
+    assert!(raw[0] <= 3 && raw[1] <= 3 && raw[2] <= 3, "expected black unmatted Lab pixel, got {:?}", &raw[0..4]);
+    assert_eq!(raw[3], 128);
+
+    let flat = import_psd_flattened_image(
+        &lab_bytes,
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let flat_raw = flat
+        .image
+        .tiles
+        .get(&[0, 0])
+        .unwrap()
+        .decode_on_worker()
+        .unwrap();
+    assert!(flat_raw[0] <= 3 && flat_raw[1] <= 3 && flat_raw[2] <= 3);
+    assert_eq!(flat_raw[3], 128);
+}
+
+#[test]
+fn sf7_f32_preserves_values_above_65504_and_rejects_nonlinear_32bit_lut_profile() {
+    let mut planes = Vec::new();
+    for val in [100_000.0f32, 2.5, 0.5] {
+        planes.extend_from_slice(&val.to_be_bytes());
+    }
+    let layer_32 = LayerRecord {
+        rect: Rect::from_xywh(0, 0, 1, 1),
+        channels: vec![
+            ChannelData::encode(0, Compression::Raw, &100_000.0f32.to_be_bytes(), 1, 1, 32, Version::Psd).unwrap(),
+            ChannelData::encode(1, Compression::Raw, &2.5f32.to_be_bytes(), 1, 1, 32, Version::Psd).unwrap(),
+            ChannelData::encode(2, Compression::Raw, &0.5f32.to_be_bytes(), 1, 1, 32, Version::Psd).unwrap(),
+            ChannelData::encode(CHANNEL_TRANSPARENCY, Compression::Raw, &1.0f32.to_be_bytes(), 1, 1, 32, Version::Psd).unwrap(),
+        ],
+        name: b"Bright".to_vec(),
+        blocks: vec![TaggedBlock::unicode_name("Bright")],
+        ..LayerRecord::default()
+    };
+    let hdr_file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 3,
+            height: 1,
+            width: 1,
+            depth: 32,
+            color_mode: ColorMode::Rgb,
+        },
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            layers: vec![layer_32],
+            merged_alpha: false,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, planes.clone()),
+        write_as_psb: false,
+    };
+    let out_hdr = default_import(&hdr_file.to_bytes().unwrap());
+    let root = out_hdr
+        .document
+        .artwork
+        .stacks
+        .get(out_hdr.document.composition().result)
+        .unwrap();
+    let occ = out_hdr
+        .document
+        .artwork
+        .occurrences
+        .get(root.entries[0])
+        .unwrap();
+    let OccurrenceContent::Paint(ph) = occ.content else {
+        panic!("expected paint");
+    };
+    let paint = out_hdr.document.artwork.paint.get(ph).unwrap();
+    let paint_data = paint.raster.try_data().unwrap().unwrap();
+    let tile = paint_data
+        .tiles
+        .get(&TileKey {
+            plane: RasterPlane::Color,
+            coordinate: [0, 0],
+        })
+        .unwrap();
+    let decoded = tile.wait_backing().unwrap().decode_on_worker().unwrap();
+    let r = f32::from_le_bytes([decoded[0], decoded[1], decoded[2], decoded[3]]);
+    assert!((r - 100_000.0).abs() < 1e-1, "expected 100000.0, got {r}");
+
+    let lut_hdr_file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 3,
+            height: 1,
+            width: 1,
+            depth: 32,
+            color_mode: ColorMode::Rgb,
+        },
+        color_mode_data: Vec::new(),
+        resources: vec![ImageResource::new(
+            res_ids::ICC_PROFILE,
+            synthetic_nonlinear_rgb_lut_icc(),
+        )],
+        layer_info: None,
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, planes),
+        write_as_psb: false,
+    };
+    let err = import_psd_bytes(
+        &lut_hdr_file.to_bytes().unwrap(),
+        "nonlinear.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PsdImportError::UnsupportedColorProfile(_)));
+}
+
+#[test]
+fn sf8_swatch_redfloat_tagged_gray_and_phfl_v3_d50_scale() {
+    let float_soco = VersionedDescriptor::new(
+        Descriptor::new("null").with(
+            "Clr ",
+            DVal::Descriptor(
+                Descriptor::new("RGBC")
+                    .with("redFloat", DVal::Double(0.25))
+                    .with("greenFloat", DVal::Double(0.5))
+                    .with("blueFloat", DVal::Double(0.75)),
+            ),
+        ),
+    )
+    .to_bytes();
+    let out_rf = default_import(
+        &single_layer_file_with_blocks(
+            4,
+            4,
+            "FloatFill",
+            vec![TaggedBlock::new(*b"SoCo", float_soco)],
+            false,
+        )
+        .to_bytes()
+        .unwrap(),
+    );
+    let root_rf = out_rf
+        .document
+        .artwork
+        .stacks
+        .get(out_rf.document.composition().result)
+        .unwrap();
+    let occ_rf = out_rf
+        .document
+        .artwork
+        .occurrences
+        .get(root_rf.entries[0])
+        .unwrap();
+    let OccurrenceContent::Effect(eh_rf) = occ_rf.content else {
+        panic!("expected solid_color");
+    };
+    let Some(layer_core::EffectValue::Color(c_rf)) =
+        effect_param(out_rf.document.artwork.effects.get(eh_rf).unwrap(), "color")
+    else {
+        panic!("missing color");
+    };
+    assert!((c_rf.rgba[0] - 0.25).abs() < 1e-3);
+    assert!((c_rf.rgba[1] - 0.5).abs() < 1e-3);
+    assert!((c_rf.rgba[2] - 0.75).abs() < 1e-3);
+
+    let gray_soco = VersionedDescriptor::new(
+        Descriptor::new("null").with(
+            "Clr ",
+            DVal::Descriptor(Descriptor::new("Grsc").with("Gry ", DVal::Double(50.0))),
+        ),
+    )
+    .to_bytes();
+    let tagged_gray_file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 1,
+            height: 2,
+            width: 2,
+            depth: 8,
+            color_mode: ColorMode::Grayscale,
+        },
+        color_mode_data: Vec::new(),
+        resources: vec![ImageResource::new(
+            res_ids::ICC_PROFILE,
+            synthetic_linear_gray_icc(),
+        )],
+        layer_info: Some(LayerInfo {
+            layers: vec![LayerRecord {
+                name: b"LinearGrayFill".to_vec(),
+                blocks: vec![
+                    TaggedBlock::unicode_name("LinearGrayFill"),
+                    TaggedBlock::new(*b"SoCo", gray_soco),
+                ],
+                ..LayerRecord::default()
+            }],
+            merged_alpha: false,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, vec![128; 4]),
+        write_as_psb: false,
+    };
+    let out_gr = default_import(&tagged_gray_file.to_bytes().unwrap());
+    let root_gr = out_gr
+        .document
+        .artwork
+        .stacks
+        .get(out_gr.document.composition().result)
+        .unwrap();
+    let occ_gr = out_gr
+        .document
+        .artwork
+        .occurrences
+        .get(root_gr.entries[0])
+        .unwrap();
+    let OccurrenceContent::Effect(eh_gr) = occ_gr.content else {
+        panic!("expected solid_color");
+    };
+    let Some(layer_core::EffectValue::Color(c_gr)) =
+        effect_param(out_gr.document.artwork.effects.get(eh_gr).unwrap(), "color")
+    else {
+        panic!("missing color");
+    };
+    let expected_srgb_mid = RgbSpace::Srgb.encode(0.5) as f32;
+    assert!(
+        (c_gr.rgba[0] - expected_srgb_mid).abs() < 0.03,
+        "expected linear 0.5 encoded in sRGB (~{expected_srgb_mid}), got {}",
+        c_gr.rgba[0]
+    );
+
+    let mut phfl = vec![0, 3];
+    for v in [15548i32, 12029, 0] {
+        phfl.extend_from_slice(&v.to_be_bytes());
+    }
+    phfl.extend_from_slice(&25u32.to_be_bytes());
+    phfl.push(1);
+    let out_pf = default_import(
+        &single_layer_file_with_blocks(4, 4, "Warm85", vec![TaggedBlock::new(*b"phfl", phfl)], false)
+            .to_bytes()
+            .unwrap(),
+    );
+    let root_pf = out_pf
+        .document
+        .artwork
+        .stacks
+        .get(out_pf.document.composition().result)
+        .unwrap();
+    let occ_pf = out_pf
+        .document
+        .artwork
+        .occurrences
+        .get(root_pf.entries[0])
+        .unwrap();
+    let OccurrenceContent::Effect(eh_pf) = occ_pf.content else {
+        panic!("expected photo_filter");
+    };
+    let Some(layer_core::EffectValue::Color(c_pf)) =
+        effect_param(out_pf.document.artwork.effects.get(eh_pf).unwrap(), "color")
+    else {
+        panic!("missing color");
+    };
+    let r8 = (c_pf.rgba[0] * 255.0).round() as i32;
+    let g8 = (c_pf.rgba[1] * 255.0).round() as i32;
+    let b8 = (c_pf.rgba[2] * 255.0).round() as i32;
+    assert!((r8 - 0xEC).abs() <= 2 && (g8 - 0x8A).abs() <= 2 && b8 <= 2, "got #{r8:02X}{g8:02X}{b8:02X}");
+}
+
+#[test]
+fn sf9_close_match_bc_posterize_threshold_and_clamped_ranges_reported() {
+    let bc_150 = VersionedDescriptor::new(
+        Descriptor::new("BrgC")
+            .with("Brgh", DVal::Integer(150))
+            .with("Cntr", DVal::Integer(0))
+            .with("useLegacy", DVal::Boolean(false)),
+    )
+    .to_bytes();
+    let out_bc = default_import(
+        &single_layer_file_with_blocks(4, 4, "BC150", vec![TaggedBlock::new(*b"CgEd", bc_150)], false)
+            .to_bytes()
+            .unwrap(),
+    );
+    assert!(
+        out_bc
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::CloseMatchBrightnessContrast)
+    );
+    assert!(out_bc.report.items.iter().any(|i| {
+        i.kind == ReportKind::AdjustmentRangeClamped {
+            adjustment: "Brightness/Contrast".into(),
+        }
+    }));
+
+    let bw_250 = VersionedDescriptor::new(
+        Descriptor::new("BanW").with("Rd  ", DVal::Integer(250)),
+    )
+    .to_bytes();
+    let out_bw = default_import(
+        &single_layer_file_with_blocks(4, 4, "BW250", vec![TaggedBlock::new(*b"blwh", bw_250)], false)
+            .to_bytes()
+            .unwrap(),
+    );
+    assert!(out_bw.report.items.iter().any(|i| {
+        i.kind == ReportKind::AdjustmentRangeClamped {
+            adjustment: "Black & White".into(),
+        }
+    }));
+}
+
+#[test]
+fn sf10_missing_color_plane_damaged_merged_channels_and_unknown_blocks_on_typed_layers() {
+    let mut sold_bytes = b"soLD".to_vec();
+    sold_bytes.extend_from_slice(&4u32.to_be_bytes());
+    sold_bytes.extend_from_slice(
+        &VersionedDescriptor::new(Descriptor::new("placedLayer")).to_bytes(),
+    );
+    let mut smart_missing_b = single_layer_file_with_blocks(
+        4,
+        4,
+        "BrokenSmart",
+        vec![TaggedBlock::new(*b"SoLd", sold_bytes)],
+        true,
+    );
+    if let Some(li) = smart_missing_b.layer_info.as_mut() {
+        li.layers[0].channels.retain(|ch| ch.id != 2);
+    }
+    let out_sb = default_import(&smart_missing_b.to_bytes().unwrap());
+    assert!(
+        out_sb
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::DamagedLayerSkipped)
+    );
+    assert!(
+        !out_sb
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::SmartObjectAsPixels)
+    );
+
+    let mut dmg_merged_file = single_layer_file_with_blocks(4, 4, "Paint", Vec::new(), true);
+    dmg_merged_file.header.channels = 4;
+    dmg_merged_file.image_data = ImageData::new(Compression::Rle, vec![0xff, 0xff]);
+    let out_dm = default_import(&dmg_merged_file.to_bytes().unwrap());
+    let root_dm = out_dm
+        .document
+        .artwork
+        .stacks
+        .get(out_dm.document.composition().result)
+        .unwrap();
+    assert_eq!(root_dm.entries.len(), 1);
+    assert!(out_dm.report.items.iter().any(|i| {
+        matches!(&i.kind, ReportKind::DamagedChannelsSkipped { count, channels } if *count >= 1 && !channels.is_empty())
+    }));
+
+    let unknown_on_soco = single_layer_file_with_blocks(
+        4,
+        4,
+        "UnknownTyped",
+        vec![soco_block(10.0, 20.0, 30.0), TaggedBlock::new(*b"zzZZ", vec![1, 2, 3, 4])],
+        false,
+    );
+    let out_unk = default_import(&unknown_on_soco.to_bytes().unwrap());
+    assert!(out_unk.report.items.iter().any(|i| {
+        i.kind == ReportKind::UnrecognizedLayerDataKeptPixels {
+            key: "zzZZ".into(),
+        }
+    }));
+}
+
+#[test]
+fn sf11_feathered_mask_blur_honors_cancellation() {
+    let mut samples = vec![0.5f32; 64 * 64];
+    let cancelled = AtomicBool::new(true);
+    let err = crate::vector::apply_mask_density_and_feather(
+        &mut samples,
+        64,
+        64,
+        0.0,
+        1.0,
+        4.0,
+        1024 * 1024,
+        &cancelled,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PsdImportError::Cancelled));
+}
+
+#[test]
+fn sf12_gradient_map_decodes_lab_and_rejects_unknown_stop_spaces() {
+    let mut grdm_lab = vec![0, 1, 0, 0];
+    grdm_lab.extend_from_slice(&0u32.to_be_bytes());
+    grdm_lab.extend_from_slice(&2u16.to_be_bytes());
+    for (loc, l_val) in [(0u32, 0u16), (4096, 10000)] {
+        grdm_lab.extend_from_slice(&loc.to_be_bytes());
+        grdm_lab.extend_from_slice(&50u32.to_be_bytes());
+        grdm_lab.extend_from_slice(&7u16.to_be_bytes());
+        grdm_lab.extend_from_slice(&l_val.to_be_bytes());
+        grdm_lab.extend_from_slice(&0u16.to_be_bytes());
+        grdm_lab.extend_from_slice(&0u16.to_be_bytes());
+        grdm_lab.extend_from_slice(&0u16.to_be_bytes());
+        grdm_lab.extend_from_slice(&0u16.to_be_bytes());
+    }
+    grdm_lab.extend_from_slice(&0u16.to_be_bytes());
+
+    let out_lab = default_import(
+        &single_layer_file_with_blocks(
+            4,
+            4,
+            "LabGrad",
+            vec![TaggedBlock::new(*b"grdm", grdm_lab)],
+            false,
+        )
+        .to_bytes()
+        .unwrap(),
+    );
+    let root = out_lab
+        .document
+        .artwork
+        .stacks
+        .get(out_lab.document.composition().result)
+        .unwrap();
+    let occ = out_lab.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    let OccurrenceContent::Effect(eh) = occ.content else {
+        panic!("expected gradient_map");
+    };
+    let Some(layer_core::EffectValue::Gradient(grad)) =
+        effect_param(out_lab.document.artwork.effects.get(eh).unwrap(), "gradient")
+    else {
+        panic!("missing gradient");
+    };
+    let white_stop = grad.stops.last().unwrap().color.rgba;
+    assert!(
+        white_stop[0] > 0.95 && white_stop[1] > 0.95 && white_stop[2] > 0.95,
+        "expected Lab white stop, got {white_stop:?}"
+    );
+
+    let mut grdm_unknown = vec![0, 1, 0, 0];
+    grdm_unknown.extend_from_slice(&0u32.to_be_bytes());
+    grdm_unknown.extend_from_slice(&2u16.to_be_bytes());
+    for loc in [0u32, 4096] {
+        grdm_unknown.extend_from_slice(&loc.to_be_bytes());
+        grdm_unknown.extend_from_slice(&50u32.to_be_bytes());
+        grdm_unknown.extend_from_slice(&99u16.to_be_bytes());
+        grdm_unknown.extend_from_slice(&[0u8; 10]);
+    }
+    grdm_unknown.extend_from_slice(&0u16.to_be_bytes());
+    let out_unk = default_import(
+        &single_layer_file_with_blocks(
+            4,
+            4,
+            "UnknownGrad",
+            vec![TaggedBlock::new(*b"grdm", grdm_unknown)],
+            false,
+        )
+        .to_bytes()
+        .unwrap(),
+    );
+    assert!(out_unk.report.items.iter().any(|i| {
+        i.kind == ReportKind::UnsupportedAdjustment {
+            key: "grdm".into(),
+        }
+    }));
+}
+
+#[test]
+fn sf13_smart_filter_defaults_to_enabled_and_reports_missing_cache() {
+    let mut sold_defaults = b"soLD".to_vec();
+    sold_defaults.extend_from_slice(&4u32.to_be_bytes());
+    sold_defaults.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("placedLayer")
+                .with("placed", DVal::Text(UnicodeString::new("def-smart")))
+                .with(
+                    "filterFX",
+                    DVal::Descriptor(
+                        Descriptor::new("filterFXStyle")
+                            .with("filterMaskExtendWithWhite", DVal::Boolean(false))
+                            .with(
+                                "filterFXList",
+                                DVal::List(vec![DVal::Descriptor(Descriptor::new("filterFX"))]),
+                            ),
+                    ),
+                ),
+        )
+        .to_bytes(),
+    );
+    let mut smart_file = single_layer_file_with_blocks(
+        2,
+        1,
+        "SmartDefaults",
+        vec![TaggedBlock::new(*b"SoLd", sold_defaults.clone())],
+        true,
+    );
+    let fe = psd_format::filter_effects::FilterEffects {
+        version: 1,
+        items: vec![psd_format::filter_effects::FilterEffectsItem {
+            id: "def-smart".into(),
+            version: 1,
+            rect: Rect::from_xywh(0, 0, 2, 1),
+            depth: 8,
+            max_channels: 3,
+            slots: vec![
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[15, 15], 2, 1, 8).unwrap()),
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[25, 25], 2, 1, 8).unwrap()),
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[35, 35], 2, 1, 8).unwrap()),
+                None,
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[255, 255], 2, 1, 8).unwrap()),
+            ],
+            mask: Some((
+                Rect::from_xywh(0, 0, 2, 1),
+                psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[255, 0], 2, 1, 8).unwrap(),
+            )),
+        }],
+    };
+    smart_file
+        .global_blocks
+        .push(TaggedBlock::new(*b"FEid", fe.to_bytes()));
+    let out_mix = default_import(&smart_file.to_bytes().unwrap());
+    let root = out_mix
+        .document
+        .artwork
+        .stacks
+        .get(out_mix.document.composition().result)
+        .unwrap();
+    let occ = out_mix.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    let OccurrenceContent::Paint(ph) = occ.content else {
+        panic!("expected paint");
+    };
+    let tile = out_mix
+        .document
+        .artwork
+        .paint
+        .get(ph)
+        .unwrap()
+        .raster
+        .try_data()
+        .unwrap()
+        .unwrap()
+        .tiles
+        .get(&TileKey {
+            plane: RasterPlane::Color,
+            coordinate: [0, 0],
+        })
+        .unwrap()
+        .wait_backing()
+        .unwrap()
+        .decode_on_worker()
+        .unwrap();
+    assert_eq!(tile[4], 15);
+    assert_eq!(tile[5], 25);
+    assert_eq!(tile[6], 35);
+
+    let missing_cache = single_layer_file_with_blocks(
+        2,
+        1,
+        "MissingCacheSmart",
+        vec![TaggedBlock::new(*b"SoLd", sold_defaults)],
+        true,
+    );
+    let out_miss = default_import(&missing_cache.to_bytes().unwrap());
+    assert!(
+        out_miss
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::SmartFilterMaskNotApplied)
+    );
+}
+
+#[test]
+fn sf14_salvaged_placeholder_file_returns_no_merged_image() {
+    let mut b = PsdBuilder::new(4, 4);
+    b.push_layer(LayerSpec::new("L", 0, 0, 4, 4, PixelData::Rgba8(vec![100; 64])));
+    b.composite(PixelData::Rgba8(vec![100; 64]));
+    let mut file = PsdFile::from_bytes(&b.to_bytes().unwrap()).unwrap();
+    let mut vinfo = Vec::new();
+    vinfo.extend_from_slice(&1u32.to_be_bytes());
+    vinfo.push(0);
+    vinfo.extend_from_slice(&0u32.to_be_bytes());
+    vinfo.extend_from_slice(&0u32.to_be_bytes());
+    vinfo.extend_from_slice(&1u32.to_be_bytes());
+    file.resources.retain(|r| r.id != res_ids::VERSION_INFO);
+    file.resources
+        .push(ImageResource::new(res_ids::VERSION_INFO, vinfo));
+    let mut raw = file.to_bytes().unwrap();
+    let cmd_len = u32::from_be_bytes(raw[26..30].try_into().unwrap()) as usize;
+    let res_pos = 30 + cmd_len;
+    let res_len = u32::from_be_bytes(raw[res_pos..res_pos + 4].try_into().unwrap()) as usize;
+    let lm_pos = res_pos + 4 + res_len;
+    let li_len_pos = lm_pos + 4;
+    raw[li_len_pos..li_len_pos + 4].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+
+    let err = import_psd_bytes(
+        &raw,
+        "salvaged_placeholder.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PsdImportError::NoMergedImage));
+}
+
+#[test]
+fn m15_and_owner_excess_guides_counted_and_clipping_to_adjustment_reported() {
+    let mut file = single_layer_file_with_blocks(100, 100, "Base", Vec::new(), true);
+    let mut gdata = guides::header_v1(576, 576, 1030).to_vec();
+    for i in 0..1030i32 {
+        gdata.extend_from_slice(&((i % 100) * 32).to_be_bytes());
+        gdata.push(0);
+    }
+    file.resources
+        .push(ImageResource::new(res_ids::GUIDES, gdata));
+    let out_g = default_import(&file.to_bytes().unwrap());
+    assert_eq!(out_g.report.extras.dropped_guides, 6);
+    assert_eq!(
+        out_g
+            .document
+            .artwork
+            .guides
+            .iter()
+            .next()
+            .unwrap()
+            .2
+            .rulers
+            .len(),
+        1024
+    );
+
+    let clipped_to_adj = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 3,
+            height: 4,
+            width: 4,
+            depth: 8,
+            color_mode: ColorMode::Rgb,
+        },
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            layers: vec![
+                LayerRecord {
+                    name: b"Invert".to_vec(),
+                    blocks: vec![
+                        TaggedBlock::unicode_name("Invert"),
+                        TaggedBlock::new(*b"nvrt", Vec::new()),
+                    ],
+                    ..LayerRecord::default()
+                },
+                LayerRecord {
+                    rect: Rect::from_xywh(0, 0, 4, 4),
+                    channels: vec![
+                        ChannelData::encode(0, Compression::Raw, &[200; 16], 4, 4, 8, Version::Psd).unwrap(),
+                        ChannelData::encode(1, Compression::Raw, &[100; 16], 4, 4, 8, Version::Psd).unwrap(),
+                        ChannelData::encode(2, Compression::Raw, &[50; 16], 4, 4, 8, Version::Psd).unwrap(),
+                        ChannelData::encode(CHANNEL_TRANSPARENCY, Compression::Raw, &[255; 16], 4, 4, 8, Version::Psd).unwrap(),
+                    ],
+                    clipping: 1,
+                    name: b"ClippedPaint".to_vec(),
+                    blocks: vec![TaggedBlock::unicode_name("ClippedPaint")],
+                    ..LayerRecord::default()
+                },
+            ],
+            merged_alpha: false,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, vec![128; 48]),
+        write_as_psb: false,
+    };
+    let out_clip = default_import(&clipped_to_adj.to_bytes().unwrap());
+    assert!(
+        out_clip
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::ClippingDropped)
+    );
+    let root_c = out_clip
+        .document
+        .artwork
+        .stacks
+        .get(out_clip.document.composition().result)
+        .unwrap();
+    let paint_occ = out_clip
+        .document
+        .artwork
+        .occurrences
+        .get(root_c.entries[0])
+        .unwrap();
+    assert_eq!(paint_occ.attachment, Attachment::None);
+}
+
+fn synthetic_between_probes_rgb_lut_icc() -> Vec<u8> {
+    let n = 9usize;
+    let mut lut = Vec::new();
+    lut.extend_from_slice(b"mft2");
+    lut.extend_from_slice(&0u32.to_be_bytes());
+    lut.push(3);
+    lut.push(3);
+    lut.push(n as u8);
+    lut.push(0);
+    for v in [0x0001_0000i32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x0001_0000] {
+        lut.extend_from_slice(&v.to_be_bytes());
+    }
+    lut.extend_from_slice(&2u16.to_be_bytes());
+    lut.extend_from_slice(&2u16.to_be_bytes());
+    for _ in 0..3 {
+        lut.extend_from_slice(&0u16.to_be_bytes());
+        lut.extend_from_slice(&u16::MAX.to_be_bytes());
+    }
+    for ri in 0..n {
+        for gi in 0..n {
+            for bi in 0..n {
+                let rgb = if ri == 1 && gi == 1 && bi == 1 {
+                    [0.9, 0.1, 0.1]
+                } else {
+                    [ri as f64 / (n - 1) as f64, gi as f64 / (n - 1) as f64, bi as f64 / (n - 1) as f64]
+                };
+                let xyz = layer_core::color::rgb::apply(RgbSpace::ProPhoto.to_xyz(), rgb);
+                for &comp in &xyz {
+                    let fixed = (comp * 32768.0).round().clamp(0.0, 65535.0) as u16;
+                    lut.extend_from_slice(&fixed.to_be_bytes());
+                }
+            }
+        }
+    }
+    for _ in 0..3 {
+        lut.extend_from_slice(&0u16.to_be_bytes());
+        lut.extend_from_slice(&u16::MAX.to_be_bytes());
+    }
+
+    let mut wtpt = Vec::new();
+    wtpt.extend_from_slice(b"XYZ ");
+    wtpt.extend_from_slice(&0u32.to_be_bytes());
+    for v in [0.9642f64, 1.0, 0.8249] {
+        wtpt.extend_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
+    }
+
+    let mut desc = Vec::new();
+    desc.extend_from_slice(b"desc");
+    desc.extend_from_slice(&0u32.to_be_bytes());
+    let name = b"Between-Probes LUT RGB\0";
+    desc.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    desc.extend_from_slice(name);
+    desc.extend_from_slice(&[0u8; 75]);
+
+    let mut cprt = Vec::new();
+    cprt.extend_from_slice(b"text");
+    cprt.extend_from_slice(&0u32.to_be_bytes());
+    cprt.extend_from_slice(b"Test\0");
+
+    let tags: [([u8; 4], &[u8]); 4] = [
+        (*b"desc", &desc),
+        (*b"cprt", &cprt),
+        (*b"wtpt", &wtpt),
+        (*b"A2B0", &lut),
+    ];
+    let header_len = 128usize;
+    let table_len = 4 + tags.len() * 12;
+    let mut offset = header_len + table_len;
+    let mut offsets = Vec::new();
+    for (_, payload) in &tags {
+        let aligned = (offset + 3) & !3;
+        offsets.push((aligned, payload.len()));
+        offset = aligned + payload.len();
+    }
+    let total_size = (offset + 3) & !3;
+    let mut profile = vec![0u8; total_size];
+    profile[0..4].copy_from_slice(&(total_size as u32).to_be_bytes());
+    profile[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+    profile[12..16].copy_from_slice(b"mntr");
+    profile[16..20].copy_from_slice(b"RGB ");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    profile[36..40].copy_from_slice(b"acsp");
+    for (i, v) in [0.9642f64, 1.0, 0.8249].into_iter().enumerate() {
+        profile[68 + i * 4..72 + i * 4]
+            .copy_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
+    }
+    profile[header_len..header_len + 4].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (i, ((sig, payload), (off, len))) in tags.iter().zip(offsets).enumerate() {
+        let entry = header_len + 4 + i * 12;
+        profile[entry..entry + 4].copy_from_slice(sig);
+        profile[entry + 4..entry + 8].copy_from_slice(&(off as u32).to_be_bytes());
+        profile[entry + 8..entry + 12].copy_from_slice(&(len as u32).to_be_bytes());
+        profile[off..off + len].copy_from_slice(payload);
+    }
+    profile
+}
+
+#[test]
+fn r1_indexed_psd_preserves_saved_alpha_channel_without_damage() {
+    let mut palette = vec![0u8; 768];
+    palette[0] = 200;
+    palette[256] = 100;
+    palette[512] = 50;
+    let mut unicode_alpha = Vec::new();
+    let sky_units: Vec<u16> = "Sky".encode_utf16().collect();
+    unicode_alpha.extend_from_slice(&(sky_units.len() as u32).to_be_bytes());
+    for u in sky_units {
+        unicode_alpha.extend_from_slice(&u.to_be_bytes());
+    }
+    let mut planes = vec![0u8; 16];
+    planes.extend_from_slice(&[255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let indexed = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 2,
+            height: 4,
+            width: 4,
+            depth: 8,
+            color_mode: ColorMode::Indexed,
+        },
+        color_mode_data: palette,
+        resources: vec![ImageResource::new(res_ids::UNICODE_ALPHA_NAMES, unicode_alpha)],
+        layer_info: None,
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, planes),
+        write_as_psb: false,
+    };
+    let bytes = indexed.to_bytes().unwrap();
+    let out = default_import(&bytes);
+    assert!(
+        !out.report
+            .items
+            .iter()
+            .any(|i| matches!(i.kind, ReportKind::DamagedChannelsSkipped { .. })),
+        "unexpected damage report: {:?}",
+        out.report.items
+    );
+    assert_eq!(out.document.artwork.selections.len(), 1);
+    let root = out
+        .document
+        .artwork
+        .stacks
+        .get(out.document.composition().result)
+        .unwrap();
+    let sel_occ = out
+        .document
+        .artwork
+        .occurrences
+        .get(*root.entries.last().unwrap())
+        .unwrap();
+    assert_eq!(sel_occ.name.as_ref(), "Sky");
+
+    let out_src = import_psd_source(
+        Source::new(bytes),
+        "indexed.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .expect("source import should succeed");
+    assert_eq!(out_src.document.artwork.selections.len(), 1);
+    let root_src = out_src
+        .document
+        .artwork
+        .stacks
+        .get(out_src.document.composition().result)
+        .unwrap();
+    let sel_src = out_src
+        .document
+        .artwork
+        .occurrences
+        .get(*root_src.entries.last().unwrap())
+        .unwrap();
+    assert_eq!(sel_src.name.as_ref(), "Sky");
+}
+
+#[test]
+fn r2_feathered_small_vector_mask_pads_own_bounds_not_canvas() {
+    let path = make_rect_path(7.0 / 16.0, 7.0 / 16.0, 9.0 / 16.0, 9.0 / 16.0, 1);
+    let mut file = single_layer_file_with_blocks(
+        16,
+        16,
+        "SmallFeather",
+        vec![vmsk_block(&path, 0)],
+        true,
+    );
+    file.layer_info.as_mut().unwrap().layers[0].mask = MaskData::Mask(LayerMask {
+        rect: Rect::default(),
+        default_color: 255,
+        flags: LayerMask::FLAG_PARAMETERS,
+        parameters: Some(MaskParameters {
+            flags: 8,
+            user_density: None,
+            user_feather: None,
+            vector_density: None,
+            vector_feather: Some(2.0),
+        }),
+        real: None,
+        trailing: Vec::new(),
+        real_first: true,
+    });
+    let mut limits = PsdImportLimits::default();
+    limits.project.dimension = 16;
+    let out = import_psd_bytes(
+        &file.to_bytes().unwrap(),
+        "small_feather.psd",
+        &limits,
+        &AtomicBool::new(false),
+    )
+    .expect("2x2 rect with 2px feather on 16x16 canvas fits in 14x14 <= 16");
+    let root = out
+        .document
+        .artwork
+        .stacks
+        .get(out.document.composition().result)
+        .unwrap();
+    let occ = out.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    let mask_use = occ.mask.as_ref().unwrap();
+    let cov = out.document.artwork.coverage.get(mask_use.source).unwrap();
+    assert!(cov.domain[0] <= 16 && cov.domain[1] <= 16, "got {:?}", cov.domain);
+    assert_eq!(cov.domain, [14, 14]);
+}
+
+#[test]
+fn r3_non_uniform_3dl_shaper_honored_and_reported_close_match() {
+    let mut lut_text = String::from("0 100 500 1023\n");
+    for r in 0..4usize {
+        for g in 0..4usize {
+            for b in 0..4usize {
+                let rv = (r * 4095) / 3;
+                let gv = (g * 4095) / 3;
+                let bv = (b * 4095) / 3;
+                lut_text.push_str(&format!("{rv} {gv} {bv}\n"));
+            }
+        }
+    }
+    let mut clrl = vec![0, 1];
+    clrl.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("colorLookup")
+                .with("LUT3DFileName", DVal::Text(UnicodeString::new("Shaped.3dl")))
+                .with(
+                    "LUTFormat",
+                    DVal::Enumerated {
+                        type_id: Id::new("LUTFormatType"),
+                        value: Id::new("LUTFormat3DL"),
+                    },
+                )
+                .with("LUT3DFileData", DVal::RawData(lut_text.into_bytes())),
+        )
+        .to_bytes(),
+    );
+    let out = default_import(
+        &single_layer_file_with_blocks(4, 4, "ShapedLut", vec![TaggedBlock::new(*b"clrL", clrl)], false)
+            .to_bytes()
+            .unwrap(),
+    );
+    assert!(
+        out.report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::CloseMatchColorLookup),
+        "expected CloseMatchColorLookup report"
+    );
+    let root = out
+        .document
+        .artwork
+        .stacks
+        .get(out.document.composition().result)
+        .unwrap();
+    let occ = out.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    let OccurrenceContent::Effect(eh) = occ.content else {
+        panic!("expected color_lookup effect");
+    };
+    let Some(layer_core::EffectValue::Lut3d(Some(lut))) =
+        effect_param(out.document.artwork.effects.get(eh).unwrap(), "resource")
+    else {
+        panic!("missing resource");
+    };
+    let n = lut.size() as usize;
+    assert!(n >= 33);
+    let idx = ((100.0 / 1023.0) * (n - 1) as f32).round() as usize;
+    let sample = lut.samples().unwrap().nth((idx * n + idx) * n + idx).unwrap();
+    assert!(
+        (sample[0] - 1.0 / 3.0).abs() < 0.04,
+        "expected shaper to map ~0.098 near 0.333, got {}",
+        sample[0]
+    );
+}
+
+#[test]
+fn f1_preflight_counts_smart_filter_mask_rect_and_feather_third_buffer() {
+    let mut sold_bytes = b"soLD".to_vec();
+    sold_bytes.extend_from_slice(&4u32.to_be_bytes());
+    sold_bytes.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("placedLayer")
+                .with("placed", DVal::Text(UnicodeString::new("huge-mask")))
+                .with(
+                    "filterFX",
+                    DVal::Descriptor(
+                        Descriptor::new("filterFXStyle").with(
+                            "filterFXList",
+                            DVal::List(vec![DVal::Descriptor(Descriptor::new("filterFX"))]),
+                        ),
+                    ),
+                ),
+        )
+        .to_bytes(),
+    );
+    let mut smart_file = single_layer_file_with_blocks(
+        2,
+        2,
+        "BigSmartMask",
+        vec![TaggedBlock::new(*b"SoLd", sold_bytes)],
+        true,
+    );
+    let fe = psd_format::filter_effects::FilterEffects {
+        version: 1,
+        items: vec![psd_format::filter_effects::FilterEffectsItem {
+            id: "huge-mask".into(),
+            version: 1,
+            rect: Rect::from_xywh(0, 0, 2, 2),
+            depth: 8,
+            max_channels: 3,
+            slots: vec![
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[10; 4], 2, 2, 8).unwrap()),
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[20; 4], 2, 2, 8).unwrap()),
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[30; 4], 2, 2, 8).unwrap()),
+                None,
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[255; 4], 2, 2, 8).unwrap()),
+            ],
+            mask: Some((
+                Rect::from_xywh(0, 0, 4096, 4096),
+                psd_format::filter_effects::EffectsPlane {
+                    compression: Compression::Raw,
+                    data: Vec::new(),
+                },
+            )),
+        }],
+    };
+    smart_file
+        .global_blocks
+        .push(TaggedBlock::new(*b"FEid", fe.to_bytes()));
+    let est = crate::limits::estimate_import_bytes(&smart_file);
+    assert!(
+        est >= 16 * 1024 * 1024,
+        "preflight must include 4096x4096 smart-filter mask (16 MiB), got {est}"
+    );
+    let mut dim_limits = PsdImportLimits::default();
+    dim_limits.project.dimension = 1024;
+    let dim_err = import_psd_bytes(
+        &smart_file.to_bytes().unwrap(),
+        "big_smart_mask.psd",
+        &dim_limits,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(dim_err, PsdImportError::UnsupportedDimension { .. }));
+
+    let path = make_rect_path(0.0, 0.0, 1.0, 1.0, 1);
+    let mut vec_file = single_layer_file_with_blocks(
+        100,
+        100,
+        "FeatheredVec",
+        vec![vmsk_block(&path, 0)],
+        true,
+    );
+    vec_file.layer_info.as_mut().unwrap().layers[0].mask = MaskData::Mask(LayerMask {
+        rect: Rect::default(),
+        default_color: 255,
+        flags: LayerMask::FLAG_PARAMETERS,
+        parameters: Some(MaskParameters {
+            flags: 8,
+            user_density: None,
+            user_feather: None,
+            vector_density: None,
+            vector_feather: Some(2.0),
+        }),
+        real: None,
+        trailing: Vec::new(),
+        real_first: true,
+    });
+    let (_, _, float_buffers) =
+        crate::limits::estimate_layer_mask_bounds(&vec_file.layers()[0], [100, 100]).unwrap();
+    assert_eq!(float_buffers, 3);
+}
+
+#[test]
+fn f13_damaged_cached_smart_filter_mask_plane_reports_not_applied() {
+    let mut sold = b"soLD".to_vec();
+    sold.extend_from_slice(&4u32.to_be_bytes());
+    sold.extend_from_slice(
+        &VersionedDescriptor::new(
+            Descriptor::new("placedLayer")
+                .with("placed", DVal::Text(UnicodeString::new("corrupt-mask")))
+                .with(
+                    "filterFX",
+                    DVal::Descriptor(
+                        Descriptor::new("filterFXStyle")
+                            .with("filterMaskExtendWithWhite", DVal::Boolean(false))
+                            .with(
+                                "filterFXList",
+                                DVal::List(vec![DVal::Descriptor(Descriptor::new("filterFX"))]),
+                            ),
+                    ),
+                ),
+        )
+        .to_bytes(),
+    );
+    let mut smart_file = single_layer_file_with_blocks(
+        2,
+        1,
+        "CorruptSmartMask",
+        vec![TaggedBlock::new(*b"SoLd", sold)],
+        true,
+    );
+    let fe = psd_format::filter_effects::FilterEffects {
+        version: 1,
+        items: vec![psd_format::filter_effects::FilterEffectsItem {
+            id: "corrupt-mask".into(),
+            version: 1,
+            rect: Rect::from_xywh(0, 0, 2, 1),
+            depth: 8,
+            max_channels: 3,
+            slots: vec![
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[10, 10], 2, 1, 8).unwrap()),
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[20, 20], 2, 1, 8).unwrap()),
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[30, 30], 2, 1, 8).unwrap()),
+                None,
+                Some(psd_format::filter_effects::EffectsPlane::encode(Compression::Raw, &[255, 255], 2, 1, 8).unwrap()),
+            ],
+            mask: Some((
+                Rect::from_xywh(0, 0, 2, 1),
+                psd_format::filter_effects::EffectsPlane {
+                    compression: Compression::Rle,
+                    data: vec![0xff, 0xff],
+                },
+            )),
+        }],
+    };
+    smart_file
+        .global_blocks
+        .push(TaggedBlock::new(*b"FEid", fe.to_bytes()));
+    let out = default_import(&smart_file.to_bytes().unwrap());
+    assert!(
+        out.report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::SmartFilterMaskNotApplied),
+        "damaged cached smart-filter mask plane must report SmartFilterMaskNotApplied"
+    );
+}
+
+#[test]
+fn f4_subtract_then_intersect_feathered_has_zero_exterior() {
+    let mut records = make_rect_path(12.0 / 32.0, 12.0 / 32.0, 20.0 / 32.0, 20.0 / 32.0, 2).records;
+    records.extend(make_rect_path(10.0 / 32.0, 10.0 / 32.0, 22.0 / 32.0, 22.0 / 32.0, 3).records);
+    let path = PathData { records };
+    let mut file = single_layer_file_with_blocks(
+        32,
+        32,
+        "SubIntFeather",
+        vec![vmsk_block(&path, 0)],
+        true,
+    );
+    file.layer_info.as_mut().unwrap().layers[0].mask = MaskData::Mask(LayerMask {
+        rect: Rect::default(),
+        default_color: 255,
+        flags: LayerMask::FLAG_PARAMETERS,
+        parameters: Some(MaskParameters {
+            flags: 8,
+            user_density: None,
+            user_feather: None,
+            vector_density: None,
+            vector_feather: Some(2.0),
+        }),
+        real: None,
+        trailing: Vec::new(),
+        real_first: true,
+    });
+    let out = default_import(&file.to_bytes().unwrap());
+    let root = out
+        .document
+        .artwork
+        .stacks
+        .get(out.document.composition().result)
+        .unwrap();
+    let occ = out.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    let mask_use = occ.mask.as_ref().unwrap();
+    let cov = out.document.artwork.coverage.get(mask_use.source).unwrap();
+    assert!(cov.default_coverage < 1e-4, "expected 0.0 exterior, got {}", cov.default_coverage);
+    assert_eq!(sample_mask_u8(&out.document, occ, 4, 4), 0);
+}
+
+#[test]
+fn f7_hdr_lut_profile_matching_probes_reports_approximation() {
+    let mut planes = Vec::new();
+    for val in [0.5f32, 0.25, 0.125] {
+        planes.extend_from_slice(&val.to_be_bytes());
+    }
+    let file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 3,
+            height: 1,
+            width: 1,
+            depth: 32,
+            color_mode: ColorMode::Rgb,
+        },
+        color_mode_data: Vec::new(),
+        resources: vec![ImageResource::new(
+            res_ids::ICC_PROFILE,
+            synthetic_between_probes_rgb_lut_icc(),
+        )],
+        layer_info: None,
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, planes),
+        write_as_psb: false,
+    };
+    let out = default_import(&file.to_bytes().unwrap());
+    assert!(
+        out.report
+            .items
+            .iter()
+            .any(|i| matches!(i.kind, ReportKind::HdrLutProfileApproximated { .. })),
+        "expected HdrLutProfileApproximated notice, got {:?}",
+        out.report.items
+    );
+}
+
+#[test]
+fn f8_tagged_linear_f32_grayscale_fill_matches_linear_raster() {
+    let gray_soco = VersionedDescriptor::new(
+        Descriptor::new("null").with(
+            "Clr ",
+            DVal::Descriptor(Descriptor::new("Grsc").with("Gry ", DVal::Double(50.0))),
+        ),
+    )
+    .to_bytes();
+    let file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 1,
+            height: 2,
+            width: 2,
+            depth: 32,
+            color_mode: ColorMode::Grayscale,
+        },
+        color_mode_data: Vec::new(),
+        resources: vec![ImageResource::new(
+            res_ids::ICC_PROFILE,
+            synthetic_linear_gray_icc(),
+        )],
+        layer_info: Some(LayerInfo {
+            layers: vec![LayerRecord {
+                name: b"LinearF32Fill".to_vec(),
+                blocks: vec![
+                    TaggedBlock::unicode_name("LinearF32Fill"),
+                    TaggedBlock::new(*b"SoCo", gray_soco),
+                ],
+                ..LayerRecord::default()
+            }],
+            merged_alpha: false,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(
+            Compression::Raw,
+            [0.5f32; 4]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect(),
+        ),
+        write_as_psb: false,
+    };
+    let out = default_import(&file.to_bytes().unwrap());
+    let root = out
+        .document
+        .artwork
+        .stacks
+        .get(out.document.composition().result)
+        .unwrap();
+    let occ = out.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    let OccurrenceContent::Effect(eh) = occ.content else {
+        panic!("expected solid_color");
+    };
+    let Some(layer_core::EffectValue::Color(c)) =
+        effect_param(out.document.artwork.effects.get(eh).unwrap(), "color")
+    else {
+        panic!("missing color");
+    };
+    let expected = RgbSpace::Srgb.encode(0.5) as f32;
+    assert!(
+        (c.rgba[0] - expected).abs() < 0.03,
+        "expected sRGB-encoded linear 0.5 (~{expected}), got {}",
+        c.rgba[0]
+    );
+}
+
+#[test]
+fn f10_zero_area_smart_object_and_named_lost_channels() {
+    let mut sold_bytes = b"soLD".to_vec();
+    sold_bytes.extend_from_slice(&4u32.to_be_bytes());
+    sold_bytes.extend_from_slice(
+        &VersionedDescriptor::new(Descriptor::new("placedLayer")).to_bytes(),
+    );
+    let zero_smart = single_layer_file_with_blocks(
+        4,
+        4,
+        "EmptySmart",
+        vec![TaggedBlock::new(*b"SoLd", sold_bytes)],
+        false,
+    );
+    let out_z = default_import(&zero_smart.to_bytes().unwrap());
+    assert!(
+        out_z
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::SmartObjectWithoutPixels && i.occurrence_id.is_none()),
+        "expected SmartObjectWithoutPixels, got {:?}",
+        out_z.report.items
+    );
+    assert!(
+        !out_z
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::SmartObjectAsPixels)
+    );
+
+    let mut unicode_alpha = Vec::new();
+    let sky_units: Vec<u16> = "Sky".encode_utf16().collect();
+    unicode_alpha.extend_from_slice(&(sky_units.len() as u32).to_be_bytes());
+    for u in sky_units {
+        unicode_alpha.extend_from_slice(&u.to_be_bytes());
+    }
+    let mut dmg = single_layer_file_with_blocks(4, 4, "Base", Vec::new(), true);
+    dmg.header.channels = 4;
+    dmg.layer_info.as_mut().unwrap().merged_alpha = false;
+    dmg.resources
+        .push(ImageResource::new(res_ids::UNICODE_ALPHA_NAMES, unicode_alpha));
+    dmg.image_data = ImageData::new(Compression::Rle, vec![0xff, 0xff]);
+    let out_dmg = default_import(&dmg.to_bytes().unwrap());
+    assert!(
+        out_dmg.report.items.iter().any(|i| {
+            matches!(&i.kind, ReportKind::DamagedChannelsSkipped { count: 1, channels } if channels == &["Sky"])
+        }),
+        "expected damaged channel named Sky, got {:?}",
+        out_dmg.report.items
+    );
+
+    let mut dmg_rgb = single_layer_file_with_blocks(4, 4, "Base", Vec::new(), true);
+    dmg_rgb.header.channels = 4;
+    dmg_rgb.image_data = ImageData::new(Compression::Rle, vec![0xff, 0xff]);
+    let out_dmg_rgb = default_import(&dmg_rgb.to_bytes().unwrap());
+    assert!(
+        out_dmg_rgb.report.items.iter().any(|i| {
+            matches!(
+                &i.kind,
+                ReportKind::DamagedChannelsSkipped { count: 4, channels }
+                    if channels == &["Red", "Green", "Blue", "Transparency"]
+            )
+        }),
+        "expected named merged channels, got {:?}",
+        out_dmg_rgb.report.items
+    );
+}

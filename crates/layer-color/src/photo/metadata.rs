@@ -237,6 +237,14 @@ impl DeliveryMetadata {
     }
 }
 
+pub fn collect_metadata_blocks(
+    exif_bytes: Option<&[u8]>,
+    xmp: Option<Vec<u8>>,
+    iptc: Option<Vec<u8>>,
+) -> PhotoMetadata {
+    collect(exif_bytes.and_then(|b| exif::read_block(b).ok()), xmp, iptc)
+}
+
 /// Descriptive metadata read with a photo. Unreadable blocks, and blocks past
 /// the 64 MiB allowance, are left out and never stop the photo from opening.
 pub(super) fn collect(exif: Option<exif::Found>, xmp: Option<Vec<u8>>, iptc: Option<Vec<u8>>) -> PhotoMetadata {
