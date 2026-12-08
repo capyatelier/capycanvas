@@ -1,15 +1,15 @@
-// Build-time notices for the Rust code actually linked into the Apple app.
+// Build-time notices for the Rust code actually linked into an Apple app.
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dependencyNotices } from "../../../tools/build/dependency-notices.mjs";
 
-const app = resolve(dirname(fileURLToPath(import.meta.url)), ".."), root = resolve(app, "../..");
-const [output, ...targets] = process.argv.slice(2);
-if (!output || !targets.length) throw new Error("Usage: node package-notices.mjs OUTPUT TARGET...");
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const [manifest, output, ...targets] = process.argv.slice(2);
+if (!manifest || !output || !targets.length) throw new Error("Usage: node package-notices.mjs CARGO_TOML OUTPUT TARGET...");
 const licensing = JSON.parse(execFileSync(process.env.LAYER_CARGO_ABOUT || "cargo-about", [
-  "generate", "--locked", "--fail", "--manifest-path", join(app, "native/link/Cargo.toml"),
+  "generate", "--locked", "--fail", "--manifest-path", resolve(manifest),
   "--config", join(root, "tools/build/about.toml"), ...targets.flatMap(target => ["--target", target]),
   "--format", "json",
 ], { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] }));

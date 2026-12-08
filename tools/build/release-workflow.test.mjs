@@ -179,7 +179,8 @@ test("Apple Store jobs reuse both retained archives without touching DMG packagi
   const publish = job(release, "apple-publish");
   assert.match(publish, /platform: \[ipad, mac-store\]/);
   assert.match(publish, /name: \$\{\{ matrix.platform \}\}-archive/);
-  assert.match(publish, /release\.sh \$\{\{ matrix.platform \}\} publish/);
+  assert.match(publish, /apps\/layer-apple-gpu\/release\.sh \$\{\{ matrix.platform \}\} publish/);
+  assert.match(job(release, "apple"), /run: apps\/layer-apple-gpu\/release\.sh \$\{\{ matrix.platform \}\}\n/);
   assert.doesNotMatch(publish, /release\.sh.* build|DEVELOPER_ID|notarytool/);
   assert.match(job(release, "apple"), /if: matrix.platform != 'mac'\n        run: ditto/);
   assert.match(job(release, "apple"), /if: matrix.platform == 'mac'\n        uses: actions\/upload-artifact/);

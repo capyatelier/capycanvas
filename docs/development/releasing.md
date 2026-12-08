@@ -536,7 +536,7 @@ runs debug/release lint. The instrumentation APK is retained but not executed:
 those tests require hardware Vulkan.
 
 The macOS job verifies the disk image before signing. Apple failure reports retain
-archive logs and Xcode result bundles; Mac reports also include disk space, image
+the Cargo and bundle logs; Mac reports also include disk space, image
 size, mounted-image state and disk-image creation and verification output.
 
 The renderer job separates CPU models from Vulkan heap reporting on a Mesa
@@ -564,12 +564,18 @@ the same scripts developers run and the Rust version pinned in the workflow:
 | Web | `node apps/layer-web-gpu/package.mjs` | `capycanvas-<version>-web.zip` |
 | Android | `./gradlew :gpu:bundleRelease -PcapyAbi=arm64-v8a,x86_64 -PcapyReleaseIdentity` | `capycanvas-<version>-android.aab`; on a tag also a Play-signed `capycanvas-<version>-android.apk` without Play licensing checks |
 | Windows x64 and ARM64 | `package.ps1 -Architecture x64` / `-Architecture arm64`, `package-msix.ps1`, `test-msix.ps1` and `package-installer.ps1` | Separate `capycanvas-<version>-windows-<architecture>.zip`, `-setup.exe` and `.msix` |
-| macOS, iPadOS | `apps/layer-apple/scripts/release.sh mac`, `mac-store` and `ipad` | `capycanvas-<version>-macos-arm64.dmg`; private `mac-store-archive` and `ipad-archive`, uploaded separately on tag pushes |
+| macOS, iPadOS | `apps/layer-apple-gpu/release.sh mac`, `mac-store` and `ipad` | `capycanvas-<version>-macos-arm64.dmg`; private `mac-store-archive` and `ipad-archive`, uploaded separately on tag pushes |
 
 The Apple jobs run on GitHub's `xcode-27` image: from April 2027, App Store
 Connect accepts only iOS and iPadOS builds made with the iOS 27 SDK or later.
-They still build the SwiftUI app in `apps/layer-apple`; the ctk Apple app in
-`apps/layer-apple-gpu` is not released yet.
+They release the ctk app in `apps/layer-apple-gpu` under
+`art.capycanvas.CapyCanvas`. `release.sh` builds it with the `release-identity`
+feature for the released minimums, macOS 15.0 and iPadOS 17.5, keeps its
+debug information in the archive's `dSYMs` folder, and wraps it with
+`bundle.sh`; `release_bundle.py` adds the `actool` icon catalog, localized
+names, privacy manifest and notices, the minimum OS, version and toolchain
+keys, and the Xcode archive's `Info.plist`. The Mac app is signed with
+`apps/layer-apple/macOS/App/CapyCanvas.entitlements` and the hardened runtime.
 
 Manual dispatch always validates and builds unsigned packages for every platform.
 Only a version-tag push enables signing and publishing. CI checks that the tag
@@ -583,7 +589,7 @@ it does not exercise Store signing or export. Upload success does not establish
 Store processing, tester availability or App Review approval.
 
 `release.sh mac` keeps the Developer ID signed, notarized DMG path. `mac-store`
-uses the same sandboxed Mac target with automatic Apple Development signing for
+signs the same sandboxed Mac app with Apple Development for
 the archive; App Store export uses cloud distribution signing. The Store path
 needs the API key's cloud-managed certificate permissions and Xcode-managed Mac
 App Store provisioning. Read-only API authentication and an unsigned archive do

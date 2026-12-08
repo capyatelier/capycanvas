@@ -48,10 +48,8 @@ The website's Apple handoff still reports `readyForUpload: false`; upload and
 submission are separate. Its metadata command can independently prepare or save
 selected draft localizations without submitting for review.
 
-Mac App Store delivery also needs an App Store distribution/archive export path
-in [`release.sh`](../../apps/layer-apple/scripts/release.sh). Its current `mac`
-path produces a Developer ID DMG, and its `publish` action accepts only `ipad`.
-Keep that packaging work in this repository and qualify it on a Mac before
+Mac App Store delivery uses the `mac-store` archive and `mac-store publish` in
+[`release.sh`](../../apps/layer-apple-gpu/release.sh). Qualify it on a Mac before
 selecting processed production builds in App Store Connect.
 
 ## Recipe format

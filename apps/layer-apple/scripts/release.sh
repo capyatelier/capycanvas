@@ -32,7 +32,7 @@ PLIST
 fi
 python3 "$CAPY_APP/scripts/prepare.py"
 python3 "$CAPY_APP/scripts/project.py"
-node "$CAPY_APP/scripts/package-notices.mjs" "$CAPY_APP/Generated/licenses" "$CAPY_RUST_TARGET"
+node "$CAPY_APP/scripts/package-notices.mjs" "$CAPY_APP/native/link/Cargo.toml" "$CAPY_APP/Generated/licenses" "$CAPY_RUST_TARGET"
 rm -rf "$CAPY_OUT"
 mkdir -p "$CAPY_OUT"
 if [[ -z "${CAPY_APPLE_TEAM:-}" ]]; then

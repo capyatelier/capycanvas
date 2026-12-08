@@ -274,7 +274,7 @@ jobs:
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
         run: bash apps/layer-apple/scripts/import-signing.sh
-      - run: apps/layer-apple/scripts/release.sh ${{ matrix.platform }}
+      - run: apps/layer-apple-gpu/release.sh ${{ matrix.platform }}
       - if: matrix.platform != 'mac'
         run: ditto -c -k --keepParent dist/apple-${{ matrix.platform }}/*.xcarchive dist/${{ matrix.platform }}-archive.zip
       - if: matrix.platform != 'mac'
@@ -294,9 +294,9 @@ jobs:
         with:
           name: apple-${{ matrix.platform }}-build-reports
           path: |
-            dist/apple-${{ matrix.platform }}/archive.log
+            dist/apple-${{ matrix.platform }}/cargo.log
+            dist/apple-${{ matrix.platform }}/bundle.log
             dist/apple-${{ matrix.platform }}/dmg.log
-            dist/apple-${{ matrix.platform }}/*.xcresult
           if-no-files-found: warn
 
   android-publish:
@@ -376,7 +376,7 @@ jobs:
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
         run: bash apps/layer-apple/scripts/import-signing.sh
-      - run: bash apps/layer-apple/scripts/release.sh ${{ matrix.platform }} publish
+      - run: bash apps/layer-apple-gpu/release.sh ${{ matrix.platform }} publish
 
   summary:
     if: ${{ always() }}

@@ -54,7 +54,7 @@ jobs:
         run: |
           mkdir -p artifacts/release-tests
           failed=0
-          for directory in tools/build tools/git tools/devices tools/windows-vm tools/visual tools/prediction tools/performance apps/layer-apple/tests; do
+          for directory in tools/build tools/git tools/devices tools/windows-vm tools/visual tools/prediction tools/performance apps/layer-apple/tests apps/layer-apple-gpu/tests; do
             python3 -m unittest discover -s "$directory" -p 'test_*.py' > "artifacts/release-tests/${directory//\//-}.log" 2>&1 || failed=1
             cat "artifacts/release-tests/${directory//\//-}.log"
           done

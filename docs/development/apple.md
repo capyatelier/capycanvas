@@ -6,8 +6,9 @@ The Apple client is the ctk GPU UI app, `apps/layer-apple-gpu`, on the
 `crates/ctk-apple` AppKit and UIKit shell; Metal draws the canvas and the
 interface in `CAMetalLayer`s ([GPU UI toolkit](../ui/toolkit.md)). [GPU UI
 app](#gpu-ui-app) covers building it. The SwiftUI app in `apps/layer-apple`, with
-its `layer-apple` Rust bridge around `NativeHost`, is the released client until
-the Apple release switches to the ctk app; the Xcode project, editor
+its `layer-apple` Rust bridge around `NativeHost`, is the last released client;
+the release workflow builds the ctk app, and the SwiftUI app stays until signed
+ctk builds pass on a Mac and an iPad. The Xcode project, editor
 integration, Swift fixture and XCTest sections below describe it, and its
 [package README](../../apps/layer-apple/README.md) describes the source layout.
 [Apple persistence](../../apps/layer-apple/PERSISTENCE.md),
@@ -79,10 +80,10 @@ or removing a Swift file also changes the project, so commit that diff too.
 `scripts/prepare.py` fills the ignored `Generated/` directory with the shared
 icons and brush previews from `assets/`, the iOS app icons from
 `iOS/AppIcon*.png`, the rounded macOS icon from `iOS/AppIcon.png` and the license files. Edit those sources, never `Generated/`.
-`scripts/release.sh mac|mac-store|ipad` archives a [release](releasing.md#release-workflow)
-with its dependency notices, writing an Xcode result bundle and `archive.log`
-under `dist/apple-<platform>`. The `ipad publish` and `mac-store publish` actions
-upload existing archives; review and release are separate.
+`scripts/release.sh mac|mac-store|ipad` archives the SwiftUI app with its
+dependency notices, writing an Xcode result bundle and `archive.log` under
+`dist/apple-<platform>`; the release workflow uses the ctk app's
+[`release.sh`](#gpu-ui-app) instead.
 
 ### Identity, sandbox and privacy
 
@@ -184,6 +185,15 @@ IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release --target aarch64-apple-ios
 sh apps/layer-apple-gpu/bundle.sh ios target/aarch64-apple-ios-sim/release/layer-apple-gpu CapyGPU.app
 xcrun simctl install SIMULATOR_ID CapyGPU.app && xcrun simctl launch SIMULATOR_ID art.capycanvas.ctkbringup
 ```
+
+`release.sh ipad|mac|mac-store` builds the released app instead
+([release workflow](releasing.md#release-workflow)). It bundles the
+`release-identity` build as `art.capycanvas.CapyCanvas` with the SwiftUI app's
+icon and Mac entitlements, and its own `PrivacyInfo.xcprivacy`, which adds disk
+space (`E174.1`, `statvfs` before saving artwork) and user defaults (`CA92.1`, the titlebar
+double-click setting) to the [SwiftUI app's categories](#identity-sandbox-and-privacy).
+Never launch that bundle on a Mac with a released install: it shares the
+installed app's container.
 
 The `native_journey` example clicks chrome and draws with synthetic AppKit
 mouse events and saves captures of its own window to `CAPY_JOURNEY_OUT`; bundle
