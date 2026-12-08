@@ -212,8 +212,10 @@ impl ToolbarInteraction {
             let value = sliders.optimistic_value(id).unwrap_or(*value);
             let fill = resolve_slider_fill_and_text(numeric, value).0;
             let geom = BrushSliderGeometry::for_tile_hit(hit_rect, track_offset.translate(hit_rect.x, hit_rect.y), *vertical);
-            let bookmarks = bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding);
-            let change = self.brush_slider.begin(tile, context, event.pos, event.viewport, value, fill, hit_rect, geom, &bookmarks, &snap.settings.localization);
+            let bookmarks = if numeric.same_rules(&tile.binding.numeric()) {
+                bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding)
+            } else { Vec::new() };
+            let change = self.brush_slider.begin(tile, numeric.clone(), context, event.pos, event.viewport, value, fill, hit_rect, geom, &bookmarks, &snap.settings.localization);
             self.preview_serial = self.preview_serial.wrapping_add(1);
             (tile, context, change, Update::intent(brush_contact(tile.control(), ContactPhase::Down)).with_capture().with_rebuild())
         } else {
@@ -263,7 +265,8 @@ fn paint_brush_wedge_tile(
     axis: Axis, tile_style: layer_ui::TileStyle, slider_style: layer_ui::ToolbarSliderStyle,
     rect: Rect,
 ) -> (f32, Rect, bool) {
-    let (numeric, brush) = (binding.numeric(), &ctx.snapshot.brush);
+    let brush = &ctx.snapshot.brush;
+    let numeric = binding.numeric_in(&brush.tool_settings);
     let slider_id = brush_slider_id(BrushSliderTile { id: tile_id, binding });
     let base = toolbar_binding_value(binding, &brush.tool_settings, brush.brush.diameter, brush.brush.opacity);
     let value = ctx.slider_value(&slider_id, base);
@@ -282,7 +285,9 @@ fn paint_brush_wedge_tile(
     let cap_state = ctx.interaction_for_part(&PanelPartKey::ToolbarTile(tile_id), Some(cap_node));
     let geom = BrushSliderGeometry::compute(rect, axis, tile_style, slider_style, BrushSliderMount::Tile);
     let thumb_tx = ctx.slider_thumb(&slider_id, geom.thumb_offset(fill));
-    let bookmarks = slider_bookmarks_for(&ctx.snapshot.settings.settings, brush.brush.preset, binding, value);
+    let bookmarks = if numeric.same_rules(&binding.numeric()) {
+        slider_bookmarks_for(&ctx.snapshot.settings.settings, brush.brush.preset, binding, value)
+    } else { Vec::new() };
     BrushWedgeSlider {
         binding, geom, tile_style,
         value_text: value_only.as_str(), unit: numeric.unit.as_str(), title: title.as_ref(),
@@ -530,17 +535,17 @@ mod tests {
     fn choice_menu_retains_selected_and_disabled_entries() {
         let items = [
             layer_ui::ToolSetItem {
-                enabled: true, disabled_reason: None, label: "A".into(), icon: "",
+                enabled: true, disabled_reason: None, tooltip: None, label: "A".into(), icon: "",
                 action: UiAction::Invoke { command: CommandId::SelectionNew },
                 tap_action: None, selected: true, preview: None, changed: false,
             },
             layer_ui::ToolSetItem {
-                enabled: false, disabled_reason: None, label: "B".into(), icon: "",
+                enabled: false, disabled_reason: None, tooltip: None, label: "B".into(), icon: "",
                 action: UiAction::Invoke { command: CommandId::SelectionAdd },
                 tap_action: None, selected: false, preview: None, changed: false,
             },
             layer_ui::ToolSetItem {
-                enabled: true, disabled_reason: None, label: "C".into(), icon: "",
+                enabled: true, disabled_reason: None, tooltip: None, label: "C".into(), icon: "",
                 action: UiAction::Invoke { command: CommandId::SelectionSubtract },
                 tap_action: None, selected: false, preview: None, changed: false,
             },

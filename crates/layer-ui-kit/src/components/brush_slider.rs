@@ -4,7 +4,7 @@ use ctk_scene::{
     TransformId,
 };
 use layer_ui::{
-    Axis, Localizer, NumericOperation, Settings, SliderBookmark, TOOLBAR_SLIDER_PAINT, TileStyle,
+    Axis, Localizer, NumericControl, NumericOperation, Settings, SliderBookmark, TOOLBAR_SLIDER_PAINT, TileStyle,
     ToolSetting, ToolbarControl, ToolbarNumericBinding, ToolbarSliderStretch, ToolbarSliderStyle,
     slider_bookmark_value, slider_preview_layout, toolbar_slider_dragging,
     toolbar_slider_preview_placement, toolbar_slider_readout_metrics, toolbar_slider_scale,
@@ -157,6 +157,7 @@ impl BrushSliderTile {
 
 struct BrushSliderContact<K> {
     tile: BrushSliderTile,
+    numeric: NumericControl,
     target: K,
     origin: [f32; 2],
     origin_value: f32,
@@ -200,17 +201,22 @@ impl<K: Copy> BrushSliderState<K> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
-        &mut self, tile: BrushSliderTile, target: K, pos: [f32; 2], viewport: [f32; 2],
+        &mut self, tile: BrushSliderTile, numeric: NumericControl, target: K, pos: [f32; 2], viewport: [f32; 2],
         value: f32, fill: f32, strip: Rect, geometry: BrushSliderGeometry,
         bookmarks: &[f32], loc: &Localizer,
     ) -> BrushSliderEvent {
         let position = geometry.position_for_point(strip, viewport, pos);
-        let snapped = slider_bookmark_value(tile.control(), bookmarks, f64::from(position),
-            f64::from(geometry.travel_length().max(1.0)), loc).unwrap_or(f64::from(value));
-        let (next, fill) = tile.binding.numeric().resolve(snapped, NumericOperation::Format)
+        let snapped = if numeric.same_rules(&tile.binding.numeric()) {
+            slider_bookmark_value(tile.control(), bookmarks, f64::from(position),
+                f64::from(geometry.travel_length().max(1.0)), loc).unwrap_or(f64::from(value))
+        } else {
+            numeric.resolve(f64::from(value), NumericOperation::Position { position: f64::from(position) })
+                .map_or(f64::from(value), |r| r.value)
+        };
+        let (next, fill) = numeric.resolve(snapped, NumericOperation::Format)
             .map_or((snapped as f32, fill), |r| (r.value as f32, r.fill as f32));
         self.open_preview(tile.id);
-        self.contact = Some(BrushSliderContact { tile, target, origin: pos, origin_value: value,
+        self.contact = Some(BrushSliderContact { tile, numeric, target, origin: pos, origin_value: value,
             value: next, fill, moved: false, strip, geometry });
         BrushSliderEvent::Updated { value: next, fill, commit: false }
     }
@@ -220,7 +226,7 @@ impl<K: Copy> BrushSliderState<K> {
         c.moved = toolbar_slider_dragging(c.moved, [pos[0] - c.origin[0], pos[1] - c.origin[1]]);
         if !c.moved { return BrushSliderEvent::None; }
         let position = c.geometry.position_for_point(c.strip, viewport, pos);
-        let Ok(r) = c.tile.binding.numeric().resolve(f64::from(c.value), NumericOperation::Position { position: f64::from(position) })
+        let Ok(r) = c.numeric.resolve(f64::from(c.value), NumericOperation::Position { position: f64::from(position) })
             else { return BrushSliderEvent::None };
         c.value = r.value as f32;
         c.fill = r.fill as f32;
@@ -658,7 +664,7 @@ mod tests {
         let mut state = BrushSliderState::new();
         let center = [26.0, geom.travel_rect.y + geom.travel_rect.height * 0.5];
         let down = state.begin(
-            BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, (), center, [1200.0, 800.0], 18.0, 0.35, strip, geom, &[], &loc,
+            BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), center, [1200.0, 800.0], 18.0, 0.35, strip, geom, &[], &loc,
         );
         assert!(matches!(down, BrushSliderEvent::Updated { value, commit: false, .. } if (value - 32.0).abs() < 1e-2));
         assert_eq!(state.move_pointer([26.0, center[1] - 2.0], [1200.0, 800.0]), BrushSliderEvent::None);
@@ -672,7 +678,7 @@ mod tests {
         assert_eq!(near, 1.0);
         assert!((far - (800.0 - top) / 800.0).abs() < 1e-3);
         assert_eq!(state.cancel(), BrushSliderEvent::Cancelled { origin_value: 18.0 });
-        state.begin(BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, (), center, [1200.0, 800.0], 18.0, 0.35,
+        state.begin(BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), center, [1200.0, 800.0], 18.0, 0.35,
             strip, geom, &[], &loc);
         assert!(matches!(state.release([26.0, center[1] - 30.0], [1200.0, 800.0]),
             BrushSliderEvent::Updated { value, commit: true, .. } if value > 32.0));
@@ -687,7 +693,7 @@ mod tests {
             .fill as f32;
         let mark_y = geom.travel_rect.max_y() - geom.travel_rect.height * mark_fill;
         let down_snap = tap_state.begin(
-            BrushSliderTile { id: 2, binding: ToolbarNumericBinding::BrushSize }, (), [26.0, mark_y + 4.0], [1200.0, 800.0],
+            BrushSliderTile { id: 2, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), [26.0, mark_y + 4.0], [1200.0, 800.0],
             10.0, 0.1, strip, geom, &[mark_val], &loc,
         );
         assert!(matches!(down_snap, BrushSliderEvent::Updated { value, commit: false, .. } if (value - mark_val).abs() < 1e-3));

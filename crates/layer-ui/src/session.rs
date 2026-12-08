@@ -4280,6 +4280,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::SetBrushSize { value } if self.selected_vector_outline_width().is_some() => {
                 self.edit_selected_vector_width(Some(value), None)?.unwrap_or((BRUSH, false))
             }
+            UiAction::SetBrushSize { value } if self.set_vector_figure_width(value)? => {
+                (BRUSH, false)
+            }
             UiAction::SetBrushSize { value } => {
                 NumericControl::brush_size().validate(value, MessageId::TOOL_SETTING_SIZE).map_err(|reason| reason.message(&self.state.localization))?;
                 self.state.brush.diameter = value;
@@ -4441,7 +4444,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }) {
                     region_tools::RegionTools::default().controls(&self.state.localization)
                 } else {
-                    let brush = self.tools.defaults(self.state.brush.preset)?;
+                    let preset = if matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. }) && id == "size" {
+                        self.vector_figure_pen().unwrap_or(self.state.brush.preset)
+                    } else {
+                        self.state.brush.preset
+                    };
+                    let brush = self.tools.defaults(preset)?;
                     let id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
                     let value = tool_settings::value(&brush, &id).ok_or("This setting has no default")?;
                     return self.dispatch(UiAction::SetToolSetting { id, value });
@@ -4494,6 +4502,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::SetToolSetting { id, value } => {
                 if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None)? {
                     return Ok(self.changed(regions, wake));
+                }
+                if id == "size" && self.set_vector_figure_width(value)? {
+                    return Ok(self.changed(BRUSH, false));
                 }
                 if id == "liquify_amount" {
                     self.adjust_liquify(value)?;
@@ -6986,13 +6997,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .map(|control| match &defaults { Some(defaults) => control.with_details(brush, defaults, &self.state.localization), None => control })
                 .collect()
         } else if let LayerCanvasTool::Figure { shape, paint } = self.layer_interaction.tool {
+            let figure_width = self.editing_vector_layer().map(|_| self.vector_figure_width());
             tool_settings::controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
                 .into_iter()
                 .filter(|c| c.id == "opacity" || (c.id == "size" && paint != FigurePaint::Fill))
                 .map(|mut c| {
                     if c.id == "size" {
-                        c.label_id = MessageId::TOOL_CONTROL_LINE_WIDTH;
+                        c.label_id = MessageId::RESOURCES_PATH_WIDTH;
                         c.label = self.state.localization.text(c.label_id);
+                        if let Some(width) = figure_width {
+                            c.numeric = NumericControl::outline_width();
+                            c.value = width;
+                        }
                     }
                     c.ungrouped()
                 })
@@ -7029,11 +7045,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             vec![ToolSetting {
                 preview: false,
                 id: "size",
-                label: self.state.localization.text(MessageId::TOOL_CONTROL_LINE_WIDTH),
-                label_id: MessageId::TOOL_CONTROL_LINE_WIDTH,
+                label: self.state.localization.text(MessageId::RESOURCES_PATH_WIDTH),
+                label_id: MessageId::RESOURCES_PATH_WIDTH,
                 group_id: "",
                 group: std::sync::Arc::from(""),
-                numeric: NumericControl::brush_size(),
+                numeric: NumericControl::outline_width(),
                 value: width,
                 details: Default::default(),
             }]
@@ -10684,7 +10700,7 @@ mod tests {
                 .iter()
                 .map(|c| c.label.as_ref())
                 .collect::<Vec<_>>(),
-            ["Line width", "Opacity"]
+            ["Outline width", "Opacity"]
         );
         let id=s.engine.document().working.occurrence.unwrap();
         let target=s.engine.document().scene().source_target(id).unwrap();

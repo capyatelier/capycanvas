@@ -250,6 +250,12 @@ impl NumericControl {
             ..Self::number(0.5, 2048.0, 1.0, 1).unit("px")
         }
     }
+    pub fn outline_width() -> Self {
+        Self {
+            soft_max: 100.0,
+            ..Self::brush_size()
+        }
+    }
     pub fn watercolor_drying() -> Self {
         Self {
             kind: NumericKind::Slider,

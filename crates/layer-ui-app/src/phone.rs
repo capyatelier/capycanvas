@@ -97,7 +97,7 @@ impl PhoneComponent {
         let tools: Vec<Rect> = geometry.iter().take(view.tools.len()).map(|b| bounds_to_rect(*b)).collect();
         let texts = [0, 1].map(|index| {
             let binding = binding(index);
-            let numeric = binding.numeric();
+            let numeric = binding.numeric_in(&snap.brush.tool_settings);
             let value = self.scrub.filter(|(i, _)| *i == index).map_or_else(|| slider_value(snap, binding), |(_, v)| v);
             let fill = resolve_slider_fill_and_text(&numeric, value).0;
             let title = loc.text(if binding == ToolbarNumericBinding::BrushSize { MessageId::TOOL_CONTROL_GROUP_SIZE } else { binding.label() });
@@ -138,10 +138,11 @@ impl PhoneComponent {
         let camera = &snap.camera;
         let scale = (camera.viewport[0] as f32 / f.viewport[0]).max(f32::EPSILON);
         let overlay = out.begin_overlay();
+        let numeric = binding.numeric_in(&snap.brush.tool_settings);
         paint_brush_slider_preview(out, &f.theme, &BrushSliderPreviewSpec {
             control: PhoneLayout::SLIDERS[index], tile_style: layer_ui::TileStyle::Medium,
             axis: if layout.edge == layer_ui::Edge::Top { layer_ui::Axis::Horizontal } else { layer_ui::Axis::Vertical },
-            value, handle_rect: geometry.thumb_rect_at(resolve_slider_fill_and_text(&binding.numeric(), value).0),
+            value, handle_rect: geometry.thumb_rect_at(resolve_slider_fill_and_text(&numeric, value).0),
             strip_rect: bounds_to_rect([layout.size, layout.strength][index]), viewport: Rect::from_size(f.viewport),
             stamp_texture: shared.toolbar_stamp.map(|(id, w, h, extent, _)| (id, w, h, extent, camera.zoom / scale)),
             bookmarked: false, bookmark_state: Interaction::NONE, localizer: &snap.settings.localization,
@@ -228,11 +229,14 @@ impl PhoneComponent {
             let snap = ctx.state().snapshot.clone()?;
             let layout = ctx.layout().resolved.as_ref()?.phone.clone()?;
             let tile = BrushSliderTile { id: index as u32, binding: binding(index) };
+            let numeric = tile.binding.numeric_in(&snap.brush.tool_settings);
             let value = slider_value(&snap, tile.binding);
-            let fill = resolve_slider_fill_and_text(&tile.binding.numeric(), value).0;
-            let bookmarks = bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding);
+            let fill = resolve_slider_fill_and_text(&numeric, value).0;
+            let bookmarks = if numeric.same_rules(&tile.binding.numeric()) {
+                bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding)
+            } else { Vec::new() };
             let context = snap.brush.toolbar_context;
-            let change = self.slider.begin(tile, context, event.pos, event.viewport, value, fill, hit_rect,
+            let change = self.slider.begin(tile, numeric, context, event.pos, event.viewport, value, fill, hit_rect,
                 phone_slider_geometry(&layout, index), &bookmarks, &snap.settings.localization);
             (tile, context, change, Update::intent(brush_contact(tile.control(), ContactPhase::Down)).with_capture().with_rebuild())
         } else {

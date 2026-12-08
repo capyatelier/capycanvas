@@ -100,6 +100,30 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.vector_lines.pen.into_iter().chain(tools::group_presets(ToolGroup::Pen)).chain(tools::brush_ids())
             .find(|id| self.tools.tool_of(*id).is_some_and(|tool| tool != Tool::Eraser) && self.draws_paths(*id))
     }
+    pub(super) fn vector_figure_pen(&self) -> Option<u32> {
+        self.editing_vector_layer()?;
+        self.vector_pen()
+    }
+    pub(super) fn vector_figure_width(&self) -> f32 {
+        self.vector_figure_pen()
+            .and_then(|id| self.tools.brush_in(id, self.engine.document().composition().color.space).ok())
+            .map_or(self.state.brush.diameter, |brush| brush.diameter)
+    }
+    pub(super) fn set_vector_figure_width(&mut self, value: f32) -> Result<bool, String> {
+        if !matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. }) { return Ok(false); }
+        let Some(pen) = self.vector_figure_pen() else { return Ok(false); };
+        NumericControl::outline_width()
+            .validate(value, MessageId::RESOURCES_PATH_WIDTH)
+            .map_err(|reason| reason.message(&self.state.localization))?;
+        self.tools.set_override(pen, "size", value, &self.state.localization)?;
+        if self.state.brush.preset == pen {
+            self.state.brush.diameter = value;
+            self.apply_brush()?;
+        } else {
+            self.refresh_tools();
+        }
+        Ok(true)
+    }
     pub(super) fn path_brush_refusal(&self, action: &UiAction) -> Option<Arc<str>> {
         self.editing_vector_layer()?;
         let usable = match *action {

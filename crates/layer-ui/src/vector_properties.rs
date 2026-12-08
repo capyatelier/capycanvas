@@ -112,7 +112,7 @@ pub(super) fn controls(paths: &PathStyles, l: &Localizer) -> Vec<PropertyControl
     controls.push(unchanged(OUTLINE, MessageId::RESOURCES_PATH_OUTLINE, PropertyKind::Toggle, EffectValue::Toggle(outline.is_some())));
     if let Some(stroke) = outline {
         controls.extend(stroke.paint.rgb().map(|color| unchanged(OUTLINE_COLOR, MessageId::RESOURCES_PATH_OUTLINE_COLOR, PropertyKind::Color { opaque: false }, EffectValue::Color(color))));
-        controls.push(unchanged(WIDTH, MessageId::RESOURCES_PATH_WIDTH, PropertyKind::Number { numeric: crate::NumericControl::number(0.1, 4096., 0.1, 1).unit("px") }, EffectValue::Number(stroke.width as f32)));
+        controls.push(unchanged(WIDTH, MessageId::RESOURCES_PATH_WIDTH, PropertyKind::Number { numeric: crate::NumericControl { min: 0.1, max: 4096., ..crate::NumericControl::outline_width() } }, EffectValue::Number(stroke.width as f32)));
         let ends = [MessageId::RESOURCES_PATH_ENDS_FLAT, MessageId::RESOURCES_PATH_ENDS_ROUND, MessageId::RESOURCES_PATH_ENDS_SQUARE].map(|id| l.text(id)).into();
         controls.push(unchanged(ENDS, MessageId::RESOURCES_PATH_ENDS, PropertyKind::Choice { options: ends }, EffectValue::Choice(CAPS.iter().position(|cap| *cap == stroke.cap).unwrap_or(0) as u32)));
         let corners = [MessageId::RESOURCES_PATH_CORNERS_SHARP, MessageId::RESOURCES_PATH_CORNERS_ROUND, MessageId::RESOURCES_PATH_CORNERS_BEVELED].map(|id| l.text(id)).into();
@@ -453,8 +453,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(ContactPhase::Move | ContactPhase::Up) | None => {}
         }
         if let Some(value) = value {
-            NumericControl::brush_size()
-                .validate(value, MessageId::TOOL_SETTING_SIZE)
+            NumericControl::outline_width()
+                .validate(value, MessageId::RESOURCES_PATH_WIDTH)
                 .map_err(|reason| reason.message(&self.state.localization))?;
             doc_changed |= self.set_selected_vector_outline_width(value)?;
         }
@@ -486,7 +486,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if document.is_locked(layer) { return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string()); }
         let selection = document.working.vector_items.clone().filter(|selection| selection.layer == layer).ok_or("Select paths first")?;
         let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
-        let defaults = (Paint::color(self.state.colors.background), Paint::color(self.state.colors.foreground), f64::from(self.state.brush.diameter));
+        let defaults = (Paint::color(self.state.colors.background), Paint::color(self.state.colors.foreground), f64::from(self.vector_figure_width()));
         let rule = match (key, value) { (OVERLAPS, EffectValue::Choice(index)) => Some(*RULES.get(*index as usize).ok_or("Unknown choice")?), (OVERLAPS, _) => return Err("Unknown choice".into()), _ => None };
         let shape_key = matches!(key, SHAPE_CORNER_RADIUS | SHAPE_CORNERS | SHAPE_POINTS | SHAPE_INNER_RADIUS);
         let mut styles: HashMap<usize, Option<Arc<Style>>> = HashMap::new();

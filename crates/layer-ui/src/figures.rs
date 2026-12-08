@@ -5,7 +5,7 @@ use layer_render::CanvasRenderer;
 use std::sync::Arc;
 
 pub(crate) fn modes(shape: FigureShape, paint: FigurePaint, localizer: &crate::localization::Localizer) -> Vec<ToolSetItem> {
-    let item = |label, icon, shape, paint, selected| ToolSetItem { enabled: true, disabled_reason: None,
+    let item = |label, icon, shape, paint, selected| ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
         label,
         icon,
         selected,
@@ -131,8 +131,9 @@ impl<B: CanvasRenderer> UiSession<B> {
         let colors = self.figure_colors(paint).ok_or("Choose a color")?;
         let space = self.engine.document().composition().color.space;
         let color = |rgba: [f32; 4]| layer_core::color::RgbColor::from_linear(space, rgba).map(Paint::color).map_err(|e| e.to_string());
+        let width = f64::from(if self.editing_vector_layer().is_some() { self.vector_figure_width() } else { self.state.brush.diameter });
         let outline = |rgba: [f32; 4], cap: Cap| -> Result<PaintEntry, String> {
-            let mut stroke = Stroke::new(color(rgba)?, f64::from(self.state.brush.diameter));
+            let mut stroke = Stroke::new(color(rgba)?, width);
             (stroke.cap, stroke.join) = (cap, join);
             Ok(PaintEntry::Stroke(stroke))
         };

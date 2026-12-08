@@ -4098,3 +4098,86 @@ fn mouse_double_click_and_touch_double_tap_on_unselected_path_open_edit_points()
         assert!(s.selected_vector_items().is_some_and(|sel| sel.items.contains(&ItemId(1))));
     }
 }
+
+fn press_change(s: &mut UiSession<Recorder>, first: u64, points: &[Point]) -> UiChange {
+    let mut combined = UiChange::default();
+    for (i, point) in points.iter().enumerate() {
+        let phase = if i == 0 { PenPhase::Down } else if i + 1 == points.len() { PenPhase::Up } else { PenPhase::Move };
+        let mut e = event(s, first + i as u64, phase, 0.5);
+        e.surface_position = *point;
+        s.pen(e);
+        let c = s.frame((first + i as u64) * 10_000_000, (first + i as u64) * 10_000_000).unwrap();
+        combined = combined.merged(c);
+    }
+    combined
+}
+
+#[test]
+fn selected_path_width_uses_outline_span_and_syncs_brush_snapshot_on_reselection_and_resize() {
+    use layer_core::authored::vector::{Anchor, Record, VectorObject};
+    let (mut s, handle) = vector_session();
+    let p1 = make_stroke_path(1, &[Anchor::corner([150., 220.]), Anchor::corner([450., 220.])], 66.);
+    let p2 = make_stroke_path(2, &[Anchor::corner([150., 420.]), Anchor::corner([450., 420.])], 18.);
+    let object = VectorObject::from_records(vec![Record::Path(p1), Record::Path(p2)]);
+    let edit = s.engine.document().vector_object_edit(handle, object).unwrap();
+    s.engine.apply_edit(edit).unwrap();
+    s.refresh_document();
+
+    invoke(&mut s, CommandId::Move);
+    let mut snap = UiSnapshot::from_state(&s.state, UiChange::default(), 0);
+
+    let on_p1 = surface_at(&s, [300., 220.]);
+    let change = press_change(&mut s, 10, &[on_p1, on_p1]);
+    snap = snap.publish_session(&mut s, change, 1);
+    assert_ne!(change.regions & regions::BRUSH, 0);
+    let size = ToolbarNumericBinding::BrushSize.field(&s.state).expect("size bound to selection");
+    assert_eq!(size.label.as_ref(), "Outline width");
+    assert_eq!(size.numeric, NumericControl::outline_width());
+    assert_eq!(size.numeric.soft_max, 100.0);
+    assert!((snap.brush.setting("size").unwrap().value - 66.).abs() < 0.01);
+
+    let drag_top = size.numeric.resolve(66., NumericOperation::Position { position: 1.0 }).unwrap().value;
+    assert_eq!(drag_top, 100.0, "dragging cannot jump past 100 px");
+    let typed = size.numeric.resolve(66., NumericOperation::Expression { text: "250".into() }).unwrap().value;
+    assert_eq!(typed, 250.0, "typed values stay exact past slider max");
+
+    let on_p2 = surface_at(&s, [300., 420.]);
+    let change = press_change(&mut s, 50, &[on_p2, on_p2]);
+    snap = snap.publish_session(&mut s, change, 2);
+    assert_ne!(change.regions & regions::BRUSH, 0, "selecting another path publishes BRUSH");
+    assert!((snap.brush.setting("size").unwrap().value - 18.).abs() < 0.01);
+
+    let prop_change = s.dispatch(UiAction::Effect {
+        action: EffectAction::Set { layer: occurrence_token(handle), key: "path_width".into(), value: layer_core::EffectValue::Number(34.5) },
+    }).unwrap();
+    snap = snap.publish_session(&mut s, prop_change, 3);
+    assert_ne!(prop_change.regions & regions::BRUSH, 0, "editing Properties outline width publishes BRUSH");
+    assert!((snap.brush.setting("size").unwrap().value - 34.5).abs() < 0.01);
+}
+
+#[test]
+fn figure_on_vector_layer_uses_vector_pen_width_not_eraser_size() {
+    let (mut s, handle) = vector_session();
+    let pen_width = s.state.brush.diameter;
+    invoke(&mut s, CommandId::Eraser);
+    s.dispatch(UiAction::SetBrushSize { value: 180. }).unwrap();
+    assert_eq!(s.state.brush.diameter, 180.);
+
+    s.dispatch(UiAction::Layer {
+        action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Ellipse, paint: FigurePaint::Outline } },
+    }).unwrap();
+    let setting = s.state.tool_settings.iter().find(|setting| setting.id == "size").expect("Figure outline width");
+    assert!((setting.value - pen_width).abs() < 0.01, "Figure uses vector pen width ({pen_width}), not 180 px eraser: {}", setting.value);
+
+    let start = surface_at(&s, [200., 200.]);
+    let end = surface_at(&s, [420., 360.]);
+    press(&mut s, 20, &[start, end]);
+    let ellipse = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().expect("ellipse created").1;
+    let width = ellipse.style.strokes().last().expect("outline stroke").width as f32;
+    assert!((width - pen_width).abs() < 0.01, "ellipse stroke width is {width}, expected {pen_width}");
+
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 12. }).unwrap();
+    assert!((s.state.tool_settings.iter().find(|setting| setting.id == "size").unwrap().value - 12.).abs() < 0.01);
+    invoke(&mut s, CommandId::Eraser);
+    assert_eq!(s.state.brush.diameter, 180., "editing Figure width does not alter Eraser diameter");
+}

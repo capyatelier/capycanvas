@@ -123,10 +123,16 @@ impl ToolbarNumericBinding {
             Self::BrushStrength => matches!(field.id, "flow" | "strength" | "watercolor_strength"),
         })
     }
+    pub fn numeric_in(&self, settings: &[ToolSetting]) -> NumericControl {
+        match self {
+            Self::BrushSize => self.bound_setting(settings).map_or_else(|| self.numeric(), |field| field.numeric.clone()),
+            Self::BrushStrength => self.numeric(),
+        }
+    }
     pub fn field(&self, state: &UiState) -> Option<ToolSetting> {
         self.bound_setting(&state.tool_settings).cloned()
             .map(|mut field| {
-                field.numeric = self.numeric();
+                field.numeric = self.numeric_in(&state.tool_settings);
                 field
             })
     }
@@ -232,6 +238,7 @@ impl CommandState {
     pub(crate) fn choice_item(&self, label: std::sync::Arc<str>) -> ToolSetItem {
         ToolSetItem { enabled: self.enabled,
             disabled_reason: self.disabled_reason.clone(),
+            tooltip: None,
             label,
             icon: self.icon.unwrap_or("select"),
             action: UiAction::Invoke { command: self.id },
@@ -247,7 +254,7 @@ impl ColorPickerState {
     pub fn panel_choices(&self, l: &Localizer) -> impl Iterator<Item = (&'static str, std::sync::Arc<str>, Vec<ToolSetItem>)> {
         let copy = crate::native_copy::SamplerCopy::new(l);
         let item = |label, icon, action, selected| ToolSetItem {
-            label, icon, action, selected, enabled: true, disabled_reason: None,
+            label, icon, action, selected, enabled: true, disabled_reason: None, tooltip: None,
             tap_action: None, preview: None, changed: false,
         };
         let sources = (!self.calibrating).then(|| {

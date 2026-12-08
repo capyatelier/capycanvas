@@ -46,7 +46,7 @@ pub(super) struct VectorMoves {
     selected: RefCell<Option<CachedSelection>>,
     pub(super) shown_styles: Option<PathStyles>,
     pub(super) index: RefCell<VectorIndex>,
-    context: (bool, bool),
+    context: (bool, bool, Option<u32>),
     click: Option<PathClick>,
     pub(super) color_scrub: Option<VectorRestyleScrub>,
     pub(super) width_scrub: Option<VectorRestyleScrub>,
@@ -489,7 +489,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.select_vector_items(layer, selection).map(|_| ())
     }
     pub(super) fn vector_tool_context_changed(&mut self) -> bool {
-        let context = (self.layer_interaction.tool == LayerCanvasTool::Move && self.selected_vector_items().is_some(), self.vector_erasing_layer(false).is_some());
+        let context = (
+            self.selected_vector_items().is_some(),
+            self.vector_erasing_layer(false).is_some(),
+            self.selected_vector_outline_width().map(f32::to_bits),
+        );
         std::mem::replace(&mut self.vector_moves.context, context) != context
     }
     pub(super) fn vector_paths_editable(&self) -> bool {

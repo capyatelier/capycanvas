@@ -74,7 +74,7 @@ of the others, instead of painting pixels. Line draws with round caps.
 Rectangle, Ellipse, Polygon and Star keep their frame and options as a live
 shape, so later moves, rotations, flips and uniform scaling keep them editable
 shapes; the first corner or point of a polygon or star sits at the top of its
-frame. Outline strokes with the foreground color at the line width; Fill fills
+frame. Outline strokes with the foreground color at the vector pen's outline width; Fill fills
 with it; Outline and Fill fills with the background and strokes with the
 foreground above it. Rectangles, polygons and stars get sharp corners. Shift
 makes squares, circles, regular shapes and 45° lines, and brush opacity sets
@@ -88,7 +88,7 @@ does not limit them. While drawing, they show their outline.
 
 ## Properties
 
-While **Move** or **Edit Points** has paths selected, familiar controls restyle them directly: changing a color from the Color panel, Palettes or Eyedropper recolors the selection (the outline on outline-only paths, the fill on fill-only paths, and foreground for outline / background for fill on paths with both), and the Size slider sets the selected paths' outline width. Each color or width scrub previews live and commits one undo step on release.
+While **Move** or **Edit Points** has paths selected, familiar controls restyle them directly: changing a color from the Color panel, Palettes or Eyedropper recolors the selection (the outline on outline-only paths, the fill on fill-only paths, and foreground for outline / background for fill on paths with both), and every size control shows and sets the selected paths' **Outline width** on an outline-suited span (0.5–100 px slider, exact typed values). Each color or width scrub previews live and commits one undo step on release.
 
 With paths selected, the layer's Properties add Fill, Fill color, Outline,
 Outline color, Outline width, Line ends (Flat, Round, Square) and Corners
