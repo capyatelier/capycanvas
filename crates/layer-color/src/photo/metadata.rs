@@ -235,6 +235,17 @@ impl DeliveryMetadata {
     pub(super) fn xmp(&self) -> Result<Option<Vec<u8>>, String> {
         Ok(self.xmp_descriptions()?.map(|d| super::xmp::packet(&d)))
     }
+    pub fn delivery_blocks(&self, extent: [u32; 2]) -> Result<DeliveryMetadataBlocks, String> {
+        Ok(DeliveryMetadataBlocks {
+            exif: self.exif(extent)?,
+            xmp: self.xmp()?,
+        })
+    }
+}
+
+pub struct DeliveryMetadataBlocks {
+    pub exif: Option<Vec<u8>>,
+    pub xmp: Option<Vec<u8>>,
 }
 
 pub fn collect_metadata_blocks(

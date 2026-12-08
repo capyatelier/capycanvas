@@ -297,6 +297,8 @@ pub struct ExportCopy {
     pub depth_16: Arc<str>,
     pub depth_float32: Arc<str>,
     pub format_png: Arc<str>,
+    pub format_psd: Arc<str>,
+    pub format_psb: Arc<str>,
     pub format_tiff: Arc<str>,
     pub format_jpeg: Arc<str>,
     pub format_webp: Arc<str>,
@@ -311,6 +313,9 @@ pub struct ExportCopy {
     pub avif_gainmap: Arc<str>,
     pub sdr_rendition: Arc<str>,
     pub hdr_native: Arc<str>,
+    pub psd_changes_title: Arc<str>,
+    pub psd_new_changes_title: Arc<str>,
+    pub psd_kept_as_layers: Arc<str>,
 }
 impl ExportCopy {
     pub fn new(localizer: &Localizer) -> Self {
@@ -423,6 +428,8 @@ impl ExportCopy {
             depth_16: localizer.text(MessageId::COLOR_FEATURES_EXPORT_DEPTH_16),
             depth_float32: localizer.text(MessageId::COLOR_FEATURES_EXPORT_DEPTH_FLOAT32),
             format_png: localizer.text(MessageId::COLOR_FEATURES_EXPORT_FORMAT_PNG),
+            format_psd: localizer.text(MessageId::COLOR_FEATURES_EXPORT_FORMAT_PSD),
+            format_psb: localizer.text(MessageId::COLOR_FEATURES_EXPORT_FORMAT_PSB),
             format_tiff: localizer.text(MessageId::COLOR_FEATURES_EXPORT_FORMAT_TIFF),
             format_jpeg: localizer.text(MessageId::COLOR_FEATURES_EXPORT_FORMAT_JPEG),
             format_webp: localizer.text(MessageId::COLOR_FEATURES_EXPORT_FORMAT_WEBP),
@@ -437,6 +444,9 @@ impl ExportCopy {
             avif_gainmap: localizer.text(MessageId::COLOR_FEATURES_EXPORT_AVIF_GAINMAP),
             sdr_rendition: localizer.text(MessageId::COLOR_FEATURES_EXPORT_SDR_RENDITION),
             hdr_native: localizer.text(MessageId::COLOR_FEATURES_EXPORT_HDR_NATIVE),
+            psd_changes_title: localizer.text(MessageId::COLOR_FEATURES_EXPORT_PSD_CHANGES_TITLE),
+            psd_new_changes_title: localizer.text(MessageId::COLOR_FEATURES_EXPORT_PSD_NEW_CHANGES_TITLE),
+            psd_kept_as_layers: localizer.text(MessageId::COLOR_FEATURES_EXPORT_PSD_KEPT_AS_LAYERS),
         }
     }
 }

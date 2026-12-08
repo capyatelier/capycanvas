@@ -1236,7 +1236,7 @@ fn compaction_yields_its_queue_position_to_restore_pressure_and_checkpoint() {
     let (capture,stamp,_,_)=capture();let mut pending=Pending::default();
     let request=|work|Request {work,replies:Vec::new()};
     assert!(pending.push(request(Work::Compact)).is_empty());
-    assert!(pending.push(request(Work::Checkpoint {capture:Box::new(capture),stamp,forced:false,prepare:None})).is_empty());
+    assert!(pending.push(request(Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced:false,prepare:None})).is_empty());
     assert!(pending.push(request(Work::Pressure(Vec::new()))).is_empty());
     assert!(pending.push(request(Work::Restore(ProjectLimits::default()))).is_empty());
     assert!(matches!(pending.take().unwrap().work,Work::Restore(_)));

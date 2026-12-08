@@ -40,12 +40,13 @@ enum ResultKind {
     Clip(clipboard::ClipResult),
     Dropped(Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>),
     ExportSource(Result<(DocumentExport, ExportPresets), String>),
+    ExportPsdRepeat(Box<Result<PsdRepeatPrompt, String>>),
     PackageSaved(Result<(), String>),
     SourcePrepared(Result<SourcePrepared, String>),
     SourceCompared(Result<(Pixels, Pixels), String>, u64),
     Color(color::ColorResult),
     Profiles(profiles::ProfileResult),
-    Exported(Result<(), String>, Result<(), ColorFeatureError>),
+    Exported(Result<Option<String>, String>, Result<(), ColorFeatureError>),
     Preset(Result<ExportDialogPresetWrite, ColorFeatureError>),
     Preview(u64, Result<Comparison, ColorFeatureError>),
     Properties(Result<layer_ui::InspectedDocumentInfo, String>),
@@ -60,11 +61,20 @@ enum ResultKind {
 
 pub(super) type Dropped = (Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>);
 
+struct PsdRepeatPrompt {
+    source: DocumentExport,
+    presets: ExportPresets,
+    recipe: ExportRecipe,
+    new_losses: Vec<layer_psd::ExportChangeItem>,
+    repeat_location: Option<DocumentLocation>,
+}
+
 struct ExportOrder {
     source: DocumentExport,
     context: Option<ContextCapture>,
     recipe: ExportRecipe,
     remember: Option<(ExportPresets, ExportPresets)>,
+    psd_report: Option<layer_psd::ExportReport>,
 }
 
 pub(super) struct SourcePrepared {
@@ -228,14 +238,33 @@ fn read_lookup(file: &FileHandle, localization: &Localizer) -> Result<Arc<layer_
     layer_core::Lut3d::parse_cube_named(&bytes, file.name()).map(Arc::new).map_err(str::to_string)
 }
 
-fn export_chooser(recipe: &ExportRecipe, name: &str, session: &Session) -> Chooser {
+fn export_chooser(
+    recipe: &ExportRecipe,
+    psd_report: Option<&layer_psd::ExportReport>,
+    name: &str,
+    session: &Session,
+) -> Chooser {
     let localization = session.localization();
     let copy = layer_ui::color_feature_copy::ExportCopy::new(localization);
+    let (file_name, filter_name, extensions) = if recipe.format == ExportFormat::Psd {
+        let use_psb = psd_report.is_some_and(|report| report.use_psb);
+        (
+            recipe.psd_filename(name, use_psb),
+            ExportFormat::psd_localized_name(use_psb, localization),
+            ExportFormat::psd_extensions(use_psb).to_vec(),
+        )
+    } else {
+        (
+            recipe.filename(name),
+            recipe.format.localized_name(localization),
+            recipe.format.extensions().to_vec(),
+        )
+    };
     Chooser { folder: Some(ChooserFolder::Export), request: FileChooserRequest {
-        mode: FileChooserMode::Save { name: recipe.filename(name) },
+        mode: FileChooserMode::Save { name: file_name },
         title: copy.title.clone(),
         accept_label: copy.export.clone(),
-        filters: vec![FileFilter { name: recipe.format.localized_name(localization), extensions: recipe.format.extensions().to_vec() }],
+        filters: vec![FileFilter { name: filter_name, extensions }],
         folder: document_folder(session),
     } }
 }
@@ -246,7 +275,7 @@ fn preset_store(services: &dyn HostServices, localization: &Localizer) -> Result
 
 async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, control: CaptureControl, presets: Option<ExportPresetStore>, localization: Arc<Localizer>,
 ) -> ResultKind {
-    let ExportOrder { mut source, context, recipe, remember } = order;
+    let ExportOrder { mut source, context, recipe, remember, .. } = order;
     let cancel = localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string();
     let installed = match context {
         Some(context) => context.install(&mut source.capture).await,
@@ -257,12 +286,13 @@ async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, 
             SaveTarget::Path(path) => {
                 let publish = || if control.is_cancelled() { Err(cancel) } else { Ok(()) };
                 layer_host::delivery::deliver(gpu, source.capture, recipe, path, control.clone(), publish).await
-                    .map(drop).map_err(|reason| reason.message(&localization))
+                    .map(|delivery| delivery.durability_warning)
+                    .map_err(|reason| reason.message(&localization))
             }
             SaveTarget::Handle(file) => {
                 match layer_host::delivery::deliver_bytes(gpu, source.capture, recipe, control.clone()).await {
                     Ok((_, _)) if control.is_cancelled() => Err(cancel),
-                    Ok((bytes, _)) => file.commit_bytes(bytes).await.map_err(|error| error.to_string()),
+                    Ok((bytes, _)) => file.commit_bytes(bytes).await.map(|()| None).map_err(|error| error.to_string()),
                     Err(reason) => Err(reason.message(&localization)),
                 }
             }
@@ -270,7 +300,7 @@ async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, 
         Err(error) => Err(error),
     };
     let remembered = match (&result, remember, presets) {
-        (Ok(()), Some((expected, next)), Some(store)) if expected != next => store.replace(&expected, &next).await,
+        (Ok(_), Some((expected, next)), Some(store)) if expected != next => store.replace(&expected, &next).await,
         _ => Ok(()),
     };
     ResultKind::Exported(result, remembered)
@@ -654,12 +684,20 @@ impl HostRequests {
         let services = self.services.clone();
         if session.export_dialog_confirmed(request) {
             let localization = session.localization().clone();
+            let recipe = session.export_dialog_recipe(request).map_err(|error| error.message(&localization))?;
+            let psd_report = (recipe.format == ExportFormat::Psd)
+                .then(|| session.export_dialog_psd_report(request).ok().flatten())
+                .flatten();
+            let repeat_location = (recipe.format == ExportFormat::Psd)
+                .then(|| session.export_dialog_psd_repeat_location(request).ok().flatten())
+                .flatten();
             let order = ExportOrder {
                 source: session.export_dialog_source(request)?, context: None,
-                recipe: session.export_dialog_recipe(request).map_err(|error| error.message(&localization))?,
+                recipe,
                 remember: session.export_dialog_remember_write(request).ok(),
+                psd_report,
             };
-            self.choose_export(id, session, order, None)
+            self.choose_export(id, session, order, repeat_location)
         } else if self.dialogs.contains(&id) {
             if let Some(write) = session.take_export_preset_request(request) {
                 let store = preset_store(services.as_ref(), session.localization());
@@ -674,8 +712,58 @@ impl HostRequests {
             self.request_preview(id, session);
             Ok(0)
         } else if let Some(last) = repeat {
-            let order = ExportOrder { source: session.capture_project_export(request)?, context: Some(session.engine().backend().capture_context()?),
-                recipe: last.recipe, remember: None };
+            let mut source = session.capture_project_export(request)?;
+            let context = session.engine().backend().capture_context()?;
+            if last.recipe.format == ExportFormat::Psd {
+                let current_report = layer_psd::analyze_psd_export(&source.capture.artwork)
+                    .map(|analysis| analysis.report)
+                    .map_err(|error| error.to_string())?;
+                let check = layer_ui::check_psd_export_repeat(last.psd_report.as_ref(), &current_report);
+                if check.needs_confirmation() {
+                    let color = source.composition().color;
+                    let localization = session.localization().clone();
+                    let recipe = last.recipe;
+                    let repeat_location = (!check.extension_changed).then_some(last.location);
+                    let new_losses = check.new_losses;
+                    self.running.insert(id, CaptureControl::default());
+                    self.submit_async(id, move || async move {
+                        let presets = match services.export_presets() {
+                            Ok(Some(store)) => store.read().await,
+                            Ok(None) => Ok(ExportPresets::default()),
+                            Err(error) => Err(error),
+                        };
+                        ResultKind::ExportPsdRepeat(Box::new(
+                            context
+                                .install(&mut source.capture)
+                                .await
+                                .and(presets)
+                                .and_then(|presets| {
+                                    presets
+                                        .validate_profiles(color)
+                                        .map_err(|error| error.preset_message(&localization))?;
+                                    Ok(PsdRepeatPrompt {
+                                        source,
+                                        presets,
+                                        recipe,
+                                        new_losses,
+                                        repeat_location,
+                                    })
+                                }),
+                        ))
+                    });
+                    return Ok(0);
+                }
+                let order = ExportOrder {
+                    source,
+                    context: Some(context),
+                    recipe: last.recipe,
+                    remember: None,
+                    psd_report: Some(current_report),
+                };
+                return self.choose_export(id, session, order, Some(last.location));
+            }
+            let order = ExportOrder { source, context: Some(context),
+                recipe: last.recipe, remember: None, psd_report: None };
             self.choose_export(id, session, order, Some(last.location))
         } else {
             let mut source = session.capture_project_export(request)?;
@@ -700,7 +788,7 @@ impl HostRequests {
 
     fn choose_export(&mut self, id: RequestId, session: &Session, order: ExportOrder, repeat: Option<DocumentLocation>) -> Result<u32, String> {
         let DocumentRequest::Export { name, .. } = session.document_request(id.request)? else { return Err("Not an export".into()) };
-        let chooser = export_chooser(&order.recipe, name, session);
+        let chooser = export_chooser(&order.recipe, order.psd_report.as_ref(), name, session);
         self.exports.insert(id, order);
         self.running.insert(id, CaptureControl::default());
         match repeat {
@@ -710,9 +798,26 @@ impl HostRequests {
         Ok(0)
     }
 
+    fn export_dialog_capabilities() -> ExportDialogCapabilities {
+        ExportDialogCapabilities {
+            profile_import: true,
+            formats: vec![
+                ExportFormat::Png,
+                ExportFormat::Psd,
+                ExportFormat::Svg,
+                ExportFormat::Tiff,
+                ExportFormat::Jpeg,
+                ExportFormat::Webp,
+                ExportFormat::PngHdr,
+                ExportFormat::JpegHdr,
+                ExportFormat::AvifHdr,
+                ExportFormat::Exr,
+            ],
+        }
+    }
+
     fn begin_dialog(&mut self, id: RequestId, session: &mut Session, source: DocumentExport, presets: ExportPresets) -> Result<UiChange, String> {
-        let capabilities = ExportDialogCapabilities { profile_import: true, formats: vec![ExportFormat::Png, ExportFormat::Svg, ExportFormat::Tiff, ExportFormat::Jpeg,
-            ExportFormat::Webp, ExportFormat::PngHdr, ExportFormat::JpegHdr, ExportFormat::AvifHdr, ExportFormat::Exr] };
+        let capabilities = Self::export_dialog_capabilities();
         let profiles = layer_ui::ExportForm::new_localized(session.engine().document(), session.localization()).profiles;
         session.begin_export_dialog(id.request, ExportDialogContext::new(source, capabilities, profiles), presets)?;
         self.dialogs.insert(id);
@@ -720,8 +825,27 @@ impl HostRequests {
         Ok(UiChange { revision: session.state().revision, regions: layer_ui::regions::HOST, ..Default::default() })
     }
 
+    fn begin_psd_repeat_dialog(&mut self, id: RequestId, session: &mut Session, prompt: PsdRepeatPrompt) -> Result<UiChange, String> {
+        let capabilities = Self::export_dialog_capabilities();
+        let profiles = layer_ui::ExportForm::new_localized(session.engine().document(), session.localization()).profiles;
+        session.begin_psd_repeat_dialog(
+            id.request,
+            ExportDialogContext::new(prompt.source, capabilities, profiles),
+            prompt.presets,
+            prompt.recipe,
+            prompt.new_losses,
+            prompt.repeat_location,
+        )?;
+        self.dialogs.insert(id);
+        Ok(UiChange { revision: session.state().revision, regions: layer_ui::regions::HOST, ..Default::default() })
+    }
+
     fn request_preview(&mut self, id: RequestId, session: &Session) {
         let Some(published) = session.export_dialog().filter(|published| published.id == id.request) else { return };
+        if !published.view.show_comparison {
+            if let Some(job) = self.preview.take() { job.control.cancel(); }
+            return;
+        }
         let revision = published.view.preview_revision;
         if self.preview.as_ref().is_some_and(|job| job.id == id && job.revision == revision) { return; }
         if let Some(job) = self.preview.take() { job.control.cancel(); }
@@ -767,11 +891,24 @@ impl HostRequests {
         let order = self.exports.remove(&id).ok_or("Export was not prepared")?;
         let DocumentRequest::Export { owner, .. } = *session.document_request(id.request)? else { return Err("Not an export".into()) };
         let extension = destination.extension();
-        if !order.recipe.format.accepts_extension(extension) {
+        if order.recipe.format == ExportFormat::Psd {
+            let use_psb = order.psd_report.as_ref().is_some_and(|report| report.use_psb);
+            let expected = ExportFormat::psd_extensions(use_psb)[0];
+            if !extension.eq_ignore_ascii_case(expected) {
+                return Err(layer_ui::DocumentDeliveryMessage::ExportExtension { extension: expected.into() }
+                    .message(session.localization()));
+            }
+        } else if !order.recipe.format.accepts_extension(extension) {
             return Err(layer_ui::DocumentDeliveryMessage::ExportExtension { extension: order.recipe.format.extension().into() }
                 .message(session.localization()));
         }
-        session.prepare_export(id.request, owner, order.recipe.clone(), destination.location.clone())?;
+        session.prepare_export_with_psd_report(
+            id.request,
+            owner,
+            order.recipe.clone(),
+            destination.location.clone(),
+            order.psd_report.clone(),
+        )?;
         let gpu = session.engine().backend().snapshot_gpu()?;
         let presets = self.services.export_presets()?;
         let localization = session.localization().clone();
@@ -1189,6 +1326,13 @@ impl HostRequests {
                 Err(error) => session.complete_document_request(id.request, Err(error)),
             },
             ResultKind::ExportSource(Err(error)) => session.complete_document_request(id.request, Err(error)),
+            ResultKind::ExportPsdRepeat(result) => match *result {
+                Ok(prompt) => match self.begin_psd_repeat_dialog(id, session, prompt) {
+                    Ok(change) => Ok(change),
+                    Err(error) => session.complete_document_request(id.request, Err(error)),
+                },
+                Err(error) => session.complete_document_request(id.request, Err(error)),
+            },
             ResultKind::Properties(Ok(info)) => session.show_document_properties(id.request, info),
             ResultKind::Properties(Err(error)) => session.complete_document_request(id.request, Err(error)),
             ResultKind::Exported(result, remembered) => {
@@ -1404,9 +1548,15 @@ pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32
     }
 }
 
-fn finish_export(session: &mut Session, id: u32, result: Result<(), String>, job: &CaptureControl) -> Result<UiChange, String> {
+fn finish_export(session: &mut Session, id: u32, result: Result<Option<String>, String>, job: &CaptureControl) -> Result<UiChange, String> {
     match result {
-        Ok(()) => session.complete_document_request(id, Ok(true)),
+        Ok(durability_warning) => {
+            let change = session.complete_document_request(id, Ok(true))?;
+            if let Some(warning) = durability_warning {
+                session.notify(warning);
+            }
+            Ok(change)
+        }
         Err(_) if job.is_cancelled() => session.complete_document_request(id, Ok(false)),
         Err(error) => session.complete_document_request(id, Err(error)),
     }

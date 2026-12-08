@@ -17,6 +17,7 @@ pub enum ExportFormat {
     AvifHdr,
     AvifHdrMapped,
     Png,
+    Psd,
     Svg,
     Tiff,
     Jpeg,
@@ -26,7 +27,9 @@ impl ExportFormat {
     pub fn localized_name(self, localizer: &crate::Localizer) -> std::sync::Arc<str> {
         use crate::MessageId as M;
         localizer.text(match self { Self::Exr => M::COLOR_FEATURES_EXPORT_FORMAT_EXR,
-            Self::Png => M::COLOR_FEATURES_EXPORT_FORMAT_PNG, Self::Svg => M::COLOR_FEATURES_EXPORT_FORMAT_SVG,
+            Self::Png => M::COLOR_FEATURES_EXPORT_FORMAT_PNG,
+            Self::Psd => M::COLOR_FEATURES_EXPORT_FORMAT_PSD,
+            Self::Svg => M::COLOR_FEATURES_EXPORT_FORMAT_SVG,
             Self::Tiff => M::COLOR_FEATURES_EXPORT_FORMAT_TIFF,
             Self::Jpeg => M::COLOR_FEATURES_EXPORT_FORMAT_JPEG, Self::Webp => M::COLOR_FEATURES_EXPORT_FORMAT_WEBP,
             Self::PngHdr => M::COLOR_FEATURES_EXPORT_FORMAT_PQ, Self::PngHdrMapped => M::COLOR_FEATURES_EXPORT_FORMAT_PQ_CLIPPED,
@@ -54,6 +57,7 @@ impl ExportFormat {
         match self {
             Self::Exr => &["exr"],
             Self::Png | Self::PngHdr | Self::PngHdrMapped => &["png"],
+            Self::Psd => &["psd", "psb"],
             Self::Svg => &["svg"],
             Self::Tiff => &["tif", "tiff"],
             Self::Jpeg | Self::JpegHdr | Self::JpegHdrMapped => &["jpg", "jpeg"],
@@ -64,10 +68,22 @@ impl ExportFormat {
     pub fn accepts_extension(self, extension: &str) -> bool {
         self.extensions().iter().any(|accepted| accepted.eq_ignore_ascii_case(extension))
     }
+    pub fn psd_extensions(use_psb: bool) -> &'static [&'static str] {
+        if use_psb { &["psb"] } else { &["psd"] }
+    }
+    pub fn psd_localized_name(use_psb: bool, localizer: &crate::Localizer) -> std::sync::Arc<str> {
+        use crate::MessageId as M;
+        localizer.text(if use_psb {
+            M::COLOR_FEATURES_EXPORT_FORMAT_PSB
+        } else {
+            M::COLOR_FEATURES_EXPORT_FORMAT_PSD
+        })
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Exr => "OpenEXR · 32-bit float",
             Self::Png => "PNG image",
+            Self::Psd => "Photoshop (PSD)",
             Self::Svg => "SVG vector",
             Self::PngHdr => "HDR PNG · BT.2020 PQ",
             Self::PngHdrMapped => "HDR PNG · clipped to PQ range",
@@ -81,7 +97,7 @@ impl ExportFormat {
     /// SDR formats that can carry a delivery profile with these channels.
     fn sdr_choices(channels: ProfileChannels) -> Vec<Self> {
         match channels {
-            ProfileChannels::Rgb => vec![Self::Png, Self::Svg, Self::Tiff, Self::Jpeg, Self::Webp],
+            ProfileChannels::Rgb => vec![Self::Png, Self::Psd, Self::Svg, Self::Tiff, Self::Jpeg, Self::Webp],
             ProfileChannels::Gray => vec![Self::Png, Self::Tiff, Self::Jpeg],
             ProfileChannels::Cmyk => vec![Self::Tiff, Self::Jpeg],
         }
@@ -355,6 +371,12 @@ impl ExportRecipe {
             .map_or(suggested, |(stem, _)| stem);
         format!("{stem}.{}", self.format.extension())
     }
+    pub fn psd_filename(&self, suggested: &str, use_psb: bool) -> String {
+        let stem = suggested
+            .rsplit_once('.')
+            .map_or(suggested, |(stem, _)| stem);
+        format!("{stem}.{}", if use_psb { "psb" } else { "psd" })
+    }
     pub fn output_resolution(
         &self,
         master: Option<layer_core::ImageResolution>,
@@ -372,7 +394,7 @@ impl ExportRecipe {
                 ExportFormat::Tiff | ExportFormat::Webp => {
                     value.tiff_density()?;
                 }
-                ExportFormat::Exr | ExportFormat::AvifHdr | ExportFormat::AvifHdrMapped => (),
+                ExportFormat::Exr | ExportFormat::AvifHdr | ExportFormat::AvifHdrMapped | ExportFormat::Psd => (),
                 ExportFormat::Svg => {
                     value.validate()?;
                 }
@@ -548,18 +570,24 @@ impl ExportRecipe {
             self.encoding = Default::default();
         }
         if !self.format.is_hdr() && self.depth.is_float() { self.depth = SampleDepth::U16; }
+        let svg = self.format == ExportFormat::Svg;
+        let psd = self.format == ExportFormat::Psd;
+        if svg || psd {
+            self.profile = ExportProfile::builtin(RgbSpace::Srgb);
+            self.encoding = Default::default();
+        }
+        if psd {
+            self.background = ExportBackground::Preserve;
+            self.size = ExportSize::Original;
+            self.resolution = ExportResolution::Master;
+        }
         let cmyk = self.profile.channels == ProfileChannels::Cmyk;
         let choices = ExportFormat::sdr_choices(self.profile.channels);
         if !self.format.is_hdr() && !choices.contains(&self.format) {
             self.format = if cmyk { ExportFormat::Tiff } else { ExportFormat::Png };
         }
         let jpeg = self.format == ExportFormat::Jpeg;
-        let svg = self.format == ExportFormat::Svg;
-        let eight_bit = jpeg || svg || self.format == ExportFormat::Webp;
-        if svg {
-            self.profile = ExportProfile::builtin(RgbSpace::Srgb);
-            self.encoding = Default::default();
-        }
+        let eight_bit = jpeg || svg || psd || self.format == ExportFormat::Webp;
         if eight_bit { self.depth = SampleDepth::U8; }
         if (jpeg || cmyk) && self.background == ExportBackground::Preserve { self.background = ExportBackground::White; }
         if self.depth != SampleDepth::U8 { self.encoding.dither = OutputDither::None; }
@@ -572,11 +600,12 @@ impl ExportRecipe {
         let cmyk = self.profile.channels == ProfileChannels::Cmyk;
         let jpeg = self.format == ExportFormat::Jpeg;
         let svg = self.format == ExportFormat::Svg;
-        let eight_bit = jpeg || svg || self.format == ExportFormat::Webp;
+        let psd = self.format == ExportFormat::Psd;
+        let eight_bit = jpeg || svg || psd || self.format == ExportFormat::Webp;
         let formats: Vec<_> = if self.format.is_hdr() { vec![ExportFormat::JpegHdr, ExportFormat::AvifHdr, ExportFormat::PngHdr, ExportFormat::Exr] } else { choices };
         let depths: Vec<_> = if self.format == ExportFormat::Exr { vec![SampleDepth::F32] } else if self.format.is_hdr() { vec![SampleDepth::U16] } else if eight_bit { vec![SampleDepth::U8] } else { vec![SampleDepth::U8, SampleDepth::U16] };
         let backgrounds: Vec<_> = if self.format.gainmap()==Some(layer_color::photo::GainMapFormat::Jpeg) { vec![ExportBackground::Preserve, ExportBackground::White, ExportBackground::Black] } else if self.format.is_hdr() { vec![ExportBackground::Preserve] } else if jpeg || cmyk { vec![ExportBackground::White, ExportBackground::Black] } else { vec![ExportBackground::Preserve, ExportBackground::White, ExportBackground::Black] };
-        let dithers: Vec<_> = if self.depth == SampleDepth::U8 && !svg { vec![OutputDither::None, OutputDither::Stochastic8] } else { vec![OutputDither::None] };
+        let dithers: Vec<_> = if self.depth == SampleDepth::U8 && !svg && !psd { vec![OutputDither::None, OutputDither::Stochastic8] } else { vec![OutputDither::None] };
         let ppi = match self.resolution {ExportResolution::Ppi(value)=>value,_=>300};
         let choices = ExportChoices::new_localized(&formats, &depths, &backgrounds, &dithers,
             &[RenderingIntent::RelativeColorimetric,RenderingIntent::Perceptual,RenderingIntent::Saturation,RenderingIntent::AbsoluteColorimetric],
@@ -592,6 +621,107 @@ impl ExportRecipe {
             recipe: self,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PsdRepeatCheck {
+    pub new_losses: Vec<layer_psd::ExportChangeItem>,
+    pub extension_changed: bool,
+}
+
+impl PsdRepeatCheck {
+    pub fn needs_confirmation(&self) -> bool {
+        !self.new_losses.is_empty() || self.extension_changed
+    }
+}
+
+pub fn check_psd_export_repeat(
+    previous: Option<&layer_psd::ExportReport>,
+    current: &layer_psd::ExportReport,
+) -> PsdRepeatCheck {
+    match previous {
+        Some(prev) => PsdRepeatCheck {
+            new_losses: current.new_losses_since(prev).into_iter().cloned().collect(),
+            extension_changed: prev.use_psb != current.use_psb,
+        },
+        None => PsdRepeatCheck {
+            new_losses: current.items.clone(),
+            extension_changed: false,
+        },
+    }
+}
+
+pub fn format_psd_export_change(
+    item: &layer_psd::ExportChangeItem,
+    localizer: &crate::Localizer,
+) -> String {
+    use crate::MessageId as M;
+    use layer_psd::ExportChangeKind as K;
+    let layer = item.layer_name.as_deref().unwrap_or("");
+    let with_layer = |id: M| {
+        let mut args = crate::FluentArgs::new();
+        args.set("layer", layer);
+        localizer.format(id, &args)
+    };
+    let with_effect = |id: M, effect: &str| {
+        let mut args = crate::FluentArgs::new();
+        args.set("layer", layer);
+        args.set("effect", effect);
+        localizer.format(id, &args)
+    };
+    let with_adj = |adjustment: &str| {
+        let mut args = crate::FluentArgs::new();
+        args.set("layer", layer);
+        args.set("adjustment", adjustment);
+        localizer.format(M::COLOR_FEATURES_EXPORT_PSD_CLOSE_MATCH, &args)
+    };
+    match &item.kind {
+        K::WetPaintDry => with_layer(M::COLOR_FEATURES_EXPORT_PSD_WET_PAINT),
+        K::VectorAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_VECTOR),
+        K::ImageObjectAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_IMAGE_OBJECT),
+        K::PaperAsPixels => with_layer(M::COLOR_FEATURES_EXPORT_PSD_PAPER),
+        K::PaperReliefMerged => with_layer(M::COLOR_FEATURES_EXPORT_PSD_PAPER_RELIEF),
+        K::LayerMaskMerged => with_layer(M::COLOR_FEATURES_EXPORT_PSD_MASK_MERGED),
+        K::MaskInversionBaked => with_layer(M::COLOR_FEATURES_EXPORT_PSD_MASK_INVERTED),
+        K::LayerColorModeToRgb => with_layer(M::COLOR_FEATURES_EXPORT_PSD_COLOR_MODE),
+        K::GeneratorAsPixels { effect_name, .. } => {
+            with_effect(M::COLOR_FEATURES_EXPORT_PSD_GENERATOR, effect_name)
+        }
+        K::FilterMergedIntoLayer { effect_name, .. } => {
+            with_effect(M::COLOR_FEATURES_EXPORT_PSD_FILTER_LAYER, effect_name)
+        }
+        K::FilterMergedWithBelow { effect_name, .. } => {
+            with_effect(M::COLOR_FEATURES_EXPORT_PSD_FILTER_BELOW, effect_name)
+        }
+        K::CloseMatchCurves => with_adj("Curves"),
+        K::CloseMatchHueSaturation => with_adj("Hue/Saturation"),
+        K::CloseMatchBrightnessContrast => with_adj("Brightness/Contrast"),
+        K::CloseMatchPosterize => with_adj("Posterize"),
+        K::CloseMatchThreshold => with_adj("Threshold"),
+        K::Float16PromotedTo32 => localizer.text(M::COLOR_FEATURES_EXPORT_PSD_FLOAT16).to_string(),
+        K::LinearBlendSpace => localizer.text(M::COLOR_FEATURES_EXPORT_PSD_LINEAR_BLEND).to_string(),
+        K::LargeDocumentPsb => localizer.text(M::COLOR_FEATURES_EXPORT_PSD_LARGE_PSB).to_string(),
+        K::AlphaChannelLimitDropped { dropped, .. } => {
+            let mut args = crate::FluentArgs::new();
+            args.set("count", dropped.to_string());
+            localizer.format(M::COLOR_FEATURES_EXPORT_PSD_ALPHA_LIMIT, &args)
+        }
+        K::NonOrthogonalGuidesDropped { dropped } => {
+            let mut args = crate::FluentArgs::new();
+            args.set("count", dropped.to_string());
+            localizer.format(M::COLOR_FEATURES_EXPORT_PSD_GUIDES_DROPPED, &args)
+        }
+    }
+}
+
+pub fn format_psd_export_changes(
+    items: &[layer_psd::ExportChangeItem],
+    localizer: &crate::Localizer,
+) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| format_psd_export_change(item, localizer))
+        .collect()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -842,7 +972,7 @@ mod tests {
             assert!(!integer.formats.contains(&format));
         }
         let sdr = ExportRecipe::web_share().draft_canonical(ExportDraftAction::Refresh);
-        assert_eq!(sdr.formats, [ExportFormat::Png, ExportFormat::Svg, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp]);
+        assert_eq!(sdr.formats, [ExportFormat::Png, ExportFormat::Psd, ExportFormat::Svg, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp]);
         assert_eq!(sdr.depths, [SampleDepth::U8, SampleDepth::U16]);
     }
 
@@ -878,7 +1008,7 @@ mod tests {
         assert_eq!(webp.recipe.background, ExportBackground::Preserve);
         assert_eq!(webp.backgrounds, [ExportBackground::Preserve, ExportBackground::White, ExportBackground::Black]);
         assert_eq!(webp.dithers, [layer_core::color::OutputDither::None, layer_core::color::OutputDither::Stochastic8]);
-        assert_eq!(webp.formats, [ExportFormat::Png, ExportFormat::Svg, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp]);
+        assert_eq!(webp.formats, [ExportFormat::Png, ExportFormat::Psd, ExportFormat::Svg, ExportFormat::Tiff, ExportFormat::Jpeg, ExportFormat::Webp]);
         assert_eq!(webp.recipe.interpretation().channels, SourceChannels::Rgba);
         webp.recipe.validate().unwrap();
         assert_eq!((ExportFormat::Webp.extension(), ExportFormat::Webp.name()), ("webp", "WebP · lossless"));

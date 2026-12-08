@@ -1213,7 +1213,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             let preset = view.preset_names.get(view.preset).map_or("", String::as_str);
             let rendition = view.renditions.iter().map(|choice| FormOption { label: &choice.label, face: OptionFace::Label, selected: choice.value == view.preview_sdr }).collect();
             let [width, height] = view.source_extent;
-            (&copy.title, vec![
+            let mut root_blocks = vec![
                 shown(view.show_output, row(D::ExportOutput, &copy.output, FormControl::MenuBelow(chosen(&view.outputs, &view.output)))),
                 shown(view.show_conversion, row(D::ExportFormat, &copy.format, FormControl::MenuBelow(chosen(&view.formats, &view.fields.format)))),
                 shown(view.show_flatten, row(D::ExportFlatten, &copy.flatten, FormControl::Switch(view.flatten))),
@@ -1222,17 +1222,31 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
                 shown(view.show_location, row(D::ExportRemoveLocation, &view.metadata.remove_location, FormControl::Switch(view.fields.metadata.remove_location))),
                 shown(view.show_quality, flat(D::ExportQuality, &copy.quality, number(D::ExportQuality))),
                 note(view.metadata.note.as_deref().filter(|_| view.show_metadata_note)),
-                Some(FormBlock::Comparison { labels: [&view.comparison_labels[0], &view.comparison_labels[1]],
+                shown(view.show_comparison, FormBlock::Comparison { labels: [&view.comparison_labels[0], &view.comparison_labels[1]],
                     textures: view.preview_ready.then(|| [0, 1].map(|index| crate::TextureNamespace::Comparison.texture(index))), aspect: width as f32 / height.max(1) as f32 }),
                 shown(view.show_rendition, cells(vec![cell(D::ExportRendition, &copy.preview_rendition, FormControl::Options(rendition), Caption::Hidden, 1.0)])),
                 note(view.compression_note.then_some(&*copy.compression_note)),
-                Some(described(D::ExportPage(0), &copy.size, &view.size_subtitle, FormControl::Next)),
+            ];
+            if view.show_psd_changes {
+                root_blocks.push(Some(FormBlock::Break));
+                root_blocks.push(Some(FormBlock::Heading(&view.psd_changes_title)));
+                if let Some(empty) = view.psd_changes_empty.as_deref() {
+                    root_blocks.push(Some(FormBlock::Note(empty)));
+                } else {
+                    for line in &view.psd_changes {
+                        root_blocks.push(Some(FormBlock::Note(line)));
+                    }
+                }
+            }
+            root_blocks.extend([
+                shown(view.show_size_page, described(D::ExportPage(0), &copy.size, &view.size_subtitle, FormControl::Next)),
                 shown(view.show_color, described(D::ExportPage(1), &view.color_title, &view.color_subtitle, FormControl::Next)),
                 Some(described(D::ExportPage(2), &copy.preset, preset, FormControl::Next)),
                 shown(view.show_clip, FormBlock::Break),
                 shown(view.show_clip, described(D::ExportClip, &copy.clip_hdr, &copy.clip_help, FormControl::Switch(view.clip))),
                 view.error.as_deref().filter(|error| !error.is_empty()).map(FormBlock::Error),
-            ])
+            ]);
+            (&copy.title, root_blocks)
         }
         ExportDialogPage::Size => {
             let fit: &str = if view.show_size { &copy.fit_bounds } else { &copy.original_size };

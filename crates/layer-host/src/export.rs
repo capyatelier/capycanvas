@@ -22,6 +22,7 @@ pub fn write_recipe(
     match recipe.format {
         ExportFormat::Exr => renderer.write_exr(output),
         ExportFormat::Png => renderer.write_png(output, &target, recipe.encoding, matte),
+        ExportFormat::Psd => crate::psd_export::write_psd(renderer, output, recipe).map(|(stats, _)| stats),
         ExportFormat::Svg => crate::svg_export::write_svg(renderer, output, recipe),
         ExportFormat::Tiff => renderer.write_tiff(output, &target, recipe.encoding, matte),
         ExportFormat::Jpeg => renderer.write_jpeg(
@@ -84,6 +85,26 @@ fn prepare_capture_renderer(
     Ok(renderer)
 }
 
+pub use crate::delivery::CaptureDelivery;
+
+fn finish_atomic_publish(
+    outcome: Result<(), layer_core::package::session_store::AtomicReplaceError>,
+    clipped: u64,
+    write_error: Option<ColorFeatureError>,
+) -> Result<CaptureDelivery, ColorFeatureError> {
+    match outcome {
+        Ok(()) => Ok(CaptureDelivery {
+            clipped,
+            durability_warning: None,
+        }),
+        Err(error) if error.published => Ok(CaptureDelivery {
+            clipped,
+            durability_warning: Some(error.error),
+        }),
+        Err(error) => Err(write_error.unwrap_or_else(|| ColorFeatureError::from(error.error))),
+    }
+}
+
 /// Renders one frozen delivery and publishes it only after `publish` agrees.
 pub fn write_capture(
     gpu: &SnapshotGpu,
@@ -92,14 +113,26 @@ pub fn write_capture(
     path: &std::path::Path,
     control: CaptureControl,
     publish: impl FnOnce() -> Result<(), String>,
-) -> Result<u64, ColorFeatureError> {
+) -> Result<CaptureDelivery, ColorFeatureError> {
     let mut renderer = prepare_capture_renderer(gpu, capture, recipe, control)?;
     let mut clipped = 0;
-    layer_core::package::session_store::atomic_publish(path, |file| {
-        clipped = write_recipe(&mut renderer, file, recipe).map_err(|reason| reason.diagnostic())?.clipped_channels;
-        Ok(())
-    }, publish)?;
-    Ok(clipped)
+    let mut write_error = None;
+    let outcome = layer_core::package::session_store::atomic_publish_checked(
+        path,
+        |file| match write_recipe(&mut renderer, file, recipe) {
+            Ok(stats) => {
+                clipped = stats.clipped_channels;
+                Ok(())
+            }
+            Err(reason) => {
+                let diagnostic = reason.diagnostic();
+                write_error = Some(reason);
+                Err(diagnostic)
+            }
+        },
+        publish,
+    );
+    finish_atomic_publish(outcome, clipped, write_error)
 }
 
 pub fn write_capture_to_bytes(
@@ -598,6 +631,38 @@ mod preset_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"broken");
         write_presets(&path, &empty, &next).unwrap();
         assert_eq!(read_presets(&path).unwrap(), next);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn atomic_publish_distinguishes_post_rename_durability_warning_from_failed_replace() {
+        let path = std::env::temp_dir().join(format!(
+            "capy-export-sf14-{}.psd",
+            layer_core::PortableId::random()
+        ));
+        std::fs::write(&path, b"original").unwrap();
+        let aborted = layer_core::package::session_store::atomic_publish_checked(
+            &path,
+            |file| file.write_all(b"replacement").map_err(|e| e.to_string()),
+            || Err("cancelled".into()),
+        )
+        .unwrap_err();
+        assert!(!aborted.published);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert!(finish_atomic_publish(Err(aborted), 0, None).is_err());
+
+        let post_rename_warning = layer_core::package::session_store::AtomicReplaceError {
+            error: "directory sync failed".into(),
+            published: true,
+        };
+        let delivered = finish_atomic_publish(Err(post_rename_warning), 7, None).unwrap();
+        assert_eq!(
+            delivered,
+            CaptureDelivery {
+                clipped: 7,
+                durability_warning: Some("directory sync failed".into()),
+            }
+        );
         std::fs::remove_file(path).unwrap();
     }
 }

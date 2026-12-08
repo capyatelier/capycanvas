@@ -36,10 +36,17 @@ impl ExportDialogPage {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ExportDialogOutput { Sdr, Native, Jpeg, Avif, Exr }
+pub enum ExportDialogOutput { Sdr, Native, Jpeg, Avif, Exr, Psd }
 impl ExportDialogOutput {
     fn format(self) -> Option<ExportFormat> {
-        match self { Self::Sdr=>None, Self::Native=>Some(ExportFormat::PngHdr), Self::Jpeg=>Some(ExportFormat::JpegHdr), Self::Avif=>Some(ExportFormat::AvifHdr), Self::Exr=>Some(ExportFormat::Exr) }
+        match self {
+            Self::Sdr => None,
+            Self::Native => Some(ExportFormat::PngHdr),
+            Self::Jpeg => Some(ExportFormat::JpegHdr),
+            Self::Avif => Some(ExportFormat::AvifHdr),
+            Self::Exr => Some(ExportFormat::Exr),
+            Self::Psd => Some(ExportFormat::Psd),
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +124,9 @@ pub struct ExportDialogState {
     preview_sdr: bool,
     preset_request: Option<ExportDialogPresetOperation>,
     confirmed: bool,
+    psd_report: Option<layer_psd::ExportReport>,
+    psd_new_losses: Option<Vec<layer_psd::ExportChangeItem>>,
+    psd_repeat_location: Option<DocumentLocation>,
 }
 
 #[derive(Debug)]
@@ -156,6 +166,13 @@ pub struct ExportDialogView {
     pub dither: bool,
     pub clip: bool,
     pub show_output: bool,
+    pub show_size_page: bool,
+    pub show_comparison: bool,
+    pub show_psd_changes: bool,
+    pub psd_changes_title: Arc<str>,
+    pub psd_changes_empty: Option<Arc<str>>,
+    pub psd_changes: Vec<String>,
+    pub psd_use_psb: bool,
     pub show_size: bool,
     pub show_ppi: bool,
     pub show_color: bool,
@@ -208,6 +225,9 @@ impl ExportDialogState {
             let profile = ExportProfile::builtin(space);
             if !profiles.contains(&profile) { profiles.push(profile); }
         }
+        let psd_report = layer_psd::analyze_psd_export(&context.source.capture.artwork)
+            .ok()
+            .map(|analysis| analysis.report);
         let recipe = library.recipe(0, context.source.composition().color)?;
         let extent = context.source.composition().size;
         let mut state = Self {
@@ -217,6 +237,9 @@ impl ExportDialogState {
             preset_busy: false, preset_outcome: None, profile_error: None,
             profile_revision: 0, preview_revision: 1, preview: Default::default(), recommend: false, preview_sdr: false,
             preset_request: None, confirmed: false,
+            psd_report,
+            psd_new_losses: None,
+            psd_repeat_location: None,
         };
         state.load(recipe);
         if state.context.source.composition().color.depth.is_float() && state.supports_output(ExportDialogOutput::Native) {
@@ -226,20 +249,65 @@ impl ExportDialogState {
         }
         Ok(state)
     }
+    pub fn new_psd_repeat(
+        context: ExportDialogContext,
+        library: ExportPresets,
+        recipe: ExportRecipe,
+        new_losses: Vec<layer_psd::ExportChangeItem>,
+        repeat_location: Option<DocumentLocation>,
+    ) -> Result<Self, ColorFeatureError> {
+        let mut state = Self::new(context, library)?;
+        state.load(recipe);
+        state.psd_new_losses = Some(new_losses);
+        state.psd_repeat_location = repeat_location;
+        Ok(state)
+    }
+    pub fn psd_report(&self) -> Option<&layer_psd::ExportReport> {
+        self.psd_report.as_ref()
+    }
+    pub fn psd_repeat_location(&self) -> Option<&DocumentLocation> {
+        self.psd_repeat_location.as_ref()
+    }
+    fn is_psd_selected(&self) -> bool {
+        self.output == ExportDialogOutput::Psd
+            || (self.output == ExportDialogOutput::Sdr && self.fields.format == ExportFormat::Psd)
+    }
     fn intern(&mut self, profile: ExportProfile) -> usize {
         if let Some(index) = self.profiles.iter().position(|value| value == &profile) { return index; }
         let index = self.profiles.len(); self.profiles.push(profile); index
     }
     pub fn profile(&self, index: usize) -> Option<&ExportProfile> { self.profiles.get(index) }
     fn supports_output(&self, output: ExportDialogOutput) -> bool {
-        output.format().is_none_or(|format| self.context.source.composition().color.depth.is_float() && self.context.capabilities.supports(format))
+        match output {
+            ExportDialogOutput::Sdr => true,
+            ExportDialogOutput::Psd => {
+                self.context.source.composition().color.depth.is_float()
+                    && self.context.capabilities.supports(ExportFormat::Psd)
+            }
+            _ => output.format().is_none_or(|format| {
+                self.context.source.composition().color.depth.is_float()
+                    && self.context.capabilities.supports(format)
+            }),
+        }
     }
     fn load(&mut self, recipe: ExportRecipe) {
-        self.output = match recipe.format { ExportFormat::Exr=>ExportDialogOutput::Exr, format=>match format.gainmap() {
-            Some(layer_color::photo::GainMapFormat::Jpeg)=>ExportDialogOutput::Jpeg,
-            Some(layer_color::photo::GainMapFormat::Avif)=>ExportDialogOutput::Avif,
-            None=>if format.is_hdr() { ExportDialogOutput::Native } else { ExportDialogOutput::Sdr },
-        }};
+        self.output = match recipe.format {
+            ExportFormat::Exr => ExportDialogOutput::Exr,
+            ExportFormat::Psd if self.context.source.composition().color.depth.is_float() => {
+                ExportDialogOutput::Psd
+            }
+            format => match format.gainmap() {
+                Some(layer_color::photo::GainMapFormat::Jpeg) => ExportDialogOutput::Jpeg,
+                Some(layer_color::photo::GainMapFormat::Avif) => ExportDialogOutput::Avif,
+                None => {
+                    if format.is_hdr() {
+                        ExportDialogOutput::Native
+                    } else {
+                        ExportDialogOutput::Sdr
+                    }
+                }
+            },
+        };
         self.clip = recipe.format.maps_hdr_range();
         self.flatten = self.output == ExportDialogOutput::Jpeg && recipe.background != ExportBackground::Preserve;
         self.dither = recipe.encoding.dither != OutputDither::None;
@@ -263,7 +331,9 @@ impl ExportDialogState {
         recipe.encoding.dither = if recipe.depth == SampleDepth::U8 && self.dither { OutputDither::Stochastic8 } else { OutputDither::None };
         if let Some(format) = self.output.format() {
             recipe.format = format.with_hdr_range_mapping(self.clip);
-            recipe.profile = ExportProfile::builtin(if format == ExportFormat::Exr { self.context.source.composition().color.space } else { RgbSpace::Srgb });
+            if format != ExportFormat::Psd {
+                recipe.profile = ExportProfile::builtin(if format == ExportFormat::Exr { self.context.source.composition().color.space } else { RgbSpace::Srgb });
+            }
             if self.output == ExportDialogOutput::Jpeg {
                 recipe.background = if !self.flatten { ExportBackground::Preserve } else if recipe.background == ExportBackground::Preserve { ExportBackground::White } else { recipe.background };
             }
@@ -276,13 +346,18 @@ impl ExportDialogState {
         Ok(recipe)
     }
     fn edit(&mut self, action: ExportDraftAction) {
-        if self.output == ExportDialogOutput::Sdr && self.fields.format == ExportFormat::Svg && self.page == ExportDialogPage::Color {
+        if self.output == ExportDialogOutput::Sdr && matches!(self.fields.format, ExportFormat::Svg | ExportFormat::Psd) && matches!(self.page, ExportDialogPage::Color | ExportDialogPage::Size) {
             self.page = ExportDialogPage::Root;
         }
         let recipe = self.fields.clone().with_profile(self.profiles[self.fields.profile].clone()).draft_canonical(action).recipe;
         let profile = self.intern(recipe.profile.clone());
         self.fields = recipe.with_profile(profile);
-        if self.output == ExportDialogOutput::Sdr && self.fields.format == ExportFormat::Svg && self.page == ExportDialogPage::Color {
+        if self.output == ExportDialogOutput::Sdr && self.fields.format == ExportFormat::Psd && self.supports_output(ExportDialogOutput::Psd) {
+            self.output = ExportDialogOutput::Psd;
+        }
+        if (self.is_psd_selected() && matches!(self.page, ExportDialogPage::Color | ExportDialogPage::Size))
+            || (self.output == ExportDialogOutput::Sdr && self.fields.format == ExportFormat::Svg && self.page == ExportDialogPage::Color)
+        {
             self.page = ExportDialogPage::Root;
         }
     }
@@ -305,7 +380,22 @@ impl ExportDialogState {
                     action=>self.edit(action),
                 }
             }
-            A::Output { value } => { if !self.supports_output(value) { return Err(ColorFeatureError::ExportCombination); } self.recommend=false;if value==self.output {edited=false;preview=false;}else{self.output=value;} }
+            A::Output { value } => {
+                if !self.supports_output(value) { return Err(ColorFeatureError::ExportCombination); }
+                self.recommend = false;
+                if value == self.output {
+                    edited = false;
+                    preview = false;
+                } else {
+                    self.output = value;
+                    if self.is_psd_selected() && matches!(self.page, ExportDialogPage::Color | ExportDialogPage::Size) {
+                        self.page = ExportDialogPage::Root;
+                    }
+                    if self.is_psd_selected() {
+                        preview = false;
+                    }
+                }
+            }
             A::OutputContact=>{self.recommend=false;edited=false;preview=false;}
             A::Fit { enabled }=>{self.fields.size=if enabled {ExportSize::Fit {bounds:self.bounds,enlarge:self.enlarge}}else{ExportSize::Original};}
             A::Bound { axis,value }=>{if axis>=2 {return Err(ColorFeatureError::ExportDimensions);}self.bounds[axis]=value;self.size();}
@@ -341,7 +431,14 @@ impl ExportDialogState {
                     if self.supports_output(output) {self.output=output;edited=true;preview=true;}
                 }
             }
-            A::Navigate { page }=>{self.page=page;edited=false;preview=false;}
+            A::Navigate { page }=>{
+                if self.is_psd_selected() && matches!(page, ExportDialogPage::Size | ExportDialogPage::Color) {
+                    self.page = ExportDialogPage::Root;
+                } else {
+                    self.page = page;
+                }
+                edited=false;preview=false;
+            }
             A::Back=>{self.page=if self.page==ExportDialogPage::SavePreset {ExportDialogPage::Presets}else{ExportDialogPage::Root};edited=false;preview=false;}
             A::Preset { index }=>{edited=false;if index==self.preset {preview=false;}else{let recipe=self.library.recipe(index,self.context.source.composition().color)?;if !self.context.capabilities.supports(recipe.format){return Err(ColorFeatureError::ExportCombination);}self.load(recipe);self.preset=index;self.destination=index;}}
             A::Name { value }=>{self.name=value;edited=false;preview=false;}
@@ -406,7 +503,8 @@ impl ExportDialogState {
         use crate::MessageId as M;
         let copy=ExportCopy::new(localizer);
         let color=self.context.source.composition().color;
-        let hdr=self.output!=ExportDialogOutput::Sdr;
+        let psd = self.is_psd_selected();
+        let hdr=self.output!=ExportDialogOutput::Sdr && self.output!=ExportDialogOutput::Psd;
         let profile=&self.profiles[self.fields.profile];
         let profiles=self.profiles.iter().enumerate().map(|(value,profile)|ExportChoice {value,label:if self.context.profiles.contains(profile)&&!matches!(profile.profile,ColorProfile::Builtin(_))
             {ExportProfileCaption::Original {name:profile.name.clone()}.message(localizer).into()}else{profile.display_name(localizer).into()}}).collect();
@@ -415,10 +513,10 @@ impl ExportDialogState {
                 value,label:ExportProfileCaption::Original {name:profile.name.clone()}.message(localizer).into(),
             })).collect();
         let draft=self.fields.clone().with_profile(profile.clone()).draft_localized(ExportDraftAction::Refresh,localizer);
-        let formats=draft.formats.into_iter().filter(|format|self.context.capabilities.supports(*format))
-            .map(|value|ExportChoice {value,label:match value {ExportFormat::Png=>"PNG".into(),ExportFormat::Svg=>"SVG".into(),ExportFormat::Tiff=>"TIFF".into(),ExportFormat::Jpeg=>"JPEG".into(),format=>format.localized_name(localizer)}}).collect();
+        let formats=draft.formats.into_iter().filter(|format|self.context.capabilities.supports(*format) && !(color.depth.is_float() && *format == ExportFormat::Psd))
+            .map(|value|ExportChoice {value,label:match value {ExportFormat::Png=>"PNG".into(),ExportFormat::Psd=>copy.format_psd.clone(),ExportFormat::Svg=>"SVG".into(),ExportFormat::Tiff=>"TIFF".into(),ExportFormat::Jpeg=>"JPEG".into(),format=>format.localized_name(localizer)}}).collect();
         let outputs=[(ExportDialogOutput::Sdr,Arc::<str>::from("SDR")),(ExportDialogOutput::Native,copy.hdr_native.clone()),
-            (ExportDialogOutput::Jpeg,copy.format_jpeg_hdr.clone()),(ExportDialogOutput::Avif,copy.format_avif_hdr.clone()),(ExportDialogOutput::Exr,copy.format_exr.clone())]
+            (ExportDialogOutput::Jpeg,copy.format_jpeg_hdr.clone()),(ExportDialogOutput::Avif,copy.format_avif_hdr.clone()),(ExportDialogOutput::Exr,copy.format_exr.clone()),(ExportDialogOutput::Psd,copy.format_psd.clone())]
             .into_iter().filter(|(value,_)|self.supports_output(*value)).map(|(value,label)|ExportChoice {value,label}).collect::<Vec<_>>();
         let show_output=color.depth.is_float()&&outputs.len()>1;
         let jpeg=self.output==ExportDialogOutput::Jpeg;
@@ -461,14 +559,32 @@ impl ExportDialogState {
             Ok(ExportDialogPresetOperation::Reset)=>copy.preset_reset.to_string(),
             Ok(_)=>copy.preset_saved.to_string(),Err(error)=>error.preset_message(localizer),
         });
-        let precision_note=if hdr||self.fields.depth!=SampleDepth::U8 {None}else if color.depth==SampleDepth::U16 {Some(copy.precision_note.clone())}
+        let precision_note=if hdr||psd||self.fields.depth!=SampleDepth::U8 {None}else if color.depth==SampleDepth::U16 {Some(copy.precision_note.clone())}
             else if self.profile_error.is_none()&&profile.profile==ColorProfile::Builtin(RgbSpace::ProPhoto) {Some(localizer.text(M::DOCUMENTS_PROPHOTO_NOTE))}else{None};
         let result=self.recipe();
-        let can_export=result.is_ok()&&(!hdr||(self.preview.ready&&!self.preview.range_exceeded));
+        let can_export=result.is_ok()&&(psd||!hdr||(self.preview.ready&&!self.preview.range_exceeded));
         let error=result.err().map(|error|error.message(localizer));
         let show_metadata=!self.context.source.metadata().is_empty();
         let transparent=self.preview.transparent.unwrap_or(true);
-        let svg = !hdr && self.fields.format == ExportFormat::Svg;
+        let svg = !hdr && !psd && self.fields.format == ExportFormat::Svg;
+        let (psd_changes_title, psd_items): (Arc<str>, &[layer_psd::ExportChangeItem]) =
+            if let Some(new_losses) = self.psd_new_losses.as_deref().filter(|l| !l.is_empty()) {
+                (copy.psd_new_changes_title.clone(), new_losses)
+            } else {
+                (
+                    copy.psd_changes_title.clone(),
+                    self.psd_report
+                        .as_ref()
+                        .map_or(&[][..], |r| r.items.as_slice()),
+                )
+            };
+        let psd_changes = if psd {
+            format_psd_export_changes(psd_items, localizer)
+        } else {
+            Vec::new()
+        };
+        let psd_changes_empty = (psd && psd_changes.is_empty()).then(|| copy.psd_kept_as_layers.clone());
+        let psd_use_psb = self.psd_report.as_ref().is_some_and(|r| r.use_psb);
         ExportDialogView {
             dialog:copy.dialog,numeric:ExportNumericControls::default(),page:self.page,fields:self.fields.clone(),
             profile_revision:self.profile_revision,original_profiles,profiles,preview_revision:self.preview_revision,preview_ready:self.preview.ready,
@@ -478,15 +594,16 @@ impl ExportDialogState {
             depths:draft.choices.depths,intents:draft.choices.intents,
             resolutions:vec![ExportChoice {value:ExportResolution::Master,label:copy.keep_resolution.clone()},ExportChoice {value:ExportResolution::Ppi(self.ppi),label:copy.custom.clone()},ExportChoice {value:ExportResolution::Omit,label:copy.omit.clone()}],
             bounds:self.bounds,enlarge:self.enlarge,ppi:self.ppi,flatten:self.flatten,dither:self.dither,clip:self.clip,
-            show_output,show_size:matches!(self.fields.size,ExportSize::Fit {..}),show_ppi:matches!(self.fields.resolution,ExportResolution::Ppi(_)),
-            show_color:(!hdr&&!svg)||(jpeg&&(transparent||self.flatten)),show_background:(!hdr&&!svg)||jpeg,show_depth:!hdr&&!svg&&draft.depths.len()>1,depth_enabled:!svg&&draft.depths.len()>1,show_conversion:!hdr,conversion_open:self.conversion,
-            show_dither:!hdr&&!svg&&draft.dithers.len()>1,show_quality:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif)||(!hdr&&self.fields.format==ExportFormat::Jpeg),
+            show_output,show_size_page:!psd,show_comparison:!psd,show_psd_changes:psd,psd_changes_title,psd_changes_empty,psd_changes,psd_use_psb,
+            show_size:!psd&&matches!(self.fields.size,ExportSize::Fit {..}),show_ppi:!psd&&matches!(self.fields.resolution,ExportResolution::Ppi(_)),
+            show_color:(!hdr&&!svg&&!psd)||(jpeg&&(transparent||self.flatten)),show_background:(!hdr&&!svg&&!psd)||jpeg,show_depth:!hdr&&!svg&&!psd&&draft.depths.len()>1,depth_enabled:!svg&&!psd&&draft.depths.len()>1,show_conversion:self.output==ExportDialogOutput::Sdr,conversion_open:self.conversion,
+            show_dither:!hdr&&!svg&&!psd&&draft.dithers.len()>1,show_quality:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif)||(!hdr&&!psd&&self.fields.format==ExportFormat::Jpeg),
             show_flatten:jpeg&&(transparent||self.flatten),show_rendition:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif),
             show_clip:hdr&&self.output!=ExportDialogOutput::Exr&&(self.clip||self.preview.range_exceeded),
             show_metadata:show_metadata&&metadata.available,show_location:show_metadata&&metadata.location,show_metadata_note:show_metadata&&metadata.note.is_some(),metadata,
-            show_print_profile:!hdr&&self.fields.format!=ExportFormat::Svg&&self.context.source.output().proof.is_some(),print_profile_name:self.context.source.output().proof.as_ref().map(|proof|proof.name.clone()),
+            show_print_profile:!hdr&&!psd&&self.fields.format!=ExportFormat::Svg&&self.context.source.output().proof.is_some(),print_profile_name:self.context.source.output().proof.as_ref().map(|proof|proof.name.clone()),
             profile_ready:self.profile_error.is_none(),profile_import:self.context.capabilities.profile_import,
-            jpeg_note:!hdr&&self.fields.format==ExportFormat::Jpeg,precision_note,compression_note:!hdr&&self.fields.format==ExportFormat::Jpeg,
+            jpeg_note:!hdr&&!psd&&self.fields.format==ExportFormat::Jpeg,precision_note,compression_note:!hdr&&!psd&&self.fields.format==ExportFormat::Jpeg,
             size_summary,size_subtitle,color_title,color_subtitle,preset:self.preset,destination:self.destination,preset_names,preset_enabled,preset_labels,
             preset_save:true,preset_update:self.destination>=4,preset_remove:self.destination>=4,preset_reset:self.destination<4,
             preset_busy:self.preset_busy,preset_status,preset_error:self.preset_outcome.as_ref().is_some_and(Result::is_err),
@@ -711,5 +828,105 @@ mod tests {
         state.apply(ExportDialogAction::Edit { action: ExportDraftAction::Format(ExportFormat::Png) }).unwrap();
         let restored = view(&state);
         assert!(restored.show_color && restored.show_background && restored.show_depth);
+    }
+    #[test]
+    fn psd_export_hides_size_color_and_comparison_and_lists_changes_for_sdr_and_hdr() {
+        let seed = state(Default::default());
+        let mut caps = seed.context.capabilities.clone();
+        caps.formats.push(ExportFormat::Psd);
+        let mut source = seed.context.source.clone();
+        let root = source.capture.artwork.root;
+        {
+            let art = Arc::make_mut(&mut source.capture.artwork);
+            art.compositions.get_mut(root).unwrap().blend = layer_core::BlendSpace::Perceptual;
+            let result = art.compositions.get(root).unwrap().result;
+            let paper_occs: Vec<_> = art
+                .stacks
+                .get(result)
+                .unwrap()
+                .entries
+                .iter()
+                .copied()
+                .filter(|&h| {
+                    art.occurrences.get(h).is_some_and(|o| match o.content {
+                        layer_core::OccurrenceContent::Effect(eh) => art
+                            .effects
+                            .get(eh)
+                            .is_some_and(|e| layer_core::paper::is_paper(&e.program)),
+                        _ => false,
+                    })
+                })
+                .collect();
+            art.stacks
+                .get_mut(result)
+                .unwrap()
+                .entries
+                .retain(|h| !paper_occs.contains(h));
+        }
+        let mut dialog = ExportDialogState::new(
+            ExportDialogContext::new(source, caps.clone(), Vec::new()),
+            ExportPresets::default(),
+        )
+        .unwrap();
+        dialog
+            .apply(ExportDialogAction::Navigate {
+                page: ExportDialogPage::Size,
+            })
+            .unwrap();
+        dialog
+            .apply(ExportDialogAction::Edit {
+                action: ExportDraftAction::Format(ExportFormat::Psd),
+            })
+            .unwrap();
+        let psd = view(&dialog);
+        assert_eq!(psd.page, ExportDialogPage::Root);
+        assert!(psd.show_conversion);
+        assert!(psd.show_psd_changes);
+        assert!(!psd.show_size_page && !psd.show_color && !psd.show_comparison);
+        assert!(!psd.show_background && !psd.show_depth && !psd.show_dither);
+        assert_eq!(
+            psd.psd_changes_empty.as_deref(),
+            Some("Everything is kept as layers.")
+        );
+        assert!(psd.psd_changes.is_empty());
+        assert!(psd.can_export);
+        dialog
+            .apply(ExportDialogAction::Navigate {
+                page: ExportDialogPage::Color,
+            })
+            .unwrap();
+        assert_eq!(view(&dialog).page, ExportDialogPage::Root);
+        let recipe = dialog.recipe().unwrap();
+        assert_eq!(recipe.format, ExportFormat::Psd);
+        assert_eq!(recipe.psd_filename("painting.capy", false), "painting.psd");
+        assert_eq!(recipe.psd_filename("painting.capy", true), "painting.psb");
+
+        let hdr_seed = state(layer_core::color::DocumentColor {
+            space: RgbSpace::DisplayP3,
+            depth: SampleDepth::F16,
+        });
+        let mut hdr_caps = hdr_seed.context.capabilities.clone();
+        hdr_caps.formats.push(ExportFormat::Psd);
+        let mut hdr_dialog = ExportDialogState::new(
+            ExportDialogContext::new(hdr_seed.context.source.clone(), hdr_caps, Vec::new()),
+            ExportPresets::default(),
+        )
+        .unwrap();
+        hdr_dialog
+            .apply(ExportDialogAction::Output {
+                value: ExportDialogOutput::Psd,
+            })
+            .unwrap();
+        let hdr_psd = view(&hdr_dialog);
+        assert!(hdr_psd.show_output && hdr_psd.show_psd_changes);
+        assert!(!hdr_psd.show_size_page && !hdr_psd.show_color && !hdr_psd.show_comparison);
+        assert!(hdr_psd.can_export);
+        assert!(hdr_psd.psd_changes_empty.is_none());
+        assert!(
+            hdr_psd
+                .psd_changes
+                .iter()
+                .any(|line| line.contains("32-bit float"))
+        );
     }
 }

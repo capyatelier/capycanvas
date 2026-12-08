@@ -137,6 +137,115 @@ impl SnapshotRenderer {
         })?;
         Ok(has_pixels.then(|| png.into_inner()))
     }
+    pub fn render_scoped_source(
+        &self,
+        scene: Arc<SceneSnapshot>,
+        scope: SceneScope,
+        origin: [i64; 2],
+        extent: [u32; 2],
+        depth: layer_core::color::SampleDepth,
+    ) -> Result<Arc<layer_core::color::source::SourceImage>, String> {
+        let gpu = self.renderer.snapshot_gpu();
+        let mut scoped = gpu
+            .capture_scene(scene, scope, self.control.clone())
+            .map_err(|e| e.to_string())?;
+        if origin != [0, 0] || extent != scoped.extent() {
+            scoped
+                .capture_window(origin, extent)
+                .map_err(|e| e.to_string())?;
+        }
+        let space = scoped.color().space;
+        let out_depth = match depth {
+            layer_core::color::SampleDepth::U8 => layer_core::color::SampleDepth::U8,
+            layer_core::color::SampleDepth::U16 => layer_core::color::SampleDepth::U16,
+            layer_core::color::SampleDepth::F16 | layer_core::color::SampleDepth::F32 => {
+                layer_core::color::SampleDepth::F32
+            }
+        };
+        let interpretation = SourceInterpretation {
+            channels: SourceChannels::Rgba,
+            depth: out_depth,
+            profile: layer_core::color::ColorProfile::Builtin(space),
+            profile_assumed: false,
+        };
+        let pixel_bytes = interpretation.pixel_bytes();
+        let tile = layer_core::raster::TILE_SIZE;
+        let max_tile_bytes =
+            layer_core::raster::TileBlob::max_compressed_len(interpretation.descriptor())
+                .ok_or_else(|| "Baked image descriptor is unsupported".to_string())?;
+        let max_bytes = (extent[0].div_ceil(tile) as usize)
+            .checked_mul(extent[1].div_ceil(tile) as usize)
+            .and_then(|t| t.checked_mul(max_tile_bytes))
+            .ok_or_else(|| "Baked image dimensions overflow".to_string())?;
+        let mut builder =
+            layer_core::color::source::SourceBuilder::new(extent, interpretation, max_bytes)?;
+        let width = extent[0] as usize;
+        let mut row_bytes = vec![0u8; width * pixel_bytes];
+        let mut y = 0u32;
+        while y < extent[1] {
+            self.control.check().map_err(|e| e.to_string())?;
+            let (rows, pixels) = scoped.read_band(y).map_err(|e| e.to_string())?;
+            for row in pixels.chunks_exact(width) {
+                match out_depth {
+                    layer_core::color::SampleDepth::U8 => {
+                        for (x, px) in row.iter().enumerate() {
+                            let a = if px[3].is_finite() { px[3].clamp(0.0, 1.0) } else { 0.0 };
+                            let rgb = if a > 0.0 {
+                                [px[0] / a, px[1] / a, px[2] / a]
+                            } else {
+                                [0.0; 3]
+                            };
+                            let o = x * 4;
+                            for c in 0..3 {
+                                let v = if rgb[c].is_finite() { rgb[c] } else { 0.0 };
+                                let enc = space.encode(f64::from(v)).clamp(0.0, 1.0);
+                                row_bytes[o + c] = (enc * 255.0).round() as u8;
+                            }
+                            row_bytes[o + 3] = (a * 255.0).round() as u8;
+                        }
+                    }
+                    layer_core::color::SampleDepth::U16 => {
+                        for (x, px) in row.iter().enumerate() {
+                            let a = if px[3].is_finite() { px[3].clamp(0.0, 1.0) } else { 0.0 };
+                            let rgb = if a > 0.0 {
+                                [px[0] / a, px[1] / a, px[2] / a]
+                            } else {
+                                [0.0; 3]
+                            };
+                            let o = x * 8;
+                            for c in 0..3 {
+                                let v = if rgb[c].is_finite() { rgb[c] } else { 0.0 };
+                                let enc = space.encode(f64::from(v)).clamp(0.0, 1.0);
+                                let q = (enc * 65535.0).round() as u16;
+                                row_bytes[o + c * 2..o + c * 2 + 2].copy_from_slice(&q.to_le_bytes());
+                            }
+                            let qa = (a * 65535.0).round() as u16;
+                            row_bytes[o + 6..o + 8].copy_from_slice(&qa.to_le_bytes());
+                        }
+                    }
+                    layer_core::color::SampleDepth::F16 | layer_core::color::SampleDepth::F32 => {
+                        for (x, px) in row.iter().enumerate() {
+                            let a = if px[3].is_finite() { px[3].clamp(0.0, 1.0) } else { 0.0 };
+                            let rgb = if a > 0.0 {
+                                [px[0] / a, px[1] / a, px[2] / a]
+                            } else {
+                                [0.0; 3]
+                            };
+                            let o = x * 16;
+                            for c in 0..3 {
+                                let v = if rgb[c].is_finite() { rgb[c] } else { 0.0 };
+                                row_bytes[o + c * 4..o + c * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                            }
+                            row_bytes[o + 12..o + 16].copy_from_slice(&a.to_le_bytes());
+                        }
+                    }
+                }
+                builder.push_row(&row_bytes)?;
+            }
+            y += rows;
+        }
+        Ok(Arc::new(builder.finish()?))
+    }
     /// Profiled output writes a copy. Callers publish their temporary file only
     /// after success; cancellation, codec or capture failure may leave it partial.
     pub fn write_png(

@@ -1,12 +1,12 @@
 use crate::{color::PsdColorPlan, report::ReportKind};
 use layer_core::{
-    ColorMixSpace, EffectApplication, EffectInstance, EffectValue, GradientDefinition,
-    GradientStop, Lut3d, bundled_effect_catalog,
-    color::{RgbColor, RgbSpace, lab, rgb},
+    ColorMixSpace, EffectApplication, EffectInstance, EffectKind, EffectValue, EffectView,
+    GradientDefinition, GradientStop, Lut3d, bundled_effect_catalog,
+    color::{RgbColor, RgbSpace, SampleDepth, lab, rgb},
 };
 use psd_format::{
     ColorMode, Descriptor, LayerRecord, VersionedDescriptor,
-    descriptor::Value as DescriptorValue,
+    descriptor::{Id, UnicodeString, Value as DescriptorValue},
 };
 use std::sync::Arc;
 
@@ -1894,11 +1894,15 @@ fn parse_gradient_fill(
         _ => return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels),
     };
     let reverse = desc.get_bool("Rvrs").unwrap_or(false);
-    let scale = desc.get_number("Scl ").unwrap_or(100.0) as f32;
+    let raw_scale = desc.get_number("Scl ").unwrap_or(100.0);
+    let angle = (desc.get_number("Angl").unwrap_or(90.0) as f32).clamp(-180.0, 180.0);
+    let Some(ratio) = gradient_fill_psd_scale_ratio(capy_style, angle, canvas_size) else {
+        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
+    };
+    let scale = (raw_scale / ratio) as f32;
     if !(10.0..=400.0).contains(&scale) {
         return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
     }
-    let angle = (desc.get_number("Angl").unwrap_or(90.0) as f32).clamp(-180.0, 180.0);
     let (cx, cy) = if let Some(offset) = desc.get_object("Ofst") {
         let hx = 50.0 + offset.get_number("Hrzn").unwrap_or(0.0) as f32;
         let vy = 50.0 + offset.get_number("Vrtc").unwrap_or(0.0) as f32;
@@ -1932,4 +1936,878 @@ fn parse_gradient_fill(
         return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
     }
     finish_effect(fx, canvas_size, Vec::new(), b"GdFl")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportCloseMatch {
+    Curves,
+    HueSaturation,
+    BrightnessContrast,
+    Posterize,
+    Threshold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportEffectClassification {
+    NativeAdjustment { close_match: Option<ExportCloseMatch> },
+    NativeSolidFill,
+    NativeGradientFill,
+    Paper,
+    NonPsdGenerator,
+    NonPsdFilter,
+}
+
+pub fn classify_export_effect(
+    app: &EffectApplication,
+    doc_space: RgbSpace,
+    doc_depth: SampleDepth,
+    canvas_size: [u32; 2],
+) -> ExportEffectClassification {
+    let view = EffectView::new(&app.program, &app.values).with_spatial(app.spatial.as_ref());
+    match app.program.kind {
+        EffectKind::Generator => {
+            if layer_core::paper::is_paper(&app.program) {
+                return ExportEffectClassification::Paper;
+            }
+            match app.program.id.as_ref() {
+                "solid_color" => {
+                    if serialize_solid_color(&view, doc_space).is_some() {
+                        ExportEffectClassification::NativeSolidFill
+                    } else {
+                        ExportEffectClassification::NonPsdGenerator
+                    }
+                }
+                "gradient_fill" => {
+                    if serialize_gradient_fill(&view, doc_space, canvas_size).is_some() {
+                        ExportEffectClassification::NativeGradientFill
+                    } else {
+                        ExportEffectClassification::NonPsdGenerator
+                    }
+                }
+                _ => ExportEffectClassification::NonPsdGenerator,
+            }
+        }
+        EffectKind::Adjustment => {
+            if serialize_adjustment(&view, doc_space, doc_depth).is_some() {
+                let close_match = match app.program.id.as_ref() {
+                    "curves" => Some(ExportCloseMatch::Curves),
+                    "hue_saturation" => Some(ExportCloseMatch::HueSaturation),
+                    "brightness_contrast" => {
+                        let b = effect_number(&view, "brightness").unwrap_or(0.0);
+                        let c = effect_number(&view, "contrast").unwrap_or(0.0);
+                        if b.abs() > 1e-4 || c.abs() > 1e-4 {
+                            Some(ExportCloseMatch::BrightnessContrast)
+                        } else {
+                            None
+                        }
+                    }
+                    "posterize" => Some(ExportCloseMatch::Posterize),
+                    "threshold" => Some(ExportCloseMatch::Threshold),
+                    _ => None,
+                };
+                ExportEffectClassification::NativeAdjustment { close_match }
+            } else {
+                ExportEffectClassification::NonPsdFilter
+            }
+        }
+        EffectKind::Texture => ExportEffectClassification::NonPsdGenerator,
+    }
+}
+
+pub fn serialize_adjustment_or_fill(
+    app: &EffectApplication,
+    doc_space: RgbSpace,
+    doc_depth: SampleDepth,
+    canvas_size: [u32; 2],
+) -> Option<Vec<([u8; 4], Vec<u8>)>> {
+    let view = EffectView::new(&app.program, &app.values).with_spatial(app.spatial.as_ref());
+    match app.program.kind {
+        EffectKind::Adjustment => serialize_adjustment(&view, doc_space, doc_depth),
+        EffectKind::Generator => match app.program.id.as_ref() {
+            "solid_color" => serialize_solid_color(&view, doc_space),
+            "gradient_fill" => serialize_gradient_fill(&view, doc_space, canvas_size),
+            _ => None,
+        },
+        EffectKind::Texture => None,
+    }
+}
+
+pub fn solid_color_rgba(app: &EffectApplication, doc_space: RgbSpace) -> Option<[f32; 4]> {
+    if app.program.id.as_ref() != "solid_color" {
+        return None;
+    }
+    let view = EffectView::new(&app.program, &app.values);
+    let color = effect_color(&view, "color")?;
+    let rgb = convert_rgb_to_space(color, doc_space);
+    Some([rgb[0], rgb[1], rgb[2], color.rgba[3].clamp(0.0, 1.0)])
+}
+
+fn effect_number(view: &EffectView<'_>, key: &str) -> Option<f32> {
+    match view.value(key)? {
+        EffectValue::Number(v) if v.is_finite() => Some(*v),
+        _ => None,
+    }
+}
+
+fn effect_toggle(view: &EffectView<'_>, key: &str) -> Option<bool> {
+    match view.value(key)? {
+        EffectValue::Toggle(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn effect_color(view: &EffectView<'_>, key: &str) -> Option<RgbColor> {
+    match view.value(key)? {
+        EffectValue::Color(c) => Some(*c),
+        _ => None,
+    }
+}
+
+fn effect_curve<'a>(view: &'a EffectView<'a>, key: &str) -> Option<&'a [[f32; 2]]> {
+    match view.value(key)? {
+        EffectValue::Curve(pts) => Some(pts.as_slice()),
+        _ => None,
+    }
+}
+
+fn effect_gradient<'a>(view: &'a EffectView<'a>, key: &str) -> Option<&'a GradientDefinition> {
+    match view.value(key)? {
+        EffectValue::Gradient(g) => Some(g),
+        _ => None,
+    }
+}
+
+fn convert_rgb_to_space(color: RgbColor, target: RgbSpace) -> [f32; 3] {
+    if color.space == target {
+        [color.rgba[0], color.rgba[1], color.rgba[2]]
+    } else {
+        let converted = color.space.convert(
+            target,
+            [
+                f64::from(color.rgba[0]),
+                f64::from(color.rgba[1]),
+                f64::from(color.rgba[2]),
+            ],
+        );
+        [converted[0] as f32, converted[1] as f32, converted[2] as f32]
+    }
+}
+
+fn rgb_descriptor(rgb: [f32; 3]) -> Descriptor {
+    Descriptor::new("RGBC")
+        .with("Rd  ", DescriptorValue::Double(f64::from(rgb[0].clamp(0.0, 1.0)) * 255.0))
+        .with("Grn ", DescriptorValue::Double(f64::from(rgb[1].clamp(0.0, 1.0)) * 255.0))
+        .with("Bl  ", DescriptorValue::Double(f64::from(rgb[2].clamp(0.0, 1.0)) * 255.0))
+}
+
+fn pad_to_4(data: &mut Vec<u8>) {
+    data.resize(data.len().next_multiple_of(4), 0);
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_i16(out: &mut Vec<u8>, v: f32) {
+    let clamped = v.round().clamp(-32768.0, 32767.0) as i16;
+    out.extend_from_slice(&clamped.to_be_bytes());
+}
+
+fn q255_u16(v: f32) -> u16 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u16
+}
+
+fn serialize_adjustment(
+    view: &EffectView<'_>,
+    doc_space: RgbSpace,
+    doc_depth: SampleDepth,
+) -> Option<Vec<([u8; 4], Vec<u8>)>> {
+    match view.program.id.as_ref() {
+        "levels" => Some(vec![(*b"levl", encode_levels(view, doc_depth)?)]),
+        "curves" => Some(vec![(*b"curv", encode_curves(view)?)]),
+        "brightness_contrast" => Some(encode_brightness_contrast(view)?),
+        "exposure" => Some(vec![(*b"expA", encode_exposure(view)?)]),
+        "vibrance" => Some(vec![(*b"vibA", encode_vibrance(view)?)]),
+        "hue_saturation" => Some(vec![(*b"hue2", encode_hue_saturation(view)?)]),
+        "color_balance" => Some(vec![(*b"blnc", encode_color_balance(view)?)]),
+        "black_white" => Some(vec![(*b"blwh", encode_black_white(view, doc_space)?)]),
+        "photo_filter" => Some(vec![(*b"phfl", encode_photo_filter(view, doc_space)?)]),
+        "channel_mixer" => Some(vec![(*b"mixr", encode_channel_mixer(view)?)]),
+        "color_lookup" => Some(vec![(*b"clrL", encode_color_lookup(view, doc_space)?)]),
+        "invert" => Some(vec![(*b"nvrt", Vec::new())]),
+        "posterize" => Some(vec![(*b"post", encode_posterize(view)?)]),
+        "threshold" => Some(vec![(*b"thrs", encode_threshold(view)?)]),
+        "gradient_map" => Some(vec![(*b"grdm", encode_gradient_map(view, doc_space)?)]),
+        "selective_color" => Some(vec![(*b"selc", encode_selective_color(view)?)]),
+        _ => None,
+    }
+}
+
+fn encode_levels(view: &EffectView<'_>, doc_depth: SampleDepth) -> Option<Vec<u8>> {
+    let clamp_input = effect_toggle(view, "clamp_input").unwrap_or(false);
+    let clamp_output = effect_toggle(view, "clamp_output").unwrap_or(false);
+    if doc_depth.is_float() && (!clamp_input || !clamp_output) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(2 + 29 * 10);
+    put_u16(&mut out, 2);
+    for prefix in ["", "red_", "green_", "blue_"] {
+        let ib = effect_number(view, &format!("{prefix}black"))?;
+        let iw = effect_number(view, &format!("{prefix}white"))?;
+        let ob = effect_number(view, &format!("{prefix}output_black"))?;
+        let ow = effect_number(view, &format!("{prefix}output_white"))?;
+        let gamma = effect_number(view, &format!("{prefix}gamma"))?;
+        if [ib, iw, ob, ow].iter().any(|&v| !(-1e-4..=1.0001).contains(&v)) {
+            return None;
+        }
+        if !clamp_input
+            && ((ib > 1e-4 && ob > 1e-4)
+                || (iw < 1.0 - 1e-4 && ow < 1.0 - 1e-4)
+                || (ob > ow && (ib > 1e-4 || iw < 1.0 - 1e-4)))
+        {
+            return None;
+        }
+        put_u16(&mut out, q255_u16(ib));
+        put_u16(&mut out, q255_u16(iw));
+        put_u16(&mut out, q255_u16(ob));
+        put_u16(&mut out, q255_u16(ow));
+        put_u16(&mut out, (gamma * 100.0).round().clamp(10.0, 999.0) as u16);
+    }
+    for _ in 4..29 {
+        put_u16(&mut out, 0);
+        put_u16(&mut out, 255);
+        put_u16(&mut out, 0);
+        put_u16(&mut out, 255);
+        put_u16(&mut out, 100);
+    }
+    Some(out)
+}
+
+fn resample_curve_to_19(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    if pts.len() <= 19 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(19);
+    for i in 0..19 {
+        let idx = (i * (pts.len() - 1) + 9) / 18;
+        out.push(pts[idx.min(pts.len() - 1)]);
+    }
+    out
+}
+
+fn encode_curves(view: &EffectView<'_>) -> Option<Vec<u8>> {
+    if view.choice("domain").unwrap_or("encoded_rgb") != "encoded_rgb" {
+        return None;
+    }
+    let channels = [
+        effect_curve(view, "rgb")?,
+        effect_curve(view, "red")?,
+        effect_curve(view, "green")?,
+        effect_curve(view, "blue")?,
+    ];
+    let sampled: [Vec<[f32; 2]>; 4] = channels.map(resample_curve_to_19);
+    let mut out = Vec::new();
+    out.push(0);
+    put_u16(&mut out, 1);
+    out.extend_from_slice(&0b1111u32.to_be_bytes());
+    for pts in &sampled {
+        put_u16(&mut out, pts.len() as u16);
+        for p in pts {
+            put_u16(&mut out, q255_u16(p[1]));
+            put_u16(&mut out, q255_u16(p[0]));
+        }
+    }
+    out.extend_from_slice(b"Crv ");
+    put_u16(&mut out, 4);
+    out.extend_from_slice(&(sampled.len() as u32).to_be_bytes());
+    for (ch_idx, pts) in sampled.iter().enumerate() {
+        put_u16(&mut out, ch_idx as u16);
+        put_u16(&mut out, pts.len() as u16);
+        for p in pts {
+            put_u16(&mut out, q255_u16(p[1]));
+            put_u16(&mut out, q255_u16(p[0]));
+        }
+    }
+    pad_to_4(&mut out);
+    Some(out)
+}
+
+fn encode_brightness_contrast(view: &EffectView<'_>) -> Option<Vec<([u8; 4], Vec<u8>)>> {
+    let brightness = effect_number(view, "brightness")?.clamp(-100.0, 100.0);
+    let contrast = effect_number(view, "contrast")?.clamp(-100.0, 100.0);
+    let mut brit = Vec::with_capacity(8);
+    put_i16(&mut brit, brightness);
+    put_i16(&mut brit, contrast);
+    put_u16(&mut brit, 127);
+    brit.push(0);
+    brit.push(0);
+    let desc = Descriptor::new("null")
+        .with("Vrsn", DescriptorValue::Integer(1))
+        .with("Brgh", DescriptorValue::Integer(brightness.round() as i32))
+        .with("Cntr", DescriptorValue::Integer(contrast.round() as i32))
+        .with("means", DescriptorValue::Integer(127))
+        .with("Lab ", DescriptorValue::Boolean(false))
+        .with("useLegacy", DescriptorValue::Boolean(false))
+        .with("Auto", DescriptorValue::Boolean(false));
+    let mut cged = VersionedDescriptor::new(desc).to_bytes();
+    pad_to_4(&mut cged);
+    Some(vec![(*b"brit", brit), (*b"CgEd", cged)])
+}
+
+fn encode_exposure(view: &EffectView<'_>) -> Option<Vec<u8>> {
+    let exposure = effect_number(view, "exposure")?.clamp(-126.0, 126.0);
+    let offset = effect_number(view, "offset")?.clamp(-0.5, 0.5);
+    let gamma = effect_number(view, "gamma")?.clamp(0.01, 9.99);
+    let mut out = Vec::with_capacity(16);
+    put_u16(&mut out, 1);
+    out.extend_from_slice(&exposure.to_be_bytes());
+    out.extend_from_slice(&offset.to_be_bytes());
+    out.extend_from_slice(&gamma.to_be_bytes());
+    out.push(1);
+    pad_to_4(&mut out);
+    Some(out)
+}
+
+fn encode_vibrance(view: &EffectView<'_>) -> Option<Vec<u8>> {
+    let vibrance = effect_number(view, "vibrance")?.clamp(-100.0, 100.0);
+    let saturation = effect_number(view, "saturation")?.clamp(-100.0, 100.0);
+    let protect_skin = effect_toggle(view, "protect_skin").unwrap_or(true);
+    if vibrance > 0.0 && !protect_skin {
+        return None;
+    }
+    let desc = Descriptor::new("null")
+        .with("vibrance", DescriptorValue::Integer(vibrance.round() as i32))
+        .with("Strt", DescriptorValue::Integer(saturation.round() as i32));
+    let mut out = VersionedDescriptor::new(desc).to_bytes();
+    pad_to_4(&mut out);
+    Some(out)
+}
+
+fn encode_hue_saturation(view: &EffectView<'_>) -> Option<Vec<u8>> {
+    let colorize = effect_toggle(view, "colorize")?;
+    let lightness = effect_number(view, "lightness")?.clamp(-100.0, 100.0);
+    let (col_hsl, master_hsl) = if colorize {
+        let ch = effect_number(view, "colorize_hue")?.rem_euclid(360.0);
+        let cs = effect_number(view, "colorize_saturation")?.clamp(0.0, 100.0);
+        let signed_h = if ch > 180.0 { ch - 360.0 } else { ch };
+        ([signed_h, cs, lightness], [0.0, 0.0, 0.0])
+    } else {
+        let mh = effect_number(view, "hue")?.clamp(-180.0, 180.0);
+        let ms = effect_number(view, "saturation")?.clamp(-100.0, 100.0);
+        ([30.0, 25.0, 0.0], [mh, ms, lightness])
+    };
+    let mut out = Vec::with_capacity(100);
+    put_u16(&mut out, 2);
+    out.push(u8::from(colorize));
+    out.push(0);
+    for v in col_hsl.into_iter().chain(master_hsl) {
+        put_i16(&mut out, v);
+    }
+    let range_defaults: [(&str, [u16; 4]); 6] = [
+        ("reds", [315, 345, 15, 45]),
+        ("yellows", [15, 45, 75, 105]),
+        ("greens", [75, 105, 135, 165]),
+        ("cyans", [135, 165, 195, 225]),
+        ("blues", [195, 225, 255, 285]),
+        ("magentas", [255, 285, 315, 345]),
+    ];
+    for (prefix, default_bounds) in range_defaults {
+        let dh = effect_number(view, &format!("{prefix}_hue")).unwrap_or(0.0).clamp(-180.0, 180.0);
+        let ds = effect_number(view, &format!("{prefix}_saturation")).unwrap_or(0.0).clamp(-100.0, 100.0);
+        let dl = effect_number(view, &format!("{prefix}_lightness")).unwrap_or(0.0).clamp(-100.0, 100.0);
+        let bounds = if dh != 0.0 || ds != 0.0 || dl != 0.0 {
+            let center = effect_number(view, &format!("{prefix}_center")).unwrap_or(0.0);
+            let width = effect_number(view, &format!("{prefix}_width")).unwrap_or(30.0).clamp(0.0, 180.0);
+            let feather = effect_number(view, &format!("{prefix}_feather")).unwrap_or(30.0).clamp(0.0, 90.0);
+            let r1 = (center - width * 0.5).rem_euclid(360.0);
+            let r2 = (center + width * 0.5).rem_euclid(360.0);
+            let r0 = (r1 - feather).rem_euclid(360.0);
+            let r3 = (r2 + feather).rem_euclid(360.0);
+            [r0, r1, r2, r3].map(|a| a.round() as u16 % 360)
+        } else {
+            default_bounds
+        };
+        for b in bounds {
+            put_u16(&mut out, b);
+        }
+        put_i16(&mut out, dh);
+        put_i16(&mut out, ds);
+        put_i16(&mut out, dl);
+    }
+    pad_to_4(&mut out);
+    Some(out)
+}
+
+fn encode_color_balance(view: &EffectView<'_>) -> Option<Vec<u8>> {
+    let keys = [
+        "shadows_red",
+        "shadows_green",
+        "shadows_blue",
+        "midtones_red",
+        "midtones_green",
+        "midtones_blue",
+        "highlights_red",
+        "highlights_green",
+        "highlights_blue",
+    ];
+    let mut out = Vec::with_capacity(20);
+    for key in keys {
+        put_i16(&mut out, effect_number(view, key)?.clamp(-100.0, 100.0));
+    }
+    out.push(u8::from(effect_toggle(view, "preserve_luminance")?));
+    out.push(0);
+    Some(out)
+}
+
+fn encode_black_white(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec<u8>> {
+    let mut desc = Descriptor::new("null");
+    for (psd_key, capy_key) in [
+        ("Rd  ", "reds"),
+        ("Yllw", "yellows"),
+        ("Grn ", "greens"),
+        ("Cyn ", "cyans"),
+        ("Bl  ", "blues"),
+        ("Mgnt", "magentas"),
+    ] {
+        let v = effect_number(view, capy_key)?.clamp(-200.0, 300.0);
+        desc = desc.with(psd_key, DescriptorValue::Integer(v.round() as i32));
+    }
+    let use_tint = effect_toggle(view, "tint")?;
+    let tint_rgb = effect_color(view, "tint_color")
+        .map(|c| convert_rgb_to_space(c, doc_space))
+        .unwrap_or([225.0 / 255.0, 211.0 / 255.0, 179.0 / 255.0]);
+    let desc = desc
+        .with("useTint", DescriptorValue::Boolean(use_tint))
+        .with("tintColor", DescriptorValue::Descriptor(rgb_descriptor(tint_rgb)))
+        .with("bwPresetKind", DescriptorValue::Integer(1))
+        .with("blackAndWhitePresetFileName", DescriptorValue::Text(UnicodeString::new_nul("")));
+    let mut out = VersionedDescriptor::new(desc).to_bytes();
+    pad_to_4(&mut out);
+    Some(out)
+}
+
+fn encode_photo_filter(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec<u8>> {
+    let raw_color = effect_color(view, "color")?;
+    let color = convert_rgb_to_space(raw_color, doc_space);
+    let density = (effect_number(view, "density")?.clamp(0.0, 100.0)
+        * raw_color.rgba[3].clamp(0.0, 1.0))
+    .clamp(0.0, 100.0);
+    let preserve = effect_toggle(view, "preserve_luminance")?;
+    let mut out = Vec::with_capacity(20);
+    put_u16(&mut out, 2);
+    put_u16(&mut out, 0);
+    for c in color {
+        put_u16(&mut out, (c.clamp(0.0, 1.0) * 65535.0).round() as u16);
+    }
+    put_u16(&mut out, 0);
+    out.extend_from_slice(&(density.round() as u32).to_be_bytes());
+    out.push(u8::from(preserve));
+    out.extend_from_slice(&[0, 0, 0]);
+    Some(out)
+}
+
+fn encode_channel_mixer(view: &EffectView<'_>) -> Option<Vec<u8>> {
+    let monochrome = effect_toggle(view, "monochrome")?;
+    let mut out = Vec::with_capacity(44);
+    put_u16(&mut out, 1);
+    put_u16(&mut out, u16::from(monochrome));
+    let mut write_row = |r: f32, g: f32, b: f32, c: f32| {
+        put_i16(&mut out, r.clamp(-200.0, 200.0));
+        put_i16(&mut out, g.clamp(-200.0, 200.0));
+        put_i16(&mut out, b.clamp(-200.0, 200.0));
+        put_u16(&mut out, 0);
+        put_i16(&mut out, c.clamp(-200.0, 200.0));
+    };
+    if monochrome {
+        let r = effect_number(view, "gray_red")?;
+        let g = effect_number(view, "gray_green")?;
+        let b = effect_number(view, "gray_blue")?;
+        let c = effect_number(view, "gray_constant")?;
+        write_row(r, g, b, c);
+        write_row(0.0, 0.0, 0.0, 0.0);
+        write_row(0.0, 0.0, 0.0, 0.0);
+        write_row(r, g, b, c);
+    } else {
+        let rows = [
+            (
+                effect_number(view, "red_red")?,
+                effect_number(view, "red_green")?,
+                effect_number(view, "red_blue")?,
+                effect_number(view, "red_constant")?,
+            ),
+            (
+                effect_number(view, "green_red")?,
+                effect_number(view, "green_green")?,
+                effect_number(view, "green_blue")?,
+                effect_number(view, "green_constant")?,
+            ),
+            (
+                effect_number(view, "blue_red")?,
+                effect_number(view, "blue_green")?,
+                effect_number(view, "blue_blue")?,
+                effect_number(view, "blue_constant")?,
+            ),
+        ];
+        for (r, g, b, c) in rows {
+            write_row(r, g, b, c);
+        }
+        write_row(rows[0].0, rows[0].1, rows[0].2, rows[0].3);
+    }
+    Some(out)
+}
+
+fn serialize_lut_cube(lut: &Lut3d) -> Option<Vec<u8>> {
+    use std::fmt::Write;
+    let [min, max] = lut.domain();
+    if min.iter().any(|&v| v.abs() > 1e-4) || max.iter().any(|&v| (v - 1.0).abs() > 1e-4) {
+        return None;
+    }
+    let samples = lut.samples()?;
+    let mut text = String::new();
+    let title = lut.title();
+    if !title.is_empty() {
+        let _ = writeln!(text, "TITLE \"{title}\"");
+    }
+    let _ = writeln!(text, "LUT_3D_SIZE {}", lut.size());
+    for [r, g, b] in samples {
+        let _ = writeln!(text, "{r:.6} {g:.6} {b:.6}");
+    }
+    Some(text.into_bytes())
+}
+
+fn encode_color_lookup(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec<u8>> {
+    let lut = view.lut3d()?;
+    let intensity = effect_number(view, "intensity").unwrap_or(100.0);
+    if (intensity - 100.0).abs() > 0.5 {
+        return None;
+    }
+    if view.choice("color_space").is_some_and(|space| space != doc_space.id()) {
+        return None;
+    }
+    let cube_bytes = serialize_lut_cube(lut)?;
+    let raw_title = lut.title();
+    let name = if raw_title.is_empty() {
+        "LUT.cube".to_string()
+    } else if raw_title.to_ascii_lowercase().ends_with(".cube") {
+        raw_title.to_string()
+    } else {
+        format!("{raw_title}.cube")
+    };
+    let en = |t: &str, v: &str| DescriptorValue::Enumerated {
+        type_id: Id::new(t),
+        value: Id::new(v),
+    };
+    let desc = Descriptor::new("null")
+        .with("lookupType", en("colorLookupType", "3DLUT"))
+        .with("NM  ", DescriptorValue::Text(UnicodeString::new_nul(&name)))
+        .with("Dthr", DescriptorValue::Boolean(false))
+        .with("profile", DescriptorValue::RawData(Vec::new()))
+        .with("LUTFormat", en("LUTFormatType", "LUTFormatCUBE"))
+        .with("dataOrder", en("colorLookupOrder", "rgbOrder"))
+        .with("tableOrder", en("colorLookupOrder", "bgrOrder"))
+        .with("LUT3DFileData", DescriptorValue::RawData(cube_bytes))
+        .with("LUT3DFileName", DescriptorValue::Text(UnicodeString::new_nul(&name)));
+    let mut out = Vec::new();
+    put_u16(&mut out, 1);
+    out.extend_from_slice(&VersionedDescriptor::new(desc).to_bytes());
+    pad_to_4(&mut out);
+    Some(out)
+}
+
+fn encode_posterize(view: &EffectView<'_>) -> Option<Vec<u8>> {
+    let raw = effect_number(view, "levels")?.round();
+    if !(2.0..=255.0).contains(&raw) {
+        return None;
+    }
+    let levels = raw as u16;
+    let mut out = Vec::with_capacity(4);
+    put_u16(&mut out, levels);
+    put_u16(&mut out, 0);
+    Some(out)
+}
+
+fn encode_threshold(view: &EffectView<'_>) -> Option<Vec<u8>> {
+    if view.choice("colors").unwrap_or("black_white") != "black_white" {
+        return None;
+    }
+    if view.choice("transparency").unwrap_or("keep") != "keep" {
+        return None;
+    }
+    let threshold = effect_number(view, "threshold")?;
+    if !(0.0..=1.0).contains(&threshold) {
+        return None;
+    }
+    let level = q255_u16(threshold).max(1);
+    let mut out = Vec::with_capacity(4);
+    put_u16(&mut out, level);
+    put_u16(&mut out, 0);
+    Some(out)
+}
+
+fn encode_gradient_map(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec<u8>> {
+    let amount = effect_number(view, "amount").unwrap_or(100.0);
+    if (amount - 100.0).abs() > 0.5 {
+        return None;
+    }
+    let grad = effect_gradient(view, "gradient")?;
+    if grad.stops.len() < 2 {
+        return None;
+    }
+    let method_code: Option<[u8; 4]> = match grad.interpolation {
+        ColorMixSpace::Classic => None,
+        ColorMixSpace::LinearRgb => Some(*b"Lnr "),
+        ColorMixSpace::Oklab => Some(*b"Perc"),
+    };
+    let mut out = Vec::new();
+    put_u16(&mut out, if method_code.is_some() { 3 } else { 1 });
+    out.push(0);
+    out.push(0);
+    if let Some(code) = method_code {
+        out.extend_from_slice(&code);
+    }
+    let name: Vec<u16> = "Custom".encode_utf16().chain(std::iter::once(0)).collect();
+    out.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    for u in name {
+        put_u16(&mut out, u);
+    }
+    put_u16(&mut out, grad.stops.len().min(usize::from(u16::MAX)) as u16);
+    for stop in grad.stops.iter().take(usize::from(u16::MAX)) {
+        let rgb = convert_rgb_to_space(stop.color, doc_space);
+        out.extend_from_slice(&((stop.position.clamp(0.0, 1.0) * 4096.0).round() as u32).to_be_bytes());
+        out.extend_from_slice(&50u32.to_be_bytes());
+        put_u16(&mut out, 0);
+        for c in rgb {
+            put_u16(&mut out, (c.clamp(0.0, 1.0) * 65535.0).round() as u16);
+        }
+        put_u16(&mut out, 0);
+        put_u16(&mut out, 0);
+    }
+    put_u16(&mut out, grad.stops.len().min(usize::from(u16::MAX)) as u16);
+    for stop in grad.stops.iter().take(usize::from(u16::MAX)) {
+        out.extend_from_slice(&((stop.position.clamp(0.0, 1.0) * 4096.0).round() as u32).to_be_bytes());
+        out.extend_from_slice(&50u32.to_be_bytes());
+        put_u16(&mut out, q255_u16(stop.color.rgba[3]));
+    }
+    put_u16(&mut out, 2);
+    put_u16(&mut out, 0);
+    put_u16(&mut out, 32);
+    put_u16(&mut out, 0);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    put_u16(&mut out, 0);
+    put_u16(&mut out, 0);
+    out.extend_from_slice(&2048u32.to_be_bytes());
+    put_u16(&mut out, 3);
+    for x in [0u16, 0, 0, 0, 0x8000, 0x8000, 0x8000, 0x8000] {
+        put_u16(&mut out, x);
+    }
+    put_u16(&mut out, 0);
+    pad_to_4(&mut out);
+    Some(out)
+}
+
+fn encode_selective_color(view: &EffectView<'_>) -> Option<Vec<u8>> {
+    let absolute = view.choice("mode").unwrap_or("relative") == "absolute";
+    let mut out = Vec::with_capacity(84);
+    put_u16(&mut out, 1);
+    put_u16(&mut out, u16::from(absolute));
+    out.extend_from_slice(&[0u8; 8]);
+    let pages = [
+        "reds", "yellows", "greens", "cyans", "blues", "magentas", "whites", "neutrals", "blacks",
+    ];
+    let inks = ["cyan", "magenta", "yellow", "black"];
+    for page in pages {
+        for ink in inks {
+            let v = effect_number(view, &format!("{page}_{ink}"))?.clamp(-100.0, 100.0);
+            put_i16(&mut out, v);
+        }
+    }
+    Some(out)
+}
+
+fn serialize_solid_color(
+    view: &EffectView<'_>,
+    doc_space: RgbSpace,
+) -> Option<Vec<([u8; 4], Vec<u8>)>> {
+    let color = effect_color(view, "color")?;
+    if color.rgba[3] < 0.999 {
+        return None;
+    }
+    let rgb = convert_rgb_to_space(color, doc_space);
+    if rgb.iter().any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+        return None;
+    }
+    let desc = Descriptor::new("null").with("Clr ", DescriptorValue::Descriptor(rgb_descriptor(rgb)));
+    let mut bytes = VersionedDescriptor::new(desc).to_bytes();
+    pad_to_4(&mut bytes);
+    Some(vec![(*b"SoCo", bytes)])
+}
+
+fn gradient_fill_psd_scale_ratio(
+    style: &str,
+    angle_deg: f32,
+    canvas_size: [u32; 2],
+) -> Option<f64> {
+    let w = f64::from(canvas_size[0].max(1));
+    let h = f64::from(canvas_size[1].max(1));
+    let (s, c) = f64::from(angle_deg).to_radians().sin_cos();
+    let capy_linear = c.abs() * w + s.abs() * h;
+    let psd_chord = (w / c.abs().max(1e-6)).min(h / s.abs().max(1e-6)).max(1.0);
+    let psd_len = ((c * w).powi(2) + (s * h).powi(2)).sqrt().max(1.0);
+    let ratio = match style {
+        "linear" => capy_linear / psd_chord,
+        "reflected" => 2.0 * capy_linear / psd_chord,
+        "radial" => w.hypot(h) / psd_len,
+        _ => return None,
+    };
+    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+}
+
+fn serialize_gradient_fill(
+    view: &EffectView<'_>,
+    doc_space: RgbSpace,
+    canvas_size: [u32; 2],
+) -> Option<Vec<([u8; 4], Vec<u8>)>> {
+    let grad = effect_gradient(view, "gradient")?;
+    if grad.stops.len() < 2 {
+        return None;
+    }
+    let style_name = view.choice("style")?;
+    let style_code = match style_name {
+        "linear" => "Lnr ",
+        "radial" => "Rdl ",
+        "reflected" => "Rflc",
+        _ => return None,
+    };
+    let angle = effect_number(view, "angle")?.clamp(-180.0, 180.0);
+    let scale = effect_number(view, "scale")?;
+    if !(10.0..=400.0).contains(&scale) {
+        return None;
+    }
+    let ratio = gradient_fill_psd_scale_ratio(style_name, angle, canvas_size)?;
+    let psd_scale = (f64::from(scale) * ratio) as f32;
+    if !(10.0..=1000.0).contains(&psd_scale) {
+        return None;
+    }
+    let cx = effect_number(view, "center_x")?;
+    let cy = effect_number(view, "center_y")?;
+    if !(0.0..=100.0).contains(&cx) || !(0.0..=100.0).contains(&cy) {
+        return None;
+    }
+    let method_code = match grad.interpolation {
+        ColorMixSpace::Classic => "Gcls",
+        ColorMixSpace::LinearRgb => "Lnr ",
+        ColorMixSpace::Oklab => "Perc",
+    };
+
+    let mut clrs = Vec::with_capacity(grad.stops.len());
+    let mut trns = Vec::with_capacity(grad.stops.len());
+    for stop in &grad.stops {
+        let rgb = convert_rgb_to_space(stop.color, doc_space);
+        if rgb.iter().any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+            return None;
+        }
+        let loc = (stop.position.clamp(0.0, 1.0) * 4096.0).round() as i32;
+        clrs.push(DescriptorValue::Descriptor(
+            Descriptor::new("Clrt")
+                .with("Clr ", DescriptorValue::Descriptor(rgb_descriptor(rgb)))
+                .with(
+                    "Type",
+                    DescriptorValue::Enumerated {
+                        type_id: Id::new("Clry"),
+                        value: Id::new("UsrS"),
+                    },
+                )
+                .with("Lctn", DescriptorValue::Integer(loc))
+                .with("Mdpn", DescriptorValue::Integer(50)),
+        ));
+        trns.push(DescriptorValue::Descriptor(
+            Descriptor::new("TrnS")
+                .with(
+                    "Opct",
+                    DescriptorValue::UnitFloat {
+                        unit: *b"#Prc",
+                        value: f64::from(stop.color.rgba[3].clamp(0.0, 1.0) * 100.0),
+                    },
+                )
+                .with("Lctn", DescriptorValue::Integer(loc))
+                .with("Mdpn", DescriptorValue::Integer(50)),
+        ));
+    }
+
+    let grad_desc = Descriptor::new("Grdn")
+        .with("Nm  ", DescriptorValue::Text(UnicodeString::new_nul("Custom")))
+        .with(
+            "GrdF",
+            DescriptorValue::Enumerated {
+                type_id: Id::new("GrdF"),
+                value: Id::new("CstS"),
+            },
+        )
+        .with("Intr", DescriptorValue::Double(4096.0))
+        .with(
+            "gradientInterpolationMethodType",
+            DescriptorValue::Enumerated {
+                type_id: Id::new("gradientInterpolationMethodType"),
+                value: Id::new(method_code),
+            },
+        )
+        .with("Clrs", DescriptorValue::List(clrs))
+        .with("Trns", DescriptorValue::List(trns));
+
+    let mut desc = Descriptor::new("null")
+        .with(
+            "Angl",
+            DescriptorValue::UnitFloat {
+                unit: *b"#Ang",
+                value: f64::from(angle),
+            },
+        )
+        .with(
+            "Type",
+            DescriptorValue::Enumerated {
+                type_id: Id::new("GrdT"),
+                value: Id::new(style_code),
+            },
+        )
+        .with(
+            "Scl ",
+            DescriptorValue::UnitFloat {
+                unit: *b"#Prc",
+                value: f64::from(psd_scale),
+            },
+        )
+        .with("Algn", DescriptorValue::Boolean(true))
+        .with(
+            "gradientsInterpolationMethod",
+            DescriptorValue::Enumerated {
+                type_id: Id::new("gradientInterpolationMethodType"),
+                value: Id::new(method_code),
+            },
+        )
+        .with("Grad", DescriptorValue::Descriptor(grad_desc));
+
+    let ox = cx - 50.0;
+    let oy = cy - 50.0;
+    if ox.abs() > 1e-3 || oy.abs() > 1e-3 {
+        let ofst = Descriptor::new("Pnt ")
+            .with(
+                "Hrzn",
+                DescriptorValue::UnitFloat {
+                    unit: *b"#Prc",
+                    value: f64::from(ox),
+                },
+            )
+            .with(
+                "Vrtc",
+                DescriptorValue::UnitFloat {
+                    unit: *b"#Prc",
+                    value: f64::from(oy),
+                },
+            );
+        desc = desc.with("Ofst", DescriptorValue::Descriptor(ofst));
+    }
+
+    let mut bytes = VersionedDescriptor::new(desc).to_bytes();
+    pad_to_4(&mut bytes);
+    Some(vec![(*b"GdFl", bytes)])
 }

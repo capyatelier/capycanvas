@@ -381,7 +381,7 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
 pub fn atomic_publish(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>, ready: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     atomic_publish_checked(path, write, ready).map_err(|error| error.error)
 }
-pub(super) fn atomic_publish_checked(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>, ready: impl FnOnce() -> Result<(), String>) -> Result<(), AtomicReplaceError> {
+pub fn atomic_publish_checked(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>, ready: impl FnOnce() -> Result<(), String>) -> Result<(), AtomicReplaceError> {
     crate::atomic_file::atomic_write_outcome(path, write, ready)
 }
 pub fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {

@@ -86,7 +86,12 @@ pub use workspace_update::*;
 mod eyedropper;
 pub use eyedropper::{COLOR_SAMPLE_WIDTHS, ColorPickerAction, ColorPickerState, ColorPickerStyle, PickerPreview, finger_loupe_offset};
 mod export;
-pub use export::{ExportChoice, ExportChoices, ExportNumericControls, ExportDraft, ExportDraftAction, ExportForm, ExportBackground, ExportFormat, ExportMetadataView, ExportProfile, ExportProfileCaption, ExportRecipe, ExportResolution, ExportSize, MetadataChoice};
+pub use export::{
+    ExportBackground, ExportChoice, ExportChoices, ExportDraft, ExportDraftAction, ExportForm,
+    ExportFormat, ExportMetadataView, ExportNumericControls, ExportProfile, ExportProfileCaption,
+    ExportRecipe, ExportResolution, ExportSize, MetadataChoice, PsdRepeatCheck,
+    check_psd_export_repeat, format_psd_export_change, format_psd_export_changes,
+};
 pub use layer_color::photo::{ExportMetadata, MetadataKeep};
 mod export_presets;
 pub use export_presets::{ExportPresets, ExportPresetAction, ExportPresetView};

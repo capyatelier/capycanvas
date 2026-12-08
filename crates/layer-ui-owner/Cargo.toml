@@ -14,6 +14,7 @@ layer-color = { path = "../layer-color" }
 layer-render = { path = "../layer-render" }
 layer-engine = { path = "../layer-engine" }
 layer-host = { path = "../layer-host" }
+layer-psd = { path = "../layer-psd" }
 layer-canvas-host = { path = "../layer-canvas-host" }
 layer-ui = { path = "../layer-ui" }
 layer-workspace = { path = "../layer-workspace" }

@@ -25,9 +25,17 @@ mod native;
 #[cfg(not(target_arch="wasm32"))]
 pub use native::*;
 #[cfg(target_arch="wasm32")]
+#[derive(Debug)]
+pub struct AtomicReplaceError { pub published: bool, pub error: String }
+#[cfg(target_arch="wasm32")]
 pub fn atomic_publish(_path: &Path, _write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
     _ready: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     Err("Browsers save drawings through a file handle, not a path".into())
+}
+#[cfg(target_arch="wasm32")]
+pub fn atomic_publish_checked(_path: &Path, _write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+    _ready: impl FnOnce() -> Result<(), String>) -> Result<(), AtomicReplaceError> {
+    Err(AtomicReplaceError { published: false, error: "Browsers save drawings through a file handle, not a path".into() })
 }
 #[cfg(target_arch="wasm32")]
 pub fn atomic_replace(_path: &Path, _bytes: &[u8]) -> Result<(), String> {

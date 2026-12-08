@@ -39,7 +39,7 @@ fn generate(directory:&Path)->SessionDocumentState {
     let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();
     layer(&mut source,LayerAction::New{group:false,clipped:false});source.frame(1,1).unwrap();save(&mut source,true);
     source.state.camera.zoom_to(1.75).unwrap();
-    source.files.last_export=Some(ExportRepeat{recipe:ExportRecipe::wide_color(),location:DocumentLocation{uri:"private:release.png".into(),name:"Release.png".into()}});
+    source.files.last_export=Some(ExportRepeat{recipe:ExportRecipe::wide_color(),location:DocumentLocation{uri:"private:release.png".into(),name:"Release.png".into()},psd_report:None});
     let save=|key:&str,source:&UiSession<Recorder>| {
         let mut capture=source.capture_session().unwrap();
         capture.state.camera.center=[12.,34.];capture.state.camera.rotation=0.25;capture.state.camera.flipped=[true,true];

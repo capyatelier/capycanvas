@@ -164,6 +164,12 @@ pub struct LookupTarget {pub document: PortableId, pub activation:u64, pub layer
 pub struct ExportRepeat<P = ExportProfile> {
     pub recipe: ExportRecipe<P>,
     pub location: DocumentLocation,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::lenient::or_default"
+    )]
+    pub psd_report: Option<layer_psd::ExportReport>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -866,6 +872,36 @@ impl<R: CanvasRenderer> UiSession<R> {
             .ok_or_else(||FileFailure::NotExportRequest.message(&localization))?;
         state.apply(action).map_err(|error|error.message(&localization))?;Ok(state.view(&localization))
     }
+    pub fn begin_psd_repeat_dialog(
+        &mut self,
+        id: u32,
+        context: ExportDialogContext,
+        library: ExportPresets,
+        recipe: ExportRecipe,
+        new_losses: Vec<layer_psd::ExportChangeItem>,
+        repeat_location: Option<DocumentLocation>,
+    ) -> Result<ExportDialogView, String> {
+        if !matches!(self.document_request(id)?, DocumentRequest::Export { .. }) {
+            return Err(FileFailure::NotExportRequest.message(self.localization()));
+        }
+        let state = ExportDialogState::new_psd_repeat(
+            context,
+            library,
+            recipe,
+            new_losses,
+            repeat_location,
+        )
+        .map_err(|error| error.message(self.localization()))?;
+        let view = state.view(self.localization());
+        self.files.export_dialog = Some((id, state));
+        Ok(view)
+    }
+    pub fn export_dialog_psd_report(&self, id: u32) -> Result<Option<layer_psd::ExportReport>, String> {
+        Ok(self.export_dialog_state(id)?.psd_report().cloned())
+    }
+    pub fn export_dialog_psd_repeat_location(&self, id: u32) -> Result<Option<DocumentLocation>, String> {
+        Ok(self.export_dialog_state(id)?.psd_repeat_location().cloned())
+    }
     pub fn export_dialog_recipe(&self,id:u32)->Result<ExportRecipe,ColorFeatureError> {
         self.files.export_dialog.as_ref().filter(|(request,_)|*request==id).ok_or(ColorFeatureError::ExportCombination)?.1.recipe()
     }
@@ -1028,6 +1064,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn prepare_export(&mut self, id: u32, owner: u64, recipe: ExportRecipe, location: DocumentLocation) -> Result<(), String> {
+        self.prepare_export_with_psd_report(id, owner, recipe, location, None)
+    }
+
+    pub fn prepare_export_with_psd_report(
+        &mut self,
+        id: u32,
+        owner: u64,
+        recipe: ExportRecipe,
+        location: DocumentLocation,
+        psd_report: Option<layer_psd::ExportReport>,
+    ) -> Result<(), String> {
         if !matches!(self.document_request(id)?, DocumentRequest::Export { owner: expected, epoch, .. } if *expected == owner && *epoch == self.state.document_file.epoch)
             || self.engine.document().owner != owner {
             return Err(FileFailure::UnknownRequest.message(self.localization()));
@@ -1037,7 +1084,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.document_file.location.as_ref().is_some_and(|master| master.uri == location.uri) {
             return Err(crate::color_feature_copy::DocumentColorCopy::new(self.localization()).choose_different.to_string());
         }
-        self.files.pending_export = Some((owner, self.state.document_file.epoch, ExportRepeat { recipe, location }));
+        self.files.pending_export = Some((
+            owner,
+            self.state.document_file.epoch,
+            ExportRepeat {
+                recipe,
+                location,
+                psd_report,
+            },
+        ));
         Ok(())
     }
 
@@ -1938,6 +1993,98 @@ mod export_again_tests {
         assert_ne!(fresh.capture.artwork.occurrences.len(),original.capture.artwork.occurrences.len());
         app.complete_document_request(id,Ok(false)).unwrap();
         assert_eq!(app.files.last_export.as_ref().unwrap().location,location("drawing.png"));
+    }
+
+    #[test]
+    fn psd_export_again_remembers_report_and_detects_new_losses_and_psb_switch() {
+        let mut app = session();
+        let (id, owner) = request(&mut app, false);
+        let psd_recipe = ExportRecipe::web_share()
+            .draft_canonical(ExportDraftAction::Format(ExportFormat::Psd))
+            .recipe;
+        let first_report = layer_psd::ExportReport {
+            items: vec![layer_psd::ExportChangeItem {
+                kind: layer_psd::ExportChangeKind::LinearBlendSpace,
+                layer_id: None,
+                layer_name: None,
+            }],
+            use_psb: false,
+            estimated_bytes: 1024,
+        };
+        app.prepare_export_with_psd_report(
+            id,
+            owner,
+            psd_recipe.clone(),
+            location("art.psd"),
+            Some(first_report.clone()),
+        )
+        .unwrap();
+        app.complete_document_request(id, Err("disk full".into())).unwrap();
+        assert!(app.files.last_export.is_none());
+
+        let (id, owner) = request(&mut app, false);
+        app.prepare_export_with_psd_report(
+            id,
+            owner,
+            psd_recipe.clone(),
+            location("art.psd"),
+            Some(first_report.clone()),
+        )
+        .unwrap();
+        app.complete_document_request(id, Ok(true)).unwrap();
+        let remembered = app.files.last_export.as_ref().unwrap();
+        assert_eq!(remembered.psd_report.as_ref(), Some(&first_report));
+
+        let same_check = check_psd_export_repeat(remembered.psd_report.as_ref(), &first_report);
+        assert!(!same_check.needs_confirmation());
+
+        let with_new_vector = layer_psd::ExportReport {
+            items: vec![
+                first_report.items[0].clone(),
+                layer_psd::ExportChangeItem {
+                    kind: layer_psd::ExportChangeKind::VectorAsPixels,
+                    layer_id: Some(PortableId::random()),
+                    layer_name: Some("Lines".into()),
+                },
+            ],
+            use_psb: false,
+            estimated_bytes: 2048,
+        };
+        let new_loss_check =
+            check_psd_export_repeat(remembered.psd_report.as_ref(), &with_new_vector);
+        assert!(new_loss_check.needs_confirmation());
+        assert_eq!(new_loss_check.new_losses.len(), 1);
+        assert!(!new_loss_check.extension_changed);
+
+        let psb_report = layer_psd::ExportReport {
+            items: first_report.items.clone(),
+            use_psb: true,
+            estimated_bytes: layer_psd::PSD_MAX_FILE_BYTES + 1,
+        };
+        let psb_check = check_psd_export_repeat(remembered.psd_report.as_ref(), &psb_report);
+        assert!(psb_check.needs_confirmation());
+        assert!(psb_check.extension_changed);
+    }
+
+    #[test]
+    fn export_repeat_ignores_unknown_future_psd_report_change_kind() {
+        let repeat = ExportRepeat {
+            recipe: ExportRecipe::web_share()
+                .draft_canonical(ExportDraftAction::Format(ExportFormat::Psd))
+                .recipe,
+            location: location("art.psd"),
+            psd_report: None,
+        };
+        let mut value = serde_json::to_value(&repeat).unwrap();
+        value["psd_report"] = serde_json::json!({
+            "items": [{ "kind": { "type": "future_change_kind_v99" } }],
+            "use_psb": false,
+            "estimated_bytes": 512
+        });
+        let decoded: ExportRepeat = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.recipe, repeat.recipe);
+        assert_eq!(decoded.location, repeat.location);
+        assert!(decoded.psd_report.is_none());
     }
 
     #[test]

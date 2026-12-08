@@ -65,7 +65,7 @@ pub type SessionExport = ExportRepeat<ExportProfile<layer_core::color::ProfileRe
 pub(super) fn detach_export(last:&ExportRepeat)->SessionExport {
     use layer_core::color::{ColorProfile,ProfileReference};
     let profile=match &last.recipe.profile.profile {ColorProfile::Builtin(space)=>ProfileReference::Builtin(*space),ColorProfile::Icc(bytes)=>ProfileReference::Embedded(bytes.id())};
-    ExportRepeat {recipe:last.recipe.clone().with_profile(last.recipe.profile.clone().with_profile(profile)),location:last.location.clone()}
+    ExportRepeat {recipe:last.recipe.clone().with_profile(last.recipe.profile.clone().with_profile(profile)),location:last.location.clone(),psd_report:last.psd_report.clone()}
 }
 fn resolve_export(last:&SessionExport,profiles:&[layer_core::color::ColorProfile])->Result<ExportRepeat,String> {
     use layer_core::color::{ColorProfile,ProfileReference};
@@ -77,7 +77,7 @@ fn resolve_export(last:&SessionExport,profiles:&[layer_core::color::ColorProfile
         },
         _=>return Err("Unused session export profile".into()),
     };
-    let resolved=ExportRepeat {recipe:last.recipe.clone().with_profile(last.recipe.profile.clone().with_profile(profile)),location:last.location.clone()};
+    let resolved=ExportRepeat {recipe:last.recipe.clone().with_profile(last.recipe.profile.clone().with_profile(profile)),location:last.location.clone(),psd_report:last.psd_report.clone()};
     Ok(resolved)
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -738,7 +738,7 @@ pub(crate) mod tests {
     #[test]
     fn restored_export_again_retains_recipe_target_and_saved_checkpoint() {
         let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();save(&mut source,true);
-        let remembered=ExportRepeat {recipe:ExportRecipe::web_share(),location:DocumentLocation {uri:"private:export.png".into(),name:"Export.png".into()}};
+        let remembered=ExportRepeat {recipe:ExportRecipe::web_share(),location:DocumentLocation {uri:"private:export.png".into(),name:"Export.png".into()},psd_report:None};
         source.files.last_export=Some(remembered.clone());
         let mut restored=restore(&checkpoint(&source),false);let checkpoint=restored.engine.checkpoint();let saved=restored.files.saved_checkpoint;
         assert!(!restored.state.document_file.modified);assert_eq!(restored.state.document_file.export_uri.as_deref(),Some("private:export.png"));
@@ -781,7 +781,7 @@ pub(crate) mod tests {
         let cancel=AtomicBool::new(false);let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();
         let mut recipe=ExportRecipe::web_share();let profile=layer_core::authored::Resource::new(Arc::<[u8]>::from(vec![7;layer_core::color::source::MAX_PROFILE_BYTES]));
         let id=profile.id();recipe.profile.profile=ColorProfile::Icc(profile);
-        source.files.last_export=Some(ExportRepeat {recipe,location:DocumentLocation {uri:"private:export.png".into(),name:"Export.png".into()}});
+        source.files.last_export=Some(ExportRepeat {recipe,location:DocumentLocation {uri:"private:export.png".into(),name:"Export.png".into()},psd_report:None});
         let capture=source.capture_session().unwrap();assert!(serde_json::to_vec(&source.session_stamp()).unwrap().len()<4096);
         assert!(serde_json::to_vec(&capture.metadata().unwrap().value).unwrap().len()<4096);
         let root=std::env::temp_dir().join(format!("capy-export-profile-{id}"));let mut store=pollster::block_on(layer_core::package::session_store::SessionStore::open(&root)).unwrap();

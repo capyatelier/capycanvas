@@ -9,6 +9,7 @@ license.workspace = true
 layer-color = { path = "../layer-color" }
 layer-core = { path = "../layer-core" }
 layer-engine = { path = "../layer-engine" }
+layer-psd = { path = "../layer-psd" }
 layer-render = { path = "../layer-render" }
 layer-render-wgpu = { path = "../layer-render-wgpu" }
 layer-ui = { path = "../layer-ui" }

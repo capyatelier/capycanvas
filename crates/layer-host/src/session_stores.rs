@@ -46,7 +46,7 @@ impl std::future::Future for StoreReply {
 }
 pub type CaptureInstall=Box<dyn FnOnce(&mut SessionCapture)->Result<(),String>+Send>;
 pub type CapturePreparation=std::pin::Pin<Box<dyn std::future::Future<Output=Result<CaptureInstall,String>>+Send>>;
-enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:SessionStamp,forced:bool,prepare:Option<CapturePreparation>},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore(ProjectLimits),PrepareRetirement,WithdrawRetirement,Retire}
+enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:Box<SessionStamp>,forced:bool,prepare:Option<CapturePreparation>},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore(ProjectLimits),PrepareRetirement,WithdrawRetirement,Retire}
 struct Request {work:Work,replies:Vec<StoreReply>}
 impl Request {
     fn finish(self,result:Result<StoreResult,String>) {
@@ -299,10 +299,10 @@ impl SessionStores {
         let state=self.0.state.lock().unwrap();state.aliases.get(&id).and_then(|key|state.drawings.get(key)).is_some_and(|drawing|drawing.current(stamp))
     }
     pub fn checkpoint(&self,id:u64,capture:SessionCapture,stamp:SessionStamp,forced:bool)->Result<StoreReply,String> {
-        self.request(id,Work::Checkpoint {capture:Box::new(capture),stamp,forced,prepare:None})
+        self.request(id,Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced,prepare:None})
     }
     pub fn checkpoint_bound(&self,binding:&DrawingStore,capture:SessionCapture,stamp:SessionStamp,forced:bool,prepare:Option<CapturePreparation>)->Result<StoreReply,String> {
-        self.request_key(binding.key(),Work::Checkpoint {capture:Box::new(capture),stamp,forced,prepare})
+        self.request_key(binding.key(),Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced,prepare})
     }
     pub fn pressure_bound(&self,binding:&DrawingStore,tiles:RetainedTiles)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Pressure(vec![tiles]))}
     pub fn restore_bound(&self,binding:&DrawingStore,limits:ProjectLimits)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Restore(limits))}
@@ -358,7 +358,7 @@ impl SessionStores {
     }
     fn start(&self,drawing:&mut Drawing,request:Request)->StoreWork {
         drawing.sequence=drawing.sequence.wrapping_add(1);drawing.running=true;drawing.retiring=matches!(request.work,Work::Retire);
-        drawing.inflight=match &request.work {Work::Checkpoint {stamp,..}=>Some(stamp.clone()),_=>None};
+        drawing.inflight=match &request.work {Work::Checkpoint {stamp,..}=>Some(stamp.as_ref().clone()),_=>None};
         StoreWork(Some(StoreTask::Drawing(Box::new(DrawingWork {stores:self.clone(),key:drawing.binding.key().to_owned(),sequence:drawing.sequence,binding:drawing.binding.clone(),request:Some(request)}))))
     }
     pub fn watch_pressure(&self,source:layer_ui::StoragePressure) {
@@ -550,7 +550,7 @@ impl DrawingWork {
             }
             *progress
         },_=>false};
-        let committed=match (&request.work,&result) {(Work::Checkpoint {stamp,..},Ok(StoreResult::Checkpoint(_)))=>Some(stamp.clone()),_=>None};
+        let committed=match (&request.work,&result) {(Work::Checkpoint {stamp,..},Ok(StoreResult::Checkpoint(_)))=>Some(stamp.as_ref().clone()),_=>None};
         let written=committed.is_some();
         {
             let mut state=self.stores.0.state.lock().unwrap();
