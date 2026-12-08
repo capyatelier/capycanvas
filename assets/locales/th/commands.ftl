@@ -708,3 +708,7 @@ command-fill-areas-transparent-or-white = โปร่งใสหรือส�
 command-fill-areas-any-colour = ทุกสี
 commands-help-paint-unfilled = ระบายผ่านพื้นที่ปิดที่ยังไม่เติมสีเพื่อเติมสี
 command-flat-all-areas = ลงสีพื้นทุกพื้นที่
+commands-alias-edit-points = เลือกโดยตรง โหนด จุดยึด เบซิเยร์ แขนจับ
+commands-alias-path = เครื่องมือปากกา เบซิเยร์ เส้นโค้ง
+commands-alias-vector-select = การเลือก เลือก
+commands-alias-eraser = ตัดแต่ง จุดตัด

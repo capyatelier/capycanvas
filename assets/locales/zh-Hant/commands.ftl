@@ -708,3 +708,7 @@ command-fill-areas-transparent-or-white = 透明或白色
 command-fill-areas-any-colour = 任何顏色
 commands-help-paint-unfilled = 在封閉的未填滿區域上塗抹以填滿。
 command-flat-all-areas = 平塗所有區域
+commands-alias-edit-points = 直接選取 節點 錨點 貝茲 控制柄
+commands-alias-path = 鋼筆工具 貝茲 曲線
+commands-alias-vector-select = 選取範圍 選取
+commands-alias-eraser = 修剪 交點

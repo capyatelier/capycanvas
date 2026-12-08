@@ -710,3 +710,7 @@ command-fill-areas-transparent-or-white = Trong suốt hoặc trắng
 command-fill-areas-any-colour = Mọi màu
 commands-help-paint-unfilled = Vẽ qua các vùng kín chưa được tô để tô màu.
 command-flat-all-areas = Tô màu tất cả vùng
+commands-alias-edit-points = chọn trực tiếp nút điểm neo bezier tay cầm
+commands-alias-path = công cụ bút bezier đường cong
+commands-alias-vector-select = vùng chọn chọn
+commands-alias-eraser = cắt tỉa giao điểm

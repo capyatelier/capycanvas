@@ -708,3 +708,7 @@ command-fill-areas-transparent-or-white = 투명 또는 흰색
 command-fill-areas-any-colour = 모든 색상
 commands-help-paint-unfilled = 닫힌 빈 영역 위를 칠해 채웁니다.
 command-flat-all-areas = 모든 영역 밑색 채우기
+commands-alias-edit-points = 직접 선택 노드 앵커 베지어 핸들
+commands-alias-path = 펜 도구 베지어 곡선
+commands-alias-vector-select = 선택 영역 선택
+commands-alias-eraser = 자르기 교차점

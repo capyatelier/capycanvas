@@ -712,3 +712,7 @@ command-fill-areas-transparent-or-white = Transparentes o blancas
 command-fill-areas-any-colour = Cualquier color
 commands-help-paint-unfilled = Pinta sobre áreas cerradas sin rellenar para llenarlas.
 command-flat-all-areas = Colorear todas las áreas
+commands-alias-edit-points = selección directa nodo ancla bézier manejadores
+commands-alias-path = herramienta pluma bézier curva
+commands-alias-vector-select = selección seleccionar
+commands-alias-eraser = recortar intersección

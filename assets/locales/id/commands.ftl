@@ -1292,3 +1292,7 @@ command-fill-areas-transparent-or-white = Transparan atau putih
 command-fill-areas-any-colour = Warna apa pun
 commands-help-paint-unfilled = Sapukan pada area tertutup yang belum terisi untuk mewarnainya.
 command-flat-all-areas = Warnai Semua Area
+commands-alias-edit-points = seleksi langsung simpul jangkar bezier pegangan
+commands-alias-path = alat pena bezier kurva
+commands-alias-vector-select = seleksi pilih
+commands-alias-eraser = pangkas persimpangan

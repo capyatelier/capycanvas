@@ -708,3 +708,7 @@ command-fill-areas-transparent-or-white = 透明または白
 command-fill-areas-any-colour = すべての色
 commands-help-paint-unfilled = 閉じた塗り残しの上をなぞって塗ります。
 command-flat-all-areas = すべての領域を下塗り
+commands-alias-edit-points = ダイレクト選択 ノード アンカー 制御点 ベジェ ハンドル
+commands-alias-path = ペンツール ベジェ 曲線
+commands-alias-vector-select = 選択範囲 選択
+commands-alias-eraser = トリム 交点 交差

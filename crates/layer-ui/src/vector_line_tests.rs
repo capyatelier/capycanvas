@@ -3421,3 +3421,39 @@ fn vector_fill_taps_apply_on_lift_and_a_second_contact_discards_them() {
         assert!(s.renderer_mut().region_requests.is_empty());
     }}}
 }
+
+#[test]
+fn vector_command_search_aliases_find_tools_and_path_actions() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let search = |s: &mut UiSession<Recorder>, query: &str| -> Vec<String> {
+        s.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+        s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: query.into() } }).unwrap();
+        let ids: Vec<_> = s.state.command_search.as_ref().unwrap().results.iter().map(|r| r.id.clone()).collect();
+        s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Close }).unwrap();
+        ids
+    };
+    for query in ["direct selection", "node", "anchor", "bezier", "handles"] {
+        let ids = search(&mut s, query);
+        assert!(ids.iter().any(|id| id == "command.edit_points"), "{query:?} -> {ids:?}");
+    }
+    for query in ["pen tool", "bezier", "curve"] {
+        let ids = search(&mut s, query);
+        assert!(ids.iter().any(|id| id.contains("\"shape\":\"path\"")), "{query:?} -> {ids:?}");
+    }
+    for query in ["trim", "intersection"] {
+        let ids = search(&mut s, query);
+        assert!(ids.iter().any(|id| id == "command.eraser"), "{query:?} -> {ids:?}");
+    }
+    for query in ["select", "selection"] {
+        let ids = search(&mut s, query);
+        assert!(
+            ids.iter().any(|id| matches!(id.as_str(), "command.move" | "command.scale_rotate")),
+            "{query:?} -> {ids:?}"
+        );
+    }
+    assert_eq!(
+        UiSession::<Recorder>::tool_category(LayerCanvasTool::EditPoints, Tool::Brush),
+        ToolCategory::MoveTransform
+    );
+}

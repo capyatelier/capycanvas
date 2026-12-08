@@ -398,7 +398,7 @@ fn gimp_and_affinity_keymaps_follow_their_apps() {
         ("z", true, true, None),
         ("delete", false, false, Some("command.ClearSelected")),
         ("backspace", false, false, None),
-        ("j", true, false, None),
+        ("j", true, false, Some("command.JoinPaths")),
         ("j", true, true, Some("command.FitCanvas")),
     ] {
         assert_eq!(bound(&gimp, &chord(key, command, shift, false)).as_deref(), expected, "GIMP {key}");
@@ -618,4 +618,41 @@ fn clip_studio_and_gimp_keymaps_reach_vector_selection_and_points() {
     crate::keymaps::select(&mut gimp, "gimp").unwrap();
     assert_eq!(bound(&gimp, &chord("b", false, false, false)).as_deref(), Some("command.EditPoints"));
     assert_eq!(bound(&gimp, &chord("a", false, false, false)).as_deref(), Some("command.Airbrush"));
+}
+
+#[test]
+fn illustrator_vector_keys_bind_where_free_across_keymaps() {
+    let compound = chord("8", true, false, false);
+    let forward = chord("]", true, false, false);
+    let backward = chord("[", true, false, false);
+    let front = chord("]", true, true, false);
+    let front_brace = chord("}", true, true, false);
+    let back = chord("[", true, true, false);
+    let back_brace = chord("{", true, true, false);
+    let join = chord("j", true, false, false);
+
+    for preset in crate::keymaps::KEYMAP_PRESETS {
+        let mut settings = Settings::default();
+        crate::keymaps::select(&mut settings, preset.id).unwrap();
+        assert_eq!(bound(&settings, &compound).as_deref(), Some("command.MakeCompoundPath"), "{}", preset.id);
+        assert_eq!(bound(&settings, &front).as_deref(), Some("command.BringToFront"), "{}", preset.id);
+        assert_eq!(bound(&settings, &front_brace).as_deref(), Some("command.BringToFront"), "{}", preset.id);
+        assert_eq!(bound(&settings, &back).as_deref(), Some("command.SendToBack"), "{}", preset.id);
+        assert_eq!(bound(&settings, &back_brace).as_deref(), Some("command.SendToBack"), "{}", preset.id);
+        let brackets_taken = matches!(preset.id, "photoshop" | "affinity" | "clip-studio");
+        if brackets_taken {
+            assert!(settings.command_keys(CommandId::BringForward).is_empty(), "{}", preset.id);
+            assert!(settings.command_keys(CommandId::SendBackward).is_empty(), "{}", preset.id);
+        } else {
+            assert_eq!(bound(&settings, &forward).as_deref(), Some("command.BringForward"), "{}", preset.id);
+            assert_eq!(bound(&settings, &backward).as_deref(), Some("command.SendBackward"), "{}", preset.id);
+        }
+        if preset.id == "gimp" {
+            assert_eq!(bound(&settings, &join).as_deref(), Some("command.JoinPaths"), "{}", preset.id);
+        } else {
+            assert_eq!(bound(&settings, &join).as_deref(), Some("command.CopySelectionToLayer"), "{}", preset.id);
+            assert!(settings.command_keys(CommandId::JoinPaths).is_empty(), "{}", preset.id);
+        }
+        assert!(settings.command_keys(CommandId::ClosePath).is_empty(), "{}", preset.id);
+    }
 }

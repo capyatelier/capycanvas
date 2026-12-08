@@ -337,6 +337,20 @@ fn entry(
             command: CommandId::NewVectorLayer,
         } => Some(MessageId::COMMANDS_ALIAS_NEW_VECTOR_LAYER),
         UiAction::Invoke {
+            command: CommandId::EditPoints,
+        } => Some(MessageId::COMMANDS_ALIAS_EDIT_POINTS),
+        UiAction::Invoke {
+            command: CommandId::Eraser | CommandId::EraseToIntersection,
+        } => Some(MessageId::COMMANDS_ALIAS_ERASER),
+        UiAction::Layer {
+            action: LayerAction::Tool {
+                tool: LayerCanvasTool::Figure {
+                    shape: FigureShape::Path,
+                    ..
+                },
+            },
+        } => Some(MessageId::COMMANDS_ALIAS_PATH),
+        UiAction::Invoke {
             command: CommandId::FrequencySeparation,
         } => Some(MessageId::COMMANDS_ALIAS_FREQUENCY_SEPARATION),
         _ => None,
@@ -542,7 +556,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             },
             T::Hand | T::Zoom | T::RotateView => ToolCategory::Navigation,
             T::PickVisible | T::PickLayer => ToolCategory::ColorSampling,
-            T::Move | T::Transform | T::Crop => ToolCategory::MoveTransform,
+            T::Move | T::EditPoints | T::Transform | T::Crop => ToolCategory::MoveTransform,
             T::Figure { .. } | T::Ruler { .. } => ToolCategory::ShapesRulers,
             T::Gradient { .. } | T::LassoFill | T::EncloseFill { .. } | T::PaintUnfilled {..} | T::Region { fill: true, .. } => {
                 ToolCategory::FillGradient
@@ -899,7 +913,25 @@ impl<R: CanvasRenderer> UiSession<R> {
                 _ => (),
             }
         }
+        let vector_layer = self.editing_vector_layer().is_some();
+        let vector_select_alias = vector_layer.then(|| {
+            crate::search::normalize(&format!(
+                "{} {}",
+                l.text(MessageId::COMMANDS_ALIAS_VECTOR_SELECT),
+                english.text(MessageId::COMMANDS_ALIAS_VECTOR_SELECT)
+            ))
+        });
         for entry in &mut entries {
+            if let Some(alias) = &vector_select_alias
+                && matches!(
+                    entry.action,
+                    Some(UiAction::Invoke {
+                        command: CommandId::Move | CommandId::ScaleRotate
+                    })
+                )
+            {
+                entry.search = format!("{alias} {}", entry.search);
+            }
             if let Some(UiAction::Effect { action: EffectAction::Insert { effect } }) = &entry.action
                 && let Some(filter) = self.effect_catalog.get(effect)
             {

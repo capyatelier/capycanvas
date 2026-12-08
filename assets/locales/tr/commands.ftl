@@ -709,3 +709,7 @@ command-fill-areas-transparent-or-white = Saydam veya beyaz
 command-fill-areas-any-colour = Herhangi bir renk
 commands-help-paint-unfilled = Doldurmak için kapalı, doldurulmamış alanların üzerinden boya.
 command-flat-all-areas = Tüm Alanları Düz Boya
+commands-alias-edit-points = doğrudan seçim düğüm bağlantı noktası bezier tutamaç
+commands-alias-path = kalem aracı bezier eğri
+commands-alias-vector-select = seçim seç
+commands-alias-eraser = kırp kesişim

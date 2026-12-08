@@ -712,3 +712,7 @@ command-fill-areas-transparent-or-white = Transparent oder weiß
 command-fill-areas-any-colour = Jede Farbe
 commands-help-paint-unfilled = Über geschlossene ungefüllte Bereiche malen, um sie zu füllen.
 command-flat-all-areas = Alle Bereiche flach füllen
+commands-alias-edit-points = Direktauswahl Knoten Anker Bézier Griffe
+commands-alias-path = Zeichenstift Bézier Kurve
+commands-alias-vector-select = Auswahl auswählen
+commands-alias-eraser = kürzen Schnittpunkt

@@ -712,3 +712,7 @@ command-fill-areas-transparent-or-white = Transparent or white
 command-fill-areas-any-colour = Any colour
 commands-help-paint-unfilled = Paint over closed unfilled areas to fill them.
 command-flat-all-areas = Flat All Areas
+commands-alias-edit-points = direct selection node anchor bezier handles
+commands-alias-path = pen tool bezier curve
+commands-alias-vector-select = selection select
+commands-alias-eraser = trim intersection

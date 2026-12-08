@@ -65,7 +65,7 @@ pub(crate) fn preset(id: &str) -> Option<&'static ParsedPreset> {
 pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     KeymapPreset {
         id: "capy",
-        revision: 3,
+        revision: 4,
         title: crate::APP_NAME,
         app: "CapyCanvas",
         source: "Capy Canvas defaults",
@@ -232,7 +232,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     },
     KeymapPreset {
         id: "gimp",
-        revision: 10,
+        revision: 11,
         title: "GIMP Style",
         app: "GIMP",
         source: "GIMP 3.2 default shortcuts, US layout; checked 2026-09-26",
@@ -284,6 +284,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             ("command.ClearSelected", &["delete"]),
             ("command.DeleteRuler", &["delete", "backspace"]),
             ("command.CopySelectionToLayer", &[]),
+            ("command.JoinPaths", &["primary+j"]),
             ("command.CutSelectionToLayer", &[]),
             ("command.PasteInPlace", &["primary+alt+v"]),
             ("command.PasteAsNewImage", &["primary+shift+v"]),
