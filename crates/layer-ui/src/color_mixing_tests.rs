@@ -187,7 +187,7 @@ fn pens_default_to_auto_taper_that_saves_nothing() {
     let pen = DefaultBrushPreset::GPen as u32;
     let sized = |platform, device: Option<DeviceClass>, viewport: [u32; 2], overrides: Option<(&str, f32)>| {
         let mut s = session(platform);
-        s.state.workspace.layout = WorkspacePreset::Painter.layout(platform);
+        s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(platform)).unwrap();
         if let Some(device) = device { s.set_device_class(device); }
         if let Some((id, value)) = overrides {
             let mut editing = s.editing_state();
@@ -384,7 +384,7 @@ fn non_brush_tools_do_not_edit_hidden_watercolor_opacity() {
     let preset = DefaultBrushPreset::WatercolorWash as u32;
     let mut s = session(Platform::Gtk);
     let legacy = 0.7;
-    s.tools.set_override(preset, "opacity", legacy, &s.state.localization).unwrap();
+    s.try_mutate_session(|m| m.tools.set_override(preset, "opacity", legacy, m.localization)).unwrap();
     s.select_brush(preset).unwrap();
     let before = s.engine.configured_brush().clone();
     for command in [CommandId::Fill, CommandId::Gradient, CommandId::Figure, CommandId::LassoFill] {
@@ -414,10 +414,10 @@ fn watercolor_strength_returns_to_its_preset_without_a_change() {
         let projected = crate::tool_settings::value(&initial, "watercolor_strength").unwrap();
         for returned in [authored, projected] {
             tools.set_override(id, "watercolor_strength", 0.8, &en).unwrap();
-            assert!(tools.values(id).overrides.contains_key("watercolor_strength"));
+            assert!(tools.values(id).overrides.settings.contains_key("watercolor_strength"));
             assert!(!tools.has_changes(id), "Strength is a working setting");
             tools.set_override(id, "watercolor_strength", returned, &en).unwrap();
-            assert!(!tools.values(id).overrides.contains_key("watercolor_strength"), "{preset:?} returning to Strength {returned} leaves no override");
+            assert!(!tools.values(id).overrides.settings.contains_key("watercolor_strength"), "{preset:?} returning to Strength {returned} leaves no override");
             assert_eq!(tools.brush(id).unwrap().wet_mix.amount_of_paint, initial.wet_mix.amount_of_paint);
         }
     }

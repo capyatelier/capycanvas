@@ -184,9 +184,10 @@ pub enum BrushMenuAction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BrushCurveDrag {
+    pub preset: u32,
     pub input: PenInput,
     pub baseline: Vec<[f32; 2]>,
-    pub history: BrushEdits,
+    pub live_points: Vec<[f32; 2]>,
     pub index: Option<usize>,
     pub press: [f32; 2],
     pub extent: [f32; 2],
@@ -194,9 +195,17 @@ pub(crate) struct BrushCurveDrag {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BrushSettingsSession {
+    pub page: crate::brush_library::LibraryPage,
+    pub source: crate::brush_library::LibrarySource,
+    pub browsing_tool: crate::Tool,
+    pub show_hidden: bool,
+    pub select_mode: bool,
+    pub selected_brushes: std::collections::BTreeSet<u32>,
+    pub renaming_set: Option<crate::brush_library::SetKey>,
+    pub highlight_brush: Option<u32>,
+    pub highlight_set: Option<crate::brush_library::SetKey>,
     pub section: BrushSettingsSection,
     pub query: String,
-    pub history: BrushEdits,
     pub more: Vec<BrushSettingsSection>,
     pub naming: bool,
     pub open_inputs: std::collections::BTreeSet<PenInput>,
@@ -216,15 +225,9 @@ pub(crate) type Overrides = std::collections::BTreeMap<String, f32>;
 pub(crate) type ColorOverrides = std::collections::BTreeMap<String, layer_core::color::RgbColor>;
 pub(crate) type CurveOverrides = std::collections::BTreeMap<PenInput, Vec<[f32; 2]>>;
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct BrushValues {
-    pub baseline: Option<Overrides>,
-    pub baseline_colors: Option<ColorOverrides>,
-    pub baseline_curves: Option<CurveOverrides>,
-    pub baseline_tip: Option<Option<SavedBrushTip>>,
-    pub baseline_texture: Option<Option<SavedBrushTexture>>,
-    pub baseline_brush_type: Option<Option<BrushType>>,
-    pub overrides: Overrides,
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BrushFields {
+    pub settings: Overrides,
     pub colors: ColorOverrides,
     pub curves: CurveOverrides,
     pub tip: Option<SavedBrushTip>,
@@ -232,99 +235,12 @@ pub(crate) struct BrushValues {
     pub brush_type: Option<BrushType>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BrushOrigin {
-    pub original: u32,
-    pub values: Option<BrushValues>,
-}
-
-pub(crate) enum BrushStep {
-    Values(BrushValues),
-    Uncreate(BrushOrigin),
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct BrushEdits {
-    preset: Option<u32>,
-    seen: BrushValues,
-    last: Option<String>,
-    undo: Vec<BrushValues>,
-    redo: Vec<BrushValues>,
-    origin: Option<BrushOrigin>,
-}
-
-impl BrushValues {
-    pub(crate) fn keep_working_overrides(&mut self, live: Option<&Overrides>) {
-        for key in tool_settings::WORKING_SETTINGS {
-            let value = live.and_then(|values| values.get(key));
-            if self.overrides.get(key) == value { continue; }
-            if let Some(previous) = tool_settings::supersedes(key)
-                && self.overrides.contains_key(previous) != live.is_some_and(|values| values.contains_key(previous)) {
-                continue;
-            }
-            if let Some(&value) = value { self.overrides.insert(key.into(), value); }
-            else { self.overrides.remove(key); }
-        }
-    }
-}
-
-impl BrushEdits {
-    pub fn observe(&mut self, preset: u32, current: &BrushValues) -> bool {
-        if self.preset != Some(preset) {
-            *self = Self { preset: Some(preset), seen: current.clone(), ..Self::default() };
-            return true;
-        }
-        self.seen.keep_working_overrides(Some(&current.overrides));
-        if *current == self.seen { return false; }
-        let (now, before) = (&current.overrides, &self.seen.overrides);
-        let keys = now.keys().chain(before.keys()).filter(|key| now.get(*key) != before.get(*key))
-            .collect::<std::collections::BTreeSet<_>>();
-        let curve_keys = current.curves.keys().chain(self.seen.curves.keys())
-            .filter(|input| current.curves.get(*input) != self.seen.curves.get(*input))
-            .collect::<std::collections::BTreeSet<_>>();
-        let same_base = current.baseline == self.seen.baseline
-            && current.baseline_colors == self.seen.baseline_colors
-            && current.baseline_curves == self.seen.baseline_curves
-            && current.baseline_tip == self.seen.baseline_tip
-            && current.baseline_texture == self.seen.baseline_texture
-            && current.baseline_brush_type == self.seen.baseline_brush_type
-            && current.colors == self.seen.colors
-            && current.tip == self.seen.tip
-            && current.texture == self.seen.texture
-            && current.brush_type == self.seen.brush_type;
-        let single = if same_base && keys.len() == 1 && curve_keys.is_empty() {
-            keys.first().map(|key| (*key).clone())
-        } else if same_base && keys.is_empty() && curve_keys.len() == 1 {
-            curve_keys.first().map(|input| format!("curve:{}", input.key()))
-        } else {
-            None
-        };
-        if single.is_none() || single != self.last || self.undo.is_empty() {
-            self.undo.push(std::mem::replace(&mut self.seen, current.clone()));
-        } else {
-            self.seen = current.clone();
-        }
-        self.last = single;
-        self.redo.clear();
-        false
-    }
-    pub fn break_coalescing(&mut self) {
-        self.last = None;
-    }
-    pub fn created(&mut self, origin: BrushOrigin) {
-        self.origin = Some(origin);
-    }
-    pub fn step(&mut self, redo: bool) -> Option<BrushStep> {
-        if !redo && self.undo.is_empty() {
-            return self.origin.take().map(BrushStep::Uncreate);
-        }
-        let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
-        let target = from.pop()?;
-        to.push(std::mem::replace(&mut self.seen, target.clone()));
-        self.last = None;
-        Some(BrushStep::Values(target))
-    }
-    pub fn can(&self, redo: bool) -> bool { if redo { !self.redo.is_empty() } else { !self.undo.is_empty() || self.origin.is_some() } }
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BrushValues {
+    pub baseline: Option<BrushFields>,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    pub overrides: BrushFields,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1154,6 +1070,13 @@ pub struct BrushSettingsView {
     pub pad_color: [f32; 4],
     pub can_undo: bool,
     pub can_redo: bool,
+    pub undo_tooltip: String,
+    pub redo_tooltip: String,
+    pub page: crate::brush_library::LibraryPage,
+    pub can_back: bool,
+    pub set_label: Arc<str>,
+    pub highlighted_brush: Option<u32>,
+    pub library: Option<crate::brush_library::BrushLibraryView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1306,6 +1229,7 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub base_preset: u32,
     pub toolbar_context: crate::ToolbarContext,
     pub title: Arc<str>,
+    pub set_label: Arc<str>,
     pub name_check: Option<BrushNameCheck>,
     pub own: bool,
     pub space: layer_core::color::RgbSpace,
@@ -1371,10 +1295,22 @@ pub(crate) fn unavailable_view(
         pad_color: [0.0; 4],
         can_undo: false,
         can_redo: false,
+        undo_tooltip: localizer.text(MessageId::BRUSH_SETTINGS_UNDO).to_string(),
+        redo_tooltip: localizer.text(MessageId::BRUSH_SETTINGS_REDO).to_string(),
+        page: crate::brush_library::LibraryPage::Brush,
+        can_back: true,
+        set_label: Arc::from(""),
+        highlighted_brush: None,
+        library: None,
     }
 }
 
-pub(crate) fn view(input: BrushSettingsInput<'_>, session: &BrushSettingsSession, localizer: &Localizer) -> BrushSettingsView {
+pub(crate) fn view(
+    input: BrushSettingsInput<'_>,
+    session: &BrushSettingsSession,
+    history: &crate::brush_library::BrushWindowHistory,
+    localizer: &Localizer,
+) -> BrushSettingsView {
     let changed = |id: &str| tool_settings::value(input.brush, id) != tool_settings::value(input.defaults, id);
     let about = |id: &str| tool_settings::about(id).map_or_else(|| Arc::from(""), |about| localizer.text(about));
     let scoped = |action: crate::UiAction| crate::UiAction::ToolbarEdit { context: input.toolbar_context, action: Box::new(action) };
@@ -1990,8 +1926,34 @@ pub(crate) fn view(input: BrushSettingsInput<'_>, session: &BrushSettingsSession
         menu,
         naming: session.naming,
         pad_color: input.pad_color,
-        can_undo: session.history.can(false),
-        can_redo: session.history.can(true),
+        can_undo: history.can(false),
+        can_redo: history.can(true),
+        undo_tooltip: undo_step_tooltip(history, false, localizer),
+        redo_tooltip: undo_step_tooltip(history, true, localizer),
+        page: session.page,
+        can_back: true,
+        set_label: input.set_label,
+        highlighted_brush: session.highlight_brush,
+        library: None,
+    }
+}
+
+pub(crate) fn undo_step_tooltip(
+    history: &crate::brush_library::BrushWindowHistory,
+    redo: bool,
+    localizer: &Localizer,
+) -> String {
+    if let Some(step) = history.next_label(redo) {
+        let mut args = FluentArgs::new();
+        args.set("step", step);
+        localizer.format(
+            if redo { MessageId::BRUSH_LIBRARY_REDO_STEP } else { MessageId::BRUSH_LIBRARY_UNDO_STEP },
+            &args,
+        )
+    } else {
+        localizer
+            .text(if redo { MessageId::BRUSH_SETTINGS_REDO } else { MessageId::BRUSH_SETTINGS_UNDO })
+            .to_string()
     }
 }
 

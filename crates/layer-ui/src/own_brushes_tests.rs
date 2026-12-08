@@ -135,7 +135,13 @@ fn delete_returns_references_to_the_base_brush_and_undo_restores_them() {
         ("Deleted Spray Copy", 1, NoticeActionId::Undo, "Undo"));
 
     s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
-    assert_eq!(s.tools, before);
+    assert!(s.tools.next_deletion > before.next_deletion);
+    assert!(s.tools.deleted.is_empty() && s.tools.deletion_epochs.is_empty());
+    assert_eq!(ResolvedLibrary::of(&s.tools).brushes_of(SetKey::Builtin(ToolGroup::Airbrush)), ResolvedLibrary::of(&before).brushes_of(SetKey::Builtin(ToolGroup::Airbrush)));
+    let mut restored = s.tools.clone();
+    restored.next_deletion = before.next_deletion;
+    restored.members = before.members.clone();
+    assert_eq!(restored, before);
     assert_eq!((s.state.brush.preset, s.state.brush_settings.as_ref().unwrap().changes), (copy, 1));
     assert!(s.state.tool_panel_settings().any(|setting| setting.id == "spacing"));
     assert_eq!(s.state.settings.slider_bookmarks.get(&copy.to_string()), Some(&bookmarks));
@@ -147,12 +153,15 @@ fn delete_returns_references_to_the_base_brush_and_undo_restores_them() {
     let next = s.state.brush.preset;
     assert_ne!(next, copy, "a deleted brush's id is not reused");
     assert!(!s.state.settings.slider_bookmarks.contains_key(&next.to_string()), "and none of the deleted brush's bookmarks");
-    s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
-    assert!(s.tools.brushes.contains_key(&copy) && s.tools.brushes.contains_key(&next), "undoing the deletion restores it beside the newer brush");
+    assert!(s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).is_err(), "a later step retires the earlier notice Undo");
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert!(!s.tools.brushes.contains_key(&next));
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert!(s.tools.brushes.contains_key(&copy));
 }
 
 #[test]
-fn undoing_a_delete_after_its_name_was_reused_restores_the_brush_under_a_free_name() {
+fn undoing_a_delete_after_its_name_was_reused_retires_the_old_notice_and_unwinds_in_order() {
     use crate::{BrushSettingsAction, NoticeActionId};
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
     let spray = DefaultBrushPreset::Spray as u32;
@@ -167,11 +176,12 @@ fn undoing_a_delete_after_its_name_was_reused_restores_the_brush_under_a_free_na
     let newer = s.state.brush.preset;
     assert_eq!(label(&s, newer), name, "the new copy takes the freed name");
 
-    s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert!(s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).is_err());
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert!(!s.tools.brushes.contains_key(&newer));
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
     assert_eq!(s.state.brush.preset, deleted);
-    assert_eq!(label(&s, newer), name, "the newer brush keeps its name");
-    assert_ne!(label(&s, deleted), name, "the restored brush takes a free name");
-    assert!(s.check_brush_name(newer, &label(&s, deleted)).is_err() && s.check_brush_name(deleted, &name).is_err(), "both names stay distinct in the group");
+    assert_eq!(label(&s, deleted), name);
     s.tools.validate().unwrap();
 }
 
@@ -356,7 +366,7 @@ fn duplicating_names_the_copy_in_place_beside_its_original_and_undo_removes_it()
     assert_eq!(s.state.brush.preset, paintbrush, "Undo removes the copy and returns to its original");
     assert!(!s.tools.brushes.contains_key(&newest) && !listed(&s).contains(&newest));
     assert_eq!(spacing(&s), original * 2., "the original keeps its changes");
-    assert!(!s.state.brush_settings.as_ref().unwrap().can_redo);
+    assert!(s.state.brush_settings.as_ref().unwrap().can_redo);
 
     brush_settings(&mut s, A::SaveAsNew).unwrap();
     let saved = s.state.brush.preset;

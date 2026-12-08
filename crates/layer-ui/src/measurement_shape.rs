@@ -80,7 +80,7 @@ pub(crate) fn identities(state:&UiState)->Vec<PanelMeasurementIdentity> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn state()->UiState {crate::session::test_support::session(Platform::Windows).state().clone()}
+    fn state()->UiState {crate::session::test_support::session(Platform::Windows).state}
     fn identity(state:&UiState,panel:Panel)->PanelMeasurementIdentity {identities(state).into_iter().find(|identity|identity.panel==panel).unwrap()}
     #[test]
     fn color_and_numeric_edits_preserve_every_panel_measurement_identity() {
@@ -110,14 +110,14 @@ mod tests {
     }
     #[test]
     fn declared_color_height_requires_the_wheel_to_own_the_body() {
-        let mut state = state();
+        let mut session = crate::session::test_support::session(Platform::Windows);
         let panel = Panel::Color;
-        assert_eq!(identity(&state, panel).height_for_width, Some(PanelHeightForWidth::ColorWheel { hdr: false }));
-        state.colors.set_document_depth(layer_core::color::SampleDepth::F16).unwrap();
-        assert_eq!(identity(&state, panel).height_for_width, Some(PanelHeightForWidth::ColorWheel { hdr: true }));
+        assert_eq!(identity(session.state(), panel).height_for_width, Some(PanelHeightForWidth::ColorWheel { hdr: false }));
+        session.state.colors.set_document_depth(layer_core::color::SampleDepth::F16).unwrap();
+        assert_eq!(identity(session.state(), panel).height_for_width, Some(PanelHeightForWidth::ColorWheel { hdr: true }));
         for visible in [vec![], vec![PanelControl::ColorWheel, PanelControl::BrushSize]] {
-            state.workspace.layout.panel_mut(panel).unwrap().content = PanelContent::Controls { visible };
-            assert_eq!(identity(&state, panel).height_for_width, None);
+            session.mutate_session(|m| m.workspace.layout.panel_mut(panel).unwrap().content = PanelContent::Controls { visible }).unwrap();
+            assert_eq!(identity(session.state(), panel).height_for_width, None);
         }
     }
 

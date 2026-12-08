@@ -1,5 +1,6 @@
 use crate::interaction::{Interaction, PointerContact};
 use crate::layout::DividerDrag;
+use crate::session_gate::{GateError, GateResult};
 use crate::*;
 use layer_core::{DefaultBrushPreset, Document, LayerKind, StrokeTool};
 #[cfg(test)]
@@ -51,6 +52,8 @@ pub use renderer_lifecycle::{CanvasNotice, LaunchMark, LaunchReadiness, LaunchVi
 mod session_bubbles;
 #[path = "session_brush_settings.rs"]
 mod session_brush_settings;
+#[path = "session_brush_library.rs"]
+mod session_brush_library;
 #[path = "zen_peek.rs"]
 mod zen_peek;
 #[path = "edge_contacts.rs"]
@@ -298,7 +301,7 @@ pub struct UiSession<R: CanvasRenderer> {
     customization_copy: std::cell::RefCell<CustomizationCopy>,
     command_search: command_catalog::CommandSearch,
     engine: CanvasEngine<R>,
-    state: UiState,
+    pub(crate) state: UiState,
     last_toolbar_context: Option<ToolbarContext>,
     frame_commands_pending: bool,
     published_idle: IdleGates,
@@ -350,6 +353,8 @@ pub struct UiSession<R: CanvasRenderer> {
     vector_points: vector_points::VectorPoints,
     figure_options: figures::FigureOptions,
     brush_settings: Option<crate::brush_settings::BrushSettingsSession>,
+    pub(crate) brush_history: crate::brush_library::BrushWindowHistory,
+    pub(crate) brush_op_queue: crate::session_gate::BrushOpQueue,
     brush_pad: Option<crate::toolbar_preview::PadGeometry>,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
     active_dispatch_seq: Option<u64>,
@@ -393,9 +398,9 @@ pub struct UiSession<R: CanvasRenderer> {
     workspace_drag_tabs: std::sync::Arc<[TabHit]>,
     workspace_model_revision: u64,
     workspace_content_revision: u64,
-    workspace_history: workspace::WorkspaceHistory,
+    pub(crate) workspace_history: crate::Gated<workspace::WorkspaceHistory>,
     workspace_transition: bool,
-    workspace_read_only: bool,
+    pub(crate) workspace_read_only: bool,
     workspace_preview: Option<WorkspaceState>,
     pub(crate) managed_workspace: Option<ManagedWorkspace>,
     interaction: Interaction,
@@ -404,7 +409,7 @@ pub struct UiSession<R: CanvasRenderer> {
     layer_interaction: art_layers::LayerInteraction,
     layer_preview_revisions: art_layers::PreviewRevisions,
     effect_catalog: layer_core::EffectCatalog,
-    tools: tools::ToolMemory,
+    pub(crate) tools: crate::Gated<tools::ToolMemory>,
     tool_origin: Option<(DrawerAnchor, tool_slots::ToolControlGroup)>,
     pending_tool_drawer: Option<(DrawerAnchor, DrawerAnchor, ToolVariant)>,
     files: document_files::DocumentFiles,
@@ -586,6 +591,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let effect_catalog = layer_core::bundled_effect_catalog().clone();
         effects::validate_catalog_labels(&effect_catalog, &localization)?;
         engine.set_pressure_curve(Settings::default().pressure_curve.into());
+        let (tools, tool_slots, workspace, workspace_history, brush_op_queue) =
+            crate::session_gate::initial_gated_state(platform);
         let mut session = Self {
             asset_writer:Default::default(),
             pressure_calibration: Default::default(),
@@ -652,6 +659,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             vector_points: Default::default(),
             figure_options: Default::default(),
             brush_settings: None,
+            brush_history: Default::default(),
+            brush_op_queue,
             brush_pad: None,
             deferred_edits: Default::default(),
             active_dispatch_seq: None,
@@ -695,7 +704,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             workspace_drag_tabs: Default::default(),
             workspace_model_revision: 0,
             workspace_content_revision: 0,
-            workspace_history: workspace::WorkspaceHistory::default(),
+            workspace_history,
             workspace_transition: false,
             workspace_read_only: false,
             workspace_preview: None,
@@ -705,7 +714,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             next_request: 1,
             layer_interaction: Default::default(),
             layer_preview_revisions: Default::default(),
-            tools: tools::ToolMemory::default(),
+            tools,
             pending_tool_drawer: None,
             tool_origin: None,
             files: document_files::DocumentFiles::default(),
@@ -713,7 +722,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 fill_gesture:None,
                 pressure_calibration: None,
                 tilt_calibration: None,
-                tool_slots: ToolSlotMemory::default(),
+                tool_slots,
+                library_faces: brush_library::LibraryFaces::default(),
                 localization: localization.clone(),
                 soft_proof: false,
                 preview_sdr: false,
@@ -728,7 +738,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 fullscreen: false,
                 reduced_motion: false,
                 high_contrast: false,
-                workspace: WorkspaceState::for_platform(platform),
+                workspace,
                 phone: PhoneState { platform: Some(platform), ..Default::default() },
                 workspace_ready: false,
                 brush: BrushState {
@@ -787,6 +797,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.state.color_library.ensure_starters_localized(&session.state.localization);
         session.files.saved_rasters = document_files::SavedRasters::of(&session.engine.document().artwork);
         session.refresh_feedback_config();
+        let preset = session.state.brush.preset;
+        session.mutate_session(|m| { m.tools.remember(preset); }).map_err(GateError::into_message)?;
         session.apply_brush()?;
         session.refresh_document();
         session.histogram_copy();
@@ -1611,15 +1623,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                     // Native search entry/list owns text, IME and navigation.
                     return Ok(reply);
                 }
-                if self.brush_settings.as_ref().is_some_and(|session| session.undo_focus) && self.brush_editable() {
-                    let naming = self.brush_settings.as_ref().is_some_and(|session| session.naming);
+                if self.brush_settings.as_ref().is_some_and(|session| session.undo_focus) {
+                    let naming = self.brush_settings.as_ref().is_some_and(|session| session.naming || session.renaming_set.is_some());
                     if pressed && (!editing || (modifiers.command && !naming)) {
                         let chord = KeyChord::new(&key, modifiers);
                         let step = [(CommandId::Undo, BrushSettingsAction::Undo, false), (CommandId::Redo, BrushSettingsAction::Redo, true)]
                             .into_iter()
                             .find(|(command, _, _)| self.state.settings.action_keys(&UiAction::Invoke { command: *command }, self.state.platform).contains(&chord));
                         if let Some((_, action, redo)) = step {
-                            if self.brush_settings.as_ref().is_some_and(|session| session.history.can(redo)) {
+                            if self.brush_history.can(redo) || self.has_pending_brush_op() {
                                 reply.change = reply.change.merged(self.dispatch(UiAction::BrushSettings { action })?);
                             }
                             reply.handled = true;
@@ -1655,9 +1667,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if key == "escape" && !editing && self.canvas_idle() && !self.interaction.facts.popup_open
                         && self.brush_settings.as_ref().is_some_and(|session| session.focused)
                     {
-                        if let Some((input, epoch)) = self.brush_settings.as_ref().and_then(|session| session.curve_drag.as_ref().map(|drag| (drag.input, session.curve_epoch))) {
-                            self.brush_input_curve_action(input, CurveEditorAction::Key { epoch, key_event: "Escape".into(), pressed: true, repeat: false, modifiers })?;
-                            reply.change = reply.change.merged(self.changed(regions::BRUSH, false));
+                        if let Some((input, epoch)) = self.brush_settings.as_ref().and_then(|session| session.curve_drag.as_ref().filter(|d| d.preset == self.state.brush.preset).map(|drag| (drag.input, session.curve_epoch))) {
+                            reply.change = reply.change.merged(self.dispatch(UiAction::CurveEditor {
+                                target: CurveEditorTarget::BrushInput { input },
+                                action: CurveEditorAction::Key { epoch, key_event: "Escape".into(), pressed: true, repeat: false, modifiers },
+                            })?);
                         } else if self.brush_settings.as_ref().is_some_and(|session| session.naming) {
                             reply.change = reply.change.merged(self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename })?);
                         } else {
@@ -1891,10 +1905,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || floating.is_some()
                     || workspace.is_some()
                 {
-                    self.workspace_history.cancel(&mut self.state.workspace);
-                    self.sync_work_area();
-                    self.refresh_commands();
-                    reply.change = self.changed(regions::LAYOUT | regions::COMMANDS, false);
+                    match self.cancel_workspace_gesture_on_blur() {
+                        Ok(change) => reply.change = change,
+                        Err(GateError::Deferred) => {
+                            self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::CancelWorkspaceGesture);
+                        }
+                        Err(GateError::Failed(_)) => {}
+                    }
                 }
                 self.touch.clear();
             }
@@ -2067,6 +2084,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn cancel_workspace_gesture_on_blur(&mut self) -> GateResult<UiChange> {
+        self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
+        self.sync_work_area();
+        self.refresh_commands();
+        Ok(self.changed(regions::LAYOUT | regions::COMMANDS, false))
+    }
+
     fn drag_workspace(
         &mut self,
         item: DockItem,
@@ -2074,7 +2098,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         position: [f32; 2],
         viewport: [f32; 2],
         tabs: std::sync::Arc<[TabHit]>,
-    ) -> Result<bool, String> {
+    ) -> GateResult<bool> {
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid drag position".into());
@@ -2083,7 +2107,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let Some(drag) = self.workspace_drag.filter(|d| d.original == item) {
                 self.workspace_drag = None;
                 self.workspace_tab_drag = None;
-                self.workspace_history.cancel(&mut self.state.workspace);
+                self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
                 if let Some(DrawerAnchor::Column {
                     column,
                     group,
@@ -2118,10 +2142,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             );
             if let DockItem::Column { column } = item {
                 let Some(source) = layout.collapsed.iter().find(|c| c.id == column) else { return Ok(false) };
-                self.workspace_history.begin_named(
-                    &self.state.workspace,
-                    LayoutChange::panels(LayoutPanelAction::Moved, workspace::description::item_name(&self.state.workspace.layout, item)),
+                let desc = LayoutChange::panels(
+                    LayoutPanelAction::Moved,
+                    workspace::description::item_name(&self.state.workspace.layout, item),
                 );
+                self.mutate_session(|m| m.workspace_history.begin_named(m.workspace, desc))?;
                 self.workspace_drag = Some(WorkspaceDrag {
                     original: item,
                     item,
@@ -2149,10 +2174,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let b = *g.tiles.as_ref()?.tiles.get(index?)?;
                     Some(Bounds { x: g.body().x + b.x, y: g.body().y + b.y, ..b })
                 }) else { return Ok(false) };
-                self.workspace_history.begin_named(
-                    &self.state.workspace,
-                    LayoutChange::panels(LayoutPanelAction::Moved, workspace::description::item_name(&self.state.workspace.layout, item)),
+                let desc = LayoutChange::panels(
+                    LayoutPanelAction::Moved,
+                    workspace::description::item_name(&self.state.workspace.layout, item),
                 );
+                self.mutate_session(|m| m.workspace_history.begin_named(m.workspace, desc))?;
                 self.workspace_drag = Some(WorkspaceDrag {
                     original: item, item, panel, source, detach_bounds: source, source_is_icon: false, torn_off: false,
                     floating: None, preview: None, offset: [position[0] - source.x, position[1] - source.y], press: position,
@@ -2212,10 +2238,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 item
             };
             let whole = matches!(normalized, DockItem::Group { .. });
-            self.workspace_history.begin_named(
-                &self.state.workspace,
-                LayoutChange::panels(LayoutPanelAction::Moved, workspace::description::item_name(&self.state.workspace.layout, item)),
+            let desc = LayoutChange::panels(
+                LayoutPanelAction::Moved,
+                workspace::description::item_name(&self.state.workspace.layout, item),
             );
+            self.mutate_session(|m| {
+                m.workspace_history.begin_named(m.workspace, desc);
+                if whole && source_floating {
+                    let floats = &mut m.workspace.layout.floating;
+                    let index = floats
+                        .iter()
+                        .position(|f| f.root.id() == source_id)
+                        .unwrap();
+                    let floating = floats.remove(index);
+                    floats.push(floating);
+                }
+            })?;
             self.workspace_drag = Some(WorkspaceDrag {
                 position,
                 viewport,
@@ -2245,15 +2283,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                             .then_some(d.anchor)
                     }),
             });
-            if whole && source_floating {
-                let floats = &mut self.state.workspace.layout.floating;
-                let index = floats
-                    .iter()
-                    .position(|f| f.root.id() == source_id)
-                    .unwrap();
-                let floating = floats.remove(index);
-                floats.push(floating);
-            }
             // Measured column drawers are dock projections: keep them available
             // for drops until a move removes their source from the column. Hosts
             // without drawer drag support retain their existing dismissal behavior.
@@ -2275,7 +2304,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.phone_presentation(viewport).is_some() {
             self.workspace_drag = None;
             self.workspace_tab_drag = None;
-            self.workspace_history.cancel(&mut self.state.workspace);
+            self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
             self.interaction.keep_chrome_until_contact = false;
             return Ok(false);
         }
@@ -2286,33 +2315,30 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !matches!(drag.item, DockItem::Column { .. } | DockItem::Tile { .. })
             && drag.detach_bounds.distance_to(position) > crate::layout::WORKSPACE_PROXIMITY
         {
-            self.state.workspace.layout.move_item(
-                viewport,
-                drag.item,
-                DockTarget::Float { position },
-            )?;
-            let group = self.state.workspace.layout.panel_group(drag.panel).unwrap();
-            // Preserve the visible size for pickup; release selects a separate
-            // content-aware height. A list's natural height can be much larger
-            // than its viewport, and a drawer is wider than its collapsed source.
-            // Standalone toolbars still convert to their compact grid; an icon
-            // has no visible panel size, so it keeps the measured/default size.
-            let preserve_size = !(drag.source_is_icon
-                || drag.panel.kind() == PanelKind::Tiles
-                    && self.state.workspace.layout.group_panels(group)?.len() == 1);
-            if preserve_size {
-                let floating = self
-                    .state
-                    .workspace
-                    .layout
-                    .floating
-                    .iter_mut()
-                    .find(|f| f.root.id() == group)
-                    .unwrap();
-                floating.width = drag.source.width;
-                floating.default_width = Some(drag.source.width);
-                floating.height = Some(drag.source.height);
-            }
+            let (group, preserve_size) = self.try_mutate_session(|m| {
+                m.workspace.layout.move_item(
+                    viewport,
+                    drag.item,
+                    DockTarget::Float { position },
+                )?;
+                let group = m.workspace.layout.panel_group(drag.panel).unwrap();
+                let preserve_size = !(drag.source_is_icon
+                    || drag.panel.kind() == PanelKind::Tiles
+                        && m.workspace.layout.group_panels(group)?.len() == 1);
+                if preserve_size {
+                    let floating = m
+                        .workspace
+                        .layout
+                        .floating
+                        .iter_mut()
+                        .find(|f| f.root.id() == group)
+                        .unwrap();
+                    floating.width = drag.source.width;
+                    floating.default_width = Some(drag.source.width);
+                    floating.height = Some(drag.source.height);
+                }
+                Ok((group, preserve_size))
+            })?;
             let floated = self
                 .layout(viewport)
                 .groups
@@ -2323,8 +2349,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             drag.torn_off = true;
             drag.preview = Some(floated.bounds);
             drag.item = DockItem::Group { group };
-            // A ribbon becomes a compact vertical grid, with its grip at the
-            // bottom. Tabbed groups keep the original header grab offset.
             drag.offset = if floated.tabs_visible {
                 [
                     self.workspace_tab_drag
@@ -2348,14 +2372,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 preview.x = position[0] - drag.offset[0];
                 preview.y = position[1] - drag.offset[1];
             }
-            // Fit the eventual floating placement, independently of the live
-            // preview. Release over a dock uses the contact's validated target;
-            // release elsewhere exposes this fitted layout in the same undo.
-            self.state.workspace.layout.move_floating(
-                group,
-                [position[0] - drag.offset[0], position[1] - drag.offset[1]],
-                viewport,
-            )?;
+            self.try_mutate_session(|m| {
+                m.workspace.layout.move_floating(
+                    group,
+                    [position[0] - drag.offset[0], position[1] - drag.offset[1]],
+                    viewport,
+                )
+            })?;
         }
         self.workspace_drag = Some(drag);
         let mut torn = None;
@@ -2363,27 +2386,30 @@ impl<R: CanvasRenderer> UiSession<R> {
             if drag.moved
                 && let Some(hint) = self.drop_hint(viewport, position, &self.workspace_drag_tabs, item, None)
             {
-                self.state
-                    .workspace
-                    .layout
-                    .move_item(viewport, drag.item, hint.target)?;
+                self.try_mutate_session(|m| m.workspace.layout.move_item(viewport, drag.item, hint.target))?;
             } else if let Some(grab) = self.tile_dropped_outside_its_toolbar(drag.item, drag.moved, position, viewport) {
                 torn = Some(grab);
             } else if drag.moved
                 && let (Some(group), Some(preview)) = (drag.floating, drag.preview)
             {
-                self.state.workspace.layout.settle_floating_drop(
-                    group,
-                    viewport,
-                    preview,
-                    (!drag.source_is_icon).then_some(drag.source.height),
-                    drag.torn_off,
-                )?;
+                let pending = self.try_mutate_session(|m| {
+                    m.workspace.layout.settle_floating_drop(
+                        group,
+                        viewport,
+                        preview,
+                        (!drag.source_is_icon).then_some(drag.source.height),
+                        drag.torn_off,
+                    )?;
+                    if drag.torn_off {
+                        let layout = &m.workspace.layout;
+                        Ok(layout.group_panels(group)?.iter().copied().filter(|panel|
+                            !layout.measurements.iter().any(|measurement| measurement.panel == *panel && measurement.content_height > 0.)
+                        ).collect::<Vec<_>>())
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })?;
                 if drag.torn_off {
-                    let layout = &mut self.state.workspace.layout;
-                    let pending: Vec<_> = layout.group_panels(group)?.iter().copied().filter(|panel|
-                        !layout.measurements.iter().any(|measurement| measurement.panel == *panel && measurement.content_height > 0.)
-                    ).collect();
                     self.floating_auto_fit.retain(|(id, _)| *id != group);
                     if !pending.is_empty() {
                         self.floating_auto_fit.push((group, pending));
@@ -2392,11 +2418,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             self.workspace_drag = None;
             self.workspace_tab_drag = None;
-            if matches!(drag.item, DockItem::Tile { .. }) {
-                self.workspace_history.finish(&self.state.workspace);
-            } else {
-                self.workspace_history.finish_move(&mut self.state.workspace);
-            }
+            self.mutate_session(|m| {
+                if matches!(drag.item, DockItem::Tile { .. }) {
+                    m.workspace_history.finish(m.workspace);
+                } else {
+                    m.workspace_history.finish_move(m.workspace);
+                }
+            })?;
             self.interaction.keep_chrome_until_contact = false;
         }
         let Some(grab) = torn else { return Ok(false) };
@@ -2784,6 +2812,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::LiquifyReset | CommandId::LiquifyAdjust => idle && (self.operation.liquify.is_some() || !self.engine.liquify_contexts().is_empty()),
             CommandId::QuickMask | CommandId::NewSelectionLayer => idle,
             CommandId::EditBrush => self.brush_editable() || self.brush_settings.is_some(),
+            CommandId::BrushLibrary | CommandId::NewBrushSet | CommandId::ImportBrushes | CommandId::ExportBrushSet => true,
             CommandId::ResetBrush => self.brush_editable() && self.tools.has_changes(self.state.brush.preset),
             CommandId::SaveSelectionLayer => idle && self.has_selection(),
             CommandId::ReturnToArtwork | CommandId::ResetMaskColors | CommandId::SwapMaskColors => idle && self.selection_masks.target().is_some(),
@@ -3182,7 +3211,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !action.is_host_report() {self.storage_activity.touch();}
         self.sync_workspace_view();
         let before_colors = self.vector_color_snapshot();
-        let mut result=self.dispatch_inner(action);
+        let mut result = self.run_gated_dispatch(action, Self::dispatch_inner);
         if let Ok(change) = &mut result {
             match self.recolor_selected_vector_paths(before_colors) {
                 Ok((regions, wake)) if regions != 0 || wake => {
@@ -3222,7 +3251,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.deferred_edits.iter().filter_map(|edit| edit.action_seq).min()
     }
 
-    fn dispatch_inner(&mut self, action: UiAction) -> Result<UiChange, String> {
+    fn dispatch_inner(&mut self, action: UiAction) -> GateResult<UiChange> {
         if let UiAction::LayerDropPreview { probe } = action {
             let hint = probe.matches_context(self.state.document_file.epoch, self.engine.document().revision,
                 self.managed_workspace.as_ref().map(|w| w.id.as_str()))
@@ -3249,11 +3278,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if self.phone_layout().is_some() {
             if matches!(action, UiAction::Invoke { command: CommandId::Drawings }) {
-                return self.dispatch(UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::Drawings } });
+                return Ok(self.dispatch(UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::Drawings } })?);
             }
             if matches!(action, UiAction::Invoke { command: CommandId::CustomizeWorkspaceUi }
                 | UiAction::Customize { action: CustomizationAction::Header { action: HeaderAction::Edit { editing: true } } }) {
-                return Err(self.localization().text(MessageId::WORKSPACE_PHONE_TITLE_BAR_UNAVAILABLE).to_string());
+                return Err(self.localization().text(MessageId::WORKSPACE_PHONE_TITLE_BAR_UNAVAILABLE).to_string().into());
             }
             if matches!(action, UiAction::Invoke { command: CommandId::ZenMode }) {
                 self.state.phone.hidden = !self.state.phone.hidden;
@@ -3278,7 +3307,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.record_paint(before, swap && result.is_ok());
         result
     }
-    fn dispatch_action(&mut self, action: UiAction) -> Result<UiChange, String> {
+    fn dispatch_action(&mut self, action: UiAction) -> GateResult<UiChange> {
         if let UiAction::PenInput{device,sample}=action {
             if device.key.is_empty() || sample.is_some_and(|v|v.iter().any(|n|!n.is_finite()) || v[..7].iter().any(|n|!(*n as f32).is_finite()) || v[7]<0. || v[7]>=u64::MAX as f64 || v[8]<0. || v[8]>4. || v[8].fract()!=0.) {return Err("Invalid pen input".into());}
             self.register_pen_device(&device);
@@ -3292,7 +3321,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(self.changed(regions,false));
         }
         if let UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key }, action } = action {
-            return self.dispatch(UiAction::Effect { action: action.effect(layer, &key) });
+            return Ok(self.dispatch(UiAction::Effect { action: action.effect(layer, &key) })?);
         }
         if !action.is_host_report() {
             self.engine.complete_liquify_momentum();
@@ -3305,15 +3334,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.defer_document_action(&action) { return Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)); }
         self.dispatch_admitted_action(action, transforming, cropping, revision)
     }
-    fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64) -> Result<UiChange, String> {
+    fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64) -> GateResult<UiChange> {
         if let UiAction::ScopedColorContact { scope, phase, action } = action {
-            return self.scoped_color_contact(scope, phase, action, |session, action| {
-                session.dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision)
-            });
+            return Ok(self.scoped_color_contact(scope, phase, action, |session, action| {
+                session
+                    .dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision)
+                    .map_err(GateError::into_message)
+            })?);
         }
         self.end_holds_for_tool_choice(&action);
         if let UiAction::CommandSearch { action } = action {
-            return self.command_search_action(action);
+            return Ok(self.command_search_action(action)?);
         }
         if let UiAction::ToolbarEdit { context, action } = action {
             if context != self.state.toolbar_context() || !(self.state.toolbar_edit_allowed(&action) || self.toolbar_binding_allowed(&action)) {
@@ -3322,21 +3353,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 return Err("This toolbar control belongs to a previous tool or edit target".into());
             }
-            return self.dispatch(*action);
+            self.replace_gated_action((*action).clone());
+            return Ok(self.dispatch(*action)?);
         }
         if let UiAction::MeasureCanvasBar { measure } = action {
-            return self.measure_canvas_bar(measure);
+            return Ok(self.measure_canvas_bar(measure)?);
         }
         if let UiAction::RevealCanvasBar { context, hold } = action {
-            return self.reveal_canvas_bar(context, hold);
+            return Ok(self.reveal_canvas_bar(context, hold)?);
         }
         if let UiAction::CanvasBarEdit { context, action } = action {
-            return self.canvas_bar_edit(context, *action);
+            self.replace_gated_action((*action).clone());
+            return Ok(self.canvas_bar_edit(context, *action)?);
         }
         if let UiAction::ColorEdit { context, action } = action {
             let current = if matches!(&action, ColorAction::PickWheel { .. }) { self.color_wheel_context() } else { self.color_edit_context() };
             if context != current { return Ok(UiChange::default()); }
-            return self.dispatch(UiAction::Color { action });
+            return Ok(self.dispatch(UiAction::Color { action })?);
         }
         if let UiAction::Notice { id, accept, action } = action {
             return self.notice_action(id, accept, action);
@@ -3419,7 +3452,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tool_before = (self.state.brush.tool, self.layer_interaction.tool);
         let configuring_picker = self.eyedropper.picking.previous.is_some()
             && matches!(&action, UiAction::ColorPicker { .. });
-        let choosing_drawing_set = matches!(&action, UiAction::SelectBrushSet { .. })
+        let choosing_drawing_set = matches!(&action, UiAction::SelectBrushSet { .. } | UiAction::SelectLibrarySet { .. })
             && self.state.customization.drawer.as_ref().is_some_and(|drawer|
                 drawer.columns.iter().flatten().any(|p| matches!(p, Panel::BrushSets | Panel::SculptSets)));
         let choosing_selection = self.layer_interaction.tool.selection_tool().is_some()
@@ -3444,7 +3477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
         )
         .then(|| {
-            let mut before = self.state.workspace.clone();
+            let mut before = self.state.workspace.snapshot();
             self.state
                 .customization
                 .committed_header(&mut before.layout);
@@ -3534,8 +3567,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let control = self.state.workspace.layout.anchor_control(DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) }).ok_or("The tool no longer exists")?;
                         return self.activate_tool(control, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) });
                     }
-                    PhoneAction::RemoveTool { tile } => self.state.workspace.layout.remove_phone_tool(tile)?,
-                    PhoneAction::MoveTool { tile, before } => self.state.workspace.layout.move_phone_tool(tile, before)?,
+                    PhoneAction::RemoveTool { tile } => self.try_mutate_session(|m| m.workspace.layout.remove_phone_tool(tile))?,
+                    PhoneAction::MoveTool { tile, before } => self.try_mutate_session(|m| m.workspace.layout.move_phone_tool(tile, before))?,
                     PhoneAction::InsertTools { before } => {
                         if self.state.workspace.layout.phone.is_none() { return Err("The phone toolbar isn't resolved".into()); }
                         self.state.phone.menu = false;
@@ -3559,7 +3592,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 Edge::Right => position[0] >= phone.bars[0].x,
                                 _ => position[1] <= phone.bars[0].y + phone.tile,
                             };
-                            if inside && target { return self.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }); }
+                            if inside && target { return Ok(self.dispatch(UiAction::Phone { action: PhoneAction::SwapSides })?); }
                         }
                         return Ok(UiChange::default());
                     }
@@ -3606,9 +3639,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::PropertyColorValue { target, color } => {
                 if self.property_color_target(&target).is_some() {
-                    return self.dispatch(UiAction::Effect { action: EffectAction::Set {
+                    return Ok(self.dispatch(UiAction::Effect { action: EffectAction::Set {
                         layer: target.layer, key: target.key, value: layer_core::EffectValue::Color(color),
-                    } });
+                    } })?);
                 }
                 (0, false)
             }
@@ -3622,18 +3655,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::GradientColorValue { target, color } => {
                 if self.gradient_color_target(&target).is_some() {
                     let position = target.original.stops[target.index].position;
-                    return self.dispatch(UiAction::Effect { action: EffectAction::Gradient {
+                    return Ok(self.dispatch(UiAction::Effect { action: EffectAction::Gradient {
                         target: target.destination, edit: GradientEdit::Stop { index: Some(target.index), position, color: Some(color), remove: false },
-                    } });
+                    } })?);
                 }
                 (0, false)
             }
             UiAction::PaletteCommand { command, .. } => {
                 match command {
-                    PaletteCommand::Library { action } => return self.dispatch(UiAction::Color { action: ColorAction::Library { action } }),
+                    PaletteCommand::Library { action } => return Ok(self.dispatch(UiAction::Color { action: ColorAction::Library { action } })?),
                     PaletteCommand::RenameColor { id } => {
                         if self.state.color_library.active_palette().swatches.iter().any(|s| s.id == id) {
-                            return self.dispatch(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id } } });
+                            return Ok(self.dispatch(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id } } })?);
                         }
                         (0, false)
                     }
@@ -3728,20 +3761,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let column_geometry = resolved.collapsed.iter().find(|candidate| candidate.id == column)
                     .ok_or("Invalid column scroll")?;
                 let offset = offset.clamp(0., column_geometry.scroll_max);
-                let scroll = &mut self.state.workspace.layout.column_scroll;
-                if scroll
-                    .iter()
-                    .find(|(id, _)| *id == column)
-                    .map_or(0., |(_, v)| *v)
-                    == offset
-                {
-                    return Ok(self.changed(0, false));
-                }
-                if let Some((_, v)) = scroll.iter_mut().find(|(id, _)| *id == column) {
-                    *v = offset;
-                } else {
-                    scroll.push((column, offset));
-                }
+                let unchanged = self.mutate_runtime_layout(|rt| {
+                    let scroll = rt.column_scroll;
+                    if scroll.iter().find(|(id, _)| *id == column).map_or(0., |(_, v)| *v) == offset {
+                        return true;
+                    }
+                    if let Some((_, v)) = scroll.iter_mut().find(|(id, _)| *id == column) {
+                        *v = offset;
+                    } else {
+                        scroll.push((column, offset));
+                    }
+                    false
+                });
+                if unchanged { return Ok(self.changed(0, false)); }
                 (LAYOUT, false)
             }
             UiAction::Navigator {
@@ -3961,7 +3993,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             UiAction::LayerGesture { document_epoch, surface, gesture } => {
-                return self.perform_layer_gesture(document_epoch, surface, gesture);
+                return Ok(self.perform_layer_gesture(document_epoch, surface, gesture)?);
             }
             UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(generation) } }
                 if self.state.layer_tools.opacity_generation != generation => return Ok(UiChange::default()),
@@ -3976,13 +4008,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if !measured(inset) {
                     return Err("Invalid workspace bottom clearance".into());
                 }
-                replace_if_changed(&mut self.state.workspace.layout.bottom_inset, inset)
+                self.mutate_runtime_layout(|rt| replace_if_changed(rt.bottom_inset, inset))
             }
             UiAction::MeasureTitlebar { insets } => {
                 if !insets.into_iter().all(measured) {
                     return Err("Invalid titlebar measurement".into());
                 }
-                replace_if_changed(&mut self.state.workspace.layout.titlebar_insets, insets)
+                self.mutate_runtime_layout(|rt| replace_if_changed(rt.titlebar_insets, insets))
             }
             UiAction::MeasureHeader { height, items } => {
                 if !measured(height)
@@ -3998,10 +4030,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if items.iter().any(|m| self.state.workspace.layout.header.entry(m.id).is_err()) {
                     (0, false)
-                } else { replace_if_changed(
-                    &mut self.state.workspace.layout.header_presentation,
-                    HeaderPresentation { height, items },
-                ) }
+                } else {
+                    self.mutate_runtime_layout(|rt| replace_if_changed(rt.header_presentation, HeaderPresentation { height, items }))
+                }
             }
             UiAction::MeasurePanels { measurements } => {
                 self.panel_measurements=self.panel_measurement_cache().accept(measurements)?;
@@ -4009,10 +4040,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let measured=crate::LayoutResolveInput::new(&self.state.workspace.layout,None)
                     .with_cache(self.panel_measurements.clone()).measured_layout(viewport);
                 let grid_changed=self.state.workspace.layout.layout_grid!=measured.layout_grid;
-                self.state.workspace.layout.layout_grid=measured.layout_grid;
+                self.mutate_runtime_layout(|rt| *rt.layout_grid = measured.layout_grid);
                 let accepted=measured.measurements;
                 if !grid_changed && self.state.workspace.layout.measurements == accepted { (0, false) } else if self.floating_auto_fit.is_empty() {
-                    self.state.workspace.layout.measurements = accepted;
+                    self.mutate_runtime_layout(|rt| *rt.measurements = accepted);
                     (LAYOUT, false)
                 } else {
                     let before = self.state.workspace.layout.resolved(viewport);
@@ -4024,9 +4055,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                             Some((*group, measured, before.groups.iter().find(|placed| placed.id == *group)?.bounds))
                         }
                     }).collect();
-                    self.state.workspace.layout.measurements = accepted;
+                    self.mutate_runtime_layout(|rt| *rt.measurements = accepted);
                     for (group, measured, preview) in first {
-                        self.state.workspace.layout.settle_floating_drop(group, viewport, preview, Some(preview.height), true)?;
+                        self.try_mutate_session(|m| m.workspace.layout.settle_floating_drop(group, viewport, preview, Some(preview.height), true))?;
                         if let Some((_, panels)) = self.floating_auto_fit.iter_mut().find(|(id, _)| *id == group) {
                             panels.retain(|pending| !measured.contains(pending));
                         }
@@ -4060,10 +4091,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let Some(b) = self.layout(viewport).groups.into_iter().find(|g| g.id == group && g.floating).map(|g| g.bounds) else {
                         return Ok(UiChange::default());
                     };
-                    self.workspace_history.begin_named(
-                        &self.state.workspace,
-                        LayoutChange::panels(LayoutPanelAction::Resized, workspace::description::item_name(&self.state.workspace.layout, DockItem::Group { group })),
+                    let desc = LayoutChange::panels(
+                        LayoutPanelAction::Resized,
+                        workspace::description::item_name(&self.state.workspace.layout, DockItem::Group { group }),
                     );
+                    self.mutate_session(|m| m.workspace_history.begin_named(m.workspace, desc))?;
                     self.floating_resize = Some(FloatingResize {
                         group,
                         edge,
@@ -4076,47 +4108,46 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .is_some_and(|resize| resize.group == group)
                     {
                         self.floating_resize = None;
-                        self.workspace_history.cancel(&mut self.state.workspace);
+                        self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
                     }
                 } else {
                     let Some(resize) = self
                         .floating_resize
                         .filter(|resize| resize.group == group && resize.edge == edge)
                         else {return Ok(UiChange::default());};
-                    if let Err(error)=self.state.workspace.layout.resize_floating(
-                        group,
-                        edge,
-                        resize.start,
-                        [position[0] - resize.press[0], position[1] - resize.press[1]],
-                        viewport,
-                    ) {
-                        self.floating_resize=None;
-                        self.workspace_history.finish(&self.state.workspace);
+                    let delta = [position[0] - resize.press[0], position[1] - resize.press[1]];
+                    let res = self.try_mutate_session(|m| {
+                        let out = m.workspace.layout.resize_floating(group, edge, resize.start, delta, viewport);
+                        if out.is_err() || phase == ContactPhase::Up {
+                            m.workspace_history.finish(m.workspace);
+                        }
+                        out
+                    });
+                    if let Err(error) = res {
+                        self.floating_resize = None;
                         return Err(error);
                     }
                     if phase == ContactPhase::Up {
                         self.floating_auto_fit.retain(|(id, _)| *id != group);
                         self.floating_resize = None;
-                        self.workspace_history.finish(&self.state.workspace);
                     }
                 }
                 (LAYOUT, false)
             }
             UiAction::ResetColumnWidth { id, viewport } => {
-                self.state
-                    .workspace
-                    .layout
-                    .reset_column_width(id, viewport)?;
+                self.try_mutate_session(|m| m.workspace.layout.reset_column_width(id, viewport))?;
                 (LAYOUT, false)
             }
             UiAction::DoubleClickPanelHandle { group, viewport } => {
                 valid_viewport(viewport)?;
-                let layout = &mut self.state.workspace.layout;
-                if layout.collapsible_column_for_group(group).is_some() {
-                    layout.set_column_collapsed(group, true, viewport)?;
-                } else {
-                    layout.double_click_panel_handle(group, viewport)?;
-                }
+                self.try_mutate_session(|m| {
+                    let layout = &mut m.workspace.layout;
+                    if layout.collapsible_column_for_group(group).is_some() {
+                        layout.set_column_collapsed(group, true, viewport)
+                    } else {
+                        layout.double_click_panel_handle(group, viewport)
+                    }
+                })?;
                 (LAYOUT, false)
             }
             UiAction::Customize { action } => {
@@ -4138,28 +4169,32 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.state.phone_presentation(viewport).is_some()
                     && matches!(action, CustomizationAction::ToggleColumnDrawer { .. } | CustomizationAction::ToggleToolDrawer { .. } | CustomizationAction::ToggleHeaderDrawer { .. })
                 {
-                    return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_ORIGINATING_TILE_IS_NOT_VISIBLE).to_string());
+                    return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_ORIGINATING_TILE_IS_NOT_VISIBLE).to_string().into());
                 }
-                let mut changed = self.state.customization.edit_localized(
-                    &mut self.state.workspace.layout,
-                    action,
-                    self.state.platform,
-                    viewport,
-                &self.state.localization,
-                )?;
-                if editing_header && self.state.workspace.zen_mode {
-                    self.state.workspace.zen_mode = false;
-                    changed |= LAYOUT;
-                }
-                if changed & LAYOUT != 0
-                    && let Some(before) = workspace_before.as_ref()
-                {
-                    let geometry = before.layout.resolved(viewport);
-                    self.state
-                        .workspace
-                        .layout
-                        .reclaim_removed_columns(&before.layout, &geometry);
-                }
+                let platform = self.state.platform;
+                let before_ref = workspace_before.as_ref();
+                let changed = self.try_mutate_session(|m| {
+                    let mut changed = m.customization.edit_localized(
+                        &mut m.workspace.layout,
+                        action,
+                        platform,
+                        viewport,
+                        m.localization,
+                    )?;
+                    if editing_header && m.workspace.zen_mode {
+                        m.workspace.zen_mode = false;
+                        changed |= LAYOUT;
+                    }
+                    if changed & LAYOUT != 0
+                        && let Some(before) = before_ref
+                    {
+                        let geometry = before.layout.resolved(viewport);
+                        m.workspace
+                            .layout
+                            .reclaim_removed_columns(&before.layout, &geometry);
+                    }
+                    Ok(changed)
+                })?;
                 (changed, false)
             }
             UiAction::ChooseToolVariant { anchor, variant } => return self.choose_tool_variant(anchor,variant),
@@ -4188,7 +4223,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::ActivateHeaderItem { id } => {
                 if self.state.workspace.layout.header.entry(id)?.item == HeaderItem::DocumentTitle {
-                    return self.dispatch(UiAction::Invoke { command: CommandId::Drawings });
+                    return Ok(self.dispatch(UiAction::Invoke { command: CommandId::Drawings })?);
                 }
                 let HeaderItem::Tool { control } =
                     self.state.workspace.layout.header.entry(id)?.item
@@ -4198,15 +4233,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return self.activate_tool(control, DrawerAnchor::Header { id });
             }
             UiAction::RestoreWorkspace { mut workspace } => {
+                self.check_session_gate()?;
                 workspace.validate()?;
                 workspace.layout.open_default_columns(self.state.platform);
                 workspace.layout.adopt_runtime(&self.state.workspace.layout);
                 let bubbles = self.reset_bubbles()?;
-                self.workspace_history.cancel(&mut self.state.workspace);
-                let before = std::mem::replace(&mut self.state.workspace, *workspace);
-                if self.workspace_history.generation().is_some() {
-                    self.workspace_history.record(before, &self.state.workspace);
-                }
+                self.mutate_session(|m| {
+                    m.workspace_history.cancel(m.workspace);
+                    let before = std::mem::replace(m.workspace, *workspace);
+                    if m.workspace_history.generation().is_some() {
+                        m.workspace_history.record(before, m.workspace);
+                    }
+                })?;
                 self.tool_origin = None;
                 self.divider_drag = None;
                 self.floating_resize = None;
@@ -4217,12 +4255,30 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (LAYOUT | CUSTOMIZATION | BUBBLES | bubbles.regions, bubbles.canvas_wake)
             }
             UiAction::FileDrop { id, intent } => {
-                if let Some(reason) = self.command_disabled_reason(intent.command()) { return Err(reason); }
+                if let Some(reason) = self.command_disabled_reason(intent.command()) { return Err(reason.into()); }
                 self.request_document_with_id(id, match intent { ImportIntent::Open => DocumentRequest::Open, ImportIntent::Place => DocumentRequest::Place })?;
                 (DOCUMENT | HOST, false)
             }
             UiAction::Invoke { command } => {
-                if let Some(reason) = self.command_disabled_reason(command) { return Err(reason); }
+                if command.paint_tool().is_some()
+                    || matches!(
+                        command,
+                        CommandId::DrawingBrush
+                            | CommandId::Sculpt
+                            | CommandId::ResetBrush
+                            | CommandId::NewBrushSet
+                            | CommandId::UndoWorkspace
+                            | CommandId::RedoWorkspace
+                            | CommandId::ResetLayout
+                            | CommandId::NewToolbar
+                            | CommandId::ShowCanvasActionBar
+                            | CommandId::ZenMode
+                            | CommandId::PutBackBubbles
+                    )
+                {
+                    self.check_session_gate()?;
+                }
+                if let Some(reason) = self.command_disabled_reason(command) { return Err(reason.into()); }
                 let settings = self.state.settings.clone();
                 let menu = self.state.phone.menu;
                 let (changed, wake) = self.invoke(command)?;
@@ -4231,11 +4287,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (changed | if menu { LAYOUT | CUSTOMIZATION } else { 0 }, wake)
             }
             UiAction::SelectBrush { id } => {
-                self.select_brush(id)?;
+                let resolved_id = if self.tools.exists(id) {
+                    id
+                } else {
+                    self.state.library_faces.fallback_brush(id).unwrap_or(id)
+                };
+                self.select_brush_for_painting(resolved_id)?;
                 let closed = self.close_phone_tool_drawer();
                 (BRUSH | if closed { CUSTOMIZATION } else { 0 }, false)
             }
             UiAction::BrushSettings { action } => return self.brush_settings_action(action),
+            UiAction::BrushLibrary { action } => return self.brush_library_action(action),
             UiAction::CycleTool { family } => {
                 // Honor customized toolbar order, appending absent family tools
                 // in their catalog order. Duplicate tiles never repeat a tool.
@@ -4271,23 +4333,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.invoke(commands[next])?
             }
             UiAction::SelectToolGroup { group } => {
-                if self.layer_interaction.tool != LayerCanvasTool::Paint
-                    || !group.holds(self.state.brush.tool)
-                {
-                    return Err("This group belongs to another tool".into());
-                }
-                self.select_brush(self.tools.group(group))?;
-                (BRUSH, false)
+                self.activate_library_set(crate::brush_library::SetKey::Builtin(group), true)?
             }
             UiAction::SelectBrushSet { group } => {
-                self.select_brush(self.tools.group(group))?;
-                (BRUSH, false)
+                self.activate_library_set(crate::brush_library::SetKey::Builtin(group), false)?
             }
             UiAction::ToggleOtherBrushes => {
                 self.vector_lines.other_brushes_expanded = !self.vector_lines.other_brushes_expanded;
                 self.refresh_tools();
                 (BRUSH, false)
             }
+            UiAction::SelectLibrarySet { set } => self.activate_library_set(set, false)?,
             UiAction::SetBrushSize {value} if matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..}) => {
                 self.edit_region_setting("unfilled_size", value)?;self.refresh_tools();(BRUSH,true)
             }
@@ -4309,10 +4365,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::SetBrushSize { value } => {
                 NumericControl::brush_size().validate(value, MessageId::TOOL_SETTING_SIZE).map_err(|reason| reason.message(&self.state.localization))?;
+                let preset = self.state.brush.preset;
+                self.try_mutate_session(|m| m.tools.set_override(preset, "size", value, m.localization))?;
                 self.state.brush.diameter = value;
                 self.apply_brush()?;
-                self.tools
-                    .set_override(self.state.brush.preset, "size", value, &self.state.localization)?;
                 (BRUSH, false)
             }
             UiAction::SetBrushOpacity { value } => {
@@ -4320,16 +4376,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Err("This setting is not used by the selected tool".into());
                 }
                 NumericControl::percent().validate(value, MessageId::TOOL_SETTING_OPACITY).map_err(|reason| reason.message(&self.state.localization))?;
+                let preset = self.state.brush.preset;
+                self.try_mutate_session(|m| m.tools.set_override(preset, "opacity", value, m.localization))?;
                 self.state.brush.opacity = value;
                 self.apply_brush()?;
-                self.tools
-                    .set_override(self.state.brush.preset, "opacity", value, &self.state.localization)?;
                 (BRUSH, false)
             }
             UiAction::SetBrushStrength { value } => {
                 let id = crate::ToolbarNumericBinding::BrushStrength.field(&self.state)
                     .ok_or("Strength is not used by the selected tool")?.id;
-                return self.dispatch(UiAction::SetToolSetting { id: id.into(), value });
+                return Ok(self.dispatch(UiAction::SetToolSetting { id: id.into(), value })?);
             }
             UiAction::SetColor { rgba } => {
                 if self.selection_masks.target().is_some() {
@@ -4366,7 +4422,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Color { action: ColorAction::Undo } => self.step_paint(false)?,
             UiAction::Color { action: ColorAction::Redo } => self.step_paint(true)?,
             UiAction::ColorContact { phase } => self.color_contact(phase)?,
-            UiAction::PrintProof { .. } => return Err(crate::ColorFeatureError::ProofInactive.proof_message(self.localization())),
+            UiAction::PrintProof { .. } => return Err(crate::ColorFeatureError::ProofInactive.proof_message(self.localization()).into()),
             UiAction::Color { action: ColorAction::EditorMemory { memory } } => {
                 self.state.colors.apply(ColorAction::EditorMemory { memory: memory.clone() })
                     .and_then(|()| self.selection_masks.colors.apply(ColorAction::EditorMemory { memory }))
@@ -4423,12 +4479,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH | COLOR_PREVIEW, true)
             }
             UiAction::ResetToolSetting { id } => {
-                if id == "liquify_amount" { return self.dispatch(UiAction::SetToolSetting { id, value: 1. }); }
+                if id == "liquify_amount" { return Ok(self.dispatch(UiAction::SetToolSetting { id, value: 1. })?); }
                 if id == "drying_time" {
                     if !self.tool_setting_offered(&id) {
                         return Err("This setting is not used by the selected tool".into());
                     }
-                    return self.dispatch(UiAction::SetToolSetting { id, value: WatercolorDrying::DEFAULT_SECONDS });
+                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value: WatercolorDrying::DEFAULT_SECONDS })?);
                 }
                 if id == "tip_order" {
                     return self.brush_settings_action(crate::BrushSettingsAction::ResetSetting { id });
@@ -4443,19 +4499,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                         "height" => canvas.composition().size[1] as f32,
                         _ => 0.,
                     };
-                    return self.dispatch(UiAction::SetToolSetting { id, value });
+                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
                 }
                 let defaults = if id.starts_with("transform_") {
                     let value = match id.as_str() {
                         "transform_width" | "transform_height" => 1.,
                         _ => 0.,
                     };
-                    return self.dispatch(UiAction::SetToolSetting { id, value });
+                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
                 } else if id.starts_with("tonal_") {
                     let value=self.selection_tools.options.tonal.reset_value(&id)?;
-                    return self.dispatch(UiAction::SetToolSetting {id,value});
+                    return Ok(self.dispatch(UiAction::SetToolSetting {id,value})?);
                 } else if let Some(value) = figures::FigureOptions::default_value(&id) {
-                    return self.dispatch(UiAction::SetToolSetting { id, value });
+                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
                 } else if id.starts_with("selection_") {
                     let options = SelectionOptions {
                         constraint: self.selection_tools.options.constraint,
@@ -4476,11 +4532,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let brush = self.tools.defaults(preset)?;
                     let id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
                     let value = tool_settings::value(&brush, &id).ok_or("This setting has no default")?;
-                    return self.dispatch(UiAction::SetToolSetting { id, value });
+                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
                 };
                 let value = defaults.iter().find(|f| f.id == id)
                     .ok_or("This setting has no default")?.value;
-                return self.dispatch(UiAction::SetToolSetting { id, value });
+                return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
             }
             UiAction::TransformReference { reference } => { self.set_transform_reference(reference)?; (BRUSH, false) }
             UiAction::Tonal { action } => {self.tonal_action(action)?;(BRUSH | COMMANDS,true)}
@@ -4492,7 +4548,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     setting.numeric.resolve(setting.value as f64, NumericOperation::Step { steps: steps as f64 }).map(|resolved| resolved.value as f32)
                 }.map_err(|reason| reason.message(&self.state.localization))?;
-                return self.dispatch(UiAction::SetToolSetting { id, value });
+                return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
             }
             UiAction::ToolSettingContact { id, phase, value } => {
                 if id == "drying_time" {
@@ -4510,7 +4566,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(value, Some(phase))? {
                     return Ok(self.changed(regions, wake));
                 } else if id != "liquify_amount" {
-                    return if let Some(value) = value { self.dispatch(UiAction::SetToolSetting { id, value }) }
+                    return if let Some(value) = value { Ok(self.dispatch(UiAction::SetToolSetting { id, value })?) }
                         else { Ok(UiChange::default()) };
                 } else {
                     if phase != ContactPhase::Down && !self.liquify_preview_active() { return Ok(UiChange::default()); }
@@ -4605,10 +4661,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 target,
                 viewport,
             } => {
-                self.state
-                    .workspace
-                    .layout
-                    .move_panel(viewport, panel, target)?;
+                self.try_mutate_session(|m| m.workspace.layout.move_panel(viewport, panel, target))?;
                 (LAYOUT, false)
             }
             UiAction::MoveGroup {
@@ -4616,11 +4669,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 target,
                 viewport,
             } => {
-                self.state.workspace.layout.move_item(
-                    viewport,
-                    DockItem::Group { group },
-                    target,
-                )?;
+                self.try_mutate_session(|m| {
+                    m.workspace.layout.move_item(viewport, DockItem::Group { group }, target)
+                })?;
                 (LAYOUT, false)
             }
             UiAction::MoveColumn {
@@ -4628,15 +4679,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 target,
                 viewport,
             } => {
-                self.state.workspace.layout.move_item(
-                    viewport,
-                    DockItem::Column { column },
-                    target,
-                )?;
+                self.try_mutate_session(|m| {
+                    m.workspace.layout.move_item(viewport, DockItem::Column { column }, target)
+                })?;
                 (LAYOUT, false)
             }
             UiAction::SelectPanelTab { group, panel } => {
-                if !self.state.workspace.layout.select_tab(group, panel).unwrap_or(false) {
+                if !self.mutate_session(|m| m.workspace.layout.select_tab(group, panel).unwrap_or(false))? {
                     return Ok(UiChange::default());
                 }
                 if let Some(previous) = self.state.customization.expanded {
@@ -4652,11 +4701,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 target,
                 viewport,
             } => {
-                self.state.workspace.layout.move_item(
-                    viewport,
-                    DockItem::Tile { panel, tile },
-                    target,
-                )?;
+                self.try_mutate_session(|m| {
+                    m.workspace.layout.move_item(viewport, DockItem::Tile { panel, tile }, target)
+                })?;
                 (LAYOUT, false)
             }
             UiAction::DragDivider {
@@ -4668,7 +4715,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if phase == ContactPhase::Cancel {
                     if self.divider_drag.is_some_and(|(active, _)| active == id) {
                         self.divider_drag = None;
-                        self.workspace_history.cancel(&mut self.state.workspace);
+                        self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
                     }
                     (LAYOUT, false)
                 } else {
@@ -4680,7 +4727,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let Ok(drag) = self.layout_resolve_input().begin_divider_drag(id, position, viewport) else {
                             return Ok(UiChange::default());
                         };
-                        self.workspace_history.begin(&self.state.workspace);
+                        self.mutate_session(|m| m.workspace_history.begin(m.workspace))?;
                         self.divider_drag = Some((id, drag));
                         (0, false)
                     } else {
@@ -4688,17 +4735,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                             .divider_drag
                             .filter(|(active, _)| *active == id)
                             else {return Ok(UiChange::default());};
-                        let original = &self.workspace_history.gesture_start().ok_or("Divider drag is not active")?.layout;
-                        let resolver = self.layout_resolve_input().with_layout(original);
-                        if let Err(error) = self.state.workspace.layout.drag_divider(id, position, viewport, &mut drag, original, &resolver) {
-                            self.divider_drag=None;
-                            self.workspace_history.finish(&self.state.workspace);
+                        let original = self.workspace_history.gesture_start().ok_or("Divider drag is not active")?.layout.clone();
+                        let resolver = self.layout_resolve_input().with_layout(&original);
+                        let res = self.try_mutate_session(|m| {
+                            let out = m.workspace.layout.drag_divider(id, position, viewport, &mut drag, &original, &resolver);
+                            if out.is_err() || phase == ContactPhase::Up {
+                                m.workspace_history.finish(m.workspace);
+                            }
+                            out
+                        });
+                        if let Err(error) = res {
+                            self.divider_drag = None;
                             return Err(error);
                         }
                         self.divider_drag = Some((id, drag));
                         if phase == ContactPhase::Up {
                             self.divider_drag = None;
-                            self.workspace_history.finish(&self.state.workspace);
                         }
                         (LAYOUT, false)
                     }
@@ -4717,10 +4769,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 ];
                 position[usize::from(divider.axis == Axis::Vertical)] +=
                     if forward { 12.0 } else { -12.0 };
-                self.state
-                    .workspace
-                    .layout
-                    .resize_workspace(id, position, viewport)?;
+                self.try_mutate_session(|m| m.workspace.layout.resize_workspace(id, position, viewport))?;
                 (LAYOUT, false)
             }
             UiAction::SetTheme { theme } => {
@@ -4778,7 +4827,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             | PreferenceAction::Reveal { .. }
                     )
                 {
-                    return Err(self.localization().text(MessageId::SETTINGS_NOT_OPEN).to_string());
+                    return Err(self.localization().text(MessageId::SETTINGS_NOT_OPEN).to_string().into());
                 }
                 // Validate edits atomically. Search, navigation and recording
                 // change only view state and never trigger storage or rendering.
@@ -4884,15 +4933,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(before) = workspace_before {
             let divider=self.divider_drag.take().is_some();
             let floating=self.floating_resize.take().is_some();
-            if divider || floating {self.workspace_history.finish(&before);}
-            let mut after = self.state.workspace.clone();
+            let mut after = self.state.workspace.snapshot();
             self.state.customization.committed_header(&mut after.layout);
-            if let Some(description) = workspace_description {
-                self.workspace_history
-                    .record_named(before, &after, description);
-            } else {
-                self.workspace_history.record(before, &after);
-            }
+            self.mutate_session(|m| {
+                if divider || floating { m.workspace_history.finish(&before); }
+                if let Some(description) = workspace_description {
+                    m.workspace_history.record_named(before, &after, description);
+                } else {
+                    m.workspace_history.record(before, &after);
+                }
+            })?;
         }
         if explicit_color
             || revision != self.engine.document().revision
@@ -5033,7 +5083,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             changed |= DOCUMENT;
         }
-        if choosing_tool { self.remember_tool_slots(); }
+        if choosing_tool { self.remember_tool_slots()?; }
         if choosing_tool && !self.temporary_tool() { self.explain_chosen_tool(); }
         if choosing_tool && self.close_halo() { changed |= BUBBLES; }
         if changing_slot_layout && changed & (LAYOUT | CUSTOMIZATION) != 0 {
@@ -5434,12 +5484,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_phone_slider()?;
         self.state.phone.capy_drag = false;
         self.state.toolbar_context_generation += 1;
-        self.workspace_history.cancel(&mut self.state.workspace);
+        let _ = self.mutate_session(|m| {
+            m.workspace_history.cancel(m.workspace);
+            m.customization.cancel_header(&mut m.workspace.layout);
+        });
         self.workspace_drag = None;
         self.workspace_tab_drag = None;
         self.divider_drag = None;
         self.floating_resize = None;
-        self.state.customization.cancel_header(&mut self.state.workspace.layout);
         self.state.customization.drawer = None;
         self.state.customization.column_drawers.clear();
         self.state.phone.menu = false;
@@ -5761,7 +5813,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let after = self.engine.document().revision;
         (before != after).then_some([before, after])
     }
-    fn invoke(&mut self, command: CommandId) -> Result<(u32, bool), String> {
+    fn invoke(&mut self, command: CommandId) -> GateResult<(u32, bool)> {
         use regions::*;
         if let Some(result) = self.object_command(command) {
             result?;
@@ -6025,7 +6077,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.warp_command(command)?;
                 Ok((DOCUMENT | COMMANDS | BRUSH, true))
             }
-            CommandId::PlacementOriginalSize => Err(self.localization().text(MessageId::COMMANDS_ORIGINAL_SIZE_SELECT_IMAGES).to_string()),
+            CommandId::PlacementOriginalSize => Err(self.localization().text(MessageId::COMMANDS_ORIGINAL_SIZE_SELECT_IMAGES).to_string().into()),
             CommandId::Ruler => {
                 self.layer_action(LayerAction::Tool {
                     tool: LayerCanvasTool::Ruler {
@@ -6348,7 +6400,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if !redo && self.remove_vector_path_point()? { return Ok((BRUSH | DOCUMENT | COMMANDS, true)); }
                 if self.operation.active() || self.applying_mode() {
                     if redo {
-                        return Err(self.operation_refusal().to_string());
+                        return Err(self.operation_refusal().to_string().into());
                     }
                     self.finish_transform(false)?;
                     return Ok((BRUSH | DOCUMENT | COMMANDS, true));
@@ -6427,7 +6479,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath
             | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath | CommandId::SimplifyPaths
             | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints => {
-                Err(self.localization().text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER).to_string())
+                Err(self.localization().text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER).to_string().into())
             }
             CommandId::BringToFront | CommandId::BringForward | CommandId::SendBackward | CommandId::SendToBack => {
                 use layer_core::authored::vector::Arrange;
@@ -6461,7 +6513,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((change.regions, change.canvas_wake))
             }
             CommandId::EditBrush => {
-                let action = if self.brush_settings.is_some() {
+                let action = if self.brush_settings.as_ref().is_some_and(|s| s.page == crate::brush_library::LibraryPage::Brush) {
                     crate::BrushSettingsAction::Close
                 } else {
                     crate::BrushSettingsAction::Open
@@ -6469,15 +6521,30 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let change = self.brush_settings_action(action)?;
                 Ok((change.regions, false))
             }
+            CommandId::BrushLibrary => {
+                let change = self.brush_library_action(crate::BrushLibraryAction::OpenLibrary)?;
+                Ok((change.regions, false))
+            }
+            CommandId::NewBrushSet => {
+                let tool = self.brush_settings.as_ref().map_or(self.state.brush.tool, |s| s.browsing_tool);
+                let open = self.brush_library_action(crate::BrushLibraryAction::OpenLibrary)?;
+                let created = self.brush_library_action(crate::BrushLibraryAction::NewSet { tool })?;
+                Ok((open.regions | created.regions, false))
+            }
+            CommandId::ImportBrushes | CommandId::ExportBrushSet => {
+                let open = self.brush_library_action(crate::BrushLibraryAction::OpenLibrary)?;
+                Ok((open.regions, false))
+            }
             CommandId::ResetBrush => {
                 let change = self.brush_settings_action(crate::BrushSettingsAction::ResetAll)?;
                 Ok((change.regions, false))
             }
             CommandId::Settings | CommandId::KeyboardShortcuts | CommandId::About => {
-                let canceled = self
-                    .state
-                    .customization
-                    .cancel_header(&mut self.state.workspace.layout);
+                let canceled = if self.state.customization.header_editing {
+                    self.mutate_session(|m| m.customization.cancel_header(&mut m.workspace.layout))?
+                } else {
+                    false
+                };
                 self.state.customization = CustomizationState::default();
                 self.open_settings(match command {
                     CommandId::KeyboardShortcuts => Some(SettingsPage::Shortcuts),
@@ -6510,7 +6577,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((HOST, false))
             }
             CommandId::ShowCanvasActionBar => {
-                self.state.workspace.layout.canvas_bar ^= true;
+                self.mutate_session(|m| m.workspace.layout.canvas_bar ^= true)?;
                 Ok((LAYOUT | COMMANDS, false))
             }
             CommandId::Website | CommandId::SourceCode => {
@@ -6543,10 +6610,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     })?;
                     return Ok((HOST, false));
                 }
-                self.state
-                    .workspace
-                    .layout
-                    .reset_docking(self.state.platform)?;
+                let platform = self.state.platform;
+                self.try_mutate_session(|m| m.workspace.layout.reset_docking(platform))?;
                 let mut changed = LAYOUT;
                 if let Some(session) = self.brush_settings.as_mut() {
                     session.frame.bounds = None;
@@ -6558,11 +6623,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::UndoWorkspace | CommandId::RedoWorkspace => {
                 let header_editing = self.state.customization.header_editing;
                 let waiting = self.workspace_history.read().cloned();
-                if command == CommandId::UndoWorkspace {
-                    self.workspace_history.undo(&mut self.state.workspace);
-                } else {
-                    self.workspace_history.redo(&mut self.state.workspace);
-                }
+                self.mutate_session(|m| {
+                    if command == CommandId::UndoWorkspace {
+                        m.workspace_history.undo(m.workspace);
+                    } else {
+                        m.workspace_history.redo(m.workspace);
+                    }
+                })?;
                 if self.managed_workspace.is_some()
                     && self.workspace_history.read().is_some_and(|read| Some(read) != waiting.as_ref())
                 {
@@ -6587,10 +6654,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((changed, false))
             }
             CommandId::CustomizeWorkspaceUi => {
-                self.state
-                    .customization
-                    .begin_header(&self.state.workspace.layout);
-                self.state.workspace.zen_mode = false;
+                self.mutate_session(|m| {
+                    m.customization.begin_header(&m.workspace.layout);
+                    m.workspace.zen_mode = false;
+                })?;
                 Ok((LAYOUT | CUSTOMIZATION, false))
             }
             CommandId::NewToolbar | CommandId::ManageToolbars => {
@@ -6604,28 +6671,36 @@ impl<R: CanvasRenderer> UiSession<R> {
                     })?;
                     return Ok((HOST, false));
                 }
-                let changed = self.state.customization.edit_localized(
-                    &mut self.state.workspace.layout,
-                    if command == CommandId::ManageToolbars {
-                        CustomizationAction::ManageToolbars
-                    } else {
-                        CustomizationAction::NewToolbar { group: None }
-                    },
-                    self.state.platform,
-                    self.logical_viewport
-                        .or(self.interaction.viewport)
-                        .unwrap_or(self.state.camera.viewport.map(|v| v as f32)),
-                &self.state.localization,
-                )?;
+                let platform = self.state.platform;
+                let viewport = self.logical_viewport
+                    .or(self.interaction.viewport)
+                    .unwrap_or(self.state.camera.viewport.map(|v| v as f32));
+                let action = if command == CommandId::ManageToolbars {
+                    CustomizationAction::ManageToolbars
+                } else {
+                    CustomizationAction::NewToolbar { group: None }
+                };
+                let changed = self.try_mutate_session(|m| {
+                    m.customization.edit_localized(
+                        &mut m.workspace.layout,
+                        action,
+                        platform,
+                        viewport,
+                        m.localization,
+                    )
+                })?;
                 Ok((changed, false))
             }
             CommandId::ZenMode => {
-                self.state.workspace.zen_mode = !self.state.workspace.zen_mode;
-                if self.state.workspace.zen_mode {
+                let zen = self.mutate_session(|m| {
+                    m.workspace.zen_mode = !m.workspace.zen_mode;
+                    m.workspace.zen_mode
+                })?;
+                if zen {
                     self.state.customization.drawer = None;
                     self.state.customization.column_drawers.clear();
                 }
-                self.interaction.hidden = self.state.workspace.zen_mode;
+                self.interaction.hidden = zen;
                 self.interaction.keep_chrome_until_contact = false;
                 Ok((LAYOUT | CUSTOMIZATION, false))
             }
@@ -6680,7 +6755,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => None,
         }
     }
-    fn request(&mut self, kind: HostRequestKind) -> Result<(), String> {
+    pub(crate) fn request(&mut self, kind: HostRequestKind) -> Result<(), String> {
         let id = self.reserve_request_id()?;
         self.queue_host_request(id, kind);
         Ok(())
@@ -6771,6 +6846,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn reconfigure_active_brush(&mut self) -> Result<(), String> {
         let id = self.state.brush.preset;
         let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
+        if let Some(drag) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).filter(|d| d.preset == id)
+            && !brush.mappings.is_empty()
+        {
+            let compiled = crate::brush_settings::compile_brush_curve(&drag.live_points);
+            let mut mappings = brush.mappings.to_vec();
+            for mapping in &mut mappings {
+                if crate::PenInput::of(mapping.sensor) == drag.input {
+                    mapping.curve = compiled;
+                }
+            }
+            brush.mappings = mappings.into();
+        }
         self.prepare_brush_tips(&mut brush)?;
         brush.diameter = self.state.brush.diameter;
         brush.opacity = self.state.brush.opacity;
@@ -6795,7 +6882,43 @@ impl<R: CanvasRenderer> UiSession<R> {
         closes
     }
 
-    fn select_brush(&mut self, id: u32) -> Result<(), String> {
+    pub(super) fn select_brush_for_painting(&mut self, id: u32) -> GateResult<()> {
+        self.select_brush_preserving_recent(id)?;
+        if !self.temporary_tool() {
+            self.mutate_session(|m| m.tools.record_recent(id))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn activate_brush_keeping_memory(&mut self, id: u32) -> Result<(), String> {
+        let switched = self.state.brush.preset != id;
+        let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
+        self.prepare_brush_tips(&mut brush)?;
+        self.engine.set_brush(brush.clone()).map_err(error)?;
+        self.state.brush.preset = id;
+        self.state.brush.base = self.tools.base_id(id);
+        self.state.brush.tool = self.tools.tool_of(id).unwrap_or_else(|| tools::tool(self.state.brush.base));
+        self.state.brush.diameter = brush.diameter;
+        self.state.brush.opacity = brush.opacity;
+        if switched {
+            self.brush_history.seed(id, &self.tools.values(id));
+            if let Some(session) = self.brush_settings.as_mut() {
+                session.naming = false;
+                session.more.clear();
+                session.open_inputs.clear();
+                session.curve_selected.clear();
+                session.curve_drag = None;
+                session.curve_epoch = session.curve_epoch.wrapping_add(1);
+            }
+        }
+        self.dismiss_other_brush_refusal(id);
+        self.apply_brush_inner(false)?;
+        Ok(())
+    }
+
+    pub(super) fn select_brush_preserving_recent(&mut self, id: u32) -> GateResult<()> {
+        self.check_session_gate()?;
+        let switched = self.state.brush.preset != id;
         let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
         self.prepare_brush_tips(&mut brush)?;
         self.cancel_layer_gesture()?;
@@ -6804,13 +6927,31 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.tool = LayerCanvasTool::Paint;
         self.state.brush.preset = id;
         self.state.brush.base = self.tools.base_id(id);
-        self.state.brush.tool = tools::tool(self.state.brush.base);
+        self.state.brush.tool = self.tools.tool_of(id).unwrap_or_else(|| tools::tool(self.state.brush.base));
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
+        if switched {
+            self.brush_history.seed(id, &self.tools.values(id));
+            if let Some(session) = self.brush_settings.as_mut() {
+                session.naming = false;
+                session.more.clear();
+                session.open_inputs.clear();
+                session.curve_selected.clear();
+                session.curve_drag = None;
+                session.curve_epoch = session.curve_epoch.wrapping_add(1);
+            }
+        }
         self.dismiss_other_brush_refusal(id);
+        if !self.temporary_tool() {
+            self.mutate_session(|m| m.tools.remember(id))?;
+        }
         self.apply_brush()?;
         self.remember_vector_pen(id);
         Ok(())
+    }
+
+    fn select_brush(&mut self, id: u32) -> GateResult<()> {
+        self.select_brush_preserving_recent(id)
     }
 
     fn bound_brush_settings(&self) -> Vec<ToolSetting> {
@@ -6833,26 +6974,34 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn edit_brush<'a>(&mut self, edits: impl IntoIterator<Item = (&'a str, f32)>) -> Result<(), String> {
+    fn edit_brush<'a>(&mut self, edits: impl IntoIterator<Item = (&'a str, f32)>) -> GateResult<()> {
+        self.check_session_gate()?;
         let preset = self.state.brush.preset;
         let space = self.engine.document().composition().color.space;
         for (id, value) in edits {
             let id = tool_settings::stored(id, self.engine.configured_brush()).to_owned();
             tool_settings::edit(self.engine.configured_brush(), &id, value, &self.state.localization)?;
-            self.tools.set_override(preset, &id, value, &self.state.localization)?;
+            self.try_mutate_session(|m| m.tools.set_override(preset, &id, value, m.localization))?;
             let mut brush = self.tools.brush_in(preset, space)?;
             self.prepare_brush_tips(&mut brush)?;
             self.state.brush.diameter = brush.diameter;
             self.state.brush.opacity = brush.opacity;
             self.engine.set_brush(brush).map_err(error)?;
         }
+        if self.brush_settings.is_some() {
+            self.observe_brush_values(preset);
+        }
         if let Some(session) = self.brush_settings.as_mut() {
             session.undo_focus = true;
         }
-        self.apply_brush()
+        Ok(self.apply_brush()?)
     }
 
     fn apply_brush(&mut self) -> Result<(), String> {
+        self.apply_brush_inner(false)
+    }
+
+    fn apply_brush_inner(&mut self, _remember: bool) -> Result<(), String> {
         self.cursor.hover.reset();
         let state = &self.state.brush;
         let mut brush = self.engine.configured_brush().clone();
@@ -6862,7 +7011,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_brush(brush).map_err(error)?;
         self.engine.set_paint_color(self.state.colors.definition());
         self.engine.set_tool(tool);
-        if !self.temporary_tool() { self.tools.remember(self.state.brush.preset); }
         self.refresh_tools();
         Ok(())
     }
@@ -6889,19 +7037,101 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
         }
-        let sets = |group| ToolSetView { edit: None,
-            groups: self.group_choices(group, None).into_iter().map(|(_, item)| item).collect(),
-            subtools: Vec::new(),
-        };
         let panels = ToolPanels {
-            brush_sets: sets(ToolControlGroup::Drawing),
-            sculpt_sets: sets(ToolControlGroup::Sculpt),
+            brush_sets: ToolSetView {
+                edit: None,
+                groups: self.library_set_items(true),
+                subtools: Vec::new(),
+            },
+            sculpt_sets: ToolSetView {
+                edit: None,
+                groups: self.library_set_items(false),
+                subtools: Vec::new(),
+            },
             tools: ToolSetView { edit: None, groups: Vec::new(), subtools: view.subtools.clone() },
         };
         let changed = self.state.tool_set != view || self.state.tool_panels != panels;
         self.state.tool_set = view;
         self.state.tool_panels = panels;
         changed
+    }
+
+    fn activate_library_set(
+        &mut self,
+        set: crate::brush_library::SetKey,
+        require_active_tool: bool,
+    ) -> GateResult<(u32, bool)> {
+        if require_active_tool {
+            let active_tool = crate::brush_library::library_tool(self.state.brush.tool);
+            if self.layer_interaction.tool != LayerCanvasTool::Paint
+                || self.state.library_faces.resolved.tool_of_set(set) != Some(active_tool)
+            {
+                return Err("This group belongs to another tool".into());
+            }
+        }
+        let (id, _, notice) = self
+            .tools
+            .resolve_set_activation_in(&self.state.library_faces.resolved, set, &self.state.localization)
+            .ok_or("This brush set has no available brushes")?;
+        self.select_brush_for_painting(id)?;
+        let mut changed = regions::BRUSH;
+        if let Some(reason) = notice {
+            self.notify(reason);
+            changed |= regions::HOST;
+        }
+        Ok((changed, false))
+    }
+
+    fn library_set_items(&self, drawing: bool) -> Vec<ToolSetItem> {
+        let resolved = &self.state.library_faces.resolved;
+        let active_set = (self.layer_interaction.tool == LayerCanvasTool::Paint)
+            .then_some(self.state.library_faces.active_set)
+            .flatten();
+        let mut items = Vec::new();
+        for tool in crate::brush_library::LIBRARY_TOOLS {
+            let matches_family = if drawing { tools::is_drawing(tool) } else { tools::is_sculpt(tool) };
+            if !matches_family {
+                continue;
+            }
+            let command = self.command(tool.command());
+            for set in resolved.visible_sets_of(tool, false) {
+                let action = match set {
+                    crate::brush_library::SetKey::Builtin(group) => UiAction::SelectBrushSet { group },
+                    crate::brush_library::SetKey::Own(_) => UiAction::SelectLibrarySet { set },
+                };
+                let disabled_reason = if command.enabled {
+                    self.path_brush_refusal(&action)
+                } else {
+                    command.disabled_reason.clone()
+                };
+                items.push(ToolSetItem {
+                    enabled: command.enabled,
+                    disabled_reason,
+                    tooltip: None,
+                    label: resolved.set_label(&self.tools, set, self.localization()),
+                    icon: resolved.set_icon(&self.tools, set),
+                    action,
+                    tap_action: None,
+                    selected: active_set == Some(set),
+                    preview: None,
+                    changed: false,
+                });
+            }
+        }
+        items
+    }
+
+    fn refresh_library_faces(&mut self) {
+        let previous = self.state.library_faces.revision;
+        self.state.library_faces = crate::brush_library::LibraryFaces::build(
+            &self.tools,
+            self.state.brush.preset,
+            &self.state.localization,
+            &self.state.library_faces,
+        );
+        if self.state.library_faces.revision != previous {
+            self.refresh_panel_copy(false);
+        }
     }
 
     fn smoothing_available(&self) -> bool {
@@ -6916,6 +7146,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn refresh_tools(&mut self) {
+        self.refresh_library_faces();
         self.selection_tools.options.tonal.adapt_to_document(self.engine.document().composition().color.depth.is_float());
         self.state.tool_actions = if self.content_bounds.baking() {
             vec![ToolSettingAction { command: CommandId::CancelTransform, checkable: false }]
@@ -7305,9 +7536,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         if regions & (regions::LAYOUT|regions::CUSTOMIZATION|regions::SETTINGS) != 0 {
             let viewport=self.workspace_viewport();
             let cache=self.panel_measurement_cache();
-            if let Some(context)=&cache.context {self.state.workspace.layout.layout_grid=context.layout_grid;}
-            self.state.workspace.layout.measurements=crate::LayoutResolveInput::new(&self.state.workspace.layout,None)
+            if let Some(context)=&cache.context {
+                let grid = context.layout_grid;
+                self.mutate_runtime_layout(|rt| *rt.layout_grid = grid);
+            }
+            let measurements = crate::LayoutResolveInput::new(&self.state.workspace.layout,None)
                 .with_cache(cache).measured_layout(viewport).measurements;
+            self.mutate_runtime_layout(|rt| *rt.measurements = measurements);
         }
         if (geometry_requested || bar_changed || self.canvas_bar_viewport_changed() || regions & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS | regions::DOCUMENT | regions::BRUSH | regions::COMMANDS) != 0
                 || self.canvas_bar_presentation().map(|value| value.hold) != self.state.canvas_bar.as_ref().map(|_| self.canvas_bar_hold()))
@@ -7390,8 +7625,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         controls.into_iter().filter_map(|control| {
             let resolved = self.state.resolve_group(control).map_or(control, |(_, _, _, resolved)| resolved);
             let id = match resolved {
-                ToolbarControl::Brush {id} => id,
-                ToolbarControl::Command {command} => self.tools.command_preset_in(command, &self.state.brush, self.layer_interaction.tool)?,
+                ToolbarControl::Brush { id } => id,
+                ToolbarControl::BrushSet { set } => self.tools.brush_for_set_in(&self.state.library_faces.resolved, set)?,
+                ToolbarControl::Command { command } => self.tools.command_preset_in(command, &self.state.brush, self.layer_interaction.tool)?,
                 _ => return None,
             };
             if id == self.state.brush.preset || presets.contains(&id) { return None; }
@@ -7495,7 +7731,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.panel_copy.retain(|(id, _)| panels.iter().any(|panel| panel.id == *id));
         for panel in panels {
             if !bindings_changed && self.panel_copy.iter().find(|(id, _)| *id == panel.id).is_some_and(|(_, copy)|
-                copy.content == panel.content && copy.tile_style == panel.tile_style)
+                copy.content == panel.content
+                    && copy.tile_style == panel.tile_style
+                    && copy.library_revision == self.state.library_faces.revision)
             { continue; }
             let next = std::sync::Arc::new(customization::PanelCopy::new(&self.state, panel));
             if let Some((_, copy)) = self.panel_copy.iter_mut().find(|(id, _)| *id == panel.id) { *copy = next; }
@@ -8038,7 +8276,7 @@ mod tests {
     #[test]
     fn chrome_motion_distinguishes_animation_and_transition_from_stationary_drawers() {
         let mut s = session(Platform::Gtk);
-        s.state.workspace.layout.header = HeaderLayout::painter_for_platform(Platform::Gtk);
+        s.mutate_session(|m| m.workspace.layout.header = HeaderLayout::painter_for_platform(Platform::Gtk)).unwrap();
         let id = s.state.workspace.layout.header.entries().find(|entry|
             matches!(entry.item, HeaderItem::Tool { control: ToolbarControl::Color })).unwrap().id;
         s.state.customization.drawer = Some(ContentDrawer::for_header(&s.state.workspace.layout, id).unwrap());
@@ -8191,14 +8429,16 @@ mod tests {
         use std::sync::Arc;
         let mut s = session(Platform::Gtk);
         let brush = s.state.brush.preset;
-        s.state.workspace.layout.panel_mut(Panel::Toolbar).unwrap().content = customization::PanelContent::Toolbar {
-            name: None,
-            tiles: vec![
-                customization::ToolbarTile { slider_style: Default::default(), id: 901, control: ToolbarControl::Brush { id: brush } },
-                customization::ToolbarTile { slider_style: Default::default(), id: 902, control: ToolbarControl::Size { tenths: 80 } },
-                customization::ToolbarTile { slider_style: Default::default(), id: 903, control: ToolbarControl::Panel { panel: Panel::Brushes } },
-            ],
-        };
+        s.mutate_session(|m| {
+            m.workspace.layout.panel_mut(Panel::Toolbar).unwrap().content = customization::PanelContent::Toolbar {
+                name: None,
+                tiles: vec![
+                    customization::ToolbarTile::new(901, ToolbarControl::Brush { id: brush }),
+                    customization::ToolbarTile::new(902, ToolbarControl::Size { tenths: 80 }),
+                    customization::ToolbarTile::new(903, ToolbarControl::Panel { panel: Panel::Brushes }),
+                ],
+            };
+        }).unwrap();
         s.refresh_panel_copy(false);
         s.workspace_menu();
         let copies: Vec<_> = s.panel_copy.iter().map(|(panel, copy)| (*panel, copy.clone())).collect();
@@ -8298,9 +8538,9 @@ mod tests {
         assert!(Arc::ptr_eq(second.localization(), &korean));
         assert_eq!(first.localization().language(), UiLanguage::Japanese);
         assert_eq!(second.localization().language(), UiLanguage::Korean);
-        let cloned = first.state().clone();
-        assert!(Arc::ptr_eq(&cloned.localization, first.localization()));
-        assert!(serde_json::to_value(&cloned).unwrap().get("localization").is_none());
+        let state = first.state();
+        assert!(Arc::ptr_eq(&state.localization, first.localization()));
+        assert!(serde_json::to_value(state).unwrap().get("localization").is_none());
         first.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::Language, value: PreferenceValue::Choice(1) } }).unwrap();
         assert_eq!(first.state().settings.language, crate::LanguagePreference::Explicit(UiLanguage::English));
         assert!(Arc::ptr_eq(first.localization(), &japanese));
@@ -8618,6 +8858,7 @@ mod tests {
     include!("smoothing_tests.rs");
     include!("brush_settings_tests.rs");
     include!("own_brushes_tests.rs");
+    include!("brush_library_tests.rs");
     include!("blending_tests.rs");
     include!("retouch_layer_tests.rs");
 
@@ -9059,7 +9300,7 @@ mod tests {
         let workspace = app.durable_workspace();
         let capture = app.capture_workspace().unwrap();
         for grid in [1., 0.8, 2.] {
-            app.state.workspace.layout.layout_grid = grid;
+            app.mutate_runtime_layout(|r| *r.layout_grid = grid);
             assert_eq!(app.durable_workspace(), workspace);
             assert_eq!(app.capture_workspace().unwrap(), capture);
             assert_eq!(app.state.workspace.layout.layout_grid, grid);
@@ -9755,13 +9996,13 @@ mod tests {
         assert_eq!(s.workspace_working_state(), working);
         s.pen(event(&s, 2, PenPhase::Cancel, 0.));
         s.frame(3, 3).unwrap();
-        s.workspace_history.begin(&s.state.workspace);
+        s.mutate_session(|m| m.workspace_history.begin(m.workspace)).unwrap();
         assert!(s.capture_workspace().is_err());
         assert!(
             s.adopt_workspace(PreparedWorkspace::new(captured).unwrap())
                 .is_err()
         );
-        s.workspace_history.cancel(&mut s.state.workspace);
+        s.mutate_session(|m| m.workspace_history.cancel(m.workspace)).unwrap();
     }
 
     #[test]
@@ -11596,22 +11837,21 @@ mod tests {
                 key(&mut s, letter, false, false, false);
             }
         }
-        let panel = s.state.workspace.layout.panel_mut(Panel::Toolbar).unwrap();
-        let tiles = panel.tiles_mut().unwrap();
-        tiles.clear();
-        for (i, command) in [
-            CommandId::Airbrush,
-            CommandId::Brush,
-            CommandId::Airbrush,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            tiles.push(ToolbarTile { slider_style: Default::default(),
-                id: i as u32 + 1,
-                control: ToolbarControl::Command { command },
-            });
-        }
+        s.mutate_session(|m| {
+            let panel = m.workspace.layout.panel_mut(Panel::Toolbar).unwrap();
+            let tiles = panel.tiles_mut().unwrap();
+            tiles.clear();
+            for (i, command) in [
+                CommandId::Airbrush,
+                CommandId::Brush,
+                CommandId::Airbrush,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                tiles.push(ToolbarTile::new(i as u32 + 1, ToolbarControl::Command { command }));
+            }
+        }).unwrap();
         invoke(&mut s, CommandId::Eraser);
         for command in [
             CommandId::Airbrush,
@@ -13148,7 +13388,7 @@ mod tests {
             let mut s = session(platform);
             let camera = s.state.camera.clone();
             for zen in [false, true] {
-                s.state.workspace.zen_mode = zen;
+                s.mutate_session(|m| m.workspace.zen_mode = zen).unwrap();
                 for (index, (icon, _)) in ZenIcon::CHOICES.into_iter().enumerate() {
                     let change = s.dispatch(UiAction::Preferences { action: PreferenceAction::Edit {
                         id: PreferenceId::ZenIcon, value: PreferenceValue::Choice(index as u32),
@@ -13234,13 +13474,18 @@ mod tests {
         let viewport = [1440., 1000.];
         for platform in Platform::ALL { for visibility in 0..3 {
             let mut s = session(platform);
-            s.state.workspace.layout = WorkspacePreset::Illustrator.layout(platform);
-            s.state.workspace.layout.open_default_columns(platform);
-            let column = s.state.workspace.layout.column_stacks.iter().find_map(|stack| stack.open_column).unwrap();
-            let group = s.state.workspace.layout.panels.iter().filter_map(|panel| s.state.workspace.layout.panel_group(panel.id))
-                .find(|group| s.state.workspace.layout.collapsed_column_for_group(*group) == Some(column)).unwrap();
+            let (column, group) = s.mutate_session(|m| {
+                m.workspace.layout = WorkspacePreset::Illustrator.layout(platform);
+                m.workspace.layout.open_default_columns(platform);
+                let column = m.workspace.layout.column_stacks.iter().find_map(|stack| stack.open_column).unwrap();
+                let group = m.workspace.layout.panels.iter().filter_map(|panel| m.workspace.layout.panel_group(panel.id))
+                    .find(|group| m.workspace.layout.collapsed_column_for_group(*group) == Some(column)).unwrap();
+                if visibility == 2 {
+                    m.workspace.layout.add_panel_to_group(Panel::Toolbar, group).unwrap();
+                }
+                (column, group)
+            }).unwrap();
             if visibility == 2 {
-                s.state.workspace.layout.add_panel_to_group(Panel::Toolbar, group).unwrap();
                 customize(&mut s, CustomizationAction::SetShowInZen { panel: Panel::Toolbar, shown: true });
             }
             s.set_viewport(viewport, [1440, 1000]).unwrap();
@@ -13318,7 +13563,7 @@ mod tests {
             for size in HeaderSize::ALL {
                 for capy in [true, false] {
                     let mut s = session(platform);
-                    s.state.workspace.layout.header.size = size;
+                    s.mutate_session(|m| m.workspace.layout.header.size = size).unwrap();
                     s.set_viewport([1000.; 2], [1000; 2]).unwrap();
                     preference(&mut s, PreferenceAction::Edit {
                         id: PreferenceId::ZenShowCapy, value: PreferenceValue::Bool(capy),
@@ -13370,7 +13615,7 @@ mod tests {
                     ChromeEvent::Contact { position: [600., 450.], canvas: true }]
                     .map(|event| UiInput::Chrome { event, facts, viewport: [1200., 900.] })
                     .into_iter().chain([UiInput::Blur, UiInput::CursorLeave]) {
-                    s.state.workspace.zen_mode = zen;
+                    s.mutate_session(|m| m.workspace.zen_mode = zen).unwrap();
                     s.state.settings.zen_show_capy = show;
                     s.state.settings_open = settings;
                     s.state.customization.toolbar_manager = customization.then(Default::default);
@@ -13422,7 +13667,7 @@ mod tests {
             key(&mut s, "Escape", false, false, false);
             s.dispatch(UiAction::DoubleClickPanelHandle { group: 5, viewport: [1200., 900.] }).unwrap();
             let column = s.state.workspace.layout.collapsed_column_for_group(5).unwrap();
-            s.state.workspace.layout.column_stack_mut(column).drawers = true;
+            s.mutate_session(|m| m.workspace.layout.column_stack_mut(column).drawers = true).unwrap();
             customize(&mut s, CustomizationAction::ToggleColumnDrawer { group: 5, panel: Panel::Brushes });
             assert!(!s.state.customization.column_drawers.is_empty());
             let reply = key(&mut s, "Escape", true, false, true);
@@ -13643,7 +13888,7 @@ mod tests {
             );
             assert_eq!(s.state.workspace.layout, dragged);
             s.require_workspace_idle().unwrap();
-            s.state.workspace.layout = before;
+            s.mutate_session(|m| m.workspace.layout = before).unwrap();
             s.dispatch(UiAction::NudgeDivider {
                 id: d.id,
                 forward: true,
@@ -13847,11 +14092,14 @@ mod tests {
     fn unseen_floating_tabs_fit_once_and_manual_resize_retires_refitting() {
         let viewport = [1200., 900.];
         let mut app = session(Platform::Mac);
-        app.state.workspace.layout = WorkspacePreset::Photographer.layout(Platform::Mac);
-        app.state.workspace.layout.open_default_columns(Platform::Mac);
-        let group = app.state.workspace.layout.panel_group(Panel::Histogram).unwrap();
-        app.state.workspace.layout.move_panel(viewport, Panel::Layers, DockTarget::Tab { group, index: None }).unwrap();
-        app.state.workspace.layout.move_panel(viewport, Panel::Proof, DockTarget::Tab { group, index: None }).unwrap();
+        let group = app.mutate_session(|m| {
+            m.workspace.layout = WorkspacePreset::Photographer.layout(Platform::Mac);
+            m.workspace.layout.open_default_columns(Platform::Mac);
+            let group = m.workspace.layout.panel_group(Panel::Histogram).unwrap();
+            m.workspace.layout.move_panel(viewport, Panel::Layers, DockTarget::Tab { group, index: None }).unwrap();
+            m.workspace.layout.move_panel(viewport, Panel::Proof, DockTarget::Tab { group, index: None }).unwrap();
+            group
+        }).unwrap();
         let measurement = |panel, content_height| PanelMeasurement { minimum_height: None, panel, tab_widths:[100.,36.], content_height, scroll: None };
         app.dispatch(UiAction::MeasurePanels { measurements: measured_batch(&app,viewport,vec![
             measurement(Panel::Histogram, 320.), measurement(Panel::Waveform, 0.),
@@ -14106,33 +14354,33 @@ mod tests {
             for separate_bands in [false, true] {
                 for float in [false, true] {
                     let mut app = session(Platform::Gtk);
-                    let layout = &mut app.state.workspace.layout;
-                    layout.set_panel_visible(Panel::Toolbar, false).unwrap();
-                    layout.set_panel_visible(Panel::Sizes, false).unwrap();
-                    for panel in [Panel::Adjustments, Panel::Properties] {
-                        layout.set_panel_visible(panel, false).unwrap();
-                    }
-                    let group = layout.panel_group(Panel::Brushes).unwrap();
-                    // Place Brushes on this edge, then Layers closest to
-                    // the edge, either within its split or in another band.
-                    layout
-                        .move_panel(
-                            viewport,
-                            Panel::Brushes,
-                            DockTarget::Edge { edge, outer: false },
-                        )
-                        .unwrap();
-                    layout
-                        .move_panel(
-                            viewport,
-                            Panel::Layers,
-                            if separate_bands {
-                                DockTarget::Edge { edge, outer: true }
-                            } else {
-                                DockTarget::Split { group, edge }
-                            },
-                        )
-                        .unwrap();
+                    app.mutate_session(|m| {
+                        let layout = &mut m.workspace.layout;
+                        layout.set_panel_visible(Panel::Toolbar, false).unwrap();
+                        layout.set_panel_visible(Panel::Sizes, false).unwrap();
+                        for panel in [Panel::Adjustments, Panel::Properties] {
+                            layout.set_panel_visible(panel, false).unwrap();
+                        }
+                        let group = layout.panel_group(Panel::Brushes).unwrap();
+                        layout
+                            .move_panel(
+                                viewport,
+                                Panel::Brushes,
+                                DockTarget::Edge { edge, outer: false },
+                            )
+                            .unwrap();
+                        layout
+                            .move_panel(
+                                viewport,
+                                Panel::Layers,
+                                if separate_bands {
+                                    DockTarget::Edge { edge, outer: true }
+                                } else {
+                                    DockTarget::Split { group, edge }
+                                },
+                            )
+                            .unwrap();
+                    }).unwrap();
                     let before = app.state.workspace.clone();
                     let bounds = |app: &UiSession<_>| {
                         find_group(app, viewport, |g| g.active == Panel::Brushes).bounds
@@ -14759,14 +15007,12 @@ mod tests {
         let viewport = [1600., 1000.];
         for collapsed in [false, true] {
             let mut app = session(Platform::Gtk);
-            app.state.workspace.layout.bands[0].extent = 400.;
-            if collapsed {
-                app.state
-                    .workspace
-                    .layout
-                    .set_column_collapsed(5, true, viewport)
-                    .unwrap();
-            }
+            app.mutate_session(|m| {
+                m.workspace.layout.bands[0].extent = 400.;
+                if collapsed {
+                    m.workspace.layout.set_column_collapsed(5, true, viewport).unwrap();
+                }
+            }).unwrap();
             let before = app.state.workspace.clone();
             let action = UiAction::ResetColumnWidth { id: 3, viewport };
             app.dispatch(action.clone()).unwrap();
@@ -14853,9 +15099,11 @@ mod tests {
     #[test]
     fn collapsed_drawer_pins_revealed_total_zen_but_explicit_zen_closes_it() {
         let mut s = session(Platform::Gtk);
-        for column in [4, 8] {
-            s.state.workspace.layout.column_stack_mut(column).drawers = true;
-        }
+        s.mutate_session(|m| {
+            for column in [4, 8] {
+                m.workspace.layout.column_stack_mut(column).drawers = true;
+            }
+        }).unwrap();
         let viewport = [1200., 900.];
         s.dispatch(UiAction::DoubleClickPanelHandle { group: 5, viewport })
             .unwrap();
@@ -14973,11 +15221,7 @@ mod tests {
         for right in [false, true] {
             for whole in [false, true] {
                 let mut s = session(Platform::Gtk);
-                s.state
-                    .workspace
-                    .layout
-                    .add_panel_to_group(Panel::ToolSettings, 5)
-                    .unwrap();
+                s.mutate_session(|m| m.workspace.layout.add_panel_to_group(Panel::ToolSettings, 5).unwrap()).unwrap();
                 let (target, source, panel) = if right {
                     (8, 5, Panel::Brushes)
                 } else {
@@ -14988,11 +15232,7 @@ mod tests {
                 } else {
                     DockItem::Panel { panel }
                 };
-                s.state
-                    .workspace
-                    .layout
-                    .set_column_collapsed(target, true, viewport)
-                    .unwrap();
+                s.mutate_session(|m| m.workspace.layout.set_column_collapsed(target, true, viewport).unwrap()).unwrap();
                 let before = s.state.workspace.clone();
                 let root = before.layout.column_for_group(target).unwrap();
                 let band = before
@@ -15103,40 +15343,42 @@ mod tests {
                     let mut s = session(Platform::Gtk);
                     let stacked = structure != "single";
                     let (source, band) = if stacked { (8, 3) } else { (5, 7) };
-                    let layout = &mut s.state.workspace.layout;
-                    for b in &mut layout.bands {
-                        if matches!(b.edge, Edge::Left | Edge::Right) {
-                            b.edge = if (b.id == band) == right {
-                                Edge::Right
-                            } else {
-                                Edge::Left
-                            };
+                    let column = s.mutate_session(|m| {
+                        let layout = &mut m.workspace.layout;
+                        for b in &mut layout.bands {
+                            if matches!(b.edge, Edge::Left | Edge::Right) {
+                                b.edge = if (b.id == band) == right {
+                                    Edge::Right
+                                } else {
+                                    Edge::Left
+                                };
+                            }
                         }
-                    }
-                    if structure == "nested" {
-                        layout
-                            .move_panel(
-                                viewport,
-                                Panel::Properties,
-                                DockTarget::Split {
-                                    group: 5,
-                                    edge: Edge::Right,
-                                },
-                            )
-                            .unwrap();
-                    }
-                    layout.set_column_collapsed(source, true, viewport).unwrap();
-                    if collapsed {
-                        let root = layout
-                            .bands
-                            .iter()
-                            .find(|b| b.id == band)
-                            .unwrap()
-                            .root
-                            .id();
-                        layout.set_column_collapsed(root, true, viewport).unwrap();
-                    }
-                    let column = layout.column_for_group(source).unwrap();
+                        if structure == "nested" {
+                            layout
+                                .move_panel(
+                                    viewport,
+                                    Panel::Properties,
+                                    DockTarget::Split {
+                                        group: 5,
+                                        edge: Edge::Right,
+                                    },
+                                )
+                                .unwrap();
+                        }
+                        layout.set_column_collapsed(source, true, viewport).unwrap();
+                        if collapsed {
+                            let root = layout
+                                .bands
+                                .iter()
+                                .find(|b| b.id == band)
+                                .unwrap()
+                                .root
+                                .id();
+                            layout.set_column_collapsed(root, true, viewport).unwrap();
+                        }
+                        layout.column_for_group(source).unwrap()
+                    }).unwrap();
                     let original = s.state.workspace.clone();
                     let r = s.layout(viewport);
                     let divider = r.dividers.iter().find(|d| d.id == band).unwrap();
@@ -15352,8 +15594,8 @@ mod tests {
             let mut session = session(Platform::Gtk);
             let viewport = [1600., 1000.];
             session.set_viewport(viewport,viewport.map(|value|value as u32)).unwrap();
-            let (id, root) = if let Some(second) = nested {
-                let band = &mut session.state.workspace.layout.bands[0];
+            let (id, root) = session.mutate_session(|m| if let Some(second) = nested {
+                let band = &mut m.workspace.layout.bands[0];
                 band.extent = 560.;
                 band.edge = if right { Edge::Right } else { Edge::Left };
                 let DockNode::Split { axis, .. } = &mut band.root else {
@@ -15362,12 +15604,12 @@ mod tests {
                 *axis = Axis::Horizontal;
                 (4, if second { 6 } else { 5 })
             } else if right {
-                session.state.workspace.layout.bands[1].extent = 400.;
+                m.workspace.layout.bands[1].extent = 400.;
                 (7, 8)
             } else {
-                session.state.workspace.layout.bands[0].extent = 400.;
+                m.workspace.layout.bands[0].extent = 400.;
                 (3, 4)
-            };
+            }).unwrap();
             let saved_width = session
                 .state
                 .workspace
@@ -15377,10 +15619,7 @@ mod tests {
             let minimum = session.state.workspace.layout
                 .group_min_width(if root == 4 { 5 } else { root }).max(TILE_SIZE);
             session
-                .state
-                .workspace
-                .layout
-                .set_column_collapsed(root, true, viewport)
+                .mutate_session(|m| m.workspace.layout.set_column_collapsed(root, true, viewport).unwrap())
                 .unwrap();
             let d = session.divider(id, viewport).unwrap();
             Self {
@@ -15545,12 +15784,7 @@ mod tests {
                             before.layout.measurements=LayoutResolveInput::new(&before.layout,None)
                                 .with_cache(t.session.panel_measurements.clone()).measured_layout(t.viewport).measurements;
                             before.layout.column_scroll.push((t.root, 12.));
-                            t.session
-                                .state
-                                .workspace
-                                .layout
-                                .column_scroll
-                                .clone_from(&before.layout.column_scroll);
+                            t.session.mutate_runtime_layout(|r| r.column_scroll.clone_from(&before.layout.column_scroll));
                         }
                         assert!(!t.session.state.workspace.layout.is_collapsed(t.root));
                         assert!(t.session.layout_resolve_input().resolve(t.viewport).measurement_requests.iter()
@@ -15577,18 +15811,10 @@ mod tests {
             // Open the anchored subcolumn first so its edge moves outward.
             let mut t = CollapsedResizeTest::new(right, Some(right));
             let other = if right { 5 } else { 6 };
-            t.session
-                .state
-                .workspace
-                .layout
-                .add_panel_to_group(Panel::ToolSettings, 6)
-                .unwrap();
-            t.session
-                .state
-                .workspace
-                .layout
-                .set_column_collapsed(other, true, t.viewport)
-                .unwrap();
+            t.session.mutate_session(|m| {
+                m.workspace.layout.add_panel_to_group(Panel::ToolSettings, 6).unwrap();
+                m.workspace.layout.set_column_collapsed(other, true, t.viewport).unwrap();
+            }).unwrap();
             let d = t.session.divider(t.id, t.viewport).unwrap();
             t.start[0] = d.bounds.x + 1.;
             t.center = d.bounds.x + d.bounds.width * 0.5;
@@ -15612,10 +15838,7 @@ mod tests {
                 for finish in 0..3 {
                     let mut t = CollapsedResizeTest::new(right, nested);
                     t.session
-                        .state
-                        .workspace
-                        .layout
-                        .set_column_collapsed(t.root, false, t.viewport)
+                        .mutate_session(|m| m.workspace.layout.set_column_collapsed(t.root, false, t.viewport).unwrap())
                         .unwrap();
                     let before = t.session.state.workspace.clone();
                     let d = t.session.divider(t.id, t.viewport).unwrap();
@@ -15751,10 +15974,7 @@ mod tests {
             let mut t = CollapsedResizeTest::new(right, Some(second));
             let other = if second { 5 } else { 6 };
             t.session
-                .state
-                .workspace
-                .layout
-                .set_column_collapsed(other, true, t.viewport)
+                .mutate_session(|m| m.workspace.layout.set_column_collapsed(other, true, t.viewport).unwrap())
                 .unwrap();
             let d = t.session.divider(t.id, t.viewport).unwrap();
             t.start[0] = d.bounds.x + 1.;
@@ -15797,9 +16017,11 @@ mod tests {
     #[test]
     fn column_drawer_anchor_follows_tab_and_sidebar_selection() {
         let mut s = session(Platform::Gtk);
-        for column in [4, 8] {
-            s.state.workspace.layout.column_stack_mut(column).drawers = true;
-        }
+        s.mutate_session(|m| {
+            for column in [4, 8] {
+                m.workspace.layout.column_stack_mut(column).drawers = true;
+            }
+        }).unwrap();
         let viewport = [1200., 900.];
         s.dispatch(UiAction::DoubleClickPanelHandle { group: 8, viewport })
             .unwrap();
@@ -15854,9 +16076,11 @@ mod tests {
     #[test]
     fn collapsed_drawers_are_persistent_per_column_and_follow_tab_selection() {
         let mut s = session(Platform::Gtk);
-        for column in [4, 8] {
-            s.state.workspace.layout.column_stack_mut(column).drawers = true;
-        }
+        s.mutate_session(|m| {
+            for column in [4, 8] {
+                m.workspace.layout.column_stack_mut(column).drawers = true;
+            }
+        }).unwrap();
         let viewport = [1200., 900.];
         let collapse = |s: &mut UiSession<Recorder>, group| {
             s.dispatch(UiAction::DoubleClickPanelHandle { group, viewport })
@@ -15934,9 +16158,11 @@ mod tests {
             })
         {
             let mut s = session(platform);
-            for column in [4, 8] {
-                s.state.workspace.layout.column_stack_mut(column).drawers = true;
-            }
+            s.mutate_session(|m| {
+                for column in [4, 8] {
+                    m.workspace.layout.column_stack_mut(column).drawers = true;
+                }
+            }).unwrap();
             s.dispatch(UiAction::DoubleClickPanelHandle { group, viewport })
                 .unwrap();
             customize(&mut s, CustomizationAction::ToggleColumnDrawer { group, panel });
@@ -16202,9 +16428,11 @@ mod tests {
     fn column_drawer_tabs_reorder_and_reject_stale_geometry() {
         for platform in [Platform::Gtk, Platform::Windows] {
             let mut s = session(platform);
-            for column in [4, 8] {
-                s.state.workspace.layout.column_stack_mut(column).drawers = true;
-            }
+            s.mutate_session(|m| {
+                for column in [4, 8] {
+                    m.workspace.layout.column_stack_mut(column).drawers = true;
+                }
+            }).unwrap();
             let viewport = [1200., 900.];
             let group = 8;
             s.dispatch(UiAction::DoubleClickPanelHandle { group, viewport })
@@ -16284,9 +16512,11 @@ mod tests {
         let viewport = [1200., 900.];
         for group in [5, 8] {
             let mut s = session(Platform::Gtk);
-            for column in [4, 8] {
-                s.state.workspace.layout.column_stack_mut(column).drawers = true;
-            }
+            s.mutate_session(|m| {
+                for column in [4, 8] {
+                    m.workspace.layout.column_stack_mut(column).drawers = true;
+                }
+            }).unwrap();
             s.dispatch(UiAction::MovePanel {
                 panel: Panel::Toolbar,
                 target: DockTarget::Tab { group, index: None },
@@ -16445,14 +16675,15 @@ mod tests {
                         .panel_group(Panel::Toolbar)
                         .unwrap();
                     let natural = find_group(&app, viewport, |g| g.id == group);
-                    app.state
-                        .workspace
-                        .layout
-                        .bands
-                        .iter_mut()
-                        .find(|b| b.root.id() == group)
-                        .unwrap()
-                        .extent += 120.0;
+                    app.mutate_session(|m| {
+                        m.workspace
+                            .layout
+                            .bands
+                            .iter_mut()
+                            .find(|b| b.root.id() == group)
+                            .unwrap()
+                            .extent += 120.0;
+                    }).unwrap();
                     let before = app.state.workspace.clone();
                     app.dispatch(UiAction::DoubleClickPanelHandle { group, viewport })
                         .unwrap();
@@ -16493,11 +16724,7 @@ mod tests {
         })
         .unwrap();
         let group = app.state.workspace.layout.panel_group(panel).unwrap();
-        app.state
-            .workspace
-            .layout
-            .reset_floating_size(group)
-            .unwrap();
+        app.mutate_session(|m| m.workspace.layout.reset_floating_size(group).unwrap()).unwrap();
         let initial = app.state.workspace.clone();
         for step in 0..2 {
             let before = app.state.workspace.clone();
@@ -16524,16 +16751,20 @@ mod tests {
         assert_eq!(app.state.workspace, initial);
         // Custom size gets one reset before cycling/toggling. Geometry,
         // not the presence of an explicit size, determines "default".
-        let floating = &mut app.state.workspace.layout.floating[0];
-        floating.width = 480.0;
-        floating.height = Some(500.0);
+        app.mutate_session(|m| {
+            let floating = &mut m.workspace.layout.floating[0];
+            floating.width = 480.0;
+            floating.height = Some(500.0);
+        }).unwrap();
         app.dispatch(UiAction::DoubleClickPanelHandle { group, viewport })
             .unwrap();
         assert_eq!(app.state.workspace, initial);
         let bounds = find_group(&app, viewport, |g| g.id == group).bounds;
-        let floating = &mut app.state.workspace.layout.floating[0];
-        floating.width = bounds.width;
-        floating.height = Some(bounds.height);
+        app.mutate_session(|m| {
+            let floating = &mut m.workspace.layout.floating[0];
+            floating.width = bounds.width;
+            floating.height = Some(bounds.height);
+        }).unwrap();
         app.dispatch(UiAction::DoubleClickPanelHandle { group, viewport })
             .unwrap();
         assert_ne!(app.state.workspace, initial);
@@ -16608,17 +16839,17 @@ mod tests {
             .layout
             .panel_group(Panel::Sizes)
             .unwrap();
-        let floating = app
-            .state
-            .workspace
-            .layout
-            .floating
-            .iter_mut()
-            .find(|f| f.root.id() == target)
-            .unwrap();
-        floating.position = [850.0, 730.0];
-        floating.width = 200.0;
-        floating.height = Some(100.0);
+        app.mutate_session(|m| {
+            let floating = m.workspace
+                .layout
+                .floating
+                .iter_mut()
+                .find(|f| f.root.id() == target)
+                .unwrap();
+            floating.position = [850.0, 730.0];
+            floating.width = 200.0;
+            floating.height = Some(100.0);
+        }).unwrap();
         assert!(drag(&mut app, ContactPhase::Down, [600.0, 450.0]).chrome_hidden);
         // Including near the bottom edge: a closer hidden screen edge must
         // not steal the float's merge target. Floats never split side by side.
@@ -17033,17 +17264,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(app.engine.document().scene().effect_owner(id), Some(base));
-        app.state
-            .workspace
-            .layout
-            .move_panel(
+        app.mutate_session(|m| {
+            m.workspace.layout.move_panel(
                 [1200., 900.],
                 Panel::Properties,
                 DockTarget::Float {
                     position: [450., 150.],
                 },
-            )
-            .unwrap();
+            ).unwrap();
+        }).unwrap();
         let previous = app.state.workspace.layout.panel_group(Panel::Properties);
         send(
             &mut app,
@@ -17056,11 +17285,7 @@ mod tests {
             previous,
             "visible Properties stays put"
         );
-        app.state
-            .workspace
-            .layout
-            .set_panel_visible(Panel::Properties, false)
-            .unwrap();
+        app.mutate_session(|m| m.workspace.layout.set_panel_visible(Panel::Properties, false).unwrap()).unwrap();
         send(
             &mut app,
             EffectAction::Insert {
@@ -18158,7 +18383,7 @@ mod tests {
         for platform in [Platform::Gtk, Platform::Android, Platform::Web] {
             for zen in [false, true] {
                 let mut s = session(platform);
-                s.state.workspace.zen_mode = zen;
+                s.mutate_session(|m| m.workspace.zen_mode = zen).unwrap();
                 let viewport = [1200., 900.];
                 let tiles = s
                     .state
@@ -18304,7 +18529,7 @@ mod tests {
     fn sketch_color_and_layers_drawers_close_on_canvas_contact() {
         for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Mac, Platform::Ios] {
             let mut s = session(platform);
-            s.state.workspace.layout = WorkspacePreset::Painter.layout(platform);
+            s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(platform)).unwrap();
             for control in [ToolbarControl::Color, ToolbarControl::Panel { panel: Panel::Layers }] {
                 let id = s.state.workspace.layout.header.zones.iter().flatten().find(|e|
                     e.item == HeaderItem::Tool { control }).unwrap().id;
@@ -18583,7 +18808,7 @@ mod tests {
                 .unwrap()
                 .id
         };
-        app.state.workspace.layout.insert_tools(Panel::Toolbar, None, &[ToolbarControl::Panel { panel: Panel::Sizes }]).unwrap();
+        app.mutate_session(|m| m.workspace.layout.insert_tools(Panel::Toolbar, None, &[ToolbarControl::Panel { panel: Panel::Sizes }]).unwrap()).unwrap();
         let color = tile(&app, ToolbarControl::Color);
         let sizes = tile(&app, ToolbarControl::Panel { panel: Panel::Sizes });
         for id in [color, sizes] {
@@ -18921,7 +19146,7 @@ mod tests {
         for platform in [Platform::Gtk, Platform::Web] {
             use crate::PreferencesRoute as Route;
             let mut s = session(platform);
-            s.state.workspace.layout.phone = Some(Vec::new());
+            s.mutate_session(|m| m.workspace.layout.phone = Some(Vec::new())).unwrap();
             let close = crate::DialogIntent::editor(Some(crate::DialogPrimary::Close));
             invoke(&mut s, CommandId::Settings);
             let root = s.preferences().unwrap();

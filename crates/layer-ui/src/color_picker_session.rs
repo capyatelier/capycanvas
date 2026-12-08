@@ -16,6 +16,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 UiAction::SelectBrush { .. }
                 | UiAction::SelectToolGroup { .. }
                 | UiAction::SelectBrushSet { .. }
+                | UiAction::SelectLibrarySet { .. }
                 | UiAction::CycleTool { .. } => true,
                 _ => false,
             }

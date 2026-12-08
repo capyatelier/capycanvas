@@ -84,8 +84,9 @@ fn picker_cancellation_replies_release_zen_chrome_and_keep_capy() {
     for platform in Platform::ALL {
         let mut s = session(platform);
         invoke(&mut s, CommandId::ZenMode);
-        s.state.workspace.layout.header.add(HeaderZone::Left, None,
-            &[HeaderItem::Tool { control: ToolbarControl::ColorPicker }]).unwrap();
+        s.try_mutate_session(|m| {
+            m.workspace.layout.header.add(HeaderZone::Left, None, &[HeaderItem::Tool { control: ToolbarControl::ColorPicker }])
+        }).unwrap();
         let id = s.state.workspace.layout.header.entries().map(|entry| entry.id).max().unwrap();
         s.dispatch(UiAction::MeasureHeader { height: 48., items: vec![HeaderItemBounds {
             id, bounds: Bounds { x: 6., y: 6., width: 36., height: 36. } }] }).unwrap();
@@ -562,7 +563,7 @@ fn color_picker_motion_previews_without_starvation_and_press_rejects_old_readbac
 #[test]
 fn color_picker_size_and_style_are_settings_and_navigator_stays_navigation() {
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     invoke(&mut s, CommandId::Eyedropper);
     let anchor = tile_anchor(&s.state.workspace.layout, ToolbarControl::ColorPicker);
     let mut drawer = ContentDrawer::for_tile(&s.state.workspace.layout, anchor).unwrap();
@@ -638,7 +639,7 @@ fn standalone_picker_restores_glass_and_categories_retain_both_tools() {
     assert!(!s.state.layer_tools.tool.picks_color());
     assert!(!tool_state(s.state(), ToolbarControl::ColorPicker).1);
     for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
-        s.state.workspace.layout = preset.layout(Platform::Gtk);
+        s.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Gtk)).unwrap();
         let anchor = tile_anchor(&s.state.workspace.layout, ToolbarControl::Command { command: CommandId::Eyedropper });
         let mut drawer = ContentDrawer::for_tile(&s.state.workspace.layout, anchor).unwrap();
         drawer.configure_picker(&s.state.workspace.layout);

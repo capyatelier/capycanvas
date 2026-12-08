@@ -109,13 +109,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             .and_then(|id| self.tools.brush_in(id, self.engine.document().composition().color.space).ok())
             .map_or(self.state.brush.diameter, |brush| brush.diameter)
     }
-    pub(super) fn set_vector_figure_width(&mut self, value: f32) -> Result<bool, String> {
+    pub(super) fn set_vector_figure_width(&mut self, value: f32) -> crate::session_gate::GateResult<bool> {
         if !matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. }) { return Ok(false); }
         let Some(pen) = self.vector_figure_pen() else { return Ok(false); };
         NumericControl::outline_width()
             .validate(value, MessageId::RESOURCES_PATH_WIDTH)
             .map_err(|reason| reason.message(&self.state.localization))?;
-        self.tools.set_override(pen, "size", value, &self.state.localization)?;
+        self.try_mutate_session(|m| m.tools.set_override(pen, "size", value, m.localization))?;
         if self.state.brush.preset == pen {
             self.state.brush.diameter = value;
             self.apply_brush()?;
@@ -128,7 +128,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.editing_vector_layer()?;
         let usable = match *action {
             UiAction::SelectBrush { id } => self.draws_paths(id),
-            UiAction::SelectToolGroup { group } | UiAction::SelectBrushSet { group } => tools::group_presets(group).any(|id| self.draws_paths(id)),
+            UiAction::SelectToolGroup { group } | UiAction::SelectBrushSet { group } => {
+                let resolved = crate::brush_library::ResolvedLibrary::of(&self.tools);
+                resolved
+                    .visible_brushes_of(crate::brush_library::SetKey::Builtin(group), false)
+                    .into_iter()
+                    .any(|id| self.draws_paths(id))
+            }
+            UiAction::SelectLibrarySet { set } => {
+                let resolved = crate::brush_library::ResolvedLibrary::of(&self.tools);
+                resolved
+                    .visible_brushes_of(set, false)
+                    .into_iter()
+                    .any(|id| self.draws_paths(id))
+            }
             _ => true,
         };
         if usable { return None; }

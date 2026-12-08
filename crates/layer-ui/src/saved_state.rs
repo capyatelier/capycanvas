@@ -34,9 +34,26 @@ pub mod lenient {
     pub fn vec<'de, D: Deserializer<'de>, T: DeserializeOwned>(deserializer: D) -> Result<Vec<T>, D::Error> {
         Ok(items(Value::deserialize(deserializer)?))
     }
+    pub fn set<'de, D: Deserializer<'de>, T: DeserializeOwned + Ord>(deserializer: D) -> Result<std::collections::BTreeSet<T>, D::Error> {
+        Ok(items(Value::deserialize(deserializer)?).into_iter().collect())
+    }
     pub fn optional_vec<'de, D: Deserializer<'de>, T: DeserializeOwned>(deserializer: D) -> Result<Option<Vec<T>>, D::Error> {
         let value = Value::deserialize(deserializer)?;
         Ok(value.is_array().then(|| items(value)))
+    }
+    pub fn map_of_vecs<'de, D: Deserializer<'de>, K: DeserializeOwned + Ord, V: DeserializeOwned>(
+        deserializer: D,
+    ) -> Result<BTreeMap<K, Vec<V>>, D::Error> {
+        Ok(match Value::deserialize(deserializer)? {
+            Value::Object(entries) => entries.into_iter()
+                .filter_map(|(k, v)| {
+                    let key = serde_json::from_value::<BTreeMap<K, ()>>(Value::Object([(k, Value::Null)].into_iter().collect())).ok()?.into_keys().next()?;
+                    let Value::Array(_) = v else { return None };
+                    Some((key, items(v)))
+                })
+                .collect(),
+            _ => BTreeMap::new(),
+        })
     }
     pub fn map<'de, D: Deserializer<'de>, K: DeserializeOwned + Ord, V: DeserializeOwned>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error> {
         Ok(match Value::deserialize(deserializer)? {
@@ -67,6 +84,17 @@ pub mod lenient {
     }
     pub fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(deserializer: D) -> Result<T, D::Error> {
         Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
+    }
+    pub fn u32_map_ser<S: serde::Serializer, V: Serialize>(
+        map: &BTreeMap<u32, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut out = serializer.serialize_map(Some(map.len()))?;
+        for (key, value) in map {
+            out.serialize_entry(&key.to_string(), value)?;
+        }
+        out.end()
     }
     pub fn fields<'de, D: Deserializer<'de>, T: DeserializeOwned + Serialize + Default>(deserializer: D) -> Result<T, D::Error> {
         Ok(super::restore_fields(Value::deserialize(deserializer)?, T::default, |_| true))

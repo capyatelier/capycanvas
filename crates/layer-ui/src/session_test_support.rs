@@ -413,7 +413,7 @@ pub(crate) fn session_with<R: CanvasRenderer>(renderer: R, platform: Platform) -
         platform,
     )
     .unwrap();
-    session.state.workspace = WorkspaceState::default();
+    session.mutate_session(|m| *m.workspace = WorkspaceState::default()).unwrap();
     session = launched(session);
     session.refresh_panel_copy(false);
     session.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();

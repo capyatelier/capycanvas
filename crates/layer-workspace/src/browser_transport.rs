@@ -20,20 +20,38 @@ impl BrowserStore {
 }
 impl WorkspaceStore for BrowserStore {
     async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError> {
-        let request = serde_json::to_string(&request)?;
+        let payload = match request {
+            StoreRequest::ImportPackage {
+                operation_id, owner, payload: payload @ (ImportPayload::Bytes(_) | ImportPayload::JsBytes(_)),
+                expected, now, language, bind_window,
+            } => {
+                let header = serde_json::to_string(&StoreRequest::ImportPackage {
+                    operation_id, owner, payload: ImportPayload::Detached, expected, now, language, bind_window,
+                })?;
+                let array = match payload {
+                    ImportPayload::Bytes(bytes) => js_sys::Uint8Array::from(bytes.as_slice()),
+                    ImportPayload::JsBytes(array) => array,
+                    _ => unreachable!(),
+                };
+                let obj = js_sys::Object::new();
+                js_sys::Reflect::set(&obj, &"header".into(), &JsValue::from_str(&header)).map_err(store_error)?;
+                js_sys::Reflect::set(&obj, &"bytes".into(), &array).map_err(store_error)?;
+                obj.into()
+            }
+            other => JsValue::from_str(&serde_json::to_string(&other)?),
+        };
         let promise = self
             .0
-            .call1(&JsValue::NULL, &JsValue::from_str(&request))
+            .call1(&JsValue::NULL, &payload)
             .map_err(store_error)?;
         let value = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&promise))
             .await
             .map_err(store_error)?;
-        serde_json::from_str(
-            &value
-                .as_string()
-                .ok_or_else(|| StoreError::invalid("Invalid IndexedDB reply."))?,
-        )
-        .map_err(Into::into)
+        if let Some(text) = value.as_string() {
+            serde_json::from_str(&text).map_err(Into::into)
+        } else {
+            serde_wasm_bindgen::from_value(value).map_err(|e| StoreError::invalid(e.to_string()))
+        }
     }
 }
 const OWNER_KEY: &str = "capy.workspace.owner";
@@ -63,22 +81,27 @@ struct CachedDatabase {
     source: JsValue,
     bytes: usize,
     database: BrowserDatabase,
-    list: Option<String>,
+    list: Option<Vec<ItemSummary>>,
 }
 thread_local! {
     static DATABASE_CACHE: std::cell::RefCell<Option<CachedDatabase>> =
         const { std::cell::RefCell::new(None) };
 }
 #[derive(Serialize)]
+#[serde(untagged)]
+enum ReplyPayload {
+    Text(String),
+    Decoded(StoreResponse),
+}
+#[derive(Serialize)]
 struct DatabaseReply<'a> {
     snapshot: Option<&'a str>,
-    response: String,
+    response: ReplyPayload,
     compatibility: Option<snapshots::SnapshotPlan>,
 }
 
-/// Called synchronously inside an IndexedDB transaction. Return the strings
-/// directly rather than JSON-escaping an entire snapshot across the bridge.
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn workspace_database(
     snapshot: JsValue,
     request: String,
@@ -87,9 +110,19 @@ pub fn workspace_database(
     live_owners: Option<Vec<String>>,
     owners_at: f64,
     compatibility: JsValue,
+    decoded: Option<bool>,
+    import_bytes: Option<js_sys::Uint8Array>,
 ) -> Result<JsValue, JsValue> {
     let result = (|| -> Result<JsValue, StoreError> {
-        let request: StoreRequest = serde_json::from_str(&request)?;
+        let mut request: StoreRequest = serde_json::from_str(&request)?;
+        if let StoreRequest::ImportPackage { payload, .. } = &mut request
+            && let Some(bytes) = import_bytes
+        {
+            if bytes.byte_length() as usize > MAX_PACKAGE_BYTES {
+                return Err(StoreError::invalid("The package exceeds the supported size."));
+            }
+            *payload = ImportPayload::Bytes(bytes.to_vec());
+        }
         let protection = if compatibility.is_null() || compatibility.is_undefined() {None} else {
             let environment: snapshots::SnapshotEnvironment = serde_wasm_bindgen::from_value(compatibility).map_err(|error|StoreError::invalid(error.to_string()))?;
             Some(snapshots::protect(snapshot.as_string().as_deref(),environment,&request)?)
@@ -125,38 +158,46 @@ pub fn workspace_database(
             cached.list = None;
         }
         let read_only = !pending && matches!(&request,
-            StoreRequest::Editing { .. } | StoreRequest::List | StoreRequest::Load { .. }
+            StoreRequest::Editing { .. } | StoreRequest::Tools { .. } | StoreRequest::List | StoreRequest::Load { .. }
             | StoreRequest::Item { .. } | StoreRequest::Revision { .. } | StoreRequest::Versions { .. }
             | StoreRequest::Receipt { .. } | StoreRequest::Binding { .. }
-            | StoreRequest::Pending | StoreRequest::Reopen | StoreRequest::Adopted
+            | StoreRequest::Pending | StoreRequest::PendingOps | StoreRequest::Reopen | StoreRequest::Adopted
             | StoreRequest::Switcher | StoreRequest::WorkspaceOrder);
         let listing = !pending && matches!(&request, StoreRequest::List);
-        let response = if listing && let Some(reply) = &cached.list {
-            reply.clone()
+        let response = if listing && let Some(items) = &cached.list {
+            StoreResponse::List(items.clone())
+        } else if pending {
+            match request {
+                StoreRequest::Commit { batch } => {
+                    cached.database.prepare_delivery(&batch)?;
+                    StoreResponse::Done
+                }
+                StoreRequest::ApplyOp { operation_id, owner, op, now } => {
+                    cached.database.prepare_op_delivery(&operation_id, &owner, &op, now)?;
+                    StoreResponse::Done
+                }
+                _ => return Err(StoreError::invalid("Expected a workspace delivery.")),
+            }
+        } else if let Some(response) = protected {
+            response
         } else {
-            let response = if pending {
-                let StoreRequest::Commit { batch } = request else {
-                    return Err(StoreError::invalid("Expected a workspace delivery."));
-                };
-                cached.database.prepare_delivery(&batch)?;
-                StoreResponse::Done
-            } else if let Some(response) = protected {
-                response
-            } else {
-                let (database, response) = cached.database.execute_owned(request, now.max(0.) as u64)?;
-                cached.database = database;
-                response
-            };
-            serde_json::to_string(&response)?
+            let (database, response) = cached.database.execute_owned(request, now.max(0.) as u64)?;
+            cached.database = database;
+            response
         };
-        if listing { cached.list = Some(response.clone()); }
-        // Read transactions never publish a replacement snapshot. Mutations
-        // invalidate cached validation even if their catalog looks unchanged.
+        if listing && let StoreResponse::List(items) = &response {
+            cached.list = Some(items.clone());
+        }
         let encoded = if read_only { None } else {
             cached.list = None;
             Some(cached.database.encoded()?)
         };
-        let result = serialize(&DatabaseReply { snapshot: encoded.as_deref(), response, compatibility }).map_err(store_error)?;
+        let payload = if decoded == Some(true) {
+            ReplyPayload::Decoded(response)
+        } else {
+            ReplyPayload::Text(serde_json::to_string(&response)?)
+        };
+        let result = serialize(&DatabaseReply { snapshot: encoded.as_deref(), response: payload, compatibility }).map_err(store_error)?;
         if let Some(encoded) = encoded {
             cached.bytes = encoded.len();
             cached.source = js_sys::Reflect::get(&result, &JsValue::from_str("snapshot")).map_err(store_error)?;

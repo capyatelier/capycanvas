@@ -133,7 +133,8 @@ fn editing_reads_restore_fields_with_the_requested_language_without_writing() {
     value["editing"] = original.clone().into();
     let mut browser = BrowserDatabase::decode(&value.to_string()).unwrap();
     for response in [f.store.handle(StoreRequest::Editing {language:layer_ui::UiLanguage::Japanese}).unwrap(),browser.execute(StoreRequest::Editing {language:layer_ui::UiLanguage::Japanese},1_000_000).unwrap()] {
-        let StoreResponse::Editing(Some(restored)) = response else {panic!()};
+        let StoreResponse::Editing { state: Some(restored), generation } = response else {panic!()};
+        assert_eq!(generation, 0);
         assert_eq!(*restored,expected);
     }
     assert_eq!(f.store.connection.query_row("SELECT json FROM editing",[],|row|row.get::<_,String>(0)).unwrap(),original);
@@ -171,7 +172,7 @@ fn editing_merge_keeps_unreadable_fields_and_rejects_invalid_submissions() {
             }
         }
         for result in [f.store.handle(StoreRequest::Editing {language:layer_ui::UiLanguage::English}).unwrap(),browser.execute(StoreRequest::Editing {language:layer_ui::UiLanguage::English},1_000_000).unwrap()] {
-            let StoreResponse::Editing(Some(stored)) = result else {panic!()};
+            let StoreResponse::Editing { state: Some(stored), .. } = result else {panic!()};
             assert_eq!(*stored,incoming);
         }
         let mut invalid = CommitBatch::prepare(f.owner.clone(),vec![]).unwrap();
@@ -180,7 +181,7 @@ fn editing_merge_keeps_unreadable_fields_and_rejects_invalid_submissions() {
         assert!(f.store.commit(invalid.clone()).is_err());
         assert!(browser.execute(StoreRequest::Commit {batch:invalid},1_000_000).is_err());
         for result in [f.store.handle(StoreRequest::Editing {language:layer_ui::UiLanguage::English}).unwrap(),browser.execute(StoreRequest::Editing {language:layer_ui::UiLanguage::English},1_000_000).unwrap()] {
-            let StoreResponse::Editing(Some(stored)) = result else {panic!()};
+            let StoreResponse::Editing { state: Some(stored), .. } = result else {panic!()};
             assert_eq!(*stored,incoming);
         }
     }
@@ -198,9 +199,11 @@ fn editing_paths_keep_arrays_and_null_as_leaves_and_remove_map_entries() {
     let mut batch = CommitBatch::prepare(Owner::fresh(),vec![]).unwrap();
     batch.editing_json = Some(incoming.to_string());
     batch.editing_fields = Some(paths);
-    let merged = crate::store_rules::merge_editing(Some(&previous.to_string()),&batch).unwrap().unwrap();
+    let (merged, generation) = crate::store_rules::merge_editing(Some(&previous.to_string()),&batch).unwrap().unwrap();
+    assert_eq!(generation, 1);
     let merged: serde_json::Value = serde_json::from_str(&merged).unwrap();
     incoming["future"]["another_window"] = true.into();
+    incoming["editing_generation"] = 1.into();
     assert_eq!(merged,incoming);
     batch.editing_fields = Some(vec!["/future/bad~2escape".into()]);
     assert!(crate::store_rules::merge_editing(Some(&previous.to_string()),&batch).is_err());
@@ -406,6 +409,7 @@ fn acknowledged_receipts_are_bounded_while_pending_delivery_remains_resolvable()
         let receipt = CommitReceipt {
             operation_id: format!("ack-{index}"),
             items: vec![(initial.entity.id.clone(), initial.generations)],
+            editing_generation: None,
         };
         f.store
             .connection
@@ -1439,7 +1443,7 @@ fn items_with_unreadable_metadata_are_left_out_and_kept() {
 #[test]
 fn an_unreadable_toolbar_opens_with_its_name_and_the_default_tiles() {
     let mut f = Fixture::new();
-    let entity = Entity::toolbar(ToolbarDefinition { name: "literal toolbar 🖌".into(), tiles: vec![layer_ui::ToolbarTile { slider_style: Default::default(), id: 1, control: layer_ui::ToolbarControl::Size { tenths: 120 } }], tile_style: Default::default(), hide_tab: false }, 1);
+    let entity = Entity::toolbar(ToolbarDefinition { name: "literal toolbar 🖌".into(), tiles: vec![layer_ui::ToolbarTile::new(1, layer_ui::ToolbarControl::Size { tenths: 120 })], tile_style: Default::default(), hide_tab: false }, 1);
     let id = entity.id.clone();
     let mut browser = BrowserDatabase::default();
     let batch = CommitBatch::prepare(f.owner.clone(), vec![create(entity)]).unwrap();
@@ -1464,7 +1468,7 @@ fn an_unreadable_toolbar_opens_with_its_name_and_the_default_tiles() {
 #[test]
 fn a_toolbar_drops_only_the_tiles_this_build_cannot_read() {
     let mut f = Fixture::new();
-    let tile = |id: u32, control| layer_ui::ToolbarTile { slider_style: Default::default(), id, control };
+    let tile = |id: u32, control| layer_ui::ToolbarTile::new(id, control);
     let kept = vec![tile(1, layer_ui::ToolbarControl::Size { tenths: 120 }), tile(4, layer_ui::ToolbarControl::Command { command: layer_ui::CommandId::Undo })];
     let entity = Entity::toolbar(ToolbarDefinition { name: "Released".into(), tiles: kept.clone(), tile_style: layer_ui::TileStyle::Large, hide_tab: true }, 1);
     let id = entity.id.clone();

@@ -596,7 +596,7 @@ fn move_canvas_keeps_finger_drags_out_of_the_selected_tool() {
 fn one_finger_drag_tile_opens_its_choices_and_the_command_reveals_the_preference() {
     let mut s = session(Platform::Gtk);
     let control = ToolbarControl::Command { command: CommandId::OneFingerDrag };
-    s.state.workspace.layout.header.add(HeaderZone::Left, None, &[HeaderItem::Tool { control }]).unwrap();
+    s.try_mutate_session(|m| m.workspace.layout.header.add(HeaderZone::Left, None, &[HeaderItem::Tool { control }])).unwrap();
     s.refresh_chrome();
     let header = s.header_view();
     let entry = header.items.iter().find(|item| item.resolved_control == Some(control)).unwrap();

@@ -60,7 +60,7 @@ fn layer_drawer_sizes_each_page_immediately_within_the_viewport() {
     assert_eq!(sizing.height(), minimum);
 
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
     s.dispatch(UiAction::MeasureHeader {height:60., items:vec![HeaderItemBounds {id, bounds:Bounds {x:800., y:0., width:40., height:60.}}]}).unwrap();
     customize(&mut s, CustomizationAction::ToggleHeaderDrawer {id});
@@ -76,7 +76,7 @@ fn layer_drawer_sizes_each_page_immediately_within_the_viewport() {
 #[test]
 fn layer_drawer_bridges_centered_header_buttons() {
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
     for height in [36., 60., 84.] {
         let anchor = Bounds {x:800., y:(height-36.)/2., width:36., height:36.};
@@ -106,7 +106,7 @@ fn layer_drawer_reveals_changed_targets_and_allows_return_from_empty_properties(
     assert!(!empty.drawer_toggle_enabled(false));
     assert!(empty.drawer_toggle_enabled(true));
     assert!(s.state.layer_properties.drawer_toggle_enabled(false));
-    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
     s.dispatch(UiAction::MeasureHeader {height:60., items:vec![HeaderItemBounds {id, bounds:Bounds {x:800., y:12., width:36., height:36.}}]}).unwrap();
     customize(&mut s, CustomizationAction::ToggleHeaderDrawer {id});
@@ -150,7 +150,7 @@ fn layer_properties_offer_add_filter_only_on_raster_and_object_layers() {
 fn sketch_layer_drawer_properties_scope_and_dismissal() {
     for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Mac, Platform::Ios, Platform::Windows] {
         let mut s = session(platform);
-        s.state.workspace.layout = WorkspacePreset::Painter.layout(platform);
+        s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(platform)).unwrap();
         let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
         s.dispatch(UiAction::MeasureHeader {height:60.,items:vec![HeaderItemBounds {id,bounds:Bounds {x:800.,y:0.,width:40.,height:60.}}]}).unwrap();
         customize(&mut s, CustomizationAction::ToggleHeaderDrawer {id});
@@ -178,8 +178,10 @@ fn sketch_layer_drawer_properties_scope_and_dismissal() {
     }
     for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
         let mut s = session(Platform::Gtk);
-        s.state.workspace.layout = preset.layout(Platform::Gtk);
-        s.state.workspace.layout.header = HeaderLayout::painter_for_platform(Platform::Gtk);
+        s.mutate_session(|m| {
+            m.workspace.layout = preset.layout(Platform::Gtk);
+            m.workspace.layout.header = HeaderLayout::painter_for_platform(Platform::Gtk);
+        }).unwrap();
         let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
         s.dispatch(UiAction::MeasureHeader {height:60.,items:vec![HeaderItemBounds {id,bounds:Bounds {x:800.,y:0.,width:40.,height:60.}}]}).unwrap();
         customize(&mut s, CustomizationAction::ToggleHeaderDrawer {id});

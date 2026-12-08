@@ -16,6 +16,7 @@ variants! {
 pub enum ToolVariant {
     Command { command: CommandId },
     BrushGroup { group: ToolGroup },
+    BrushSet { set: crate::brush_library::SetKey },
     BrushPreset { id: u32 },
     Figure { shape: FigureShape },
     Ruler { kind: RulerKind },
@@ -59,36 +60,103 @@ impl ToolbarControl {
     }
 }
 impl ToolControlGroup {
-    fn variants(self) -> Vec<ToolVariant> {
+    fn uses_sets_in(self, resolved: &crate::brush_library::ResolvedLibrary) -> bool {
         match self {
-            Self::Slot(slot) => slot.variants().to_vec(),
+            Self::Drawing | Self::Sculpt => true,
+            Self::Brush(tool) => !tools::is_retouching(tool)
+                && resolved.visible_sets_of(crate::brush_library::library_tool(tool), false)
+                    .into_iter().filter(|&s| resolved.first_visible_brush_in_set(s).is_some()).take(2).count() > 1,
+            _ => false,
+        }
+    }
+    fn variants_in(self, faces: &crate::brush_library::LibraryFaces) -> Vec<ToolVariant> {
+        use crate::brush_library::{LIBRARY_TOOLS, SetKey, library_tool};
+        let resolved = &faces.resolved;
+        let set_variant = |set: SetKey| match set {
+            SetKey::Builtin(group) => ToolVariant::BrushGroup { group },
+            SetKey::Own(_) => ToolVariant::BrushSet { set },
+        };
+        let visible_set = |set: SetKey| !resolved.is_set_hidden(set) && resolved.first_visible_brush_in_set(set).is_some();
+        match self {
+            Self::Slot(slot) => {
+                let mut out = Vec::new();
+                let mut seen_tools = Vec::new();
+                for &variant in slot.variants() {
+                    match variant {
+                        ToolVariant::BrushGroup { group } => {
+                            let tool = library_tool(group.tool());
+                            if !seen_tools.contains(&tool) {
+                                seen_tools.push(tool);
+                                if resolved.custom_layouts.contains(&tool) {
+                                    for set in resolved.visible_sets_of(tool, false) {
+                                        if !visible_set(set) { continue; }
+                                        out.push(set_variant(set));
+                                    }
+                                } else {
+                                    for &v in slot.variants() {
+                                        if let ToolVariant::BrushGroup { group: g } = v
+                                            && library_tool(g.tool()) == tool
+                                            && resolved.tool_of_set(SetKey::Builtin(g)) == Some(tool)
+                                            && visible_set(SetKey::Builtin(g))
+                                        {
+                                            out.push(ToolVariant::BrushGroup { group: g });
+                                        }
+                                    }
+                                    for set in resolved.visible_sets_of(tool, false) {
+                                        if matches!(set, SetKey::Own(_)) && visible_set(set) {
+                                            out.push(ToolVariant::BrushSet { set });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ToolVariant::BrushPreset { id } => {
+                            if !resolved.is_brush_hidden(id) {
+                                out.push(variant);
+                            }
+                        }
+                        _ => out.push(variant),
+                    }
+                }
+                out
+            }
             Self::Navigation => [CommandId::Hand, CommandId::RotateView].into_iter().map(command).collect(),
             Self::Selection => SelectionTool::ALL.into_iter().map(|t| command(t.command())).collect(),
             Self::Brush(tool) => {
-                let groups: Vec<_> = ToolGroup::ALL.into_iter().filter(|g| g.holds(tool)).collect();
-                if groups.len() > 1 {
-                    groups.into_iter().map(|group| ToolVariant::BrushGroup { group }).collect()
+                let sets: Vec<_> = resolved.visible_sets_of(library_tool(tool), false).into_iter().filter(|&s| visible_set(s)).collect();
+                if self.uses_sets_in(resolved) {
+                    sets.into_iter().map(set_variant).collect()
                 } else {
-                    tools::brush_ids().filter(|&id| tools::tool(id) == tool).map(|id| ToolVariant::BrushPreset { id }).collect()
+                    sets.into_iter().flat_map(|s| resolved.visible_brushes_of(s, false))
+                        .filter(|&id| !tools::is_retouching(tool) || faces.brushes.get(&id).is_some_and(|f| f.tool == tool))
+                        .map(|id| ToolVariant::BrushPreset { id }).collect()
                 }
-            },
-            Self::Drawing | Self::Sculpt => ToolGroup::ALL.into_iter()
-                .filter(|g| if self == Self::Drawing { tools::is_drawing(g.tool()) } else { tools::is_sculpt(g.tool()) })
-                .map(|group| ToolVariant::BrushGroup { group }).collect(),
+            }
+            Self::Drawing | Self::Sculpt => LIBRARY_TOOLS.into_iter()
+                .filter(|&t| if self == Self::Drawing { tools::is_drawing(t) } else { tools::is_sculpt(t) })
+                .flat_map(|t| resolved.visible_sets_of(t, false)).filter(|&s| visible_set(s)).map(set_variant).collect(),
         }
     }
-    fn contains(self, variant: ToolVariant) -> bool {
+    fn contains_in(self, variant: ToolVariant, faces: &crate::brush_library::LibraryFaces) -> bool {
+        use crate::brush_library::{SetKey, library_tool};
+        let variant_set = match variant {
+            ToolVariant::BrushGroup { group } => Some(SetKey::Builtin(group)),
+            ToolVariant::BrushSet { set } => Some(set),
+            _ => None,
+        };
         match self {
-            Self::Slot(slot) => slot.variants().contains(&variant),
+            Self::Slot(slot) => slot.member_in(variant, faces).is_some(),
             Self::Navigation => matches!(variant, ToolVariant::Command { command: CommandId::Hand | CommandId::RotateView }),
             Self::Selection => matches!(variant, ToolVariant::Command { command } if SelectionTool::ALL.iter().any(|t| t.command() == command)),
-            Self::Brush(tool) => match variant {
-                ToolVariant::BrushGroup { group } => group.holds(tool) && ToolGroup::ALL.iter().filter(|g| g.holds(tool)).count() > 1,
-                ToolVariant::BrushPreset { id } => preset(id).is_ok() && tools::tool(id) == tool && ToolGroup::ALL.iter().filter(|g| g.holds(tool)).count() == 1,
-                _ => false,
+            Self::Brush(tool) => if self.uses_sets_in(&faces.resolved) {
+                variant_set.is_some_and(|s| faces.resolved.tool_of_set(s) == Some(library_tool(tool)))
+            } else if let ToolVariant::BrushPreset { id } = variant {
+                faces.brush_face(id).is_some_and(|f| if tools::is_retouching(tool) { f.tool == tool } else { library_tool(f.tool) == library_tool(tool) })
+            } else {
+                false
             },
-            Self::Drawing => matches!(variant, ToolVariant::BrushGroup { group } if tools::is_drawing(group.tool())),
-            Self::Sculpt => matches!(variant, ToolVariant::BrushGroup { group } if tools::is_sculpt(group.tool())),
+            Self::Drawing => variant_set.and_then(|s| faces.resolved.tool_of_set(s)).is_some_and(tools::is_drawing),
+            Self::Sculpt => variant_set.and_then(|s| faces.resolved.tool_of_set(s)).is_some_and(tools::is_sculpt),
         }
     }
     fn active(self, state: &UiState) -> bool {
@@ -106,16 +174,71 @@ const fn command(command: CommandId) -> ToolVariant {
     ToolVariant::Command { command }
 }
 impl ToolSlotId {
-    pub(crate) fn member(self, variant: ToolVariant) -> Option<ToolVariant> {
-        if self.variants().contains(&variant) { return Some(variant); }
-        let variant = if let ToolVariant::BrushPreset { id } = variant {
-            preset(id).ok()?;
-            ToolVariant::BrushGroup { group: tools::group(id) }
-        } else { variant };
-        self.variants().iter().copied().find(|member| *member == variant)
+    fn member_for_resolved(
+        self,
+        variant: ToolVariant,
+        preset_info: impl FnOnce(u32) -> Option<(u32, crate::brush_library::SetKey, Tool)>,
+        set_tool: impl Fn(crate::brush_library::SetKey) -> Option<Tool>,
+    ) -> Option<ToolVariant> {
+        let (base, set, op_tool) = match variant {
+            ToolVariant::BrushPreset { id } => { let (b, s, t) = preset_info(id)?; (Some(b), s, t) }
+            ToolVariant::BrushGroup { group } => {
+                let set = crate::brush_library::SetKey::Builtin(group);
+                (None, set, set_tool(set)?)
+            }
+            ToolVariant::BrushSet { set } => (None, set, set_tool(set)?),
+            _ => return self.variants().contains(&variant).then_some(variant),
+        };
+        let lib_tool = crate::brush_library::library_tool(op_tool);
+        if let Some(b) = base
+            && self.variants().contains(&ToolVariant::BrushPreset { id: b })
+            && (if tools::is_retouching(op_tool) { tools::tool(b) == op_tool } else { crate::brush_library::library_tool(tools::tool(b)) == lib_tool })
+        {
+            return Some(ToolVariant::BrushPreset { id: b });
+        }
+        if let crate::brush_library::SetKey::Builtin(group) = set
+            && crate::brush_library::library_tool(group.tool()) == lib_tool
+            && self.variants().contains(&ToolVariant::BrushGroup { group })
+        {
+            return Some(ToolVariant::BrushGroup { group });
+        }
+        self.variants().iter().copied().find(|m| match *m {
+            ToolVariant::BrushGroup { group } => {
+                crate::brush_library::library_tool(group.tool()) == lib_tool
+                    && set_tool(crate::brush_library::SetKey::Builtin(group)).map(crate::brush_library::library_tool) == Some(lib_tool)
+            }
+            ToolVariant::Command { command } => command.paint_tool().is_some_and(|t| {
+                if tools::is_retouching(op_tool) { t == op_tool } else { crate::brush_library::library_tool(t) == lib_tool }
+            }),
+            _ => false,
+        })
+    }
+    pub fn member_in_library(self, variant: ToolVariant, tools: &ToolMemory, resolved: &crate::brush_library::ResolvedLibrary) -> Option<ToolVariant> {
+        self.member_for_resolved(
+            variant,
+            |id| tools.exists(id).then(|| Some((tools.base_id(id), resolved.set_of(id)?, tools.resolved_operation_tool_in(resolved, id).ok()?))).flatten(),
+            |set| resolved.tool_of_set(set),
+        )
+    }
+    pub(crate) fn member_in(self, variant: ToolVariant, faces: &crate::brush_library::LibraryFaces) -> Option<ToolVariant> {
+        self.member_for_resolved(
+            variant,
+            |id| faces.brush_face(id).map(|f| (f.base, f.set, f.tool)).or_else(|| {
+                (id < tools::OWN_BRUSH_FIRST && preset(id).is_ok()).then(|| (id, crate::brush_library::SetKey::Builtin(tools::group(id)), tools::tool(id)))
+            }),
+            |set| faces.resolved.tool_of_set(set),
+        )
     }
     fn active(self, state: &UiState) -> Option<ToolVariant> {
-        self.variants().iter().copied().find(|variant| variant.is_active(state))
+        self.variants()
+            .iter()
+            .copied()
+            .find(|variant| variant.is_active(state) && self.member_in(*variant, &state.library_faces).is_some())
+            .or_else(|| {
+                (state.layer_tools.tool == LayerCanvasTool::Paint)
+                    .then(|| self.member_in(ToolVariant::BrushPreset { id: state.brush.preset }, &state.library_faces))
+                    .flatten()
+            })
     }
     pub fn variants(self) -> &'static [ToolVariant] {
         use CommandId as C;
@@ -277,7 +400,7 @@ impl ToolSlotId {
 impl ToolVariant {
     pub fn opens_set(self) -> bool {
         match self {
-            Self::BrushGroup { .. } | Self::Figure { .. } => true,
+            Self::BrushGroup { .. } | Self::BrushSet { .. } | Self::Figure { .. } => true,
             Self::Command { command } => command.paint_tool().is_some_and(|tool|
                 tools::brush_ids().filter(|&id| tools::tool(id) == tool).take(2).count() > 1),
             _ => false,
@@ -287,22 +410,39 @@ impl ToolVariant {
         match self {
             Self::Command { command } => command,
             Self::BrushGroup { group } => group.tool().command(),
+            Self::BrushSet { set } => match set {
+                crate::brush_library::SetKey::Builtin(group) => group.tool().command(),
+                crate::brush_library::SetKey::Own(_) => CommandId::Brush,
+            },
             Self::BrushPreset { id } => preset(id).map(|_| tools::tool(id).command()).unwrap_or(CommandId::Brush),
             Self::Figure { .. } => CommandId::Figure,
             Self::Ruler { .. } => CommandId::Ruler,
             Self::Gradient { .. } => CommandId::Gradient,
         }
     }
+    pub(crate) fn command_in(self, faces: &crate::brush_library::LibraryFaces) -> CommandId {
+        match self {
+            Self::BrushPreset { id } => faces.brush_face(id).map_or_else(|| self.command(), |f| f.tool.command()),
+            Self::BrushGroup { group } => faces.resolved.tool_of_set(crate::brush_library::SetKey::Builtin(group)).map_or_else(|| self.command(), Tool::command),
+            Self::BrushSet { set } => faces.resolved.tool_of_set(set).map_or_else(|| self.command(), Tool::command),
+            _ => self.command(),
+        }
+    }
     pub(crate) fn control(self) -> ToolbarControl {
-        if let Self::BrushPreset { id } = self { return ToolbarControl::Brush { id }; }
-        ToolbarControl::Command {
-            command: self.command(),
+        match self {
+            Self::BrushPreset { id } => ToolbarControl::Brush { id },
+            Self::BrushSet { set } => ToolbarControl::BrushSet { set },
+            _ => ToolbarControl::Command { command: self.command() },
         }
     }
     pub(crate) fn icon(self) -> &'static str {
         match self {
             Self::Command { command } => command.icon().unwrap_or("menu"),
             Self::BrushGroup { group } => group.icon(),
+            Self::BrushSet { set } => match set {
+                crate::brush_library::SetKey::Builtin(group) => group.icon(),
+                crate::brush_library::SetKey::Own(_) => "paint",
+            },
             Self::BrushPreset { id } => preset(id).map(|_| tools::icon(id)).unwrap_or("brush"),
             Self::Figure { shape } => match shape {
                 FigureShape::Line => "line",
@@ -321,24 +461,33 @@ impl ToolVariant {
         }
     }
     pub(crate) fn icon_in(self, state: &UiState) -> &'static str {
-        if let Self::Command { command } = self {
-            state.commands.iter().find(|c| c.id == command).and_then(|c| c.icon).unwrap_or(self.icon())
-        } else { self.icon() }
+        match self {
+            Self::Command { command } => state.commands.iter().find(|c| c.id == command).and_then(|c| c.icon).unwrap_or(self.icon()),
+            Self::BrushPreset { id } => state.library_faces.brush_face(id).map_or_else(|| self.icon(), |f| f.icon),
+            Self::BrushSet { set } => state.library_faces.sets.get(&set).map_or_else(|| self.icon(), |f| f.icon),
+            _ => self.icon(),
+        }
     }
     pub(crate) fn label_in(self, state: &UiState) -> String {
-        if matches!(self, Self::Command { command: CommandId::Move }) {
-            return state.localization.text(if state.layer_tools.vector_editing {
+        match self {
+            Self::Command { command: CommandId::Move } => state.localization.text(if state.layer_tools.vector_editing {
                 MessageId::TOOL_SELECT_PATHS
             } else {
                 MessageId::TOOL_OPERATION_MOVE
-            }).to_string();
+            }).to_string(),
+            Self::BrushPreset { id } => state.library_faces.brush_face(id).map(|f| f.label.clone()).unwrap_or_else(|| self.label(&state.localization)),
+            Self::BrushSet { set } => state.library_faces.sets.get(&set).map(|f| f.label.clone()).unwrap_or_else(|| self.label(&state.localization)),
+            _ => self.label(&state.localization),
         }
-        self.label(&state.localization)
     }
     pub(crate) fn label(self, localization: &Localizer) -> String {
         let id = match self {
             Self::Command { command } => return command.localized_label(localization).to_string(),
             Self::BrushGroup { group } => return group.localized_label(localization).to_string(),
+            Self::BrushSet { set } => match set {
+                crate::brush_library::SetKey::Builtin(group) => return group.localized_label(localization).to_string(),
+                crate::brush_library::SetKey::Own(_) => MessageId::BRUSH_LIBRARY_TITLE,
+            },
             Self::BrushPreset { id } => return tools::brush_label_localized(id, localization).map(|s| s.to_string()).unwrap_or_default(),
             Self::Figure {
                 shape: FigureShape::Line,
@@ -398,7 +547,16 @@ impl ToolVariant {
     }
     fn is_active(self, state: &UiState) -> bool {
         match self {
-            Self::BrushGroup { group } => state.layer_tools.tool == LayerCanvasTool::Paint && tools::group(state.brush.base) == group,
+            Self::BrushGroup { group } => {
+                state.layer_tools.tool == LayerCanvasTool::Paint
+                    && state.library_faces.active_set.map_or_else(
+                        || tools::group(state.brush.base) == group,
+                        |set| set == crate::brush_library::SetKey::Builtin(group),
+                    )
+            }
+            Self::BrushSet { set } => {
+                state.layer_tools.tool == LayerCanvasTool::Paint && state.library_faces.active_set == Some(set)
+            }
             Self::BrushPreset { id } => state.layer_tools.tool == LayerCanvasTool::Paint && state.brush.preset == id,
             _ => Self::active(state) == Some(self),
         }
@@ -412,7 +570,7 @@ pub struct ToolSlotMemory {
 }
 impl ToolSlotMemory {
     fn get(&self, slot: ToolSlotId) -> Option<ToolVariant> { self.choices.get(&slot).copied() }
-    fn remember(&mut self, slot: ToolSlotId, variant: ToolVariant) { self.choices.insert(slot, variant); }
+    pub(crate) fn remember(&mut self, slot: ToolSlotId, variant: ToolVariant) { self.choices.insert(slot, variant); }
 }
 impl DockLayout {
     pub(crate) fn tool_slots(&self) -> impl Iterator<Item = (DrawerAnchor, ToolSlotId)> + '_ {
@@ -465,7 +623,7 @@ impl UiState {
         if let Some(active) = slot.active(self) {
             return active;
         }
-        let preferred = self.tool_slots.get(slot).and_then(|variant| slot.member(variant));
+        let preferred = self.tool_slots.get(slot).and_then(|variant| slot.member_in(variant, &self.library_faces));
         if slot == ToolSlotId::Operation
             && self.layer_tools.vector_editing
             && matches!(preferred, None | Some(ToolVariant::Command { command: CommandId::ScaleRotate }))
@@ -479,18 +637,32 @@ impl UiState {
         slot: ToolSlotId,
     ) -> (ToolChoice, bool, String, ToolbarControl) {
         let variant = self.slot_variant(slot);
-        let resolved = if matches!(variant, ToolVariant::BrushGroup { .. }) {
-            let preset = if variant.is_active(self) { Some(ToolVariant::BrushPreset { id: self.brush.base }) }
-                else { self.tool_slots.get(slot) };
-            preset.filter(|preset| slot.member(*preset) == Some(variant)).map_or(variant.control(), ToolVariant::control)
+        let resolved = if matches!(variant, ToolVariant::BrushGroup { .. } | ToolVariant::BrushPreset { .. }) {
+            let preset = if slot.active(self) == Some(variant) {
+                Some(ToolVariant::BrushPreset { id: self.brush.preset })
+            } else {
+                self.tool_slots.get(slot)
+            };
+            preset
+                .filter(|preset| slot.member_in(*preset, &self.library_faces) == Some(variant))
+                .map_or(variant.control(), |preset| match preset {
+                    ToolVariant::BrushPreset { id } => ToolbarControl::Brush {
+                        id: self.library_faces.fallback_brush(id).unwrap_or(id),
+                    },
+                    other => other.control(),
+                })
         } else { variant.control() };
-        let mut choice = tool_choice_localized(resolved, &self.localization);
+        let (mut choice, _) = customization::tile_copy(self, resolved);
         let tool_label = choice.label.clone();
         choice.control = ToolbarControl::ToolSlot { slot };
         choice.label = variant.label_in(self);
         if !matches!(variant, ToolVariant::BrushGroup { .. }) { choice.icon = variant.icon_in(self); }
-        choice.selected = variant.is_active(self);
-        let command = if let ToolbarControl::Brush { id } = resolved { tools::tool(id).command() } else { variant.command() };
+        choice.selected = slot.active(self) == Some(variant);
+        let command = if let ToolbarControl::Brush { id } = resolved {
+            self.library_faces
+                .brush_face(id)
+                .map_or_else(|| tools::tool(id).command(), |face| face.tool.command())
+        } else { variant.command_in(&self.library_faces) };
         let enabled = tool_state(self, ToolbarControl::Command { command }).0;
         let shortcut = self
             .commands
@@ -510,7 +682,8 @@ impl UiState {
         let (mut choice, enabled, tooltip, resolved) = match control.tool_group()? {
             ToolControlGroup::Slot(slot) => self.resolve_slot(slot),
             ToolControlGroup::Navigation => {
-                let variant = ToolVariant::active(self).filter(|v| ToolControlGroup::Navigation.contains(*v))
+                let variant = ToolVariant::active(self)
+                    .filter(|v| ToolControlGroup::Navigation.contains_in(*v, &self.library_faces))
                     .unwrap_or(command(CommandId::Hand));
                 let mut choice = tool_choice_localized(variant.control(), &self.localization);
                 choice.selected = variant.is_active(self);
@@ -529,9 +702,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn group_choices_from<'s>(&'s self, group: ToolControlGroup, anchor: Option<DrawerAnchor>,
         command: impl Fn(CommandId) -> std::borrow::Cow<'s, CommandState>) -> Vec<(ToolVariant, ToolSetItem)> {
-        group.variants().into_iter().filter(|v| v.command().available_on(self.state.platform))
+        group
+            .variants_in(&self.state.library_faces)
+            .into_iter()
+            .filter(|v| v.command_in(&self.state.library_faces).available_on(self.state.platform))
             .map(|variant| {
-                let command = command(variant.command());
+                let command = command(variant.command_in(&self.state.library_faces));
                 let disabled_reason = if command.enabled { self.path_brush_refusal(&self.variant_action(variant)) } else { command.disabled_reason.clone() };
                 (variant, ToolSetItem {
                 enabled: command.enabled,
@@ -582,16 +758,28 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn group_tool_set(&self, group: ToolControlGroup, anchor: Option<DrawerAnchor>) -> ToolSetView {
-        let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, &self.tools, true, self.localization()));
+        let mut view = self.mark_path_brushes(tools::view_in(
+            &self.state.brush,
+            self.layer_interaction.tool,
+            &self.tools,
+            &self.state.library_faces.resolved,
+            true,
+            self.localization(),
+        ));
         if view.groups.len() == 1 { view.groups.clear(); }
         if matches!(group, ToolControlGroup::Drawing | ToolControlGroup::Sculpt) { return view; }
-        let choices: Vec<_> = self.group_choices(group, anchor).into_iter().map(|(_, item)| item).collect();
+        let choices_with_variants = self.group_choices(group, anchor);
+        let opens_set = choices_with_variants.iter().any(|(variant, _)| variant.opens_set());
+        let choices: Vec<_> = choices_with_variants.into_iter().map(|(_, item)| item).collect();
         match group {
-            ToolControlGroup::Slot(_) if !group.variants().iter().any(|variant| variant.opens_set()) => { view.groups.clear(); view.subtools = choices; },
+            ToolControlGroup::Slot(_) if !opens_set => { view.groups.clear(); view.subtools = choices; },
             ToolControlGroup::Slot(slot) => {
                 if self.layer_interaction.tool == LayerCanvasTool::Paint {
-                    view.groups.retain(|item| !matches!(item.action, UiAction::SelectToolGroup { group }
-                        if slot.variants().contains(&ToolVariant::BrushGroup { group })));
+                    view.groups.retain(|item| !match item.action {
+                        UiAction::SelectToolGroup { group } => slot.member_in(ToolVariant::BrushGroup { group }, &self.state.library_faces).is_some(),
+                        UiAction::SelectLibrarySet { set } => slot.member_in(ToolVariant::BrushSet { set }, &self.state.library_faces).is_some(),
+                        _ => false,
+                    });
                     view.subtools.splice(0..0, std::mem::take(&mut view.groups));
                 } else if self.layer_interaction.tool.selection_tool().is_some() {
                     view.subtools.clear();
@@ -600,13 +788,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             },
             ToolControlGroup::Selection | ToolControlGroup::Navigation => { view.groups.clear(); view.subtools = choices; },
             ToolControlGroup::Brush(tool) => {
-                if ToolGroup::ALL.iter().filter(|g| g.holds(tool)).count() > 1 { view.groups = choices; }
-                else {
-                    let own = std::mem::take(&mut view.subtools).into_iter().filter(|item| matches!(item.action,
-                        UiAction::SelectBrush { id } if self.tools.brushes.contains_key(&id) && self.tools.tool_of(id) == Some(tool)));
-                    let mut choices = choices;
-                    self.tools.place_own(&mut choices, own);
-                    view.subtools = if choices.len() > 1 { choices } else { Vec::new() };
+                if view.groups.is_empty() {
+                    if tools::is_retouching(tool) {
+                        view.subtools.retain(|item| match item.action {
+                            UiAction::SelectBrush { id } => self.state.library_faces.brush_face(id).is_some_and(|face| face.tool == tool),
+                            _ => true,
+                        });
+                    }
+                    if let Some(anchor) = anchor {
+                        for item in &mut view.subtools {
+                            if let UiAction::SelectBrush { id } = item.action {
+                                item.action = UiAction::ChooseToolVariant {
+                                    anchor,
+                                    variant: ToolVariant::BrushPreset { id },
+                                };
+                            }
+                        }
+                    }
+                    if view.subtools.len() <= 1 {
+                        view.subtools.clear();
+                    }
                 }
             },
             ToolControlGroup::Drawing | ToolControlGroup::Sculpt => (),
@@ -642,7 +843,14 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn current_tool_set(&self) -> ToolSetView {
         let Some((group, anchor)) = self.active_tool_group() else {
-            let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, &self.tools, true, self.localization()));
+            let mut view = self.mark_path_brushes(tools::view_in(
+                &self.state.brush,
+                self.layer_interaction.tool,
+                &self.tools,
+                &self.state.library_faces.resolved,
+                true,
+                self.localization(),
+            ));
             self.fold_path_brushes(&mut view);
             view.subtools.splice(0..0, self.vector_eraser_modes());
             view.subtools.extend(self.paint_pen_vector_row());
@@ -660,6 +868,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match variant {
             ToolVariant::Command { command } => UiAction::Invoke { command },
             ToolVariant::BrushGroup { group } => UiAction::SelectBrushSet { group },
+            ToolVariant::BrushSet { set } => UiAction::SelectLibrarySet { set },
             ToolVariant::BrushPreset { id } => UiAction::SelectBrush { id },
             ToolVariant::Figure { shape } => UiAction::Layer {
                 action: LayerAction::Tool {
@@ -713,29 +922,49 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn group_variant(&self, group: ToolControlGroup) -> ToolVariant {
         let id = match group {
             ToolControlGroup::Slot(slot) => return self.state.slot_variant(slot),
-            ToolControlGroup::Navigation => return ToolVariant::active(&self.state).filter(|v| group.contains(*v)).unwrap_or(command(CommandId::Hand)),
+            ToolControlGroup::Navigation => return ToolVariant::active(&self.state).filter(|v| group.contains_in(*v, &self.state.library_faces)).unwrap_or(command(CommandId::Hand)),
             ToolControlGroup::Selection => return command(self.selection_tools.options.tool.command()),
             ToolControlGroup::Brush(tool) => self.tools.command_preset_in(tool.command(), &self.state.brush, self.layer_interaction.tool).unwrap(),
             ToolControlGroup::Drawing => self.tools.command_preset_in(CommandId::DrawingBrush, &self.state.brush, self.layer_interaction.tool).unwrap(),
             ToolControlGroup::Sculpt => self.tools.command_preset_in(CommandId::Sculpt, &self.state.brush, self.layer_interaction.tool).unwrap(),
         };
-        let variant = ToolVariant::BrushGroup { group: tools::group(self.tools.base_id(id)) };
-        if group.contains(variant) { variant } else { ToolVariant::BrushPreset { id } }
+        let resolved = &self.state.library_faces.resolved;
+        if let Some(set) = resolved.set_of(id) {
+            let variant = match set {
+                crate::brush_library::SetKey::Builtin(g) => ToolVariant::BrushGroup { group: g },
+                crate::brush_library::SetKey::Own(_) => ToolVariant::BrushSet { set },
+            };
+            if group.contains_in(variant, &self.state.library_faces) {
+                return variant;
+            }
+        }
+        ToolVariant::BrushPreset { id }
     }
-    pub(crate) fn remember_tool_slots(&mut self) {
+    pub(crate) fn remember_tool_slots(&mut self) -> crate::session_gate::GateResult<()> {
         if self.temporary_tool()
             || self.layer_interaction.tool.picks_color()
         {
-            return;
+            return Ok(());
         }
+        let mut updates = Vec::new();
         for slot in ToolSlotId::ALL {
             if let Some(variant) = slot.active(&self.state) {
-                let variant = if matches!(variant, ToolVariant::BrushGroup { .. }) {
-                    ToolVariant::BrushPreset { id: self.state.brush.base }
+                let variant = if self.layer_interaction.tool == LayerCanvasTool::Paint
+                    && matches!(variant, ToolVariant::BrushGroup { .. } | ToolVariant::BrushPreset { .. })
+                {
+                    ToolVariant::BrushPreset { id: self.state.brush.preset }
                 } else { variant };
-                self.state.tool_slots.remember(slot, variant);
+                updates.push((slot, variant));
             }
         }
+        if !updates.is_empty() {
+            self.mutate_session(|m| {
+                for (slot, variant) in updates {
+                    m.tool_slots.remember(slot, variant);
+                }
+            })?;
+        }
+        Ok(())
     }
     pub(crate) fn update_slot_drawer(&mut self) -> bool {
         let Some(drawer) = self.state.customization.drawer.as_ref() else {
@@ -875,7 +1104,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn finish_tool_slot_request(&mut self, previous: LayerCanvasTool) -> bool {
         let changed = self.layer_interaction.tool != previous;
         if changed {
-            self.remember_tool_slots();
+            if let Err(crate::session_gate::GateError::Deferred) = self.remember_tool_slots() {
+                self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::RememberToolSlots);
+            }
             if let Some((old, anchor, variant)) = self.pending_tool_drawer.take()
                 && variant.is_active(&self.state)
                 && self
@@ -884,7 +1115,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .drawer
                     .as_ref()
                     .is_some_and(|d| d.anchor == old)
-                && self.state.workspace.layout.anchor_control(anchor).and_then(|c| c.tool_group()).is_some_and(|g| g.contains(variant))
+                && self.state.workspace.layout.anchor_control(anchor).and_then(|c| c.tool_group()).is_some_and(|g| g.contains_in(variant, &self.state.library_faces))
             {
                 self.show_tool_slot_drawer(old, anchor);
                 return true;
@@ -899,22 +1130,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self,
         anchor: DrawerAnchor,
         variant: ToolVariant,
-    ) -> Result<UiChange, String> {
+    ) -> crate::session_gate::GateResult<UiChange> {
         let Some(group) = self.state.workspace.layout.anchor_control(anchor).and_then(|c| c.tool_group())
         else {
             return Err(self
                 .localization()
                 .text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TARGET_TOOL_NO_LONGER_EXISTS)
-                .to_string());
+                .to_string()
+                .into());
         };
-        if !group.contains(variant) {
+        if !group.contains_in(variant, &self.state.library_faces) {
             return Err(self
                 .localization()
                 .text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)
-                .to_string());
+                .to_string()
+                .into());
         }
-        if let Some(reason) = self.command_disabled_reason(variant.command()) {
-            return Err(reason);
+        let command = variant.command_in(&self.state.library_faces);
+        if let Some(reason) = self.command_disabled_reason(command) {
+            return Err(reason.into());
         }
         let open = self
             .state
@@ -926,10 +1160,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let previous = self.tool_origin.replace((anchor, group));
         let change = match self.dispatch(self.variant_action(variant)) {
             Ok(change) => change,
-            Err(error) => { self.tool_origin = previous; return Err(error); },
+            Err(error) => { self.tool_origin = previous; return Err(error.into()); },
         };
-        if variant.is_active(&self.state) {
-            self.remember_tool_slots();
+        let activated = variant.is_active(&self.state)
+            || matches!(group, ToolControlGroup::Slot(slot) if slot.active(&self.state).is_some());
+        if activated {
+            self.remember_tool_slots()?;
             if let Some(old) = open {
                 self.show_tool_slot_drawer(old, anchor);
             }
@@ -947,25 +1183,53 @@ impl<R: CanvasRenderer> UiSession<R> {
             false,
         )))
     }
+    pub(crate) fn group_activation(&self, group: ToolControlGroup) -> ToolVariant {
+        let variant = self.group_variant(group);
+        match group {
+            ToolControlGroup::Slot(slot) => self
+                .state
+                .tool_slots
+                .get(slot)
+                .and_then(|saved| {
+                    if slot.member_in(saved, &self.state.library_faces) != Some(variant) {
+                        return None;
+                    }
+                    match saved {
+                        ToolVariant::BrushPreset { id } => self
+                            .state
+                            .library_faces
+                            .fallback_brush(id)
+                            .map(|id| ToolVariant::BrushPreset { id }),
+                        _ => None,
+                    }
+                })
+                .unwrap_or(variant),
+            _ => variant,
+        }
+    }
     pub(crate) fn activate_tool_group(
         &mut self,
         group: ToolControlGroup,
         anchor: DrawerAnchor,
-    ) -> Result<UiChange, String> {
+    ) -> crate::session_gate::GateResult<UiChange> {
         if self.state.layer_tools.tool.picks_color() {
-            return self.dispatch(UiAction::Invoke {
+            return Ok(self.dispatch(UiAction::Invoke {
                 command: CommandId::Eyedropper,
-            });
+            })?);
         }
         let variant = self.group_variant(group);
-        let command = match variant { ToolVariant::BrushPreset { id } => self.tools.tool_of(id).map_or(variant.command(), Tool::command), _ => variant.command() };
+        let activation = self.group_activation(group);
+        let command = activation.command_in(&self.state.library_faces);
         if let Some(reason) = self.command_disabled_reason(command) {
-            return Err(reason);
+            return Err(reason.into());
         }
-        let selected = variant.is_active(&self.state);
+        let selected = match group {
+            ToolControlGroup::Slot(slot) => slot.active(&self.state) == Some(variant),
+            _ => variant.is_active(&self.state),
+        };
         let open = self.state.customization.drawer.as_ref().map(|d| d.anchor);
         if !selected {
-            return self.choose_tool_variant(anchor, variant);
+            return self.choose_tool_variant(anchor, activation);
         }
         self.tool_origin = Some((anchor, group));
         self.refresh_tools();
@@ -983,7 +1247,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Err(self
                     .localization()
                     .text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)
-                    .to_string());
+                    .to_string()
+                    .into());
             }
         };
         let mut change = self.dispatch(UiAction::Customize { action })?;

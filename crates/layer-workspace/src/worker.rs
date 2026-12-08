@@ -7,7 +7,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, StoreError>;
 enum WorkerRequest {
-    Store(StoreRequest),
+    Store(Box<StoreRequest>),
     Backup(PathBuf),
     RetireOwner(Owner),
 }
@@ -73,7 +73,7 @@ impl StoreWorker {
                             );
                             continue;
                         }
-                        WorkerRequest::Store(request) => request,
+                        WorkerRequest::Store(request) => *request,
                     };
                     if matches!(request, StoreRequest::SetAside) {
                         let result = if matches!(&store,Err(error) if error.kind==ErrorKind::DamagedStorage) {
@@ -120,7 +120,7 @@ impl StoreWorker {
             .sender
             .as_ref()
             .unwrap()
-            .send((WorkerRequest::Store(request), sender));
+            .send((WorkerRequest::Store(Box::new(request)), sender));
         StoreReply(receiver)
     }
     /// Native recovery also works for databases with an unsupported model

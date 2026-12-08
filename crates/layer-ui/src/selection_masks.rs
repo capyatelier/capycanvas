@@ -630,7 +630,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     value: layer_core::EffectValue::Choice(u32::from(
                         !self.grayscale_masks(),
                     )),
-                })?;
+                })
+                .map_err(GateError::into_message)?;
             }
             CommandId::ResetMaskColors => {
                 self.selection_masks.colors.apply(ColorAction::SetSlot {

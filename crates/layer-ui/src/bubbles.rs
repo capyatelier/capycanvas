@@ -76,6 +76,7 @@ impl BubbleSource {
             | ToolbarControl::Color
             | ToolbarControl::ColorPicker
             | ToolbarControl::Brush { .. }
+            | ToolbarControl::BrushSet { .. }
             | ToolbarControl::Panel { panel: Panel::Layers } => control,
             control if control.tool_group().is_some() => control,
             _ => return None,
@@ -88,13 +89,14 @@ impl BubbleSource {
     pub fn for_variant(variant: ToolVariant) -> Option<Self> {
         match variant {
             ToolVariant::BrushGroup { group } => Some(Self::Medium { group }),
+            ToolVariant::BrushSet { set } => Some(Self::Control { control: ToolbarControl::BrushSet { set } }),
             ToolVariant::BrushPreset { id } => Some(Self::Control { control: ToolbarControl::Brush { id } }),
             _ => None,
         }
     }
     pub fn kind(self) -> BubbleKind {
         match self {
-            Self::Medium { .. } => BubbleKind::Medium,
+            Self::Medium { .. } | Self::Control { control: ToolbarControl::BrushSet { .. } } => BubbleKind::Medium,
             Self::Control { control: ToolbarControl::Brush { .. } } => BubbleKind::Brush,
             Self::Control { control: ToolbarControl::Color } => BubbleKind::Color,
             Self::Control { control: ToolbarControl::Panel { .. } } => BubbleKind::Layers,
@@ -120,7 +122,7 @@ impl BubbleSource {
             Self::Control { control } => {
                 control.validate().is_ok()
                     && Self::for_control(control) == Some(self)
-                    && !matches!(control, ToolbarControl::Brush { id } if preset(id).is_err())
+                    && !matches!(control, ToolbarControl::Brush { id } if !tools::is_valid_brush_id(id))
             }
             Self::Medium { .. } => true,
         };
@@ -294,7 +296,7 @@ impl BubbleLayout {
         let sized = |options: &BubbleOptions| (COLOR_RING_RANGE[0]..=COLOR_RING_RANGE[1]).contains(&options.size);
         self.bubbles.retain(|bubble| bubble.source.validate().is_ok() && bubble.offset.into_iter().all(f32::is_finite) && sized(&bubble.options));
         self.kept.retain(|kept| kept.source.validate().is_ok() && sized(&kept.options));
-        self.rings.retain(|ring| preset(ring.brush).is_ok());
+        self.rings.retain(|ring| tools::is_valid_brush_id(ring.brush));
         for ring in &mut self.rings {
             ring.settings.retain(|setting| tool_settings::defined(setting));
         }
@@ -323,7 +325,7 @@ impl BubbleLayout {
         let mut brushes = Vec::new();
         for ring in &self.rings {
             let mut seen = Vec::new();
-            if preset(ring.brush).is_err()
+            if !tools::is_valid_brush_id(ring.brush)
                 || brushes.contains(&ring.brush)
                 || ring.settings.len() > MAX_RING_SETTINGS
                 || ring.settings.iter().any(|s| seen.contains(&s) || { seen.push(s); !tool_settings::defined(s) })
@@ -1167,6 +1169,7 @@ impl BubbleGrab {
         let variant = match action {
             UiAction::SelectBrush { id } => ToolVariant::BrushPreset { id: *id },
             UiAction::SelectToolGroup { group } | UiAction::SelectBrushSet { group } => ToolVariant::BrushGroup { group: *group },
+            UiAction::SelectLibrarySet { set } => ToolVariant::BrushSet { set: *set },
             UiAction::ChooseToolVariant { variant, .. } => *variant,
             _ => return None,
         };

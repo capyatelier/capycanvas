@@ -2,7 +2,7 @@ const STACK_VIEW: [f32; 2] = [1800., 1100.];
 
 fn measured_divider_session() -> UiSession<Recorder> {
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout.bands.iter_mut().find(|band| band.id == 3).unwrap().extent = 420.;
+    s.mutate_session(|m| m.workspace.layout.bands.iter_mut().find(|band| band.id == 3).unwrap().extent = 420.).unwrap();
     s.dispatch(UiAction::MeasureHeader { height: HEADER_HEIGHT + 24., items: Vec::new() }).unwrap();
     s
 }
@@ -15,7 +15,7 @@ fn divider_geometry_measured_header_current_center_is_noop() {
         let divider = s.layout(STACK_VIEW).dividers.into_iter().find(|d| d.axis == axis).unwrap();
         let center = [divider.bounds.x + divider.bounds.width * 0.5, divider.bounds.y + divider.bounds.height * 0.5];
         let before = crate::durable_layout(&s.state.workspace.layout);
-        s.state.workspace.layout.resize_workspace(divider.id, center, STACK_VIEW).unwrap();
+        s.try_mutate_session(|m| m.workspace.layout.resize_workspace(divider.id, center, STACK_VIEW)).unwrap();
         if crate::durable_layout(&s.state.workspace.layout) != before {
             failures.push(format!("{axis:?} divider {} changed at its current measured-header center {center:?}", divider.id));
         }
@@ -34,7 +34,7 @@ fn divider_geometry_measured_header_moves_twelve_pixels_in_both_axes() {
             let center = |d: &Divider| [d.bounds.x + d.bounds.width * 0.5, d.bounds.y + d.bounds.height * 0.5];
             let start = center(&divider);
             let mut target = start; target[dimension] += delta;
-            s.state.workspace.layout.resize_workspace(divider.id, target, STACK_VIEW).unwrap();
+            s.try_mutate_session(|m| m.workspace.layout.resize_workspace(divider.id, target, STACK_VIEW)).unwrap();
             let updated = s.layout(STACK_VIEW).dividers.into_iter().find(|d| d.id == divider.id).unwrap();
             let actual = center(&updated)[dimension] - start[dimension];
             if (actual - delta).abs() >= 0.01 {
@@ -244,27 +244,19 @@ fn divider_geometry_floating_tab_merge_retires_resize_and_recovers_history() {
 
 fn three_member_target() -> UiSession<Recorder> {
     let mut s = session(Platform::Gtk);
-    let layout = &mut s.state.workspace.layout;
-    layout.set_column_collapsed(5, true, STACK_VIEW).unwrap();
-    let mut target = 4;
-    for panel in [Panel::Navigator, Panel::Color] {
-        layout.set_panel_visible(panel, true).unwrap();
-        let group = layout.panel_group(panel).unwrap();
-        layout
-            .set_column_collapsed(group, true, STACK_VIEW)
-            .unwrap();
-        layout
-            .move_item(
-                STACK_VIEW,
-                DockItem::Column { column: group },
-                DockTarget::StackColumn {
-                    column: target,
-                    before: false,
-                },
-            )
-            .unwrap();
-        target = group;
-    }
+    s.try_mutate_session(|m| {
+        let layout = &mut m.workspace.layout;
+        layout.set_column_collapsed(5, true, STACK_VIEW)?;
+        let mut target = 4;
+        for panel in [Panel::Navigator, Panel::Color] {
+            layout.set_panel_visible(panel, true)?;
+            let group = layout.panel_group(panel).unwrap();
+            layout.set_column_collapsed(group, true, STACK_VIEW)?;
+            layout.move_item(STACK_VIEW, DockItem::Column { column: group }, DockTarget::StackColumn { column: target, before: false })?;
+            target = group;
+        }
+        Ok(())
+    }).unwrap();
     s
 }
 
@@ -541,7 +533,6 @@ fn extracting_a_group_from_its_own_stack_follows_the_surviving_member() {
     for whole in [false, true] {
         let (mut s, left, right) = stack_fixture();
         stack_move(&mut s, right, left, false);
-        let layout = &mut s.state.workspace.layout;
         let source = if whole {
             DockItem::Group { group: 5 }
         } else {
@@ -550,16 +541,10 @@ fn extracting_a_group_from_its_own_stack_follows_the_surviving_member() {
             }
         };
         let target = if whole { left } else { right };
-        layout
-            .move_item(
-                STACK_VIEW,
-                source,
-                DockTarget::StackColumn {
-                    column: target,
-                    before: false,
-                },
-            )
-            .unwrap();
+        s.try_mutate_session(|m| {
+            m.workspace.layout.move_item(STACK_VIEW, source, DockTarget::StackColumn { column: target, before: false })
+        }).unwrap();
+        let layout = &s.state.workspace.layout;
         layout.validate().unwrap();
         let group = layout
             .panel_group(if whole {
@@ -575,9 +560,9 @@ fn extracting_a_group_from_its_own_stack_follows_the_surviving_member() {
         } else {
             assert_eq!(stack.members, [left, right, group]);
         }
-        let before = layout.clone();
-        layout
-            .move_item(
+        let before = s.state.workspace.layout.clone();
+        s.try_mutate_session(|m| {
+            m.workspace.layout.move_item(
                 STACK_VIEW,
                 DockItem::Group { group },
                 DockTarget::StackColumn {
@@ -585,9 +570,10 @@ fn extracting_a_group_from_its_own_stack_follows_the_surviving_member() {
                     before: false,
                 },
             )
-            .unwrap();
+        })
+        .unwrap();
         assert_eq!(
-            layout, &before,
+            &s.state.workspace.layout, &before,
             "dropping a sole group on its own footer is a no-op"
         );
     }
@@ -664,18 +650,17 @@ fn gtk_stack_member_targets_preserve_tabs_dividers_and_other_hosts() {
     );
     let before = s.state.workspace.layout.clone();
     assert!(
-        s.state
-            .workspace
-            .layout
-            .move_item(
+        s.try_mutate_session(|m| {
+            m.workspace.layout.move_item(
                 STACK_VIEW,
                 item,
                 DockTarget::StackColumn {
                     column: u32::MAX,
-                    before: false
-                }
+                    before: false,
+                },
             )
-            .is_err()
+        })
+        .is_err()
     );
     assert_eq!(s.state.workspace.layout, before);
 }
@@ -689,8 +674,10 @@ fn first_groups_accept_drops_above_each_member_without_padding() {
                     DockItem::Group { group: 2 }] {
                     let mut s = three_member_target();
                     s.set_platform(platform);
-                    s.state.workspace.layout.bands[0].edge = edge;
-                    s.state.workspace.layout.bands[1].edge = if edge == Edge::Left { Edge::Right } else { Edge::Left };
+                    s.mutate_session(|m| {
+                        m.workspace.layout.bands[0].edge = edge;
+                        m.workspace.layout.bands[1].edge = if edge == Edge::Left { Edge::Right } else { Edge::Left };
+                    }).unwrap();
                     let members = s.state.workspace.layout.column_stack(4).members;
                     let resolved = s.layout(STACK_VIEW);
                     let column = resolved.collapsed.iter().find(|c| c.id == members[index]).unwrap();
@@ -777,8 +764,10 @@ fn touching_a_vertical_panel_gap_keeps_its_notch_on_both_facing_edges() {
 
 fn column_bridge_fixture(edge: Edge) -> ResolvedLayout {
     let mut s = three_member_target();
-    s.state.workspace.layout.bands[0].edge = edge;
-    s.state.workspace.layout.bands[1].edge = if edge == Edge::Left { Edge::Right } else { Edge::Left };
+    s.mutate_session(|m| {
+        m.workspace.layout.bands[0].edge = edge;
+        m.workspace.layout.bands[1].edge = if edge == Edge::Left { Edge::Right } else { Edge::Left };
+    }).unwrap();
     click_column(&mut s, Panel::Brushes);
     let mut r = s.layout(STACK_VIEW);
     r.collapsed.retain(|column| column.id == 4);
@@ -1020,21 +1009,26 @@ fn layout_resolve_input_roundtrips_runtime_geometry_and_zen_across_viewports() {
     for preset in 0..3 {
         let mut s=if preset==0 {three_member_target()} else {session(Platform::Windows)};
         if preset==0 {click_column(&mut s,Panel::Brushes);}
-        if preset==1 {s.state.workspace.layout=WorkspacePreset::Painter.layout(Platform::Windows);}
-        if preset==2 {s.state.workspace.layout=WorkspacePreset::Illustrator.layout(Platform::Windows);}
-        s.state.workspace.layout.set_panel_visible(Panel::Layers,true).unwrap();
-        let group=s.state.workspace.layout.panel_group(Panel::Layers).unwrap();
-        s.state.workspace.layout.add_panel_to_group(Panel::Toolbar,group).unwrap();
+        let group = s.try_mutate_session(|m| {
+            if preset==1 {m.workspace.layout=WorkspacePreset::Painter.layout(Platform::Windows);}
+            if preset==2 {m.workspace.layout=WorkspacePreset::Illustrator.layout(Platform::Windows);}
+            m.workspace.layout.set_panel_visible(Panel::Layers,true)?;
+            let group=m.workspace.layout.panel_group(Panel::Layers).unwrap();
+            m.workspace.layout.add_panel_to_group(Panel::Toolbar,group)?;
+            Ok(group)
+        }).unwrap();
         let ids=s.layout(STACK_VIEW).groups.iter().map(|g|g.id).collect::<Vec<_>>();
-        let layout=&mut s.state.workspace.layout;
-        layout.fit_tab_groups=ids.clone();layout.fit_height_groups=ids;
-        layout.header_presentation=HeaderPresentation {height:HEADER_HEIGHT+18.,items:vec![HeaderItemBounds {
-            id:42,bounds:Bounds{x:30.,y:4.,width:250.,height:32.},
-        }]};
-        layout.column_scroll=vec![(layout.collapsed.first().map_or(group,|c|c.root),17.)];
-        layout.measurements=vec![PanelMeasurement {minimum_height: None, panel:Panel::Layers,tab_widths:[173.,36.],content_height:463.,
-            scroll:Some(PanelScrollMeasurement {fixed_height:13.,unit_height:25.})}];
-        layout.titlebar_insets=[41.,117.,32.];layout.bottom_inset=23.;
+        s.mutate_session(|m| {
+            let layout=&mut m.workspace.layout;
+            layout.fit_tab_groups=ids.clone();layout.fit_height_groups=ids;
+            layout.header_presentation=HeaderPresentation {height:HEADER_HEIGHT+18.,items:vec![HeaderItemBounds {
+                id:42,bounds:Bounds{x:30.,y:4.,width:250.,height:32.},
+            }]};
+            layout.column_scroll=vec![(layout.collapsed.first().map_or(group,|c|c.root),17.)];
+            layout.measurements=vec![PanelMeasurement {minimum_height: None, panel:Panel::Layers,tab_widths:[173.,36.],content_height:463.,
+                scroll:Some(PanelScrollMeasurement {fixed_height:13.,unit_height:25.})}];
+            layout.titlebar_insets=[41.,117.,32.];layout.bottom_inset=23.;
+        }).unwrap();
         for peek in [false,true] {
             if peek {
                 s.set_viewport(STACK_VIEW,[1800,1100]).unwrap();invoke(&mut s,CommandId::ZenMode);
@@ -1145,8 +1139,10 @@ fn flush_column_connections_keep_the_receiving_radius_and_join_the_source_corner
         for edge in [Edge::Left, Edge::Right] {
             let mut s = three_member_target();
             s.set_platform(platform);
-            s.state.workspace.layout.bands[0].edge = edge;
-            s.state.workspace.layout.bands[1].edge = if edge == Edge::Left { Edge::Right } else { Edge::Left };
+            s.mutate_session(|m| {
+                m.workspace.layout.bands[0].edge = edge;
+                m.workspace.layout.bands[1].edge = if edge == Edge::Left { Edge::Right } else { Edge::Left };
+            }).unwrap();
             let closed = s.layout(STACK_VIEW).with_panel_bridges();
             assert!(closed.collapsed.iter().all(|c| c.corner_radii.iter().all(|r| *r > 0.)));
             let original_radii: Vec<_> = closed.groups.iter().map(|g| (g.id,g.corner_radii)).collect();
@@ -1464,7 +1460,7 @@ fn closed_multi_column_stacks_open_the_member_beside_the_contact_without_resizin
             assert!(s.command(CommandId::UndoWorkspace).enabled, "the resize is one workspace step");
             invoke(&mut s, CommandId::UndoWorkspace);
             assert_eq!(crate::durable_layout(&s.state.workspace.layout), before);
-            s.state.workspace.layout.column_stack_mut(stack.column).open_column = None;
+            s.mutate_session(|m| m.workspace.layout.column_stack_mut(stack.column).open_column = None).unwrap();
             let divider = stack_divider(&s, stack.column);
             s.dispatch(UiAction::NudgeDivider { id: divider.id, forward: true, viewport: STACK_VIEW }).unwrap();
             s.dispatch(UiAction::ResetColumnWidth { id: divider.id, viewport: STACK_VIEW }).unwrap();
@@ -1478,7 +1474,7 @@ fn closed_multi_column_stacks_with_individual_panels_keep_a_fixed_edge() {
     let (mut s, left, right) = stack_fixture();
     stack_move(&mut s, right, left, false);
     let stack = s.state.workspace.layout.column_stack(left).column;
-    s.state.workspace.layout.column_stack_mut(stack).drawers = true;
+    s.mutate_session(|m| m.workspace.layout.column_stack_mut(stack).drawers = true).unwrap();
     let divider = stack_divider(&s, stack);
     assert!(divider.fixed, "no member column can open, so hosts omit the affordance");
     let start = [divider.bounds.x + divider.bounds.width * 0.5, divider.bounds.y + 100.];
@@ -1977,7 +1973,7 @@ fn cancelled_or_blurred_column_resize_restores_width_splits_and_open_member() {
 fn stack_validation_rejects_missing_overlapping_and_incomplete_members() {
     let (mut s, left, right) = stack_fixture();
     stack_move(&mut s, right, left, false);
-    let layout = s.state.workspace.layout;
+    let layout = s.state.workspace.layout.clone();
     let stack = layout.column_stack(left).column;
     for members in [
         vec![],
@@ -2038,7 +2034,7 @@ fn resetting_open_member_width_preserves_stack_membership_and_open_state() {
 fn adopting_drawers_off_closes_existing_drawer_presentations() {
     for merge in [false, true] {
         let (mut s, left, right) = stack_fixture();
-        s.state.workspace.layout.column_stack_mut(right).drawers = true;
+        s.mutate_session(|m| m.workspace.layout.column_stack_mut(right).drawers = true).unwrap();
         set_drawers(&mut s, left, false);
         click_column(&mut s, Panel::Layers);
         assert_eq!(s.state.customization.column_drawers.len(), 1);

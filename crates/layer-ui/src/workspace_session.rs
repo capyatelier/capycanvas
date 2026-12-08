@@ -16,11 +16,6 @@ impl EditingState {
         if let Some(brushes) = value.pointer_mut("/tools/brushes").and_then(serde_json::Value::as_object_mut) {
             brushes.values_mut().filter_map(|brush| brush.get_mut("settings")).for_each(readable);
         }
-        if let Some(tools) = value.get_mut("tools")
-            && let Ok(mut memory) = serde_json::from_value::<ToolMemory>(tools.clone()) {
-            memory.drop_unreadable();
-            *tools = serde_json::to_value(memory).unwrap();
-        }
         if value["version"].as_u64() == Some(1) {
             if let Some(choices) = value.pointer_mut("/tool_slots/choices").and_then(serde_json::Value::as_object_mut)
                 && let Some(lasso_fill) = choices.remove("lasso_fill") {
@@ -43,9 +38,58 @@ impl EditingState {
             && let Some(offset) = value["region_values"]["expansion"].as_f64().filter(|v| *v != 0. && v.fract() == 0. && v.abs() <= layer_render::RegionRefinement::MAX_EDGE_OFFSET as f64) {
             value["region_edges"] = serde_json::to_value(layer_core::RegionEdges::GrowShrink(offset as i32)).unwrap();
         }
+        if let Some(mut memory) = value.get("tools").and_then(|v| serde_json::from_value::<ToolMemory>(v.clone()).ok()) {
+            memory.drop_unreadable();
+            let mut preset = value.get("preset").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok());
+            let mut slots = value.get("tool_slots").and_then(|v| serde_json::from_value::<ToolSlotMemory>(v.clone()).ok());
+            Self::repair_dependent_parts(&mut memory, &mut preset, slots.as_mut());
+            if let Some(p) = preset { value["preset"] = p.into(); }
+            if let Some(s) = slots { value["tool_slots"] = serde_json::to_value(s).unwrap(); }
+            value["tools"] = serde_json::to_value(memory).unwrap();
+        }
         let mut restored = crate::saved_state::restore_fields(value, || Self::new_localized(localization), |state| state.validate().is_ok());
         restored.version = 4;
         restored
+    }
+    pub fn repair_dependent_choices(&mut self) {
+        let mut preset = Some(self.preset);
+        Self::repair_dependent_parts(&mut self.tools, &mut preset, Some(&mut self.tool_slots));
+        if let Some(p) = preset { self.preset = p; }
+    }
+    pub(crate) fn repair_tool_slots(slots: &mut ToolSlotMemory, tools: &ToolMemory, resolved: &crate::brush_library::ResolvedLibrary) {
+        for variant in slots.choices.values_mut() {
+            if let ToolVariant::BrushPreset { id } = *variant
+                && !tools.exists(id)
+                && let Some(&base) = tools.deleted.get(&id)
+            {
+                *variant = ToolVariant::BrushPreset { id: base };
+            }
+        }
+        slots.choices.retain(|slot, v| slot.member_in_library(*v, tools, resolved).is_some());
+    }
+    fn repair_dependent_parts(tools: &mut ToolMemory, preset: &mut Option<u32>, tool_slots: Option<&mut ToolSlotMemory>) {
+        let resolved = crate::brush_library::ResolvedLibrary::of(tools);
+        let fallback = |id: u32, tools: &ToolMemory| tools.exists(id).then_some(id).or_else(|| tools.deleted.get(&id).copied().filter(|&b| tools.exists(b)));
+        fn retain_map<K: Copy + Ord>(map: &mut std::collections::BTreeMap<K, u32>, mut map_id: impl FnMut(K, u32) -> Option<u32>) {
+            map.retain(|&k, id| map_id(k, *id).is_some_and(|next| { *id = next; true }));
+        }
+        let brushes = &tools.brushes;
+        tools.recent.retain(|&id| tools::preset(id).is_ok() || brushes.contains_key(&id));
+        let mut tools_map = std::mem::take(&mut tools.tools);
+        retain_map(&mut tools_map, |t, id| fallback(id, tools).filter(|&b| tools.valid_tool_brush(&resolved, t, b)));
+        tools.tools = tools_map;
+        let mut groups_map = std::mem::take(&mut tools.groups);
+        retain_map(&mut groups_map, |g, id| fallback(id, tools).filter(|&b| resolved.set_of(b) == Some(crate::brush_library::SetKey::Builtin(g))));
+        tools.groups = groups_map;
+        let mut sets_map = std::mem::take(&mut tools.remembered_sets);
+        retain_map(&mut sets_map, |s, id| fallback(id, tools).filter(|&b| resolved.set_of(b) == Some(s)));
+        tools.remembered_sets = sets_map;
+        tools.drawing = tools.drawing.and_then(|id| fallback(id, tools)).filter(|&id| tools.resolved_operation_tool_in(&resolved, id).is_ok_and(tools::is_drawing));
+        tools.sculpt = tools.sculpt.and_then(|id| fallback(id, tools)).filter(|&id| tools.resolved_operation_tool_in(&resolved, id).is_ok_and(tools::is_sculpt));
+        if let Some(p) = preset && !tools.exists(*p) {
+            *p = fallback(*p, tools).or_else(|| Some(tools.tool(Tool::Pencil)).filter(|&id| tools.exists(id))).unwrap_or(layer_core::DefaultBrushPreset::Pencil as u32);
+        }
+        if let Some(slots) = tool_slots { Self::repair_tool_slots(slots, tools, &resolved); }
     }
     pub fn new_localized(localization: &Localizer) -> Self {
         let region = region_tools::RegionTools::default();
@@ -81,8 +125,11 @@ impl EditingState {
     }
     pub fn validate(&self) -> Result<(), WorkspaceValidationError> {
         self.tools.validate()?;
+        let resolved = crate::brush_library::ResolvedLibrary::of(&self.tools);
         for (slot, variant) in &self.tool_slots.choices {
-            if slot.member(*variant).is_none() { return Err("Invalid remembered tool variant".into()); }
+            if slot.member_in_library(*variant, &self.tools, &resolved).is_none() {
+                return Err("Invalid remembered tool variant".into());
+            }
         }
         self.selection.validate()?;
         if let Some(gradient)=&self.gradient.definition {gradient.validate()?;}
@@ -155,7 +202,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let title = name.clone().unwrap_or_else(|| config.id.localized_label(self.localization()).to_string());
         let name = &title;
         let controls: Vec<_> = tiles.iter().map(|t| t.control).collect();
-        let before = self.state.workspace.clone();
+        let before = self.state.workspace.snapshot();
         let mut layout = before.layout.clone();
         if exact_name {
             layout.toolbar_name_refusal(name, replace).map_err(|reason| reason.message(self.localization()).to_string())?;
@@ -190,12 +237,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         added.tile_style = config.tile_style;
         added.hide_tab = config.hide_tab;
         layout.validate()?;
-        self.state.workspace.layout = layout;
         let description = LayoutChange::panels(
             if replace.is_some() { LayoutPanelAction::Replaced } else { LayoutPanelAction::Added },
-            vec![workspace::description::panel_name(&self.state.workspace.layout, panel)],
+            vec![workspace::description::panel_name(&layout, panel)],
         );
-        self.workspace_history.record_named(before, &self.state.workspace, description);
+        self.mutate_session(|m| {
+            m.workspace.layout = layout;
+            m.workspace_history.record_named(before, m.workspace, description);
+        })
+        .map_err(|error| match error {
+            GateError::Deferred => self
+                .localization()
+                .text(MessageId::WORKSPACE_REFUSAL_SESSION_A_WORKSPACE_CHANGE_IS_ALREADY_IN_PROGRESS)
+                .to_string(),
+            GateError::Failed(message) => message,
+        })?;
         self.state.customization = CustomizationState::default();
         self.sync_work_area();
         self.refresh_commands();
@@ -212,7 +268,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         workspace: ManagedWorkspace,
     ) -> Result<UiChange, String> {
         workspace.baseline.validate()?;
+        let changed_id = self.managed_workspace.as_ref().map(|w| w.id.as_str()) != Some(workspace.id.as_str());
         self.managed_workspace = Some(workspace);
+        if changed_id {
+            self.retire_stale_workspace_tile_notice();
+        }
         self.refresh_commands();
         Ok(self.changed(regions::COMMANDS, false))
     }
@@ -302,7 +362,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         state.mask_colors.set_document_depth(layer_core::color::SampleDepth::U8)?;
         let mut brush = state.tools.brush_in(state.preset, space)?;
         let base = state.tools.base_id(state.preset);
-        let tool = stroke_paint(tools::tool(base), &state.colors, space, &mut brush)?;
+        let resolved_tool = state.tools.tool_of(state.preset).unwrap_or_else(|| tools::tool(base));
+        let tool = stroke_paint(resolved_tool, &state.colors, space, &mut brush)?;
         let mut region = region_tools::RegionTools::default();
         region.last_fill = self.region_tools.last_fill;
         for (id, &value) in &state.region_values { region.restore_value(id, value).map_err(|reason| reason.message(self.localization()))?; }
@@ -318,11 +379,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.prepare_brush_tips(&mut brush)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.engine.set_paint_color(state.colors.definition());
-        self.state.brush = BrushState { preset: state.preset, base, tool: tools::tool(base),
+        self.state.brush = BrushState { preset: state.preset, base, tool: resolved_tool,
             diameter: brush.diameter, opacity: brush.opacity, color: state.colors.preview(state.colors.definition()) };
         self.tool_origin = None;
-        self.tools = state.tools;
-        self.state.tool_slots = state.tool_slots;
+        self.sync_restore_editing(state.tools, state.tool_slots);
         self.state.colors = state.colors;
         self.state.color_library = state.color_library;
         self.selection_masks.colors = state.mask_colors;
@@ -354,17 +414,31 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.workspace_preview.is_some() {
             return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_SESSION_FINISH_PREVIEWING_THE_WORKSPACE_FIRST).to_string());
         }
+        if self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::ResetBrushes) {
+            return Ok(UiChange::default());
+        }
+        match self.reset_brushes_inner() {
+            Ok(change) => Ok(change),
+            Err(GateError::Deferred) => {
+                self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::ResetBrushes);
+                Ok(UiChange::default())
+            }
+            Err(GateError::Failed(message)) => Err(message),
+        }
+    }
+
+    fn reset_brushes_inner(&mut self) -> GateResult<UiChange> {
         if !self.tools.has_any_changes() {
             return Ok(UiChange::default());
         }
-        let mut tools = self.tools.clone();
+        let mut tools = self.tools.snapshot();
         tools.clear_all_changes();
         let mut brush = tools.brush_in(self.state.brush.preset, self.engine.document().composition().color.space)?;
         self.state.colors.load_paint(&mut brush, self.engine.document().composition().color.space)?;
         let requests_before = self.state.requests.len();
         self.prepare_brush_tips(&mut brush)?;
+        self.mutate_session(|m| *m.tools = tools)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
-        self.tools = tools;
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
         self.cursor.hover.reset();
@@ -391,7 +465,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state
             .customization
             .committed_header(&mut committed.layout);
-        let history=self.workspace_history.capture(&committed);
+        let history = self.capture_workspace_history(&committed);
         Ok(WorkspaceCapture {history,working:self.workspace_working_state()})
     }
     pub fn workspace_layout_generation(&self) -> Option<u64> {
@@ -401,31 +475,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.workspace_history.read()
     }
     pub fn finish_workspace_layout_read(&mut self, read: &LayoutRead, revision: Option<LayoutRevision>) -> Result<UiChange, String> {
-        if !self.workspace_history.supply(read, revision) {
+        if !self.supply_workspace_history(read, revision) {
             return Ok(UiChange::default());
         }
         let command = if read.redo { CommandId::RedoWorkspace } else { CommandId::UndoWorkspace };
         self.dispatch(UiAction::Invoke { command })
     }
     pub fn cancel_workspace_layout_read(&mut self) {
-        self.workspace_history.cancel_read();
+        self.cancel_workspace_history_read();
     }
     pub fn acknowledge_workspace_layouts(&mut self, revisions: &[String]) {
-        self.workspace_history.acknowledge(revisions);
+        self.sync_acknowledge_layouts(revisions);
     }
     pub fn restore_workspace_layout(&mut self, layout: &DockLayout, description: LayoutChange) -> Result<UiChange, String> {
         self.require_workspace_idle()?;
         layout.validate()?;
-        if let Some(mut original) = self.workspace_preview.take() {
-            original.layout.adopt_runtime(&self.state.workspace.layout);
-            self.state.workspace = original;
-        }
-        let before = self.state.workspace.clone();
+        let preview_original = self.workspace_preview.take();
         let mut next = durable_layout(layout);
         next.open_default_columns(self.state.platform);
-        next.adopt_runtime(&before.layout);
-        self.state.workspace.layout = next;
-        self.workspace_history.record_named(before, &self.state.workspace, description);
+        next.adopt_runtime(&self.state.workspace.layout);
+        self.sync_restore_workspace_layout(preview_original, next, description);
         self.state.customization = CustomizationState::default();
         self.sync_work_area();
         self.refresh_commands();
@@ -435,17 +504,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         ))
     }
 
-    /// Layout browsing changes only the presented layout. Every durable
-    /// capture still sees the layout from before the preview was opened.
     pub fn begin_workspace_layout_preview(&mut self) -> Result<(), String> {
         self.require_workspace_idle()?;
         if !self.workspace_transition || self.workspace_preview.is_some() {
             return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_SESSION_LAYOUT_PREVIEW_IS_ALREADY_OPEN_OR_NOT_READY).to_string());
         }
-        // A workspace/layout picker can open while the title editor is showing
-        // an uncommitted preview. Its own baseline must already be durable:
-        // applying a picker preview clears the title editor's transient state.
-        let mut original = self.state.workspace.clone();
+        let mut original = self.state.workspace.snapshot();
         self.state.customization.committed_header(&mut original.layout);
         self.workspace_preview = Some(original);
         Ok(())
@@ -461,8 +525,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut next = durable_layout(layout);
         next.open_default_columns(self.state.platform);
         next.adopt_runtime(&self.state.workspace.layout);
-        self.state.workspace.layout = next;
-        self.state.workspace.zen_mode = false;
+        self.sync_preview_workspace_layout(next);
         self.state.customization = CustomizationState::default();
         self.sync_work_area();
         self.refresh_commands();
@@ -472,9 +535,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         ))
     }
     pub fn cancel_workspace_layout_preview(&mut self) -> UiChange {
-        if let Some(mut original) = self.workspace_preview.take() {
-            original.layout.adopt_runtime(&self.state.workspace.layout);
-            self.state.workspace = original;
+        if let Some(original) = self.workspace_preview.take() {
+            self.sync_cancel_workspace_preview(original);
             self.state.customization = CustomizationState::default();
             self.sync_work_area();
             self.refresh_commands();
@@ -495,12 +557,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut layout = capture.history.layout().clone();
         layout.open_default_columns(self.state.platform);
         layout.adopt_runtime(&self.state.workspace.layout);
-        self.state.workspace = WorkspaceState {
-            version: 2,
-            layout,
-            zen_mode: working.zen_mode,
-        };
-        self.workspace_history = workspace::WorkspaceHistory::restore(capture.history);
+        self.sync_adopt_workspace(
+            WorkspaceState {
+                version: 2,
+                layout,
+                zen_mode: working.zen_mode,
+            },
+            workspace::WorkspaceHistory::restore(capture.history),
+        );
+        self.retire_stale_workspace_tile_notice();
         self.tool_origin = None;
         self.state.customization = CustomizationState::default();
         self.eyedropper.cancel();

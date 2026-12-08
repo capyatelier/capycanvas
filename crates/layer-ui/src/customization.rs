@@ -309,6 +309,13 @@ pub struct ToolbarTile {
     pub control: ToolbarControl,
     #[serde(default, deserialize_with = "crate::lenient::fields")]
     pub slider_style: crate::ToolbarSliderStyle,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "crate::lenient::or_default")]
+    pub library_added: bool,
+}
+impl ToolbarTile {
+    pub fn new(id: u32, control: ToolbarControl) -> Self {
+        Self { id, control, slider_style: Default::default(), library_added: false }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,10 +419,7 @@ impl PanelConfig {
                         tiles: TOOLBAR_CONTROLS
                             .iter()
                             .enumerate()
-                            .map(|(index, &control)| ToolbarTile { slider_style: Default::default(),
-                                id: index as u32 + 1,
-                                control,
-                            })
+                            .map(|(index, &control)| ToolbarTile::new(index as u32 + 1, control))
                             .collect(),
                     }
                 } else {
@@ -498,6 +502,10 @@ impl ToolbarControl {
                 CommandId::ToggleTheme => "appearance", CommandId::KeyboardShortcuts => "keyboard", CommandId::About => "info", _ => "menu",
             }),
             Self::Brush { id } => preset(id).map(|_| crate::tools::icon(id)).unwrap_or("brush"),
+            Self::BrushSet { set } => match set {
+                crate::SetKey::Builtin(group) => group.icon(),
+                crate::SetKey::Own(_) => "paint",
+            },
             Self::Size { .. } | Self::BrushSizeSlider => "size",
             Self::Color => "colors", Self::ColorPicker => "color-picker",
             Self::BrushStrengthSlider => "paint-flow",
@@ -510,6 +518,7 @@ impl ToolbarControl {
             Self::ColorPicker => UiAction::ColorPicker { action: crate::ColorPickerAction::Toggle },
             Self::Command { command } => UiAction::Invoke { command },
             Self::Brush { id } => UiAction::SelectBrush { id },
+            Self::BrushSet { set } => UiAction::SelectLibrarySet { set },
             Self::Size { tenths } => UiAction::SetBrushSize {
                 value: tenths as f32 / 10.,
             },
@@ -523,7 +532,14 @@ impl ToolbarControl {
     pub fn validate_admission(self) -> Result<(), crate::WorkspaceValidationError> {
         match self {
             Self::Brush { id } => {
-                preset(id)?;
+                if !crate::tools::is_valid_brush_id(id) {
+                    return Err("Unknown brush".into());
+                }
+            }
+            Self::BrushSet { set } => {
+                if !set.is_valid_id() {
+                    return Err("Unknown brush set".into());
+                }
             }
             Self::Size { tenths } => {
                 NumericControl::brush_size().validate(tenths as f32 / 10., MessageId::TOOL_SETTING_SIZE)?;
@@ -1466,6 +1482,10 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::ActualPixels => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_ACTUAL_PIXELS).to_string(),
                 CommandId::Settings => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SETTINGS).to_string(),
                 CommandId::EditBrush => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_EDIT_BRUSH).to_string(),
+                CommandId::BrushLibrary => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_BRUSH_LIBRARY).to_string(),
+                CommandId::NewBrushSet => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_NEW_BRUSH_SET).to_string(),
+                CommandId::ImportBrushes => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_IMPORT_BRUSHES).to_string(),
+                CommandId::ExportBrushSet => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_EXPORT_BRUSH_SET).to_string(),
                 CommandId::ResetBrush => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_RESET_BRUSH).to_string(),
                 CommandId::ToggleTheme => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TOGGLE_THEME).to_string(),
                 CommandId::AddLayer => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_ADD_LAYER).to_string(),
@@ -1556,6 +1576,17 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 control.icon(),
             )
         }
+        ToolbarControl::BrushSet { set } => {
+            let label = match set {
+                crate::SetKey::Builtin(group) => group.localized_label(localization).to_string(),
+                crate::SetKey::Own(_) => localization.text(MessageId::BRUSH_LIBRARY_TITLE).to_string(),
+            };
+            (
+                label,
+                localization.text(MessageId::WORKSPACE_TOOL_BRUSH_SET_DESCRIPTION).to_string(),
+                control.icon(),
+            )
+        }
         ToolbarControl::Size { tenths } => (
             { let mut args = FluentArgs::new(); args.set("pixels", tenths as f64 / 10.); localization.format(MessageId::WORKSPACE_TOOL_BRUSH_SIZE, &args) },
             localization.text(MessageId::WORKSPACE_TOOL_SIZE_DESCRIPTION).to_string(),
@@ -1602,7 +1633,8 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
 fn tool_available(control: ToolbarControl, platform: Platform) -> bool {
     match control {
         ToolbarControl::Command { command } => command.available_on(platform),
-        ToolbarControl::Brush { id } => preset(id).is_ok(),
+        ToolbarControl::Brush { id } => crate::tools::is_valid_brush_id(id),
+        ToolbarControl::BrushSet { set } => set.is_valid_id(),
         ToolbarControl::Size { tenths } => BRUSH_SIZES.iter().any(|size| (*size * 10.).round() as u16 == tenths),
         ToolbarControl::Panel { panel } => Panel::ALL.contains(&panel) && panel.kind() == PanelKind::Content,
         _ => true,
@@ -1758,6 +1790,7 @@ pub struct PanelView {
 pub(crate) struct PanelCopy {
     pub content: PanelContent,
     pub tile_style: TileStyle,
+    pub library_revision: u64,
     pub title: std::sync::Arc<str>,
     pub configuration_title: std::sync::Arc<str>,
     toolbar_options: Vec<Vec<ContextMenuItem>>,
@@ -1778,6 +1811,7 @@ impl PanelCopy {
         }).collect();
         Self {
             content: config.content.clone(), tile_style: config.tile_style,
+            library_revision: state.library_faces.revision,
             title: config.title_localized(localization).into(),
             configuration_title: customization_text(localization, MessageId::WORKSPACE_CONFIGURE_TITLE, &[("name", config.menu_name(localization))]).into(),
             toolbar_options, tiles,
@@ -1786,10 +1820,30 @@ impl PanelCopy {
 }
 
 pub(crate) fn tile_copy(state: &UiState, control: ToolbarControl) -> (ToolChoice, String) {
-    let choice = tool_choice_localized(control, &state.localization);
-    let tooltip = if matches!(control, ToolbarControl::Command { .. }) { choice.label.clone() }
+    let mut choice = tool_choice_localized(control, &state.localization);
+    let mut fallback_reason = None;
+    match control {
+        ToolbarControl::Brush { id } => {
+            if let Some(face) = state.library_faces.brush_face(id) {
+                choice.label = face.label.clone();
+                choice.icon = face.icon;
+            }
+        }
+        ToolbarControl::BrushSet { set } => {
+            if let Some(face) = state.library_faces.sets.get(&set) {
+                choice.label = face.label.clone();
+                choice.icon = face.icon;
+                fallback_reason = face.fallback_reason.clone();
+            }
+        }
+        _ => {}
+    }
+    let mut tooltip = if matches!(control, ToolbarControl::Command { .. }) { choice.label.clone() }
         else { control.action().map_or_else(|| choice.label.clone(), |action|
             state.settings.action_tooltip_localized(&choice.label, &action, state.platform, &state.localization)) };
+    if let Some(reason) = fallback_reason {
+        tooltip = format!("{tooltip} · {reason}");
+    }
     (choice, tooltip)
 }
 
@@ -1819,7 +1873,19 @@ pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Opt
             }
         }
         ToolbarControl::Brush { id } => {
-            state.brush.preset == id && state.layer_tools.tool == LayerCanvasTool::Paint
+            if let Some(face) = state.library_faces.brush_face(id) {
+                choice.label = face.label.clone();
+                choice.icon = face.icon;
+            }
+            state.library_faces.fallback_brush(id) == Some(state.brush.preset)
+                && state.layer_tools.tool == LayerCanvasTool::Paint
+        }
+        ToolbarControl::BrushSet { set } => {
+            if let Some(face) = state.library_faces.sets.get(&set) {
+                choice.label = face.label.clone();
+                choice.icon = face.icon;
+            }
+            state.library_faces.active_set == Some(set) && state.layer_tools.tool == LayerCanvasTool::Paint
         }
         ToolbarControl::Size { tenths } => {
             (state.brush.diameter - tenths as f32 / 10.).abs() < 0.01
@@ -1831,6 +1897,15 @@ pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Opt
     } else {
         let tooltip=match control {
             ToolbarControl::Command {command}=>state.commands.iter().find(|c|c.id==command).map_or_else(||tooltip.to_string(),|c|c.tooltip.clone()),
+            ToolbarControl::BrushSet { set } => {
+                if let Some(reason) = state.library_faces.sets.get(&set).and_then(|f| f.fallback_reason.as_deref())
+                    && !tooltip.contains(reason)
+                {
+                    format!("{tooltip} · {reason}")
+                } else {
+                    tooltip.to_string()
+                }
+            }
             _=>tooltip.to_string(),
         };
         (choice,enabled,tooltip,control)
@@ -3012,7 +3087,7 @@ mod tests {
 
     #[test]
     fn toolbar_admission_preserves_numeric_size_reason_and_cold_diagnostic() {
-        let panel = PanelConfig { id: Panel::Toolbar, hide_tab: false, tile_style: Default::default(), zen: false, content: PanelContent::Toolbar { name: Some("literal {name} 🖌".into()), tiles: vec![ToolbarTile { slider_style: Default::default(), id: 1, control: ToolbarControl::Size { tenths: 0 } }] } };
+        let panel = PanelConfig { id: Panel::Toolbar, hide_tab: false, tile_style: Default::default(), zen: false, content: PanelContent::Toolbar { name: Some("literal {name} 🖌".into()), tiles: vec![ToolbarTile::new(1, ToolbarControl::Size { tenths: 0 })] } };
         let expected = crate::NumericError::Range { label: MessageId::TOOL_SETTING_SIZE.into(), min: 0.5, max: 2048.0 };
         assert_eq!(panel.validate_admission(), Err(crate::WorkspaceValidationError::Numeric(expected.clone())));
         assert_eq!(panel.validate().unwrap_err(), expected.code());

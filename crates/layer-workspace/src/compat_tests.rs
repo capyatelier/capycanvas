@@ -74,7 +74,7 @@ fn generate(output: &Path, release: bool) {
     controls.extend(layer_ui::Panel::ALL.into_iter().map(|panel| layer_ui::ToolbarControl::Panel {panel}).filter(|control| control.validate_admission().is_ok()));
     let released = released_brush_ids();
     controls.extend(layer_ui::brush_ids().filter(|id| release || released.contains(&u64::from(*id))).map(|id| layer_ui::ToolbarControl::Brush {id}));
-    let definition = ToolbarDefinition {name: "Release toolbar".into(), tiles: controls.into_iter().enumerate().map(|(index,control)| layer_ui::ToolbarTile {id:index as u32+1,control,slider_style:Default::default()}).collect(), tile_style: layer_ui::TileStyle::Large, hide_tab: true};
+    let definition = ToolbarDefinition {name: "Release toolbar".into(), tiles: controls.into_iter().enumerate().map(|(index,control)| layer_ui::ToolbarTile::new(index as u32+1,control)).collect(), tile_style: layer_ui::TileStyle::Large, hide_tab: true};
     definition.validate().unwrap();
     let toolbar = Entity::toolbar(definition, 1000);
     let mut layout = layer_ui::WorkspacePreset::Illustrator.layout(Platform::Gtk);
@@ -310,7 +310,7 @@ fn check_inputs(directory: &Path, check: impl Fn(&str, Value)) {
     std::fs::create_dir_all(&temp).unwrap();
     std::fs::copy(directory.join("workspaces.sqlite3"), temp.join("workspaces.sqlite3")).unwrap();
     let expected = serde_json::to_value(EditingState::restore(&std::fs::read_to_string(directory.join("editing.json")).unwrap(),&english)).unwrap();
-    let StoreResponse::Editing(editing) = browser.execute(StoreRequest::Editing {language:UiLanguage::English},1000).unwrap() else {panic!()};
+    let StoreResponse::Editing { state: editing, .. } = browser.execute(StoreRequest::Editing {language:UiLanguage::English},1000).unwrap() else {panic!()};
     assert_eq!(serde_json::to_value(editing).unwrap(),expected);
     {
         let manager = WorkspaceManager::new(StoreWorker::shared(&temp).unwrap(), Platform::Gtk);

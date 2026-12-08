@@ -73,7 +73,7 @@ fn sdr_drawings_only_mention_the_screen_when_colors_are_clipped() {
     assert_eq!(chip(&s), Some(("Colors clipped".into(), true)));
     assert_eq!(s.state.screen.chip.as_ref().map(|c| c.label.as_ref()), Some("Colors clipped"), "hosts read the chip from state");
     assert_eq!(s.state.screen.details, s.screen_details());
-    s.state.workspace.layout.canvas_info.visible = false;
+    s.mutate_session(|m| m.workspace.layout.canvas_info.visible = false).unwrap();
     assert_eq!(chip(&s), None, "the footer is hidden");
 }
 

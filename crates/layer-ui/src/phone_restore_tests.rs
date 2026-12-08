@@ -121,15 +121,16 @@ mod phone_restore_tests {
         let (current, starting) = legacy_id_22();
         assert!(!current.starting_layout_available(&starting, true));
         let mut s = phone_session([412, 891]);
-        s.state.workspace.layout = current;
+        s.mutate_session(|m| m.workspace.layout = current).unwrap();
         s.configure_workspace_manager(ManagedWorkspace {
             id: "legacy-sketch".into(), name: "Legacy Sketch".into(), baseline: starting.clone(), switcher: Vec::new(), choices: Vec::new(),
         }).unwrap();
         assert!(!s.command(CommandId::ResetLayout).enabled);
         let first = s.state.workspace.layout.phone.as_ref().unwrap()[0].id;
-        s.state.workspace.layout.remove_phone_tool(first).unwrap();
+        s.try_mutate_session(|m| m.workspace.layout.remove_phone_tool(first)).unwrap();
         assert!(s.command(CommandId::ResetLayout).enabled);
-        s.state.workspace.layout = s.state.workspace.layout.starting_layout_candidate(&starting, true).unwrap();
+        let candidate = s.state.workspace.layout.starting_layout_candidate(&starting, true).unwrap();
+        s.mutate_session(|m| m.workspace.layout = candidate).unwrap();
         assert!(!s.command(CommandId::ResetLayout).enabled);
     }
 

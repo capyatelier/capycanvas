@@ -28,7 +28,7 @@ impl WorkspaceStore for TestStore {
                 "Receipt temporarily unavailable",
             ));
         }
-        let commit = matches!(&request, StoreRequest::Commit { .. });
+        let commit = matches!(&request, StoreRequest::Commit { .. } | StoreRequest::ImportPackage { .. });
         if commit && self.fail.get() {
             return Err(StoreError::new(
                 ErrorKind::FailedWrite,
@@ -163,6 +163,7 @@ fn released_editing_path_saves_survive_repeated_conversion() {
         let mut unchanged: serde_json::Value = serde_json::from_str(released).unwrap();
         unchanged["region_smooth_edges"] = true.into();
         unchanged["region_sources"] = serde_json::to_value(expected.region_sources).unwrap();
+        unchanged["editing_generation"] = 1.into();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&stored).unwrap(), unchanged);
         let reopened = WorkspaceManager::new(manager.store.worker.clone(), Platform::Gtk);
         reopened.load_editing().await.unwrap();
@@ -1196,7 +1197,7 @@ fn interrupted_editing_recovers_without_creating_a_workspace() {
         editing.tools.set_override(editing.preset, "size", 91., &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
         let mut batch = CommitBatch::prepare(Owner::fresh(), vec![]).unwrap();
         batch.editing_json = Some(serde_json::to_string(&editing).unwrap());
-        batch.editing_fields = Some(vec!["/tools".into()]);
+        batch.editing_fields = Some(vec!["/tools/overrides/2/size".into()]);
         let sql = rusqlite::Connection::open(f.directory.join("workspaces.sqlite3")).unwrap();
         sql.execute_batch("CREATE TRIGGER interrupt_editing BEFORE INSERT ON editing BEGIN SELECT RAISE(ABORT,'interrupted editing'); END;").unwrap();
         assert!(m.store.worker.request(StoreRequest::Commit { batch: batch.clone() }).await.is_err());

@@ -695,7 +695,7 @@ fn waveform_floating_tab_retires_demand_when_histogram_becomes_active() {
 
 #[test]
 fn photo_monitors_share_default_tabs_and_remain_accessible_through_window_items() {
-    let mut s=session(Platform::Gtk);s.state.workspace.layout=crate::WorkspacePreset::Photographer.layout(Platform::Gtk);let initial=s.state.workspace.layout.clone();
+    let mut s=session(Platform::Gtk);s.mutate_session(|m| m.workspace.layout=crate::WorkspacePreset::Photographer.layout(Platform::Gtk)).unwrap();let initial=s.state.workspace.layout.clone();
     let group=initial.panel_group(Panel::Histogram).unwrap();assert_eq!(initial.panel_group(Panel::Waveform),Some(group));assert_eq!(initial.active_panel(Panel::Waveform),Some(Panel::Histogram));assert_eq!(s.state.waveform.channel,0);
     for panel in [Panel::Color,Panel::Palettes] {assert!(initial.panel(panel).is_ok());assert!(initial.panel_group(panel).is_none());}
     let items=s.workspace_panel_items(PanelKind::Content);for panel in [Panel::Histogram,Panel::Waveform,Panel::Color,Panel::Palettes] {assert!(items.iter().any(|item|matches!(item.action,Some(UiAction::Customize{action:CustomizationAction::SetPanelVisible{panel:p,..}}) if p==panel)));}
@@ -754,7 +754,7 @@ fn waveform_straight_rgba_preserves_palette_chroma_and_transparent_background() 
 fn reopened_photo_content_panels_remain_usable_in_narrow_viewports() {
     for platform in Platform::ALL {
         let mut s=session(platform);s.set_viewport([640.,800.],[640,800]).unwrap();
-        s.state.workspace.layout=crate::WorkspacePreset::Photographer.layout(platform);
+        s.mutate_session(|m| m.workspace.layout=crate::WorkspacePreset::Photographer.layout(platform)).unwrap();
         let document=s.engine.document().clone();
         let group=s.state.workspace.layout.panel_group(Panel::Histogram).unwrap();
         s.dispatch(UiAction::MoveGroup{group,target:DockTarget::Float{position:[180.,160.]},viewport:[640.,800.]}).unwrap();

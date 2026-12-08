@@ -287,8 +287,14 @@ fn brush_settings_undo_steps_back_through_edits_and_a_slider_drag_is_one_step() 
     assert_eq!(s.engine.configured_brush().spacing, 0.5);
     s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.2 }).unwrap();
     assert!(!view(&s).can_redo, "a new edit clears redo");
-    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 }).unwrap();
-    assert!(!view(&s).can_undo, "each brush starts its own history");
+    let eraser = DefaultBrushPreset::Eraser as u32;
+    s.dispatch(UiAction::SelectBrush { id: eraser }).unwrap();
+    assert!(view(&s).can_undo, "window history stays available after selecting another brush");
+    step(&mut s, BrushSettingsAction::Undo);
+    assert_eq!(s.state.brush.preset, eraser, "undoing another brush leaves the active brush active");
+    assert_eq!(view(&s).highlighted_brush, Some(spray));
+    assert!(!s.tools.overrides.get(&spray).is_some_and(|m| m.contains_key("hardness")));
+    assert_eq!(s.tools.overrides.get(&spray).and_then(|m| m.get("spacing")).copied(), Some(0.5));
 }
 
 #[test]
@@ -1444,7 +1450,7 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
         let colors: Vec<_> = view.sections.iter().flat_map(|g| &g.colors).cloned().collect();
 
         let reset_preset = |s: &mut UiSession<StampRecorder>| {
-            s.tools.clear_all_changes();
+            s.mutate_session(|m| m.tools.clear_all_changes()).unwrap();
             s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
             s.dispatch(UiAction::SetColor { rgba: [0.75, 0.25, 0.15, 1.0] }).unwrap();
             if !colors.is_empty() {
@@ -1784,7 +1790,7 @@ fn every_row_choice_and_colour_in_brush_settings_carries_its_description() {
 fn floating_brush_settings_places_drags_persists_per_workspace_and_adapts_to_narrow_phone_and_non_brush_tools() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     s.set_viewport([1440., 900.], [1440, 900]).unwrap();
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
@@ -2127,7 +2133,7 @@ fn undoing_watercolor_strength_restores_the_released_paint_override_in_one_step(
     use crate::BrushSettingsAction::{Open, Undo, Redo};
     let mut s = session(Platform::Gtk);
     let wash = DefaultBrushPreset::WatercolorWash as u32;
-    s.tools.set_override(wash, "paint", 0.2, &s.state.localization).unwrap();
+    s.try_mutate_session(|m| m.tools.set_override(wash, "paint", 0.2, m.localization)).unwrap();
     s.select_brush(wash).unwrap();
     s.dispatch(UiAction::BrushSettings { action: Open }).unwrap();
     for value in [0.6, 0.75] {
@@ -2287,7 +2293,7 @@ fn floating_brush_settings_drag_avoids_caption_buttons_via_shared_frame() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);
     s.set_viewport([1440., 900.], [1440, 900]).unwrap();
-    s.state.workspace.layout.titlebar_insets = [0., 120., 48.];
+    s.mutate_runtime_layout(|rt| *rt.titlebar_insets = [0., 120., 48.]);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     let start = s.state.brush_settings.as_ref().unwrap().bounds;
     s.dispatch(UiAction::BrushSettings {
@@ -2837,7 +2843,7 @@ fn brush_settings_search_hides_invisible_tip_tiles_and_still_finds_taper_under_s
 fn brush_settings_opens_centered_on_canvas_first_time_and_honors_saved_position() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     s.set_viewport([1440., 900.], [1440, 900]).unwrap();
     assert!(s.state.workspace.layout.brush_settings_position.is_none());
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
@@ -2849,7 +2855,7 @@ fn brush_settings_opens_centered_on_canvas_first_time_and_honors_saved_position(
         "first open must center on canvas {canvas:?}, got {bounds:?}");
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
-    s.state.workspace.layout.brush_settings_position = Some([220.0, 120.0]);
+    s.mutate_session(|m| m.workspace.layout.brush_settings_position = Some([220.0, 120.0])).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     let saved = s.state.brush_settings.as_ref().unwrap().bounds;
     assert!((saved.x - 220.0).abs() <= 1.0 && (saved.y - 120.0).abs() <= 1.0,

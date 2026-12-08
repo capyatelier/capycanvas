@@ -36,7 +36,61 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         Ok(self.interrupted_change_sources(now).await?.into_iter()
             .map(|change| (change.id.clone(), change.label(&self.localization()))).collect())
     }
+    pub async fn replay_pending_ops(&self, now: u64) -> Result<bool> {
+        let StoreResponse::PendingOps(ops) = self.execute(StoreRequest::PendingOps).await? else {
+            return Err(StoreError::invalid("Unexpected pending operations reply."));
+        };
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        let mut replayed = false;
+        for pending in ops {
+            if pending.owner != self.owner
+                && self.items().iter().any(|i| {
+                    i.claim
+                        .as_ref()
+                        .is_some_and(|c| c.owner == pending.owner && c.expires_at_ms > now)
+                })
+            {
+                continue;
+            }
+            match self
+                .execute(StoreRequest::ApplyOp {
+                    operation_id: pending.operation_id.clone(),
+                    owner: pending.owner,
+                    op: pending.op,
+                    now: pending.now,
+                })
+                .await
+            {
+                Ok(StoreResponse::OpApplied(_)) => replayed = true,
+                Ok(_) => return Err(StoreError::invalid("Unexpected structural operation reply.")),
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        ErrorKind::InvalidData
+                            | ErrorKind::Conflict
+                            | ErrorKind::NotFound
+                            | ErrorKind::NameCollision
+                            | ErrorKind::OwnedElsewhere
+                    ) =>
+                {
+                    let _ = self
+                        .execute(StoreRequest::DiscardPendingOp {
+                            operation_id: pending.operation_id,
+                        })
+                        .await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if replayed {
+            let _ = self.reload_tools().await;
+        }
+        Ok(replayed)
+    }
     pub(crate) async fn interrupted_change_sources(&self, now: u64) -> Result<Vec<InterruptedChange>> {
+        let _ = self.replay_pending_ops(now).await;
         let batches = self.interrupted_batches().await?;
         let superseded: std::collections::BTreeSet<_> = batches
             .iter()
@@ -54,6 +108,19 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 continue;
             }
             if pending_save.as_ref() == Some(&batch.operation_id) {
+                continue;
+            }
+            if batch.writes.is_empty()
+                && batch.bindings.is_empty()
+                && batch.pin_workspaces.is_empty()
+                && batch.editing_fields.as_ref().is_some_and(|fields| {
+                    fields.iter().all(|path| crate::store_rules::is_structural_editing_path(path))
+                })
+            {
+                if let Ok(mut cleanup) = CommitBatch::prepare(self.owner.clone(), Vec::new()) {
+                    cleanup.abandon_operations.push(batch.operation_id);
+                    let _ = self.publish(cleanup).await;
+                }
                 continue;
             }
             if batch.owner != self.owner
@@ -165,7 +232,39 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         if let Some(id) = &incoming {
             self.bind_window(&mut recovery, id);
         }
-        self.publish(recovery).await?;
+        match self.publish(recovery.clone()).await {
+            Ok(_) => {}
+            Err(error)
+                if error.known == Some(WorkspaceRefusal::BrushesChangedInAnotherWindow)
+                    || error.kind == ErrorKind::InvalidData =>
+            {
+                let StoreResponse::Editing { state: remote, .. } = self
+                    .execute(StoreRequest::Editing { language: self.localization().language() })
+                    .await?
+                else { return Err(error); };
+                let remote = remote.map(|s| *s).unwrap_or_else(|| layer_ui::EditingState::new_localized(&self.localization()));
+                let failed_id = recovery.operation_id.clone();
+                let mut filtered = recovery;
+                filtered.operation_id = new_id();
+                filtered.abandon_operations.push(failed_id);
+                if let (Some(fields), Some(raw_json)) = (filtered.editing_fields.take(), filtered.editing_json.take())
+                    && let Ok(incoming_val) = serde_json::from_str::<serde_json::Value>(&raw_json)
+                    && let Ok(Some(merged)) = overlay_repaired_editing(&remote, &incoming_val, &fields)
+                    && let (Ok(remote_val), Ok(merged_val)) = (serde_json::to_value(&remote), serde_json::to_value(&merged))
+                {
+                    let kept: Vec<String> = crate::store_rules::changed_editing_paths(&remote_val, &merged_val)
+                        .into_iter()
+                        .filter(|p| !crate::store_rules::is_structural_editing_path(p) && !crate::store_rules::is_brush_generation_path(p))
+                        .collect();
+                    if !kept.is_empty() {
+                        filtered.editing_json = Some(serde_json::to_string(&merged)?);
+                        filtered.editing_fields = Some(kept);
+                    }
+                }
+                self.publish(filtered).await?;
+            }
+            Err(error) => return Err(error),
+        }
         if restores_editing { self.load_editing().await?; }
         self.forget_operation(operation);
         self.refresh().await?;

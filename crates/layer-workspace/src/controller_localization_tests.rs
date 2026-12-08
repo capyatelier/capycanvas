@@ -18,7 +18,7 @@ fn controller() -> WorkspaceController<Store> {
         Store::default(), Platform::Web, 1000, Localizer::shared(UiLanguage::English), Arc::new(|| {}),
     );
     let result = controller.task.as_mut().unwrap().poll().unwrap().unwrap();
-    let Outcome::Adopt(incoming) = result else { panic!() };
+    let Outcome::Adopt(incoming, _) = result else { panic!() };
     controller.task = None;
     controller.manager.activate(*incoming);
     controller.manager.clock.set(1000);

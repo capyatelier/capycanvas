@@ -132,12 +132,14 @@ fn browser_transactions_match_sqlite_contract() {
     let mut execute = |request: StoreRequest, now: u64| {
         clock.0.store(now, Ordering::SeqCst);
         let expected = normalize(sqlite.handle(request.clone()));
-        let result = if let StoreRequest::Commit { batch } = &request {
-            browser
+        let result = match &request {
+            StoreRequest::Commit { batch } => browser
                 .prepare_delivery(batch)
-                .and_then(|()| browser.execute(request.clone(), now))
-        } else {
-            browser.execute(request.clone(), now)
+                .and_then(|()| browser.execute(request.clone(), now)),
+            StoreRequest::ApplyOp { operation_id, owner, op, now: op_now } => browser
+                .prepare_op_delivery(operation_id, owner, op, *op_now)
+                .and_then(|()| browser.execute(request.clone(), now)),
+            _ => browser.execute(request.clone(), now),
         };
         assert_eq!(normalize(result), expected, "{request:?}");
         fixture.push(serde_json::json!({"request":request,"now":now,"expected":expected}));
@@ -187,7 +189,7 @@ fn browser_transactions_match_sqlite_contract() {
     execute(StoreRequest::Commit {batch:colour_save.clone()}, 1002);
     editing.colors = later.colors;
     let stored = execute(StoreRequest::Editing {language:layer_ui::UiLanguage::English}, 1002);
-    assert_eq!(serde_json::from_value::<layer_ui::EditingState>(stored["ok"]["value"].clone()).unwrap(), editing);
+    assert_eq!(serde_json::from_value::<layer_ui::EditingState>(stored["ok"]["value"]["state"].clone()).unwrap(), editing);
     later = editing.clone();
     later.colors.set_rgba([0.7,0.1,0.3,1.]).unwrap();
     let mut newer = CommitBatch::prepare(owner.clone(), vec![]).unwrap();
@@ -196,7 +198,7 @@ fn browser_transactions_match_sqlite_contract() {
     execute(StoreRequest::Commit {batch:newer},1003);
     execute(StoreRequest::Commit {batch:colour_save},1004);
     let stored = execute(StoreRequest::Editing {language:layer_ui::UiLanguage::English},1004);
-    assert_eq!(serde_json::from_value::<layer_ui::EditingState>(stored["ok"]["value"].clone()).unwrap(),later);
+    assert_eq!(serde_json::from_value::<layer_ui::EditingState>(stored["ok"]["value"]["state"].clone()).unwrap(),later);
     execute(StoreRequest::List, 1001);
     type PreferenceUpdate = fn(Option<Vec<String>>, Vec<String>) -> StoreRequest;
     for (read, update, ids, replacements) in [
@@ -426,8 +428,286 @@ fn browser_transactions_match_sqlite_contract() {
         },
         32008,
     );
-    let batch = CommitBatch::prepare(other, vec![create(third, true)]).unwrap();
+    let batch = CommitBatch::prepare(other.clone(), vec![create(third, true)]).unwrap();
     execute(StoreRequest::Commit { batch }, 32009);
+    let pin_op = StructuralOp::Brush {
+        op: Box::new(layer_ui::BrushLibraryOp::SetPin { id: 1, pinned: true }),
+        language: layer_ui::UiLanguage::English,
+    };
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-pin-1".into(),
+            owner: other.clone(),
+            op: pin_op.clone(),
+            now: 32010,
+        },
+        32010,
+    );
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-pin-1".into(),
+            owner: other.clone(),
+            op: pin_op,
+            now: 32011,
+        },
+        32011,
+    );
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-pin-1".into(),
+            owner: other.clone(),
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::SetPin { id: 2, pinned: true }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32012,
+        },
+        32012,
+    );
+    execute(StoreRequest::Tools { language: layer_ui::UiLanguage::English }, 32013);
+    execute(StoreRequest::PendingOps, 32013);
+    let mut bad_leaf = CommitBatch::prepare(other.clone(), vec![]).unwrap();
+    bad_leaf.editing_json = Some(serde_json::to_string(&layer_ui::EditingState::default()).unwrap());
+    bad_leaf.editing_fields = Some(vec!["/tools/pins".into()]);
+    execute(StoreRequest::Commit { batch: bad_leaf }, 32014);
+    let mut whole_leaf = CommitBatch::prepare(other.clone(), vec![]).unwrap();
+    whole_leaf.editing_json = Some(serde_json::to_string(&layer_ui::EditingState::default()).unwrap());
+    execute(StoreRequest::Commit { batch: whole_leaf }, 32015);
+
+    let gpen = layer_core::DefaultBrushPreset::GPen as u32;
+    let dup_reply = execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-dup".into(),
+            owner: other.clone(),
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::DuplicateBrush { id: gpen, save_as_new: false }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32016,
+        },
+        32016,
+    );
+    let own_id = dup_reply["ok"]["value"]["value"]["receipt"]["effect"]["value"].as_u64().unwrap() as u32;
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-rename".into(),
+            owner: other.clone(),
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::RenameBrush { id: own_id, name: "Contract Mist".into() }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32017,
+        },
+        32017,
+    );
+    let new_set_reply = execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-new-set".into(),
+            owner: other.clone(),
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::NewSet { tool: layer_ui::Tool::Brush }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32018,
+        },
+        32018,
+    );
+    let own_set: layer_ui::SetKey = serde_json::from_value(
+        new_set_reply["ok"]["value"]["value"]["receipt"]["effect"]["value"][1].clone(),
+    )
+    .unwrap();
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-move".into(),
+            owner: other.clone(),
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::MoveBrushes {
+                    ids: vec![own_id],
+                    destination: own_set,
+                    index: None,
+                }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32019,
+        },
+        32019,
+    );
+    let current_ed = execute(StoreRequest::Editing { language: layer_ui::UiLanguage::English }, 32020);
+    let mut bad_place_val = current_ed["ok"]["value"]["state"].clone();
+    bad_place_val["tools"]["tools"]["pen"] = serde_json::json!(own_id);
+    let mut bad_place = CommitBatch::prepare(other.clone(), vec![]).unwrap();
+    bad_place.editing_json = Some(bad_place_val.to_string());
+    bad_place.editing_fields = Some(vec!["/tools/tools/pen".into()]);
+    execute(StoreRequest::Commit { batch: bad_place }, 32020);
+
+    let first_loaded = execute(StoreRequest::Load { id: first.id.clone() }, 32020);
+    let first_fence: u64 = first_loaded["ok"]["value"]["claim"]["fence"].as_str().unwrap().parse().unwrap();
+    let first_gens: Generations = serde_json::from_value(first_loaded["ok"]["value"]["generations"].clone()).unwrap();
+    let tile_add = execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-tile-add".into(),
+            owner: other.clone(),
+            op: StructuralOp::SetLibraryTile {
+                workspace_id: first.id.clone(),
+                fence: first_fence,
+                expected: first_gens,
+                set: own_set,
+                add: true,
+                now: 32021,
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32021,
+        },
+        32021,
+    );
+    let after_tile_gens: Generations = serde_json::from_value(tile_add["ok"]["value"]["value"]["generations"].clone()).unwrap();
+
+    let del_reply = execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-del-brush".into(),
+            owner: other.clone(),
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::DeleteBrush { id: own_id }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32022,
+        },
+        32022,
+    );
+    let del_receipt: layer_ui::BrushLibraryReceipt = serde_json::from_value(del_reply["ok"]["value"]["value"]["receipt"].clone()).unwrap();
+    let mut tomb_val = current_ed["ok"]["value"]["state"].clone();
+    tomb_val["tools"]["overrides"][own_id.to_string()] = serde_json::json!({"spacing": 0.5});
+    let mut bad_tomb = CommitBatch::prepare(other.clone(), vec![]).unwrap();
+    bad_tomb.editing_json = Some(tomb_val.to_string());
+    bad_tomb.editing_fields = Some(vec![format!("/tools/overrides/{own_id}/spacing")]);
+    execute(StoreRequest::Commit { batch: bad_tomb }, 32023);
+
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-undo-del".into(),
+            owner: other.clone(),
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::ApplyHistory {
+                    redo: false,
+                    step_id: 1,
+                    label: del_receipt.label.clone(),
+                    target_brush: del_receipt.target_brush,
+                    target_set: del_receipt.target_set,
+                    patch: Box::new(del_receipt.patch.clone()),
+                    slot_changes: del_receipt.slot_changes.clone(),
+                }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32024,
+        },
+        32024,
+    );
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-redo-del".into(),
+            owner: other.clone(),
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::ApplyHistory {
+                    redo: true,
+                    step_id: 1,
+                    label: del_receipt.label,
+                    target_brush: del_receipt.target_brush,
+                    target_set: del_receipt.target_set,
+                    patch: Box::new(del_receipt.patch),
+                    slot_changes: del_receipt.slot_changes,
+                }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32025,
+        },
+        32025,
+    );
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-del-set".into(),
+            owner: other.clone(),
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::DeleteSet {
+                    set: own_set,
+                    mode: layer_ui::DeleteSetMode::DeleteOwnReturnBuiltins,
+                }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32026,
+        },
+        32026,
+    );
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-tile-add-dead".into(),
+            owner: other.clone(),
+            op: StructuralOp::SetLibraryTile {
+                workspace_id: first.id.clone(),
+                fence: first_fence,
+                expected: after_tile_gens,
+                set: own_set,
+                add: true,
+                now: 32027,
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32027,
+        },
+        32027,
+    );
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-tile-rm-dead".into(),
+            owner: other.clone(),
+            op: StructuralOp::SetLibraryTile {
+                workspace_id: first.id.clone(),
+                fence: first_fence,
+                expected: after_tile_gens,
+                set: own_set,
+                add: false,
+                now: 32028,
+                language: layer_ui::UiLanguage::English,
+            },
+            now: 32028,
+        },
+        32028,
+    );
+    execute(
+        StoreRequest::ExportPackage {
+            operation_id: "contract-export".into(),
+            owner: other.clone(),
+            id: Some(first.id.clone()),
+            entity: None,
+            language: layer_ui::UiLanguage::English,
+            now: 32029,
+        },
+        32029,
+    );
+    execute(
+        StoreRequest::ImportPackage {
+            operation_id: "contract-bad-import".into(),
+            owner: other.clone(),
+            payload: ImportPayload::Bytes(b"not-a-valid-package".to_vec()),
+            expected: PackageKind::WorkspaceBackup,
+            now: 32030,
+            language: layer_ui::UiLanguage::English,
+            bind_window: false,
+        },
+        32030,
+    );
+    let after_retention = 32030 + 8 * 24 * 60 * 60 * 1000;
+    execute(StoreRequest::Maintenance { owner: None, clear_older: false }, after_retention);
+    execute(
+        StoreRequest::ApplyOp {
+            operation_id: "contract-pin-1".into(),
+            owner: other,
+            op: StructuralOp::Brush {
+                op: Box::new(layer_ui::BrushLibraryOp::SetPin { id: 2, pinned: true }),
+                language: layer_ui::UiLanguage::English,
+            },
+            now: after_retention + 1,
+        },
+        after_retention + 1,
+    );
     if let Ok(path) = std::env::var("CAPY_STORE_CONTRACT_FIXTURE") {
         std::fs::write(path, serde_json::to_string(&fixture).unwrap()).unwrap();
     }

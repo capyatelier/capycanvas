@@ -22,6 +22,7 @@ pub(super) fn selects_tool(action: &UiAction) -> bool {
         | UiAction::SelectBrush { .. }
         | UiAction::SelectToolGroup { .. }
         | UiAction::SelectBrushSet { .. }
+        | UiAction::SelectLibrarySet { .. }
         | UiAction::CycleTool { .. } => true,
         _ => false,
     }
@@ -100,6 +101,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn commit_spring_memory(&mut self) -> GateResult<UiChange> {
+        let preset = self.state.brush.preset;
+        let is_paint = self.layer_interaction.tool == LayerCanvasTool::Paint;
+        let brush_changed = if is_paint {
+            self.mutate_session(|m| m.tools.remember(preset))?
+        } else {
+            false
+        };
+        let memory = self.state.tool_slots.snapshot();
+        self.remember_tool_slots()?;
+        Ok(if brush_changed || self.state.tool_slots != memory {
+            self.changed(regions::BRUSH | regions::COMMANDS, false)
+        } else {
+            self.changed(0, false)
+        })
+    }
+
     pub(super) fn release_spring(&mut self, key: &str) -> UiChange {
         if !self.interaction.spring.as_ref().is_some_and(|s| s.key == key) { return UiChange::default(); }
         let spring = self.interaction.spring.take().unwrap();
@@ -108,11 +126,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             return UiChange::default();
         }
         if matches!(spring.restore, Restore::Tool(..)) { self.explain_chosen_tool(); }
-        let brush_changed = self.layer_interaction.tool == LayerCanvasTool::Paint && self.tools.remember(self.state.brush.preset);
-        let memory = self.state.tool_slots.clone();
-        self.remember_tool_slots();
-        if brush_changed || memory != self.state.tool_slots { self.changed(regions::BRUSH | regions::COMMANDS, false) }
-        else { self.changed(0, false) }
+        match self.commit_spring_memory() {
+            Ok(change) => change,
+            Err(GateError::Deferred) => {
+                self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::CommitSpring);
+                UiChange::default()
+            }
+            Err(GateError::Failed(_)) => UiChange::default(),
+        }
     }
 
     pub(super) fn release_keys(&mut self) -> Result<UiChange, String> {
@@ -290,7 +311,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn restore(&mut self, restore: Restore) -> Result<UiChange, String> {
         match restore {
             Restore::Tool(tool, preset) if (self.layer_interaction.tool, self.state.brush.preset) != (tool, preset) => {
-                if tool != LayerCanvasTool::Paint && self.state.brush.preset != preset { self.select_brush(preset)?; }
+                if tool != LayerCanvasTool::Paint && self.state.brush.preset != preset {
+                    match self.select_brush(preset) {
+                        Ok(()) => {}
+                        Err(GateError::Deferred) => {
+                            self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::Action(UiAction::SelectBrush { id: preset }));
+                        }
+                        Err(GateError::Failed(error)) => return Err(error),
+                    }
+                }
                 self.dispatch(if tool == LayerCanvasTool::Paint {
                     UiAction::SelectBrush { id: preset }
                 } else {

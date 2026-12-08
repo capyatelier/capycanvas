@@ -105,6 +105,14 @@ pub use session::pressure_calibration::{PressureCalibrationAction, PressureCalib
 pub use session::tilt_calibration::{PenDeviceInfo, TiltCalibrationAction, TiltCalibrationView};
 mod color;
 mod tool_settings;
+pub mod brush_library;
+pub use brush_library::{
+    apply_library_set_tile, BrushHistoryPatch, BrushKind, BrushLibraryAction, BrushLibraryOp,
+    BrushLibraryReceipt, BrushLibraryView, BrushMeta, BrushPreviewSize, BrushSwipeAction,
+    BrushSwipePolicy, BrushSwipeTone, DeleteSetMode, LibraryBrushRow, LibraryPage, LibrarySetRow,
+    LibrarySource, LibraryToolOption, OwnSet, ResolvedLibrary, SetKey, WorkspaceTileOption,
+    LIBRARY_TOOLS, MAX_RECENT_BRUSHES, OWN_SET_FIRST, SET_NAME_LIMIT,
+};
 mod brush_settings;
 mod brush_previews;
 pub use brush_previews::bundled_brush_preview;
@@ -115,7 +123,7 @@ pub use brush_settings::{
     BrushSettingsSection, BrushSettingsView, BrushTextureImportAction, BrushTextureTileView,
     BrushTextureWellView, BrushTipImportAction, BrushTipShape,
     BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption,
-    BrushTypeView, PenInput, SavedBrushTexture, SavedBrushTip,
+    BrushTypeView, BrushValues, PenInput, SavedBrushTexture, SavedBrushTip,
     BRUSH_SETTINGS_COLUMN_WIDTH, BRUSH_SETTINGS_HEIGHT, BRUSH_SETTINGS_MIN_WIDTH,
     BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION, BRUSH_SETTINGS_SIDEBAR_WIDTH, BRUSH_SETTINGS_STRIP_HEIGHT,
     BRUSH_SETTINGS_WIDTH, DOCUMENT_PAPER_TEXTURE,
@@ -145,7 +153,7 @@ pub use tool_settings::{
     ToolSetting, ToolSettingAction, ToolSettingDetails, WORKING_SETTINGS,
 };
 pub use tools::{
-    Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog,
+    OwnBrush, Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog,
     brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST, brush_menu,
 };
 mod cursor;
@@ -175,6 +183,8 @@ mod tab_drag;
 pub use tab_drag::{TabDragOffset, TabDragOffsets, TabDragPreview};
 mod numeric;
 mod session;
+mod session_gate;
+pub use session_gate::Gated;
 mod layer_relationships;
 pub use layer_relationships::{LayerAttachmentControl, LayerConnection, LayerRelation, LayerRelationKind};
 pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
@@ -210,6 +220,7 @@ pub use session::{
 pub use stats::{StatRow, StatsView, stroke_recording_label};
 
 pub use camera::{Camera, MAX_ZOOM, MIN_ZOOM, TouchGesture};
+pub use layer_core::PortableId;
 pub use cursor::{BrushOutline, CanvasCursor, CanvasSystemCursor, CursorShape};
 pub use customization::{ToolbarNameRefusal,
     workspace_name_valid, workspace_name_validation, ContextMenu, ContextMenuItem, ContextTarget, CustomizationAction, CustomizationState,
@@ -337,6 +348,7 @@ pub enum ToolbarControl {
     ToolSlot { slot: ToolSlotId },
     Command { command: CommandId },
     Brush { id: u32 },
+    BrushSet { set: SetKey },
     Size { tenths: u16 },
     Color,
     ColorPicker,
@@ -645,6 +657,10 @@ command_ids! {
     ToggleTheme,
     Settings,
     EditBrush,
+    BrushLibrary,
+    NewBrushSet,
+    ImportBrushes,
+    ExportBrushSet,
     ResetBrush,
     AddLayer,
     NewVectorLayer,
@@ -995,6 +1011,10 @@ impl CommandId {
             Self::Fullscreen => "fullscreen-enter",
             Self::Settings => "settings",
             Self::EditBrush => "settings",
+            Self::BrushLibrary => "paint",
+            Self::NewBrushSet => "plus",
+            Self::ImportBrushes => "open-document",
+            Self::ExportBrushSet => "export-document",
             Self::ResetBrush => "reset",
             Self::ToggleTheme => "appearance",
             Self::AddLayer => "add-layer",
@@ -1309,6 +1329,10 @@ impl CommandId {
             Self::FlipVertical => MessageId::COMMAND_FLIP_VERTICAL,
             Self::Settings => MessageId::COMMAND_SETTINGS,
             Self::EditBrush => MessageId::COMMAND_EDIT_BRUSH,
+            Self::BrushLibrary => MessageId::COMMAND_BRUSH_LIBRARY,
+            Self::NewBrushSet => MessageId::COMMAND_NEW_BRUSH_SET,
+            Self::ImportBrushes => MessageId::COMMAND_IMPORT_BRUSHES,
+            Self::ExportBrushSet => MessageId::COMMAND_EXPORT_BRUSH_SET,
             Self::ResetBrush => MessageId::COMMAND_RESET_BRUSH,
             Self::ToggleTheme => MessageId::COMMAND_TOGGLE_THEME,
             Self::AddLayer => MessageId::COMMAND_ADD_LAYER,
@@ -1709,13 +1733,15 @@ impl DocumentTab {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct UiState {
     pub fill_gesture:Option<FillGestureView>,
     pub pressure_calibration: Option<PressureCalibrationView>,
     pub tilt_calibration: Option<Box<TiltCalibrationView>>,
     #[serde(skip)]
-    pub tool_slots: ToolSlotMemory,
+    pub tool_slots: Gated<ToolSlotMemory>,
+    #[serde(skip)]
+    pub(crate) library_faces: brush_library::LibraryFaces,
     pub histogram: HistogramView,
     pub waveform: HistogramView,
     pub tonal_histogram: HistogramView,
@@ -1736,7 +1762,7 @@ pub struct UiState {
     pub reduced_motion: bool,
     #[serde(default)]
     pub high_contrast: bool,
-    pub workspace: WorkspaceState,
+    pub workspace: Gated<WorkspaceState>,
     pub phone: PhoneState,
     pub workspace_ready: bool,
     pub brush: BrushState,
@@ -1952,6 +1978,9 @@ pub enum UiAction {
     BrushSettings {
         action: BrushSettingsAction,
     },
+    BrushLibrary {
+        action: BrushLibraryAction,
+    },
     Bubble {
         action: BubbleAction,
     },
@@ -1962,6 +1991,9 @@ pub enum UiAction {
         group: ToolGroup,
     },
     ToggleOtherBrushes,
+    SelectLibrarySet {
+        set: SetKey,
+    },
     CycleTool {
         family: ToolFamily,
     },

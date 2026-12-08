@@ -68,13 +68,13 @@ fn escape_cancels_pending_transform_and_retires_its_drawer_together() {
     for viewport in [[412, 891], [1600, 1000]] {
         let mut s = filled_selection_session();
         invoke(&mut s, CommandId::Deselect);
-        s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
         s.set_viewport(viewport.map(|value| value as f32), viewport).unwrap();
         let control = ToolbarControl::Command { command: CommandId::ScaleRotate };
         invoke(&mut s, CommandId::ScaleRotate);
         s.set_transform_control("transform_angle", 0.3).unwrap();
         let anchor = if viewport[0] < 480 {
-            s.state.workspace.layout.insert_phone_tools(None, &[control]).unwrap();
+            s.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(None, &[control])).unwrap();
             let tile = s.state.workspace.layout.phone.as_ref().unwrap().iter().find(|tile| tile.control == control).unwrap().id;
             DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) }
         } else {

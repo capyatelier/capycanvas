@@ -261,7 +261,7 @@ fn splice_toolbar(tiles: &mut Vec<ToolbarTile>, next_id: &mut u32, edit: Toolbar
             if limit.is_some_and(|limit| tiles.iter().filter(|t| t.control != ToolbarControl::Divider).count()
                 + controls.iter().filter(|c| **c != ToolbarControl::Divider).count() > limit) { return Err("Phone toolbar is full".into()); }
             let end = next_id.checked_add(u32::try_from(controls.len()).map_err(|_| "Too many tools")?).ok_or("Toolbar tile ID space exhausted")?;
-            tiles.splice(index..index, controls.iter().zip(*next_id..end).map(|(&control, id)| ToolbarTile { id, control, slider_style: Default::default() }));
+            tiles.splice(index..index, controls.iter().zip(*next_id..end).map(|(&control, id)| ToolbarTile::new(id, control)));
             *next_id = end;
         }
     }
@@ -1810,7 +1810,7 @@ impl DockLayout {
                 .map(|&control| {
                     let id = layout.next_tile_id;
                     layout.next_tile_id += 1;
-                    ToolbarTile { slider_style: Default::default(), id, control }
+                    ToolbarTile::new(id, control)
                 })
                 .collect();
             let config = PanelConfig {
@@ -2725,6 +2725,22 @@ impl DockLayout {
         Ok(())
     }
 
+    pub fn insert_library_tool(
+        &mut self,
+        panel: Panel,
+        control: ToolbarControl,
+    ) -> Result<u32, String> {
+        control.validate()?;
+        let id = self.next_tile_id;
+        let next_id = id.checked_add(1).ok_or("Toolbar tile ID space exhausted")?;
+        let mut tile = ToolbarTile::new(id, control);
+        tile.library_added = true;
+        let mut scratch = next_id;
+        splice_toolbar(self.panel_mut(panel)?.tiles_mut()?, &mut scratch, ToolbarSplice::Place(None, tile), true, None)?;
+        self.next_tile_id = next_id;
+        Ok(id)
+    }
+
     pub fn remove_tool(&mut self, panel: Panel, tile: u32) -> Result<(), String> {
         self.remove_tool_raw(panel, tile)?;
         collapse_toolbar_dividers(self.panel_mut(panel)?.tiles_mut()?);
@@ -2826,13 +2842,7 @@ impl DockLayout {
         let index = tiles.iter().position(|t| t.id == divider).unwrap() + 1;
         tiles.insert(index, source);
         if needs_separator {
-            tiles.insert(
-                index + 1,
-                ToolbarTile { slider_style: Default::default(),
-                    id: separator_id,
-                    control: ToolbarControl::Divider,
-                },
-            );
+            tiles.insert(index + 1, ToolbarTile::new(separator_id, ToolbarControl::Divider));
         }
         collapse_toolbar_dividers(tiles);
         if panel != destination {
@@ -5657,7 +5667,7 @@ mod tests {
         let style = TileStyle::Medium;
         let [along, across] = style.size();
         let gap = style.gap();
-        let tile = |id, control| ToolbarTile { slider_style: Default::default(), id, control };
+        let tile = |id, control| ToolbarTile::new(id, control);
         let command = ToolbarControl::Command { command: crate::CommandId::Undo };
         let width = 4. * (along + gap) + TOOLBAR_GRIP_SIZE + gap;
         for (tiles, hidden) in [
@@ -5680,14 +5690,14 @@ mod tests {
     #[test]
     fn compact_dividers_share_wrap_geometry_and_stable_drop_slots() {
         let tiles: Vec<_> = (0..9)
-            .map(|id| ToolbarTile { slider_style: Default::default(),
+            .map(|id| ToolbarTile::new(
                 id,
-                control: if id % 3 == 2 {
+                if id % 3 == 2 {
                     ToolbarControl::Divider
                 } else {
                     ToolbarControl::Color
                 },
-            })
+            ))
             .collect();
         for axis in [Axis::Horizontal, Axis::Vertical] {
             for style in [TileStyle::Small, TileStyle::Large, TileStyle::Labeled] {

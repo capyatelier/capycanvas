@@ -1,0 +1,381 @@
+use crate::brush_library::{BrushLibraryReceipt, BrushOpEffect, PendingBrushOpKind, QueuedBrushInput};
+use crate::{
+    CustomizationState, DockLayout, HeaderPresentation, HostRequestKind, LayoutChange, LayoutEdit,
+    LayoutHead, LayoutRead, LayoutRevision, Localizer, PanelMeasurement, Platform, ToolSlotMemory,
+    UiAction, UiChange, UiSession, WorkspaceCommand, WorkspaceState, tools, workspace,
+};
+use layer_render::CanvasRenderer;
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::ops::Deref;
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Gated<T>(T);
+
+impl<T> Gated<T> {
+    const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    pub fn snapshot(&self) -> T
+    where
+        T: Clone,
+    {
+        self.0.clone()
+    }
+
+    fn duplicate(&self) -> Self
+    where
+        T: Clone,
+    {
+        Self(self.0.clone())
+    }
+
+    fn inner_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T> Deref for Gated<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: PartialEq> PartialEq<T> for Gated<T> {
+    fn eq(&self, other: &T) -> bool {
+        &self.0 == other
+    }
+}
+
+impl<T: PartialEq> PartialEq<Gated<T>> for WorkspaceState
+where
+    WorkspaceState: PartialEq<T>,
+{
+    fn eq(&self, other: &Gated<T>) -> bool {
+        self == &other.0
+    }
+}
+
+impl PartialEq<Gated<tools::ToolMemory>> for tools::ToolMemory {
+    fn eq(&self, other: &Gated<tools::ToolMemory>) -> bool {
+        self == &other.0
+    }
+}
+
+impl PartialEq<Gated<ToolSlotMemory>> for ToolSlotMemory {
+    fn eq(&self, other: &Gated<ToolSlotMemory>) -> bool {
+        self == &other.0
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GateError {
+    Deferred,
+    Failed(String),
+}
+
+impl GateError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Deferred => String::new(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+impl From<String> for GateError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for GateError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+pub(crate) type GateResult<T> = Result<T, GateError>;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct BrushOpQueue {
+    pending: Option<PendingBrushOpKind>,
+    queued: VecDeque<QueuedBrushInput>,
+    active_action: Option<UiAction>,
+    deferred: bool,
+}
+
+pub(crate) fn initial_gated_state(
+    platform: Platform,
+) -> (
+    Gated<tools::ToolMemory>,
+    Gated<ToolSlotMemory>,
+    Gated<WorkspaceState>,
+    Gated<workspace::WorkspaceHistory>,
+    BrushOpQueue,
+) {
+    (
+        Gated::new(tools::ToolMemory::default()),
+        Gated::new(ToolSlotMemory::default()),
+        Gated::new(WorkspaceState::for_platform(platform)),
+        Gated::new(workspace::WorkspaceHistory::default()),
+        BrushOpQueue::default(),
+    )
+}
+
+pub(crate) struct SessionWrite<'a> {
+    pub tools: &'a mut tools::ToolMemory,
+    pub tool_slots: &'a mut ToolSlotMemory,
+    pub workspace: &'a mut WorkspaceState,
+    pub workspace_history: &'a mut workspace::WorkspaceHistory,
+    pub customization: &'a mut CustomizationState,
+    pub localization: &'a Localizer,
+}
+
+pub(crate) struct RuntimeLayoutMut<'a> {
+    pub bottom_inset: &'a mut f32,
+    pub titlebar_insets: &'a mut [f32; 3],
+    pub header_presentation: &'a mut HeaderPresentation,
+    pub layout_grid: &'a mut f32,
+    pub measurements: &'a mut Vec<PanelMeasurement>,
+    pub column_scroll: &'a mut Vec<(u32, f32)>,
+}
+
+impl<R: CanvasRenderer> UiSession<R> {
+    pub fn has_queued_brush_input(&self) -> bool {
+        self.brush_op_queue.pending.is_some() || !self.brush_op_queue.queued.is_empty()
+    }
+
+    pub(crate) fn has_pending_brush_op(&self) -> bool {
+        self.brush_op_queue.pending.is_some()
+    }
+
+    pub(crate) fn pop_queued_brush_input(&mut self) -> Option<QueuedBrushInput> {
+        self.brush_op_queue
+            .pending
+            .is_none()
+            .then(|| self.brush_op_queue.queued.pop_front())
+            .flatten()
+    }
+
+    pub(crate) fn queue_brush_input_if_pending(&mut self, input: QueuedBrushInput) -> bool {
+        if !self.workspace_read_only && self.brush_op_queue.pending.is_some() {
+            self.brush_op_queue.queued.push_back(input);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn replace_gated_action(&mut self, action: UiAction) {
+        if self.brush_op_queue.active_action.is_some() {
+            self.brush_op_queue.active_action = Some(action);
+        }
+    }
+
+    pub(crate) fn run_gated_dispatch(
+        &mut self,
+        action: UiAction,
+        run: impl FnOnce(&mut Self, UiAction) -> GateResult<UiChange>,
+    ) -> Result<UiChange, String> {
+        let outer = self.brush_op_queue.active_action.is_none();
+        if outer {
+            self.brush_op_queue.deferred = false;
+            if !self.workspace_read_only && self.brush_op_queue.pending.is_some() {
+                self.brush_op_queue.active_action = Some(action.clone());
+            }
+        }
+        let result = run(self, action);
+        if outer {
+            self.brush_op_queue.active_action = None;
+            if std::mem::take(&mut self.brush_op_queue.deferred) {
+                return Ok(UiChange::default());
+            }
+        }
+        match result {
+            Ok(change) => Ok(change),
+            Err(GateError::Deferred) => Ok(UiChange::default()),
+            Err(GateError::Failed(message)) => Err(message),
+        }
+    }
+
+    fn enter_gate(&mut self) -> GateResult<()> {
+        if !self.workspace_read_only && self.brush_op_queue.pending.is_some() {
+            if let Some(action) = self.brush_op_queue.active_action.take() {
+                self.brush_op_queue
+                    .queued
+                    .push_back(QueuedBrushInput::Action(action));
+                self.brush_op_queue.deferred = true;
+            }
+            return Err(GateError::Deferred);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_session_gate(&mut self) -> GateResult<()> {
+        self.enter_gate()
+    }
+
+    pub(crate) fn mutate_session<T>(&mut self, f: impl FnOnce(SessionWrite<'_>) -> T) -> GateResult<T> {
+        self.enter_gate()?;
+        Ok(f(SessionWrite {
+            tools: self.tools.inner_mut(),
+            tool_slots: self.state.tool_slots.inner_mut(),
+            workspace: self.state.workspace.inner_mut(),
+            workspace_history: self.workspace_history.inner_mut(),
+            customization: &mut self.state.customization,
+            localization: &self.state.localization,
+        }))
+    }
+
+    pub(crate) fn try_mutate_session<T>(
+        &mut self,
+        f: impl FnOnce(SessionWrite<'_>) -> Result<T, String>,
+    ) -> GateResult<T> {
+        self.enter_gate()?;
+        f(SessionWrite {
+            tools: self.tools.inner_mut(),
+            tool_slots: self.state.tool_slots.inner_mut(),
+            workspace: self.state.workspace.inner_mut(),
+            workspace_history: self.workspace_history.inner_mut(),
+            customization: &mut self.state.customization,
+            localization: &self.state.localization,
+        })
+        .map_err(GateError::Failed)
+    }
+
+    pub(crate) fn request_pending_brush_op(
+        &mut self,
+        kind: PendingBrushOpKind,
+        command: WorkspaceCommand,
+    ) -> GateResult<()> {
+        self.enter_gate()?;
+        self.request(HostRequestKind::Workspace { command })?;
+        self.brush_op_queue.pending = Some(kind);
+        Ok(())
+    }
+
+    pub(crate) fn mutate_runtime_layout<T>(&mut self, f: impl FnOnce(RuntimeLayoutMut<'_>) -> T) -> T {
+        let layout = &mut self.state.workspace.inner_mut().layout;
+        f(RuntimeLayoutMut {
+            bottom_inset: &mut layout.bottom_inset,
+            titlebar_insets: &mut layout.titlebar_insets,
+            header_presentation: &mut layout.header_presentation,
+            layout_grid: &mut layout.layout_grid,
+            measurements: &mut layout.measurements,
+            column_scroll: &mut layout.column_scroll,
+        })
+    }
+
+    pub(crate) fn sync_accept_brush_op(
+        &mut self,
+        tools: Option<tools::ToolMemory>,
+        tool_slots: Option<ToolSlotMemory>,
+        receipt: &BrushLibraryReceipt,
+    ) {
+        if let Some(tools) = tools {
+            self.tools = Gated::new(tools);
+            if let Some(tool_slots) = tool_slots {
+                self.state.tool_slots = Gated::new(tool_slots);
+            }
+        } else if let BrushOpEffect::History { redo, step_id, .. } = receipt.effect {
+            self.brush_history.replay_in_flight(
+                redo,
+                step_id,
+                self.tools.inner_mut(),
+                self.state.tool_slots.inner_mut(),
+            );
+        } else {
+            receipt.replay_committed(self.tools.inner_mut(), self.state.tool_slots.inner_mut());
+        }
+        self.brush_op_queue.pending = None;
+    }
+
+    pub(crate) fn sync_reload_tools(&mut self, tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {
+        self.tools = Gated::new(tools);
+        self.state.tool_slots = Gated::new(tool_slots);
+    }
+
+    pub(crate) fn sync_reject_brush_op(&mut self) {
+        self.brush_op_queue.pending = None;
+    }
+
+    pub(crate) fn sync_accept_library_tile(&mut self, head: Option<LayoutHead>) -> Option<String> {
+        self.brush_op_queue.pending = None;
+        let head = head?;
+        let revision = head.current.id.clone();
+        self.workspace_history
+            .inner_mut()
+            .apply_committed(self.state.workspace.inner_mut(), head);
+        Some(revision)
+    }
+
+    pub(crate) fn sync_restore_editing(&mut self, tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {
+        self.tools = Gated::new(tools);
+        self.state.tool_slots = Gated::new(tool_slots);
+    }
+
+    pub(crate) fn sync_adopt_workspace(
+        &mut self,
+        workspace: WorkspaceState,
+        history: workspace::WorkspaceHistory,
+    ) {
+        self.state.workspace = Gated::new(workspace);
+        self.workspace_history = Gated::new(history);
+    }
+
+    pub(crate) fn sync_restore_workspace_layout(
+        &mut self,
+        preview_original: Option<WorkspaceState>,
+        next: DockLayout,
+        description: LayoutChange,
+    ) {
+        if let Some(mut original) = preview_original {
+            original.layout.adopt_runtime(&self.state.workspace.layout);
+            self.state.workspace = Gated::new(original);
+        }
+        let before = self.state.workspace.snapshot();
+        self.state.workspace.inner_mut().layout = next;
+        self.workspace_history
+            .inner_mut()
+            .record_named(before, &self.state.workspace, description);
+    }
+
+    pub(crate) fn sync_preview_workspace_layout(&mut self, next: DockLayout) {
+        let workspace = self.state.workspace.inner_mut();
+        workspace.layout = next;
+        workspace.zen_mode = false;
+    }
+
+    pub(crate) fn sync_cancel_workspace_preview(&mut self, mut original: WorkspaceState) {
+        original.layout.adopt_runtime(&self.state.workspace.layout);
+        self.state.workspace = Gated::new(original);
+    }
+
+    pub(crate) fn capture_workspace_history(&mut self, committed: &WorkspaceState) -> LayoutEdit {
+        self.workspace_history.inner_mut().capture(committed)
+    }
+
+    pub(crate) fn supply_workspace_history(&mut self, read: &LayoutRead, revision: Option<LayoutRevision>) -> bool {
+        self.workspace_history.inner_mut().supply(read, revision)
+    }
+
+    pub(crate) fn cancel_workspace_history_read(&mut self) {
+        self.workspace_history.inner_mut().cancel_read();
+    }
+
+    pub(crate) fn sync_acknowledge_layouts(&mut self, revisions: &[String]) {
+        self.workspace_history.inner_mut().acknowledge(revisions);
+    }
+
+    pub(crate) fn sync_inherit_from(&mut self, previous: &Self) {
+        self.state.workspace = previous.state.workspace.duplicate();
+        self.state.tool_slots = previous.state.tool_slots.duplicate();
+        self.workspace_history = previous.workspace_history.duplicate();
+        self.tools = previous.tools.duplicate();
+        self.brush_op_queue = previous.brush_op_queue.clone();
+    }
+}

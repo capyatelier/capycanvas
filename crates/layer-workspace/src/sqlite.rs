@@ -131,9 +131,12 @@ impl SqliteStore {
                 Ok(StoreResponse::Done)
             }
             StoreRequest::Editing { language } => {
-                let json: Option<String> = self.connection.query_row("SELECT json FROM editing WHERE id=1", [], |r| r.get(0)).optional()?;
-                Ok(StoreResponse::Editing(json.map(|json| Box::new(layer_ui::EditingState::restore(&json, &layer_ui::Localizer::shared(language))))))
+                let json = read_editing(&self.connection)?;
+                let generation = editing_generation(json.as_deref());
+                let state = json.map(|json| Box::new(layer_ui::EditingState::restore(&json, &layer_ui::Localizer::shared(language))));
+                Ok(StoreResponse::Editing { state, generation })
             }
+            StoreRequest::Tools { language } => Ok(read_tools_response(read_editing(&self.connection)?.as_deref(), language)),
             StoreRequest::SetAside => Err(StoreError::new(ErrorKind::Unavailable,"Only a damaged database can be set aside.")),
             StoreRequest::Switcher => self
                 .preference_ids("workspace_switcher")
@@ -225,10 +228,43 @@ impl SqliteStore {
                         .collect(),
                 ))
             }
+            StoreRequest::ApplyOp { operation_id, owner, op, now } => {
+                self.apply_op(operation_id, owner, op, now).map(Box::new).map(StoreResponse::OpApplied)
+            }
+            StoreRequest::PendingOps => {
+                if !table_exists(&self.connection, "pending_ops")? {
+                    return Ok(StoreResponse::PendingOps(Vec::new()));
+                }
+                let has_results = table_exists(&self.connection, "op_results")?;
+                let sql = if has_results {
+                    "SELECT payload FROM pending_ops WHERE NOT EXISTS(SELECT 1 FROM op_results WHERE op_results.id=pending_ops.id) ORDER BY rowid"
+                } else {
+                    "SELECT payload FROM pending_ops ORDER BY rowid"
+                };
+                let mut statement = self.connection.prepare(sql)?;
+                let texts = statement
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(StoreResponse::PendingOps(
+                    texts.iter().filter_map(|v| serde_json::from_str(v).ok()).collect(),
+                ))
+            }
+            StoreRequest::DiscardPendingOp { operation_id } => {
+                if table_exists(&self.connection, "pending_ops")? {
+                    self.connection.execute("DELETE FROM pending_ops WHERE id=?1", [&operation_id])?;
+                }
+                Ok(StoreResponse::Done)
+            }
             StoreRequest::Reopen => {
                 self.connection
                     .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
                 Ok(StoreResponse::Done)
+            }
+            StoreRequest::ExportPackage { operation_id: _, owner: _, id, entity, language, now: _ } => {
+                self.export_package(id, entity.map(|e| *e), language)
+            }
+            StoreRequest::ImportPackage { operation_id, owner, payload, expected, now, language, bind_window } => {
+                self.import_package(operation_id, owner, payload, expected, now, language, bind_window)
             }
         }
     }
@@ -377,166 +413,222 @@ impl SqliteStore {
         );
         self.ownership.retire(owner);
     }
-    pub fn commit(&mut self, batch: CommitBatch) -> Result<CommitReceipt> {
-        let encoded = batch.encoded()?;
-        let hash = content_id(encoded.as_bytes());
-        let cancelled: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM cancelled_operations WHERE id=?1)",
-            [&batch.operation_id],
-            |r| r.get(0),
-        )?;
-        if cancelled {
-            return Err(recovered_elsewhere());
-        }
-        if let Some((original_hash, original)) = receipt(&self.connection, &batch.operation_id)? {
-            return if original_hash == hash {
-                Ok(original)
-            } else {
-                Err(StoreError::invalid(
-                    "An operation ID cannot be reused for a different change.",
-                ))
-            };
-        }
-        validate_payload(&batch, |id| component(&self.connection, id))?;
-        // A pending delivery survives interruption until its receipt is acknowledged.
-        self.connection.execute(
-            "INSERT INTO pending(id,hash,payload) VALUES(?1,?2,?3) ON CONFLICT(id) DO NOTHING",
-            params![batch.operation_id, hash, encoded],
-        )?;
-        let saved_hash: String = self.connection.query_row(
-            "SELECT hash FROM pending WHERE id=?1",
-            [&batch.operation_id],
-            |r| r.get(0),
-        )?;
-        if saved_hash != hash {
-            return Err(StoreError::invalid(
-                "An operation ID is already bound to another payload.",
-            ));
-        }
-        let now = self.clock.now_ms();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        self.ownership.reconcile(&tx, now)?;
-        // Another process may have delivered the operation while this writer waited.
-        let cancelled: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM cancelled_operations WHERE id=?1)",
-            [&batch.operation_id],
-            |r| r.get(0),
-        )?;
-        if cancelled {
-            tx.execute("DELETE FROM pending WHERE id=?1", [&batch.operation_id])?;
-            tx.commit()?;
-            return Err(recovered_elsewhere());
-        }
-        if let Some((original_hash, original)) = receipt(&tx, &batch.operation_id)? {
-            return if original_hash == hash {
-                Ok(original)
-            } else {
-                Err(StoreError::invalid("Conflicting operation receipt."))
-            };
-        }
-        for (id, json) in &batch.components {
-            tx.execute(
-                "INSERT INTO components(id,json) VALUES(?1,?2) ON CONFLICT(id) DO NOTHING",
-                params![id, json],
-            )?;
-        }
-        let mut result = CommitReceipt {
-            operation_id: batch.operation_id.clone(),
-            items: Vec::new(),
-        };
+    #[allow(clippy::type_complexity)]
+    fn apply_batch_in_tx(
+        ownership: &ownership::Ownership,
+        tx: &rusqlite::Transaction<'_>,
+        batch: &CommitBatch,
+        hash: &str,
+        now: u64,
+        acknowledged: bool,
+    ) -> Result<(CommitReceipt, Vec<(String, Option<std::fs::File>)>, Vec<(String, u64)>)> {
+        insert_components(tx, &batch.components)?;
+        let mut result = CommitReceipt { operation_id: batch.operation_id.clone(), items: Vec::new(), editing_generation: None };
         for id in &batch.abandon_operations {
-            if id == &batch.operation_id || id.len() > 128 {
-                return Err(StoreError::invalid("Invalid recovery delivery."));
-            }
-            if receipt(&tx, id)?.is_some() {
-                return Err(already_saved());
-            }
-            let original: Option<String> = tx
-                .query_row("SELECT payload FROM pending WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if let Some(original) = original {
+            if id == &batch.operation_id || id.len() > 128 { return Err(StoreError::invalid("Invalid recovery delivery.")); }
+            if receipt(tx, id)?.is_some() { return Err(already_saved()); }
+            if let Some(original) = tx.query_row("SELECT payload FROM pending WHERE id=?1", [id], |r| r.get::<_, String>(0)).optional()? {
                 let original: CommitBatch = serde_json::from_str(&original)?;
-                let live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM items WHERE owner=?1 AND epoch=?2 AND CAST(lease_until AS INTEGER)>?3)",params![original.owner.id,original.owner.epoch,now as i64],|r|r.get(0))?;
+                let live: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE owner=?1 AND epoch=?2 AND CAST(lease_until AS INTEGER)>?3)",
+                    params![original.owner.id, original.owner.epoch, now as i64],
+                    |r| r.get(0),
+                )?;
                 if original.owner != batch.owner && live {
-                    return Err(StoreError::new(
-                        ErrorKind::OwnedElsewhere,
-                        "The source window is still saving these changes.",
-                    ));
+                    return Err(StoreError::new(ErrorKind::OwnedElsewhere, "The source window is still saving these changes."));
                 }
             }
-            tx.execute("INSERT INTO cancelled_operations(id) VALUES(?1)", [id])?;
+            tx.execute("INSERT OR IGNORE INTO cancelled_operations(id) VALUES(?1)", [id])?;
             tx.execute("DELETE FROM pending WHERE id=?1", [id])?;
         }
-        let mut guards = Vec::new();
-        let mut released = Vec::new();
+        let (mut guards, mut released) = (Vec::new(), Vec::new());
         for write in &batch.writes {
             if write.create && write.claim {
-                guards.push((
-                    write.id.clone(),
-                    self.ownership.acquire(&write.id, &batch.owner)?,
-                ));
+                guards.push((write.id.clone(), ownership.acquire(&write.id, &batch.owner)?));
             }
-            let generations = apply_write(&tx, write, &batch.owner, now)?;
-            if write.delete || (!write.create && header(&tx, &write.id)?.claim.is_none()) {
+            let generations = apply_write(tx, write, &batch.owner, now)?;
+            if write.delete || (!write.create && header(tx, &write.id)?.claim.is_none()) {
                 released.push((write.id.clone(), write.fence));
             }
             result.items.push((write.id.clone(), generations));
         }
         if !batch.pin_workspaces.is_empty() {
-            let pins: Option<String> = tx
-                .query_row(
-                    "SELECT workspace_ids FROM workspace_switcher WHERE id=1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let pins = pins.and_then(|s| serde_json::from_str(&s).ok()).and_then(manager::readable_ids);
+            let pins = tx.query_row("SELECT workspace_ids FROM workspace_switcher WHERE id=1", [], |row| row.get::<_, String>(0)).optional()?
+                .and_then(|s| serde_json::from_str(&s).ok()).and_then(manager::readable_ids);
             let pins = with_created_pins(pins, &batch.pin_workspaces)?;
             tx.execute("INSERT INTO workspace_switcher(id,workspace_ids) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET workspace_ids=excluded.workspace_ids", [serde_json::to_string(&pins)?])?;
         }
         for (key, id) in &batch.bindings {
             if let Some(id) = id {
-                let row = header(&tx, id)?;
-                check_binding(
-                    row.kind == "workspace",
-                    row.claim.as_ref(),
-                    &batch.owner,
-                    now,
-                )?;
+                let row = header(tx, id)?;
+                check_binding(row.kind == "workspace", row.claim.as_ref(), &batch.owner, now)?;
                 tx.execute("INSERT INTO bindings(key,item_id) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET item_id=excluded.item_id", params![key, id])?;
             } else {
                 tx.execute("DELETE FROM bindings WHERE key=?1", [key])?;
             }
         }
-        let current: Option<String> = if batch.editing_json.is_some() {
-            tx.query_row("SELECT json FROM editing WHERE id=1", [], |row| row.get(0)).optional()?
-        } else { None };
-        if let Some(editing) = merge_editing(current.as_deref(), &batch)? {
-            tx.execute("INSERT INTO editing(id,json) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET json=excluded.json", [editing])?;
+        let current = if batch.editing_json.is_some() { read_editing(tx)? } else { None };
+        if let Some((editing, generation)) = merge_editing(current.as_deref(), batch)? {
+            write_editing(tx, &editing)?;
+            result.editing_generation = Some(generation);
         }
         tx.execute(
-            "INSERT INTO receipts(id,hash,receipt,owner,epoch) VALUES(?1,?2,?3,?4,?5)",
-            params![
-                batch.operation_id,
-                hash,
-                serde_json::to_string(&result)?,
-                batch.owner.id,
-                batch.owner.epoch
-            ],
+            "INSERT INTO receipts(id,hash,receipt,owner,epoch,acknowledged) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![batch.operation_id, hash, serde_json::to_string(&result)?, batch.owner.id, batch.owner.epoch, i32::from(acknowledged)],
         )?;
+        Ok((result, guards, released))
+    }
+    pub fn commit(&mut self, batch: CommitBatch) -> Result<CommitReceipt> {
+        let encoded = batch.encoded()?;
+        let hash = content_id(encoded.as_bytes());
+        if is_cancelled(&self.connection, &batch.operation_id)? { return Err(recovered_elsewhere()); }
+        if let Some(original) = check_existing_result(receipt(&self.connection, &batch.operation_id)?, &hash, "An operation ID cannot be reused for a different change.")? {
+            return Ok(original);
+        }
+        validate_payload(&batch, |id| component(&self.connection, id))?;
+        record_pending(&self.connection, "pending", &batch.operation_id, &hash, &encoded)?;
+        let now = self.clock.now_ms();
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.ownership.reconcile(&tx, now)?;
+        if is_cancelled(&tx, &batch.operation_id)? {
+            tx.execute("DELETE FROM pending WHERE id=?1", [&batch.operation_id])?;
+            tx.commit()?;
+            return Err(recovered_elsewhere());
+        }
+        if let Some(original) = check_existing_result(receipt(&tx, &batch.operation_id)?, &hash, "Conflicting operation receipt.")? {
+            return Ok(original);
+        }
+        let (result, guards, released) = Self::apply_batch_in_tx(&self.ownership, &tx, &batch, &hash, now, false)?;
         tx.commit()?;
-        for (id, guard) in guards {
-            self.ownership.publish(&id, &batch.owner, 1, guard);
-        }
-        for (id, fence) in released {
-            self.ownership.release(&id, &batch.owner, fence);
-        }
+        for (id, guard) in guards { self.ownership.publish(&id, &batch.owner, 1, guard); }
+        for (id, fence) in released { self.ownership.release(&id, &batch.owner, fence); }
         Ok(result)
     }
+    pub fn apply_op(&mut self, operation_id: String, owner: Owner, op: StructuralOp, now: u64) -> Result<StructuralOpResult> {
+        if operation_id.is_empty() || operation_id.len() > 128 { return Err(StoreError::invalid("Invalid operation ID.")); }
+        let hash = op_payload_hash(&owner, &op)?;
+        ensure_op_tables(&self.connection)?;
+        if let Some(original) = check_existing_result(op_result(&self.connection, &operation_id)?, &hash, "An operation ID cannot be reused for a different change.")? {
+            return Ok(original);
+        }
+        let encoded = serde_json::to_string(&PendingStructuralOp { operation_id: operation_id.clone(), owner: owner.clone(), op: op.clone(), now })?;
+        record_pending(&self.connection, "pending_ops", &operation_id, &hash, &encoded)?;
+        let outcome = self.apply_op_tx(&operation_id, &owner, &op, &hash);
+        if let Err(error) = &outcome
+            && matches!(error.kind, ErrorKind::InvalidData | ErrorKind::Conflict | ErrorKind::NotFound | ErrorKind::NameCollision | ErrorKind::OwnedElsewhere)
+        {
+            let _ = self.connection.execute("DELETE FROM pending_ops WHERE id=?1", [&operation_id]);
+        }
+        outcome
+    }
+    fn apply_op_tx(&mut self, operation_id: &str, owner: &Owner, op: &StructuralOp, hash: &str) -> Result<StructuralOpResult> {
+        let tx_now = self.clock.now_ms();
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.ownership.reconcile(&tx, tx_now)?;
+        if let Some(original) = check_existing_result(op_result(&tx, operation_id)?, hash, "Conflicting operation receipt.")? {
+            tx.execute("DELETE FROM pending_ops WHERE id=?1", [operation_id])?;
+            tx.commit()?;
+            return Ok(original);
+        }
+        let result = match op {
+            StructuralOp::Brush { .. } => {
+                let (next_editing, _, result) = apply_structural_editing_op(read_editing(&tx)?.as_deref(), op)?;
+                if let Some(editing) = next_editing { write_editing(&tx, &editing)?; }
+                result
+            }
+            StructuralOp::SetLibraryTile { workspace_id, fence, expected, set, add, now: op_now, language } => {
+                let row = header(&tx, workspace_id)?;
+                if row.kind != "workspace" { return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::InconsistentItemType)); }
+                check_claim(row.claim.as_ref(), owner, *fence, tx_now)?;
+                if row.generations.layout != expected.layout { return Err(StoreError::conflict()); }
+                let mut content = workspace_content(&tx, workspace_id)?;
+                let mut new_components = std::collections::BTreeMap::new();
+                let (head, set_name) = apply_library_tile_op(read_editing(&tx)?.as_deref(), &mut content, *set, *add, *op_now, *language, Some(&mut new_components), &mut |id| component(&tx, id))?;
+                let mut generations = row.generations;
+                if head.is_some() {
+                    insert_components(&tx, &new_components)?;
+                    generations.layout = advance(generations.layout)?;
+                    tx.execute("UPDATE items SET content=?2,layout_generation=?3 WHERE id=?1", params![workspace_id, content.encode()?, generations.layout.to_string()])?;
+                }
+                StructuralOpResult::TileUpdated { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new), set_name, added: *add }
+            }
+        };
+        tx.execute("INSERT INTO op_results(id,hash,result,recorded_at_ms) VALUES(?1,?2,?3,?4)", params![operation_id, hash, serde_json::to_string(&result)?, tx_now as i64])?;
+        tx.execute("DELETE FROM pending_ops WHERE id=?1", [operation_id])?;
+        prune_op_results(&tx, tx_now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+    fn export_package(&mut self, id: Option<String>, entity: Option<Entity>, language: layer_ui::UiLanguage) -> Result<StoreResponse> {
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let entity = match (id, entity) {
+            (Some(id), _) => item(&tx, &id)?,
+            (None, Some(entity)) => entity,
+            (None, None) => return Err(StoreError::invalid("Missing item to export.")),
+        };
+        let exported = apply_export_package(read_editing(&tx)?.as_deref(), &entity, language)?;
+        if let Some(editing) = exported.editing { write_editing(&tx, &editing)?; }
+        tx.commit()?;
+        Ok(StoreResponse::ExportedPackage { name: exported.name, kind: exported.kind, bytes: exported.bytes, editing_generation: exported.editing_generation })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn import_package(&mut self, operation_id: String, owner: Owner, payload: ImportPayload, expected: PackageKind, now: u64, language: layer_ui::UiLanguage, bind_window: bool) -> Result<StoreResponse> {
+        let bytes = read_import_bytes(payload)?;
+        let tx_now = self.clock.now_ms();
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.ownership.reconcile(&tx, tx_now)?;
+        let (batch, id, notes) = prepare_import_batch(read_editing(&tx)?.as_deref(), &bytes, operation_id, &owner, expected, now, language, bind_window)?;
+        let hash = content_id(batch.encoded()?.as_bytes());
+        let (_, guards, _) = Self::apply_batch_in_tx(&self.ownership, &tx, &batch, &hash, tx_now, true)?;
+        let stored = if bind_window { Some(Box::new(load(&tx, &id)?)) } else { None };
+        tx.commit()?;
+        for (item_id, guard) in guards { self.ownership.publish(&item_id, &owner, 1, guard); }
+        Ok(StoreResponse::ImportedPackage { stored, id, notes })
+    }
+}
+fn read_import_bytes(payload: ImportPayload) -> Result<Vec<u8>> {
+    match payload {
+        ImportPayload::Bytes(bytes) if bytes.len() <= MAX_PACKAGE_BYTES => Ok(bytes),
+        ImportPayload::Bytes(_) => Err(StoreError::invalid("The package exceeds the supported size.")),
+        ImportPayload::Path(path) => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let file = std::fs::File::open(&path).map_err(|e| StoreError::new(ErrorKind::Unavailable, e.to_string()))?;
+            let read = file.take(MAX_PACKAGE_BYTES as u64 + 1).read_to_end(&mut buf).map_err(|e| StoreError::new(ErrorKind::Unavailable, e.to_string()))?;
+            if read > MAX_PACKAGE_BYTES { return Err(StoreError::invalid("The package exceeds the supported size.")); }
+            Ok(buf)
+        }
+        ImportPayload::Detached => Err(StoreError::invalid("Missing package payload.")),
+    }
+}
+fn insert_components(tx: &Connection, components: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    for (id, json) in components {
+        tx.execute("INSERT INTO components(id,json) VALUES(?1,?2) ON CONFLICT(id) DO NOTHING", params![id, json])?;
+    }
+    Ok(())
+}
+fn is_cancelled(connection: &Connection, id: &str) -> Result<bool> {
+    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM cancelled_operations WHERE id=?1)", [id], |r| r.get(0))?)
+}
+fn read_editing(connection: &Connection) -> Result<Option<String>> {
+    Ok(connection.query_row("SELECT json FROM editing WHERE id=1", [], |r| r.get(0)).optional()?)
+}
+fn write_editing(connection: &Connection, json: &str) -> Result<()> {
+    connection.execute("INSERT INTO editing(id,json) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET json=excluded.json", [json])?;
+    Ok(())
+}
+fn check_existing_result<T>(existing: Option<(String, T)>, hash: &str, msg: &str) -> Result<Option<T>> {
+    match existing {
+        Some((original_hash, original)) if original_hash == hash => Ok(Some(original)),
+        Some(_) => Err(StoreError::invalid(msg)),
+        None => Ok(None),
+    }
+}
+fn record_pending(connection: &Connection, table: &str, id: &str, hash: &str, payload: &str) -> Result<()> {
+    connection.execute(&format!("INSERT INTO {table}(id,hash,payload) VALUES(?1,?2,?3) ON CONFLICT(id) DO NOTHING"), params![id, hash, payload])?;
+    let saved_hash: String = connection.query_row(&format!("SELECT hash FROM {table} WHERE id=?1"), [id], |r| r.get(0))?;
+    if saved_hash != hash { return Err(StoreError::invalid("An operation ID is already bound to another payload.")); }
+    Ok(())
 }
 pub(crate) fn install_newest_copy(path: &Path) -> Result<bool> {
     snapshots::install(path)
@@ -572,8 +664,42 @@ fn create_schema(connection: &Connection) -> Result<()> {
         CREATE TABLE cancelled_operations (id TEXT PRIMARY KEY);
         CREATE TABLE workspace_switcher (id INTEGER PRIMARY KEY CHECK(id=1), workspace_ids TEXT NOT NULL);
         CREATE TABLE workspace_order (id INTEGER PRIMARY KEY CHECK(id=1), workspace_ids TEXT NOT NULL);
-        CREATE TABLE editing (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);")?;
+        CREATE TABLE editing (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
+        CREATE TABLE op_results (id TEXT PRIMARY KEY, hash TEXT NOT NULL, result TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL);
+        CREATE TABLE pending_ops (id TEXT PRIMARY KEY, hash TEXT NOT NULL, payload TEXT NOT NULL);")?;
     connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+fn ensure_op_tables(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS op_results (id TEXT PRIMARY KEY, hash TEXT NOT NULL, result TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS pending_ops (id TEXT PRIMARY KEY, hash TEXT NOT NULL, payload TEXT NOT NULL);",
+    )?;
+    Ok(())
+}
+fn op_result(connection: &Connection, id: &str) -> Result<Option<(String, StructuralOpResult)>> {
+    connection
+        .query_row("SELECT hash,result FROM op_results WHERE id=?1", [id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()?
+        .map(|(hash, text)| Ok((hash, serde_json::from_str(&text)?)))
+        .transpose()
+}
+pub(super) fn prune_op_results(connection: &Connection, now: u64) -> Result<()> {
+    let cutoff = now.saturating_sub(OP_RESULT_MAX_AGE_MS) as i64;
+    connection.execute("DELETE FROM op_results WHERE recorded_at_ms < ?1", [cutoff])?;
+    connection.execute(
+        "DELETE FROM op_results WHERE id IN (SELECT id FROM op_results ORDER BY recorded_at_ms DESC, rowid DESC LIMIT -1 OFFSET ?1)",
+        [OP_RESULT_MAX_COUNT as i64],
+    )?;
     Ok(())
 }
 struct Header {

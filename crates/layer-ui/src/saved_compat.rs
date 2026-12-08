@@ -350,10 +350,34 @@ fn complete_editing(english:&Localizer)->EditingState {
     }
     editing.preset=brush_ids().last().unwrap();
     let own = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
+    editing.tools.ensure_brush_uid(own);
     editing.tools.set_brush_type(own, crate::BrushType::WetPaint).unwrap();
     editing.tools.update_default(own).unwrap();
     editing.tools.set_brush_type(own, crate::BrushType::DryMedia).unwrap();
-    editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
+    if let Some(brush) = editing.tools.brushes.get_mut(&own) {
+        brush.meta = Some(crate::BrushMeta {
+            maker: Some("Coverage".into()),
+            pack: Some("Coverage Pack".into()),
+            original_name: Some("Paintbrush".into()),
+            source_file: Some("coverage.capybrushes".into()),
+            source_uid: Some(PortableId::random()),
+        });
+    }
+    let own2 = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
+    let own3 = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
+    editing.tools.ensure_brush_uid(own3);
+    editing.tools.delete(own3).unwrap();
+    let own_set = editing.tools.new_set(Tool::Brush, english).unwrap();
+    let deleted_set = editing.tools.new_set(Tool::Brush, english).unwrap();
+    if let crate::SetKey::Own(sid) = deleted_set { editing.tools.ensure_set_uid(sid); }
+    editing.tools.delete_set(deleted_set, crate::DeleteSetMode::DeleteOwnReturnBuiltins, english).unwrap();
+    editing.tools.reorder_set(own_set, 0).unwrap();
+    editing.tools.move_brushes(&[own2], own_set, None, english).unwrap();
+    editing.tools.set_hidden_set(own_set, true).unwrap();
+    editing.tools.set_hidden_brushes(&[own2], true).unwrap();
+    editing.tools.set_pin(own, true).unwrap();
+    editing.tools.record_recent(own);
+    editing.tools.preview_size = crate::BrushPreviewSize::Large;
     for slot in ToolSlotId::ALL {editing.tool_slots.choices.insert(slot,*slot.variants().last().unwrap());}
     let mut value=serde_json::to_value(&editing).unwrap();
     value["color_library"]=json!({
@@ -457,11 +481,11 @@ fn tool_setting_ids(english:&Localizer)->std::collections::BTreeSet<&'static str
 fn saved_names(english:&Localizer)->Value {
     use ToolbarControl as C;
     let brush=brush_ids().next().unwrap();
-    let controls=[C::ToolSlot{slot:ToolSlotId::Fill},C::Command{command:CommandId::Undo},C::Brush{id:brush},C::Size{tenths:120},C::Color,C::ColorPicker,
+    let controls=[C::ToolSlot{slot:ToolSlotId::Fill},C::Command{command:CommandId::Undo},C::Brush{id:brush},C::BrushSet{set:crate::brush_library::SetKey::Builtin(ToolGroup::Pen)},C::Size{tenths:120},C::Color,C::ColorPicker,
         C::BrushSizeSlider,C::BrushStrengthSlider,C::ToolOptions{style:Default::default()},C::Panel{panel:Panel::Layers},C::Divider];
-    let control_kind=|control:&ToolbarControl|match control {C::ToolSlot{..}=>0,C::Command{..}=>1,C::Brush{..}=>2,C::Size{..}=>3,C::Color=>4,C::ColorPicker=>5,
-        C::BrushSizeSlider=>6,C::BrushStrengthSlider=>7,C::ToolOptions{..}=>8,C::Panel{..}=>9,C::Divider=>10};
-    assert_eq!(controls.iter().map(control_kind).collect::<std::collections::BTreeSet<_>>(),(0..=10).collect());
+    let control_kind=|control:&ToolbarControl|match control {C::ToolSlot{..}=>0,C::Command{..}=>1,C::Brush{..}=>2,C::BrushSet{..}=>3,C::Size{..}=>4,C::Color=>5,C::ColorPicker=>6,
+        C::BrushSizeSlider=>7,C::BrushStrengthSlider=>8,C::ToolOptions{..}=>9,C::Panel{..}=>10,C::Divider=>11};
+    assert_eq!(controls.iter().map(control_kind).collect::<std::collections::BTreeSet<_>>(),(0..=11).collect());
     let mut items=HeaderItem::COMPONENTS.to_vec();items.push(HeaderItem::Tool{control:controls[1]});
     let item_kind=|item:&HeaderItem|match item {HeaderItem::Capy=>0,HeaderItem::Menu=>1,HeaderItem::MenuLabels=>2,HeaderItem::Settings=>3,HeaderItem::Fullscreen=>4,
         HeaderItem::Workspaces=>5,HeaderItem::DocumentTitle=>6,HeaderItem::Clock=>7,HeaderItem::Battery=>8,HeaderItem::Space=>9,HeaderItem::Tool{..}=>10};

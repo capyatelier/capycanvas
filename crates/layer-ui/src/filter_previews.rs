@@ -591,9 +591,12 @@ mod preparation_tests {
         let data = session.engine().document().target_raster(target).unwrap().try_data().unwrap().unwrap();
         assert!(data.tiles.values().any(|tile| tile.descriptor().channels > 1
             && tile.descriptor().depth() == layer_core::color::SampleDepth::U8));
-        session.state.workspace.layout.set_panel_visible(crate::Panel::Adjustments, true).unwrap();
-        let group = session.state.workspace.layout.panel_group(crate::Panel::Adjustments).unwrap();
-        session.state.workspace.layout.select_tab(group, crate::Panel::Adjustments).unwrap();
+        session.try_mutate_session(|m| {
+            m.workspace.layout.set_panel_visible(crate::Panel::Adjustments, true)?;
+            let group = m.workspace.layout.panel_group(crate::Panel::Adjustments).unwrap();
+            m.workspace.layout.select_tab(group, crate::Panel::Adjustments)?;
+            Ok(())
+        }).unwrap();
         session.changed(crate::regions::LAYOUT, false);
         session.frame(210_000_000, 210_000_000).unwrap();
         let visible = vec![Arc::from("curves"), Arc::from("gaussian_blur")];

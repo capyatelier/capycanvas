@@ -16,6 +16,9 @@ struct State {
     restored_copy: bool,
     editing: Option<Box<layer_ui::EditingState>>,
     saved_editing: Option<Box<layer_ui::EditingState>>,
+    editing_generation: u64,
+    tools_generation: u64,
+    pending_tools_reload: Option<(Box<layer_ui::ToolMemory>, layer_ui::ToolSlotMemory, u64)>,
     saved: Option<StoredEntity>,
     latest: Option<EntityHead>,
     unsaved: BTreeMap<String, LayoutRevision>,
@@ -89,7 +92,8 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             self.store.execute(request).await?
         };
         match &mut response {
-            StoreResponse::Entity(stored) => {
+            StoreResponse::Entity(stored)
+            | StoreResponse::ImportedPackage { stored: Some(stored), .. } => {
                 if stored.fallback {
                     stored.entity.content = self.starting_content(&stored.entity.id);
                 }
@@ -198,26 +202,182 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         }
     }
     pub fn editing(&self) -> Option<Box<layer_ui::EditingState>> { self.state.borrow().editing.clone() }
+    pub fn editing_generation(&self) -> u64 { self.state.borrow().editing_generation }
+    pub fn take_tools_reload(&self) -> Option<(Box<layer_ui::ToolMemory>, layer_ui::ToolSlotMemory, u64)> {
+        self.state.borrow_mut().pending_tools_reload.take()
+    }
     pub(crate) fn restored_copy(&self) -> bool { self.state.borrow().restored_copy }
     pub async fn load_editing(&self) -> Result<()> {
-        if let StoreResponse::Editing(editing) = self.execute(StoreRequest::Editing {language:self.localization().language()}).await? {
+        if let StoreResponse::Editing { state: editing, generation } = self.execute(StoreRequest::Editing {language:self.localization().language()}).await? {
             let mut state = self.state.borrow_mut();
+            if generation < state.tools_generation {
+                return Ok(());
+            }
             state.saved_editing = editing.clone();
             state.editing = editing;
+            state.editing_generation = state.editing_generation.max(generation);
+            state.tools_generation = generation;
         }
         Ok(())
     }
+    pub fn install_tools_reload(
+        &self,
+        tools: Box<layer_ui::ToolMemory>,
+        tool_slots: layer_ui::ToolSlotMemory,
+        generation: u64,
+    ) -> Option<(Box<layer_ui::ToolMemory>, layer_ui::ToolSlotMemory, u64)> {
+        let mut state = self.state.borrow_mut();
+        if generation < state.tools_generation {
+            return None;
+        }
+        state.tools_generation = generation;
+        state.editing_generation = state.editing_generation.max(generation);
+        let loc = self.localization();
+        let old_saved = state.saved_editing.clone();
+        let old_editing = state.editing.clone();
+        let sync_state = |slot: &mut Option<Box<layer_ui::EditingState>>| {
+            let entry = slot.get_or_insert_with(|| Box::new(layer_ui::EditingState::new_localized(&loc)));
+            entry.tools = (*tools).clone();
+            entry.tool_slots = tool_slots.clone();
+            entry.repair_dependent_choices();
+        };
+        sync_state(&mut state.saved_editing);
+        sync_state(&mut state.editing);
+        if let (Some(base), Some(cur), Some(reloaded)) = (old_saved, old_editing, state.editing.as_deref())
+            && base != cur
+            && let Ok(merged) = overlay_live_editing(&base, &cur, reloaded)
+        {
+            state.editing = Some(Box::new(merged));
+        }
+        let effective = state.editing.as_ref().map_or((tools, tool_slots), |e| (Box::new(e.tools.clone()), e.tool_slots.clone()));
+        state.pending_tools_reload = Some((effective.0.clone(), effective.1.clone(), generation));
+        Some((effective.0, effective.1, generation))
+    }
+    pub async fn reload_tools(&self) -> Result<Option<(Box<layer_ui::ToolMemory>, layer_ui::ToolSlotMemory, u64)>> {
+        let StoreResponse::Tools { tools, tool_slots, generation } = self
+            .execute(StoreRequest::Tools {
+                language: self.localization().language(),
+            })
+            .await?
+        else {
+            return Err(StoreError::invalid("Unexpected brush library reload reply."));
+        };
+        Ok(self.install_tools_reload(tools, tool_slots, generation))
+    }
+    pub async fn apply_structural_op(&self, op: StructuralOp, now: u64) -> Result<StructuralOpResult> {
+        self.apply_structural_op_with_id(new_id(), op, now).await
+    }
+    pub async fn apply_structural_op_with_id(
+        &self,
+        operation_id: String,
+        op: StructuralOp,
+        now: u64,
+    ) -> Result<StructuralOpResult> {
+        let response = self
+            .execute(StoreRequest::ApplyOp {
+                operation_id: operation_id.clone(),
+                owner: self.owner.clone(),
+                op,
+                now,
+            })
+            .await;
+        match response {
+            Ok(StoreResponse::OpApplied(mut result)) => {
+                if let StructuralOpResult::TileUpdated { workspace_id, generations, head, .. } = &mut *result {
+                    let mut guard = self.state.borrow_mut();
+                    let s = &mut *guard;
+                    if let Some(saved) = &mut s.saved
+                        && saved.entity.id == *workspace_id
+                    {
+                        if head.is_some() && generations.layout <= saved.generations.layout {
+                            *head = None;
+                        } else if let Some(new_head) = head {
+                            let latest_matches = s.latest.as_ref().is_some_and(|l| l.id == *workspace_id && l.content == saved.entity.content);
+                            saved.generations = *generations;
+                            if let HeadContent::Workspace { head: saved_head, .. } = &mut saved.entity.content {
+                                **saved_head = (**new_head).clone();
+                            }
+                            if latest_matches
+                                && let Some(latest) = &mut s.latest
+                                && let HeadContent::Workspace { head: latest_head, .. } = &mut latest.content
+                            {
+                                **latest_head = (**new_head).clone();
+                            }
+                            s.written.insert(new_head.current.id.clone());
+                            s.unsaved.remove(&new_head.current.id);
+                        }
+                    }
+                }
+                Ok(*result)
+            }
+            Ok(_) => Err(StoreError::invalid("Unexpected structural operation reply.")),
+            Err(error) => {
+                if matches!(
+                    error.kind,
+                    ErrorKind::InvalidData
+                        | ErrorKind::Conflict
+                        | ErrorKind::NotFound
+                        | ErrorKind::NameCollision
+                        | ErrorKind::OwnedElsewhere
+                ) {
+                    let _ = self.execute(StoreRequest::DiscardPendingOp { operation_id }).await;
+                }
+                Err(error)
+            }
+        }
+    }
+    pub async fn set_library_tile(&self, set: layer_ui::SetKey, add: bool, now: u64) -> Result<StructuralOpResult> {
+        self.flush().await?;
+        let (workspace_id, fence, expected) = {
+            let s = self.state.borrow();
+            let saved = s.saved.as_ref().ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
+            let fence = saved.claim.as_ref().ok_or_else(StoreError::conflict)?.fence;
+            (saved.entity.id.clone(), fence, saved.generations)
+        };
+        let language = self.localization().language();
+        self.apply_structural_op(
+            StructuralOp::SetLibraryTile {
+                workspace_id,
+                fence,
+                expected,
+                set,
+                add,
+                now,
+                language,
+            },
+            now,
+        )
+        .await
+    }
     pub fn observe_editing(&self, editing: layer_ui::EditingState) { self.state.borrow_mut().editing = Some(Box::new(editing)); }
     pub(crate) fn editing_baseline(&self) -> Box<layer_ui::EditingState> { self.state.borrow().saved_editing.clone().unwrap_or_else(||Box::new(layer_ui::EditingState::new_localized(&self.localization()))) }
-    pub(crate) fn refresh_editing(&self, remote: Box<layer_ui::EditingState>, baseline: Box<layer_ui::EditingState>, current: layer_ui::EditingState) -> Result<layer_ui::EditingState> {
-        if remote == baseline { return Ok(current); }
+    pub(crate) fn refresh_editing(
+        &self,
+        mut remote: Box<layer_ui::EditingState>,
+        baseline: Box<layer_ui::EditingState>,
+        generation: u64,
+        current: layer_ui::EditingState,
+    ) -> Result<layer_ui::EditingState> {
         let mut state = self.state.borrow_mut();
-        let current = serde_json::to_value(current)?;
-        let paths = crate::store_rules::changed_editing_paths(&serde_json::to_value(baseline)?,&current);
-        let merged: layer_ui::EditingState = serde_json::from_value(crate::store_rules::overlay_editing(serde_json::to_value(&remote)?,&current,&paths)?)?;
-        merged.validate().map_err(StoreError::workspace)?;
+        let stale_tools = generation < state.tools_generation;
+        if stale_tools {
+            remote.tools = current.tools.clone();
+            remote.tool_slots = current.tool_slots.clone();
+        }
+        if remote == baseline {
+            state.editing_generation = state.editing_generation.max(generation);
+            if !stale_tools {
+                state.tools_generation = generation;
+            }
+            return Ok(current);
+        }
+        let merged = overlay_live_editing(&baseline, &current, &remote)?;
         state.saved_editing = Some(remote);
         state.editing = Some(Box::new(merged.clone()));
+        state.editing_generation = state.editing_generation.max(generation);
+        if !stale_tools {
+            state.tools_generation = generation;
+        }
         Ok(merged)
     }
     pub fn observe_working(&self, working: WorkspaceWorkingState) {
@@ -716,17 +876,34 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                         (saved.entity.working != latest.working).then(|| latest.working.clone()).flatten(),
                     )?] };
                     let editing = (s.editing != s.saved_editing).then(|| s.editing.clone()).flatten();
-                    let mut batch = CommitBatch::prepare(self.owner.clone(), mutations)?;
-                    if let Some(editing) = &editing {
+                    let editing_patch = if let Some(editing) = &editing {
                         let previous = s.saved_editing.as_ref().map(serde_json::to_value)
                             .unwrap_or_else(|| serde_json::to_value(layer_ui::EditingState::new_localized(&self.localization())))?;
                         let value = serde_json::to_value(editing)?;
-                        batch.editing_fields = Some(crate::store_rules::changed_editing_paths(&previous, &value));
-                        batch.editing_json = Some(serde_json::to_string(editing)?);
+                        let fields: Vec<String> = crate::store_rules::changed_editing_paths(&previous, &value)
+                            .into_iter()
+                            .filter(|path| !crate::store_rules::is_brush_generation_path(path))
+                            .collect();
+                        (!fields.is_empty()).then(|| (editing.clone(), fields))
+                    } else {
+                        None
+                    };
+                    if mutations.is_empty() && editing_patch.is_none() {
+                        s.saved_editing = s.editing.clone();
+                        None
+                    } else {
+                        let mut batch = CommitBatch::prepare(self.owner.clone(), mutations)?;
+                        let submitted_editing = if let Some((editing, fields)) = editing_patch {
+                            batch.editing_fields = Some(fields);
+                            batch.editing_json = Some(serde_json::to_string(&editing)?);
+                            Some(editing)
+                        } else {
+                            None
+                        };
+                        let pending = PendingSave { batch, snapshot: latest.clone(), revisions, editing: submitted_editing };
+                        s.pending = Some(pending.clone());
+                        Some(pending)
                     }
-                    let pending = PendingSave { batch, snapshot: latest.clone(), revisions, editing };
-                    s.pending = Some(pending.clone());
-                    Some(pending)
                 }
             } else {
                 None
@@ -750,13 +927,34 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                         s.written.extend(revisions.iter().cloned());
                         s.acknowledged.extend(revisions);
                     }
-                    if pending.editing.is_some() { s.saved_editing = pending.editing; }
+                    if let Some(submitted) = pending.editing {
+                        s.saved_editing = Some(submitted);
+                        if let Some(generation) = receipt.editing_generation {
+                            s.editing_generation = s.editing_generation.max(generation);
+                        }
+                    }
                     s.pending = None;
                     if s.error_operation.as_deref() == Some(&pending.batch.operation_id) {
                         s.error = None;
                         s.error_operation = None;
                     }
                 }
+                Ok(())
+            }
+            Err(error) if error.known == Some(WorkspaceRefusal::BrushesChangedInAnotherWindow) => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.pending = None;
+                    if state.error_operation.as_deref() == Some(&pending.batch.operation_id) {
+                        state.error = None;
+                        state.error_operation = None;
+                    }
+                }
+                if let Ok(mut cleanup) = CommitBatch::prepare(self.owner.clone(), Vec::new()) {
+                    cleanup.abandon_operations.push(pending.batch.operation_id);
+                    let _ = self.publish(cleanup).await;
+                }
+                let _ = self.reload_tools().await;
                 Ok(())
             }
             Err(error) => {
@@ -980,6 +1178,52 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         .await
     }
 }
+pub(crate) fn overlay_repaired_editing(
+    remote: &layer_ui::EditingState,
+    incoming_val: &serde_json::Value,
+    fields: &[String],
+) -> Result<Option<layer_ui::EditingState>> {
+    let live_paths: Vec<String> = fields
+        .iter()
+        .filter(|path| !crate::store_rules::is_structural_editing_path(path))
+        .filter(|path| !targets_dead_brush(path, &remote.tools))
+        .cloned()
+        .collect();
+    if live_paths.is_empty() {
+        return Ok(None);
+    }
+    let mut merged: layer_ui::EditingState = serde_json::from_value(
+        crate::store_rules::overlay_editing(serde_json::to_value(remote)?, incoming_val, &live_paths)?,
+    )?;
+    merged.repair_dependent_choices();
+    merged.validate().map_err(StoreError::workspace)?;
+    Ok(Some(merged))
+}
+
+pub(crate) fn overlay_live_editing(
+    baseline: &layer_ui::EditingState,
+    current: &layer_ui::EditingState,
+    remote: &layer_ui::EditingState,
+) -> Result<layer_ui::EditingState> {
+    let current_val = serde_json::to_value(current)?;
+    let fields = crate::store_rules::changed_editing_paths(&serde_json::to_value(baseline)?, &current_val);
+    Ok(overlay_repaired_editing(remote, &current_val, &fields)?.unwrap_or_else(|| remote.clone()))
+}
+
+fn targets_dead_brush(path: &str, tools: &layer_ui::ToolMemory) -> bool {
+    let mut segments = path.split('/').skip(1);
+    if segments.next() != Some("tools") {
+        return false;
+    }
+    let Some(section) = segments.next() else { return false };
+    if matches!(section, "overrides" | "colors" | "curves" | "tips" | "textures" | "brush_types" | "panel")
+        && let Some(id) = segments.next().and_then(|s| s.parse::<u32>().ok())
+    {
+        return tools.deleted.contains_key(&id) || !tools.exists(id);
+    }
+    false
+}
+
 fn update(
     stored: &StoredEntity,
     metadata: Option<Metadata>,

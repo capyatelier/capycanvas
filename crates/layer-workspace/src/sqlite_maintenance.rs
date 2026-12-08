@@ -36,6 +36,9 @@ impl SqliteStore {
         // Once delivery is acknowledged and its owner session has expired,
         // retries can no longer be legitimate fenced writes.
         tx.execute("DELETE FROM receipts WHERE acknowledged=1 AND NOT EXISTS(SELECT 1 FROM pending WHERE pending.id=receipts.id) AND NOT EXISTS(SELECT 1 FROM items WHERE items.owner=receipts.owner AND items.epoch=receipts.epoch AND CAST(items.lease_until AS INTEGER)>?1)",[now as i64])?;
+        if table_exists(&tx, "op_results")? {
+            prune_op_results(&tx, now)?;
+        }
         collect_components(&tx)?;
         tx.commit()?;
         self.connection

@@ -383,7 +383,7 @@ impl UiSnapshot {
             toolbar_context_generation: state.toolbar_context_generation,
             filter_catalog_revision: state.filter_catalog_revision,
             layout: Arc::new(LayoutSnapshot {
-                workspace: state.workspace.clone(),
+                workspace: state.workspace.snapshot(),
                 phone: state.phone.clone(),
                 workspace_ready: state.workspace_ready,
                 fullscreen: state.fullscreen,
@@ -542,7 +542,7 @@ impl UiSnapshot {
             filter_catalog_revision: state.filter_catalog_revision,
             layout: if layout_dirty {
                 Arc::new(LayoutSnapshot {
-                    workspace: state.workspace.clone(),
+                    workspace: state.workspace.snapshot(),
                     phone: state.phone.clone(),
                     workspace_ready: state.workspace_ready,
                     fullscreen: state.fullscreen,

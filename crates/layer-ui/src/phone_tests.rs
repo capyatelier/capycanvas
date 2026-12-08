@@ -1,6 +1,6 @@
 fn phone_session(viewport: [u32; 2]) -> UiSession<Recorder> {
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     s.set_viewport(viewport.map(|v| v as f32), viewport).unwrap();
     s
 }
@@ -83,7 +83,7 @@ fn proof_reveal_opens_the_phone_drawer_without_changing_desktop_layout() {
     for platform in [Platform::Gtk, Platform::Web] {
         for viewport in [[412, 891], [891, 412]] {
             let mut s = session(platform);
-            s.state.workspace.layout = WorkspacePreset::Painter.layout(platform);
+            s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(platform)).unwrap();
             s.set_viewport(viewport.map(|v| v as f32), viewport).unwrap();
             assert!(s.state().phone_presentation(viewport.map(|v| v as f32)).is_some());
             let before = serde_json::to_vec(&s.state.workspace.layout).unwrap();
@@ -155,7 +155,7 @@ fn stateless_dialog_presentations_match_the_published_phone_context() {
     let mut s = phone_session([412, 891]);
     let phone = s.state.workspace.layout.phone.clone();
     for enabled in [false, true] {
-        s.state.workspace.layout.phone = if enabled { phone.clone() } else { None };
+        s.mutate_session(|m| m.workspace.layout.phone = if enabled { phone.clone() } else { None }).unwrap();
         for viewport in [[320.,568.],[479.,700.],[480.,700.],[700.,479.],[1000.,800.]] {
             s.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
             for (insets, safe_area) in [([0.;4],[0.;4]),([5.,7.,11.,13.],[0.;4]),([0.,0.,11.,0.],[48.,3.,48.,21.])] {
@@ -198,7 +198,7 @@ fn phone_menu_search_escape_clears_then_closes_and_backs_out_of_parameters() {
 fn phone_menu_shows_one_available_shortcut_per_row() {
     for platform in [Platform::Gtk, Platform::Web] {
         let mut s = session(platform);
-        s.state.workspace.layout = WorkspacePreset::Painter.layout(platform);
+        s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(platform)).unwrap();
         s.set_viewport([891., 412.], [891, 412]).unwrap();
         let labels = [DocumentTabLabel { id: 1, title: "Study".into(), location: String::new(), uri: None, export_uri: None, modified: false }];
         let selector = DrawingSelector::new(&labels, 1, &s.command(CommandId::NewDocument), s.localization());
@@ -271,7 +271,7 @@ fn phone_finger_page_lists_one_finger_drag_choices_and_returns_to_the_main_page(
         s.dispatch(UiAction::Phone { action: PhoneAction::MenuBack { route: PhoneMenuRoute::default() } }).unwrap();
         assert!(!s.state.phone.menu);
     }
-    s.state.workspace.layout.phone.as_mut().unwrap().push(ToolbarTile { id: 900, control: ToolbarControl::Command { command: CommandId::OneFingerDrag }, slider_style: Default::default() });
+    s.mutate_session(|m| m.workspace.layout.phone.as_mut().unwrap().push(ToolbarTile::new(900, ToolbarControl::Command { command: CommandId::OneFingerDrag }))).unwrap();
     s.refresh_chrome();
     assert!(s.state.phone_tools().iter().find(|tile| tile.id == Some(900)).unwrap().menu);
     s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: 900 } }).unwrap();
@@ -390,8 +390,10 @@ fn drawer_body_minimums_preserve_scroll_bodies_without_overriding_the_layers_ins
 fn tool_panel_presentation_splits_sets_once_and_keeps_selection_rows_short() {
     for viewport in [[412, 891], [891, 412]] {
         let mut s = phone_session(viewport);
-        s.state.workspace.layout.phone.as_mut().unwrap().pop();
-        s.state.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }, ToolbarControl::Command { command: CommandId::Select }]).unwrap();
+        s.try_mutate_session(|m| {
+            m.workspace.layout.phone.as_mut().unwrap().pop();
+            m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }, ToolbarControl::Command { command: CommandId::Select }])
+        }).unwrap();
         invoke(&mut s, CommandId::DrawingBrush);
         let tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
             .find(|tile| tile.control == (ToolbarControl::Command { command: CommandId::DrawingBrush })).unwrap().id;
@@ -670,7 +672,7 @@ fn toolbar_context_change_retires_old_slider_contact_without_mutating_new_brush(
 #[test]
 fn phone_transitions_cancel_chrome_without_recording_layout_or_zen() {
     let mut s = phone_session([480, 891]);
-    s.state.workspace.zen_mode = true;
+    s.mutate_session(|m| m.workspace.zen_mode = true).unwrap();
     s.state.settings.phone_swap_sides = true;
     s.state.phone.swapped = true;
     s.state.phone.hidden = true;
@@ -690,8 +692,10 @@ fn phone_transitions_cancel_chrome_without_recording_layout_or_zen() {
             assert!(s.state.phone.capy_drag);
             Some((size, context))
         } else { None };
-        s.workspace_history.begin(&s.state.workspace);
-        s.state.workspace.layout.header.size = HeaderSize::Large;
+        s.mutate_session(|m| {
+            m.workspace_history.begin(m.workspace);
+            m.workspace.layout.header.size = HeaderSize::Large;
+        }).unwrap();
         s.state.phone.menu = true;
         s.state.customization.drawer = Some(ContentDrawer::for_control(
             ToolbarControl::Color, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy },
@@ -788,7 +792,7 @@ fn phone_color_drawer_budgets_the_whole_wheel_before_scrolling() {
 #[test]
 fn phone_brush_sets_and_tools_share_a_row_without_settings() {
     let mut s = phone_session([320, 568]);
-    s.state.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }]).unwrap();
+    s.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }])).unwrap();
     let tile = s.state.workspace.layout.phone.as_ref().unwrap().iter().find(|t| {
         t.control == ToolbarControl::Command { command: CommandId::DrawingBrush }
     }).unwrap().id;
@@ -819,10 +823,12 @@ fn phone_tool_drawers_adapt_sets_and_keep_their_origin_when_a_set_changes() {
             let mut s = phone_session(viewport);
             if matches!(control, ToolbarControl::ToolSlot { .. }) {
                 let first = s.state.workspace.layout.phone.as_ref().unwrap()[0].id;
-                s.state.workspace.layout.remove_phone_tool(first).unwrap();
-                s.state.workspace.layout.insert_phone_tools(None, &[control]).unwrap();
+                s.try_mutate_session(|m| {
+                    m.workspace.layout.remove_phone_tool(first)?;
+                    m.workspace.layout.insert_phone_tools(None, &[control])
+                }).unwrap();
             } else if control == (ToolbarControl::Command { command: CommandId::DrawingBrush }) {
-                s.state.workspace.layout.insert_phone_tools(None, &[control]).unwrap();
+                s.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(None, &[control])).unwrap();
             }
             let tile = s.state.workspace.layout.phone.as_ref().unwrap().iter().find(|tile| tile.control == control).unwrap().id;
             let anchor = DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) };
@@ -893,8 +899,10 @@ fn phone_choice_only_and_leaf_drawers_publish_choices_as_subtools() {
             ToolbarControl::ToolSlot { slot: ToolSlotId::Gradient }, ToolbarControl::Command { command: CommandId::Select },
             ToolbarControl::ToolSlot { slot: ToolSlotId::Healing }, ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }] {
             let mut s = phone_session(viewport);
-            s.state.workspace.layout.phone = Some(Vec::new());
-            s.state.workspace.layout.insert_phone_tools(None, &[control]).unwrap();
+            s.try_mutate_session(|m| {
+                m.workspace.layout.phone = Some(Vec::new());
+                m.workspace.layout.insert_phone_tools(None, &[control])
+            }).unwrap();
             let tile = s.state.workspace.layout.phone.as_ref().unwrap()[0].id;
             let anchor = DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) };
             match control {
@@ -1016,8 +1024,10 @@ fn open_phone_layers_follow_edits_and_visible_rows_up_to_the_bar() {
 #[test]
 fn phone_tool_settings_uses_its_fixed_tile_and_releases_multi_column_drawers() {
     let mut s = phone_session([412, 891]);
-    s.state.workspace.layout.phone.as_mut().unwrap().pop();
-    s.state.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }, ToolbarControl::Command { command: CommandId::Select }]).unwrap();
+    s.try_mutate_session(|m| {
+        m.workspace.layout.phone.as_mut().unwrap().pop();
+        m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }, ToolbarControl::Command { command: CommandId::Select }])
+    }).unwrap();
     let view = s.state.phone_settings();
     assert_eq!(view.id, None);
     assert_eq!(view.resolved_control, PhoneLayout::SETTINGS);
@@ -1109,7 +1119,7 @@ fn phone_runtime_controls_preserve_raw_layout_and_retained_resolution() {
 fn phone_main_menu_extras_follow_header_and_title_bar_edit_is_refused() {
     let mut s = phone_session([1000, 900]);
     for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
-        s.state.workspace.layout = preset.layout(Platform::Gtk);
+        s.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Gtk)).unwrap();
         assert!(matches!(s.capy_action(), UiAction::Invoke { command: CommandId::ZenMode }));
         assert_eq!(s.main_menu_extras(), [preset == WorkspacePreset::Painter, false]);
         s.set_viewport([412., 891.], [412, 891]).unwrap();
@@ -1249,7 +1259,7 @@ fn phone_presentation_waits_for_each_hosts_capability() {
     for platform in Platform::ALL {
         for viewport in [[360., 640.], [640., 360.]] {
             let mut s = session(platform);
-            s.state.workspace.layout = WorkspacePreset::Painter.layout(platform);
+            s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(platform)).unwrap();
             s.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
             let input = s.layout_resolve_input();
             let resolved = input.resolve(viewport);
@@ -1609,7 +1619,7 @@ fn phone_presentation_rejects_column_drawer_tear_off() {
     let desktop = [1200., 900.];
     let narrow = [412., 891.];
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
     s.set_viewport(desktop, [1200, 900]).unwrap();
     let group = s.state.workspace.layout.panel_group(Panel::Layers).unwrap();
     let column = s.state.workspace.layout.collapsed_column_for_group(group).unwrap();
@@ -1684,7 +1694,7 @@ fn phone_presentation_rejects_column_drawer_tear_off() {
     assert!(s.state.workspace.layout.floating.is_empty());
 
     let mut windows = session(Platform::Windows);
-    windows.state.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Windows);
+    windows.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Windows)).unwrap();
     windows.set_viewport(narrow, [412, 891]).unwrap();
     assert!(windows.layout(narrow).phone.is_none());
     let win_group = windows.state.workspace.layout.panel_group(Panel::Layers).unwrap();

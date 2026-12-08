@@ -133,7 +133,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             },
             GradientDestination::Effect {layer,key,epoch}=> {
                 if !self.property_editor.accepts(*layer,*epoch) {return Ok(());}
-                if matches!(edit,GradientEdit::Reset) {return self.effect_action(EffectAction::Reset {layer:*layer,key:key.clone()});}
+                if matches!(edit,GradientEdit::Reset) {return self.effect_action_ungated(EffectAction::Reset {layer:*layer,key:key.clone()});}
                 let EffectValue::Gradient(gradient)=self.effect_parameter(*layer,key)? else {return Err(self.localization().text(MessageId::RESOURCES_ERROR_GRADIENT_REQUIRED).to_string());};gradient
             },
         };
@@ -189,7 +189,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         }
         match target {
             GradientDestination::Tool {..}=>self.layer_interaction.gradient.definition=Some(gradient),
-            GradientDestination::Effect {layer,key,..}=>self.effect_action(EffectAction::Set {layer,key,value:EffectValue::Gradient(gradient)})?,
+            GradientDestination::Effect {layer,key,..}=>self.effect_action_ungated(EffectAction::Set {layer,key,value:EffectValue::Gradient(gradient)})?,
         }
         Ok(())
     }

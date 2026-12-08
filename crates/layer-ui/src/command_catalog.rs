@@ -361,6 +361,8 @@ fn entry(
         UiAction::Invoke { command } => command.localized_label(&english).to_string(),
         UiAction::CycleTool { family } => family.localized_label(&english).to_string(),
         UiAction::SelectBrush { id } => tools::brush_label_localized(*id, &english).map_or_else(String::new, |label| label.to_string()),
+        UiAction::SelectBrushSet { group } => group.localized_label(&english).to_string(),
+        UiAction::SelectLibrarySet { set: crate::brush_library::SetKey::Builtin(group) } => group.localized_label(&english).to_string(),
         _ => String::new(),
     };
     Entry {
@@ -634,31 +636,45 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (settings, platform, l),
             ));
         }
-        for brush in tools::brush_catalog_localized(l) {
-            let mut item = entry(
-                &brush.label,
-                l.text(MessageId::COMMANDS_BRUSHES),
-                UiAction::SelectBrush { id: brush.id },
-                idle,
-                None,
-                (settings, platform, l),
-            );
-            item.category = EntryCategory::Brushes;
-            item.descriptor.description = command_text(l, MessageId::COMMANDS_BRUSH_PRESET_HELP, &[("category", brush.category.to_string())]);
-            entries.push(item);
-        }
-        let panels = &self.state.tool_panels;
-        for set in panels.brush_sets.groups.iter().chain(&panels.sculpt_sets.groups) {
-            let mut item = entry(
-                command_text(l, MessageId::COMMANDS_BRUSH_SET_LABEL, &[("label", set.label.to_string())]),
-                l.text(MessageId::COMMANDS_BRUSH_SETS),
-                set.action.clone(),
-                idle,
-                None,
-                (settings, platform, l),
-            );
-            item.descriptor.description = l.text(MessageId::COMMANDS_USE_THE_LAST_BRUSH_CHOSEN_IN_THIS_SET).to_string();
-            entries.push(item);
+        let resolved = &self.state.library_faces.resolved;
+        for tool in crate::brush_library::LIBRARY_TOOLS {
+            for set in resolved.visible_sets_of(tool, false) {
+                let category_label = resolved.set_label(&self.tools, set, l);
+                for id in resolved.visible_brushes_of(set, false) {
+                    let Some(label) = self.tools.label(id, l) else {
+                        continue;
+                    };
+                    let mut item = entry(
+                        &label,
+                        l.text(MessageId::COMMANDS_BRUSHES),
+                        UiAction::SelectBrush { id },
+                        idle,
+                        None,
+                        (settings, platform, l),
+                    );
+                    item.category = EntryCategory::Brushes;
+                    item.descriptor.description = command_text(
+                        l,
+                        MessageId::COMMANDS_BRUSH_PRESET_HELP,
+                        &[("category", category_label.to_string())],
+                    );
+                    entries.push(item);
+                }
+                let set_action = match set {
+                    crate::brush_library::SetKey::Builtin(group) => UiAction::SelectBrushSet { group },
+                    crate::brush_library::SetKey::Own(_) => UiAction::SelectLibrarySet { set },
+                };
+                let mut set_item = entry(
+                    command_text(l, MessageId::COMMANDS_BRUSH_SET_LABEL, &[("label", category_label.to_string())]),
+                    l.text(MessageId::COMMANDS_BRUSH_SETS),
+                    set_action,
+                    idle,
+                    None,
+                    (settings, platform, l),
+                );
+                set_item.descriptor.description = l.text(MessageId::COMMANDS_USE_THE_LAST_BRUSH_CHOSEN_IN_THIS_SET).to_string();
+                entries.push(set_item);
+            }
         }
         let current = self.layer_interaction.tool;
         let (shape, paint) = self.layer_interaction.figure;
@@ -702,7 +718,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }).filter(|i| {
                     !matches!(
                         i.action,
-                        UiAction::Invoke { .. } | UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }
+                        UiAction::Invoke { .. }
+                            | UiAction::SelectBrush { .. }
+                            | UiAction::SelectToolGroup { .. }
+                            | UiAction::SelectLibrarySet { .. }
                     )
                 }) {
                     let family = crate::shortcuts::tool_command(&item.action)

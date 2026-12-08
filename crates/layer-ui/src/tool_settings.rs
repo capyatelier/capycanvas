@@ -1059,6 +1059,17 @@ pub(crate) fn defined(id: &str) -> bool {
     DEFINITIONS.iter().any(|d| d.id == id || row(d.id) == id)
 }
 
+pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
+    if let Some(choice) = choice(id) {
+        return Some(localizer.text(choice.label));
+    }
+    let base = base_setting(id);
+    DEFINITIONS
+        .iter()
+        .find(|d| d.id == base || row(d.id) == base)
+        .map(|d| localizer.text(d.label))
+}
+
 pub(crate) fn readable(id: &str) -> bool {
     defined(id) || dynamic(id).is_some() || choice(id).is_some() || id == TAPER || id == COLOR_MIXING
 }

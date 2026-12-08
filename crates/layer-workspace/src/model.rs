@@ -72,6 +72,7 @@ pub enum WorkspaceRefusal {
     AnInterruptedResourceIsMissing,
     AnItemMayOnlyBeWrittenOnceInOneOperation,
     AnItemWithThisNameAlreadyExists,
+    BrushesChangedInAnotherWindow,
     ChooseADifferentReplacementWorkspace,
     ChooseASavedToolbar,
     ChooseAToolbar,
@@ -151,6 +152,7 @@ impl WorkspaceRefusal {
             Self::AnInterruptedResourceIsMissing => layer_ui::MessageId::WORKSPACE_REFUSAL_AN_INTERRUPTED_RESOURCE_IS_MISSING,
             Self::AnItemMayOnlyBeWrittenOnceInOneOperation => layer_ui::MessageId::WORKSPACE_REFUSAL_AN_ITEM_MAY_ONLY_BE_WRITTEN_ONCE_IN_ONE_OPERATION,
             Self::AnItemWithThisNameAlreadyExists => layer_ui::MessageId::WORKSPACE_REFUSAL_AN_ITEM_WITH_THIS_NAME_ALREADY_EXISTS,
+            Self::BrushesChangedInAnotherWindow => layer_ui::MessageId::WORKSPACE_REFUSAL_BRUSHES_CHANGED_IN_ANOTHER_WINDOW,
             Self::ChooseADifferentReplacementWorkspace => layer_ui::MessageId::WORKSPACE_REFUSAL_CHOOSE_A_DIFFERENT_REPLACEMENT_WORKSPACE,
             Self::ChooseASavedToolbar => layer_ui::MessageId::WORKSPACE_REFUSAL_CHOOSE_A_SAVED_TOOLBAR,
             Self::ChooseAToolbar => layer_ui::MessageId::WORKSPACE_REFUSAL_CHOOSE_A_TOOLBAR,
@@ -228,6 +230,8 @@ pub struct StoreError {
     pub numeric: Option<layer_ui::NumericError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known: Option<WorkspaceRefusal>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_facing: bool,
 }
 fn numeric_detail<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<layer_ui::NumericError>, D::Error> {
     let numeric = Option::<layer_ui::NumericError>::deserialize(deserializer)?;
@@ -239,18 +243,29 @@ impl StoreError {
         Self {
             kind,
             message: message.into(),
-            numeric: None, known: None,
+            numeric: None,
+            known: None,
+            user_facing: false,
+        }
+    }
+    pub fn refusal(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            numeric: None,
+            known: None,
+            user_facing: true,
         }
     }
     pub fn known(kind: ErrorKind, reason: WorkspaceRefusal) -> Self {
-        Self { kind, message: reason.message_id().key().into(), numeric: None, known: Some(reason) }
+        Self { kind, message: reason.message_id().key().into(), numeric: None, known: Some(reason), user_facing: false }
     }
     pub(crate) fn has_raw_detail(&self) -> bool {
-        self.known.is_none() && self.numeric.is_none()
+        self.known.is_none() && self.numeric.is_none() && !self.user_facing
     }
     pub fn workspace(reason: layer_ui::WorkspaceValidationError) -> Self {
         match reason {
-            layer_ui::WorkspaceValidationError::Numeric(reason) => Self { kind: ErrorKind::InvalidData, message: reason.code().into(), numeric: Some(reason), known: None },
+            layer_ui::WorkspaceValidationError::Numeric(reason) => Self { kind: ErrorKind::InvalidData, message: reason.code().into(), numeric: Some(reason), known: None, user_facing: false },
             layer_ui::WorkspaceValidationError::ToolbarName(reason) => Self::known(ErrorKind::InvalidData, match reason {
                 layer_ui::ToolbarNameRefusal::Missing => WorkspaceRefusal::ToolbarNameMissing,
                 layer_ui::ToolbarNameRefusal::Invalid => WorkspaceRefusal::ToolbarNameInvalid,
@@ -258,7 +273,7 @@ impl StoreError {
             }),
             layer_ui::WorkspaceValidationError::Diagnostic(message) => {
                 eprintln!("Workspace admission: {message}");
-                Self { kind: ErrorKind::InvalidData, message, numeric: None, known: Some(WorkspaceRefusal::InvalidWorkspace) }
+                Self { kind: ErrorKind::InvalidData, message, numeric: None, known: Some(WorkspaceRefusal::InvalidWorkspace), user_facing: false }
             },
         }
     }
@@ -266,6 +281,7 @@ impl StoreError {
         if self.has_raw_detail() { eprintln!("Workspace storage {:?}: {}", self.kind, self.message); }
         if let Some(reason) = &self.numeric { return reason.message(localization); }
         if let Some(reason) = self.known { return reason.message(localization).to_string(); }
+        if self.user_facing { return self.message.clone(); }
         use layer_ui::MessageId as M;
         let id = match self.kind {
             ErrorKind::Conflict => M::WORKSPACE_REFUSAL_THIS_ITEM_CHANGED_IN_ANOTHER_WINDOW,
@@ -414,7 +430,7 @@ impl ToolbarDefinition {
     fn fallback(name: &str) -> Self {
         Self {
             name: name.chars().take(64).collect::<String>().trim_end().into(),
-            tiles: layer_ui::TOOLBAR_CONTROLS.iter().zip(1..).map(|(&control, id)| ToolbarTile { id, control, slider_style: Default::default() }).collect(),
+            tiles: layer_ui::TOOLBAR_CONTROLS.iter().zip(1..).map(|(&control, id)| ToolbarTile::new(id, control)).collect(),
             tile_style: Default::default(),
             hide_tab: false,
         }

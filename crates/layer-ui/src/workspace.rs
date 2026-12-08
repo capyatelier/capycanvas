@@ -325,6 +325,9 @@ impl WorkspaceHistory {
     pub fn generation(&self) -> Option<u64> {
         self.durable.as_ref().map(|h| h.head.generation)
     }
+    pub fn current_revision_id(&self) -> Option<&str> {
+        self.durable.as_ref().map(|h| h.head.current.id.as_str())
+    }
     fn adopt_layout(state: &mut WorkspaceState, mut layout: DockLayout) {
         layout.adopt_runtime(&state.layout);
         layout.column_scroll.clone_from(&state.layout.column_scroll);
@@ -342,6 +345,14 @@ impl WorkspaceHistory {
     }
     pub fn restore(history: LayoutEdit) -> Self {
         Self { durable: Some(history), ..Default::default() }
+    }
+    pub fn apply_committed(&mut self, state: &mut WorkspaceState, head: LayoutHead) {
+        Self::adopt_layout(state, head.current.layout.clone());
+        let history = self.durable.get_or_insert_with(|| LayoutEdit::starting(&state.layout));
+        history.head = head;
+        history.unsaved.clear();
+        self.read = None;
+        self.supplied = None;
     }
     pub fn gesture_start(&self) -> Option<&WorkspaceState> {
         self.gesture.as_ref()

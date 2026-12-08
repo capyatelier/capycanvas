@@ -1,7 +1,7 @@
 // IndexedDB transport only. The synchronous Wasm reducer owns validation,
 // fencing, counters, receipts, names, migration and retention policy.
 const ownerLock = "capy-workspace-owner:";
-export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", indexedDB = globalThis.indexedDB } = {}) {
+export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", indexedDB = globalThis.indexedDB, decode = false } = {}) {
   let database, opening, versionChecked = false;
   async function liveOwners() {
     const at = Date.now(), { held = [], pending = [] } = await navigator.locks.query();
@@ -27,8 +27,8 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
     }).finally(() => { opening = null; });
     return opening;
   }
-  const readOnly = new Set(["editing", "list", "load", "item", "revision", "versions", "receipt", "binding", "pending", "reopen", "switcher", "workspace_order"]);
-  async function transaction(request, pending = false, withoutCopies = false) {
+  const readOnly = new Set(["editing", "tools", "list", "load", "item", "revision", "versions", "receipt", "binding", "pending", "pending_ops", "reopen", "switcher", "workspace_order"]);
+  async function transaction(request, pending = false, withoutCopies = false, bytes = undefined) {
     const db = await open(), command = JSON.parse(request), [live, liveAt] = await liveOwners();
     return new Promise((resolve, reject) => {
       let tx, response, failure;
@@ -42,7 +42,8 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
         (copies || unreadable || read).onsuccess = () => {
           try {
             const result = reduce(read.result?.snapshot, request, pending, Date.now(), live, liveAt,
-              protect ? {marker:marker.result?.value,unreadable:unreadable.result?.snapshot,copies:copies?.result ?? []} : undefined);
+              protect ? {marker:marker.result?.value,unreadable:unreadable.result?.snapshot,copies:copies?.result ?? []} : undefined,
+              decode, bytes);
             response = result.response;
             if (protect) {
               const plan = result.compatibility;
@@ -57,17 +58,20 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
         tx.oncomplete = () => { if (protect || withoutCopies) versionChecked = true; resolve(response); };
         tx.onabort = () => {
           const reason = failure || error(tx.error || new Error("The workspace transaction was interrupted. Your changes have been kept."));
-          if (protect && command.type !== "set_aside" && JSON.parse(reason).kind === "storage_full") transaction(request, pending, true).then(resolve, reject);
+          if (protect && command.type !== "set_aside" && JSON.parse(reason).kind === "storage_full") transaction(request, pending, true, bytes).then(resolve, reject);
           else reject(reason);
         };
-        tx.onerror = () => {}; // onabort reports the complete transaction's result.
+        tx.onerror = () => {};
       } catch (e) { reject(error(e)); }
     });
   }
   return {
-    async execute(request) {
-      if (JSON.parse(request).type === "commit") await transaction(request, true);
-      return transaction(request);
+    async execute(request, bytes) {
+      const header = typeof request === "string" ? request : request.header;
+      const payload = bytes ?? (typeof request === "string" ? undefined : request.bytes);
+      const command = JSON.parse(header);
+      if (command.type === "commit" || command.type === "apply_op") await transaction(header, true);
+      return transaction(header, false, false, payload);
     },
     close() { database?.close(); database = null; },
   };
@@ -95,9 +99,15 @@ export function createWorkspaceClient(url, { onSettled = () => {}, module, prelo
     execute(request) {
       return new Promise((resolve,reject) => {
         try {
-          if (failed && JSON.parse(request).type !== "reopen") { reject(failed); return; }
+          const isReopen = typeof request === "string" && JSON.parse(request).type === "reopen";
+          if (failed && !isReopen) { reject(failed); return; }
           if (!worker) start();
-          const id = ++sequence; pending.set(id,{resolve,reject}); worker.postMessage({id,request});
+          const id = ++sequence; pending.set(id,{resolve,reject});
+          if (request && typeof request === "object" && request.bytes instanceof Uint8Array) {
+            worker.postMessage({id, request: request.header, bytes: request.bytes}, [request.bytes.buffer]);
+          } else {
+            worker.postMessage({id, request});
+          }
         } catch(e) { reject(JSON.stringify({kind:"unavailable",message:String(e)})); }
       }).finally(onSettled);
     },

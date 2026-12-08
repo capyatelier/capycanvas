@@ -318,11 +318,81 @@ pub(crate) fn resolve(
 pub struct CommitReceipt {
     pub operation_id: String,
     pub items: Vec<(String, Generations)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editing_generation: Option<u64>,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum StructuralOp {
+    Brush {
+        op: Box<layer_ui::BrushLibraryOp>,
+        language: layer_ui::UiLanguage,
+    },
+    SetLibraryTile {
+        workspace_id: String,
+        #[serde(with = "model::counter")]
+        fence: u64,
+        expected: Generations,
+        set: layer_ui::SetKey,
+        add: bool,
+        now: u64,
+        language: layer_ui::UiLanguage,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingStructuralOp {
+    pub operation_id: String,
+    pub owner: Owner,
+    pub op: StructuralOp,
+    pub now: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum StructuralOpResult {
+    Brush {
+        receipt: Box<layer_ui::BrushLibraryReceipt>,
+        editing_generation: u64,
+    },
+    TileUpdated {
+        workspace_id: String,
+        generations: Generations,
+        head: Option<Box<layer_ui::LayoutHead>>,
+        set_name: String,
+        added: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportedPackage {
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: PackageKind,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ImportPayload {
+    #[default]
+    Detached,
+    Bytes(Vec<u8>),
+    Path(String),
+    #[cfg(target_arch = "wasm32")]
+    #[serde(skip)]
+    JsBytes(js_sys::Uint8Array),
+}
+impl ImportPayload {
+    fn is_detached(&self) -> bool { matches!(self, Self::Detached) }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StoreRequest {
     Editing { language: layer_ui::UiLanguage },
+    Tools { language: layer_ui::UiLanguage },
     List,
     Switcher,
     UpdateSwitcher {
@@ -364,6 +434,12 @@ pub enum StoreRequest {
     Commit {
         batch: CommitBatch,
     },
+    ApplyOp {
+        operation_id: String,
+        owner: Owner,
+        op: StructuralOp,
+        now: u64,
+    },
     Acknowledge {
         operation_id: String,
     },
@@ -374,6 +450,10 @@ pub enum StoreRequest {
         key: String,
     },
     Pending,
+    PendingOps,
+    DiscardPendingOp {
+        operation_id: String,
+    },
     Maintenance {
         owner: Option<Owner>,
         clear_older: bool,
@@ -381,6 +461,24 @@ pub enum StoreRequest {
     Reopen,
     SetAside,
     Adopted,
+    ExportPackage {
+        operation_id: String,
+        owner: Owner,
+        id: Option<String>,
+        entity: Option<Box<Entity>>,
+        language: layer_ui::UiLanguage,
+        now: u64,
+    },
+    ImportPackage {
+        operation_id: String,
+        owner: Owner,
+        #[serde(default, skip_serializing_if = "ImportPayload::is_detached")]
+        payload: ImportPayload,
+        expected: PackageKind,
+        now: u64,
+        language: layer_ui::UiLanguage,
+        bind_window: bool,
+    },
 }
 impl StoreRequest {
     pub fn needs_snapshots(&self) -> bool {
@@ -391,7 +489,15 @@ impl StoreRequest {
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum StoreResponse {
     SetAside { restored: bool },
-    Editing(Option<Box<layer_ui::EditingState>>),
+    Editing {
+        state: Option<Box<layer_ui::EditingState>>,
+        generation: u64,
+    },
+    Tools {
+        tools: Box<layer_ui::ToolMemory>,
+        tool_slots: layer_ui::ToolSlotMemory,
+        generation: u64,
+    },
     Switcher(Option<Vec<String>>),
     WorkspaceOrder(Option<Vec<String>>),
     List(Vec<ItemSummary>),
@@ -401,8 +507,21 @@ pub enum StoreResponse {
     Versions(Vec<LayoutVersion>),
     Claim(Claim),
     Committed(CommitReceipt),
+    OpApplied(Box<StructuralOpResult>),
     Receipt(Option<CommitReceipt>),
     Binding(Option<String>),
     Pending(Vec<CommitBatch>),
+    PendingOps(Vec<PendingStructuralOp>),
+    ExportedPackage {
+        name: String,
+        kind: PackageKind,
+        bytes: Vec<u8>,
+        editing_generation: u64,
+    },
+    ImportedPackage {
+        stored: Option<Box<StoredEntity>>,
+        id: String,
+        notes: Vec<String>,
+    },
     Done,
 }

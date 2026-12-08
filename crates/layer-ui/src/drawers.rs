@@ -522,7 +522,7 @@ impl ToolbarControl {
             {
                 Some(vec![vec![Panel::Brushes], vec![Panel::ToolSettings]])
             }
-            Self::Brush { .. } => Some(vec![vec![Panel::Brushes], vec![Panel::ToolSettings]]),
+            Self::Brush { .. } | Self::BrushSet { .. } => Some(vec![vec![Panel::Brushes], vec![Panel::ToolSettings]]),
             Self::Color | Self::Panel {panel:Panel::Color} => Some(vec![vec![Panel::Color, Panel::Palettes]]),
             Self::BrushSizeSlider | Self::BrushStrengthSlider => Some(vec![vec![Panel::ToolSettings]]),
             Self::ToolOptions { .. } => Some(vec![vec![Panel::Brushes], vec![Panel::ToolSettings]]),
@@ -532,7 +532,7 @@ impl ToolbarControl {
         }
     }
     pub(crate) fn selectable(self) -> bool {
-        matches!(self, Self::ToolSlot { .. } | Self::Brush { .. } | Self::Command { .. } | Self::ColorPicker)
+        matches!(self, Self::ToolSlot { .. } | Self::Brush { .. } | Self::BrushSet { .. } | Self::Command { .. } | Self::ColorPicker)
     }
 }
 

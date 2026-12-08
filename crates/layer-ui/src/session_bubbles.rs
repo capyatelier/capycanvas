@@ -27,7 +27,7 @@ struct BeadContact {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Chooser {
     id: u32,
-    medium: Option<ToolGroup>,
+    medium: Option<crate::brush_library::SetKey>,
     page: usize,
 }
 
@@ -102,7 +102,7 @@ fn control_face(state: &UiState, control: ToolbarControl) -> (String, &'static s
     if let Some((choice, enabled, _, _)) = state.resolve_group(control) {
         return (choice.label, choice.icon, choice.selected, enabled);
     }
-    let choice = customization::tool_choice_localized(control, &state.localization);
+    let (choice, _) = customization::tile_copy(state, control);
     let (enabled, selected) = tool_state(state, control);
     (choice.label, tool_icon(state, control), selected, enabled)
 }
@@ -392,7 +392,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             BubbleSource::Medium { group } => (
                 group.localized_label(self.localization()).to_string(),
                 group.icon(),
-                state.layer_tools.tool == LayerCanvasTool::Paint && tools::group(state.brush.base) == group,
+                state.layer_tools.tool == LayerCanvasTool::Paint
+                    && state.library_faces.active_set.map_or_else(
+                        || tools::group(state.brush.base) == group,
+                        |set| set == crate::brush_library::SetKey::Builtin(group),
+                    ),
                 true,
             ),
             BubbleSource::Control { control } => control_face(state, control),
@@ -457,12 +461,25 @@ impl<R: CanvasRenderer> UiSession<R> {
             label,
             icon,
             preview: match bubble.source {
-                BubbleSource::Control { control: ToolbarControl::Brush { id } } => Some(id),
+                BubbleSource::Control { control: ToolbarControl::Brush { id } } => {
+                    state.library_faces.fallback_brush(id).or(Some(id))
+                }
                 _ => None,
             },
             variants: kind == BubbleKind::Dial,
             dots: match bubble.source {
-                BubbleSource::Medium { group } => tools::group_presets(group).map(|id| id == state.brush.preset).collect(),
+                BubbleSource::Medium { group } => crate::brush_library::ResolvedLibrary::of(&self.tools)
+                    .visible_brushes_of(crate::brush_library::SetKey::Builtin(group), false)
+                    .into_iter()
+                    .map(|id| id == state.brush.preset)
+                    .collect(),
+                BubbleSource::Control { control: ToolbarControl::BrushSet { set } } => {
+                    crate::brush_library::ResolvedLibrary::of(&self.tools)
+                        .visible_brushes_of(set, false)
+                        .into_iter()
+                        .map(|id| id == state.brush.preset)
+                        .collect()
+                }
                 _ => Vec::new(),
             },
             selected,
@@ -500,7 +517,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn saved_ring(&self, brush: u32) -> Option<Vec<String>> {
-        self.state.workspace.layout.bubbles.ring(self.tools.base_id(brush)).map(|saved| {
+        let bubbles = &self.state.workspace.layout.bubbles;
+        bubbles.ring(brush).or_else(|| bubbles.ring(self.tools.base_id(brush))).map(|saved| {
             saved.iter().map(|id| tool_settings::row(id)).filter(|id| !tool_settings::retired(id)).fold(Vec::new(), |mut ring, id| {
                 if !ring.iter().any(|kept: &String| kept == id) {
                     ring.push(id.to_owned());
@@ -595,16 +613,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         let brush_item = |id: u32, at: [f32; 2]| ChooserItem {
             kind: ChooserKind::Brush,
             center: at,
-            label: tools::brush_label_localized(id, self.localization()).map(|l| l.to_string()).unwrap_or_default(),
-            icon: tools::icon(id),
+            label: self.tools.label(id, self.localization()).unwrap_or_default().to_string(),
+            icon: tools::icon(self.tools.base_id(id)),
             preview: Some(id),
             selected: state.layer_tools.tool == LayerCanvasTool::Paint && state.brush.preset == id,
             shown: false,
             enabled: true,
             tag: tag_bounds(at, 0.),
         };
-        let column = |group: ToolGroup, medium: Option<([f32; 2], f32, f32)>, obstacles: &[[f32; 2]]| {
-            let ids: Vec<_> = tools::group_presets(group).collect();
+        let resolved = &self.state.library_faces.resolved;
+        let column = |set: crate::brush_library::SetKey, medium: Option<([f32; 2], f32, f32)>, obstacles: &[[f32; 2]]| {
+            if resolved.is_set_hidden(set) {
+                return Vec::new();
+            }
+            let ids = resolved.visible_brushes_of(set, false);
             let slots = crate::bubbles::chooser_column_around(ids.len(), center, medium, obstacles, bounds);
             if slots.len() >= ids.len() {
                 return slots
@@ -650,26 +672,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             ));
             out
         };
+        let variant_set = |variant: ToolVariant| match variant {
+            ToolVariant::BrushGroup { group } => Some(crate::brush_library::SetKey::Builtin(group)),
+            ToolVariant::BrushSet { set } => Some(set),
+            _ => None,
+        };
         let pairs: Vec<(ChooserItem, ChooserAction)> = match bubble.source {
-            BubbleSource::Medium { group } => column(group, None, &[]),
+            BubbleSource::Medium { group } => column(crate::brush_library::SetKey::Builtin(group), None, &[]),
+            BubbleSource::Control { control: ToolbarControl::BrushSet { set } } => column(set, None, &[]),
             BubbleSource::Control { control } => {
                 let Some(group) = control.tool_group() else { return Default::default() };
                 let choices = self.group_choices(group, None);
                 let shown = chooser.medium.or_else(|| {
-                    choices.iter().find_map(|(variant, item)| match variant {
-                        ToolVariant::BrushGroup { group } if item.selected => Some(*group),
-                        _ => None,
-                    })
+                    choices.iter().find_map(|(variant, item)| item.selected.then(|| variant_set(*variant)).flatten())
                 });
                 let ring = chooser_ring(choices.len(), center, bounds);
                 let mut pairs: Vec<_> = choices
                     .into_iter()
                     .zip(ring)
                     .map(|((variant, item), at)| {
-                        let medium = match variant {
-                            ToolVariant::BrushGroup { group } => Some(group),
-                            _ => None,
-                        };
+                        let medium = variant_set(variant);
                         (
                             ChooserItem {
                                 kind: if medium.is_some() { ChooserKind::Medium } else { ChooserKind::Tool },
@@ -687,13 +709,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     })
                     .collect();
                 let anchor = pairs.iter().find(|(_, action)| {
-                    shown.is_some_and(|group| *action == ChooserAction::Variant(ToolVariant::BrushGroup { group }))
+                    shown.is_some_and(|set| matches!(*action, ChooserAction::Variant(v) if variant_set(v) == Some(set)))
                 });
-                if let (Some(group), Some((item, _))) = (shown, anchor) {
+                if let (Some(set), Some((item, _))) = (shown, anchor) {
                     let reach = pairs.iter().map(|(item, _)| item.center[0].hypot(item.center[1])).fold(0., f32::max);
                     let at = item.center;
                     let obstacles: Vec<[f32; 2]> = pairs.iter().map(|(item, _)| item.center).collect();
-                    pairs.extend(column(group, Some((at, reach, item.tag.width)), &obstacles));
+                    pairs.extend(column(set, Some((at, reach, item.tag.width)), &obstacles));
                 }
                 pairs
             }
@@ -798,19 +820,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         if std::mem::take(&mut self.bubble_state.dirty) { regions::BUBBLES } else { 0 }
     }
 
-    pub(crate) fn bubble_action(&mut self, action: BubbleAction) -> Result<UiChange, String> {
+    pub(crate) fn bubble_action(&mut self, action: BubbleAction) -> GateResult<UiChange> {
         match action {
             BubbleAction::Drag { grab, phase, position, viewport, velocity } => self.drag_bubble(grab, phase, position, viewport, velocity),
             BubbleAction::Tap { id, position } => self.tap_bubble(id, position),
-            BubbleAction::Ring { id, phase, position } => self.bubble_ring(id, phase, position),
-            BubbleAction::Wheel { id, phase, part, position } => self.bubble_color(id, phase, Some(part), position),
-            BubbleAction::Intensity { id, phase, position } => self.bubble_color(id, phase, None, position),
+            BubbleAction::Ring { id, phase, position } => Ok(self.bubble_ring(id, phase, position)?),
+            BubbleAction::Wheel { id, phase, part, position } => Ok(self.bubble_color(id, phase, Some(part), position)?),
+            BubbleAction::Intensity { id, phase, position } => Ok(self.bubble_color(id, phase, None, position)?),
             BubbleAction::SetIntensity { id, stops } => {
                 if self.bubble(id)?.source.kind() != BubbleKind::Color || self.color_bubble(self.bubble(id)?).intensity.is_none() {
                     return Err("This bubble has no intensity control".into());
                 }
                 if self.state.display_colors().slot == ColorSlot::Transparent { return Ok(UiChange::default()); }
-                self.dispatch(UiAction::Color { action: ColorAction::HdrIntensity { stops } })
+                Ok(self.dispatch(UiAction::Color { action: ColorAction::HdrIntensity { stops } })?)
             },
             BubbleAction::ResetRing { id, position } => {
                 let view = self.bubble_view(&self.bubble(id)?.clone());
@@ -819,9 +841,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 change.regions |= regions::BUBBLES;
                 Ok(change)
             }
-            BubbleAction::Beads { id, phase, position } => self.bead_contact(id, phase, position),
+            BubbleAction::Beads { id, phase, position } => Ok(self.bead_contact(id, phase, position)?),
             BubbleAction::Choose { id, phase, position } => self.choose(id, phase, position),
-            BubbleAction::Palette { id, step } => self.cycle_palette(id, step),
+            BubbleAction::Palette { id, step } => Ok(self.cycle_palette(id, step)?),
             BubbleAction::MeasureCard { id, measurement, properties_height } => {
                 if self.bubble_state.card != Some(id) || ![measurement.fixed_height,measurement.unit_height,properties_height]
                     .into_iter().all(|value|value.is_finite()&&value>=0.) || measurement.unit_height==0. {
@@ -917,7 +939,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else if shown.len() < MAX_RING_SETTINGS {
                     shown.push(setting.into());
                 } else {
-                    return Err(self.localization().text(MessageId::WORKSPACE_BUBBLE_RING_FULL).to_string());
+                    return Err(self.localization().text(MessageId::WORKSPACE_BUBBLE_RING_FULL).to_string().into());
                 }
                 let base = self.tools.base_id(brush);
                 let source = BubbleSource::Control { control: ToolbarControl::Brush { id: base } };
@@ -933,37 +955,41 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.workspace.layout.bubbles.get(id).ok_or_else(|| "The bubble no longer exists".into())
     }
 
-    fn edit_bubbles(&mut self, description: LayoutChange, edit: impl FnOnce(&mut DockLayout) -> Result<(), String>) -> Result<UiChange, String> {
+    fn edit_bubbles(&mut self, description: LayoutChange, edit: impl FnOnce(&mut DockLayout) -> Result<(), String>) -> GateResult<UiChange> {
         if self.bubble_state.moving() {
             return Err("Finish moving the bubble first".into());
         }
-        let mut before = self.state.workspace.clone();
+        self.check_session_gate()?;
+        let mut before = self.state.workspace.snapshot();
         self.state.customization.committed_header(&mut before.layout);
         let mut layout = self.state.workspace.layout.clone();
         edit(&mut layout)?;
         layout.validate()?;
-        self.state.workspace.layout = layout;
-        self.workspace_history.record_named(before, &self.state.workspace, description);
+        self.mutate_session(|m| {
+            m.workspace.layout = layout;
+            m.workspace_history.record_named(before, m.workspace, description);
+        })?;
         self.sync_bubbles();
         self.refresh_commands();
         Ok(self.changed(regions::BUBBLES | regions::COMMANDS | regions::LAYOUT, false))
     }
 
-    fn select_bubble(&mut self, bubble: &ToolBubble) -> Result<UiChange, String> {
+    fn select_bubble(&mut self, bubble: &ToolBubble) -> GateResult<UiChange> {
         let action = match bubble.source {
             BubbleSource::Medium { group } => UiAction::SelectBrushSet { group },
             BubbleSource::Control { control: ToolbarControl::Brush { id } } => UiAction::SelectBrush { id },
+            BubbleSource::Control { control: ToolbarControl::BrushSet { set } } => UiAction::SelectLibrarySet { set },
             BubbleSource::Control { control } => {
                 let group = control.tool_group().ok_or("This tool is unavailable")?;
-                self.variant_action(self.group_variant(group))
+                self.variant_action(self.group_activation(group))
             }
         };
         let change = self.dispatch(action)?;
-        self.remember_tool_slots();
+        self.remember_tool_slots()?;
         Ok(change)
     }
 
-    fn tap_bubble(&mut self, id: u32, position: [f32; 2]) -> Result<UiChange, String> {
+    fn tap_bubble(&mut self, id: u32, position: [f32; 2]) -> GateResult<UiChange> {
         let bubble = self.bubble(id)?.clone();
         let view = self.bubble_view(&bubble);
         let opened = |s: &mut Self| {
@@ -996,7 +1022,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             BubbleKind::Dial | BubbleKind::Brush | BubbleKind::Medium => {}
         }
         if !view.enabled {
-            return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string());
+            return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string().into());
         }
         let chooser = self.bubble_state.chooser.is_some_and(|c| c.id == id);
         let halo = self.halo() == Some(id);
@@ -1026,21 +1052,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         opened(self)
     }
 
-    fn choose(&mut self, id: u32, phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
+    fn choose(&mut self, id: u32, phase: ContactPhase, position: [f32; 2]) -> GateResult<UiChange> {
         let Some(chooser) = self.bubble_state.chooser.filter(|c| c.id == id) else { return Ok(UiChange::default()) };
         let bubble = self.bubble(id)?.clone();
         let (items, actions) = self.chooser_items(&bubble, chooser);
         let hit = items.iter().position(|item| item.contains(position) && item.enabled);
         let medium = hit.and_then(|i| match actions[i] {
-            ChooserAction::Variant(ToolVariant::BrushGroup { group }) => Some(group),
+            ChooserAction::Variant(ToolVariant::BrushGroup { group }) => Some(crate::brush_library::SetKey::Builtin(group)),
+            ChooserAction::Variant(ToolVariant::BrushSet { set }) => Some(set),
             _ => None,
         });
         match phase {
             ContactPhase::Down | ContactPhase::Move => {
-                if let Some(group) = medium
-                    && chooser.medium != Some(group)
+                if let Some(set) = medium
+                    && chooser.medium != Some(set)
                 {
-                    self.bubble_state.chooser = Some(Chooser { id, medium: Some(group), page: 0 });
+                    self.bubble_state.chooser = Some(Chooser { id, medium: Some(set), page: 0 });
                     return Ok(self.changed(regions::BUBBLES, false));
                 }
                 Ok(UiChange::default())
@@ -1051,13 +1078,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                     Ok(self.changed(regions::BUBBLES, false))
                 }
                 Some(ChooserAction::Variant(ToolVariant::BrushGroup { group })) => {
-                    self.bubble_state.chooser = Some(Chooser { id, medium: Some(group), page: 0 });
+                    self.bubble_state.chooser = Some(Chooser { id, medium: Some(crate::brush_library::SetKey::Builtin(group)), page: 0 });
+                    Ok(self.changed(regions::BUBBLES, false))
+                }
+                Some(ChooserAction::Variant(ToolVariant::BrushSet { set })) => {
+                    self.bubble_state.chooser = Some(Chooser { id, medium: Some(set), page: 0 });
                     Ok(self.changed(regions::BUBBLES, false))
                 }
                 Some(ChooserAction::Variant(variant)) => {
                     self.bubble_state.chooser = None;
                     let mut change = self.dispatch(self.variant_action(variant))?;
-                    self.remember_tool_slots();
+                    self.remember_tool_slots()?;
                     if self.bubble_has_sliders() {
                         self.set_halo(Some(id));
                     }
@@ -1304,7 +1335,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
-    pub(crate) fn drag_bubble(&mut self, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>) -> Result<UiChange, String> {
+    pub(crate) fn drag_bubble(&mut self, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2], velocity: Option<[f32; 2]>) -> GateResult<UiChange> {
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid drag position".into());
@@ -1361,22 +1392,27 @@ impl<R: CanvasRenderer> UiSession<R> {
                     || drag.pulled && !self.bubble_canvas(viewport).contains(position[0],position[1]) {
                     let source = self.bubble(drag.id)?.source;
                     let before = self.workspace_history.gesture_start().cloned();
-                    self.workspace_history.cancel(&mut self.state.workspace);
+                    self.mutate_session(|m| {
+                        m.workspace_history.cancel(m.workspace);
+                        if let Some(before) = before {
+                            m.workspace.layout.bubbles.put_back(|b| b.id == drag.id);
+                            m.workspace_history.record_named(before, m.workspace, LayoutChange::Bubble { action: LayoutPanelAction::Deleted, source });
+                        }
+                    })?;
                     self.bubble_state.desk.release();
-                    if let Some(before) = before {
-                        self.state.workspace.layout.bubbles.put_back(|b| b.id == drag.id);
-                        self.workspace_history.record_named(before, &self.state.workspace, LayoutChange::Bubble { action: LayoutPanelAction::Deleted, source });
-                    }
                 } else {
                     self.bubble_state.desk.drag(center);
                     let viewport = self.bubble_viewport();
-                    for (id, rest) in self.bubble_state.desk.settled_with_velocity(velocity) {
-                        if let Ok(bubble) = self.state.workspace.layout.bubbles.get_mut(id) {
-                            bubble.place(rest, viewport);
+                    let settled = self.bubble_state.desk.settled_with_velocity(velocity);
+                    self.mutate_session(|m| {
+                        for (id, rest) in settled {
+                            if let Ok(bubble) = m.workspace.layout.bubbles.get_mut(id) {
+                                bubble.place(rest, viewport);
+                            }
                         }
-                    }
+                        m.workspace_history.finish(m.workspace);
+                    })?;
                     self.bubble_state.desk.release_with_velocity(velocity);
-                    self.workspace_history.finish(&self.state.workspace);
                     if drag.pulled {
                         change = change.merged(self.open_pulled(drag.id)?);
                     }
@@ -1385,7 +1421,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => {
                 self.bubble_state.drag = None;
                 if let Some(before) = self.bubble_state.drag_desk.take() { self.bubble_state.desk.cancel(before); }
-                self.workspace_history.cancel(&mut self.state.workspace);
+                self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
             }
         }
         self.sync_bubbles();
@@ -1393,7 +1429,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change.merged(self.changed(regions::BUBBLES | regions::COMMANDS, false)))
     }
 
-    fn open_pulled(&mut self, id: u32) -> Result<UiChange, String> {
+    fn open_pulled(&mut self, id: u32) -> GateResult<UiChange> {
         let bubble = self.bubble(id)?.clone();
         match bubble.source.kind() {
             BubbleKind::Dial | BubbleKind::Brush | BubbleKind::Medium => {
@@ -1408,7 +1444,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn lift_bubble(&mut self, grab: BubbleGrab, position: [f32; 2], viewport: [f32; 2]) -> Result<UiChange, String> {
+    fn lift_bubble(&mut self, grab: BubbleGrab, position: [f32; 2], viewport: [f32; 2]) -> GateResult<UiChange> {
         if self.bubble_state.drag.is_some() || self.workspace_drag.is_some() {
             return Err("Another item is already moving".into());
         }
@@ -1418,21 +1454,23 @@ impl<R: CanvasRenderer> UiSession<R> {
             BubbleGrab::Bubble { id } | BubbleGrab::Rim { id } => Some(id),
             _ => self.state.workspace.layout.bubbles.find(source).map(|b| b.id),
         };
-        self.workspace_history.begin_named(
-            &self.state.workspace,
-            LayoutChange::Bubble { action: if existing.is_some() { LayoutPanelAction::Moved } else { LayoutPanelAction::Added }, source },
-        );
-        let id = match existing {
-            Some(id) => id,
-            None => {
-                let id = self.state.workspace.layout.allocate()?;
-                let viewport = self.bubble_viewport();
-                let mut bubble = ToolBubble::new(id, source, position, viewport);
-                bubble.options = self.state.workspace.layout.bubbles.options_for(source);
-                self.state.workspace.layout.bubbles.bubbles.push(bubble);
-                id
+        let bubble_viewport = self.bubble_viewport();
+        let id = self.try_mutate_session(|m| {
+            m.workspace_history.begin_named(
+                m.workspace,
+                LayoutChange::Bubble { action: if existing.is_some() { LayoutPanelAction::Moved } else { LayoutPanelAction::Added }, source },
+            );
+            match existing {
+                Some(id) => Ok(id),
+                None => {
+                    let id = m.workspace.layout.allocate()?;
+                    let mut bubble = ToolBubble::new(id, source, position, bubble_viewport);
+                    bubble.options = m.workspace.layout.bubbles.options_for(source);
+                    m.workspace.layout.bubbles.bubbles.push(bubble);
+                    Ok(id)
+                }
             }
-        };
+        })?;
         let center = match grab {
             BubbleGrab::Bubble { .. } => self.bubble_state.desk.center(id).unwrap_or(position),
             BubbleGrab::Rim { .. } => {
@@ -1487,7 +1525,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let current = (self.state.layer_tools.tool == LayerCanvasTool::Paint).then_some(self.state.brush.preset);
         let view = self.bubble_view(bubble);
         match bubble.source {
-            BubbleSource::Control { control: ToolbarControl::Brush { id: brush } } => sections.extend(self.ring_menu(brush)),
+            BubbleSource::Control { control: ToolbarControl::Brush { id: brush } } => {
+                let resolved = self.state.library_faces.fallback_brush(brush).unwrap_or(brush);
+                sections.extend(self.ring_menu(resolved));
+            }
             BubbleSource::Control { control: ToolbarControl::Color } => {
                 sections.push(self.color_menu_context().history_items(localization));
                 sections.push(vec![
@@ -1537,11 +1578,25 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn tool_name(&self, bubble: &ToolBubble, view: &BubbleView) -> Option<String> {
         let brush = |id: u32| self.tools.label(id, self.localization()).map(|label| label.to_string());
         match (view.kind, bubble.source) {
-            (BubbleKind::Medium, BubbleSource::Medium { group }) => brush(self.tools.group(group)),
+            (BubbleKind::Medium, BubbleSource::Medium { group }) => self
+                .tools
+                .brush_for_set_in(&self.state.library_faces.resolved, crate::brush_library::SetKey::Builtin(group))
+                .and_then(brush),
+            (BubbleKind::Medium, BubbleSource::Control { control: ToolbarControl::BrushSet { set } }) => self
+                .tools
+                .brush_for_set_in(&self.state.library_faces.resolved, set)
+                .and_then(brush),
             (BubbleKind::Dial, BubbleSource::Control { control }) => match self.group_variant(control.tool_group()?) {
-                ToolVariant::BrushGroup { group } => brush(self.tools.group(group)),
-                ToolVariant::BrushPreset { id } => brush(id),
-                variant => Some(variant.label(self.localization())),
+                ToolVariant::BrushGroup { group } => self
+                    .tools
+                    .brush_for_set_in(&self.state.library_faces.resolved, crate::brush_library::SetKey::Builtin(group))
+                    .and_then(brush),
+                ToolVariant::BrushSet { set } => self
+                    .tools
+                    .brush_for_set_in(&self.state.library_faces.resolved, set)
+                    .and_then(brush),
+                ToolVariant::BrushPreset { id } => self.state.library_faces.fallback_brush(id).and_then(brush),
+                variant => Some(variant.label_in(&self.state)),
             },
             _ => None,
         }

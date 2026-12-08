@@ -76,3 +76,30 @@ test('preloaded storage receives its compiled module and reuses it after reconne
     assert.equal(await reopened,'ready');
   } finally { globalThis.Worker=previous; }
 });
+
+test('binary import requests transfer their ArrayBuffer beside a tiny JSON header and decoded replies bypass JSON strings', async () => {
+  const previous=globalThis.Worker, workers=[];
+  class Worker {
+    posted=[];
+    constructor() { workers.push(this); }
+    postMessage(message, transfer) { this.posted.push({message, transfer}); }
+    terminate() {}
+  }
+  globalThis.Worker=Worker;
+  try {
+    const client=createWorkspaceClient('workspace-worker.js');
+    const header=JSON.stringify({type:'import_package',operation_id:'op-1',expected:'workspace_backup'});
+    const bytes=new Uint8Array(128 * 1024 * 1024);
+    const buffer=bytes.buffer;
+    const pending=client.execute({header, bytes});
+    assert.equal(workers.length,1);
+    assert.equal(workers[0].posted.length,1);
+    assert.equal(workers[0].posted[0].message.request,header);
+    assert.ok(workers[0].posted[0].message.request.length < 256);
+    assert.equal(workers[0].posted[0].message.bytes,bytes);
+    assert.deepEqual(workers[0].posted[0].transfer,[buffer]);
+    const decoded={type:'imported_package',value:{id:'ws-1',notes:[]}};
+    workers[0].onmessage({data:{id:workers[0].posted[0].message.id,response:decoded}});
+    assert.deepEqual(await pending,decoded);
+  } finally { globalThis.Worker=previous; }
+});

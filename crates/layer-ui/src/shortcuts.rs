@@ -673,6 +673,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         // Browser-owned F11 is already excluded by KeyChord::available(Web).
         "command.Fullscreen" => key("f11", false, false),
         "command.EditBrush" => key("f5", false, false),
+        "command.BrushLibrary" => key("f5", false, true),
         "command.Undo" => key("z", true, false),
         "command.Redo" => return vec![key("z", true, true), key("y", true, false)],
         "command.FillSelection" => key("backspace", false, true),

@@ -9,6 +9,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
+fn is_zero(value: &u64) -> bool { *value == 0 }
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredOpResult {
+    hash: String,
+    result: StructuralOpResult,
+    recorded_at_ms: u64,
+    #[serde(default)]
+    seq: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BrowserDatabase {
     schema: u32,
@@ -24,6 +35,12 @@ pub struct BrowserDatabase {
     cancelled: BTreeSet<String>,
     switcher: Option<serde_json::Value>,
     workspace_order: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    op_results: BTreeMap<String, StoredOpResult>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_ops: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    op_seq: u64,
 }
 /// Keep each entity opaque until it is opened, like SQLite's JSON columns.
 /// One incompatible workspace must not make the whole catalog undecodable.
@@ -74,6 +91,9 @@ impl Default for BrowserDatabase {
             cancelled: Default::default(),
             switcher: None,
             workspace_order: None,
+            op_results: Default::default(),
+            pending_ops: Default::default(),
+            op_seq: 0,
         }
     }
 }
@@ -155,40 +175,76 @@ impl BrowserDatabase {
     fn fence(&self, id: &str) -> Result<u64> {
         self.fences.get(id).map_or(Ok(0), |s| parse_counter(s))
     }
+    fn check_op_hash(existing_result: Option<&str>, pending_matches: bool, hash: &str) -> Result<()> {
+        if existing_result.is_some_and(|h| h != hash) {
+            return Err(StoreError::invalid("An operation ID cannot be reused for a different change."));
+        }
+        if !pending_matches {
+            return Err(StoreError::invalid("An operation ID is already bound to another payload."));
+        }
+        Ok(())
+    }
+    fn record_acknowledged(&mut self, operation_id: String) {
+        self.pending.remove(&operation_id);
+        self.acknowledged.retain(|id| id != &operation_id);
+        self.acknowledged.push(operation_id);
+        while self.acknowledged.len() > 256 {
+            let id = self.acknowledged.remove(0);
+            self.receipts.remove(&id);
+        }
+    }
     fn validated_batch(&self, batch: &CommitBatch) -> Result<String> {
         let hash = content_id(batch.encoded()?.as_bytes());
         if self.cancelled.contains(&batch.operation_id) {
             return Err(recovered_elsewhere());
         }
-        if let Some((original, _)) = self.receipts.get(&batch.operation_id)
-            && original != &hash
-        {
-            return Err(StoreError::invalid(
-                "An operation ID cannot be reused for a different change.",
-            ));
-        }
-        if let Some(original) = self.pending.get(&batch.operation_id)
-            && original != &serde_json::to_value(batch)?
-        {
-            return Err(StoreError::invalid(
-                "An operation ID is already bound to another payload.",
-            ));
-        }
+        let pending_ok = self.pending.get(&batch.operation_id).is_none_or(|orig| {
+            serde_json::to_value(batch).is_ok_and(|v| orig == &v)
+        });
+        Self::check_op_hash(self.receipts.get(&batch.operation_id).map(|(h, _)| h.as_str()), pending_ok, &hash)?;
         validate_payload(batch, |_| Err(missing_resource()))?;
         Ok(hash)
     }
-    /// Persist this in a separate completed transaction before publication. If
-    /// publication aborts or the tab disappears, the immutable delivery survives.
+    fn validated_op(&self, operation_id: &str, owner: &Owner, op: &StructuralOp) -> Result<String> {
+        if operation_id.is_empty() || operation_id.len() > 128 {
+            return Err(StoreError::invalid("Invalid operation ID."));
+        }
+        let hash = op_payload_hash(owner, op)?;
+        let pending_ok = self.pending_ops.get(operation_id).is_none_or(|orig| {
+            serde_json::from_value::<PendingStructuralOp>(orig.clone())
+                .ok()
+                .and_then(|p| op_payload_hash(&p.owner, &p.op).ok())
+                .is_none_or(|h| h == hash)
+        });
+        Self::check_op_hash(self.op_results.get(operation_id).map(|r| r.hash.as_str()), pending_ok, &hash)?;
+        Ok(hash)
+    }
     pub fn prepare_delivery(&mut self, batch: &CommitBatch) -> Result<()> {
         self.validated_batch(batch)?;
         if !self.receipts.contains_key(&batch.operation_id) {
-            self.pending
-                .insert(batch.operation_id.clone(), serde_json::to_value(batch)?);
+            self.pending.insert(batch.operation_id.clone(), serde_json::to_value(batch)?);
         }
         Ok(())
     }
-    /// Failure leaves the original snapshot unchanged, including multi-item
-    /// mutations, ownership changes, bindings and receipts.
+    pub fn prepare_op_delivery(
+        &mut self,
+        operation_id: &str,
+        owner: &Owner,
+        op: &StructuralOp,
+        now: u64,
+    ) -> Result<()> {
+        self.validated_op(operation_id, owner, op)?;
+        if !self.op_results.contains_key(operation_id) {
+            let entry = PendingStructuralOp {
+                operation_id: operation_id.to_owned(),
+                owner: owner.clone(),
+                op: op.clone(),
+                now,
+            };
+            self.pending_ops.insert(operation_id.to_owned(), serde_json::to_value(entry)?);
+        }
+        Ok(())
+    }
     pub fn execute(&mut self, request: StoreRequest, now: u64) -> Result<StoreResponse> {
         let mut transaction = self.clone();
         let response = transaction.apply(request, now)?;
@@ -206,8 +262,14 @@ impl BrowserDatabase {
     fn apply(&mut self, request: StoreRequest, now: u64) -> Result<StoreResponse> {
         use StoreRequest::*;
         Ok(match request {
-            Editing { language } => StoreResponse::Editing(self.editing.as_ref()
-                .map(|json| Box::new(layer_ui::EditingState::restore(json, &layer_ui::Localizer::shared(language))))),
+            Editing { language } => {
+                let generation = editing_generation(self.editing.as_deref());
+                let state = self.editing.as_ref().map(|json| {
+                    Box::new(layer_ui::EditingState::restore(json, &layer_ui::Localizer::shared(language)))
+                });
+                StoreResponse::Editing { state, generation }
+            }
+            Tools { language } => read_tools_response(self.editing.as_deref(), language),
             Switcher => StoreResponse::Switcher(self.switcher.clone().and_then(manager::readable_ids)),
             WorkspaceOrder => StoreResponse::WorkspaceOrder(self.workspace_order.clone().and_then(manager::readable_ids)),
             UpdateSwitcher { expected, ids } => {
@@ -257,25 +319,69 @@ impl BrowserDatabase {
                 StoreResponse::Done
             }
             Commit { batch } => StoreResponse::Committed(self.commit(batch, now)?),
+            ApplyOp { operation_id, owner, op, now: _ } => {
+                StoreResponse::OpApplied(Box::new(self.apply_op(operation_id, owner, op, now)?))
+            }
             Receipt { operation_id } => {
                 StoreResponse::Receipt(self.receipts.get(&operation_id).map(|(_, r)| r.clone()))
             }
             Acknowledge { operation_id } => {
                 if self.receipts.contains_key(&operation_id) {
-                    self.pending.remove(&operation_id);
-                    self.acknowledged.retain(|id| id != &operation_id);
-                    self.acknowledged.push(operation_id);
-                    while self.acknowledged.len() > 256 {
-                        let id = self.acknowledged.remove(0);
-                        self.receipts.remove(&id);
-                    }
+                    self.record_acknowledged(operation_id);
                 }
                 StoreResponse::Done
             }
             Binding { key } => StoreResponse::Binding(self.bindings.get(&key).cloned()),
             Pending => StoreResponse::Pending(self.pending.values().filter_map(|value| serde_json::from_value(value.clone()).ok())
                 .filter(|batch| validate_payload(batch, |_| Err(missing_resource())).is_ok()).collect()),
+            PendingOps => StoreResponse::PendingOps(
+                self.pending_ops
+                    .iter()
+                    .filter(|(id, _)| !self.op_results.contains_key(*id))
+                    .filter_map(|(_, value)| serde_json::from_value(value.clone()).ok())
+                    .collect(),
+            ),
+            DiscardPendingOp { operation_id } => {
+                self.pending_ops.remove(&operation_id);
+                StoreResponse::Done
+            }
             Reopen | Adopted => StoreResponse::Done,
+            ExportPackage { id, entity, language, .. } => {
+                let entity = match (id, entity) {
+                    (Some(id), _) => self.record(&id)?.item(&id)?,
+                    (None, Some(entity)) => *entity,
+                    (None, None) => return Err(StoreError::invalid("Missing item to export.")),
+                };
+                let exported = apply_export_package(self.editing.as_deref(), &entity, language)?;
+                if let Some(editing) = exported.editing {
+                    self.editing = Some(editing);
+                }
+                StoreResponse::ExportedPackage {
+                    name: exported.name,
+                    kind: exported.kind,
+                    bytes: exported.bytes,
+                    editing_generation: exported.editing_generation,
+                }
+            }
+            ImportPackage { operation_id, owner, payload, expected, now: pkg_now, language, bind_window } => {
+                let ImportPayload::Bytes(bytes) = payload else {
+                    return Err(StoreError::invalid("Missing package payload."));
+                };
+                let (batch, id, notes) = prepare_import_batch(
+                    self.editing.as_deref(),
+                    &bytes,
+                    operation_id.clone(),
+                    &owner,
+                    expected,
+                    pkg_now,
+                    language,
+                    bind_window,
+                )?;
+                self.commit(batch, now)?;
+                self.record_acknowledged(operation_id);
+                let stored = if bind_window { Some(Box::new(self.item(&id)?)) } else { None };
+                StoreResponse::ImportedPackage { stored, id, notes }
+            }
             SetAside => return Err(StoreError::new(ErrorKind::Unavailable,"Only persistent storage can be set aside.")),
             Maintenance { owner, clear_older } => {
                 let mut items: Vec<_> = self
@@ -289,6 +395,7 @@ impl BrowserDatabase {
                     let item = &items[index];
                     self.items.get_mut(&item.id).unwrap().set_workspace(&item.content)?;
                 }
+                self.prune_op_results(now);
                 StoreResponse::Done
             }
         })
@@ -342,6 +449,7 @@ impl BrowserDatabase {
         let mut receipt = CommitReceipt {
             operation_id: batch.operation_id.clone(),
             items: Vec::new(),
+            editing_generation: None,
         };
         for w in &batch.writes {
             let record = if w.create {
@@ -439,9 +547,62 @@ impl BrowserDatabase {
                 self.bindings.remove(key);
             }
         }
-        if let Some(editing) = merge_editing(self.editing.as_deref(), &batch)? { self.editing = Some(editing); }
+        if let Some((editing, generation)) = merge_editing(self.editing.as_deref(), &batch)? {
+            self.editing = Some(editing);
+            receipt.editing_generation = Some(generation);
+        }
         self.receipts
             .insert(batch.operation_id, (hash, receipt.clone()));
         Ok(receipt)
+    }
+    fn prune_op_results(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(OP_RESULT_MAX_AGE_MS);
+        self.op_results.retain(|_, entry| entry.recorded_at_ms >= cutoff);
+        if self.op_results.len() > OP_RESULT_MAX_COUNT {
+            let mut order: Vec<(u64, u64, String)> = self
+                .op_results
+                .iter()
+                .map(|(id, entry)| (entry.recorded_at_ms, entry.seq, id.clone()))
+                .collect();
+            order.sort_unstable();
+            let drop_count = order.len() - OP_RESULT_MAX_COUNT;
+            for (_, _, id) in order.into_iter().take(drop_count) {
+                self.op_results.remove(&id);
+            }
+        }
+    }
+    fn apply_op(&mut self, operation_id: String, owner: Owner, op: StructuralOp, now: u64) -> Result<StructuralOpResult> {
+        let hash = self.validated_op(&operation_id, &owner, &op)?;
+        if let Some(existing) = self.op_results.get(&operation_id) {
+            self.pending_ops.remove(&operation_id);
+            return Ok(existing.result.clone());
+        }
+        let result = match &op {
+            StructuralOp::Brush { .. } => {
+                let (next_editing, _, result) = apply_structural_editing_op(self.editing.as_deref(), &op)?;
+                if let Some(editing) = next_editing { self.editing = Some(editing); }
+                result
+            }
+            StructuralOp::SetLibraryTile { workspace_id, fence, expected, set, add, now: op_now, language } => {
+                let mut record = self.record(workspace_id)?.clone();
+                if record.metadata()?.kind != ItemKind::Workspace {
+                    return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::InconsistentItemType));
+                }
+                check_claim(record.claim.as_ref(), &owner, *fence, now)?;
+                if record.generations.layout != expected.layout { return Err(StoreError::conflict()); }
+                let mut content = record.workspace()?;
+                let (head, set_name) = apply_library_tile_op(self.editing.as_deref(), &mut content, *set, *add, *op_now, *language, None, &mut |_| Err(missing_resource()))?;
+                if head.is_some() { record.set_workspace(&content)?; }
+                let generations = record.generations;
+                self.items.insert(workspace_id.clone(), record);
+                StructuralOpResult::TileUpdated { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new), set_name, added: *add }
+            }
+        };
+        self.op_seq = self.op_seq.wrapping_add(1);
+        let seq = self.op_seq;
+        self.op_results.insert(operation_id.clone(), StoredOpResult { hash, result: result.clone(), recorded_at_ms: now, seq });
+        self.pending_ops.remove(&operation_id);
+        self.prune_op_results(now);
+        Ok(result)
     }
 }

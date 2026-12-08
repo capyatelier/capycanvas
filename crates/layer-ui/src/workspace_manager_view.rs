@@ -36,6 +36,7 @@ pub enum ManagerAction {
     Reset(String),
     ResetBrushes,
     History(String),
+    Export(String),
     Delete(String),
     AddToolbar(String),
     UpdateToolbar(String),
@@ -61,6 +62,7 @@ impl ManagerAction {
             Self::ResetBrushes => localization.text(crate::MessageId::WORKSPACE_ACTION_RESET_ALL_BRUSHES).to_string(),
             Self::Reset(_) => localization.text(crate::MessageId::WORKSPACE_ACTION_RESTORE_STARTING_LAYOUT).to_string(),
             Self::History(_) => localization.text(crate::MessageId::WORKSPACE_ACTION_LAYOUT_HISTORY).to_string(),
+            Self::Export(_) => localization.text(crate::MessageId::COMMAND_EXPORT_DOCUMENT).to_string(),
             Self::Delete(_) => localization.text(crate::MessageId::WORKSPACE_ACTION_DELETE).to_string(),
             Self::AddToolbar(_) => localization.text(crate::MessageId::WORKSPACE_ACTION_ADD_TO_WORKSPACE).to_string(),
             Self::UpdateToolbar(_) => localization.text(crate::MessageId::WORKSPACE_ACTION_UPDATE_FROM_WORKSPACE).to_string(),
@@ -374,6 +376,9 @@ pub enum WorkspaceInput {
     Import {
         text: String,
         kind: PackageKind,
+    },
+    Export {
+        id: String,
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

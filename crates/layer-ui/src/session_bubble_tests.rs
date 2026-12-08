@@ -199,7 +199,7 @@ fn pulling_a_bubble_closes_the_tool_drawer_on_every_platform() {
             for finish in [ContactPhase::Up, ContactPhase::Cancel] {
                 let mut s = session(platform);
                 s.set_viewport(VIEW, [1200, 900]).unwrap();
-                s.state.workspace.layout = WorkspacePreset::Painter.layout(platform);
+                s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(platform)).unwrap();
                 let control = if source == 2 { ToolbarControl::Command { command: CommandId::DrawingBrush } } else { ToolbarControl::Color };
                 let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool { control }).unwrap().id;
                 s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
@@ -235,7 +235,7 @@ fn pulling_a_bubble_closes_the_tool_drawer_on_every_platform() {
 #[test]
 fn pulling_a_toolbar_bubble_closes_its_column_drawer() {
     let mut s = desk();
-    s.state.workspace.layout.column_stack_mut(4).drawers = true;
+    s.mutate_session(|m| m.workspace.layout.column_stack_mut(4).drawers = true).unwrap();
     s.dispatch(UiAction::MovePanel { panel: Panel::Toolbar, target: DockTarget::Tab { group: 5, index: None }, viewport: VIEW }).unwrap();
     s.dispatch(UiAction::DoubleClickPanelHandle { group: 5, viewport: VIEW }).unwrap();
     s.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: 5, panel: Panel::Toolbar } }).unwrap();
@@ -255,7 +255,7 @@ fn pending_bubble_pickup_publishes_the_closed_drawer_with_the_bubble() {
         for phase in [ContactPhase::Move, ContactPhase::Up] {
             let mut s = session(platform);
             s.set_viewport(VIEW, [1200, 900]).unwrap();
-            s.state.workspace.layout = WorkspacePreset::Painter.layout(platform);
+            s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(platform)).unwrap();
             let control = ToolbarControl::Color;
             let id = s.state.workspace.layout.header.entries().find(|entry| entry.item == HeaderItem::Tool { control }).unwrap().id;
             s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
@@ -313,9 +313,11 @@ fn bubble_menu_publication_marks_headings_and_persistent_options() {
 
 fn toolbar_tile(s: &mut UiSession<Recorder>, control: ToolbarControl) -> (Panel, u32) {
     let panel = s.layout(VIEW).groups.iter().flat_map(|g| g.panels.clone()).find(|p| p.kind() == PanelKind::Tiles).unwrap();
-    let layout = &mut s.state.workspace.layout;
-    layout.insert_tools(panel, None, &[control]).unwrap();
-    (panel, *tile_ids(layout, panel).last().unwrap())
+    let tile = s.try_mutate_session(|m| {
+        m.workspace.layout.insert_tools(panel, None, &[control])?;
+        Ok(*tile_ids(&m.workspace.layout, panel).last().unwrap())
+    }).unwrap();
+    (panel, tile)
 }
 
 fn take_control(s: &mut UiSession<Recorder>, control: ToolbarControl, at: [f32; 2]) -> u32 {
@@ -1169,7 +1171,7 @@ fn edge_choosers_settle_without_reflowing_against_their_own_motion() {
             let work = s.layout(VIEW).work_area;
             let at = [work.x + work.width * fraction[0], work.y + work.height * fraction[1]];
             let id = take_control(&mut s, ToolbarControl::Command { command: CommandId::DrawingBrush }, FAR);
-            s.state.workspace.layout.bubbles.get_mut(id).unwrap().place(at, VIEW);
+            s.mutate_session(|m| m.workspace.layout.bubbles.get_mut(id).unwrap().place(at, VIEW)).unwrap();
             open_ring(&mut s, id);
             s.reduce_bubble_motion(reduced);
             for frame in 0..300 {
@@ -1280,12 +1282,15 @@ fn every_tool_group_and_medium_bubble_shares_the_workspace_show_sliders_state() 
             .chain(ToolSlotId::ALL.into_iter().map(|slot| BubbleSource::Control { control: ToolbarControl::ToolSlot { slot } }))
             .chain([BubbleSource::Control { control: ToolbarControl::ColorPicker }]).collect();
         for show in [true, false] {
-            s.state.workspace.layout.bubbles.show_sliders = show;
+            s.mutate_session(|m| m.workspace.layout.bubbles.show_sliders = show).unwrap();
             for &source in &sources {
-                let id = s.state.workspace.layout.allocate().unwrap();
-                s.state.workspace.layout.bubbles.bubbles.push(ToolBubble::new(id, source, FAR, VIEW));
+                let id = s.try_mutate_session(|m| {
+                    let id = m.workspace.layout.allocate()?;
+                    m.workspace.layout.bubbles.bubbles.push(ToolBubble::new(id, source, FAR, VIEW));
+                    Ok(id)
+                }).unwrap();
                 assert_eq!(show_sliders(&s, id).selected, Some(show), "{platform:?}/{source:?}");
-                s.state.workspace.layout.bubbles.bubbles.pop();
+                s.mutate_session(|m| m.workspace.layout.bubbles.bubbles.pop()).unwrap();
             }
         }
     }
@@ -2144,7 +2149,7 @@ fn reset_layout_puts_bubbles_back_and_keeps_ring_choices() {
     let pencil = DefaultBrushPreset::PointyPencil as u32;
     take(&mut s, brush(DefaultBrushPreset::PointyPencil), FAR);
     act(&mut s, BubbleAction::ToggleRingSetting { brush: pencil, setting: "size".into() }).unwrap();
-    s.state.workspace.layout.reset_docking(Platform::Gtk).unwrap();
+    s.try_mutate_session(|m| m.workspace.layout.reset_docking(Platform::Gtk)).unwrap();
     assert!(s.state.workspace.layout.bubbles.bubbles.is_empty());
     assert!(s.state.workspace.layout.bubbles.ring(pencil).is_some_and(|ring| ring.iter().any(|id| id == "size")));
     assert!(s.bubble_placements().is_empty());
@@ -3104,7 +3109,7 @@ fn short_work_area_wraps_all_twelve_watercolor_presets_inside_bounds_and_hits_ea
         let bounds = s.state.workspace.layout.free_area(viewport);
         assert!((bounds.width - work_area[0]).abs() < 1e-3 && (bounds.height - work_area[1]).abs() < 1e-3, "{name}: work area {bounds:?}");
         let center = [bounds.x + offset[0], bounds.y + offset[1]];
-        s.state.workspace.layout.bubbles.get_mut(id).unwrap().place(center, viewport);
+        s.mutate_session(|m| m.workspace.layout.bubbles.get_mut(id).unwrap().place(center, viewport)).unwrap();
 
         let open_chooser = |s: &mut UiSession<Recorder>| {
             if anchored {
@@ -3229,7 +3234,7 @@ fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_the_last(
     let bounds = s.state.workspace.layout.free_area(viewport);
     assert!((bounds.width - 308.).abs() < 1e-3 && (bounds.height - 514.).abs() < 1e-3, "work area {bounds:?}");
     let center = [bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5];
-    s.state.workspace.layout.bubbles.get_mut(id).unwrap().place(center, viewport);
+    s.mutate_session(|m| m.workspace.layout.bubbles.get_mut(id).unwrap().place(center, viewport)).unwrap();
 
     open_ring(&mut s, id);
     let wc_label = ToolGroup::Watercolor.localized_label(s.localization());

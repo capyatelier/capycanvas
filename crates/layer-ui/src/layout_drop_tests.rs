@@ -4,20 +4,15 @@ const VIEW: [f32; 2] = [1600., 1000.];
 fn upper_bodies_snap_to_tab_slots_in_first_lower_and_floating_groups() {
     for floating in [false, true] {
         let mut s = session(Platform::Gtk);
-        let layout = &mut s.state.workspace.layout;
-        layout.add_panel_to_group(Panel::Adjustments, 5).unwrap();
-        layout.add_panel_to_group(Panel::Properties, 6).unwrap();
-        if floating {
-            layout
-                .move_item(
-                    VIEW,
-                    DockItem::Group { group: 6 },
-                    DockTarget::Float {
-                        position: [800., 300.],
-                    },
-                )
-                .unwrap();
-        }
+        s.try_mutate_session(|m| {
+            let layout = &mut m.workspace.layout;
+            layout.add_panel_to_group(Panel::Adjustments, 5)?;
+            layout.add_panel_to_group(Panel::Properties, 6)?;
+            if floating {
+                layout.move_item(VIEW, DockItem::Group { group: 6 }, DockTarget::Float { position: [800., 300.] })?;
+            }
+            Ok(())
+        }).unwrap();
         let r = s.layout(VIEW);
         let item = DockItem::Group { group: 2 };
         for group in [5, 6] {
@@ -90,20 +85,14 @@ fn menubar_prepends_every_column_payload_on_both_sides() {
                 DockItem::Column { column: 8 },
             ] {
                 let mut s = session(Platform::Gtk);
-                let layout = &mut s.state.workspace.layout;
-                layout.bands[0].edge = edge;
-                layout.bands[1].edge = if edge == Edge::Left {
-                    Edge::Right
-                } else {
-                    Edge::Left
-                };
-                if collapsed {
-                    layout.set_column_collapsed(5, true, VIEW).unwrap();
-                }
-                if matches!(item, DockItem::Column { .. }) {
-                    layout.set_column_collapsed(8, true, VIEW).unwrap();
-                }
-                let before = crate::durable_layout(layout);
+                let before = s.try_mutate_session(|m| {
+                    let layout = &mut m.workspace.layout;
+                    layout.bands[0].edge = edge;
+                    layout.bands[1].edge = if edge == Edge::Left { Edge::Right } else { Edge::Left };
+                    if collapsed { layout.set_column_collapsed(5, true, VIEW)?; }
+                    if matches!(item, DockItem::Column { .. }) { layout.set_column_collapsed(8, true, VIEW)?; }
+                    Ok(crate::durable_layout(layout))
+                }).unwrap();
                 let r = s.layout(VIEW);
                 let bounds = if collapsed {
                     r.collapsed[0].bounds
@@ -174,17 +163,13 @@ fn group_body_prepends_and_highlights_content_while_tabs_keep_insertion_lines() 
     for floating in [false, true] {
         let mut s = session(Platform::Gtk);
         if floating {
-            s.state
-                .workspace
-                .layout
-                .move_item(
+            s.try_mutate_session(|m| {
+                m.workspace.layout.move_item(
                     VIEW,
                     DockItem::Group { group: 8 },
-                    DockTarget::Float {
-                        position: [800., 300.],
-                    },
+                    DockTarget::Float { position: [800., 300.] },
                 )
-                .unwrap();
+            }).unwrap();
         }
         let r = s.layout(VIEW);
         let g = r.groups.iter().find(|g| g.id == 8).unwrap();
@@ -266,21 +251,16 @@ fn group_body_prepends_and_highlights_content_while_tabs_keep_insertion_lines() 
 #[test]
 fn nested_columns_reject_collapse() {
     let mut s = session(Platform::Gtk);
-    let layout = &mut s.state.workspace.layout;
-    layout
-        .move_panel(
-            VIEW,
-            Panel::Properties,
-            DockTarget::Split {
-                group: 5,
-                edge: Edge::Right,
-            },
-        )
-        .unwrap();
-    let nested = layout.panel_group(Panel::Properties).unwrap();
-    let before = layout.clone();
-    assert!(layout.set_column_collapsed(nested, true, VIEW).is_err());
-    assert_eq!(*layout, before);
+    let (nested, before) = s.try_mutate_session(|m| {
+        let layout = &mut m.workspace.layout;
+        layout.move_panel(VIEW, Panel::Properties, DockTarget::Split { group: 5, edge: Edge::Right })?;
+        let nested = layout.panel_group(Panel::Properties).unwrap();
+        let before = layout.clone();
+        assert!(layout.set_column_collapsed(nested, true, VIEW).is_err());
+        assert_eq!(*layout, before);
+        Ok((nested, before))
+    }).unwrap();
+    let layout = &s.state.workspace.layout;
     let menu = layout
         .context_menu_on(
             ContextTarget::Panel {
@@ -317,15 +297,12 @@ fn nested_columns_reject_collapse() {
         assert!(s.dispatch(UiAction::Customize { action }).is_err());
         assert_eq!(s.state.workspace.layout, before);
     }
-    let layout = &mut s.state.workspace.layout;
-    layout.collapsed.push(crate::CollapsedColumn {
-        root: nested,
-        expanded_width: 200.,
-    });
-    layout
-        .column_stacks
-        .push(crate::ColumnStack::single(nested));
-    assert!(layout.validate().is_err());
+    s.mutate_session(|m| {
+        let layout = &mut m.workspace.layout;
+        layout.collapsed.push(crate::CollapsedColumn { root: nested, expanded_width: 200. });
+        layout.column_stacks.push(crate::ColumnStack::single(nested));
+        assert!(layout.validate().is_err());
+    }).unwrap();
 }
 
 #[test]
@@ -340,7 +317,7 @@ fn menubar_targets_follow_native_header_height_without_taking_the_tab_strip() {
         panel: Panel::Properties,
     };
     for height in [36., 48., 72.] {
-        s.state.workspace.layout.header_presentation.height = height;
+        s.mutate_runtime_layout(|rt| rt.header_presentation.height = height);
         let r = s.layout(VIEW);
         let b = r.groups.iter().find(|g| g.id == 5).unwrap().bounds;
         let x = b.x + b.width * 0.5;
@@ -399,7 +376,7 @@ fn prepend_keeps_preferences_after_a_column_has_been_expanded() {
 
 #[test]
 fn an_unmoved_tab_drag_keeps_changes_made_during_it_and_only_a_cancel_restores_the_press_layout() {
-    let illustrator = || { let mut s = session(Platform::Gtk); s.state.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk); s };
+    let illustrator = || { let mut s = session(Platform::Gtk); s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap(); s };
     let s = illustrator();
     let groups: Vec<_> = s.layout(VIEW).groups.into_iter().filter(|g| g.panels.len() > 1 && !g.floating).collect();
     let (pressed, other) = (&groups[0], &groups[1]);

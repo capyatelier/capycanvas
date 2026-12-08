@@ -114,22 +114,54 @@ struct Install {
     group: Option<u32>,
     exact_name: bool,
 }
+enum PendingBrushCommand {
+    Op(Box<layer_ui::BrushLibraryOp>),
+    Tile { set: layer_ui::SetKey, add: bool },
+}
+impl PendingBrushCommand {
+    fn history_step_id(&self) -> Option<u64> {
+        match self {
+            Self::Op(op) => op.history_step_id(),
+            Self::Tile { .. } => None,
+        }
+    }
+}
 enum Outcome {
-    Adopt(Box<StoredEntity>),
+    Adopt(Box<StoredEntity>, Vec<String>),
     Editing(Option<Box<StoredEntity>>),
+    BrushOpAccepted {
+        receipt: Box<layer_ui::BrushLibraryReceipt>,
+        tools: Option<(Box<layer_ui::ToolMemory>, layer_ui::ToolSlotMemory, u64)>,
+        reload_failed: bool,
+    },
+    ToolsReloadRetried {
+        tools: Option<(Box<layer_ui::ToolMemory>, layer_ui::ToolSlotMemory, u64)>,
+        error: Option<StoreError>,
+    },
+    BrushOpRejected {
+        error: StoreError,
+        history_step: Option<u64>,
+        tools: Option<(Box<layer_ui::ToolMemory>, layer_ui::ToolSlotMemory, u64)>,
+    },
+    LibraryTileAccepted {
+        head: Option<Box<layer_ui::LayoutHead>>,
+        set_name: String,
+        added: bool,
+    },
+    Exported(Box<ExportedPackage>),
     Done,
     Deleted(String),
     Dismiss,
     Closed,
     Focus(FocusTarget),
     Install(Box<Install>),
-    Show(ManagerPage, String),
+    Show(ManagerPage, String, Vec<String>),
     History(Vec<LayoutVersion>),
     Restore(Box<DockLayout>, LayoutChange),
 }
 impl Outcome {
     fn adopt(entity: StoredEntity) -> Self {
-        Self::Adopt(Box::new(entity))
+        Self::Adopt(Box::new(entity), Vec::new())
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,12 +195,15 @@ impl StartupNotice {
 enum WorkspaceNoticeCopy {
     Startup(StartupNotice),
     SwitcherError(StoreError),
+    BrushError(StoreError),
+    ImportNotes(String),
 }
 impl WorkspaceNoticeCopy {
     fn text(&self, localization: &layer_ui::Localizer) -> String {
         match self {
-            Self::SwitcherError(error) => error.localized_message(localization),
+            Self::SwitcherError(error) | Self::BrushError(error) => error.localized_message(localization),
             Self::Startup(notice) => localization.text(notice.message()).to_string(),
+            Self::ImportNotes(text) => text.clone(),
         }
     }
 }
@@ -178,7 +213,7 @@ struct WorkspaceNotice {
     copy: WorkspaceNoticeCopy,
 }
 type Selection = (Option<StoredEntity>, Option<DockLayout>);
-type EditingRefresh = (Box<layer_ui::EditingState>,Box<layer_ui::EditingState>);
+type EditingRefresh = (Box<layer_ui::EditingState>, Box<layer_ui::EditingState>, u64);
 #[derive(Clone, Copy, PartialEq)]
 enum RestoreScope { Desktop, Phone }
 impl RestoreScope {
@@ -203,6 +238,9 @@ pub struct WorkspaceController<S: WorkspaceStore + 'static> {
     incoming_renew: Option<Task<StoredEntity>>,
     install: Option<Box<Install>>,
     queued: Option<WorkspaceInput>,
+    brush_ops: VecDeque<PendingBrushCommand>,
+    tools_reload_retry: bool,
+    exported_package: Option<ExportedPackage>,
     terminating: bool,
     discard: bool,
     resume_key: Option<String>,
@@ -327,6 +365,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             incoming_renew: None,
             install: None,
             queued: None,
+            brush_ops: VecDeque::new(),
+            tools_reload_retry: false,
+            exported_package: None,
             terminating: false,
             discard: false,
             resume_key: None,
@@ -420,6 +461,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 Startup::InMemory => m.use_memory(),
             }
             m.execute(StoreRequest::Reopen).await?;
+            m.refresh().await?;
+            let _ = m.replay_pending_ops(now).await;
             m.load_editing().await?;
             m.refresh_switcher().await?;
             let mut bound = Vec::new();
@@ -490,11 +533,13 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         }
     }
     pub fn observe<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64) {
-        if !self.view.ready || self.transition || self.suspended {
+        self.observe_state(session, now, false);
+    }
+    fn observe_state<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64, allow_closing: bool) {
+        if !self.view.ready || self.transition || self.discard || (self.suspended && !(allow_closing && self.terminating)) {
             return;
         }
         self.manager.observe_editing(session.editing_state());
-        // The host calls this on accepted state changes, never pointer motion.
         if let Some(generation) = session.workspace_layout_generation() {
             if self.generation != Some(generation) {
                 if let Ok(capture) = session.capture_workspace() {
@@ -502,12 +547,18 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     self.generation = Some(generation);
                 }
             } else {
-                self.manager
-                    .observe_working(session.workspace_working_state());
+                self.manager.observe_working(session.workspace_working_state());
             }
             self.last_edit = now;
         }
         self.read_layout(session);
+    }
+    fn reject_queued_brush_ops<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>) -> UiChange {
+        let mut change = UiChange::default();
+        while let Some(cmd) = self.brush_ops.pop_front() {
+            merge(&mut change, session.finish_rejected_brush_op(cmd.history_step_id()));
+        }
+        change
     }
     fn read_layout<R: CanvasRenderer>(&mut self, session: &UiSession<R>) {
         let (Some(read), Some(id)) = (session.workspace_layout_read(), self.manager.active_id()) else { return };
@@ -942,6 +993,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 self.queued = None;
                 self.observe(session, now);
                 change = self.dismiss(session);
+                if self.discard {
+                    merge(&mut change, self.reject_queued_brush_ops(session));
+                }
                 self.suspended = true;
                 merge(&mut change, session.set_workspace_read_only(true));
                 self.close_after_task = true;
@@ -967,6 +1021,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::CloseTheWindowFirst));
                 }
                 self.discard = true;
+                merge(&mut change, self.reject_queued_brush_ops(session));
                 self.close_after_task = true;
             }
             WorkspaceInput::Select { id } => {
@@ -995,8 +1050,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             | WorkspaceInput::Switch { .. }
                             | WorkspaceInput::Confirm
                             | WorkspaceInput::Import { .. }
+                            | WorkspaceInput::Export { .. }
                             | WorkspaceInput::Retry
-                    ) {
+                    ) || (self.quiet && matches!(input, WorkspaceInput::Submit { .. })) {
                         self.queued = Some(input);
                         self.view.busy = true;
                         return Ok(change);
@@ -1017,8 +1073,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     WorkspaceInput::Confirm => self.confirm(session, now)?,
                     WorkspaceInput::Retry => self.retry(session, now)?,
                     WorkspaceInput::Import { text, kind } => {
-                        self.import(session, text, kind, now)?
+                        self.import_payload(session, ImportPayload::Bytes(text.into_bytes()), kind, now)?
                     }
+                    WorkspaceInput::Export { id } => self.export(session, id)?,
                     _ => unreachable!(),
                 };
             }
@@ -1328,6 +1385,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 );
                 change
             }
+            ManagerAction::Export(id) => self.export(session, id)?,
             action => self.form(session, action)?,
         })
     }
@@ -1361,27 +1419,47 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         });
         Ok(UiChange::default())
     }
-    fn import<R: CanvasRenderer>(
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> bool {
+        self.task.is_none() && self.brush_ops.is_empty() && !self.tools_reload_retry && !self.view.busy
+    }
+    pub fn take_exported_package(&mut self) -> Option<ExportedPackage> {
+        self.exported_package.take()
+    }
+    pub async fn export_package(&self, entity: &Entity) -> Result<Vec<u8>> {
+        self.manager.export_package_portable(entity).await
+    }
+    pub async fn export_item(&self, id: &str) -> Result<Vec<u8>> {
+        self.manager.export_item(id).await
+    }
+    fn export<R: CanvasRenderer>(
         &mut self,
         session: &mut UiSession<R>,
-        text: String,
-        kind: PackageKind,
-        now: u64,
+        id: String,
     ) -> Result<UiChange> {
+        self.start_transition(session)?;
+        let m = self.manager.clone();
+        self.run(async move {
+            let exported = m.export_item_package(&id).await?;
+            Ok(Outcome::Exported(Box::new(exported)))
+        });
+        Ok(UiChange::default())
+    }
+    pub fn import_payload<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, payload: ImportPayload, kind: PackageKind, now: u64) -> Result<UiChange> {
         let change = self.stop_preview(session);
         self.close_prompt();
         self.start_transition(session)?;
         let m = self.manager.clone();
         self.run(async move {
-            let bytes = text.as_bytes();
             Ok(match kind {
                 PackageKind::WorkspaceBackup => {
-                    Outcome::adopt(m.import_workspace_package(bytes, now).await?)
+                    let (stored, notes) = m.import_workspace_payload_detailed(payload, now).await?;
+                    Outcome::Adopt(Box::new(stored), notes)
                 }
-                PackageKind::Toolbar => Outcome::Show(
-                    ManagerPage::ToolbarLibrary,
-                    m.import_reusable_package(bytes, kind, now).await?,
-                ),
+                PackageKind::Toolbar => {
+                    let (id, notes) = m.import_reusable_payload_detailed(payload, kind, now).await?;
+                    Outcome::Show(ManagerPage::ToolbarLibrary, id, notes)
+                }
             })
         });
         Ok(change)
@@ -1486,6 +1564,14 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 form(ManagerAction::NewToolbar(group))
             }
             WorkspaceCommand::ReadLayout => return Ok(None),
+            WorkspaceCommand::BrushLibraryOp { op } => {
+                self.brush_ops.push_back(PendingBrushCommand::Op(op));
+                return Ok(None);
+            }
+            WorkspaceCommand::SetLibraryTile { set, add } => {
+                self.brush_ops.push_back(PendingBrushCommand::Tile { set, add });
+                return Ok(None);
+            }
             WorkspaceCommand::Input { input } => input,
         }))
     }
@@ -1510,6 +1596,15 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 }
             }
             if self.terminating {
+                match command {
+                    WorkspaceCommand::BrushLibraryOp { op } => {
+                        merge(&mut self.routed, session.finish_rejected_brush_op(op.history_step_id()));
+                    }
+                    WorkspaceCommand::SetLibraryTile { .. } => {
+                        merge(&mut self.routed, session.finish_rejected_brush_op(None));
+                    }
+                    _ => {}
+                }
                 continue;
             }
             match self
@@ -1613,8 +1708,16 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 self.preferences = self.spawn(async move {
                     manager.refresh().await?;
                     manager.refresh_switcher().await?;
-                    if editing && let StoreResponse::Editing(state) = manager.execute(StoreRequest::Editing {language:manager.localization().language()}).await? {
-                        return Ok(Some((state.unwrap_or_else(||Box::new(layer_ui::EditingState::new_localized(&manager.localization()))),baseline)));
+                    if editing
+                        && let StoreResponse::Editing { state, generation } = manager
+                            .execute(StoreRequest::Editing { language: manager.localization().language() })
+                            .await?
+                    {
+                        return Ok(Some((
+                            state.unwrap_or_else(|| Box::new(layer_ui::EditingState::new_localized(&manager.localization()))),
+                            baseline,
+                            generation,
+                        )));
                     }
                     Ok(None)
                 });
@@ -1625,14 +1728,17 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             presentation_changed = true;
             match result {
                 Ok(outcome) => {
-                    let keep_prompt = matches!(outcome, Outcome::Adopt(_) | Outcome::Editing(Some(_)) | Outcome::Install(_));
+                    let keep_prompt = matches!(outcome, Outcome::Adopt(_, _) | Outcome::Editing(Some(_)) | Outcome::Install(_));
                     match outcome {
-                        Outcome::Adopt(incoming) => {
+                        Outcome::Adopt(incoming, notes) => {
                             let switcher = self.manager.switcher_ids();
                             if self.published_switcher != switcher {
                                 self.published_switcher = switcher;
                                 self.view.switcher_revision =
                                     self.view.switcher_revision.wrapping_add(1);
+                            }
+                            if !notes.is_empty() {
+                                self.notify(session, WorkspaceNoticeCopy::ImportNotes(notes.join(" ")));
                             }
                             self.incoming = Some(*incoming);
                         }
@@ -1644,6 +1750,55 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                                 }
                             }
                             self.incoming = incoming.map(|s| *s);
+                        }
+                        Outcome::BrushOpAccepted { receipt, tools, reload_failed } => {
+                            let _ = self.manager.take_tools_reload();
+                            let (tools, tool_slots) = tools.map_or((None, None), |(t, s, _)| (Some(*t), Some(s)));
+                            match session.apply_accepted_brush_op(tools, tool_slots, *receipt) {
+                                Ok(c) => merge(&mut change, c),
+                                Err(e) => self.notify(session, WorkspaceNoticeCopy::BrushError(StoreError::refusal(ErrorKind::InvalidData, e))),
+                            }
+                            self.tools_reload_retry = reload_failed;
+                            self.route_requests(session, now);
+                            self.observe_state(session, now, true);
+                        }
+                        Outcome::ToolsReloadRetried { tools, error } => {
+                            let _ = self.manager.take_tools_reload();
+                            if let Some((tools, tool_slots, _)) = tools && let Ok(c) = session.apply_tools_reload(*tools, tool_slots) {
+                                merge(&mut change, c);
+                            } else if let Some(error) = error {
+                                self.set_error(error);
+                            }
+                        }
+                        Outcome::LibraryTileAccepted { head, set_name, added } => {
+                            let _ = self.manager.take_tools_reload();
+                            let (c, head_gen) = session.apply_accepted_library_tile(head.map(|h| *h), &set_name, added);
+                            merge(&mut change, c);
+                            if let Some(g) = head_gen { self.generation = Some(g); }
+                            self.route_requests(session, now);
+                            self.observe_state(session, now, true);
+                        }
+                        Outcome::BrushOpRejected { error, history_step, tools } => {
+                            let _ = self.manager.take_tools_reload();
+                            if let Some((tools, tool_slots, _)) = tools && let Ok(c) = session.apply_tools_reload(*tools, tool_slots) {
+                                merge(&mut change, c);
+                            }
+                            merge(&mut change, session.finish_rejected_brush_op(history_step));
+                            self.route_requests(session, now);
+                            self.observe_state(session, now, true);
+                            if matches!(error.kind, ErrorKind::StorageFull | ErrorKind::Unavailable | ErrorKind::FailedWrite) {
+                                self.set_error(error);
+                            } else {
+                                self.notify(session, WorkspaceNoticeCopy::BrushError(error));
+                            }
+                        }
+                        Outcome::Exported(exported) => {
+                            self.exported_package = Some(*exported);
+                            if let Some((tools, tool_slots, _)) = self.manager.take_tools_reload()
+                                && let Ok(c) = session.apply_tools_reload(*tools, tool_slots)
+                            {
+                                merge(&mut change, c);
+                            }
                         }
                         Outcome::Focus(target) => {
                             self.view.focus_window = Some(target);
@@ -1658,7 +1813,10 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             }
                         }
                         Outcome::Install(install) => self.install = Some(install),
-                        Outcome::Show(page, id) => {
+                        Outcome::Show(page, id, notes) => {
+                            if !notes.is_empty() {
+                                self.notify(session, WorkspaceNoticeCopy::ImportNotes(notes.join(" ")));
+                            }
                             self.view.page = Some(page);
                             self.view.query.clear();
                             self.view.selected = Some(id);
@@ -1735,7 +1893,10 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             }
         }
         self.read_layout(session);
-        if self.install.is_some() && self.task.is_none() && session.require_workspace_idle().is_ok()
+        if self.install.is_some()
+            && self.task.is_none()
+            && !session.has_queued_brush_input()
+            && session.require_workspace_idle().is_ok()
         {
             presentation_changed = true;
             let install = *self.install.take().unwrap();
@@ -1952,20 +2113,62 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 Ok(m.interrupted_change_sources(now).await.unwrap_or_default())
             });
         }
+        if self.view.ready
+            && self.task.is_none()
+            && session.require_workspace_idle().is_ok()
+            && let Some((tools, tool_slots, _)) = self.manager.take_tools_reload()
+            && let Ok(c) = session.apply_tools_reload(*tools, tool_slots)
+        {
+            merge(&mut change, c);
+        }
         if (self.view.ready || self.discard) && self.task.is_none() && self.incoming.is_none() {
-            if self.close_after_task && self.renew.is_none()
+            if self.view.ready && !self.transition && !self.discard && self.install.is_none()
+                && let Some(cmd) = self.brush_ops.pop_front()
+            {
+                self.observe_state(session, now, true);
+                let m = self.manager.clone();
+                self.run_quietly(async move {
+                    let history_step = cmd.history_step_id();
+                    let reject = |error, tools| Ok(Outcome::BrushOpRejected { error, history_step, tools });
+                    match cmd {
+                        PendingBrushCommand::Op(op) => {
+                            if m.dirty() && let Err(error) = m.flush().await { return reject(error, None); }
+                            let language = m.localization().language();
+                            match m.apply_structural_op(StructuralOp::Brush { op, language }, now).await {
+                                Ok(StructuralOpResult::Brush { receipt, .. }) => match m.reload_tools().await {
+                                    Ok(tools) => Ok(Outcome::BrushOpAccepted { receipt, tools, reload_failed: false }),
+                                    Err(_) => Ok(Outcome::BrushOpAccepted { receipt, tools: None, reload_failed: true }),
+                                },
+                                Ok(_) => reject(StoreError::invalid("Unexpected brush operation reply."), None),
+                                Err(error) => reject(error, m.reload_tools().await.ok().flatten()),
+                            }
+                        }
+                        PendingBrushCommand::Tile { set, add } => match m.set_library_tile(set, add, now).await {
+                            Ok(StructuralOpResult::TileUpdated { head, set_name, added, .. }) => Ok(Outcome::LibraryTileAccepted { head, set_name, added }),
+                            Ok(_) => reject(StoreError::invalid("Unexpected tile operation reply."), None),
+                            Err(error) => reject(error, m.reload_tools().await.ok().flatten()),
+                        },
+                    }
+                });
+            } else if self.close_after_task && self.renew.is_none()
                 && self.preferences.is_none() && self.preference_edits.is_empty()
             {
+                merge(&mut change, self.reject_queued_brush_ops(session));
                 let current = self.manager.current_record().filter(|_| self.discard);
                 let discard = self.discard;
                 let m = self.manager.clone();
                 self.run(async move {
-                    if let Some(current) = current {
-                        m.release(&current).await;
-                    } else if !discard {
-                        m.close().await?;
-                    }
+                    if let Some(current) = current { m.release(&current).await; } else if !discard { m.close().await?; }
                     Ok(Outcome::Closed)
+                });
+            } else if self.view.ready && !self.transition && !self.suspended && self.tools_reload_retry {
+                self.tools_reload_retry = false;
+                let m = self.manager.clone();
+                self.run_quietly(async move {
+                    Ok(match m.reload_tools().await {
+                        Ok(tools) => Outcome::ToolsReloadRetried { tools, error: None },
+                        Err(error) => Outcome::ToolsReloadRetried { tools: None, error: Some(error) },
+                    })
                 });
             } else if self.view.ready
                 && !self.transition
@@ -1997,12 +2200,12 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         }
         if self.view.ready && self.task.is_none() && self.incoming.is_none() && !self.transition && !self.suspended
             && session.require_workspace_idle().is_ok()
-            && let Some((editing,baseline)) = self.refreshed_editing.take()
+            && let Some((editing, baseline, generation)) = self.refreshed_editing.take()
         {
             let current = session.editing_state();
-            match self.manager.refresh_editing(editing,baseline,current.clone()) {
-                Ok(editing) if editing!=current => match session.restore_editing(editing) {
-                    Ok(c) => merge(&mut change,c),
+            match self.manager.refresh_editing(editing, baseline, generation, current.clone()) {
+                Ok(editing) if editing != current => match session.apply_external_editing_state(editing) {
+                    Ok(c) => merge(&mut change, c),
                     Err(error) => self.set_error(StoreError::invalid(error)),
                 },
                 Ok(_) => {},

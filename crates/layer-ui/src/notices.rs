@@ -47,7 +47,6 @@ enum NoticeCopy {
     Object { layer: OccurrenceHandle, name: std::sync::Arc<str> }, Flatten { hidden: usize, names: Vec<std::sync::Arc<str>> },
     Vector { layer: OccurrenceHandle, name: std::sync::Arc<str>, reason: VectorRefusal },
     Rasterizing { label: MessageId, names: Vec<std::sync::Arc<str>> },
-    DeletedBrush { name: std::sync::Arc<str> },
     BrushTypeDropped { brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>> },
 }
 
@@ -96,10 +95,6 @@ impl NoticeCopy {
                 args.set("count", names.len());
                 return localization.format(MessageId::OBJECTS_MERGE_TURNS_PATHS_INTO_PIXELS, &args);
             }
-            Self::DeletedBrush { name } => {
-                let mut args = FluentArgs::new(); args.set("name", name.as_ref());
-                return localization.format(MessageId::BRUSH_SETTINGS_DELETED, &args);
-            }
             Self::BrushTypeDropped { brush_type, dropped } => {
                 let mut args = FluentArgs::new();
                 args.set("type", localization.text(brush_type.label()).to_string());
@@ -139,7 +134,14 @@ impl NoticeCopy {
 }
 
 #[derive(Clone)]
-pub(super) enum NoticeRun { Dispatch(Box<UiAction>), RevealMask(OccurrenceHandle), Bake(layer_core::MergeKind), PaintLayerUnder, RestoreBrush(u32, Box<ToolMemory>, Option<crate::toolbar_preview::SliderBookmarks>) }
+pub(super) enum NoticeRun {
+    Dispatch(Box<UiAction>),
+    RevealMask(OccurrenceHandle),
+    Bake(layer_core::MergeKind),
+    PaintLayerUnder,
+    UndoBrushWindow(u64),
+    UndoWorkspaceTile { workspace_id: Option<String>, revision: String },
+}
 
 #[derive(Default)]
 pub(super) struct Notices {
@@ -383,11 +385,53 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    pub(super) fn notify_deleted_brush(&mut self, id: u32, name: std::sync::Arc<str>, before: ToolMemory, bookmarks: Option<crate::toolbar_preview::SliderBookmarks>) {
-        let copy = NoticeCopy::DeletedBrush { name };
-        let undo = self.notice_choice(&copy, NoticeActionId::Undo, NoticeRun::RestoreBrush(id, Box::new(before), bookmarks), None);
-        self.raise_notice(copy.text(self.localization(), &self.tools), vec![undo]);
-        self.notices.copy = Some(copy);
+    pub(super) fn notify_brush_window_undo(&mut self, text: String, step_id: u64) {
+        let label = CommandId::Undo.localized_label(self.localization()).to_string();
+        let action = NoticeAction { id: NoticeActionId::Undo, label, enabled: true, accent: true, reason: None };
+        self.raise_notice(text, vec![(action, NoticeRun::UndoBrushWindow(step_id))]);
+        self.notices.window = true;
+    }
+
+    pub(super) fn notify_workspace_tile_change(&mut self, text: String, revision: String) {
+        let label = CommandId::Undo.localized_label(self.localization()).to_string();
+        let action = NoticeAction { id: NoticeActionId::Undo, label, enabled: true, accent: true, reason: None };
+        let workspace_id = self.managed_workspace.as_ref().map(|w| w.id.clone());
+        self.raise_notice(text, vec![(action, NoticeRun::UndoWorkspaceTile { workspace_id, revision })]);
+        self.notices.window = true;
+    }
+
+    pub(super) fn retire_stale_workspace_tile_notice(&mut self) {
+        let current_workspace = self.managed_workspace.as_ref().map(|w| w.id.as_str());
+        let current_revision = self.workspace_history.current_revision_id();
+        let stale = self.notices.actions.iter().any(|(_, run)| {
+            matches!(
+                run,
+                NoticeRun::UndoWorkspaceTile { workspace_id, revision }
+                    if workspace_id.as_deref() != current_workspace || current_revision != Some(revision.as_str())
+            )
+        });
+        if stale {
+            self.notices.actions.retain(|(_, run)| !matches!(run, NoticeRun::UndoWorkspaceTile { .. }));
+            for notice in [self.state.notice.as_mut(), self.notices.held.as_mut()].into_iter().flatten() {
+                notice.actions.retain(|action| action.id != NoticeActionId::Undo);
+            }
+            self.notices.changed = true;
+        }
+    }
+
+    pub(super) fn retire_brush_notice_unless(&mut self, latest_step_id: u64) {
+        let stale = self.notices.actions.iter().any(|(_, run)| {
+            matches!(run, NoticeRun::UndoBrushWindow(step) if *step != latest_step_id)
+        });
+        if stale {
+            self.notices.actions.retain(|(_, run)| {
+                !matches!(run, NoticeRun::UndoBrushWindow(_))
+            });
+            for notice in [self.state.notice.as_mut(), self.notices.held.as_mut()].into_iter().flatten() {
+                notice.actions.retain(|action| action.id != NoticeActionId::Undo);
+            }
+            self.notices.changed = true;
+        }
     }
 
     pub(super) fn notify_brush_type_dropped(&mut self, brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>>) {
@@ -423,6 +467,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn notice_regions(&mut self) -> u32 {
         self.release_held_notice();
+        self.retire_stale_workspace_tile_notice();
         if !self.notices.window && self.notices.epoch != self.state.document_file.epoch {
             self.dismiss_notice();
             self.notices.epoch = self.state.document_file.epoch;
@@ -437,13 +482,25 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.notice = previous.notices.window.then(||previous.state.notice.clone()).flatten();
             self.notices.held = previous.notices.window.then(||previous.notices.held.clone()).flatten();
             self.notices.copy = previous.notices.window.then(||previous.notices.copy.clone()).flatten();
-            self.notices.actions.clear();
+            self.notices.actions = if previous.notices.window {
+                previous
+                    .notices
+                    .actions
+                    .iter()
+                    .filter(|(_, run)| {
+                        matches!(run, NoticeRun::UndoBrushWindow(_) | NoticeRun::UndoWorkspaceTile { .. })
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             self.notices.window = previous.notices.window;
             self.notices.changed = true;
         }
     }
 
-    pub(super) fn notice_action(&mut self, id: u64, accept: bool, action: Option<NoticeActionId>) -> Result<UiChange, String> {
+    pub(super) fn notice_action(&mut self, id: u64, accept: bool, action: Option<NoticeActionId>) -> GateResult<UiChange> {
         if self.notice_id() != Some(id) {
             return Err("This notice was already dismissed".into());
         }
@@ -453,6 +510,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             if token.is_some_and(|token| !enabled(token)) { return Err("This action isn't available".into()); }
             token.and_then(|token| self.notices.actions.iter().find(|(id, _)| *id == token).map(|(_, run)| run.clone()))
         };
+        if matches!(chosen, Some(NoticeRun::UndoBrushWindow(_))) {
+            self.check_session_gate()?;
+        }
         let copy = self.notices.copy.clone();
         let current = self.notices.owner == self.engine.document().owner && self.notices.epoch == self.state.document_file.epoch;
         self.dismiss_notice();
@@ -465,23 +525,43 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(self.changed(0, false));
             }
         }
-        let result = match run {
-            NoticeRun::Dispatch(action) => self.dispatch(*action),
+        let result: GateResult<UiChange> = match run {
+            NoticeRun::Dispatch(action) => self.dispatch(*action).map_err(GateError::Failed),
             NoticeRun::RevealMask(layer) => self.reveal_layer_mask(layer).map(|()| {
                 self.refresh_document();
                 self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS, true)
-            }),
-            NoticeRun::Bake(kind) => self.bake(kind).map(|_| self.changed(regions::DOCUMENT | regions::COMMANDS, true)),
+            }).map_err(GateError::Failed),
+            NoticeRun::Bake(kind) => self.bake(kind).map(|_| self.changed(regions::DOCUMENT | regions::COMMANDS, true)).map_err(GateError::Failed),
             NoticeRun::PaintLayerUnder => self.new_paint_layer_under().map(|_| {
                 self.refresh_document();
                 self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS, true)
-            }),
-            NoticeRun::RestoreBrush(id, before, bookmarks) => self.restore_brush(id, &before, bookmarks).map(|()| self.changed(regions::BRUSH, false)),
+            }).map_err(GateError::Failed),
+            NoticeRun::UndoBrushWindow(step_id) => {
+                if self.brush_history.latest_step_id() != Some(step_id) {
+                    Err("This undo step is no longer the latest change".into())
+                } else {
+                    self.apply_brush_window_step(false)
+                        .map(|extra| self.changed(regions::BRUSH | regions::COMMANDS | regions::HOST | extra, false))
+                }
+            }
+            NoticeRun::UndoWorkspaceTile { workspace_id, revision } => {
+                let current_workspace = self.managed_workspace.as_ref().map(|w| w.id.as_str());
+                let current_revision = self.workspace_history.current_revision_id();
+                if workspace_id.as_deref() != current_workspace || current_revision != Some(revision.as_str()) {
+                    Err("Workspace changed since this tile edit".into())
+                } else {
+                    self.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).map_err(GateError::Failed)
+                }
+            }
         };
-        result.or_else(|reason| {
-            self.notify(reason);
-            Ok(self.changed(0, false))
-        })
+        match result {
+            Ok(change) => Ok(change),
+            Err(GateError::Deferred) => Err(GateError::Deferred),
+            Err(GateError::Failed(reason)) => {
+                self.notify(reason);
+                Ok(self.changed(0, false))
+            }
+        }
     }
 
     /// At pen-down, explain a brush stroke that will not paint, or will paint

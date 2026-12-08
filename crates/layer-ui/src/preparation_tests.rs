@@ -3,11 +3,13 @@ use test_support::*;
 
 fn preparation_fixture(platform: Platform) -> UiSession<Recorder> {
     let mut s = session(platform);
-    for panel in &mut s.state.workspace.layout.panels {
-        if let PanelContent::Toolbar { tiles, .. } = &mut panel.content { tiles.clear(); }
-    }
-    for zone in &mut s.state.workspace.layout.header.zones { zone.clear(); }
-    s.state.workspace.layout.phone = None;
+    s.mutate_session(|m| {
+        for panel in &mut m.workspace.layout.panels {
+            if let PanelContent::Toolbar { tiles, .. } = &mut panel.content { tiles.clear(); }
+        }
+        for zone in &mut m.workspace.layout.header.zones { zone.clear(); }
+        m.workspace.layout.phone = None;
+    }).unwrap();
     s.changed(regions::LAYOUT, false);
     s
 }
@@ -26,21 +28,24 @@ fn toolbar_brushes_follow_visible_controls() {
         let pencil = Tool::Pencil.default_preset();
         let airbrush = Tool::Airbrush.default_preset();
         let eraser = Tool::Eraser.default_preset();
-        let layout = &mut s.state.workspace.layout;
-        layout.set_panel_visible(Panel::Color, true).unwrap();
-        let body_group = layout.panel_group(Panel::Color).unwrap();
-        let visible = layout.add_toolbar(Some(body_group), "Visible", &[ToolbarControl::Brush { id: pencil }]).unwrap();
-        let group = layout.panel_group(visible).unwrap();
-        let inactive = layout.add_toolbar(Some(group), "Other tab", &[ToolbarControl::Brush { id: airbrush }]).unwrap();
-        layout.select_tab(group, visible).unwrap();
-        let hidden = layout.add_toolbar(None, "Hidden", &[ToolbarControl::Brush { id: eraser }]).unwrap();
-        layout.set_panel_visible(hidden, false).unwrap();
+        let (group, inactive) = s.try_mutate_session(|m| {
+            let layout = &mut m.workspace.layout;
+            layout.set_panel_visible(Panel::Color, true)?;
+            let body_group = layout.panel_group(Panel::Color).unwrap();
+            let visible = layout.add_toolbar(Some(body_group), "Visible", &[ToolbarControl::Brush { id: pencil }])?;
+            let group = layout.panel_group(visible).unwrap();
+            let inactive = layout.add_toolbar(Some(group), "Other tab", &[ToolbarControl::Brush { id: airbrush }])?;
+            layout.select_tab(group, visible)?;
+            let hidden = layout.add_toolbar(None, "Hidden", &[ToolbarControl::Brush { id: eraser }])?;
+            layout.set_panel_visible(hidden, false)?;
+            Ok((group, inactive))
+        }).unwrap();
         s.changed(regions::LAYOUT, false);
         assert_toolbar(&s, &[pencil]);
-        s.state.workspace.layout.select_tab(group, inactive).unwrap();
+        s.try_mutate_session(|m| m.workspace.layout.select_tab(group, inactive)).unwrap();
         s.changed(regions::LAYOUT, false);
         assert_toolbar(&s, &[airbrush]);
-        s.state.workspace.layout.set_column_collapsed(group, true, [1000., 1000.]).unwrap();
+        s.try_mutate_session(|m| m.workspace.layout.set_column_collapsed(group, true, [1000., 1000.])).unwrap();
         s.changed(regions::LAYOUT, false);
         assert_toolbar(&s, &[]);
     }
@@ -55,11 +60,11 @@ fn toolbar_commands_remember_brushes_and_overrides_without_camera_rebuilds() {
     s.dispatch(UiAction::SetBrushSize { value: 73. }).unwrap();
     s.dispatch(UiAction::SelectBrush { id: sculpt }).unwrap();
     s.dispatch(UiAction::SelectBrush { id: Tool::Eraser.default_preset() }).unwrap();
-    s.state.workspace.layout.add_toolbar(None, "Remembered", &[
+    s.try_mutate_session(|m| m.workspace.layout.add_toolbar(None, "Remembered", &[
         ToolbarControl::Command { command: CommandId::DrawingBrush },
         ToolbarControl::Command { command: CommandId::Sculpt },
         ToolbarControl::Brush { id: Tool::Eraser.default_preset() },
-    ]).unwrap();
+    ])).unwrap();
     customize(&mut s, CustomizationAction::Header { action: HeaderAction::Add {
         zone: HeaderZone::Left, before: None,
         item: HeaderItem::Tool { control: ToolbarControl::Brush { id: Tool::Airbrush.default_preset() } },
@@ -81,8 +86,10 @@ fn closed_phone_drawer_keeps_the_persistent_brush_bar_visible() {
     for platform in Platform::ALL.into_iter().filter(|p| p.presents_phone_layout()) {
         let mut s = preparation_fixture(platform);
         let pencil = Tool::Pencil.default_preset();
-        s.state.workspace.layout.phone = Some(Vec::new());
-        s.state.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Brush { id: pencil }]).unwrap();
+        s.try_mutate_session(|m| {
+            m.workspace.layout.phone = Some(Vec::new());
+            m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Brush { id: pencil }])
+        }).unwrap();
         s.state.phone.platform = Some(platform);
         s.state.phone.hidden = false;
         s.state.customization.drawer = None;
@@ -96,9 +103,9 @@ fn closed_phone_drawer_keeps_the_persistent_brush_bar_visible() {
 #[test]
 fn replacing_the_renderer_resends_one_unchanged_preparation_context() {
     let mut s = preparation_fixture(Platform::Windows);
-    s.state.workspace.layout.add_toolbar(None, "Brush", &[
+    s.try_mutate_session(|m| m.workspace.layout.add_toolbar(None, "Brush", &[
         ToolbarControl::Brush { id: Tool::Pencil.default_preset() },
-    ]).unwrap();
+    ])).unwrap();
     s.changed(regions::LAYOUT, false);
     let expected = s.preparation_context.clone().unwrap();
     s.replace_renderer(Recorder::default()).unwrap();
@@ -142,7 +149,7 @@ fn customized_slot_warming_follows_the_displayed_variant_and_its_override() {
     s.dispatch(UiAction::SelectBrush { id }).unwrap();
     s.dispatch(UiAction::SetBrushSize { value: 73. }).unwrap();
     invoke(&mut s, CommandId::Eraser);
-    let panel = s.state.workspace.layout.add_toolbar(None, "Slot", &[ToolbarControl::ToolSlot { slot: ToolSlotId::Drawing }]).unwrap();
+    let panel = s.try_mutate_session(|m| m.workspace.layout.add_toolbar(None, "Slot", &[ToolbarControl::ToolSlot { slot: ToolSlotId::Drawing }])).unwrap();
     s.changed(regions::LAYOUT, false);
     let tile = s.state.workspace.layout.panel(panel).unwrap().tiles()[0].id;
     s.dispatch(UiAction::ChooseToolVariant { anchor: DrawerAnchor::Tile { panel, tile }, variant: ToolVariant::Command { command: CommandId::Airbrush } }).unwrap();

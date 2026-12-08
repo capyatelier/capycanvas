@@ -1178,10 +1178,23 @@ impl HeaderAction {
 
 /// Publish command icons from shared tool memory to every retained projection.
 pub fn tool_icon(state: &UiState, control: ToolbarControl) -> &'static str {
-    if let ToolbarControl::Command { command } = control
-        && let Some(icon) = state.commands.iter().find(|c| c.id == command).and_then(|c| c.icon)
-    {
-        return icon;
+    match control {
+        ToolbarControl::Command { command } => {
+            if let Some(icon) = state.commands.iter().find(|c| c.id == command).and_then(|c| c.icon) {
+                return icon;
+            }
+        }
+        ToolbarControl::Brush { id } => {
+            if let Some(face) = state.library_faces.brush_face(id) {
+                return face.icon;
+            }
+        }
+        ToolbarControl::BrushSet { set } => {
+            if let Some(face) = state.library_faces.sets.get(&set) {
+                return face.icon;
+            }
+        }
+        _ => {}
     }
     control.icon()
 }
@@ -1204,7 +1217,12 @@ pub fn tool_state(state: &UiState, control: ToolbarControl) -> (bool, bool) {
             .map_or((false, false), |c| (c.enabled, c.selected)),
         ToolbarControl::Brush { id } => (
             true,
-            state.brush.preset == id && state.layer_tools.tool == LayerCanvasTool::Paint,
+            state.library_faces.fallback_brush(id) == Some(state.brush.preset)
+                && state.layer_tools.tool == LayerCanvasTool::Paint,
+        ),
+        ToolbarControl::BrushSet { set } => (
+            true,
+            state.library_faces.active_set == Some(set) && state.layer_tools.tool == LayerCanvasTool::Paint,
         ),
         ToolbarControl::Size { tenths } => {
             (true, (state.brush.diameter - tenths as f32 / 10.).abs() < 0.01)
@@ -1217,21 +1235,21 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         &mut self,
         control: ToolbarControl,
         anchor: DrawerAnchor,
-    ) -> Result<UiChange, String> {
+    ) -> crate::session_gate::GateResult<UiChange> {
         if let Some(group)=control.tool_group() {return self.activate_tool_group(group,anchor);}
         if control == ToolbarControl::Divider {
             return Ok(UiChange::default());
         }
         if control.opens_menu() && matches!(anchor, DrawerAnchor::Phone { .. }) {
-            return self.dispatch(UiAction::Phone { action: crate::PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag } });
+            return Ok(self.dispatch(UiAction::Phone { action: crate::PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag } })?);
         }
         if control == ToolbarControl::ColorPicker {
-            return self.dispatch(control.action().unwrap());
+            return Ok(self.dispatch(control.action().unwrap())?);
         }
         if control == (ToolbarControl::Command { command: CommandId::Eyedropper })
             || (control.selectable() && self.state().layer_tools.tool.picks_color())
         {
-            return self.dispatch(UiAction::Invoke { command: CommandId::Eyedropper });
+            return Ok(self.dispatch(UiAction::Invoke { command: CommandId::Eyedropper })?);
         }
         let (enabled, selected) = tool_state(self.state(), control);
         if !enabled {

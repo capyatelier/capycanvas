@@ -293,6 +293,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.rendering_suspended = true;
         self.storage_activity.set_busy(false);self.storage_activity.touch();
         self.drawing_switch_pending = true;
+        self.brush_op_queue = Default::default();
         self.refresh_commands();
         Ok(tiles)
     }
@@ -331,12 +332,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.reduced_motion != previous.state.reduced_motion {
             self.set_reduced_motion(previous.state.reduced_motion)?;
         }
-        self.state.workspace = previous.state.workspace.clone();
         self.state.phone = PhoneState { menu: false, menu_navigation: Default::default(), capy_drag: false, slider: None, ..previous.state.phone.clone() };
         self.state.workspace_ready = previous.state.workspace_ready;
-        self.state.tool_slots = previous.state.tool_slots.clone();
         self.region_tools.last_fill = previous.region_tools.last_fill.or(self.region_tools.last_fill);
-        self.workspace_history = previous.workspace_history.clone();
+        let active_preset = self.state.brush.preset;
+        let active_tool = self.state.brush.tool;
+        let color_space = self.engine.document().composition().color.space;
+        let before_brush = self.tools.brush_in(active_preset, color_space).ok();
+        self.sync_inherit_from(previous);
+        self.brush_history = previous.brush_history.clone();
+        self.brush_settings = previous.brush_settings.clone();
         self.workspace_read_only = previous.workspace_read_only;
         self.managed_workspace = previous.managed_workspace.clone();
         self.state.fullscreen = previous.state.fullscreen;
@@ -356,6 +361,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.inherit_notice_ids(previous);
         self.papers.inherit(&previous.papers);
         self.reupload_cached_tips();
+        if !self.tools.exists(active_preset) {
+            let fallback = self
+                .tools
+                .deleted
+                .get(&active_preset)
+                .copied()
+                .unwrap_or_else(|| self.tools.tool(active_tool));
+            let _ = self.activate_brush_keeping_memory(fallback);
+        } else {
+            let after_brush = self.tools.brush_in(active_preset, color_space).ok();
+            let after_tool = self.tools.tool_of(active_preset);
+            if after_brush != before_brush || after_tool.is_some_and(|t| t != active_tool) {
+                let _ = self.activate_brush_keeping_memory(active_preset);
+            }
+        }
         self.apply_settings(previous.state.settings.clone())?;
         // View orientation/zoom belongs to this drawing; display size and scale
         // belong to the window and may have changed while this editor slept.
@@ -374,6 +394,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.automatic_camera_revision=self.state.camera.revision.checked_sub(navigation).ok_or("Camera revision moved backwards")?;
         self.restored_view=restored_view;
         self.sync_camera();
+        self.refresh_tools();
+        self.refresh_brush_settings();
         self.refresh_layer_presentation();
         self.refresh_commands();
         self.drawing_switch_pending = true;
@@ -890,7 +912,7 @@ mod tests {
             assert!(std::thread::spawn(move||tile.decode_on_worker()).join().unwrap().is_err());
         }
         let mut drawing=UiSession::new(Recorder {showing_drawing:true,..sources()},document,[1000,1000],Platform::Gtk).unwrap();
-        drawing.state.workspace=WorkspaceState::default();
+        drawing.mutate_session(|m| *m.workspace = WorkspaceState::default()).unwrap();
         let mut drawing=launched(drawing);
         drawing.dispatch(UiAction::SelectBrush {id:DefaultBrushPreset::GPen as u32}).unwrap();
         drawing.frame(0,0).unwrap();

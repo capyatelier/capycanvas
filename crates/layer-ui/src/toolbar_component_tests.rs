@@ -473,10 +473,7 @@ fn toolbar_components_have_atomic_bounds_and_fill_remaining_width() {
     ]
     .into_iter()
     .enumerate()
-    .map(|(i, control)| ToolbarTile { slider_style: Default::default(),
-        id: i as u32 + 1,
-        control,
-    })
+    .map(|(i, control)| ToolbarTile::new(i as u32 + 1, control))
     .collect();
     for style in [
         TileStyle::Small,
@@ -520,14 +517,8 @@ fn toolbar_components_have_atomic_bounds_and_fill_remaining_width() {
         tool_options_layout(36., 36., Axis::Vertical, &[[100., 30.]], [32., 32.], 6.);
     assert!(fields[0].is_none() && more.height > 0.);
     let duplicates = vec![
-        ToolbarTile { slider_style: Default::default(),
-            id: 1,
-            control: ToolbarControl::TOOL_OPTIONS,
-        },
-        ToolbarTile { slider_style: Default::default(),
-            id: 2,
-            control: ToolbarControl::TOOL_OPTIONS,
-        },
+        ToolbarTile::new(1, ToolbarControl::TOOL_OPTIONS),
+        ToolbarTile::new(2, ToolbarControl::TOOL_OPTIONS),
     ];
     let layout = toolbar_tile_layout(
         900.,
@@ -690,10 +681,7 @@ fn toolbar_drawer_measurement_contains_all_components_across_styles_and_widths()
         for count in 1..=5 {
             for shift in 0..controls.len() {
                 let tiles: Vec<_> = (0..count)
-                    .map(|i| ToolbarTile { slider_style: Default::default(),
-                        id: i as u32 + 1,
-                        control: controls[(i + shift) % controls.len()],
-                    })
+                    .map(|i| ToolbarTile::new(i as u32 + 1, controls[(i + shift) % controls.len()]))
                     .collect();
                 for extra in (0..600).step_by(11) {
                     let width = style.size()[0] + 8. + extra as f32;
@@ -850,10 +838,10 @@ fn slider_expansion_fills_rows_without_stretching_neighbors() {
         let gap = style.gap();
         let mut tiles = vec![
             ToolbarTile { id: 1, control: ToolbarControl::BrushSizeSlider,
-                slider_style: ToolbarSliderStyle { show_value: true, expand: true } },
+                slider_style: ToolbarSliderStyle { show_value: true, expand: true }, library_added: false },
             ToolbarTile { id: 2, control: ToolbarControl::BrushStrengthSlider,
-                slider_style: ToolbarSliderStyle { show_value: true, expand: true } },
-            ToolbarTile { id: 3, control: ToolbarControl::Color, slider_style: Default::default() },
+                slider_style: ToolbarSliderStyle { show_value: true, expand: true }, library_added: false },
+            ToolbarTile::new(3, ToolbarControl::Color),
         ];
         let width = w * 2. + gap;
         let height = 800.;
@@ -910,14 +898,8 @@ fn slider_readouts_have_numeric_values_units_and_localized_labels() {
 #[test]
 fn vertical_options_shrink_before_reflowing_and_keep_more_accessible() {
     let tiles = vec![
-        ToolbarTile { slider_style: Default::default(),
-            id: 1,
-            control: ToolbarControl::Color,
-        },
-        ToolbarTile { slider_style: Default::default(),
-            id: 2,
-            control: ToolbarControl::TOOL_OPTIONS,
-        },
+        ToolbarTile::new(1, ToolbarControl::Color),
+        ToolbarTile::new(2, ToolbarControl::TOOL_OPTIONS),
     ];
     for style in [
         TileStyle::Small,
@@ -1004,10 +986,7 @@ fn toolbar_toolboxes_pack_rows_and_span_dividers_and_options() {
     let tiles: Vec<_> = controls
         .into_iter()
         .enumerate()
-        .map(|(i, control)| ToolbarTile { slider_style: Default::default(),
-            id: i as u32,
-            control,
-        })
+        .map(|(i, control)| ToolbarTile::new(i as u32, control))
         .collect();
     for style in [
         TileStyle::Small,

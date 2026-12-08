@@ -999,7 +999,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(gesture) = self.effect_gesture.as_mut() else { return Ok(()) };
         let Some(action) = gesture.latest.take().filter(|action| gesture.shown.as_ref() != Some(action)) else { return Ok(()) };
         gesture.shown = Some(action.clone());
-        if let Err(error) = self.effect_action(action) {
+        if let Err(error) = self.effect_action_ungated(action) {
             self.cancel_effect_gesture()?;
             return Err(error);
         }
@@ -1045,7 +1045,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if phase==ContactPhase::Down {self.require_idle()?;self.layer_interaction.gradient_before=Some(self.layer_interaction.gradient.clone());}
             else if self.layer_interaction.gradient_before.is_none() {return Ok(());}
             if phase==ContactPhase::Cancel || self.workspace_read_only || self.workspace_transition || self.rendering_suspended {self.cancel_effect_gesture()?;return Ok(());}
-            if let Err(reason)=self.effect_action(action) {self.cancel_effect_gesture()?;return Err(reason);}
+            if let Err(reason)=self.effect_action_ungated(action) {self.cancel_effect_gesture()?;return Err(reason);}
             if phase==ContactPhase::Up {self.layer_interaction.gradient_before=None;}
             return Ok(());
         }
@@ -1076,7 +1076,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_effect_gesture()?;
                 return Ok(());
             }
-            if let Err(error) = self.effect_action(action) {
+            if let Err(error) = self.effect_action_ungated(action) {
                 self.cancel_effect_gesture()?;
                 return Err(error);
             }
@@ -1130,12 +1130,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if phase == ContactPhase::Up && action.sets_path_property() {
             self.effect_gesture = None;
             self.end_path_preview();
-            let committed = self.effect_action(action);
+            let committed = self.effect_action_ungated(action);
             self.property_editor.commit_revision(self.engine.document().revision);
             return committed;
         }
         for action in earlier.into_iter().chain([action]) {
-            if let Err(error) = self.effect_action(action) {
+            if let Err(error) = self.effect_action_ungated(action) {
                 self.cancel_effect_gesture()?;
                 return Err(error);
             }
@@ -1311,18 +1311,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             None => match self.papers.take_texture_import(request) {
                 crate::paper_library::BrushImportTarget::Apply(preset) => {
-                    if self.tools.type_defaults(preset).is_ok_and(|brush| crate::tool_settings::reads_texture(&brush)) {
-                        if preset == self.state.brush.preset
-                            && let Some(session) = self.brush_settings.as_mut()
-                        {
-                            session.history.break_coalescing();
-                        }
-                        let asset = layer_core::paper::paper_asset_id(id);
-                        self.tools.set_texture(preset, crate::SavedBrushTexture::Image { asset })?;
-                        if preset == self.state.brush.preset && self.layer_interaction.tool == LayerCanvasTool::Paint {
-                            self.reconfigure_active_brush()?;
-                        } else {
-                            self.refresh_tools();
+                    let asset = layer_core::paper::paper_asset_id(id);
+                    if !self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::TextureImported { preset, asset: asset.clone() }) {
+                        match self.apply_imported_texture_to_brush(preset, asset.clone()) {
+                            Ok(()) => {}
+                            Err(GateError::Deferred) => {
+                                self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::TextureImported { preset, asset });
+                            }
+                            Err(GateError::Failed(error)) => return Err(error),
                         }
                     }
                 }
@@ -1334,6 +1330,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_document();
         self.refresh_brush_settings();
         Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::SETTINGS | regions::HOST, true))
+    }
+    pub(super) fn apply_imported_texture_to_brush(&mut self, preset: u32, asset: String) -> GateResult<()> {
+        if !self.tools.exists(preset) || !self.tools.type_defaults(preset).is_ok_and(|brush| crate::tool_settings::reads_texture(&brush)) {
+            return Ok(());
+        }
+        let before = self.tools.values(preset);
+        self.try_mutate_session(|m| m.tools.set_texture(preset, crate::SavedBrushTexture::Image { asset }))?;
+        let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_TEXTURE, preset);
+        self.record_brush_values_edit(preset, before, label);
+        if preset == self.state.brush.preset && self.layer_interaction.tool == LayerCanvasTool::Paint {
+            self.reconfigure_active_brush()?;
+        } else {
+            self.refresh_tools();
+        }
+        Ok(())
     }
     fn filter_insertion(&self, effect: Arc<str>, destination: Option<(OccurrenceHandle, u64)>) -> Result<Option<FilterInsertion>, String> {
         if let Some((owner, epoch)) = destination {
@@ -1426,10 +1437,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         layer_render::FilterPreparation::new(key, program, scene)
     }
-    fn insert_effect(&mut self, effect: Arc<str>, destination: Option<(OccurrenceHandle, u64)>) -> Result<(), String> {
+    fn insert_effect(&mut self, effect: Arc<str>, destination: Option<(OccurrenceHandle, u64)>) -> GateResult<()> {
         let choosing = destination.is_none() && self.filter_drawer_open();
+        if !choosing && self.state.customization.drawer.as_ref().is_none_or(|d| d.layer_properties.is_none()) {
+            self.check_session_gate()?;
+        }
         match self.filter_insertion(effect, destination)? {
-            Some(FilterInsertion::Select(handle)) => return self.layer_action(crate::LayerAction::Select { id: occurrence_token(handle), mask: false }),
+            Some(FilterInsertion::Select(handle)) => return Ok(self.layer_action(crate::LayerAction::Select { id: occurrence_token(handle), mask: false })?),
             Some(FilterInsertion::Edit(edit, operations)) => self.layer_edit_with(*edit, operations)?,
             None => return Ok(()),
         }
@@ -1438,14 +1452,27 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let Some(drawer) = self.state.customization.drawer.as_mut().filter(|d| d.layer_properties.is_some()) {
                 drawer.layer_properties = Some(true);
             } else {
-                self.state.workspace.layout.reveal_after(Panel::Properties, Panel::Adjustments)?;
+                self.try_mutate_session(|m| m.workspace.layout.reveal_after(Panel::Properties, Panel::Adjustments))?;
             }
         }
         Ok(())
     }
-    pub(super) fn effect_action(&mut self, action: EffectAction) -> Result<(), String> {
-        if let Some(result) = self.mask_property_action(&action) { return result; }
+    pub(super) fn effect_action(&mut self, action: EffectAction) -> GateResult<()> {
+        if let Some(result) = self.mask_property_action(&action) { return Ok(result?); }
+        if self.selection_masks.target().is_some() && !matches!(action, EffectAction::Gesture { .. } | EffectAction::Gradient {target:GradientDestination::Tool {..},..}) {
+            return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_ARTWORK_REQUIRED).to_string().into());
+        }
+        match action {
+            EffectAction::Insert { effect } => self.insert_effect(effect, None),
+            EffectAction::InsertAttached { effect, owner, epoch } => {
+                self.insert_effect(effect, Some((occurrence_handle(owner)?, epoch)))
+            }
+            other => Ok(self.effect_action_ungated(other)?),
+        }
+    }
 
+    pub(super) fn effect_action_ungated(&mut self, action: EffectAction) -> Result<(), String> {
+        if let Some(result) = self.mask_property_action(&action) { return result; }
         if self.selection_masks.target().is_some() && !matches!(action, EffectAction::Gesture { .. } | EffectAction::Gradient {target:GradientDestination::Tool {..},..}) {return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_ARTWORK_REQUIRED).to_string());}
         match action {
             EffectAction::LayerOpacity {layer,opacity} => { self.set_layer_opacity(Some(layer), opacity)?; }
@@ -1513,7 +1540,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if matches!(operation,NumericOperation::Value{value} if value==old) {return Ok(());}
                 let resolved=domain.numeric().resolve(old,operation).map_err(|_|self.state.localization.text(MessageId::RESOURCES_ERROR_INVALID_CURVE_COORDINATE).to_string())?;
                 let Some(point)=curves::numeric_point(&points,index,axis,domain,resolved.value) else{return Ok(());};
-                return self.effect_action(EffectAction::CurvePoint{layer,key,index:Some(index),point,remove:false});
+                return self.effect_action_ungated(EffectAction::CurvePoint{layer,key,index:Some(index),point,remove:false});
             }
             EffectAction::CurveRemoveAt{layer,key,epoch,point,extent,point_count}=> {
                 if !self.curve_action_target(layer,&key,epoch){return Ok(());}
@@ -1522,7 +1549,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some(index)=curves::hit(&points,point,extent) else{return Ok(());};
                 if index==0 || index+1==points.len(){return Ok(());}
                 self.cancel_effect_gesture()?;
-                self.effect_action(EffectAction::CurvePoint{layer,key,index:Some(index),point:points[index],remove:true})?;
+                self.effect_action_ungated(EffectAction::CurvePoint{layer,key,index:Some(index),point:points[index],remove:true})?;
                 self.refresh_document();return Ok(());
             }
             EffectAction::CurveContact{layer,key,epoch,phase,point,extent}=> {
@@ -1562,7 +1589,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if modifiers.command || modifiers.alt{return Ok(());}
                 if matches!(key_event.as_str(),"Delete"|"Backspace") {
                     self.cancel_effect_gesture()?;
-                    return self.effect_action(action(points[index],true));
+                    return self.effect_action_ungated(action(points[index],true));
                 }
                 let (axis,direction)=match key_event.as_str(){"ArrowLeft"=>(0,-1.),"ArrowRight"=>(0,1.),"ArrowUp"=>(1,1.),"ArrowDown"=>(1,-1.),_=>return Ok(())};
                 if axis==0 && (index==0 || index+1==points.len()){return Ok(());}
@@ -1590,7 +1617,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_SELECT_PROPERTY_LAYER).to_string());
                 }
                 let value = property_value(&view, key, &action, self.state.colors.definition(), &self.state.localization)?;
-                return self.effect_action(EffectAction::Set { layer, key: key.clone(), value });
+                return self.effect_action_ungated(EffectAction::Set { layer, key: key.clone(), value });
             }
             EffectAction::Gesture { phase, action } => return self.effect_gesture_action(phase, *action),
             EffectAction::Gradient {target,edit}=>return self.gradient_action(target,edit),
@@ -1645,15 +1672,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else if points.len() < 32 && !remove {
                     let _=layer_core::curves::curve_place_knot(&mut points,[point[0].clamp(0.,1.),point[1].clamp(0.,1.)]);
                 }
-                return self.effect_action(EffectAction::Set {
+                return self.effect_action_ungated(EffectAction::Set {
                     layer,
                     key,
                     value: EffectValue::Curve(points),
                 });
             }
-            EffectAction::Insert { effect } => self.insert_effect(effect, None)?,
-            EffectAction::InsertAttached { effect, owner, epoch } => {
-                self.insert_effect(effect, Some((occurrence_handle(owner)?, epoch)))?;
+            EffectAction::Insert { .. } | EffectAction::InsertAttached { .. } => {
+                unreachable!("EffectAction::Insert is routed through effect_action")
             }
             EffectAction::Set {
                 layer: id,

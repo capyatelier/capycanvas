@@ -211,7 +211,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.state.camera.revision.checked_sub(self.automatic_camera_revision).expect("Automatic camera revision exceeds camera revision")
     }
     fn session_document_state(&self)->SessionDocumentState {
-        let UiState {fill_gesture:_,tilt_calibration:_,pressure_calibration:_,camera,document_file,tool_slots:_,histogram:_,waveform:_,tonal_histogram:_,localization:_,command_search:_,soft_proof:_,preview_sdr:_,hdr_display_available:_,gallery_available:_,screen:_,gamut_warning:_,revision:_,fullscreen:_,reduced_motion:_,high_contrast:_,workspace:_,phone:_,workspace_ready:_,brush:_,colors:_,color_library:_,color_picker:_,tool_settings:_,key_settings:_,brush_changed:_,brush_settings:_,tool_extra:_,toolbar_context_generation:_,tool_actions:_,tool_set:_,tool_panels:_,canvas_bar:_,layers:_,layer_tools:_,new_drawing:_,adjustments:_,filter_picker:_,filter_categories:_,filter_catalog_revision:_,layer_properties:_,tabs:_,commands:_,settings:_,theme:_,palette:_,settings_open:_,preferences:_,customization:_,platform:_,requests:_,host_error:_,notice:_}=&self.state;
+        let UiState {fill_gesture:_,tilt_calibration:_,pressure_calibration:_,camera,document_file,tool_slots:_,library_faces:_,histogram:_,waveform:_,tonal_histogram:_,localization:_,command_search:_,soft_proof:_,preview_sdr:_,hdr_display_available:_,gallery_available:_,screen:_,gamut_warning:_,revision:_,fullscreen:_,reduced_motion:_,high_contrast:_,workspace:_,phone:_,workspace_ready:_,brush:_,colors:_,color_library:_,color_picker:_,tool_settings:_,key_settings:_,brush_changed:_,brush_settings:_,tool_extra:_,toolbar_context_generation:_,tool_actions:_,tool_set:_,tool_panels:_,canvas_bar:_,layers:_,layer_tools:_,new_drawing:_,adjustments:_,filter_picker:_,filter_categories:_,filter_catalog_revision:_,layer_properties:_,tabs:_,commands:_,settings:_,theme:_,palette:_,settings_open:_,preferences:_,customization:_,platform:_,requests:_,host_error:_,notice:_}=&self.state;
         self.files.session_state(document_file,SessionCamera::capture(camera))
     }
     pub fn session_stamp(&self)->SessionStamp {
@@ -224,14 +224,14 @@ impl<R:CanvasRenderer> UiSession<R> {
             panel_measurements:_,panel_copy:_,customization_copy:_,command_search:_,last_toolbar_context:_,frame_commands_pending:_,published_idle:_,brush_stamps:_,canvas_bar:_,notices:_,
             pen:_,pen_input:_,finger:_,input_pending:_,host_requests_changed:_,deferred_change:_,pen_contact:_,discarded_contacts:_,rendering_suspended:_,window_hidden:_,frame_clock:_,storage_activity:_,drawing_switch_pending:_,launch_finished:_,launch_revealing:_,workspace_attention:_,host_attention:_,touch:_,navigation:_,navigator_drag:_,
             effect_gesture:_,preview_target:_,paper_preview:_,papers:_,object_motion:_,property_editor:_,layer_context_receipt:_,layer_drop_receipt:_,sdr_gesture:_,last_proof_mode:_,proof_setup_pending:_,filter_previews:_,
-            eyedropper:_,region_tools:_,selection_tools:_,tonal_tools:_,painted_selections:_,vector_lines:_,vector_moves:_,vector_paths:_,vector_points:_,figure_options:_,brush_settings:_,brush_pad:_,deferred_edits:_,active_dispatch_seq:_,wet_waits:_,switch_contacts:_,selection_masks:_,
+            eyedropper:_,region_tools:_,selection_tools:_,tonal_tools:_,painted_selections:_,vector_lines:_,vector_moves:_,vector_paths:_,vector_points:_,figure_options:_,brush_settings:_,brush_history:_,brush_pad:_,deferred_edits:_,active_dispatch_seq:_,wet_waits:_,switch_contacts:_,selection_masks:_,
             canvas_size:_,image_size:_,frequency_separation:_,vector_simplify:_,content_bounds:_,conversion:_,rulers:_,retouch:_,operation:_,objects:_,
             system_theme:_,system_accent:_,platform_prediction_available:_,logical_viewport:_,initial_fit:_,restored_view:_,preparation_context:_,toolbar_brushes:_,
             automatic_camera_revision:_,workspace_view_revision:_,divider_drag:_,edge_contacts:_,floating_resize:_,floating_auto_fit:_,workspace_drag:_,workspace_tab_drag:_,
             workspace_drag_tabs:_,workspace_model_revision:_,workspace_content_revision:_,workspace_history:_,
             workspace_transition:_,workspace_read_only:_,workspace_preview:_,managed_workspace:_,interaction:_,
             cursor:_,next_request:_,layer_interaction:_,layer_preview_revisions:_,effect_catalog:_,
-            tilt_calibration:_,tilt_meter_changed:_,tools:_,tool_origin:_,pending_tool_drawer:_,new_drawing:_,color_editor:_,palette_prompt:_,paper_picker:_,new_drawing_order:_,canvas_transition:_,profiles:_}=self;
+            tilt_calibration:_,tilt_meter_changed:_,tools:_,tool_origin:_,pending_tool_drawer:_,new_drawing:_,color_editor:_,palette_prompt:_,paper_picker:_,new_drawing_order:_,canvas_transition:_,profiles:_,brush_op_queue:_}=self;
         self.require_session_capture()?;
         match self.wet_waits.closing.map(|capture|engine.wet_capture(capture)) {
             Some(None)=>return Err(super::document_files::FileFailure::CanvasOperation.message(self.localization())),

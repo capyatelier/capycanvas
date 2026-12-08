@@ -143,7 +143,7 @@ impl WorkspacePreset {
         let tiles = controls.iter().map(|&control| {
             let id = layout.next_tile_id;
             layout.next_tile_id += 1;
-            ToolbarTile { slider_style: Default::default(), id, control }
+            ToolbarTile::new(id, control)
         }).collect::<Vec<_>>();
         layout.panel_mut(Panel::Commands).unwrap().tiles_mut().unwrap().splice(0..0, tiles);
     }
@@ -171,7 +171,7 @@ impl WorkspacePreset {
         let tiles=controls.iter().map(|&control| {
             let id=layout.next_tile_id;
             layout.next_tile_id+=1;
-            ToolbarTile { slider_style: Default::default(),id,control}
+            ToolbarTile::new(id, control)
         }).collect();
         *layout.panel_mut(Panel::Toolbar).unwrap().tiles_mut().unwrap()=tiles;
     }
@@ -221,7 +221,7 @@ impl WorkspacePreset {
                 .map(|&control| {
                     let id = layout.next_tile_id;
                     layout.next_tile_id += 1;
-                    ToolbarTile { slider_style: Default::default(), id, control }
+                    ToolbarTile::new(id, control)
                 })
                 .collect();
             let config = layout.panels.iter_mut().find(|p| p.id == panel).unwrap();

@@ -3656,7 +3656,7 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
     press(&mut s, 400, &[empty, empty]);
     assert!(s.selected_vector_items().is_none() && s.state.canvas_bar.is_none(), "tapping empty canvas in EditPoints deselects");
 
-    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     s.set_viewport([412., 891.], [412, 891]).unwrap();
     invoke(&mut s, CommandId::ScaleRotate);
     assert_eq!(s.state.canvas_bar.as_ref().unwrap().placement, CanvasBarPlacement::BottomEdge, "phone places vector bar on bottom edge");
@@ -4187,7 +4187,7 @@ fn figure_on_vector_layer_uses_vector_pen_width_not_eraser_size() {
 #[test]
 fn move_label_and_outline_width_copy_match_across_surfaces() {
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
     invoke(&mut s, CommandId::Move);
     let paint_move = s.state.tool_set.subtools.iter().find(|i| i.action == UiAction::Invoke { command: CommandId::Move }
         || matches!(i.action, UiAction::ChooseToolVariant { variant: ToolVariant::Command { command: CommandId::Move }, .. })).expect("Move in Operation Tool Set");
@@ -4278,7 +4278,7 @@ fn erase_to_intersection_follows_pen_tip_even_with_a_180px_eraser() {
 #[test]
 fn phone_drawer_closes_on_vector_eraser_mode_and_brush_choice() {
     let mut s = session(Platform::Gtk);
-    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     s.set_viewport([412., 891.], [412, 891]).unwrap();
     invoke(&mut s, CommandId::NewVectorLayer);
 

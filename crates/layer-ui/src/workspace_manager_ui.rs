@@ -17,6 +17,8 @@ pub enum WorkspaceCommand {
     SaveToolbar { panel: Panel },
     NewToolbar { group: Option<u32> },
     ReadLayout,
+    BrushLibraryOp { op: Box<crate::BrushLibraryOp> },
+    SetLibraryTile { set: crate::SetKey, add: bool },
     Input { input: crate::WorkspaceInput },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

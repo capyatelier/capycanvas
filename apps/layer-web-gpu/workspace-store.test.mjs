@@ -11,7 +11,7 @@ export async function checkWorkspaceStore({evaluate}) {
     const {createWorkspaceStore} = await import(resources.find(n => /workspace-store\\.[a-f0-9]+\\.js$/.test(n)) || './workspace-store.js');
     const name = 'capycanvas.contract.' + crypto.randomUUID();
     let now = 1000;
-    const reduce = (snapshot, request, pending, _now, _live, _at, compatibility) => glue.workspace_database(snapshot, request, pending, now, undefined, 0, compatibility);
+    const reduce = (snapshot, request, pending, _now, _live, _at, compatibility, decode, bytes) => glue.workspace_database(snapshot, request, pending, now, undefined, 0, compatibility, decode, bytes);
     const store = createWorkspaceStore(reduce, {name});
     const normalize = reply => {
       if (reply.type === 'list') reply.value.sort((a,b) => a.id.localeCompare(b.id));
@@ -22,7 +22,10 @@ export async function checkWorkspaceStore({evaluate}) {
     try {
       for (const fixture of ${JSON.stringify(fixtures)}) {
         now = fixture.now;
-        try { results.push(normalize(JSON.parse(await store.execute(JSON.stringify(fixture.request))))); }
+        const req = fixture.request.type === 'import_package' && fixture.request.payload?.kind === 'bytes'
+          ? { header: JSON.stringify({ ...fixture.request, payload: undefined }), bytes: new Uint8Array(fixture.request.payload.value) }
+          : JSON.stringify(fixture.request);
+        try { results.push(normalize(JSON.parse(await store.execute(req)))); }
         catch (e) { results.push({error:JSON.parse(e).kind}); }
       }
       // A cached read must still reject an invalid pending-delivery request.
@@ -68,7 +71,275 @@ export async function checkWorkspaceStore({evaluate}) {
   assert.equal(result.upgradeError, "unsupported_schema");
   assert.equal(result.unavailableError, "unavailable"); assert.equal(result.quotaError, "storage_full");
   console.log(`PASS: ${fixtures.length} IndexedDB/SQLite contract cases, aborted transaction, newer database, unavailable storage and quota errors`);
-  await checkWorkspaceSnapshots(evaluate, fixtures[0].request);
+  await checkBrushLibraryIndexedDb(evaluate, fixtures[0].request);
+  const snapshotCommit = structuredClone(fixtures[0].request);
+  delete snapshotCommit.batch.editing_json;
+  delete snapshotCommit.batch.editing_fields;
+  await checkWorkspaceSnapshots(evaluate, snapshotCommit);
+}
+
+async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
+  const result = await evaluate(`(async () => {
+    const resources = performance.getEntriesByType('resource').map(r => r.name);
+    const glue = await import(resources.find(n => /layer_web_gpu\\.[a-f0-9]+\\.js$/.test(n)) || './pkg/layer_web_gpu.js');
+    const {createWorkspaceStore} = await import(resources.find(n => /workspace-store\\.[a-f0-9]+\\.js$/.test(n)) || './workspace-store.js');
+    const name = 'capycanvas.brush-ops.' + crypto.randomUUID();
+    let now = 10000;
+    const reduce = (snapshot, request, pending, _now, _live, _at, compatibility, decode, bytes) =>
+      glue.workspace_database(snapshot, request, pending, now, undefined, 0, compatibility, decode, bytes);
+    const store = createWorkspaceStore(reduce, {name});
+    const decodedStore = createWorkspaceStore(reduce, {name, decode: true});
+    const ownerA = {id: 'win-a', epoch: '1'};
+    const ownerB = {id: 'win-b', epoch: '1'};
+    const exec = async (req, target = store) => JSON.parse(await target.execute(JSON.stringify(req)));
+    const expectErr = async (req, target = store) => {
+      try { await target.execute(JSON.stringify(req)); return null; }
+      catch (e) { return JSON.parse(e).kind; }
+    };
+    const editDb = async mutator => {
+      const db = await new Promise((resolve, reject) => {
+        const r = indexedDB.open(name, 1);
+        r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error);
+      });
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('workspace', 'readwrite');
+          const os = tx.objectStore('workspace');
+          const rd = os.get('database');
+          rd.onsuccess = () => {
+            const parsed = JSON.parse(rd.result.snapshot);
+            mutator(parsed);
+            os.put({id: 'database', snapshot: JSON.stringify(parsed)});
+          };
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error);
+        });
+      } finally { db.close(); }
+    };
+    const readDb = async () => {
+      const db = await new Promise((resolve, reject) => {
+        const r = indexedDB.open(name, 1);
+        r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error);
+      });
+      try {
+        return await new Promise((resolve, reject) => {
+          const rd = db.transaction('workspace').objectStore('workspace').get('database');
+          rd.onsuccess = () => resolve(JSON.parse(rd.result.snapshot));
+          rd.onerror = () => reject(rd.error);
+        });
+      } finally { db.close(); }
+    };
+    try {
+      const seed = ${JSON.stringify(initialCommit)};
+      const wsId = seed.batch.writes[0].id;
+      const wsOwner = seed.batch.owner;
+      await exec(seed);
+
+      const dupA = await exec({
+        type: 'apply_op', operation_id: 'op-dup-a', owner: ownerA, now,
+        op: {kind: 'brush', value: {op: {op: 'duplicate_brush', value: {id: 1, save_as_new: false}}, language: 'en'}}
+      });
+      const dupAResend = await exec({
+        type: 'apply_op', operation_id: 'op-dup-a', owner: ownerA, now: now + 5,
+        op: {kind: 'brush', value: {op: {op: 'duplicate_brush', value: {id: 1, save_as_new: false}}, language: 'en'}}
+      });
+      const dupAConflict = await expectErr({
+        type: 'apply_op', operation_id: 'op-dup-a', owner: ownerA, now: now + 6,
+        op: {kind: 'brush', value: {op: {op: 'new_set', value: {tool: 'pen'}}, language: 'en'}}
+      });
+      const dupB = await exec({
+        type: 'apply_op', operation_id: 'op-dup-b', owner: ownerB, now: now + 10,
+        op: {kind: 'brush', value: {op: {op: 'duplicate_brush', value: {id: 1, save_as_new: false}}, language: 'en'}}
+      });
+      const idA = dupA.value.value.receipt.effect.value;
+      const idB = dupB.value.value.receipt.effect.value;
+
+      let abortSecond = true;
+      const crashed = createWorkspaceStore((...args) => {
+        if (abortSecond && !args[2] && JSON.parse(args[1]).type === 'apply_op') {
+          abortSecond = false;
+          throw JSON.stringify({kind: 'failed_write', message: 'Simulated crash after journal'});
+        }
+        return reduce(...args);
+      }, {name});
+      const crashOp = {
+        type: 'apply_op', operation_id: 'op-crash-set', owner: ownerA, now: now + 20,
+        op: {kind: 'brush', value: {op: {op: 'new_set', value: {tool: 'pen'}}, language: 'en'}}
+      };
+      const crashErr = await expectErr(crashOp, crashed);
+      crashed.close();
+      const pendingBefore = await exec({type: 'pending_ops'});
+      const recovered = await exec(crashOp);
+      const pendingAfter = await exec({type: 'pending_ops'});
+      const setKey = recovered.value.value.receipt.effect.value[1];
+
+      const rawEditing = (await readDb()).editing;
+      const structuralRefusals = [];
+      for (const fields of [[''], ['/tools'], ['/tools/brushes/' + idA], ['/tools/pins'], null]) {
+        structuralRefusals.push(await expectErr({
+          type: 'commit',
+          batch: {
+            operation_id: 'bad-leaf-' + structuralRefusals.length,
+            owner: ownerA, editing_json: rawEditing, editing_fields: fields,
+            writes: [], components: {}, bindings: []
+          }
+        }));
+      }
+
+      await editDb(db => {
+        const ed = JSON.parse(db.editing);
+        ed.colors = 'corrupt';
+        ed.tools.preview_size = 'corrupt';
+        db.editing = JSON.stringify(ed);
+      });
+      await exec({
+        type: 'apply_op', operation_id: 'op-pin', owner: ownerA, now: now + 30,
+        op: {kind: 'brush', value: {op: {op: 'set_pin', value: {id: 1, pinned: true}}, language: 'en'}}
+      });
+      const edAfterOp = JSON.parse((await readDb()).editing);
+      const leafState = JSON.parse(rawEditing);
+      leafState.tools.overrides[String(idB)] = {spacing: 0.44};
+      await exec({
+        type: 'commit',
+        batch: {
+          operation_id: 'leaf-ok', owner: ownerA,
+          editing_json: JSON.stringify(leafState),
+          editing_fields: ['/tools/overrides/' + idB + '/spacing'],
+          writes: [], components: {}, bindings: []
+        }
+      });
+      const edAfterLeaf = JSON.parse((await readDb()).editing);
+
+      await exec({
+        type: 'apply_op', operation_id: 'op-del-a', owner: ownerB, now: now + 40,
+        op: {kind: 'brush', value: {op: {op: 'delete_brush', value: {id: idA}}, language: 'en'}}
+      });
+      const tombLeaf = JSON.parse(rawEditing);
+      tombLeaf.tools.overrides[String(idA)] = {spacing: 0.5};
+      const tombErr = await expectErr({
+        type: 'commit',
+        batch: {
+          operation_id: 'leaf-tomb', owner: ownerA,
+          editing_json: JSON.stringify(tombLeaf),
+          editing_fields: ['/tools/overrides/' + idA + '/spacing'],
+          writes: [], components: {}, bindings: []
+        }
+      });
+
+      const addTile = await exec({
+        type: 'apply_op', operation_id: 'op-tile-add', owner: wsOwner, now: now + 50,
+        op: {kind: 'set_library_tile', value: {
+          workspace_id: wsId, fence: '1',
+          expected: {metadata: '1', layout: '1', working: '0'},
+          set: setKey, add: true, now: now + 50, language: 'en'
+        }}
+      });
+      await exec({
+        type: 'apply_op', operation_id: 'op-del-set', owner: ownerB, now: now + 60,
+        op: {kind: 'brush', value: {op: {op: 'delete_set', value: {set: setKey, mode: {mode: 'delete_own_return_builtins'}}}, language: 'en'}}
+      });
+      const tileDeletedAddErr = await expectErr({
+        type: 'apply_op', operation_id: 'op-tile-add-dead', owner: wsOwner, now: now + 70,
+        op: {kind: 'set_library_tile', value: {
+          workspace_id: wsId, fence: '1',
+          expected: addTile.value.value.generations,
+          set: setKey, add: true, now: now + 70, language: 'en'
+        }}
+      });
+      const tileRemoveAfterDelete = await exec({
+        type: 'apply_op', operation_id: 'op-tile-rm-dead', owner: wsOwner, now: now + 80,
+        op: {kind: 'set_library_tile', value: {
+          workspace_id: wsId, fence: '1',
+          expected: addTile.value.value.generations,
+          set: setKey, add: false, now: now + 80, language: 'en'
+        }}
+      });
+
+      const exported = await exec({
+        type: 'export_package', operation_id: 'op-exp', owner: wsOwner,
+        id: wsId, entity: null, language: 'en', now: now + 90
+      });
+      const pkgBytes = new Uint8Array(exported.value.bytes);
+      const importHeader = JSON.stringify({
+        type: 'import_package', operation_id: 'op-imp', owner: ownerB,
+        expected: 'workspace_backup', now: now + 100, language: 'en', bind_window: true
+      });
+      const importedDecoded = await decodedStore.execute({ header: importHeader, bytes: pkgBytes });
+      const toolsDecoded = await decodedStore.execute(JSON.stringify({type: 'tools', language: 'en'}));
+      const editingDecoded = await decodedStore.execute(JSON.stringify({type: 'editing', language: 'en'}));
+
+      now = now + 7 * 24 * 60 * 60 * 1000 + 5000;
+      await exec({type: 'maintenance', owner: null, clear_older: false});
+      const afterAgePrune = Object.keys((await readDb()).op_results || {}).length;
+
+      await editDb(db => {
+        db.op_results = {};
+        for (let i = 0; i < 4102; i++) {
+          db.op_results['bulk-' + i] = {
+            hash: 'h',
+            result: {kind: 'brush', value: {receipt: {changed: false, label: '', target_brush: null, target_set: null, patch: {}, slot_changes: [], effect: {kind: 'none'}}, editing_generation: 0}},
+            recorded_at_ms: now + i,
+            seq: i
+          };
+        }
+      });
+      now += 5000;
+      await exec({
+        type: 'apply_op', operation_id: 'op-count-prune', owner: ownerA, now,
+        op: {kind: 'brush', value: {op: {op: 'set_pin', value: {id: 1, pinned: false}}, language: 'en'}}
+      });
+      const afterCountDb = await readDb();
+      const afterCountPrune = Object.keys(afterCountDb.op_results || {}).length;
+      const oldestDropped = !('bulk-0' in afterCountDb.op_results);
+      const newestKept = 'op-count-prune' in afterCountDb.op_results;
+
+      return {
+        sameId: JSON.stringify(dupA) === JSON.stringify(dupAResend),
+        uniqueIds: idA !== idB,
+        dupAConflict,
+        crashErr,
+        pendingBeforeCount: pendingBefore.value.length,
+        pendingAfterCount: pendingAfter.value.length,
+        structuralRefusals,
+        malformedOpOk: edAfterOp.colors === 'corrupt' && edAfterOp.tools.preview_size === 'corrupt',
+        malformedLeafOk: edAfterLeaf.colors === 'corrupt' && edAfterLeaf.tools.preview_size === 'corrupt',
+        tombErr,
+        tileDeletedAddErr,
+        tileRemoved: tileRemoveAfterDelete.value.value.head != null,
+        importedDecodedType: typeof importedDecoded === 'object' ? importedDecoded.type : null,
+        toolsDecodedType: typeof toolsDecoded === 'object' ? toolsDecoded.type : null,
+        editingDecodedType: typeof editingDecoded === 'object' ? editingDecoded.type : null,
+        toolsDecodedBrushesPlain: typeof toolsDecoded?.value?.tools?.brushes === 'object'
+          && !(toolsDecoded.value.tools.brushes instanceof Map)
+          && String(idB) in toolsDecoded.value.tools.brushes,
+        afterAgePrune,
+        afterCountPrune,
+        oldestDropped,
+        newestKept
+      };
+    } finally { store.close(); decodedStore.close(); indexedDB.deleteDatabase(name); }
+  })().catch(e => { throw new Error(typeof e === 'string' ? e : (e?.stack || String(e))); })`);
+  assert.equal(result.sameId, true);
+  assert.equal(result.uniqueIds, true);
+  assert.equal(result.dupAConflict, "invalid_data");
+  assert.equal(result.crashErr, "failed_write");
+  assert.equal(result.pendingBeforeCount, 1);
+  assert.equal(result.pendingAfterCount, 0);
+  assert.deepEqual(result.structuralRefusals, ["invalid_data", "invalid_data", "invalid_data", "invalid_data", "invalid_data"]);
+  assert.equal(result.malformedOpOk, true);
+  assert.equal(result.malformedLeafOk, true);
+  assert.equal(result.tombErr, "conflict");
+  assert.equal(result.tileDeletedAddErr, "invalid_data");
+  assert.equal(result.tileRemoved, true);
+  assert.equal(result.importedDecodedType, "imported_package");
+  assert.equal(result.toolsDecodedType, "tools");
+  assert.equal(result.editingDecodedType, "editing");
+  assert.equal(result.toolsDecodedBrushesPlain, true);
+  assert.equal(result.afterAgePrune, 0);
+  assert.equal(result.afterCountPrune, 4096);
+  assert.equal(result.oldestDropped, true);
+  assert.equal(result.newestKept, true);
+  console.log("PASS: real IndexedDB brush ops, idempotency, crash recovery, leaf/tombstone guards, malformed fields, atomic tiles, Uint8Array import, decoded worker replies, and op_results pruning");
 }
 
 async function checkWorkspaceSnapshots(evaluate, commit) {

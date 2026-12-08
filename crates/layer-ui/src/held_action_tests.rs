@@ -367,9 +367,9 @@ fn relative_steps_follow_the_tool_setting_bounds() {
         held_key(&mut s, key, false, Modifiers::default());
     }
     invoke(&mut s, CommandId::Hand);
-    let before = s.state.clone();
+    let before = s.state.brush.clone();
     assert!(step(&mut s, "[", false).handled);
-    assert_eq!(s.state.brush, before.brush);
+    assert_eq!(s.state.brush, before);
 }
 
 #[test]
