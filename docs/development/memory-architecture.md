@@ -440,7 +440,7 @@ the recovery copy. It replaces recovery's one-file-per-tile layout with packs.
   capture, save, export, reader or current or previous durable generation refers
   to it. [Compaction](#compaction) reclaims packs that are mostly dead.
 - **Compatibility:** recovery copies are saved data
-  ([saved data compatibility](saved-data-compatibility.md)). New builds keep
+  ([saved data compatibility](testing.md#saved-data-compatibility)). New builds keep
   reading the one-file-per-tile layout. Leaving packs untouched isn't enough on
   a downgrade: an older build could fall back to a previous generation, commit,
   and clean up the newer generation's metadata. So the packed layout's heads and

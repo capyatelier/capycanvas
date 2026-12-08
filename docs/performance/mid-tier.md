@@ -500,7 +500,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Operation | Target | Measured | Source |
 | --- | --- | --- | --- |
 | Startup and first-use shader preparation | [Latency limits](responsiveness.md) | Unmeasured with required-only startup and optional paper-lighting admission on this reference device | [Apple diagnostic](responsiveness.md#demand-driven-startup); no tier qualification |
-| Default Android launch callbacks | Latency diagnostic | Cold surface 4.942→3.129 s, ready-to-paint 6.254→4.420 s; warm surface 2.984→3.007 s and ready-to-paint 3.482→3.498 s (both no-later medians missed) | 2026-11-09, `fda5b042e`→bound viewport gate, five/arm/cache; before am-start→callbacks; per-run max(brush,surface), no scanout claim; `artifacts/compile-speed/e-runtime-android-mp11/` |
+| Default Android launch callbacks | Latency diagnostic | Not yet measured on the ctk client | |
 | Tool cursor hover, with and without brush size | 90 | Unmeasured on the reference tablet | [Top-tier rendering measurements](top-tier.md#tool-cursors) do not qualify this tier |
 | Pan: Hand tool, one or two fingers | 90 | **Not met.** Two-finger pan 77.95 fps median, worst p99 22.345 ms, 24 MP photo, Navigator open | [Navigation presentation](#navigation-presentation), 2026-10-25 |
 | Pinch zoom | 90 | **Touch gesture revision unqualified (2026-10-25).** 60 Hz diagnostic: 42.36–44.44 presents/s closed, 48.21–49.87 open. Earlier: **Not met.** 73.63 fps median, 24 MP photo, Navigator open; default paper 77.76 fps | [Touch gesture pinch diagnostic](#touch-gesture-pinch-diagnostic); [earlier navigation presentation](#navigation-presentation), 2026-10-25 |
@@ -510,7 +510,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Smooth Zoom tool, left/right | 90 | **Misses:** 50.20–50.33 presented fps, p99 67.00–83.73 ms, 24 MP photo, Navigator open, thermal 0 | Measured 2026-10-09, optimized 1.0.12 APK `ef20cbb3`, navigation `cbcee39a`, base `ee4805dfe`; `artifacts/navigation-controls/zoom-audit-20261009/post-rebase/mid/` |
 | Smooth Zoom tool, up/down | 90 | **Misses:** 50.03–50.28 presented fps, p99 66.99–117.22 ms, 24 MP photo, Navigator open, thermal 0 | Measured 2026-10-09, optimized 1.0.12 APK `ef20cbb3`, navigation `cbcee39a`, base `ee4805dfe`; `artifacts/navigation-controls/zoom-audit-20261009/post-rebase/mid/` |
 | Footer zoom and rotation sliders | 90 | Unmeasured on the reference tablet with slider snapping enabled | [Shared slider behavior](../ui/shared-ui.md#drawing-and-navigation) |
-| Navigator drag | 90 | Current Web candidate unmeasured; functional geometry and camera checks do not qualify motion | Web Navigator resize diagnostic, 2026-10-19 |
+| Navigator drag | 90 | Not yet measured on the ctk client | |
 | Pan with Navigator open, checkerboard shader | 90 | Diagnostic: 60.33–60.43 renderer submissions/s; submission interval p99 19.12–19.25 ms. Presented FPS unmeasured; target unqualified | 2026-10-17, three warmed 5 s gestures, 24 MP tier photo, thermal 0; release APK `e38cf984`, base `5cee14be0` plus shared white/gray checker colors; `artifacts/checker-android/mid/` |
 | Brush-cursor hover | 90 | | |
 | Placed-photo drag (24 MP photo) | 90 | screen 59.0/s; renderer 99.4 completed updates/s, Navigator closed | Transform presentation below; 90 Hz not met |
@@ -539,36 +539,36 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Navigation with proof or tone guide shown | 90 | | |
 | Gradient drag | 90 | | |
 | Figure or ruler drag | 90 | | |
-| Layer opacity scrub | 90 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** Header slider, value scrub and row-popup results are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
-| Layer reorder drag | 90 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** Matched comparisons and final cadence are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
-| Layer row swipe | 90 | **Touch gesture revision unmeasured (2026-10-25).** Earlier: **Current handle fade unmeasured.** Earlier Android left reveal: 57.6–58.8 moving window frames/s, interval p99 up to 33.50 ms, 24 MP photo, thermal 0, 60 Hz panel; 90 Hz not met | `ded8453bf` + layer input port, 2026-10-10; [current measurements on other hardware](top-tier.md#layer-handle-fade), 2026-10-21–22 |
+| Layer opacity scrub | 90 | Not yet measured on the ctk client | |
+| Layer reorder drag | 90 | Not yet measured on the ctk client | |
+| Layer row swipe | 90 | Not yet measured on the ctk client | |
 | Workspace-manager row swipe and reorder | 90 | Unmeasured on reference hardware; functional input checks do not qualify moving-frame timing | [Workspace manager](../ui/default-workspaces.md#workspace-manager) |
 | Layer thumbnail selection animation | 90 | Current touch gesture unmeasured at 90 Hz; earlier 60 Hz observations do not qualify. | Isolated outline; measurement below, 2026-10-05 |
-| Attached filter drag inside a clipping run | 90 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** Matched comparisons and final cadence are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
-| Layer swipe right: alpha lock (24 MP photo) | 90 | **Touch gesture revision unmeasured (2026-10-25).** Earlier: **Not met.** Android relationship overlay 58.8–59.4 fps, interval p99 16.8–16.9 ms; Web 53.1–54.6 fps, interval p99 33.5–50.2 ms | Android `00b2d6e73` + native port, 2026-10-04; Web `1d251ece`, 2026-09-27; details below |
+| Attached filter drag inside a clipping run | 90 | Not yet measured on the ctk client | |
+| Layer swipe right: alpha lock (24 MP photo) | 90 | Not yet measured on the ctk client | |
 | Navigation with 16 visible paint layers | 90 | | |
 | Drawing between 16 photo layers, G-Pen 1024 px (17 visible layers) | 90 | **Not met.** BUILD32: 74.733–75.449 fresh updates/s; fresh gap p99 18.465–18.871 ms, Linear | [Current middle-layer comparison](#drawing-in-the-middle-of-sixteen-photo-layers); measured comparison bounds pass, 90/s remains missed |
-| Panel, tab, column or toolbar drag and docking | 90 | Current Android continuous-tab and docking cadence unqualified at 90 Hz; deleted GTK app GPU joins and chrome handoff unmeasured. | `cbfad9e5`, 2026-09-26; Web collector limits, 2026-10-19; [panel-tab compositing](top-tier.md#panel-tab-compositing) and deleted GTK app column bridge diagnostic, 2026-10-25 |
-| Android palette pill opening at the work-area edge | 90 | Unmeasured in the final fixture: packet lookup fails; identical TCL control failure is retained. Historical short-transition observations remain separate. | Current Android status; [native palette opening](#native-palette-opening), 2026-10-29 |
-| Android tool bubble drag through four neighbours | 90 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** | Deleted Android app, UI motion, 2026-10-29 |
-| Web tool bubble drag through four neighbours | 90 | **Unqualified after the bubble release fixes.** Previous parity build missed the target: 60.01–74.59 actual presents/s, p99 33.497–33.525 ms, default Low glass, 24 MP photo at Fit | Tool bubbles, 2026-10-24 |
-| Tool Set hover and press animation | 90 | Unmeasured on reference hardware; the short desktop diagnostic of the deleted GTK app does not qualify this tier | Deleted GTK app, tool caption hover, 2026-10-26 |
-| Panel or column resize | 90 | The deleted Android and web apps' shared vectors and SVG projection were unmeasured on this reference tier. Deleted GTK app compact Tool Set and expanding divider revisions unmeasured on reference hardware. Current Web candidate and deleted GTK app GPU column joins unmeasured on reference hardware. Web baseline diagnostic: 18.64–18.72 changing bounds/s, RAF gap p99 67.1–83.8 ms; presented FPS unqualified. Blank-canvas Debug divider diagnostic: 27.22–44.74 changing bounds/s, window-vsync p99 33.50–83.78 ms. Windows chrome rail scrolling and edge arbitration are unmeasured on reference hardware (2026-10-28). | Deleted web and GTK apps: Web Navigator resize, 2026-10-19; Divider resize diagnostic, 2026-10-10; GTK Color resize, 2026-10-04; GTK column bridge diagnostic, 2026-10-25; GTK Tool Set density, 2026-10-26; GTK toolbar dividers, 2026-10-26 |
+| Panel, tab, column or toolbar drag and docking | 90 | Not yet measured on the ctk client | |
+| Android palette pill opening at the work-area edge | 90 | Not yet measured on the ctk client | |
+| Android tool bubble drag through four neighbours | 90 | Not yet measured on the ctk client | |
+| Web tool bubble drag through four neighbours | 90 | Not yet measured on the ctk client | |
+| Tool Set hover and press animation | 90 | Not yet measured on the ctk client | |
+| Panel or column resize | 90 | Not yet measured on the ctk client | |
 | Pen pressure and tilt utilities, curves and live previews | 90 | 87.74–89.25 presented fps; 11.17–22.33 ms gap p99 | [Current utility measurements](#pen-response-utilities); all rate floors pass, two cases narrowly miss the 22.2 ms gap limit |
-| Windows tool bubble drag through four neighbours | 90 | Unmeasured on reference hardware; Surface Pro / Adreno X1-85 functional checks do not qualify timing (PresentMon ETW access denied) | Windows tool bubbles |
-| Windows HDR color bubble drag and intensity scrub | 90 | Unmeasured on reference hardware; native input and pixel checks do not qualify presentation timing (PresentMon ETW access denied) | Windows tool bubbles |
+| Windows tool bubble drag through four neighbours | 90 | Not yet measured on the ctk client | |
+| Windows HDR color bubble drag and intensity scrub | 90 | Not yet measured on the ctk client | |
 | Apple tool bubble drag through four neighbours | 90 | **Unqualified.** Reference hardware remains unmeasured; the M2 Pro Mac diagnostic uses the 61 MP canvas and does not measure the whole native overlay | [Apple native measurements](top-tier.md#apple-native-measurements), 2026-10-24 |
-| HDR color bubble drag and intensity scrub | 90 | Unmeasured on the ctk app; the deleted Android app measured: HDR drag cadence is recorded; intensity misses its target. Failed fixtures remain unqualified. | Deleted Android app, UI motion, 2026-10-29 |
-| Android drawer open and close | 90 | First-placement median, light 156.131 → 150.397 ms; dark 156.304 → 150.641 ms. All six run medians pass. Unpaired p95 tails +11.76/+13.56 ms. | 24 MP, factory settings, both themes, three six-second loops; median acceptance metric. SF worst-window gap p99 is mixed: light 100.477 → 133.957 ms; dark 100.531 → 44.666 ms. Diagnostic, no sustained FPS claim. [Evidence](../../artifacts/cursor-race/review-2/E/perf/analysis-03/assessment.txt), 2026-10-31 |
-| Web drawer opening | 90 | Deleted web app, tap → first DOM move at Chrome’s factory 60 Hz: median light 74.60 → 67.20 ms, dark 74.25 → 67.65 ms; p99 light 94.80 → 74.10 ms, dark 85.30 → 74.50 ms. Tick-1 motion 13/59 → 59/59; steps follow rAF deltas. | MovinkPad 11, 24 MP at Fit, Low glass, both themes, eight ABBA blocks. Two contacts had overlapping input chains; all observed fresh opens retained. First-pixel and 90 Hz presentation unqualified. [Evidence](../../artifacts/cursor-race/review-8/web-latency/timing-run-01/analysis/accepted-results.md), 2026-11-01 |
-| Zen fade, expanded configuration and dialog page transitions | 90 | Unmeasured on the reference tablet, including Windows header replacement during live theme changes; controlled-clock and input checks do not qualify presentation timing | [Shared chrome](../ui/shared-ui.md#window-chrome-and-zen-mode); [numeric controls](../ui/numeric-controls.md) |
+| HDR color bubble drag and intensity scrub | 90 | Not yet measured on the ctk client | |
+| Android drawer open and close | 90 | Not yet measured on the ctk client | |
+| Web drawer opening | 90 | Not yet measured on the ctk client | |
+| Zen fade, expanded configuration and dialog page transitions | 90 | Unmeasured on the reference tablet; controlled-clock and input checks do not qualify presentation timing | [Shared chrome](../ui/shared-ui.md#window-chrome-and-zen-mode); [numeric controls](../ui/numeric-controls.md) |
 | Grouped tool menus, drawer switching and tile drag | 90 | Not measured on reference hardware | [Tool variations](../ui/panel-customization.md#tool-variations); desktop functional checks do not qualify this tier |
-| Colour wheel or picker drag | 90 | Unmeasured on the ctk app; the deleted Android app measured: Panel wheel target missed; Edit Color cadence and freshness limits are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
-| Slider and value scrub: size, opacity, flow | 90 | Unmeasured on the ctk app; the deleted Android app measured: Numeric controls remain subject to demand and delivered-value gates; results are recorded per control. | Deleted Android app, UI motion, 2026-10-29 |
+| Colour wheel or picker drag | 90 | Not yet measured on the ctk client | |
+| Slider and value scrub: size, opacity, flow | 90 | Not yet measured on the ctk client | |
 | Toolbar Size/Strength: Show value and Expand to fit | 90 | Unmeasured on reference hardware; functional platform journeys do not qualify this tier | [Slider display checks](../ui/toolbar-components.md#checks), 2026-10-25 |
 | Canvas action bar show, hide and move | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |
 | Tool Options or panel content change | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |
-| List scrolling: layers, brushes, filters | 90 | Unmeasured on the ctk app; the deleted Android app measured: Layers scroll fixture fails before qualified motion; other list rows remain unqualified. | Deleted Android app, UI motion, 2026-10-29 |
+| List scrolling: layers, brushes, filters | 90 | Not yet measured on the ctk client | |
 | Menu open and close | 90 | Application menu heading switching unmeasured on the tier canvas | [Menu interaction](../ui/window-bar.md); mouse and pen functional checks do not qualify presented frame rate |
 | G-Pen 1536 px stroke with a pending language change | 90 | **Not met.** 56.80 fresh updates/s (52.40–56.99), completion-gap p99 32.08–34.97 ms | Language-change diagnostic below; synthetic owner replay, no scanout qualification |
 

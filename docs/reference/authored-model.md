@@ -567,7 +567,7 @@ live authored content.
 Private sessions preserve every retained ancillary record and payload, including
 non-copy-safe records and subjects temporarily absent during Undo. Portable
 save's `edited_retained` filtering does not govern private session data.
-[`PreparedSessionTransfer`](../../crates/layer-core/src/package/session_transfer.rs)
+The session transfer
 carries exact working state and inverse edits between trusted worker heaps using
 the same record adapters. Its verified receipts are transient; they never replace
 independent validation of bytes read from storage. Native
@@ -592,7 +592,7 @@ or qualify host behavior and performance.
 | --- | --- |
 | Bake lifetime and composition | [`merge_tests.rs`](../../crates/layer-core/src/merge_tests.rs) and [`scene/stack.rs`](../../crates/layer-render-wgpu/src/scene/stack.rs) |
 | Shared roots, selection and history admission | [`history_budget/tests.rs`](../../crates/layer-core/src/history_budget/tests.rs), [`layer_geometry_tests.rs`](../../crates/layer-core/src/layer_geometry_tests.rs) and [`raster/restore_tests.rs`](../../crates/layer-render-wgpu/src/raster/restore_tests.rs) |
-| Private session/history and worker transport | [`package/session_tests.rs`](../../crates/layer-core/src/package/session_tests.rs), [`package/session.rs`](../../crates/layer-core/src/package/session.rs) and [`package/session_transfer.rs`](../../crates/layer-core/src/package/session_transfer.rs) |
+| Private session/history and worker transport | [`package/session_tests.rs`](../../crates/layer-core/src/package/session_tests.rs) and [`package/session.rs`](../../crates/layer-core/src/package/session.rs) |
 | Portable codec, verified transfer and exact preview context | [`package/codec/tests.rs`](../../crates/layer-core/src/package/codec/tests.rs), [`package/transfer.rs`](../../crates/layer-core/src/package/transfer.rs) and [`authored/tests.rs`](../../crates/layer-core/src/authored/tests.rs) |
 | Groups, masks, native precision and transforms | [`scene/scale/tests.rs`](../../crates/layer-render-wgpu/src/scene/scale/tests.rs), [`effect_tests.rs`](../../crates/layer-render-wgpu/src/scene/scale/effect_tests.rs), [`transform_tests.rs`](../../crates/layer-render-wgpu/src/scene/scale/transform_tests.rs) and [`placement_material_tests.rs`](../../crates/layer-render-wgpu/src/placement_material_tests.rs) |
 | Captured phases and source-aware analysis | [`artwork_sample_tests.rs`](../../crates/layer-render-wgpu/src/artwork_sample_tests.rs), [`effect_analysis_lease_tests.rs`](../../crates/layer-render-wgpu/src/effect_analysis_lease_tests.rs) and [`snapshot/tests/local_adjustments.rs`](../../crates/layer-render-wgpu/src/snapshot/tests/local_adjustments.rs) |

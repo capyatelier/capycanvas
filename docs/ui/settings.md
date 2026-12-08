@@ -81,11 +81,13 @@ upgrading keeps a painter's earlier marker and outline instead.
 A mouse pointer never disappears: on a mouse, trackpad or screenless pen, None
 shows Sight whenever no outline is visible. A screen pen or finger shows
 nothing in that case. Fingers are screen pointers and mice are not. A pen the
-client reports as screenless is screenless; Windows reads the native pen device
-type. Other pens are screen pens on phones and tablets. On desktops, macOS and
-Web pens are screenless, because those clients cannot tell a pen display from a
-screenless tablet, while Linux and Windows keep unconfirmed pens as screen pens. This only changes cursor
-presentation: screenless pens retain pen input behavior.
+client reports as screenless is screenless: Linux reads the tablet's evdev
+indirect-pointer property and Windows reads the native pen device type. Other
+pens are screen pens on phones and tablets. On desktops, macOS and Web pens are
+screenless, because those clients cannot tell a pen display from a screenless
+tablet, while Linux and Windows keep pens they cannot classify as screen pens.
+This only changes cursor presentation: screenless pens retain pen input
+behavior.
 The shared Rust cursor model and GPU presenter apply this behavior on every client.
 
 **Use Pass Through for new groups**, in the Color page's Layers group, is off by
@@ -341,26 +343,25 @@ same recognizer while retaining native two-finger navigation.
 
 Side-button presses and releases arrive as `pen_button` input, never as pen
 samples. They use the same hold lifecycle as held keys. A button pressed during
-a stroke changes the tool only after the stroke ends, and blur releases it. Linux
-reports Wayland stylus buttons 2, 3 and 8. Android reports
-tablet buttons `KEYCODE_BUTTON_1`–`16` as `pad_button_N` keys. Web
-reports pointer `buttons` bits 2 and 4. Android reports the stylus primary and secondary buttons. macOS reports a
-tablet pen's right and other mouse buttons as the lower and upper buttons, and
-its eraser end. Windows reports the Windows Ink barrel button as the lower
-button and the inverted pen as the eraser end, in hover and in contact. Windows
-Ink has no upper button, so Windows lists only the lower one. iPadOS does not
-show the pen button or eraser end rows until its host delivers the same input.
+a stroke changes the tool only after the stroke ends, and blur releases it.
+Linux reports the Wayland tablet tool's `BTN_STYLUS`, `BTN_STYLUS2` and
+`BTN_STYLUS3` as the lower, upper and third buttons. Windows reports the Windows
+Ink barrel button as the lower button, in hover and in contact, and has no upper
+button, so Windows lists only the lower one. The SwiftUI Mac app reports a
+tablet pen's side buttons, which AppKit sends as right and other mouse buttons,
+as the lower and upper buttons. The Web, Android and ctk Apple clients deliver
+no side buttons. Each client with a pen reports its eraser end as the Eraser
+tool: Wayland's eraser tool type on Linux, `PEN_FLAG_ERASER` and
+`PEN_FLAG_INVERTED` on Windows, Android's eraser tool type, pointer `buttons`
+bit 32 on Web and `NSPointingDeviceType.eraser` in the ctk Apple client.
+iPadOS does not show the pen button or eraser end rows until its host delivers
+the same input.
 iPadOS and Windows deliver finger taps with native touch timestamps and list the
 tap rows; macOS trackpad contacts recognize scrubs, quick pinches and history
-holds, and list no taps. Windows keeps
-three- and four-finger contacts for its own touch gestures while those are on
-in Windows Settings, so only two-finger taps reach the app by default.
-Windows drawing windows request the shell's screen-edge gesture opt-out while
-active and fullscreen, including when an owned dialog is active. This request
-does not disable system gestures in ordinary windowed mode or change Windows
-Touch settings. Three- and four-finger system gestures remain user-controlled.
-Windows' [Touch settings](https://support.microsoft.com/en-gb/windows/hardware/input-devices/touch-gestures-for-windows)
-also let users turn off left- and right-edge swipes for windowed use.
+holds, and list no taps. Windows keeps three- and four-finger contacts for its
+own touch gestures while those are on in Windows'
+[Touch settings](https://support.microsoft.com/en-gb/windows/hardware/input-devices/touch-gestures-for-windows),
+so only two-finger taps reach the app by default.
 
 An Apple Pencil double-tap or squeeze follows the iPad's Apple Pencil setting.
 iPadOS sends it as `stylus_action` input when that setting switches between the

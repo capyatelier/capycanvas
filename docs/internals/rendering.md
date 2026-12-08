@@ -884,7 +884,7 @@ light.
 Layer pixels stay linear, but in a Perceptual document a dab lays over paint on
 the document's encoded values, as in Photoshop and Clip Studio Paint: soft edges,
 opacity and flow build up in the blend space. `source_over` in
-[`material_brush.wgsl`](../../crates/layer-render-wgpu/src/material_brush.wgsl)
+[`material_common.wgsl`](../../crates/layer-render-wgpu/src/material_common.wgsl)
 serves the dry deposit and coverage passes, the retouching deposit, the Wet
 deposit and Watercolor's final deposit; the pass encodes a destination pixel the
 first time a dab deposits on it, lays the dabs over it, and decodes it once. Dry

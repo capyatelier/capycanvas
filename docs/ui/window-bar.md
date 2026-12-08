@@ -150,8 +150,6 @@ Fullscreen is a Web-only title-bar component. Native shells keep F11 and View â†
 but exclude the tile from their bar, overflow menus and palette, including when
 loading a saved arrangement containing it. Other default controls stay aligned
 across hosts without replacing each workspace's distinct tools/panels.
-Windows suppresses DWM window transitions while using the fullscreen presenter
-and restores normal window animations after leaving fullscreen.
 
 Removing all navigation items exposes a recovery menu; native close is always
 outside customization. While editing, item bodies move the item and empty space
@@ -181,10 +179,10 @@ first contact so it cannot leave a mark.
 ## Ownership
 
 The builder's model, validation, overflow policy, tool activation, drawer
-origins, bar membership and history are shared Rust. Web implements the same bar
-and inline editor in `header.js` with the shared `HeaderDrag`; its `#header`
-uses `touch-action: manipulation` and tracks the pressed contact itself. Hosts own native widgets,
-measurements and device timing, and paint the same bars,
+origins, bar membership and history are shared Rust. The ctk components in
+[`layer-ui-kit`](../../crates/layer-ui-kit/src/components/header/editor.rs) draw the
+bar and its inline editor on every ctk shell, with the shared `HeaderDrag`. Hosts
+that use native widgets own their measurements and device timing, and paint the same bars,
 surfaces and selection roles. Hosts send measured full widths; compact widths,
 the editing grip and which items show their compact form come from the shared
 geometry. macOS has no Main Menu or menu labels because the
@@ -194,15 +192,6 @@ The Capy button keeps its header position and dimensions through Zen, including
 customized regions and native-control clearance. A shared fallback rectangle
 keeps it available when removed or overflowed. Hosts retain one interactive
 control across both presentations; editable slots show a thumbnail and grip.
-
-Windows styles the retained Capy when its model or accepted size changes.
-Placement keeps visibility and command admission current without loading the
-same glyph or replacing its feedback during each resize. Caption exclusions use
-the last placed outer rectangles, including outgoing controls until their fade
-collapses them. They retain the native visibility and positive-width gates;
-editing still has no caption regions. The placement canvas has no offset or
-normal-mode reposition transition, so these rectangles share the caption root's
-coordinates.
 
 ## Checks
 

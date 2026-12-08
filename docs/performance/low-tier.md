@@ -408,10 +408,7 @@ late sensor correction or whole-stroke replay; those rows remain unmeasured.
 Exact APK/source provenance, per-contact results and settings are retained in
 `/mnt/localssd/capycanvas9-stability-android-artifacts/ad5-reference/`.
 
-Native startup on the tier photo remains unmeasured; selected dry-brush
-preparation is measured under [dry media](#dry-shader-preparation).
-Web diagnostics are recorded under
-[shared shader preparation](#shared-shader-preparation). Earlier idle-catalog
+Startup on the tier photo is unmeasured on the ctk client. Earlier idle-catalog
 measurements describe their named builds. See
 [startup preparation](responsiveness.md#demand-driven-startup) for the Apple
 diagnostic and its limits.
@@ -475,19 +472,19 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 
 | Operation | Target | Measured | Source |
 | --- | --- | --- | --- |
-| Native startup and first-use shader preparation | [Latency limits](responsiveness.md) | Full startup and optional paper-lighting admission unmeasured; first dry selection Pencil 35.53 s, Pointy 35.04 s, Chalk 13.82 s after photo startup | [Dry preparation](#dry-shader-preparation); cold first use remains slow |
-| Default Android launch callbacks | Latency diagnostic | Cold surface 5.860→3.602 s, ready-to-paint 8.209→6.078 s; warm surface 3.465→3.486 s and ready-to-paint 4.512→4.542 s (both no-later medians missed) | 2026-11-09, `fda5b042e`→bound viewport gate, five/arm/cache; ActivityScenario origin excludes process setup; per-run max(brush,surface), no scanout claim; `artifacts/compile-speed/e-runtime-android-tcl/` |
+| Native startup and first-use shader preparation | [Latency limits](responsiveness.md) | Not yet measured on the ctk client | |
+| Default Android launch callbacks | Latency diagnostic | Not yet measured on the ctk client | |
 | Fill after launch, default canvas | Latency diagnostic | Immediate tap: 13.724–14.205 → 12.133–12.486 s to visible fill; tap after 10 s: 4.842–5.017 → 3.220–3.477 s. Startup and cold region preparation remain slow | 2026-10-31, `8496b11b3` → M2; new renderer/private profile, density 272, conservative pixel brackets |
-| Web startup, fresh origins | [Latency limits](responsiveness.md) | Brush readiness median 26.806 → 22.211 s; complete 29.360 → 24.785 s. First canvas essentially unchanged | [Shared shader preparation](#shared-shader-preparation); default-canvas latency diagnostic |
-| Exact histogram, Web, 12 MP | [Latency limits](responsiveness.md) | First request 24.288 → 21.362 s; repeated median 14.717 → 12.103 s. Exact counts match | [Shared shader preparation](#shared-shader-preparation); latency only |
-| Levels Auto, Web, 12 MP | [Latency limits](responsiveness.md) | Median 13.229 → 10.861 s; all controls and resulting exact histograms match | [Shared shader preparation](#shared-shader-preparation); latency only |
-| G-Pen 220 px, Web shader diagnostic | 60 | **Unqualified; no measured gain.** CPU frame calls 21.79–27.24 → 21.97–26.10/s; GPU diagnostic p95 14.48–26.21 → 16.25–32.24 ms | [Shared shader preparation](#shared-shader-preparation); presentation unmeasured |
+| Web startup, fresh origins | [Latency limits](responsiveness.md) | Not yet measured on the ctk client | |
+| Exact histogram, Web, 12 MP | [Latency limits](responsiveness.md) | Not yet measured on the ctk client | |
+| Levels Auto, Web, 12 MP | [Latency limits](responsiveness.md) | Not yet measured on the ctk client | |
+| G-Pen 220 px, Web shader diagnostic | 60 | Not yet measured on the ctk client | |
 | Tool cursor hover, with and without brush size | 60 | Unmeasured on the reference tablet | [Top-tier rendering measurements](top-tier.md#tool-cursors) do not qualify this tier |
 | Pencil 9 px with visible Filters apply warming | 60 | **Meets these strokes.** Median 76.424 → 79.123 completed updates/s; worst contact p99 23.298 → 21.941 ms | [Visible-filter preparation](#visible-filter-preparation), 2026-11-11; four candidate contacts overlap an apply compile |
-| G-Pen 1024 px, Android with idle brush preparation | 60 | **Meets these strokes.** Pending: 75.57–75.87 fresh updates/s, fresh completion-gap p99 22.64–24.01 ms; fully warm: 75.00–76.19/s, p99 22.50–24.20 ms | [Idle brush preparation](#idle-brush-preparation), Perceptual, 100 × 60 px radii |
-| G-Pen 1024 px, Android fully warm | 60 | **Both miss 60/s.** Median 52.753 → 52.061 fresh updates/s (−1.31%, overlapping ranges); worst completion-gap p99 36.839 → 26.985 ms | 2026-10-31, `66e0b8a87` → M3 on `8ae2d95fe`; ABBA, Perceptual, 100 × 60 px radii, thermal 0 |
-| G-Pen 1024 px, Web while brush warmup is paused | 60 | **Unqualified; CPU proxy below target.** After the in-flight compile: 17.58–22.30 frame calls/s, interval p99 84.6–148.1 ms; fully warm: 21.36–23.31/s. Presentation unmeasured | [Idle brush preparation](#idle-brush-preparation) |
-| G-Pen 1024 px, Web asynchronous GPU preparation | 60 | **Unqualified; CPU proxy below target.** 16.63–21.77 frame calls/s, interval p99 96.4–132.7 ms; input-to-submission p95 29.1–46.7 ms. GPU completion and presentation unmeasured | [GPU preparation](#gpu-preparation) |
+| G-Pen 1024 px, Android with idle brush preparation | 60 | Not yet measured on the ctk client | |
+| G-Pen 1024 px, Android fully warm | 60 | Not yet measured on the ctk client | |
+| G-Pen 1024 px, Web while brush warmup is paused | 60 | Not yet measured on the ctk client | |
+| G-Pen 1024 px, Web asynchronous GPU preparation | 60 | Not yet measured on the ctk client | |
 | Pan during private session checkpoints | 60 | Unqualified: renderer 60.00–60.12 submissions/s, interval p99 18.70–18.92 ms; screen presentation and thermal status unmeasured | [Session checkpoints](#session-checkpoints) |
 | G-Pen 1024 px during private session checkpoints | 60 | Unqualified: 77.6–79.0 fresh completed updates/s, completion gap p99 23.36–24.07 ms; thermal status unmeasured | [Session checkpoints](#session-checkpoints) |
 | G-Pen 1024 px, repeated short contacts during checkpoints | 60 | Diagnostic only: 11.02–14.27 MiB process writes per 50 contacts; observed head age max 3.52–4.37 s. Paused motion has no qualified frame rate | [Session checkpoints](#session-checkpoints) |
@@ -553,37 +550,37 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Navigation with proof or tone guide shown | 60 | | |
 | Gradient drag | 60 | | |
 | Figure or ruler drag | 60 | | |
-| Layer opacity scrub | 60 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** Header slider, value scrub and row-popup results are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
-| Layer reorder drag | 60 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** Matched comparisons and final cadence are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
-| Layer row swipe | 60 | Android older native swipe diagnostics: left 56.217–57.428, right 56.401–58.120 actual presents/s; p99 up to 33.391 ms; short-primer limits apply | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
+| Layer opacity scrub | 60 | Not yet measured on the ctk client | |
+| Layer reorder drag | 60 | Not yet measured on the ctk client | |
+| Layer row swipe | 60 | Not yet measured on the ctk client | |
 | Workspace-manager row swipe and reorder | 60 | Unmeasured on reference hardware; functional input checks do not qualify moving-frame timing | [Workspace manager](../ui/default-workspaces.md#workspace-manager) |
-| Layer thumbnail selection animation | 60 | Android instantaneous layer/mask selection: 14 observed state changes per contact; next-present observations only, no fresh-selection latency or sustained FPS | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Attached filter drag inside a clipping run | 60 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** Matched comparisons and final cadence are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
+| Layer thumbnail selection animation | 60 | Not yet measured on the ctk client | |
+| Attached filter drag inside a clipping run | 60 | Not yet measured on the ctk client | |
 | Navigation with 8 visible paint layers | 60 | | |
 | Drawing with 8 visible paint layers, G-Pen 1024 px | 60 | **Not met.** Navigator open, Fit: 50.12 fresh updates/s (48.65–51.65), completion gap p99 29.30–32.87 ms | Retained-Navigator painting below; seven photo layers and one drawing layer |
-| Panel, tab, column or toolbar drag and docking | 60 | Android full-primer tab/panel contacts record 58.814–60.023 actual presents/s and 51.993–59.284 fresh bounds/s; column feedback is discrete. Other hosts retain their existing measurements | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Tool Set hover and press animation | 60 | Unmeasured on reference hardware; the short desktop diagnostic of the deleted GTK app does not qualify this tier | Deleted GTK app, tool caption hover, 2026-10-26 |
-| Panel or column resize | 60 | **Pre-existing gap; unqualified.** Android full-primer matrix: 35.289–59.334 actual presents/s and 34.146–54.651 fresh bounds/s; [resize baseline](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md#android-ui-motion-baseline). Web: original 8.43–8.63 bounds updates/s; SVG 21.40–23.42 geometry updates/s alongside 21.11–23.14 total Chrome presents/s Deleted GTK app compact Tool Set and expanding divider revisions remain unmeasured on this tier. Windows chrome rail scrolling and edge arbitration are unmeasured on reference hardware (2026-10-28). | Deleted Android, web and GTK apps: native column bridges; Web SVG column bridges; GTK Tool Set density, GTK toolbar dividers, 2026-10-26 |
-| Pen pressure utility and curve drag | 60 | Unmeasured on reference hardware | [Pen pressure measurement protocol](../ui/pen-pressure.md#validation); deleted GTK app desktop measurements do not qualify this tier |
-| Android tool bubble drag through four neighbours | 60 | Unmeasured on the ctk app; the deleted Android app measured: **Met.** | Deleted Android app, UI motion, 2026-10-29 |
-| Web tool bubble drag through four neighbours | 60 | Unmeasured after the bubble release fixes; desktop browser journeys do not qualify the TCL reference tablet | [Web checks](../development/web.md#tests), 2026-10-24 |
-| Windows tool bubble drag through four neighbours | 60 | Unmeasured on reference hardware; Surface Pro / Adreno X1-85 functional checks do not qualify timing (PresentMon ETW access denied) | Windows tool bubbles |
-| Windows HDR color bubble drag and intensity scrub | 60 | Unmeasured on reference hardware; native input and pixel checks do not qualify presentation timing (PresentMon ETW access denied) | Windows tool bubbles |
-| HDR color bubble drag and intensity scrub | 60 | Unmeasured on the ctk app; the deleted Android app measured: Unqualified: HDR drag and intensity fixtures fail on matched control and candidate. | Deleted Android app, UI motion, 2026-10-29 |
-| Drawer open and close | 60 | **Unqualified.** Note 10 glass fixes, 12 MP at Fit plus Paint, inherited font scale 1.1: shadow 11/12 → 12/12 observed cadence passes; tint 24/24 → 24/24 across two matched three-warm-cycle blocks, worst present-gap p99 16.930 → 17.000 ms. Selection preservation: 12/12 → 12/12, worst row p99 16.812 → 16.741 ms. Complete local SF joins; global trace-parser errors and short transitions keep these diagnostic. Earlier native header diagnostics cover 34 windows, worst gap p99 166.522 ms. | [Face glass comparison](../../artifacts/phone-device-fixes/face-glass-stable-paint-perf.local.md), APKs `3c72bb8b` → `b714307e` → `33aecc8d`, 2026-11-13; [selection comparison](../../artifacts/phone-device-fixes/face-glass-selection-one-paint-physical.local.md); [native header evidence](../../artifacts/android-ui-motion/final-report/affected-rows-final.local.json) |
-| Zen fade, expanded configuration and dialog page transitions | 60 | Android Zen and New Drawing open/Cancel have fresh diagnostic observations; expanded configuration and general page traversal remain unmeasured. Windows live-theme header replacement remains unmeasured | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28; [shared chrome](../ui/shared-ui.md#window-chrome-and-zen-mode) |
-| Grouped tool menus, drawer switching and tile drag | 60 | Android native grouped menus and tile/drop hints have fresh diagnostic observations; general sibling switching remains unmeasured | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Grouped Drawing drawer scrolling | 60 | Android actual presents 57.946–59.502/s, p99 16.985–33.315 ms; older short primer, diagnostic | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Colour wheel or picker drag | 60 | Unmeasured on the ctk app; the deleted Android app measured: Panel wheel target missed; Edit Color cadence and freshness limits are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
-| Slider and value scrub: size, opacity, flow | 60 | Unmeasured on the ctk app; the deleted Android app measured: Numeric controls remain subject to demand and delivered-value gates; results are recorded per control. | Deleted Android app, UI motion, 2026-10-29 |
+| Panel, tab, column or toolbar drag and docking | 60 | Not yet measured on the ctk client | |
+| Tool Set hover and press animation | 60 | Not yet measured on the ctk client | |
+| Panel or column resize | 60 | Not yet measured on the ctk client | |
+| Pen pressure utility and curve drag | 60 | Unmeasured on reference hardware | [Pen pressure measurement protocol](../ui/pen-pressure.md#validation) |
+| Android tool bubble drag through four neighbours | 60 | Not yet measured on the ctk client | |
+| Web tool bubble drag through four neighbours | 60 | Not yet measured on the ctk client | |
+| Windows tool bubble drag through four neighbours | 60 | Not yet measured on the ctk client | |
+| Windows HDR color bubble drag and intensity scrub | 60 | Not yet measured on the ctk client | |
+| HDR color bubble drag and intensity scrub | 60 | Not yet measured on the ctk client | |
+| Drawer open and close | 60 | Not yet measured on the ctk client | |
+| Zen fade, expanded configuration and dialog page transitions | 60 | Not yet measured on the ctk client | |
+| Grouped tool menus, drawer switching and tile drag | 60 | Not yet measured on the ctk client | |
+| Grouped Drawing drawer scrolling | 60 | Not yet measured on the ctk client | |
+| Colour wheel or picker drag | 60 | Not yet measured on the ctk client | |
+| Slider and value scrub: size, opacity, flow | 60 | Not yet measured on the ctk client | |
 | Toolbar Size/Strength: Show value and Expand to fit | 60 | Unmeasured on reference hardware; functional platform journeys do not qualify this tier | [Slider display checks](../ui/toolbar-components.md#checks), 2026-10-25 |
-| Canvas action bar show, hide and move | 60 | Android actual photo-transform bar movement 5.692–7.210 presents/s; short show/hide observations remain diagnostic; canonical native batch passed | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Tool Options or panel content change | 60 | Android native Select/Drawing Brush content changes: 66 diagnostic windows, observation durations 74.920–147.237 ms; completed canonical successful batch | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| List scrolling: layers, brushes, filters | 60 | Unmeasured on the ctk app; the deleted Android app measured: Layers cadence is recorded; other list results remain diagnostic. | Deleted Android app, UI motion, 2026-10-29 |
-| Workspace choices: horizontal scroll | 60 | Current factory display chooses compact vertical native menus: choices 59.849–60.023 actual presents/s; horizontal strip remains unmeasured by this matrix; short primer limits qualification | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Workspace visibility checklist: vertical scroll | 60 | Factory compact native submenu: 60.021–60.023 actual presents/s, p99 up to 16.995 ms; short-primer diagnostic | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Menu open and close | 60 | Android menu/submenu native transitions have fresh diagnostic observations; no sustained-FPS claim | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Interface language change | 60 | Current lifecycle binary unmeasured. Earlier German checkpoint: cold publication 169.2–195.5 ms; warm 144.4–194.4 ms; preparation-only maximum 4.095 ms | Matched Web language checkpoint below; no tier qualification |
+| Canvas action bar show, hide and move | 60 | Not yet measured on the ctk client | |
+| Tool Options or panel content change | 60 | Not yet measured on the ctk client | |
+| List scrolling: layers, brushes, filters | 60 | Not yet measured on the ctk client | |
+| Workspace choices: horizontal scroll | 60 | Not yet measured on the ctk client | |
+| Workspace visibility checklist: vertical scroll | 60 | Not yet measured on the ctk client | |
+| Menu open and close | 60 | Not yet measured on the ctk client | |
+| Interface language change | 60 | Not yet measured on the ctk client | |
 
 ## Reference Fill completion
 
@@ -2551,94 +2548,28 @@ Selecting a brush after clearing app data (`--probe-presets 2,25,6`, three runs)
 takes Pencil 9.00 → 2.49 s, Pointy Pencil 8.45 → 1.96 s and Chalk 4.06 → 0.99 s;
 a 36 px size change then takes 3.57 s → 79 ms. Raw runs are under
 `artifacts/dry-kernel-merge/tcl/`, beside the summary script and the benchmark
-wrapper that passes tilt and opacity. The 2026-10-13 rows below measure the
-earlier build.
+wrapper that passes tilt and opacity.
 
-Measured on 2026-10-13 UTC, based on `cbc74b304`, with calibrated material
-pressure, restored Material hardness and compile-time aggregate specialization.
-Optimized APK SHA-256
-`66f517b7c867a83caee591780226ff36591bf246bb3b3fd6ba04ccd7239d6020`,
-JNI `7de0e1d01ae832bcb4bd91b0ed7157052f24d3668439edbdc299c50d54c7e49b`;
-frozen source `04adb5a414d5fee9148980b56487e9d211e1dcb7b497185ee8faab955f287eda`.
-Web Wasm `d5021a7bdcf1e784b28c3935fc75d372ed3a75a56a036b6083fe2e71838cd0cf`,
-source `0952df064126eb924d5c2cc9d502645e6c3b53358d35cc9c2a051e2e7d1035b1`.
-Production matches between these builds. Final source changes only trailing
-WGSL whitespace and tests/docs after measurement.
+The Android and Web rows below are the current dry-brush targets on the ctk
+clients.
 
-The 4248 × 2832 tier photo has one empty Full color paint layer above it at Fit,
-with the default workspace, Navigator, closed Stats and 16 ms prediction. Each
-warmed profile uses three six-second 200 Hz pen contacts at physical pressure
-one and an explicitly verified contained 60 × 10 surface-pixel ellipse. Each
-contact starts on fresh paint after Undo. Thermal status is zero before/after.
-Size is 1024 px, the writing-pose full-pressure long axis. Strength, Opacity and
-Texture strength are 100%; Material hardness is Pencil 90%, Pointy 95%, Charcoal
-55% and Pastel 50%. Smoothing retains its default 6%.
+| Host and profile, Size 1024 px | Target | Measured |
+| --- | --- | --- |
+| Android Pencil, 45° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
+| Android Pastel Block, 45° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
+| Android Pointy Pencil, 45° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
+| Android Charcoal, 45° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
+| Android Pastel Block, 77° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
+| Web Pencil, 45° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
+| Web Pastel Block, 45° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
+| Web Pointy Pencil, 45° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
+| Web Charcoal, 45° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
+| Web Pastel Block, 77° | 60/s, 33.3 ms gap | Not yet measured on the ctk client |
 
-Native counts nonempty GPU-completed canvas updates inside each input window;
-fresh input rates equal these counts in every measured contact. Web counts the
-first asynchronous GPU completion consuming a new paint timestamp. Browser
-scheduling is included; physical scanout is unmeasured. Gap values are the worst
-per-contact p99, excluding idle intervals between contacts. Native and Web runs
-do not overlap.
-
-| Host and profile, Size 1024 px | Current updates/s across three contacts | Worst contact p99 gap | 60/s, 33.3 ms gate |
-| --- | --- | --- | --- |
-| Android Pencil, 45° | 30.46–30.94 | 43.26 ms | **Not met** |
-| Android Pastel Block, 45° | 21.27–23.43 | 59.95 ms | **Not met** |
-| Android Pointy Pencil, 45° | 39.91–40.41 | 33.05 ms | **Not met** |
-| Android Charcoal, 45° | 28.92–29.12 | 45.10 ms | **Not met** |
-| Android Pastel Block, 77° | 3.32–3.44 | 483.20 ms | **Not met** |
-| Web Pencil, 45° | 21.77–22.30 | 112.60 ms | **Not met** |
-| Web Pastel Block, 45° | 17.67–17.95 | 98.20 ms | **Not met** |
-| Web Pointy Pencil, 45° | 23.45–24.43 | 109.50 ms | **Not met** |
-| Web Charcoal, 45° | 21.79–22.62 | 102.60 ms | **Not met** |
-| Web Pastel Block, 77° | 2.95–6.40 | 451.60 ms | **Not met** |
-
-All current profiles miss the rate; native Pointy's gap meets 33.3 ms.
-Native input-to-GPU p99 maxima are Pencil 113.16 ms, Pointy 91.57 ms,
-Charcoal 120.30 ms, Pastel writing 161.78 ms and Pastel side 1230.37 ms.
-Side Pastel spans 3276.8 × 563.2 document pixels and fits fully inside the photo
-on this contained path. Web side captures retain three pending tail callbacks
-in two contacts; these fall outside the input window and do not increase its rate.
-Earlier broad-path probes use different trajectories and are diagnostic only.
-
-Separate same-APK native diagnostics set Smoothing to 0% using the visible
-control and verify zero in all post-contact states. Pencil reaches 54.80–55.52/s,
-with worst gap 26.88 ms and input-to-GPU p99 78.56 ms: the rate still misses.
-Pastel writing reaches 45.02–45.35/s, gap 36.69 ms and input-to-GPU p99 90.24 ms;
-both rate and gap miss. These isolate substantial Curve fit work; the current
-qualification rows keep default 6%. Other tilts, partial Opacity, Shading Pencil,
-Chalk and Crayon at guaranteed sizes remain unmeasured.
-Raw contacts, actual settings, thermal records, corrections and source/binary
-proof are under `artifacts/dry-pressure-balance/tcl/final-qualified/`.
-
-#### Dry shader preparation
-
-Actual foreground Web first-selection readiness improves from Pencil 38.55 to
-14.80 s, Pointy 28.71 to 11.43 s, and Chalk 12.49 to 4.73 s. Other dry families
-reuse prepared variants in 181–274 ms; repeated selections take 164–254 ms
-without new pipelines. Traces retain actual shader sources and asynchronous
-pipeline callbacks. Device driver caches remain intact, so these are fresh
-application pipelines, not cold driver-cache measurements. The before source
-and identities are under `artifacts/dry-pressure-balance/tcl/shader-latency/`.
-
-Native selected-brush probes, after photo/global startup is primed, measure
-Pencil 35.53 s, Pointy 35.04 s and Chalk 13.82 s; other first probes take
-30–106 ms, repeats 28–140 ms. All fourteen probes finish within their 60 s
-fixture gate. First-use waits remain substantial; this does not qualify an
-instant-selection or startup latency target.
-
-All seven intended-size native dry strokes have nonempty pixels and exact
-Undo/Redo in both themes. The canonical Strength popup also passes both themes
-on Web and native. These functional checks do not qualify nominal-size FPS.
-
-Earlier G-Pen contained-path measurements use APK
-`e1e4ccab8f48a05c8291b9d450944a897fc36da95b00347fd29b376f25b4739c`
-and Wasm `80a2c1245d7c536a48718a4d3e8c36143190e6f736c476e83165188bf676f7a4`.
-Android reaches 82.95–83.91 fresh/s at Opacity 100% and 71.48–71.99 at 50%,
-with p99 gaps at most 20.44 and 25.55 ms. Web reaches 19.46–23.07 and
-21.72–23.39/s, with gaps at most 137.20 and 130.70 ms. These earlier builds
-predate Curve fit and do not qualify the current binary.
+Each profile is three six-second 200 Hz pen contacts at pressure one along a
+contained 60 × 10 surface-pixel ellipse, with Strength, Opacity and Texture
+strength at 100%, Material hardness at Pencil 90%, Pointy 95%, Charcoal 55% and
+Pastel 50%, and Smoothing at its default 6%.
 
 ### Retained-photo brush measurements
 

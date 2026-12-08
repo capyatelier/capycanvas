@@ -384,7 +384,7 @@ settling; GPU completion is 50.47–68.55 ms versus 101.53–114.50 ms. Both
 retain SharedDemandRefresh, and the medians do not establish an added
 refinement penalty on this device. The long-gap control has a separate
 start-latency gap; its cause is unclassified. The top APK is the optimized
-`c452a0642` build identified in [the top-tier table](top-tier.md#current-g-pen-comparison).
+`c452a0642` build identified in [the top-tier table](top-tier.md#current-m3-g-pen-comparison).
 
 A preceding top-tier 25-contact sequence crashed in the second run after
 Adreno reported `kgsl_sharedmem_alloc()` failure for 16 KB, with SIGSEGV in

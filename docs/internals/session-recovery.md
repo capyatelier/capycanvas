@@ -74,7 +74,7 @@ transfer. Session stamps and metadata carry its stable identity; camera-only
 checkpoints reuse its payload. Typed metadata keeps those resource owners attached
 through preparation, storage and restoration. Private history is not added to
 exported `.capy` files. The
-[`worker transfer`](../../crates/layer-core/src/package/session_transfer.rs) carries
+worker transfer carries
 record changes and resource owners without replaying historical documents on the
 input thread. Encoding, validation, decoding, storage and resource preparation run
 on workers. `capture_artwork` captures portable artwork; session persistence

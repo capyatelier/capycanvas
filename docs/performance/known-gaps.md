@@ -2,11 +2,11 @@
 
 [Performance targets](../PERFORMANCE_TARGETS.md)
 
-- **Windows tool bubbles need hardware measurements.** The retained native
-  presenter shares ordinary panel components and stops its frame clock at rest.
-  Software-adapter and Surface Pro functional journeys do not qualify moving-frame
-  rates, physical pen latency or display timing on any reference tier. Hardware
-  measurements require access to PresentMon's ETW presentation records.
+- **Windows tool bubbles are not yet measured on the ctk client.** Moving-frame
+  rates, physical pen latency and display timing need a reference device and
+  PresentMon's ETW presentation records. The
+  [Windows motion bench](measuring.md#bench-chain) records them but has no
+  bubble step.
 
 - **A tapered pen redraws its held end every frame.** The live preview shows
   the end as if the pen lifted now, so the whole end changes each frame and the

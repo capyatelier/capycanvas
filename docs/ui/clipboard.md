@@ -146,15 +146,19 @@ windows, an older copy finishing late cannot replace a newer published clip.
 
 ## Shells
 
-Every ctk shell implements the `ClipboardSource` contract of `ctk-runtime` with
+Every ctk shell implements the clipboard methods of `PlatformServices` in
+`ctk-runtime` (`clipboard_kinds`, `read_clipboard` and `write_clipboard`) over
 `DataKinds::TEXT`, `PNG`, `FILES` and `APP`; the owner loop in
 `layer-ui-owner/src/owner/requests/clipboard.rs` publishes the PNG and the
-`application/x-capycanvas-clip` payload together.
+`application/x-capycanvas-clip` payload together. No shell has a primary
+selection except ctk-wayland, and the Web shell neither reads nor writes files.
 
 | Shell | Writes | Recognizes its own copy |
 | --- | --- | --- |
 | ctk-wayland (`data_device.rs`) | A Wayland data source offering `image/png` and `application/x-capycanvas-clip`, plus text. | The app-private type, whose payload holds the current nonce. |
 | ctk-win32 (`clipboard.rs`) | The registered `PNG` format, a `CF_DIB` bitmap built from the PNG, `CF_HDROP` files and text. | The app-private payload with the current nonce. |
+| ctk-web (`services.rs`) | One `ClipboardItem` through the asynchronous Clipboard API with `image/png`, `text/plain` and the app payload as the custom format `web application/x-capycanvas-clip`. | The custom format, read only for payload types this page has written, so a reload forgets its own copy. |
+| ctk-android (`services.rs`, `CtkShell.kt`) | One `ClipData`: a `content://` URI to a cached PNG served by `CtkClipboardProvider` (the previous cached file is deleted), or plain text when there is no PNG. The app payload type and nonce ride in the clip description's extras. | The extras payload, trusted only when its type matches the one this process last wrote. |
 | macOS and iPadOS | One pasteboard item with a lazily provided `public.png` and `art.capycanvas.clip.nonce` holding the nonce (an `NSPasteboardItem` data provider, or an `NSItemProvider`). A project task (kind 8) captures on the owner and encodes on the file worker. | The private type with the current nonce; iPadOS checks for the type before reading it, so another app's content shows no paste prompt. On macOS, ⌘X, ⌘C and ⌘V reach a focused text field first. |
 
 Copied local files are accepted as well as encoded image formats. Windows falls

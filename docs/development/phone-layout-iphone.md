@@ -299,9 +299,7 @@ no regression. If a physical iPhone is available, record the same rows there.
 - **Click suppression after a bar hold.** It must end with that gesture, or
   VoiceOver activation stays dead.
 - **Safe areas and system gesture areas.** These are native facts for the
-  shared insets, not host margins. Neither Android navigation mode reports zero
-  gesture insets in immersive mode. Expect the iPhone home indicator to behave
-  the same way.
+  shared insets, not host margins ([safe areas](#shared-rules-to-consume)).
 - **Default workspaces differ by platform.** Mobile platforms start in Sketch,
   desktops in Paint. Restore the reference fixture's workspace for every state.
 - **Captures taken before the frame settles.** A capture taken before the
@@ -311,115 +309,42 @@ no regression. If a physical iPhone is available, record the same rows there.
   narrow and large-text decisions in [phone layout](phone-layout.md). Report
   them; don't invent host rules.
 
-## Android device fixes to port (2026-11-09)
+## Shared rules to consume
 
-- **Keep phone context-menu rows clear of the callout.** Android chooses the
-  callout side from the anchor and window before measuring, reserves its 8 dp
-  arrow height, and keeps 8 dp content padding inside both ends of the rounded
-  body. Check the iOS callout/popover implementation: the arrow must not consume
-  the first or last row's body padding. Verify equal first/last row gaps within
-  1 pt for arrows above and below, in both themes and all phone rotations.
+The ctk app consumes these shared decisions; the iPhone client takes them from
+Rust instead of restating them in Swift.
 
-- **Keep immersive phone bars at the sensor edges.** Android reports cutout
-  and waterfall insets, omitting hidden system-bar and mandatory-gesture strips.
-  Every native popup and dialog keeps immersive chrome through its own window;
-  visible navigation and keyboard insets reduce page bounds, never bar bounds.
-  iOS must report only the sensor-housing edge for the current interface
-  orientation, omit the home-indicator inset, defer system gestures at the bar
-  edges, and auto-hide the home indicator. Verify unchanged bar bounds when
-  opening menus, pages and the keyboard, plus visible page actions in portrait
-  and both landscapes. Before iOS 26, reported corner radii are zero; verify
-  controls near the corners now that the bars can sit only 8 pt from an edge.
-
-- **Finish text entry inside the active dialog.** Android Done moves focus to
-  the current dialog's own focus target, so its modal focus boundary can stay
-  intact. Search/name drafts remain open; numeric fields retain their existing
-  composition and validation gates. On iOS, Return/Done must end editing in
-  the owning dialog without implicitly confirming or closing the page. Verify
-  keyboard dismissal and retained values for search, name and numeric fields,
-  including rejected numeric input, in both themes and all phone rotations.
-
-- **Keep picker search unfocused after touch opening.** Android gates search
-  autofocus on the native Compose keyboard input mode. Explicit name/value
-  editing, explicitly requested searches and type-to-search retain focus. iOS pickers must
-  leave the software keyboard closed after touch opening and focus search
-  when opened from keyboard input. Verify both opening paths, plus requested
-  rename/value editing, in both themes and all phone rotations.
-
-- **Keep one full picker result above the keyboard.** Android measures the
-  picker body and omits its selection count when that line would leave less
-  than one complete 58 dp result row. iOS must use the same count-line rule
-  with its measured row height, including short windows without a keyboard.
-  Verify search, a complete result, close and primary actions above the
-  keyboard in portrait and both landscape rotations, in both themes.
-
-- **Focus searches the person explicitly opens.** Android focuses Effects
-  search after tapping its search toggle and Command Search after opening
-  that command. iOS must treat those as explicit text-entry requests, like
-  rename, while browsing pickers remain unfocused after touch opening. Verify
-  that each requested search focuses and raises the keyboard with one tap.
-
-- **Open phone tile menus when the hold arms.** Shared `PhoneBarContact::arm`
-  returns Menu; a held release returns Pending. The ctk app opens
-  touch/pen menus at arm, retains the original contact, closes on drag or cancel
-  and leaves the menu open on release. iOS phone menus are unavailable until
-  `PhoneBarInput.swift` consumes Menu at arm instead of finish and dismisses
-  it on drag. Mouse holds only arm pickup. Verify menu visibility before Up,
-  retained menu after Up, same-contact reorder, cancellation and mouse pickup.
-
-- **Keep phone drawers above the keyboard.** Shared phone metrics now carry the
-  final keyboard height in dp. Drawer and menu placement and the Color wheel
-  budget use it while bars, canvas work area and contact keys remain unchanged.
-  iOS must send `keyboard` from the keyboard layout guide's final frame
+- **Keyboard height.** `PhoneAction::Metrics` carries `keyboard`, and
+  `PhoneLayout::drawer_area` limits drawers to the space above it. The ctk
+  Android shell sends the keyboard inset minus the visible system-bar inset
+  (`apps/layer-android/gpu/src/main/java/art/capycanvas/ctk/CtkShell.kt`). iOS
+  sends `keyboard` from the keyboard layout guide's final frame
   (`keyboardWillChangeFrame` end frame), once per show, hide or frame change,
-  rather than per animation frame. Verify Palette search with a complete result
-  row and Tool Settings' Size entry above the real keyboard in portrait and both
+  not per animation frame. Verify Palette search with a complete result row and
+  Tool Settings' Size entry above the real keyboard in portrait and both
   landscapes, in light and dark.
-  If `PhoneBarInput.swift` keys Capy on the whole layout, key it on `capy_target`.
-
-- **Grow brush size tiles around large labels.** The shared `brush_size_tile`
-  query reserves 24 pt above each label and grows the tile around the measured
-  label height. iOS must measure complete labels and consume the query instead
-  of fixing every tile to 44 pt. Verify labels start at least 24 pt below the
-  tile top at every text size, with 44 pt tiles at normal text.
-
-- **Fit alert responses in short windows.** Shared `alert_dialog_layout`
-  stacks responses whenever their row does not fit, regardless of height, and
-  bounds the alert width to the viewport. iOS must consume that decision, keep
-  responses outside the message scroller, and preserve fitting inline rows.
-  Verify Unsaved Changes at 320×320 with 16 pt text and 280×280, in both themes.
-
-- **Keep canvas panels usable above the keyboard.** Shared canvas-panel
-  presentation falls back to the full work area when its visible intersection
-  is shorter than the existing header minimum. iOS must consume those bounds
-  and scroll the focused field into view. Verify Refine and Frequency with a
-  14 pt keyboard intersection at 320 pt width, including text entry and Done.
-
-- **Keep shortcut recording actions visible on phones.** The ctk app
-  puts recording actions in the phone page's fixed footer and use the shared
-  notice rule when actions remain beside a conflict message. iOS must use the
-  same placement. Verify recording at 320 pt and conflicts at 280 pt, scrolling
-  the content while the action buttons remain visible, in both themes.
-
-- **Share the calibration graph minimum with Android.** Shared pressure and
-  tilt views expose `graph_minimum`, a square derived from the existing
-  64×200 pt curve minimum. iOS must consume that minimum while retaining a
-  positive plot and visible axis gutters. Verify 891×412 and 320 pt with 16 pt
-  text, in both themes.
-
-- **Keep requested name editing in the active dialog.** Parent modal focus
-  containment must yield to a child page, and initial dialog focus must preserve
-  its requested name field. Touch-opened rename/name pages show the keyboard
-  with the existing caret or selection; picker search keeps its input-mode rule.
-  Verify Paper, Workspace, toolbar and preset names in both themes, including
-  native edits that retain their caret and keyboard-opened Choose Action.
-
-- **Measure every column when a drawer retargets.** Android renders the current
-  model's columns and takes missing placement bounds from the new measure plan.
-  SwiftUI's `WorkspaceContentDrawer.columns` still limits columns by the old
-  placement count. iOS must render the model's columns, falling back to the new
-  measurement plan for missing bounds. Verify Tool Settings→Color during a
-  partial opening reaches Color and Palettes in two columns, then settles in
-  both themes; retargeting to fewer columns must still work.
-
-- **Show separate-layer drawer glass only at rest.** Consume `drawer_frame.glass`; keep the moving pane opaque, await glass removal before closing or retargeting, and reveal its translucent fill only after the settled glass is presented.
+- **Safe areas and corners.** The ctk Android shell hides the system bars, shows
+  them transiently on a swipe, lays its surface out inside the system-bar and
+  cutout insets, and sends each rounded-corner radius that falls inside that
+  surface. `PhoneState::resolve` keeps at least 8 pt (scaled below 320 pt) from
+  each edge and clears the corner arcs. iOS reports only the sensor-housing
+  edge for the current interface orientation, omits the home-indicator inset,
+  defers system gestures at the bar edges and auto-hides the home indicator.
+  Before iOS 26, reported corner radii are zero; verify controls near the
+  corners. Verify unchanged bar bounds when opening menus, pages and the
+  keyboard, and visible page actions in portrait and both landscapes.
+- **Phone tile menus open when the hold arms.** `PhoneBarContact::arm` returns
+  `Menu` for an editable bar and `Pending` otherwise. Verify menu visibility
+  before Up, the retained menu after Up, same-contact reorder, cancellation and
+  mouse pickup.
+- **Brush size tiles grow around their labels.** `brush_size_tile` returns the
+  tile for a measured label. iOS measures complete labels and consumes the
+  query. Verify labels at every text size.
+- **Alerts decide their own layout.** `alert_dialog_layout` returns the width,
+  whether the window is short and whether responses stack, within the viewport
+  width. iOS consumes that decision and keeps responses outside the message
+  scroller. Verify Unsaved Changes at 320×320 with 16 pt text and at 280×280,
+  in both themes.
+- **Pressure and tilt graphs keep a minimum square.** The views expose
+  `graph_minimum`, which iOS consumes while keeping a positive plot and visible
+  axis gutters. Verify 891×412 and 320 pt with 16 pt text, in both themes.

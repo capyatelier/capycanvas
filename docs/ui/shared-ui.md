@@ -570,8 +570,9 @@ These gestures also work while a mouse navigation button is held, including
 middle-button TrackPoint scrolling. A wheel gesture keeps that contact alive
 until release or cancellation. Painting, direct touch gestures, source-disc
 drags and queued paint input keep the camera fixed. Ctrl takes precedence over
-Shift, and wheel zoom respects the view's zoom lock. Web captures wheel input
-over the canvas before browser zoom; wheel input over panels stays with them.
+Shift, and wheel zoom respects the view's zoom lock. The web shell cancels the
+browser's default for every wheel event on its surface, so the browser neither
+zooms nor scrolls the page.
 Hand and Rotate View share a flyout; Zoom has its own button beside it. Tap
 H, Z or R to select one; hold the key while using it to return to the previous
 tool on release.
@@ -640,8 +641,8 @@ Ctrl+1; Ctrl+1 in the Photoshop and Affinity keymaps, 1 in GIMP's) shows
 one image pixel per device pixel, zooming about the work-area centre. When the
 view rotation is a quarter turn, `Camera::zoom_to` also rounds the translation
 to whole device pixels, so the bilinear presenter samples pixel centres and the
-1:1 view is not blurred. On Web, Ctrl+1 and Ctrl+Alt+0 call `preventDefault` so
-Chrome does not switch tabs. It differs from the placement bar's **Original Size
+1:1 view is not blurred. The web shell cancels the browser's default for the key
+presses it forwards, including Ctrl+1 and Ctrl+Alt+0. It differs from the placement bar's **Original Size
 (100%)**, which returns a placed image to its own pixel size.
 The footer's "N% · D°" readout is a button. It opens `UiSession::zoom_menu()`:
 Zoom In, Zoom Out, Fit, Actual Pixels, then 25% to 400%, with a typed zoom field
@@ -802,7 +803,7 @@ attached filters protects both their old and new owners' locks, including locked
 ancestor groups; alpha lock does not prevent filter attachment.
 Dragging a checked row moves the checked roots together in display order, with
 the insertion line anchored outside the entire moving set. Raise
-and Lower use sibling positions for every layer kind. Web edge scrolling continues
+and Lower use sibling positions for every layer kind. Edge scrolling continues
 the same drag without changing its target semantics.
 Dropping a saved Selection inside an effect chain previews and inserts it above
 the top effect. Attaching across saved Selections moves them above the resulting
@@ -882,8 +883,7 @@ the default value alongside any assigned shortcut. Entries without bindings do
 not invent defaults. Every host renders the same menu models. Native text editing is
 separate from canvas commands: Cut/Copy/Paste/Select All copy and conventional
 hints come from `text_edit_menu`, while the host text editor owns execution and
-selection. OS-provided text-selection menus remain platform-owned. There is no translation
-infrastructure yet.
+selection. OS-provided text-selection menus remain platform-owned.
 
 The toolkit draws one tooltip for mouse and pen hover, with compact styling,
 editor text size and 4px below-center placement (`TOOLTIP_ANCHOR_GAP`; it flips
@@ -905,7 +905,8 @@ writes so an older pending snapshot cannot overwrite a newer one.
 `cursor_input` accepts the latest optional pen/hover
 record independently of the paint queue; `canvas_cursor` returns vector paths
 in logical display coordinates. Hosts display those paths without brush math or
-canvas readback. Native GPU segments and web SVG use the same thin contrasting dashes.
+canvas readback. The owner loop hands the paths to the canvas renderer as GPU
+segments.
 
 ## Binding portability
 
