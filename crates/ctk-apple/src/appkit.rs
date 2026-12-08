@@ -266,8 +266,8 @@ define_class!(
 
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, event: &NSEvent) {
-            let (code, modifiers) = (KeyCode::Mac(event.keyCode()), modifiers(event));
-            with_state(|state| state.key(code, "", "", modifiers, code.held(modifiers), false));
+            let key = ctk::KeyEvent::Modifiers(modifiers(event));
+            with_state(|state| state.route(RouterInput::Key { key, time_ns: seconds_to_ns(event.timestamp()) }));
         }
 
         #[unsafe(method(scrollWheel:))]

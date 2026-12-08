@@ -1521,24 +1521,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             } => {
                 let previous_modifiers = self.interaction.modifiers;
                 self.interaction.modifiers = modifiers;
-                if key.eq_ignore_ascii_case("shift")
-                    || key.eq_ignore_ascii_case("shift_l")
-                    || key.eq_ignore_ascii_case("shift_r")
-                {
-                    self.interaction.modifiers.shift = pressed;
-                }
-                if key.eq_ignore_ascii_case("alt")
-                    || key.eq_ignore_ascii_case("alt_l")
-                    || key.eq_ignore_ascii_case("alt_r")
-                {
-                    self.interaction.modifiers.alt = pressed;
-                }
-                if key.eq_ignore_ascii_case("control")
-                    || key.eq_ignore_ascii_case("control_l")
-                    || key.eq_ignore_ascii_case("control_r")
-                    || key.eq_ignore_ascii_case("meta")
-                {
-                    self.interaction.modifiers.command = pressed;
+                let primary = if self.state.platform.apple() { "meta" } else { "control" };
+                match KeyChord::modifier_name(&key.to_ascii_lowercase()) {
+                    Some("shift") => self.interaction.modifiers.shift = pressed,
+                    Some("alt") => self.interaction.modifiers.alt = pressed,
+                    Some(name) if name == primary => self.interaction.modifiers.command = pressed,
+                    _ => {}
                 }
                 reply.change = self.refresh_selection_modifiers(previous_modifiers);
                 if (matches!(self.layer_interaction.tool, LayerCanvasTool::Figure { .. } | LayerCanvasTool::Selection { .. })

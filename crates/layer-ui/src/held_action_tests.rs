@@ -106,6 +106,20 @@ fn apple_space_then_command_chooses_zoom_without_the_spotlight_chord() {
 }
 
 #[test]
+fn only_the_keyboards_primary_modifier_key_reads_as_command() {
+    for (platform, primary, other) in [(Platform::Gtk, "Control_L", "Super_L"), (Platform::Mac, "Super_L", "Control_L"), (Platform::Ios, "Super_L", "Control_L")] {
+        let mut s = session(platform);
+        held_key(&mut s, other, true, Modifiers::default());
+        assert!(!s.interaction.modifiers.command, "{platform:?} {other}");
+        held_key(&mut s, other, false, Modifiers::default());
+        held_key(&mut s, primary, true, Modifiers::default());
+        assert!(s.interaction.modifiers.command, "{platform:?} {primary}");
+        held_key(&mut s, primary, false, Modifiers { command: true, ..Modifiers::default() });
+        assert!(!s.interaction.modifiers.command, "{platform:?} {primary}");
+    }
+}
+
+#[test]
 fn tool_keys_switch_on_tap_and_return_after_a_held_use() {
     let mut s = session(Platform::Gtk);
     let preset = s.state.brush.preset;

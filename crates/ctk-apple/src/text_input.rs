@@ -8,9 +8,6 @@ use ctk::{KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, PrimaryModifier};
 use ctk_runtime::ime::{ImeComposer, ImeEdit};
 
 pub(crate) const NOT_FOUND: usize = isize::MAX as usize;
-const KEYSYM_SHIFT_L: u32 = 0xffe1;
-const KEYSYM_META_L: u32 = 0xffe7;
-const KEYSYM_ALT_L: u32 = 0xffe9;
 
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn no_modifiers() -> KeyModifiers { KeyModifiers { primary_modifier: PrimaryModifier::Command, ..KeyModifiers::default() } }
@@ -66,25 +63,6 @@ impl KeyCode {
         match self {
             Self::Mac(code) => matches!(code, 0x36..=0x3E),
             Self::Hid(usage) => (0xE0..=0xE7).contains(&usage),
-        }
-    }
-
-    fn chord_modifier(self) -> Option<u32> {
-        match self {
-            Self::Mac(0x38 | 0x3C) | Self::Hid(0xE1 | 0xE5) => Some(KEYSYM_SHIFT_L),
-            Self::Mac(0x3A | 0x3D) | Self::Hid(0xE2 | 0xE6) => Some(KEYSYM_ALT_L),
-            Self::Mac(0x36 | 0x37) | Self::Hid(0xE3 | 0xE7) => Some(KEYSYM_META_L),
-            _ => None,
-        }
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn held(self, modifiers: KeyModifiers) -> bool {
-        match self.chord_modifier() {
-            Some(KEYSYM_SHIFT_L) => modifiers.shift,
-            Some(KEYSYM_ALT_L) => modifiers.alt,
-            Some(KEYSYM_META_L) => modifiers.primary(),
-            _ => false,
         }
     }
 
@@ -148,11 +126,6 @@ impl KeyCode {
             Self::Hid(usage) => usage as u32,
         }
     }
-}
-
-pub(crate) fn modifier_key(code: KeyCode, modifiers: KeyModifiers, pressed: bool) -> Option<KeyEvent> {
-    let keysym = code.chord_modifier()?;
-    Some(if pressed { KeyPress { keysym, utf8: String::new(), modifiers }.into() } else { KeyEvent::End(KeyEnd::Released(keysym)) })
 }
 
 pub(crate) fn key_event(code: KeyCode, text: &str, base: &str, modifiers: KeyModifiers, pressed: bool, repeat: bool) -> Option<KeyEvent> {
@@ -273,26 +246,6 @@ mod tests {
         let typed = routed(&mut composer, inputs);
         assert_eq!(typed[0].commit.as_deref(), Some("™"));
         assert_eq!(composer.state().surrounding_text, "™");
-    }
-
-    #[test]
-    fn shift_option_and_command_keys_reach_the_app_as_held_chord_keys() {
-        let option = KeyModifiers { alt: true, ..no_modifiers() };
-        let name = |key: Option<KeyEvent>| match key {
-            Some(KeyEvent::Press { key, .. }) => key.name().map(|name| name.name),
-            _ => None,
-        };
-        for (code, expected) in [(KeyCode::Mac(0x38), "Shift_L"), (KeyCode::Hid(0xE5), "Shift_L"), (KeyCode::Mac(0x3D), "Alt_L"),
-            (KeyCode::Hid(0xE2), "Alt_L"), (KeyCode::Mac(0x37), "Meta_L"), (KeyCode::Hid(0xE7), "Meta_L")] {
-            assert_eq!(name(modifier_key(code, option, true)).as_deref(), Some(expected), "{code:?}");
-            assert!(matches!(modifier_key(code, option, false), Some(KeyEvent::End(KeyEnd::Released(_)))), "{code:?}");
-        }
-        for code in [KeyCode::Mac(0x3B), KeyCode::Hid(0xE0), KeyCode::Mac(0x39), KeyCode::Mac(0x31)] {
-            assert_eq!(modifier_key(code, option, true), None, "{code:?}");
-        }
-        assert!(KeyCode::Mac(0x3A).held(option) && !KeyCode::Mac(0x3A).held(no_modifiers()) && !KeyCode::Mac(0x38).held(option));
-        let space = key_event(KeyCode::Mac(0x31), "\u{a0}", " ", option, true, false);
-        assert_eq!([name(modifier_key(KeyCode::Mac(0x3A), option, true)), name(space)], [Some("Alt_L".into()), Some(" ".into())]);
     }
 
     #[test]

@@ -54,6 +54,7 @@ Chromium and checks that a worker encoded its tiles;
 closes it with Escape, a press on its owner and a press outside, and checks that
 the UI presents each change;
 `node apps/layer-web-gpu/smoke/pen-cursor-smoke.mjs` checks that a pen shows the same arrow over the header that the mouse does;
+`node apps/layer-web-gpu/smoke/modifier-hold-smoke.mjs` checks with other and Apple keyboards that holding Alt samples colour and Alt+Space zooms out until released;
 `node apps/layer-web-gpu/smoke/language-smoke.mjs` (`--site=DIR` reuses a built site) checks that the Language menu draws each endonym from the bundled fonts and that choosing Japanese, Thai and English relabels the UI without a reload;
 `node apps/layer-web-gpu/smoke/nogpu-smoke.mjs` loads the page with WebGPU missing,
 without an adapter or device, on iOS, Android, Linux Chrome, another browser and

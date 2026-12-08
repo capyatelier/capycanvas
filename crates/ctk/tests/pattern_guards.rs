@@ -266,6 +266,29 @@ fn g11_finds_planted_direct_modifier_checks() {
     }
 }
 
+const SHELLS: [&str; 5] = ["ctk-apple", "ctk-android", "ctk-wayland", "ctk-web", "ctk-win32"];
+
+fn shells_without_modifier_state<'a>(workspace: &Path, shells: &[&'a str]) -> Vec<&'a str> {
+    let found = scan_workspace(workspace, shells, |line| line.matches("KeyEvent::Modifiers(").count());
+    shells.iter().copied().filter(|shell| !found.keys().any(|file| file.starts_with(&format!("{shell}/")))).collect()
+}
+
+#[test]
+fn g12_every_shell_reports_its_modifier_keys_as_modifier_state() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    assert_eq!(shells_without_modifier_state(workspace, &SHELLS), Vec::<&str>::new(),
+        "G12: a shell that never sends KeyEvent::Modifiers leaves ctk unable to hold Shift, Ctrl, Alt or the logo key");
+    let planted = Path::new(env!("CARGO_TARGET_TMPDIR")).join("g12-planted");
+    for (shell, source) in [("reports", "fn modifier(state: KeyModifiers) { route(KeyEvent::Modifiers(state)); }\n"),
+        ("drops", "fn modifier(key: u16) -> bool { key == VK_MENU }\n#[cfg(test)]\nmod tests { fn t() { KeyEvent::Modifiers(state); } }\n")] {
+        std::fs::create_dir_all(planted.join(shell).join("src")).unwrap();
+        std::fs::write(planted.join(shell).join("src/lib.rs"), source).unwrap();
+    }
+    let missing = shells_without_modifier_state(&planted, &["reports", "drops"]);
+    std::fs::remove_dir_all(&planted).unwrap();
+    assert_eq!(missing, ["drops"]);
+}
+
 const BROWSER_GRAPH: [&str; 22] = [
     "apps/layer-web-gpu", "crates/contact-gestures", "crates/content-input", "crates/ctk", "crates/ctk-loop", "crates/ctk-render",
     "crates/ctk-runtime", "crates/ctk-scene", "crates/ctk-web", "crates/display-geometry", "crates/layer-canvas-host", "crates/layer-color",

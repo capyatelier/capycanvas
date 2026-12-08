@@ -176,6 +176,10 @@ mod tests {
         assert_eq!(key("F10", true, false, plain), press(0xffc7, "", plain));
         let shift = KeyModifiers { shift: true, ..plain };
         assert_eq!(key("Shift", true, false, shift), Some(WebTextInput::Key(KeyEvent::Modifiers(shift))));
+        let alt = KeyModifiers { alt: true, ..plain };
+        for (name, pressed, held) in [("Alt", true, alt), ("Alt", false, plain), ("AltGraph", true, KeyModifiers { ctrl: true, ..alt }), ("Meta", false, plain)] {
+            assert_eq!(key(name, pressed, true, held), Some(WebTextInput::Key(KeyEvent::Modifiers(held))), "{name} {pressed}");
+        }
         assert_eq!(DomText::Key { key: "Escape", code: "", pressed: true, repeat: false, composing: true, editing: true, modifiers: plain }.convert(), None);
         assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: false, primary_modifier: PrimaryModifier::Control }.convert(), press(KEYSYM_BACKSPACE, "", plain));
         assert_eq!(DomText::BeforeInput { input_type: "deleteContentBackward", data: None, composing: true, primary_modifier: PrimaryModifier::Control }.convert(), None);

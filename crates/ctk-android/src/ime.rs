@@ -167,6 +167,11 @@ mod tests {
         assert_eq!(key_event(33, u32::from('é'), 0, true, 0), press(0xe9, "é", plain));
         assert_eq!(key_event(33, u32::from('€'), META_ALT_ON, true, 0), press(0x0100_20ac, "€", plain));
         assert_eq!(key_event(59, 0, META_SHIFT_ON, true, 0), Some(KeyEvent::Modifiers(KeyModifiers { shift: true, ..plain })));
+        for (key_code, meta, held) in [(57, META_ALT_ON, KeyModifiers { alt: true, ..plain }), (58, 0, plain), (113, META_CTRL_ON, KeyModifiers { ctrl: true, ..plain }), (118, 0, plain)] {
+            for down in [true, false] {
+                assert_eq!(key_event(key_code, 0, meta, down, 0), Some(KeyEvent::Modifiers(held)), "{key_code} {down}");
+            }
+        }
         assert_eq!(key_event(4, 0, 0, true, 0), None);
         assert!(matches!(key_event(67, 0, 0, true, 2), Some(KeyEvent::Press { phase: KeyPhase::Repeat, .. })));
     }

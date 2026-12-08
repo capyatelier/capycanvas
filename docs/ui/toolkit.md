@@ -50,7 +50,7 @@ Window-free tests keep the layers apart. Run them with the crate you changed.
 
 | Test | Checks |
 | --- | --- |
-| `cargo test --locked -p ctk --test pattern_guards` | Only the resolver writes cursors, interaction state is derived instead of stored, phase and device branches live in ctk claims, screens declare no thresholds, deadlines, tweens or double-click timing, and only `ctk::text_edit` reads the Ctrl and Command keys; shortcuts and text editing ask `KeyModifiers::primary`, `word` or `shortcut`. Each rule lists its allowed sites. |
+| `cargo test --locked -p ctk --test pattern_guards` | Only the resolver writes cursors, interaction state is derived instead of stored, phase and device branches live in ctk claims, screens declare no thresholds, deadlines, tweens or double-click timing, only `ctk::text_edit` reads the Ctrl and Command keys; shortcuts and text editing ask `KeyModifiers::primary`, `word` or `shortcut`, and every shell reports modifier changes as `KeyEvent::Modifiers`, from which `ctk::ModifierKeys` gives the app one press and release per held Shift, Ctrl, Alt or logo key. Each rule lists its allowed sites. |
 | `cargo test --locked -p layer-ui-app --lib l0_workspace_crates_keep_ctk_shells_and_shared_policy_apart` | Shells never name the app, and timer, node-ID and reported-state sites stay within their allowance tables. |
 | `cargo test --locked -p layer-ui-kit --lib ui_boundary` and `cargo test --locked -p layer-ui-app --lib layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds` | Components take colours, radii and metrics from tokens, and screens draw through components. |
 

@@ -574,6 +574,7 @@ pub fn start_ui_loop<App: CtkApp>(
             a11y_activated: false,
             accessible_from: 0,
             latest_input_ns: 0,
+            modifier_keys: ctk::ModifierKeys::default(),
             flow: ControlFlow::Continue(()),
             pending_queries: Vec::new(),
             pending_custom: Vec::new(),
@@ -624,6 +625,7 @@ struct UiLoop<App: CtkApp> {
     a11y_activated: bool,
     accessible_from: u64,
     latest_input_ns: u64,
+    modifier_keys: ctk::ModifierKeys,
     flow: ControlFlow<()>,
     pending_queries: Vec<App::Query>,
     pending_custom: Vec<App::Query>,
@@ -904,7 +906,14 @@ impl<App: CtkApp> UiLoop<App> {
             }
             UiMsg::Key { key, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                DispatchedMsg::input(AppInput::Key { key, input_ns, now_ns: now }, input_ns)
+                let mut keys = Vec::new();
+                self.modifier_keys.route(key, |key| keys.push(key));
+                let Some(last) = keys.pop() else { return };
+                for key in keys {
+                    let out = self.app.handle_input(AppInput::Key { key, input_ns, now_ns: now });
+                    self.dispatch_input_outcome(out, input_ns, 0);
+                }
+                DispatchedMsg::input(AppInput::Key { key: last, input_ns, now_ns: now }, input_ns)
             }
             UiMsg::Back { input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
@@ -928,6 +937,7 @@ impl<App: CtkApp> UiLoop<App> {
                 DispatchedMsg::pinned_input(AppInput::Drop { input, presentation, now_ns: now }, input_ns, scene_seq)
             }
             UiMsg::WindowFocus(focused) => {
+                if !focused { self.modifier_keys.release_all(); }
                 self.a11y.set_focused(focused);
                 DispatchedMsg::input(AppInput::WindowFocus { focused, now_ns: now }, 0)
             }
@@ -1991,6 +2001,30 @@ pub(crate) mod tests {
         ui_tx.send(UiMsg::Back { input_ns: 140 }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         assert_eq!(closes(), 1, "Back with nothing open asks to close the window");
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn modifier_state_reaches_the_app_as_one_held_key_until_the_window_loses_focus() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let app = ToyApp::new();
+        let inputs = Arc::clone(&app.inputs);
+        let handle = start_ui_loop(ui_slot, app, Arc::clone(&shared), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })), Arc::new(RecordingSink::default()),
+            Arc::new(RecordingShell::default()), Arc::new(crate::services::UnsupportedServices::default())).unwrap();
+        ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let keys = || inputs.lock().unwrap().iter().filter(|tag| **tag == "key").count();
+        let alt = ctk::KeyEvent::Modifiers(KeyModifiers { alt: true, ..KeyModifiers::default() });
+        for (msg, expected) in [(UiMsg::Key { key: alt.clone(), input_ns: 10 }, 2), (UiMsg::Key { key: alt.clone(), input_ns: 20 }, 3),
+            (UiMsg::WindowFocus(false), 3), (UiMsg::Key { key: alt, input_ns: 30 }, 5)] {
+            ui_tx.send(msg).unwrap();
+            let _ = sync_ui_barrier(&ui_tx);
+            assert_eq!(keys(), expected);
+        }
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
     }

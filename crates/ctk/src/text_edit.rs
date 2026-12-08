@@ -26,6 +26,10 @@ pub const KEYSYM_MENU: u32 = 0xff67;
 pub const KEYSYM_F10: u32 = 0xffc7;
 pub const KEYSYM_KP_ENTER: u32 = 0xff8d;
 pub const KEYSYM_DELETE: u32 = 0xffff;
+pub const KEYSYM_SHIFT_L: u32 = 0xffe1;
+pub const KEYSYM_CONTROL_L: u32 = 0xffe3;
+pub const KEYSYM_ALT_L: u32 = 0xffe9;
+pub const KEYSYM_SUPER_L: u32 = 0xffeb;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PrimaryModifier {
@@ -124,6 +128,53 @@ impl HeldKey {
     pub fn deadline(&self) -> Option<u64> { self.repeat.map(|(due, _)| due) }
     pub fn advance(&mut self, now_ns: u64) {
         if let Some((due, interval)) = &mut self.repeat { *due = now_ns.saturating_add(*interval); }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModifierKeys { held: [bool; 4] }
+impl ModifierKeys {
+    const KEYSYMS: [u32; 4] = [KEYSYM_SHIFT_L, KEYSYM_CONTROL_L, KEYSYM_ALT_L, KEYSYM_SUPER_L];
+
+    pub fn route(&mut self, key: KeyEvent, mut deliver: impl FnMut(KeyEvent)) {
+        match key {
+            KeyEvent::Modifiers(modifiers) => {
+                deliver(key);
+                for (family, held) in [modifiers.shift, modifiers.ctrl, modifiers.alt, modifiers.logo].into_iter().enumerate() {
+                    self.hold(family, held, modifiers, &mut deliver);
+                }
+            }
+            KeyEvent::Press { key: press, phase } => match Self::family(press.keysym) {
+                Some(family) => self.hold(family, true, press.modifiers, &mut deliver),
+                None => deliver(KeyEvent::Press { key: press, phase }),
+            },
+            KeyEvent::End(KeyEnd::Released(keysym)) => match Self::family(keysym) {
+                Some(family) => self.hold(family, false, KeyModifiers::default(), &mut deliver),
+                None => deliver(key),
+            },
+            KeyEvent::End(KeyEnd::Cancel) => {
+                self.release_all();
+                deliver(key);
+            }
+        }
+    }
+
+    pub fn release_all(&mut self) { self.held = [false; 4]; }
+
+    fn family(keysym: u32) -> Option<usize> {
+        match keysym {
+            0xffe1 | 0xffe2 => Some(0),
+            0xffe3 | 0xffe4 => Some(1),
+            0xffe9 | 0xffea => Some(2),
+            0xffe7 | 0xffe8 | 0xffeb | 0xffec => Some(3),
+            _ => None,
+        }
+    }
+
+    fn hold(&mut self, family: usize, held: bool, modifiers: KeyModifiers, deliver: &mut impl FnMut(KeyEvent)) {
+        if std::mem::replace(&mut self.held[family], held) == held { return; }
+        let keysym = Self::KEYSYMS[family];
+        deliver(if held { KeyPress { keysym, utf8: String::new(), modifiers }.into() } else { KeyEvent::End(KeyEnd::Released(keysym)) });
     }
 }
 
@@ -733,6 +784,37 @@ fn floor_char_boundary(s: &str, mut index: usize) -> usize {
 #[cfg(test)]
 mod context_menu_keys {
     use super::*;
+
+    #[test]
+    fn modifier_keys_reach_the_app_once_whether_a_shell_reports_state_or_keys() {
+        let routed = |keys: &mut ModifierKeys, events: Vec<KeyEvent>| {
+            let mut out = Vec::new();
+            for event in events { keys.route(event, |key| out.push(key)); }
+            out.into_iter().map(|key| match key {
+                KeyEvent::Press { key, .. } => format!("+{}", key.name().map_or(key.keysym.to_string(), |name| name.name)),
+                KeyEvent::End(KeyEnd::Released(keysym)) => format!("-{keysym:#x}"),
+                KeyEvent::End(KeyEnd::Cancel) => "cancel".into(),
+                KeyEvent::Modifiers(m) => format!("m{}{}{}{}", u8::from(m.shift), u8::from(m.ctrl), u8::from(m.alt), u8::from(m.logo)),
+            }).collect::<Vec<_>>()
+        };
+        let press = |keysym, modifiers| KeyEvent::from(KeyPress { keysym, utf8: String::new(), modifiers });
+        let held = KeyEvent::Modifiers;
+        let none = KeyModifiers::default();
+        let alt = KeyModifiers { alt: true, ..none };
+        let mut state_only = ModifierKeys::default();
+        assert_eq!(routed(&mut state_only, vec![held(alt), press(0x20, alt), KeyEvent::End(KeyEnd::Released(0x20)), held(none)]),
+            ["m0010", "+Alt_L", "+ ", "-0x20", "m0000", "-0xffe9"]);
+        let mut keys_and_state = ModifierKeys::default();
+        assert_eq!(routed(&mut keys_and_state, vec![press(0xffea, none), held(alt), press(0xffea, alt), KeyEvent::End(KeyEnd::Released(0xffea)), held(none)]),
+            ["+Alt_L", "m0010", "-0xffe9", "m0000"]);
+        assert_eq!(routed(&mut keys_and_state, vec![held(alt), KeyEvent::End(KeyEnd::Cancel), held(alt)]),
+            ["m0010", "+Alt_L", "cancel", "m0010", "+Alt_L"]);
+        keys_and_state.release_all();
+        let all = KeyModifiers { shift: true, ctrl: true, alt: true, logo: true, ..none };
+        assert_eq!(routed(&mut keys_and_state, vec![held(all)]), ["m1111", "+Shift_L", "+Control_L", "+Alt_L", "+Super_L"]);
+        assert_eq!(routed(&mut ModifierKeys::default(), vec![press(0xffe7, none), held(KeyModifiers { logo: true, ..none }), press(0xffed, none)]),
+            ["+Super_L", "m0001", "+Hyper_L"]);
+    }
 
     #[test]
     fn l7_key_names_follow_gtk_for_named_function_media_modifier_and_printable_keys() {

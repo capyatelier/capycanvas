@@ -1767,7 +1767,9 @@ impl ShellState {
             return;
         }
         let modifiers = self.refresh_modifiers();
-        let key = if pressed {
+        let key = if crate::keys::modifier_vk(vk) {
+            ctk::KeyEvent::Modifiers(modifiers)
+        } else if pressed {
             let key = make_key_press(vk, extended, modifiers, translated_text(&self.translated_chars()));
             let phase = if lparam.0 & (1 << 30) != 0 { ctk::KeyPhase::Repeat } else { ctk::KeyPhase::Down(None) };
             ctk::KeyEvent::Press { key, phase }

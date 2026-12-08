@@ -533,9 +533,6 @@ impl ShellState {
         if !pressed && !self.composed_keys.release_reaches_app(code.code()) {
             return true;
         }
-        if let Some(key) = crate::text_input::modifier_key(code, modifiers, pressed) {
-            self.route(RouterInput::Key { key, time_ns: uptime_ns() });
-        }
         let Some(key) = crate::text_input::key_event(code, text, base, modifiers, pressed, repeat) else { return false };
         self.route(RouterInput::Key { key, time_ns: uptime_ns() });
         true

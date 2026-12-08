@@ -46,6 +46,10 @@ const VK_OEM_5: u16 = 0xDC;
 const VK_OEM_6: u16 = 0xDD;
 const VK_OEM_7: u16 = 0xDE;
 
+pub(crate) fn modifier_vk(vk: u16) -> bool {
+    matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
 pub(crate) fn vk_to_keysym(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: &str) -> u32 {
     match vk {
         VK_BACK => KEYSYM_BACKSPACE,
@@ -192,6 +196,16 @@ pub(crate) fn make_key_press(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_ctrl_alt_and_windows_keys_are_modifier_keys() {
+        for vk in [0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA5] {
+            assert!(modifier_vk(vk), "{vk:#x}");
+        }
+        for vk in [VK_SPACE, VK_APPS, 0x14, b'A' as u16] {
+            assert!(!modifier_vk(vk), "{vk:#x}");
+        }
+    }
 
     #[test]
     fn maps_control_navigation_and_shortcut_vks() {
