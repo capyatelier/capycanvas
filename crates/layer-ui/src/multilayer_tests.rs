@@ -228,6 +228,123 @@ fn multi_paint_and_group_transform_previews_all_members_and_commits_in_one_step(
     assert_eq!(s.transform_refusal().as_deref(), Some("The active layer is locked"));
 }
 
+fn full_revision(extent: [u32; 2], blob: &std::sync::Arc<layer_core::raster::TileBlob>) -> layer_core::raster::RasterRevision {
+    use layer_core::raster::{RasterData, RasterPlane, RasterTile, TileKey, TILE_SIZE};
+    layer_core::raster::RasterRevision::backed(RasterData {
+        tiles: (0..extent[1].div_ceil(TILE_SIZE)).flat_map(|y| (0..extent[0].div_ceil(TILE_SIZE)).map(move |x| [x, y]))
+            .map(|coordinate| (TileKey { plane: RasterPlane::Color, coordinate }, RasterTile::backed_shared(blob.clone()))).collect(),
+        watercolor: None,
+    })
+}
+
+fn moving_full_layers(count: usize, budget: &layer_core::MemoryBudget) -> (UiSession<Recorder>, Vec<OccurrenceHandle>, std::sync::Arc<layer_core::raster::TileBlob>) {
+    use layer_core::raster::{RasterPlane, TileBlob, TILE_SIZE};
+    let doc = Document::new(PortableId::random(), 6000, 4000, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() })
+        .with_memory(layer_core::DocumentMemory::new(budget.clone(), None));
+    let mut s = launched(UiSession::new(Recorder { tiled_sources: true, ..Default::default() }, doc, [1600, 1000], Platform::Gtk).unwrap());
+    s.frame(1, 1).unwrap();
+    let descriptor = RasterPlane::Color.descriptor(s.engine.document().composition().color);
+    let blob = std::sync::Arc::new(TileBlob::encode(descriptor, &vec![90; descriptor.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap());
+    let mut layers = vec![s.engine.document().working.occurrence.unwrap()];
+    for _ in 1..count {
+        invoke(&mut s, CommandId::AddLayer);
+        layers.push(s.engine.document().working.occurrence.unwrap());
+    }
+    for &id in &layers {
+        let doc = s.engine.document();
+        let OccurrenceContent::Paint(handle) = doc.scene().occurrence(id).unwrap().content else { panic!("paint") };
+        let mut paint = doc.artwork.paint.get(handle).unwrap().clone();
+        paint.raster = full_revision([6000, 4000], &blob);
+        s.engine.apply_edit(layer_core::Edit::Paint(RecordChange::replace(&doc.artwork.paint, handle, Some(paint)).unwrap())).unwrap();
+    }
+    s.refresh_document();
+    select_layers(&mut s, &layers);
+    open_moved_transform(&mut s, &layers);
+    (s, layers, blob)
+}
+
+fn open_moved_transform(s: &mut UiSession<Recorder>, layers: &[OccurrenceHandle]) {
+    s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+    let bounds: BTreeMap<_, _> = layers.iter().map(|&id| (s.engine.document().scene().source_target(id).unwrap(), [0., 0., 6000., 4000.])).collect();
+    reply_all_bounds(s, &bounds);
+    let x = s.transform_controls().into_iter().find(|c| c.id == "transform_x").unwrap().value;
+    s.set_transform_control("transform_x", x + 160.5).unwrap();
+}
+
+#[test]
+fn twelve_full_24_megapixel_layers_transform_within_device_memory_and_undo_in_one_step() {
+    use layer_core::raster::{RasterPlane, TileBlob, TILE_SIZE};
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { host_default_bytes: Some(8 << 30), override_bytes: Some(8 << 30), ..Default::default() });
+    let (mut s, layers, blob) = moving_full_layers(12, &budget);
+    let before = s.engine.document().clone();
+    let reserved = budget.snapshot().reserved_bytes;
+    invoke(&mut s, CommandId::ApplyTransform);
+    assert_eq!(notice_text(&s), None);
+    let plan = match s.engine.backend().snapshot_requests.last() {
+        Some(layer_render::SnapshotRequest::TransformPixels(plan)) => plan.clone(),
+        other => panic!("expected TransformPixels, got {other:?}"),
+    };
+    assert_eq!(plan.targets.len(), 12);
+    let pages: u64 = plan.targets.iter().map(|t| t.extent.iter().map(|v| u64::from(v.div_ceil(TILE_SIZE))).product::<u64>()).sum();
+    let color = TileBlob::max_compressed_len(RasterPlane::Color.descriptor(before.composition().color)).unwrap() as u64 + 96;
+    assert_eq!(budget.snapshot().reserved_bytes - reserved, pages * color, "plain Paint layers reserve their color plane only");
+    let layer_core::Edit::Batch(mut edits) = plan.output.clone() else { panic!("batch") };
+    for edit in &mut edits {
+        if let layer_core::Edit::Paint(change) = edit {
+            let paint = change.value.as_mut().unwrap();
+            paint.raster = full_revision(paint.domain, &blob);
+        }
+    }
+    s.engine.backend_mut().snapshot_reply = Some(Ok(layer_render::SnapshotResult::TransformPixels(layer_core::Edit::Batch(edits))));
+    s.frame(20, 20).unwrap();
+    s.frame(21, 21).unwrap();
+    assert_eq!(notice_text(&s), None);
+    assert!(!s.operation.transforming());
+    assert_eq!(budget.snapshot().reserved_bytes, reserved, "applying releases the output reservation");
+    for &id in &layers {
+        let target = s.engine.document().scene().source_target(id).unwrap();
+        assert_ne!(s.engine.document().scene().raster(target), before.scene().raster(target), "{target:?} transformed");
+    }
+    invoke(&mut s, CommandId::Undo);
+    s.frame(22, 22).unwrap();
+    assert_live_artwork_eq(s.engine.document(), &before);
+}
+
+#[test]
+fn a_layer_transform_beyond_device_memory_is_refused_before_any_pixels_move() {
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { host_default_bytes: Some(64 << 20), override_bytes: Some(64 << 20), ..Default::default() });
+    let (mut s, _, _) = moving_full_layers(4, &budget);
+    let before = s.engine.document().clone();
+    let reserved = budget.snapshot().reserved_bytes;
+    s.dispatch_user_action(UiAction::Invoke { command: CommandId::ApplyTransform }).unwrap();
+    let refusal = s.localization().text(MessageId::DOCUMENTS_REFUSAL_ADMISSION_BUDGET).to_string();
+    assert_eq!(notice_text(&s), Some(refusal.as_str()));
+    assert!(s.engine.backend().snapshot_requests.is_empty(), "no pixels are resampled");
+    assert!(!s.content_bounds.busy());
+    assert_live_artwork_eq(s.engine.document(), &before);
+    assert_eq!(budget.snapshot().reserved_bytes, reserved);
+}
+
+#[test]
+fn cancelled_or_failed_layer_bakes_return_their_memory() {
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { host_default_bytes: Some(8 << 30), override_bytes: Some(8 << 30), ..Default::default() });
+    let (mut s, layers, _) = moving_full_layers(2, &budget);
+    let before = s.engine.document().clone();
+    let reserved = budget.snapshot().reserved_bytes;
+    invoke(&mut s, CommandId::ApplyTransform);
+    assert!(budget.snapshot().reserved_bytes > reserved);
+    invoke(&mut s, CommandId::CancelTransform);
+    assert_eq!(budget.snapshot().reserved_bytes, reserved, "cancelling returns the reservation");
+    open_moved_transform(&mut s, &layers);
+    invoke(&mut s, CommandId::ApplyTransform);
+    assert!(budget.snapshot().reserved_bytes > reserved);
+    s.engine.backend_mut().snapshot_reply = Some(Err(layer_render::BackendError("The operation stopped")));
+    s.frame(20, 20).unwrap();
+    s.frame(21, 21).unwrap();
+    assert_eq!(budget.snapshot().reserved_bytes, reserved, "a failed bake returns the reservation");
+    assert_live_artwork_eq(s.engine.document(), &before);
+}
+
 #[test]
 fn selection_transform_and_move_drag_on_several_layers_move_outline_once_in_one_step() {
     let mut s = content_session([400, 300]);

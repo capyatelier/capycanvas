@@ -51,6 +51,7 @@ struct PixelBake {
     epoch: u64,
     revision: u64,
     plan: layer_core::TransformPixelsPlan,
+    reservation: layer_core::MemoryReservation,
     submitted: bool,
 }
 
@@ -445,8 +446,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn start_layer_transform(&mut self, plan: layer_core::TransformPixelsPlan) -> Result<(), String> {
-        self.engine.validate_edit(&plan.reserved_edit()).map_err(error)?;
-        let mut bake = PixelBake { epoch: self.state.document_file.epoch, revision: self.engine.document().revision, plan, submitted: false };
+        self.engine.validate_edit(&plan.output).map_err(error)?;
+        let reservation = self.engine.document().memory().admit(plan.worst_case_output_bytes()).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?;
+        let mut bake = PixelBake { epoch: self.state.document_file.epoch, revision: self.engine.document().revision, plan, reservation, submitted: false };
         self.cancel_auto_levels();self.yield_histogram();
         bake.submitted = self.engine.backend_mut().request_snapshot(layer_render::SnapshotRequest::TransformPixels(bake.plan.clone())).map_err(error)?;
         self.content_bounds.bake = Some(bake);
@@ -483,7 +485,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(reason) = self.engine.document().layer_transform_refusal(entry.target) { return Err(reason.to_string()); }
             }
             self.source_edit_candidates(&edit, Default::default())?;
-            self.engine.apply_edit(edit).map_err(error)?;
+            self.engine.apply_reserved_edit(edit, bake.reservation).map_err(error)?;
             self.refresh_document();
             Ok(0)
         });

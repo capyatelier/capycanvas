@@ -222,7 +222,23 @@ fn layer_transforms_plan_conjugates_multiple_layers_linked_masks_and_group_masks
     assert_eq!(after.scene().target_origin(second), plan.targets[1].origin);
     assert_eq!(after.scene().target_origin(second_mask_target), plan.targets[1].origin);
     assert_eq!(after.scene().target_origin(group_mask_target), plan.targets[2].origin);
-    let _ = plan.reserved_edit();
+}
+
+#[test]
+fn worst_case_output_reserves_only_the_planes_each_layer_has() {
+    let page = |doc: &Document, plane: RasterPlane| TileBlob::max_compressed_len(plane.descriptor(doc.composition().color)).unwrap() as u64 + 96;
+    let pages = |plan: &TransformPixelsPlan| plan.targets[0].extent.iter().map(|v| u64::from(v.div_ceil(TILE_SIZE))).product::<u64>();
+    let mut plain = fixture::document([1024, 768], &["Ink"]);
+    let color = plain.composition().color;
+    fixture::paint_mut(&mut plain, "Ink").raster = raster(RasterPlane::Color, color, &[[0, 0], [3, 2]]);
+    let plan = plain.layer_transform_plan(fixture::target(&plain, "Ink"), &stretch(), None, Default::default()).unwrap();
+    assert_eq!(plan.worst_case_output_bytes(), pages(&plan) * page(&plain, RasterPlane::Color));
+    for linked in [false, true] {
+        let doc = transformed_document(linked);
+        let plan = doc.layer_transform_plan(fixture::target(&doc, "Ink"), &stretch(), None, Default::default()).unwrap();
+        let mask = if linked { page(&doc, RasterPlane::Mask) } else { 0 };
+        assert_eq!(plan.worst_case_output_bytes(), pages(&plan) * (page(&doc, RasterPlane::Color) + page(&doc, RasterPlane::WatercolorWetness) + mask));
+    }
 }
 
 #[test]

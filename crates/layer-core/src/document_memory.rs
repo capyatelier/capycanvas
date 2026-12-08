@@ -70,6 +70,7 @@ impl DocumentMemory {
         (self.package_pending() && (awaited || self.owner.presented.load(Ordering::Acquire))).then(||self.owner.inventories.lock().unwrap().current.clone())
     }
     pub fn storage_identity(&self)->u64 {self.owner.storage_identity}
+    pub fn admit(&self, bytes: u64) -> Option<MemoryReservation> { self.owner.budget.admit_import(bytes) }
     pub fn storage(&self)->Option<crate::package::session_store::DrawingStore> {self.owner.storage.lock().unwrap().clone()}
     pub fn bind_storage(&self,storage:crate::package::session_store::DrawingStore)->Result<(),String> {
         let mut current=self.owner.storage.lock().unwrap();

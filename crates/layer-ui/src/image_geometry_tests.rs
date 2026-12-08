@@ -1,6 +1,10 @@
 use layer_core::authored::*;
 
 fn content_session(size: [u32; 2]) -> UiSession<Recorder> {
+    content_session_within(size, layer_core::DocumentMemory::default())
+}
+
+fn content_session_within(size: [u32; 2], memory: layer_core::DocumentMemory) -> UiSession<Recorder> {
     let mut doc = Document::new(PortableId::random(), size[0], size[1], layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
     let ink = doc.working.occurrence.unwrap();
     let paper: Vec<_> = doc.scene().order().iter().copied().filter(|h| *h != ink).collect();
@@ -11,7 +15,7 @@ fn content_session(size: [u32; 2]) -> UiSession<Recorder> {
         doc.artwork.occurrences.change(handle, id, None).unwrap();
     }
     let working = doc.working.clone();
-    let mut doc = Document::from_artwork(doc.artwork).unwrap();
+    let mut doc = Document::from_artwork(doc.artwork).unwrap().with_memory(memory);
     doc.working = working;
     let mut s = launched(UiSession::new(Recorder { tiled_sources: true, ..Default::default() }, doc, [1600, 1000], Platform::Gtk).unwrap());
     s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
@@ -598,7 +602,8 @@ fn a_changed_drawing_cancels_a_photo_move_without_editing() {
 
 #[test]
 fn enter_surfaces_transform_apply_refusal_like_the_apply_button() {
-    let mut s = content_session([12000, 12000]);
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { host_default_bytes: Some(64 << 20), override_bytes: Some(64 << 20), ..Default::default() });
+    let mut s = content_session_within([12000, 12000], layer_core::DocumentMemory::new(budget, None));
     let before = s.engine.document().revision;
     invoke(&mut s, CommandId::ScaleRotate);
     reply_bounds(&mut s, [0., 0., 12000., 12000.]);
@@ -607,7 +612,7 @@ fn enter_surfaces_transform_apply_refusal_like_the_apply_button() {
 
     let button_change = s.dispatch_user_action(UiAction::Invoke { command: CommandId::ApplyTransform }).unwrap();
     let expected = notice_text(&s).expect("Apply button surfaces the memory limit refusal").to_string();
-    assert!(expected.contains("Undo/Redo memory limit"), "{expected}");
+    assert_eq!(expected, s.localization().text(MessageId::DOCUMENTS_REFUSAL_ADMISSION_BUDGET).as_ref());
     assert_ne!(button_change.regions & regions::HOST, 0);
     assert_eq!(s.engine.document().revision, before);
 

@@ -70,56 +70,18 @@ impl TransformPixelsTarget {
     }
 }
 impl TransformPixelsPlan {
-    pub fn reserved_edit(&self) -> Edit {
-        let color = self.scene.view().composition().color;
-        let paint_extents: std::collections::HashMap<PaintHandle, [u32; 2]> = self
-            .targets
-            .iter()
-            .filter_map(|t| t.paint.map(|h| (h, t.extent)))
-            .collect();
-        let coverage_extents: std::collections::HashMap<CoverageHandle, [u32; 2]> = self
-            .targets
-            .iter()
-            .filter_map(|t| t.coverage.map(|h| (h, t.extent)))
-            .collect();
-        let reserve = |extent: [u32; 2], planes: &[raster::RasterPlane]| {
-            let pages = extent.iter().map(|v| u64::from(v.div_ceil(raster::TILE_SIZE))).product::<u64>();
-            raster::RasterRevision::pending_within(
-                pages * planes.iter().map(|p| raster::TileBlob::max_compressed_len(p.descriptor(color)).unwrap() as u64 + 96).sum::<u64>(),
-            )
-        };
-        fn reserve_records(
-            edit: &mut Edit,
-            paint: &std::collections::HashMap<PaintHandle, [u32; 2]>,
-            coverage: &std::collections::HashMap<CoverageHandle, [u32; 2]>,
-            reserve: &impl Fn([u32; 2], &[raster::RasterPlane]) -> raster::RasterRevision,
-        ) {
-            match edit {
-                Edit::Paint(c) => {
-                    if let Some(&extent) = paint.get(&c.handle)
-                        && let Some(p) = c.value.as_mut()
-                    {
-                        p.raster = reserve(extent, &[raster::RasterPlane::Color, raster::RasterPlane::WatercolorWetness]);
-                    }
-                }
-                Edit::Coverage(c) => {
-                    if let Some(&extent) = coverage.get(&c.handle)
-                        && let Some(p) = c.value.as_mut()
-                    {
-                        p.raster = reserve(extent, &[raster::RasterPlane::Mask]);
-                    }
-                }
-                Edit::Batch(edits) => {
-                    for edit in edits {
-                        reserve_records(edit, paint, coverage, reserve);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut output = self.output.clone();
-        reserve_records(&mut output, &paint_extents, &coverage_extents, &reserve);
-        output
+    pub fn worst_case_output_bytes(&self) -> u64 {
+        use raster::RasterPlane::*;
+        let scene = self.scene.view();
+        let color = scene.composition().color;
+        let page = |plane: raster::RasterPlane| raster::TileBlob::max_compressed_len(plane.descriptor(color)).unwrap() as u64 + 96;
+        self.targets.iter().map(|entry| {
+            let pages = entry.extent.iter().map(|v| u64::from(v.div_ceil(raster::TILE_SIZE))).product::<u64>();
+            let wet = entry.paint.and_then(|h| scene.raster(SourceTarget::Paint(h)))
+                .is_some_and(|raster| raster.try_data().and_then(Result::ok).is_none_or(|data| data.has_plane(WatercolorWetness)));
+            let planes = [(entry.paint.is_some(), Color), (wet, WatercolorWetness), (entry.coverage.is_some(), Mask)];
+            pages.saturating_mul(planes.into_iter().filter(|(present, _)| *present).map(|(_, plane)| page(plane)).sum())
+        }).fold(0, u64::saturating_add)
     }
 }
 impl Document {
