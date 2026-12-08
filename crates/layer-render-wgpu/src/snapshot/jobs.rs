@@ -55,6 +55,12 @@ impl<T> Job<T> {
         let completion=Arc::new(std::sync::Mutex::new(Completion {outcome:Outcome::Pending,wake:None}));
         (Self {control,completion:completion.clone(),#[cfg(not(target_arch="wasm32"))] worker:None},Publisher(Some(completion)))
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn finished(result: Result<T, String>) -> Self {
+        let (job, publisher) = Self::pending(CaptureControl::default());
+        publisher.send(result);
+        job
+    }
     pub fn set_wake(&self,wake:Arc<dyn Fn()+Send+Sync>) {
         let (previous,notify)={
             let mut completion=self.completion.lock().unwrap();

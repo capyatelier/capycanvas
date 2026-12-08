@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-test-support = []
+test-support = ["layer-render-wgpu/test-support"]
 
 [dependencies]
 ctk-loop = { path = "../ctk-loop" }

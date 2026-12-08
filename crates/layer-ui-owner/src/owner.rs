@@ -1670,7 +1670,7 @@ impl OwnerRuntime {
         let force_notify_ui = matches!(source, SnapshotSource::Action) || batched || ack_advanced;
         let effective_source = if force_notify_ui { SnapshotSource::Action } else { source };
         change.regions |= std::mem::take(&mut self.batch_regions);
-        if force_notify_ui { self.update_cursor(); }
+        if force_notify_ui || change.regions != 0 { self.update_cursor(); }
         if change.regions & layer_ui::regions::SETTINGS != 0 { self.request_language(); }
         self.dispatch_host_requests(&mut change);
         if self.awaiting_document_frame.is_some() {
@@ -4831,6 +4831,44 @@ mod tests {
         assert_eq!(owner.worker.take_frames(), 0, "no frame is sent before the deadline");
         let turns = (1..=16).find(|_| { owner.turn(); owner.worker.take_frames() != 0 });
         assert!(turns.is_some(), "the deadline alone brings the frame that releases the held picture");
+    }
+
+    #[test]
+    fn a_transform_opened_and_applied_in_canvas_frames_shows_and_then_clears_its_box() {
+        use layer_render::{SnapshotRequest, SnapshotResult};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.hold_snapshots();
+        let handles = |owner: &super::fixture::OwnerFixture| owner.session().engine().backend().cursor.iter().filter(|segment| segment.marker == 2.).count();
+        let answer = |owner: &mut super::fixture::OwnerFixture| {
+            (0..64).map(|_| {
+                owner.turn();
+                owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+                owner.worker.answer_snapshots(|request| match request {
+                    SnapshotRequest::Bounds(_) => Ok(SnapshotResult::Bounds(layer_core::Rect { min: Point { x: 100., y: 80. }, max: Point { x: 300., y: 240. } })),
+                    SnapshotRequest::TransformPixels(plan) => Ok(SnapshotResult::TransformPixels(plan.output.clone())),
+                    other => Err(format!("unexpected {other:?}")),
+                })
+            }).sum::<usize>()
+        };
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ScaleRotate });
+        answer(&mut owner);
+        assert_eq!(owner.state().layer_tools.tool, layer_ui::LayerCanvasTool::Transform);
+        assert_eq!(handles(&owner), 9, "the box shows its eight resize handles and its rotation handle");
+        owner.dispatch(UiAction::SetToolSetting { id: "transform_width".into(), value: 1.25 });
+        owner.settle(64);
+        let revision = owner.session().engine().document().revision;
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ApplyTransform });
+        owner.deliver();
+        assert!(answer(&mut owner) > 0, "the transform applies in a canvas frame after Apply");
+        owner.settle(64);
+        assert_eq!(owner.notice(), None);
+        assert_ne!(owner.session().engine().document().revision, revision, "the transform is applied");
+        assert_ne!(owner.state().layer_tools.tool, layer_ui::LayerCanvasTool::Transform);
+        assert_eq!(handles(&owner), 0, "the applied transform leaves no handles on the canvas");
     }
 
     fn owner_spawns(owner: &super::fixture::OwnerFixture) -> usize { owner.runtime().all_stats.lock().unwrap().len() }

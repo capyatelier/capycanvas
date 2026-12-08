@@ -183,6 +183,7 @@ enum FirstChrome {
 }
 
 type ReadbackWaker = Arc<std::sync::Mutex<Option<std::task::Waker>>>;
+type SnapshotReply = mpsc::Sender<Result<layer_render_wgpu::snapshot::SnapshotJob, String>>;
 pub struct Readback(mpsc::Receiver<Result<ReadbackImage, String>>, ReadbackWaker);
 struct ReadbackReply(Option<mpsc::Sender<Result<ReadbackImage, String>>>, ReadbackWaker);
 impl ReadbackReply {
@@ -906,7 +907,7 @@ enum Command {
     Analysis(layer_core::ArtworkQuery, mpsc::Sender<Result<layer_render_wgpu::effect_analysis::Job, String>>),
     AcceptAnalysis(layer_render_wgpu::effect_analysis::Candidate),
     RetainAnalyses(Vec<OccurrenceHandle>),
-    Snapshot(layer_render::SnapshotRequest, mpsc::Sender<Result<layer_render_wgpu::snapshot::SnapshotJob, String>>),
+    Snapshot(layer_render::SnapshotRequest, SnapshotReply),
     ColorSample(layer_render::ColorSampleRequest),
     Navigator(Option<NavigatorTarget>),
     Frame(Box<Frame>, Option<Presentation>),
@@ -1357,6 +1358,7 @@ impl RenderWorker {
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
             startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, held_contexts: None,
+            held_snapshots: None,
         };
         (worker, detached)
     }
@@ -2196,10 +2198,17 @@ pub struct DetachedWorker {
     frames: usize,
     artwork_captures: usize,
     held_contexts: Option<Vec<ContextRequest>>,
+    held_snapshots: Option<Vec<(layer_render::SnapshotRequest, SnapshotReply)>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl DetachedWorker {
+    pub fn hold_snapshots(&mut self) { self.held_snapshots.get_or_insert_with(Vec::new); }
+    pub fn answer_snapshots(&mut self, answer: impl Fn(&layer_render::SnapshotRequest) -> Result<layer_render::SnapshotResult, String>) -> usize {
+        let held = self.held_snapshots.as_mut().map(std::mem::take).unwrap_or_default();
+        for (request, sender) in &held { let _ = sender.send(Ok(layer_render_wgpu::snapshot::SnapshotJob::finished(answer(request)))); }
+        held.len()
+    }
     pub fn hold_contexts(&mut self) { self.held_contexts.get_or_insert_with(Vec::new); }
     pub fn release_contexts(&mut self, context: EvaluationContext) -> usize {
         let held = self.held_contexts.take().unwrap_or_default();
@@ -2214,6 +2223,7 @@ impl DetachedWorker {
                     self.artwork_captures += 1;
                     reply.send(None);
                 }
+                Command::Snapshot(request, sender) => if let Some(held) = &mut self.held_snapshots { held.push((request, sender)) },
                 Command::Startup(generation, _) => self.startup_generation = generation,
                 Command::LaunchFrame(request) => self.launch_requests.push(request.map(|request| request.frame)),
                 Command::Frame(..) => {
