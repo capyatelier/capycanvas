@@ -111,6 +111,56 @@ private struct Frame {
 }
 
 final class SmokeTests: XCTestCase {
+    @MainActor func testPaletteKeyboardLifecycle() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier:"art.capycanvas.ctkbringup")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        if app.state != .runningForeground { app.activate() }
+        let elements = app.descendants(matching:.any)
+        let color = elements.matching(NSPredicate(format:"identifier BEGINSWITH %@ AND label == %@", "header-item-", "Brush color")).firstMatch
+        let chooser = elements.matching(identifier:"palette-chooser").firstMatch
+        let paletteTab = elements.matching(identifier:"panel-tab-palettes").firstMatch
+        let search = elements.matching(NSPredicate(format:"label == %@", "Find a palette")).firstMatch
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(color.waitForExistence(timeout:30), app.debugDescription)
+
+        func tap(_ element: XCUIElement) {
+            XCTAssertTrue(element.waitForExistence(timeout:10))
+            element.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.5)).tap()
+        }
+        func noKeyboard(_ step: String) {
+            XCTAssertFalse(keyboard.waitForExistence(timeout:2), step)
+        }
+        func capture(_ name: String) {
+            let attachment = XCTAttachment(screenshot:XCUIScreen.main.screenshot())
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        for cycle in 1...3 {
+            tap(color)
+            if !chooser.waitForExistence(timeout:3) { tap(paletteTab) }
+            XCTAssertTrue(chooser.waitForExistence(timeout:10))
+            noKeyboard("opening Palettes must not focus a field")
+            tap(chooser)
+            XCTAssertTrue(search.waitForExistence(timeout:10))
+            noKeyboard("opening the palette browser must not focus search")
+            capture("palette-\(cycle)-browse")
+            tap(search)
+            XCTAssertTrue(keyboard.waitForExistence(timeout:10), "explicit field contact must show the keyboard")
+            capture("palette-\(cycle)-keyboard")
+            app.coordinate(withNormalizedOffset:CGVector(dx:0.25,dy:0.32)).tap()
+            XCTAssertTrue(keyboard.waitForNonExistence(timeout:10), "canvas contact must dismiss the keyboard")
+            XCTAssertTrue(chooser.waitForNonExistence(timeout:10), "canvas contact must dismiss the drawer")
+            XCTAssertEqual(app.state,.runningForeground)
+            let frame = try Frame(XCUIScreen.main.screenshot(),size:app.frame.size,orientation:XCUIDevice.shared.orientation)
+            XCTAssertTrue(color.exists, "the editor chrome must remain available")
+            XCTAssertGreaterThan(frame.luminance(frame.width/2,frame.height/2),160, "canvas must remain rendered after the responder transition")
+            XCTAssertGreaterThan(frame.spread(CGRect(x:0.08,y:0.10,width:0.84,height:0.84)),15)
+            capture("palette-\(cycle)-canvas")
+        }
+    }
+
     @MainActor func testCanvas() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier:"art.capycanvas.ctkbringup")

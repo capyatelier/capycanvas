@@ -428,3 +428,11 @@ fn g13_optimistic_state_is_sequence_gated_through_ctk() {
     assert_eq!(unsequenced_optimistic_field("optimistic_sdr: ctk::OptimisticValue<SdrRendition>,"), 0);
     assert_eq!(unsequenced_optimistic_field("optimistic_drag: OptimisticDrag<Kind>,"), 0);
 }
+
+#[test]
+fn g14_apple_immediate_presentation_is_scene_owned_not_responder_owned() {
+    let view_links = scan_in(&["ctk-apple"], |line| count(line, &["UIUpdateLink::updateLinkForView("]));
+    assert!(view_links.is_empty(), "G14 view-bound low-latency links: {view_links:?}");
+    let setters = scan_in(&["ctk-apple"], |line| count(line, &["setWantsLowLatencyEventDispatch(", "setWantsImmediatePresentation("]));
+    assert_eq!(setters, BTreeMap::from([("ctk-apple/src/uikit.rs".into(), 4)]));
+}

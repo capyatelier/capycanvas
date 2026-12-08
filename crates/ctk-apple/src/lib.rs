@@ -31,6 +31,8 @@ mod pencil;
 mod pacing;
 #[cfg(target_vendor = "apple")]
 mod presented;
+#[cfg(any(target_os = "ios", test))]
+mod responder;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod services;
 #[cfg(target_vendor = "apple")]

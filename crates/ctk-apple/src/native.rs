@@ -1,4 +1,5 @@
 use crate::shell::WindowState;
+use crate::layers::LayerTree;
 use ctk::DoubleClickPolicy;
 #[cfg(target_os = "macos")]
 use ctk_runtime::lifecycle::Lifecycle;
@@ -6,10 +7,11 @@ use ctk_runtime::services::{Completion, FileChoice, FileChooserRequest};
 use ctk_runtime::state::ShellCmd;
 use ctk_scene::CursorIcon;
 use objc2::rc::Retained;
-use objc2_quartz_core::{CADisplayLink, CALayer};
+use objc2_quartz_core::CADisplayLink;
 use std::rc::Rc;
 
 pub(crate) trait NativeWindow {
+    fn layers(&self) -> &LayerTree;
     fn logical_size(&self) -> [f64; 2];
     fn scale(&self) -> f64;
     fn window_state(&self) -> WindowState;
@@ -31,7 +33,6 @@ pub(crate) trait NativeWindow {
 
 pub(crate) struct OpenedWindow {
     pub(crate) native: Rc<dyn NativeWindow>,
-    pub(crate) host_layer: Retained<CALayer>,
     pub(crate) link: Option<Retained<CADisplayLink>>,
     pub(crate) screen_extent: Option<[u32; 2]>,
     pub(crate) screen_ppi: Option<f32>,

@@ -1,7 +1,7 @@
 use crate::a11y::AppleAccessibility;
 use crate::clock::{AppleClock, thread_cpu_ms, uptime_ns};
 use crate::display::DisplayColor;
-use crate::layers::{CanvasLayerLease, LayerHandles, LayerTree};
+use crate::layers::LayerHandles;
 use crate::native::{self, NativeWindow};
 use crate::presented::PresentationFeedback;
 use crate::text_input::{KeyCode, TextInput};
@@ -97,7 +97,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
             feedback.set_sink(Arc::new(move |seq, presented_ns, _| vsync.record_presented(seq, (presented_ns > 0).then_some(presented_ns), true)));
         }
         let compositor = Box::new(AppleCompositorPlatform {
-            layers: opened.layers,
+            layers: opened.layers.clone(),
             feedback: [menu, tooltip],
             vsync: Arc::clone(&vsync),
             geometry_gate: Arc::clone(&shared.canvas_geometry),
@@ -118,7 +118,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
             embedded: AppleEmbeddedSurface {
                 canvas_layer: opened.layers.canvas(),
                 canvas_presented,
-                surface_lease: Arc::new(opened.canvas_lease),
+                surface_lease: Arc::new(opened.layers),
                 display_timing: Arc::clone(&compositor.vsync.timing),
                 screen_extent: opened.screen_extent,
                 screen_ppi: opened.screen_ppi,
@@ -147,7 +147,6 @@ struct ShellParts {
 struct OpenedShell {
     layers: LayerHandles,
     feedback: [Arc<PresentationFeedback>; 3],
-    canvas_lease: CanvasLayerLease,
     link: Option<vsync::DetachedLink>,
     scale: f64,
     screen_extent: Option<[u32; 2]>,
@@ -158,11 +157,10 @@ struct OpenedShell {
 fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: ShellParts) -> Result<OpenedShell, String> {
     let window = native::open_window(mtm, &config, &parts.vsync)?;
     let scale = window.native.scale();
-    let layers = LayerTree::new(&window.host_layer, scale);
+    let layers = window.native.layers();
     let opened = OpenedShell {
         layers: layers.handles(),
         feedback: layers.feedback(),
-        canvas_lease: layers.canvas_lease(),
         link: window.link.map(vsync::DetachedLink),
         scale,
         screen_extent: window.screen_extent,
@@ -171,7 +169,6 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
     };
     let state = ShellState {
         native: window.native,
-        layers,
         shared: parts.shared,
         comp_tx: parts.comp_tx,
         ui_tx: parts.ui_tx,
@@ -357,7 +354,6 @@ struct AppleCompositorPlatform {
     geometry_gate: Arc<CanvasGeometryGate>,
 }
 
-unsafe impl Send for AppleCompositorPlatform {}
 
 impl AppleCompositorPlatform {
     fn surface(instance: &wgpu::Instance, layer: *mut c_void) -> Result<wgpu::Surface<'static>, String> {
@@ -414,7 +410,6 @@ struct ActivePopup {
 
 pub(crate) struct ShellState {
     native: Rc<dyn NativeWindow>,
-    layers: LayerTree,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
@@ -461,7 +456,7 @@ impl ShellState {
             return;
         }
         self.published = Some(key);
-        self.layers.resize(size, scale);
+        self.native.layers().resize(size, scale);
         self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
         let previous = self.shared.shell.layout.load();
         let layout = ShellLayout {
@@ -514,6 +509,7 @@ impl ShellState {
     }
 
     pub(crate) fn text_input(&mut self, inputs: impl IntoIterator<Item = TextInput>) {
+        if !self.ime.enabled() { return; }
         for input in inputs {
             let routed = match input {
                 TextInput::Edit(edit) => self.ime.edit(edit).map(|ime| RouterInput::Ime { ime, time_ns: uptime_ns() }),
@@ -589,7 +585,7 @@ impl ShellState {
                 [placed.x, placed.y, placed.width, placed.height]
             }
         };
-        self.layers.place_popup(spec.slot, Some(rect));
+        self.native.layers().place_popup(spec.slot, Some(rect));
         self.router.set_popup_generation(spec.slot, spec.input_generation());
         let active = ActivePopup { input_region: spec.input_region, generation: spec.generation, rect_logical: rect };
         match spec.slot {
@@ -617,7 +613,7 @@ impl ShellState {
         }
         let previous = active.take();
         self.router.set_popup_generation(slot, None);
-        self.layers.place_popup(slot, None);
+        self.native.layers().place_popup(slot, None);
         if let Some(active) = previous {
             let _ = self.comp_tx.send(CompMsg::PopupClose { slot, generation: active.generation });
             if notify_ui {

@@ -1,5 +1,6 @@
 use crate::clock::uptime_ns;
 use crate::pacing::seconds_to_ns;
+use crate::responder::{ResponderPresentation, Transition};
 use crate::native::{NativeWindow, OpenedWindow};
 use crate::fingers::FingerInput;
 use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
@@ -36,7 +37,7 @@ use objc2_ui_kit::{
     UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction, UIScribbleInteraction, UIScribbleInteractionDelegate,
     UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
     UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIRotationGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
-    UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
+    UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView, UIViewAutoresizing,
     UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
     NSWritingDirection, UIKeyInput, UIKeyModifierFlags, UIKeyboardType, UIPress, UIPressesEvent, UIReturnKeyType,
     UITextAutocapitalizationType, UITextAutocorrectionType, UITextInput, UITextInputDelegate, UITextInputStringTokenizer,
@@ -53,7 +54,9 @@ const SECONDARY_BUTTON: isize = 1 << 1;
 const DISPLAY_GAMUT_P3: isize = 1;
 const SCROLL_TYPES_ALL: isize = 3;
 const KEYBOARD_WILL_CHANGE_FRAME: &str = "UIKeyboardWillChangeFrameNotification";
+const KEYBOARD_WILL_SHOW: &str = "UIKeyboardWillShowNotification";
 const KEYBOARD_WILL_HIDE: &str = "UIKeyboardWillHideNotification";
+const KEYBOARD_DID_HIDE: &str = "UIKeyboardDidHideNotification";
 
 #[derive(Default)]
 pub(crate) struct ViewIvars {
@@ -64,8 +67,7 @@ pub(crate) struct ViewIvars {
     pencil: RefCell<PencilInput>,
     drops: RefCell<Option<Retained<DropTarget>>>,
     scribble: RefCell<Option<Retained<ScribbleGate>>>,
-    input_delegate: RefCell<Option<Weak<ProtocolObject<dyn UITextInputDelegate>>>>,
-    tokenizer: RefCell<Option<Retained<UITextInputStringTokenizer>>>,
+    presentation: Rc<Cell<ResponderPresentation>>,
 }
 
 define_class!(
@@ -85,7 +87,17 @@ define_class!(
         #[unsafe(method(keyboardFrameChanged:))]
         fn keyboard_frame_changed(&self, notification: &AnyObject) {
             let name: Retained<NSString> = unsafe { msg_send![notification, name] };
-            let overlap = if name.to_string() == KEYBOARD_WILL_HIDE { 0. } else { self.keyboard_overlap(notification) };
+            let name = name.to_string();
+            let overlap = if matches!(name.as_str(), KEYBOARD_WILL_HIDE | KEYBOARD_DID_HIDE) { 0. } else { self.keyboard_overlap(notification) };
+            let presentation = &self.ivars().presentation;
+            let mut state = presentation.get();
+            match name.as_str() {
+                KEYBOARD_WILL_SHOW | KEYBOARD_WILL_HIDE => state.keyboard_attached(true),
+                KEYBOARD_DID_HIDE => state.keyboard_attached(false),
+                _ if overlap > 0. => state.keyboard_attached(true),
+                _ => {}
+            }
+            presentation.set(state);
             if self.ivars().keyboard.replace(overlap) != overlap {
                 shell::layout_changed();
             }
@@ -213,10 +225,32 @@ define_class!(
         }
     }
 
-    impl CtkView {
+    unsafe impl NSObjectProtocol for CtkView {}
+);
+
+#[derive(Default)]
+struct TextInputIvars {
+    permitted: Cell<bool>,
+    input_delegate: RefCell<Option<Weak<ProtocolObject<dyn UITextInputDelegate>>>>,
+    tokenizer: RefCell<Option<Retained<UITextInputStringTokenizer>>>,
+}
+
+define_class!(
+    #[unsafe(super(UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkAppleTextInputView"]
+    #[ivars = TextInputIvars]
+    struct TextInputView;
+
+    impl TextInputView {
         #[unsafe(method(canBecomeFirstResponder))]
         fn can_become_first_responder(&self) -> bool {
-            true
+            self.ivars().permitted.get()
+        }
+
+        #[unsafe(method(pointInside:withEvent:))]
+        fn point_inside(&self, _point: CGPoint, _event: Option<&UIEvent>) -> bool {
+            false
         }
 
         #[unsafe(method(pressesBegan:withEvent:))]
@@ -239,9 +273,9 @@ define_class!(
         }
     }
 
-    unsafe impl NSObjectProtocol for CtkView {}
+    unsafe impl NSObjectProtocol for TextInputView {}
 
-    unsafe impl UITextInputTraits for CtkView {
+    unsafe impl UITextInputTraits for TextInputView {
         #[unsafe(method(keyboardType))]
         fn keyboard_type(&self) -> UIKeyboardType {
             match self.purpose() {
@@ -274,7 +308,7 @@ define_class!(
         }
     }
 
-    unsafe impl UIKeyInput for CtkView {
+    unsafe impl UIKeyInput for TextInputView {
         #[unsafe(method(hasText))]
         fn has_text(&self) -> bool {
             self.document_len() > 0
@@ -291,7 +325,7 @@ define_class!(
         }
     }
 
-    unsafe impl UITextInput for CtkView {
+    unsafe impl UITextInput for TextInputView {
         #[unsafe(method_id(textInRange:))]
         fn text_in_range(&self, range: &UITextRange) -> Option<Retained<NSString>> {
             with_state(|state| NSString::from_str(&state.ime().document_text(bounds(range))))
@@ -543,7 +577,7 @@ fn key_modifiers(flags: UIKeyModifierFlags) -> KeyModifiers {
     }
 }
 
-impl CtkView {
+impl TextInputView {
     fn purpose(&self) -> TextFieldKind {
         with_state(|state| state.ime().state().purpose).unwrap_or_default()
     }
@@ -577,6 +611,25 @@ impl CtkView {
     }
 
     fn new(mtm: MainThreadMarker, frame: CGRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(TextInputIvars::default());
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight);
+        view
+    }
+
+    fn set_editing(&self, editing: bool) {
+        self.ivars().permitted.set(editing);
+        if editing {
+            self.reloadInputViews();
+            self.becomeFirstResponder();
+        } else {
+            self.resignFirstResponder();
+        }
+    }
+}
+
+impl CtkView {
+    fn new(mtm: MainThreadMarker, frame: CGRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars::default());
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         let target: &AnyObject = &view;
@@ -599,11 +652,17 @@ impl CtkView {
     fn observe_keyboard(&self) {
         let Some(center) = AnyClass::get(c"NSNotificationCenter") else { return };
         let center: Retained<AnyObject> = unsafe { msg_send![center, defaultCenter] };
-        for name in [KEYBOARD_WILL_CHANGE_FRAME, KEYBOARD_WILL_HIDE] {
+        for name in [KEYBOARD_WILL_CHANGE_FRAME, KEYBOARD_WILL_SHOW, KEYBOARD_WILL_HIDE, KEYBOARD_DID_HIDE] {
             let _: () = unsafe {
                 msg_send![&*center, addObserver: self, selector: sel!(keyboardFrameChanged:), name: &*NSString::from_str(name), object: Option::<&AnyObject>::None]
             };
         }
+    }
+
+    fn stop_observing_keyboard(&self) {
+        let Some(center) = AnyClass::get(c"NSNotificationCenter") else { return };
+        let center: Retained<AnyObject> = unsafe { msg_send![center, defaultCenter] };
+        let _: () = unsafe { msg_send![&*center, removeObserver: self] };
     }
 
     fn keyboard_overlap(&self, notification: &AnyObject) -> f64 {
@@ -909,9 +968,58 @@ impl ImmersiveController {
     }
 }
 
+struct NativeInput {
+    controller: Retained<ImmersiveController>,
+    text: Retained<TextInputView>,
+    presentation: Rc<Cell<ResponderPresentation>>,
+}
+
+impl NativeInput {
+    fn request(&self, focus: Option<ImeFocus>, immediate_updates: bool) {
+        if let Some(focus) = focus {
+            let editing = focus == ImeFocus::Gained;
+            let mut state = self.presentation.get();
+            state.request_editing(editing);
+            self.presentation.set(state);
+            if !immediate_updates { self.set_editing(editing); }
+        } else if self.text.isFirstResponder() {
+            self.text.notify_text_changed();
+        }
+    }
+
+    fn set_editing(&self, editing: bool) {
+        self.text.set_editing(editing);
+        if !editing { self.controller.becomeFirstResponder(); }
+    }
+
+    fn complete_update(&self, link: &UIUpdateLink) {
+        let mut state = self.presentation.get();
+        if !state.needs_commit() { return; }
+        let Some(info) = link.currentUpdateInfo() else { return };
+        let transition = state.after_commit(info.isImmediatePresentationExpected());
+        self.presentation.set(state);
+        match transition {
+            Some(Transition::Immediate(enabled)) => {
+                link.setWantsLowLatencyEventDispatch(enabled);
+                link.setWantsImmediatePresentation(enabled);
+            }
+            Some(Transition::Responder(editing)) => self.set_editing(editing),
+            None => {}
+        }
+    }
+
+    fn close(&self) {
+        self.text.set_editing(false);
+        self.text.ivars().input_delegate.take();
+        self.text.ivars().tokenizer.take();
+        self.text.removeFromSuperview();
+    }
+}
+
 struct UpdateIvars {
     vsync: Arc<Vsync>,
     refresh: RefCell<RefreshEstimate>,
+    input: Rc<NativeInput>,
 }
 
 define_class!(
@@ -930,6 +1038,11 @@ define_class!(
             let deadline_ns = seconds_to_ns(info.completionDeadlineTime()).min(expected_present_ns);
             self.ivars().vsync.frame(FrameTarget { expected_present_ns, deadline_ns, period_ns });
         }
+
+        #[unsafe(method(completeUpdate:))]
+        fn complete_update(&self, link: &UIUpdateLink) {
+            self.ivars().input.complete_update(link);
+        }
     }
 );
 
@@ -939,24 +1052,39 @@ struct ImmediateUpdates {
 }
 
 impl ImmediateUpdates {
-    fn start(mtm: MainThreadMarker, view: &UIView, range: CAFrameRateRange, vsync: &Arc<Vsync>) -> Self {
-        let target = UpdateTarget::alloc(mtm).set_ivars(UpdateIvars { vsync: Arc::clone(vsync), refresh: RefCell::default() });
+    fn start(mtm: MainThreadMarker, scene: &UIWindowScene, range: CAFrameRateRange, vsync: &Arc<Vsync>, input: Rc<NativeInput>) -> Self {
+        let target = UpdateTarget::alloc(mtm).set_ivars(UpdateIvars { vsync: Arc::clone(vsync), refresh: RefCell::default(), input });
         let target: Retained<UpdateTarget> = unsafe { msg_send![super(target), init] };
-        let link = UIUpdateLink::updateLinkForView(view);
+        let link = UIUpdateLink::updateLinkForWindowScene(scene);
         link.setPreferredFrameRateRange(range);
-        link.setWantsImmediatePresentation(true);
-        link.setWantsLowLatencyEventDispatch(true);
-        unsafe { link.addActionToPhase_target_selector(&UIUpdateActionPhase::afterEventDispatch(mtm), &target, sel!(update:)) };
+        unsafe {
+            link.addActionToPhase_target_selector(&UIUpdateActionPhase::afterEventDispatch(mtm), &target, sel!(update:));
+            link.addActionToPhase_target_selector(&UIUpdateActionPhase::afterUpdateComplete(mtm), &target, sel!(completeUpdate:));
+        }
         link.setRequiresContinuousUpdates(true);
         link.setEnabled(true);
         Self { link, _target: target }
     }
+
+    fn stop(&self) {
+        self.link.setEnabled(false);
+        self.link.setRequiresContinuousUpdates(false);
+        self.link.setWantsLowLatencyEventDispatch(false);
+        self.link.setWantsImmediatePresentation(false);
+    }
+}
+
+impl Drop for ImmediateUpdates {
+    fn drop(&mut self) { self.stop(); }
 }
 
 struct UIKitWindow {
-    window: Retained<UIWindow>,
-    view: Retained<CtkView>,
     updates: Option<ImmediateUpdates>,
+    input: Rc<NativeInput>,
+    layers: crate::layers::LayerTree,
+    view: Retained<CtkView>,
+    window: Retained<UIWindow>,
+    closed: Cell<bool>,
 }
 
 impl UIKitWindow {
@@ -969,7 +1097,13 @@ impl UIKitWindow {
     }
 }
 
+impl Drop for UIKitWindow {
+    fn drop(&mut self) { self.close(); }
+}
+
 impl NativeWindow for UIKitWindow {
+    fn layers(&self) -> &crate::layers::LayerTree { &self.layers }
+
     fn logical_size(&self) -> [f64; 2] {
         let bounds = self.view.bounds();
         [bounds.size.width, bounds.size.height]
@@ -1006,26 +1140,17 @@ impl NativeWindow for UIKitWindow {
     }
 
     fn close(&self) {
-        if let Some(updates) = &self.updates {
-            updates.link.setEnabled(false);
-        }
+        if self.closed.replace(true) { return; }
+        if let Some(updates) = &self.updates { updates.stop(); }
+        self.view.stop_observing_keyboard();
+        self.input.close();
+        self.layers.detach();
         self.window.setHidden(true);
+        self.window.setRootViewController(None);
     }
 
     fn text_input_changed(&self, focus: Option<ImeFocus>) {
-        match focus {
-            Some(ImeFocus::Gained) => {
-                self.view.reloadInputViews();
-                self.view.becomeFirstResponder();
-            }
-            Some(ImeFocus::Lost) => {
-                self.view.resignFirstResponder();
-                if let Some(controller) = self.window.rootViewController() {
-                    controller.becomeFirstResponder();
-                }
-            }
-            None => self.view.notify_text_changed(),
-        }
+        self.input.request(focus, self.updates.is_some());
     }
 
     fn display_sample(&self) -> crate::display::DisplaySample {
@@ -1155,14 +1280,17 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
     let controller = ImmersiveController::new(mtm);
     controller.setView(Some(&view));
     window.setRootViewController(Some(&controller));
+    let text = TextInputView::new(mtm, view.bounds());
+    view.addSubview(&text);
+    let input = Rc::new(NativeInput { controller, text, presentation: Rc::clone(&view.ivars().presentation) });
+    let layers = crate::layers::LayerTree::new(mtm, &view.layer(), unsafe { view.traitCollection().displayScale() }.max(1.0));
     window.makeKeyAndVisible();
-    controller.becomeFirstResponder();
-    let host_layer = view.layer();
+    input.controller.becomeFirstResponder();
     let screen = scene.screen();
     let maximum = screen.maximumFramesPerSecond() as f32;
     let range = CAFrameRateRange { minimum: maximum.min(60.0), maximum, preferred: maximum };
     let (link, updates) = if available!(ios = 18.0) {
-        (None, Some(ImmediateUpdates::start(mtm, &view, range, vsync)))
+        (None, Some(ImmediateUpdates::start(mtm, &scene, range, vsync, Rc::clone(&input))))
     } else {
         let target = VsyncTarget::new(Arc::clone(vsync));
         let target: &AnyObject = &target;
@@ -1173,8 +1301,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
     let (screen_bounds, scale) = (screen.bounds(), screen.scale());
     let extent = [(screen_bounds.size.width * scale).round() as u32, (screen_bounds.size.height * scale).round() as u32];
     Ok(OpenedWindow {
-        native: Rc::new(UIKitWindow { window, view, updates }),
-        host_layer,
+        native: Rc::new(UIKitWindow { updates, input, layers, view, window, closed: Cell::new(false) }),
         link,
         screen_extent: Some(extent),
         screen_ppi: None,

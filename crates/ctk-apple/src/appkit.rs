@@ -619,6 +619,7 @@ fn chosen_urls(urls: &NSArray<NSURL>) -> Vec<String> {
 struct AppKitWindow {
     window: Retained<NSWindow>,
     view: Retained<CtkView>,
+    layers: crate::layers::LayerTree,
     titlebar_band: Cell<Option<f64>>,
     button_gap: Cell<Option<f64>>,
 }
@@ -687,6 +688,8 @@ impl AppKitWindow {
 }
 
 impl NativeWindow for AppKitWindow {
+    fn layers(&self) -> &crate::layers::LayerTree { &self.layers }
+
     fn logical_size(&self) -> [f64; 2] {
         let bounds = self.view.bounds();
         [bounds.size.width, bounds.size.height]
@@ -744,6 +747,7 @@ impl NativeWindow for AppKitWindow {
     fn close(&self) {
         self.view.show_cursor(CursorIcon::Default);
         self.window.setDelegate(None);
+        self.layers.detach();
         self.window.close();
     }
 
@@ -898,6 +902,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsy
     view.addTrackingArea(&area);
     view.registerForDraggedTypes(&objc2_foundation::NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
     let host_layer = view.layer().ok_or("The AppKit view has no backing layer")?;
+    let layers = crate::layers::LayerTree::new(mtm, &host_layer, window.backingScaleFactor());
     let target = VsyncTarget::new(Arc::clone(vsync));
     let link = unsafe { view.displayLinkWithTarget_selector(&target, sel!(tick:)) };
     let screen_extent = window.screen().map(|screen| {
@@ -910,8 +915,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsy
     window.makeFirstResponder(Some(&view));
     NSApplication::sharedApplication(mtm).activate();
     Ok(OpenedWindow {
-        native: Rc::new(AppKitWindow { window, view, titlebar_band: Cell::new(None), button_gap: Cell::new(None) }),
-        host_layer,
+        native: Rc::new(AppKitWindow { window, view, layers, titlebar_band: Cell::new(None), button_gap: Cell::new(None) }),
         link: Some(link),
         screen_extent,
         screen_ppi: None,
