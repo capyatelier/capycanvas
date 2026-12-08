@@ -79,6 +79,11 @@ impl Component for CapyComponent {
             || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::brush_settings::holds_row_menu(snap, part))
             || layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
     }
+    fn holds_for_tooltip(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
+        let layout = ctx.layout();
+        let header_editing = ctx.state().snapshot.as_ref().is_some_and(|s| s.customization.header_editing);
+        !(header_editing && layout.parts.header(*hit).is_some()) && layout.parts.holds_tooltip(*hit)
+    }
     fn additional_contact_reach(ctx: &CapyEventCtx<'_>, hit: &LocalHit, _rect: Rect) -> Option<Rect> {
         bubbles::additional_contact_reach(ctx.layout(), *hit)
     }
@@ -260,6 +265,15 @@ impl Component for CapyComponent {
         let update = self.handle_input(ctx, hit_target, down_hit, hit_rect, input);
         match (context, hit_target) {
             (Some((pos, long_press)), Some(hit)) if !update.consumed => crate::popup::open_context_menu(ctx, hit, hit_rect, Some(pos), long_press, opener)
+                .or_else(|| long_press.then(|| {
+                    let layout = ctx.layout();
+                    if !layout.parts.holds_tooltip(hit) { return None; }
+                    let snap = layout.snapshot.as_deref();
+                    let loc = snap.map(|s| s.settings.localization.clone())
+                        .unwrap_or_else(|| layer_ui::Localizer::shared(layer_ui::UiLanguage::English));
+                    let content = crate::targets::tooltip_for(&layout.parts, snap, hit, &loc, layout.maximized)?;
+                    Some(Update::intent(AppIntent::ShowTooltip { content, anchor: hit_rect }))
+                }).flatten())
                 .unwrap_or(update),
             _ => update,
         }

@@ -120,6 +120,7 @@ pub trait Component: Sized {
         _event: &PointerEvent) -> Option<DirectionalClaim<Self>> { None }
     fn gesture_offers(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> { None }
     fn holds_for_context(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
+    fn holds_for_tooltip(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn additional_contact_reach(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _rect: Rect) -> Option<Rect> { None }
     fn activate_on(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> crate::ActivateOn { crate::ActivateOn::Release }
     fn holds_from_mouse(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }

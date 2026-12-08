@@ -116,10 +116,11 @@ pub struct PartTable<P, K = u64> {
     by_key: HashMap<K, usize>,
     by_token: HashMap<u64, usize>,
     tips: HashMap<usize, TooltipContent>,
+    hold_tips: std::collections::HashSet<usize>,
 }
 
 impl<P: PartialEq, K: PartialEq> PartialEq for PartTable<P, K> {
-    fn eq(&self, other: &Self) -> bool { self.parts == other.parts && self.tips == other.tips }
+    fn eq(&self, other: &Self) -> bool { self.parts == other.parts && self.tips == other.tips && self.hold_tips == other.hold_tips }
 }
 
 impl<P, K> Default for PartTable<P, K> {
@@ -130,7 +131,7 @@ impl<P, K> Default for PartTable<P, K> {
 
 impl<P, K> PartTable<P, K> {
     pub fn new() -> Self {
-        Self { parts: Vec::new(), by_key: HashMap::new(), by_token: HashMap::new(), tips: HashMap::new() }
+        Self { parts: Vec::new(), by_key: HashMap::new(), by_token: HashMap::new(), tips: HashMap::new(), hold_tips: std::collections::HashSet::new() }
     }
 
     pub fn clear(&mut self) {
@@ -138,6 +139,7 @@ impl<P, K> PartTable<P, K> {
         self.by_key.clear();
         self.by_token.clear();
         self.tips.clear();
+        self.hold_tips.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -175,6 +177,10 @@ impl<P, K> PartTable<P, K> {
 
     pub fn tip(&self, hit: LocalHit) -> Option<&TooltipContent> {
         self.tips.get(&self.index(hit.local, hit.part_key)?)
+    }
+
+    pub fn holds_tip(&self, hit: LocalHit) -> bool {
+        self.index(hit.local, hit.part_key).is_some_and(|idx| self.hold_tips.contains(&idx))
     }
 
     pub fn lookup_hit(&self, mount: MountId, key: u64) -> Option<LocalHit> {
@@ -215,6 +221,10 @@ impl<P, K: Eq + Hash + Clone> PartTable<P, K> {
     pub fn declare_tip(&mut self, key: &K, tip: impl Into<TooltipContent>) {
         let tip = tip.into();
         if let Some(&idx) = self.by_key.get(key) && !tip.is_empty() { self.tips.insert(idx, tip); }
+    }
+
+    pub fn mark_icon_tip(&mut self, key: &K) {
+        if let Some(&idx) = self.by_key.get(key) { self.hold_tips.insert(idx); }
     }
 
     pub fn resolve_by_key(&self, key: &K) -> Option<&P> {

@@ -33,8 +33,15 @@ impl GestureOffers {
     pub const DRAG_OR_SCROLL: Self = Self(Self::DRAG.0 | Self::PREFER_SCROLL);
     fn offered<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect) -> Option<Self> {
         let hold = crate::allows_long_press(event.source) && C::holds_for_context(ctx, target);
+        let tooltip_hold = event.source.is_touch() && !hold && C::holds_for_tooltip(ctx, target);
         let scroll = C::scroll_area(ctx, target).filter(|b| b.max_scroll_y > 0.0 && crate::allows_drag_scroll(event.source)).map(|b| Self::scroll(b.axis));
         let offers = match (C::gesture_offers(ctx, target, event, rect), scroll) { (Some(declared), Some(scroll)) => Some(declared | scroll), (declared, scroll) => declared.or(scroll) };
+        let offers = if tooltip_hold {
+            let base = offers.unwrap_or(Self::TAP);
+            Some(Self((base.0 & !Self::NEEDS_COMPETITOR) | Self::HOLD.0))
+        } else {
+            offers
+        };
         offers.map(|offers| if hold { offers | Self::HOLD_DRAG } else { offers })
     }
     fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG.0 | Self::MULTI_TAP.0) != 0 }

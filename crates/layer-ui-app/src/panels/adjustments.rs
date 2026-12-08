@@ -87,7 +87,7 @@ impl PanelModule for AdjustmentsPanel {
             paint_flat_icon_button(&mut ctx.paint, ctx.theme, search_r, "system-search-symbolic", m.icon.md, search_st);
             ctx.record(ElementKind::Button, search_r, Some("system-search-symbolic"));
             self.toggle_node.set(ctx.button_node(&PanelPartKey::Local(search_k)));
-            bind_panel_button(ctx, search_r, search_k, None, picker.search_label.as_ref(), PanelButtonOptions { toggled: Some(self.search.opened()), ..Default::default() });
+            bind_panel_button(ctx, search_r, search_k, None, picker.search_label.as_ref(), PanelButtonOptions { toggled: Some(self.search.opened()), icon_only: true, ..Default::default() });
         }
         let adjustments = &snapshot.document.adjustments;
         if adjustments.is_empty() {

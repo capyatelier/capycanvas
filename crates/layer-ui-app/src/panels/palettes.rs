@@ -183,6 +183,7 @@ impl PalettesPanel {
         paint_flat_icon_button(&mut ctx.paint, ctx.theme, add, "list-add-symbolic", m.icon.md, state);
         if let Ok(menu) = library.context_menu(PaletteMenuTarget::Library, 0, loc) {
             bind_context_menu(ctx, add, key, &loc.text(MessageId::NATIVE_PALETTES_NEW_IMPORT), layer_ui_kit::CapyMenu::Button, menu);
+            ctx.parts.mark_icon_tip(&PanelPartKey::Menu(key));
         }
         let choices: Vec<_> = library.matching_palettes(self.search.text()).collect();
         if choices.is_empty() {
@@ -401,7 +402,7 @@ fn paint_palette_cell(
     match cell {
         PaletteCell::Expand { expanded } => {
             let caption = loc.text(if expanded { MessageId::NATIVE_PALETTES_COLLAPSE_HISTORY } else { MessageId::NATIVE_PALETTES_EXPAND_HISTORY });
-            paint(Some(PanelPart::LocalButton { key: expand_history_key() }), &caption, PanelButtonOptions { toggled: Some(expanded), ..Default::default() });
+            paint(Some(PanelPart::LocalButton { key: expand_history_key() }), &caption, PanelButtonOptions { toggled: Some(expanded), icon_only: true, ..Default::default() });
         }
         PaletteCell::History { index, color } => {
             let label = if declares_a11y { library.color_name(color, loc) } else { String::new() };

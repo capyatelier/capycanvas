@@ -59,6 +59,7 @@ pub(crate) enum AppIntent {
     Copy { text: String, target: CopyTarget },
     CopyEnded,
     OpenMenu { source: crate::popup::MenuSource, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
+    ShowTooltip { content: ctk::TooltipContent, anchor: Rect },
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem> },
 }
 
@@ -342,10 +343,11 @@ pub(crate) struct PanelButtonOptions<'a> {
     pub toggled: Option<bool>,
     pub has_popup: bool,
     pub context_menu: bool,
+    pub icon_only: bool,
 }
 impl Default for PanelButtonOptions<'_> {
     fn default() -> Self {
-        Self { role: accesskit::Role::Button, author_id: None, enabled: true, circle: false, hit_mask: None, cursor: None, selected: None, toggled: None, has_popup: false, context_menu: false }
+        Self { role: accesskit::Role::Button, author_id: None, enabled: true, circle: false, hit_mask: None, cursor: None, selected: None, toggled: None, has_popup: false, context_menu: false, icon_only: false }
     }
 }
 
@@ -365,8 +367,9 @@ pub(crate) fn bind_panel_button(
 pub(crate) use layer_ui_kit::components::controls::PanelIcon;
 pub(crate) fn paint_panel_icon_button(
     ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64, action: UiAction,
-    label: &str, options: PanelButtonOptions<'_>, visual: PanelIcon,
+    label: &str, mut options: PanelButtonOptions<'_>, visual: PanelIcon,
 ) {
+    options.icon_only = true;
     let state = ctx.action_state(key, options.enabled);
     ctx.with_inventory(|paint, theme, record| visual.paint(paint, theme, rect, state, record));
     bind_panel_button(ctx, rect, key, action, label, options);
@@ -398,6 +401,7 @@ pub(crate) fn bind_button_target(
         ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Button.control(node, options.cursor.unwrap_or_else(|| ctk::CursorRole::Widget(options.role).icon())), options.hit_mask,
             |hit, world| (crate::targets::A11yBinding::PanelButton(hit), semantics(world)));
         ctx.parts.declare_tip(&key, label);
+        if options.icon_only { ctx.parts.mark_icon_tip(&key); }
     } else if let Some((world, _)) = ctx.paint.resolve_hit_rect(rect) {
         let world = world.intersect(ctx.visible_clip());
         if !world.is_empty() { ctx.declare_scrolled(None, node, rect, || semantics(world)); }

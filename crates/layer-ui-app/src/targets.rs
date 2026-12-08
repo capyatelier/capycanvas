@@ -181,6 +181,22 @@ impl ScenePartTables {
     fn panel_tip(&self, hit: LocalHit) -> Option<&ctk::TooltipContent> {
         match self.0.get(&hit.mount)?.as_ref() { MountedParts::Panel(_, parts) => parts.hits.tip(hit), _ => None }
     }
+    pub(crate) fn holds_tooltip(&self, hit: LocalHit) -> bool {
+        match self.0.get(&hit.mount).map(std::sync::Arc::as_ref) {
+            Some(MountedParts::Panel(_, parts)) if parts.hits.holds_tip(hit) => true,
+            _ => matches!(
+                self.resolve(hit),
+                Some(Part::Header(
+                    HeaderPart::ZenButton
+                        | HeaderPart::Item {
+                            item: HeaderItem::Settings | HeaderItem::Fullscreen | HeaderItem::Workspaces | HeaderItem::Tool { .. },
+                            ..
+                        }
+                        | HeaderPart::DrawingTabClose { .. }
+                ))
+            ),
+        }
+    }
     fn overlay_tip(&self, hit: LocalHit) -> Option<&ctk::TooltipContent> {
         match self.0.get(&hit.mount)?.as_ref() { MountedParts::Overlay(parts) => parts.tip(hit), _ => None }
     }

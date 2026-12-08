@@ -16608,3 +16608,47 @@ fn every_momentum_user_decelerates_monotonically_from_the_release_frame_without_
         assert_monotonic("nav swipe back", last_x, &xs, 1.0);
     }
 }
+
+#[test]
+fn touch_long_press_on_layers_footer_icon_shows_tooltip_without_acting() {
+    let viewport = [1180.0, 820.0];
+    let mut session = test_session();
+    session.set_viewport(viewport, [1180, 820]).unwrap();
+    let snap = snap_from(&mut session, None, 0);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let vec_btn = {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(r, h)| {
+            layout.parts.with_panel(*h, |panel, part| match part {
+                crate::panels::PanelPart::Action { action: UiAction::Invoke { command: CommandId::NewVectorLayer }, .. }
+                    if panel == Panel::Layers => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("New vector layer footer icon button")
+    };
+    let pt = [vec_btn.x + vec_btn.width * 0.5, vec_btn.y + vec_btn.height * 0.5];
+    let t0 = 1_000_000_000u64;
+    let down = host.touch_event(1, ContactPhase::Down, pt, viewport, t0);
+    assert!(down.consumed);
+    assert!(down.ui_actions().next().is_none());
+
+    let due = host.next_timer_ns().expect("icon button arms long-press timer");
+    let hold = host.tick_timers(due);
+    assert!(hold.popup_changed);
+    assert!(hold.ui_actions().next().is_none());
+    let tip = host.active_tooltip_popup().expect("tooltip opens on long press");
+    assert!(matches!(&tip.kind, ctk::PopupKind::Tooltip(t) if t.text.contains("New vector layer")));
+
+    let up = host.touch_event(1, ContactPhase::Up, pt, viewport, due + 50_000_000);
+    assert!(up.ui_actions().next().is_none(), "releasing after long press must not create a vector layer");
+
+    let t1 = due + 200_000_000;
+    let tap_down = host.touch_event(2, ContactPhase::Down, pt, viewport, t1);
+    assert!(host.active_tooltip_popup().is_none(), "next touch down dismisses the tooltip");
+    assert!(tap_down.ui_actions().next().is_none());
+    let tap_up = host.touch_event(2, ContactPhase::Up, pt, viewport, t1 + 40_000_000);
+    assert!(tap_up.ui_actions().any(|a| *a == UiAction::Invoke { command: CommandId::NewVectorLayer }), "quick tap still creates a vector layer");
+}

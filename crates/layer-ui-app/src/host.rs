@@ -1433,6 +1433,13 @@ impl WorkspaceHost {
                             self.merge_outcome(nested, now_ns, out);
                         }
                     }
+                    AppIntent::ShowTooltip { content, anchor } => {
+                        let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
+                        if self.state.popups.open_tooltip(content, anchor, &style, now_ns) {
+                            out.popup_changed = true;
+                            out.a11y_changed = true;
+                        }
+                    }
                     AppIntent::RequestLayerContextMenu { request, target, anchor, mount, opener, overflow } => {
                         self.pending_layer_context = Some(PendingLayerContext { request, target, anchor, mount, opener, overflow });
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::LayerContextMenu { request, target })));

@@ -827,6 +827,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
         if let Some(action) = action {
             ctx.mount_control(rect, PanelPart::Action { key, action }, focus.control(node, CursorIcon::Default), None);
             ctx.parts.declare_tip(&part_key, ctx.snapshot.settings.localization.text(control.label(layer)));
+            ctx.parts.mark_icon_tip(&part_key);
         }
     }
     let rn = ctx.scoped_node(LAYER_RENAME_NODE_ID);
@@ -877,10 +878,11 @@ fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) {
         ctx.record(if menu { ElementKind::MenuButton } else { ElementKind::Button }, r, Some(&item.label));
         if menu && enabled {
             bind_context_menu(ctx, r, key, &item.label, layer_ui_kit::CapyMenu::Button, ContextMenu { title: item.label.clone(), sections: item.sections.clone() });
+            ctx.parts.mark_icon_tip(&super::PanelPartKey::Menu(key));
         } else {
             let part = item.action.clone().map_or(PanelPart::LocalButton { key }, |action| PanelPart::Action { key, action });
             super::bind_button_target(ctx, r, part, node, &item.label,
-                PanelButtonOptions { enabled, has_popup: menu, author_id: author, ..Default::default() });
+                PanelButtonOptions { enabled, has_popup: menu, author_id: author, icon_only: true, ..Default::default() });
         }
     }
     let ((more_r, more_ir), more_k) = (layout.more, footer_more_key());
@@ -894,7 +896,7 @@ fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) {
     let target = snapshot.document.layer_tools.editing_layer.as_ref().map(|l| layer_ui::LayerContextTarget { document_epoch: document, layer: l.id, mask: l.mask_selected });
     let part = PanelPart::LayerFooterMore { document, width: rect.width, target };
     let node = ctx.button_node(&part.key()).unwrap();
-    super::bind_button_target(ctx, more_r, part, node, &label, PanelButtonOptions { enabled, has_popup: true, ..Default::default() });
+    super::bind_button_target(ctx, more_r, part, node, &label, PanelButtonOptions { enabled, has_popup: true, icon_only: true, ..Default::default() });
 }
 
 #[cfg(test)]
