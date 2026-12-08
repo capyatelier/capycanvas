@@ -692,6 +692,10 @@ pub(crate) fn is_stamp_batch(batch: &DabBatch) -> bool {
     !matches!(batch.kind, DabBatchKind::RasterOperation(_)) && batch.style.is_stamp()
 }
 
+pub(crate) fn preview_batch(batch: &DabBatch) -> bool {
+    batch.kind == DabBatchKind::Preview && !watercolor::simulated(batch)
+}
+
 /// Renderer-private compilation of a brush style into the passes and sparse
 /// state it needs. Keeping this decision in one place prevents allocation,
 /// preview, and encoding paths from drifting apart as brush features grow.
@@ -2536,14 +2540,14 @@ impl WgpuRasterizer {
     fn preview_from_persistent(&self, batches: &[DabBatch]) -> bool {
         if self.fill_preview.is_some() { return false; }
         let mut targets = std::collections::BTreeSet::new();
-        for batch in batches.iter().filter(|batch| !batch.target.is_coverage() && batch.kind == DabBatchKind::Preview && !batch.style.is_stamp() && has_brush_work(batch)) {
+        for batch in batches.iter().filter(|batch| !batch.target.is_coverage() && preview_batch(batch) && !batch.style.is_stamp() && has_brush_work(batch)) {
             if !targets.insert(batch.target) { return false; }
         }
         !targets.is_empty()
     }
 
     fn sparse_preview(batches: &[DabBatch]) -> bool {
-        batches.iter().filter(|batch| !batch.target.is_coverage() && batch.kind == DabBatchKind::Preview && !batch.style.is_stamp() && has_brush_work(batch))
+        batches.iter().filter(|batch| !batch.target.is_coverage() && preview_batch(batch) && !batch.style.is_stamp() && has_brush_work(batch))
             .all(|batch| (pointwise(&batch.style) || batch.style.execution == BrushExecution::Liquify)
                 && !batch.style.rendering.edge_after_stroke)
     }
@@ -2559,7 +2563,7 @@ impl WgpuRasterizer {
     }
 
     fn preview_pages(batches: &[DabBatch], batch: &DabBatch, tiles: &[BrushTile], extent: [u32; 2]) -> std::collections::BTreeSet<[u32; 2]> {
-        if batch.kind != DabBatchKind::Preview || batch.target.is_coverage() || batch.style.is_stamp() || tiles.is_empty() { return Default::default(); }
+        if !preview_batch(batch) || batch.target.is_coverage() || batch.style.is_stamp() || tiles.is_empty() { return Default::default(); }
         if Self::sparse_preview(batches) { tiles.iter().map(|tile| tile.coordinate).collect() }
         else { page_coordinates(Self::brush_display_damage(batch, tiles, extent)).collect() }
     }
@@ -3062,7 +3066,7 @@ impl WgpuRasterizer {
 
     fn preview_material_plans(&self,packet:FramePacket<'_>,plans:&[Vec<BrushTile>],from_persistent:bool)->Result<Vec<Vec<BrushTile>>,GpuRasterError> {
         packet.dab_batches.iter().zip(plans).map(|(batch,tiles)| {
-            if batch.kind==DabBatchKind::Preview && !batch.target.is_coverage() && !batch.style.is_stamp() {
+            if preview_batch(batch) && !batch.target.is_coverage() && !batch.style.is_stamp() {
                 self.accepted_material_tiles(batch,BrushEncodingContext {source:packet.scene,batches:packet.dab_batches,dabs:packet.dabs,tiles,target_extent:self.target_extent(batch.target),
                     target:BrushEncodingTarget::Preview {from_persistent}}).map(|tiles|tiles.into_owned())
             }else {Ok(tiles.clone())}
@@ -4978,7 +4982,7 @@ impl WgpuRasterizer {
             if (!is_stamp_batch(batch) && tiles.is_empty()) || (batch.style.execution != BrushExecution::Liquify && (batch_dirty.is_empty() || dabs.is_empty())) {
                 continue;
             }
-            if batch.kind == DabBatchKind::Preview && !is_stamp_batch(batch) {
+            if preview_batch(batch) && !is_stamp_batch(batch) {
                 preview_has_wet |= batch.style.execution == BrushExecution::Wet;
                 new_preview_footprints.entry(batch.target).or_default()
                     .extend(Self::preview_pages(packet.dab_batches, batch, tiles, self.target_extent(batch.target)));
@@ -5015,17 +5019,17 @@ impl WgpuRasterizer {
         let new_preview_ids: std::collections::BTreeSet<SourceTarget> = new_preview_footprints.keys().copied().collect();
         let new_preview_from_persistent = self.preview_from_persistent(packet.dab_batches);
         let native_dry_preview = packet.dab_batches.iter()
-            .filter(|b|b.kind==DabBatchKind::Preview && has_brush_work(b))
+            .filter(|b|preview_batch(b) && has_brush_work(b))
             .all(|b|dry_material::native_dry_preview_eligible(&b.style));
         let mut preview_contribution=new_preview_from_persistent && self.scale_display.as_ref().is_some_and(|cache|
                 !new_preview_ids.is_empty() && new_preview_ids.iter().all(|&id|cache.native_preview_input(packet,id)))
-            && packet.dab_batches.iter().filter(|b|b.kind==DabBatchKind::Preview && has_brush_work(b))
+            && packet.dab_batches.iter().filter(|b|preview_batch(b) && has_brush_work(b))
                 .all(|b|b.style.opacity==1. && dry_material::reduced_preview_eligible(&b.style) && b.style.mode==DabMode::Paint
                     && b.style.blend_space==packet.blend_space
                     && packet.scene.color_mode(b.target)==layer_core::color::LayerColorMode::FullColor);
         if preview_contribution {new_preview_requires_base=false;}
         let preview_level = self.scale_display.as_ref().filter(|_| new_preview_from_persistent
-            && packet.dab_batches.iter().filter(|b| b.kind == DabBatchKind::Preview && has_brush_work(b))
+            && packet.dab_batches.iter().filter(|b| preview_batch(b) && has_brush_work(b))
                 .all(|b| dry_material::reduced_preview_eligible(&b.style)
                     || b.style.execution == BrushExecution::Liquify && b.style.deform.mode != LiquifyMode::Crystals))
             .map_or(0, |cache| new_preview_ids.iter().map(|&id| cache.preview_level(self, packet, id, preview_contribution)).min().unwrap_or(0));
@@ -5440,7 +5444,7 @@ impl WgpuRasterizer {
         let preview_packet=FramePacket {dab_batches:original_batches,..packet};
         let preview_plans=self.preview_material_plans(preview_packet,&batch_tiles,new_preview_from_persistent)?;
         let declaration_matches=self.prepare_preview_declaration(preview_packet,scene::PreviewQuality {level:preview_level,contribution:preview_contribution,
-            requires_base:new_preview_requires_base || original_batches.iter().any(|batch|batch.kind==DabBatchKind::Preview && batch.target.is_coverage())},&preview_plans,new_preview_from_persistent,stamps,&encoder.submission())?;
+            requires_base:new_preview_requires_base || original_batches.iter().any(|batch|preview_batch(batch) && batch.target.is_coverage())},&preview_plans,new_preview_from_persistent,stamps,&encoder.submission())?;
         reuse_preview&=declaration_matches;
         if self.frame_pace.allow_stamp_preview() {
             let stamp_previews: Vec<&DabBatch> = packet
@@ -5538,7 +5542,7 @@ impl WgpuRasterizer {
                 .dab_batches
                 .iter()
                 .enumerate()
-                .filter(|(_, batch)| batch.kind == DabBatchKind::Preview && !batch.style.is_stamp())
+                .filter(|(_, batch)| preview_batch(batch) && !batch.style.is_stamp())
             {
                 self.encode_brush_batch(
                     &mut encoder,
@@ -5574,7 +5578,7 @@ impl WgpuRasterizer {
             && packet
                 .dab_batches
                 .iter()
-                .filter(|batch| batch.kind == DabBatchKind::Preview)
+                .filter(|batch| preview_batch(batch))
                 .all(|batch| dry_material::dry_flow(&batch.style) && pointwise(&batch.style));
 
         self.transform_sources = None;

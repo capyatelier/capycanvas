@@ -3436,7 +3436,7 @@ impl Pipelines {
             || r.paint_layers.iter().any(|layer| layer.watercolor.is_some() && scene.source_owner(layer.id).is_some_and(|index| scene.visible(index)))
             || scene.order().iter().copied().filter(|&index| scene.visible(index) && scene.mask(index).is_some_and(|(mask, _)| mask.enabled)).any(|index|
                 scene.source_target(index).is_some_and(|target| r.has_preview_layer(target) && !r.preview_requires_base
-                    || batches.iter().any(|batch| batch.target == target && batch.kind == DabBatchKind::Preview)));
+                    || batches.iter().any(|batch| batch.target == target && crate::preview_batch(batch))));
         for operation in scene.targets().filter(|target| !target.is_coverage()).filter_map(|target| scene.operations(target)).flatten() {
             if let Some(pipeline)=operation_pipeline(&operation.kind) {used[pipeline]=true;}
             if matches!(operation.kind,RasterOperationKind::Fill {edges:Some(_),underfill:Some(_),..}) {used[fill_line_pipeline(&r.device)]=true;}

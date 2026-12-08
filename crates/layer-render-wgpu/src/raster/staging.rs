@@ -598,7 +598,7 @@ impl WgpuRasterizer {
             }
             let pass=BrushPassPlan::for_style(&batch.style);
             let destinations=brush_tiles::destinations(tiles,batch_pixel_rect(batch,packet.scene.target_extent(target)),
-                batch.kind==DabBatchKind::Preview && rectangular,batch.first_dab);
+                preview_batch(batch) && rectangular,batch.first_dab);
             let unwritten:BTreeSet<_>=destinations.iter().map(|tile|tile.coordinate).filter(|c|!outputs.contains(&(target,Output::Color(*c)))).collect();
             if batch.kind==DabBatchKind::Persistent {
                 for tile in destinations.iter() {
@@ -1215,7 +1215,7 @@ impl WgpuRasterizer {
         let (outputs,fresh_starts,transforms)=self.raster_outputs(packet,plans);
         for (target,output) in outputs.iter().filter(|(_,output)|!output.preview()) {required.entry(*target).or_default().insert(output.coordinate());}
         if self.preview_from_persistent(packet.dab_batches) && !Self::sparse_preview(packet.dab_batches) {
-            for batch in packet.dab_batches.iter().filter(|batch|batch.kind==DabBatchKind::Preview && matches!(batch.target,SourceTarget::Paint(_))) {
+            for batch in packet.dab_batches.iter().filter(|batch|preview_batch(batch) && matches!(batch.target,SourceTarget::Paint(_))) {
                 let offsets=self.material_offsets(batch);
                 required.entry(batch.target).or_default().extend(rectangular_preview_pages(&outputs,batch,packet.scene.target_extent(batch.target))
                     .flat_map(|coordinate|source_access::neighborhood(coordinate,offsets)));
