@@ -1326,7 +1326,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         let now_ns = self.shared.now_ns();
         let mut next = NextWake::after(now_ns);
         if let Some(deadline_ns) = self.app.next_timer_ns() {
-            next.at(deadline_ns.max(now_ns.saturating_add(1)));
+            next.at(deadline_ns);
         }
         next
     }

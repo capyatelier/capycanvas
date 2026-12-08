@@ -214,6 +214,13 @@ pub(super) struct OwnerFixture {
     keys_handled: Arc<std::sync::atomic::AtomicU64>,
 }
 
+#[derive(Default)]
+struct StartOptions {
+    gallery: Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
+    detached_spawns: bool,
+    runtime_clock: Option<Arc<dyn ctk_runtime::platform::RuntimeClock>>,
+}
+
 impl OwnerFixture {
     pub(super) fn new(initial_logical: [u32; 2]) -> Self {
         Self::with_storage(initial_logical, None)
@@ -252,7 +259,7 @@ impl OwnerFixture {
     ) -> Self {
         let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
         platform.system_settings().publish(SystemSettings::default());
-        Self::start_with_gallery(initial_logical, Some(storage), platform, None, None, Some(gallery), true)
+        Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), detached_spawns: true, ..Default::default() })
     }
 
     pub(super) fn with_storage_detached(
@@ -261,26 +268,30 @@ impl OwnerFixture {
     ) -> Self {
         let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
         platform.system_settings().publish(SystemSettings::default());
-        Self::start_with_gallery(initial_logical, storage, platform, None, None, None, true)
+        Self::start_with(initial_logical, storage, platform, None, None, StartOptions { detached_spawns: true, ..Default::default() })
+    }
+
+    pub(super) fn with_clock(initial_logical: [u32; 2], runtime_clock: Arc<dyn ctk_runtime::platform::RuntimeClock>) -> Self {
+        Self::start_with(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), None, None, StartOptions { runtime_clock: Some(runtime_clock), ..Default::default() })
     }
 
     fn start(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform_services: Arc<dyn PlatformServices>,
         platform: Option<layer_ui::Platform>, browser: Option<Arc<BrowserJobs>>) -> Self {
-        Self::start_with_gallery(initial_logical, storage, platform_services, platform, browser, None, false)
+        Self::start_with(initial_logical, storage, platform_services, platform, browser, StartOptions::default())
     }
 
-    fn start_with_gallery(
+    fn start_with(
         initial_logical: [u32; 2],
         storage: Option<layer_host::StorageRoots>,
         platform_services: Arc<dyn PlatformServices>,
         platform: Option<layer_ui::Platform>,
         browser: Option<Arc<BrowserJobs>>,
-        gallery: Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
-        detached_spawns: bool,
+        options: StartOptions,
     ) -> Self {
+        let StartOptions { gallery, detached_spawns, runtime_clock } = options;
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
-        let shared = Arc::new(SharedState::with_clock(clock.clone()));
+        let shared = Arc::new(SharedState::with_clock(runtime_clock.unwrap_or_else(|| clock.clone())));
         let (owner, owner_rx) = owner_channel(waker.clone());
         owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(ctk_runtime::state::ShellLayout {
             geometry_epoch: 1,
@@ -385,6 +396,10 @@ impl OwnerFixture {
 
     pub(super) fn render_wake(&mut self) -> Option<u64> {
         self.clock.advance_frame();
+        self.body.render()
+    }
+
+    pub(super) fn render_now(&mut self) -> Option<u64> {
         self.body.render()
     }
 

@@ -175,9 +175,8 @@ impl NextWake {
     }
 
     pub fn at(&mut self, deadline_ns: u64) {
-        if deadline_ns > self.now_ns {
-            self.deadline_ns = Some(self.deadline_ns.map_or(deadline_ns, |d| d.min(deadline_ns)));
-        }
+        let deadline_ns = deadline_ns.max(self.now_ns.saturating_add(1));
+        self.deadline_ns = Some(self.deadline_ns.map_or(deadline_ns, |d| d.min(deadline_ns)));
     }
 
     pub fn deadline_ns(&self) -> Option<u64> {
@@ -374,17 +373,21 @@ mod tests {
     }
 
     #[test]
-    fn next_wake_keeps_the_soonest_future_deadline_and_never_a_due_one() {
-        let mut idle = NextWake::after(1_000);
-        idle.at(1_000);
-        idle.at(400);
-        assert_eq!(idle.deadline_ns(), None);
+    fn next_wake_keeps_the_soonest_deadline_and_clamps_due_ones_past_now() {
+        assert_eq!(NextWake::after(1_000).deadline_ns(), None);
+
+        let mut due = NextWake::after(1_000);
+        due.at(1_000);
+        assert_eq!(due.deadline_ns(), Some(1_001));
+        due.at(400);
+        assert_eq!(due.deadline_ns(), Some(1_001));
 
         let mut next = NextWake::after(1_000);
         next.at(3_000);
-        next.at(900);
         next.at(2_000);
         assert_eq!(next.deadline_ns(), Some(2_000));
+        next.at(900);
+        assert_eq!(next.deadline_ns(), Some(1_001));
     }
 
     struct ScriptWaker {
@@ -463,7 +466,6 @@ mod tests {
 
         fn next_wake(&mut self, period_ns: u64) -> NextWake {
             let mut next = NextWake::after(self.now_ns);
-            next.at(self.now_ns);
             if self.demands.last() == Some(&Demand::Work) {
                 next.at(self.now_ns + period_ns);
             }

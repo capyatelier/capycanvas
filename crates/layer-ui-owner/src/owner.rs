@@ -4344,9 +4344,10 @@ struct OwnerWaitInput {
 fn compute_owner_wait_deadline(input: &OwnerWaitInput) -> NextWake {
     let period = input.period_ns.max(1_000_000);
     let mut next = NextWake::after(input.now_ns);
-    if input.timer_armed && input.next_deadline_ns > input.now_ns {
+    if input.timer_armed {
         next.at(input.next_deadline_ns);
-    } else if let Some(due) = input.workspace_due_ns {
+    }
+    if let Some(due) = input.workspace_due_ns {
         next.at(due);
     }
     if input.awaiting_launch_probe {
@@ -4550,7 +4551,7 @@ impl FramePaceState {
                     };
                     let plan = plan_canvas_deadline(
                         clock, ctx.now_ns, ctx.navigating,
-                        stroke, ctx.now_ns + ctx.period_ns, not_before,
+                        stroke, render_now_ns.saturating_add(ctx.period_ns), not_before,
                     );
                     (plan.deadline, plan.stroke_lead)
                 };
@@ -5360,7 +5361,7 @@ mod tests {
         });
         assert_eq!(held_past.deadline_ns(), None);
 
-        let blocked_viewport = compute_owner_wait_deadline(&OwnerWaitInput {
+        let due_armed = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: t0 + period * 2,
             period_ns: period,
             timer_armed: true,
@@ -5378,7 +5379,11 @@ mod tests {
             last_thumbnail_submit_ns: 0,
             awaiting_launch_probe: false,
         });
-        assert_eq!(blocked_viewport.deadline_ns(), None);
+        assert_eq!(due_armed.deadline_ns(), Some(t0 + period * 2 + 1));
+
+        let mut collapsed = super::fixture::OwnerFixture::new([1, 1]);
+        collapsed.deliver();
+        assert_eq!(collapsed.render_now(), None);
 
         let mut now = t0;
         let mut deferred = 3usize;
@@ -8340,5 +8345,242 @@ mod tests {
         assert!(*published_xs.last().unwrap() < 560.0, "bubble glided well past 620.0: {published_xs:?}");
         let final_center = owner.runtime().session.state().workspace.layout.bubbles.bubbles[0].center(viewport)[0];
         assert!((*published_xs.last().unwrap() - final_center).abs() < 0.05, "final landed frame was published");
+    }
+
+    #[test]
+    fn watercolor_moving_lift_keeps_scheduling_frames_without_cursor_input() {
+        struct WorkClock {
+            now: std::sync::atomic::AtomicU64,
+            step: std::sync::atomic::AtomicU64,
+        }
+
+        impl WorkClock {
+            fn new(start: u64) -> Self {
+                Self {
+                    now: std::sync::atomic::AtomicU64::new(start),
+                    step: std::sync::atomic::AtomicU64::new(0),
+                }
+            }
+
+            fn set(&self, ns: u64) {
+                self.now.store(ns, Ordering::Release);
+            }
+
+            fn set_step(&self, ns: u64) {
+                self.step.store(ns, Ordering::Release);
+            }
+
+            fn current(&self) -> u64 {
+                self.now.load(Ordering::Acquire)
+            }
+        }
+
+        impl ctk_runtime::platform::RuntimeClock for WorkClock {
+            fn now_ns(&self) -> u64 {
+                let step = self.step.load(Ordering::Acquire);
+                self.now.fetch_add(step, Ordering::AcqRel) + step
+            }
+        }
+
+        let period = FRAME_NS;
+        let clock = Arc::new(WorkClock::new(1_000_000_000));
+        let mut owner = super::fixture::OwnerFixture::with_clock([1200, 800], clock.clone());
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+
+        let mut raf = 1_000_000_000u64;
+        for _ in 0..16 {
+            raf += period;
+            clock.set(raf);
+            owner.deliver();
+            let _ = owner.render_now();
+            owner.worker.handle_commands();
+        }
+        owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 });
+        for _ in 0..8 {
+            raf += period;
+            clock.set(raf);
+            owner.deliver();
+            let _ = owner.render_now();
+            owner.worker.handle_commands();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        }
+
+        let input_lag = 4_000_000u64;
+        let mut x = 400.0f32;
+        raf += period;
+        clock.set(raf);
+        owner.send(OwnerMsg::Pointer {
+            id: 1,
+            phase: ContactPhase::Down,
+            button: PointerButton::Primary,
+            position_physical: [x, 400.0],
+            time_ns: raf - input_lag,
+        });
+        owner.deliver();
+        let _ = owner.render_now();
+        owner.worker.handle_commands();
+
+        for step in 1..=8 {
+            raf += period;
+            clock.set(raf);
+            clock.set_step(1_000_000);
+            x += 24.0;
+            owner.send(OwnerMsg::Pointer {
+                id: 1,
+                phase: ContactPhase::Move,
+                button: PointerButton::Primary,
+                position_physical: [x, 400.0 + (step as f32 * 0.4).sin() * 12.0],
+                time_ns: raf - input_lag,
+            });
+            owner.deliver();
+            let _ = owner.render_now();
+            owner.worker.handle_commands();
+            clock.set_step(0);
+        }
+
+        raf += period;
+        clock.set(raf);
+        clock.set_step(500_000);
+        owner.send(OwnerMsg::Pointer {
+            id: 1,
+            phase: ContactPhase::Up,
+            button: PointerButton::Primary,
+            position_physical: [x + 12.0, 400.0],
+            time_ns: raf - input_lag,
+        });
+        owner.deliver();
+        let first_wake = owner.render_now();
+        owner.worker.handle_commands();
+        clock.set_step(0);
+        assert!(owner.session().engine().is_wet(), "the watercolor stroke started a live wet wash");
+        assert!(first_wake.is_some(), "the lift frame schedules a follow-up wake while water flows");
+
+        let mut scheduled = first_wake;
+        let mut advanced_frames = 0usize;
+        let mut last_frames = owner.session().engine().metrics().frames;
+
+        for post_raf in 1..=20 {
+            let now_after = clock.current();
+            let due_by = raf.saturating_add(period).max(now_after);
+            let deadline = scheduled.unwrap_or_else(|| {
+                panic!(
+                    "post-lift frame {post_raf}: owner returned None while wet wash is still flowing (raf={raf}, now={now_after})"
+                )
+            });
+            assert!(
+                deadline > now_after,
+                "post-lift frame {post_raf}: scheduled deadline {deadline} must stay strictly after now {now_after}"
+            );
+            assert!(
+                deadline <= due_by.saturating_add(period),
+                "post-lift frame {post_raf}: flowing wash dropped to a long timer instead of the next rAF (deadline={deadline}, limit={}, raf={raf}, now={now_after})",
+                due_by.saturating_add(period)
+            );
+            raf += period;
+            clock.set(raf);
+            clock.set_step(1_500_000);
+            let next_due_by = raf.saturating_add(period);
+            if deadline <= next_due_by {
+                owner.deliver();
+                scheduled = owner.render_now();
+                owner.worker.handle_commands();
+            }
+            clock.set_step(0);
+            let frames = owner.session().engine().metrics().frames;
+            if frames > last_frames {
+                advanced_frames += 1;
+                last_frames = frames;
+            }
+        }
+        assert!(
+            advanced_frames >= 18,
+            "flowing wash should advance on nearly every post-lift rAF without cursor input (advanced {advanced_frames}/20)"
+        );
+    }
+
+    #[test]
+    fn frame_pace_and_wait_never_drop_armed_deadlines_across_slow_skipped_or_wait_until_paths() {
+        let period = FRAME_NS;
+        let t0 = 1_000_000_000u64;
+        let unphased = FrameClock::default();
+        let mut pace = FramePaceState::default();
+        let ctx_at = |now_ns, stroke_pacing| PaceContext {
+            now_ns,
+            period_ns: period,
+            navigating: false,
+            stroke_pacing,
+            fresh_input: false,
+        };
+
+        pace.arm_after_render(&unphased, Demand::Animate, ctx_at(t0 + 1_000_000, true), t0, false);
+        pace.arm_after_render(&unphased, Demand::Animate, ctx_at(t0 + period + 1_000_000, false), t0 + period, false);
+        pace.arm_after_render(&unphased, Demand::Animate, ctx_at(t0 + 3 * period + 5_000_000, false), t0 + 3 * period, false);
+        let slow_wait = compute_owner_wait_deadline(&OwnerWaitInput {
+            now_ns: t0 + 3 * period + 6_000_000,
+            period_ns: period,
+            timer_armed: pace.timer_armed,
+            next_deadline_ns: pace.next_deadline_ns,
+            ..idle_input(t0 + 3 * period + 6_000_000, period, 0)
+        });
+        assert!(slow_wait.deadline_ns().is_some(), "unphased slow post-lift frame must keep its armed wake");
+
+        let phased = FrameClock::default();
+        phased.observe(t0 + period, period);
+        let mut phased_pace = FramePaceState::default();
+        let d0 = phased.deadline(t0).unwrap();
+        phased_pace.next_deadline_ns = d0;
+        phased_pace.timer_armed = true;
+        phased_pace.timer_is_frame_pace = true;
+        let late_start = d0 + period - 2_000_000;
+        let late_after = late_start + 5_000_000;
+        phased_pace.arm_after_render(&phased, Demand::Animate, ctx_at(late_after, false), late_start, false);
+        let phased_wait = compute_owner_wait_deadline(&OwnerWaitInput {
+            now_ns: late_after,
+            period_ns: period,
+            timer_armed: phased_pace.timer_armed,
+            next_deadline_ns: phased_pace.next_deadline_ns,
+            ..idle_input(late_after, period, 0)
+        });
+        assert!(phased_wait.deadline_ns().is_some(), "phased frame finishing past next_grid must keep its armed wake");
+
+        let mut skip_pace = FramePaceState::default();
+        let skip_deadline = t0 + 5_000_000;
+        skip_pace.next_deadline_ns = skip_deadline;
+        skip_pace.timer_armed = true;
+        skip_pace.timer_is_frame_pace = true;
+        let mut expedite = false;
+        assert!(!skip_pace.should_render(&unphased, Demand::Animate, ctx_at(skip_deadline - 200_000, false), false, &mut expedite));
+        skip_pace.arm_without_render(&unphased, Demand::Animate, ctx_at(skip_deadline - 200_000, false));
+        let crossed_wait = compute_owner_wait_deadline(&OwnerWaitInput {
+            now_ns: skip_deadline + 100_000,
+            period_ns: period,
+            timer_armed: skip_pace.timer_armed,
+            next_deadline_ns: skip_pace.next_deadline_ns,
+            ..idle_input(skip_deadline + 100_000, period, 0)
+        });
+        assert!(crossed_wait.deadline_ns().is_some(), "skipped render whose deadline crosses before next_wake must still wake");
+
+        let mut until_pace = FramePaceState::default();
+        let until_deadline = t0 + 10_000_000;
+        until_pace.arm_after_render(&unphased, Demand::WaitUntil(until_deadline), ctx_at(t0 + 9_500_000, false), t0, false);
+        let until_wait = compute_owner_wait_deadline(&OwnerWaitInput {
+            now_ns: until_deadline + 100_000,
+            period_ns: period,
+            timer_armed: until_pace.timer_armed,
+            next_deadline_ns: until_pace.next_deadline_ns,
+            ..idle_input(until_deadline + 100_000, period, 0)
+        });
+        assert!(until_wait.deadline_ns().is_some(), "WaitUntil deadline crossed before next_wake must still wake");
+
+        let earlier_workspace = compute_owner_wait_deadline(&OwnerWaitInput {
+            now_ns: t0,
+            period_ns: period,
+            timer_armed: true,
+            next_deadline_ns: t0 + 2_000_000_000,
+            workspace_due_ns: Some(t0 + 50_000_000),
+            ..idle_input(t0, period, 0)
+        });
+        assert_eq!(earlier_workspace.deadline_ns(), Some(t0 + 50_000_000), "workspace tick sooner than WaitUntil must not be masked");
     }
 }

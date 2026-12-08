@@ -50,6 +50,7 @@ second tab adopts none, and both restore again after a relaunch;
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
 Chromium and checks that a worker encoded its tiles;
 `node apps/layer-web-gpu/smoke/watercolor-shader-smoke.mjs` validates the composed Watercolor WGSL module at 4 px and 8 px in WebGPU/Tint;
+`node apps/layer-web-gpu/smoke/watercolor-wet-flow-smoke.mjs` (`--site=DIR` reuses a built site) lifts a moving Watercolor stroke and checks that wet flow keeps scheduling frames and presenting without cursor input;
 `node apps/layer-web-gpu/smoke/menu-smoke.mjs` opens the File menu by press and
 closes it with Escape, a press on its owner and a press outside, and checks that
 the UI presents each change;
