@@ -910,7 +910,11 @@ impl<App: CtkApp> UiLoop<App> {
                 self.modifier_keys.route(key, |key| keys.push(key));
                 let Some(last) = keys.pop() else { return };
                 for key in keys {
+                    let press = matches!(key, ctk::KeyEvent::Press { .. });
                     let out = self.app.handle_input(AppInput::Key { key, input_ns, now_ns: now });
+                    if press && out.consumed {
+                        self.shell.note_key_handled();
+                    }
                     self.dispatch_input_outcome(out, input_ns, 0);
                 }
                 DispatchedMsg::input(AppInput::Key { key: last, input_ns, now_ns: now }, input_ns)
@@ -967,7 +971,11 @@ impl<App: CtkApp> UiLoop<App> {
         };
         match dispatched {
             DispatchedMsg::Input { input, input_ns, input_seq, pinned_scene_seq } => {
+                let key_press = matches!(&input, AppInput::Key { key: ctk::KeyEvent::Press { .. }, .. });
                 let out = self.app.handle_input(input);
+                if key_press && out.consumed {
+                    self.shell.note_key_handled();
+                }
                 if let Some((seq, count)) = pinned_scene_seq {
                     self.shared.ui.unpin_scene(seq, count);
                 }
@@ -2726,6 +2734,52 @@ pub(crate) mod tests {
         let cmd_idx = events.iter().position(|&e| e == "cmd:minimize").expect("window command");
         assert!(eff_idx < act_idx && act_idx < cmd_idx, "expected effect -> action -> cmd, got {events:?}");
 
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn shell_notes_only_consumed_key_presses() {
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct KeyShell(Arc<std::sync::atomic::AtomicUsize>);
+        impl ShellHandle for KeyShell {
+            fn send(&self, _: ShellCmd) {}
+            fn stop(&self) {}
+            fn note_key_handled(&self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        struct NoopSink;
+        impl ActionSink<&'static str> for NoopSink {
+            fn send_action(&self, _: &'static str) {}
+            fn on_request_close(&self) {}
+        }
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let mut app = ToyApp::new();
+        app.popup_id = Some(1);
+        let handle = start_ui_loop(
+            ui_slot,
+            app,
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(NoopSink),
+            Arc::new(KeyShell(Arc::clone(&handled))),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        )
+        .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let escape = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+        ui_tx.send(UiMsg::Key { key: escape.clone().into(), input_ns: 10 }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 1);
+        ui_tx.send(UiMsg::Key { key: escape.into(), input_ns: 20 }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 1);
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
     }

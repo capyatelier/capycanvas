@@ -61,6 +61,15 @@ thread_local! {
     static JOBS: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
     static PRESENTED: Cell<bool> = const { Cell::new(false) };
     static PRESENT_WAITERS: RefCell<Vec<js_sys::Function>> = const { RefCell::new(Vec::new()) };
+    static IN_TURN: Cell<bool> = const { Cell::new(false) };
+}
+
+struct TurnGuard;
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        IN_TURN.set(false);
+    }
 }
 
 pub fn first_presented() -> js_sys::Promise {
@@ -250,6 +259,16 @@ fn deliver() {
     }
 }
 
+pub(crate) fn deliver_sync() {
+    if IN_TURN.get() {
+        return;
+    }
+    let before = DRIVER.with(|driver| driver.requests.borrow_mut().begin_turn());
+    if handle_turn(None, before) {
+        request_frame();
+    }
+}
+
 fn wake_due() {
     let (before, due_by_ns) = DRIVER.with(|driver| {
         driver.timer.set(None);
@@ -262,6 +281,8 @@ fn wake_due() {
 }
 
 fn handle_turn(due_by_ns: Option<u64>, before: Delivery) -> bool {
+    IN_TURN.set(true);
+    let _guard = TurnGuard;
     before_turn();
     let changed = SCHEDULER.with(|scheduler| due_by_ns.map_or_else(|| scheduler.deliver(), |due_by_ns| scheduler.handle_due(due_by_ns)));
     after_turn();
@@ -271,6 +292,8 @@ fn handle_turn(due_by_ns: Option<u64>, before: Delivery) -> bool {
 }
 
 fn frame(time_ns: u64) {
+    IN_TURN.set(true);
+    let _guard = TurnGuard;
     let (period_ns, due_by_ns) = DRIVER.with(|driver| {
         driver.requests.borrow_mut().settle();
         driver.frame_handle.set(None);

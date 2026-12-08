@@ -24,6 +24,7 @@ pub const COMPOSITOR_STAGE: LoopStage = LoopStage(300);
 pub trait ShellHandle: Send + Sync + 'static {
     fn send(&self, cmd: ShellCmd);
     fn stop(&self);
+    fn note_key_handled(&self) {}
 }
 
 pub trait PopupAck: Send + 'static {

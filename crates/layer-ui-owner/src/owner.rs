@@ -2570,11 +2570,15 @@ impl OwnerRuntime {
                 undo_redo_shortcut(key, &self.session.state().settings, self.services.platform())
                 && self.drawing_tab_order_history(redo)
             {
+                self.shell.note_key_handled();
                 return true;
             }
             if !handled {
                 return false;
             }
+        }
+        if pressed && (handled || change.regions != 0 || change.needs_present()) {
+            self.shell.note_key_handled();
         }
         self.action_seq += 1;
         self.pending_regions |= change.regions;

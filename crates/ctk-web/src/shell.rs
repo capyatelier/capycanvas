@@ -18,7 +18,7 @@ use ctk_runtime::state::{
     CompSender, GesturePhase, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
 };
 use ctk::{EdgeInsets, TiledEdges, WindowCapabilities, WindowInsets};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -102,6 +102,7 @@ thread_local! {
     static SHELL: RefCell<Option<WebShell>> = const { RefCell::new(None) };
     static COMMANDS: RefCell<VecDeque<ShellCmd>> = const { RefCell::new(VecDeque::new()) };
     static EXIT: RefCell<Exit> = RefCell::default();
+    static KEY_HANDLED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct WebPlatform {
@@ -328,8 +329,7 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
             shell.text.set_value("");
         }
     });
-    on(document, "keydown", |shell, event| shell.key(event, true));
-    on(document, "keyup", |shell, event| shell.key(event, false));
+    on(document, "keyup", |shell, event| { shell.key(event, false); });
     on(&window, "focus", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(true)));
     on(&window, "blur", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(false)));
     let pages: [(&web_sys::EventTarget, &'static str); 5] =
@@ -337,6 +337,18 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     for (target, name) in pages {
         on(target, name, |shell, event| shell.page_lifecycle(&event.type_()));
     }
+    let keydown = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+        let press = with_shell(|shell| shell.key(event.clone(), true)).unwrap_or(false);
+        if press {
+            KEY_HANDLED.set(false);
+            host::deliver_sync();
+            if KEY_HANDLED.take() {
+                event.prevent_default();
+            }
+        }
+    });
+    let _ = document.add_event_listener_with_callback_and_add_event_listener_options("keydown", keydown.as_ref().unchecked_ref(), &options);
+    listeners.push(Listener { target: document.clone().into(), name: "keydown", closure: keydown });
     listeners
 }
 
@@ -706,8 +718,8 @@ impl WebShell {
         self.text_input(converted, event.time_stamp());
     }
 
-    fn key(&mut self, event: web_sys::Event, pressed: bool) {
-        let Ok(event) = event.dyn_into::<web_sys::KeyboardEvent>() else { return };
+    fn key(&mut self, event: web_sys::Event, pressed: bool) -> bool {
+        let Ok(event) = event.dyn_into::<web_sys::KeyboardEvent>() else { return false };
         let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
         let converted = DomText::Key {
             key: &event.key(),
@@ -719,10 +731,9 @@ impl WebShell {
             modifiers,
         }
         .convert();
-        if matches!(converted, Some(WebTextInput::Key(ctk::KeyEvent::Press { .. }))) {
-            event.prevent_default();
-        }
+        let press = matches!(converted, Some(WebTextInput::Key(ctk::KeyEvent::Press { .. })));
         self.text_input(converted, event.time_stamp());
+        press
     }
 
     fn text_input(&mut self, input: Option<WebTextInput>, time_stamp: f64) {
@@ -878,6 +889,10 @@ impl ShellHandle for WebShellHandle {
 
     fn stop(&self) {
         stop_shell();
+    }
+
+    fn note_key_handled(&self) {
+        KEY_HANDLED.set(true);
     }
 }
 
