@@ -96,6 +96,12 @@ fn apple_space_then_command_chooses_zoom_without_the_spotlight_chord() {
         assert_eq!(mode(&s), Some(NavigationMode::Pan), "{platform:?}");
         held_key(&mut s, " ", false, Modifiers::default());
         assert!(s.interaction.navigation.is_none());
+        held_key(&mut s, "Alt_L", true, alt());
+        held_key(&mut s, " ", true, alt());
+        assert_eq!(mode(&s), Some(NavigationMode::ZoomOut), "{platform:?}");
+        held_key(&mut s, " ", false, alt());
+        held_key(&mut s, "Alt_L", false, Modifiers::default());
+        assert!(s.interaction.navigation.is_none());
     }
 }
 
