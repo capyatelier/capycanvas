@@ -299,8 +299,8 @@ impl Capture {
     }
 }
 enum SessionWork {
-    Claim(Claim),
-    Attempt(Attempt),
+    Claim(Box<Claim>),
+    Attempt(Box<Attempt>),
     Capture(Capture),
 }
 struct SessionJob {
@@ -352,8 +352,8 @@ pub unsafe extern "C" fn capy_apple_session_open(app: u64, sessions: *const c_ch
             scene: unsafe { project::read_title(scene) }?.to_owned(), adopt };
         let (selected, stamp) = (a.window.documents.selected(), a.host.session.session_stamp());
         let startup = (a.window.documents.order() == [selected] && a.host.session.can_replace_startup_session(&stamp)).then_some(stamp);
-        Ok(session_task(SessionWork::Claim(Claim { open: Some(open), placeholder: startup.is_some().then_some(selected), startup, writer: a.host.session.asset_writer(),
-            disk: None, warning: None, adopted: false })))
+        Ok(session_task(SessionWork::Claim(Box::new(Claim { open: Some(open), placeholder: startup.is_some().then_some(selected), startup, writer: a.host.session.asset_writer(),
+            disk: None, warning: None, adopted: false }))))
     });
     if opened.is_none() && let Some(error)=&a.error {a.host.session.storage_failed(error.to_string_lossy().into_owned());}
     opened.unwrap_or(0)
@@ -374,8 +374,8 @@ pub unsafe extern "C" fn capy_apple_session_restore_next(app: u64) -> u64 {
             a.window.documents.admission(&a.host.session.retained_document_tiles()), a.host.renderer_options())?;
         let (ticket, _) = disk.recovery().begin(&drawing.key)?;
         *lock(&disk.attempt) = Some(ticket.clone());
-        Ok(session_task(SessionWork::Attempt(Attempt { disk, ticket: Some(ticket), key: drawing.key, outcome: None, environment,
-            candidate: None, unadopted: Vec::new(), retired: Vec::new() })))
+        Ok(session_task(SessionWork::Attempt(Box::new(Attempt { disk, ticket: Some(ticket), key: drawing.key, outcome: None, environment,
+            candidate: None, unadopted: Vec::new(), retired: Vec::new() }))))
     }).unwrap_or(0)
 }
 /// # Safety
