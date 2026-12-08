@@ -333,7 +333,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             !self.vector_brush_accepts(self.state.brush.tool == Tool::Eraser || self.state.colors.transparent())
         } else {
             tool.draws() && !(self.editing_vector_layer().is_some()
-                && matches!(tool, LayerCanvasTool::Figure { .. } | LayerCanvasTool::LassoFill | LayerCanvasTool::Region { fill: true, .. }))
+                && matches!(tool, LayerCanvasTool::Figure { .. } | LayerCanvasTool::LassoFill | LayerCanvasTool::Region { fill: true, .. } | LayerCanvasTool::EncloseFill { .. } | LayerCanvasTool::PaintUnfilled { .. }))
         };
         if refused {
             self.notify_object_refusal(layer, brush);

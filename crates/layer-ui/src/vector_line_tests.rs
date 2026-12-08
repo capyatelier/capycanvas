@@ -2014,7 +2014,9 @@ fn choosing_a_tool_that_cannot_change_a_vector_layer_explains_at_once() {
     assert_eq!(s.state.notice, None, "a pen that draws paths clears the explanation");
     for (command, expected) in [(CommandId::Brush, brush.clone()), (CommandId::Sculpt, brush.clone()), (CommandId::Pen, None), (CommandId::Brush, brush.clone()),
         (CommandId::Gradient, Some(vec![NoticeActionId::NewPaintLayerBelow, NoticeActionId::RasterizeLayer])), (CommandId::Eraser, None),
-        (CommandId::Airbrush, brush.clone()), (CommandId::Fill, None), (CommandId::Brush, brush), (CommandId::Figure, None), (CommandId::Move, None), (CommandId::EditPoints, None)] {
+        (CommandId::Airbrush, brush.clone()), (CommandId::Fill, None), (CommandId::Brush, brush.clone()), (CommandId::EncloseFill, None),
+        (CommandId::Brush, brush.clone()), (CommandId::PaintUnfilled, None), (CommandId::Brush, brush),
+        (CommandId::Figure, None), (CommandId::Move, None), (CommandId::EditPoints, None)] {
         invoke(&mut s, command);
         assert_eq!(actions(&s), expected, "{command:?}");
     }
