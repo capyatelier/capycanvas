@@ -423,6 +423,13 @@ impl InputRouter {
         Some((PopupSurface { slot: PopupSlot::Menu, generation: menu.generation }, local))
     }
 
+    fn resolve_popup_surface(&self, surface: Option<PopupSurface>, position_logical: [f32; 2]) -> (Option<PopupSurface>, [f32; 2]) {
+        match surface {
+            Some(surface) => (Some(surface), position_logical),
+            None => self.in_window_menu_hit(position_logical).map_or((None, position_logical), |(surface, local)| (Some(surface), local)),
+        }
+    }
+
     fn in_window_local(&self, target: CaptureTarget, position: [f32; 2]) -> [f32; 2] {
         match (target, self.in_window_menu.as_ref()) {
             (CaptureTarget::Popup(surface), Some(menu)) if surface.slot == PopupSlot::Menu && surface.generation == menu.generation => menu.local(position),
@@ -701,10 +708,7 @@ impl InputRouter {
         let TouchInput { slot, surface, phase, position_logical, press_grant, time } = contact;
         match (phase, position_logical.filter(|[x, y]| x.is_finite() && y.is_finite())) {
             (PointerPhase::Down, Some(window_pos)) => {
-                let (surface, pos) = match surface {
-                    Some(surface) => (Some(surface), window_pos),
-                    None => self.in_window_menu_hit(window_pos).map_or((None, window_pos), |(surface, local)| (Some(surface), local)),
-                };
+                let (surface, pos) = self.resolve_popup_surface(surface, window_pos);
                 self.withdraw_content_hover(emit);
                 self.shared.shell.remember_hover(None);
                 let contact_id = self.next_touch_id;
@@ -1289,7 +1293,8 @@ impl InputRouter {
                     return true;
                 };
                 *pos = position_logical;
-                match *target {
+                let target = *target;
+                match target {
                     CaptureTarget::Ui => {
                         self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
                         self.deliver_ui_pointer(
@@ -1303,7 +1308,10 @@ impl InputRouter {
                         );
                     }
                     CaptureTarget::Popup(ps) => {
-                        if surface == Some(ps) && self.matches_popup(ps) {
+                        let in_popup = surface == Some(ps)
+                            || (surface.is_none() && self.in_window_menu.as_ref().is_some_and(|menu| ps.slot == PopupSlot::Menu && menu.generation == ps.generation));
+                        if in_popup && self.matches_popup(ps) {
+                            let position_logical = self.in_window_local(target, position_logical);
                             self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
                                 slot: ps.slot,
                                 generation: ps.generation,
@@ -1355,6 +1363,7 @@ impl InputRouter {
             PenPhase::Down => {
                 self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
+                let (surface, position_logical) = self.resolve_popup_surface(surface, position_logical);
                 if let Some(ps) = surface {
                     self.withdraw_content_hover(&mut emit);
                     if self.matches_popup(ps) {
@@ -1417,8 +1426,18 @@ impl InputRouter {
                     self.withdraw_content_hover(&mut emit);
                     return false;
                 }
+                let (surface, position_logical) = self.resolve_popup_surface(surface, position_logical);
                 if let Some(ps) = surface {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
+                    if self.pen_over_chrome {
+                        self.pen_over_chrome = false;
+                        self.ui_tx.send(ShellUiMsg::PointerHover {
+                            position_logical: None,
+                            source: Some(PointerSource::Pen { tool_id }),
+                            modifiers,
+                            input_ns,
+                        });
+                    }
                     if self.matches_popup(ps) {
                         self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
                             slot: ps.slot,
@@ -3325,5 +3344,43 @@ mod tests {
         assert_eq!(f.pen(5, PenPhase::Up, [80.0, 60.0], 100), (true, vec![]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { source: Some(PointerSource::Pen { tool_id: 5 }), .. }));
         assert!(f.ui_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pen_hover_and_tap_route_to_in_window_menu_without_dismissal() {
+        let mut f = RouterFixture::new();
+        f.router.set_popup_generation(PopupSlot::Menu, Some(7));
+        f.router.place_in_window_menu(Some(InWindowMenu {
+            generation: 7,
+            rect: Rect::new(100.0, 40.0, 180.0, 120.0),
+            input_region: None,
+        }));
+
+        assert_eq!(f.pen(11, PenPhase::Hover, [40.0, 20.0], 10), (false, vec![]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { position_logical: Some([40.0, 20.0]), .. }));
+
+        assert_eq!(f.pen(11, PenPhase::Hover, [130.0, 65.0], 20), (false, vec![]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { position_logical: None, .. }));
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::PopupPointerMotion { slot: PopupSlot::Menu, generation: 7, position_logical }
+            if position_logical == [30.0, 25.0]
+        ));
+
+        assert_eq!(f.pen(11, PenPhase::Down, [130.0, 65.0], 30), (false, vec![]));
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::PopupPointerClick { slot: PopupSlot::Menu, generation: 7, source: PointerSource::Pen { tool_id: 11 }, position_logical, .. }
+            if position_logical == [30.0, 25.0]
+        ));
+        assert_eq!(f.pen(11, PenPhase::Move, [135.0, 75.0], 40), (false, vec![]));
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::PopupPointerMotion { slot: PopupSlot::Menu, generation: 7, position_logical }
+            if position_logical == [35.0, 35.0]
+        ));
+        assert_eq!(f.pen(11, PenPhase::Up, [135.0, 75.0], 50), (false, vec![]));
+        assert!(f.ui_rx.try_recv().is_err());
+        assert_eq!(f.router.popup_generation(PopupSlot::Menu), Some(7));
     }
 }

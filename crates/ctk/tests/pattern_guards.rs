@@ -19,7 +19,7 @@ const CURSOR_WRITER_ALLOW: [(&str, usize, &str); 6] = [
 
 const STORED_INTERACTION: [&str; 10] = ["hover", "hovered", "pressed", "armed", "inside", "entered", "over", "dragging", "highlight", "highlighted"];
 
-const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 18] = [
+const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 17] = [
     ("ctk-apple/src/shell.rs", 1, "P2-7: pointer_inside, use the capture-lost input"),
     ("ctk-runtime/src/router.rs", 5, "INP-2 next: pointer_over_chrome, content_hover, pen_over_chrome and pinch_over_ui from the sample and presented hits; RouterInput::PointerButton.pressed is input"),
     ("ctk-runtime/src/state.rs", 2, "P7-4: the one pointer sample; ctk's copy goes"),
@@ -27,8 +27,7 @@ const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 18] = [
     ("ctk/src/component.rs", 2, "INP-2 resolver output: hovered, and pressed scoped to the capture"),
     ("ctk/src/host.rs", 2, "INP-3 and P7-4: hovered_cursor and the second hover sample"),
     ("ctk/src/interaction.rs", 2, "INP-2 resolver snapshot type"),
-    ("ctk/src/overlay/menu.rs", 1, "rule (b): menu highlight from the last input source"),
-    ("ctk/src/overlay/stack.rs", 2, "rule (b) and P2-10: menu highlight from the last input source"),
+    ("ctk/src/overlay/stack.rs", 1, "rule (b): single menu highlight owner on PopupModel"),
     ("ctk/src/pointer.rs", 1, "INP-3 resolver input"),
     ("ctk/src/widget/tab_bar.rs", 2, "presentation inputs: hover edge and drag flag passed into paint"),
     ("layer-ui-app/src/brush_settings.rs", 1, "P1-3: grip drag from the capture"),
@@ -405,3 +404,4 @@ fn g10_no_browser_turn_blocks_on_work_a_later_turn_does() {
     let allowed: BTreeMap<String, usize> = BROWSER_BLOCKING_ALLOW.iter().map(|(file, count, _)| ((*file).to_owned(), *count)).collect();
     assert!(found == allowed, "G10 blocking waits compiled for the browser: register the wait's producer and return instead.\nfound:   {found:?}\nallowed: {allowed:?}");
 }
+

@@ -3,7 +3,7 @@ use std::hash::Hash;
 use ctk_scene::{NonmodalTransient, Radii, Rect, Size};
 
 use crate::interaction::Interaction;
-use crate::overlay::stack::{ChoiceIndicator, PopoverSurface, PopupItemLayout, PopupItemSpec, PopupModel};
+use crate::overlay::stack::{PopoverSurface, PopupItemLayout, PopupItemSpec, PopupModel};
 use crate::paint::PaintCtx;
 use crate::style::{MenuCatalog, MenuStyle, SurfaceTone};
 
@@ -102,10 +102,8 @@ impl<A> PopoverMenu<A> {
                 ctx.declare(*line).radii(Radii::uniform(0.5)).fill(style.separator_color).finish();
             }
             for row in &self.rows {
-                let state = row_state(row.index)
-                    .with(Interaction::SELECTED, row.selected.is_some_and(ChoiceIndicator::active))
-                    .with(Interaction::DISABLED, !row.enabled && !row.heading);
-                super::menu::paint_menu_item(ctx, class, row, [0., 0.], state, theme);
+                let state = row_state(row.index);
+                super::menu::paint_menu_item(ctx, class, row, [0., 0.], state, state.contains(Interaction::FOCUS_VISIBLE), theme);
             }
         });
     }
@@ -139,10 +137,8 @@ impl<A> InlineMenu<A> {
             ctx.declare(line.translate(offset[0], offset[1])).radii(Radii::uniform(0.5)).fill(style.separator_color).finish();
         }
         for row in &self.rows {
-            let state = row_state(row.index)
-                .with(Interaction::SELECTED, row.selected.is_some_and(ChoiceIndicator::active))
-                .with(Interaction::DISABLED, !row.enabled && !row.heading);
-            super::menu::paint_menu_item(ctx, class, row, offset, state, theme);
+            let state = row_state(row.index);
+            super::menu::paint_menu_item(ctx, class, row, offset, state, state.contains(Interaction::FOCUS_VISIBLE), theme);
         }
     }
 }

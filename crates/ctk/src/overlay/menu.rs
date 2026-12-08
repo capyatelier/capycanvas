@@ -9,13 +9,12 @@ use crate::style::{FocusRing, MenuCatalog, MenuStyle, TypeStyle};
 pub struct MenuPopup<'a, C, M, A> {
     pub class: C,
     pub popup: &'a PopupModel<M, A>,
-    pub hovered_item: Option<usize>,
     pub scale: f32,
 }
 
 impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
     pub fn paint<T, O, Th: MenuCatalog<Class = C>>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) {
-        self.paint_at(ctx, theme, [0.0, 0.0], self.popup.keyboard_focus);
+        self.paint_at(ctx, theme, [0.0, 0.0], self.popup.keyboard_focus());
     }
 
     pub fn paint_at<T, O, Th: MenuCatalog<Class = C>>(
@@ -56,14 +55,11 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
                 .fill(base.separator_color)
                 .finish();
         }
+        let active = self.popup.painted_highlight();
         for item in self.popup.items.iter().filter(|item| item.rect.max_y() > self.popup.scroll_y && item.rect.y < self.popup.scroll_y + h) {
-            let is_highlighted = self.hovered_item == Some(item.index) && !item.heading;
-            let state = Interaction::NONE
-                .with(Interaction::HOVER, is_highlighted)
-                .with(Interaction::FOCUS_VISIBLE, is_highlighted && focus_visible && item.enabled)
-                .with(Interaction::SELECTED, item.selected.is_some_and(crate::ChoiceIndicator::active))
-                .with(Interaction::DISABLED, !item.enabled && !item.heading);
-            paint_menu_item(ctx, self.class, item, [ox, oy], state, theme);
+            let is_highlighted = active == Some(item.index);
+            let state = Interaction::NONE.with(Interaction::HOVER, is_highlighted);
+            paint_menu_item(ctx, self.class, item, [ox, oy], state, is_highlighted && focus_visible, theme);
         }
     }
 
@@ -98,14 +94,30 @@ fn paint_check_row<A, T, O>(ctx: &mut PaintCtx<'_, T, O>, item: &PopupItemLayout
         .finish();
 }
 
+pub(super) fn resolve_menu_item_state<A>(
+    item: &PopupItemLayout<A>,
+    state: Interaction,
+    focus_visible: bool,
+) -> Interaction {
+    let interactive = item.is_interactive();
+    state
+        .with(Interaction::HOVER, interactive && state.contains(Interaction::HOVER))
+        .with(Interaction::PRESSED, interactive && state.contains(Interaction::PRESSED))
+        .with(Interaction::FOCUS_VISIBLE, interactive && focus_visible)
+        .with(Interaction::SELECTED, item.selected.is_some_and(crate::ChoiceIndicator::active))
+        .with(Interaction::DISABLED, !item.enabled && !item.heading)
+}
+
 pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     ctx: &mut PaintCtx<'_, T, O>,
     class: C,
     item: &PopupItemLayout<A>,
     origin: [f32; 2],
     state: Interaction,
+    focus_visible: bool,
     theme: &Th,
 ) {
+    let state = resolve_menu_item_state(item, state, focus_visible);
     let item_rect = item.rect.translate(origin[0], origin[1]);
     let style = theme.menu_style(class, ctx.tone, state);
     if item.heading {
@@ -235,19 +247,13 @@ mod tests {
         let mut save = PopupItemSpec::command("Save", Some(1u32));
         save.shortcut = Some("Ctrl+S".into());
         save.selected = Some(crate::ChoiceIndicator::Check(true));
-        let model = PopupModel::from_sections(
-            1,
-            "file",
-            "File".into(),
-            vec![vec![save]],
-            Rect::new(0.0, 0.0, 40.0, 24.0),
-            &rest,
-            0,
-        );
+        let mut stack = crate::PopupStack::new();
+        stack.set_viewport(Rect::new(0.0, 0.0, 400.0, 300.0));
+        stack.open_menu("file", "File".into(), vec![vec![save]], Rect::new(0.0, 0.0, 40.0, 24.0), &rest, 0);
+        stack.hover_menu_item(Some((0, Some(0))));
         let scene = MenuPopup {
             class: DefaultClass,
-            popup: &model,
-            hovered_item: Some(0),
+            popup: stack.root_menu().unwrap(),
             scale: 1.0,
         }
         .scene(&theme);
@@ -273,8 +279,10 @@ mod tests {
         disabled.shortcut = Some("Ctrl+E".into());
         disabled.icon = Some(IconId::from_static("document-export"));
 
-        let mut model = PopupModel::from_sections(
-            2,
+        let mut stack = crate::PopupStack::new();
+        let viewport = Rect::new(0.0, 0.0, 400.0, 300.0);
+        stack.set_viewport(viewport);
+        stack.open_menu(
             "view",
             "View".into(),
             vec![vec![heading, checked, sibling], vec![disabled]],
@@ -282,11 +290,15 @@ mod tests {
             &light_style,
             0,
         );
-        model.keyboard_focus = true;
+        stack.handle_menu_key(
+            &crate::KeyPress { keysym: crate::text_edit::KEYSYM_HOME, utf8: String::new(), modifiers: Default::default() },
+            &light_style,
+            viewport,
+            1,
+        );
         let scene = MenuPopup {
             class: DefaultClass,
-            popup: &model,
-            hovered_item: Some(1),
+            popup: stack.root_menu().unwrap(),
             scale: 1.0,
         }
         .scene(&light);

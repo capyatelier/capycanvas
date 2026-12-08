@@ -85,10 +85,12 @@ mod tests {
     fn keyboard_focused_menu_rows_show_the_libadwaita_fill_without_a_ring() {
         let theme = CapyTheme::default();
         let style = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::default());
-        let model = PopupModel::from_sections(1, (), "Layer".into(), vec![vec![PopupItemSpec::command("New", Some(()))]], Rect::new(0., 0., 40., 24.), &style, 0);
-        let mut focused = model.clone();
-        focused.keyboard_focus = true;
-        let scene = MenuPopup { class: CapyMenu::Context, popup: &focused, hovered_item: Some(0), scale: 1. }.scene(&theme);
+        let mut stack = ctk::PopupStack::default();
+        stack.set_viewport(Rect::new(0., 0., 400., 300.));
+        stack.open_menu((), "Layer".into(), vec![vec![PopupItemSpec::command("New", Some(()))]], Rect::new(0., 0., 40., 24.), &style, 0);
+        let key = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_HOME, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+        stack.handle_menu_key(&key, &style, Rect::new(0., 0., 400., 300.), 1);
+        let scene = stack.surface_scene(ctk::PopupSlot::Menu, CapyMenu::Context, 1., &theme).unwrap();
         let hover = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::HOVER).item_fill;
         assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == hover.0)));
         assert!(!scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
@@ -102,9 +104,135 @@ mod tests {
         for (class, checked) in [(CapyMenu::Context, true), (CapyMenu::Button, true), (CapyMenu::ChoiceList, false)] {
             let style = theme.menu_style(class, SurfaceTone::Opaque, Interaction::default());
             let model = PopupModel::from_sections(1, (), "Blend Mode".into(), vec![vec![choice.clone()]], Rect::new(0., 0., 40., 24.), &style, 0);
-            let scene = MenuPopup { class, popup: &model, hovered_item: None, scale: 1. }.scene(&theme);
+            let scene = MenuPopup { class, popup: &model, scale: 1. }.scene(&theme);
             let check = scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == style.check_icon));
             assert_eq!(check, checked, "{class:?}");
+        }
+    }
+
+    #[test]
+    fn hoverable_kit_components_resolve_single_consistent_hover_state_in_light_and_dark() {
+        use ctk::{
+            ButtonCatalog, CheckboxCatalog, InlineMenu, MenuButtonCatalog, PopupSlot, PopupStack,
+            ScrollbarCatalog, SegmentedCatalog, SliderCatalog, TabBarCatalog, ToggleCatalog,
+        };
+        use crate::{
+            CapyButton, CapyCheckbox, CapyClass, CapyMenuButton, CapySegmented, CapySlider,
+            CapyTabBar, CapyToggle,
+        };
+
+        for theme in [CapyTheme::dark_default(), CapyTheme::light_default()] {
+            let rest = theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, Interaction::NONE);
+            let hover = theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, Interaction::HOVER);
+            assert!(rest.transition.is_none() && hover.transition.is_none());
+            assert_ne!(hover.item_fill.0, rest.item_fill.0);
+            assert!(hover.item_fill.0[3] > 0.0);
+
+            let mut checked = PopupItemSpec::command("Checked", Some(0usize));
+            checked.selected = Some(ChoiceIndicator::Check(true));
+            let disabled = PopupItemSpec {
+                label: "Disabled".into(), icon: None, shortcut: None, enabled: false, selected: None,
+                heading: false, keep_open: false, has_submenu: false, submenu: Vec::new(), action: None,
+            };
+            let second = PopupItemSpec::command("Second", Some(1usize));
+            let mut stack = PopupStack::default();
+            stack.set_viewport(Rect::new(0., 0., 400., 300.));
+            stack.open_menu(
+                (),
+                "Menu".into(),
+                vec![vec![PopupItemSpec::heading("Section"), checked.clone(), disabled.clone(), second.clone()]],
+                Rect::new(0., 0., 60., 24.),
+                &rest,
+                0,
+            );
+            let row_fills = |scene: &ctk_scene::SceneTransaction| -> Vec<[f32; 4]> {
+                scene.display_list.commands.iter().filter_map(|c| match c {
+                    DrawCmd::QuadSdf { fill, .. } if *fill == hover.item_fill.0 => Some(*fill),
+                    _ => None,
+                }).collect()
+            };
+
+            let open_scene = stack.surface_scene(PopupSlot::Menu, CapyMenu::Button, 1., &theme).unwrap();
+            assert!(row_fills(&open_scene).is_empty(), "anchor highlight must not paint hover fill");
+
+            let bounds_origin = stack.surface_spec(PopupSlot::Menu, 1., || 0).unwrap().placed_origin.unwrap();
+            let pane_rect = stack.top_menu().unwrap().placed_rect(Rect::new(0., 0., 400., 300.));
+            let row_pt = |rect: Rect| [pane_rect.x - bounds_origin[0] + rect.x + rect.width * 0.5, pane_rect.y - bounds_origin[1] + rect.y + rect.height * 0.5];
+
+            let disabled_rect = stack.top_menu().unwrap().items[2].rect;
+            stack.pointer_moved(row_pt(disabled_rect));
+            let disabled_scene = stack.surface_scene(PopupSlot::Menu, CapyMenu::Button, 1., &theme).unwrap();
+            assert!(row_fills(&disabled_scene).is_empty(), "disabled row must never paint hover fill");
+
+            let second_rect = stack.top_menu().unwrap().items[3].rect;
+            stack.pointer_moved(row_pt(second_rect));
+            let hovered_scene = stack.surface_scene(PopupSlot::Menu, CapyMenu::Button, 1., &theme).unwrap();
+            assert_eq!(row_fills(&hovered_scene), vec![hover.item_fill.0]);
+
+            let paint_cmds = |paint_fn: &mut dyn FnMut(&mut PaintCtx<'_, (), u8>)| -> Vec<DrawCmd> {
+                struct Probe<'a>(&'a mut dyn FnMut(&mut PaintCtx<'_, (), u8>));
+                impl ctk::Component for Probe<'_> {
+                    type Key = u8;
+                    type BuildCtx<'a> = ();
+                    type EventCtx<'a> = ();
+                    type Target = ();
+                    type Msg = ();
+                    fn key(&self) -> u8 { 0 }
+                    fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
+                        (self.0)(out);
+                    }
+                }
+                let mut comps = ctk::Components::new();
+                comps.push(Probe(paint_fn));
+                let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), [400., 300.], 1.0, 0.0);
+                let mut target = assembly.splice_target();
+                comps.build_scene(&(), [400., 300.], 1.0, &mut target);
+                assembly.list.commands
+            };
+
+            let popover = PopoverMenu::place(
+                vec![PopoverBlock::Items(vec![vec![disabled.clone(), second.clone()]])],
+                180., Rect::new(0., 0., 60., 24.), Rect::new(0., 0., 400., 300.), 6., &rest,
+            );
+            let popover_cmds = paint_cmds(&mut |paint| popover.paint(paint, &theme, CapyMenu::Button, &rest, |_| Interaction::HOVER));
+            let popover_hovers: Vec<_> = popover_cmds.iter().filter(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == hover.item_fill.0)).collect();
+            assert_eq!(popover_hovers.len(), 1, "PopoverMenu must gate hover on interactive rows via shared resolver");
+
+            let inline = InlineMenu::place(vec![vec![disabled, second]], [0., 0.], Some(180.), &rest);
+            let inline_cmds = paint_cmds(&mut |paint| inline.paint(paint, &theme, CapyMenu::Button, &rest, [0., 0.], |_| Interaction::HOVER));
+            let inline_hovers: Vec<_> = inline_cmds.iter().filter(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == hover.item_fill.0)).collect();
+            assert_eq!(inline_hovers.len(), 1, "InlineMenu must gate hover on interactive rows via shared resolver");
+
+            assert_ne!(
+                theme.button_style(CapyButton::default(), SurfaceTone::Opaque, Interaction::HOVER).fill,
+                theme.button_style(CapyButton::default(), SurfaceTone::Opaque, Interaction::NONE).fill,
+            );
+            assert_ne!(
+                theme.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Opaque, Interaction::HOVER).fill,
+                theme.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Opaque, Interaction::NONE).fill,
+            );
+            assert_ne!(
+                theme.toggle_style(CapyToggle::default(), SurfaceTone::Opaque, Interaction::HOVER).track_fill,
+                theme.toggle_style(CapyToggle::default(), SurfaceTone::Opaque, Interaction::NONE).track_fill,
+            );
+            let cb_hover = theme.checkbox_style(CapyCheckbox::default(), SurfaceTone::Opaque, Interaction::HOVER);
+            let cb_rest = theme.checkbox_style(CapyCheckbox::default(), SurfaceTone::Opaque, Interaction::NONE);
+            assert_ne!((cb_hover.box_fill, cb_hover.box_border.color), (cb_rest.box_fill, cb_rest.box_border.color));
+            assert_ne!(
+                theme.segmented_style(CapySegmented::default(), SurfaceTone::Opaque, Interaction::HOVER).item_fill,
+                theme.segmented_style(CapySegmented::default(), SurfaceTone::Opaque, Interaction::NONE).item_fill,
+            );
+            assert_ne!(
+                theme.tab_bar_style(CapyTabBar::Document, SurfaceTone::Opaque, Interaction::HOVER).tab_fill,
+                theme.tab_bar_style(CapyTabBar::Document, SurfaceTone::Opaque, Interaction::NONE).tab_fill,
+            );
+            let sl_hover = theme.slider_style(CapySlider::default(), SurfaceTone::Opaque, Interaction::HOVER);
+            let sl_rest = theme.slider_style(CapySlider::default(), SurfaceTone::Opaque, Interaction::NONE);
+            assert_ne!((sl_hover.thumb_fill, sl_hover.bg_fill, sl_hover.track_fill), (sl_rest.thumb_fill, sl_rest.bg_fill, sl_rest.track_fill));
+            assert_ne!(
+                theme.scrollbar_style(CapyClass, SurfaceTone::Opaque, Interaction::HOVER).thumb_fill,
+                theme.scrollbar_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE).thumb_fill,
+            );
         }
     }
 }

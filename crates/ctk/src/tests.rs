@@ -1515,7 +1515,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
         &menu_style,
         10,
     );
-    let menu_scene = MenuPopup { class: DefaultClass, popup: &menu, hovered_item: Some(0), scale: 2.0 }.scene(&dark);
+    let menu_scene = MenuPopup { class: DefaultClass, popup: &menu, scale: 2.0 }.scene(&dark);
     assert!(menu_scene.full_redraw);
     assert_eq!(menu_scene.display_list.scale, 2.0);
     let hits = &menu_scene.hit_regions;
@@ -3972,3 +3972,4 @@ fn a_horizontal_scroll_offsets_hits_sideways_and_scrolls_by_wheel_and_drag_along
     let moved = view.handle_pointer::<()>(&PointerEvent::touch(1, PointerPhase::Move, [110.0, 26.0], [300.0, 200.0], 9_000_000), None);
     assert_eq!(moved.effects_vec(), vec![Effect::ScrollTo(ScrollAreaKey(5), 70.0)], "a finger moving left 40 px pans 40 px, ignoring the vertical wobble");
 }
+

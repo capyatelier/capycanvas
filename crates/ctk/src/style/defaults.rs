@@ -383,7 +383,7 @@ impl MenuCatalog for DefaultTheme {
             check_icon: t.icons.name(IconRole::Check),
             back_icon: t.icons.name(IconRole::SubmenuBack),
             submenu_icon: t.icons.name(IconRole::SubmenuArrow),
-            transition: self.control_transition(),
+            transition: None,
             motion: t.motion.popup(), check_row: None,
         }
     }

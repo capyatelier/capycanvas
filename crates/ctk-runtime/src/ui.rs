@@ -646,6 +646,25 @@ impl<App: CtkApp> UiLoop<App> {
         }
     }
 
+    fn cached_popup_scene(&self, slot: PopupSlot, spec: PopupSurfaceSpec, extra: Option<&FramePlatform>) -> Option<Arc<SceneTransaction>> {
+        let frames = [extra, Some(&*self.last_platform), self.parent_platform.as_ref().map(|(_, p)| &**p)];
+        for previous in frames.into_iter().flatten() {
+            let prior = match slot {
+                PopupSlot::Menu => previous.desired.menu_popup,
+                PopupSlot::Tooltip => previous.desired.tooltip_popup,
+            };
+            if prior.is_some_and(|p| !spec.content_changed(&p)) {
+                return previous.popup(slot).cloned();
+            }
+        }
+        None
+    }
+
+    fn resolve_popup_scene(&mut self, slot: PopupSlot, next: Option<PopupSurfaceSpec>, sc: f32, extra: Option<&FramePlatform>) -> Option<Arc<SceneTransaction>> {
+        let spec = next?;
+        self.cached_popup_scene(slot, spec, extra).or_else(|| self.app.build_popup_scene(slot, sc).map(Arc::new))
+    }
+
     fn capture_platform(&mut self, sc: f32) -> Arc<FramePlatform> {
         let next_ime = self.app.ime_state();
         let desired = DesiredPlatformState {
@@ -659,16 +678,8 @@ impl<App: CtkApp> UiLoop<App> {
         };
         let accessible = self.a11y.is_active();
         if self.last_platform.desired != desired || self.last_platform.accessible != accessible {
-            let previous = &self.last_platform;
-            let mut scene_for = |slot, next: Option<PopupSurfaceSpec>, prior: Option<PopupSurfaceSpec>, scene: &Option<Arc<SceneTransaction>>| {
-                let spec = next?;
-                if prior.is_some_and(|p| !spec.content_changed(&p)) {
-                    return scene.clone();
-                }
-                self.app.build_popup_scene(slot, sc).map(Arc::new)
-            };
-            let menu = scene_for(PopupSlot::Menu, desired.menu_popup, previous.desired.menu_popup, &previous.menu);
-            let tooltip = scene_for(PopupSlot::Tooltip, desired.tooltip_popup, previous.desired.tooltip_popup, &previous.tooltip);
+            let menu = self.resolve_popup_scene(PopupSlot::Menu, desired.menu_popup, sc, None);
+            let tooltip = self.resolve_popup_scene(PopupSlot::Tooltip, desired.tooltip_popup, sc, None);
             let popup_a11y = if accessible && (desired.menu_popup.is_some() || desired.tooltip_popup.is_some()) {
                 self.app.native_popup_a11y().map(Arc::new)
             } else { None };
@@ -678,15 +689,22 @@ impl<App: CtkApp> UiLoop<App> {
     }
 
     fn capture_presented_pointer(&mut self, presented: Arc<FramePlatform>, sc: f32) -> Arc<FramePlatform> {
+        let live_menu = self.app.active_popup(PopupSlot::Menu, sc);
+        let menu_popup = match (presented.desired.menu_popup, live_menu) {
+            (Some(pres), Some(live)) if !live.surface_changed(&pres) => Some(live),
+            (pres, _) => pres,
+        };
         let desired = DesiredPlatformState {
             cursor: self.app.cursor_decision(),
+            menu_popup,
             tooltip_popup: self.app.active_popup(PopupSlot::Tooltip, sc),
             ..presented.desired.clone()
         };
         if desired == presented.desired { return presented; }
+        let menu_live = desired.menu_popup != presented.desired.menu_popup;
         if desired == self.last_platform.desired
             && presented.accessible == self.last_platform.accessible
-            && (desired.menu_popup.is_none() || (
+            && (desired.menu_popup.is_none() || menu_live || (
                 match (&presented.menu, &self.last_platform.menu) {
                     (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                     (None, None) => true,
@@ -701,24 +719,24 @@ impl<App: CtkApp> UiLoop<App> {
         {
             return Arc::clone(&self.last_platform);
         }
-        let tooltip = desired.tooltip_popup.and_then(|spec| {
-            for previous in [&presented, &self.last_platform] {
-                if previous.desired.tooltip_popup.is_some_and(|prior| !spec.content_changed(&prior)) {
-                    return previous.tooltip.clone();
-                }
-            }
-            self.app.build_popup_scene(PopupSlot::Tooltip, sc).map(Arc::new)
-        });
+        let menu = if menu_live {
+            self.resolve_popup_scene(PopupSlot::Menu, desired.menu_popup, sc, Some(&presented))
+        } else {
+            presented.menu.clone()
+        };
+        let tooltip = self.resolve_popup_scene(PopupSlot::Tooltip, desired.tooltip_popup, sc, Some(&presented));
         let popup_a11y = if desired.menu_popup.is_some() {
-            presented.popup_a11y.clone()
-        } else if presented.accessible && desired.tooltip_popup.is_some() && self.app.active_popup(PopupSlot::Menu, sc).is_none() {
+            if menu_live && presented.accessible {
+                self.app.native_popup_a11y().map(Arc::new)
+            } else {
+                presented.popup_a11y.clone()
+            }
+        } else if presented.accessible && desired.tooltip_popup.is_some() && live_menu.is_none() {
             self.app.native_popup_a11y().map(Arc::new)
         } else { None };
-        let frame = Arc::new(FramePlatform {
-            desired, menu: presented.menu.clone(), tooltip, popup_a11y, accessible: presented.accessible,
-        });
-        self.last_platform = frame.clone();
-        frame
+        Arc::new(FramePlatform {
+            desired, menu, tooltip, popup_a11y, accessible: presented.accessible,
+        })
     }
 
     fn popup_generation_live(&self, slot: PopupSlot, generation: u64) -> bool {
@@ -1889,7 +1907,21 @@ pub(crate) mod tests {
         }
 
         fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
-            self.active_popup(slot, scale).map(|p| SceneTransaction::empty(Size::new(p.logical_size[0] as f32, p.logical_size[1] as f32), scale))
+            self.active_popup(slot, scale).map(|p| {
+                let mut scene = SceneTransaction::empty(Size::new(p.logical_size[0] as f32, p.logical_size[1] as f32), scale);
+                Arc::make_mut(&mut scene.display_list).commands.push(ctk_scene::DrawCmd::QuadSdf {
+                    rect: Rect::new(0.0, 0.0, p.logical_size[0] as f32, 28.0),
+                    radii: ctk_scene::Radii::ZERO,
+                    shape: ctk_scene::ShapeKind::default(),
+                    fill: [p.content_rev as f32, 0.0, 0.0, 1.0],
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    transform: TransformId::ROOT,
+                    clip: None,
+                    effect: ctk_scene::EffectId::ROOT,
+                });
+                scene
+            })
         }
 
         fn ime_state(&mut self) -> ImeCursorState {
@@ -2648,6 +2680,97 @@ pub(crate) mod tests {
         ui_tx.send(UiMsg::ScenePresented { scene_seq: parent.scene_seq }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         assert_eq!(*shell.closed_popups.lock().unwrap(), vec![(PopupSlot::Menu, 11)]);
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn menu_hover_never_reverts_when_stale_main_scene_presents_in_flight() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let sink = Arc::new(RecordingSink::default());
+        let shell = Arc::new(RecordingShell::default());
+        let handle = start_ui_loop(
+            ui_slot,
+            ToyApp::new(),
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            sink,
+            shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        )
+        .unwrap();
+
+        let drain_frames_and_revs = || {
+            let mut frames = Vec::new();
+            let mut revs = Vec::new();
+            for msg in comp_rx.try_iter() {
+                match msg {
+                    CompMsg::Scene { frame, .. } => frames.push(frame),
+                    CompMsg::PopupScene { slot: PopupSlot::Menu, scene, .. } => {
+                        let rev = scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                            ctk_scene::DrawCmd::QuadSdf { fill, .. } => Some(fill[0] as u64),
+                            _ => None,
+                        }).expect("popup scene fill");
+                        revs.push(rev);
+                    }
+                    _ => {}
+                }
+            }
+            (frames, revs)
+        };
+
+        ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (frames, _) = drain_frames_and_revs();
+        let frame1 = frames.into_iter().last().expect("frame 1");
+        shared.ui.present_frame(&frame1);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: frame1.scene_seq }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+
+        ui_tx.send(UiMsg::App(ToyQuery::ReplaceMenu(10), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (_, open_revs) = drain_frames_and_revs();
+        assert_eq!(open_revs, vec![2]);
+
+        ui_tx.send(UiMsg::Snapshot(Arc::new(2))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (frames2, revs2) = drain_frames_and_revs();
+        let stale_frame = frames2.into_iter().last().expect("in-flight frame 2 with unhovered menu");
+        assert!(revs2.is_empty());
+
+        ui_tx.send(UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, generation: 10, position_logical: [20.0, 12.0] }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (_, hover_a_revs) = drain_frames_and_revs();
+        assert_eq!(hover_a_revs, vec![3]);
+
+        ui_tx.send(UiMsg::Snapshot(Arc::new(3))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (frames3, revs3) = drain_frames_and_revs();
+        let frame3 = frames3.into_iter().last().expect("in-flight frame 3");
+        assert!(revs3.is_empty());
+
+        shared.ui.present_frame(&stale_frame);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: stale_frame.scene_seq }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (_, after_stale_present) = drain_frames_and_revs();
+        assert!(after_stale_present.is_empty(), "presenting stale main frame must never revert hovered menu: {after_stale_present:?}");
+
+        ui_tx.send(UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, generation: 10, position_logical: [20.0, 44.0] }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (_, hover_b_revs) = drain_frames_and_revs();
+        assert_eq!(hover_b_revs, vec![4]);
+
+        shared.ui.present_frame(&frame3);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: frame3.scene_seq }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (_, after_frame3_present) = drain_frames_and_revs();
+        assert!(after_frame3_present.is_empty(), "presenting older hovered frame must never revert newer hover: {after_frame3_present:?}");
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();

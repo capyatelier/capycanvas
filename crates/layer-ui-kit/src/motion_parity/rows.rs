@@ -79,6 +79,13 @@ fn scrollbar_fade() -> super::Have { let t = crate::theme::SCROLLBAR_FADE; have(
 fn kinetic() -> super::Have { have(Ctk::Decay(source_number("ctk/src/component.rs", "SCROLL_DECELERATION")), T::Position) }
 fn overshoot() -> super::Have { have(spring(ctk::settle::CAROUSEL_SPRING), T::Position) }
 fn pulse() -> super::Have { have(Ctk::Loop(source_number("layer-ui-kit/src/components/progress.rs", "PULSE_PERIOD_NS") / 1e6), T::Position) }
+fn menu_item() -> super::Have {
+    use ctk::MenuCatalog;
+    match crate::CapyTheme::default().menu_style(crate::CapyMenu::Button, ctk::SurfaceTone::Opaque, ctk::Interaction::HOVER).transition {
+        Some(t) => have(tween(t.curve, t.duration), T::Color),
+        None => have(Ctk::Tween(Curve::CubicBezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }, 0.0), T::Color),
+    }
+}
 
 const OWNER_SPRINGS: &str = "owner 12-06: springs where a user expects them (spring-design.md, PAR-8..14)";
 
@@ -196,7 +203,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "popover.menubar_switch", gtk: "gtkpopovermenubar.c (one popover per menu, swapped at once)", trigger: "hover from one menu bar menu to the next", want: want(timed(0.0, LINEAR), T::Position),
             ctk: C::CtkOnly("one popup surface morphs on menu_switch (1, 1, 2000), MENU-1") },
         Row { id: "menu.item", gtk: "_menus.scss:21 (transition: none)", trigger: "hover a menu item", want: want(timed(0.0, LINEAR), T::Color),
-            ctk: C::CtkOnly("menu rows keep the 100 ms state fade") },
+            ctk: C::Ctk("ctk DefaultTheme::menu_style / CapyTheme::menu_style (transition: None)", menu_item) },
         Row { id: "notice.toast", gtk: "none (the GTK app shows canvas notices without AdwToastOverlay or a transition)", trigger: "a canvas notice appears",
             want: want(timed(0.0, LINEAR), T::Opacity), ctk: C::CtkOnly("notices slide 4 px and fade over 150 ms (MotionTokens::toast)") },
     ]

@@ -168,6 +168,54 @@ fn menu_pointer(placement: Placement, anchor: Rect, style: &MenuStyle) -> Option
 }
 
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum MenuHighlight {
+    #[default]
+    None,
+    Anchor(usize),
+    Pointer(usize),
+    Keyboard(Option<usize>),
+}
+
+impl MenuHighlight {
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Anchor(i) | Self::Pointer(i) => Some(i),
+            Self::Keyboard(i) => i,
+        }
+    }
+
+    pub(super) fn painted(self) -> Option<usize> {
+        match self {
+            Self::None | Self::Anchor(_) => None,
+            Self::Pointer(i) => Some(i),
+            Self::Keyboard(i) => i,
+        }
+    }
+
+    pub(super) fn keyboard(self) -> bool {
+        matches!(self, Self::Keyboard(_))
+    }
+
+    fn remap(self, index: Option<usize>) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Anchor(_) => index.map_or(Self::None, Self::Anchor),
+            Self::Pointer(_) => index.map_or(Self::None, Self::Pointer),
+            Self::Keyboard(_) => Self::Keyboard(index),
+        }
+    }
+
+    fn active(index: Option<usize>, keyboard: bool) -> Self {
+        if keyboard {
+            Self::Keyboard(index)
+        } else {
+            index.map_or(Self::None, Self::Pointer)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PopupModel<M, A> {
     pub id: u64,
@@ -182,9 +230,7 @@ pub struct PopupModel<M, A> {
     pub(crate) scroll_y: f32,
     pub grab: bool,
     pub has_leading_gutter: bool,
-    pub keyboard_focus: bool,
-    highlighted: Option<usize>,
-    highlight_painted: bool,
+    highlight: MenuHighlight,
     page: bool,
     pub items: Vec<PopupItemLayout<A>>,
     pub separator_ys: Vec<f32>,
@@ -300,9 +346,7 @@ impl<M, A> PopupModel<M, A> {
             scroll_y: 0.0,
             grab: true,
             has_leading_gutter,
-            keyboard_focus: false,
-            highlighted: None,
-            highlight_painted: false,
+            highlight: Default::default(),
             page: false,
             items,
             separator_ys,
@@ -331,9 +375,7 @@ impl<M, A> PopupModel<M, A> {
             scroll_y: 0.0,
             grab: false,
             has_leading_gutter: false,
-            keyboard_focus: false,
-            highlighted: None,
-            highlight_painted: false,
+            highlight: Default::default(),
             page: false,
             items: Vec::new(),
             separator_ys: Vec::new(),
@@ -400,6 +442,14 @@ impl<M, A> PopupModel<M, A> {
             .iter()
             .find(|i| i.is_interactive() && i.rect.contains([pos[0], pos[1] + self.scroll_y]))
             .map(|i| i.index)
+    }
+
+    pub fn keyboard_focus(&self) -> bool {
+        self.highlight.keyboard()
+    }
+
+    pub(super) fn painted_highlight(&self) -> Option<usize> {
+        self.highlight.painted()
     }
 
     pub fn first_interactive(&self) -> Option<usize> {
@@ -548,7 +598,7 @@ impl<M, A> PopupStack<M, A> {
             self.bump_content_rev();
         }
         if self.depth() < 2 {
-            if let Some(root) = self.menus.first_mut() && root.keyboard_focus && let Some(i) = root.highlighted {
+            if let Some(root) = self.menus.first_mut() && root.highlight.keyboard() && let Some(i) = root.highlight.index() {
                 root.reveal(i);
             }
             return;
@@ -556,16 +606,15 @@ impl<M, A> PopupStack<M, A> {
         let children = self.menus.split_off(1);
         for old in children {
             let parent = self.menus.last_mut().unwrap();
-            let Some(opener) = parent.highlighted else { break };
+            let Some(opener) = parent.highlight.index() else { break };
             parent.reveal(opener);
-            if !self.open_submenu_with_mode(opener, old.keyboard_focus, true) { break; }
+            if !self.open_submenu_with_mode(opener, old.highlight.keyboard(), true) { break; }
             let pane = self.menus.last_mut().unwrap();
             pane.id = old.id;
             if pane.page == old.page { pane.rows_id = old.rows_id; }
             pane.scroll_to(old.scroll_y);
-            pane.highlighted = old.highlighted.filter(|i| *i < pane.items.len());
-            pane.highlight_painted = old.highlight_painted;
-            if pane.keyboard_focus && let Some(i) = pane.highlighted { pane.reveal(i); }
+            pane.highlight = old.highlight.remap(old.highlight.index().filter(|i| *i < pane.items.len()));
+            if pane.highlight.keyboard() && let Some(i) = pane.highlight.index() { pane.reveal(i); }
         }
     }
 
@@ -594,7 +643,7 @@ impl<M, A> PopupStack<M, A> {
     }
 
     pub(crate) fn expanded_row(&self, level: usize) -> Option<usize> {
-        if level + 1 < self.depth() { self.menus[level].highlighted } else { None }
+        if level + 1 < self.depth() { self.menus[level].highlight.index() } else { None }
     }
 
     pub fn depth(&self) -> usize {
@@ -629,18 +678,17 @@ impl<M, A> PopupStack<M, A> {
     }
 
     pub fn highlighted_item(&self) -> Option<usize> {
-        self.top_menu().and_then(|m| m.highlighted)
+        self.top_menu().and_then(|m| m.highlight.index())
     }
 
     fn set_highlighted_with_mode(&mut self, index: Option<usize>, keyboard_focus: bool) -> bool {
         let Some(top) = self.menus.last_mut() else { return false };
         let scrolled = keyboard_focus && index.is_some_and(|i| top.reveal(i));
-        if !scrolled && top.highlighted == index && top.keyboard_focus == keyboard_focus && top.highlight_painted == index.is_some() {
+        let next = MenuHighlight::active(index, keyboard_focus);
+        if !scrolled && top.highlight == next {
             return false;
         }
-        top.highlighted = index;
-        top.highlight_painted = index.is_some();
-        top.keyboard_focus = keyboard_focus;
+        top.highlight = next;
         self.bump_content_rev();
         true
     }
@@ -703,12 +751,13 @@ impl<M, A> PopupStack<M, A> {
         let mut model = PopupModel::from_sections(id, menu, title, sections, anchor_rect, style, input_ns);
         if switched.is_some() { model.rows_id = self.alloc_id(); }
         model.fit_viewport(self.viewport());
-        model.highlighted = model
+        let initial = model
             .items
             .iter()
             .find(|i| i.is_interactive() && i.selected.is_some_and(crate::ChoiceIndicator::active))
             .map(|i| i.index);
-        if let Some(index) = model.highlighted { model.reveal(index); }
+        model.highlight = initial.map_or(MenuHighlight::None, MenuHighlight::Anchor);
+        if let Some(index) = initial { model.reveal(index); }
         self.touch = None;
         self.menus.clear();
         self.menus.push(model);
@@ -752,9 +801,7 @@ impl<M, A> PopupStack<M, A> {
                 pane.rows_id = old.rows_id;
             }
             pane.scroll_to(old.scroll_y);
-            pane.keyboard_focus = old.keyboard_focus;
-            pane.highlight_painted = old.highlight_painted;
-            pane.highlighted = old.highlighted.and_then(|idx| {
+            let mapped = old.highlight.index().and_then(|idx| {
                 let before = old.items.get(idx)?;
                 let matches = |row: &PopupItemLayout<A>| row.is_interactive() && row.label == before.label
                     && (row.action == before.action || (row.selected.is_some() && before.selected.is_some()));
@@ -763,10 +810,11 @@ impl<M, A> PopupStack<M, A> {
                 let first = candidates.next()?.index;
                 candidates.next().is_none().then_some(first)
             });
-            if pane.keyboard_focus && let Some(i) = pane.highlighted { pane.reveal(i); }
-            let Some((idx, next)) = pane.highlighted.zip(previous.peek()) else { break };
+            pane.highlight = old.highlight.remap(mapped);
+            if pane.highlight.keyboard() && let Some(i) = pane.highlight.index() { pane.reveal(i); }
+            let Some((idx, next)) = pane.highlight.index().zip(previous.peek()) else { break };
             pane.reveal(idx);
-            if !self.open_submenu_with_mode(idx, next.keyboard_focus, true) { break; }
+            if !self.open_submenu_with_mode(idx, next.highlight.keyboard(), true) { break; }
         }
         self.follow_pointer();
         self.bump_content_rev();
@@ -826,13 +874,9 @@ impl<M, A> PopupStack<M, A> {
             child.placement_side = placement.side;
         }
         self.next_id += 1;
-        child.keyboard_focus = keyboard;
-        child.highlighted = if keyboard { child.first_interactive() } else { None };
-        child.highlight_painted = keyboard;
+        child.highlight = if keyboard { MenuHighlight::Keyboard(child.first_interactive()) } else { MenuHighlight::None };
         let parent = self.menus.last_mut().unwrap();
-        parent.highlighted = Some(index);
-        parent.highlight_painted = true;
-        parent.keyboard_focus = keyboard;
+        parent.highlight = MenuHighlight::active(Some(index), keyboard);
         self.menus.push(child);
         self.bump_content_rev();
         true
@@ -856,7 +900,7 @@ impl<M, A> PopupStack<M, A> {
             if self.menus[child].page { break; }
             let parent = &self.menus[child - 1];
             let placed = parent.placed_rect(viewport);
-            let row = parent.items[parent.highlighted.unwrap()].rect.translate(placed.x, placed.y - parent.scroll_y).intersect(parent.row_viewport().translate(placed.x, placed.y));
+            let row = parent.items[parent.highlight.index().unwrap()].rect.translate(placed.x, placed.y - parent.scroll_y).intersect(parent.row_viewport().translate(placed.x, placed.y));
             if row.is_empty() { self.menus.truncate(child); break; }
             self.menus[child].anchor_rect = Rect::new(placed.x, row.y, placed.width, row.height);
         }
@@ -882,7 +926,7 @@ impl<M, A> PopupStack<M, A> {
     fn follow_pointer(&mut self) -> bool
     where M: Clone, A: Clone,
     {
-        let pointer_last = self.menus.last().is_some_and(|top| !top.keyboard_focus);
+        let pointer_last = self.menus.last().is_some_and(|top| !top.highlight.keyboard());
         match self.pointer.filter(|_| pointer_last).zip(self.menu_bounds()) {
             Some(([x, y], bounds)) => self.hover_menu_item(self.hit_pane([x - bounds.x, y - bounds.y])),
             None => false,
@@ -932,7 +976,7 @@ impl<M, A> PopupStack<M, A> {
     where M: Clone, A: Clone,
     {
         let Some((level, idx)) = hit else { return self.set_highlighted_with_mode(None, false) };
-        if level + 1 < self.depth() && (idx.is_none() || self.menus[level].highlighted == idx) {
+        if level + 1 < self.depth() && (idx.is_none() || self.menus[level].highlight.index() == idx) {
             return false;
         }
         let previous = self.content_rev;
@@ -1098,7 +1142,7 @@ impl<M, A> PopupStack<M, A> {
         let [root] = self.menus.as_slice() else { return None };
         match keysym {
             KEYSYM_LEFT => Some(false),
-            KEYSYM_RIGHT => root.highlighted.and_then(|i| root.items.get(i))
+            KEYSYM_RIGHT => root.highlight.index().and_then(|i| root.items.get(i))
                 .is_none_or(|item| !item.is_interactive() || item.submenu.is_empty()).then_some(true),
             _ => None,
         }
@@ -1145,7 +1189,7 @@ impl<M, A> PopupStack<M, A> {
         let Some(top) = self.menus.last() else {
             return MenuKeyOutcome::Ignored;
         };
-        let cur = top.highlighted;
+        let cur = top.highlight.index();
         match key.keysym {
             KEYSYM_DOWN => {
                 let next = top.step_interactive(cur, true);
@@ -1367,8 +1411,8 @@ impl<M, A> PopupStack<M, A> {
                 outline(settled).input_rects(|rect| { input.push(rect, true, None); });
                 let outline = outline(at);
                 let pane = outline.rect;
-                MenuPopup { class, popup, hovered_item: popup.highlighted.filter(|_| popup.highlight_painted), scale }.paint_pane(
-                    ctx, theme, &PopoverSurface { outline }, style, level + 1 == menus.len() && popup.keyboard_focus,
+                MenuPopup { class, popup, scale }.paint_pane(
+                    ctx, theme, &PopoverSurface { outline }, style, level + 1 == menus.len() && popup.keyboard_focus(),
                 );
                 if popup.natural_size[1] > popup.logical_size[1] {
                     crate::Scrollbar { class: Default::default(), viewport: pane, content_height: popup.natural_size[1] as f32,
@@ -1521,7 +1565,7 @@ impl PopupA11yIds {
         for (level, popup) in stack.visible_menus() {
             let placed = popup.placed_rect(vp_rect);
             let is_top = level + 1 == stack.depth();
-            let open_row = if is_top { None } else { popup.highlighted };
+            let open_row = if is_top { None } else { popup.highlight.index() };
             let item_ids = self.emit_menu_items(popup, placed, open_row, &item_author_id, &mut tree);
             let PopupKind::Menu { title, .. } = &popup.kind else { continue };
             let mut menu = Node::new(Role::Menu);
@@ -1542,7 +1586,7 @@ impl PopupA11yIds {
             tree.push_child(parent_node, id, menu);
             if let Some(row) = open_row { parent_node = self.item_node(popup.rows_id, row); }
             if is_top {
-                tree.request_focus(FocusPriority::POPUP, popup.highlighted.map_or(id, |i| self.item_node(popup.rows_id, i)));
+                tree.request_focus(FocusPriority::POPUP, popup.highlight.index().map_or(id, |i| self.item_node(popup.rows_id, i)));
             }
         }
         if let Some(tip) = stack.tooltip()
