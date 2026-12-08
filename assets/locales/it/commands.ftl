@@ -715,3 +715,7 @@ commands-alias-edit-points = selezione diretta nodo ancoraggio bézier maniglie
 commands-alias-path = strumento penna bézier curva
 commands-alias-vector-select = selezione seleziona
 commands-alias-eraser = rifila intersezione
+command-duplicate-vector-paths = Duplica tracciati
+command-smooth-points = Morbido
+command-corner-points = Angolo
+commands-select-points-first = Seleziona prima dei punti su un tracciato

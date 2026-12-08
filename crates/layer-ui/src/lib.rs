@@ -654,6 +654,9 @@ command_ids! {
     ReversePath,
     MakeCompoundPath,
     ReleaseCompoundPath,
+    DuplicateVectorPaths,
+    SmoothPoints,
+    CornerPoints,
     FinishPath,
     CancelPath,
     BringToFront,
@@ -830,6 +833,7 @@ impl CommandId {
                 | Self::ColorMixOklab | Self::ColorMixLinear | Self::ColorMixClassic
                 | Self::TaperAuto | Self::TaperOff | Self::TaperFixed | Self::TaperProportional
                 | Self::EraseTouchedPart | Self::EraseWholePaths | Self::EraseToIntersection | Self::ScaleOutlineWidths
+                | Self::SmoothPoints | Self::CornerPoints
                 | Self::TransformWarp | Self::WarpGridThree | Self::WarpGridFour | Self::WarpGridFive
                 | Self::WarpSplitVertical | Self::WarpSplitHorizontal | Self::WarpSplitCross | Self::WarpSelectPoints
                 | Self::ZenMode
@@ -931,6 +935,9 @@ impl CommandId {
             Self::ReversePath => "reverse-path",
             Self::MakeCompoundPath => "make-compound-path",
             Self::ReleaseCompoundPath => "release-compound-path",
+            Self::DuplicateVectorPaths => "copy",
+            Self::SmoothPoints => "smooth-points",
+            Self::CornerPoints => "corner-points",
             Self::ScaleRotate | Self::TransformAgain => "transform",
             Self::TransformSnapping => "ruler-snap",
             Self::ApplyTransform => "check",
@@ -1240,6 +1247,9 @@ impl CommandId {
             Self::ReversePath => MessageId::COMMAND_REVERSE_PATH,
             Self::MakeCompoundPath => MessageId::COMMAND_MAKE_COMPOUND_PATH,
             Self::ReleaseCompoundPath => MessageId::COMMAND_RELEASE_COMPOUND_PATH,
+            Self::DuplicateVectorPaths => MessageId::COMMAND_DUPLICATE_VECTOR_PATHS,
+            Self::SmoothPoints => MessageId::COMMAND_SMOOTH_POINTS,
+            Self::CornerPoints => MessageId::COMMAND_CORNER_POINTS,
             Self::ScaleRotate => MessageId::COMMAND_SCALE_ROTATE,
             Self::TransformAgain => MessageId::COMMAND_TRANSFORM_AGAIN,
             Self::TransformSnapping => MessageId::COMMAND_TRANSFORM_SNAPPING,

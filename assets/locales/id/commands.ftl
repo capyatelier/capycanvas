@@ -1296,3 +1296,7 @@ commands-alias-edit-points = seleksi langsung simpul jangkar bezier pegangan
 commands-alias-path = alat pena bezier kurva
 commands-alias-vector-select = seleksi pilih
 commands-alias-eraser = pangkas persimpangan
+command-duplicate-vector-paths = Duplikat jalur
+command-smooth-points = Halus
+command-corner-points = Sudut
+commands-select-points-first = Pilih titik pada jalur terlebih dahulu

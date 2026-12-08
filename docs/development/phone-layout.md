@@ -87,7 +87,7 @@ end insets:
 | 360 × 780 | 41.25 | 127.75 | 665.5 × 360 |
 | 320 × 568 | 36.25 | 112.75 | 463.5 × 320 |
 
-These use Sketch's eight tools. Native controls and additional tools participate
+These examples use an eight-tool toolbar; built-in Sketch now carries nine tools (including Transform). Native controls and additional tools participate
 in the same fit calculation. Size and Strength have a 2-unit internal gap; their
 chip includes Capy with a 2-unit gap. Hiding the bars keeps that same chip
 allocated to Capy alone in the same pass, without moving or restyling Capy.
@@ -197,7 +197,7 @@ Brush controls.
 
 | Workspace | Phone toolbar |
 | --- | --- |
-| Sketch | Pen, Pencil, Paint, Sculpt, Eraser, Bucket, Layers, Color |
+| Sketch | Pen, Pencil, Paint, Sculpt, Eraser, Bucket, Transform, Layers, Color |
 | Paint | Select, Operation, Brush, Sculpt, Eraser, Bucket, Layers, Color |
 | Photo | Filters (`Panel::Adjustments`), Select, Operation, Brush, Retouch, Eraser, Layers, Color |
 

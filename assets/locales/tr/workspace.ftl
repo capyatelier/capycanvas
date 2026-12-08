@@ -686,3 +686,6 @@ workspace-launch-window-size = Başlangıç pencere boyutu
 workspace-phone-tool-limit = Telefon araç çubuğu en fazla on araç alabilir.
 
 workspace-reset-phone-confirm = Bu çalışma alanının başlangıçtaki telefon araç çubuğunu geri yükleyin. Geri yüklemeyi { $menu } → { $undo } ile geri alabilirsiniz.
+workspace-tool-description-duplicate-vector-paths = Etkin vektör katmanındaki seçili yolları çoğaltır.
+workspace-tool-description-smooth-points = Tutamaçların hizalı kalması için seçili noktaları yumuşatır.
+workspace-tool-description-corner-points = Tutamaçların bağımsız hareket etmesi için seçili noktaları köşeye çevirir.

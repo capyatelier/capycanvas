@@ -717,3 +717,7 @@ commands-alias-edit-points = seleção direta nó âncora bézier alças
 commands-alias-path = ferramenta caneta bézier curva
 commands-alias-vector-select = seleção selecionar
 commands-alias-eraser = aparar interseção
+command-duplicate-vector-paths = Duplicar caminhos
+command-smooth-points = Suave
+command-corner-points = Canto
+commands-select-points-first = Selecione pontos em um caminho primeiro

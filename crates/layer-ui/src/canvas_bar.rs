@@ -18,6 +18,8 @@ pub enum CanvasBarKind {
     Guide,
     Crop,
     CloneSource,
+    VectorPaths,
+    VectorPoints,
 }
 impl CanvasBarKind {
     /// Kinds that keep their completion at the bottom edge while the bar is turned off.
@@ -224,7 +226,8 @@ pub(crate) fn short_label(command: CommandId, localizer: &Localizer) -> std::syn
         | CommandId::FinishPath
         | CommandId::DeleteRuler
         | CommandId::SnapRulers
-        | CommandId::PlacementOriginalSize => return "".into(),
+        | CommandId::PlacementOriginalSize
+        | CommandId::DuplicateVectorPaths => return "".into(),
         CommandId::LoadSelectionLayer => MessageId::TOOLBAR_LOAD,
         CommandId::ApplyLayerMask => MessageId::TOOLBAR_APPLY_MASK,
         CommandId::GrowSelection => MessageId::TOOLBAR_GROW,
@@ -481,6 +484,40 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
+    fn vector_plan(&self) -> Option<Plan> {
+        self.editing_vector_layer()?;
+        self.selected_vector_items()?;
+        let placement = self.phone_layout().is_some().then_some(CanvasBarPlacement::BottomEdge);
+        match self.layer_interaction.tool {
+            LayerCanvasTool::Move => Some(Plan {
+                kind: CanvasBarKind::VectorPaths,
+                label: None,
+                items: vec![
+                    PlanItem::Command(CommandId::EditPoints),
+                    PlanItem::Divider,
+                    PlanItem::Command(CommandId::TransformFlipHorizontal),
+                    PlanItem::Command(CommandId::DuplicateVectorPaths),
+                    PlanItem::Command(CommandId::ClearSelected),
+                ],
+                completion: Vec::new(),
+                placement,
+            }),
+            LayerCanvasTool::EditPoints => Some(Plan {
+                kind: CanvasBarKind::VectorPoints,
+                label: None,
+                items: vec![
+                    PlanItem::Command(CommandId::SmoothPoints),
+                    PlanItem::Command(CommandId::CornerPoints),
+                    PlanItem::Divider,
+                    PlanItem::Command(CommandId::ClearSelected),
+                ],
+                completion: vec![PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE)],
+                placement,
+            }),
+            _ => None,
+        }
+    }
+
     fn object_plan(&self, completion: [CommandId; 2]) -> Option<Plan> {
         let placing = self.objects.placing();
         if self.object_target().is_none() || !matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::Transform)
@@ -544,7 +581,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && !self.layer_interaction.path.is_empty();
             if !polygon {
                 return self
-                    .clone_source_plan()
+                    .vector_plan()
+                    .or_else(|| self.clone_source_plan())
                     .or_else(|| self.guide_plan())
                     .or_else(|| self.mode_plan())
                     .or_else(|| self.selection_plan());
@@ -614,6 +652,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             CanvasBarKind::CloneSource => {
                 vec![self.clone_actions().iter().map(|a| a.command).filter(|id| CLONE_MORE.contains(id)).map(|id| self.bar_command_item(id)).collect()]
             }
+            CanvasBarKind::VectorPaths => {
+                let arrange = [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack]
+                    .iter().map(item).collect();
+                vec![
+                    TURNS.iter().map(item).collect(),
+                    vec![ContextMenuItem::submenu(self.localization().text(MessageId::MENU_ARRANGE).as_ref(), vec![arrange])],
+                    [CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath].iter().map(item).collect(),
+                    [CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath].iter().map(item).collect(),
+                ]
+            }
+            CanvasBarKind::VectorPoints => vec![
+                [CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath].iter().map(item).collect(),
+            ],
             _ => Vec::new(),
         }
     }
@@ -687,11 +738,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (!handles.is_empty()).then_some([b.min.x, b.min.y, b.max.x, b.max.y])
             }
             CanvasBarKind::CloneSource => self.clone_disc_bounds(),
+            CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => self.selected_vector_bounds(),
         }
     }
 
     pub(super) fn canvas_bar_contact(&self) -> bool {
-        self.interaction.pointer.is_some() || self.touch.is_active()
+        self.interaction.pointer.is_some() || self.touch.is_active() || self.vector_moves.gesturing() || self.vector_points.gesturing()
     }
 
     /// Escape dismisses what the bar edits: a selected object, guide or Clone
@@ -861,7 +913,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             PlanItem::Button(id, label) => (id, self.localization().text(label)),
             PlanItem::Divider => unreachable!("dividers mark the next item"),
         };
-        let state = self.published_command(id).into_owned();
+        let mut state = self.published_command(id).into_owned();
+        if matches!(item, PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE)) {
+            state.icon = None;
+        }
         CanvasBarItem {
             option: ToolOption::Action {
                 checkable: state.checkable && matches!(item, PlanItem::Command(_)),
@@ -870,7 +925,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             accent: matches!(
                 id,
                 CommandId::ApplyTransform | CommandId::CompleteSelection | CommandId::FinishPath | CommandId::ReturnToArtwork | CommandId::EditLayerContent
-            ),
+            ) || matches!(item, PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE)),
             menu: None,
             icon: matches!(item, PlanItem::Button(_, MessageId::TOOLBAR_CANCEL)).then_some("close"),
             icon_only: label.is_empty(),
@@ -1124,11 +1179,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let to_logical = self.document_to_logical();
                 self.guide_handles().into_iter().map(to_logical).collect()
             }
-            CanvasBarKind::Selection | CanvasBarKind::CloneSource => {
-                let [x0, y0, x1, y1] = if kind == CanvasBarKind::Selection {
-                    match self.canvas_bar.selection.as_ref().and_then(|s| s.1) { Some(bounds) => bounds, None => return Vec::new() }
-                } else {
-                    match self.clone_disc_bounds() { Some(bounds) => bounds, None => return Vec::new() }
+            CanvasBarKind::Selection | CanvasBarKind::CloneSource | CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => {
+                let [x0, y0, x1, y1] = match kind {
+                    CanvasBarKind::Selection => match self.canvas_bar.selection.as_ref().and_then(|s| s.1) { Some(bounds) => bounds, None => return Vec::new() },
+                    CanvasBarKind::CloneSource => match self.clone_disc_bounds() { Some(bounds) => bounds, None => return Vec::new() },
+                    _ => match self.selected_vector_bounds() { Some(bounds) => bounds, None => return Vec::new() },
                 };
                 let to_logical = self.document_to_logical();
                 [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x, y]| to_logical(Point { x, y })).to_vec()
@@ -1301,7 +1356,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::Polygon
             | CanvasBarKind::Guide
             | CanvasBarKind::Crop
-            | CanvasBarKind::CloneSource => Vec::new(),
+            | CanvasBarKind::CloneSource
+            | CanvasBarKind::VectorPaths
+            | CanvasBarKind::VectorPoints => Vec::new(),
         };
         let menus: Vec<_> = bar.items.iter().filter_map(|item| item.menu).map(|menu| self.canvas_bar_menu_sections(menu)).collect();
         let offered: Vec<&UiAction> = menus.iter().flat_map(|sections| menu_actions(sections)).chain(menu_actions(&extras)).collect();

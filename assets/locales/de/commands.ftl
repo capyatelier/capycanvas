@@ -716,3 +716,7 @@ commands-alias-edit-points = Direktauswahl Knoten Anker Bézier Griffe
 commands-alias-path = Zeichenstift Bézier Kurve
 commands-alias-vector-select = Auswahl auswählen
 commands-alias-eraser = kürzen Schnittpunkt
+command-duplicate-vector-paths = Pfade duplizieren
+command-smooth-points = Glatt
+command-corner-points = Ecke
+commands-select-points-first = Wähle zuerst Punkte auf einem Pfad aus

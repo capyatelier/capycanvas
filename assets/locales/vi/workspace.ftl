@@ -683,3 +683,6 @@ workspace-launch-window-size = Kích thước cửa sổ ban đầu
 workspace-phone-tool-limit = Thanh công cụ trên điện thoại chứa tối đa mười công cụ.
 
 workspace-reset-phone-confirm = Khôi phục thanh công cụ điện thoại ban đầu của không gian làm việc này. Bạn có thể hoàn tác khôi phục bằng { $menu } → { $undo }.
+workspace-tool-description-duplicate-vector-paths = Nhân bản các đường dẫn đã chọn trên lớp vector hiện tại.
+workspace-tool-description-smooth-points = Làm mượt các điểm đã chọn để hai tay cầm luôn thẳng hàng.
+workspace-tool-description-corner-points = Đổi các điểm đã chọn thành góc để hai tay cầm di chuyển độc lập.

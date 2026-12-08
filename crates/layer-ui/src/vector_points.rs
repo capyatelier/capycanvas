@@ -108,7 +108,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if selected != self.vector_points.selected || self.vector_points.layer != Some(layer) { self.vector_points.click = None; }
                 self.vector_points.selected = selected;
                 let Some(part) = self.point_part(&object, point, reach) else {
-                    if let Some(id) = self.vector_moves.index.hit(&object, point, reach) {
+                    let hit = self.vector_moves.index.borrow_mut().hit(&object, point, reach);
+                    if let Some(id) = hit {
                         self.vector_points.selected.clear();
                         self.select_vector_items(layer, [id].into())?;
                         return Ok(true);
@@ -249,8 +250,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             Gesture::Drag { .. } => Ok(()),
             Gesture::Marquee { layer, start, end, adding } => {
-                let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+                let reach = 3. * self.document_per_surface_pixel();
                 let area = [start[0].min(end[0]), start[1].min(end[1]), start[0].max(end[0]), start[1].max(end[1])];
+                let swept = area[2] - area[0] > reach || area[3] - area[1] > reach;
+                if !swept && !adding {
+                    self.vector_points.selected.clear();
+                    return self.deselect_vector_items();
+                }
+                let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?;
                 let inside = |p: [f64; 2]| p[0] >= area[0] && p[0] <= area[2] && p[1] >= area[1] && p[1] <= area[3];
                 let mut found = Vec::new();
                 for path in self.edited_paths(object) {
@@ -299,6 +306,40 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(object) = self.points_layer().and_then(|layer| self.engine.document().scene().vector_layer(layer)) else { return false };
         self.selected_points().iter().any(|(id, anchors)| path_of(object, *id).is_some_and(|path| anchors.iter().any(|at| path.cuts_at(*at))))
     }
+    pub(super) fn vector_point_anchor_kinds(&self) -> Option<(bool, bool)> {
+        let object = self.points_layer().and_then(|layer| self.engine.document().scene().vector_layer(layer))?;
+        let grouped = self.selected_points();
+        if grouped.is_empty() { return None; }
+        let (mut any, mut all_smooth, mut all_corner) = (false, true, true);
+        for (id, anchors) in grouped {
+            for at in anchors {
+                let Some(anchor) = anchor_of(object, PointRef { path: id, at }) else { continue };
+                any = true;
+                all_smooth &= anchor.kind != AnchorKind::CORNER;
+                all_corner &= anchor.kind == AnchorKind::CORNER;
+            }
+        }
+        any.then_some((all_smooth, all_corner))
+    }
+    pub(super) fn set_selected_vector_point_kind(&mut self, smooth: bool) -> Result<(), String> {
+        let grouped = self.selected_points();
+        let Some(layer) = self.points_layer().filter(|_| !grouped.is_empty()) else { return Ok(()) };
+        let document = self.engine.document();
+        let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let mut changes = Vec::new();
+        for (id, anchors) in grouped {
+            let (Some(position), Some(path)) = (object.find(id), path_of(object, id)) else { continue };
+            let updated = path.with_anchor_kind(anchors, smooth).map_err(str::to_string)?;
+            if updated != *path {
+                changes.push((position, Some(Record::Path(updated))));
+            }
+        }
+        if changes.is_empty() { return Ok(()); }
+        let edit = document.vector_object_edit(layer, object.replace(changes)).map_err(|e| e.to_string())?;
+        self.layer_edit(edit)?;
+        self.remember_vector_points(layer);
+        Ok(())
+    }
     pub(super) fn take_selected_vector_points(&mut self) -> BTreeMap<ItemId, BTreeSet<AnchorRef>> {
         let points = self.selected_points();
         self.vector_points.selected.clear();
@@ -324,6 +365,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(layer) = self.points_layer() else { return };
         let doc = self.engine.document();
         let Some(object) = doc.scene().vector_layer(layer) else { return };
+        if self.vector_points.gesture.is_none() {
+            self.append_hovered_vector_path(layer, segments);
+        }
         let map = self.document_to_logical();
         let [ox, oy] = doc.scene().occurrence_offset64(layer);
         let point = |p: [f64; 2]| map(Point { x: (p[0] + ox) as f32, y: (p[1] + oy) as f32 });

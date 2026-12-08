@@ -712,3 +712,7 @@ commands-alias-edit-points = 직접 선택 노드 앵커 베지어 핸들
 commands-alias-path = 펜 도구 베지어 곡선
 commands-alias-vector-select = 선택 영역 선택
 commands-alias-eraser = 자르기 교차점
+command-duplicate-vector-paths = 패스 복제
+command-smooth-points = 부드럽게
+command-corner-points = 모서리
+commands-select-points-first = 먼저 패스의 점을 선택하세요

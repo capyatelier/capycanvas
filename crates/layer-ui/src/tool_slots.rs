@@ -451,9 +451,17 @@ impl DockLayout {
 }
 impl UiState {
     pub(crate) fn slot_variant(&self, slot: ToolSlotId) -> ToolVariant {
-        slot.active(self)
-            .or_else(|| self.tool_slots.get(slot).and_then(|variant| slot.member(variant)))
-            .unwrap_or(slot.variants()[0])
+        if let Some(active) = slot.active(self) {
+            return active;
+        }
+        let preferred = self.tool_slots.get(slot).and_then(|variant| slot.member(variant));
+        if slot == ToolSlotId::Operation
+            && self.layer_tools.vector_editing
+            && matches!(preferred, None | Some(ToolVariant::Command { command: CommandId::ScaleRotate }))
+        {
+            return command(CommandId::Move);
+        }
+        preferred.unwrap_or(slot.variants()[0])
     }
     pub(crate) fn resolve_slot(
         &self,

@@ -17,7 +17,8 @@ impl WorkspacePreset {
         match self {
             Self::Painter => &[
                 T { command: C::Pen }, T { command: C::Pencil }, Slot { slot: S::Paint },
-                T { command: C::Sculpt }, T { command: C::Eraser }, Slot { slot: S::Bucket }, P { panel: Panel::Layers }, Color,
+                T { command: C::Sculpt }, T { command: C::Eraser }, Slot { slot: S::Bucket },
+                T { command: C::ScaleRotate }, P { panel: Panel::Layers }, Color,
             ],
             Self::Illustrator => &[
                 T { command: C::Select }, Slot { slot: S::Operation },

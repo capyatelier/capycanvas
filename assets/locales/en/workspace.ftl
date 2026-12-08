@@ -689,3 +689,6 @@ workspace-launch-window-size = Initial window size
 workspace-phone-tool-limit = The phone toolbar holds up to ten tools.
 
 workspace-reset-phone-confirm = Restore this workspace’s starting phone toolbar. You can undo restoring it with { $menu } → { $undo }.
+workspace-tool-description-duplicate-vector-paths = Duplicate the selected paths on the active vector layer.
+workspace-tool-description-smooth-points = Make the selected points smooth so their handles stay aligned.
+workspace-tool-description-corner-points = Make the selected points corners so their handles move independently.

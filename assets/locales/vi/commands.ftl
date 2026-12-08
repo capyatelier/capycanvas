@@ -714,3 +714,7 @@ commands-alias-edit-points = chọn trực tiếp nút điểm neo bezier tay c�
 commands-alias-path = công cụ bút bezier đường cong
 commands-alias-vector-select = vùng chọn chọn
 commands-alias-eraser = cắt tỉa giao điểm
+command-duplicate-vector-paths = Nhân bản đường
+command-smooth-points = Mượt
+command-corner-points = Góc
+commands-select-points-first = Hãy chọn các điểm trên đường dẫn trước

@@ -172,7 +172,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             erasing.last = local;
             eraser
         }).collect();
-        if let Some(erased) = erasing.current.erase_along(&mut self.vector_moves.index, &erasers, erasing.mode) { erasing.current = erased; }
+        if let Some(erased) = erasing.current.erase_along(&mut self.vector_moves.index.borrow_mut(), &erasers, erasing.mode) { erasing.current = erased; }
     }
     pub(super) fn sync_vector_erase(&mut self) -> Result<(), String> {
         self.erase_queued_samples();

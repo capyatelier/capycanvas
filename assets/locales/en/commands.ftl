@@ -716,3 +716,7 @@ commands-alias-edit-points = direct selection node anchor bezier handles
 commands-alias-path = pen tool bezier curve
 commands-alias-vector-select = selection select
 commands-alias-eraser = trim intersection
+command-duplicate-vector-paths = Duplicate paths
+command-smooth-points = Smooth
+command-corner-points = Corner
+commands-select-points-first = Select points on a path first

@@ -713,3 +713,7 @@ commands-alias-edit-points = doğrudan seçim düğüm bağlantı noktası bezie
 commands-alias-path = kalem aracı bezier eğri
 commands-alias-vector-select = seçim seç
 commands-alias-eraser = kırp kesişim
+command-duplicate-vector-paths = Yolları çoğalt
+command-smooth-points = Yumuşak
+command-corner-points = Köşe
+commands-select-points-first = Önce bir yol üzerindeki noktaları seçin

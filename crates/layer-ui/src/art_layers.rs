@@ -144,6 +144,7 @@ pub struct LayersView {
     pub tool: LayerCanvasTool,
     pub has_selection: bool,
     pub quick_mask: bool,
+    pub vector_editing: bool,
     pub mask_editing: Option<MaskEditingView>,
     pub selection_resize: Option<super::selection_refine::SelectionRefineView>,
     pub canvas_size: Option<super::canvas_size::CanvasSizeView>,

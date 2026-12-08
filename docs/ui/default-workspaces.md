@@ -17,10 +17,12 @@ Drawing recovery carries that workspace's readiness and current editing state
 into the restored editor before its controls appear.
 
 Each workspace also saves its own phone toolbar. Sketch, Paint and Photo have
-the [phone defaults](../development/phone-layout.md#phone-toolbar); New Workspace
+the [phone defaults](../development/phone-layout.md#phone-toolbar) (Sketch's
+built-in default includes Transform as its ninth item); New Workspace
 copies its source's phone toolbar. Loading an older built-in workspace fills a
-missing list from its stable preset ID; custom workspaces use Sketch. An empty
-saved list stays empty, and the tablet arrangement is independent.
+missing list from its stable preset ID; custom workspaces use Sketch. Saved
+phone lists stay as saved, an empty saved list stays empty, and the tablet
+arrangement is independent.
 
 ## Design criteria
 
@@ -101,7 +103,7 @@ Selection; Auto select includes Select by Color and Tonal range. Fill offers
 Fill, Lasso Fill and Enclose and Fill as siblings. Blend exposes Blend,
 Paint mixing and Effects; Retouch offers Clone Stamp, Healing Brush and
 Spot Healing Brush directly. Operation contains Move, Scale/rotate,
-Edit points and Crop. Figure, Ruler and Gradient expose their variations in the
+Edit points and Crop, and shows Move on a vector layer. Figure, Ruler and Gradient expose their variations in the
 same positions. Pen and Pencil remain separate. Pen includes Marker in its
 preset list; Pencil exposes Pencil and Pastel; Brush exposes Paint,
 Watercolor and Oil, with Dual Texture in Paint. Airbrush lists Airbrush and

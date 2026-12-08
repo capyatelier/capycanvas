@@ -674,3 +674,6 @@ workspace-launch-window-size = ขนาดหน้าต่างเริ่�
 workspace-phone-tool-limit = แถบเครื่องมือบนโทรศัพท์มีเครื่องมือได้สูงสุดสิบรายการ
 
 workspace-reset-phone-confirm = คืนค่าแถบเครื่องมือบนโทรศัพท์เริ่มต้นของพื้นที่ทำงานนี้ เลิกทำการคืนค่าได้ด้วย { $menu } → { $undo }
+workspace-tool-description-duplicate-vector-paths = ทำซ้ำเส้นทางที่เลือกบนเลเยอร์เวกเตอร์ที่ใช้งานอยู่
+workspace-tool-description-smooth-points = ทำให้จุดที่เลือกเรียบเพื่อให้แขนจับเรียงเป็นแนวเดียวกัน
+workspace-tool-description-corner-points = ทำให้จุดที่เลือกเป็นมุมเพื่อให้แขนจับขยับแยกจากกันได้

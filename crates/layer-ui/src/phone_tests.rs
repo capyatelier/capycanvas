@@ -390,6 +390,7 @@ fn drawer_body_minimums_preserve_scroll_bodies_without_overriding_the_layers_ins
 fn tool_panel_presentation_splits_sets_once_and_keeps_selection_rows_short() {
     for viewport in [[412, 891], [891, 412]] {
         let mut s = phone_session(viewport);
+        s.state.workspace.layout.phone.as_mut().unwrap().pop();
         s.state.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }, ToolbarControl::Command { command: CommandId::Select }]).unwrap();
         invoke(&mut s, CommandId::DrawingBrush);
         let tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
@@ -1015,6 +1016,7 @@ fn open_phone_layers_follow_edits_and_visible_rows_up_to_the_bar() {
 #[test]
 fn phone_tool_settings_uses_its_fixed_tile_and_releases_multi_column_drawers() {
     let mut s = phone_session([412, 891]);
+    s.state.workspace.layout.phone.as_mut().unwrap().pop();
     s.state.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }, ToolbarControl::Command { command: CommandId::Select }]).unwrap();
     let view = s.state.phone_settings();
     assert_eq!(view.id, None);
@@ -1399,9 +1401,7 @@ fn phone_picker_limits_tools_keeps_divider_enabled_and_records_one_edit() {
     let mut s = phone_session([412, 891]);
     let original = s.state.workspace.layout.clone();
     s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: None } }).unwrap();
-    for command in [CommandId::Undo, CommandId::Redo] {
-        s.dispatch(UiAction::Customize { action: CustomizationAction::PickerSelect { control: ToolbarControl::Command { command }, selected: true } }).unwrap();
-    }
+    s.dispatch(UiAction::Customize { action: CustomizationAction::PickerSelect { control: ToolbarControl::Command { command: CommandId::Undo }, selected: true } }).unwrap();
     let picker = s.tool_picker().unwrap();
     assert_eq!(picker.selected_label, "The phone toolbar holds up to ten tools.");
     assert!(picker.choices.iter().all(|choice| crate::phone::tool_allowed(choice.control)));
@@ -1463,7 +1463,7 @@ fn phone_drawer_opener_contacts_keep_extended_hits_until_release() {
 
 #[test]
 fn phone_keyboard_zero_preserves_unscaled_drawers_and_clamps_scaled_gaps() {
-    let layout = WorkspacePreset::Painter.layout(Platform::Android);
+    let layout = WorkspacePreset::Illustrator.layout(Platform::Android);
     type PhoneDrawerCase = ([f32; 2], bool, [[[f32; 4]; 3]; 3]);
     let cases: [PhoneDrawerCase; 8] = [
         ([411.0, 868.0], false, [[[8.0, 63.625, 395.0, 608.0], [0.0, 0.0, 395.0, 360.0], [0.0, 368.0, 395.0, 240.0]], [[8.0, 196.375, 395.0, 608.0], [0.0, 0.0, 395.0, 360.0], [0.0, 368.0, 395.0, 240.0]], [[8.0, 196.375, 395.0, 608.0], [0.0, 0.0, 395.0, 360.0], [0.0, 368.0, 395.0, 240.0]]]),

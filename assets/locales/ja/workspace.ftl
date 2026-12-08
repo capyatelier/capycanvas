@@ -712,3 +712,6 @@ workspace-launch-window-size = 起動時のウィンドウサイズ
 workspace-phone-tool-limit = スマートフォンのツールバーには、最大10個のツールを配置できます。
 
 workspace-reset-phone-confirm = このワークスペースのスマートフォン用ツールバーを初期状態に戻します。「{ $menu }」→「{ $undo }」で取り消せます。
+workspace-tool-description-duplicate-vector-paths = 現在のベクターレイヤーで選択中のパスを複製します。
+workspace-tool-description-smooth-points = 選択中の点をスムーズにしてハンドルを一直線に保ちます。
+workspace-tool-description-corner-points = 選択中の点を角にしてハンドルを別々に動かせるようにします。

@@ -712,3 +712,7 @@ commands-alias-edit-points = 直接选择 节点 锚点 贝塞尔 手柄
 commands-alias-path = 钢笔工具 贝塞尔 曲线
 commands-alias-vector-select = 选区 选择
 commands-alias-eraser = 修剪 交点
+command-duplicate-vector-paths = 复制路径
+command-smooth-points = 平滑
+command-corner-points = 尖角
+commands-select-points-first = 请先选择路径上的点

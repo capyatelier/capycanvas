@@ -774,6 +774,7 @@ fn command_section(command: CommandId) -> ShortcutSection {
         | C::InvertSelectionLayer | C::GrowSelection | C::ShrinkSelection | C::FeatherSelection | C::BorderSelection
         | C::SmoothSelection | C::TransformSelectionOutline => ShortcutSection::Select,
         C::JoinPaths | C::ClosePath | C::SplitPath | C::ReversePath | C::MakeCompoundPath | C::ReleaseCompoundPath
+        | C::DuplicateVectorPaths | C::SmoothPoints | C::CornerPoints
         | C::AddLayer | C::NewVectorLayer | C::DeleteLayer | C::RaiseLayer | C::LowerLayer | C::BringToFront | C::BringForward | C::SendBackward | C::SendToBack | C::RasterizeSource | C::RasterizeLayer | C::ConvertToObject | C::RepairSourceProfile
         | C::UseReferenceBelow | C::CopySelectionToLayer | C::CutSelectionToLayer | C::DiscardPaintEdits | C::InvertLayerMask
         | C::LayerMaskEnabled | C::ApplyLayerMask | C::EditLayerMask | C::EditLayerContent | C::MergeDown | C::MergeGroup

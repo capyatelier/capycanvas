@@ -712,3 +712,7 @@ commands-alias-edit-points = 直接選取 節點 錨點 貝茲 控制柄
 commands-alias-path = 鋼筆工具 貝茲 曲線
 commands-alias-vector-select = 選取範圍 選取
 commands-alias-eraser = 修剪 交點
+command-duplicate-vector-paths = 複製路徑
+command-smooth-points = 平滑
+command-corner-points = 尖角
+commands-select-points-first = 請先選取路徑上的點

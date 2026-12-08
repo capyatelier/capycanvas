@@ -712,3 +712,7 @@ commands-alias-edit-points = ダイレクト選択 ノード アンカー 制御
 commands-alias-path = ペンツール ベジェ 曲線
 commands-alias-vector-select = 選択範囲 選択
 commands-alias-eraser = トリム 交点 交差
+command-duplicate-vector-paths = パスを複製
+command-smooth-points = スムーズ
+command-corner-points = 角
+commands-select-points-first = 先にパス上の点を選択してください

@@ -712,3 +712,7 @@ commands-alias-edit-points = เลือกโดยตรง โหนด จ�
 commands-alias-path = เครื่องมือปากกา เบซิเยร์ เส้นโค้ง
 commands-alias-vector-select = การเลือก เลือก
 commands-alias-eraser = ตัดแต่ง จุดตัด
+command-duplicate-vector-paths = ทำซ้ำพาธ
+command-smooth-points = เรียบ
+command-corner-points = มุม
+commands-select-points-first = เลือกจุดบนเส้นทางก่อน

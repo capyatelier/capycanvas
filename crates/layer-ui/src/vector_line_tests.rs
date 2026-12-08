@@ -3457,3 +3457,263 @@ fn vector_command_search_aliases_find_tools_and_path_actions() {
         ToolCategory::MoveTransform
     );
 }
+
+#[test]
+fn transform_selects_lines_on_vector_layers_and_tap_narrows_selection() {
+    use layer_core::authored::vector::ItemId;
+    let (mut s, handle) = vector_session();
+    let paint = s.engine.document().scene().children(None).iter().copied()
+        .find(|h| s.engine.document().scene().paint_source(*h).is_some()).unwrap();
+    put_paths(&mut s, handle, vec![
+        straight(1, &[[100., 250.], [500., 350.]], false),
+        straight(2, &[[100., 550.], [500., 450.]], false),
+    ]);
+
+    let select_paths = s.localization().text(MessageId::TOOL_SELECT_PATHS).to_string();
+    let scale_rotate = ToolbarControl::Command { command: CommandId::ScaleRotate };
+    let move_control = ToolbarControl::Command { command: CommandId::Move };
+
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    let header_tile = s.header_view().items.into_iter().find(|item| item.resolved_control == Some(scale_rotate)).unwrap();
+    assert_eq!(header_tile.label, select_paths);
+
+    let phone_controls = WorkspacePreset::Painter.phone_controls();
+    assert_eq!(phone_controls.len(), 9);
+    assert_eq!(phone_controls[6], scale_rotate);
+    let phone_tile = s.state.phone_tools().into_iter().find(|tile| tile.resolved_control == scale_rotate).unwrap();
+    assert_eq!(phone_tile.choice.label, select_paths);
+
+    let mut saved_layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    saved_layout.phone.as_mut().unwrap().retain(|tile| tile.control != scale_rotate);
+    let saved_json = serde_json::to_string(&saved_layout).unwrap();
+    let mut restored_layout: DockLayout = serde_json::from_str(&saved_json).unwrap();
+    restored_layout.resolve_phone_defaults(WorkspacePreset::Painter).unwrap();
+    assert_eq!(restored_layout.phone.as_ref().unwrap().len(), 8);
+    assert!(restored_layout.phone.as_ref().unwrap().iter().all(|tile| tile.control != scale_rotate));
+
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    let op_tile = s.panel_view(Panel::Toolbar).unwrap().tiles.into_iter()
+        .find(|tile| tile.choice.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Operation }).unwrap();
+    assert_eq!(op_tile.resolved_control, move_control);
+
+    layer(&mut s, LayerAction::Select { id: occurrence_token(paint), mask: false });
+    let paint_op = s.panel_view(Panel::Toolbar).unwrap().tiles.into_iter()
+        .find(|tile| tile.choice.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Operation }).unwrap();
+    assert_eq!(paint_op.resolved_control, scale_rotate);
+    layer(&mut s, LayerAction::Select { id: occurrence_token(handle), mask: false });
+
+    let selected = |s: &UiSession<Recorder>| s.selected_vector_items().map(|v| (*v.items).clone());
+    assert_eq!(selected(&s), None);
+    invoke(&mut s, CommandId::ScaleRotate);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+    assert_eq!(selected(&s), Some([ItemId(1), ItemId(2)].into()));
+
+    let anchor = |s: &UiSession<Recorder>, id: u64| {
+        s.engine.document().scene().vector_layer(handle).unwrap().paths()
+            .find(|(_, p)| p.id == ItemId(id)).unwrap().1.geometry.subpaths()[0].anchor(0).point()
+    };
+    let a1 = anchor(&s, 1);
+    let a2 = anchor(&s, 2);
+    let drag_from = surface_at(&s, [300., 300.]);
+    let drag_to = surface_at(&s, [340., 320.]);
+    press(&mut s, 10, &[drag_from, drag_to]);
+    assert_eq!(selected(&s), Some([ItemId(1), ItemId(2)].into()));
+    assert!((anchor(&s, 1)[0] - (a1[0] + 40.)).abs() < 1e-4);
+    assert!((anchor(&s, 2)[0] - (a2[0] + 40.)).abs() < 1e-4);
+
+    let tap = surface_at(&s, [340., 320.]);
+    press(&mut s, 100, &[tap, tap]);
+    assert_eq!(selected(&s), Some([ItemId(1)].into()));
+
+    s.interaction.modifiers = Modifiers { shift: true, ..Modifiers::default() };
+    let second = surface_at(&s, [340., 520.]);
+    press(&mut s, 200, &[second, second]);
+    assert_eq!(selected(&s), Some([ItemId(1), ItemId(2)].into()));
+    press(&mut s, 300, &[second, second]);
+    s.interaction.modifiers = Modifiers::default();
+    assert_eq!(selected(&s), Some([ItemId(1)].into()));
+}
+
+#[test]
+fn vector_canvas_bars_cover_selected_paths_and_points() {
+    use layer_core::authored::vector::{Anchor, AnchorKind, ItemId, PathGeometry, PathItem, Subpath};
+    let (mut s, handle) = vector_session();
+    let anchors = [
+        Anchor::new([100., 300.], [0., 0.], [40., 0.], AnchorKind::CORNER),
+        Anchor::new([250., 300.], [-40., 0.], [40., 0.], AnchorKind::SMOOTH),
+        Anchor::new([400., 300.], [-40., 0.], [0., 0.], AnchorKind::CORNER),
+    ];
+    let path = PathItem::new(
+        ItemId(1),
+        Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap()),
+        straight(1, &[[0., 0.], [1., 0.]], false).style,
+    );
+    put_paths(&mut s, handle, vec![path]);
+    assert!(s.state.canvas_bar.is_none(), "no canvas bar until paths are selected");
+
+    invoke(&mut s, CommandId::ScaleRotate);
+    let bar = s.state.canvas_bar.as_ref().expect("VectorPaths bar opens for selected paths");
+    assert_eq!(bar.context.kind, CanvasBarKind::VectorPaths);
+    assert_eq!(bar.placement, CanvasBarPlacement::NearObject);
+    assert!(bar.completion.is_empty(), "no Cancel or Apply on vector paths bar");
+    let cmds: Vec<_> = bar.items.iter().filter_map(|item| match &item.option {
+        ToolOption::Action { state, .. } => Some(state.id),
+        _ => None,
+    }).collect();
+    assert_eq!(cmds, [CommandId::EditPoints, CommandId::TransformFlipHorizontal, CommandId::DuplicateVectorPaths, CommandId::ClearSelected]);
+
+    let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
+    let flat_actions: Vec<_> = more.sections.iter().flatten().flat_map(|item| {
+        item.action.iter().cloned().chain(item.sections.iter().flatten().filter_map(|sub| sub.action.clone()))
+    }).collect();
+    for expected in [
+        CommandId::TransformFlipVertical, CommandId::TransformRotateLeft, CommandId::TransformRotateRight,
+        CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack,
+        CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath,
+        CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath,
+    ] {
+        assert!(flat_actions.contains(&UiAction::Invoke { command: expected }), "More missing {expected:?}");
+    }
+
+    let checkpoint = s.engine.checkpoint();
+    invoke(&mut s, CommandId::DuplicateVectorPaths);
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().path_count(), 2);
+    assert_ne!(s.engine.checkpoint(), checkpoint);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), checkpoint, "Duplicate is one undo step");
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().path_count(), 1);
+
+    invoke(&mut s, CommandId::ScaleRotate);
+    let bar_ctx = s.state.canvas_bar.as_ref().unwrap().context;
+    s.dispatch(UiAction::CanvasBarEdit { context: bar_ctx, action: Box::new(UiAction::Invoke { command: CommandId::EditPoints }) }).unwrap();
+    let points_bar = s.state.canvas_bar.as_ref().expect("VectorPoints bar opens in EditPoints");
+    assert_eq!(points_bar.context.kind, CanvasBarKind::VectorPoints);
+    let point_cmds: Vec<_> = points_bar.items.iter().filter_map(|item| match &item.option {
+        ToolOption::Action { state, .. } => Some(state.id),
+        _ => None,
+    }).collect();
+    assert_eq!(point_cmds, [CommandId::SmoothPoints, CommandId::CornerPoints, CommandId::ClearSelected]);
+    assert_eq!(points_bar.completion.len(), 1);
+    assert_eq!(points_bar.completion[0].label.as_ref(), "Done");
+    assert!(points_bar.completion[0].accent);
+
+    let pt_more = s.canvas_bar_menu(points_bar.context, points_bar.items.len()).unwrap();
+    let pt_actions: Vec<_> = pt_more.sections.iter().flatten().filter_map(|item| item.action.clone()).collect();
+    for expected in [CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath] {
+        assert!(pt_actions.contains(&UiAction::Invoke { command: expected }), "Points More missing {expected:?}");
+    }
+
+    let mid = surface_at(&s, [250., 300.]);
+    press(&mut s, 100, &[mid, mid]);
+    assert!(s.command(CommandId::SmoothPoints).selected);
+    assert!(!s.command(CommandId::CornerPoints).selected);
+
+    let before_corner = s.engine.checkpoint();
+    invoke(&mut s, CommandId::CornerPoints);
+    let anchor = *s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.subpaths()[0].anchor(1);
+    assert_eq!(anchor.kind, AnchorKind::CORNER);
+    assert_eq!(anchor.in_handle(), [-40., 0.], "Corner keeps existing handles");
+    assert_eq!(anchor.out_handle(), [40., 0.]);
+    assert!(s.command(CommandId::CornerPoints).selected);
+
+    let handle_start = surface_at(&s, [290., 300.]);
+    let handle_end = surface_at(&s, [290., 250.]);
+    press(&mut s, 200, &[handle_start, handle_end]);
+    let bent = *s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.subpaths()[0].anchor(1);
+    assert_eq!(bent.in_handle(), [-40., 0.], "Corner frees handles so dragging one leaves the other alone without Alt");
+    assert!((bent.out_handle()[1] + 50.).abs() < 1.);
+
+    invoke(&mut s, CommandId::SmoothPoints);
+    let smoothed = *s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.subpaths()[0].anchor(1);
+    assert_eq!(smoothed.kind, AnchorKind::SMOOTH);
+    let (a, b) = (smoothed.in_handle(), smoothed.out_handle());
+    let dot = (a[0] * b[0] + a[1] * b[1]) / (a[0].hypot(a[1]) * b[0].hypot(b[1]));
+    assert!(dot < -0.99, "Smooth realigns broken corner handles collinearly");
+
+    invoke(&mut s, CommandId::Undo);
+    invoke(&mut s, CommandId::Undo);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), before_corner);
+
+    let done_ctx = s.state.canvas_bar.as_ref().unwrap().context;
+    s.dispatch(UiAction::CanvasBarEdit { context: done_ctx, action: Box::new(UiAction::Invoke { command: CommandId::Move }) }).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+    assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::VectorPaths));
+
+    let empty = surface_at(&s, [10., 10.]);
+    press(&mut s, 300, &[empty, empty]);
+    assert!(s.selected_vector_items().is_none() && s.state.canvas_bar.is_none(), "tapping empty canvas in Move deselects");
+
+    invoke(&mut s, CommandId::ScaleRotate);
+    invoke(&mut s, CommandId::EditPoints);
+    assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::VectorPoints));
+    press(&mut s, 400, &[empty, empty]);
+    assert!(s.selected_vector_items().is_none() && s.state.canvas_bar.is_none(), "tapping empty canvas in EditPoints deselects");
+
+    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.set_viewport([412., 891.], [412, 891]).unwrap();
+    invoke(&mut s, CommandId::ScaleRotate);
+    assert_eq!(s.state.canvas_bar.as_ref().unwrap().placement, CanvasBarPlacement::BottomEdge, "phone places vector bar on bottom edge");
+}
+
+#[test]
+fn vector_hover_cues_highlight_paths_preview_curves_and_show_close_ring() {
+    let (mut s, handle) = vector_session();
+    put_paths(&mut s, handle, vec![straight(1, &[[100., 250.], [500., 250.]], false)]);
+
+    let hover_at = |s: &mut UiSession<Recorder>, doc: [f64; 2], tool: layer_engine::ToolKind| {
+        let pos = surface_at(s, doc);
+        s.cursor_input(Some(PenEvent {
+            device_id: 1,
+            sequence: 1,
+            timestamp_ns: 1_000_000,
+            view_revision: s.state.camera.revision,
+            surface_position: pos,
+            pressure: 0.,
+            tilt_radians: [0.; 2],
+            twist_radians: 0.,
+            distance: 0.,
+            phase: PenPhase::Hover,
+            tool,
+            flags: layer_engine::SampleFlags::PRIMARY,
+        }));
+    };
+    let overlay = |s: &UiSession<Recorder>| {
+        let mut segments = Vec::new();
+        s.append_layer_overlay(&mut segments);
+        segments
+    };
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Move } }).unwrap();
+    hover_at(&mut s, [300., 600.], layer_engine::ToolKind::Mouse);
+    assert!(overlay(&s).is_empty(), "empty space emits no hover highlight in Move");
+    hover_at(&mut s, [300., 250.], layer_engine::ToolKind::Mouse);
+    assert!(overlay(&s).iter().any(|seg| seg.marker == 1.), "hovering a path in Move highlights it");
+    hover_at(&mut s, [300., 250.], layer_engine::ToolKind::Finger);
+    assert!(overlay(&s).is_empty(), "touch cursor does not trigger hover highlight");
+
+    invoke(&mut s, CommandId::EditPoints);
+    hover_at(&mut s, [300., 600.], layer_engine::ToolKind::Pen);
+    let base_marker1 = overlay(&s).iter().filter(|seg| seg.marker == 1.).count();
+    hover_at(&mut s, [300., 250.], layer_engine::ToolKind::Pen);
+    let hover_marker1 = overlay(&s).iter().filter(|seg| seg.marker == 1.).count();
+    assert!(hover_marker1 > base_marker1, "hovering a path in Edit Points highlights it");
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline } } }).unwrap();
+    let a0 = surface_at(&s, [200., 300.]);
+    let a0_drag = surface_at(&s, [200., 180.]);
+    press(&mut s, 100, &[a0, a0_drag]);
+    hover_at(&mut s, [400., 300.], layer_engine::ToolKind::Mouse);
+    let curved: Vec<_> = overlay(&s).into_iter().filter(|seg| seg.marker == 0.).collect();
+    assert!(curved.len() > 2, "Path tool previews a flattened Bezier curve when last anchor has an outgoing handle, got {}", curved.len());
+    let first_seg = curved[0];
+    assert!(first_seg.to[1] < first_seg.from[1], "curve departs upward along the outgoing handle");
+
+    let a1 = surface_at(&s, [400., 300.]);
+    press(&mut s, 200, &[a1, a1]);
+    hover_at(&mut s, [450., 450.], layer_engine::ToolKind::Mouse);
+    let open_marker1 = overlay(&s).iter().filter(|seg| seg.marker == 1.).count();
+    hover_at(&mut s, [200., 300.], layer_engine::ToolKind::Mouse);
+    let close_marker1 = overlay(&s).iter().filter(|seg| seg.marker == 1.).count();
+    assert_eq!(close_marker1, open_marker1 + 12, "hovering the first anchor with >=2 points shows the 12-segment close ring");
+}

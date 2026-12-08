@@ -601,8 +601,8 @@ mod tests {
         for swapped in [false, true] {
             let state = PhoneState { platform: Some(crate::Platform::Gtk), swapped, movable: true, ..Default::default() };
             for (viewport, title) in [
-                ([891., 412.], Bounds { x: 63.75, y: 0., width: 763.5, height: 24. }),
-                ([560., 280.], Bounds { x: 45.71875, y: 0., width: 468.5625, height: 21. }),
+                ([891., 412.], Bounds { x: 16. + 380. / 9., y: 0., width: 891. - 2. * (16. + 380. / 9.), height: 24. }),
+                ([560., 280.], Bounds { x: 42., y: 0., width: 476., height: 21. }),
             ] {
                 let phone = state.resolve(&layout, viewport).unwrap();
                 assert_eq!(phone.title, title, "{viewport:?}/{swapped}");
@@ -625,13 +625,13 @@ mod tests {
         assert_eq!(fill, position(ToolbarControl::Command { command: crate::CommandId::Eraser }) + 1);
         assert_eq!(position(ToolbarControl::Panel { panel: crate::Panel::Layers }), fill + 1);
         for (short, long, expected) in [
-            (412., 891., 47.75),
-            (375., 667., 43.125),
-            (360., 780., 41.25),
-            (320., 568., 36.25),
-            (320., 320., 36.25),
-            (280., 280., 31.71875),
-            (280., 560., 31.71875),
+            (412., 891., 380. / 9.),
+            (375., 667., 343. / 9.),
+            (360., 780., 328. / 9.),
+            (320., 568., 32.),
+            (320., 320., 32.),
+            (280., 280., 28.),
+            (280., 560., 28.),
         ] {
             for viewport in [[short, long], [long, short]] {
                 for insets in [[0.; 4], [30., 0., 0., 0.], [59., 0., 59., 0.], [0., 59., 0., 34.]] {

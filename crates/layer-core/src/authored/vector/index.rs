@@ -79,12 +79,17 @@ impl VectorIndex {
     fn path(&self, (chunk, index): (u32, u32)) -> Option<&PathItem> {
         self.root.as_ref()?.chunks().get(chunk as usize)?.records().get(index as usize)?.path()
     }
-    pub fn hit(&mut self, object: &VectorObject, point: [f64; 2], slop: f64) -> Option<ItemId> {
+    pub fn hit_position(&mut self, object: &VectorObject, point: [f64; 2], slop: f64) -> Option<Position> {
         self.update(object);
         let candidates = self.candidates([point[0] - slop, point[1] - slop, point[0] + slop, point[1] + slop]);
-        let pick = |stroked| candidates.iter().filter_map(|&at| self.path(at))
-            .find(|path| path.pickable() && path.style.strokes().next().is_some() == stroked && path.hit(point, slop)).map(|path| path.id);
+        let pick = |stroked| candidates.iter().copied().find(|&at| {
+            self.path(at).is_some_and(|path| path.pickable() && path.style.strokes().next().is_some() == stroked && path.hit(point, slop))
+        }).map(|(chunk, index)| Position { chunk, index });
         pick(true).or_else(|| pick(false))
+    }
+    pub fn hit(&mut self, object: &VectorObject, point: [f64; 2], slop: f64) -> Option<ItemId> {
+        let pos = self.hit_position(object, point, slop)?;
+        self.path((pos.chunk, pos.index)).map(|path| path.id)
     }
     pub fn near(&mut self, object: &VectorObject, area: [f64; 4]) -> Vec<Position> {
         self.update(object);

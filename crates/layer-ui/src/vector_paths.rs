@@ -239,7 +239,52 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let (Some(last), false, Some(event)) = (draft.anchors.last(), draft.dragging, self.cursor.event) {
             let to = self.state.camera.input_transform().map(event.surface_position);
-            segments.push(CursorSegment { from: point(last.point()), to: map(to), distance: 0., marker: 0., scale: 1. });
+            let raw = [f64::from(to.x) - ox, f64::from(to.y) - oy];
+            let reach = CLOSE_REACH * self.document_per_surface_pixel();
+            let close_target = (draft.anchors.len() >= 2).then(|| {
+                draft.continues.as_ref().map_or((draft.anchors[0].point(), draft.anchors[0].incoming()), |(_, far, _)| (*far, *far))
+            });
+            let closing = close_target.filter(|(p, _)| (p[0] - raw[0]).hypot(p[1] - raw[1]) <= reach);
+            let (end_pt, end_in) = match closing {
+                Some(target) => target,
+                None if self.interaction.modifiers.shift => {
+                    let end = FigureShape::Line.constrained_end(
+                        Point { x: last.point()[0] as f32, y: last.point()[1] as f32 },
+                        Point { x: raw[0] as f32, y: raw[1] as f32 },
+                    );
+                    let p = [f64::from(end.x), f64::from(end.y)];
+                    (p, p)
+                }
+                None => (raw, raw),
+            };
+            let segment = layer_core::authored::vector::Segment {
+                from: last.point(),
+                control: [last.outgoing(), end_in],
+                to: end_pt,
+            };
+            let tolerance = 0.25 / f64::from(self.state.camera.zoom.max(1e-3));
+            let mut prev = point(segment.from);
+            segment.flatten(tolerance, |p, _| {
+                let next = point(p);
+                segments.push(CursorSegment { from: prev, to: next, distance: 0., marker: 0., scale: 1. });
+                prev = next;
+            });
+            if let Some((close_pt, _)) = closing {
+                let center = point(close_pt);
+                let radius = half * 2.;
+                let sides = 12usize;
+                for i in 0..sides {
+                    let a0 = (i as f32) * std::f32::consts::TAU / (sides as f32);
+                    let a1 = ((i + 1) as f32) * std::f32::consts::TAU / (sides as f32);
+                    segments.push(CursorSegment {
+                        from: [center[0] + radius * a0.cos(), center[1] + radius * a0.sin()],
+                        to: [center[0] + radius * a1.cos(), center[1] + radius * a1.sin()],
+                        distance: 0.,
+                        marker: 1.,
+                        scale: 1.,
+                    });
+                }
+            }
         }
     }
 }

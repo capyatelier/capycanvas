@@ -2903,7 +2903,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::FinishPath | CommandId::CancelPath => self.vector_paths.drafting(),
             CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath
-            | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath => false,
+            | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath
+            | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints => false,
             CommandId::MaskSelection => {
                 idle && document.working.selection.is_some()
                     && self.selection_masks.target().is_none()
@@ -6321,7 +6322,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.layer_edit(self.layer_step_edit(command == CommandId::RaiseLayer).map_err(error)?)?;
                 Ok((0, true))
             }
-            CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath => {
+            CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath
+            | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath
+            | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints => {
                 Err(self.localization().text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER).to_string())
             }
             CommandId::BringToFront | CommandId::BringForward | CommandId::SendBackward | CommandId::SendToBack => {
@@ -7744,6 +7747,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_layer_properties();
         self.state.layer_tools.has_selection = self.current_selection().is_some();
         self.state.layer_tools.quick_mask = self.selection_masks.quick();
+        self.state.layer_tools.vector_editing = self.editing_vector_layer().is_some();
         self.state.layer_tools.tool = self.layer_interaction.tool;
         let references = self.reference_selection();
         self.state.layer_tools.can_reference = !references.is_empty();

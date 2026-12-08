@@ -689,3 +689,6 @@ workspace-launch-window-size = Tamaño inicial de la ventana
 workspace-phone-tool-limit = La barra de herramientas del teléfono admite hasta diez herramientas.
 
 workspace-reset-phone-confirm = Restaura la barra de herramientas inicial del teléfono de este espacio de trabajo. Puedes deshacer la restauración con { $menu } → { $undo }.
+workspace-tool-description-duplicate-vector-paths = Duplica los trazados seleccionados en la capa vectorial activa.
+workspace-tool-description-smooth-points = Convierte los puntos seleccionados en suaves para mantener sus manejadores alineados.
+workspace-tool-description-corner-points = Convierte los puntos seleccionados en esquinas para mover sus manejadores por separado.

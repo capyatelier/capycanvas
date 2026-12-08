@@ -719,3 +719,7 @@ commands-alias-edit-points = прямое выделение узел опорн
 commands-alias-path = инструмент перо безье кривая
 commands-alias-vector-select = выделение выбрать
 commands-alias-eraser = обрезать пересечение
+command-duplicate-vector-paths = Дублировать контуры
+command-smooth-points = Плавный
+command-corner-points = Угол
+commands-select-points-first = Сначала выберите точки на контуре

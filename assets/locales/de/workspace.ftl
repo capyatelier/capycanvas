@@ -689,3 +689,6 @@ workspace-launch-window-size = Anfängliche Fenstergröße
 workspace-phone-tool-limit = Die Telefon-Werkzeugleiste bietet Platz für bis zu zehn Werkzeuge.
 
 workspace-reset-phone-confirm = Die ursprüngliche Telefon-Werkzeugleiste dieses Arbeitsbereichs wiederherstellen. Das lässt sich mit { $menu } → { $undo } wieder aufheben.
+workspace-tool-description-duplicate-vector-paths = Dupliziert die ausgewählten Pfade auf der aktiven Vektorebene.
+workspace-tool-description-smooth-points = Macht die ausgewählten Punkte glatt, sodass ihre Griffe ausgerichtet bleiben.
+workspace-tool-description-corner-points = Macht die ausgewählten Punkte zu Ecken, sodass sich ihre Griffe unabhängig bewegen.

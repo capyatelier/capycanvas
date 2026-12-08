@@ -716,3 +716,7 @@ commands-alias-edit-points = sélection directe nœud ancre bézier poignées
 commands-alias-path = outil plume bézier courbe
 commands-alias-vector-select = sélection sélectionner
 commands-alias-eraser = couper intersection
+command-duplicate-vector-paths = Dupliquer les tracés
+command-smooth-points = Lisse
+command-corner-points = Angle
+commands-select-points-first = Sélectionnez d'abord des points sur un tracé

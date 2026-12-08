@@ -137,28 +137,57 @@ impl PathItem {
         let i = at.anchor as usize;
         let anchor = *subpath.anchors().nth(i).ok_or("Unknown anchor")?;
         let flat = anchor.in_handle() == [0.; 2] && anchor.out_handle() == [0.; 2];
-        let switched = if anchor.kind == AnchorKind::CORNER && !flat {
-            let (incoming, outgoing) = (anchor.in_handle(), anchor.out_handle());
-            let (a, b) = (incoming[0].hypot(incoming[1]), outgoing[0].hypot(outgoing[1]));
-            let direction = if b > 0. { [outgoing[0] / b, outgoing[1] / b] } else { [-incoming[0] / a, -incoming[1] / a] };
-            Anchor::new(anchor.point(), [-direction[0] * a, -direction[1] * a], [direction[0] * b, direction[1] * b], AnchorKind::SMOOTH)
-        } else if flat {
-            let n = subpath.len();
-            let neighbor = |step: isize| -> Option<[f64; 2]> {
-                let j = i as isize + step;
-                if subpath.closed { Some(subpath.anchor(j.rem_euclid(n as isize) as usize).point()) } else { (0..n as isize).contains(&j).then(|| subpath.anchor(j as usize).point()) }
-            };
-            let p = anchor.point();
-            let (previous, next) = (neighbor(-1), neighbor(1));
-            let direction = match (previous, next) { (Some(a), Some(b)) => offset(a, b), (Some(a), None) => offset(a, p), (None, Some(b)) => offset(p, b), (None, None) => return Ok(self.clone()) };
-            let length = direction[0].hypot(direction[1]);
-            if length == 0. { return Ok(self.clone()); }
-            let unit = [direction[0] / length, direction[1] / length];
-            let reach = |q: Option<[f64; 2]>| q.map_or(0., |q| offset(p, q)[0].hypot(offset(p, q)[1]) / 3.);
-            Anchor::new(p, [-unit[0] * reach(previous), -unit[1] * reach(previous)], [unit[0] * reach(next), unit[1] * reach(next)], AnchorKind::SMOOTH)
-        } else { Anchor::corner(anchor.point()) };
+        let switched = if anchor.kind == AnchorKind::CORNER || flat {
+            smooth_anchor(subpath, i, anchor)
+        } else {
+            Anchor::corner(anchor.point())
+        };
         self.with_anchors([(at, switched)])
     }
+    pub fn with_anchor_kind(&self, anchors: impl IntoIterator<Item = AnchorRef>, smooth: bool) -> Result<Self, &'static str> {
+        let mut updates = Vec::new();
+        for at in anchors {
+            let subpath = self.geometry.subpaths().get(at.subpath as usize).ok_or("Unknown subpath")?;
+            let i = at.anchor as usize;
+            let anchor = *subpath.anchors().nth(i).ok_or("Unknown anchor")?;
+            let updated = if smooth {
+                let flat = anchor.in_handle() == [0.; 2] && anchor.out_handle() == [0.; 2];
+                if anchor.kind != AnchorKind::CORNER && !flat {
+                    anchor
+                } else {
+                    smooth_anchor(subpath, i, anchor)
+                }
+            } else {
+                Anchor::new(anchor.point(), anchor.in_handle(), anchor.out_handle(), AnchorKind::CORNER)
+            };
+            updates.push((at, updated));
+        }
+        if updates.is_empty() { return Ok(self.clone()); }
+        self.with_anchors(updates)
+    }
+}
+
+fn smooth_anchor(subpath: &Subpath, i: usize, anchor: Anchor) -> Anchor {
+    let flat = anchor.in_handle() == [0.; 2] && anchor.out_handle() == [0.; 2];
+    if !flat {
+        let (incoming, outgoing) = (anchor.in_handle(), anchor.out_handle());
+        let (a, b) = (incoming[0].hypot(incoming[1]), outgoing[0].hypot(outgoing[1]));
+        let direction = if b > 0. { [outgoing[0] / b, outgoing[1] / b] } else { [-incoming[0] / a, -incoming[1] / a] };
+        return Anchor::new(anchor.point(), [-direction[0] * a, -direction[1] * a], [direction[0] * b, direction[1] * b], AnchorKind::SMOOTH);
+    }
+    let n = subpath.len();
+    let neighbor = |step: isize| -> Option<[f64; 2]> {
+        let j = i as isize + step;
+        if subpath.closed { Some(subpath.anchor(j.rem_euclid(n as isize) as usize).point()) } else { (0..n as isize).contains(&j).then(|| subpath.anchor(j as usize).point()) }
+    };
+    let p = anchor.point();
+    let (previous, next) = (neighbor(-1), neighbor(1));
+    let direction = match (previous, next) { (Some(a), Some(b)) => offset(a, b), (Some(a), None) => offset(a, p), (None, Some(b)) => offset(p, b), (None, None) => return anchor };
+    let length = direction[0].hypot(direction[1]);
+    if length == 0. { return anchor; }
+    let unit = [direction[0] / length, direction[1] / length];
+    let reach = |q: Option<[f64; 2]>| q.map_or(0., |q| offset(p, q)[0].hypot(offset(p, q)[1]) / 3.);
+    Anchor::new(p, [-unit[0] * reach(previous), -unit[1] * reach(previous)], [unit[0] * reach(next), unit[1] * reach(next)], AnchorKind::SMOOTH)
 }
 
 #[cfg(test)]
@@ -182,6 +211,23 @@ mod tests {
             let inserted = path.with_anchor_inserted(hit.subpath, hit.segment, hit.t).unwrap();
             assert!((inserted.geometry.subpaths()[0].anchor(1).point()[0] - x).abs() < 1. / GRID);
         }
+    }
+
+    #[test]
+    fn with_anchor_kind_frees_handles_for_corner_and_aligns_for_smooth() {
+        let original = curve();
+        let at = AnchorRef { subpath: 0, anchor: 1 };
+        let corner = original.with_anchor_kind([at], false).unwrap();
+        let a = *corner.geometry.subpaths()[0].anchor(1);
+        assert_eq!(a.kind, AnchorKind::CORNER);
+        assert_eq!(a.in_handle(), [-30., -30.]);
+        assert_eq!(a.out_handle(), [30., 30.]);
+        let broken = corner.with_anchors([(at, Anchor::new(a.point(), [-30., -30.], [40., 0.], AnchorKind::CORNER))]).unwrap();
+        let smooth = broken.with_anchor_kind([at], true).unwrap();
+        let s = *smooth.geometry.subpaths()[0].anchor(1);
+        assert_eq!(s.kind, AnchorKind::SMOOTH);
+        let dot = s.in_handle()[0] * s.out_handle()[0] + s.in_handle()[1] * s.out_handle()[1];
+        assert!(dot < 0. && (s.in_handle()[0] * s.out_handle()[1] - s.in_handle()[1] * s.out_handle()[0]).abs() < 1e-6);
     }
 
     #[test]

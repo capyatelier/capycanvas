@@ -716,3 +716,7 @@ commands-alias-edit-points = selección directa nodo ancla bézier manejadores
 commands-alias-path = herramienta pluma bézier curva
 commands-alias-vector-select = selección seleccionar
 commands-alias-eraser = recortar intersección
+command-duplicate-vector-paths = Duplicar trazados
+command-smooth-points = Suave
+command-corner-points = Esquina
+commands-select-points-first = Selecciona primero puntos de un trazado
