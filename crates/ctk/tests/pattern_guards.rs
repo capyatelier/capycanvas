@@ -436,3 +436,21 @@ fn g14_apple_immediate_presentation_is_scene_owned_not_responder_owned() {
     let setters = scan_in(&["ctk-apple"], |line| count(line, &["setWantsLowLatencyEventDispatch(", "setWantsImmediatePresentation("]));
     assert_eq!(setters, BTreeMap::from([("ctk-apple/src/uikit.rs".into(), 4)]));
 }
+
+#[test]
+fn g15_web_non_text_surface_policy_is_centralized_with_webkit_guards() {
+    let raw_selection_styles = scan_in(&["ctk-web"], |line| count(line, &["\"user-select\"", "\"-webkit-user-select\"", "\"-webkit-touch-callout\"", "\"touch-action\""]));
+    assert_eq!(
+        raw_selection_styles,
+        BTreeMap::from([("ctk-web/src/surface_policy.rs".into(), 7)]),
+        "G15 selection and touch-action styles in ctk-web must live in surface_policy.rs"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let html = std::fs::read_to_string(root.join("apps/layer-web-gpu/index.html")).unwrap();
+    for selector in ["html, body {", "#capy {"] {
+        let line = html.lines().find(|line| line.trim_start().starts_with(selector)).unwrap_or_else(|| panic!("missing {selector} in index.html"));
+        for property in ["user-select: none", "-webkit-user-select: none", "-webkit-touch-callout: none", "touch-action: none"] {
+            assert!(line.contains(property), "G15 index.html {selector} missing {property}");
+        }
+    }
+}

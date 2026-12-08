@@ -21,15 +21,15 @@
 @@launch-theme@@
 <style>
 :root { --launch-mark-size: min(252px, calc(0.4 * min(100vw, 100dvh))); --launch-bar-width: calc(var(--launch-mark-size) * var(--launch-bar-ratio)); }
-html, body { margin: 0; height: 100%; overflow: hidden; background: var(--launch-background); }
-#capy { width: 100vw; height: 100dvh; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--launch-background); user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
+#capy { width: 100vw; height: 100dvh; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
 #launch { position: fixed; inset: 0; z-index: 1; background: var(--launch-background); }
 #launch-mark { position: absolute; left: calc((100vw - var(--launch-mark-size)) / 2); top: calc((100dvh - var(--launch-mark-size)) / 2); width: var(--launch-mark-size); height: var(--launch-mark-size); color: var(--launch-mark); }
 #launch-bar { position: absolute; left: calc((100vw - var(--launch-bar-width)) / 2); top: calc(50dvh + var(--launch-mark-size) * 0.4232 + var(--launch-gap)); width: var(--launch-bar-width); height: var(--launch-bar-height); border-radius: calc(var(--launch-bar-height) / 2); overflow: hidden; background: var(--launch-track); }
 #launch-bar::before { content: ""; display: block; height: 100%; background: var(--launch-fill); transform-origin: 0 0; transform: scaleX(var(--launch-progress, 0)); }
 #launch[data-failed] #launch-bar { display: none; }
 @supports (left: round(1.5px, 1px)) { :root { --launch-bar-width: round(calc(var(--launch-mark-size) * var(--launch-bar-ratio)), 1px); } #launch-bar { left: round(calc((100vw - var(--launch-bar-width)) / 2), 1px); top: round(calc(50dvh + var(--launch-mark-size) * 0.4232 + var(--launch-gap)), 1px); } #launch-mark { left: round(calc((100vw - var(--launch-mark-size)) / 2), 1px); top: round(calc((100dvh - var(--launch-mark-size)) / 2), 1px); } }
-#launch-notice { position: absolute; left: 0; right: 0; top: calc(50% + var(--launch-mark-size) * 0.4232 + 18px); margin: 0; padding: 0 20px; color: var(--launch-notice); font: 14.67px/1.4 "Adwaita Sans", system-ui, sans-serif; text-align: center; }
+#launch-notice { position: absolute; left: 0; right: 0; top: calc(50% + var(--launch-mark-size) * 0.4232 + 18px); margin: 0; padding: 0 20px; color: var(--launch-notice); font: 14.67px/1.4 "Adwaita Sans", system-ui, sans-serif; text-align: center; user-select: text; -webkit-user-select: text; }
 </style>
 </head>
 <body>

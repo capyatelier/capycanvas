@@ -1,6 +1,10 @@
 use crate::a11y::WebAccessibility;
 use crate::clock::{event_ns, now_ns};
 use crate::host::{self, FrameLoopHost};
+use crate::surface_policy::{
+    SurfaceEvent, SurfacePointerKind, apply_editable_text_surface, apply_non_text_surface, classify_event_target,
+    should_prevent_default,
+};
 use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
 use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
 use ctk::{KeyModifiers, MouseButton, PointerPhase};
@@ -174,9 +178,10 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             .map_err(|_| "The shell parent is not an HTML element")?;
         document.set_title(&config.title);
         let style = root.style();
-        for (name, value) in [("position", "relative"), ("overflow", "hidden"), ("touch-action", "none"), ("user-select", "none")] {
+        for (name, value) in [("position", "relative"), ("overflow", "hidden")] {
             let _ = style.set_property(name, value);
         }
+        apply_non_text_surface(&style);
         let layers = LAYERS.map(|name| layer(&document, &root, name));
         let text = text_target(&document, &root);
         let (link, bind) = ShellLink::new(shared, comp_tx, ui_tx);
@@ -249,6 +254,7 @@ fn layer(document: &web_sys::Document, root: &web_sys::HtmlElement, name: &str) 
     for (property, value) in [("position", "absolute"), ("left", "0"), ("top", "0"), ("pointer-events", "none")] {
         let _ = style.set_property(property, value);
     }
+    apply_non_text_surface(&style);
     let _ = style.set_property("display", if name == "content" { "block" } else { "none" });
     let _ = root.append_child(&canvas);
     canvas
@@ -267,6 +273,7 @@ fn text_target(document: &web_sys::Document, root: &web_sys::HtmlElement) -> web
     ] {
         let _ = style.set_property(property, value);
     }
+    apply_non_text_surface(&style);
     let _ = root.append_child(&text);
     text
 }
@@ -283,6 +290,7 @@ fn safe_area_probe(document: &web_sys::Document, root: &web_sys::HtmlElement) ->
         ("padding-bottom", "env(safe-area-inset-bottom)"), ("padding-left", "env(safe-area-inset-left)")] {
         let _ = style.set_property(name, value);
     }
+    apply_non_text_surface(&style);
     root.append_child(&probe).ok()?;
     Some(probe)
 }
@@ -318,8 +326,10 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         let current = shell.services.system_settings().current();
         shell.services.system_settings().publish(SystemSettings { languages: crate::languages::browser_languages(), ..(*current).clone() });
     });
-    on(root, "contextmenu", |_, event| event.prevent_default());
-    on(root, "mousedown", |_, event| event.prevent_default());
+    for name in ["touchstart", "touchmove", "contextmenu", "mousedown"] {
+        on(root, name, WebShell::surface_event);
+    }
+    on(document, "selectstart", WebShell::surface_event);
     for name in ["compositionupdate", "compositionend"] {
         on(text, name, WebShell::composition);
     }
@@ -533,9 +543,24 @@ impl WebShell {
         host::set_visible(state.presents());
     }
 
+    fn surface_event(&mut self, event: web_sys::Event) {
+        let Some(surface_event) = SurfaceEvent::from_dom(&event.type_()) else { return };
+        let target = classify_event_target(&event, &self.root, &self.text, self.ime.enabled());
+        if should_prevent_default(surface_event, target) {
+            event.prevent_default();
+        }
+    }
+
     fn pointer(&mut self, event: web_sys::Event) {
         let Ok(event) = event.dyn_into::<web_sys::PointerEvent>() else { return };
         let kind = event.type_();
+        if kind == "pointerdown" {
+            let pointer_kind = SurfacePointerKind::from_dom(&event.pointer_type());
+            let target = classify_event_target(event.as_ref(), &self.root, &self.text, self.ime.enabled());
+            if should_prevent_default(SurfaceEvent::PointerDown(pointer_kind), target) {
+                event.prevent_default();
+            }
+        }
         let device = match event.pointer_type().as_str() {
             "mouse" => Some(ctk::CursorDevice::Pointer),
             "pen" => Some(crate::formats::pen_cursor_device(event.pointer_id())),
@@ -760,6 +785,7 @@ impl WebShell {
         let _ = self.text.set_attribute("enterkeyhint", hint);
         match self.ime.set_state(state) {
             Some(ImeFocus::Gained) => {
+                apply_editable_text_surface(&self.text.style());
                 let options = web_sys::FocusOptions::new();
                 options.set_prevent_scroll(true);
                 let _ = self.text.focus_with_options(&options);
@@ -767,6 +793,7 @@ impl WebShell {
             Some(ImeFocus::Lost) => {
                 let _ = self.text.blur();
                 self.text.set_value("");
+                apply_non_text_surface(&self.text.style());
             }
             None => {}
         }

@@ -320,7 +320,9 @@ mod dom {
         let Ok(container) = document.create_element("div").map(JsCast::unchecked_into::<web_sys::HtmlElement>) else { return };
         container.set_class_name("ctk-a11y");
         style(&container, &[("position", "absolute"), ("left", "0"), ("top", "0"), ("width", "100%"), ("height", "100%"), ("pointer-events", "none"), ("filter", "opacity(0%)"), ("color", "transparent")]);
+        crate::surface_policy::apply_non_text_surface(&container.style());
         let Ok(placeholder) = document.create_element("div").map(JsCast::unchecked_into::<web_sys::HtmlElement>) else { return };
+        crate::surface_policy::apply_non_text_surface(&placeholder.style());
         let _ = placeholder.set_attribute("role", "button");
         let _ = placeholder.set_attribute("tabindex", "0");
         if let Some(label) = &label {
@@ -383,6 +385,7 @@ mod dom {
             let element: web_sys::HtmlElement = self.container.owner_document()?.create_element("div").ok()?.unchecked_into();
             let _ = element.set_attribute(NODE, &id.0.to_string());
             style(&element, &[("position", "absolute"), ("box-sizing", "border-box"), ("margin", "0"), ("padding", "0")]);
+            crate::surface_policy::apply_non_text_surface(&element.style());
             self.elements.insert(id, element.clone());
             Some(element)
         }

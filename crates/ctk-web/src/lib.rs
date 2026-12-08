@@ -22,6 +22,8 @@ mod launch;
 mod services;
 #[cfg(target_arch = "wasm32")]
 mod shell;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod surface_policy;
 #[cfg(target_arch = "wasm32")]
 mod workers;
 
