@@ -691,5 +691,5 @@ workspace-phone-tool-limit = La barre d’outils du téléphone peut contenir ju
 workspace-reset-phone-confirm = Restaurer la barre d’outils initiale du téléphone de cet espace de travail. Vous pouvez annuler cette restauration avec { $menu } → { $undo }.
 workspace-tool-description-duplicate-vector-paths = Duplique les tracés sélectionnés sur le calque vectoriel actif.
 workspace-tool-description-smooth-points = Rend les points sélectionnés lisses pour garder leurs poignées alignées.
-workspace-tool-description-corner-points = Convertit les points sélectionnés en angles pour déplacer leurs poignées séparément.
+workspace-tool-description-corner-points = Convertit les points sélectionnés en angles nets.
 workspace-tool-description-simplify-paths = Réduire les points superflus des tracés sélectionnés.

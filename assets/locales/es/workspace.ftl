@@ -691,5 +691,5 @@ workspace-phone-tool-limit = La barra de herramientas del teléfono admite hasta
 workspace-reset-phone-confirm = Restaura la barra de herramientas inicial del teléfono de este espacio de trabajo. Puedes deshacer la restauración con { $menu } → { $undo }.
 workspace-tool-description-duplicate-vector-paths = Duplica los trazados seleccionados en la capa vectorial activa.
 workspace-tool-description-smooth-points = Convierte los puntos seleccionados en suaves para mantener sus manejadores alineados.
-workspace-tool-description-corner-points = Convierte los puntos seleccionados en esquinas para mover sus manejadores por separado.
+workspace-tool-description-corner-points = Convierte los puntos seleccionados en esquinas agudas.
 workspace-tool-description-simplify-paths = Reduce los puntos sobrantes de los trazos seleccionados.

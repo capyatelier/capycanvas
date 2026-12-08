@@ -714,5 +714,5 @@ workspace-phone-tool-limit = 휴대폰 도구 모음에는 도구를 최대 10�
 workspace-reset-phone-confirm = 이 작업 영역의 초기 휴대폰 도구 모음을 복원합니다. { $menu } → { $undo }로 복원을 되돌릴 수 있습니다.
 workspace-tool-description-duplicate-vector-paths = 현재 벡터 레이어에서 선택한 패스를 복제합니다.
 workspace-tool-description-smooth-points = 선택한 점을 부드럽게 만들어 핸들이 일직선을 유지하게 합니다.
-workspace-tool-description-corner-points = 선택한 점을 모서리로 만들어 핸들을 따로 움직일 수 있게 합니다.
+workspace-tool-description-corner-points = 선택한 점을 뾰족한 모서리로 만듭니다.
 workspace-tool-description-simplify-paths = 선택한 패스의 불필요한 점을 줄입니다.

@@ -129,8 +129,8 @@ Editing an anchor turns a rectangle, ellipse, polygon or star into a plain path.
 handle selection belongs to the selected paths in that layer; a history change
 cannot transfer it to a different anchor. A drag that returns to the original
 geometry adds no undo step. Each other drag, click or deletion is one undo step.
-The [canvas action bar](canvas-action-bar.md) offers **Smooth**, **Corner**
-(which frees handles so touch needs no Alt), **Delete**, **More** (Split at
+The [canvas action bar](canvas-action-bar.md) offers **Smooth** (which pulls handles out smoothly), **Corner**
+(which retracts both handles so the point becomes sharp immediately; bending an adjacent segment pulls an independent handle), **Delete**, **More** (Split at
 point, Join paths, Close path, Reverse direction) and **Done** (returning to the
 selected paths). The Edit Points tool options offer the same path commands.
 

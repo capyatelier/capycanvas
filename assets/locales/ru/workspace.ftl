@@ -694,5 +694,5 @@ workspace-phone-tool-limit = На панели телефона можно ра�
 workspace-reset-phone-confirm = Восстановить исходную панель инструментов телефона для этого пространства. Восстановление можно отменить через { $menu } → { $undo }.
 workspace-tool-description-duplicate-vector-paths = Дублирует выбранные контуры на активном векторном слое.
 workspace-tool-description-smooth-points = Делает выбранные точки плавными, чтобы их манипуляторы оставались на одной линии.
-workspace-tool-description-corner-points = Делает выбранные точки угловыми, чтобы их манипуляторы двигались независимо.
+workspace-tool-description-corner-points = Делает выбранные точки острыми углами.
 workspace-tool-description-simplify-paths = Уменьшить количество лишних точек на выбранных контурах.

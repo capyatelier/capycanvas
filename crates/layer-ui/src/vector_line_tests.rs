@@ -3616,23 +3616,25 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
     invoke(&mut s, CommandId::CornerPoints);
     let anchor = *s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.subpaths()[0].anchor(1);
     assert_eq!(anchor.kind, AnchorKind::CORNER);
-    assert_eq!(anchor.in_handle(), [-40., 0.], "Corner keeps existing handles");
-    assert_eq!(anchor.out_handle(), [40., 0.]);
+    assert_eq!(anchor.in_handle(), [0., 0.], "Corner retracts handles immediately");
+    assert_eq!(anchor.out_handle(), [0., 0.]);
     assert!(s.command(CommandId::CornerPoints).selected);
 
-    let handle_start = surface_at(&s, [290., 300.]);
-    let handle_end = surface_at(&s, [290., 250.]);
-    press(&mut s, 200, &[handle_start, handle_end]);
+    let seg_start = surface_at(&s, [325., 300.]);
+    let seg_end = surface_at(&s, [325., 260.]);
+    press(&mut s, 200, &[seg_start, seg_end]);
     let bent = *s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.subpaths()[0].anchor(1);
-    assert_eq!(bent.in_handle(), [-40., 0.], "Corner frees handles so dragging one leaves the other alone without Alt");
-    assert!((bent.out_handle()[1] + 50.).abs() < 1.);
+    assert_eq!(bent.in_handle(), [0., 0.], "bending a segment beside a corner pulls an independent handle");
+    assert!(bent.out_handle()[0].hypot(bent.out_handle()[1]) > 1.);
 
+    press(&mut s, 250, &[mid, mid]);
     invoke(&mut s, CommandId::SmoothPoints);
     let smoothed = *s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.subpaths()[0].anchor(1);
     assert_eq!(smoothed.kind, AnchorKind::SMOOTH);
     let (a, b) = (smoothed.in_handle(), smoothed.out_handle());
+    assert!(a != [0., 0.] && b != [0., 0.], "Smooth pulls retracted handles back out");
     let dot = (a[0] * b[0] + a[1] * b[1]) / (a[0].hypot(a[1]) * b[0].hypot(b[1]));
-    assert!(dot < -0.99, "Smooth realigns broken corner handles collinearly");
+    assert!(dot < -0.99, "Smooth aligns handles collinearly");
 
     invoke(&mut s, CommandId::Undo);
     invoke(&mut s, CommandId::Undo);

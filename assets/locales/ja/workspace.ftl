@@ -714,5 +714,5 @@ workspace-phone-tool-limit = スマートフォンのツールバーには、最
 workspace-reset-phone-confirm = このワークスペースのスマートフォン用ツールバーを初期状態に戻します。「{ $menu }」→「{ $undo }」で取り消せます。
 workspace-tool-description-duplicate-vector-paths = 現在のベクターレイヤーで選択中のパスを複製します。
 workspace-tool-description-smooth-points = 選択中の点をスムーズにしてハンドルを一直線に保ちます。
-workspace-tool-description-corner-points = 選択中の点を角にしてハンドルを別々に動かせるようにします。
+workspace-tool-description-corner-points = 選択中の点を鋭い角にします。
 workspace-tool-description-simplify-paths = 選択したパスの余分な制御点を減らします。

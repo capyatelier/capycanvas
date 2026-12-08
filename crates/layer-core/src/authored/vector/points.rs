@@ -158,7 +158,7 @@ impl PathItem {
                     smooth_anchor(subpath, i, anchor)
                 }
             } else {
-                Anchor::new(anchor.point(), anchor.in_handle(), anchor.out_handle(), AnchorKind::CORNER)
+                Anchor::corner(anchor.point())
             };
             updates.push((at, updated));
         }
@@ -168,13 +168,6 @@ impl PathItem {
 }
 
 fn smooth_anchor(subpath: &Subpath, i: usize, anchor: Anchor) -> Anchor {
-    let flat = anchor.in_handle() == [0.; 2] && anchor.out_handle() == [0.; 2];
-    if !flat {
-        let (incoming, outgoing) = (anchor.in_handle(), anchor.out_handle());
-        let (a, b) = (incoming[0].hypot(incoming[1]), outgoing[0].hypot(outgoing[1]));
-        let direction = if b > 0. { [outgoing[0] / b, outgoing[1] / b] } else { [-incoming[0] / a, -incoming[1] / a] };
-        return Anchor::new(anchor.point(), [-direction[0] * a, -direction[1] * a], [direction[0] * b, direction[1] * b], AnchorKind::SMOOTH);
-    }
     let n = subpath.len();
     let neighbor = |step: isize| -> Option<[f64; 2]> {
         let j = i as isize + step;
@@ -182,11 +175,20 @@ fn smooth_anchor(subpath: &Subpath, i: usize, anchor: Anchor) -> Anchor {
     };
     let p = anchor.point();
     let (previous, next) = (neighbor(-1), neighbor(1));
+    let reach = |q: Option<[f64; 2]>| q.map_or(0., |q| offset(p, q)[0].hypot(offset(p, q)[1]) / 3.);
+    let flat = anchor.in_handle() == [0.; 2] && anchor.out_handle() == [0.; 2];
+    if !flat {
+        let (incoming, outgoing) = (anchor.in_handle(), anchor.out_handle());
+        let (a, b) = (incoming[0].hypot(incoming[1]), outgoing[0].hypot(outgoing[1]));
+        let direction = if b > 0. { [outgoing[0] / b, outgoing[1] / b] } else { [-incoming[0] / a, -incoming[1] / a] };
+        let a = if a > 0. { a } else { reach(previous) };
+        let b = if b > 0. { b } else { reach(next) };
+        return Anchor::new(p, [-direction[0] * a, -direction[1] * a], [direction[0] * b, direction[1] * b], AnchorKind::SMOOTH);
+    }
     let direction = match (previous, next) { (Some(a), Some(b)) => offset(a, b), (Some(a), None) => offset(a, p), (None, Some(b)) => offset(p, b), (None, None) => return anchor };
     let length = direction[0].hypot(direction[1]);
     if length == 0. { return anchor; }
     let unit = [direction[0] / length, direction[1] / length];
-    let reach = |q: Option<[f64; 2]>| q.map_or(0., |q| offset(p, q)[0].hypot(offset(p, q)[1]) / 3.);
     Anchor::new(p, [-unit[0] * reach(previous), -unit[1] * reach(previous)], [unit[0] * reach(next), unit[1] * reach(next)], AnchorKind::SMOOTH)
 }
 
@@ -214,14 +216,18 @@ mod tests {
     }
 
     #[test]
-    fn with_anchor_kind_frees_handles_for_corner_and_aligns_for_smooth() {
+    fn with_anchor_kind_retracts_handles_for_corner_and_restores_for_smooth() {
         let original = curve();
         let at = AnchorRef { subpath: 0, anchor: 1 };
         let corner = original.with_anchor_kind([at], false).unwrap();
         let a = *corner.geometry.subpaths()[0].anchor(1);
         assert_eq!(a.kind, AnchorKind::CORNER);
-        assert_eq!(a.in_handle(), [-30., -30.]);
-        assert_eq!(a.out_handle(), [30., 30.]);
+        assert_eq!(a.in_handle(), [0., 0.]);
+        assert_eq!(a.out_handle(), [0., 0.]);
+        let restored = corner.with_anchor_kind([at], true).unwrap();
+        let r = *restored.geometry.subpaths()[0].anchor(1);
+        assert_eq!(r.kind, AnchorKind::SMOOTH);
+        assert!(r.in_handle() != [0., 0.] && r.out_handle() != [0., 0.]);
         let broken = corner.with_anchors([(at, Anchor::new(a.point(), [-30., -30.], [40., 0.], AnchorKind::CORNER))]).unwrap();
         let smooth = broken.with_anchor_kind([at], true).unwrap();
         let s = *smooth.geometry.subpaths()[0].anchor(1);
