@@ -746,7 +746,9 @@ pub struct CapyCtkApp {
     preview_token: u64,
     preview_targets: (bool, Option<u32>, u64),
     pad_token: Option<u64>,
+    pad_preset: Option<u32>,
     pad_serial: u64,
+    pad_pending_notify: bool,
     tile_image_inflight: std::collections::HashSet<u64>,
     waveform_revision: Option<u64>,
     navigator: Option<NavigatorOverviewSpec>,
@@ -768,7 +770,9 @@ impl CapyCtkApp {
             preview_token: 0,
             preview_targets: (false, None, 0),
             pad_token: None,
+            pad_preset: None,
             pad_serial: 0,
+            pad_pending_notify: false,
             tile_image_inflight: std::collections::HashSet::new(),
             waveform_revision: None,
             navigator: None,
@@ -799,6 +803,17 @@ impl CapyCtkApp {
                     outcome.push_action(CapyAction(OwnerMsg::ReleaseKeys));
                 }
             }
+        }
+    }
+
+    fn sync_pad_preset(&mut self) {
+        let pad_preset = self.host.snapshot().and_then(|snap| snap.brush_settings.as_ref().filter(|view| view.available).map(|view| view.preset));
+        if pad_preset != self.pad_preset {
+            self.pad_preset = pad_preset;
+            self.pad_serial = self.pad_serial.wrapping_add(1).max(1);
+            self.pad_token = pad_preset.map(|preset| ctk::hash_key(("brush-pad", preset, self.pad_serial)).max(1));
+            self.host.set_brush_pad(None);
+            self.pad_pending_notify = true;
         }
     }
 
@@ -1092,6 +1107,7 @@ impl CtkApp for CapyCtkApp {
                 });
                 let was_editing = self.host.text_input_active();
                 let rebuild = self.host.update_snapshot(snapshot, now_ns);
+                self.sync_pad_preset();
                 self.tile_image_inflight.clear();
                 let ime = self.host.text_input_active() != was_editing;
                 if status_changed { self.sync_status_subscription(); }
@@ -1276,6 +1292,7 @@ impl CtkApp for CapyCtkApp {
     fn prepare_repaint(&mut self) { self.host.repaint_panel(layer_ui::Panel::Stats); }
 
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<CapyAction> {
+        self.sync_pad_preset();
         let preview_context = self.host.snapshot().map_or(0, |snap| {
             let active = snap.document.tabs.iter().find(|tab| tab.active).map_or("", |tab| tab.id.as_str());
             ctk::hash_key((active, snap.document.document_file.epoch, snap.toolbar_context_generation))
@@ -1325,11 +1342,7 @@ impl CtkApp for CapyCtkApp {
             }
             self.preview_targets = preview_targets;
         }
-        let pad = self.host.snapshot().is_some_and(|snap| snap.brush_settings.as_ref().is_some_and(|view| view.available));
-        if pad != self.pad_token.is_some() {
-            self.pad_serial = self.pad_serial.wrapping_add(1).max(1);
-            self.pad_token = pad.then_some(self.pad_serial);
-            if !pad { self.host.set_brush_pad(None); }
+        if std::mem::take(&mut self.pad_pending_notify) {
             actions.push(CapyAction(OwnerMsg::SetBrushPad(self.pad_token)));
         }
         let missing_tiles: Vec<_> = built.panels.requested_tile_images.into_iter()
@@ -3621,6 +3634,58 @@ mod tests {
             texture_id: TextureNamespace::Waveform.texture_base(),
         });
         assert!(!wf_without_panel.dirty.rebuild);
+    }
+
+    #[test]
+    fn brush_pad_token_bumps_on_preset_switch_and_drops_stale_stroke_mask() {
+        let (mut session, mut snap, mut seq) = measured_presentation_session([1400.0, 900.0]);
+        let c = session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c, seq);
+        let c = session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c, seq);
+        assert!(snap.brush_settings.as_ref().is_some_and(|v| v.available));
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1 });
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 1);
+        let token_a = app.pad_token.expect("pad token allocated for brush A");
+        let tex_a = TextureNamespace::StrokePad.texture_base();
+        let ready_a = app.notify(AppEvent::TextureReady {
+            key: TextureKey { namespace: TextureNamespace::StrokePad.id(), id: token_a, sub_id: 0, revision: 0 },
+            texture_id: tex_a,
+        });
+        assert!(ready_a.dirty.rebuild);
+        let scene_a = app.build_scene([1400.0, 900.0], 1.0, 2);
+        assert!(
+            scene_a.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == tex_a)),
+            "brush A's scene must paint its stroke pad texture"
+        );
+
+        let c = session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c, seq);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 3 });
+        let first_scene_b = app.build_scene([1400.0, 900.0], 1.0, 3);
+        assert!(
+            !first_scene_b.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == tex_a)),
+            "brush B's first frame must not paint brush A's stroke pad texture"
+        );
+        let token_b = app.pad_token.expect("pad token allocated for brush B");
+        assert_ne!(token_a, token_b);
+
+        let stale = app.notify(AppEvent::TextureReady {
+            key: TextureKey { namespace: TextureNamespace::StrokePad.id(), id: token_a, sub_id: 0, revision: 0 },
+            texture_id: tex_a,
+        });
+        assert!(!stale.dirty.rebuild, "brush A's in-flight stroke mask must not land under brush B");
+
+        let fresh = app.notify(AppEvent::TextureReady {
+            key: TextureKey { namespace: TextureNamespace::StrokePad.id(), id: token_b, sub_id: 0, revision: 0 },
+            texture_id: tex_a + 1,
+        });
+        assert!(fresh.dirty.rebuild, "brush B's stroke mask lands under brush B");
     }
 
     #[test]

@@ -122,6 +122,7 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
     let next_preset = current.filter(|view| view.available).map(|view| view.preset);
     if next_preset != state.brush_settings.last_preset {
         state.brush_settings.last_preset = next_preset;
+        state.brush_settings.pad = None;
         state.brush_settings.dynamics.close();
         let _ = state.brush_settings.numeric.cancel();
         state.brush_settings.form.cancel_brush_contact();
