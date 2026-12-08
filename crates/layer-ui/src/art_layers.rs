@@ -1207,6 +1207,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let LayerCanvasTool::Gradient {shape}=tool {
                     self.layer_interaction.gradient.shape=shape;
                 }
+                self.cancel_vector_color_scrub();
+                self.cancel_vector_width_scrub();
                 self.layer_interaction.tool = tool;
                 self.state.layer_tools.tool = tool;
                 self.refresh_tools();

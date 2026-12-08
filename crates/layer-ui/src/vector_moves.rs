@@ -2,7 +2,7 @@ use super::*;
 use layer_core::{Edit, Point, authored::{Affine64, VectorItemSelection, vector::{ItemId, PathItem, Position, VectorIndex, VectorObject}}};
 use layer_render::CursorSegment;
 use std::{cell::RefCell, collections::BTreeSet, sync::Arc};
-use super::{transform_frame::{Frame, FrameHandle, about, translation}, vector_properties::PathStyles};
+use super::{transform_frame::{Frame, FrameHandle, about, translation}, vector_properties::{PathStyles, VectorRestyleScrub}};
 
 const HIT_SLOP: f64 = 6.;
 const CLICK: f64 = 3.;
@@ -48,6 +48,8 @@ pub(super) struct VectorMoves {
     pub(super) index: RefCell<VectorIndex>,
     context: (bool, bool),
     click: Option<PathClick>,
+    pub(super) color_scrub: Option<VectorRestyleScrub>,
+    pub(super) width_scrub: Option<VectorRestyleScrub>,
 }
 
 impl VectorMoves {

@@ -1,6 +1,6 @@
 use super::*;
 use super::effects::{PropertyControl, PropertyKind};
-use layer_core::{EffectValue, authored::OccurrenceHandle, authored::vector::{Cap, Fill, FillRule, ItemId, Join, Paint, PaintEntry, PathItem, Position, Stroke, Style}};
+use layer_core::{EffectValue, authored::OccurrenceHandle, authored::vector::{Cap, Fill, FillRule, ItemId, Join, LiveShape, Paint, PaintEntry, PathItem, Position, ShapeKind, Stroke, Style, VectorObject}};
 use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 const FILL: &str = "path_fill";
@@ -12,7 +12,14 @@ const ENDS: &str = "path_ends";
 const CORNERS: &str = "path_corners";
 const MITER: &str = "path_miter_limit";
 const OVERLAPS: &str = "path_overlaps";
-const KEYS: [&str; 9] = [FILL, FILL_COLOR, OUTLINE, OUTLINE_COLOR, WIDTH, ENDS, CORNERS, MITER, OVERLAPS];
+const SHAPE_CORNER_RADIUS: &str = "path_corner_radius";
+const SHAPE_CORNERS: &str = "path_shape_corners";
+const SHAPE_POINTS: &str = "path_shape_points";
+const SHAPE_INNER_RADIUS: &str = "path_inner_radius";
+const KEYS: [&str; 13] = [
+    FILL, FILL_COLOR, OUTLINE, OUTLINE_COLOR, WIDTH, ENDS, CORNERS, MITER, OVERLAPS,
+    SHAPE_CORNER_RADIUS, SHAPE_CORNERS, SHAPE_POINTS, SHAPE_INNER_RADIUS,
+];
 const RULES: [FillRule; 2] = [FillRule::NonZero, FillRule::EvenOdd];
 const CAPS: [Cap; 3] = [Cap::Butt, Cap::Round, Cap::Square];
 const JOINS: [Join; 3] = [Join::Miter, Join::Round, Join::Bevel];
@@ -35,26 +42,56 @@ fn values(style: &Style, fill_rule: FillRule) -> [Option<EffectValue>; 9] {
     ]
 }
 
+fn shape_same_variant(a: ShapeKind, b: ShapeKind) -> bool {
+    std::mem::discriminant(&a) == std::mem::discriminant(&b)
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct PathStyles { style: Arc<Style>, fill_rule: FillRule, mixed: [bool; 9] }
+pub(super) struct PathStyles { style: Arc<Style>, fill_rule: FillRule, shape: Option<ShapeKind>, mixed: [bool; 13] }
 impl PathStyles {
     pub(super) fn of<'a>(mut paths: impl Iterator<Item = &'a PathItem>) -> Option<Self> {
         let path = paths.next()?;
         let front = values(&path.style, path.fill_rule);
-        let mut mixed = [false; 9];
+        let mut mixed = [false; 13];
+        let mut shape = path.shape.as_deref().map(|s| s.kind);
+        if let Some(ShapeKind::Rectangle { radii }) = shape {
+            mixed[9] = radii.iter().any(|r| (*r - radii[0]).abs() > 1e-6);
+        }
         let mut seen: Vec<*const Style> = vec![Arc::as_ptr(&path.style)];
         for other in paths {
             mixed[8] |= other.fill_rule != path.fill_rule;
+            shape = match (shape, other.shape.as_deref().map(|s| s.kind)) {
+                (Some(a), Some(b)) if shape_same_variant(a, b) => {
+                    match (a, b) {
+                        (ShapeKind::Rectangle { radii: ra }, ShapeKind::Rectangle { radii: rb }) => {
+                            mixed[9] |= rb.iter().any(|r| (*r - ra[0]).abs() > 1e-6);
+                        }
+                        (ShapeKind::Polygon { corners: ca }, ShapeKind::Polygon { corners: cb }) => {
+                            mixed[10] |= ca != cb;
+                        }
+                        (ShapeKind::Star { points: pa, inner: ia }, ShapeKind::Star { points: pb, inner: ib }) => {
+                            mixed[11] |= pa != pb;
+                            mixed[12] |= (ia - ib).abs() > 1e-6;
+                        }
+                        _ => {}
+                    }
+                    Some(a)
+                }
+                _ => None,
+            };
             if seen.contains(&Arc::as_ptr(&other.style)) { continue; }
             if seen.len() < 64 { seen.push(Arc::as_ptr(&other.style)); }
             for (flag, (a, b)) in mixed.iter_mut().zip(front.iter().zip(values(&other.style, other.fill_rule))).take(8) { *flag |= *a != b; }
         }
-        Some(Self { style: path.style.clone(), fill_rule: path.fill_rule, mixed })
+        Some(Self { style: path.style.clone(), fill_rule: path.fill_rule, shape, mixed })
+    }
+    pub(super) fn outline_width(&self) -> Option<f32> {
+        self.style.strokes().last().map(|stroke| stroke.width as f32)
     }
 }
 
 pub(super) fn controls(paths: &PathStyles, l: &Localizer) -> Vec<PropertyControl> {
-    let PathStyles { style, fill_rule, mixed } = paths;
+    let PathStyles { style, fill_rule, shape, mixed } = paths;
     let fill = style.entries.iter().find_map(|entry| if let PaintEntry::Fill(fill) = entry { fill.paint.rgb() } else { None });
     let outline = style.strokes().last();
     let unchanged = |key: &str, label: MessageId, kind: PropertyKind, value: EffectValue| {
@@ -84,7 +121,62 @@ pub(super) fn controls(paths: &PathStyles, l: &Localizer) -> Vec<PropertyControl
             controls.push(unchanged(MITER, MessageId::RESOURCES_PATH_MITER_LIMIT, PropertyKind::Number { numeric: crate::NumericControl::number(1., 20., 0.5, 1) }, EffectValue::Number(stroke.miter_limit as f32)));
         }
     }
+    match shape {
+        Some(ShapeKind::Rectangle { radii }) => {
+            controls.push(unchanged(
+                SHAPE_CORNER_RADIUS,
+                MessageId::TOOL_CONTROL_CORNER_RADIUS,
+                PropertyKind::Number { numeric: crate::NumericControl::number(0., 4096., 1., 0).unit("px") },
+                EffectValue::Number(radii[0] as f32),
+            ));
+        }
+        Some(ShapeKind::Polygon { corners }) => {
+            controls.push(unchanged(
+                SHAPE_CORNERS,
+                MessageId::TOOL_CONTROL_CORNERS,
+                PropertyKind::Number { numeric: crate::NumericControl::number(3., 100., 1., 0) },
+                EffectValue::Number(*corners as f32),
+            ));
+        }
+        Some(ShapeKind::Star { points, inner }) => {
+            controls.push(unchanged(
+                SHAPE_POINTS,
+                MessageId::TOOL_CONTROL_POINTS,
+                PropertyKind::Number { numeric: crate::NumericControl::number(3., 100., 1., 0) },
+                EffectValue::Number(*points as f32),
+            ));
+            controls.push(unchanged(
+                SHAPE_INNER_RADIUS,
+                MessageId::TOOL_CONTROL_INNER_RADIUS,
+                PropertyKind::Number { numeric: crate::NumericControl { min: 0.05, soft_min: 0.05, ..crate::NumericControl::percent() } },
+                EffectValue::Number(*inner as f32),
+            ));
+        }
+        _ => {}
+    }
     controls
+}
+
+fn reshaped(shape: &LiveShape, key: &str, value: &EffectValue) -> Option<LiveShape> {
+    let EffectValue::Number(number) = *value else { return None };
+    if !number.is_finite() { return None; }
+    let kind = match (shape.kind, key) {
+        (ShapeKind::Rectangle { .. }, SHAPE_CORNER_RADIUS) if number >= 0. => {
+            ShapeKind::Rectangle { radii: [f64::from(number); 4] }
+        }
+        (ShapeKind::Polygon { .. }, SHAPE_CORNERS) if number >= 3. => {
+            ShapeKind::Polygon { corners: number.round().clamp(3., 100.) as u32 }
+        }
+        (ShapeKind::Star { inner, .. }, SHAPE_POINTS) if number >= 3. => {
+            ShapeKind::Star { points: number.round().clamp(3., 100.) as u32, inner }
+        }
+        (ShapeKind::Star { points, .. }, SHAPE_INNER_RADIUS) if (0.05..=1.).contains(&number) => {
+            ShapeKind::Star { points, inner: f64::from(number) }
+        }
+        _ => return None,
+    };
+    let updated = LiveShape { kind, ..*shape };
+    (updated != *shape && updated.kind.valid()).then_some(updated)
 }
 
 fn restyled(style: &Style, key: &str, value: &EffectValue, defaults: (&Paint, &Paint, f64)) -> Option<Style> {
@@ -123,7 +215,272 @@ fn restyled(style: &Style, key: &str, value: &EffectValue, defaults: (&Paint, &P
     (edited != *style).then_some(edited)
 }
 
+fn recolored_style(style: &Style, fg: &Paint, bg: &Paint, fg_changed: bool, bg_changed: bool) -> Option<Style> {
+    if !fg_changed && !bg_changed { return None; }
+    let mut entries = style.entries.to_vec();
+    let first_fill = entries.iter().position(|entry| matches!(entry, PaintEntry::Fill(_)));
+    let last_stroke = entries.iter().rposition(|entry| matches!(entry, PaintEntry::Stroke(_)));
+    let single = if fg_changed { fg } else { bg };
+    match (first_fill, last_stroke) {
+        (None, Some(at)) => {
+            if let PaintEntry::Stroke(stroke) = &mut entries[at] { stroke.paint = single.clone(); }
+        }
+        (Some(at), None) => {
+            if let PaintEntry::Fill(fill) = &mut entries[at] { fill.paint = single.clone(); }
+        }
+        (Some(fill_at), Some(stroke_at)) => {
+            if fg_changed && let PaintEntry::Stroke(stroke) = &mut entries[stroke_at] { stroke.paint = fg.clone(); }
+            if bg_changed && let PaintEntry::Fill(fill) = &mut entries[fill_at] { fill.paint = bg.clone(); }
+        }
+        (None, None) => return None,
+    }
+    let edited = Style::new(entries);
+    (edited != *style).then_some(edited)
+}
+
+fn resized_style(style: &Style, width: f64) -> Option<Style> {
+    if !width.is_finite() || width <= 0. { return None; }
+    let mut entries = style.entries.to_vec();
+    let last_stroke = entries.iter().rposition(|entry| matches!(entry, PaintEntry::Stroke(_)))?;
+    let PaintEntry::Stroke(stroke) = &mut entries[last_stroke] else { return None };
+    if (stroke.width - width).abs() <= 1e-6 { return None; }
+    stroke.width = width;
+    Some(Style::new(entries))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VectorColorSnapshot {
+    fg: layer_core::color::RgbColor,
+    bg: layer_core::color::RgbColor,
+    space: layer_core::color::RgbSpace,
+    depth: layer_core::color::SampleDepth,
+    epoch: u64,
+    revision: u64,
+    scrubbing: bool,
+}
+
+pub(super) struct VectorRestyleScrub {
+    layer: OccurrenceHandle,
+    items: Arc<BTreeSet<ItemId>>,
+    original: VectorObject,
+    positions: Vec<Position>,
+    latest: Option<Vec<(Position, PathItem)>>,
+    pub(super) width: Option<f32>,
+    fg_changed: bool,
+    bg_changed: bool,
+    last_colors: Option<(layer_core::color::RgbColor, layer_core::color::RgbColor)>,
+}
+
+impl VectorRestyleScrub {
+    fn new(layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, original: VectorObject) -> Self {
+        let positions = original.selected_paths(&items).into_iter().map(|(position, _)| position).collect();
+        Self { layer, items, original, positions, latest: None, width: None, fg_changed: false, bg_changed: false, last_colors: None }
+    }
+    fn apply(&mut self, mut transform: impl FnMut(&Style) -> Option<Style>) -> Arc<[PathItem]> {
+        let mut styles: HashMap<usize, Option<Arc<Style>>> = HashMap::new();
+        let mut preview = Vec::with_capacity(self.positions.len());
+        let mut changes = Vec::new();
+        for &position in &self.positions {
+            let Some(path) = self.original.record(position).and_then(layer_core::authored::vector::Record::path) else { continue };
+            let style = styles.entry(Arc::as_ptr(&path.style) as usize)
+                .or_insert_with(|| transform(&path.style).map(Arc::new)).clone();
+            if let Some(style) = style {
+                let edited = path.with_style(style);
+                preview.push(edited.clone());
+                changes.push((position, edited));
+            } else {
+                preview.push(path.clone());
+            }
+        }
+        self.latest = Some(changes);
+        preview.into()
+    }
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
+    pub(super) fn vector_color_snapshot(&self) -> VectorColorSnapshot {
+        VectorColorSnapshot {
+            fg: self.state.colors.foreground,
+            bg: self.state.colors.background,
+            space: self.state.colors.rgb_space(),
+            depth: self.state.colors.hdr_depth(),
+            epoch: self.state.document_file.epoch,
+            revision: self.engine.document().revision,
+            scrubbing: self.vector_moves.color_scrub.is_some(),
+        }
+    }
+    pub(super) fn restyling_vector_paths(&self) -> Option<(OccurrenceHandle, Arc<BTreeSet<ItemId>>)> {
+        let layer = self.editing_vector_layer()?;
+        let tool = if self.layer_interaction.tool.picks_color() {
+            self.interaction.hold_base.map(|(tool, _)| tool).unwrap_or(self.layer_interaction.tool)
+        } else {
+            self.layer_interaction.tool
+        };
+        if !matches!(tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints)
+            || self.engine.document().is_locked(layer)
+        {
+            return None;
+        }
+        let selection = self.selected_vector_items().filter(|s| s.layer == layer)?;
+        Some((layer, selection.items.clone()))
+    }
+    pub(super) fn selected_vector_outline_width(&self) -> Option<f32> {
+        self.restyling_vector_paths()?;
+        if let Some(width) = self.vector_moves.width_scrub.as_ref().and_then(|s| s.width) {
+            return Some(width);
+        }
+        self.path_styles()?.outline_width()
+    }
+    fn selected_vector_has_outline(&self, layer: OccurrenceHandle, items: &BTreeSet<ItemId>) -> bool {
+        self.engine.document().scene().vector_layer(layer)
+            .is_some_and(|object| object.selected_paths(items).into_iter().any(|(_, path)| path.style.strokes().next().is_some()))
+    }
+    pub(super) fn begin_vector_color_scrub(&mut self) {
+        self.cancel_vector_color_scrub();
+        let Some((layer, items)) = self.restyling_vector_paths() else { return };
+        let Some(object) = self.engine.document().scene().vector_layer(layer).cloned() else { return };
+        self.vector_moves.color_scrub = Some(VectorRestyleScrub::new(layer, items, object));
+    }
+    pub(super) fn commit_vector_color_scrub(&mut self) -> Result<bool, String> {
+        let Some(scrub) = self.vector_moves.color_scrub.take() else { return Ok(false) };
+        self.finish_vector_restyle_scrub(scrub)
+    }
+    pub(super) fn cancel_vector_color_scrub(&mut self) -> bool {
+        let Some(_) = self.vector_moves.color_scrub.take() else { return false };
+        self.end_path_preview();
+        true
+    }
+    pub(super) fn begin_vector_width_scrub(&mut self) {
+        self.cancel_vector_width_scrub();
+        let Some((layer, items)) = self.restyling_vector_paths() else { return };
+        if !self.selected_vector_has_outline(layer, &items) { return; }
+        let Some(object) = self.engine.document().scene().vector_layer(layer).cloned() else { return };
+        self.vector_moves.width_scrub = Some(VectorRestyleScrub::new(layer, items, object));
+    }
+    pub(super) fn commit_vector_width_scrub(&mut self) -> Result<bool, String> {
+        let Some(scrub) = self.vector_moves.width_scrub.take() else { return Ok(false) };
+        let committed = self.finish_vector_restyle_scrub(scrub)?;
+        self.refresh_tools();
+        Ok(committed)
+    }
+    pub(super) fn cancel_vector_width_scrub(&mut self) -> bool {
+        let Some(_) = self.vector_moves.width_scrub.take() else { return false };
+        self.end_path_preview();
+        self.refresh_tools();
+        true
+    }
+    fn finish_vector_restyle_scrub(&mut self, scrub: VectorRestyleScrub) -> Result<bool, String> {
+        self.end_path_preview();
+        let Some(changes) = scrub.latest.filter(|changes| !changes.is_empty()) else { return Ok(false) };
+        let document = self.engine.document();
+        if document.is_locked(scrub.layer) { return Ok(false); }
+        let Some(current) = document.scene().vector_layer(scrub.layer) else { return Ok(false) };
+        if !current.same_root(&scrub.original) { return Ok(false); }
+        let updated = scrub.original.with_paths(changes).map_err(str::to_string)?;
+        if updated == scrub.original { return Ok(false); }
+        let edit = document.vector_object_edit(scrub.layer, updated).map_err(|e| e.to_string())?;
+        self.layer_edit(edit)?;
+        self.refresh_document();
+        self.refresh_commands();
+        Ok(true)
+    }
+    fn commit_vector_restyle(
+        &mut self,
+        layer: OccurrenceHandle,
+        items: &BTreeSet<ItemId>,
+        mut transform: impl FnMut(&Style) -> Option<Style>,
+    ) -> Result<bool, String> {
+        let document = self.engine.document();
+        let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let mut styles: HashMap<usize, Option<Arc<Style>>> = HashMap::new();
+        let changes: Vec<(Position, PathItem)> = object.selected_paths(items).into_iter().filter_map(|(position, path)| {
+            let style = styles.entry(Arc::as_ptr(&path.style) as usize)
+                .or_insert_with(|| transform(&path.style).map(Arc::new)).clone()?;
+            Some((position, path.with_style(style)))
+        }).collect();
+        if changes.is_empty() { return Ok(false); }
+        let edit = document.vector_object_edit(layer, object.with_paths(changes).map_err(str::to_string)?).map_err(|e| e.to_string())?;
+        self.layer_edit(edit)?;
+        self.refresh_document();
+        self.refresh_commands();
+        Ok(true)
+    }
+    pub(super) fn recolor_selected_vector_paths(&mut self, before: VectorColorSnapshot) -> Result<(u32, bool), String> {
+        let fg_changed = self.state.colors.foreground != before.fg;
+        let bg_changed = self.state.colors.background != before.bg;
+        if (!fg_changed && !bg_changed)
+            || self.state.document_file.epoch != before.epoch
+            || self.engine.document().revision != before.revision
+            || self.state.colors.rgb_space() != before.space
+            || self.state.colors.hdr_depth() != before.depth
+            || (before.scrubbing && self.vector_moves.color_scrub.is_none())
+        {
+            return Ok((0, false));
+        }
+        let Some((layer, items)) = self.restyling_vector_paths() else { return Ok((0, false)) };
+        let fg = Paint::color(self.state.colors.foreground);
+        let bg = Paint::color(self.state.colors.background);
+        let scrubbing = self.vector_moves.color_scrub.as_ref()
+            .is_some_and(|s| s.layer == layer && s.items == items);
+        if scrubbing {
+            let colors_now = (self.state.colors.foreground, self.state.colors.background);
+            let scrub = self.vector_moves.color_scrub.as_mut().unwrap();
+            if scrub.last_colors == Some(colors_now) {
+                return Ok((0, false));
+            }
+            scrub.last_colors = Some(colors_now);
+            scrub.fg_changed |= fg_changed;
+            scrub.bg_changed |= bg_changed;
+            let (use_fg, use_bg) = (scrub.fg_changed, scrub.bg_changed);
+            let preview = scrub.apply(|style| recolored_style(style, &fg, &bg, use_fg, use_bg));
+            self.preview_vector_paths(layer, items, preview);
+            return Ok((0, true));
+        }
+        let committed = self.commit_vector_restyle(layer, &items, |style| recolored_style(style, &fg, &bg, fg_changed, bg_changed))?;
+        Ok((if committed { regions::DOCUMENT } else { 0 }, committed))
+    }
+    pub(super) fn edit_selected_vector_width(&mut self, value: Option<f32>, phase: Option<ContactPhase>) -> Result<Option<(u32, bool)>, String> {
+        if self.selected_vector_outline_width().is_none() && self.vector_moves.width_scrub.is_none() {
+            return Ok(None);
+        }
+        let mut doc_changed = false;
+        match phase {
+            Some(ContactPhase::Down) => self.begin_vector_width_scrub(),
+            Some(ContactPhase::Cancel) => {
+                let cancelled = self.cancel_vector_width_scrub();
+                return Ok(Some((regions::BRUSH | if cancelled { regions::DOCUMENT } else { 0 }, cancelled)));
+            }
+            Some(ContactPhase::Move | ContactPhase::Up) | None => {}
+        }
+        if let Some(value) = value {
+            NumericControl::brush_size()
+                .validate(value, MessageId::TOOL_SETTING_SIZE)
+                .map_err(|reason| reason.message(&self.state.localization))?;
+            doc_changed |= self.set_selected_vector_outline_width(value)?;
+        }
+        if phase == Some(ContactPhase::Up) {
+            doc_changed |= self.commit_vector_width_scrub()?;
+        }
+        let wake = doc_changed || value.is_some();
+        Ok(Some((regions::BRUSH | if doc_changed { regions::DOCUMENT } else { 0 }, wake)))
+    }
+    fn set_selected_vector_outline_width(&mut self, value: f32) -> Result<bool, String> {
+        let Some((layer, items)) = self.restyling_vector_paths() else { return Ok(false) };
+        let width = f64::from(value);
+        let scrubbing = self.vector_moves.width_scrub.as_ref()
+            .is_some_and(|s| s.layer == layer && s.items == items);
+        if scrubbing {
+            let scrub = self.vector_moves.width_scrub.as_mut().unwrap();
+            scrub.width = Some(value);
+            let preview = scrub.apply(|style| resized_style(style, width));
+            self.preview_vector_paths(layer, items, preview);
+            self.refresh_tools();
+            return Ok(false);
+        }
+        let committed = self.commit_vector_restyle(layer, &items, |style| resized_style(style, width))?;
+        self.refresh_tools();
+        Ok(committed)
+    }
     pub(super) fn set_path_property(&mut self, layer: OccurrenceHandle, key: &str, value: &EffectValue) -> Result<(), String> {
         let document = self.engine.document();
         if document.is_locked(layer) { return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string()); }
@@ -131,9 +488,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
         let defaults = (Paint::color(self.state.colors.background), Paint::color(self.state.colors.foreground), f64::from(self.state.brush.diameter));
         let rule = match (key, value) { (OVERLAPS, EffectValue::Choice(index)) => Some(*RULES.get(*index as usize).ok_or("Unknown choice")?), (OVERLAPS, _) => return Err("Unknown choice".into()), _ => None };
+        let shape_key = matches!(key, SHAPE_CORNER_RADIUS | SHAPE_CORNERS | SHAPE_POINTS | SHAPE_INNER_RADIUS);
         let mut styles: HashMap<usize, Option<Arc<Style>>> = HashMap::new();
         let mut restyle = |path: &PathItem| -> Option<PathItem> {
             if let Some(rule) = rule { return (path.fill_rule != rule).then(|| PathItem { fill_rule: rule, ..path.clone() }); }
+            if shape_key {
+                let shape = path.shape.as_deref()?;
+                let updated = reshaped(shape, key, value)?;
+                return path.with_shape(updated).ok();
+            }
             let style = styles.entry(Arc::as_ptr(&path.style) as usize)
                 .or_insert_with(|| restyled(&path.style, key, value, (&defaults.0, &defaults.1, defaults.2)).map(Arc::new)).clone()?;
             Some(path.with_style(style))

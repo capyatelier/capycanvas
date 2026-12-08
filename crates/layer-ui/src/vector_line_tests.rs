@@ -3717,3 +3717,157 @@ fn vector_hover_cues_highlight_paths_preview_curves_and_show_close_ring() {
     let close_marker1 = overlay(&s).iter().filter(|seg| seg.marker == 1.).count();
     assert_eq!(close_marker1, open_marker1 + 12, "hovering the first anchor with >=2 points shows the 12-segment close ring");
 }
+
+#[test]
+fn familiar_color_size_and_live_shape_controls_restyle_selected_vector_paths() {
+    use layer_core::authored::vector::{Fill, ItemId, LiveShape, Paint, PaintEntry, PathItem, ShapeKind, Stroke, Style};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::EffectValue;
+    let (mut s, handle) = vector_session();
+    let red = RgbColor::new(RgbSpace::Srgb, [0.9, 0.1, 0.1, 1.]).unwrap();
+    let green = RgbColor::new(RgbSpace::Srgb, [0.1, 0.8, 0.2, 1.]).unwrap();
+    let blue = RgbColor::new(RgbSpace::Srgb, [0.1, 0.2, 0.9, 1.]).unwrap();
+    let gold = RgbColor::new(RgbSpace::Srgb, [0.95, 0.75, 0.1, 1.]).unwrap();
+
+    let outline_only = PathItem::new(
+        ItemId(1),
+        straight(1, &[[100., 100.], [300., 100.]], false).geometry,
+        Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(RgbColor::BLACK), 6.))])),
+    );
+    let fill_only = PathItem::new(
+        ItemId(2),
+        straight(2, &[[100., 200.], [300., 200.], [300., 300.]], true).geometry,
+        Arc::new(Style::new(vec![PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::BLACK), unknown: None })])),
+    );
+    let both = PathItem::new(
+        ItemId(3),
+        straight(3, &[[100., 350.], [300., 350.], [300., 450.]], true).geometry,
+        Arc::new(Style::new(vec![
+            PaintEntry::Fill(Fill { paint: Paint::color(RgbColor::WHITE), unknown: None }),
+            PaintEntry::Stroke(Stroke::new(Paint::color(RgbColor::BLACK), 8.)),
+        ])),
+    );
+    put_paths(&mut s, handle, vec![outline_only, fill_only, both]);
+
+    let path_by = |s: &UiSession<Recorder>, id: u64| {
+        s.engine.document().scene().vector_layer(handle).unwrap().paths().find(|(_, p)| p.id == ItemId(id)).unwrap().1.clone()
+    };
+    let stroke_rgb = |p: &PathItem| p.style.strokes().last().and_then(|st| st.paint.rgb()).unwrap();
+    let fill_rgb = |p: &PathItem| p.style.entries.iter().find_map(|e| if let PaintEntry::Fill(f) = e { f.paint.rgb() } else { None }).unwrap();
+
+    s.dispatch(UiAction::SetColor { rgba: [0.9, 0.1, 0.1, 1.] }).unwrap();
+    assert_eq!(stroke_rgb(&path_by(&s, 1)), RgbColor::BLACK, "Paint tool does not recolor paths");
+
+    invoke(&mut s, CommandId::ScaleRotate);
+    assert_eq!(ToolbarNumericBinding::BrushSize.field(&s.state).map(|f| f.value), Some(6.));
+
+    let cp = s.engine.checkpoint();
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color: red } }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color: green } }).unwrap();
+    assert_eq!(s.engine.checkpoint(), cp, "color scrub previews before committing");
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Up }).unwrap();
+    assert_ne!(s.engine.checkpoint(), cp);
+    assert_eq!(stroke_rgb(&path_by(&s, 1)), green, "outline-only recolors outline");
+    assert_eq!(fill_rgb(&path_by(&s, 2)), green, "fill-only recolors fill");
+    assert_eq!(stroke_rgb(&path_by(&s, 3)), green, "both: foreground recolors outline");
+    assert_eq!(fill_rgb(&path_by(&s, 3)), RgbColor::WHITE, "both: foreground leaves fill alone");
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), cp, "entire color scrub is one undo step");
+
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Definition { color: green } }).unwrap();
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Cancel }).unwrap();
+    assert_eq!(s.engine.checkpoint(), cp, "cancelling a color scrub leaves paths and undo stack unchanged");
+    assert_eq!(stroke_rgb(&path_by(&s, 1)), RgbColor::BLACK);
+
+    s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Background, color: blue } }).unwrap();
+    assert_eq!(stroke_rgb(&path_by(&s, 1)), blue, "outline-only follows background color change too");
+    assert_eq!(fill_rgb(&path_by(&s, 2)), blue, "fill-only follows background color change too");
+    assert_eq!(fill_rgb(&path_by(&s, 3)), blue, "both: background recolors fill");
+    assert_eq!(stroke_rgb(&path_by(&s, 3)), RgbColor::BLACK, "both: background leaves outline alone");
+
+    let palette_swatch = s.state.color_library.active_palette().swatches[0].clone();
+    s.dispatch(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: palette_swatch.id } } }).unwrap();
+    assert_eq!(stroke_rgb(&path_by(&s, 1)), palette_swatch.color, "palette swatch recolors selection");
+
+    let picked_linear = [0.25_f32, 0.5, 0.75, 1.];
+    let picked = RgbColor::from_linear(s.engine.document().composition().color.space, picked_linear).unwrap();
+    s.eyedropper.queue(layer_render::ColorSampleSource::Composite, [32, 32]);
+    s.frame(10_000_000, 10_000_000).unwrap();
+    let request = *s.renderer_mut().sample_requests.last().unwrap();
+    s.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: request.request_id, rgba: picked_linear });
+    s.frame(20_000_000, 20_000_000).unwrap();
+    assert_eq!(stroke_rgb(&path_by(&s, 1)), picked, "eyedropper recolors selection");
+
+    let temp_linear = [0.8_f32, 0.3, 0.2, 1.];
+    let temp_picked = RgbColor::from_linear(s.engine.document().composition().color.space, temp_linear).unwrap();
+    invoke(&mut s, CommandId::Eyedropper);
+    let p = surface_at(&s, [150., 150.]);
+    s.input(pointer_input(99, ContactPhase::Down, PointerKind::Pen, PointerButton::Primary, [p.x, p.y], 25)).unwrap();
+    s.frame(30_000_000, 30_000_000).unwrap();
+    let req2 = *s.renderer_mut().sample_requests.last().unwrap();
+    s.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: req2.request_id, rgba: temp_linear });
+    s.frame(40_000_000, 40_000_000).unwrap();
+    s.input(pointer_input(99, ContactPhase::Up, PointerKind::Pen, PointerButton::Primary, [p.x, p.y], 45)).unwrap();
+    s.frame(50_000_000, 50_000_000).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move, "temporary eyedropper returns to Move");
+    assert_eq!(stroke_rgb(&path_by(&s, 1)), temp_picked, "temporary eyedropper recolors selection");
+
+    let before_size = s.engine.checkpoint();
+    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down } }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 14. }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 22. }).unwrap();
+    assert_eq!(s.engine.checkpoint(), before_size, "size scrub previews before committing");
+    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Up } }).unwrap();
+    assert_ne!(s.engine.checkpoint(), before_size);
+    assert_eq!(path_by(&s, 1).style.strokes().last().unwrap().width, 22.);
+    assert_eq!(path_by(&s, 3).style.strokes().last().unwrap().width, 22.);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), before_size, "entire size scrub is one undo step");
+
+    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(12.) }).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(18.) }).unwrap();
+    assert_eq!(s.engine.checkpoint(), before_size, "tool-setting contact previews before committing");
+    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Cancel, value: None }).unwrap();
+    assert_eq!(s.engine.checkpoint(), before_size, "cancelling tool-setting contact leaves width unchanged");
+    assert_eq!(path_by(&s, 1).style.strokes().last().unwrap().width, 6.);
+    s.dispatch(UiAction::SetBrushSize { value: 15. }).unwrap();
+    assert_eq!(path_by(&s, 1).style.strokes().last().unwrap().width, 15., "SetBrushSize restyles selected outline width");
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.checkpoint(), before_size);
+
+    let layer_id = occurrence_token(handle);
+    let shape_cases = [
+        (ShapeKind::Rectangle { radii: [0.; 4] }, "path_corner_radius", 24.0_f32),
+        (ShapeKind::Polygon { corners: 5 }, "path_shape_corners", 7.0_f32),
+        (ShapeKind::Star { points: 5, inner: 0.5 }, "path_shape_points", 8.0_f32),
+    ];
+    for (kind, key, next) in shape_cases {
+        let shape = LiveShape { kind, center: [300., 300.], size: [200., 160.], rotation: 0. };
+        let item = PathItem::new(ItemId(10), Arc::new(shape.geometry().unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(Paint::color(gold), 4.))]))).with_shape(shape).unwrap();
+        put_paths(&mut s, handle, vec![item]);
+        invoke(&mut s, CommandId::SelectAll);
+        assert!(s.state.layer_properties.controls.iter().any(|c| c.key == key), "Properties exposes {key}");
+        s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: layer_id, key: key.into(), value: EffectValue::Number(next) } }).unwrap();
+        let updated = path_by(&s, 10);
+        match (key, updated.shape.as_deref().unwrap().kind) {
+            ("path_corner_radius", ShapeKind::Rectangle { radii }) => assert_eq!(radii, [24.; 4]),
+            ("path_shape_corners", ShapeKind::Polygon { corners }) => assert_eq!(corners, 7),
+            ("path_shape_points", ShapeKind::Star { points, .. }) => {
+                assert_eq!(points, 8);
+                s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: layer_id, key: "path_inner_radius".into(), value: EffectValue::Number(0.3) } }).unwrap();
+                assert!(matches!(path_by(&s, 10).shape.as_deref().unwrap().kind, ShapeKind::Star { points: 8, inner } if (inner - 0.3).abs() < 1e-4));
+            }
+            other => panic!("unexpected shape: {other:?}"),
+        }
+    }
+    invoke(&mut s, CommandId::EditPoints);
+    let anchor = path_by(&s, 10).geometry.subpaths()[0].anchor(0).point();
+    let from = surface_at(&s, anchor);
+    let to = surface_at(&s, [anchor[0] + 30., anchor[1] + 20.]);
+    press(&mut s, 500, &[from, to]);
+    assert!(path_by(&s, 10).shape.is_none(), "point edit clears LiveShape");
+    assert!(!s.state.layer_properties.controls.iter().any(|c| matches!(c.key.as_str(), "path_corner_radius" | "path_shape_corners" | "path_shape_points" | "path_inner_radius")));
+}

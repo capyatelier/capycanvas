@@ -110,7 +110,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn commit_color_contact(&mut self, scope: Option<ColorContactScope>) -> u32 {
         if !self.color_history.contact.as_ref().is_some_and(|contact| contact.scope == scope) { return 0; }
         let before = self.paint_history_capabilities();
-        if self.end_color_contact() && self.paint_history_capabilities() != before { regions::BRUSH } else { 0 }
+        let ended = self.end_color_contact();
+        let committed = self.commit_vector_color_scrub().unwrap_or(false);
+        (if ended && self.paint_history_capabilities() != before { regions::BRUSH } else { 0 })
+            | if committed { regions::DOCUMENT } else { 0 }
     }
     pub(super) fn step_paint(&mut self, redo: bool) -> Result<(u32, bool), String> {
         self.end_color_contact();
@@ -133,20 +136,29 @@ impl<R: CanvasRenderer> UiSession<R> {
             ContactPhase::Down => {
                 if scope.is_some() || self.color_history.contact.as_ref().is_some_and(|c| c.scope.is_some()) {
                     self.end_color_contact();
+                    let _ = self.commit_vector_color_scrub();
                 }
                 self.color_history.contact = Some(ColorHistoryContact { mask, start: self.paints(mask).1.clone(), scope });
+                if !mask { self.begin_vector_color_scrub(); }
                 Ok((0, false))
             }
             ContactPhase::Move => Ok((0, false)),
-            ContactPhase::Up => Ok((self.commit_color_contact(scope), false)),
+            ContactPhase::Up => {
+                let regions = self.commit_color_contact(scope);
+                Ok((regions, regions & regions::DOCUMENT != 0))
+            }
             ContactPhase::Cancel => {
-                let Some(ColorHistoryContact { mask: started, start, .. }) = self.color_history.contact.take() else { return Ok((0, false)) };
+                let cancelled_vector = self.cancel_vector_color_scrub();
+                let Some(ColorHistoryContact { mask: started, start, .. }) = self.color_history.contact.take() else {
+                    return Ok((0, cancelled_vector));
+                };
                 let colors = self.paints(mask).1;
                 if started != mask || *colors == start || start.rgb_space() != colors.rgb_space() || start.hdr_depth() != colors.hdr_depth() {
-                    return Ok((0, false));
+                    return Ok((0, cancelled_vector));
                 }
                 *colors = start;
-                self.paint_restored(mask)
+                let (regions, wake) = self.paint_restored(mask)?;
+                Ok((regions, wake || cancelled_vector))
             }
         }
     }
@@ -171,7 +183,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let mut result = apply(self, action);
                 if let Ok(change) = &mut result {
                     if retired_bubble { change.regions |= regions::BUBBLES; }
-                } else if phase == ContactPhase::Down { self.color_history.contact.take(); }
+                } else if phase == ContactPhase::Down {
+                    self.color_history.contact.take();
+                    self.cancel_vector_color_scrub();
+                }
                 result
             }
             (phase @ (ContactPhase::Up | ContactPhase::Cancel), None) if active => {

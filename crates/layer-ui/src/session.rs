@@ -3157,10 +3157,23 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn dispatch(&mut self, action: UiAction) -> Result<UiChange, String> {
         if !action.is_host_report() {self.storage_activity.touch();}
         self.sync_workspace_view();
+        let before_colors = self.vector_color_snapshot();
         let mut result=self.dispatch_inner(action);
+        if let Ok(change) = &mut result {
+            match self.recolor_selected_vector_paths(before_colors) {
+                Ok((regions, wake)) if regions != 0 || wake => {
+                    *change = change.merged(self.changed(regions, wake));
+                }
+                Ok(_) => {}
+                Err(error) => result = Err(error),
+            }
+        }
         self.sync_workspace_view();
         let retired = self.retire_stale_scoped_color_contact();
-        if let Ok(change) = &mut result { change.regions |= retired; }
+        if let Ok(change) = &mut result {
+            change.regions |= retired;
+            change.canvas_wake |= retired & regions::DOCUMENT != 0;
+        }
         result
     }
 
@@ -3464,11 +3477,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     PhoneAction::Slider { control, phase } => {
                         let binding = control.slider().ok_or("Not a slider")?;
-                        match phase {
-                            ContactPhase::Down => {
-                                self.state.phone.slider = binding.field(&self.state)
-                                    .map(|field| (control, field.value, self.state.toolbar_context()));
+                        if binding == ToolbarNumericBinding::BrushSize
+                            && let Some((regions, wake)) = self.edit_selected_vector_width(None, Some(phase))?
+                        {
+                            match phase {
+                                ContactPhase::Down => self.state.phone.slider = binding.field(&self.state)
+                                    .map(|field| (control, field.value, self.state.toolbar_context())),
+                                ContactPhase::Cancel | ContactPhase::Up => self.state.phone.slider = None,
+                                ContactPhase::Move => (),
                             }
+                            return Ok(self.changed(regions, wake));
+                        }
+                        match phase {
+                            ContactPhase::Down => self.state.phone.slider = binding.field(&self.state)
+                                .map(|field| (control, field.value, self.state.toolbar_context())),
                             ContactPhase::Cancel => self.cancel_phone_slider()?,
                             ContactPhase::Up => self.state.phone.slider = None,
                             ContactPhase::Move => (),
@@ -4232,6 +4254,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_tools();
                 (BRUSH,true)
             }
+            UiAction::SetBrushSize { value } if self.selected_vector_outline_width().is_some() => {
+                self.edit_selected_vector_width(Some(value), None)?.unwrap_or((BRUSH, false))
+            }
             UiAction::SetBrushSize { value } => {
                 NumericControl::brush_size().validate(value, MessageId::TOOL_SETTING_SIZE).map_err(|reason| reason.message(&self.state.localization))?;
                 self.state.brush.diameter = value;
@@ -4427,6 +4452,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         save_settings = true;
                     }
                     (if changed_drying || save_settings { BRUSH | SETTINGS } else { 0 }, false)
+                } else if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(value, Some(phase))? {
+                    return Ok(self.changed(regions, wake));
                 } else if id != "liquify_amount" {
                     return if let Some(value) = value { self.dispatch(UiAction::SetToolSetting { id, value }) }
                         else { Ok(UiChange::default()) };
@@ -4442,6 +4469,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             UiAction::SetToolSetting { id, value } => {
+                if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None)? {
+                    return Ok(self.changed(regions, wake));
+                }
                 if id == "liquify_amount" {
                     self.adjust_liquify(value)?;
                     return Ok(self.changed(if self.liquify_preview_active() { BRUSH } else { BRUSH | DOCUMENT | COMMANDS }, true));
@@ -5576,6 +5606,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         changed |= self.poll_calibration();
         changed |= self.poll_auto_levels();
         changed |= self.poll_targeted_curve();
+        let before_colors = self.vector_color_snapshot();
         if !self.engine.has_pending_document_edits()
             && let Some(color) = self.eyedropper.poll(self.engine.backend_mut(), sample_space)? {
             if self.eyedropper.picking.previous.is_some() {
@@ -5617,6 +5648,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.cancel_picker();
             changed |= regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW;
         }
+        changed |= self.recolor_selected_vector_paths(before_colors)?.0;
         let unpublished_preview = preview == Some([revision, self.engine.document().revision]) && !self.layer_interaction.changed
             && self.engine.document().working.generation == working_generation && self.path_styles() == self.vector_moves.shown_styles;
         if (self.engine.document().revision != revision || self.layer_interaction.changed) && !unpublished_preview {
@@ -6968,6 +7000,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .map(ToolSetting::ungrouped)
                 .chain(self.region_tools.controls(&self.state.localization).into_iter().filter(|c| c.id == "grain_depth"))
                 .collect()
+        } else if let Some(width) = self.selected_vector_outline_width() {
+            vec![ToolSetting {
+                preview: false,
+                id: "size",
+                label: self.state.localization.text(MessageId::TOOL_CONTROL_LINE_WIDTH),
+                label_id: MessageId::TOOL_CONTROL_LINE_WIDTH,
+                group_id: "",
+                group: std::sync::Arc::from(""),
+                numeric: NumericControl::brush_size(),
+                value: width,
+                details: Default::default(),
+            }]
         } else {
             Vec::new()
         };
