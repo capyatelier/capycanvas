@@ -693,8 +693,8 @@ impl PreviewPipeline {
         encoder: &mut crate::submission::CommandEncoder, mut limit: usize, mut reductions: usize,
     ) -> Result<bool, GpuRasterError> {
         {
-            let ready = r.compilation.require([&self.draw], startup::VALIDATION)
-                & r.compilation.require([&self.bounds.measure, &self.reduce], startup::VALIDATION);
+            let ready = r.compilation.require([&self.draw], startup::OTHER)
+                & r.compilation.require([&self.bounds.measure, &self.reduce], startup::OTHER);
             if !ready { return Ok(false); }
         }
         let revision = (r.artwork_revision, r.selection_paint_revision);

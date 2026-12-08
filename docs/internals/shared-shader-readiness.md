@@ -144,12 +144,15 @@ held-canvas recipes. Once startup has prepared the drawing, which applies its
 paper lighting, the presenter requires the viewport entry it will show, the lit
 one for lit paper, before the first canvas frame. A frame requires the pair's
 stand-in entry only while the presented page has a stand-in; otherwise that
-entry compiles right after at Validation priority. Prediction and encoding share the display-source selector,
+entry compiles at Visible priority once input pauses. Prediction and encoding share the display-source selector,
 including retained display backups. The first ready canvas frame declares the
 other viewport variants at Validation priority, which runs without idle admission
 behind required work. A later source change promotes only its bound variant.
 Shared native composition declares configured chrome before presentation. A visible
-Navigator joins that gate; hidden overview and picker recipes remain optional.
+in-surface Navigator does not join that gate: its overview, like layer thumbnails,
+compiles at Visible priority once input pauses, so it never delays the first
+stroke. A standalone Navigator surface still waits for its own recipe. Hidden
+overview and picker recipes remain optional.
 Optional drawing skips cold recipes and repaints when they become ready.
 A raster backing that is still being produced, such as a finished stroke or a
 cleared selection, adds no watercolor preparation of its own: resident wet pages,

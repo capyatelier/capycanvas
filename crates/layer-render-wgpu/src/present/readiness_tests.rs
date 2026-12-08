@@ -21,8 +21,8 @@ fn first_ready_frame_without_a_stand_in_requires_only_its_main_viewport_entry() 
         &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline])).unwrap();
     let stand_in = r.presentation_page(None).is_some_and(|page| page.stand_in_scale() != 0.);
     let ready = presenter.pipelines_ready(&r);
-    let stand_in_after = crate::compile::tests::requested(&r.compilation, &presenter.pipeline[1], crate::startup::VALIDATION)
-        && !crate::compile::tests::requested(&r.compilation, &presenter.pipeline[1], crate::startup::DOCUMENT);
+    let stand_in_after = crate::compile::tests::requested(&r.compilation, &presenter.pipeline[1], crate::startup::OTHER)
+        && !crate::compile::tests::requested(&r.compilation, &presenter.pipeline[1], crate::startup::VALIDATION);
     let (_, target) = crate::create_target(r.device(), extent, wgpu::TextureFormat::Rgba8Unorm, "first viewport variant");
     let mut encoder = r.device().create_command_encoder(&Default::default());
     presenter.encode(&r, &mut encoder, &target, crate::test_support::view(extent), [0.; 4]).unwrap();
@@ -34,8 +34,96 @@ fn first_ready_frame_without_a_stand_in_requires_only_its_main_viewport_entry() 
     drop(r);
     crate::finish_shader_compiler_shutdown();
     assert!(!stand_in, "the first ready frame presents a page without a stand-in");
-    assert!(stand_in_after, "the stand-in entry compiles after the frame, which does not wait for it");
+    assert!(stand_in_after, "the stand-in entry compiles once input pauses, and the frame does not wait for it");
     assert!(ready && encoded, "the frame draws once its main entry compiles, while the lit variants stay cold");
+}
+
+#[test]
+fn a_shown_navigator_never_holds_canvas_frames_and_appears_once_its_pipeline_compiles() {
+    let extent = [64; 2];
+    let document = crate::scene::scale::tests::document_at(extent);
+    let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    let all = layer_core::SceneScope::All;
+    crate::test_support::submit_settled(
+        &mut r,
+        crate::test_support::packet(document.scene().with_scope(&all), extent),
+    );
+    let batch = r.compilation.batch();
+    let mut presenter =
+        ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb)
+            .unwrap();
+    presenter.set_overviews(
+        &r,
+        &[OverviewPlacement {
+            bounds: [4., 4., 24., 16.],
+            clip: None,
+            work_area: [[0.; 2]; 4],
+            outline_linear: [1.; 3],
+            scale: 1.,
+            opacity: 1.,
+        }],
+    );
+    pollster::block_on(r.compilation.prepare_all([
+        &presenter.pipeline[0],
+        &presenter.surround_pipeline,
+        &presenter.cursor_pipeline,
+        &presenter.recipes.transition.pipeline,
+    ]))
+    .unwrap();
+    let overview = presenter.overview_pipeline.clone().unwrap();
+    let ready = presenter.pipelines_ready(&r);
+    let overview_later =
+        crate::compile::tests::requested(&r.compilation, &overview, crate::startup::OTHER)
+            && !crate::compile::tests::requested(
+                &r.compilation,
+                &overview,
+                crate::startup::VALIDATION,
+            );
+    let (_, target) = crate::create_target(
+        r.device(),
+        extent,
+        wgpu::TextureFormat::Rgba8Unorm,
+        "navigator readiness",
+    );
+    let view = crate::test_support::view(extent);
+    let mut encoder = r.device().create_command_encoder(&Default::default());
+    presenter
+        .encode(&r, &mut encoder, &target, view, [0.; 4])
+        .unwrap();
+    let cold_drawn = presenter.history.overviews.len();
+    let idle_while_cold = !presenter.needs_present(&r, view, [0.; 4]);
+    pollster::block_on(r.compilation.prepare_all([&overview])).unwrap();
+    let presents_when_compiled = presenter.needs_present(&r, view, [0.; 4]);
+    presenter
+        .encode(&r, &mut encoder, &target, view, [0.; 4])
+        .unwrap();
+    let compiled_drawn = presenter.history.overviews.len();
+    drop(encoder);
+    drop(presenter);
+    drop(batch);
+    drop(r);
+    crate::finish_shader_compiler_shutdown();
+    assert!(
+        ready,
+        "canvas frames present while the Navigator overview is still compiling"
+    );
+    assert!(
+        overview_later,
+        "the Navigator overview compiles once input pauses instead of competing with required work"
+    );
+    assert_eq!(
+        cold_drawn, 0,
+        "a frame without the overview pipeline records no drawn Navigator"
+    );
+    assert!(
+        idle_while_cold,
+        "a cold Navigator does not keep requesting frames"
+    );
+    assert!(
+        presents_when_compiled,
+        "the compiled overview asks for a frame that draws the Navigator"
+    );
+    assert_eq!(compiled_drawn, 1, "the next frame draws the Navigator");
 }
 
 #[test]
@@ -219,8 +307,8 @@ fn unused_picker_is_prepared_after_construction_when_idle() {
 }
 
 #[test]
-fn hidden_overview_and_picker_stay_optional_while_visible_navigator_is_required() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+fn hidden_overview_and_picker_stay_optional() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let _batch = r.compilation.batch();
     let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
     presenter.prepare_overviews(&r);
@@ -233,16 +321,6 @@ fn hidden_overview_and_picker_stay_optional_while_visible_navigator_is_required(
     let queued = crate::compile::tests::queued_recipes(&r.compilation);
     for _ in 0..20 { assert!(presenter.pipelines_ready(&r)); }
     assert_eq!(crate::compile::tests::queued_recipes(&r.compilation), queued);
-    r.presentation.navigator = true;
-    assert!(presenter.pipelines_ready(&r), "an available image without a visible slot is not a visible Navigator");
-    presenter.set_overviews(&r, &[crate::OverviewPlacement {bounds: [0., 0., 32., 32.], clip: None, work_area: [[0.; 2]; 4],
-        outline_linear: [0.; 3], scale: 1., opacity: 1.}]);
-    r.presentation.navigator = false;
-    assert!(!presenter.pipelines_ready(&r), "a visible slot must prepare before its first image arrives");
-    r.presentation.navigator = true;
-    assert!(!presenter.pipelines_ready(&r), "a visible Navigator must be ready at the canvas gate");
-    pollster::block_on(r.compilation.prepare_all(presenter.overview_pipeline.iter())).unwrap();
-    assert!(presenter.pipelines_ready(&r));
     assert!(!presenter.picker.pipeline.ready());
 }
 

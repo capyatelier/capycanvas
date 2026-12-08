@@ -679,7 +679,8 @@ impl ViewportPresenter {
     pub fn readback_ready(&mut self, renderer: &WgpuRasterizer) -> bool {
         self.prepare_paper_lighting(renderer);
         let presenter = self.pipelines_ready(renderer);
-        let extra = renderer.compilation.require([&self.picker.pipeline].into_iter().chain(self.recipes.overviews[1].get()), crate::startup::DOCUMENT);
+        let extra = renderer.compilation.require([&self.picker.pipeline].into_iter().chain(self.recipes.overviews[1].get())
+            .chain(self.overview_pipeline.iter().filter(|_| !self.overviews.is_empty())), crate::startup::DOCUMENT);
         let scale = renderer.compilation.require(renderer.scene_pipelines.scale_pipelines(wgpu::TextureFormat::Rgba32Float), crate::startup::DOCUMENT);
         presenter & extra & scale
     }
@@ -778,11 +779,16 @@ impl ViewportPresenter {
             renderer.compilation.require(&shown[..drawn], crate::startup::DOCUMENT);
         }
         for stand_in in pipelines.iter().flat_map(|pair| &pair[drawn..]) {
-            renderer.compilation.warm(stand_in, crate::startup::VALIDATION, renderer.compilation.generation());
+            renderer.compilation.warm(stand_in, crate::startup::OTHER, renderer.compilation.generation());
         }
         let overview = self.standalone_overview || !self.overviews.is_empty();
+        if !self.standalone_overview && !self.overviews.is_empty() {
+            renderer
+                .compilation
+                .require(self.overview_pipeline.iter(), crate::startup::OTHER);
+        }
         let ready = renderer.compilation.require(pipelines.into_iter().flat_map(|pair| &pair[..drawn]).chain([&self.surround_pipeline,&self.cursor_pipeline,&self.recipes.transition.pipeline])
-            .chain(self.overview_pipeline.iter().filter(|_| overview))
+            .chain(self.overview_pipeline.iter().filter(|_| self.standalone_overview))
             .chain(self.backdrop.iter().flat_map(|backdrop|backdrop.pipelines()))
             .chain(self.panels.iter().flat_map(|panels|[&panels.pipeline,&panels.mask_pipeline])),crate::startup::DOCUMENT);
         for pipeline in self.overview_pipeline.iter().filter(|_| !overview)
@@ -1221,7 +1227,7 @@ impl ViewportPresenter {
             || self.fill_reveal!=renderer.fill_reveal
             || self.camera_data.is_none_or(|old| old[62..64] != renderer.clipping_preview.map(f32::from))
             || (!self.overviews.is_empty() && previous.navigator_revision != renderer.navigator.revision)
-            || previous.overviews != self.overviews
+            || previous.overviews != self.drawn_overviews()
             || self.backdrop.as_ref().is_some_and(|b| b.needs_refresh())
             || self.bind_group.is_none()
             || self.document_extent != renderer.document_extent
@@ -1341,6 +1347,18 @@ impl ViewportPresenter {
         layer_render::CanvasFade {
             drawing:self.held.as_ref().and_then(|held|held.canvas.as_ref()).map(|_|if renderer.presentation.showing {renderer.canvas_transition.drawing.unwrap_or(0.)}else{1.}),
             navigator:self.held.as_ref().and_then(|held|held.navigator.as_ref()).map(|_|if renderer.presentation.navigator {renderer.canvas_transition.navigator.unwrap_or(0.)}else{1.}),
+        }
+    }
+
+    fn drawn_overviews(&self) -> &[[f32; 21]] {
+        if self
+            .overview_pipeline
+            .as_ref()
+            .is_some_and(crate::Deferred::ready)
+        {
+            &self.overviews
+        } else {
+            &[]
         }
     }
 
@@ -1716,8 +1734,8 @@ impl ViewportPresenter {
             });
             // A distant Navigator must not turn a short stroke into a nearly
             // full-screen render area. Only merge intersecting damage regions.
-            if previous.overviews != self.overviews {
-                for o in previous.overviews.iter().chain(self.overviews.iter()) {
+            if previous.overviews != self.drawn_overviews() {
+                for o in previous.overviews.iter().chain(self.drawn_overviews()) {
                     let pad = o[16] * 3. + 2.;
                     crate::present_damage::add_region(
                         &mut regions,
@@ -1735,6 +1753,7 @@ impl ViewportPresenter {
                             .intersect(crate::present_damage::surface_bounds([o[17], o[18], o[19], o[20]], view, self.quarter_turns)));
                 }
             }
+            let overview_ready = !self.drawn_overviews().is_empty();
             let previous = &mut self.history;
             previous.drawn(&renderer.device, encoder);
             previous.revision = renderer.composite_revision;
@@ -1747,7 +1766,10 @@ impl ViewportPresenter {
             previous.screen = self.screen_options;
             previous.cursor = cursor;
             previous.picker = self.picker.bounds();
-            previous.overviews.clone_from(&self.overviews);
+            previous.overviews.clear();
+            if overview_ready {
+                previous.overviews.extend_from_slice(&self.overviews);
+            }
             for area in std::mem::take(&mut self.overlay_damage).into_iter().filter(|_| !full) {
                 crate::present_damage::add_region(&mut regions, area);
             }
@@ -1975,7 +1997,7 @@ impl ViewportPresenter {
         if capture_before.is_some() {self.bind_group=None;}
         self.overlays_changed = false;
         if overview_only {
-            self.history.overviews.clone_from(&self.overviews);
+            self.history.overviews = self.drawn_overviews().to_vec();
             self.history.drawn(&renderer.device,encoder);
             self.history.navigator_revision=renderer.navigator.revision;
             self.history.hdr=self.hdr_options;
