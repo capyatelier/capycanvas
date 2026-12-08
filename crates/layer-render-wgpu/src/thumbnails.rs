@@ -358,7 +358,7 @@ impl ReducedLayer {
     fn current(&self, r: &WgpuRasterizer) -> BTreeMap<[u32; 2], Option<u64>> {
         let backed = |c: [u32; 2]| r.native_backing(self.id).and_then(|data| data.tiles.get(&layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: c })).map(layer_core::raster::RasterTile::identity);
         let block = PixelRect::new(self.origin[0], self.origin[1], self.origin[0] + (PAGE_SIZE << self.level), self.origin[1] + (PAGE_SIZE << self.level));
-        r.paint_layers.iter().filter(|l| l.id == self.id).flat_map(|l| l.pages.iter().map(|p| p.coordinate)).chain(r.native_color_coordinates(self.id))
+        r.authored_color_coordinates(self.id).into_iter()
             .filter(|c| !page_rect(*c).intersect(PixelRect::full(self.extent)).is_empty() && page_rect(*c).intersect(block) == page_rect(*c))
             .map(|c| (c, backed(c))).collect()
     }
@@ -620,9 +620,8 @@ impl PreviewPipeline {
                 .filter(|key| key.plane == layer_core::raster::RasterPlane::Mask).map(|key| key.coordinate));
         } else if generator.is_some() || objects.is_some() {
             coordinates.insert([0; 2]);
-        } else if let Some(layer) = r.paint_layers.iter().find(|l| l.id == id) {
-            coordinates.extend(layer.pages.iter().map(|p| p.coordinate));
-            coordinates.extend(r.native_color_coordinates(id));
+        } else if r.paint_layers.iter().any(|l| l.id == id) {
+            coordinates.extend(r.authored_color_coordinates(id));
         }
         let offset = r.artwork_frame.as_ref().map(|frame| frame.scene.view().target_offset(id));
         let mut placed = generator.is_none() && objects.is_none() && offset.is_some_and(|offset| offset != [0; 2]);

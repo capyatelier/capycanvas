@@ -1055,6 +1055,52 @@ fn reduced_thumbnails_frame_and_fill_content_that_leaves_most_of_its_pages_trans
 }
 
 #[test]
+fn thumbnails_keep_authored_pixels_while_native_transform_preview_enters_new_pages() {
+    let extent = [800, 600];
+    let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Paint 0".into(), paper: "Paper".into() });
+    let paper = doc.scene().order()[1];
+    doc.artwork.occurrences.get_mut(paper).unwrap().visible = false;
+    let descriptor = doc.composition().color.paint_descriptor();
+    let color = [220u8, 60, 40, 255];
+    let pixels: Vec<u8> = (0..PAGE_SIZE * PAGE_SIZE).flat_map(|i| {
+        let [x, y] = [i % PAGE_SIZE, i / PAGE_SIZE];
+        if (100..190).contains(&x) && (140..240).contains(&y) { color } else { [0; 4] }
+    }).collect();
+    let tile = RasterTile::backed(TileBlob::encode(descriptor, &pixels).unwrap());
+    paint_mut(&mut doc).raster = RasterRevision::backed(RasterData {
+        tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, tile)].into(),
+        ..Default::default()
+    });
+    let id = target(&doc);
+    let preview = layer_render::TransformPreview {
+        transaction: 1,
+        target: id,
+        moving: false,
+        selection: None,
+        transform: layer_core::ImageTransform::affine(layer_core::Affine([-1., 0., 0., 1., 405., 0.])),
+    };
+    let frame = FramePacket { view: crate::test_support::view(extent), composite_all: true, ..crate::test_support::packet(doc.scene(), extent) };
+
+    let mut native = ColdRenderer::new(doc.composition().color).presenting(frame, RESIDENT);
+    let expected = thumbnail(&mut native, id);
+    native.set_transform_preview(Some(&preview)).unwrap();
+    crate::test_support::submit_ready(&mut native, FramePacket { composite_all: false, ..frame }).unwrap();
+    complete(&native);
+    assert!(native.paint_layers.iter().find(|l| l.id == id).unwrap().pages.iter().any(|p| p.coordinate == [1, 0]));
+    assert_eq!(thumbnail(&mut native, id), expected);
+
+    let mut gpu_only = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_ready(&mut gpu_only, frame).unwrap();
+    complete(&gpu_only);
+    let expected_gpu = thumbnail(&mut gpu_only, id);
+    gpu_only.set_transform_preview(Some(&preview)).unwrap();
+    crate::test_support::submit_ready(&mut gpu_only, FramePacket { composite_all: false, ..frame }).unwrap();
+    complete(&gpu_only);
+    assert!(gpu_only.paint_layers.iter().find(|l| l.id == id).unwrap().pages.iter().any(|p| p.coordinate == [1, 0]));
+    assert_eq!(thumbnail(&mut gpu_only, id), expected_gpu);
+}
+
+#[test]
 #[ignore = "workstation thumbnail latency and frame cost benchmark"]
 fn thumbnail_latency_and_frames_with_thumbnails_pending() {
     let document = filled([40, 90, 200, 255]);

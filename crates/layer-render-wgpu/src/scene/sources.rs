@@ -374,8 +374,12 @@ impl Inputs {
             Some(Selected::resident(page.active().read(version,consumer).ok_or(GpuRasterError::NotReady)?))
         }else if let Some(page)=persistent {
             let version=match expected {Some(version)=>version.clone(),None=>r.current_raster_version(id,RasterPlane::Color,coordinate)?};
-            page.active().read(version,consumer).map(Selected::resident)
-        }else {None};
+            page.active().read(version.clone(),consumer).map(Selected::resident)
+                .or_else(|| r.transforms.as_ref().and_then(|t| t.authored_color_page(id, coordinate, &version, consumer)).map(Selected::resident))
+        }else {
+            let version=match expected {Some(version)=>Some(version.clone()),None=>r.current_raster_version(id,RasterPlane::Color,coordinate).ok()};
+            version.and_then(|version| r.transforms.as_ref().and_then(|t| t.authored_color_page(id, coordinate, &version, consumer)).map(Selected::resident))
+        };
         let selected=if let Some(read)=resident {Some(read)}else {
             let space=r.document_color().space;
             if let Some(blob)=r.native_color_tile(id,coordinate)? {

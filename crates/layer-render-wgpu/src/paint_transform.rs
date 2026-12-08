@@ -335,6 +335,24 @@ impl PaintTransforms {
     pub(crate) fn shown_previews(&self) -> impl Iterator<Item = &layer_render::TransformPreview> {
         self.0.iter().filter_map(|state| state.preview.as_ref())
     }
+    pub(crate) fn authored_color_page(
+        &self,
+        target: SourceTarget,
+        coordinate: [u32; 2],
+        expected: &layer_core::raster::ContentVersion,
+        consumer: Option<&submission::Submission>,
+    ) -> Option<crate::resident::Read<'_, snapshot::SnapshotPixels>> {
+        self.0
+            .iter()
+            .filter(|state| state.preview.as_ref().is_some_and(|preview| preview.target == target))
+            .find_map(|state| state.sources[0].as_ref()?.pages.get(&coordinate)?.read(expected, consumer))
+    }
+    pub(crate) fn authored_color_coordinates(&self, target: SourceTarget) -> impl Iterator<Item = [u32; 2]> + '_ {
+        self.0
+            .iter()
+            .filter(move |state| state.preview.as_ref().is_some_and(|preview| preview.target == target))
+            .flat_map(|state| state.sources[0].iter().flat_map(|source| source.pages.keys().copied()))
+    }
     pub(crate) fn declared_capture(&self,r:&WgpuRasterizer,scene:SceneView<'_>,desired:&layer_render::TransformPreview)->Result<crate::scene::Capture,GpuRasterError> {
         let versions=r.raster_versions(scene,desired.target)?;
         let state=self.0.iter().find(|state|state.preview.as_ref().is_some_and(|preview|preview.target==desired.target)

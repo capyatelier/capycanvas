@@ -16,7 +16,7 @@ pub(super) struct SnapshotPage {
     named: (crate::resident::Resident<SnapshotPixels>, layer_core::raster::ContentVersion),
 }
 #[derive(Clone)]
-pub(super) struct SnapshotPixels { texture:wgpu::Texture, view:wgpu::TextureView }
+pub(crate) struct SnapshotPixels { texture:wgpu::Texture, view:wgpu::TextureView }
 impl crate::resident::Storage for SnapshotPixels { fn storage_bytes(&self)->u64 {crate::texture_bytes(&self.texture)} }
 impl crate::resident::TextureStorage for SnapshotPixels {
     fn texture(&self)->&wgpu::Texture {&self.texture}
@@ -28,6 +28,9 @@ impl SnapshotPage {
         let texture=read.value().texture().clone();let view=read.value().view().clone();
         let named=read.alias(SnapshotPixels {texture:texture.clone(),view:view.clone()}).ok_or(GpuRasterError::Invariant("snapshot aliases different physical storage"))?;
         Ok(Self {texture,view,named:(named,expected)})
+    }
+    pub(super) fn read(&self, expected: &layer_core::raster::ContentVersion, consumer: Option<&crate::submission::Submission>) -> Option<crate::resident::Read<'_, SnapshotPixels>> {
+        self.named.0.read(expected.clone(), consumer)
     }
     pub(super) fn readable(&self,receipt:&crate::submission::Submission)->bool {
         self.named.0.read(&self.named.1,Some(receipt)).is_some()

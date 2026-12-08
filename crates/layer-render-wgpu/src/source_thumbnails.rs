@@ -296,9 +296,7 @@ impl SourceThumbnails {
         } else {
             let pixels = overview_buffer(&r.device);
             encoder.copy_buffer_to_buffer(&overview.pixels, 0, &pixels, 0, OVERVIEW_BYTES);
-            let mut coordinates: std::collections::BTreeSet<_> = r.paint_layers.iter()
-                .find(|l| l.id == layer).into_iter().flat_map(|l| l.pages.iter().map(|p| p.coordinate)).collect();
-            coordinates.extend(r.native_color_coordinates(layer));
+            let coordinates = r.authored_color_coordinates(layer);
             Prepared { layer, revision: r.artwork_revision, source: overview.source.clone(), offset: overview.offset, extent: overview.extent,
                 pixels, remaining: coordinates.into_iter().filter(|c| !page_rect(*c)
                     .intersect(PixelRect::full(overview.extent)).is_empty()).collect(), valid: write.validity(), lease: Some(r.wet.lease([layer])) }

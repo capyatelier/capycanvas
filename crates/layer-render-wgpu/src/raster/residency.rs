@@ -90,6 +90,31 @@ impl WgpuRasterizer {
             .map(|key| key.coordinate)
     }
 
+    pub(crate) fn authored_color_coordinates(&self, id: SourceTarget) -> BTreeSet<[u32; 2]> {
+        let mut coordinates: BTreeSet<_> = self.native_color_coordinates(id).collect();
+        if let Some(layer) = self.paint_layers.iter().find(|layer| layer.id == id) {
+            for page in &layer.pages {
+                if self.current_raster_version(id, RasterPlane::Color, page.coordinate)
+                    .ok()
+                    .is_some_and(|version| page.active().read(version, None).is_some())
+                {
+                    coordinates.insert(page.coordinate);
+                }
+            }
+        }
+        if let Some(transforms) = self.transforms.as_ref() {
+            for coordinate in transforms.authored_color_coordinates(id) {
+                if self.current_raster_version(id, RasterPlane::Color, coordinate)
+                    .ok()
+                    .is_some_and(|version| transforms.authored_color_page(id, coordinate, &version, None).is_some())
+                {
+                    coordinates.insert(coordinate);
+                }
+            }
+        }
+        coordinates
+    }
+
     pub(crate) fn base_copy(&self, scene: SceneView<'_>, id: SourceTarget, coordinate: [u32; 2]) -> bool {
         scene.paint_base(id).is_some_and(|base| source_access::paint_base_contains(base, coordinate))
             && !self.native_backing(id).is_some_and(|data| data.tiles.contains_key(&TileKey { plane: RasterPlane::Color, coordinate }))
