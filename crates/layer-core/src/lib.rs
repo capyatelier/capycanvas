@@ -2971,7 +2971,7 @@ impl Editor {
         Ok(capture)
     }
     pub fn perform(&mut self, edit: Edit) -> Result<(), DocumentError> {
-        self.perform_with_history_budget(edit, history_budget::BYTE_BUDGET)
+        self.perform_with_history_budget(edit, self.document.memory.history_bytes())
     }
     pub fn perform_reserved(&mut self, edit: Edit, reservation: MemoryReservation) -> Result<(), DocumentError> {
         if !reservation.active() { return self.perform(edit); }
@@ -2981,7 +2981,7 @@ impl Editor {
         result
     }
     pub fn validate_edit(&self, edit: &Edit) -> Result<(), DocumentError> {
-        self.prepare_history_edit_with_admission(edit.clone(), history_budget::BYTE_BUDGET, false)
+        self.prepare_history_edit_with_admission(edit.clone(), self.document.memory.history_bytes(), false)
             .map(|_| ())
     }
     fn prepare_history_edit(
@@ -3173,8 +3173,8 @@ impl Editor {
     ) -> Result<(), DocumentError> {
         let previous = self.last_selection_operation(target, revision)?;
         let edit = self.document.selection_edit(target, coverage)?;
-        let (candidate, _) = self.prepare_history_edit(edit, history_budget::BYTE_BUDGET)?;
-        if self.admission_charge(&candidate, previous) > history_budget::BYTE_BUDGET
+        let (candidate, _) = self.prepare_history_edit(edit, self.document.memory.history_bytes())?;
+        if self.admission_charge(&candidate, previous) > self.document.memory.history_bytes()
         {
             return Err(DocumentError::InvalidLayerOperation(
                 "This edit exceeds the Undo/Redo memory limit",
@@ -3192,7 +3192,7 @@ impl Editor {
             self.checkpoint = self.next_checkpoint;
             self.next_checkpoint = next;
         }
-        self.trim_history(history_budget::BYTE_BUDGET);
+        self.trim_history(self.document.memory.history_bytes());
         Ok(())
     }
     pub fn withdraw_selection(
@@ -3294,7 +3294,7 @@ impl Editor {
             }
         }
         if settled {
-            self.trim_history(history_budget::BYTE_BUDGET);
+            self.trim_history(self.document.memory.history_bytes());
             self.update_memory();
         }
         failure.map_or(Ok(()), Err)
@@ -3359,7 +3359,7 @@ impl Editor {
         for state in self.document.artwork.paint.iter().filter_map(|(_, _, s)| s.raster.liquify()) {
             budget |= state.needs_budget();
         }
-        if budget { self.trim_history(history_budget::BYTE_BUDGET); }
+        if budget { self.trim_history(self.document.memory.history_bytes()); }
         let paint: Vec<_> = self
             .document
             .artwork
@@ -3396,7 +3396,7 @@ impl Editor {
                     "Document history exhausted",
                 ))?;
         let inverse = if edit.requires_history_admission(&self.document) {
-            let (document, entry) = self.prepare_history_edit(edit,history_budget::BYTE_BUDGET)?;
+            let (document, entry) = self.prepare_history_edit(edit,self.document.memory.history_bytes())?;
             self.document = document;
             entry.edit
         }else {self.document.apply(edit)?};
@@ -3415,7 +3415,7 @@ impl Editor {
     }
     pub fn preview(&mut self, edit: Edit) -> Result<(), DocumentError> {
         if edit.requires_history_admission(&self.document) {
-            self.document=self.prepare_history_edit(edit,history_budget::BYTE_BUDGET)?.0;
+            self.document=self.prepare_history_edit(edit,self.document.memory.history_bytes())?.0;
         } else { self.document.apply(edit)?; }
         Ok(())
     }
@@ -3627,7 +3627,7 @@ mod tests {
     }
     #[test]
     fn history_is_bounded_and_keeps_the_newest_exact_states() {
-        let mut editor = Editor::new(document([256; 2]));
+        let mut editor = Editor::new(document([256; 2]).with_memory(DocumentMemory::new(MemoryBudget::with_facts(Default::default()), None)));
         let h = editor.document().working.occurrence.unwrap();
         for i in 0..400 {
             editor

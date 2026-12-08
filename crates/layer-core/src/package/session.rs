@@ -488,7 +488,7 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     }
     let extensions=Arc::new(extensions);
     let mut cache=resources::ResourceCache::default();let mut documents=Vec::new();let mut owners=vec![None;record.objects.len()];let mut profiles=Vec::new();
-    let mut resource_limits=limits;resource_limits.raster_bytes=resource_limits.raster_bytes.saturating_add(limits.asset_bytes).saturating_add(crate::history_budget::BYTE_BUDGET as u64);
+    let mut resource_limits=limits;resource_limits.raster_bytes=resource_limits.raster_bytes.saturating_add(limits.asset_bytes).saturating_add(crate::history_budget::byte_budget(&budget) as u64);
     for state in std::iter::once(&record.current).chain(&record.undo).chain(&record.redo) {
         active(cancel)?;let manifest=record.manifest(state,&directory,limits)?;
         let mut reader=ResourceReader::with_budget(&manifest,&resource_pack,cancel,resource_limits,budget.clone());
@@ -524,7 +524,7 @@ fn open_parts_checked_with_budget(metadata:&[u8],resource_pack:ImmutableBacking,
     let mut accounting=crate::history_budget::Accounting::new(editor.document());let mut retained=0usize;
     for entry in editor.undo.iter().rev().chain(editor.redo.iter().rev()) {
         retained=retained.saturating_add(accounting.charge(entry));
-        if retained>crate::history_budget::BYTE_BUDGET {return Err("Session history exceeds the Undo/Redo memory limit".into());}
+        if retained>crate::history_budget::byte_budget(&budget) {return Err("Session history exceeds the Undo/Redo memory limit".into());}
     }
     editor.document.memory=crate::DocumentMemory::new(budget,cache.admission.clone());
     editor.report_memory();

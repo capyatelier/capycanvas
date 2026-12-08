@@ -847,7 +847,8 @@ mod tests {
             // tickets own their layout. No pixel allocation/readback is needed
             // to enforce the 512 MiB history ceiling. 450 tiles leave room
             // for the codec's worst-case expansion within that ceiling.
-            let mut document = Document::new(crate::authored::PortableId::random(), 6400, 5120, crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+            let mut document = Document::new(crate::authored::PortableId::random(), 6400, 5120, crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() })
+                .with_memory(crate::DocumentMemory::new(crate::MemoryBudget::with_facts(Default::default()), None));
             let color = DocumentColor {
                 space: RgbSpace::ProPhoto,
                 depth: match bits { 8 => SampleDepth::U8, 16 => SampleDepth::U16, _ => SampleDepth::F32 },

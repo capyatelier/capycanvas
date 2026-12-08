@@ -71,6 +71,7 @@ impl DocumentMemory {
     }
     pub fn storage_identity(&self)->u64 {self.owner.storage_identity}
     pub fn admit(&self, bytes: u64) -> Option<MemoryReservation> { self.owner.budget.admit_import(bytes) }
+    pub(crate) fn history_bytes(&self) -> usize { crate::history_budget::byte_budget(&self.owner.budget) }
     pub fn storage(&self)->Option<crate::package::session_store::DrawingStore> {self.owner.storage.lock().unwrap().clone()}
     pub fn bind_storage(&self,storage:crate::package::session_store::DrawingStore)->Result<(),String> {
         let mut current=self.owner.storage.lock().unwrap();

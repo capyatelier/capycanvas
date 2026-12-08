@@ -4,7 +4,9 @@ use super::*;
 use authored::vector::{IdBuild, VectorChunk, VectorObject, WeakVectorObject};
 use std::collections::{HashMap, HashSet};
 
-pub(super) const BYTE_BUDGET: usize = 512 * 1024 * 1024;
+pub(crate) fn byte_budget(memory: &MemoryBudget) -> usize {
+    (memory.ram_limit_bytes() / 4).clamp(512 << 20, 2 << 30) as usize
+}
 pub(super) const ENTRY_BUDGET: usize = 256;
 
 #[derive(Debug, Default)]

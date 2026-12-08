@@ -46,7 +46,7 @@ impl Editor {
                 if admitted.artwork!=supplied.artwork || admitted.working!=supplied.working {
                     return Err(DocumentError::InvalidLayerOperation("Color changes must preserve authored properties and working state"));
                 }
-                let (document,inverse)=self.prepare_history_edit(canonical,history_budget::BYTE_BUDGET)?;
+                let (document,inverse)=self.prepare_history_edit(canonical,self.document.memory.history_bytes())?;
                 (document, inverse, Direction::Apply)
             }
             ColorTransition::Undo | ColorTransition::Redo => {
@@ -114,7 +114,7 @@ impl Editor {
                 self.redo.clear();
                 self.checkpoint = self.next_checkpoint;
                 self.next_checkpoint = next_checkpoint.unwrap();
-                self.trim_history(history_budget::BYTE_BUDGET);
+                self.trim_history(self.document.memory.history_bytes());
             }
             Direction::Undo => {
                 self.checkpoint = self.undo.pop().unwrap().checkpoint;

@@ -420,35 +420,44 @@ fn bakes_above_the_publication_limit_are_refused_and_bakes_need_history_room() {
     assert!(insert.requires_history_admission(&doc));
 }
 #[test]
-fn a_merge_that_undo_history_cannot_hold_is_refused_whole() {
-    let mut doc = document(&["Upper", "Lower"]);
-    let composition = doc.artwork.compositions.get_mut(doc.artwork.root).unwrap();
-    composition.size = [8192; 2];
-    composition.color.depth = color::SampleDepth::F32;
-    let descriptor = raster::RasterPlane::Color.descriptor(doc.composition().color);
-    paint_mut(&mut doc, "Lower").domain = [8192; 2];
-    paint_mut(&mut doc, "Lower").raster = raster::RasterRevision::backed(raster::RasterData {
-        tiles: (0..32u32)
-            .flat_map(|x| (0..20u32).map(move |y| [x, y]))
-            .map(|coordinate| (raster::TileKey { plane: raster::RasterPlane::Color, coordinate }, raster::RasterTile::pending(descriptor)))
-            .collect(),
-        watercolor: None,
-    });
-    let mut editor = Editor::new(doc.clone());
-    let plan = doc.merge_plan(MergeKind::Down).unwrap();
-    let mut edits = plan.edits;
-    for edit in &mut edits {
-        if let Edit::Paint(c) = edit
-            && let Some(p) = c.value.as_mut() {
-            p.raster = raster::RasterRevision::pending();
-            Arc::make_mut(&mut p.operations).push(plan.operation.clone());
+fn a_merge_is_refused_whole_only_where_undo_history_cannot_hold_it() {
+    const GIB: u64 = 1 << 30;
+    for (facts, fits) in [
+        (MemoryFacts { total_bytes: Some(4 * GIB), tablet: true, ..Default::default() }, false),
+        (MemoryFacts { total_bytes: Some(32 * GIB), ..Default::default() }, true),
+    ] {
+        let mut doc = document(&["Upper", "Lower"]).with_memory(DocumentMemory::new(MemoryBudget::with_facts(facts), None));
+        let composition = doc.artwork.compositions.get_mut(doc.artwork.root).unwrap();
+        composition.size = [8192; 2];
+        composition.color.depth = color::SampleDepth::F32;
+        let descriptor = raster::RasterPlane::Color.descriptor(doc.composition().color);
+        paint_mut(&mut doc, "Lower").domain = [8192; 2];
+        paint_mut(&mut doc, "Lower").raster = raster::RasterRevision::backed(raster::RasterData {
+            tiles: (0..32u32)
+                .flat_map(|x| (0..20u32).map(move |y| [x, y]))
+                .map(|coordinate| (raster::TileKey { plane: raster::RasterPlane::Color, coordinate }, raster::RasterTile::pending(descriptor)))
+                .collect(),
+            watercolor: None,
+        });
+        let mut editor = Editor::new(doc.clone());
+        let plan = doc.merge_plan(MergeKind::Down).unwrap();
+        let mut edits = plan.edits;
+        for edit in &mut edits {
+            if let Edit::Paint(c) = edit
+                && let Some(p) = c.value.as_mut() {
+                p.raster = raster::RasterRevision::pending();
+                Arc::make_mut(&mut p.operations).push(plan.operation.clone());
+            }
+        }
+        let result = editor.perform(Edit::Batch(edits));
+        if fits {
+            assert_eq!(result, Ok(()), "{facts:?}");
+            assert!(editor.can_undo());
+        } else {
+            assert_eq!(result, Err(DocumentError::InvalidLayerOperation("This edit exceeds the Undo/Redo memory limit")), "{facts:?}");
+            assert_eq!(editor.document(), &doc);
         }
     }
-    assert_eq!(
-        editor.perform(Edit::Batch(edits)),
-        Err(DocumentError::InvalidLayerOperation("This edit exceeds the Undo/Redo memory limit"))
-    );
-    assert_eq!(editor.document(), &doc);
 }
 #[test]
 fn merging_a_vector_layer_down_bakes_its_paths() {

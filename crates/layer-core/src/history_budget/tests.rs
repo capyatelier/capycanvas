@@ -332,3 +332,15 @@ fn ledger_charges_match_a_full_recount_through_undo_redo_amends_and_previews() {
     editor.perform(editor.document().delete_layers_edit(&[copy]).unwrap()).unwrap();
     check(&mut editor, "after sharing and deleting a layer");
 }
+#[test]
+fn history_holds_a_quarter_of_the_ram_limit_from_512_mib_to_2_gib() {
+    const GIB: u64 = 1 << 30;
+    for (facts, expected) in [
+        (MemoryFacts { total_bytes: Some(32 * GIB), ..Default::default() }, 2 * GIB),
+        (MemoryFacts { total_bytes: Some(8 * GIB), tablet: true, ..Default::default() }, 8 * GIB * 45 / 100 / 4),
+        (MemoryFacts { total_bytes: Some(4 * GIB), tablet: true, ..Default::default() }, GIB / 2),
+        (MemoryFacts { host_default_bytes: Some(2 * GIB - 1), ..Default::default() }, GIB / 2),
+    ] {
+        assert_eq!(byte_budget(&MemoryBudget::with_facts(facts)) as u64, expected, "{facts:?}");
+    }
+}
