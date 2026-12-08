@@ -1591,7 +1591,7 @@ impl OwnerRuntime {
         let headroom = self.session.renderer_mut().display_headroom;
         let view = self.session.sync_hdr_view(headroom);
         change = change.merged(view.change);
-        if let Err(error) = self.session.renderer_mut().set_hdr_view(view.rendition, view.preview_sdr) { eprintln!("HDR viewing: {error}"); }
+        if let Err(error) = self.session.renderer_mut().set_hdr_view(view.rendition) { eprintln!("HDR viewing: {error}"); }
         let headroom_changed = (self.snapshot.display_headroom - headroom).abs() > 1e-4;
         if change.regions == 0 && !force_notify_ui && !headroom_changed {
             return;
@@ -6065,7 +6065,7 @@ mod tests {
         owner.turn();
         owner.turn();
         assert!(owner.state().hdr_display_available, "an HDR display enables the HDR viewing commands");
-        assert_eq!(owner.worker.take_hdr_views().last(), Some(&(None, false)), "the canvas view follows the shared SDR rendition and preview");
+        assert_eq!(owner.worker.take_hdr_views().last(), Some(&None), "the canvas view follows the shared SDR rendition");
     }
 
     #[test]

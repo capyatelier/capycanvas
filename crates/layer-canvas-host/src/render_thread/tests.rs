@@ -1,22 +1,4 @@
 #[test]
-fn unchanged_worker_revision_cannot_restore_a_hold() {
-    let mut chrome = ChromeHandoff::default();
-    chrome.ready();
-    assert!(chrome.grant(0));
-    assert!(chrome.should_hold());
-    assert_eq!(chrome.publish(), Some(0));
-    assert!(chrome.initial_applied());
-    assert!(chrome.request(1, false));
-    assert!(!chrome.should_hold());
-    assert!(chrome.request(1, true));
-    assert!(!chrome.should_hold(), "an unheld requested revision must stay unheld");
-    assert_eq!(chrome.publish(), Some(1));
-    assert_eq!(chrome.synchronized, None);
-    assert!(chrome.request(2, true));
-    assert!(chrome.should_hold());
-}
-
-#[test]
 fn captured_context_publication_shares_source_roots_and_preserves_authored_output() {
     let document = layer_ui::new_drawing(32,24,&layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
     let mut capture = layer_host::tasks::capture_document(&document);
@@ -113,7 +95,7 @@ fn a_due_frame_goes_before_derived_commands_queued_ahead_of_it_and_paint_keeps_i
         Command::Frame(frame, None)
     };
     let (commands, receiver) = inbox();
-    for command in [Command::Navigator(None), Command::CancelFilterPreviews(3), Command::Telemetry(true)] {
+    for command in [Command::Navigator(None), Command::Thumbnail(3, layer_render::ThumbnailTarget::QuickMask), Command::Telemetry(true)] {
         commands.send(command).unwrap();
     }
     assert!(!receiver.frame_due());
@@ -128,11 +110,11 @@ fn a_due_frame_goes_before_derived_commands_queued_ahead_of_it_and_paint_keeps_i
             Command::DisplayRate(rate) => format!("rate {rate}"),
             Command::Navigator(_) => "navigator".into(),
             Command::Telemetry(_) => "telemetry".into(),
-            Command::CancelFilterPreviews(_) => "cancel previews".into(),
+            Command::Thumbnail(..) => "thumbnail".into(),
             _ => "other".into(),
         })
         .collect();
-    assert_eq!(order, ["telemetry", "frame 1", "retire", "frame 2", "rate 7", "navigator", "cancel previews", "navigator"]);
+    assert_eq!(order, ["telemetry", "frame 1", "retire", "frame 2", "rate 7", "navigator", "thumbnail", "navigator"]);
 }
 
 #[test]
@@ -262,7 +244,7 @@ fn a_derived_command_is_served_within_the_reserve_while_ordinary_commands_keep_a
     for derived in 1..=3u64 { for supply in [0usize, 1, 7, 8, 9, 50] {
         let (commands, receiver) = mpsc::channel::<Command>();
         let inbox = CommandInbox::new(receiver, Arc::new(PreparationSignal::new(test_waker())));
-        for generation in 0..derived { commands.send(Command::CancelFilterPreviews(generation)).unwrap(); }
+        for generation in 0..derived { commands.send(Command::Thumbnail(generation, layer_render::ThumbnailTarget::QuickMask)).unwrap(); }
         for rate in 0..supply as u32 { commands.send(Command::DisplayRate(rate)).unwrap(); }
         let (mut served, mut selections, mut rate) = (Vec::new(), 0, supply as u32);
         while served.len() < derived as usize {
@@ -270,7 +252,7 @@ fn a_derived_command_is_served_within_the_reserve_while_ordinary_commands_keep_a
             commands.send(Command::DisplayRate(rate)).unwrap();
             rate += 1;
             match inbox.try_recv().unwrap() {
-                Command::CancelFilterPreviews(generation) => served.push((generation, selections)),
+                Command::Thumbnail(generation, _) => served.push((generation, selections)),
                 Command::DisplayRate(_) => {},
                 _ => unreachable!(),
             }
@@ -639,7 +621,7 @@ fn visible_chrome() -> ChromeHandoff {
 }
 
 fn chrome_request(revision: u64) -> ChromePresentation {
-    ChromePresentation { revision, hold: true, surround: [0.; 4], backdrops: Vec::new(), backdrop_full_cache: false, panels: Vec::new(),
+    ChromePresentation { revision, surround: [0.; 4], backdrops: Vec::new(), backdrop_full_cache: false, panels: Vec::new(),
         style: layer_render_wgpu::BackdropBlurStyle {levels:0, offset:0.}, backdrop_hold:false, overviews:Vec::new() }
 }
 
@@ -706,11 +688,10 @@ fn ready_navigation_is_admitted_before_receipt_returns() {
     let mut pending = VecDeque::new();
     let mut admitted = Vec::new();
     assert_eq!(admit_frame(Some(frame), &mut pending, |frame| {
-        chrome.request(frame.chrome.revision, frame.chrome.hold);
+        chrome.request(frame.chrome.revision);
         while let Some(request) = requests.take_ready() {
-            chrome.request(request.revision, request.hold);
+            chrome.request(request.revision);
         }
-        chrome.release_unheld();
         assert_eq!(chrome.publish(), Some(7));
         admitted.push((frame.view.document_to_surface, chrome.published));
         Ok::<_, ()>(true)
@@ -718,7 +699,6 @@ fn ready_navigation_is_admitted_before_receipt_returns() {
     assert_eq!(admitted, [expected]);
     assert!(pending.is_empty());
     assert!(requests.take_ready().is_none());
-    assert_eq!(chrome.synchronized, Some(7));
 }
 
 #[test]
@@ -756,12 +736,11 @@ fn chrome_progress_keeps_unready_frames_pending_and_ready_frames_first() {
     requests.request(chrome_request(7), 0);
     let mut chrome = visible_chrome();
     let request = requests.take_ready().unwrap();
-    assert!(chrome.request(request.revision, request.hold));
+    assert!(chrome.request(request.revision));
     assert_eq!(chrome.publish(), Some(7));
     let mut presents = vec![(1, chrome.published)];
     assert_eq!(pending, [2]);
     assert_eq!(admit_frame(None, &mut pending, |camera| {
-        assert!(!chrome.release_unheld());
         assert_eq!(chrome.publish(), None);
         presents.push((*camera, chrome.published));
         Ok::<_, ()>(true)
@@ -769,7 +748,6 @@ fn chrome_progress_keeps_unready_frames_pending_and_ready_frames_first() {
     assert_eq!(presents, [(1, 7), (2, 7)]);
     assert!(pending.is_empty());
     assert!(requests.take_ready().is_none());
-    assert_eq!(chrome.synchronized, Some(7));
 }
 
 #[test]
@@ -819,20 +797,19 @@ fn chrome_requests_coalesce_the_same_input_boundary_and_ignore_older_requests() 
 #[test]
 fn chrome_first_present_uses_the_exact_grant_before_newer_or_deferred_requests() {
     let mut chrome = ChromeHandoff::default();
-    chrome.request(3, false);
+    chrome.request(3);
     assert!(!chrome.can_present());
     chrome.ready();
     assert!(chrome.grant(7));
-    assert!(!chrome.request(8, false));
-    assert!(!chrome.request(7, false));
-    assert!(!chrome.request(4, true));
+    assert!(!chrome.request(8));
+    assert!(!chrome.request(7));
+    assert!(!chrome.request(4));
     assert_eq!(chrome.requested, 7);
-    assert!(chrome.should_hold());
+    assert!(chrome.needs_publication());
     assert_eq!(chrome.publish(), Some(7));
     assert!(!chrome.can_present());
-    assert!(!chrome.release(7));
     assert!(chrome.initial_applied());
-    assert!(chrome.request(8, true));
+    assert!(chrome.request(8));
     assert_eq!(chrome.publish(), Some(8));
 }
 
@@ -853,19 +830,18 @@ fn ready_chrome_grant_is_not_blocked_by_queued_canvas_frames() {
 }
 
 #[test]
-fn chrome_initial_revision_zero_still_requires_a_synchronized_first_commit() {
+fn chrome_initial_revision_zero_still_requires_the_first_commit() {
     let mut chrome = ChromeHandoff::default();
-    chrome.request(0, false);
+    chrome.request(0);
     assert!(!chrome.can_present());
     assert!(!chrome.initial_applied());
     chrome.ready();
     assert!(!chrome.can_present());
     assert!(chrome.grant(0));
     assert!(!chrome.initial_applied());
-    assert!(chrome.should_hold());
+    assert!(chrome.needs_publication());
     assert_eq!(chrome.publish(), Some(0));
     assert!(!chrome.can_present());
-    assert!(!chrome.release(0));
     assert!(chrome.initial_applied());
     assert!(!chrome.initial_applied());
 }
@@ -887,10 +863,9 @@ fn chrome_status_distinguishes_startup_visibility_and_retirement() {
 #[test]
 fn chrome_requests_cannot_be_replaced_by_an_older_deferred_frame() {
     let mut chrome = ChromeHandoff::default();
-    chrome.request(7, true);
-    chrome.request(4, false);
+    chrome.request(7);
+    chrome.request(4);
     assert_eq!(chrome.requested, 7);
-    assert!(chrome.should_hold());
 }
 
 #[test]
@@ -945,117 +920,17 @@ fn workspace_presenter_prepares_chrome_before_first_panel_parameters() {
 }
 
 #[test]
-fn chrome_requests_coalesce_without_blocking_canvas_publication() {
+fn chrome_requests_coalesce_into_one_publication() {
     let mut chrome = visible_chrome();
-    chrome.request(1, true);
-    assert_eq!(chrome.published, 0);
-    assert!(chrome.can_present());
-    assert!(chrome.should_hold());
-    chrome.request(2, true);
+    chrome.request(1);
+    chrome.request(2);
     assert_eq!(chrome.published, 0, "an unacquired buffer cannot acknowledge either request");
-    assert_eq!(chrome.publish(), Some(2));
-    chrome.request(3, true);
-    chrome.request(4, true);
-    assert!(chrome.can_present());
-    assert_eq!(chrome.published, 2, "new requests must preserve the held buffer's revision");
-    assert!(!chrome.release(1));
-    assert!(chrome.can_present());
-    assert!(chrome.release(2), "release matches the held revision, not the latest request");
-    assert!(chrome.can_present());
-    assert_eq!(chrome.publish(), Some(4));
-    assert!(!chrome.release(2));
-    assert!(chrome.release(4));
-    assert_eq!(chrome.publish(), None);
-    assert!(chrome.can_present());
-}
-
-#[test]
-fn chrome_release_tracks_the_parent_without_blocking_canvas() {
-    let mut chrome = visible_chrome();
-    chrome.request(1, true);
-    assert_eq!(chrome.publish(), Some(1));
-    chrome.request(2, true);
-    assert!(chrome.can_present());
-    assert!(!chrome.release(0));
-    assert!(chrome.can_present());
-    assert!(chrome.release(1));
-    assert!(chrome.can_present());
-    assert_eq!(chrome.publish(), Some(2));
-}
-
-#[test]
-fn chrome_canvas_preserves_a_held_revision_until_the_parent_release() {
-    let mut chrome = visible_chrome();
-    chrome.request(1, true);
-    assert_eq!(chrome.publish(), Some(1));
-    assert_eq!(chrome.synchronized, Some(1));
-    assert!(chrome.can_present());
-    chrome.request(2, true);
-    assert!(!chrome.release_unheld());
-    assert!(chrome.should_hold());
-    assert_eq!(chrome.publish(), Some(2));
-    assert_eq!(chrome.synchronized, Some(2));
-    assert!(!chrome.release(1));
-    assert!(chrome.release(2));
-    assert!(chrome.can_present());
-}
-
-#[test]
-fn unheld_revisions_never_request_synchronization() {
-    let mut chrome = visible_chrome();
-    chrome.request(1, true);
-    assert_eq!(chrome.publish(), Some(1));
-    chrome.request(2, false);
-    assert!(chrome.release_unheld());
-    assert!(!chrome.should_hold());
-    assert_eq!(chrome.publish(), Some(2));
-    assert_eq!(chrome.synchronized, None);
-    assert!(!chrome.hold);
-}
-
-#[test]
-fn a_held_revision_publishes_only_once_while_synchronized() {
-    let mut chrome = visible_chrome();
-    chrome.request(7, true);
     let mut presents = Vec::new();
-    let mut synchronizations = 0;
     for _ in 0..3 {
-        if chrome.needs_publication(false) {
-            synchronizations += usize::from(chrome.should_hold());
-            presents.push(chrome.publish());
-        }
+        if chrome.needs_publication() { presents.push(chrome.publish()); }
     }
-    assert_eq!(presents, [Some(7)]);
-    assert_eq!(synchronizations, 1);
-    assert_eq!(chrome.synchronized, Some(7));
+    assert_eq!(presents, [Some(2)]);
     assert!(chrome.can_present());
-}
-
-#[test]
-fn held_chrome_successors_coalesce_without_blocking_canvas() {
-    for canvas in [false, true] {
-        let mut chrome = visible_chrome();
-        chrome.request(1, true);
-        assert_eq!(chrome.publish(), Some(1));
-        for revision in 2..=4 {
-            chrome.request(revision, true);
-            assert!(!chrome.needs_publication(false));
-            assert!(chrome.can_present());
-            assert_eq!(chrome.synchronized, Some(1));
-            assert_eq!(chrome.published, 1);
-        }
-        if canvas {
-            assert!(!chrome.release_unheld());
-            assert!(chrome.should_hold());
-        } else {
-            assert!(chrome.release(1));
-        }
-        assert!(chrome.can_present());
-        assert_eq!(chrome.needs_publication(false), !canvas);
-        assert_eq!(chrome.publish(), Some(4));
-        assert_eq!(chrome.synchronized, Some(4));
-        assert!(!chrome.needs_publication(false));
-    }
 }
 
 #[test]
@@ -1148,7 +1023,6 @@ fn reused_child_initial_publication_commits_parent_without_geometry_change() {
     chrome.ready();
     assert!(!chrome.needs_parent_commit(false));
     assert!(chrome.grant(0));
-    assert!(chrome.should_hold());
     assert!(chrome.needs_parent_commit(false));
     assert_eq!(chrome.publish(), Some(0));
     assert!(!chrome.needs_parent_commit(false));
@@ -2112,7 +1986,6 @@ impl CanvasSurface for QuietSurface {
     fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Ok(crate::display_color::ViewColor::Srgb) }
     fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
     fn take_initial_commit(&mut self) -> bool { std::mem::take(&mut self.initial_applied) }
-    fn synchronize(&mut self, _: bool) -> Result<(), String> { Ok(()) }
     fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { (0, Default::default()) }
     fn feedback_pending(&self) -> bool {
         let remaining = self.pause_before_sleep.load(Ordering::Acquire);
@@ -2430,7 +2303,6 @@ impl QuietWorker {
 fn paired_worker() -> QuietWorker {
     QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 3, None, |harness| {
         harness.submit_doc(&[], true);
-        harness.worker.release_chrome(0)();
         harness.worker.release_canvas_epoch(2, 0);
         harness.worker.release_canvas_epoch(3, 1);
         harness.worker.pending_dependency().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
@@ -2496,7 +2368,6 @@ fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback
         let worker = &harness.worker;
         let status = worker.chrome_status().clone();
         let owner = status.owner();
-        worker.release_chrome(0)();
         worker.release_canvas_epoch(2, 0);
         worker.release_canvas_epoch(3, 1);
         worker.pending_dependency().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
@@ -2518,7 +2389,7 @@ fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback
 #[test]
 fn test_1_a_held_frame_defers_document_work_but_not_the_commits_and_wakes_it_waits_on() {
     for command in [Command::Stop, Command::CanvasTransition(Default::default()), Command::Hidden(true), Command::Wake,
-        Command::CanvasFrameOffered, Command::PreparationReady, Command::ReleaseChrome(1), Command::ReleaseCanvasEpoch { geometry: 3, chrome: 0 }] {
+        Command::CanvasFrameOffered, Command::PreparationReady, Command::ReleaseCanvasEpoch { geometry: 3, chrome: 0 }] {
         assert!(!command.waits_behind_a_held_frame());
     }
     for command in [Command::FinishStartupCatalog, Command::RetireStrokeSources, Command::DisplayRate(60)] {

@@ -126,10 +126,6 @@ impl CanvasSurface for AndroidCanvasSurface {
         std::mem::take(&mut self.initial_applied)
     }
 
-    fn synchronize(&mut self, _synchronized: bool) -> Result<(), String> {
-        Ok(())
-    }
-
     fn screen_color(&self) -> (u64, ScreenColor) {
         let (revision, display) = ctk_android::current_display_color();
         let gamut = Chromaticities::of(if display.wide_gamut { RgbSpace::DisplayP3 } else { RgbSpace::Srgb });

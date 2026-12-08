@@ -135,7 +135,9 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
     fn describe_sdr(&mut self) -> Result<ViewColor, String>;
     fn dispatch(&mut self) -> Result<(), String>;
     fn take_initial_commit(&mut self) -> bool;
-    fn synchronize(&mut self, synchronized: bool) -> Result<(), String>;
+    fn synchronize(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor);
     #[cfg(any(test, feature = "test-support"))]
     fn take_presented(&mut self) -> Vec<[u64; 4]> {

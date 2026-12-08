@@ -254,10 +254,6 @@ impl CanvasSurface for Win32CanvasSurface {
         std::mem::take(&mut self.initial_applied)
     }
 
-    fn synchronize(&mut self, _synchronized: bool) -> Result<(), String> {
-        Ok(())
-    }
-
     fn screen_color(&self) -> (u64, ScreenColor) {
         if self.display.hdr && self.display.peak_nits > 0.0 {
             let srgb = Chromaticities::of(layer_core::color::RgbSpace::Srgb);

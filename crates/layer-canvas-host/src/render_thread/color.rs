@@ -134,8 +134,6 @@ impl RenderWorker {
         self.region_pending = false;
         self.color_sample = None;
         self.color_sample_pending = false;
-        self.filter_previews.clear();
-        self.filter_previews_pending = false;
         self.thumbnails.clear();
         self.effect_validation = None;
         self.effect_validation_pending = false;
@@ -261,7 +259,7 @@ impl Worker {
                         self.hdr_encoding.unwrap_or_else(|| self.view_color.surface()),
                     )?;
                     let sdr = preparation.request.project.composition().color.depth.is_float().then_some(preparation.request.project.output().sdr);
-                    presenter.set_hdr_view(&preparation.renderer, sdr, if self.preview_sdr { 1. } else { self.display_headroom }).map_err(error)?;
+                    presenter.set_hdr_view(&preparation.renderer, sdr, 1.).map_err(error)?;
                     preparation.presenter = Some(presenter);
                     preparation.stage = Stage::Chrome;
                 }

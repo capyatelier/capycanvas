@@ -261,10 +261,6 @@ impl CanvasSurface for HeadlessCanvasSurface {
         std::mem::take(&mut self.initial_applied)
     }
 
-    fn synchronize(&mut self, _synchronized: bool) -> Result<(), String> {
-        Ok(())
-    }
-
     fn screen_color(&self) -> (u64, ScreenColor) {
         (1, ScreenColor::default())
     }

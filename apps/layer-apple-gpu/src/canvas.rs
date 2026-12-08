@@ -139,10 +139,6 @@ impl CanvasSurface for MetalCanvasSurface {
         std::mem::take(&mut self.initial_applied)
     }
 
-    fn synchronize(&mut self, _synchronized: bool) -> Result<(), String> {
-        Ok(())
-    }
-
     fn screen_color(&self) -> (u64, ScreenColor) {
         let (revision, sample) = self.display.current();
         let gamut = Chromaticities::of(if sample.wide { RgbSpace::DisplayP3 } else { RgbSpace::Srgb });

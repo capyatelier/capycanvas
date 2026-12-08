@@ -275,7 +275,7 @@ impl CanvasSurface for Child {
     fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Child::describe_sdr(self) }
     fn dispatch(&mut self) -> Result<(), String> { Child::dispatch(self) }
     fn take_initial_commit(&mut self) -> bool { Child::take_initial_commit(self) }
-    fn synchronize(&mut self, _: bool) -> Result<(), String> { Child::synchronize(self) }
+    fn synchronize(&mut self) -> Result<(), String> { Child::synchronize(self) }
     fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { Child::screen_color(self) }
     #[cfg(any(test, feature = "test-support"))]
     fn take_presented(&mut self) -> Vec<[u64; 4]> { Child::take_presented(self) }

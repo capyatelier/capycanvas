@@ -232,65 +232,46 @@ fn workspace_presenter(renderer: &WgpuRasterizer,format: wgpu::TextureFormat,col
 struct ChromeHandoff {
     requested: u64,
     published: u64,
-    hold: bool,
-    synchronized: Option<u64>,
     first: FirstChrome,
 }
 impl ChromeHandoff {
-    fn request(&mut self, revision: u64, hold: bool) -> bool {
+    fn request(&mut self, revision: u64) -> bool {
         if matches!(self.first, FirstChrome::Granted | FirstChrome::Submitted) || revision < self.requested { return false; }
-        self.hold = hold && (self.first != FirstChrome::Visible || revision != self.requested || self.hold);
         self.requested = revision;
         true
     }
     fn changed(&self) -> bool { self.requested != self.published }
-    fn needs_publication(&self, epoch_managed: bool) -> bool {
-        self.can_present() && (self.synchronized.is_none() || epoch_managed)
-            && (self.changed() || self.first == FirstChrome::Granted)
+    fn needs_publication(&self) -> bool {
+        self.can_present() && (self.changed() || self.first == FirstChrome::Granted)
     }
     fn ready(&mut self) { assert_eq!(self.first, FirstChrome::Preparing); self.first = FirstChrome::Ready; }
     fn grant(&mut self, revision: u64) -> bool {
         if self.first != FirstChrome::Ready { return false; }
         assert!(revision >= self.requested);
         self.requested = revision;
-        self.hold = true;
         self.first = FirstChrome::Granted;
         true
     }
     fn can_present(&self) -> bool {
         matches!(self.first, FirstChrome::Granted | FirstChrome::Visible)
     }
-    fn release_unheld(&mut self) -> bool {
-        if self.hold || self.first != FirstChrome::Visible { return false; }
-        self.synchronized.take().is_some()
-    }
-    fn should_hold(&self) -> bool { self.first == FirstChrome::Granted || self.changed() && self.hold }
     fn needs_parent_commit(&self, moved: bool) -> bool { moved || self.first == FirstChrome::Granted }
     fn publish(&mut self) -> Option<u64> {
         assert!(self.can_present());
         if !self.changed() && self.first == FirstChrome::Visible { return None; }
-        if self.should_hold() { self.synchronized = Some(self.requested); }
         self.published = self.requested;
         self.first = if self.first == FirstChrome::Granted { FirstChrome::Submitted } else { FirstChrome::Visible };
         Some(self.published)
     }
-    fn release(&mut self, revision: u64) -> bool {
-        if self.first == FirstChrome::Submitted { return false; }
-        if self.synchronized.is_some_and(|held| revision >= held) {
-            self.synchronized = None;
-            true
-        } else { false }
-    }
     fn initial_applied(&mut self) -> bool {
         if self.first != FirstChrome::Submitted { return false; }
         self.first = FirstChrome::Visible;
-        self.release(self.published)
+        true
     }
 }
 
 struct ChromePresentation {
     revision: u64,
-    hold: bool,
     surround: [f32; 4],
     backdrops: Vec<layer_render_wgpu::BackdropRegion>,
     panels: Vec<layer_render_wgpu::PanelSurface>,
@@ -869,7 +850,7 @@ enum Command {
     CanvasTransition(layer_render::CanvasFade),
     Hidden(bool),
     Proof(Option<Arc<layer_color::ProofLut>>, bool, bool, ProofReply),
-    HdrView(Option<layer_core::color::hdr::SdrRendition>, bool),
+    HdrView(Option<layer_core::color::hdr::SdrRendition>),
     PrepareColor(Box<color::Request>),
     AdoptColor(u64),
     DiscardColor(u64, mpsc::Sender<()>),
@@ -905,14 +886,11 @@ enum Command {
     Snapshot(layer_render::SnapshotRequest, mpsc::Sender<Result<layer_render_wgpu::snapshot::SnapshotJob, String>>),
     ColorSample(layer_render::ColorSampleRequest),
     Navigator(Option<NavigatorTarget>),
-    FilterPreviews(u64, layer_render::FilterPreviewRequest),
-    CancelFilterPreviews(u64),
     Frame(Box<Frame>, Option<Presentation>),
     Wake,
     CanvasFrameOffered,
     PreparationReady,
     Present(Option<Presentation>),
-    ReleaseChrome(u64),
     ReleaseCanvasEpoch { geometry: u64, chrome: u64 },
     Asset(AssetId, layer_core::ProjectAsset),
     Release(AssetId),
@@ -925,12 +903,11 @@ enum Command {
 impl Command {
     fn ready_after_frames(&self, pending: bool) -> bool { !pending || !matches!(self, Self::LaunchFrame(Some(_))) }
     fn is_derived(&self) -> bool {
-        matches!(self, Self::Thumbnail(..) | Self::QuickMaskThumbnail(_) | Self::BrushStamp(..) | Self::FilterPreviews(..)
-            | Self::CancelFilterPreviews(_) | Self::EffectValidation(_) | Self::Navigator(_))
+        matches!(self, Self::Thumbnail(..) | Self::QuickMaskThumbnail(_) | Self::BrushStamp(..) | Self::EffectValidation(_) | Self::Navigator(_))
     }
     fn waits_behind_a_held_frame(&self) -> bool {
         !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::Hidden(_) | Self::Wake | Self::CanvasFrameOffered
-            | Self::PreparationReady | Self::ReleaseChrome(_) | Self::ReleaseCanvasEpoch { .. })
+            | Self::PreparationReady | Self::ReleaseCanvasEpoch { .. })
     }
     fn take_presentation(&mut self) -> Option<Presentation> {
         match self {
@@ -989,10 +966,8 @@ enum Reply {
     BrushStamp(Result<ReadbackImage, String>),
     ThumbnailCancelled(u64),
     ColorSample(Result<layer_render::ColorSample, String>),
-    FilterPreviews(u64, Result<layer_render::FilterPreviewImage, String>),
     DisplayHeadroom(f32, Option<layer_render_wgpu::SdrSurfaceColor>),
     Screen(layer_color::screen::ScreenColor),
-    ScreenClipped(u64, Option<bool>),
     Error(String),
 }
 
@@ -1036,7 +1011,7 @@ pub struct RenderWorker {
     #[cfg(any(test, feature = "test-support"))]
     startup_pause: Option<Arc<AtomicBool>>,
     pub proof_owner: u64,
-    hdr_view: Option<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
+    hdr_view: Option<Option<layer_core::color::hdr::SdrRendition>>,
     transform_preview: Option<layer_render::TransformPreview>,
     fill_preview: Option<layer_render::FillPreview>,
     fill_reveal: Option<layer_render::FillReveal>,
@@ -1048,8 +1023,6 @@ pub struct RenderWorker {
     pub display_headroom: f32,
     pub display_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
     pub screen_color: layer_color::screen::ScreenColor,
-    pub screen_clipped: Option<bool>,
-    screen_generation: u64,
     snapshot_gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
     pub view_color: crate::display_color::ViewColor,
     first_frame_sent: bool,
@@ -1079,7 +1052,7 @@ pub struct RenderWorker {
     telemetry_enabled: bool,
     commands: ChannelSender<Command>,
     chrome_updates: mpsc::Sender<ChromeUpdate>,
-    chrome_sent: Option<(u64, bool)>,
+    chrome_sent: Option<u64>,
     initial_chrome_granted: bool,
     input_order: u64,
     replies: mpsc::Receiver<Reply>,
@@ -1101,9 +1074,6 @@ pub struct RenderWorker {
     cancelled_thumbnails: VecDeque<u64>,
     color_sample: Option<Result<layer_render::ColorSample, String>>,
     color_sample_pending: bool,
-    filter_previews: VecDeque<Result<layer_render::FilterPreviewImage, String>>,
-    filter_previews_pending: bool,
-    filter_preview_generation: u64,
     effect_validation_pending: bool,
     effect_validation: Option<layer_render::EffectValidationResult>,
     pub geometry: Option<Geometry>,
@@ -1118,7 +1088,6 @@ pub struct RenderWorker {
     pub backdrop_hold: bool,
     pub backdrop_full_cache: bool,
     pub chrome: u64,
-    pub chrome_hold: bool,
     presented_chrome: Arc<ChromeStatus>,
     aim: FrameAim,
     #[cfg(any(test, feature = "test-support"))]
@@ -1139,7 +1108,7 @@ impl RenderWorker {
         self.latency_trace.set(trace);
     }
     fn chrome_presentation(&self) -> ChromePresentation {
-        ChromePresentation {revision:self.chrome,hold:self.chrome_hold,surround:self.surround,
+        ChromePresentation {revision:self.chrome,surround:self.surround,
             backdrops:self.backdrops.clone(),panels:self.panel_surfaces.clone(),
             style:self.backdrop_style,backdrop_hold:self.backdrop_hold,backdrop_full_cache:self.backdrop_full_cache,overviews:self.overviews.clone()}
     }
@@ -1166,10 +1135,10 @@ impl RenderWorker {
             .map(|receipt| receipt.frame).collect()
     }
     pub fn present_chrome(&mut self) -> Result<(), BackendError> {
-        if self.chrome_sent != Some((self.chrome, self.chrome_hold)) {
+        if self.chrome_sent != Some(self.chrome) {
             self.chrome_updates.send(ChromeUpdate::Current(self.chrome_presentation(), self.input_order))
                 .map_err(|_| BackendError("GPU worker stopped"))?;
-            self.chrome_sent = Some((self.chrome, self.chrome_hold));
+            self.chrome_sent = Some(self.chrome);
             self.send(Command::Wake)?;
         }
         Ok(())
@@ -1177,7 +1146,7 @@ impl RenderWorker {
     pub fn start_chrome(&mut self, revision: u64) -> Result<(), String> {
         assert_eq!(revision, self.chrome);
         self.chrome_updates.send(ChromeUpdate::Initial(self.chrome_presentation())).map_err(error)?;
-        self.chrome_sent = Some((revision, self.chrome_hold));
+        self.chrome_sent = Some(revision);
         self.send(Command::Wake).map_err(error)
     }
     pub fn grant_ready_chrome(&mut self) -> Result<bool, String> {
@@ -1204,14 +1173,10 @@ impl RenderWorker {
     pub fn release_canvas_epoch(&self, geometry: u64, chrome: u64) {
         let _ = self.send(Command::ReleaseCanvasEpoch { geometry, chrome });
     }
-    pub fn release_chrome(&self, revision: u64) -> impl FnOnce() + 'static {
-        let commands = self.commands.clone();
-        move || { let _ = commands.send(Command::ReleaseChrome(revision)); }
-    }
-    pub fn set_hdr_view(&mut self, rendition: Option<layer_core::color::hdr::SdrRendition>, preview_sdr: bool) -> Result<(), String> {
-        if self.hdr_view != Some((rendition, preview_sdr)) {
-            self.send(Command::HdrView(rendition, preview_sdr)).map_err(error)?;
-            self.hdr_view = Some((rendition, preview_sdr));
+    pub fn set_hdr_view(&mut self, rendition: Option<layer_core::color::hdr::SdrRendition>) -> Result<(), String> {
+        if self.hdr_view != Some(rendition) {
+            self.send(Command::HdrView(rendition)).map_err(error)?;
+            self.hdr_view = Some(rendition);
         }
         Ok(())
     }
@@ -1380,8 +1345,6 @@ impl RenderWorker {
             display_headroom: 1.,
             display_encoding: None,
             screen_color: Default::default(),
-            screen_clipped: None,
-            screen_generation: 0,
             snapshot_gpu: None,
             view_color: Default::default(),
             first_frame_sent: false,
@@ -1432,9 +1395,6 @@ impl RenderWorker {
             cancelled_thumbnails: VecDeque::new(),
             color_sample: None,
             color_sample_pending: false,
-            filter_previews: VecDeque::new(),
-            filter_previews_pending: false,
-            filter_preview_generation: 0,
             effect_validation_pending: false,
             effect_validation: None,
             geometry: None,
@@ -1449,7 +1409,6 @@ impl RenderWorker {
             backdrop_hold: false,
             backdrop_full_cache: false,
             chrome: 0,
-            chrome_hold: false,
             presented_chrome,
             #[cfg(any(test, feature = "test-support"))]
             stats: Arc::default(),
@@ -1527,7 +1486,6 @@ impl RenderWorker {
                     }
                     Reply::DisplayHeadroom(headroom, encoding) => { self.display_headroom = headroom; self.display_encoding = encoding; },
                     Reply::Screen(color) => self.screen_color = color,
-                    Reply::ScreenClipped(generation, clipped) => if generation == self.screen_generation { self.screen_clipped = clipped },
                     Reply::BrushStamp(image) => self.brush_stamps.push_back(image),
                 Reply::Error(error) => { self.stop(); return Err(error); },
                     _ => (),
@@ -1574,15 +1532,8 @@ impl RenderWorker {
                     self.color_sample = Some(color);
                     self.color_sample_pending = false;
                 }
-                Reply::FilterPreviews(generation, image) => {
-                    if generation == self.filter_preview_generation {
-                        self.filter_previews_pending = false;
-                        self.filter_previews.push_back(image);
-                    }
-                }
                 Reply::DisplayHeadroom(headroom, encoding) => { self.display_headroom = headroom; self.display_encoding = encoding; },
                 Reply::Screen(color) => self.screen_color = color,
-                Reply::ScreenClipped(generation, clipped) => if generation == self.screen_generation { self.screen_clipped = clipped },
                 Reply::Error(error) => { self.stop(); return Err(error); },
             }
         }
@@ -1656,7 +1607,7 @@ impl RenderWorker {
         let resources = (replies, backdrop, self.snapshot_gpu.take(), self.snapshot_job.take(), self.analysis_job.take(),
             self.analysis_candidate.take(), self.shader_activity.take(), std::mem::take(&mut self.brush_sources),
             std::mem::take(&mut self.thumbnails), std::mem::take(&mut self.brush_stamps),
-            std::mem::take(&mut self.filter_previews), self.color_sample.take(), self.region.take(),
+            self.color_sample.take(), self.region.take(),
             std::mem::take(&mut self.overlays), self.startup_key.take());
         let retirement = if let Some(thread) = self.thread.take() {
             let wake = self.wake.clone();
@@ -1785,7 +1736,6 @@ impl CanvasRenderer for RenderWorker {
             || self.selection_paint.is_some()
             || self.effect_validation.is_some()
             || self.color_sample.is_some()
-            || !self.filter_previews.is_empty()
             || !self.launch_presented.is_empty()
             || self.report.retouch_miss.load(Ordering::Acquire) != 0
         {
@@ -2049,34 +1999,6 @@ impl CanvasRenderer for RenderWorker {
             .take()
             .map(|result| result.map_err(|_| BackendError("Color sample unavailable")))
     }
-    fn request_filter_previews(
-        &mut self,
-        request: layer_render::FilterPreviewRequest,
-    ) -> Result<bool, Self::Error> {
-        if self.filter_previews_pending {
-            return Ok(false);
-        }
-        self.send(Command::FilterPreviews(self.filter_preview_generation, request))?;
-        self.filter_previews_pending = true;
-        Ok(true)
-    }
-    fn take_filter_previews(
-        &mut self,
-    ) -> Option<Result<layer_render::FilterPreviewImage, Self::Error>> {
-        self.ready().ok()?;
-        self.filter_previews.pop_front().map(|r| {
-            r.map_err(|message| {
-                ctk_loop::report_error(format_args!("Filter preview: {message}"));
-                BackendError("Filter preview failed")
-            })
-        })
-    }
-    fn cancel_filter_previews(&mut self) {
-        self.filter_preview_generation = self.filter_preview_generation.wrapping_add(1);
-        let _ = self.send(Command::CancelFilterPreviews(self.filter_preview_generation));
-        self.filter_previews_pending = false;
-        self.filter_previews.clear();
-    }
     type Error = BackendError;
     fn tip_outline(&self, asset: &AssetId) -> Option<&TipOutline> {
         self.brush_sources.get(asset).map(|source| &source.outline)
@@ -2211,7 +2133,7 @@ pub struct DetachedWorker {
     wake: Arc<dyn WakeHost>,
     startup_generation: u64,
     launch_requests: Vec<Option<u64>>,
-    hdr_views: Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
+    hdr_views: Vec<Option<layer_core::color::hdr::SdrRendition>>,
     hidden: bool,
     frames: usize,
     held_contexts: Option<Vec<ContextRequest>>,
@@ -2236,7 +2158,7 @@ impl DetachedWorker {
                     self.wake.canvas_frames_submitted(1);
                     self.frames += 1;
                 }
-                Command::HdrView(rendition, preview_sdr) => self.hdr_views.push((rendition, preview_sdr)),
+                Command::HdrView(rendition) => self.hdr_views.push(rendition),
                 Command::Hidden(hidden) => self.hidden = hidden,
                 _ => {}
             }
@@ -2269,7 +2191,7 @@ impl DetachedWorker {
     pub fn hidden(&self) -> bool {
         self.hidden
     }
-    pub fn take_hdr_views(&mut self) -> Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)> {
+    pub fn take_hdr_views(&mut self) -> Vec<Option<layer_core::color::hdr::SdrRendition>> {
         std::mem::take(&mut self.hdr_views)
     }
 }
@@ -2369,14 +2291,7 @@ struct Worker {
     sdr_described: bool,
     hdr_attempted: bool,
     hdr_rendition: Option<layer_core::color::hdr::SdrRendition>,
-    preview_sdr: bool,
-    display_headroom: f32,
-    screen_headroom: f32,
-    screen_check: Option<layer_render_wgpu::ScreenCheck>,
-    screen_generation: u64,
-    checked_generation: u64,
     screen_reported: Option<u64>,
-    last_publish: web_time::Instant,
     last_canvas_draw: web_time::Instant,
     chrome: ChromeHandoff,
     chrome_requests: ChromeRequests,
@@ -2427,7 +2342,6 @@ impl Worker {
         let mut stamp_flight = false;
         let mut last_canvas_frame = self.runtime.now_ns();
         let mut unsampled_frame = false;
-        let mut filter_preview_generation = 0;
         let mut document_drawn = false;
         let mut demand = Demand::Runnable;
         let mut command_streak = 0;
@@ -2471,16 +2385,6 @@ impl Worker {
             if self.screen_reported != Some(revision) {
                 self.screen_reported = Some(revision);
                 reply.send(Reply::Screen(screen)).map_err(error)?;
-            }
-            if let Some(result) = self.presenter.screen_check_result() {
-                if let Err(e) = &result { ctk_loop::report_error(format_args!("Screen gamut check: {e}")); }
-                reply.send(Reply::ScreenClipped(self.checked_generation, result.ok())).map_err(error)?;
-            }
-            let headroom = if self.hdr_encoding.is_some() { self.screen_headroom } else { 1. };
-            if headroom != self.display_headroom {
-                self.display_headroom = headroom;
-                self.update_hdr_view()?;
-                self.report_display(reply)?;
             }
             let mut report_startup = None;
             if let Some((generation, document, brush, transform)) = &startup_input
@@ -2613,15 +2517,6 @@ impl Worker {
                         .send(Reply::Region(region_generation, region.map_err(error)))
                         .map_err(error)?;
                 }
-                // The worker can advance a chunk independently of GTK's UI poll.
-                // Apply the same priority already used for optional thumbnails.
-                if self.runtime.now_ns().saturating_sub(last_canvas_frame) >= CANVAS_QUIET.as_nanos() as u64 {
-                    while let Some(image) = self.renderer.take_filter_previews() {
-                        reply
-                            .send(Reply::FilterPreviews(filter_preview_generation, image.map_err(error)))
-                            .map_err(error)?;
-                    }
-                }
                 if let Some(result) = self.renderer.take_effect_validation() {
                     reply.send(Reply::EffectValidation(result)).map_err(error)?;
                 }
@@ -2666,15 +2561,6 @@ impl Worker {
                         thumbnail_progress = true;
                         thumbnail_waiting = false;
                     }
-                    if context_capture.is_none()
-                        && !self.pending_present
-                        && pending_frames.is_empty()
-                        && count.load(Ordering::Acquire) == 0
-                        && self.last_publish.elapsed() >= SCREEN_CHECK_DELAY
-                        && self.presenter.check_screen(&self.renderer)
-                    {
-                        self.checked_generation = self.screen_generation;
-                    }
                     if context_capture.is_none() && thumbnail_ready && thumbnail_progress
                         && !receiver.frame_due()
                         && let Some(&(id, target)) = pending_thumbnails.front()
@@ -2716,7 +2602,7 @@ impl Worker {
                     if outlook.quiet.is_some_and(|quiet| quiet.need.is_none() && quiet.at <= stamp.ns) { outlook = self.report_frame(report); }
                     let now = stamp.ns;
                     let quiet = last_canvas_frame.saturating_add(CANVAS_QUIET.as_nanos() as u64);
-                    let optional = (!pending_thumbnails.is_empty() && !frame_admissible || self.renderer.filter_previews_pending()) && quiet > now;
+                    let optional = !pending_thumbnails.is_empty() && !frame_admissible && quiet > now;
                     let facts = WorkerFacts {
                         work: reserve || matches!(idle, PreparationCommand::Ready) || self.captures_runnable()
                             || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty(),
@@ -2724,8 +2610,7 @@ impl Worker {
                         head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
                         visible: !self.hidden,
                         presenting: self.pending_present || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
-                            || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted
-                            || self.presenter.screen_check_busy(),
+                            || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted,
                         polls: [optional.then_some(quiet), self.revisit(stamp)],
                     };
                     demand = layer_render_wgpu::classify(&DemandState::worker(now, outlook, facts));
@@ -2756,7 +2641,6 @@ impl Worker {
                         | Command::RetainAnalyses(..)
                         | Command::Snapshot(..)
                         | Command::ColorSample(_)
-                        | Command::FilterPreviews(..)
                 )
             {
                 deferred.push_back(command);
@@ -2792,15 +2676,14 @@ impl Worker {
                     self.report_frame(report);
                 }
                 Command::CaptureContext(request) => context_capture = Some(request),
-                Command::HdrView(rendition, preview_sdr) => {
+                Command::HdrView(rendition) => {
                     if rendition.is_some() && !self.hdr_attempted {
                         self.enable_hdr()?;
                         self.report_display(reply)?;
                     }
                     self.hdr_rendition = rendition;
                     self.renderer.set_ui_rendition(rendition).map_err(error)?;
-                    self.preview_sdr = preview_sdr;
-                    self.update_hdr_view()?;
+                    self.presenter.set_hdr_view(&self.renderer, self.hdr_rendition, 1.).map_err(error)?;
                     self.pending_present = self.last_view.is_some();
                 }
                 Command::LaunchFrame(request) => {
@@ -2893,25 +2776,6 @@ impl Worker {
                     telemetry_enabled = enabled;
                     self.renderer.set_telemetry_enabled(enabled);
                 }
-                Command::CancelFilterPreviews(generation) => {
-                    filter_preview_generation = generation;
-                    self.renderer.cancel_filter_previews();
-                }
-                Command::FilterPreviews(generation, request) => {
-                    if generation < filter_preview_generation { continue; }
-                    filter_preview_generation = generation;
-                    let result = self
-                        .renderer
-                        .request_filter_previews(request)
-                        .map_err(error);
-                    if !matches!(result, Ok(true)) {
-                        reply
-                            .send(Reply::FilterPreviews(generation, Err(result
-                                .err()
-                                .unwrap_or_else(|| "Preview renderer busy".into()))))
-                            .map_err(error)?;
-                    }
-                }
                 Command::BrushStamp(id, request) => { pending_stamp=Some((id,request)); }
                 Command::Thumbnail(id, target) => {
                     if pending_thumbnails.is_empty() {
@@ -2950,18 +2814,12 @@ impl Worker {
                         thumbnail_waiting = false;
                     }
                 }
-                Command::ReleaseChrome(revision) => {
-                    if self.chrome.release(revision) && self.geometry_hold.is_none() {
-                        self.child.synchronize(false)?;
-                    }
-                }
                 Command::ReleaseCanvasEpoch { geometry, chrome } => {
                     if self.geometry_hold == Some([geometry, chrome]) {
                         self.geometry_hold = None;
                         self.pending_present |= self.geometry.is_some_and(|g| [g.epoch, self.chrome.requested] != [geometry, chrome]);
-                        if !self.complete_initial_chrome()? {
-                            self.chrome.release(chrome);
-                            if self.chrome.synchronized.is_none() && self.chrome.first == FirstChrome::Visible { self.child.synchronize(false)?; }
+                        if !self.complete_initial_chrome()? && self.chrome.first == FirstChrome::Visible {
+                            self.child.synchronize()?;
                         }
                     }
                 }
@@ -3189,14 +3047,7 @@ impl Worker {
             sdr_described,
             hdr_attempted: color.depth.is_float(),
             hdr_rendition: color.depth.is_float().then_some(Default::default()),
-            preview_sdr: false,
-            display_headroom: 1.,
-            screen_headroom: 1.,
-            screen_check: None,
-            screen_generation: 0,
-            checked_generation: 0,
             screen_reported: None,
-            last_publish: web_time::Instant::now(),
             last_canvas_draw: web_time::Instant::now(),
             chrome: ChromeHandoff::default(),
             chrome_requests: ChromeRequests::default(),
@@ -3231,7 +3082,7 @@ impl Worker {
     fn stamp(&self) -> Stamp { Stamp::at(self.runtime.now_ns()) }
     fn revisit(&self, stamp: Stamp) -> Option<u64> {
         let screen = if self.hdr_encoding.is_some() { Some(stamp.after(Duration::from_millis(100))) }
-            else if self.child.watching_display() || self.screen_check.is_some() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
+            else if self.child.watching_display() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
             else { None };
         screen.into_iter().chain(self.color_deadline()).chain(self.chrome_quiet_deadline(stamp)).min()
     }
@@ -3311,7 +3162,7 @@ impl Worker {
         }
     }
     fn report_display(&self, reply: &Replies) -> Result<(), String> {
-        reply.send(Reply::DisplayHeadroom(self.display_headroom, self.hdr_encoding)).map_err(error)?;
+        reply.send(Reply::DisplayHeadroom(1., self.hdr_encoding)).map_err(error)?;
         Ok(())
     }
     fn enable_hdr(&mut self) -> Result<(), String> {
@@ -3320,7 +3171,6 @@ impl Worker {
         let Some(encoding) = self.child.describe_hdr()? else { return Ok(()); };
         let mut presenter = workspace_presenter(&self.renderer, wgpu::TextureFormat::Rgba16Float, encoding)?;
         presenter.inherit_proof(&self.renderer, &self.presenter);
-        presenter.set_screen_check(&self.renderer, self.screen_check);
         self.presenter = presenter;
         self.hdr_encoding = Some(encoding);
         self.config.format = wgpu::TextureFormat::Rgba16Float;
@@ -3329,15 +3179,6 @@ impl Worker {
         self.last_view = None;
         self.pending_presentation = None;
         self.pending_present = false;
-        Ok(())
-    }
-    fn update_hdr_view(&mut self) -> Result<(), String> {
-        let headroom = if self.preview_sdr { 1. } else { self.display_headroom };
-        self.presenter.set_hdr_view(&self.renderer, self.hdr_rendition, headroom).map_err(error)?;
-        // Wayland may deliver an HDR display hint before GTK has supplied the
-        // first canvas geometry. Update the transform now, but only redraw an
-        // existing frame: acquire() configures the swapchain before publication.
-        self.pending_present = self.last_view.is_some();
         Ok(())
     }
     fn can_admit_frame(
@@ -3410,8 +3251,7 @@ impl Worker {
     }
     fn publish_chrome(&mut self, #[cfg(any(test, feature = "test-support"))] queued_frames_at_admission: usize) -> Result<(), String> {
         self.apply_pending_chrome()?;
-        let epoch_managed = self.geometry.is_some_and(|geometry| geometry.epoch != 0);
-        if self.chrome.needs_publication(epoch_managed) && self.renderer.has_presentable_frame() {
+        if self.chrome.needs_publication() && self.renderer.has_presentable_frame() {
             self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
         }
         Ok(())
@@ -3446,8 +3286,7 @@ impl Worker {
         Ok(())
     }
     fn set_chrome(&mut self, chrome: &ChromePresentation) -> Result<(), String> {
-        if !self.chrome.request(chrome.revision, chrome.hold) { return Ok(()); }
-        if self.chrome.release_unheld() && self.geometry_hold.is_none() { self.child.synchronize(false)?; }
+        if !self.chrome.request(chrome.revision) { return Ok(()); }
         self.apply_chrome(chrome);
         Ok(())
     }
@@ -3475,7 +3314,7 @@ impl Worker {
     }
     fn complete_initial_chrome(&mut self) -> Result<bool, String> {
         if !self.chrome.initial_applied() { return Ok(false); }
-        self.child.synchronize(false)?;
+        self.child.synchronize()?;
         self.initial_completion = None;
         self.presented_chrome.publish(self.chrome.published);
         notify_chrome_ready(&self.wake, &self.presented_chrome);
@@ -3502,7 +3341,6 @@ impl Worker {
         }
     }
     fn set_view(&mut self, view: ViewState, geometry: Geometry) -> Result<(), String> {
-        if self.chrome.release_unheld() && self.geometry_hold.is_none() { self.child.synchronize(false)?; }
         self.presenter.set_corner_radius(geometry.corner_radius * geometry.scale.factor());
         self.last_view = Some(view);
         self.geometry_changed |= self.geometry != Some(geometry);
@@ -3715,7 +3553,6 @@ impl Worker {
             }
         }
         if self.geometry_hold.is_some() { return Ok(()); }
-        if self.chrome.release_unheld() { self.child.synchronize(false)?; }
         if let Some(chrome) = self.composed_chrome() {
             let Some(frame) = chrome.latest() else {
                 self.pending_present = false;
@@ -3816,7 +3653,7 @@ impl Worker {
             return Ok(false);
         };
         if let Some(epoch) = epoch {
-            self.child.synchronize(true)?;
+            self.child.synchronize()?;
             self.geometry_hold = Some(epoch);
         }
         self.publish_inner(surface, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
@@ -3894,7 +3731,6 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<(), String> {
         let _presentation = self.renderer.prioritize_raster_presentation();
-        self.last_publish = web_time::Instant::now();
         let camera = self.last_view.expect("rendered document");
         let surround = self.surround;
         #[cfg(any(test, feature = "test-support"))]
@@ -3926,7 +3762,7 @@ impl Worker {
             timing.encoded(&mut encoder);
         }
         let commands = encoder.finish();
-        if self.chrome.should_hold() { self.child.synchronize(true)?; }
+        if self.chrome.first == FirstChrome::Granted { self.child.synchronize()?; }
         if self.chrome.first == FirstChrome::Granted && self.geometry_hold.is_none() { self.child.initial_commit(); }
         let moved = self.child.geometry(self.geometry.expect("rendered geometry"));
         #[cfg(any(test, feature = "test-support"))]
@@ -4014,7 +3850,7 @@ impl Worker {
         }
         if let Some(revision) = self.chrome.publish() {
             if self.chrome.first == FirstChrome::Visible { self.presented_chrome.publish(revision); }
-            if self.chrome.hold { notify_chrome_ready(&self.wake, &self.presented_chrome); }
+            if self.chrome.first == FirstChrome::Submitted { notify_chrome_ready(&self.wake, &self.presented_chrome); }
         }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = timing {
@@ -4029,7 +3865,6 @@ impl Worker {
         let mut presenter = ViewportPresenter::for_surface(&self.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, color.surface()).map_err(error)?;
         presenter.inherit_proof(&self.renderer, &self.presenter);
         presenter.inherit_backdrop(&self.renderer, &self.presenter);
-        presenter.set_screen_check(&self.renderer, self.screen_check);
         presenter.set_hdr_view(&self.renderer, self.hdr_rendition, 1.).map_err(error)?;
         presenter.set_color_picker(self.picker);
         presenter.set_cursor(self.renderer.device(), &self.cursor, geometry.scale);
