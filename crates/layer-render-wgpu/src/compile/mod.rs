@@ -272,6 +272,9 @@ impl Scope {
             let recipes: Vec<_> = recipes.into_iter().cloned().collect();
             self.require(&recipes, Class::Required);
             while !recipes.iter().all(Deferred::ready) {
+                if let Some(error) = recipes.iter().find_map(Deferred::error) {
+                    return Err(error.into());
+                }
                 self.step(false).await.map_err(|e| e.to_string())?;
                 self.check().map_err(|e| e.to_string())?;
             }
@@ -341,6 +344,8 @@ fn wake_owners(wakes:impl IntoIterator<Item=(u64,Arc<dyn Fn()+Send+Sync>)>,mut f
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) const IN_FLIGHT: usize = 16;
 pub(super) const QUIET: Duration = Duration::from_millis(200);
 pub(super) const BACKGROUND_QUIET: Duration = Duration::from_secs(1);
 pub(super) fn retry_delay(attempt: u32) -> Duration {
@@ -543,6 +548,10 @@ impl<W> Queue<W> {
             })
             .min_by_key(|(_, e)| (e.class, e.sequence))
             .map(|(key, _)| *key)
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn admit(&mut self, now: Instant, allow_optional: bool) -> Vec<Running<W>> {
+        std::iter::from_fn(|| self.take(now, allow_optional)).collect()
     }
     fn take(&mut self, now: Instant, allow_optional: bool) -> Option<Running<W>> {
         self.refresh();

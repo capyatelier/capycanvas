@@ -100,6 +100,55 @@ fn required_work_uses_reserved_capacity_during_one_optional_compile() {
 }
 
 #[test]
+fn browser_admission_keeps_every_freed_slot_busy_instead_of_waiting_for_a_batch() {
+    let mut queue = Queue::<()>::new(IN_FLIGHT);
+    let owner = queue.owner();
+    let now = Instant::now();
+    for key in 0..IN_FLIGHT * 2 {
+        declare(
+            &mut queue,
+            owner,
+            key,
+            if key % 3 == 0 {
+                Class::Validation
+            } else {
+                Class::Required
+            },
+        );
+    }
+    declare(&mut queue, owner, IN_FLIGHT * 2, Class::Background);
+    let mut running = queue.admit(now, true);
+    assert_eq!(
+        running.len(),
+        IN_FLIGHT,
+        "one admission fills every slot across required classes"
+    );
+    assert!(running.iter().all(|job| job.class.required()));
+    assert!(queue.admit(now, true).is_empty());
+    let mut admitted = IN_FLIGHT;
+    while admitted < IN_FLIGHT * 2 {
+        let done = running.remove(0);
+        queue.finish(done.key, done.class, done.independent, Ok(()));
+        let refill = queue.admit(now, true);
+        assert_eq!(
+            refill.len(),
+            1,
+            "each finished compile frees exactly one slot at once"
+        );
+        admitted += 1;
+        running.extend(refill);
+    }
+    for done in running.drain(..) {
+        queue.finish(done.key, done.class, done.independent, Ok(()));
+    }
+    let background = queue.admit(Instant::now() + BACKGROUND_QUIET, true);
+    assert_eq!(
+        background.iter().map(|job| job.key).collect::<Vec<_>>(),
+        [Key::Recipe(IN_FLIGHT * 2)]
+    );
+}
+
+#[test]
 fn selector_matches_fifo_model_across_promotions_cancellation_and_owner_drop() {
     #[derive(Clone, Copy)]
     enum Action {

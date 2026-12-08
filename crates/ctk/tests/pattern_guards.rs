@@ -305,7 +305,7 @@ const BROWSER_BLOCKING_ALLOW: [(&str, usize, &str); 10] = [
     ("crates/ctk/src/style/text_measure.rs", 4, "the font loader thread's receive loop and idle condvar; the browser loads fonts without the thread"),
     ("crates/layer-core/src/raster.rs", 5, "Publication::wait for native workers; browser readers take the outcome or register a waker"),
     ("crates/layer-host/src/session_stores.rs", 1, "StoreReply::wait_on_worker: native storage workers; browser callers await the reply"),
-    ("crates/layer-render-wgpu/src/compile/web.rs", 4, "Shared::wait returns the queue-change future the driver awaits"),
+    ("crates/layer-render-wgpu/src/compile/web.rs", 2, "Shared::wait returns the queue-change future the driver awaits"),
     ("crates/layer-ui-owner/src/app.rs", 6, "GpuApp request helpers for native drivers and tests; no browser caller"),
     ("crates/layer-ui/src/document_sessions.rs", 1, "trim_wait returns the pressure trim to await; it does not block"),
 ];

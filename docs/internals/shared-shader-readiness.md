@@ -119,8 +119,9 @@ resample pipelines the Move drag draws with, before capturing pixels; a frame
 skips standby until those handles are ready. Selecting pixels on a reduced view
 does not compile pipelines on the render owner or block the current canvas.
 
-The browser admits one optional pipeline per task; required pipeline batches
-remain bounded to four. Requested brush masks publish
+The browser admits one optional pipeline per task. It keeps up to 16 required
+pipelines in flight, and each one frees its slot when it resolves, so the next
+starts without waiting for the rest. Requested brush masks publish
 when their generation jobs finish. Brush readiness includes their upload. Startup
 completion describes current dependencies and host catalog admission, not the entire
 tool catalog.
