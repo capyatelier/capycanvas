@@ -47,9 +47,9 @@ struct CoarseParams {
     fine_parity: u32,
     tile_count: u32,
     chunk_base: u32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
+    force_flags: u32,
+    batch_clamps: u32,
+    header_base: u32,
 }
 
 struct CoarseSlot {
@@ -80,7 +80,7 @@ struct FineSlot {
 @group(0) @binding(3) var<storage, read> fine_grid: array<u32>;
 @group(0) @binding(4) var<storage, read> fine_slots: array<FineSlot>;
 @group(0) @binding(5) var<uniform> dispatch: array<vec4<u32>, DISPATCH_VECS>;
-@group(0) @binding(6) var<storage, read> forces: array<CoarseForce>;
+@group(0) @binding(6) var<storage, read> forces: array<u32>;
 @group(0) @binding(7) var<storage, read_write> stats_rw: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read> stats_ro: array<u32>;
 @group(0) @binding(9) var<storage, read_write> tile_sums_rw: array<vec4<f32>>;
@@ -739,9 +739,71 @@ fn contact_drag(f: CoarseForce, at: vec2<f32>) -> f32 {
     return f.drag * clamp((1.0 - length(relative - t * f.segment) / (f.radius + 2.5 / SCALE)) * 2.0, 0.0, 1.0);
 }
 
+fn clamp_u_repeat(u_in: vec2<f32>, count: u32) -> vec2<f32> {
+    var u = u_in;
+    for (var c = 0u; c < count; c += 1u) {
+        let m = length(u);
+        if !(m > MAX_COARSE_U) {
+            break;
+        }
+        u *= MAX_COARSE_U / m;
+    }
+    return u;
+}
+
+fn load_force(base: u32) -> CoarseForce {
+    return CoarseForce(
+        vec2<f32>(bitcast<f32>(forces[base]), bitcast<f32>(forces[base + 1u])),
+        bitcast<f32>(forces[base + 2u]),
+        bitcast<f32>(forces[base + 3u]),
+        vec2<f32>(bitcast<f32>(forces[base + 4u]), bitcast<f32>(forces[base + 5u])),
+        vec2<f32>(bitcast<f32>(forces[base + 6u]), bitcast<f32>(forces[base + 7u])),
+    );
+}
+
+fn apply_group_forces(u_start: vec2<f32>, xf: vec2<f32>, group_idx: u32) -> vec2<f32> {
+    var u = u_start;
+    var any_u = false;
+    if (cparams.force_flags & 1u) != 0u {
+        let h0 = forces[group_idx * 2u];
+        let start = h0 & 0xffffu;
+        let lead_clamps = h0 >> 16u;
+        let count = forces[group_idx * 2u + 1u];
+        if lead_clamps != 0u {
+            u = clamp_u_repeat(u, lead_clamps);
+            any_u = any_u || max(abs(u.x), abs(u.y)) > 1e-4;
+        }
+        let end = start + count;
+        for (var k = start; k < end; k += 1u) {
+            let entry = forces[k];
+            let f = load_force(entry & 0xffffu);
+            let d = contact_drag(f, xf);
+            if d != 0.0 {
+                u += d * (f.goal - u);
+            }
+            let clamps_after = entry >> 16u;
+            if clamps_after != 0u {
+                u = clamp_u_repeat(u, clamps_after);
+                any_u = any_u || max(abs(u.x), abs(u.y)) > 1e-4;
+            }
+        }
+    } else if cparams.batch_clamps != 0u {
+        u = clamp_u_repeat(u, cparams.batch_clamps);
+        any_u = max(abs(u.x), abs(u.y)) > 1e-4;
+    }
+    if any_u && atomicLoad(&stats_rw[FLAG_ANY_U]) == 0u {
+        atomicMax(&stats_rw[FLAG_ANY_U], 1u);
+    }
+    return u;
+}
+
 @compute @workgroup_size(8, 8)
-fn coarse_blur_force(@builtin(global_invocation_id) id: vec3<u32>) {
-    let cs = coarse_slots[cparams.chunk_base + id.z];
+fn coarse_blur_force(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let slot_idx = cparams.chunk_base + wg.z;
+    let cs = coarse_slots[slot_idx];
     let local = vec2<i32>(id.xy);
     let c = cs.tile * COARSE_TILE + local;
     let out_at = coarse_origin(cs.slot) + local;
@@ -763,23 +825,19 @@ fn coarse_blur_force(@builtin(global_invocation_id) id: vec3<u32>) {
     let raw_film = textureLoad(q_aux_in, out_at, 0).x;
     let live = select(smoothstep(0.0, 0.1, mc), 0.0, raw_film < 0.0);
     let film_c = max(raw_film, 0.0);
-    var u = textureLoad(u_in, out_at, 0).xy;
-    let xf = vec2<f32>(c) * RATIO + OFFSET;
-    for (var i = 0u; i < cparams.force_count; i += 1u) {
-        let f = forces[i];
-        u += contact_drag(f, xf) * (f.goal - u);
-    }
-    u = clamp_u(u);
-    if max(abs(u.x), abs(u.y)) > 1e-4 {
-        atomicMax(&stats_rw[FLAG_ANY_U], 1u);
-    }
     textureStore(meta_out, out_at, vec4<f32>(mc, live, film_c, 0.0));
+    let group_idx = (cparams.header_base + wg.z) * 4u + wg.y * 2u + wg.x;
+    let u = apply_group_forces(textureLoad(u_in, out_at, 0).xy, vec2<f32>(c) * RATIO + OFFSET, group_idx);
     textureStore(u_out, out_at, vec4<f32>(u, 0.0, 0.0));
 }
 
 @compute @workgroup_size(8, 8)
-fn coarse_apply_forces(@builtin(global_invocation_id) id: vec3<u32>) {
-    let cs = coarse_slots[cparams.chunk_base + id.z];
+fn coarse_apply_forces(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let slot_idx = cparams.chunk_base + wg.z;
+    let cs = coarse_slots[slot_idx];
     let local = vec2<i32>(id.xy);
     let c = cs.tile * COARSE_TILE + local;
     let out_at = coarse_origin(cs.slot) + local;
@@ -787,16 +845,8 @@ fn coarse_apply_forces(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(u_out, out_at, vec4<f32>(0.0));
         return;
     }
-    var u = textureLoad(u_in, out_at, 0).xy;
-    let xf = vec2<f32>(c) * RATIO + OFFSET;
-    for (var i = 0u; i < cparams.force_count; i += 1u) {
-        let f = forces[i];
-        u += contact_drag(f, xf) * (f.goal - u);
-    }
-    u = clamp_u(u);
-    if max(abs(u.x), abs(u.y)) > 1e-4 {
-        atomicMax(&stats_rw[FLAG_ANY_U], 1u);
-    }
+    let group_idx = (cparams.header_base + wg.z) * 4u + wg.y * 2u + wg.x;
+    let u = apply_group_forces(textureLoad(u_in, out_at, 0).xy, vec2<f32>(c) * RATIO + OFFSET, group_idx);
     textureStore(u_out, out_at, vec4<f32>(u, 0.0, 0.0));
 }
 

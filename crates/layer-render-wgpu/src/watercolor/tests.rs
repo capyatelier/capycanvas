@@ -8966,3 +8966,548 @@ fn ribbon_thirsty_suction_cell_outside_geom_rect_in_body_block() {
         assert_all_eight_outputs_bit_exact(&h, &rib, &ord, &tiles, 0, &format!("suction outside body rect {pitch:?}"));
     }
 }
+
+fn write_coarse_u_tile(h: &Harness, layer: &WetLayer, ctile: [u32; 2], value: [f32; 4]) {
+    let slot = layer.coarse.tile_slot(ctile).unwrap();
+    let [x, y] = [slot % coarse::COARSE_SLOTS * coarse::COARSE_TILE, slot / coarse::COARSE_SLOTS * coarse::COARSE_TILE];
+    let texel: [u8; 16] = std::array::from_fn(|i| value[i / 4].to_le_bytes()[i % 4]);
+    let data: Vec<u8> = std::iter::repeat_n(texel, (coarse::COARSE_TILE * coarse::COARSE_TILE) as usize)
+        .flatten()
+        .collect();
+    let dest = wgpu::TexelCopyTextureInfo {
+        texture: layer.coarse.u_texture(),
+        mip_level: 0,
+        origin: wgpu::Origin3d { x, y, z: 0 },
+        aspect: wgpu::TextureAspect::All,
+    };
+    let layout = wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(coarse::COARSE_TILE * 16),
+        rows_per_image: Some(coarse::COARSE_TILE),
+    };
+    let extent = wgpu::Extent3d { width: coarse::COARSE_TILE, height: coarse::COARSE_TILE, depth_or_array_layers: 1 };
+    h.r.queue.write_texture(dest, &data, layout, extent);
+}
+
+#[test]
+fn coarse_force_cull_bit_exact_with_far_overlapping_and_overflow_forces() {
+    let h = Harness::new(true);
+    let extent = [2048, 1024];
+    let tiles: Vec<[u32; 2]> = (0..4).flat_map(|ty| (0..8).map(move |tx| [tx, ty])).collect();
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let s = pitch.scale() as f32;
+        let touching = vec![
+            CoarseForce { center: [24.0 / s, 28.0 / s], radius: 6.0 / s, segment: [4.0 / s, -3.0 / s], drag: 0.35, goal: [2.4 / s, -0.8 / s] },
+            CoarseForce { center: [30.0 / s, 26.0 / s], radius: 5.0 / s, segment: [-2.0 / s, 5.0 / s], drag: 0.45, goal: [-1.1 / s, 1.9 / s] },
+            CoarseForce { center: [26.0 / s, 32.0 / s], radius: 8.0 / s, segment: [0.0, 0.0], drag: 0.25, goal: [0.9 / s, 1.3 / s] },
+            CoarseForce { center: [22.0 / s, 24.0 / s], radius: 4.5 / s, segment: [3.0 / s, 3.0 / s], drag: 0.50, goal: [1.8 / s, -1.5 / s] },
+        ];
+        let far_off_canvas = CoarseForce {
+            center: [9000.0 / s, 9000.0 / s],
+            radius: 4.0 / s,
+            segment: [2.0 / s, -1.0 / s],
+            drag: 0.6,
+            goal: [3.0 / s, 2.0 / s],
+        };
+        let zero_drag = CoarseForce {
+            center: [24.0 / s, 28.0 / s],
+            radius: 12.0 / s,
+            segment: [0.0, 0.0],
+            drag: 0.0,
+            goal: [9.0 / s, -9.0 / s],
+        };
+        let far_on_canvas = CoarseForce {
+            center: [480.0 / s, 220.0 / s],
+            radius: 5.0 / s,
+            segment: [3.0 / s, -2.0 / s],
+            drag: 0.4,
+            goal: [-2.0 / s, 1.4 / s],
+        };
+
+        let make_layer = || {
+            let layer = h.layer_at_pitch(pitch, &tiles, extent);
+            for &t in &tiles {
+                h.set_tile(&layer, t, |[x, y]| prewet(1.2 + 0.01 * x as f32, 0.1 + 0.005 * y as f32));
+            }
+            layer
+        };
+
+        let mut base = make_layer();
+        base.push_coarse_forces(&touching);
+        run_coarse_only(&h, &mut base);
+
+        let mut interleaved = Vec::new();
+        for (idx, &f) in touching.iter().enumerate() {
+            interleaved.push(far_off_canvas);
+            interleaved.push(zero_drag);
+            interleaved.push(f);
+            if idx == 1 {
+                for _ in 0..320 {
+                    interleaved.push(far_off_canvas);
+                }
+            }
+        }
+        let mut culled = make_layer();
+        culled.push_coarse_forces(&interleaved);
+        run_coarse_only(&h, &mut culled);
+
+        let dc = coarse::doc_coarse(extent);
+        for cy in 0..dc[1].div_ceil(coarse::COARSE_TILE) {
+            for cx in 0..dc[0].div_ceil(coarse::COARSE_TILE) {
+                let Some(_) = base.coarse.tile_slot([cx, cy]) else { continue };
+                let got = read_coarse_rgba(&h, culled.coarse.u_texture(), &culled, [cx, cy]);
+                let exp = read_coarse_rgba(&h, base.coarse.u_texture(), &base, [cx, cy]);
+                for (i, (g, e)) in got.iter().zip(&exp).enumerate() {
+                    assert_eq!(g.map(f32::to_bits), e.map(f32::to_bits), "{pitch:?} tile [{cx},{cy}] cell {i} u mismatch");
+                }
+            }
+        }
+
+        let mut with_distant_tile = Vec::new();
+        for _ in 0..8000 {
+            with_distant_tile.push(far_on_canvas);
+        }
+        with_distant_tile.extend_from_slice(&touching);
+        let mut overflow = make_layer();
+        h.run_with_uploads(|enc, u| overflow.prepare(enc, u).unwrap());
+        let slices = overflow.coarse.plan_force_slices(&with_distant_tile, dc);
+        assert_eq!(slices.len(), 1);
+        assert!(slices[0].batches.len() > 1, "{pitch:?}: 8000 touching forces must spill into coarse_apply_forces");
+        overflow.push_coarse_forces(&with_distant_tile);
+        run_coarse_only(&h, &mut overflow);
+
+        let got_near = read_coarse_rgba(&h, overflow.coarse.u_texture(), &overflow, [0, 0]);
+        let exp_near = read_coarse_rgba(&h, base.coarse.u_texture(), &base, [0, 0]);
+        for (i, (g, e)) in got_near.iter().zip(&exp_near).enumerate() {
+            assert_eq!(g.map(f32::to_bits), e.map(f32::to_bits), "{pitch:?} overflow tile [0,0] cell {i} u mismatch");
+        }
+        let far_ctile = [dc[0].saturating_sub(1) / coarse::COARSE_TILE, dc[1].saturating_sub(1) / coarse::COARSE_TILE];
+        let got_far = read_coarse_rgba(&h, overflow.coarse.u_texture(), &overflow, far_ctile);
+        assert!(got_far.iter().any(|v| v[0].abs() + v[1].abs() > 0.05), "{pitch:?}: far tile must still receive its forces");
+    }
+}
+
+#[test]
+fn coarse_force_cull_matches_ordered_on_signed_zero_negative_drag_and_non_finite_goals() {
+    let h = Harness::new(true);
+    let extent = [1024, 512];
+    let tiles = [[0, 0], [3, 1]];
+    let dc = coarse::doc_coarse(extent);
+    let run_pair = |pitch: CellPitch, start_u: [f32; 4], forces: &[CoarseForce]| -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        let mut culled = h.layer_at_pitch(pitch, &tiles, extent);
+        let mut ordered = h.layer_at_pitch(pitch, &tiles, extent);
+        for layer in [&mut culled, &mut ordered] {
+            for &t in &tiles {
+                h.set_tile(layer, t, |_| prewet(1.2, 0.1));
+            }
+            h.run_with_uploads(|enc, u| layer.prepare(enc, u).unwrap());
+            write_coarse_u_tile(&h, layer, [0, 0], start_u);
+        }
+        let culled_slices = culled.coarse.plan_force_slices(forces, dc);
+        let ordered_slices = ordered.coarse.plan_ordered_force_slices(forces);
+        h.run_with_uploads(|enc, u| {
+            culled
+                .coarse
+                .dispatch_force_slices(&culled.device, &culled.pipelines.coarse, enc, u, extent, &culled_slices)
+                .unwrap();
+            ordered
+                .coarse
+                .dispatch_force_slices(&ordered.device, &ordered.pipelines.coarse, enc, u, extent, &ordered_slices)
+                .unwrap();
+        });
+        (
+            read_coarse_rgba(&h, culled.coarse.u_texture(), &culled, [0, 0]),
+            read_coarse_rgba(&h, ordered.coarse.u_texture(), &ordered, [0, 0]),
+        )
+    };
+    let assert_bits_eq = |got: &[[f32; 4]], exp: &[[f32; 4]], label: &str| {
+        for (i, (g, e)) in got.iter().zip(exp).enumerate() {
+            assert_eq!(g.map(f32::to_bits), e.map(f32::to_bits), "{label} cell {i} mismatch");
+        }
+    };
+
+    let mut astra_clamp = vec![
+        CoarseForce { center: [2.0, 2.0], radius: 100.0, segment: [0.0, 0.0], drag: 0.75, goal: [0.0, 0.0] };
+        62
+    ];
+    astra_clamp.push(CoarseForce {
+        center: [2.0, 2.0],
+        radius: 100.0,
+        segment: [0.0, 0.0],
+        drag: 0.5,
+        goal: [0.0, 512.0],
+    });
+    let (c_clamp, o_clamp) = run_pair(CellPitch::Fine, [-1.0, 0.0, 0.0, 0.0], &astra_clamp);
+    assert_bits_eq(&c_clamp, &o_clamp, "astra clamp signed-zero fixture");
+    assert_eq!(c_clamp[0][0].to_bits(), 0x8000_0000, "clamp must preserve -0.0 in x");
+    assert_eq!(c_clamp[0][1].to_bits(), 0x4280_0000, "clamp must reach 64.0 in y");
+
+    let mut astra_clamp_with_far = astra_clamp.clone();
+    astra_clamp_with_far.push(CoarseForce {
+        center: [5000.0, 5000.0],
+        radius: 4.0,
+        segment: [0.0, 0.0],
+        drag: 0.5,
+        goal: [1.0, 1.0],
+    });
+    let (c_clamp_far, o_clamp_far) = run_pair(CellPitch::Fine, [-1.0, 0.0, 0.0, 0.0], &astra_clamp_with_far);
+    assert_bits_eq(&c_clamp_far, &o_clamp_far, "astra clamp fixture plus far nonnegative force");
+    assert_eq!(c_clamp_far[0][0].to_bits(), 0x8000_0000);
+    assert_eq!(c_clamp_far[0][1].to_bits(), 0x4280_0000);
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let far_neg_zero = CoarseForce {
+            center: [5000.0, 5000.0],
+            radius: 4.0,
+            segment: [0.0, 0.0],
+            drag: -0.0,
+            goal: [1.0, -1.0],
+        };
+        let (c_nz, o_nz) = run_pair(pitch, [-0.0, -0.0, 0.0, 0.0], &[far_neg_zero]);
+        assert_bits_eq(&c_nz, &o_nz, &format!("{pitch:?} astra far -0.0 drag"));
+        assert_eq!(c_nz[0][0].to_bits(), 0x8000_0000);
+        assert_eq!(c_nz[0][1].to_bits(), 0x8000_0000);
+
+        let near_neg_zero = CoarseForce { center: [2.0, 2.0], radius: 100.0, ..far_neg_zero };
+        let (c_near_nz, o_near_nz) = run_pair(pitch, [-0.0, -0.0, 0.0, 0.0], &[near_neg_zero]);
+        assert_bits_eq(&c_near_nz, &o_near_nz, &format!("{pitch:?} covering -0.0 drag"));
+        assert_eq!(c_near_nz[0][0].to_bits(), 0x8000_0000);
+        assert_eq!(c_near_nz[0][1].to_bits(), 0x8000_0000);
+
+        let far_pos = CoarseForce { drag: 0.5, goal: [1.0, -1.0], ..far_neg_zero };
+        let (c_fp, o_fp) = run_pair(pitch, [-0.0, -0.0, 0.0, 0.0], &[far_pos]);
+        assert_bits_eq(&c_fp, &o_fp, &format!("{pitch:?} far positive goal no-op"));
+        assert_eq!(c_fp[0][0].to_bits(), 0x8000_0000);
+        assert_eq!(c_fp[0][1].to_bits(), 0x8000_0000);
+
+        let far_inf = CoarseForce { drag: 0.5, goal: [f32::INFINITY, -1.0], ..far_neg_zero };
+        let (c_inf, o_inf) = run_pair(pitch, [-0.0, -0.0, 0.0, 0.0], &[far_inf]);
+        assert_bits_eq(&c_inf, &o_inf, &format!("{pitch:?} far non-finite goal no-op"));
+        assert_eq!(c_inf[0][0].to_bits(), 0x8000_0000);
+        assert_eq!(c_inf[0][1].to_bits(), 0x8000_0000);
+
+        let neg_drag = CoarseForce {
+            center: [4.0, 4.0],
+            radius: 10.0,
+            segment: [0.0, 0.0],
+            drag: -0.25,
+            goal: [1.0, 0.0],
+        };
+        let (c_nd, o_nd) = run_pair(pitch, [-0.0, -0.0, 0.0, 0.0], &[neg_drag]);
+        assert_bits_eq(&c_nd, &o_nd, &format!("{pitch:?} negative drag"));
+        assert!(c_nd[0][0] < 0.0, "{pitch:?} negative drag must still apply where covering");
+    }
+}
+
+#[test]
+fn coarse_force_batch_planner_culls_far_tiles_and_marks_chunk_clamps() {
+    let h = Harness::new(true);
+    let extent = [2048, 1024];
+    let tiles: Vec<[u32; 2]> = (0..4).flat_map(|ty| (0..8).map(move |tx| [tx, ty])).collect();
+    let mut layer = h.layer_at_pitch(CellPitch::Coarse, &tiles, extent);
+    h.run_with_uploads(|enc, u| layer.prepare(enc, u).unwrap());
+    let dc = coarse::doc_coarse(extent);
+
+    let near = CoarseForce { center: [4.0, 4.0], radius: 2.0, segment: [0.0, 0.0], drag: 0.5, goal: [1.0, 0.0] };
+    let far = CoarseForce { center: [9000.0, 9000.0], radius: 2.0, segment: [0.0, 0.0], drag: 0.5, goal: [1.0, 0.0] };
+    let mut seq = vec![near];
+    seq.extend(std::iter::repeat_n(far, 260));
+    seq.push(near);
+    let slices = layer.coarse.plan_force_slices(&seq, dc);
+    assert_eq!(slices.len(), 1);
+    let batches = &slices[0].batches;
+    assert_eq!(batches.len(), 1);
+    let group_count = layer.coarse.tile_count() * 4;
+    let non_empty: Vec<usize> = (0..group_count).filter(|&g| batches[0].words[g * 2 + 1] > 0).collect();
+    assert_eq!(non_empty, vec![0], "only group 0 of tile [0,0] should receive the two near forces");
+    let h0 = batches[0].words[0];
+    let start = (h0 & 0xffff) as usize;
+    let lead = h0 >> 16;
+    let count = batches[0].words[1] as usize;
+    assert_eq!(lead, 0);
+    assert_eq!(count, 2);
+    assert_eq!(batches[0].words[start] >> 16, 1, "first near force precedes 1 chunk boundary");
+    assert_eq!(batches[0].words[start + 1] >> 16, 1, "second near force closes final chunk");
+    assert_eq!(batches[0].words[2] >> 16, 2, "untouched groups run both chunk clamps");
+
+    let mut lead_gap_seq = vec![far; 512];
+    lead_gap_seq.push(near);
+    lead_gap_seq.extend(std::iter::repeat_n(far, 512));
+    lead_gap_seq.push(near);
+    lead_gap_seq.extend(std::iter::repeat_n(far, 512));
+    let gap_slices = layer.coarse.plan_force_slices(&lead_gap_seq, dc);
+    let gap_batches = &gap_slices[0].batches;
+    assert_eq!(gap_batches.len(), 1);
+    let gh0 = gap_batches[0].words[0];
+    let gstart = (gh0 & 0xffff) as usize;
+    assert_eq!(gh0 >> 16, 2, "leading empty chunks 0..1 require 2 clamps before first force in chunk 2");
+    assert_eq!(gap_batches[0].words[gstart] >> 16, 2, "interior gap from chunk 2 to chunk 4 requires 2 clamps");
+    assert_eq!(gap_batches[0].words[gstart + 1] >> 16, 3, "trailing chunks 4..6 require 3 clamps");
+    assert_eq!(gap_batches[0].words[2] >> 16, 7, "untouched groups require all 7 chunk clamps");
+
+    let far_nan_goal = layer.coarse.plan_force_slices(&[CoarseForce { goal: [f32::NAN, 0.0], ..far }], dc);
+    assert_eq!(far_nan_goal[0].batches.len(), 1);
+    assert_eq!(far_nan_goal[0].batches[0].force_count, 0, "far force with NaN goal is culled");
+
+    let nan_geom = layer.coarse.plan_force_slices(&[CoarseForce { center: [f32::NAN, 0.0], ..far }], dc);
+    assert_eq!(nan_geom[0].batches.len(), 1);
+    assert!((0..group_count).all(|g| nan_geom[0].batches[0].words[g * 2 + 1] == 1), "non-finite geometry must visit every group");
+}
+
+#[test]
+fn coarse_force_slice_planner_handles_8192_tiles_and_mismatched_slice_parity() {
+    let h = Harness::new(true);
+    let extent = [40960, 20480];
+    let dc = coarse::doc_coarse(extent);
+    let coarse_w = dc[0].div_ceil(coarse::COARSE_TILE);
+    let coarse_h = dc[1].div_ceil(coarse::COARSE_TILE);
+    assert_eq!(coarse_w * coarse_h, 8192);
+
+    let fine_tiles = [[0, 0], [extent[0] / PAGE_SIZE - 1, extent[1] / PAGE_SIZE - 1]];
+    let mut layer = h.layer_at_pitch(CellPitch::Coarse, &fine_tiles, extent);
+    for &ft in &fine_tiles {
+        h.set_tile(&layer, ft, |_| prewet(1.4, 0.12));
+    }
+    h.run(|enc| {
+        for cy in 0..coarse_h {
+            for cx in 0..coarse_w {
+                layer.coarse.allocate_coarse_tile(&layer.device, enc, &layer.zeros, [cx, cy]).unwrap();
+            }
+        }
+    });
+    h.run_with_uploads(|enc, u| layer.prepare(enc, u).unwrap());
+    assert_eq!(layer.coarse.tile_count(), 8192);
+
+    let near_s0 = CoarseForce { center: [4.0, 4.0], radius: 2.0, segment: [0.0, 0.0], drag: 0.5, goal: [1.5, -0.7] };
+    let one_hit_slices = layer.coarse.plan_force_slices(&[near_s0], dc);
+    assert_eq!(one_hit_slices.len(), 4);
+    let mut total_hits = 0u32;
+    for slice in &one_hit_slices {
+        let groups = (slice.tile_end - slice.tile_start) * 4;
+        for batch in &slice.batches {
+            assert!(batch.words.len() <= 65536, "packed slice batch exceeded 65536 words: {}", batch.words.len());
+            if batch.flags != 0 {
+                for g in 0..groups {
+                    let start = (batch.words[g * 2] & 0xffff) as usize;
+                    let count = batch.words[g * 2 + 1] as usize;
+                    assert!(start + count <= batch.words.len());
+                    for k in start..start + count {
+                        let f_off = (batch.words[k] & 0xffff) as usize;
+                        assert!(f_off + 8 <= batch.words.len());
+                    }
+                    total_hits += count as u32;
+                }
+            }
+        }
+    }
+    assert_eq!(one_hit_slices[0].batches[0].words.len(), 2048 * 8 + 1 + 8);
+    assert_eq!(total_hits, 1);
+
+    let broadcast = CoarseForce { center: [f32::NAN, 0.0], ..near_s0 };
+    let all_hit_slices = layer.coarse.plan_force_slices(&[broadcast], dc);
+    assert_eq!(all_hit_slices.len(), 4);
+    for slice in &all_hit_slices {
+        assert_eq!(slice.batches.len(), 1);
+        assert!(slice.batches[0].words.len() <= 2048 * 8 + 2048 * 4 + 8);
+        assert!(slice.batches[0].words.len() <= 65536);
+    }
+
+    let far_ctile = [coarse_w - 1, coarse_h - 1];
+    let scale = CellPitch::Coarse.scale_f32();
+    let ratio = 5.0 / scale;
+    let offset = 0.5 * (ratio - 1.0);
+    let far_cx = (dc[0] - 4) as f32 * ratio + offset;
+    let far_cy = (dc[1] - 4) as f32 * ratio + offset;
+    let near_s3 = CoarseForce { center: [far_cx, far_cy], radius: 8.0 / scale, segment: [0.0, 0.0], drag: 0.45, goal: [-1.2, 0.9] };
+    let mut uneven = vec![near_s0; 6000];
+    uneven.push(near_s3);
+    let uneven_slices = layer.coarse.plan_force_slices(&uneven, dc);
+    assert_eq!(uneven_slices.len(), 4);
+    assert!(
+        uneven_slices[0].batches.len() > 1 && uneven_slices[0].batches.len().is_multiple_of(2),
+        "slice 0 must take even batches: {}",
+        uneven_slices[0].batches.len()
+    );
+    assert_eq!(uneven_slices[3].batches.len(), 1, "slice 3 must take 1 batch to trigger parity alignment");
+
+    let mut reference = h.layer_at_pitch(CellPitch::Coarse, &fine_tiles, extent);
+    for &ft in &fine_tiles {
+        h.set_tile(&reference, ft, |_| prewet(1.4, 0.12));
+    }
+    h.run_with_uploads(|enc, u| reference.prepare(enc, u).unwrap());
+    assert!(reference.coarse.tile_count() < 2048);
+
+    for step in 0..2 {
+        let seq = if step == 0 { &uneven[..] } else { &[near_s0, near_s3][..] };
+        layer.push_coarse_forces(seq);
+        reference.push_coarse_forces(seq);
+        run_coarse_only(&h, &mut layer);
+        run_coarse_only(&h, &mut reference);
+        for ctile in [[0, 0], far_ctile] {
+            let got = read_coarse_rgba(&h, layer.coarse.u_texture(), &layer, ctile);
+            let exp = read_coarse_rgba(&h, reference.coarse.u_texture(), &reference, ctile);
+            assert!(got.iter().any(|v| v[0].abs() + v[1].abs() > 1e-3), "step {step} tile {ctile:?} must have nonzero velocity");
+            for (i, (g, e)) in got.iter().zip(&exp).enumerate() {
+                assert_eq!(g.map(f32::to_bits), e.map(f32::to_bits), "step {step} tile {ctile:?} cell {i} mismatch across slices");
+            }
+        }
+    }
+}
+
+#[test]
+fn coarse_force_cull_matches_unculled_across_multi_chunk_speed_limit_and_leading_motion() {
+    let h = Harness::new(true);
+    let extent = [1024, 512];
+    let tiles: Vec<[u32; 2]> = (0..2).flat_map(|ty| (0..4).map(move |tx| [tx, ty])).collect();
+    let dc = coarse::doc_coarse(extent);
+    let read_flag_any_u = |layer: &WetLayer| -> u32 {
+        let buf = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = h.r.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(layer.coarse.stats_buffer(), 0, &buf, 0, 16);
+        h.r.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        crate::test_support::complete_device(&h.r.device);
+        let bytes = buf.slice(..).get_mapped_range().unwrap();
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap())
+    };
+    let write_angled_limit_u = |layer: &WetLayer, ctile: [u32; 2], max_u: f32| {
+        let slot = layer.coarse.tile_slot(ctile).unwrap();
+        let [x, y] = [slot % coarse::COARSE_SLOTS * coarse::COARSE_TILE, slot / coarse::COARSE_SLOTS * coarse::COARSE_TILE];
+        let mut data = Vec::with_capacity(256 * 16);
+        for i in 0..256u32 {
+            let ang = (i as f32 + 0.37) * 0.0241;
+            let vx = ang.cos() * (max_u * 1.5);
+            let vy = ang.sin() * (max_u * 1.5);
+            let m = (vx * vx + vy * vy).sqrt();
+            for f in [vx * (max_u / m), vy * (max_u / m), 0.0, 0.0] {
+                data.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        h.r.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: layer.coarse.u_texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(coarse::COARSE_TILE * 16), rows_per_image: Some(coarse::COARSE_TILE) },
+            wgpu::Extent3d { width: coarse::COARSE_TILE, height: coarse::COARSE_TILE, depth_or_array_layers: 1 },
+        );
+    };
+
+    for pitch in [CellPitch::Coarse, CellPitch::Fine] {
+        let s = pitch.scale() as f32;
+        let max_u = 64.0 / s;
+        let far_cull = CoarseForce { center: [9000.0 / s, 9000.0 / s], radius: 2.0 / s, segment: [0.0, 0.0], drag: 0.5, goal: [1.0, 1.0] };
+        let make_layer = || {
+            let mut layer = h.layer_at_pitch(pitch, &tiles, extent);
+            for &t in &tiles {
+                h.set_tile(&layer, t, |_| prewet(1.5, 0.1));
+            }
+            h.run_with_uploads(|enc, u| layer.prepare(enc, u).unwrap());
+            layer
+        };
+        let assert_matches_ordered = |seq: &[CoarseForce], seed_limit: bool, seed_const: Option<[f32; 4]>, label: &str| {
+            let mut lc = make_layer();
+            let mut lo = make_layer();
+            for cy in 0..dc[1].div_ceil(coarse::COARSE_TILE) {
+                for cx in 0..dc[0].div_ceil(coarse::COARSE_TILE) {
+                    if lc.coarse.tile_slot([cx, cy]).is_none() { continue; }
+                    if seed_limit {
+                        write_angled_limit_u(&lc, [cx, cy], max_u);
+                        write_angled_limit_u(&lo, [cx, cy], max_u);
+                    } else if let Some(v) = seed_const {
+                        write_coarse_u_tile(&h, &lc, [cx, cy], v);
+                        write_coarse_u_tile(&h, &lo, [cx, cy], v);
+                    }
+                }
+            }
+            let culled_slices = lc.coarse.plan_force_slices(seq, dc);
+            let ordered_slices = lo.coarse.plan_ordered_force_slices(seq);
+            h.run_with_uploads(|enc, u| {
+                lc.coarse.dispatch_force_slices(&lc.device, &lc.pipelines.coarse, enc, u, extent, &culled_slices).unwrap();
+                lo.coarse.dispatch_force_slices(&lo.device, &lo.pipelines.coarse, enc, u, extent, &ordered_slices).unwrap();
+            });
+            assert_eq!(read_flag_any_u(&lc), read_flag_any_u(&lo), "{pitch:?} {label}: FLAG_ANY_U mismatch");
+            for cy in 0..dc[1].div_ceil(coarse::COARSE_TILE) {
+                for cx in 0..dc[0].div_ceil(coarse::COARSE_TILE) {
+                    if lc.coarse.tile_slot([cx, cy]).is_none() { continue; }
+                    let got = read_coarse_rgba(&h, lc.coarse.u_texture(), &lc, [cx, cy]);
+                    let exp = read_coarse_rgba(&h, lo.coarse.u_texture(), &lo, [cx, cy]);
+                    for (i, (g, e)) in got.iter().zip(&exp).enumerate() {
+                        assert_eq!(g.map(f32::to_bits), e.map(f32::to_bits), "{pitch:?} {label} tile [{cx},{cy}] cell {i} mismatch");
+                    }
+                }
+            }
+        };
+
+        let mut interior = vec![
+            CoarseForce { center: [8.0 / s, 8.0 / s], radius: 30.0 / s, segment: [0.0, 0.0], drag: 0.95, goal: [max_u * 2.1, max_u * 1.7] },
+            CoarseForce { center: [24.0 / s, 12.0 / s], radius: 30.0 / s, segment: [4.0 / s, -2.0 / s], drag: 0.9, goal: [-max_u * 1.9, max_u * 2.3] },
+        ];
+        interior.resize(768, far_cull);
+        interior.push(CoarseForce { center: [12.0 / s, 12.0 / s], radius: 24.0 / s, segment: [0.0, 0.0], drag: 0.3, goal: [10.0 / s, -8.0 / s] });
+        assert_matches_ordered(&interior, true, None, "interior empty chunks at limit");
+
+        let mut leading = vec![far_cull; 512];
+        leading.push(CoarseForce { center: [10.0 / s, 10.0 / s], radius: 24.0 / s, segment: [0.0, 0.0], drag: 0.25, goal: [10.0 / s, -7.0 / s] });
+        leading.resize(1024, far_cull);
+        assert_matches_ordered(&leading, true, None, "leading and trailing empty chunks at limit");
+
+        let mut leading_stop = vec![far_cull; 512];
+        leading_stop.push(CoarseForce { center: [128.0 / s, 64.0 / s], radius: 400.0 / s, segment: [0.0, 0.0], drag: 1.0, goal: [0.0, 0.0] });
+        assert_matches_ordered(&leading_stop, false, Some([0.5, 0.0, 0.0, 0.0]), "leading motion check before zeroing force");
+
+        let mut r5_12_chunks = Vec::with_capacity(3072);
+        for i in 0..3072usize {
+            let chunk = i / 256;
+            if chunk % 3 == 1 {
+                r5_12_chunks.push(far_cull);
+            } else {
+                let ang = (i as f32) * 0.137;
+                let cx = ((i % 7) as f32 * 36.0 + 12.0) / s;
+                let cy = (((i / 7) % 4) as f32 * 28.0 + 10.0) / s;
+                r5_12_chunks.push(CoarseForce {
+                    center: [cx, cy],
+                    radius: 8.0 / s,
+                    segment: [ang.cos() * 2.0 / s, ang.sin() * 2.0 / s],
+                    drag: 0.85,
+                    goal: [ang.cos() * max_u * 2.2, ang.sin() * max_u * 2.2],
+                });
+            }
+        }
+        assert_matches_ordered(&r5_12_chunks, true, None, "r5 12-chunk multi-tile at speed limit");
+
+        let mut batch_boundary = Vec::with_capacity(8500);
+        for i in 0..7680usize {
+            let ang = (i as f32) * 0.091;
+            batch_boundary.push(CoarseForce {
+                center: [170.0 / s, 40.0 / s],
+                radius: 6.0 / s,
+                segment: [0.0, 0.0],
+                drag: 0.8,
+                goal: [ang.cos() * max_u * 2.0, ang.sin() * max_u * 2.0],
+            });
+        }
+        batch_boundary.resize(8192, far_cull);
+        batch_boundary.push(CoarseForce {
+            center: [10.0 / s, 10.0 / s],
+            radius: 24.0 / s,
+            segment: [0.0, 0.0],
+            drag: 0.35,
+            goal: [max_u * 1.4, -max_u * 1.1],
+        });
+        let probe_layer = make_layer();
+        assert!(
+            probe_layer.coarse.plan_force_slices(&batch_boundary, dc)[0].batches.len() > 1,
+            "{pitch:?}: batch-boundary speed-limit fixture must span >1 batch",
+        );
+        assert_matches_ordered(&batch_boundary, true, None, "batch-boundary overflow at speed limit");
+    }
+}

@@ -14,10 +14,14 @@ pub(crate) const STATE_FLAGS_BYTES: u64 = 16;
 const CARRY_STATS_BYTES: u64 = 16;
 const CARRY_SCALES_BYTES: u64 = 16;
 const CPARAMS_BYTES: u64 = 64;
-const MAX_FORCES: usize = 256;
-const FORCE_STRIDE: u64 = 32;
-const FORCES_BYTES: u64 = MAX_FORCES as u64 * FORCE_STRIDE;
+const FORCE_CHUNK: usize = 256;
+const MAX_BATCH_CHUNKS: usize = u16::MAX as usize;
+const MAX_SLICE_TILES: usize = 2048;
+const FORCE_WORDS: usize = 8;
+const FORCES_WORDS: usize = 65536;
+const FORCES_BYTES: u64 = FORCES_WORDS as u64 * 4;
 const COARSE_SLOT_BYTES: u64 = 16;
+const FORCE_FLAG_HAS_FORCES: u32 = 1;
 pub(crate) const FINE_WORK_ROW_BYTES: u64 = (super::ATLAS_SLOTS * 36) as u64;
 const SAMPLES_PER_TICK: f32 = 4.0;
 const FORCE_BETA: f32 = 0.7;
@@ -531,6 +535,7 @@ pub(crate) struct CoarseState {
     coarse_grid_updates: Vec<(u32, u32)>,
     fine_grid_updates: Vec<(u32, u32)>,
     slots_buf: wgpu::Buffer,
+    tile_order: Vec<u32>,
     coarse_grid: wgpu::Buffer,
     coarse_grid_dim: [u32; 2],
     fine_grid: wgpu::Buffer,
@@ -566,6 +571,7 @@ impl CoarseState {
             coarse_grid_updates: Vec::new(),
             fine_grid_updates: Vec::new(),
             slots_buf: Self::slots_buffer(device, cap),
+            tile_order: vec![u32::MAX; (coarse_grid_dim[0] * coarse_grid_dim[1]).max(1) as usize],
             coarse_grid: Self::grid_buffer(device, "Watercolor coarse grid", coarse_grid_dim[0] * coarse_grid_dim[1]),
             coarse_grid_dim,
             fine_grid: Self::grid_buffer(device, "Watercolor fine grid", fine_grid_dim[0] * fine_grid_dim[1]),
@@ -1242,9 +1248,13 @@ impl CoarseState {
         }
         if self.slots_dirty && !self.tiles.is_empty() {
             let mut cslots = Vec::with_capacity(self.tiles.len() * COARSE_SLOT_BYTES as usize);
-            for (&ctile, &slot) in &self.tiles {
+            self.tile_order.fill(u32::MAX);
+            for (order, (&ctile, &slot)) in self.tiles.iter().enumerate() {
                 for w in [ctile[0], ctile[1], slot, 0] {
                     cslots.extend_from_slice(&w.to_le_bytes());
+                }
+                if ctile[0] < self.coarse_grid_dim[0] && ctile[1] < self.coarse_grid_dim[1] {
+                    self.tile_order[(ctile[1] * self.coarse_grid_dim[0] + ctile[0]) as usize] = order as u32;
                 }
             }
             uploads.write(encoder, &self.slots_buf, &cslots)?;
@@ -1288,21 +1298,49 @@ impl CoarseState {
             return Ok(false);
         }
         let forces = std::mem::take(&mut self.pending_forces);
-        let first_count = forces.len().min(MAX_FORCES) as u32;
-        let receipt = encoder.submission();
-        if first_count > 0 {
-            let first = !self.forces_receipt.as_ref().is_some_and(|held| held.same(&receipt));
-            self.forces_receipt = Some(receipt.clone());
-            let commands = if first { encoder.prologue() } else { &mut **encoder };
-            let bytes = u64::from(first_count) * FORCE_STRIDE;
-            uploads.write_mapped(commands, &self.forces, 0, bytes, |mapped| {
-                crate::vector::fill_words(mapped, 0, forces.iter().take(first_count as usize).flat_map(CoarseForce::words));
-            })?;
-        }
         let df = doc_cells(extent, self.pitch);
         let dc = doc_coarse(extent);
         let groups = self.pitch.slot_cells() / 8;
         let tile_count: u32 = resident.counts.iter().copied().sum();
+        let slices = self.plan_force_slices(&forces, dc);
+        let receipt = encoder.submission();
+        let mut forces_first = !self.forces_receipt.as_ref().is_some_and(|held| held.same(&receipt));
+        let upload_batch = |encoder: &mut CommandEncoder,
+                            uploads: &mut Uploads,
+                            forces_buf: &wgpu::Buffer,
+                            first: &mut bool,
+                            receipt_slot: &mut Option<Submission>,
+                            batch: &ForceBatch| -> Result<(), GpuRasterError> {
+            if batch.words.is_empty() {
+                return Ok(());
+            }
+            let use_prologue = *first;
+            *first = false;
+            *receipt_slot = Some(receipt.clone());
+            let commands = if use_prologue { encoder.prologue() } else { &mut **encoder };
+            uploads.write_mapped(commands, forces_buf, 0, batch.words.len() as u64 * 4, |mapped| {
+                crate::vector::fill_words(mapped, 0, batch.words.iter().copied());
+            })?;
+            Ok(())
+        };
+        let update_cparams = |encoder: &mut CommandEncoder,
+                              uploads: &mut Uploads,
+                              params_buf: &wgpu::Buffer,
+                              last: &mut Option<[u32; 16]>,
+                              words: [u32; 16]| -> Result<(), GpuRasterError> {
+            if *last == Some(words) {
+                return Ok(());
+            }
+            uploads.write_mapped(encoder, params_buf, 0, CPARAMS_BYTES, |mapped| {
+                crate::vector::fill_words(mapped, 0, words.into_iter());
+            })?;
+            *last = Some(words);
+            Ok(())
+        };
+
+        let first_slice = &slices[0];
+        let first_batch = &first_slice.batches[0];
+        upload_batch(encoder, uploads, &self.forces, &mut forces_first, &mut self.forces_receipt, first_batch)?;
         let mut cparam_words = [
             df[0],
             df[1],
@@ -1312,17 +1350,17 @@ impl CoarseState {
             self.fine_grid_dim[1],
             self.coarse_grid_dim[0],
             self.coarse_grid_dim[1],
-            first_count,
+            first_batch.force_count,
             u32::from(selected),
             fine_parity as u32,
             tile_count,
-            0,
-            0,
-            0,
+            first_slice.tile_start as u32,
+            first_batch.flags,
+            first_batch.clamps,
             0,
         ];
         let first_cp = !self.cparams_receipt.as_ref().is_some_and(|held| held.same(&receipt));
-        self.cparams_receipt = Some(receipt);
+        self.cparams_receipt = Some(receipt.clone());
         if self.last_cparams != Some(cparam_words) {
             let cp_commands = if first_cp { encoder.prologue() } else { &mut **encoder };
             uploads.write_mapped(cp_commands, &self.cparams, 0, CPARAMS_BYTES, |mapped| {
@@ -1345,22 +1383,6 @@ impl CoarseState {
             pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(wg[0], wg[1], wg[2]);
-        };
-
-        let run_forces = |encoder: &mut CommandEncoder, uploads: &mut Uploads, params: &wgpu::Buffer,
-                          entry: CoarseEntry, group: &wgpu::BindGroup, count: u32| -> Result<(), GpuRasterError> {
-            let [group_limit, visit_limit] = encoder.wash_limit();
-            let width = ((visit_limit / count.max(1)).min(group_limit) / 4).max(1);
-            for base in (0..coarse_count).step_by(width as usize) {
-                if base != 0 { uploads.write_at(encoder, params, 12 * 4, &base.to_le_bytes())?; }
-                let z = (coarse_count - base).min(width);
-                let pass = encoder.watercolor_pass([2, 2, z], false, count);
-                pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
-                pass.set_bind_group(0, group, &[]);
-                pass.dispatch_workgroups(2, 2, z);
-            }
-            if coarse_count > width { uploads.write_at(encoder, params, 12 * 4, &0u32.to_le_bytes())?; }
-            Ok(())
         };
 
         let zero_g = self.cached(CoarseEntry::ZeroStats, 0, 0, 0, |s| {
@@ -1409,45 +1431,107 @@ impl CoarseState {
                 ],
             )
         });
-        run_forces(encoder, uploads, &self.cparams, CoarseEntry::BlurForce, &blur_g, first_count)?;
+        let apply_groups = [
+            self.cached(CoarseEntry::ApplyForces, 0, 0, 0, |s| {
+                bind(
+                    device,
+                    pipelines,
+                    CoarseEntry::ApplyForces,
+                    &[
+                        s.cparams.as_entire_binding(),
+                        s.slots_buf.as_entire_binding(),
+                        s.forces.as_entire_binding(),
+                        s.carry_stats.as_entire_binding(),
+                        s.atlas.u[0].resource(),
+                        s.atlas.u[1].resource(),
+                    ],
+                )
+            }),
+            self.cached(CoarseEntry::ApplyForces, 1, 0, 0, |s| {
+                bind(
+                    device,
+                    pipelines,
+                    CoarseEntry::ApplyForces,
+                    &[
+                        s.cparams.as_entire_binding(),
+                        s.slots_buf.as_entire_binding(),
+                        s.forces.as_entire_binding(),
+                        s.carry_stats.as_entire_binding(),
+                        s.atlas.u[1].resource(),
+                        s.atlas.u[0].resource(),
+                    ],
+                )
+            }),
+        ];
 
-        let mut u_cur = start_alt;
-        if forces.len() > MAX_FORCES {
-            for chunk in forces[MAX_FORCES..].chunks(MAX_FORCES) {
-                let count = chunk.len() as u32;
-                let bytes = u64::from(count) * FORCE_STRIDE;
-                uploads.write_mapped(encoder, &self.forces, 0, bytes, |mapped| {
-                    crate::vector::fill_words(mapped, 0, chunk.iter().flat_map(CoarseForce::words));
-                })?;
-                cparam_words[8] = count;
-                if self.last_cparams != Some(cparam_words) {
-                    uploads.write_mapped(encoder, &self.cparams, 0, CPARAMS_BYTES, |mapped| {
-                        crate::vector::fill_words(mapped, 0, cparam_words.into_iter());
-                    })?;
-                    self.last_cparams = Some(cparam_words);
+        let max_batches = slices.iter().map(|s| s.batches.len()).max().unwrap_or(1);
+        let target_u = (start_up + max_batches) % 2;
+        for (slice_idx, slice) in slices.iter().enumerate() {
+            let mut u_cur = start_up;
+            for (batch_idx, batch) in slice.batches.iter().enumerate() {
+                if slice_idx != 0 || batch_idx != 0 {
+                    upload_batch(encoder, uploads, &self.forces, &mut forces_first, &mut self.forces_receipt, batch)?;
                 }
-                let u_next = 1 - u_cur;
-                let apply_g = self.cached(CoarseEntry::ApplyForces, u_cur, 0, 0, |s| {
-                    bind(
-                        device,
-                        pipelines,
-                        CoarseEntry::ApplyForces,
-                        &[
-                            s.cparams.as_entire_binding(),
-                            s.slots_buf.as_entire_binding(),
-                            s.forces.as_entire_binding(),
-                            s.carry_stats.as_entire_binding(),
-                            s.atlas.u[u_cur].resource(),
-                            s.atlas.u[u_next].resource(),
-                        ],
-                    )
-                });
-                run_forces(encoder, uploads, &self.cparams, CoarseEntry::ApplyForces, &apply_g, count)?;
-                u_cur = u_next;
+                let (entry, group) = if batch_idx == 0 {
+                    (CoarseEntry::BlurForce, &blur_g)
+                } else {
+                    (CoarseEntry::ApplyForces, &apply_groups[u_cur])
+                };
+                let [group_limit, visit_limit] = encoder.wash_limit();
+                let mut sub_base = 0usize;
+                while sub_base < batch.tile_visits.len() {
+                    let mut sub_end = sub_base + 1;
+                    let mut sum_visits = batch.tile_visits[sub_base];
+                    while sub_end < batch.tile_visits.len() {
+                        let next_z = (sub_end - sub_base + 1) as u32;
+                        let next_groups = next_z * 4;
+                        let next_sum = sum_visits + batch.tile_visits[sub_end];
+                        let next_vpg = next_sum.div_ceil(next_groups).max(1);
+                        if next_groups > group_limit || next_groups * next_vpg > visit_limit {
+                            break;
+                        }
+                        sum_visits = next_sum;
+                        sub_end += 1;
+                    }
+                    cparam_words[8] = batch.force_count;
+                    cparam_words[12] = (slice.tile_start + sub_base) as u32;
+                    cparam_words[13] = batch.flags;
+                    cparam_words[14] = batch.clamps;
+                    cparam_words[15] = sub_base as u32;
+                    update_cparams(encoder, uploads, &self.cparams, &mut self.last_cparams, cparam_words)?;
+                    let z = (sub_end - sub_base) as u32;
+                    let vpg = sum_visits.div_ceil(z * 4).max(1);
+                    let pass = encoder.watercolor_pass([2, 2, z], false, vpg);
+                    pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
+                    pass.set_bind_group(0, group, &[]);
+                    pass.dispatch_workgroups(2, 2, z);
+                    sub_base = sub_end;
+                }
+                u_cur = 1 - u_cur;
+            }
+            if u_cur != target_u {
+                let slice_len = slice.tile_end - slice.tile_start;
+                let [group_limit, visit_limit] = encoder.wash_limit();
+                let width = ((visit_limit.min(group_limit)) / 4).max(1) as usize;
+                let mut sub_base = 0usize;
+                while sub_base < slice_len {
+                    let z = (slice_len - sub_base).min(width) as u32;
+                    cparam_words[8] = 0;
+                    cparam_words[12] = (slice.tile_start + sub_base) as u32;
+                    cparam_words[13] = 0;
+                    cparam_words[14] = 0;
+                    cparam_words[15] = 0;
+                    update_cparams(encoder, uploads, &self.cparams, &mut self.last_cparams, cparam_words)?;
+                    let pass = encoder.watercolor_pass([2, 2, z], false, 1);
+                    pass.set_pipeline(pipelines.pipelines[CoarseEntry::ApplyForces as usize].compile());
+                    pass.set_bind_group(0, &apply_groups[u_cur], &[]);
+                    pass.dispatch_workgroups(2, 2, z);
+                    sub_base += z as usize;
+                }
             }
         }
 
-        let up_alt = u_cur;
+        let up_alt = target_u;
         let up = 1 - up_alt;
 
         let adv_g = self.cached(CoarseEntry::AdvectFriction, up, 0, 0, |s| {
@@ -1787,13 +1871,8 @@ impl CoarseState {
         let mut chunk_base = 0u32;
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
-            if chunk_base != cparam_words[12] {
-                cparam_words[12] = chunk_base;
-                uploads.write_mapped(encoder, &self.cparams, 0, CPARAMS_BYTES, |mapped| {
-                    crate::vector::fill_words(mapped, 0, cparam_words.into_iter());
-                })?;
-                self.last_cparams = Some(cparam_words);
-            }
+            cparam_words[12] = chunk_base;
+            update_cparams(encoder, uploads, &self.cparams, &mut self.last_cparams, cparam_words)?;
             let g = self.cached(CoarseEntry::CarrySumTiles, fine_parity, 0, chunk, |s| {
                 bind(
                     device,
@@ -1896,6 +1975,540 @@ impl CoarseState {
         }
         self.groups[&key].clone()
     }
+
+    pub(super) fn plan_force_slices(&self, forces: &[CoarseForce], dc: [u32; 2]) -> Vec<ForceSlice> {
+        let coarse_count = self.tiles.len();
+        let mut slices = Vec::new();
+        let mut tile_start = 0usize;
+        while tile_start < coarse_count {
+            let tile_end = (tile_start + MAX_SLICE_TILES).min(coarse_count);
+            let batches = self.plan_slice_batches(forces, dc, tile_start, tile_end);
+            slices.push(ForceSlice { tile_start, tile_end, batches });
+            tile_start = tile_end;
+        }
+        slices
+    }
+
+    #[cfg(test)]
+    pub(super) fn plan_ordered_force_slices(&self, forces: &[CoarseForce]) -> Vec<ForceSlice> {
+        let coarse_count = self.tiles.len();
+        let mut slices = Vec::new();
+        let mut tile_start = 0usize;
+        while tile_start < coarse_count {
+            let tile_end = (tile_start + MAX_SLICE_TILES).min(coarse_count);
+            let slice_tiles = tile_end - tile_start;
+            let group_count = slice_tiles * 4;
+            let header_words = group_count * 2;
+            let mut batches = Vec::new();
+            if forces.is_empty() {
+                batches.push(ForceBatch {
+                    force_count: 0,
+                    flags: 0,
+                    clamps: 1,
+                    words: Vec::new(),
+                    tile_visits: vec![4; slice_tiles],
+                });
+            } else {
+                let max_per_batch = ((FORCES_WORDS - header_words) / (group_count + FORCE_WORDS)).max(1);
+                let mut c_start = 0usize;
+                while c_start < forces.len() {
+                    let c_end = (c_start + FORCE_CHUNK).min(forces.len());
+                    let mut b_start = c_start;
+                    while b_start < c_end {
+                        let b_end = (b_start + max_per_batch).min(c_end);
+                        let clamp_end = b_end == c_end;
+                        let n = b_end - b_start;
+                        let forces_base = header_words + n * group_count;
+                        let mut words = vec![0u32; forces_base + n * FORCE_WORDS];
+                        for g in 0..group_count {
+                            let start = header_words + g * n;
+                            words[g * 2] = start as u32;
+                            words[g * 2 + 1] = n as u32;
+                            for k in 0..n {
+                                let f_off = (forces_base + k * FORCE_WORDS) as u32;
+                                let tail = u32::from(k + 1 == n && clamp_end);
+                                words[start + k] = f_off | (tail << 16);
+                            }
+                        }
+                        for (k, f) in forces[b_start..b_end].iter().enumerate() {
+                            let pos = forces_base + k * FORCE_WORDS;
+                            words[pos..pos + FORCE_WORDS].copy_from_slice(&f.words());
+                        }
+                        batches.push(ForceBatch {
+                            force_count: n as u32,
+                            flags: FORCE_FLAG_HAS_FORCES,
+                            clamps: u32::from(clamp_end),
+                            words,
+                            tile_visits: vec![4 * (n as u32).max(1); slice_tiles],
+                        });
+                        b_start = b_end;
+                    }
+                    c_start = c_end;
+                }
+            }
+            slices.push(ForceSlice { tile_start, tile_end, batches });
+            tile_start = tile_end;
+        }
+        slices
+    }
+
+    #[cfg(test)]
+    pub(super) fn dispatch_force_slices(
+        &mut self,
+        device: &PipelineDevice,
+        pipelines: &CoarsePipelines,
+        encoder: &mut CommandEncoder,
+        uploads: &mut Uploads,
+        extent: [u32; 2],
+        slices: &[ForceSlice],
+    ) -> Result<(), GpuRasterError> {
+        let df = doc_cells(extent, self.pitch);
+        let dc = doc_coarse(extent);
+        let start_up = self.u_parity;
+        let start_alt = 1 - start_up;
+        encoder.clear_buffer(&self.carry_stats, 0, Some(16));
+        let blur_g = self.cached(CoarseEntry::BlurForce, start_up, 0, 0, |s| {
+            bind(
+                device,
+                pipelines,
+                CoarseEntry::BlurForce,
+                &[
+                    s.cparams.as_entire_binding(),
+                    s.slots_buf.as_entire_binding(),
+                    s.coarse_grid.as_entire_binding(),
+                    s.forces.as_entire_binding(),
+                    s.carry_stats.as_entire_binding(),
+                    s.atlas.u[start_up].resource(),
+                    s.atlas.q[0].resource(),
+                    s.atlas.q[1].resource(),
+                    s.atlas.meta.resource(),
+                    s.atlas.u[start_alt].resource(),
+                ],
+            )
+        });
+        let apply_groups = [
+            self.cached(CoarseEntry::ApplyForces, 0, 0, 0, |s| {
+                bind(
+                    device,
+                    pipelines,
+                    CoarseEntry::ApplyForces,
+                    &[
+                        s.cparams.as_entire_binding(),
+                        s.slots_buf.as_entire_binding(),
+                        s.forces.as_entire_binding(),
+                        s.carry_stats.as_entire_binding(),
+                        s.atlas.u[0].resource(),
+                        s.atlas.u[1].resource(),
+                    ],
+                )
+            }),
+            self.cached(CoarseEntry::ApplyForces, 1, 0, 0, |s| {
+                bind(
+                    device,
+                    pipelines,
+                    CoarseEntry::ApplyForces,
+                    &[
+                        s.cparams.as_entire_binding(),
+                        s.slots_buf.as_entire_binding(),
+                        s.forces.as_entire_binding(),
+                        s.carry_stats.as_entire_binding(),
+                        s.atlas.u[1].resource(),
+                        s.atlas.u[0].resource(),
+                    ],
+                )
+            }),
+        ];
+        let mut cparam_words = [
+            df[0],
+            df[1],
+            dc[0],
+            dc[1],
+            self.fine_grid_dim[0],
+            self.fine_grid_dim[1],
+            self.coarse_grid_dim[0],
+            self.coarse_grid_dim[1],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        self.cparams_receipt = Some(encoder.submission());
+        self.forces_receipt = Some(encoder.submission());
+        let max_batches = slices.iter().map(|s| s.batches.len()).max().unwrap_or(1);
+        let target_u = (start_up + max_batches) % 2;
+        for slice in slices {
+            let mut u_cur = start_up;
+            for (batch_idx, batch) in slice.batches.iter().enumerate() {
+                if !batch.words.is_empty() {
+                    uploads.write_mapped(encoder, &self.forces, 0, batch.words.len() as u64 * 4, |mapped| {
+                        crate::vector::fill_words(mapped, 0, batch.words.iter().copied());
+                    })?;
+                }
+                let (entry, group) = if batch_idx == 0 {
+                    (CoarseEntry::BlurForce, &blur_g)
+                } else {
+                    (CoarseEntry::ApplyForces, &apply_groups[u_cur])
+                };
+                let z = (slice.tile_end - slice.tile_start) as u32;
+                cparam_words[8] = batch.force_count;
+                cparam_words[12] = slice.tile_start as u32;
+                cparam_words[13] = batch.flags;
+                cparam_words[14] = batch.clamps;
+                cparam_words[15] = 0;
+                uploads.write_mapped(encoder, &self.cparams, 0, CPARAMS_BYTES, |mapped| {
+                    crate::vector::fill_words(mapped, 0, cparam_words.into_iter());
+                })?;
+                self.last_cparams = Some(cparam_words);
+                let pass = encoder.watercolor_pass([2, 2, z], false, 1);
+                pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(2, 2, z);
+                u_cur = 1 - u_cur;
+            }
+            if u_cur != target_u {
+                let z = (slice.tile_end - slice.tile_start) as u32;
+                cparam_words[8] = 0;
+                cparam_words[12] = slice.tile_start as u32;
+                cparam_words[13] = 0;
+                cparam_words[14] = 0;
+                cparam_words[15] = 0;
+                uploads.write_mapped(encoder, &self.cparams, 0, CPARAMS_BYTES, |mapped| {
+                    crate::vector::fill_words(mapped, 0, cparam_words.into_iter());
+                })?;
+                self.last_cparams = Some(cparam_words);
+                let pass = encoder.watercolor_pass([2, 2, z], false, 1);
+                pass.set_pipeline(pipelines.pipelines[CoarseEntry::ApplyForces as usize].compile());
+                pass.set_bind_group(0, &apply_groups[u_cur], &[]);
+                pass.dispatch_workgroups(2, 2, z);
+            }
+        }
+        self.u_parity = target_u;
+        Ok(())
+    }
+
+    fn plan_slice_batches(&self, forces: &[CoarseForce], dc: [u32; 2], tile_start: usize, tile_end: usize) -> Vec<ForceBatch> {
+        let slice_tiles = tile_end - tile_start;
+        let group_count = slice_tiles * 4;
+        if forces.is_empty() {
+            return vec![ForceBatch {
+                force_count: 0,
+                flags: 0,
+                clamps: 1,
+                words: Vec::new(),
+                tile_visits: vec![4; slice_tiles],
+            }];
+        }
+
+        let scale = f64::from(self.pitch.scale());
+        let (hits, hit_offsets) = self.collect_force_hits(forces, dc, scale, tile_start, tile_end);
+        let mut active_prefix = Vec::with_capacity(forces.len() + 1);
+        let mut active_total = 0usize;
+        active_prefix.push(0);
+        for i in 0..forces.len() {
+            if hit_offsets[i + 1] > hit_offsets[i] {
+                active_total += 1;
+            }
+            active_prefix.push(active_total);
+        }
+
+        let header_words = group_count * 2;
+        let words_for = |start: usize, end: usize| -> usize {
+            header_words
+                + (hit_offsets[end] - hit_offsets[start])
+                + (active_prefix[end] - active_prefix[start]) * FORCE_WORDS
+        };
+
+        let mut batches = Vec::new();
+        let mut counts = vec![0u32; group_count];
+        let mut cursor = vec![0u32; group_count];
+        let mut last_chunk = vec![0usize; group_count];
+        let mut b_start = 0usize;
+        while b_start < forces.len() {
+            let chunk_0 = b_start / FORCE_CHUNK;
+            let chunk_limit = (chunk_0 + 1) * FORCE_CHUNK;
+            let c_end = chunk_limit.min(forces.len());
+            let (b_end, clamp_end) = if b_start.is_multiple_of(FORCE_CHUNK) && words_for(b_start, c_end) <= FORCES_WORDS {
+                let mut end = c_end;
+                while end < forces.len() && (end - b_start) / FORCE_CHUNK < MAX_BATCH_CHUNKS {
+                    let next_end = (end + FORCE_CHUNK).min(forces.len());
+                    if words_for(b_start, next_end) > FORCES_WORDS {
+                        break;
+                    }
+                    end = next_end;
+                }
+                (end, true)
+            } else {
+                let mut end = b_start;
+                while end < c_end {
+                    let next_end = end + 1;
+                    if end > b_start && words_for(b_start, next_end) > FORCES_WORDS {
+                        break;
+                    }
+                    end = next_end;
+                }
+                (end, end == c_end)
+            };
+
+            let chunk_last = (b_end - 1) / FORCE_CHUNK;
+            let num_boundaries = (chunk_last - chunk_0) as u32 + u32::from(clamp_end);
+            let total_entries = hit_offsets[b_end] - hit_offsets[b_start];
+            let active_forces = active_prefix[b_end] - active_prefix[b_start];
+            if total_entries == 0 {
+                batches.push(ForceBatch {
+                    force_count: 0,
+                    flags: 0,
+                    clamps: num_boundaries,
+                    words: Vec::new(),
+                    tile_visits: vec![4; slice_tiles],
+                });
+                b_start = b_end;
+                continue;
+            }
+
+            counts.fill(0);
+            for &g in &hits[hit_offsets[b_start]..hit_offsets[b_end]] {
+                counts[g as usize] += 1;
+            }
+            let forces_base = header_words + total_entries;
+            let total_words = forces_base + active_forces * FORCE_WORDS;
+            debug_assert!(total_words <= FORCES_WORDS);
+            let mut words = vec![0u32; total_words];
+            let mut tile_visits = vec![0u32; slice_tiles];
+            let mut offset = header_words as u32;
+            for (t, tile_visit) in tile_visits.iter_mut().enumerate() {
+                let mut visits = 0u32;
+                for q in 0..4 {
+                    let g = t * 4 + q;
+                    let c = counts[g];
+                    let lead = if c == 0 { num_boundaries } else { 0 };
+                    words[g * 2] = offset | (lead << 16);
+                    words[g * 2 + 1] = c;
+                    cursor[g] = offset;
+                    offset += c;
+                    visits += c.max(1);
+                }
+                *tile_visit = visits;
+            }
+            let mut force_word_pos = forces_base;
+            for i in b_start..b_end {
+                let slice = &hits[hit_offsets[i]..hit_offsets[i + 1]];
+                if slice.is_empty() {
+                    continue;
+                }
+                let f_off = force_word_pos as u32;
+                words[force_word_pos..force_word_pos + FORCE_WORDS].copy_from_slice(&forces[i].words());
+                force_word_pos += FORCE_WORDS;
+                let chunk_id = i / FORCE_CHUNK;
+                for &g in slice {
+                    let gi = g as usize;
+                    let start = (words[gi * 2] & 0xffff) as usize;
+                    let pos = cursor[gi] as usize;
+                    if pos == start {
+                        let lead = (chunk_id - chunk_0) as u32;
+                        words[gi * 2] = (start as u32) | (lead << 16);
+                    } else if last_chunk[gi] < chunk_id {
+                        let gap = (chunk_id - last_chunk[gi]) as u32;
+                        words[pos - 1] |= gap << 16;
+                    }
+                    words[pos] = f_off;
+                    cursor[gi] = (pos + 1) as u32;
+                    last_chunk[gi] = chunk_id;
+                }
+            }
+            for g in 0..group_count {
+                if counts[g] > 0 {
+                    let tail = (chunk_last - last_chunk[g]) as u32 + u32::from(clamp_end);
+                    words[cursor[g] as usize - 1] |= tail << 16;
+                }
+            }
+            batches.push(ForceBatch {
+                force_count: active_forces as u32,
+                flags: FORCE_FLAG_HAS_FORCES,
+                clamps: num_boundaries,
+                words,
+                tile_visits,
+            });
+            b_start = b_end;
+        }
+        batches
+    }
+
+    fn collect_force_hits(
+        &self,
+        forces: &[CoarseForce],
+        dc: [u32; 2],
+        scale: f64,
+        tile_start: usize,
+        tile_end: usize,
+    ) -> (Vec<u32>, Vec<usize>) {
+        let ratio = 5.0 / scale;
+        let offset = 0.5 * (ratio - 1.0);
+        let grid_w = self.coarse_grid_dim[0];
+        let grid_h = self.coarse_grid_dim[1];
+        let max_cx = dc[0].saturating_sub(1);
+        let max_cy = dc[1].saturating_sub(1);
+        let slice_groups = ((tile_end - tile_start) * 4) as u32;
+        let mut hits = Vec::with_capacity(forces.len() * 2);
+        let mut offsets = Vec::with_capacity(forces.len() + 1);
+        for f in forces {
+            offsets.push(hits.len());
+            if dc[0] == 0 || dc[1] == 0 {
+                continue;
+            }
+            if !force_geom_cullable(f, scale as f32) {
+                hits.extend(0..slice_groups);
+                continue;
+            }
+            if f.drag == 0.0 {
+                continue;
+            }
+            let center = [f64::from(f.center[0]), f64::from(f.center[1])];
+            let seg = [f64::from(f.segment[0]), f64::from(f.segment[1])];
+            let raw_reach = f64::from(f.radius) + 2.5 / scale;
+            let reach = raw_reach * (1.0 + 1e-4) + 1e-3 + 1e-4 * (seg[0].abs() + seg[1].abs());
+            let reach_sq = reach * reach;
+            let fx0 = center[0] - seg[0].abs() - reach;
+            let fx1 = center[0] + seg[0].abs() + reach;
+            let fy0 = center[1] - seg[1].abs() - reach;
+            let fy1 = center[1] + seg[1].abs() + reach;
+            let c_min_x = ((fx0 - offset) / ratio).floor();
+            let c_max_x = ((fx1 - offset) / ratio).ceil();
+            let c_min_y = ((fy0 - offset) / ratio).floor();
+            let c_max_y = ((fy1 - offset) / ratio).ceil();
+            if c_max_x < 0.0 || c_min_x > f64::from(max_cx) || c_max_y < 0.0 || c_min_y > f64::from(max_cy) {
+                continue;
+            }
+            let gx0 = (c_min_x.max(0.0) as u32) / 8;
+            let gx1 = (c_max_x.min(f64::from(max_cx)) as u32) / 8;
+            let gy0 = (c_min_y.max(0.0) as u32) / 8;
+            let gy1 = (c_max_y.min(f64::from(max_cy)) as u32) / 8;
+            for gy in gy0..=gy1 {
+                let ty = gy / 2;
+                if ty >= grid_h {
+                    continue;
+                }
+                let cy0 = gy * 8;
+                let cy1 = (cy0 + 7).min(max_cy);
+                let by0 = f64::from(cy0) * ratio + offset;
+                let by1 = f64::from(cy1) * ratio + offset;
+                let row = ty * grid_w;
+                for gx in gx0..=gx1 {
+                    let tx = gx / 2;
+                    if tx >= grid_w {
+                        continue;
+                    }
+                    let order = self.tile_order[(row + tx) as usize];
+                    if order == u32::MAX {
+                        continue;
+                    }
+                    let ord = order as usize;
+                    if ord < tile_start || ord >= tile_end {
+                        continue;
+                    }
+                    let cx0 = gx * 8;
+                    let cx1 = (cx0 + 7).min(max_cx);
+                    let bx0 = f64::from(cx0) * ratio + offset;
+                    let bx1 = f64::from(cx1) * ratio + offset;
+                    if segment_aabb_dist_sq(center, seg, [bx0, by0], [bx1, by1]) <= reach_sq {
+                        hits.push(((ord - tile_start) as u32) * 4 + (gy & 1) * 2 + (gx & 1));
+                    }
+                }
+            }
+        }
+        offsets.push(hits.len());
+        (hits, offsets)
+    }
+}
+
+pub(super) struct ForceSlice {
+    pub(super) tile_start: usize,
+    pub(super) tile_end: usize,
+    pub(super) batches: Vec<ForceBatch>,
+}
+
+pub(super) struct ForceBatch {
+    pub(super) force_count: u32,
+    pub(super) flags: u32,
+    pub(super) clamps: u32,
+    pub(super) words: Vec<u32>,
+    pub(super) tile_visits: Vec<u32>,
+}
+
+fn force_geom_cullable(f: &CoarseForce, scale: f32) -> bool {
+    let denom = f.radius + 2.5 / scale;
+    f.center[0].is_finite()
+        && f.center[1].is_finite()
+        && f.radius.is_finite()
+        && f.drag.is_finite()
+        && f.segment[0].is_finite()
+        && f.segment[1].is_finite()
+        && f.center[0].abs() < 1e15
+        && f.center[1].abs() < 1e15
+        && f.segment[0].abs() < 1e15
+        && f.segment[1].abs() < 1e15
+        && f.radius.abs() < 1e15
+        && denom > 0.0
+        && denom.is_finite()
+}
+
+fn point_aabb_dist_sq(p: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
+    let dx = (lo[0] - p[0]).max(0.0).max(p[0] - hi[0]);
+    let dy = (lo[1] - p[1]).max(0.0).max(p[1] - hi[1]);
+    dx * dx + dy * dy
+}
+
+fn point_segment_dist_sq(p: [f64; 2], center: [f64; 2], seg: [f64; 2]) -> f64 {
+    let rx = p[0] - center[0];
+    let ry = p[1] - center[1];
+    let ss = seg[0] * seg[0] + seg[1] * seg[1];
+    let t = ((rx * seg[0] + ry * seg[1]) / ss.max(1e-30)).clamp(-1.0, 1.0);
+    let dx = rx - t * seg[0];
+    let dy = ry - t * seg[1];
+    dx * dx + dy * dy
+}
+
+fn segment_aabb_dist_sq(center: [f64; 2], seg: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
+    if seg[0] == 0.0 && seg[1] == 0.0 {
+        return point_aabb_dist_sq(center, lo, hi);
+    }
+    let (mut t_lo, mut t_hi) = (-1.0_f64, 1.0_f64);
+    let mut intersects = true;
+    for a in 0..2 {
+        let d = seg[a];
+        if d == 0.0 {
+            if center[a] < lo[a] || center[a] > hi[a] {
+                intersects = false;
+                break;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t0 = (lo[a] - center[a]) * inv;
+            let mut t1 = (hi[a] - center[a]) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            t_lo = t_lo.max(t0);
+            t_hi = t_hi.min(t1);
+            if t_lo > t_hi {
+                intersects = false;
+                break;
+            }
+        }
+    }
+    if intersects {
+        return 0.0;
+    }
+    let p0 = [center[0] - seg[0], center[1] - seg[1]];
+    let p1 = [center[0] + seg[0], center[1] + seg[1]];
+    let mut best = point_aabb_dist_sq(p0, lo, hi).min(point_aabb_dist_sq(p1, lo, hi));
+    for corner in [[lo[0], lo[1]], [hi[0], lo[1]], [lo[0], hi[1]], [hi[0], hi[1]]] {
+        best = best.min(point_segment_dist_sq(corner, center, seg));
+    }
+    best
 }
 
 fn bind(

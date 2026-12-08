@@ -2274,6 +2274,20 @@ the fast Detail Round's contact GPU time per span fell 30% and CPU paint per dra
 | Detail Round 32 px, R5 scene strokes | 74.6 → 89.0 |
 | Detail Round 20 px, ten-second tier stroke | 1.90 → 2.60 |
 
+### Coarse Watercolor forces culled per cell group
+
+Measured 2026-12-07 against `e588d27964`, using the same completed-update count: eight
+interleaved quiet pairs for Detail Round 32 px, two for the tier stroke, and three trials for
+the diagonal wash. Each coarse cell group now applies only the forces that reach it, instead of
+every force in the step.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U5a/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Detail Round 32 px, R5 scene strokes | 98.6 → 98.8 |
+| Detail Round 20 px, ten-second tier stroke | 8.80 → 12.4 |
+| Round Wash diagonal 479 px | 4.19 → 4.50 |
+
 ### Small Watercolor spans solved per frame
 
 Measured 2026-12-07 with three quiet trials per row against `822bfe015d`, using the same

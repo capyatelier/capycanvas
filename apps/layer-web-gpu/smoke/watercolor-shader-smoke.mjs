@@ -15,6 +15,7 @@ const parts = await Promise.all([
   readFile(join(shaderRoot, 'watercolor/sim.wgsl'), 'utf8'),
   readFile(join(shaderRoot, 'watercolor/ribbon.wgsl'), 'utf8'),
 ]);
+const coarseSource = await readFile(join(shaderRoot, 'watercolor/coarse.wgsl'), 'utf8');
 const pitches = [
   ['4px', 'const CELL_PX: u32 = 4;\nconst SLOT: i32 = 64;\nconst PITCH: i32 = 66;\nconst SUB_PITCH: i32 = 258;\nconst SCALE: f32 = 1.0;'],
   ['8px', 'const CELL_PX: u32 = 8;\nconst SLOT: i32 = 32;\nconst PITCH: i32 = 34;\nconst SUB_PITCH: i32 = 130;\nconst SCALE: f32 = 2.0;'],
@@ -38,19 +39,23 @@ try {
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;
   for (const [label, header] of pitches) {
-    const code = `${[header, ...parts].join('\n')}\n`;
-    const messages = await cdp.evaluate(`(async (code) => {
-      const adapter = await navigator.gpu.requestAdapter();
-      if (!adapter) throw new Error('WebGPU adapter unavailable');
-      const device = await adapter.requestDevice();
-      const module = device.createShaderModule({code});
-      const info = await module.getCompilationInfo();
-      device.destroy();
-      return info.messages.map(m => ({type: m.type, lineNum: m.lineNum, linePos: m.linePos, message: m.message}));
-    })(${JSON.stringify(code)})`);
-    const errors = messages.filter(m => m.type === 'error');
-    assert.deepEqual(errors, [], `Watercolor ${label} WGSL failed WebGPU validation:\n${messages.map(m => `${m.type} L${m.lineNum}:${m.linePos} ${m.message}`).join('\n')}`);
-    console.log(`Watercolor shader smoke (${label}): 0 validation errors`);
+    for (const [name, code] of [
+      ['sim+ribbon', `${[header, ...parts].join('\n')}\n`],
+      ['coarse', `${header}\n${coarseSource}\n`],
+    ]) {
+      const messages = await cdp.evaluate(`(async (code) => {
+        const adapter = await navigator.gpu.requestAdapter();
+        if (!adapter) throw new Error('WebGPU adapter unavailable');
+        const device = await adapter.requestDevice();
+        const module = device.createShaderModule({code});
+        const info = await module.getCompilationInfo();
+        device.destroy();
+        return info.messages.map(m => ({type: m.type, lineNum: m.lineNum, linePos: m.linePos, message: m.message}));
+      })(${JSON.stringify(code)})`);
+      const errors = messages.filter(m => m.type === 'error');
+      assert.deepEqual(errors, [], `Watercolor ${name} ${label} WGSL failed WebGPU validation:\n${messages.map(m => `${m.type} L${m.lineNum}:${m.linePos} ${m.message}`).join('\n')}`);
+      console.log(`Watercolor shader smoke (${name} ${label}): 0 validation errors`);
+    }
   }
 } finally {
   await cdp.close();
