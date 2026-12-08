@@ -511,3 +511,4 @@ brush-menu-delete = 刪除
 brush-settings-pen-amount = { $input }改變{ $setting }的程度
 tool-setting-about-texture-image = 透過顏料顯現的紙張或圖案。
 brush-settings-choose-brush-to-edit = 選擇要編輯的筆刷
+tool-other-brushes-paint-on-paint-layer = 其他筆刷在繪畫圖層上使用

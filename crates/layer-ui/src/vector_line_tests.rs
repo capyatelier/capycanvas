@@ -1033,7 +1033,9 @@ fn new_vector_layers_switch_to_a_pen_and_paint_layers_switch_back() {
     assert_eq!(s.state.layer_properties.title, row.label);
     let usable = |s: &UiSession<Recorder>, preset: DefaultBrushPreset| s.state.tool_set.subtools.iter()
         .find(|item| item.action == UiAction::SelectBrush { id: preset as u32 }).map(|item| item.disabled_reason.is_none());
-    assert_eq!((usable(&s, DefaultBrushPreset::GPen), usable(&s, DefaultBrushPreset::Monoline), usable(&s, DefaultBrushPreset::RoughGPen)), (Some(true), Some(true), Some(false)));
+    assert_eq!((usable(&s, DefaultBrushPreset::GPen), usable(&s, DefaultBrushPreset::Monoline), usable(&s, DefaultBrushPreset::RoughGPen)), (Some(true), Some(true), None));
+    s.dispatch(UiAction::ToggleOtherBrushes).unwrap();
+    assert_eq!(usable(&s, DefaultBrushPreset::RoughGPen), Some(false));
     layer(&mut s, LayerAction::Select { id: occurrence_token(paint), mask: false });
     assert_eq!(s.state.brush.preset, DefaultBrushPreset::Pencil as u32, "a paint layer brings the painting brush back");
     s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
@@ -2128,8 +2130,10 @@ fn dimmed_tools_rows_tiles_and_title_bar_items_say_why() {
     let row = |s: &UiSession<Recorder>, preset: DefaultBrushPreset| s.state.tool_set.subtools.iter()
         .find(|item| item.action == UiAction::SelectBrush { id: preset as u32 }).map(|item| (item.enabled, item.disabled_reason.as_deref().map(str::to_string)));
     let unavailable = s.localization().text(MessageId::OBJECTS_VECTOR_UNAVAILABLE).to_string();
-    assert_eq!(row(&s, DefaultBrushPreset::RoughGPen), Some((true, Some(unavailable.clone()))), "dimmed but still choosable");
     assert_eq!(row(&s, DefaultBrushPreset::GPen), Some((true, None)));
+    assert_eq!(row(&s, DefaultBrushPreset::RoughGPen), None, "unavailable brushes fold until expanded");
+    s.dispatch(UiAction::ToggleOtherBrushes).unwrap();
+    assert_eq!(row(&s, DefaultBrushPreset::RoughGPen), Some((true, Some(unavailable.clone()))), "dimmed but still choosable once expanded");
     let dimmed: Vec<_> = s.state.tool_panels.brush_sets.groups.iter().filter(|group| group.disabled_reason.is_some()).collect();
     assert!(!dimmed.is_empty() && dimmed.iter().all(|group| group.enabled && group.disabled_reason.as_deref() == Some(unavailable.as_str())), "dimmed brush groups say why and stay choosable");
     let rough = s.state.tool_set.subtools.iter().find(|item| item.action == UiAction::SelectBrush { id: DefaultBrushPreset::RoughGPen as u32 }).unwrap().action.clone();
@@ -3870,4 +3874,43 @@ fn familiar_color_size_and_live_shape_controls_restyle_selected_vector_paths() {
     press(&mut s, 500, &[from, to]);
     assert!(path_by(&s, 10).shape.is_none(), "point edit clears LiveShape");
     assert!(!s.state.layer_properties.controls.iter().any(|c| matches!(c.key.as_str(), "path_corner_radius" | "path_shape_corners" | "path_shape_points" | "path_inner_radius")));
+}
+
+#[test]
+fn brush_list_follows_vector_layer_and_expands_folded_brushes() {
+    let mut s = session(Platform::Gtk);
+    let paint = s.engine.document().working.occurrence.unwrap();
+    invoke(&mut s, CommandId::Pen);
+    let paint_subtools: Vec<_> = s.state.tool_set.subtools.iter().map(|i| i.action.clone()).collect();
+    assert!(!paint_subtools.contains(&UiAction::ToggleOtherBrushes), "paint layers never fold brushes");
+    assert!(paint_subtools.contains(&UiAction::SelectBrush { id: DefaultBrushPreset::RoughGPen as u32 }));
+
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let fold_label = s.localization().text(MessageId::TOOL_OTHER_BRUSHES_PAINT_ON_PAINT_LAYER);
+    let collapsed = &s.state.tool_set.subtools;
+    assert_eq!(collapsed.len(), 3, "G-Pen, Monoline, and one folded row: {:?}", collapsed.iter().map(|i| &i.label).collect::<Vec<_>>());
+    assert_eq!(collapsed[0].action, UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+    assert_eq!(collapsed[1].action, UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 });
+    assert_eq!(collapsed[2].action, UiAction::ToggleOtherBrushes);
+    assert_eq!(collapsed[2].label, fold_label);
+    assert_eq!(collapsed[2].icon, "go-next");
+    assert!(s.state.tool_set.groups.is_empty(), "dimmed brush group chips stay folded while collapsed");
+
+    s.dispatch(UiAction::ToggleOtherBrushes).unwrap();
+    let expanded = &s.state.tool_set.subtools;
+    assert!(expanded.len() > 3);
+    assert_eq!(expanded[2].action, UiAction::ToggleOtherBrushes);
+    assert_eq!(expanded[2].icon, "chevron-down");
+    let rough = expanded.iter().find(|i| i.action == UiAction::SelectBrush { id: DefaultBrushPreset::RoughGPen as u32 }).expect("folded brush revealed");
+    assert!(rough.disabled_reason.is_some());
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::RoughGPen as u32 }).unwrap();
+    assert_eq!(s.state.notice.as_ref().map(|n| n.actions[0].id), Some(NoticeActionId::UseVectorPen), "picking a folded brush keeps the refusal notice");
+
+    s.dispatch(UiAction::ToggleOtherBrushes).unwrap();
+    assert_eq!(s.state.tool_set.subtools.len(), 3, "toggling again folds back");
+
+    layer(&mut s, LayerAction::Select { id: occurrence_token(paint), mask: false });
+    invoke(&mut s, CommandId::Pen);
+    let restored_paint: Vec<_> = s.state.tool_set.subtools.iter().map(|i| i.action.clone()).collect();
+    assert_eq!(restored_paint, paint_subtools, "paint layer brush list is completely unchanged");
 }

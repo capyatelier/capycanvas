@@ -511,3 +511,4 @@ brush-menu-delete = Löschen
 brush-settings-pen-amount = Wie stark { $input } { $setting } ändert
 tool-setting-about-texture-image = Welches Papier oder Muster durch die Farbe scheint.
 brush-settings-choose-brush-to-edit = Pinsel zum Bearbeiten wählen
+tool-other-brushes-paint-on-paint-layer = Andere Pinsel malen auf einer Malebene

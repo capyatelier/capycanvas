@@ -5692,6 +5692,7 @@ fn dimmed_tool_set_brushes_and_group_chips_show_their_reason_tooltips() {
     let mut h = A11yHarness::windows();
     h.session.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
     h.session.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+    h.session.dispatch(UiAction::ToggleOtherBrushes).unwrap();
     h.sync(vec![]);
     let loc = h.snap.settings.localization.clone();
     let expected = loc.text(MessageId::OBJECTS_VECTOR_UNAVAILABLE);

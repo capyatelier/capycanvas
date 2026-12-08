@@ -511,3 +511,4 @@ brush-menu-delete = Supprimer
 brush-settings-pen-amount = À quel point { $input } modifie { $setting }
 tool-setting-about-texture-image = Le papier ou le motif visible à travers la peinture.
 brush-settings-choose-brush-to-edit = Choisissez un pinceau à modifier
+tool-other-brushes-paint-on-paint-layer = Les autres pinceaux peignent sur un calque de peinture

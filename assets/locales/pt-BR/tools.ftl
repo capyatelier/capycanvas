@@ -512,3 +512,4 @@ brush-menu-delete = Excluir
 brush-settings-pen-amount = Quanto { $input } altera { $setting }
 tool-setting-about-texture-image = Qual papel ou padrão aparece através da tinta.
 brush-settings-choose-brush-to-edit = Escolha um pincel para editar
+tool-other-brushes-paint-on-paint-layer = Outros pincéis pintam em uma camada de pintura

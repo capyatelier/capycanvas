@@ -9,7 +9,7 @@ struct Line { layer: OccurrenceHandle, stroke: VectorStroke, paint: Paint, shown
 struct Erasing { layer: OccurrenceHandle, original: VectorObject, current: VectorObject, shown: VectorObject, last: [f64; 2], pending: Vec<[f64; 2]>, radius: f64, mode: layer_core::authored::vector::EraseMode }
 
 #[derive(Default)]
-pub(super) struct VectorLines { line: Option<Line>, erasing: Option<Erasing>, revision: u64, pen: Option<u32>, restore: Option<(u32, u32)>, on_vector: bool }
+pub(super) struct VectorLines { line: Option<Line>, erasing: Option<Erasing>, revision: u64, pen: Option<u32>, restore: Option<(u32, u32)>, on_vector: bool, pub(super) other_brushes_expanded: bool }
 impl VectorLines {
     pub fn active(&self) -> bool { self.line.is_some() }
     pub fn erasing(&self) -> bool { self.erasing.is_some() }
@@ -71,6 +71,56 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         view
     }
+    pub(super) fn fold_path_brushes(&self, view: &mut ToolSetView) {
+        if self.editing_vector_layer().is_none() { return; }
+        let is_brush_choice = |action: &UiAction| matches!(
+            action,
+            UiAction::SelectBrush { .. }
+                | UiAction::SelectToolGroup { .. }
+                | UiAction::SelectBrushSet { .. }
+                | UiAction::ChooseToolVariant { variant: ToolVariant::BrushPreset { .. } | ToolVariant::BrushGroup { .. }, .. }
+        );
+        if !view.subtools.iter().any(|item| is_brush_choice(&item.action)) { return; }
+        let expanded = self.vector_lines.other_brushes_expanded;
+        let hidden_groups = view.groups.iter().any(|item| item.disabled_reason.is_some());
+        if !expanded && hidden_groups {
+            view.groups.retain(|item| item.disabled_reason.is_none());
+            if view.groups.len() == 1 { view.groups.clear(); }
+        } else if expanded && hidden_groups {
+            let (mut usable_groups, other_groups): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut view.groups).into_iter().partition(|item| item.disabled_reason.is_none());
+            usable_groups.extend(other_groups);
+            view.groups = usable_groups;
+        }
+        let mut usable = Vec::new();
+        let mut other = Vec::new();
+        for item in std::mem::take(&mut view.subtools) {
+            let keep_visible = item.disabled_reason.is_none()
+                || (item.selected && matches!(item.action, UiAction::SelectBrush { id } if self.tools.path_blocker(id).is_some()));
+            if keep_visible || !is_brush_choice(&item.action) {
+                usable.push(item);
+            } else {
+                other.push(item);
+            }
+        }
+        if !other.is_empty() || hidden_groups {
+            usable.push(ToolSetItem {
+                enabled: true,
+                disabled_reason: None,
+                label: self.localization().text(MessageId::TOOL_OTHER_BRUSHES_PAINT_ON_PAINT_LAYER),
+                icon: if expanded { "chevron-down" } else { "go-next" },
+                action: UiAction::ToggleOtherBrushes,
+                tap_action: None,
+                selected: false,
+                preview: None,
+                changed: false,
+            });
+            if expanded {
+                usable.extend(other);
+            }
+        }
+        view.subtools = usable;
+    }
     pub(super) fn vector_eraser_modes(&self) -> Vec<ToolSetItem> {
         if self.vector_erasing_layer(false).is_none() { return Vec::new(); }
         [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection].into_iter().map(|command| ToolSetItem {
@@ -103,6 +153,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn follow_layer_brush(&mut self) -> bool {
         let vector = self.editing_vector_layer().is_some();
         if std::mem::replace(&mut self.vector_lines.on_vector, vector) == vector { return false; }
+        self.vector_lines.other_brushes_expanded = false;
         if self.layer_interaction.tool != LayerCanvasTool::Paint {
             self.forget_brush_restore();
             return false;

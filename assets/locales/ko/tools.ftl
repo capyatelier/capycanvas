@@ -511,3 +511,4 @@ brush-menu-delete = 삭제
 brush-settings-pen-amount = { $input }(으)로 { $setting }이(가) 바뀌는 정도
 tool-setting-about-texture-image = 물감 사이로 비치는 종이나 무늬.
 brush-settings-choose-brush-to-edit = 편집할 브러시를 선택하세요
+tool-other-brushes-paint-on-paint-layer = 다른 브러시는 페인트 레이어에서 그립니다

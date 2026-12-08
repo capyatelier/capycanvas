@@ -511,3 +511,4 @@ brush-menu-delete = Elimina
 brush-settings-pen-amount = Quanto { $input } cambia { $setting }
 tool-setting-about-texture-image = Quale carta o motivo traspare dal colore.
 brush-settings-choose-brush-to-edit = Scegli un pennello da modificare
+tool-other-brushes-paint-on-paint-layer = Gli altri pennelli dipingono su un livello di pittura

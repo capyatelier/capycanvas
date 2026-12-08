@@ -1026,7 +1026,7 @@ impl ToolSetChoice<'_> {
                 let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: self.key(), rect, icon, label, swatch, changed: item.changed, unavailable, state });
                 (E::ListRow, (row.icon_rect, row.label_rect))
             }
-            None => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 1, unavailable, item.changed)),
+            None => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, if rect.height >= 40.0 { 2 } else { 1 }, unavailable, item.changed)),
         };
         record(kind, rect, Some(label)); record(E::Icon, ir, Some(icon)); record(E::TextRun, tr, Some(label));
     }

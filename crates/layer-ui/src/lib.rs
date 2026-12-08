@@ -1942,6 +1942,7 @@ pub enum UiAction {
     SelectBrushSet {
         group: ToolGroup,
     },
+    ToggleOtherBrushes,
     CycleTool {
         family: ToolFamily,
     },

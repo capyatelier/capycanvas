@@ -510,3 +510,4 @@ brush-menu-delete = ลบ
 brush-settings-pen-amount = { $input }เปลี่ยน{ $setting }มากแค่ไหน
 tool-setting-about-texture-image = กระดาษหรือลายที่มองเห็นผ่านสี
 brush-settings-choose-brush-to-edit = เลือกพู่กันเพื่อแก้ไข
+tool-other-brushes-paint-on-paint-layer = แปรงอื่นใช้วาดบนเลเยอร์ระบายสี

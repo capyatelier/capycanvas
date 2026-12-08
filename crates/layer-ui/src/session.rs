@@ -4241,6 +4241,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.select_brush(self.tools.group(group))?;
                 (BRUSH, false)
             }
+            UiAction::ToggleOtherBrushes => {
+                self.vector_lines.other_brushes_expanded = !self.vector_lines.other_brushes_expanded;
+                self.refresh_tools();
+                (BRUSH, false)
+            }
             UiAction::SetBrushSize {value} if matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..}) => {
                 self.edit_region_setting("unfilled_size", value)?;self.refresh_tools();(BRUSH,true)
             }
