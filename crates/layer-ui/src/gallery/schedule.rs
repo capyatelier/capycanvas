@@ -95,6 +95,22 @@ impl GallerySaveSchedule {
         }
     }
 
+    pub fn for_recovered_dirty(
+        last_written_checkpoint: Option<u64>,
+        current_checkpoint: u64,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            last_written_checkpoint: last_written_checkpoint
+                .filter(|&saved| saved != current_checkpoint),
+            last_edit_checkpoint: Some(current_checkpoint),
+            last_edit_ms: Some(now_ms),
+            in_flight_checkpoint: None,
+            pending_trigger: None,
+            staged_untouched: false,
+        }
+    }
+
     pub fn is_staged_untouched(&self) -> bool {
         self.staged_untouched
     }

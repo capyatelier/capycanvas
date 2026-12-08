@@ -390,6 +390,8 @@ impl HostRequests {
 
     pub(super) fn busy(&self) -> bool { self.opening > 0 || !self.running.is_empty() }
 
+    pub(super) fn platform(&self) -> Arc<dyn PlatformServices> { Arc::clone(&self.platform) }
+
     pub(super) fn open_path(&mut self, path: PathBuf, policy: PhotoOpenPolicy, localization: Arc<Localizer>, reply: OpenReply) {
         self.open(FileHandle::local(path), policy, localization, OpenOrigin::External(reply));
     }
@@ -809,9 +811,9 @@ impl HostRequests {
         })
     }
 
-    pub(super) fn dispatch(&mut self, tabs: &layer_ui::DocumentTabs, session: &mut Session, shell: &dyn ShellHandle, screen: Option<ScreenInfo>,
+    pub(super) fn dispatch(&mut self, tabs: &layer_ui::DocumentTabs, session: &mut Session, shell: &dyn ShellHandle, screen: Option<ScreenInfo>, untitled_override: Option<u64>,
     ) -> Result<u32, String> {
-        let (tab, untitled) = (tabs.selected(), tabs.upcoming());
+        let (tab, untitled) = (tabs.selected(), untitled_override.unwrap_or_else(|| tabs.upcoming()));
         let mut regions = super::service_window_requests(session, shell, tabs, &self.owner)?;
         let drawing = session.engine().document().owner;
         let (mut new, mut copies, mut exports, mut colors, mut parked, mut sources, mut prompts) =
@@ -1392,7 +1394,9 @@ pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32
     match result {
         Ok((location, fingerprint)) => {
             let change = session.complete_document_request(id, Ok(true))?;
-            session.record_destination_fingerprint(&location, fingerprint)?;
+            if !session.state().document_file.origin.is_gallery() {
+                session.record_destination_fingerprint(&location, fingerprint)?;
+            }
             Ok(change)
         }
         Err(_) if cancelled.load(Ordering::Relaxed) => session.complete_document_request(id, Ok(false)),

@@ -559,6 +559,9 @@ fn menu_is_live(
         AppPopupKey::BrushSettings { preset, .. } => snap.brush_settings.as_ref().is_some_and(|view| view.available && view.preset == *preset),
         AppPopupKey::Dialog(crate::dialogs::DialogItem::Brush(_)) => snap.brush_settings.is_some(),
         AppPopupKey::Dialog(_) => OpenDialog::of(snap).is_some(),
+        AppPopupKey::GalleryItem { index } => {
+            snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery && *index < snap.gallery.items.len()
+        }
         AppPopupKey::TextEdit => true,
     }
 }

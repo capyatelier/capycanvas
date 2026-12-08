@@ -433,6 +433,17 @@ impl SavedRasters {
     }
 }
 
+pub struct GallerySaveToken {
+    checkpoint: CaptureCheckpoint,
+    rasters: SavedRasters,
+}
+
+impl GallerySaveToken {
+    pub fn edit_checkpoint(&self) -> u64 {
+        self.checkpoint.edit_checkpoint
+    }
+}
+
 struct FileBoundary {
     id: u32,
     request: DocumentRequest,
@@ -1072,6 +1083,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else { self.set_host_error(None); }
         if save
             && success
+            && !self.state.document_file.origin.is_gallery()
             && let Some((checkpoint, location)) = snapshot
         {
             self.files.saved_checkpoint = checkpoint.edit_checkpoint;
@@ -1127,6 +1139,109 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.document_file.origin = origin;
         self.refresh_commands();
         Ok(self.changed(regions::DOCUMENT | regions::COMMANDS, false))
+    }
+
+    pub fn document_checkpoint(&self) -> u64 {
+        self.engine.checkpoint()
+    }
+
+    pub fn saved_checkpoint(&self) -> u64 {
+        self.files.saved_checkpoint
+    }
+
+    pub fn has_unsaved_gallery_edits(&mut self) -> bool {
+        self.engine.checkpoint() != self.files.saved_checkpoint
+            || self.files.saved_rasters.changed(self.engine.document())
+    }
+
+    pub fn destination_fingerprint(&self) -> Option<&DestinationFingerprint> {
+        self.files.destination.as_ref()
+    }
+
+    pub fn capture_gallery_save(&self) -> Result<(ArtworkCapture, GallerySaveToken), String> {
+        let capture = self.capture_artwork()?;
+        let token = GallerySaveToken {
+            checkpoint: capture.checkpoint,
+            rasters: SavedRasters::of(&capture.artwork),
+        };
+        Ok((capture, token))
+    }
+
+    pub fn record_gallery_save(
+        &mut self,
+        token: GallerySaveToken,
+        origin: DocumentOrigin,
+        location: Option<DocumentLocation>,
+        fingerprint: Option<DestinationFingerprint>,
+    ) -> Result<UiChange, String> {
+        origin.validate()?;
+        if let Some(location) = &location {
+            location.validate().map_err(|error| error.message(self.localization()))?;
+        }
+        if token.checkpoint.document != self.engine.document().artwork.id
+            || token.checkpoint.owner != self.engine.document().owner
+            || token.checkpoint.session_generation != self.state.document_file.epoch
+        {
+            return Ok(UiChange::default());
+        }
+        self.files.saved_checkpoint = token.checkpoint.edit_checkpoint;
+        self.files.saved_rasters = token.rasters;
+        self.files.unpublished = false;
+        self.state.document_file.recovered = false;
+        self.state.document_file.origin = origin;
+        if let Some(location) = location {
+            self.state.document_file.location = Some(location);
+            self.state.document_file.unsaved_name = None;
+        }
+        if let Some(fingerprint) = fingerprint {
+            self.files.destination = Some(fingerprint);
+            self.files.check_destination = false;
+        }
+        self.refresh_file_state();
+        self.refresh_document();
+        self.refresh_commands();
+        Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
+    }
+
+    pub fn sync_gallery_identity(
+        &mut self,
+        origin: DocumentOrigin,
+        location: Option<DocumentLocation>,
+        fingerprint: Option<DestinationFingerprint>,
+    ) -> Result<UiChange, String> {
+        origin.validate()?;
+        if let Some(location) = &location {
+            location.validate().map_err(|error| error.message(self.localization()))?;
+        }
+        self.state.document_file.origin = origin;
+        if let Some(location) = location {
+            self.state.document_file.location = Some(location);
+            self.state.document_file.unsaved_name = None;
+        }
+        if let Some(fingerprint) = fingerprint {
+            self.files.destination = Some(fingerprint);
+            self.files.check_destination = false;
+        }
+        self.refresh_document();
+        self.refresh_commands();
+        Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
+    }
+
+    pub fn discard_closed_document(&mut self, document: Document) -> Result<UiChange, String> {
+        let _ = self.park_document();
+        self.engine.replace_document_idle(document);
+        let next_epoch = self.state.document_file.epoch.wrapping_add(1);
+        self.files = DocumentFiles::default();
+        self.files.startup = true;
+        self.files.saved_checkpoint = self.engine.checkpoint();
+        self.files.saved_rasters = SavedRasters::of(&self.engine.document().artwork);
+        self.state.document_file = DocumentFileState::localized(&self.state.localization);
+        self.state.document_file.epoch = next_epoch;
+        self.state.document_file.origin = DocumentOrigin::GalleryPending;
+        self.refresh_file_state();
+        self.refresh_document();
+        self.refresh_commands();
+        Ok(self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
     }
 
     pub fn request_document_close(&mut self) -> Result<UiChange, String> {

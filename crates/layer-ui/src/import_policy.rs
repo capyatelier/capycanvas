@@ -42,23 +42,28 @@ pub enum FileDropTarget {
     Canvas,
     Layer { id: u64, fraction: f32 },
     Tabs,
+    Gallery,
 }
 impl FileDropTarget {
     pub fn intent<S: AsRef<str>>(self, names: Option<&[S]>) -> Result<ImportIntent, FileDropRefusal> {
         let drawings = |names: &[S]| names.iter().map(|name| ImportIntent::is_drawing_path(std::path::Path::new(name.as_ref()))).collect::<Vec<_>>();
         match (self, names) {
-            (Self::Tabs, Some([])) => Err(FileDropRefusal::Empty),
-            (Self::Tabs, _) => Ok(ImportIntent::Open),
+            (Self::Tabs | Self::Gallery, Some([])) => Err(FileDropRefusal::Empty),
+            (Self::Tabs | Self::Gallery, _) => Ok(ImportIntent::Open),
             (_, None) => Ok(ImportIntent::Place),
             (target, Some(names)) => ImportIntent::for_drop(drawings(names), matches!(target, Self::Layer { .. })),
         }
     }
     pub fn hint<S: AsRef<str>>(self, names: Option<&[S]>, available: impl Fn(crate::CommandId) -> bool, localization: &crate::Localizer) -> FileDropHint {
         let intent = self.intent(names);
-        let accepted = intent.is_ok_and(|intent| available(intent.command()));
+        let accepted = match self {
+            Self::Gallery => intent.is_ok(),
+            _ => intent.is_ok_and(|intent| available(intent.command())),
+        };
         let label = match intent {
+            Ok(_) if accepted && self == Self::Gallery => Some(localization.text(crate::MessageId::GALLERY_IMPORT)),
             Ok(intent) if accepted && self == Self::Canvas => Some(intent.drop_label(localization)),
-            Err(refusal) if self == Self::Canvas => Some(refusal.message(localization)),
+            Err(refusal) if matches!(self, Self::Canvas | Self::Gallery) => Some(refusal.message(localization)),
             _ => None,
         };
         FileDropHint { target: self, accepted, label }

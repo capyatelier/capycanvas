@@ -58,6 +58,14 @@ pub type UiEventOutcome = EventOutcome<AppOutputOp>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileDrag { Hover, Leave, Drop }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackGesture {
+    Started,
+    Progress(f32),
+    Committed,
+    Cancelled,
+}
+
 pub type PresentedScene<'a> = (u64, Option<&'a [(ScrollAreaKey, f32)]>);
 
 #[derive(Clone, Debug)]
@@ -169,6 +177,17 @@ pub(crate) struct HostState {
     pub(crate) configuration_scroll: ScrollView,
     pub(crate) configuration_sliders: crate::panels::AppSliderGroup,
     pub(crate) requested_tile_images: RefCell<Vec<crate::TileImageRequest>>,
+    pub(crate) screen_switch: ctk::ScreenSwitch,
+    pub(crate) gallery_screen_last: Option<layer_ui::gallery::ScreenMode>,
+    pub(crate) gallery_scroll: ScrollView,
+    pub(crate) gallery_rename: TextField,
+    pub(crate) gallery_rename_target: Option<layer_ui::gallery::RenameTarget>,
+    pub(crate) gallery_thumbs: HashMap<u64, (u64, u64)>,
+    pub(crate) gallery_live_textures: HashMap<u64, u64>,
+    pub(crate) transition_hero_texture: Option<u64>,
+    pub(crate) transition_hero_placement: [f32; 4],
+    pub(crate) last_gallery_hero_key: u64,
+    pub(crate) gallery_item_rects: RefCell<HashMap<u64, Rect>>,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -186,7 +205,9 @@ impl HostState {
         self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
-        self.has_layout_motion() || self.popups.is_animating() || self.launch.animating() || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
+        self.has_layout_motion() || self.popups.is_animating() || self.launch.animating()
+            || self.screen_switch.is_animating()
+            || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
             || self.snapshot.as_ref().is_some_and(|s| s.progress.is_some())
     }
 
@@ -220,6 +241,17 @@ impl HostState {
             configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
             configuration_sliders: ctk::SliderGroup::with_filter(|id| matches!(id, crate::SliderId::Configuration(_))),
             requested_tile_images: RefCell::new(Vec::new()),
+            screen_switch: ctk::ScreenSwitch::new(ctk::ScreenTarget::Primary),
+            gallery_screen_last: None,
+            gallery_scroll: ScrollView::new(layer_ui_kit::components::gallery::gallery_scroll_key()),
+            gallery_rename: TextField::new(ctk::TextFieldKind::Text),
+            gallery_rename_target: None,
+            gallery_thumbs: HashMap::new(),
+            gallery_live_textures: HashMap::new(),
+            transition_hero_texture: None,
+            transition_hero_placement: [0.0, 0.0, 1.0, 1.0],
+            last_gallery_hero_key: 0,
+            gallery_item_rects: RefCell::new(HashMap::new()),
         }
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
@@ -274,11 +306,11 @@ impl HostState {
     }
     fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> {
         self.panels.scroll_views().chain(self.dialogs.scroll_views()).chain(self.brush_settings.form.scroll_views()).chain(self.calibration.form.scroll_views())
-            .chain([&self.configuration_scroll])
+            .chain([&self.configuration_scroll, &self.gallery_scroll])
     }
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
         self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut()).chain(self.brush_settings.form.scroll_views_mut())
-            .chain(self.calibration.form.scroll_views_mut()).chain([&mut self.configuration_scroll]).find(|view| view.key() == key)
+            .chain(self.calibration.form.scroll_views_mut()).chain([&mut self.configuration_scroll, &mut self.gallery_scroll]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
     pub(crate) fn with_panel<R>(
@@ -315,6 +347,18 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) want_inventory: bool, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) system_status: &'a SystemStatus, pub(crate) now_ns: u64,
     pub(crate) window_control_order: ctk::WindowControlOrder,
+    pub(crate) gallery_visible: bool,
+    pub(crate) gallery_interactive: bool,
+    pub(crate) gallery_effect: EffectId,
+    pub(crate) canvas_chrome_visible: bool,
+    pub(crate) canvas_chrome_effect: EffectId,
+    pub(crate) transition_backdrop_visible: bool,
+    pub(crate) transition_backdrop_fill: bool,
+    pub(crate) transition_backdrop_interactive: bool,
+    pub(crate) gallery_hidden_hero_index: Option<usize>,
+    pub(crate) hero_frame: Option<(Rect, f32)>,
+    pub(crate) hero_effect: EffectId,
+    pub(crate) hero_paper_color: Option<ctk_scene::Color>,
 }
 
 pub(crate) struct CapyCtx<'a> {
@@ -481,6 +525,7 @@ pub struct WorkspaceHost {
     text_edit_target: Option<NodeId>,
     key_modifiers: KeyModifiers,
     repaint_panel: Option<Panel>,
+    snapped_pointer_capture: bool,
 }
 impl Default for WorkspaceHost { fn default() -> Self { Self::new() } }
 
@@ -498,6 +543,7 @@ impl WorkspaceHost {
             state, components, damage: PodDamageTracker::new(),
             inputs: Default::default(), scroll_offsets: Vec::new(),
             pending_layer_context: None, text_edit_target: None, key_modifiers: KeyModifiers::default(), repaint_panel: None,
+            snapped_pointer_capture: false,
         }
     }
 
@@ -603,6 +649,11 @@ impl WorkspaceHost {
         self.components.mounts().is_live(mount).then_some((mount, node))
     }
     fn focused_input_owner(&self) -> Option<ComponentKey> {
+        if self.state.gallery_rename.is_open()
+            && self.components.focused_node() == self.state.gallery_rename.node()
+        {
+            return Some(ComponentKey::Gallery);
+        }
         self.focused_mount_node().filter(|(mount, node)| self.state.panels.active_editor(*mount, *node).is_some())
             .and_then(|(mount, _)| self.components.mounts().key_of(mount).copied())
             .or_else(|| self.dialog_focus().and_then(|(node, search)| (!search).then(|| self.state.form_field(node).map(|(owner, _)| owner)).flatten()))
@@ -613,13 +664,19 @@ impl WorkspaceHost {
         self.state.panels.active_editor(mount, node)
     }
     fn has_ime_preedit(&self) -> bool {
-        self.dialog_field().is_some_and(TextField::is_composing) || self.focused_panel_editor().is_some_and(TextField::is_composing)
+        self.dialog_field().is_some_and(TextField::is_composing)
+            || self.focused_panel_editor().is_some_and(TextField::is_composing)
+            || self.state.gallery_rename.is_composing()
     }
     fn sync_ime_composing(&mut self) {
         let composing = self.has_ime_preedit();
         self.components.focus_mut().set_ime_composing(composing);
     }
-    pub fn text_input_active(&self) -> bool { self.dialog_field().is_some() || self.focused_panel_editor().is_some() }
+    pub fn text_input_active(&self) -> bool {
+        self.dialog_field().is_some()
+            || self.focused_panel_editor().is_some()
+            || self.state.gallery_rename.is_open()
+    }
     pub fn update_renderer_stats(&mut self, sample: &layer_ui::snapshot::RendererStatsUpdate) -> bool {
         self.state.panels.contains(Panel::Stats) && self.state.snapshot.as_mut().is_some_and(|current| sample.apply(current))
     }
@@ -645,6 +702,11 @@ impl WorkspaceHost {
     }
     pub fn ime_state(&mut self) -> ImeCursorState {
         self.sync_ime_composing();
+        if self.state.gallery_rename.is_open()
+            && let Some(state) = self.state.gallery_rename.ime_state()
+        {
+            return state;
+        }
         if let Some(state) = self.dialog_field_mut().and_then(TextField::ime_state) { return state; }
         if let Some(state) = self.state.brush_settings.numeric.ime_state() { return state; }
         self.focused_mount_node().map_or_else(ImeCursorState::default, |(mount, node)| self.state.panels.ime_state(mount, node))
@@ -770,6 +832,206 @@ impl WorkspaceHost {
     }
     pub fn set_tile_image(&mut self, key: u64, tex: u64) -> bool {
         self.state.dialogs.set_image(key, tex) | self.state.brush_settings.form.set_image(key, tex)
+    }
+
+    pub fn set_gallery_thumb(&mut self, key: u64, stamp: u64, tex: u64) -> bool {
+        self.state.gallery_thumbs.retain(|k, (_, existing)| *k == key || *existing != tex);
+        let changed = self.state.gallery_thumbs.insert(key, (stamp, tex)) != Some((stamp, tex));
+        let matches_current = self.state.snapshot.as_deref().is_some_and(|snap| {
+            snap.gallery.items.iter().any(|item| match item {
+                layer_ui::gallery::GalleryItem::Drawing(d) => {
+                    crate::textures::gallery_thumb_key(&d.id) == key
+                        && ctk::hash_key((d.modified_ms, d.bytes)) == stamp
+                }
+                _ => false,
+            })
+        });
+        if matches_current {
+            self.state.gallery_live_textures.remove(&key);
+        }
+        if changed {
+            self.state.pending_full_redraw = true;
+        }
+        changed
+    }
+
+    pub fn set_gallery_live_texture(&mut self, key: u64, tex: Option<u64>) -> bool {
+        let changed = match tex {
+            Some(id) => self.state.gallery_live_textures.insert(key, id) != Some(id),
+            None => self.state.gallery_live_textures.remove(&key).is_some(),
+        };
+        if changed {
+            self.state.pending_full_redraw = true;
+        }
+        changed
+    }
+
+    pub fn set_transition_hero_texture(&mut self, tex: Option<u64>) -> bool {
+        self.set_transition_hero_image(tex, [0.0, 0.0, 1.0, 1.0])
+    }
+
+    pub fn set_transition_hero_image(&mut self, tex: Option<u64>, placement: [f32; 4]) -> bool {
+        let tex_changed = std::mem::replace(&mut self.state.transition_hero_texture, tex) != tex;
+        let place_changed =
+            std::mem::replace(&mut self.state.transition_hero_placement, placement) != placement;
+        let changed = tex_changed || place_changed;
+        if changed {
+            self.state.pending_full_redraw = true;
+        }
+        changed
+    }
+
+    pub fn note_canvas_ready(&mut self, now_ns: u64) -> bool {
+        let was_animating = self.state.screen_switch.is_animating();
+        self.state.screen_switch.note_primary_ready(now_ns);
+        was_animating
+    }
+
+    pub fn snap_screen_switch_for_input(&mut self) -> bool {
+        let was_animating = self.state.screen_switch.is_animating();
+        self.state.screen_switch.snap_for_input();
+        if was_animating {
+            self.state.pending_full_redraw = true;
+        }
+        was_animating
+    }
+
+    pub fn is_gallery_visible(&self) -> bool {
+        self.state.snapshot.as_ref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Gallery)
+            || self.state.screen_switch.is_animating()
+    }
+
+    pub fn is_gallery_settled(&self) -> bool {
+        !self.state.screen_switch.is_animating()
+            && self.state.screen_switch.target() == ctk::ScreenTarget::Secondary
+    }
+
+    fn snap_screen_switch_and_rebuild(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
+        if !self.state.screen_switch.is_animating() {
+            return None;
+        }
+        self.state.screen_switch.snap_for_input();
+        self.state.pending_full_redraw = true;
+        let theme = self.state.resolved_theme(None);
+        let (viewport, scale) = (self.state.last_viewport, self.state.last_scale);
+        let built = scene::build_scene_inner(
+            &mut self.state,
+            &mut self.components,
+            &mut self.damage,
+            viewport,
+            scale,
+            theme,
+            now_ns,
+            None,
+            None,
+        );
+        let mut out = UiEventOutcome {
+            needs_rebuild: true,
+            a11y_changed: true,
+            ..Default::default()
+        };
+        for action in built.actions {
+            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(action)));
+        }
+        for effect in built.effects {
+            out.ops.push(AppOutputOp::Effect(effect));
+        }
+        Some(out)
+    }
+
+    pub fn handle_back_gesture(&mut self, gesture: BackGesture, now_ns: u64) -> UiEventOutcome {
+        let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
+        let reduced = self.state.motion.reduced_motion();
+        let canvas_rect = scene::gallery_canvas_rect(
+            self.state.snapshot.as_deref(),
+            self.state.layout.resolved.as_deref(),
+            self.state.last_viewport,
+            self.state.last_scale,
+            true,
+        );
+        let hero_key = self
+            .state
+            .snapshot
+            .as_deref()
+            .and_then(|s| s.gallery.active_drawing.as_ref())
+            .map(crate::textures::gallery_thumb_key)
+            .unwrap_or(self.state.last_gallery_hero_key);
+        let tile_rect = scene::gallery_tile_paper_rect(
+            &self.state,
+            self.state.snapshot.as_deref(),
+            self.state.layout.resolved.as_deref(),
+            self.state.last_viewport,
+            hero_key,
+            false,
+            false,
+        );
+        match gesture {
+            BackGesture::Started => {
+                if self.is_gallery_settled() || self.popup_takes_keys() || self.text_input_active() {
+                    return UiEventOutcome::default();
+                }
+                self.state.screen_switch.scrub_close(hero_key, canvas_rect, tile_rect, 0.0, reduced, motion);
+                self.state.pending_full_redraw = true;
+                UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
+            }
+            BackGesture::Progress(progress) => {
+                if self.is_gallery_settled() || self.popup_takes_keys() || self.text_input_active() {
+                    return UiEventOutcome::default();
+                }
+                self.state.screen_switch.scrub_close(hero_key, canvas_rect, tile_rect, progress, reduced, motion);
+                self.state.pending_full_redraw = true;
+                UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
+            }
+            BackGesture::Cancelled => {
+                self.state.screen_switch.cancel_scrub(now_ns, motion);
+                self.state.pending_full_redraw = true;
+                UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
+            }
+            BackGesture::Committed => {
+                if self.popup_takes_keys() {
+                    let esc = KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+                    return self.key_event(&esc, now_ns);
+                }
+                let dismissed = self.dismiss_transient(None);
+                if dismissed.consumed {
+                    return dismissed;
+                }
+                if self.state.snapshot.as_ref().is_some_and(|s| s.customization.drawer.is_some()) {
+                    return UiEventOutcome {
+                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Customize { action: CustomizationAction::CloseExpanded }))],
+                        consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                    };
+                }
+                if self.state.gallery_rename.is_open() {
+                    return UiEventOutcome {
+                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelRename }))],
+                        consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                    };
+                }
+                if self.is_gallery_settled() {
+                    let Some(snap) = self.state.snapshot.as_deref() else { return UiEventOutcome::default() };
+                    if snap.gallery.select_mode {
+                        return UiEventOutcome {
+                            ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::ToggleSelectMode }))],
+                            consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                        };
+                    }
+                    if !matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Root) {
+                        return UiEventOutcome {
+                            ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::LeaveStack }))],
+                            consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                        };
+                    }
+                    return UiEventOutcome::default();
+                }
+                self.state.screen_switch.commit_scrub(now_ns, motion);
+                self.state.pending_full_redraw = true;
+                UiEventOutcome {
+                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen }))],
+                    consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                }
+            }
+        }
     }
 
     pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) -> bool {
@@ -907,14 +1169,18 @@ impl WorkspaceHost {
         self.finish_outcome(win, 0)
     }
     pub fn secondary_click_for_scene(&mut self, event: SecondaryClickEvent, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
-        let Some(layout) = self.input_layout_at(scene_seq, captured) else { return UiEventOutcome::default() };
+        let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
+        let geometry_seq = if snapped.is_some() { 0 } else { scene_seq };
+        let Some(layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }) else {
+            return snapped.unwrap_or_default();
+        };
         self.pending_layer_context = None;
         self.sync_popup_viewport(layout.viewport);
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
         let text_entry = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets).and_then(|(routed, _)| self.components.focus().entries()
             .iter().find(|e| e.takes_text && LocalHit::probe(e.mount, e.part_key) == routed.target).map(|e| e.node));
         if let Some(node) = text_entry {
-            return self.open_text_edit_menu(node, Rect::new(event.pos[0], event.pos[1], 1.0, 1.0), now_ns);
+            return merge_snapped_outcome(snapped, self.open_text_edit_menu(node, Rect::new(event.pos[0], event.pos[1], 1.0, 1.0), now_ns));
         }
         let ctx_layout = layout.clone();
         let scrollbar_changed = self.state.shell.observe_input_device(event.source);
@@ -924,7 +1190,7 @@ impl WorkspaceHost {
             |s, sc| CapyEventCtx::with_layout(s, ctx_layout, sc, focused, now_ns),
         );
         win.needs_rebuild |= scrollbar_changed;
-        self.finish_outcome(win, now_ns)
+        merge_snapped_outcome(snapped, self.finish_outcome(win, now_ns))
     }
     pub fn pointer_hover_with(
         &mut self, pos: Option<[f32; 2]>, source: Option<PointerSource>,
@@ -1025,7 +1291,119 @@ impl WorkspaceHost {
     pub fn key_event(&mut self, key: &KeyPress, now_ns: u64) -> UiEventOutcome {
         self.key_press(key, ctk::KeyPhase::Down(None), now_ns)
     }
+    fn is_same_target_pointer_reversal(
+        &self,
+        animating: ctk::ScreenSwitch,
+        layout: &LayoutTree,
+        pos: [f32; 2],
+    ) -> bool {
+        let Some((routed, _)) = layout.hits.routed_hit_scrolled(pos, &self.scroll_offsets) else {
+            return false;
+        };
+        let Some(snap) = self.state.snapshot.as_deref() else {
+            return false;
+        };
+        match animating.target() {
+            ctk::ScreenTarget::Primary => {
+                if !snap.customization.header_editing
+                    && matches!(
+                        layout.parts.header(routed.target),
+                        Some(HeaderPart::Item {
+                            item: layer_ui::HeaderItem::Tool {
+                                control: layer_ui::ToolbarControl::Command { command: CommandId::Gallery },
+                            },
+                            ..
+                        })
+                    )
+                {
+                    return true;
+                }
+                if matches!(
+                    layout.parts.panel(routed.target),
+                    Some((
+                        _,
+                        crate::panels::PanelPart::ToolbarTile {
+                            control: layer_ui::ToolbarControl::Command { command: CommandId::Gallery },
+                            ..
+                        }
+                    ))
+                ) {
+                    return true;
+                }
+                matches!(
+                    layout.parts.phone(routed.target),
+                    Some(layer_ui_kit::components::header::phone::PhonePart::Gallery)
+                )
+            }
+            ctk::ScreenTarget::Secondary => {
+                let Some(leaving_key) = animating.hero_key().filter(|&k| k != 0) else {
+                    return false;
+                };
+                if snap.gallery.select_mode {
+                    return false;
+                }
+                let Some(layer_ui_kit::components::gallery::GalleryPart::Item(index)) =
+                    layout.parts.gallery(routed.target)
+                else {
+                    return false;
+                };
+                matches!(
+                    snap.gallery.items.get(index),
+                    Some(layer_ui::gallery::GalleryItem::Drawing(d))
+                        if crate::textures::gallery_thumb_key(&d.id) == leaving_key
+                )
+            }
+        }
+    }
+
+    fn is_same_target_key_reversal(&self, key: &KeyPress) -> bool {
+        if !self.state.screen_switch.is_animating() || self.popup_takes_keys() || self.text_input_active() {
+            return false;
+        }
+        let Some(snap) = self.state.snapshot.as_deref() else {
+            return false;
+        };
+        match self.state.screen_switch.target() {
+            ctk::ScreenTarget::Primary => {
+                let Some(ctk::KeyName { name, .. }) = key.name() else {
+                    return false;
+                };
+                let chord = layer_ui::KeyChord::new(&name, crate::command_modifiers(key.modifiers));
+                snap.settings
+                    .settings
+                    .action_keys(&UiAction::Invoke { command: CommandId::Gallery }, snap.settings.platform)
+                    .contains(&chord)
+            }
+            ctk::ScreenTarget::Secondary => {
+                key.keysym == KEYSYM_ESCAPE
+                    && !snap.gallery.select_mode
+                    && snap.gallery.route == layer_ui::gallery::GalleryRoute::Root
+                    && snap.gallery.can_return_to_canvas
+            }
+        }
+    }
+
     pub fn key_press(&mut self, key: &KeyPress, phase: ctk::KeyPhase, now_ns: u64) -> UiEventOutcome {
+        if matches!(phase, ctk::KeyPhase::Down(_)) && self.is_same_target_key_reversal(key) {
+            if self.state.screen_switch.target() == ctk::ScreenTarget::Secondary {
+                return UiEventOutcome {
+                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery {
+                        action: layer_ui::gallery::GalleryAction::ReturnToCanvas,
+                    }))],
+                    consumed: true,
+                    needs_rebuild: true,
+                    ..Default::default()
+                };
+            }
+            return self.key_press_inner(key, phase, now_ns);
+        }
+        let snapped = matches!(phase, ctk::KeyPhase::Down(_))
+            .then(|| self.snap_screen_switch_and_rebuild(now_ns))
+            .flatten();
+        let out = self.key_press_inner(key, phase, now_ns);
+        merge_snapped_outcome(snapped, out)
+    }
+    fn key_press_inner(&mut self, key: &KeyPress, phase: ctk::KeyPhase, now_ns: u64) -> UiEventOutcome {
         self.update_key_modifiers(key.modifiers);
         let escape = key.keysym == KEYSYM_ESCAPE;
         if escape { self.pending_layer_context = None; }
@@ -1064,6 +1442,12 @@ impl WorkspaceHost {
         }
         if let Some(owner) = focused && !priority.contains(&focused)
             && let Some(out) = self.route_key(owner, key, phase, now_ns) { return out; }
+        if self.is_gallery_settled() && !self.popup_takes_keys()
+            && focused != Some(ComponentKey::Gallery)
+            && let Some(out) = self.route_key(ComponentKey::Gallery, key, phase, now_ns)
+        {
+            return out;
+        }
         if key.keysym == KEYSYM_ESCAPE
             && self.state.snapshot.as_ref().is_some_and(|s| s.customization.drawer.is_some())
         {
@@ -1172,6 +1556,9 @@ impl WorkspaceHost {
             let (tree, root) = a11y::new_tree_builder(&self.state);
             self.components.build_accessibility(&CapyCtx::a11y_read(&self.state), tree, root)
         };
+        if self.is_gallery_settled() {
+            ctk::a11y::hide_beneath(&mut update, layer_ui_kit::components::gallery::gallery_root_node_id());
+        }
         if crate::overlays::shows_page(&self.state) { ctk::a11y::hide_beneath(&mut update, layer_ui_kit::components::header::ids::page_dialog_node(0)); }
         if let Some(popup) = popup { a11y::popups::POPUP_A11Y_IDS.attach(&mut update, popup); }
         update
@@ -1272,10 +1659,33 @@ impl WorkspaceHost {
     }
     pub fn dispatch_pointer_for_scene(&mut self, event: PointerEvent, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
         let down = event.phase == PointerPhase::Down;
+        let mut reversed_press = false;
+        let snapped = if down && self.state.screen_switch.is_animating() {
+            let saved_switch = self.state.screen_switch;
+            let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
+            if self.is_same_target_pointer_reversal(saved_switch, &self.state.layout, event.pos) {
+                self.state.screen_switch = saved_switch;
+                self.state.pending_full_redraw = true;
+                reversed_press = true;
+                None
+            } else {
+                snapped
+            }
+        } else {
+            None
+        };
         let (event_pos, event_viewport) = (event.pos, event.viewport);
         let had_capture = self.components.has_capture();
-        let geometry_seq = if down || scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
-        let Some(layout) = self.input_layout_at(geometry_seq, captured) else { return UiEventOutcome::default() };
+        let geometry_seq = if snapped.is_some() || reversed_press || (!down && self.snapped_pointer_capture) {
+            0
+        } else if down || scene_seq != 0 {
+            scene_seq
+        } else {
+            self.inputs.presented_seq()
+        };
+        let Some(layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }) else {
+            return snapped.unwrap_or_default();
+        };
         let scrollbar_changed = self.state.shell.observe_input_device(event.source);
         let origin = if down {
             self.pending_layer_context = None;
@@ -1307,11 +1717,18 @@ impl WorkspaceHost {
         win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }
         let mut out = self.finish_outcome(win, now_ns);
-        if down && self.components.has_capture() && !had_capture { self.inputs.capture(scene_seq, layout.clone()); }
+        if down && self.components.has_capture() && !had_capture {
+            if snapped.is_some() || reversed_press {
+                self.snapped_pointer_capture = true;
+                self.inputs.capture(0, layout.clone());
+            } else {
+                self.inputs.capture(scene_seq, layout.clone());
+            }
+        }
         if down && let Some(contact) = self.chrome_contact(&layout, event_pos, event_viewport) {
             out.ops.insert(0, AppOutputOp::Action(contact));
         }
-        out
+        merge_snapped_outcome(snapped, out)
     }
 
     pub(crate) fn popup_open(&self) -> bool {
@@ -1354,7 +1771,10 @@ impl WorkspaceHost {
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
         win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings, now_ns);
         self.reconcile_closed_menu(&mut win);
-        if !self.components.has_capture() { self.inputs.release(); }
+        if !self.components.has_capture() {
+            self.inputs.release();
+            self.snapped_pointer_capture = false;
+        }
         let mut out = UiEventOutcome::default();
         self.merge_outcome(win, now_ns, &mut out);
         if let Some((event, facts, viewport)) = self.changed_session_facts() {
@@ -1519,4 +1939,22 @@ impl WorkspaceHost {
             _ => None,
         }).collect()
     }
+    #[cfg(test)]
+    pub(crate) fn screen_switch(&self) -> &ctk::ScreenSwitch {
+        &self.state.screen_switch
+    }
+    #[cfg(test)]
+    pub(crate) fn transition_hero_texture(&self) -> Option<u64> {
+        self.state.transition_hero_texture
+    }
+}
+
+fn merge_snapped_outcome(snapped: Option<UiEventOutcome>, mut out: UiEventOutcome) -> UiEventOutcome {
+    if let Some(mut snap_out) = snapped {
+        snap_out.ops.extend(out.ops);
+        out.ops = snap_out.ops;
+        out.needs_rebuild = true;
+        out.a11y_changed = true;
+    }
+    out
 }

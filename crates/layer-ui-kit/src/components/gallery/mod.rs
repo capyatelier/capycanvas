@@ -1,0 +1,829 @@
+mod bar;
+mod empty;
+mod stack_tile;
+mod tile;
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use accesskit::{Action, Node, NodeId, Role};
+use ctk::a11y::{ak_rect, container_node, keyed_node, labeled_button};
+use ctk::paint::{ButtonParent, MountedButton};
+use ctk::widget::{ScrollbarPresentation, ScrollbarTrack};
+use ctk::{
+    EdgeInsets, GestureAxis, Grid, Interaction, LocalHit, MountId, PaintCtx, PartTable,
+    ScrollAreaKey, ScrollScope, ScrollSpec, StableTransformPool, TextField, WindowChromeState,
+    WindowControlButton, WindowControlLabels, WindowControlOrder, hash_key,
+};
+use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
+use layer_ui::gallery::CloudState;
+use layer_ui::HeaderSize;
+
+use crate::components::header::{window_control_metrics, mounted::part_node, mounted::HeaderPart};
+use crate::metrics::gallery as gm;
+use crate::{CapyClass, CapyTheme, GalleryTokens};
+
+pub use tile::fit_aspect_rect;
+
+const GALLERY_NODE_BASE: u64 = 92_000;
+
+pub fn gallery_root_node_id() -> NodeId {
+    keyed_node(GALLERY_NODE_BASE, hash_key("gallery-root"))
+}
+
+pub fn gallery_grid_node_id() -> NodeId {
+    keyed_node(GALLERY_NODE_BASE, hash_key("gallery-grid"))
+}
+
+pub fn gallery_scroll_key() -> ScrollAreaKey {
+    ScrollAreaKey(hash_key("gallery-grid-scroll"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GalleryPart {
+    DragRegion,
+    WindowControl(WindowControlButton),
+    Back,
+    NewDrawing,
+    Import,
+    SelectToggle,
+    SelectAll,
+    BulkShare,
+    BulkDuplicate,
+    BulkStack,
+    BulkMoveToPrimary,
+    BulkDelete,
+    EmptyTrash,
+    BannerPrimary,
+    BannerSecondary,
+    BannerDismiss,
+    EmptyNew,
+    EmptyImport,
+    EmptyReconnect,
+    Item(usize),
+    ItemTitle(usize),
+    RenameField,
+    Scrollbar,
+    Background,
+}
+
+impl GalleryPart {
+    pub fn key(&self) -> u64 {
+        hash_key(("gallery-part", *self))
+    }
+
+    pub fn node(&self) -> NodeId {
+        match self {
+            Self::WindowControl(button) => part_node(&HeaderPart::WindowControl(*button)),
+            _ => keyed_node(GALLERY_NODE_BASE, self.key()),
+        }
+    }
+}
+
+pub struct GalleryBannerSpec<'a> {
+    pub message: &'a str,
+    pub warning: bool,
+    pub primary_label: Option<&'a str>,
+    pub secondary_label: Option<&'a str>,
+    pub dismissible: bool,
+    pub dismiss_label: &'a str,
+}
+
+pub struct GalleryEmptySpec<'a> {
+    pub new_label: &'a str,
+    pub import_label: &'a str,
+    pub reconnect_prompt: Option<&'a str>,
+    pub reconnect_label: Option<&'a str>,
+    pub trash_empty_label: Option<&'a str>,
+    pub can_create: bool,
+    pub can_import: bool,
+}
+
+pub struct GalleryRenameSpec<'a> {
+    pub index: usize,
+    pub field: &'a TextField,
+    pub error: Option<&'a str>,
+    pub label: &'a str,
+}
+
+pub struct GalleryDrawingSpec<'a> {
+    pub title: &'a str,
+    pub detail: &'a str,
+    pub a11y_label: &'a str,
+    pub preview_texture: Option<u64>,
+    pub aspect_ratio: Option<f32>,
+    pub open: bool,
+    pub in_fallback: bool,
+    pub cloud: CloudState,
+    pub selected: bool,
+}
+
+pub struct GalleryStackSpec<'a> {
+    pub title: &'a str,
+    pub detail: &'a str,
+    pub a11y_label: &'a str,
+    pub previews: [Option<u64>; 3],
+    pub has_open: bool,
+    pub in_fallback: bool,
+    pub is_trash: bool,
+    pub selected: bool,
+}
+
+pub enum GalleryItemSpec<'a> {
+    Drawing(GalleryDrawingSpec<'a>),
+    Stack(GalleryStackSpec<'a>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GalleryDragGhostSpec {
+    pub index: usize,
+    pub rect: Rect,
+}
+
+pub struct GalleryScreenContent<'a> {
+    pub viewport: [f32; 2],
+    pub safe_area: EdgeInsets,
+    pub keyboard_height: f32,
+    pub phone: bool,
+    pub rtl: bool,
+    pub chrome: WindowChromeState,
+    pub window_control_order: WindowControlOrder,
+    pub window_control_labels: &'a WindowControlLabels<Arc<str>>,
+    pub title: &'a str,
+    pub back_label: Option<&'a str>,
+    pub is_trash: bool,
+    pub trash_note: Option<&'a str>,
+    pub empty_trash_label: Option<&'a str>,
+    pub empty_trash_enabled: bool,
+    pub select_mode: bool,
+    pub select_label: &'a str,
+    pub done_label: &'a str,
+    pub select_all_label: &'a str,
+    pub selection_count_label: Option<&'a str>,
+    pub has_selection: bool,
+    pub new_label: &'a str,
+    pub import_label: &'a str,
+    pub share_label: Option<&'a str>,
+    pub duplicate_label: &'a str,
+    pub stack_label: &'a str,
+    pub move_to_primary_label: Option<&'a str>,
+    pub delete_label: &'a str,
+    pub can_stack_selection: bool,
+    pub can_move_selection: bool,
+    pub can_import: bool,
+    pub can_create: bool,
+    pub can_select: bool,
+    pub banner: Option<GalleryBannerSpec<'a>>,
+    pub empty: GalleryEmptySpec<'a>,
+    pub show_empty: bool,
+    pub hidden_hero_index: Option<usize>,
+    pub items: &'a [GalleryItemSpec<'a>],
+    pub rename: Option<GalleryRenameSpec<'a>>,
+    pub drop_target: Option<usize>,
+    pub drag_ghost: Option<GalleryDragGhostSpec>,
+    pub scroll_key: ScrollAreaKey,
+    pub scroll_offset_y: f32,
+    pub scrollbar_presentation: Option<ScrollbarPresentation>,
+    pub scroll_transforms: &'a StableTransformPool<ScrollAreaKey>,
+    pub a11y_root_label: &'a str,
+    pub a11y_grid_label: &'a str,
+    pub open_badge: &'a str,
+    pub device_badge: &'a str,
+    pub cloud_badge: &'a str,
+    pub downloading_badge: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GalleryLayoutSpec {
+    pub viewport: Rect,
+    pub phone: bool,
+    pub phone_portrait: bool,
+    pub rtl: bool,
+    pub top_bar: Rect,
+    pub banner: Option<Rect>,
+    pub trash_note: Option<Rect>,
+    pub scroll_viewport: Rect,
+    pub bottom_bar: Option<Rect>,
+    pub grid_origin: [f32; 2],
+    pub grid_width: f32,
+    pub grid: Grid,
+    pub preview_height: f32,
+    pub caption_height: f32,
+    pub content_height: f32,
+}
+
+impl GalleryLayoutSpec {
+    pub fn compute(content: &GalleryScreenContent<'_>) -> Self {
+        Self::compute_from(
+            content.viewport,
+            content.safe_area,
+            content.keyboard_height,
+            content.phone,
+            content.rtl,
+            content.banner.is_some(),
+            content.trash_note.is_some(),
+            content.items.len(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_from(
+        viewport: [f32; 2],
+        safe_area: EdgeInsets,
+        keyboard_height: f32,
+        phone: bool,
+        rtl: bool,
+        has_banner: bool,
+        has_trash_note: bool,
+        item_count: usize,
+    ) -> Self {
+        let vp = Rect::from_size(viewport);
+        let phone_portrait = phone && viewport[1] >= viewport[0];
+        let top_h = if phone { gm::PHONE_TOP_BAR_HEIGHT } else { gm::TOP_BAR_HEIGHT };
+        let top_bar = Rect::new(0.0, 0.0, viewport[0], safe_area.top + top_h);
+        let mut cursor_y = top_bar.max_y();
+        let banner = has_banner.then(|| {
+            let rect = Rect::new(0.0, cursor_y, viewport[0], gm::BANNER_HEIGHT);
+            cursor_y = rect.max_y();
+            rect
+        });
+        let trash_note = has_trash_note.then(|| {
+            let rect = Rect::new(0.0, cursor_y, viewport[0], gm::TRASH_NOTE_HEIGHT);
+            cursor_y = rect.max_y();
+            rect
+        });
+        let bottom_bar = (phone_portrait && keyboard_height <= 0.0).then(|| {
+            let height = gm::PHONE_BOTTOM_BAR_HEIGHT + safe_area.bottom;
+            Rect::new(0.0, (viewport[1] - height).max(cursor_y), viewport[0], height)
+        });
+        let bottom_limit = match bottom_bar {
+            Some(bar) => bar.y,
+            None => (viewport[1] - safe_area.bottom.max(keyboard_height)).max(cursor_y),
+        };
+        let scroll_viewport = Rect::new(0.0, cursor_y, viewport[0], (bottom_limit - cursor_y).max(0.0));
+        let pad = if phone { gm::GRID_PAD_PHONE } else { gm::GRID_PAD_DESKTOP };
+        let gap = if phone { gm::GRID_GAP_PHONE } else { gm::GRID_GAP_DESKTOP };
+        let left_inset = safe_area.left + pad;
+        let right_inset = safe_area.right + pad;
+        let grid_width = (viewport[0] - left_inset - right_inset).max(1.0);
+        let grid_base = if phone_portrait {
+            Grid::new(gm::PHONE_PORTRAIT_COLUMNS, 1.0).gap(gap, gap)
+        } else if phone {
+            Grid::responsive_clamped(
+                grid_width,
+                gm::MIN_CELL_PHONE,
+                gm::PHONE_LANDSCAPE_MIN_COLUMNS,
+                gm::PHONE_LANDSCAPE_MAX_COLUMNS,
+                gap,
+                1.0,
+            )
+            .gap(gap, gap)
+        } else {
+            Grid::responsive_clamped(
+                grid_width,
+                gm::MIN_CELL_DESKTOP,
+                gm::DESKTOP_MIN_COLUMNS,
+                gm::DESKTOP_MAX_COLUMNS,
+                gap,
+                1.0,
+            )
+            .gap(gap, gap)
+        };
+        let cell_width = grid_base.cell_width(grid_width);
+        let preview_height = (cell_width * gm::PREVIEW_ASPECT_HEIGHT_RATIO).round();
+        let caption_height = if phone { gm::CAPTION_HEIGHT_PHONE } else { gm::CAPTION_HEIGHT_DESKTOP };
+        let row_height = preview_height + gm::CAPTION_GAP + caption_height;
+        let grid = grid_base.row_height(row_height).rtl(rtl);
+        let grid_origin = [left_inset, scroll_viewport.y + pad];
+        let content_height = if item_count == 0 {
+            scroll_viewport.height
+        } else {
+            grid.height(item_count) + pad * 2.0
+        };
+        Self {
+            viewport: vp,
+            phone,
+            phone_portrait,
+            rtl,
+            top_bar,
+            banner,
+            trash_note,
+            scroll_viewport,
+            bottom_bar,
+            grid_origin,
+            grid_width,
+            grid,
+            preview_height,
+            caption_height,
+            content_height,
+        }
+    }
+
+    pub fn cell_rect_in_content(&self, index: usize) -> Rect {
+        self.grid.cell(self.grid_width, index).translate(self.grid_origin[0], self.grid_origin[1])
+    }
+
+    pub fn cell_rect_in_viewport(&self, index: usize, scroll_offset_y: f32) -> Rect {
+        self.cell_rect_in_content(index).translate(0.0, -scroll_offset_y)
+    }
+
+    pub fn preview_rect_for_cell(&self, cell: Rect) -> Rect {
+        Rect::new(cell.x, cell.y, cell.width, self.preview_height.min(cell.height))
+    }
+
+    pub fn slot_paper_rect(
+        &self,
+        index: usize,
+        scroll_offset_y: f32,
+        border_width: f32,
+        aspect: Option<f32>,
+    ) -> Rect {
+        let cell = self.cell_rect_in_viewport(index, scroll_offset_y);
+        let preview = self.preview_rect_for_cell(cell);
+        let inner = preview.inset(ctk_scene::Edges::all(border_width));
+        aspect.map_or(inner, |a| fit_aspect_rect(inner, a))
+    }
+}
+
+pub struct GalleryMountedLayout {
+    pub spec: GalleryLayoutSpec,
+    pub scroll_scope: ScrollScope,
+    pub scrollbar_track: Option<ScrollbarTrack>,
+    pub visible_range: Range<usize>,
+    pub prefetch_range: Range<usize>,
+    pub item_rects: Vec<(usize, Rect, Rect)>,
+    pub back_rect: Option<Rect>,
+    pub rename_rect: Option<Rect>,
+}
+
+pub(crate) struct GalleryMount<O> {
+    pub owner: O,
+    id: MountId,
+    pub parts: PartTable<GalleryPart>,
+}
+
+impl<O: Copy + Eq + std::hash::Hash> GalleryMount<O> {
+    pub fn new(owner: O, id: MountId) -> Self {
+        Self { owner, id, parts: PartTable::new() }
+    }
+
+    pub fn hit(&mut self, part: GalleryPart) -> LocalHit {
+        self.parts.register_hit(self.id, part.key(), part)
+    }
+
+    pub fn bind_button(
+        &mut self,
+        ctx: &mut PaintCtx<'_, LocalHit, O>,
+        part: GalleryPart,
+        rect: Rect,
+        enabled: bool,
+        children: &mut Vec<NodeId>,
+        make_node: impl FnOnce() -> Node,
+    ) -> Interaction {
+        let hit = self.hit(part);
+        let node = part.node();
+        MountedButton { hit, node, enabled }
+            .bind(ctx, self.owner, rect, ButtonParent::Children(children), make_node)
+            .with(Interaction::DISABLED, !enabled)
+    }
+}
+
+pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    owner: O,
+    mount: MountId,
+    theme: &CapyTheme,
+    content: &GalleryScreenContent<'_>,
+) -> (PartTable<GalleryPart>, GalleryMountedLayout) {
+    let tokens = theme.gallery_tokens();
+    let spec = GalleryLayoutSpec::compute(content);
+    let mut controls = GalleryMount::new(owner, mount);
+    let mut root_children = Vec::new();
+
+    ctx.declare(spec.viewport).fill(tokens.background).finish();
+    ctx.hit_unconditional_cursor(spec.viewport, CursorIcon::Default, controls.hit(GalleryPart::Background));
+
+    let back_rect = bar::paint_top_bar(
+        ctx,
+        &mut controls,
+        theme,
+        &tokens,
+        &spec,
+        content,
+        &mut root_children,
+    );
+
+    if let (Some(banner_rect), Some(banner)) = (spec.banner, content.banner.as_ref()) {
+        bar::paint_banner(ctx, &mut controls, theme, &tokens, banner_rect, content.safe_area, content.rtl, banner, &mut root_children);
+    }
+
+    if let (Some(note_rect), Some(note)) = (spec.trash_note, content.trash_note) {
+        bar::paint_trash_note(ctx, &tokens, note_rect, content.safe_area, content.rtl, note);
+    }
+
+    let scroll_target_hit = controls.hit(GalleryPart::Background);
+    let guard = ctx.begin_scroll(
+        content.scroll_transforms,
+        ScrollSpec {
+            key: content.scroll_key,
+            viewport: spec.scroll_viewport,
+            content_height: spec.content_height,
+            offset_y: content.scroll_offset_y,
+            axis: GestureAxis::Vertical,
+        },
+        |_tx: TransformId, _max: f32| scroll_target_hit,
+    );
+    let scroll_scope = guard.scope;
+    let pad = if spec.phone { gm::GRID_PAD_PHONE } else { gm::GRID_PAD_DESKTOP };
+    let local_scroll = (scroll_scope.offset_y - pad).max(0.0);
+    let visible_range = spec.grid.visible_cells(content.items.len(), local_scroll, spec.scroll_viewport.height);
+    let prefetch_range = spec.grid.prefetch_cells(
+        content.items.len(),
+        local_scroll,
+        spec.scroll_viewport.height,
+        1.0,
+    );
+
+    let mut item_rects = Vec::with_capacity(visible_range.len());
+    let mut grid_children = Vec::new();
+    let mut rename_rect = None;
+
+    if content.show_empty {
+        empty::paint_empty_state(
+            ctx,
+            &mut controls,
+            theme,
+            &tokens,
+            spec.scroll_viewport,
+            &content.empty,
+            &mut root_children,
+        );
+    } else if !content.items.is_empty() {
+        for index in visible_range.clone() {
+            let cell = spec.cell_rect_in_content(index);
+            let viewport_cell = cell.translate(0.0, -scroll_scope.offset_y);
+            let viewport_preview = spec.preview_rect_for_cell(viewport_cell);
+            item_rects.push((index, viewport_cell, viewport_preview));
+            if content.drag_ghost.as_ref().is_some_and(|ghost| ghost.index == index) {
+                continue;
+            }
+            let drop_active = content.drop_target == Some(index);
+            match &content.items[index] {
+                GalleryItemSpec::Drawing(drawing) => {
+                    let rename = content.rename.as_ref().filter(|r| r.index == index);
+                    let edited = tile::paint_drawing_tile(
+                        ctx,
+                        &mut controls,
+                        theme,
+                        &tokens,
+                        &spec,
+                        index,
+                        cell,
+                        drawing,
+                        rename,
+                        content,
+                        drop_active,
+                        &mut grid_children,
+                    );
+                    if let Some(rect) = edited {
+                        rename_rect = Some(rect.translate(0.0, -scroll_scope.offset_y));
+                    }
+                }
+                GalleryItemSpec::Stack(stack) => {
+                    let rename = content.rename.as_ref().filter(|r| r.index == index);
+                    let edited = stack_tile::paint_stack_tile(
+                        ctx,
+                        &mut controls,
+                        theme,
+                        &tokens,
+                        &spec,
+                        index,
+                        cell,
+                        stack,
+                        rename,
+                        content,
+                        drop_active,
+                        &mut grid_children,
+                    );
+                    if let Some(rect) = edited {
+                        rename_rect = Some(rect.translate(0.0, -scroll_scope.offset_y));
+                    }
+                }
+            }
+        }
+    }
+
+    let scrollbar_hit = controls.hit(GalleryPart::Scrollbar);
+    let scrollbar_state = ctx.interaction_for_owned(&owner, &scrollbar_hit, None);
+    let scrollbar_track = if let Some(presentation) = content.scrollbar_presentation
+        && scroll_scope.max_scroll_y > 0.5
+    {
+        let track = ctx.end_scroll_with_bar(
+            guard,
+            spec.scroll_viewport,
+            spec.scroll_viewport.max_x(),
+            CapyClass,
+            scrollbar_state,
+            presentation,
+            theme,
+        );
+        if let Some(track) = track {
+            ctx.scrollbar_hit(track, scrollbar_hit);
+        }
+        track
+    } else {
+        ctx.end_scroll(guard);
+        None
+    };
+
+    if let Some(bottom_bar) = spec.bottom_bar {
+        bar::paint_bottom_bar(
+            ctx,
+            &mut controls,
+            theme,
+            &tokens,
+            bottom_bar,
+            content.safe_area,
+            content.rtl,
+            content,
+            &mut root_children,
+        );
+    }
+
+    if let Some(ghost) = content.drag_ghost
+        && let Some(item) = content.items.get(ghost.index)
+    {
+        let scope = ctk::PickupGhost { rect: ghost.rect, removing: false }.begin(ctx, theme);
+        let mut ignored = Vec::new();
+        match item {
+            GalleryItemSpec::Drawing(drawing) => {
+                tile::paint_drawing_tile(
+                    ctx,
+                    &mut controls,
+                    theme,
+                    &tokens,
+                    &spec,
+                    ghost.index,
+                    ghost.rect,
+                    drawing,
+                    None,
+                    content,
+                    false,
+                    &mut ignored,
+                );
+            }
+            GalleryItemSpec::Stack(stack) => {
+                stack_tile::paint_stack_tile(
+                    ctx,
+                    &mut controls,
+                    theme,
+                    &tokens,
+                    &spec,
+                    ghost.index,
+                    ghost.rect,
+                    stack,
+                    None,
+                    content,
+                    false,
+                    &mut ignored,
+                );
+            }
+        }
+        scope.end(ctx);
+    }
+
+    if ctx.declares_a11y() {
+        if !grid_children.is_empty() {
+            let grid_id = gallery_grid_node_id();
+            let grid_label = content.a11y_grid_label.to_owned();
+            ctx.a11y_owned(None, grid_id, owner, move || {
+                container_node(Role::Grid, "gallery-grid", grid_label, ak_rect(spec.scroll_viewport), grid_children)
+            });
+            root_children.push(grid_id);
+        }
+        let root_id = gallery_root_node_id();
+        let root_label = content.a11y_root_label.to_owned();
+        ctx.a11y_owned(
+            Some(crate::components::header::ids::DRAWING_WORKSPACE_ROOT_NODE_ID),
+            root_id,
+            owner,
+            move || {
+                container_node(Role::Region, "gallery-screen", root_label, ak_rect(spec.viewport), root_children)
+            },
+        );
+    }
+
+    ctx.set_base_rect(spec.viewport, false);
+
+    let mounted = GalleryMountedLayout {
+        spec,
+        scroll_scope,
+        scrollbar_track,
+        visible_range,
+        prefetch_range,
+        item_rects,
+        back_rect,
+        rename_rect,
+    };
+    (controls.parts, mounted)
+}
+
+pub(crate) fn item_cell_node(
+    author_id: String,
+    label: &str,
+    rect: Rect,
+    selected: bool,
+    select_mode: bool,
+) -> Node {
+    let mut node = Node::new(Role::Cell);
+    node.set_author_id(author_id);
+    node.set_label(label);
+    node.set_bounds(ak_rect(rect));
+    node.add_action(Action::Focus);
+    node.add_action(Action::Click);
+    node.set_selected(selected);
+    if select_mode {
+        node.set_toggled(if selected { accesskit::Toggled::True } else { accesskit::Toggled::False });
+    }
+    node
+}
+
+pub(crate) fn gallery_window_control_insets(
+    chrome: WindowChromeState,
+    order: WindowControlOrder,
+) -> [f32; 2] {
+    window_control_metrics(HeaderSize::Medium).insets_for(chrome, order)
+}
+
+pub(crate) fn pill_width<T, O>(ctx: &mut PaintCtx<'_, T, O>, tokens: &GalleryTokens, text: &str) -> f32 {
+    let measured = ctx.measure_text(text, tokens.badge_style, None).width;
+    (measured + gm::PILL_PAD_X * 2.0).ceil()
+}
+
+pub(crate) fn paint_pill<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    tokens: &GalleryTokens,
+    rect: Rect,
+    fill: ctk_scene::Color,
+    text_color: ctk_scene::Color,
+    label: &str,
+) {
+    let radius = tokens.pill_radius.min(rect.height * 0.5);
+    ctx.declare(rect)
+        .shape(tokens.corner_shape)
+        .radii(Radii::uniform(radius))
+        .fill(fill)
+        .finish();
+    let text_rect = Rect::new(
+        rect.x + gm::PILL_PAD_X,
+        rect.y + (rect.height - tokens.badge_style.line_height) * 0.5,
+        (rect.width - gm::PILL_PAD_X * 2.0).max(0.0),
+        tokens.badge_style.line_height,
+    );
+    ctx.declare(text_rect)
+        .text(label, tokens.badge_style, text_color, ctk_scene::TextAlign::Center)
+        .max_lines(Some(1))
+        .text_truncate(ctk_scene::TextTruncate::Ellipsis)
+        .finish();
+}
+
+pub(crate) fn paint_select_check<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    tokens: &GalleryTokens,
+    rect: Rect,
+    selected: bool,
+) {
+    let fill = if selected { tokens.check_selected_fill } else { tokens.check_fill };
+    let border = if selected { ctk::Border::NONE } else { tokens.check_border };
+    ctx.declare(rect)
+        .shape(ctk_scene::ShapeKind::Circle)
+        .radii(Radii::uniform(rect.width * 0.5))
+        .fill(fill)
+        .border(border)
+        .finish();
+    if selected {
+        ctx.declare(rect)
+            .icon(crate::CAPY_ICONS.check, tokens.check_selected_icon, Some(rect.width * 0.6))
+            .finish();
+    }
+}
+
+pub(crate) fn button_node(author_id: impl Into<String>, label: &str, rect: Rect) -> Node {
+    labeled_button(author_id, label, rect)
+}
+
+pub fn paint_transition_backdrop<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    viewport: [f32; 2],
+) {
+    ctx.declare(Rect::from_size(viewport))
+        .fill(theme.palette.surround)
+        .finish();
+}
+
+pub fn canvas_paper_rect(
+    area: Rect,
+    viewport: [f32; 2],
+    scale: f32,
+    doc: Option<[u32; 2]>,
+    live_camera: Option<&layer_ui::Camera>,
+) -> Rect {
+    let Some([w, h]) = doc else {
+        return Rect::new(
+            area.x + area.width * 0.05,
+            area.y + area.height * 0.05,
+            area.width * 0.9,
+            area.height * 0.9,
+        );
+    };
+    if let Some(camera) = live_camera
+        && let Some(live) = camera_paper_rect(camera, [w, h], viewport, scale)
+    {
+        return live;
+    }
+    let zoom = (area.width / w as f32).min(area.height / h as f32) * 0.9;
+    let fitted_w = w as f32 * zoom;
+    let fitted_h = h as f32 * zoom;
+    Rect::new(
+        area.x + (area.width - fitted_w) * 0.5,
+        area.y + (area.height - fitted_h) * 0.5,
+        fitted_w,
+        fitted_h,
+    )
+}
+
+fn camera_paper_rect(
+    camera: &layer_ui::Camera,
+    doc: [u32; 2],
+    viewport: [f32; 2],
+    scale: f32,
+) -> Option<Rect> {
+    if camera.viewport[0] == 0 || camera.viewport[1] == 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    if camera.rotation.abs() > 1.0e-3 {
+        return None;
+    }
+    let [a, b, c, d, tx, ty] = camera.document_to_surface();
+    let (w, h) = (doc[0] as f32, doc[1] as f32);
+    let corners = [
+        [tx / scale, ty / scale],
+        [(a * w + tx) / scale, (b * w + ty) / scale],
+        [(c * h + tx) / scale, (d * h + ty) / scale],
+        [(a * w + c * h + tx) / scale, (b * w + d * h + ty) / scale],
+    ];
+    let min_x = corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+    let max_x = corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let max_y = corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    let rect = Rect::new(min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0));
+    let vp = Rect::from_size(viewport);
+    if rect.is_empty()
+        || rect.intersect(vp).is_empty()
+        || rect.width > viewport[0] * 1.5
+        || rect.height > viewport[1] * 1.5
+    {
+        return None;
+    }
+    Some(rect)
+}
+
+pub fn paint_transition_hero<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    radius: f32,
+    texture: Option<u64>,
+    placement: [f32; 4],
+    paper_color: Option<ctk_scene::Color>,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    let tokens = theme.gallery_tokens();
+    let radii = Radii::uniform(radius.max(0.0));
+    let paper = paper_color.unwrap_or(tokens.preview_paper);
+    ctx.declare(rect)
+        .shape(tokens.corner_shape)
+        .radii(radii)
+        .fill(paper)
+        .shadow(tokens.card_shadow)
+        .finish();
+    if let Some(tex) = texture {
+        let [x0, y0, x1, y1] = placement;
+        let image_rect = Rect::new(
+            rect.x + x0 * rect.width,
+            rect.y + y0 * rect.height,
+            (x1 - x0).max(0.0) * rect.width,
+            (y1 - y0).max(0.0) * rect.height,
+        );
+        if !image_rect.is_empty() {
+            ctx.with_clip(rect, radii, |ctx| {
+                ctx.declare(image_rect)
+                    .image(tex, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE)
+                    .finish();
+            });
+        }
+    }
+}

@@ -65,6 +65,8 @@ pub struct PhoneState {
     pub keyboard: f32,
     #[serde(skip)]
     pub(crate) keyboard_phone: Option<bool>,
+    #[serde(skip)]
+    pub(crate) gallery_unavailable: bool,
     pub native: [f32; 2],
     pub native_counts: [u32; 2],
     pub movable: bool,
@@ -148,7 +150,7 @@ impl PhoneState {
             [left, top.max(end(nw, left)).max(end(ne, right)), right,
                 bottom.max(end(sw, left)).max(end(se, right))]
         };
-        let mut phone = PhoneLayout::place(layout, viewport, insets, self.native, self.native_counts, self.swapped, self.movable)?;
+        let mut phone = PhoneLayout::place(layout, viewport, insets, self.native, self.native_counts, self.swapped, self.movable, !self.gallery_unavailable)?;
         phone.keyboard = self.keyboard;
         if self.hidden {
             phone.capy_hit = Bounds::default();
@@ -454,13 +456,14 @@ impl PhoneLayout {
         if !phone_window(viewport) {
             return None;
         }
-        Self::place(layout, viewport, insets, native, native_counts, swapped, movable)
+        Self::place(layout, viewport, insets, native, native_counts, swapped, movable, true)
     }
+    #[allow(clippy::too_many_arguments)]
     fn place(layout: &DockLayout, viewport: [f32; 2], insets: [f32; 4], native: [f32; 2],
-        native_counts: [u32; 2], swapped: bool, movable: bool) -> Option<Self> {
+        native_counts: [u32; 2], swapped: bool, movable: bool, show_gallery: bool) -> Option<Self> {
         let scale = (viewport[0].min(viewport[1]) / 320.).min(1.);
         if scale < 1. {
-            let mut p = Self::place(layout, viewport.map(|v| (v / scale).max(320.)), insets.map(|v| v / scale), native, native_counts, swapped, movable)?;
+            let mut p = Self::place(layout, viewport.map(|v| (v / scale).max(320.)), insets.map(|v| v / scale), native, native_counts, swapped, movable, show_gallery)?;
             let scaled = |b: &mut Bounds| { b.x *= scale; b.y *= scale; b.width *= scale; b.height *= scale; };
             for b in [&mut p.capy, &mut p.capy_hit, &mut p.capy_target, &mut p.gallery, &mut p.gallery_hit, &mut p.gallery_target, &mut p.size, &mut p.strength, &mut p.settings, &mut p.settings_hit, &mut p.work_area, &mut p.title]
                 .into_iter().chain(&mut p.tools).chain(&mut p.tool_hits).chain(&mut p.chips).chain(&mut p.controls).chain(&mut p.bars) { scaled(b); }
@@ -522,17 +525,31 @@ impl PhoneLayout {
         } else {
             0.
         };
-        let slider = (length - capy_start - 3. * tile - 8.).max(2.) / 2.;
         let mut capy = point(other, capy_start, tile);
-        let mut gallery = point(other, capy_start + tile + 2., tile);
-        let mut size = point(other, capy_start + 2. * tile + 4., slider);
-        let mut strength = point(other, capy_start + 2. * tile + 6. + slider, slider);
+        let (mut gallery, mut size, mut strength) = if show_gallery {
+            let slider = (length - capy_start - 3. * tile - 8.).max(2.) / 2.;
+            (
+                point(other, capy_start + tile + 2., tile),
+                point(other, capy_start + 2. * tile + 4., slider),
+                point(other, capy_start + 2. * tile + 6. + slider, slider),
+            )
+        } else {
+            let slider = (length - capy_start - 2. * tile - 6.).max(2.) / 2.;
+            (
+                Bounds::default(),
+                point(other, capy_start + tile + 2., slider),
+                point(other, capy_start + tile + 4. + slider, slider),
+            )
+        };
         let mut settings = point(other, length - tile, tile);
         let mut chips = [if count > 0 { point(edge, tool_start, along - tool_start - Self::TOOL_GAP) } else { Bounds::default() },
             point(other, capy_start, length - capy_start)];
         if !vertical && swapped {
-            for b in [&mut capy, &mut gallery, &mut size, &mut strength, &mut settings, &mut chips[1]] {
+            for b in [&mut capy, &mut size, &mut strength, &mut settings, &mut chips[1]] {
                 b.x = available.x + available.width - (b.x - available.x) - b.width;
+            }
+            if gallery.width > 0. {
+                gallery.x = available.x + available.width - (gallery.x - available.x) - gallery.width;
             }
         }
         let bars = [point(edge, 0., length), point(other, 0., length)];

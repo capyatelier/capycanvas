@@ -246,7 +246,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             section
                                 .iter()
                                 .copied()
-                                .filter(|id| id.available_on(self.state.platform))
+                                .filter(|id| self.state.command_available(*id))
                                 .filter(|id| !(menu == M::View && self.proof_panel_command(*id)))
                                 .filter(|id| !(menu == M::View && self.state.platform == Platform::Windows
                                     && *id == CommandId::SdrRendition))

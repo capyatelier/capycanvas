@@ -6,11 +6,54 @@ use layer_canvas_host::platform::CanvasPlatform;
 use layer_canvas_host::render_thread::DetachedWorker;
 use layer_canvas_host::surface::CanvasSurface;
 
-struct ManualWaker;
+pub(super) struct ManualWaker;
 
 impl LoopWaker for ManualWaker {
     fn wake(&self) {}
     fn wait_until(&self, _: Option<u64>) {}
+}
+
+pub(super) struct DetachedWorkerPool {
+    workers: Mutex<Vec<DetachedWorker>>,
+}
+
+impl DetachedWorkerPool {
+    pub(super) fn new() -> Self {
+        Self { workers: Mutex::new(Vec::new()) }
+    }
+
+    pub(super) fn spawn(
+        &self,
+        color: layer_core::color::DocumentColor,
+        wake: Arc<dyn WakeHost>,
+    ) -> RenderWorker {
+        let (renderer, mut worker) = RenderWorker::detached(color, wake, Arc::new(ManualWaker));
+        worker.hold_contexts();
+        worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        worker.show_drawing();
+        self.workers.lock().unwrap().push(worker);
+        renderer
+    }
+
+    pub(super) fn handle_commands(&self) {
+        let mut workers = self.workers.lock().unwrap();
+        for worker in workers.iter_mut() {
+            worker.handle_commands();
+            worker.release_contexts(Default::default());
+            worker.hold_contexts();
+            worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            worker.show_drawing();
+        }
+    }
+
+    pub(super) fn artwork_captures(&self) -> usize {
+        self.workers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(DetachedWorker::artwork_captures)
+            .sum()
+    }
 }
 
 struct DetachedShell(Arc<std::sync::atomic::AtomicU64>);
@@ -104,9 +147,24 @@ impl ctk_runtime::platform::JobRunner for HeldLane {
         let gate = self.1.clone();
         self.0.submit(Box::new(move || { gate.pass(); job() }))
     }
+
+    fn spawn(&self, job: ctk_runtime::platform::AsyncJob) -> bool {
+        let gate = self.1.clone();
+        self.0.spawn(Box::new(move || {
+            Box::pin(async move {
+                gate.pass();
+                job().await;
+            })
+        }))
+    }
 }
 
-struct FixtureServices(Option<layer_host::StorageRoots>, Arc<StorageGate>, Option<layer_ui::Platform>);
+struct FixtureServices(
+    Option<layer_host::StorageRoots>,
+    Arc<StorageGate>,
+    Option<layer_ui::Platform>,
+    Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
+);
 
 impl HostServices for FixtureServices {
     fn platform(&self) -> layer_ui::Platform {
@@ -131,6 +189,13 @@ impl HostServices for FixtureServices {
         self.1.pass();
         Ok(self.0.as_ref().map(|roots| layer_host::SettingsStore::file(roots.settings())))
     }
+
+    fn gallery_backend(
+        &self,
+        roots: &layer_host::StorageRoots,
+    ) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
+        self.3.clone().or_else(|| crate::capy_app::default_gallery_backend(roots))
+    }
 }
 
 pub(super) struct OwnerFixture {
@@ -141,6 +206,7 @@ pub(super) struct OwnerFixture {
     platform: Arc<dyn PlatformServices>,
     lanes: Arc<HeldLanes>,
     pub(super) worker: DetachedWorker,
+    detached_pool: Option<Arc<DetachedWorkerPool>>,
     pub(super) clock: Arc<SyntheticClock>,
     pub(super) ui: mpsc::Receiver<UiMsg>,
     comp: mpsc::Receiver<CompMsg>,
@@ -179,8 +245,39 @@ impl OwnerFixture {
         Self::start(initial_logical, storage, platform, None, None)
     }
 
+    pub(super) fn with_gallery(
+        initial_logical: [u32; 2],
+        storage: layer_host::StorageRoots,
+        gallery: Arc<dyn layer_host::gallery::GalleryBackend>,
+    ) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(SystemSettings::default());
+        Self::start_with_gallery(initial_logical, Some(storage), platform, None, None, Some(gallery), true)
+    }
+
+    pub(super) fn with_storage_detached(
+        initial_logical: [u32; 2],
+        storage: Option<layer_host::StorageRoots>,
+    ) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(SystemSettings::default());
+        Self::start_with_gallery(initial_logical, storage, platform, None, None, None, true)
+    }
+
     fn start(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform_services: Arc<dyn PlatformServices>,
         platform: Option<layer_ui::Platform>, browser: Option<Arc<BrowserJobs>>) -> Self {
+        Self::start_with_gallery(initial_logical, storage, platform_services, platform, browser, None, false)
+    }
+
+    fn start_with_gallery(
+        initial_logical: [u32; 2],
+        storage: Option<layer_host::StorageRoots>,
+        platform_services: Arc<dyn PlatformServices>,
+        platform: Option<layer_ui::Platform>,
+        browser: Option<Arc<BrowserJobs>>,
+        gallery: Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
+        detached_spawns: bool,
+    ) -> Self {
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(clock.clone()));
@@ -199,17 +296,25 @@ impl OwnerFixture {
         let signals = Arc::new(OwnerSignals { waker: waker.clone(), queued: Mutex::default(), workspace: AtomicBool::new(false) });
         let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost { signals: signals.clone(), geometry_gate: Arc::clone(&shared.canvas_geometry) });
         let gate = Arc::new(StorageGate::new());
-        let services = FixtureServices(storage, Arc::clone(&gate), platform);
+        let services = FixtureServices(storage, Arc::clone(&gate), platform, gallery);
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
         let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), browser });
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
-        let (renderer, worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
+        let (renderer, mut worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let keys_handled = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let detached_pool = detached_spawns.then(|| Arc::new(DetachedWorkerPool::new()));
+        if detached_pool.is_some() {
+            worker.hold_contexts();
+        }
+        let surface_lease: Arc<dyn std::any::Any + Send + Sync> = match &detached_pool {
+            Some(pool) => Arc::clone(pool) as Arc<dyn std::any::Any + Send + Sync>,
+            None => Arc::new(()),
+        };
         let init = OwnerInit {
             loop_host: lanes.clone(),
             parent: Arc::new(DetachedParent),
-            surface_lease: Arc::new(()),
+            surface_lease,
             services: Arc::new(services),
             platform: platform.clone(),
             shell: Arc::new(DetachedShell(Arc::clone(&keys_handled))),
@@ -231,11 +336,16 @@ impl OwnerFixture {
             closing_until: None,
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, clock, ui, comp, tasks: Vec::new(), keys_handled }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, detached_pool, clock, ui, comp, tasks: Vec::new(), keys_handled }
     }
 
     pub(super) fn deliver(&mut self) {
         self.worker.handle_commands();
+        if let Some(pool) = &self.detached_pool {
+            self.worker.release_contexts(Default::default());
+            self.worker.hold_contexts();
+            pool.handle_commands();
+        }
         let _ = self.body.handle();
         self.run_browser_jobs();
     }
@@ -266,6 +376,11 @@ impl OwnerFixture {
         self.deliver();
         let _ = self.body.render();
         self.worker.handle_commands();
+        if let Some(pool) = &self.detached_pool {
+            self.worker.release_contexts(Default::default());
+            self.worker.hold_contexts();
+            pool.handle_commands();
+        }
     }
 
     pub(super) fn render_wake(&mut self) -> Option<u64> {
@@ -311,6 +426,18 @@ impl OwnerFixture {
 
     pub(super) fn compositor_messages(&self) -> Vec<CompMsg> {
         self.comp.try_iter().collect()
+    }
+
+    pub(super) fn ui_messages(&self) -> Vec<UiMsg> {
+        self.ui.try_iter().collect()
+    }
+
+    pub(super) fn artwork_captures(&self) -> usize {
+        self.worker.artwork_captures()
+            + self
+                .detached_pool
+                .as_ref()
+                .map_or(0, |pool| pool.artwork_captures())
     }
 
     pub(super) fn runtime(&self) -> &OwnerRuntime {

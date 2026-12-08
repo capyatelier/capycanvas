@@ -254,3 +254,50 @@ pub mod header_editor {
     pub const CHIP_FILL_ALPHA: f32 = 0.06;
     pub const CHIP_HEIGHT: f32 = 24.0;
 }
+
+pub mod gallery {
+    pub const TOP_BAR_HEIGHT: f32 = 52.0;
+    pub const PHONE_TOP_BAR_HEIGHT: f32 = 48.0;
+    pub const PHONE_BOTTOM_BAR_HEIGHT: f32 = 56.0;
+    pub const BAR_PAD_X: f32 = 20.0;
+    pub const PHONE_BAR_PAD_X: f32 = 12.0;
+    pub const BAR_GAP: f32 = 8.0;
+    pub const BAR_BUTTON_HEIGHT: f32 = 34.0;
+    pub const PHONE_TOUCH_TARGET: f32 = 44.0;
+    pub const BAR_BUTTON_PAD_X: f32 = 14.0;
+    pub const BAR_BUTTON_MIN_WIDTH: f32 = 44.0;
+    pub const GRID_PAD_DESKTOP: f32 = 24.0;
+    pub const GRID_PAD_PHONE: f32 = 12.0;
+    pub const GRID_GAP_DESKTOP: f32 = 18.0;
+    pub const GRID_GAP_PHONE: f32 = 12.0;
+    pub const MIN_CELL_DESKTOP: f32 = 216.0;
+    pub const MIN_CELL_PHONE: f32 = 156.0;
+    pub const DESKTOP_MIN_COLUMNS: usize = 2;
+    pub const DESKTOP_MAX_COLUMNS: usize = 8;
+    pub const PHONE_PORTRAIT_COLUMNS: usize = 2;
+    pub const PHONE_LANDSCAPE_MIN_COLUMNS: usize = 3;
+    pub const PHONE_LANDSCAPE_MAX_COLUMNS: usize = 4;
+    pub const PREVIEW_ASPECT_HEIGHT_RATIO: f32 = 0.75;
+    pub const CAPTION_HEIGHT_DESKTOP: f32 = 46.0;
+    pub const CAPTION_HEIGHT_PHONE: f32 = 58.0;
+    pub const CAPTION_GAP: f32 = 8.0;
+    pub const CARD_RADIUS: f32 = 8.0;
+    pub const PILL_RADIUS: f32 = 999.0;
+    pub const PILL_HEIGHT: f32 = 22.0;
+    pub const PILL_PAD_X: f32 = 8.0;
+    pub const PILL_INSET: f32 = 8.0;
+    pub const PILL_GAP: f32 = 6.0;
+    pub const CHECK_SIZE: f32 = 24.0;
+    pub const CLOUD_ICON_SIZE: f32 = 18.0;
+    pub const STACK_OFFSET_STEP: f32 = 5.0;
+    pub const BANNER_HEIGHT: f32 = 44.0;
+    pub const BANNER_PAD_X: f32 = 16.0;
+    pub const BANNER_GAP: f32 = 10.0;
+    pub const TRASH_NOTE_HEIGHT: f32 = 34.0;
+    pub const EMPTY_MARK_SIZE: f32 = 112.0;
+    pub const EMPTY_GAP: f32 = 16.0;
+    pub const EMPTY_BUTTON_HEIGHT: f32 = 40.0;
+    pub const EMPTY_BUTTON_WIDTH: f32 = 184.0;
+    pub const RENAME_FIELD_HEIGHT: f32 = 28.0;
+    pub const RENAME_ERROR_HEIGHT: f32 = 16.0;
+}

@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ctk_runtime::services::{
-    ClipboardSource, Completion, DataKinds, DataPayload, DropInput, FileChoice, FileChooserRequest, Pending,
-    PlatformServices, ServiceError, SystemSettingsSource, complete_on_worker,
+    ClipboardSource, Completion, DataKinds, DataPayload, DropInput, FileChoice, FileChooserRequest, FileHandle, Pending,
+    PlatformServices, ServiceCapabilities, ServiceError, SystemSettingsSource, complete_on_worker,
 };
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 
@@ -87,6 +87,23 @@ impl PlatformServices for WaylandServices {
     fn open_uri(&self, uri: &str, done: Completion<()>) {
         let (parent, uri) = (self.portal_parent.get().cloned().unwrap_or_default(), uri.to_owned());
         complete_on_worker(done, move || crate::open_uri::open(&parent, &uri).map_err(ServiceError::Failed));
+    }
+
+    fn capabilities(&self) -> ServiceCapabilities {
+        ServiceCapabilities {
+            show_in_files: true,
+            share_files: false,
+            folder_picker: true,
+        }
+    }
+
+    fn reveal_file(&self, file: &FileHandle, done: Completion<()>) {
+        let parent = self.portal_parent.get().cloned().unwrap_or_default();
+        let Some(path) = file.local_path().map(std::path::Path::to_path_buf) else {
+            complete_on_worker(done, || Err(ServiceError::Unsupported));
+            return;
+        };
+        complete_on_worker(done, move || crate::open_uri::open_directory(&parent, &path).map_err(ServiceError::Failed));
     }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }

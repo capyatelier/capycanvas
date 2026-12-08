@@ -763,7 +763,7 @@ fn a_stroke_lane_waits_on_a_held_canvas_already_retiring_and_is_granted_once_it_
     r.live_stroke = Some(layer_core::StrokeId(1)); r.memory.claim(r.live_stroke);
     let (format, size) = (wgpu::TextureFormat::Rgba8Unorm, [2048, 2048]);
     let encoder = r.device.create_command_encoder(&Default::default());
-    let held = crate::HeldCanvas::new(&r.device, size, format, crate::SdrSurfaceColor::Srgb, Some(crate::HeldCanvas::texture(&r.device, size, format)), None);
+    let held = crate::HeldCanvas::new(&r.device, size, format, crate::SdrSurfaceColor::Srgb, None, Some(crate::HeldCanvas::texture(&r.device, size, format)), None);
     held.retain_until_complete(&r.device, &encoder);
     r.publish_memory(); r.factory.memory_budget().flush_reports(); r.refresh_memory_limits(); r.sync_raster_report();
     let wanted = r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used()) + lendable(&r) + 4 * MIB;

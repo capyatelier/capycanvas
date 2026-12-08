@@ -18,12 +18,15 @@ pub use ctk::WindowControlOrder;
 pub use ctk_runtime::services::FileHandle;
 pub use layer_host::{StorageRoots, photo_reader::Decoder as PhotoDecoder};
 pub use layer_host::SettingsStore;
+pub use layer_host::gallery::GalleryBackend;
+#[cfg(not(target_arch = "wasm32"))]
+pub use layer_host::gallery::{GalleryFolderRoot, NativeGalleryBackend, ThumbnailCache};
 pub use layer_workspace::HostStore;
 pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,
-    CapyUiEvent, CapyUiMsg, FrameClockAdapter, HostServices, LaunchProbeInfo,
-    PublishedBackdropSource, headless_pen_device_info, screen_info, to_backdrop_regions,
-    wayland_pen_device_info, win32_pen_device_info,
+    CapyUiEvent, CapyUiMsg, FrameClockAdapter, GalleryWatchGuard, GalleryWatchWake, HostServices,
+    LaunchProbeInfo, PublishedBackdropSource, headless_pen_device_info, screen_info,
+    to_backdrop_regions, wayland_pen_device_info, win32_pen_device_info,
 };
 pub use owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};
 pub use owner_state::{

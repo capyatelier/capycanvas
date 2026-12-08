@@ -106,6 +106,20 @@ impl HostServices for LinuxHostServices {
     fn downloads_dir(&self) -> Option<PathBuf> {
         layer_linux_common::storage::downloads()
     }
+
+    fn gallery_backend(&self, roots: &layer_ui_owner::StorageRoots) -> Option<Arc<dyn layer_ui_owner::GalleryBackend>> {
+        let folders = layer_linux_common::storage::gallery_roots(roots);
+        let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
+        Some(Arc::new(layer_ui_owner::NativeGalleryBackend::new(folders, cache)))
+    }
+
+    fn watch_gallery(
+        &self,
+        roots: &[PathBuf],
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn Send + Sync>> {
+        layer_linux_common::gallery_watch::watch(roots, wake)
+    }
 }
 
 pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String> {

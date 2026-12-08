@@ -2098,7 +2098,7 @@ fn photo_inline_number_rows_reserve_natural_captions_full_units_and_sixty_pixel_
     let (built, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(true), 0);
     let tree = host.build_accessibility_tree();
     let panel = &inv.panels["Commands"];
-    let mut next_x = 269.;
+    let mut next_x = 307.;
     for (index, label) in ["Pen", "G-Pen"].into_iter().enumerate() {
         let menu = panel.elements.iter().filter(|e| e.kind == ElementKind::MenuButton).nth(index).unwrap();
         let title = inv.text_runs.iter().find(|run| run.text == label && run.rect[1] == 57.).unwrap();

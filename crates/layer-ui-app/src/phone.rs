@@ -43,7 +43,7 @@ pub(crate) fn gesture_offers(part: PhonePart) -> Option<GestureOffers> {
         PhonePart::Bar(_) | PhonePart::Title => Some(GestureOffers::DRAG),
         PhonePart::Tool(_) => Some(Pickup::Hold.offers()),
         PhonePart::Capy => Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG),
-        PhonePart::Settings | PhonePart::WindowControl(_) => Some(GestureOffers::TAP_YIELDING_DRAGS),
+        PhonePart::Gallery | PhonePart::Settings | PhonePart::WindowControl(_) => Some(GestureOffers::TAP_YIELDING_DRAGS),
         PhonePart::Slider(_) => None,
     }
 }
@@ -280,6 +280,7 @@ fn activate(ctx: &mut CapyEventCtx<'_>, part: PhonePart, hit: LocalHit, rect: Re
     let Some(snap) = ctx.state().snapshot.clone() else { return Update::consumed() };
     let action = match part {
         PhonePart::Capy => PhoneAction::Capy,
+        PhonePart::Gallery => return Update::intent(AppIntent::from(UiAction::Invoke { command: layer_ui::CommandId::Gallery })),
         PhonePart::Settings => PhoneAction::ToolSettings,
         PhonePart::Tool(tile) => {
             let anchor = DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) };

@@ -203,7 +203,7 @@ pub use session::{
     AdjustmentChoice, ApplicationLink, ApplicationMenu, MenuPageId, ZoomMenu, NAVIGATOR_COMMANDS, clipboard_document, ClipboardCapture, CloseDecision,
     LARGE_CLIP_PIXELS, PasteMode, PixelClip, clipboard_color_changes,
     DEFAULT_DOCUMENT_EXTENT,
-    ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, pending_close_confirm,
+    ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, GallerySaveToken, pending_close_confirm,
     FilterPickerAction, FilterPickerState, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
     MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, new_drawing, new_document_spec,
 };
@@ -1726,6 +1726,7 @@ pub struct UiState {
     pub soft_proof: bool,
     pub preview_sdr: bool,
     pub hdr_display_available: bool,
+    pub gallery_available: bool,
     pub screen: ScreenState,
     pub gamut_warning: bool,
     pub revision: u64,
@@ -1781,6 +1782,12 @@ pub struct UiState {
     /// A transient refusal or hint, published under `regions::HOST`.
     pub notice: Option<Notice>,
     pub camera: Camera,
+}
+
+impl UiState {
+    pub fn command_available(&self, id: CommandId) -> bool {
+        id.available_on(self.platform) && (id != CommandId::Gallery || self.gallery_available)
+    }
 }
 
 /// The same payload works for buttons, menus, shortcuts, and accessibility.

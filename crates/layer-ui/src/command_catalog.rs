@@ -612,7 +612,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         // share CommandState, including selection submodes and temporary locks.
         for command in CommandId::ALL
             .into_iter()
-            .filter(|c| c.available_on(platform) && !self.proof_panel_command(*c))
+            .filter(|c| self.state.command_available(*c) && !self.proof_panel_command(*c))
         {
             let state = self.command(command);
             entries.push(entry(
@@ -1041,7 +1041,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if command == C::CustomizeWorkspaceUi && self.phone_layout().is_some() {
             return l.text(MessageId::WORKSPACE_PHONE_TITLE_BAR_UNAVAILABLE);
         }
-        if !command.available_on(self.state.platform) {
+        if !self.state.command_available(command) {
             return l.text(MessageId::COMMANDS_NOT_AVAILABLE_ON_THIS_PLATFORM);
         }
         if self.state.document_file.close_ready {

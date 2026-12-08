@@ -211,7 +211,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.state.camera.revision.checked_sub(self.automatic_camera_revision).expect("Automatic camera revision exceeds camera revision")
     }
     fn session_document_state(&self)->SessionDocumentState {
-        let UiState {fill_gesture:_,tilt_calibration:_,pressure_calibration:_,camera,document_file,tool_slots:_,histogram:_,waveform:_,tonal_histogram:_,localization:_,command_search:_,soft_proof:_,preview_sdr:_,hdr_display_available:_,screen:_,gamut_warning:_,revision:_,fullscreen:_,reduced_motion:_,high_contrast:_,workspace:_,phone:_,workspace_ready:_,brush:_,colors:_,color_library:_,color_picker:_,tool_settings:_,key_settings:_,brush_changed:_,brush_settings:_,tool_extra:_,toolbar_context_generation:_,tool_actions:_,tool_set:_,tool_panels:_,canvas_bar:_,layers:_,layer_tools:_,new_drawing:_,adjustments:_,filter_picker:_,filter_categories:_,filter_catalog_revision:_,layer_properties:_,tabs:_,commands:_,settings:_,theme:_,palette:_,settings_open:_,preferences:_,customization:_,platform:_,requests:_,host_error:_,notice:_}=&self.state;
+        let UiState {fill_gesture:_,tilt_calibration:_,pressure_calibration:_,camera,document_file,tool_slots:_,histogram:_,waveform:_,tonal_histogram:_,localization:_,command_search:_,soft_proof:_,preview_sdr:_,hdr_display_available:_,gallery_available:_,screen:_,gamut_warning:_,revision:_,fullscreen:_,reduced_motion:_,high_contrast:_,workspace:_,phone:_,workspace_ready:_,brush:_,colors:_,color_library:_,color_picker:_,tool_settings:_,key_settings:_,brush_changed:_,brush_settings:_,tool_extra:_,toolbar_context_generation:_,tool_actions:_,tool_set:_,tool_panels:_,canvas_bar:_,layers:_,layer_tools:_,new_drawing:_,adjustments:_,filter_picker:_,filter_categories:_,filter_catalog_revision:_,layer_properties:_,tabs:_,commands:_,settings:_,theme:_,palette:_,settings_open:_,preferences:_,customization:_,platform:_,requests:_,host_error:_,notice:_}=&self.state;
         self.files.session_state(document_file,SessionCamera::capture(camera))
     }
     pub fn session_stamp(&self)->SessionStamp {
@@ -253,7 +253,8 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.restored_view=Some((restore.state.camera.clone(),self.camera_navigation_revision()));
         self.files.saved_checkpoint=restore.state.saved_checkpoint;
         self.files.startup=false;
-        self.files.unpublished=restore.state.unpublished || (restore.state.location.is_some()
+        let gallery_saved = matches!(restore.state.gallery, Some(crate::DocumentOrigin::Gallery { .. }));
+        self.files.unpublished=restore.state.unpublished || (!gallery_saved && restore.state.location.is_some()
             && !restore.state.destination.as_ref().zip(observed.as_ref()).is_some_and(|(expected,actual)|expected==actual));
         self.files.destination=restore.state.destination;
         self.files.check_destination=restore.state.location.is_some();
@@ -517,6 +518,7 @@ pub struct SessionRecovery {
     later:BTreeSet<String>,
     armed:Option<u64>,
     taken:BTreeSet<u64>,
+    desired_last_screen:Option<crate::gallery::ScreenMode>,
 }
 impl SessionRecovery {
     pub fn claim(saved:SessionManifest,previous:BTreeMap<String,String>,placeholder:Option<u64>)->Result<Self,String> {
@@ -603,11 +605,24 @@ impl SessionRecovery {
         let active=self.admit(&live,active)?;
         self.manifest=self.manifest.stage(live,active)?;Ok(self.manifest.clone())
     }
+    pub fn last_screen(&self)->Option<crate::gallery::ScreenMode> {self.manifest.last_screen}
+    pub fn had_saved_session(&self)->bool {
+        self.manifest.generation>0 || !self.manifest.drawings.is_empty() || self.manifest.last_screen.is_some()
+    }
+    pub fn set_last_screen(&mut self,screen:Option<crate::gallery::ScreenMode>) {
+        self.desired_last_screen=screen;
+    }
     pub fn checkpoint(&mut self,live:Vec<SessionDrawing>,active:u64,clean_exit:bool)->Result<SessionManifest,String> {
         let active=self.admit(&live,active)?;
         let staged=self.manifest.stage(live.clone(),active)?;
         let active=if active==0 {staged.active} else {active};
-        self.manifest=staged.checkpoint(live,active,clean_exit)?;Ok(self.manifest.clone())
+        let mut next=staged.checkpoint(live,active,clean_exit)?;
+        if let Some(screen)=self.desired_last_screen && next.last_screen!=Some(screen) {
+            if next.generation==self.manifest.generation { next=next.next()?; }
+            next.last_screen=Some(screen);
+        }
+        self.manifest=next;
+        Ok(self.manifest.clone())
     }
     pub fn close(&mut self,key:&str)->Result<SessionManifest,String> {
         let Ok(id)=self.member(key).map(|drawing|drawing.id) else {return Ok(self.manifest.clone());};

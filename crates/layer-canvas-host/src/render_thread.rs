@@ -72,6 +72,7 @@ pub struct PublishedNavigator {
     pub revision: u64,
 }
 
+pub type BackdropSlot = Arc<std::sync::Mutex<Option<PublishedBackdrop>>>;
 pub type NavigatorSlot = Arc<std::sync::Mutex<Option<PublishedNavigator>>>;
 
 struct NavigatorSurface {
@@ -501,6 +502,26 @@ fn input_frame_order(order: &mut u64, dabs: usize, terminal: bool) -> u64 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub type ArtworkCaptured = Box<dyn FnOnce(Option<wgpu::Texture>) + Send>;
+#[cfg(target_arch = "wasm32")]
+pub type ArtworkCaptured = Box<dyn FnOnce(Option<wgpu::Texture>)>;
+struct ArtworkCaptureReply(Option<ArtworkCaptured>);
+impl ArtworkCaptureReply {
+    fn send(mut self, texture: Option<wgpu::Texture>) {
+        if let Some(done) = self.0.take() {
+            done(texture);
+        }
+    }
+}
+impl Drop for ArtworkCaptureReply {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done(None);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 type ProofPublished = Box<dyn FnOnce(Result<(), String>) + Send>;
 #[cfg(target_arch = "wasm32")]
 type ProofPublished = Box<dyn FnOnce(Result<(), String>)>;
@@ -847,6 +868,7 @@ enum Command {
     LaunchFrame(Option<LaunchRequest>),
     SeedContext(EvaluationContext),
     CaptureContext(ContextRequest),
+    CaptureArtwork(ArtworkCaptureReply),
     CanvasTransition(layer_render::CanvasFade),
     Hidden(bool),
     Proof(Option<Arc<layer_color::ProofLut>>, bool, bool, ProofReply),
@@ -991,13 +1013,29 @@ impl<T> WorkerJob<T> {
         let Self::Running(job) = self else { unreachable!() }; Ok(Some(job))
     }
 }
+struct PresentedCanvas {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    frame: layer_render_wgpu::PresentedCanvasFrame,
+}
+
+type PresentedSlot = Arc<std::sync::Mutex<Option<PresentedCanvas>>>;
+
+#[derive(Default)]
+struct WorkerSlots {
+    backdrop: BackdropSlot,
+    presented: PresentedSlot,
+    navigator: NavigatorSlot,
+}
+
 /// Two in-flight paint frames, including the frame being presented. GTK never
 /// waits on a worker lock, Vulkan acquire, or a GPU completion fence.
 pub struct RenderWorker {
     platform: CanvasPlatform,
     parent: Option<Box<dyn std::any::Any>>,
     wake: Arc<dyn WakeHost>,
-    backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+    backdrop: BackdropSlot,
+    presented: PresentedSlot,
     navigator: NavigatorSlot,
     navigator_sent: Option<NavigatorTarget>,
     probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
@@ -1096,6 +1134,13 @@ pub struct RenderWorker {
 }
 impl RenderWorker {
     pub fn latest_backdrop(&self) -> Option<PublishedBackdrop> { self.backdrop.lock().ok()?.clone() }
+    pub fn copy_presented_paper(&self, expected_document: layer_core::PortableId) -> Option<(wgpu::Texture, [f32; 4])> {
+        let presented = self.presented.lock().ok()?.as_ref().and_then(|p| {
+            (p.frame.document == expected_document)
+                .then(|| (p.device.clone(), p.queue.clone(), p.frame.clone()))
+        })?;
+        layer_render_wgpu::copy_presented_paper(&presented.0, &presented.1, &presented.2)
+    }
     pub fn backdrop_handle(&self) -> Arc<std::sync::Mutex<Option<PublishedBackdrop>>> { self.backdrop.clone() }
     pub fn navigator_handle(&self) -> NavigatorSlot { self.navigator.clone() }
     pub fn navigator_target(&self) -> Option<NavigatorTarget> { self.navigator_sent }
@@ -1103,6 +1148,9 @@ impl RenderWorker {
         if self.navigator_sent == target { return Ok(()); }
         self.navigator_sent = target;
         self.send(Command::Navigator(target))
+    }
+    pub fn capture_artwork(&self, on_done: ArtworkCaptured) {
+        let _ = self.send(Command::CaptureArtwork(ArtworkCaptureReply(Some(on_done))));
     }
     pub fn surface_probe_info(&self) -> Option<SurfaceProbeInfo> { self.probe_info.lock().ok()?.clone() }
     pub fn set_latency_trace(&self, trace: Option<Arc<crate::latency_trace::LatencyTrace>>) {
@@ -1232,6 +1280,7 @@ impl RenderWorker {
         let worker_chrome = renderer.presented_chrome.clone();
         let finished_chrome = renderer.presented_chrome.clone();
         let worker_backdrop = renderer.backdrop.clone();
+        let worker_presented = renderer.presented.clone();
         let worker_navigator = renderer.navigator.clone();
         let worker_probe_info = renderer.probe_info.clone();
         let worker_latency_trace = renderer.latency_trace.clone();
@@ -1256,7 +1305,12 @@ impl RenderWorker {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                let opening = Worker::new(WorkerHost { platform, parent, transition, chrome: chrome.clone(), runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization).await;
+                let slots = WorkerSlots {
+                    backdrop: worker_backdrop,
+                    presented: worker_presented,
+                    navigator: worker_navigator,
+                };
+                let opening = Worker::new(WorkerHost { platform, parent, transition, chrome: chrome.clone(), runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, slots, color, &localization).await;
                 if let Some(chrome) = &chrome {
                     match &opening {
                         Ok(worker) => chrome.canvas_gpu_opened(worker.renderer.adapter(), worker.renderer.device(), worker.renderer.queue()),
@@ -1302,7 +1356,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false, frames: 0, held_contexts: None,
+            startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, held_contexts: None,
         };
         (worker, detached)
     }
@@ -1318,6 +1372,7 @@ impl RenderWorker {
             parent: None,
             wake,
             backdrop: Arc::default(),
+            presented: Arc::default(),
             navigator: Arc::default(),
             navigator_sent: None,
             probe_info: Arc::default(),
@@ -1605,7 +1660,8 @@ impl RenderWorker {
         self.chrome_updates = mpsc::channel().0;
         let replies = std::mem::replace(&mut self.replies, mpsc::channel().1);
         let backdrop = self.backdrop.lock().ok().and_then(|mut slot| slot.take());
-        let resources = (replies, backdrop, self.snapshot_gpu.take(), self.snapshot_job.take(), self.analysis_job.take(),
+        let presented = self.presented.lock().ok().and_then(|mut slot| slot.take());
+        let resources = (replies, backdrop, presented, self.snapshot_gpu.take(), self.snapshot_job.take(), self.analysis_job.take(),
             self.analysis_candidate.take(), self.shader_activity.take(), std::mem::take(&mut self.brush_sources),
             std::mem::take(&mut self.thumbnails), std::mem::take(&mut self.brush_stamps),
             self.color_sample.take(), self.region.take(),
@@ -2138,6 +2194,7 @@ pub struct DetachedWorker {
     hdr_views: Vec<Option<layer_core::color::hdr::SdrRendition>>,
     hidden: bool,
     frames: usize,
+    artwork_captures: usize,
     held_contexts: Option<Vec<ContextRequest>>,
 }
 
@@ -2153,6 +2210,10 @@ impl DetachedWorker {
         while let Ok(command) = self.commands.try_recv() {
             match command {
                 Command::CaptureContext(request) => if let Some(held) = &mut self.held_contexts { held.push(request) },
+                Command::CaptureArtwork(reply) => {
+                    self.artwork_captures += 1;
+                    reply.send(None);
+                }
                 Command::Startup(generation, _) => self.startup_generation = generation,
                 Command::LaunchFrame(request) => self.launch_requests.push(request.map(|request| request.frame)),
                 Command::Frame(..) => {
@@ -2181,6 +2242,7 @@ impl DetachedWorker {
         publish_host_demand(&self.report, FrameDemand::WaitUntil(due), &self.wake, &Arc::new(ChromeStatus::new(0)));
     }
     pub fn take_frames(&mut self) -> usize { std::mem::take(&mut self.frames) }
+    pub fn artwork_captures(&self) -> usize { self.artwork_captures }
     pub fn take_launch_requests(&mut self) -> Vec<Option<u64>> {
         std::mem::take(&mut self.launch_requests)
     }
@@ -2263,6 +2325,7 @@ struct Worker {
     child: Box<dyn CanvasSurface>,
     renderer: WgpuRasterizer,
     presenter: ViewportPresenter,
+    document_capture: Option<ViewportPresenter>,
     prepared_color: Option<color::Prepared>,
     color_preparation: Option<color::Preparation>,
     config: wgpu::SurfaceConfiguration,
@@ -2276,7 +2339,8 @@ struct Worker {
     geometry: Option<Geometry>,
     geometry_changed: bool,
     wake: Arc<dyn WakeHost>,
-    backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+    backdrop: BackdropSlot,
+    presented: PresentedSlot,
     chrome_layer: Option<Arc<dyn ComposedLayer>>,
     chrome_overlay: Option<Box<dyn ComposedOverlay>>,
     shown_chrome: u64,
@@ -2419,6 +2483,7 @@ impl Worker {
                 }
                 if progress.complete {
                     startup_input = None;
+                    self.warm_document_capture();
                 }
             }
             if self.initial_completion.is_none() && let Some(view) = self.last_view {
@@ -2871,6 +2936,10 @@ impl Worker {
                     self.report_frame(report);
                     self.present_navigator()?;
                 }
+                Command::CaptureArtwork(reply) => {
+                    let texture = self.capture_document_artwork().await;
+                    reply.send(texture);
+                }
                 Command::Stop => break,
                 Command::Park(reply) => { park = Some(reply); break; },
             }
@@ -2896,7 +2965,7 @@ impl Worker {
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
-        (backdrop, navigator): (Arc<std::sync::Mutex<Option<PublishedBackdrop>>>, NavigatorSlot),
+        WorkerSlots { backdrop, presented, navigator }: WorkerSlots,
         color: layer_core::color::DocumentColor,
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
@@ -3021,6 +3090,7 @@ impl Worker {
             child,
             renderer,
             presenter,
+            document_capture: None,
             prepared_color: None,
             color_preparation: None,
             presentation: SurfacePresentation { navigation_mode: config.present_mode, navigation_usage: config.usage, ink_shared },
@@ -3037,6 +3107,7 @@ impl Worker {
             shown_chrome: 0,
             wake,
             backdrop,
+            presented,
             navigator: NavigatorSurface { target: None, presenter: None, texture: None, slot: navigator, revision: 0 },
             probe_info: Arc::default(),
             latency_trace: Arc::default(),
@@ -3258,6 +3329,44 @@ impl Worker {
             self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
         }
         Ok(())
+    }
+    fn warm_document_capture(&mut self) {
+        if self.document_capture.is_none() {
+            self.document_capture = ViewportPresenter::for_surface(
+                &self.renderer,
+                wgpu::TextureFormat::Rgba8Unorm,
+                layer_render_wgpu::SdrSurfaceColor::Srgb,
+            )
+            .ok();
+        }
+        if let Some(presenter) = self.document_capture.as_mut() {
+            presenter.inherit_proof(&self.renderer, &self.presenter);
+            presenter.warm_document_capture(&self.renderer);
+        }
+    }
+    async fn capture_document_artwork(&mut self) -> Option<wgpu::Texture> {
+        const GALLERY_CAPTURE_MAX_SIDE: u32 = 1024;
+        if let Some(texture) = self
+            .presenter
+            .capture_document_immediate(&self.renderer, GALLERY_CAPTURE_MAX_SIDE)
+        {
+            return Some(texture);
+        }
+        if self.document_capture.is_none() {
+            self.document_capture = ViewportPresenter::for_surface(
+                &self.renderer,
+                wgpu::TextureFormat::Rgba8Unorm,
+                layer_render_wgpu::SdrSurfaceColor::Srgb,
+            )
+            .ok();
+        }
+        let presenter = self.document_capture.as_mut()?;
+        presenter.inherit_proof(&self.renderer, &self.presenter);
+        presenter
+            .capture_document_async(&self.renderer, GALLERY_CAPTURE_MAX_SIDE)
+            .await
+            .ok()
+            .flatten()
     }
     fn present_navigator(&mut self) -> Result<(), String> {
         let Some(target) = self.navigator.target.filter(|t| t.extent[0] > 0 && t.extent[1] > 0) else { return Ok(()) };
@@ -3773,6 +3882,13 @@ impl Worker {
             timing.mark(1);
         }
         self.renderer.submit_commands([commands]);
+        if let Ok(mut slot) = self.presented.lock() {
+            *slot = self.presenter.presented_canvas_frame().map(|frame| PresentedCanvas {
+                device: self.renderer.device().clone(),
+                queue: self.renderer.queue().clone(),
+                frame,
+            });
+        }
         let mut damage = self.presenter.take_backdrop_changes();
         let published = self.presenter.cached_backdrop().map(|(texture, reprojection, color_space)| {
             self.backdrop_revision += 1;

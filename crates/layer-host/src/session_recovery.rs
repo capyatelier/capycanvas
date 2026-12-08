@@ -674,6 +674,9 @@ impl<S: SessionStorage> RecoveryWindow<S> {
 
 impl<S: SessionStorage + Send> RecoverySession for RecoveryWindow<S> where S::Lease: Send {
     fn stores(&self) -> &SessionStores { RecoveryWindow::stores(self) }
+    fn last_screen(&self) -> Option<layer_ui::gallery::ScreenMode> { self.recovery.last_screen() }
+    fn had_saved_session(&self) -> bool { self.recovery.had_saved_session() }
+    fn set_last_screen(&mut self, screen: Option<layer_ui::gallery::ScreenMode>) { self.recovery.set_last_screen(screen); }
     fn next(&self, live: &[&str]) -> RecoveryStep { RecoveryWindow::next(self, live) }
     fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { ready(RecoveryWindow::begin(self, key)) }
     fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>> { ready(RecoveryWindow::restore(self, ticket)) }

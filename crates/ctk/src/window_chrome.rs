@@ -110,6 +110,7 @@ pub struct WindowChromeState {
     pub capabilities: WindowCapabilities,
     pub double_click: DoubleClickPolicy,
     pub insets: WindowInsets,
+    pub rtl: bool,
 }
 
 impl Hash for WindowChromeState {
@@ -119,6 +120,7 @@ impl Hash for WindowChromeState {
         self.outer_corner_radius.to_bits().hash(state);
         self.capabilities.hash(state);
         self.insets.hash(state);
+        self.rtl.hash(state);
     }
 }
 
@@ -130,6 +132,7 @@ impl Default for WindowChromeState {
             capabilities: WindowCapabilities::default(),
             double_click: DoubleClickPolicy::default(),
             insets: WindowInsets::default(),
+            rtl: false,
         }
     }
 }
@@ -146,6 +149,7 @@ impl WindowChromeState {
         Self {
             maximized, fullscreen, outer_corner_radius, capabilities,
             double_click: DoubleClickPolicy::default(), insets: WindowInsets::default(),
+            rtl: false,
         }
     }
 
@@ -155,6 +159,10 @@ impl WindowChromeState {
 
     pub const fn with_insets(self, insets: WindowInsets) -> Self {
         Self { insets, ..self }
+    }
+
+    pub const fn with_rtl(self, rtl: bool) -> Self {
+        Self { rtl, ..self }
     }
 
     pub fn has_button(self, button: WindowControlButton) -> bool {
@@ -402,6 +410,7 @@ impl WindowChromeInteraction {
         let changed = self.chrome.maximized != chrome.maximized
             || self.chrome.fullscreen != chrome.fullscreen
             || self.chrome.capabilities != chrome.capabilities
+            || self.chrome.rtl != chrome.rtl
             || (self.chrome.outer_corner_radius - chrome.outer_corner_radius).abs() > 1e-3;
         let insets = self.chrome.insets != chrome.insets;
         if changed { self.chrome = chrome; }

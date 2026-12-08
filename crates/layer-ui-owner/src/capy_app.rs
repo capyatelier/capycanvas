@@ -122,6 +122,23 @@ pub fn layer_thumb_pool() -> TexturePoolSpec {
     }
 }
 
+pub fn gallery_thumb_key(id: u64, stamp: u64) -> TextureKey {
+    TextureKey {
+        namespace: TextureNamespace::GalleryThumb.id(),
+        id,
+        sub_id: 0,
+        revision: stamp,
+    }
+}
+
+pub fn gallery_thumb_pool() -> TexturePoolSpec {
+    TexturePoolSpec::LruPool {
+        pool_id: TextureNamespace::GalleryThumb.id(),
+        base_texture_id: TextureNamespace::GalleryThumb.texture_base(),
+        capacity: layer_ui_app::GALLERY_THUMB_POOL_CAPACITY,
+    }
+}
+
 pub struct CapyAction(OwnerMsg);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +167,10 @@ pub enum CapyUiEvent {
     WorkspaceCloseRecovery(bool),
     SessionRecovery(Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>),
     ShowDrawings,
+    GalleryLiveTexture { key: u64, texture: Option<u64> },
+    TransitionHeroTexture { texture: Option<u64>, placement: [f32; 4] },
+    CanvasReady,
+    SnapScreenSwitch,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
     Sync(mpsc::Sender<()>),
     #[cfg(any(test, feature = "test-support"))]
@@ -311,6 +332,61 @@ pub trait HostServices: Send + Sync + 'static {
     fn on_latency_trace(&self, _trace: &layer_canvas_host::latency_trace::LatencyTrace) {}
     fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> { None }
     fn downloads_dir(&self) -> Option<PathBuf> { None }
+    fn gallery_backend(&self, roots: &layer_host::StorageRoots) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
+        default_gallery_backend(roots)
+    }
+    fn watch_gallery(
+        &self,
+        _roots: &[PathBuf],
+        _wake: GalleryWatchWake,
+    ) -> Option<GalleryWatchGuard> {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type GalleryWatchWake = Arc<dyn Fn() + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+pub type GalleryWatchWake = Arc<dyn Fn()>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type GalleryWatchGuard = Box<dyn Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+pub type GalleryWatchGuard = Box<dyn std::any::Any>;
+
+pub(crate) fn default_gallery_backend(
+    roots: &layer_host::StorageRoots,
+) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let fallback_path = roots.fallback_gallery();
+        let primary_path = roots
+            .test_gallery_override()
+            .unwrap_or_else(|| fallback_path.clone());
+        let mut folders = vec![layer_host::gallery::GalleryFolderRoot {
+            id: layer_ui::gallery::FolderId::primary(),
+            role: layer_ui::gallery::FolderRole::Primary,
+            kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+            path: primary_path.clone(),
+            access_override: None,
+        }];
+        if fallback_path != primary_path {
+            folders.push(layer_host::gallery::GalleryFolderRoot {
+                id: layer_ui::gallery::FolderId::fallback(),
+                role: layer_ui::gallery::FolderRole::Fallback,
+                kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+                path: fallback_path,
+                access_override: None,
+            });
+        }
+        let cache = layer_host::gallery::ThumbnailCache::new(roots.thumbnails());
+        Some(Arc::new(layer_host::gallery::NativeGalleryBackend::new(folders, cache)))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = roots;
+        None
+    }
 }
 
 pub struct FrameClockAdapter(pub Arc<FrameClock>);
@@ -333,13 +409,62 @@ impl PresentationClock for FrameClockAdapter {
     }
 }
 
-pub struct PublishedNavigatorSource(pub layer_canvas_host::render_thread::NavigatorSlot);
+pub struct SharedHostTextures {
+    navigator: Mutex<layer_canvas_host::render_thread::NavigatorSlot>,
+    extras: Mutex<std::collections::HashMap<u64, (wgpu::Texture, u64)>>,
+}
 
-impl ctk_runtime::platform::HostTextureSource for PublishedNavigatorSource {
+impl SharedHostTextures {
+    pub fn new(navigator: layer_canvas_host::render_thread::NavigatorSlot) -> Self {
+        Self {
+            navigator: Mutex::new(navigator),
+            extras: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub fn set_navigator(&self, navigator: layer_canvas_host::render_thread::NavigatorSlot) {
+        if let Ok(mut guard) = self.navigator.lock() {
+            *guard = navigator;
+        }
+    }
+
+    pub fn set_extra(&self, id: u64, texture: wgpu::Texture) {
+        if let Ok(mut extras) = self.extras.lock() {
+            let revision = extras.get(&id).map_or(1, |(_, rev)| rev.wrapping_add(1).max(1));
+            extras.insert(id, (texture, revision));
+        }
+    }
+
+    pub fn remove_extra(&self, id: u64) {
+        if let Ok(mut extras) = self.extras.lock() {
+            extras.remove(&id);
+        }
+    }
+}
+
+impl ctk_runtime::platform::HostTextureSource for SharedHostTextures {
     fn latest(&self) -> Vec<ctk_runtime::platform::HostTexture> {
-        self.0.lock().ok().and_then(|slot| slot.clone()).map(|navigator| ctk_runtime::platform::HostTexture {
-            id: layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID, texture: navigator.texture, revision: navigator.revision,
-        }).into_iter().collect()
+        let mut out = Vec::new();
+        if let Ok(slot_guard) = self.navigator.lock()
+            && let Ok(nav_guard) = slot_guard.lock()
+            && let Some(navigator) = nav_guard.clone()
+        {
+            out.push(ctk_runtime::platform::HostTexture {
+                id: layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID,
+                texture: navigator.texture,
+                revision: navigator.revision,
+            });
+        }
+        if let Ok(extras) = self.extras.lock() {
+            for (&id, (texture, revision)) in extras.iter() {
+                out.push(ctk_runtime::platform::HostTexture {
+                    id,
+                    texture: texture.clone(),
+                    revision: *revision,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -1073,7 +1198,9 @@ impl CtkApp for CapyCtkApp {
                 if !focused { self.host.dismiss_all_popups(&mut out); }
                 out.needs_rebuild |= self.host.set_window_active(focused);
                 let mut outcome = self.convert_outcome(out, now_ns);
-                if !focused {
+                if focused {
+                    outcome.push_action(CapyAction(OwnerMsg::GalleryWatched));
+                } else {
                     self.owner_keys.clear();
                     self.owner_repeat = None;
                     outcome.push_action(CapyAction(OwnerMsg::Blur));
@@ -1084,7 +1211,16 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.apply_accessibility_action(request, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::BackGesture { .. } => InputOutcome::default(),
+            AppInput::BackGesture { phase, now_ns, .. } => {
+                let gesture = match phase {
+                    ctk_runtime::router::BackGesturePhase::Started => layer_ui_app::BackGesture::Started,
+                    ctk_runtime::router::BackGesturePhase::Progress(progress) => layer_ui_app::BackGesture::Progress(progress),
+                    ctk_runtime::router::BackGesturePhase::Committed => layer_ui_app::BackGesture::Committed,
+                    ctk_runtime::router::BackGesturePhase::Cancelled => layer_ui_app::BackGesture::Cancelled,
+                };
+                let out = self.host.handle_back_gesture(gesture, now_ns);
+                self.convert_outcome(out, now_ns)
+            }
             AppInput::TimerTick { now_ns } => {
                 let out = self.host.tick_timers(now_ns);
                 let mut outcome = self.convert_outcome(out, now_ns);
@@ -1161,6 +1297,9 @@ impl CtkApp for CapyCtkApp {
                         (key.sub_id >> 32) as u32,
                         key.sub_id as u32,
                     ),
+                    Some(TextureNamespace::GalleryThumb) => {
+                        self.host.set_gallery_thumb(key.id, key.revision, texture_id)
+                    }
                     _ => false,
                 };
                 NotifyOutcome::rebuild(changed)
@@ -1197,7 +1336,7 @@ impl CtkApp for CapyCtkApp {
             }
             AppEvent::Custom { query, viewport, scale, now_ns } => {
                 #[cfg(not(any(test, feature = "test-support")))]
-                let _ = (viewport, scale, now_ns);
+                let _ = (viewport, scale);
                 let dirty = match query {
                     CapyUiEvent::RendererStats(sample) => {
                         let repaint = self.host.update_renderer_stats(&sample);
@@ -1239,6 +1378,22 @@ impl CtkApp for CapyCtkApp {
                         let opened = self.host.open_drawing_selector(now_ns);
                         AppDirty { rebuild: opened, a11y: opened }
                     }
+                    CapyUiEvent::GalleryLiveTexture { key, texture } => AppDirty {
+                        rebuild: self.host.set_gallery_live_texture(key, texture),
+                        ..Default::default()
+                    },
+                    CapyUiEvent::TransitionHeroTexture { texture, placement } => AppDirty {
+                        rebuild: self.host.set_transition_hero_image(texture, placement),
+                        ..Default::default()
+                    },
+                    CapyUiEvent::CanvasReady => AppDirty {
+                        rebuild: self.host.note_canvas_ready(now_ns),
+                        ..Default::default()
+                    },
+                    CapyUiEvent::SnapScreenSwitch => AppDirty {
+                        rebuild: self.host.snap_screen_switch_for_input(),
+                        ..Default::default()
+                    },
                     CapyUiEvent::QueryTarget(target, reply) => {
                         let _ = reply.send(self.host.target_rect(target));
                         AppDirty::default()
@@ -1316,6 +1471,9 @@ impl CtkApp for CapyCtkApp {
             .collect();
         if !built.panels.requested_thumbnails.is_empty() {
             actions.push(CapyAction(OwnerMsg::RequestThumbnails(built.panels.requested_thumbnails)));
+        }
+        if !built.panels.requested_gallery_thumbs.is_empty() {
+            actions.push(CapyAction(OwnerMsg::RequestGalleryThumbs(built.panels.requested_gallery_thumbs)));
         }
         if !built.panels.requested_brush_swatches.is_empty() {
             let requests = built.panels

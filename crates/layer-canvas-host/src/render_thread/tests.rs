@@ -2943,7 +2943,7 @@ fn clocked_worker(color: layer_core::color::DocumentColor, runtime: Arc<dyn Runt
     let parent = QuietParent(presented, Arc::default(), Arc::default(), true, Arc::default());
     let host = WorkerHost { platform: CanvasPlatform::test(), parent: Box::new(parent), transition: None, chrome: None, runtime };
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
-    let mut worker = pollster::block_on(Worker::new(host, Arc::new(NoopWake), Arc::default(), Arc::new(ChromeStatus::new(0)), (Arc::default(), Arc::default()), color, &localization)).unwrap();
+    let mut worker = pollster::block_on(Worker::new(host, Arc::new(NoopWake), Arc::default(), Arc::new(ChromeStatus::new(0)), WorkerSlots::default(), color, &localization)).unwrap();
     let preparation = Arc::new(PreparationSignal::new(test_waker()));
     worker.bind_preparation(preparation.clone());
     (worker, preparation)

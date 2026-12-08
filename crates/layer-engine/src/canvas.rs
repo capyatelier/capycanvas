@@ -504,6 +504,33 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.release_completed_stroke();
     }
 
+    pub fn replace_document_idle(&mut self, document: Document) {
+        self.editor = Editor::new(document);
+        self.queued_contacts.clear();
+        self.contact_settings = None;
+        self.clone_stroke = None;
+        self.retouch_points.clear();
+        self.prepared_retouch = None;
+        self.active_stroke = None;
+        self.pending_up = None;
+        self.completed_stroke = None;
+        self.completed_publication = None;
+        self.completed_before = None;
+        self.completed_dab_limit = None;
+        self.pending_frame = None;
+        self.stroke_dabs.clear();
+        self.pending_chunk_dabs.clear();
+        self.dabs.clear();
+        self.batches.clear();
+        self.liquify_preview.clear();
+        self.transform_preview = None;
+        self.transform_selection = std::sync::OnceLock::new();
+        self.selection_display = None;
+        self.scene_preview = None;
+        self.wet = wet::WetTargets::default();
+        self.release_idle_buffers();
+    }
+
     /// Replace GPU state while retaining committed raster roots and history.
     /// Prepare sources and resize before adoption; failure leaves live input intact.
     /// The active builder and queued samples survive; completed history restores

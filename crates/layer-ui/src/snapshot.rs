@@ -19,6 +19,7 @@ pub struct LayoutSnapshot {
     pub phone: PhoneState,
     pub workspace_ready: bool,
     pub fullscreen: bool,
+    pub gallery_available: bool,
     pub workspace_id: Option<String>,
     pub workspace_switcher: Vec<WorkspaceChoice>,
 }
@@ -221,6 +222,7 @@ pub struct UiSnapshot {
     pub brush_settings: Option<Arc<crate::BrushSettingsView>>,
     pub color_menu_context: Option<crate::ColorMenuContext>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
+    pub gallery: Arc<crate::gallery::GalleryView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -385,6 +387,7 @@ impl UiSnapshot {
                 phone: state.phone.clone(),
                 workspace_ready: state.workspace_ready,
                 fullscreen: state.fullscreen,
+                gallery_available: state.gallery_available,
                 workspace_id: None,
                 workspace_switcher: Vec::new(),
             }),
@@ -493,6 +496,7 @@ impl UiSnapshot {
             tool_picker: None, color_editor: None, toolbar_manager: None, panel_configuration: None, toolbar_prompt: None, export_dialog: None, document_properties: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None, saved_profiles: Arc::from([]), profile_manager: None, palette_prompt: None, paper_picker: None,
             color_menu_context: None,
             canvas_bar_menus: Arc::from([]),
+            gallery: Arc::new(crate::gallery::GalleryView::default()),
         }
     }
 
@@ -513,7 +517,8 @@ impl UiSnapshot {
             || (has(regions::HOST) && self.host.screen != state.screen);
         let layout_dirty = has(regions::LAYOUT | regions::BUBBLES)
             || self.workspace_ready != state.workspace_ready
-            || self.fullscreen != state.fullscreen;
+            || self.fullscreen != state.fullscreen
+            || self.layout.gallery_available != state.gallery_available;
         let toolbar_context_changed = self.toolbar_context_generation != state.toolbar_context_generation;
         let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW) || toolbar_context_changed;
         let doc_dirty = has(regions::DOCUMENT) || self.filter_catalog_revision != state.filter_catalog_revision
@@ -541,6 +546,7 @@ impl UiSnapshot {
                     phone: state.phone.clone(),
                     workspace_ready: state.workspace_ready,
                     fullscreen: state.fullscreen,
+                    gallery_available: state.gallery_available,
                     workspace_id: self.layout.workspace_id.clone(),
                     workspace_switcher: self.layout.workspace_switcher.clone(),
                 })
@@ -712,6 +718,7 @@ impl UiSnapshot {
             saved_profiles: self.saved_profiles.clone(), profile_manager: self.profile_manager.clone(),
             color_menu_context: self.color_menu_context,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
+            gallery: self.gallery.clone(),
         }
     }
 

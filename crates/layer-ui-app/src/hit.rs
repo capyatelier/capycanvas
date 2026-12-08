@@ -59,6 +59,13 @@ pub enum TargetQuery {
     Collapsed(Panel),
     Bubble(u32),
     HeaderTool(ToolbarControl),
+    PhoneGallery,
+    GalleryNew,
+    GalleryImport,
+    GallerySelect,
+    GalleryBack,
+    GalleryItem(usize),
+    GalleryRenameField,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +77,7 @@ pub(crate) enum PanelSlot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ComponentKey {
+    TransitionBackdrop,
     Header,
     Phone,
     PhoneMenu,
@@ -85,6 +93,8 @@ pub(crate) enum ComponentKey {
     Calibration,
     Popups,
     Panel(PanelSlot, Panel),
+    Gallery,
+    TransitionHero,
     Launch,
 }
 

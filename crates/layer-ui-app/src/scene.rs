@@ -33,9 +33,10 @@ use crate::panels::{AppIntent, PanelEvent, PanelPart};
 use crate::workspace::{self, MountedDockSurface, WorkspaceController};
 
 pub(crate) enum CapyComponent {
+    TransitionBackdrop,
     Header(Box<HeaderComponent>), Phone(Box<crate::phone::PhoneComponent>), PhoneMenu(Box<crate::phone::PhoneMenuComponent>), Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
     Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, BrushSettings, Calibration, Popups,
-    Panel(PanelSlot, Panel), Launch,
+    Panel(PanelSlot, Panel), Gallery(Box<crate::gallery::GalleryScreenComponent>), TransitionHero, Launch,
 }
 
 impl CapyComponent {
@@ -49,18 +50,35 @@ impl CapyComponent {
     pub(crate) fn from_key(key: &ComponentKey) -> Self {
         use ComponentKey as K;
         match *key {
+            K::TransitionBackdrop => Self::TransitionBackdrop,
             K::Header => Self::Header(Box::default()), K::Phone => Self::Phone(Box::default()), K::PhoneMenu => Self::PhoneMenu(Box::default()), K::Bridges => Self::Bridges,
             K::CollapsedColumn(id) => Self::CollapsedColumn(id, Vec::new()),
             K::Group(id) => Self::Group(id, MountedDockSurface::default()),
             K::Workspace => Self::Workspace, K::DropHint => Self::DropHint,
             K::Drawer(id) => Self::Drawer(id, MountedDockSurface::default()), K::Bubble(id) => Self::Bubble(BubbleComponent::new(id)),
             K::Canvas => Self::Canvas, K::BrushSettings => Self::BrushSettings, K::Calibration => Self::Calibration, K::Popups => Self::Popups,
-            K::Panel(slot, panel) => Self::Panel(slot, panel), K::Launch => Self::Launch,
+            K::Panel(slot, panel) => Self::Panel(slot, panel),
+            K::Gallery => Self::Gallery(Box::default()),
+            K::TransitionHero => Self::TransitionHero,
+            K::Launch => Self::Launch,
         }
     }
 }
 
 pub(crate) type BuildInputs<'a, 'frame> = ctk::BuildInputs<'a, 'frame, CapyComponent>;
+
+fn with_chrome_effect(
+    inputs: &mut BuildInputs<'_, '_>,
+    out: &mut crate::retained::CapyPaintCtx<'_>,
+    f: impl FnOnce(&mut BuildInputs<'_, '_>, &mut crate::retained::CapyPaintCtx<'_>),
+) {
+    let effect = inputs.read(|ctx| ctx.frame().canvas_chrome_effect);
+    if effect == EffectId::ROOT {
+        f(inputs, out);
+    } else {
+        out.with_effect(effect, |out| f(inputs, out));
+    }
+}
 
 impl Component for CapyComponent {
     type Key = ComponentKey;
@@ -78,6 +96,7 @@ impl Component for CapyComponent {
             || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::dialogs::OpenDialog::of(snap).is_some_and(|dialog| dialog.context_menu(part).is_some()))
             || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::brush_settings::holds_row_menu(snap, part))
             || layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
+            || layout.parts.gallery(*hit).is_some_and(crate::gallery::holds_for_context)
     }
     fn holds_for_tooltip(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();
@@ -125,6 +144,7 @@ impl Component for CapyComponent {
         if !ctx.state().layout.parts.contains(*hit) { return None; }
         if layout.parts.bubble(*hit).is_some() { return bubbles::gesture_offers(layout, *hit, ev.source); }
         if let Some(part) = layout.parts.phone(*hit) { return crate::phone::gesture_offers(part); }
+        if let Some(part) = layout.parts.gallery(*hit) { return crate::gallery::gesture_offers(part); }
         if let Some(part) = layout.parts.phone_menu(*hit) { return (part != layer_ui_kit::components::header::phone_menu::PhoneMenuPart::Outside).then_some(if part == layer_ui_kit::components::header::phone_menu::PhoneMenuPart::Page { G::HORIZONTAL } else { G::TAP_YIELDING_DRAGS }); }
         if let Some(offers) = layout.parts.with_overlay(*hit, |part| part.gesture_offers(ev.source)) { return offers; }
         if let Some(part) = layout.parts.header(*hit) {
@@ -175,28 +195,40 @@ impl Component for CapyComponent {
     fn key(&self) -> ComponentKey {
         use ComponentKey as K;
         match self {
+            Self::TransitionBackdrop => K::TransitionBackdrop,
             Self::Header(_) => K::Header, Self::Phone(_) => K::Phone, Self::PhoneMenu(_) => K::PhoneMenu, Self::Bridges => K::Bridges,
             Self::CollapsedColumn(id, _) => K::CollapsedColumn(*id), Self::Group(id, _) => K::Group(*id),
             Self::Workspace => K::Workspace, Self::DropHint => K::DropHint,
             Self::Drawer(id, _) => K::Drawer(*id), Self::Bubble(b) => K::Bubble(b.id),
             Self::Canvas => K::Canvas, Self::BrushSettings => K::BrushSettings, Self::Calibration => K::Calibration, Self::Popups => K::Popups,
-            Self::Panel(slot, p) => K::Panel(*slot, *p), Self::Launch => K::Launch,
+            Self::Panel(slot, p) => K::Panel(*slot, *p),
+            Self::Gallery(_) => K::Gallery,
+            Self::TransitionHero => K::TransitionHero,
+            Self::Launch => K::Launch,
         }
     }
     fn can_reuse(&self) -> bool { !matches!(self, Self::Header(header) if header.has_tab_drag()) }
     fn visible(&self, ctx: &CapyCtx<'_>) -> bool {
+        let chrome = ctx.frame().canvas_chrome_visible;
         match self {
-            Self::Header(_) => !crate::phone::visible(ctx), Self::Phone(_) => crate::phone::visible(ctx),
-            Self::PhoneMenu(_) => crate::phone::menu_visible(ctx),
-            Self::Bridges => workspace::bridges_visible(ctx),
-            Self::CollapsedColumn(id, _) => workspace::collapsed_column_visible(*id, ctx),
-            Self::Group(..) => true, Self::Workspace => workspace::workspace_visible(ctx),
-            Self::DropHint => workspace::drop_hint_visible(ctx), Self::Drawer(..) => true,
-            Self::Bubble(b) => bubbles::bubble_visible(b.id, ctx),
-            Self::Canvas => canvas_overlay_visible(ctx), Self::BrushSettings => crate::brush_settings::visible(ctx),
-            Self::Calibration => crate::calibration::visible(ctx),
+            Self::TransitionBackdrop => crate::gallery::backdrop_visible(ctx),
+            Self::Header(_) => chrome && !crate::phone::visible(ctx),
+            Self::Phone(_) => chrome && crate::phone::visible(ctx),
+            Self::PhoneMenu(_) => chrome && crate::phone::menu_visible(ctx),
+            Self::Bridges => chrome && workspace::bridges_visible(ctx),
+            Self::CollapsedColumn(id, _) => chrome && workspace::collapsed_column_visible(*id, ctx),
+            Self::Group(..) => chrome,
+            Self::Workspace => chrome && workspace::workspace_visible(ctx),
+            Self::DropHint => chrome && workspace::drop_hint_visible(ctx),
+            Self::Drawer(..) => chrome,
+            Self::Bubble(b) => chrome && bubbles::bubble_visible(b.id, ctx),
+            Self::Canvas => chrome && canvas_overlay_visible(ctx),
+            Self::BrushSettings => chrome && crate::brush_settings::visible(ctx),
+            Self::Calibration => chrome && crate::calibration::visible(ctx),
             Self::Popups => popups_overlay_visible(ctx),
             Self::Panel(_, _) => false,
+            Self::Gallery(_) => crate::gallery::visible(ctx),
+            Self::TransitionHero => crate::gallery::hero_visible(ctx),
             Self::Launch => crate::launch::launch_cover_visible(ctx),
         }
     }
@@ -212,33 +244,37 @@ impl Component for CapyComponent {
         #[cfg(test)]
         crate::tests::record_mounted_build(self.key());
         match self {
-            Self::Bridges => workspace::build_bridges(inputs, out),
-            Self::DropHint => workspace::build_drop_hint(inputs, out),
-            Self::Header(h) => h.build(inputs, out),
-            Self::Phone(p) => p.build(inputs, out),
-            Self::PhoneMenu(m) => m.build(inputs, out),
-            Self::CollapsedColumn(id, dividers) => workspace::build_collapsed_column(*id, inputs, out, dividers),
-            Self::Group(id, surface) => surface.build_group(*id, inputs.current_frame(), out),
-            Self::Workspace => workspace::build_workspace(inputs, out),
-            Self::Drawer(id, surface) => surface.build_drawer(*id, inputs.current_frame(), out),
-            Self::Bubble(b) => b.build(inputs.current_frame(), out),
-            Self::Canvas => build_canvas_overlay(inputs, out),
-            Self::BrushSettings => crate::brush_settings::build(inputs, out),
-            Self::Calibration => crate::calibration::build(inputs, out),
+            Self::TransitionBackdrop => crate::gallery::build_transition_backdrop(inputs, out),
+            Self::Bridges => with_chrome_effect(inputs, out, workspace::build_bridges),
+            Self::DropHint => with_chrome_effect(inputs, out, workspace::build_drop_hint),
+            Self::Header(h) => with_chrome_effect(inputs, out, |inputs, out| h.build(inputs, out)),
+            Self::Phone(p) => with_chrome_effect(inputs, out, |inputs, out| p.build(inputs, out)),
+            Self::PhoneMenu(m) => with_chrome_effect(inputs, out, |inputs, out| m.build(inputs, out)),
+            Self::CollapsedColumn(id, dividers) => with_chrome_effect(inputs, out, |inputs, out| workspace::build_collapsed_column(*id, inputs, out, dividers)),
+            Self::Group(id, surface) => with_chrome_effect(inputs, out, |inputs, out| surface.build_group(*id, inputs.current_frame(), out)),
+            Self::Workspace => with_chrome_effect(inputs, out, workspace::build_workspace),
+            Self::Drawer(id, surface) => with_chrome_effect(inputs, out, |inputs, out| surface.build_drawer(*id, inputs.current_frame(), out)),
+            Self::Bubble(b) => with_chrome_effect(inputs, out, |inputs, out| b.build(inputs.current_frame(), out)),
+            Self::Canvas => with_chrome_effect(inputs, out, build_canvas_overlay),
+            Self::BrushSettings => with_chrome_effect(inputs, out, crate::brush_settings::build),
+            Self::Calibration => with_chrome_effect(inputs, out, crate::calibration::build),
             Self::Popups => build_popups_overlay(inputs, out),
             Self::Panel(_, _) => {}
+            Self::Gallery(g) => g.build(inputs, out),
+            Self::TransitionHero => crate::gallery::build_transition_hero(inputs, out),
             Self::Launch => crate::launch::build_launch_cover(inputs, out),
         }
     }
     #[cfg(debug_assertions)]
     fn verify_cached(&self, inputs: &mut BuildInputs<'_, '_>, out: &mut crate::retained::CapyPaintCtx<'_>) -> bool {
         match self {
-            Self::Bridges => workspace::build_bridges(inputs, out),
-            Self::DropHint => workspace::build_drop_hint(inputs, out),
-            Self::Workspace => workspace::build_workspace(inputs, out),
-            Self::Header(header) => { header.paint(inputs, out); }
-            Self::CollapsedColumn(id, _) => workspace::build_collapsed_column(*id, inputs, out, &mut Vec::new()),
-            Self::Canvas => build_canvas_overlay(inputs, out),
+            Self::TransitionBackdrop => crate::gallery::build_transition_backdrop(inputs, out),
+            Self::Bridges => with_chrome_effect(inputs, out, workspace::build_bridges),
+            Self::DropHint => with_chrome_effect(inputs, out, workspace::build_drop_hint),
+            Self::Workspace => with_chrome_effect(inputs, out, workspace::build_workspace),
+            Self::Header(header) => with_chrome_effect(inputs, out, |inputs, out| { header.paint(inputs, out); }),
+            Self::CollapsedColumn(id, _) => with_chrome_effect(inputs, out, |inputs, out| workspace::build_collapsed_column(*id, inputs, out, &mut Vec::new())),
+            Self::Canvas => with_chrome_effect(inputs, out, build_canvas_overlay),
             Self::Popups => build_popups_overlay(inputs, out),
             _ => return false,
         }
@@ -292,6 +328,7 @@ impl Component for CapyComponent {
             Self::BrushSettings => crate::brush_settings::accessibility_action(ctx, req),
             Self::Calibration => crate::calibration::accessibility_action(ctx, req),
             Self::Panel(slot, panel) => a11y::panels::action_panel(*slot, *panel, ctx, req),
+            Self::Gallery(g) => g.accessibility_action(ctx, req),
             _ => None,
         }
     }
@@ -345,6 +382,12 @@ impl CapyComponent {
             (Self::BrushSettings, I::FocusLost(node)) => crate::brush_settings::focus_lost(ctx, node),
             (Self::Calibration, I::Pointer(ev, _)) => crate::calibration::pointer(ctx, down_hit, ev),
             (Self::Calibration, I::Key(key, _)) => crate::calibration::key(ctx, key),
+            (Self::Gallery(g), I::Pointer(ev, inter)) => g.handle_pointer(ctx, hit_target, hit_rect, ev, inter),
+            (Self::Gallery(g), I::SecondaryClick(ev)) => g.handle_context_menu(ctx, hit_target, hit_rect, Some(ev.pos)),
+            (Self::Gallery(g), I::LongPress(ev)) => g.handle_context_menu(ctx, hit_target, hit_rect, Some(ev.pos)),
+            (Self::Gallery(g), I::Key(key, _)) => g.handle_key(ctx, key),
+            (Self::Gallery(g), I::Ime(ime)) => g.handle_ime(ctx, ime),
+            (Self::Gallery(g), I::FocusLost(node)) => g.handle_focus_lost(ctx, node),
             (Self::Panel(slot, panel), input) => {
                 let Some(mount) = hit_target.map(|h| h.mount)
                     .or_else(|| ctx.state().panels.mount_for(*slot, *panel))
@@ -513,6 +556,97 @@ pub(crate) fn update_snapshot(
         components.focus_when_mounted(node);
     }
 
+    let prev_gallery_rename = state.gallery_rename.is_open().then(|| state.gallery_rename.node()).flatten();
+    let next_gallery_rename = crate::gallery::sync_rename(state, &next.gallery, state.last_scale);
+    if next_gallery_rename != prev_gallery_rename {
+        if let Some(node) = next_gallery_rename {
+            components.focus_when_mounted(node);
+        } else if components.focused_node() == prev_gallery_rename {
+            components.set_focus(None);
+        }
+    }
+
+    let next_screen = next.gallery.screen;
+    if state.gallery_screen_last != Some(next_screen) {
+        let motion = CAPY_METRICS.motion.shared_element();
+        let fallback_resolved = state.layout.resolved.is_none().then(|| next.layout_input.resolve(state.last_viewport));
+        let resolved = state.layout.resolved.as_deref().or(fallback_resolved.as_ref());
+        let active = next.gallery.active_drawing.as_ref();
+        let hero_key = active.map(crate::textures::gallery_thumb_key).unwrap_or(0);
+        match (state.gallery_screen_last, next_screen) {
+            (None, layer_ui::gallery::ScreenMode::Canvas) => {
+                state.screen_switch.settle(ctk::ScreenTarget::Primary);
+            }
+            (None, layer_ui::gallery::ScreenMode::Gallery) => {
+                state.screen_switch.settle(ctk::ScreenTarget::Secondary);
+            }
+            (Some(layer_ui::gallery::ScreenMode::Gallery), layer_ui::gallery::ScreenMode::Canvas) => {
+                components.clear_retired(&ComponentKey::Popups);
+                state.last_gallery_hero_key = hero_key;
+                let has_open_tab = |snap: &layer_ui::UiSnapshot, active_ref: &layer_ui::gallery::GalleryRef| {
+                    snap.gallery.items.iter().any(|item| {
+                        matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active_ref && d.open_tab.is_some())
+                    })
+                };
+                let already_open = active.is_some_and(|active_ref| {
+                    has_open_tab(&next, active_ref)
+                        && state.snapshot.as_deref().is_some_and(|prev| has_open_tab(prev, active_ref))
+                });
+                let live_hero_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
+                if hero_key == 0 {
+                    state.transition_hero_texture = None;
+                    state.transition_hero_placement = [0.0, 0.0, 1.0, 1.0];
+                } else if !(state.screen_switch.is_animating()
+                    && state.screen_switch.hero_key() == Some(hero_key)
+                    && state.transition_hero_texture == Some(live_hero_slot))
+                {
+                    let resolved_tex = state
+                        .gallery_live_textures
+                        .get(&hero_key)
+                        .copied()
+                        .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex)| *tex));
+                    if resolved_tex.is_some() {
+                        state.transition_hero_texture = resolved_tex;
+                        state.transition_hero_placement = [0.0, 0.0, 1.0, 1.0];
+                    }
+                }
+                let canvas_rect = gallery_canvas_rect(Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
+                let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, active.is_none(), true);
+                state.screen_switch.begin_open(hero_key, tile_rect, canvas_rect, reduced_motion, now_ns, motion);
+                if already_open {
+                    state.screen_switch.note_primary_ready(now_ns);
+                }
+            }
+            (Some(layer_ui::gallery::ScreenMode::Canvas), layer_ui::gallery::ScreenMode::Gallery) => {
+                state.last_gallery_hero_key = hero_key;
+                let live_hero_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
+                if hero_key == 0 {
+                    state.transition_hero_texture = None;
+                    state.transition_hero_placement = [0.0, 0.0, 1.0, 1.0];
+                } else if state.transition_hero_texture != Some(live_hero_slot) {
+                    state.transition_hero_texture = state
+                        .gallery_live_textures
+                        .get(&hero_key)
+                        .copied()
+                        .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex)| *tex));
+                    state.transition_hero_placement = [0.0, 0.0, 1.0, 1.0];
+                }
+                let at_slot_zero = active.is_some_and(|active_ref| {
+                    matches!(next.gallery.items.first(), Some(layer_ui::gallery::GalleryItem::Drawing(d)) if &d.id == active_ref)
+                });
+                if at_slot_zero && state.gallery_scroll.offset_y() > 0.0 {
+                    state.gallery_scroll.sync_offset(0.0, None);
+                }
+                let canvas_rect = gallery_canvas_rect(Some(&next), resolved, state.last_viewport, state.last_scale, true);
+                let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false);
+                state.screen_switch.begin_close(hero_key, canvas_rect, tile_rect, reduced_motion, now_ns, motion);
+            }
+            _ => {}
+        }
+        state.gallery_screen_last = Some(next_screen);
+        state.pending_full_redraw = true;
+    }
+
     let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
     if stale {
         let mut out = ctk::WindowOutcome::default();
@@ -534,6 +668,7 @@ pub(crate) fn build_scene_inner(
     let repaint = repaint_panel.filter(|_| viewport == state.last_viewport && scale == state.last_scale
         && !state.pending_full_redraw && !state.is_animating(components) && inventory.is_none()
         && state.layout.resolved.is_some() && state.layout.header_geometry.is_some());
+    let prev_viewport = state.last_viewport;
     (state.last_viewport, state.last_scale) = (viewport, scale);
     let chrome = state.window_chrome.chrome();
     let mut assembly =
@@ -542,6 +677,60 @@ pub(crate) fn build_scene_inner(
 
     let snapshot = state.snapshot.clone();
     let (mut motion_settled, snapshot_missing) = (false, snapshot.is_none());
+    let motion_tokens = CAPY_METRICS.motion.shared_element();
+    if viewport != prev_viewport && state.screen_switch.is_animating() {
+        let hero_key = state.last_gallery_hero_key;
+        let canvas_rect = gallery_canvas_rect(snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, scale, false);
+        let fallback_slot_zero = snapshot.as_deref().is_some_and(|s| s.gallery.active_drawing.is_none());
+        let tile_rect = gallery_tile_paper_rect(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, hero_key, fallback_slot_zero, false);
+        state.screen_switch.retarget(tile_rect, canvas_rect, motion_tokens);
+    }
+    let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
+    let captured_owner = components.captured_owner();
+    let gallery_visible = switch_sample.show_secondary || captured_owner == Some(ComponentKey::Gallery);
+    let gallery_interactive = !switch_sample.active && switch_sample.target == ctk::ScreenTarget::Secondary;
+    let canvas_chrome_visible = switch_sample.show_primary
+        || matches!(
+            captured_owner,
+            Some(ComponentKey::Header | ComponentKey::Phone | ComponentKey::Workspace | ComponentKey::Panel(..))
+        );
+    let transition_backdrop_fill = switch_sample.hide_live_canvas && switch_sample.secondary_opacity < 1.0;
+    let transition_backdrop_interactive = switch_sample.active && switch_sample.target == ctk::ScreenTarget::Secondary;
+    let transition_backdrop_visible = transition_backdrop_fill || transition_backdrop_interactive;
+    let gallery_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.secondary_opacity);
+    let canvas_chrome_effect = if switch_sample.primary_chrome_opacity < 1.0 {
+        assembly.effects.push(Some(EffectId::ROOT), switch_sample.primary_chrome_opacity)
+    } else {
+        EffectId::ROOT
+    };
+    let hero_frame = switch_sample
+        .hero_rect
+        .filter(|_| switch_sample.hero_opacity > 0.0)
+        .map(|rect| (rect, switch_sample.hero_radius));
+    let hero_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.hero_opacity);
+    let hero_paper_color = snapshot
+        .as_deref()
+        .and_then(|s| s.gallery.active_paper_color)
+        .map(ctk_scene::Color);
+    let gallery_hidden_hero_index = if switch_sample.active && hero_frame.is_some() {
+        snapshot.as_deref().and_then(|snap| {
+            if let Some(active) = snap.gallery.active_drawing.as_ref()
+                && let Some(index) = snap.gallery.items.iter().position(|item| {
+                    matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active)
+                })
+            {
+                return Some(index);
+            }
+            snap.gallery.items.iter().position(|item| match item {
+                layer_ui::gallery::GalleryItem::Drawing(d) => {
+                    switch_sample.hero_key == Some(crate::textures::gallery_thumb_key(&d.id))
+                }
+                _ => false,
+            })
+        })
+    } else {
+        None
+    };
     let zen_target = if snapshot.as_ref().is_some_and(|s| s.layout.workspace.zen_mode) { 0.0 } else { 1.0 };
     let zen_was_animating = !state.zen_fade.is_empty();
     let reduced = state.motion.reduced_motion();
@@ -645,6 +834,9 @@ pub(crate) fn build_scene_inner(
         header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
+        gallery_visible, gallery_interactive, gallery_effect, canvas_chrome_visible, canvas_chrome_effect,
+        transition_backdrop_visible, transition_backdrop_fill, transition_backdrop_interactive,
+        gallery_hidden_hero_index, hero_frame, hero_effect, hero_paper_color,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
     let mut live_tab_groups = Vec::new();
@@ -663,6 +855,7 @@ pub(crate) fn build_scene_inner(
             CapyComponent::Group(_, surface) | CapyComponent::Drawer(_, surface) => (Some(&surface.panel_output), surface.tabs.allocation()),
             CapyComponent::Bubble(b) => (b.panel_output.as_deref(), None),
             CapyComponent::Phone(p) => (Some(&p.output), None),
+            CapyComponent::Gallery(g) => (Some(&g.output), None),
             _ => (None, None),
         };
         if let Some(out) = panel_out { output.merge_from(out, tr, inventory.as_deref_mut()); }
@@ -716,6 +909,18 @@ pub(crate) fn build_scene_inner(
     let surface_hash = hash_key((
         viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp, chrome, zen_opacity.to_bits(),
         launch.map(|(_, frame)| frame.opacity.to_bits()),
+        (
+            switch_sample.primary_chrome_opacity.to_bits(),
+            switch_sample.secondary_opacity.to_bits(),
+            switch_sample.hero_opacity.to_bits(),
+            switch_sample.hide_live_canvas,
+            transition_backdrop_fill,
+            transition_backdrop_interactive,
+            gallery_hidden_hero_index,
+            hero_frame.map(|(r, rad)| (r.to_array().map(f32::to_bits), rad.to_bits())),
+            state.transition_hero_texture,
+            state.transition_hero_placement.map(f32::to_bits),
+        ),
     ));
     let (mut scene, hits, still_backdrops) = assembly.finalize(
         viewport, chrome.outer_corner_radius, surface_hash, force_full, now_ns, damage, &state.motion,
@@ -791,12 +996,90 @@ pub(crate) fn build_scene_inner(
     }
 }
 
+fn active_document_size(snap: Option<&UiSnapshot>) -> Option<[u32; 2]> {
+    let s = snap?;
+    s.gallery
+        .active_canvas_size
+        .or_else(|| {
+            let active = s.gallery.active_drawing.as_ref()?;
+            s.gallery.items.iter().find_map(|item| match item {
+                layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active => d.canvas_size,
+                _ => None,
+            })
+        })
+        .filter(|&[w, h]| w > 0 && h > 0)
+}
+
+pub(crate) fn gallery_canvas_rect(
+    snap: Option<&UiSnapshot>,
+    resolved: Option<&ResolvedLayout>,
+    viewport: [f32; 2],
+    scale: f32,
+    use_live_camera: bool,
+) -> Rect {
+    let area = resolved
+        .map(|r| layer_ui_kit::bounds_to_rect(r.work_area))
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| Rect::from_size(viewport));
+    let live_camera = use_live_camera.then(|| snap.map(|s| s.camera.as_ref())).flatten();
+    layer_ui_kit::components::gallery::canvas_paper_rect(
+        area,
+        viewport,
+        scale,
+        active_document_size(snap),
+        live_camera,
+    )
+}
+
+pub(crate) fn gallery_tile_paper_rect(
+    state: &HostState,
+    snap: Option<&UiSnapshot>,
+    resolved: Option<&ResolvedLayout>,
+    viewport: [f32; 2],
+    hero_key: u64,
+    fallback_slot_zero: bool,
+    use_cached_rects: bool,
+) -> Option<Rect> {
+    if use_cached_rects
+        && hero_key != 0
+        && let Some(rect) = state.gallery_item_rects.borrow().get(&hero_key).copied()
+    {
+        return Some(rect);
+    }
+    let snap = snap?;
+    let slot_index = if let Some(active) = snap.gallery.active_drawing.as_ref() {
+        snap.gallery.items.iter().position(|item| match item {
+            layer_ui::gallery::GalleryItem::Drawing(d) => &d.id == active,
+            _ => false,
+        })
+    } else if fallback_slot_zero {
+        Some(0)
+    } else {
+        None
+    }?;
+    let chrome = state.window_chrome.chrome();
+    let phone = resolved.is_some_and(|r| r.phone.is_some());
+    let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+        viewport,
+        chrome.insets.safe_area,
+        chrome.insets.keyboard.bottom,
+        phone,
+        chrome.rtl,
+        snap.gallery.banner.is_some(),
+        snap.gallery.trash_note.is_some(),
+        snap.gallery.items.len().max(slot_index + 1),
+    );
+    let aspect = active_document_size(Some(snap)).map(|[w, h]| w as f32 / h as f32);
+    let border_w = state.resolved_theme(None).gallery_tokens().card_border.width;
+    Some(spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), border_w, aspect))
+}
+
 pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
-    vec![ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups, ComponentKey::Launch]
+    vec![ComponentKey::TransitionBackdrop, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Popups, ComponentKey::Launch]
 }
 
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
-    let mut keys = vec![ComponentKey::Header, ComponentKey::Phone, ComponentKey::Bridges];
+    let mut keys = vec![ComponentKey::TransitionBackdrop, ComponentKey::Header, ComponentKey::Phone, ComponentKey::Bridges];
     keys.extend(res.collapsed.iter().map(|c| ComponentKey::CollapsedColumn(c.id)));
     let raised = state.expansion.panel().and_then(|panel| snap.layout.workspace.layout.panel_group(panel)).filter(|id| res.groups.iter().any(|g| g.id == *id));
     let ordered = state.workspace.ordered_group_ids(res, state.workspace.drag_presentation(snap));
@@ -810,7 +1093,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
     keys.push(ComponentKey::PhoneMenu);
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
-    keys.extend([ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups]);
+    keys.extend([ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Popups]);
     keys.extend(res.groups.iter().map(|g| ComponentKey::Panel(PanelSlot::Group(g.id), g.active)));
     for drawer in drawers {
         let did = DrawerId::from_anchor(drawer.anchor);

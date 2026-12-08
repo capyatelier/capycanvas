@@ -357,6 +357,7 @@ pub struct GalleryBannerView {
 pub enum GalleryAction {
     OpenScreen,
     ReturnToCanvas,
+    SaveActive,
     OpenDrawing { target: GalleryRef },
     EnterStack { name: String },
     EnterTrash,
@@ -371,10 +372,12 @@ pub enum GalleryAction {
     Stack { targets: Vec<GalleryRef>, into_stack: Option<String> },
     Unstack { targets: Vec<GalleryRef> },
     Delete { targets: Vec<GalleryRef> },
+    DeleteStack { name: String },
     Restore { targets: Vec<GalleryRef> },
     DeletePermanently { targets: Vec<GalleryRef> },
     EmptyTrash,
     MoveToPrimary { targets: Vec<GalleryRef> },
+    MoveStackToPrimary { name: String },
     Share { targets: Vec<GalleryRef> },
     RevealInFiles { target: GalleryRef },
     ToggleSelectMode,
@@ -407,7 +410,7 @@ pub struct GalleryState {
     pub banner: Option<GalleryAccessState>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct GalleryView {
     pub screen: ScreenMode,
     pub route: GalleryRoute,
@@ -417,14 +420,36 @@ pub struct GalleryView {
     pub items: Vec<GalleryItem>,
     pub empty: bool,
     pub select_mode: bool,
+    pub selected: BTreeSet<GalleryRef>,
     pub selected_count: usize,
     pub bulk_actions: Vec<GalleryBulkAction>,
     pub rename: Option<GalleryRenameDraft>,
     pub banner: Option<GalleryBannerView>,
     pub can_return_to_canvas: bool,
     pub trash_note: Option<String>,
+    pub capabilities: GalleryCapabilities,
+    pub move_to_primary_label: Option<String>,
+    pub active_drawing: Option<GalleryRef>,
     pub active_canvas_size: Option<[u32; 2]>,
     pub active_paper_color: Option<[f32; 4]>,
+}
+
+impl GalleryView {
+    pub fn item_context_menu(
+        &self,
+        index: usize,
+        platform: Platform,
+        localization: &Localizer,
+    ) -> Option<ContextMenu> {
+        let item = self.items.get(index)?;
+        Some(build_item_context_menu(
+            item,
+            platform,
+            self.capabilities,
+            self.move_to_primary_label.as_deref(),
+            localization,
+        ))
+    }
 }
 
 pub fn launch_screen(
@@ -853,126 +878,8 @@ impl GalleryState {
         capabilities: GalleryCapabilities,
         localization: &Localizer,
     ) -> ContextMenu {
-        let cmd = |label: String, action: GalleryAction| {
-            ContextMenuItem::command(label, UiAction::Gallery { action })
-        };
-        match item {
-            GalleryItem::Drawing(drawing) if drawing.deleted_ms.is_some() => ContextMenu {
-                title: drawing.name.clone(),
-                sections: vec![
-                    vec![cmd(
-                        localization.text(MessageId::GALLERY_ACTION_RESTORE).to_string(),
-                        GalleryAction::Restore { targets: vec![drawing.id.clone()] },
-                    )],
-                    vec![cmd(
-                        localization.text(MessageId::GALLERY_ACTION_DELETE_PERMANENTLY).to_string(),
-                        GalleryAction::DeletePermanently { targets: vec![drawing.id.clone()] },
-                    )],
-                ],
-            },
-            GalleryItem::Drawing(drawing) => {
-                let mut primary = vec![
-                    cmd(
-                        localization.text(MessageId::GALLERY_ACTION_RENAME).to_string(),
-                        GalleryAction::BeginRename { target: RenameTarget::Drawing(drawing.id.clone()) },
-                    ),
-                    cmd(
-                        localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
-                        GalleryAction::Duplicate { targets: vec![drawing.id.clone()] },
-                    ),
-                ];
-                if drawing.stack.is_some() {
-                    primary.push(cmd(
-                        localization.text(MessageId::GALLERY_ACTION_UNSTACK).to_string(),
-                        GalleryAction::Unstack { targets: vec![drawing.id.clone()] },
-                    ));
-                }
-                if drawing.on_this_device && let Some(label) = self.move_to_primary_label(localization) {
-                    primary.push(cmd(
-                        label,
-                        GalleryAction::MoveToPrimary { targets: vec![drawing.id.clone()] },
-                    ));
-                }
-                let mut delivery = vec![cmd(
-                    localization
-                        .text(if capabilities.share_files {
-                            MessageId::GALLERY_ACTION_SHARE
-                        } else {
-                            MessageId::GALLERY_ACTION_EXPORT
-                        })
-                        .to_string(),
-                    GalleryAction::Share { targets: vec![drawing.id.clone()] },
-                )];
-                if capabilities.show_in_files {
-                    delivery.push(cmd(
-                        show_in_files_label(platform, localization).to_string(),
-                        GalleryAction::RevealInFiles { target: drawing.id.clone() },
-                    ));
-                }
-                ContextMenu {
-                    title: drawing.name.clone(),
-                    sections: vec![
-                        primary,
-                        delivery,
-                        vec![cmd(
-                            localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
-                            GalleryAction::Delete { targets: vec![drawing.id.clone()] },
-                        )],
-                    ],
-                }
-            }
-            GalleryItem::Stack(stack) if stack.is_trash => ContextMenu {
-                title: stack.name.clone(),
-                sections: vec![
-                    vec![cmd(
-                        localization.text(MessageId::GALLERY_ACTION_OPEN).to_string(),
-                        GalleryAction::EnterTrash,
-                    )],
-                    vec![cmd(
-                        localization.text(MessageId::GALLERY_ACTION_EMPTY_DELETED).to_string(),
-                        GalleryAction::EmptyTrash,
-                    )],
-                ],
-            },
-            GalleryItem::Stack(stack) => {
-                let members: Vec<GalleryRef> = self
-                    .drawings_in_stack(&stack.name)
-                    .into_iter()
-                    .map(|d| d.id.clone())
-                    .collect();
-                let mut actions = vec![
-                    cmd(
-                        localization.text(MessageId::GALLERY_ACTION_OPEN).to_string(),
-                        GalleryAction::EnterStack { name: stack.name.clone() },
-                    ),
-                    cmd(
-                        localization.text(MessageId::GALLERY_ACTION_RENAME).to_string(),
-                        GalleryAction::BeginRename { target: RenameTarget::Stack { name: stack.name.clone() } },
-                    ),
-                ];
-                if stack.has_on_this_device && let Some(label) = self.move_to_primary_label(localization) {
-                    let on_device: Vec<GalleryRef> = self
-                        .drawings_in_stack(&stack.name)
-                        .into_iter()
-                        .filter(|d| d.on_this_device)
-                        .map(|d| d.id.clone())
-                        .collect();
-                    if !on_device.is_empty() {
-                        actions.push(cmd(label, GalleryAction::MoveToPrimary { targets: on_device }));
-                    }
-                }
-                ContextMenu {
-                    title: stack.name.clone(),
-                    sections: vec![
-                        actions,
-                        vec![cmd(
-                            localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
-                            GalleryAction::Delete { targets: members },
-                        )],
-                    ],
-                }
-            }
-        }
+        let move_label = self.move_to_primary_label(localization);
+        build_item_context_menu(item, platform, capabilities, move_label.as_deref(), localization)
     }
 
     pub fn banner_view(&self, localization: &Localizer) -> Option<GalleryBannerView> {
@@ -1085,14 +992,137 @@ impl GalleryState {
             items,
             empty,
             select_mode: self.select_mode,
+            selected: self.selected.clone(),
             selected_count: self.selected.len(),
             bulk_actions: self.selection_actions(capabilities, localization),
             rename: self.rename.clone(),
             banner: self.banner_view(localization),
             can_return_to_canvas,
             trash_note,
+            capabilities,
+            move_to_primary_label: self.move_to_primary_label(localization),
+            active_drawing: None,
             active_canvas_size: None,
             active_paper_color: None,
+        }
+    }
+}
+
+fn build_item_context_menu(
+    item: &GalleryItem,
+    platform: Platform,
+    capabilities: GalleryCapabilities,
+    move_to_primary_label: Option<&str>,
+    localization: &Localizer,
+) -> ContextMenu {
+    let cmd = |label: String, action: GalleryAction| {
+        ContextMenuItem::command(label, UiAction::Gallery { action })
+    };
+    match item {
+        GalleryItem::Drawing(drawing) if drawing.deleted_ms.is_some() => ContextMenu {
+            title: drawing.name.clone(),
+            sections: vec![
+                vec![cmd(
+                    localization.text(MessageId::GALLERY_ACTION_RESTORE).to_string(),
+                    GalleryAction::Restore { targets: vec![drawing.id.clone()] },
+                )],
+                vec![cmd(
+                    localization.text(MessageId::GALLERY_ACTION_DELETE_PERMANENTLY).to_string(),
+                    GalleryAction::DeletePermanently { targets: vec![drawing.id.clone()] },
+                )],
+            ],
+        },
+        GalleryItem::Drawing(drawing) => {
+            let mut primary = vec![
+                cmd(
+                    localization.text(MessageId::GALLERY_ACTION_RENAME).to_string(),
+                    GalleryAction::BeginRename { target: RenameTarget::Drawing(drawing.id.clone()) },
+                ),
+                cmd(
+                    localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
+                    GalleryAction::Duplicate { targets: vec![drawing.id.clone()] },
+                ),
+            ];
+            if drawing.stack.is_some() {
+                primary.push(cmd(
+                    localization.text(MessageId::GALLERY_ACTION_UNSTACK).to_string(),
+                    GalleryAction::Unstack { targets: vec![drawing.id.clone()] },
+                ));
+            }
+            if drawing.on_this_device && let Some(label) = move_to_primary_label {
+                primary.push(cmd(
+                    label.to_owned(),
+                    GalleryAction::MoveToPrimary { targets: vec![drawing.id.clone()] },
+                ));
+            }
+            let mut delivery = vec![cmd(
+                localization
+                    .text(if capabilities.share_files {
+                        MessageId::GALLERY_ACTION_SHARE
+                    } else {
+                        MessageId::GALLERY_ACTION_EXPORT
+                    })
+                    .to_string(),
+                GalleryAction::Share { targets: vec![drawing.id.clone()] },
+            )];
+            if capabilities.show_in_files {
+                delivery.push(cmd(
+                    show_in_files_label(platform, localization).to_string(),
+                    GalleryAction::RevealInFiles { target: drawing.id.clone() },
+                ));
+            }
+            ContextMenu {
+                title: drawing.name.clone(),
+                sections: vec![
+                    primary,
+                    delivery,
+                    vec![cmd(
+                        localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
+                        GalleryAction::Delete { targets: vec![drawing.id.clone()] },
+                    )],
+                ],
+            }
+        }
+        GalleryItem::Stack(stack) if stack.is_trash => ContextMenu {
+            title: stack.name.clone(),
+            sections: vec![
+                vec![cmd(
+                    localization.text(MessageId::GALLERY_ACTION_OPEN).to_string(),
+                    GalleryAction::EnterTrash,
+                )],
+                vec![cmd(
+                    localization.text(MessageId::GALLERY_ACTION_EMPTY_DELETED).to_string(),
+                    GalleryAction::EmptyTrash,
+                )],
+            ],
+        },
+        GalleryItem::Stack(stack) => {
+            let mut actions = vec![
+                cmd(
+                    localization.text(MessageId::GALLERY_ACTION_OPEN).to_string(),
+                    GalleryAction::EnterStack { name: stack.name.clone() },
+                ),
+                cmd(
+                    localization.text(MessageId::GALLERY_ACTION_RENAME).to_string(),
+                    GalleryAction::BeginRename { target: RenameTarget::Stack { name: stack.name.clone() } },
+                ),
+            ];
+            if stack.has_on_this_device && let Some(label) = move_to_primary_label {
+                actions.push(cmd(
+                    label.to_owned(),
+                    GalleryAction::MoveStackToPrimary { name: stack.name.clone() },
+                ));
+            }
+            ContextMenu {
+                title: stack.name.clone(),
+                sections: vec![
+                    actions,
+                    vec![cmd(
+                        localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
+                        GalleryAction::DeleteStack { name: stack.name.clone() },
+                    )],
+                ],
+            }
         }
     }
 }

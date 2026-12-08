@@ -465,3 +465,101 @@ fn gallery_empty_state_waits_for_listing_saves_creation_and_pending_tiles() {
     let deduped = state.view(caps, true, &en);
     assert_eq!(deduped.items.len(), 1, "saved drawing supersedes pending tile for the same tab");
 }
+
+#[test]
+fn gallery_command_and_bar_tiles_hide_when_host_has_no_gallery_backend() {
+    use crate::{
+        ApplicationMenu, CommandId, HeaderItem, HostRequestKind, Modifiers, ToolbarControl,
+        UiAction, UiInput,
+    };
+    let gallery_control = ToolbarControl::Command { command: CommandId::Gallery };
+    let gallery_action = UiAction::Invoke { command: CommandId::Gallery };
+
+    let mut s = crate::session::test_support::session(Platform::Web);
+    s.restore_workspace_layout(
+        &crate::WorkspacePreset::Painter.layout(Platform::Web),
+        crate::LayoutChange::Restored,
+    )
+    .unwrap();
+    assert!(s.command(CommandId::Gallery).enabled);
+    assert!(
+        s.header_view()
+            .model
+            .entries()
+            .any(|entry| entry.item == HeaderItem::Tool { control: gallery_control }),
+        "Painter header includes Gallery when available"
+    );
+    let change = s.set_gallery_available(false);
+    assert_ne!(change.regions & crate::regions::COMMANDS, 0);
+    assert!(!s.command(CommandId::Gallery).enabled);
+    assert!(s.dispatch(gallery_action.clone()).is_err());
+    assert!(s.state().requests.is_empty());
+
+    let file_menu = s.application_menu(ApplicationMenu::File);
+    assert!(
+        file_menu
+            .sections
+            .iter()
+            .flatten()
+            .all(|item| item.action.as_ref() != Some(&gallery_action)),
+        "File menu must omit Gallery when host has no gallery backend"
+    );
+
+    let _ = s
+        .input(UiInput::Key {
+            key: "g".into(),
+            latin: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers { command: true, shift: true, alt: false },
+            editing: false,
+            divider: None,
+        })
+        .unwrap();
+    assert!(
+        s.state()
+            .requests
+            .iter()
+            .all(|req| !matches!(req.kind, HostRequestKind::Gallery { .. })),
+        "Primary+Shift+G must do nothing when host has no gallery backend"
+    );
+
+    let header = s.header_view();
+    assert!(
+        header
+            .model
+            .entries()
+            .all(|entry| entry.item != HeaderItem::Tool { control: gallery_control }),
+        "header projection must hide the Gallery tile when unavailable"
+    );
+
+    let mut inherited = crate::session::test_support::session(Platform::Web);
+    inherited.inherit_window_state(&s).unwrap();
+    assert!(!inherited.state().gallery_available);
+    assert!(!inherited.command(CommandId::Gallery).enabled);
+
+    let mut phone_session = crate::session::test_support::session(Platform::Android);
+    phone_session
+        .restore_workspace_layout(
+            &crate::WorkspacePreset::Painter.layout(Platform::Android),
+            crate::LayoutChange::Restored,
+        )
+        .unwrap();
+    assert!(
+        phone_session
+            .state()
+            .phone_presentation([412.0, 891.0])
+            .expect("phone layout resolves")
+            .gallery
+            .width
+            > 0.0
+    );
+    let _ = phone_session.set_gallery_available(false);
+    let phone = phone_session
+        .state()
+        .phone_presentation([412.0, 891.0])
+        .expect("phone layout resolves");
+    assert_eq!(phone.gallery.width, 0.0, "phone bar must hide Gallery when unavailable");
+    assert_eq!(phone.gallery_hit.width, 0.0);
+    assert!(phone.size.width > 0.0 && phone.strength.width > 0.0);
+}

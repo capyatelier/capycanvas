@@ -202,7 +202,7 @@ impl HeaderEditDrag {
 
     pub fn source(&self) -> HeaderDragSource { *self.reorder.source() }
     pub fn preview(&self) -> &HeaderDragPreview { &self.preview }
-    pub fn is_current(&self, model: &HeaderModel<'_>) -> bool { self.policy.is_current(&model.header.projected_for(model.platform)) }
+    pub fn is_current(&self, model: &HeaderModel<'_>) -> bool { self.policy.is_current(&model.header.projected_for_host(model.platform, model.gallery_available)) }
 
     pub fn track(&mut self, event: &ctk::PointerEvent, seq: impl FnOnce() -> u64) -> Update<HeaderAction> {
         let (policy, preview) = (&mut self.policy, &mut self.preview);

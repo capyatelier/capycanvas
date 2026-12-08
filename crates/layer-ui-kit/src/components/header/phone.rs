@@ -16,7 +16,7 @@ pub const PHONE_BAR_NODE_ID: NodeId = NodeId(80_600);
 const PHONE_PART_BASE: u64 = 80_700;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PhonePart { Bar(usize), Title, Capy, Tool(u32), Settings, Slider(usize), WindowControl(WindowControlButton) }
+pub enum PhonePart { Bar(usize), Title, Capy, Gallery, Tool(u32), Settings, Slider(usize), WindowControl(WindowControlButton) }
 
 impl PhonePart {
     pub fn key(&self) -> u64 { hash_key(("phone-bar", *self)) }
@@ -124,6 +124,11 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
         out.with_hit_parent(bar_of(rect), |out| paint_tile(out, theme, &mut controls, &mut children, PhonePart::Tool(id), rect, hit_rect, view, layout.icon, source, content.color_pair));
         if let Some(scope) = ghost { scope.end(out); }
     }
+    let gallery = bounds_to_rect(layout.gallery);
+    if !gallery.is_empty() {
+        out.with_hit_parent(bar_of(gallery), |out| paint_tile(out, theme, &mut controls, &mut children, PhonePart::Gallery, gallery,
+            bounds_to_rect(layout.gallery_hit), &content.view.gallery, layout.icon, None, None));
+    }
     let settings_source = content.drawer.filter(|(tool, _)| tool.is_none()).map(|(_, source)| source);
     let settings = bounds_to_rect(layout.settings);
     if !settings.is_empty() {
@@ -188,7 +193,13 @@ fn paint_tile<O: Copy + Eq + std::hash::Hash>(
     let enabled = view.enabled || view.has_variants;
     let owner = controls.owner;
     let state = controls.button(part, enabled).bind(out, owner, hit, ButtonParent::Children(children), || {
-        let mut node = toggle_button(format!("phone-tool-{}", view.id.map_or_else(|| "settings".to_owned(), |id| id.to_string())), view.tooltip.as_str(), rect, view.choice.selected, enabled);
+        let author_id = match part {
+            PhonePart::Gallery => "phone-gallery".to_owned(),
+            PhonePart::Settings => "phone-tool-settings".to_owned(),
+            PhonePart::Tool(id) => format!("phone-tool-{id}"),
+            _ => format!("phone-tool-{}", view.id.map_or_else(|| "settings".to_owned(), |id| id.to_string())),
+        };
+        let mut node = toggle_button(author_id, view.tooltip.as_str(), rect, view.choice.selected, enabled);
         if view.menu { node.set_has_popup(accesskit::HasPopup::Menu); }
         node
     }).with(Interaction::SELECTED, view.choice.selected).with(Interaction::DISABLED, !view.enabled);

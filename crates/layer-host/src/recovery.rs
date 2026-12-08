@@ -62,6 +62,9 @@ impl<T> SessionThread for T {}
 
 pub trait RecoverySession: SessionThread {
     fn stores(&self) -> &SessionStores;
+    fn last_screen(&self) -> Option<layer_ui::gallery::ScreenMode> { None }
+    fn had_saved_session(&self) -> bool { false }
+    fn set_last_screen(&mut self, _screen: Option<layer_ui::gallery::ScreenMode>) {}
     fn next(&self, live: &[&str]) -> RecoveryStep;
     fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>>;
     fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>>;

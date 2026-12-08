@@ -182,7 +182,10 @@ pub use frame_timing::{GpuFrameSample, GpuFrameTimer, GpuFrameTimingStats};
 mod thumbnails;
 pub use thumbnails::ThumbnailBatch;
 mod source_thumbnails;
-pub use present::{OverviewPlacement, TargetRetention, ViewportPresenter, native_quarter_turns, pre_rotate_surface};
+pub use present::{
+    OverviewPlacement, PaperCopyRegion, PresentedCanvasFrame, TargetRetention, ViewportPresenter,
+    copy_presented_paper, native_quarter_turns, pre_rotate_surface, presented_paper_copy_region,
+};
 pub use present_screen::ScreenCheck;
 
 // RGB stores encode(linear RGB * alpha); sampling/blending uses Float32 linear

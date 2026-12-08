@@ -23,6 +23,57 @@ pub struct ProgressStyle {
     pub track_fill: Color,
     pub fill: Color,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GalleryTokens {
+    pub background: Color,
+    pub bar_fill: Color,
+    pub bar_border: Color,
+    pub card_fill: Color,
+    pub card_selected_fill: Color,
+    pub card_border: Border,
+    pub card_selected_border: Border,
+    pub card_shadow: Shadow,
+    pub stack_back_fill: Color,
+    pub stack_mid_fill: Color,
+    pub preview_placeholder: Color,
+    pub preview_paper: Color,
+    pub open_pill_fill: Color,
+    pub open_pill_text: Color,
+    pub device_pill_fill: Color,
+    pub device_pill_text: Color,
+    pub cloud_scrim: Color,
+    pub cloud_icon: Color,
+    pub check_fill: Color,
+    pub check_border: Border,
+    pub check_selected_fill: Color,
+    pub check_selected_icon: Color,
+    pub banner_fill: Color,
+    pub banner_warning_fill: Color,
+    pub banner_text: Color,
+    pub error_text: Color,
+    pub title_style: TypeStyle,
+    pub title_color: Color,
+    pub detail_style: TypeStyle,
+    pub detail_color: Color,
+    pub badge_style: TypeStyle,
+    pub heading_style: TypeStyle,
+    pub card_radius: f32,
+    pub pill_radius: f32,
+    pub corner_shape: ShapeKind,
+    pub focus_ring_color: Color,
+    pub focus_ring_width: f32,
+}
+
+impl GalleryTokens {
+    pub fn focus_ring(&self, state: Interaction) -> Option<FocusRing> {
+        state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
+            color: self.focus_ring_color,
+            width: self.focus_ring_width,
+            offset: -self.focus_ring_width,
+        })
+    }
+}
 use layer_core::color::{RgbSpace, oklab};
 use layer_ui::{
     BOXED_LIST_METRICS, Bounds, BoxedListMetrics, FIELD_METRICS, FieldMetrics, PANEL_CONTENT_INSET, SEGMENTED_METRICS, SegmentedMetrics, PANEL_CONTROL_METRICS, PANEL_EXPANSION_MS, Platform,
@@ -1380,6 +1431,55 @@ impl CapyTheme {
 
     pub fn state_tint(&self, base: Color, state: Interaction, hover_alpha: f32, press_alpha: f32) -> Color {
         self.tinted(base, Self::state_amount(state, hover_alpha, press_alpha))
+    }
+
+    pub fn gallery_tokens(&self) -> GalleryTokens {
+        let (m, c) = (&self.metrics, &self.palette);
+        let t = &m.typography;
+        let card_border = if self.high_contrast {
+            self.high_contrast_border()
+        } else {
+            self.std_border(c.border)
+        };
+        GalleryTokens {
+            background: c.surround,
+            bar_fill: c.panel_opaque,
+            bar_border: c.divider,
+            card_fill: c.card,
+            card_selected_fill: alpha_over(c.card, c.selection, c.selection.0[3]),
+            card_border,
+            card_selected_border: Border::new(c.accent, m.border.thumb),
+            card_shadow: self.shadow(false),
+            stack_back_fill: alpha_over(c.surround, c.card, 0.55),
+            stack_mid_fill: alpha_over(c.surround, c.card, 0.78),
+            preview_placeholder: c.view,
+            preview_paper: c.paper_tile_fill,
+            open_pill_fill: c.accent,
+            open_pill_text: c.accent_fg,
+            device_pill_fill: c.popup_surface.with_alpha(0.92),
+            device_pill_text: c.view_foreground,
+            cloud_scrim: c.scrim,
+            cloud_icon: c.accent_fg,
+            check_fill: c.popup_surface.with_alpha(0.88),
+            check_border: Border::new(c.text.with_alpha(0.55), m.border.standard),
+            check_selected_fill: c.accent,
+            check_selected_icon: c.accent_fg,
+            banner_fill: c.panel_opaque,
+            banner_warning_fill: alpha_over(c.panel_opaque, c.warning, 0.14),
+            banner_text: c.text,
+            error_text: c.error,
+            title_style: t.label,
+            title_color: c.text,
+            detail_style: t.caption,
+            detail_color: c.secondary_text,
+            badge_style: TypeStyle { weight: t.label.weight, ..t.xs },
+            heading_style: t.title,
+            card_radius: crate::metrics::gallery::CARD_RADIUS,
+            pill_radius: crate::metrics::gallery::PILL_RADIUS,
+            corner_shape: m.radius.corner_shape,
+            focus_ring_color: c.accent.with_alpha(if self.high_contrast { 0.8 } else { 0.5 }),
+            focus_ring_width: m.border.thumb,
+        }
     }
 }
 

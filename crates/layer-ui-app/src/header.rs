@@ -24,7 +24,7 @@ fn header_model<'a>(
     HeaderModel {
         header: &layout.workspace.layout.header, insets: layout.workspace.layout.titlebar_insets,
         loc: &settings.localization, platform: settings.platform, tabs, workspaces: &layout.workspace_switcher,
-        fullscreen: layout.fullscreen, editing, has_options,
+        fullscreen: layout.fullscreen, gallery_available: layout.gallery_available, editing, has_options,
     }
 }
 

@@ -5,6 +5,7 @@ use accesskit::NodeId;
 use ctk::{LocalHit, MountId, MountedPartBuilder, PartTable, ScrollAreaKey, ScrollHitOffset};
 use ctk_scene::Rect;
 use layer_ui_kit::components::form::{FormPart, FormTarget};
+use layer_ui_kit::components::gallery::GalleryPart;
 use layer_ui_kit::components::header::window_control_labels;
 use layer_ui_kit::components::header::phone::PhonePart;
 use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
@@ -25,6 +26,7 @@ pub(crate) enum MountedParts {
     Header(PartTable<HeaderPart>), Phone(PartTable<PhonePart>), PhoneMenu(PartTable<PhoneMenuPart>), Workspace(PartTable<WorkspacePart>),
     Bubble(PartTable<BubblePart>),
     Overlay(PartTable<OverlayPart>),
+    Gallery(PartTable<GalleryPart>),
     Panel(Panel, MountedPanelParts),
 }
 
@@ -53,7 +55,7 @@ impl MountedParts {
 
 #[derive(Clone, Copy)]
 enum Part<'a> {
-    Header(&'a HeaderPart), Phone(PhonePart), PhoneMenu(PhoneMenuPart), Workspace(WorkspacePart), Bubble(BubblePart), Overlay(&'a OverlayPart), Panel(Panel, &'a PanelPart),
+    Header(&'a HeaderPart), Phone(PhonePart), PhoneMenu(PhoneMenuPart), Workspace(WorkspacePart), Bubble(BubblePart), Overlay(&'a OverlayPart), Gallery(GalleryPart), Panel(Panel, &'a PanelPart),
 }
 
 #[derive(Clone, Default)]
@@ -97,6 +99,7 @@ impl ScenePartTables {
             MountedParts::Workspace(slot) => slot.resolve_hit(hit).copied().map(Part::Workspace),
             MountedParts::Bubble(slot) => slot.resolve_hit(hit).copied().map(Part::Bubble),
             MountedParts::Overlay(slot) => slot.resolve_hit(hit).map(Part::Overlay),
+            MountedParts::Gallery(slot) => slot.resolve_hit(hit).copied().map(Part::Gallery),
             MountedParts::Panel(panel, slot) => Some(Part::Panel(*panel, slot.hits.resolve_hit(hit)?)),
         }
     }
@@ -111,6 +114,9 @@ impl ScenePartTables {
     }
     pub(crate) fn bubble(&self, hit: LocalHit) -> Option<BubblePart> {
         if let Part::Bubble(part) = self.resolve(hit)? { Some(part) } else { None }
+    }
+    pub(crate) fn gallery(&self, hit: LocalHit) -> Option<GalleryPart> {
+        if let Part::Gallery(part) = self.resolve(hit)? { Some(part) } else { None }
     }
     #[cfg(test)]
     pub(crate) fn mount_parts_ptr(&self, m: MountId) -> Option<usize> {
@@ -169,6 +175,7 @@ impl ScenePartTables {
     ) -> Option<layer_ui::FileDropTarget> {
         use layer_ui::FileDropTarget as T;
         if hit.owner == ComponentKey::Canvas { return Some(T::Canvas); }
+        if hit.owner == ComponentKey::Gallery { return Some(T::Gallery); }
         match self.resolve(hit.target)? {
             Part::Panel(Panel::Layers, _) => hit_test_layer_row_scrolled(hits, self, hit.target.mount, pos, scrolls)
                 .map(|(id, geometry)| T::Layer { id, fraction: ((pos[1] - geometry.row.y) / geometry.row.height.max(1.)).clamp(0., 1.) }),
@@ -204,6 +211,9 @@ impl ScenePartTables {
         match self.resolve(hit)? {
             Part::Panel(_, PanelPart::ScrollArea { key, .. }) | Part::Overlay(OverlayPart::DialogBody(key)) => Some(*key),
             Part::PhoneMenu(PhoneMenuPart::Page) => Some(crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key()),
+            Part::Gallery(GalleryPart::Background | GalleryPart::Item(_) | GalleryPart::ItemTitle(_) | GalleryPart::RenameField) => {
+                Some(layer_ui_kit::components::gallery::gallery_scroll_key())
+            }
             _ => None,
         }
     }
@@ -256,6 +266,7 @@ impl ScenePartTables {
             Some(Part::Workspace(p)) => format!("{p:?}"),
             Some(Part::Bubble(p)) => format!("{p:?}"),
             Some(Part::Overlay(p)) => format!("{p:?}"),
+            Some(Part::Gallery(p)) => format!("Gallery{p:?}"),
             None => format!("{hit:?}"),
         }
     }
@@ -435,6 +446,13 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         Q::Bubble(id) => bubble_face_rect(layout, id),
         Q::HeaderTool(tool) => h.iter().find_map(|(r, x)| matches!(p.header(*x),
             Some(HeaderPart::Item { item: HeaderItem::Tool { control }, .. }) if control == tool).then_some(*r)),
+        Q::PhoneGallery => phone(PhonePart::Gallery),
+        Q::GalleryNew => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::NewDrawing | GalleryPart::EmptyNew)).then_some(*r)),
+        Q::GalleryImport => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::Import | GalleryPart::EmptyImport)).then_some(*r)),
+        Q::GallerySelect => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::SelectToggle)).then_some(*r)),
+        Q::GalleryBack => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::Back)).then_some(*r)),
+        Q::GalleryItem(index) => h.iter().find_map(|(r, x)| (p.gallery(*x) == Some(GalleryPart::Item(index))).then_some(*r)),
+        Q::GalleryRenameField => h.iter().find_map(|(r, x)| (p.gallery(*x) == Some(GalleryPart::RenameField)).then_some(*r)),
     }
 }
 

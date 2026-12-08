@@ -22,7 +22,7 @@ fn held_capture_blends_and_releases_its_device_charge_after_completion() {
     let mut encoder=device.create_command_encoder(&Default::default());
     let view=HeldCanvas::texture(device,[8,8],format);
     HeldCanvas::capture(&mut encoder,&view,|pass| {pass.set_pipeline(&pipeline);pass.set_bind_group(0,&group,&[0]);pass.draw(0..3,0..1);});
-    let held=HeldCanvas::new(device,[8,8],format,SdrSurfaceColor::Srgb,Some(view),None);
+    let held=HeldCanvas::new(device,[8,8],format,SdrSurfaceColor::Srgb,None,Some(view),None);
     held.retain_until_complete(device,&encoder);
     let bytes=crate::texture_bytes(held.canvas.as_ref().unwrap().texture());
     assert_eq!(device.transient_display.used(),bytes);
@@ -62,7 +62,7 @@ fn held_capture_blends_and_releases_its_device_charge_after_completion() {
     let mut encoder=device.create_command_encoder(&Default::default());
     let view=HeldCanvas::texture(device,[8,8],format);
     HeldCanvas::capture(&mut encoder,&view,|pass| {pass.set_pipeline(&pipeline);pass.set_bind_group(0,&group,&[0]);pass.draw(0..3,0..1);});
-    let held=HeldCanvas::new(device,[8,8],format,SdrSurfaceColor::Srgb,Some(view),None);
+    let held=HeldCanvas::new(device,[8,8],format,SdrSurfaceColor::Srgb,None,Some(view),None);
     held.retain_until_complete(device,&encoder);
     renderer.queue.submit([encoder.finish()]);
     device.wait_queue().unwrap();

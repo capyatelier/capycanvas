@@ -28,6 +28,7 @@ impl Drop for Charge {
 }
 #[derive(Clone)]
 pub struct HeldCanvas {
+    pub(crate) document: Option<layer_core::PortableId>,
     pub(crate) canvas: Option<wgpu::TextureView>,
     pub(crate) navigator: Option<(wgpu::TextureView, crate::pixel_rect::PixelRect)>,
     pub(crate) size: [u32; 2],
@@ -53,10 +54,21 @@ impl HeldCanvas {
         }).create_view(&Default::default())
     }
     pub(crate) fn new(device: &PipelineDevice, size: [u32; 2], format: wgpu::TextureFormat, encoding: SdrSurfaceColor,
+        document: Option<layer_core::PortableId>,
         canvas: Option<wgpu::TextureView>, navigator: Option<(wgpu::TextureView, crate::pixel_rect::PixelRect)>) -> Self {
         let bytes = canvas.iter().chain(navigator.iter().map(|(view,_)| view)).map(|view| crate::texture_bytes(view.texture())).sum();
-        Self {canvas,navigator,size,format,encoding,device:(**device).clone(),
+        Self {document,canvas,navigator,size,format,encoding,device:(**device).clone(),
             shown:Arc::new(Shown(Arc::new(Charge::new(bytes,&device.transient_display,device.transient_memory.clone()))))}
+    }
+    pub fn canvas_texture(&self) -> Option<wgpu::Texture> {
+        self.canvas.as_ref().map(|view| view.texture().clone())
+    }
+    pub(crate) fn matches_document(&self, document: Option<(u64, layer_core::PortableId)>) -> bool {
+        match (self.document, document) {
+            (Some(held), Some((_, current))) => held == current,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
     }
     pub(crate) fn compatible(&self, device:&PipelineDevice,size:[u32;2],format:wgpu::TextureFormat,encoding:SdrSurfaceColor)->bool {
         self.device == **device && self.size == size && self.format == format && self.encoding == encoding

@@ -32,7 +32,7 @@ pub(crate) enum HeaderRequest {
 impl NativeHost {
     pub(crate) fn header_request(&mut self, request: HeaderRequest) -> Result<Value,String> {
         let state = self.session.state();
-        let model = state.workspace.layout.header.projected_for(state.platform);
+        let model = state.workspace.layout.header.projected_for_host(state.platform, state.gallery_available);
         let editing = state.customization.header_editing;
         if !matches!(request, HeaderRequest::Geometry(_)) && (!editing
             || self

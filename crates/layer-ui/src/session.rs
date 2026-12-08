@@ -718,6 +718,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 soft_proof: false,
                 preview_sdr: false,
                 hdr_display_available: false,
+                gallery_available: true,
                 screen: Default::default(),
                 gamut_warning: false,
                 histogram: HistogramView::default(),
@@ -863,6 +864,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .feedback_config_for(self.state.platform, self.platform_prediction_available()),
             )
             .expect("stored feedback settings are valid");
+    }
+    pub fn set_gallery_available(&mut self, available: bool) -> UiChange {
+        if self.state.gallery_available == available {
+            return UiChange::default();
+        }
+        self.state.gallery_available = available;
+        self.state.phone.gallery_unavailable = !available;
+        self.refresh_commands();
+        self.refresh_chrome();
+        self.changed(regions::COMMANDS | regions::LAYOUT | regions::CUSTOMIZATION, false)
     }
     /// Transient host capability, independent of the user's saved preference.
     pub fn set_platform_prediction_available(&mut self, available: bool) -> UiChange {
@@ -2755,7 +2766,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.rendering_suspended && !Self::command_without_renderer(id) {
             return (false, false);
         }
-        if !id.available_on(self.state.platform) || self.state.document_file.close_ready {
+        if !self.state.command_available(id) || self.state.document_file.close_ready {
             return (false, false);
         }
         let document = self.engine.document();
@@ -5883,6 +5894,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let opening = self.request_document_open(command == CommandId::OpenDocument)?;
                 Ok((DOCUMENT | HOST | opening.regions, opening.canvas_wake))
             }
+            CommandId::SaveDocument if self.state.document_file.origin.is_gallery() => {
+                self.request(HostRequestKind::Gallery { action: GalleryAction::SaveActive })?;
+                Ok((HOST, false))
+            }
             CommandId::SaveDocument | CommandId::SaveDocumentAs => {
                 self.request_save(command == CommandId::SaveDocumentAs)?;
                 Ok((DOCUMENT | HOST, false))
@@ -7366,7 +7381,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             if !self.interaction.hidden {
-                controls.extend(self.state.workspace.layout.header.projected_for(self.state.platform).entries().filter_map(|entry| match entry.item {
+                controls.extend(self.state.workspace.layout.header.projected_for_host(self.state.platform, self.state.gallery_available).entries().filter_map(|entry| match entry.item {
                     HeaderItem::Tool {control} => Some(control), _ => None,
                 }));
             }
@@ -7412,7 +7427,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let steady = !canvas_idle && !id.follows_construction();
                 let enabled = if steady {
                     previous.enabled
-                        && id.available_on(self.state.platform)
+                        && self.state.command_available(id)
                         && !self.state.document_file.close_ready
                 } else {
                     enabled

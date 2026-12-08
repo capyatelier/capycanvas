@@ -55,6 +55,7 @@ pub struct HeaderModel<'a> {
     pub platform: layer_ui::Platform,
     pub insets: [f32; 3],
     pub fullscreen: bool,
+    pub gallery_available: bool,
     pub editing: bool,
     pub has_options: bool,
 }
@@ -70,14 +71,14 @@ impl HeaderModel<'_> {
     }
 
     pub fn editor_layout(&self, viewport_width: f32, m: &CapyMetrics) -> Option<editor::HeaderEditorLayout> {
-        let projected = self.header.projected_for(self.platform);
+        let projected = self.header.projected_for_host(self.platform, self.gallery_available);
         self.editing.then(|| editor::HeaderEditorLayout::resolve(&projected, self.platform, self.loc, m, viewport_width, projected.size.height()))
     }
 
     pub fn measured(&self, chrome: WindowChromeState, m: &CapyMetrics, status: Option<&SystemStatus>, order: WindowControlOrder,
     ) -> (layer_ui::HeaderLayout, Vec<HeaderMetric>, [f32; 2]) {
         use HeaderItem as I;
-        let projected = self.header.projected_for(self.platform);
+        let projected = self.header.projected_for_host(self.platform, self.gallery_available);
         let (size, loc) = (projected.size, self.loc);
         let (fullscreen, editing, docs) = (chrome.fullscreen || self.fullscreen, self.editing, self.tabs.len().max(1));
         let active_tab = layer_ui::DocumentTab::active_or_first(self.tabs);
@@ -1366,7 +1367,7 @@ mod tests {
         let workspaces = layer_ui::WorkspacePreset::ALL.map(|p| layer_ui::WorkspaceChoice { id: p.name().into(), name: p.name().into() });
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let model = HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &workspaces,
-                platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, editing: false, has_options: true };
+                platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, gallery_available: true, editing: false, has_options: true };
             let frame = mounted::HeaderPaintFrame { viewport: [1440., 900.], theme, chrome: Default::default(),
                 zen_effect: ctk_scene::EffectId::ROOT, want_inventory: true, system_status: Default::default(),
                 window_control_order: WindowControlOrder::from_decoration_layout(":close").unwrap() };
@@ -1388,7 +1389,7 @@ mod tests {
         let header = layer_ui::HeaderLayout::painter_for_platform(layer_ui::Platform::Ios);
         let loc = Localizer::shared(layer_ui::UiLanguage::English);
         let model = HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &[],
-            platform: layer_ui::Platform::Ios, insets: [0.; 3], fullscreen: false, editing: false, has_options: true };
+            platform: layer_ui::Platform::Ios, insets: [0.; 3], fullscreen: false, gallery_available: true, editing: false, has_options: true };
         let safe_area = ctk::EdgeInsets { top: 0., right: 40., bottom: 0., left: 72. };
         let chrome = WindowChromeState::default().with_insets(ctk::WindowInsets { safe_area, ..Default::default() });
         let metrics = CapyTheme::light_default().metrics;
@@ -1407,7 +1408,7 @@ mod tests {
         let header = layer_ui::HeaderLayout::painter_for_platform(layer_ui::Platform::Gtk);
         let loc = Localizer::shared(layer_ui::UiLanguage::English);
         let model = || HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &[],
-            platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, editing: false, has_options: true };
+            platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, gallery_available: true, editing: false, has_options: true };
         let choice = layer_ui::canonical_tool_choice(layer_ui::ToolbarControl::Command { command: CommandId::Select });
         let items = [CanvasBarControlSpec {
             target: CanvasBarTarget::Menu(CanvasBarMenuId::Named(layer_ui::CanvasBarMenu::Copy)),
@@ -1461,7 +1462,7 @@ mod tests {
         let loc = Localizer::shared(layer_ui::UiLanguage::English);
         let workspaces = [layer_ui::WorkspaceChoice { id: "Sketch".into(), name: "Sketch".into() }];
         let model = HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &workspaces,
-            platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, editing: false, has_options: false };
+            platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, gallery_available: true, editing: false, has_options: false };
         let frame = mounted::HeaderPaintFrame {
             viewport: [1400., 800.], theme: CapyTheme::light_default(), chrome: Default::default(),
             zen_effect: ctk_scene::EffectId::ROOT, want_inventory: true, system_status: Default::default(),

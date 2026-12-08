@@ -133,6 +133,15 @@ impl HeaderItem {
         }
     }
 
+    pub fn available_on_host(self, platform: Platform, gallery_available: bool) -> bool {
+        self.available_on(platform)
+            && !matches!(
+                self,
+                Self::Tool { control: ToolbarControl::Command { command: CommandId::Gallery } }
+                    if !gallery_available
+            )
+    }
+
     pub const COMPONENTS: [Self; 10] = [
         Self::Capy,
         Self::Menu,
@@ -295,9 +304,13 @@ impl HeaderLayout {
     /// Omit host-inapplicable controls from presentation and editing without
     /// changing the portable, saved arrangement or its stable item identities.
     pub fn projected_for(&self, platform: Platform) -> Self {
+        self.projected_for_host(platform, true)
+    }
+
+    pub fn projected_for_host(&self, platform: Platform, gallery_available: bool) -> Self {
         let mut header = self.clone();
         for zone in &mut header.zones {
-            zone.retain(|entry| entry.item.available_on(platform));
+            zone.retain(|entry| entry.item.available_on_host(platform, gallery_available));
         }
         header
     }
@@ -856,7 +869,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
 
     pub fn header_view_with(&self, primary_menu: Option<ContextMenu>) -> HeaderView {
         let state = self.state();
-        let model = state.workspace.layout.header.projected_for(state.platform);
+        let model = state.workspace.layout.header.projected_for_host(state.platform, state.gallery_available);
         self.retain_header_tool_labels(&model);
         let items = model
             .entries()

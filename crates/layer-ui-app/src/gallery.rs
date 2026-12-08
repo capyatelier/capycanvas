@@ -1,0 +1,1676 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use accesskit::{Action, ActionRequest};
+use ctk::text_edit::{
+    ImeEvent, KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_ESCAPE, KEYSYM_F2, KEYSYM_KP_ENTER,
+    KEYSYM_RETURN, KEYSYM_SPACE, KeyPress,
+};
+use ctk::widget::ScrollbarTrack;
+use ctk::{
+    GestureAxis, GestureOffers, Interaction, LocalHit, Pickup, PointerEvent, ReorderDrag,
+    ReorderStep, ScrollAreaKey, StableTransformPool, StackDropZone, TextFieldEvent, Update,
+    button_pointer_update, grid_nav, hash_key,
+};
+use ctk_scene::Rect;
+use layer_ui::gallery::{
+    GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryRef,
+    GalleryRoute, GalleryView, RenameTarget, format_dimensions,
+};
+use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
+use layer_ui_kit::components::gallery::{
+    GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec, GalleryEmptySpec,
+    GalleryItemSpec, GalleryPart, GalleryRenameSpec, GalleryScreenContent, GalleryStackSpec,
+    mount_gallery_screen, paint_transition_hero,
+};
+use layer_ui_kit::components::header::window_control_labels;
+use layer_ui_kit::CAPY_METRICS;
+
+use crate::hit::ComponentKey;
+use crate::host::{CapyCtx, CapyEventCtx, HostState};
+use crate::panel_ctx::PanelRenderOutput;
+use crate::panels::AppIntent;
+use crate::popup::{AppPopupKey, MenuSource};
+use crate::retained::CapyPaintCtx;
+use crate::scene::BuildInputs;
+use crate::targets::MountedParts;
+use crate::textures::gallery_thumb_key;
+
+const POLICY_LOWER_A: u32 = 0x61;
+const POLICY_UPPER_A: u32 = 0x41;
+
+pub(crate) struct GalleryScreenComponent {
+    scroll_transforms: StableTransformPool<ScrollAreaKey>,
+    drag: Option<ReorderDrag<usize>>,
+    drop_target: Option<usize>,
+    focused_index: Option<usize>,
+    item_rects: Vec<(usize, Rect, Rect)>,
+    back_rect: Option<Rect>,
+    scrollbar_track: Option<ScrollbarTrack>,
+    grid_cols: usize,
+    viewport_rows: usize,
+    pub(crate) output: PanelRenderOutput,
+}
+
+impl Default for GalleryScreenComponent {
+    fn default() -> Self {
+        Self {
+            scroll_transforms: StableTransformPool::new(),
+            drag: None,
+            drop_target: None,
+            focused_index: None,
+            item_rects: Vec::new(),
+            back_rect: None,
+            scrollbar_track: None,
+            grid_cols: 2,
+            viewport_rows: 1,
+            output: PanelRenderOutput::default(),
+        }
+    }
+}
+
+pub(crate) fn gesture_offers(part: GalleryPart) -> Option<GestureOffers> {
+    match part {
+        GalleryPart::Item(_) => Some(Pickup::Hold.offers()),
+        GalleryPart::DragRegion => Some(GestureOffers::DRAG),
+        GalleryPart::Background => Some(GestureOffers::scroll(GestureAxis::Vertical)),
+        GalleryPart::Scrollbar => None,
+        GalleryPart::RenameField => Some(GestureOffers::TAP),
+        _ => Some(GestureOffers::TAP_YIELDING_DRAGS),
+    }
+}
+
+pub(crate) fn holds_for_context(part: GalleryPart) -> bool {
+    matches!(part, GalleryPart::Item(_) | GalleryPart::ItemTitle(_))
+}
+
+pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool {
+    ctx.frame().gallery_visible
+}
+
+pub(crate) fn backdrop_visible(ctx: &CapyCtx<'_>) -> bool {
+    ctx.frame().transition_backdrop_visible
+}
+
+pub(crate) fn build_transition_backdrop(inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+    let ctx = inputs.current_frame();
+    let f = ctx.frame();
+    if f.transition_backdrop_fill {
+        layer_ui_kit::components::gallery::paint_transition_backdrop(out, &f.theme, f.viewport);
+    }
+    if f.transition_backdrop_interactive
+        && let Some(mount) = out.mount_id(&ComponentKey::TransitionBackdrop)
+    {
+        out.hit_unconditional(Rect::from_size(f.viewport), LocalHit::probe(mount, 0));
+    }
+}
+
+pub(crate) fn hero_visible(ctx: &CapyCtx<'_>) -> bool {
+    ctx.frame().hero_frame.is_some()
+}
+
+pub(crate) fn build_transition_hero(inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+    let ctx = inputs.current_frame();
+    let f = ctx.frame();
+    let Some((rect, radius)) = f.hero_frame else { return };
+    let texture = ctx.state().transition_hero_texture;
+    let placement = ctx.state().transition_hero_placement;
+    out.with_effect(f.hero_effect, |out| {
+        paint_transition_hero(out, &f.theme, rect, radius, texture, placement, f.hero_paper_color);
+    });
+}
+
+pub(crate) fn sync_rename(state: &mut HostState, gallery: &GalleryView, scale: f32) -> Option<accesskit::NodeId> {
+    match gallery.rename.as_ref() {
+        Some(draft) => {
+            state.gallery_rename.set_scale(scale);
+            if state.gallery_rename_target.as_ref() != Some(&draft.target) || !state.gallery_rename.is_open() {
+                state.gallery_rename_target = Some(draft.target.clone());
+                let node = GalleryPart::RenameField.node();
+                state.gallery_rename.set_node(node);
+                state.gallery_rename.open(&draft.text, CAPY_METRICS.typography.label.size, scale);
+                return Some(node);
+            }
+            state.gallery_rename.node()
+        }
+        None => {
+            if state.gallery_rename.is_open() {
+                state.gallery_rename.close();
+            }
+            state.gallery_rename_target = None;
+            None
+        }
+    }
+}
+
+fn drawing_stamp(modified_ms: u64, bytes: u64) -> u64 {
+    hash_key((modified_ms, bytes))
+}
+
+fn resolve_drawing_texture(state: &HostState, reference: &GalleryRef) -> Option<u64> {
+    let key = gallery_thumb_key(reference);
+    state
+        .gallery_live_textures
+        .get(&key)
+        .copied()
+        .or_else(|| state.gallery_thumbs.get(&key).map(|(_, tex)| *tex))
+}
+
+fn needs_thumb_request(state: &HostState, reference: &GalleryRef, stamp: u64) -> bool {
+    let key = gallery_thumb_key(reference);
+    if state.gallery_live_textures.contains_key(&key) {
+        return false;
+    }
+    state
+        .gallery_thumbs
+        .get(&key)
+        .is_none_or(|(cached_stamp, _)| *cached_stamp != stamp)
+}
+
+fn item_a11y_label(item: &GalleryItem, detail: &str, loc: &Localizer) -> String {
+    match item {
+        GalleryItem::Drawing(drawing) => {
+            let mut parts = vec![drawing.name.clone()];
+            if !detail.is_empty() {
+                parts.push(detail.to_owned());
+            }
+            if drawing.open_tab.is_some() {
+                parts.push(loc.text(MessageId::GALLERY_BADGE_OPEN).to_string());
+            }
+            if drawing.on_this_device {
+                parts.push(loc.text(MessageId::GALLERY_BADGE_ON_DEVICE).to_string());
+            }
+            parts.join(", ")
+        }
+        GalleryItem::Stack(stack) => {
+            if detail.is_empty() {
+                stack.name.clone()
+            } else {
+                format!("{}, {detail}", stack.name)
+            }
+        }
+    }
+}
+
+fn rename_index_for(gallery: &GalleryView) -> Option<usize> {
+    let draft = gallery.rename.as_ref()?;
+    gallery.items.iter().position(|item| match (&draft.target, item) {
+        (RenameTarget::Drawing(target), GalleryItem::Drawing(d)) => &d.id == target,
+        (RenameTarget::Stack { name }, GalleryItem::Stack(s)) => !s.is_trash && &s.name == name,
+        _ => false,
+    })
+}
+
+fn find_drawing_ref(gallery: &GalleryView, index: usize) -> Option<&GalleryRef> {
+    match gallery.items.get(index)? {
+        GalleryItem::Drawing(d) => Some(&d.id),
+        GalleryItem::Stack(_) => None,
+    }
+}
+
+fn selected_targets(gallery: &GalleryView) -> Vec<GalleryRef> {
+    gallery.selected.iter().cloned().collect()
+}
+
+fn action_update(action: GalleryAction) -> Update<AppIntent> {
+    Update::intent(AppIntent::from(UiAction::Gallery { action })).with_rebuild()
+}
+
+impl GalleryScreenComponent {
+    pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+        let ctx = inputs.current_frame();
+        let f = ctx.frame();
+        let Some(snap) = f.snapshot else { return };
+        let Some(mount) = out.mount_id(&ComponentKey::Gallery) else { return };
+        let state = ctx.state();
+        let gallery = &snap.gallery;
+        let loc = &snap.settings.localization;
+        let phone = f.resolved.is_some_and(|r| r.phone.is_some());
+        let rtl = f.chrome.rtl;
+
+        let item_strings: Vec<(String, String)> = gallery
+            .items
+            .iter()
+            .map(|item| {
+                let detail = match item {
+                    GalleryItem::Drawing(d) => d.canvas_size.map(format_dimensions).unwrap_or_default(),
+                    GalleryItem::Stack(s) => {
+                        let mut args = FluentArgs::new();
+                        args.set("count", s.count);
+                        loc.format(MessageId::GALLERY_STACK_COUNT, &args)
+                    }
+                };
+                let a11y = item_a11y_label(item, &detail, loc);
+                (detail, a11y)
+            })
+            .collect();
+
+        let items: Vec<GalleryItemSpec<'_>> = gallery
+            .items
+            .iter()
+            .zip(item_strings.iter())
+            .map(|(item, (detail, a11y))| match item {
+                GalleryItem::Drawing(d) => GalleryItemSpec::Drawing(GalleryDrawingSpec {
+                    title: &d.name,
+                    detail,
+                    a11y_label: a11y,
+                    preview_texture: resolve_drawing_texture(state, &d.id),
+                    aspect_ratio: d
+                        .canvas_size
+                        .filter(|&[w, h]| w > 0 && h > 0)
+                        .map(|[w, h]| w as f32 / h as f32),
+                    open: d.open_tab.is_some(),
+                    in_fallback: d.on_this_device,
+                    cloud: d.cloud,
+                    selected: gallery.selected.contains(&d.id),
+                }),
+                GalleryItem::Stack(s) => {
+                    let previews = std::array::from_fn(|slot| {
+                        s.previews
+                            .get(slot)
+                            .and_then(|reference| resolve_drawing_texture(state, reference))
+                    });
+                    GalleryItemSpec::Stack(GalleryStackSpec {
+                        title: &s.name,
+                        detail,
+                        a11y_label: a11y,
+                        previews,
+                        has_open: s.has_open_tab,
+                        in_fallback: s.has_on_this_device,
+                        is_trash: s.is_trash,
+                        selected: false,
+                    })
+                }
+            })
+            .collect();
+
+        let is_trash = matches!(gallery.route, GalleryRoute::Trash);
+        let new_label = loc.text(MessageId::GALLERY_NEW_DRAWING);
+        let import_label = loc.text(MessageId::GALLERY_IMPORT);
+        let select_label = loc.text(MessageId::GALLERY_SELECT);
+        let done_label = loc.text(MessageId::GALLERY_SELECT_DONE);
+        let select_all_label = loc.text(MessageId::GALLERY_SELECT_ALL);
+        let duplicate_label = loc.text(MessageId::GALLERY_ACTION_DUPLICATE);
+        let stack_label = loc.text(MessageId::GALLERY_ACTION_STACK);
+        let delete_label = loc.text(if is_trash {
+            MessageId::GALLERY_ACTION_DELETE_PERMANENTLY
+        } else {
+            MessageId::GALLERY_ACTION_DELETE
+        });
+        let empty_trash_label = loc.text(MessageId::GALLERY_ACTION_EMPTY_DELETED);
+        let dismiss_label = loc.text(MessageId::COMMON_CLOSE);
+        let rename_label = loc.text(MessageId::GALLERY_ACTION_RENAME);
+        let open_badge = loc.text(MessageId::GALLERY_BADGE_OPEN);
+        let device_badge = loc.text(MessageId::GALLERY_BADGE_ON_DEVICE);
+        let cloud_badge = loc.text(MessageId::GALLERY_BADGE_CLOUD);
+        let downloading_badge = loc.text(MessageId::GALLERY_BADGE_DOWNLOADING);
+        let trash_empty_label = loc.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE);
+        let reconnect_prompt = loc.text(MessageId::GALLERY_BANNER_RECONNECT_ANDROID);
+        let reconnect_label = loc.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER);
+        let root_a11y = loc.text(MessageId::GALLERY_TITLE);
+        let wc_labels = window_control_labels(loc);
+
+        let selection_count_label = gallery.select_mode.then(|| {
+            let mut args = FluentArgs::new();
+            args.set("count", gallery.selected_count);
+            loc.format(MessageId::GALLERY_SELECTED_COUNT, &args)
+        });
+        let share_label = gallery
+            .bulk_actions
+            .iter()
+            .find(|a| a.kind == GalleryBulkActionKind::Share)
+            .map(|a| a.label.as_str());
+        let can_stack_selection = gallery
+            .bulk_actions
+            .iter()
+            .any(|a| a.kind == GalleryBulkActionKind::Stack && a.enabled);
+        let can_move_selection = gallery
+            .bulk_actions
+            .iter()
+            .any(|a| a.kind == GalleryBulkActionKind::MoveToPrimary && a.enabled);
+        let move_to_primary_label = gallery
+            .bulk_actions
+            .iter()
+            .find(|a| a.kind == GalleryBulkActionKind::MoveToPrimary)
+            .map(|a| a.label.as_str());
+
+        let banner = gallery.banner.as_ref().map(|b| {
+            let dismissible = b.actions.iter().any(|a| a.kind == GalleryBannerActionKind::Dismiss);
+            let mut non_dismiss = b.actions.iter().filter(|a| a.kind != GalleryBannerActionKind::Dismiss);
+            let primary_label = non_dismiss.next().map(|a| a.label.as_str());
+            let secondary_label = non_dismiss.next().map(|a| a.label.as_str());
+            GalleryBannerSpec {
+                message: &b.text,
+                warning: !dismissible,
+                primary_label,
+                secondary_label,
+                dismissible,
+                dismiss_label: dismiss_label.as_ref(),
+            }
+        });
+
+        let reconnect_offered = !is_trash
+            && gallery.banner.as_ref().is_some_and(|b| {
+                b.actions.iter().any(|a| a.kind == GalleryBannerActionKind::ChooseFolder)
+            });
+
+        let empty = GalleryEmptySpec {
+            new_label: new_label.as_ref(),
+            import_label: import_label.as_ref(),
+            reconnect_prompt: reconnect_offered.then_some(reconnect_prompt.as_ref()),
+            reconnect_label: reconnect_offered.then_some(reconnect_label.as_ref()),
+            trash_empty_label: is_trash.then_some(trash_empty_label.as_ref()),
+            can_create: !is_trash,
+            can_import: !is_trash,
+        };
+
+        let rename = rename_index_for(gallery).and_then(|index| {
+            let draft = gallery.rename.as_ref()?;
+            state.gallery_rename.is_open().then_some(GalleryRenameSpec {
+                index,
+                field: &state.gallery_rename,
+                error: draft.error.as_deref(),
+                label: rename_label.as_ref(),
+            })
+        });
+
+        let drag_ghost = self.drag.as_ref().map(|drag| GalleryDragGhostSpec {
+            index: *drag.source(),
+            rect: drag.ghost(),
+        });
+
+        let content = GalleryScreenContent {
+            viewport: f.viewport,
+            safe_area: f.chrome.insets.safe_area,
+            keyboard_height: f.chrome.insets.keyboard.bottom,
+            phone,
+            rtl,
+            chrome: f.chrome,
+            window_control_order: f.window_control_order,
+            window_control_labels: &wc_labels,
+            title: &gallery.title,
+            back_label: gallery.back_label.as_deref(),
+            is_trash,
+            trash_note: gallery.trash_note.as_deref(),
+            empty_trash_label: is_trash.then_some(empty_trash_label.as_ref()),
+            empty_trash_enabled: is_trash && !gallery.items.is_empty(),
+            select_mode: gallery.select_mode,
+            select_label: select_label.as_ref(),
+            done_label: done_label.as_ref(),
+            select_all_label: select_all_label.as_ref(),
+            selection_count_label: selection_count_label.as_deref(),
+            has_selection: gallery.selected_count > 0,
+            new_label: new_label.as_ref(),
+            import_label: import_label.as_ref(),
+            share_label,
+            duplicate_label: duplicate_label.as_ref(),
+            stack_label: stack_label.as_ref(),
+            move_to_primary_label,
+            delete_label: delete_label.as_ref(),
+            can_stack_selection,
+            can_move_selection,
+            can_import: !is_trash,
+            can_create: !is_trash,
+            can_select: !is_trash && !gallery.items.is_empty(),
+            banner,
+            empty,
+            show_empty: gallery.empty,
+            hidden_hero_index: f.gallery_hidden_hero_index,
+            items: &items,
+            rename,
+            drop_target: self.drop_target,
+            drag_ghost,
+            scroll_key: state.gallery_scroll.key(),
+            scroll_offset_y: state.gallery_scroll.offset_y(),
+            scrollbar_presentation: f
+                .scrollbars
+                .presentation(state.gallery_scroll.key(), state.gallery_scroll.has_active_drag()),
+            scroll_transforms: &self.scroll_transforms,
+            a11y_root_label: root_a11y.as_ref(),
+            a11y_grid_label: &gallery.title,
+            open_badge: open_badge.as_ref(),
+            device_badge: device_badge.as_ref(),
+            cloud_badge: cloud_badge.as_ref(),
+            downloading_badge: downloading_badge.as_ref(),
+        };
+
+        let (parts, mounted) = out.with_effect(f.gallery_effect, |out| {
+            out.with_interactive(f.gallery_interactive, |out| {
+                mount_gallery_screen(out, ComponentKey::Gallery, mount, &f.theme, &content)
+            })
+        });
+
+        self.item_rects = mounted.item_rects.clone();
+        self.back_rect = mounted.back_rect;
+        self.scrollbar_track = mounted.scrollbar_track;
+        self.grid_cols = mounted.spec.grid.cols().max(1);
+        self.viewport_rows = ((mounted.spec.scroll_viewport.height / mounted.spec.grid.row_stride().max(1.0)).floor() as usize).max(1);
+
+        let border_w = f.theme.gallery_tokens().card_border.width;
+        let mut entry_preview_rects = HashMap::with_capacity(mounted.item_rects.len());
+        for &(index, _, _) in &mounted.item_rects {
+            if let Some(GalleryItem::Drawing(d)) = gallery.items.get(index) {
+                let aspect = d
+                    .canvas_size
+                    .filter(|&[w, h]| w > 0 && h > 0)
+                    .map(|[w, h]| w as f32 / h as f32);
+                let paper_rect = mounted.spec.slot_paper_rect(
+                    index,
+                    mounted.scroll_scope.offset_y,
+                    border_w,
+                    aspect,
+                );
+                entry_preview_rects.insert(gallery_thumb_key(&d.id), paper_rect);
+            }
+        }
+
+        let mut requested = Vec::new();
+        for index in mounted.prefetch_range.clone() {
+            match gallery.items.get(index) {
+                Some(GalleryItem::Drawing(d)) if !d.id.is_pending() => {
+                    let stamp = drawing_stamp(d.modified_ms, d.bytes);
+                    if needs_thumb_request(state, &d.id, stamp) {
+                        requested.push((d.id.clone(), gallery_thumb_key(&d.id), stamp));
+                    }
+                }
+                Some(GalleryItem::Drawing(_)) => {}
+                Some(GalleryItem::Stack(s)) => {
+                    let stamp = drawing_stamp(s.modified_ms, s.count as u64);
+                    for reference in s.previews.iter().take(3) {
+                        if needs_thumb_request(state, reference, stamp) {
+                            requested.push((reference.clone(), gallery_thumb_key(reference), stamp));
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        self.output = PanelRenderOutput {
+            requested_gallery_thumbs: requested,
+            ..PanelRenderOutput::default()
+        };
+
+        inputs.publish((mount, parts, entry_preview_rects), |ctx, (mount, parts, rects)| {
+            let state = ctx.state();
+            state.parts_builder.publish(mount, MountedParts::Gallery(parts));
+            *state.gallery_item_rects.borrow_mut() = rects;
+        });
+    }
+
+    pub(crate) fn handle_pointer(
+        &mut self,
+        ctx: &mut CapyEventCtx<'_>,
+        hit: Option<LocalHit>,
+        hit_rect: Rect,
+        event: &PointerEvent,
+        interaction: Interaction,
+    ) -> Update<AppIntent> {
+        let part = hit.and_then(|h| ctx.parts().gallery(h));
+        if ctx.state().gallery_rename.is_open()
+            && (part == Some(GalleryPart::RenameField) || ctx.state().gallery_rename.is_selecting())
+        {
+            let over = part == Some(GalleryPart::RenameField);
+            let update = ctx.state_mut().gallery_rename.pointer(event, over);
+            return self.translate_rename_update(update);
+        }
+        if let Some(update) = self.handle_drag(ctx, part, hit_rect, event) {
+            return update;
+        }
+        if (part == Some(GalleryPart::Scrollbar) || ctx.state().gallery_scroll.has_active_drag())
+            && let Some(update) = ctx
+                .state_mut()
+                .gallery_scroll
+                .handle_scrollbar_pointer(event, self.scrollbar_track)
+        {
+            return update;
+        }
+        let Some(part) = part else {
+            return Update::ignored();
+        };
+        match part {
+            GalleryPart::WindowControl(button) => ctx
+                .state_mut()
+                .window_chrome
+                .handle_pointer(false, Some(button), event, interaction)
+                .unwrap_or_else(Update::ignored),
+            GalleryPart::DragRegion => ctx
+                .state_mut()
+                .window_chrome
+                .handle_pointer(true, None, event, interaction)
+                .unwrap_or_else(Update::ignored),
+            GalleryPart::Background | GalleryPart::Scrollbar => Update::ignored(),
+            part => button_pointer_update(event, || self.activate_part(ctx, part)),
+        }
+    }
+
+    fn handle_drag(
+        &mut self,
+        ctx: &mut CapyEventCtx<'_>,
+        part: Option<GalleryPart>,
+        grab: Rect,
+        event: &PointerEvent,
+    ) -> Option<Update<AppIntent>> {
+        let snap = ctx.state().snapshot.clone()?;
+        let gallery = &snap.gallery;
+        if gallery.select_mode || matches!(gallery.route, GalleryRoute::Trash) {
+            self.drag = None;
+            self.drop_target = None;
+            return None;
+        }
+        if Pickup::Hold.lifts(event) {
+            let GalleryPart::Item(index) = part? else { return None };
+            find_drawing_ref(gallery, index)?;
+            self.drag = Some(ReorderDrag::pickup(index, event, grab));
+            self.drop_target = None;
+            return Some(Update::consumed().with_capture().with_rebuild());
+        }
+        let drag = self.drag.as_mut()?;
+        let dragged_index = *drag.source();
+        let tracked = drag.track(event, || 0);
+        let step = tracked.intents_iter().next().copied();
+        let mut update = tracked.flat_map(|_| Update::consumed()).with_rebuild();
+        match step {
+            Some(ReorderStep::Moved(pos)) => {
+                self.drop_target = self.find_stack_drop_target(gallery, dragged_index, pos);
+                Some(update.with_consumed(true))
+            }
+            Some(ReorderStep::Dropped(pos)) => {
+                let target = self.find_stack_drop_target(gallery, dragged_index, pos);
+                let over_back = matches!(gallery.route, GalleryRoute::Stack { .. })
+                    && self.back_rect.is_some_and(|rect| rect.contains(pos));
+                self.drag = None;
+                self.drop_target = None;
+                if let Some(dragged_ref) = find_drawing_ref(gallery, dragged_index).cloned() {
+                    if over_back {
+                        update.push_intent(AppIntent::from(UiAction::Gallery {
+                            action: GalleryAction::Unstack { targets: vec![dragged_ref] },
+                        }));
+                    } else if let Some(target_idx) = target {
+                        match gallery.items.get(target_idx) {
+                            Some(GalleryItem::Drawing(other)) => {
+                                update.push_intent(AppIntent::from(UiAction::Gallery {
+                                    action: GalleryAction::Stack {
+                                        targets: vec![other.id.clone(), dragged_ref],
+                                        into_stack: None,
+                                    },
+                                }));
+                            }
+                            Some(GalleryItem::Stack(stack)) if !stack.is_trash => {
+                                update.push_intent(AppIntent::from(UiAction::Gallery {
+                                    action: GalleryAction::Stack {
+                                        targets: vec![dragged_ref],
+                                        into_stack: Some(stack.name.clone()),
+                                    },
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(update.with_consumed(true))
+            }
+            Some(ReorderStep::Cancelled) => {
+                self.drag = None;
+                self.drop_target = None;
+                Some(update.with_consumed(true))
+            }
+            None => Some(update.with_consumed(true)),
+        }
+    }
+
+    fn find_stack_drop_target(
+        &self,
+        gallery: &GalleryView,
+        dragged_index: usize,
+        pos: [f32; 2],
+    ) -> Option<usize> {
+        if !matches!(gallery.route, GalleryRoute::Root) {
+            return None;
+        }
+        for &(index, _, preview) in &self.item_rects {
+            if index == dragged_index {
+                continue;
+            }
+            if matches!(gallery.items.get(index), Some(GalleryItem::Stack(s)) if s.is_trash) {
+                continue;
+            }
+            if StackDropZone::new(preview).contains(pos) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    fn activate_part(&mut self, ctx: &mut CapyEventCtx<'_>, part: GalleryPart) -> Update<AppIntent> {
+        let Some(snap) = ctx.state().snapshot.clone() else {
+            return Update::consumed();
+        };
+        let gallery = &snap.gallery;
+        match part {
+            GalleryPart::Back => action_update(GalleryAction::LeaveStack),
+            GalleryPart::NewDrawing | GalleryPart::EmptyNew => action_update(GalleryAction::CreateNew),
+            GalleryPart::Import | GalleryPart::EmptyImport => action_update(GalleryAction::Import),
+            GalleryPart::EmptyReconnect => action_update(GalleryAction::ReconnectFolder),
+            GalleryPart::SelectToggle => action_update(GalleryAction::ToggleSelectMode),
+            GalleryPart::SelectAll => action_update(GalleryAction::SelectAll),
+            GalleryPart::BulkShare => action_update(GalleryAction::Share { targets: selected_targets(gallery) }),
+            GalleryPart::BulkDuplicate => action_update(GalleryAction::Duplicate { targets: selected_targets(gallery) }),
+            GalleryPart::BulkStack => action_update(GalleryAction::Stack {
+                targets: selected_targets(gallery),
+                into_stack: None,
+            }),
+            GalleryPart::BulkMoveToPrimary => action_update(GalleryAction::MoveToPrimary { targets: selected_targets(gallery) }),
+            GalleryPart::BulkDelete => {
+                let targets = selected_targets(gallery);
+                if matches!(gallery.route, GalleryRoute::Trash) {
+                    action_update(GalleryAction::DeletePermanently { targets })
+                } else {
+                    action_update(GalleryAction::Delete { targets })
+                }
+            }
+            GalleryPart::EmptyTrash => action_update(GalleryAction::EmptyTrash),
+            GalleryPart::BannerPrimary => self.dispatch_banner_action(gallery, 0),
+            GalleryPart::BannerSecondary => self.dispatch_banner_action(gallery, 1),
+            GalleryPart::BannerDismiss => action_update(GalleryAction::DismissNotice),
+            GalleryPart::ItemTitle(index) => {
+                if gallery.select_mode || matches!(gallery.route, GalleryRoute::Trash) {
+                    return self.activate_item(ctx, gallery, index);
+                }
+                match gallery.items.get(index) {
+                    Some(GalleryItem::Drawing(d)) => action_update(GalleryAction::BeginRename {
+                        target: RenameTarget::Drawing(d.id.clone()),
+                    }),
+                    Some(GalleryItem::Stack(s)) if !s.is_trash => action_update(GalleryAction::BeginRename {
+                        target: RenameTarget::Stack { name: s.name.clone() },
+                    }),
+                    _ => Update::consumed(),
+                }
+            }
+            GalleryPart::Item(index) => {
+                self.focused_index = Some(index);
+                self.activate_item(ctx, gallery, index)
+            }
+            _ => Update::consumed(),
+        }
+    }
+
+    fn dispatch_banner_action(&self, gallery: &GalleryView, slot: usize) -> Update<AppIntent> {
+        let Some(banner) = gallery.banner.as_ref() else { return Update::consumed() };
+        let Some(action) = banner
+            .actions
+            .iter()
+            .filter(|a| a.kind != GalleryBannerActionKind::Dismiss)
+            .nth(slot)
+        else {
+            return Update::consumed();
+        };
+        match action.kind {
+            GalleryBannerActionKind::Retry => action_update(GalleryAction::RetryFolder),
+            GalleryBannerActionKind::SaveCopy => {
+                Update::intent(AppIntent::from(UiAction::Invoke { command: CommandId::SaveDocumentAs }))
+            }
+            GalleryBannerActionKind::ChooseFolder => action_update(GalleryAction::ReconnectFolder),
+            GalleryBannerActionKind::Dismiss => action_update(GalleryAction::DismissNotice),
+        }
+    }
+
+    fn activate_item(
+        &mut self,
+        ctx: &mut CapyEventCtx<'_>,
+        gallery: &GalleryView,
+        index: usize,
+    ) -> Update<AppIntent> {
+        let Some(item) = gallery.items.get(index) else { return Update::consumed() };
+        match item {
+            GalleryItem::Drawing(d) => {
+                if gallery.select_mode {
+                    action_update(GalleryAction::ToggleSelect { target: d.id.clone() })
+                } else {
+                    let key = gallery_thumb_key(&d.id);
+                    let live_hero_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
+                    let keep_live_hero = ctx.state().screen_switch.is_animating()
+                        && ctx.state().screen_switch.hero_key() == Some(key)
+                        && ctx.state().transition_hero_texture == Some(live_hero_slot);
+                    ctx.state_mut().last_gallery_hero_key = key;
+                    if !keep_live_hero {
+                        let tex = resolve_drawing_texture(ctx.state(), &d.id);
+                        if tex.is_some() {
+                            ctx.state_mut().transition_hero_texture = tex;
+                            ctx.state_mut().transition_hero_placement = [0.0, 0.0, 1.0, 1.0];
+                        }
+                    }
+                    action_update(GalleryAction::OpenDrawing { target: d.id.clone() })
+                }
+            }
+            GalleryItem::Stack(s) => {
+                if s.is_trash {
+                    action_update(GalleryAction::EnterTrash)
+                } else {
+                    action_update(GalleryAction::EnterStack { name: s.name.clone() })
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_context_menu(
+        &mut self,
+        ctx: &CapyEventCtx<'_>,
+        hit: Option<LocalHit>,
+        hit_rect: Rect,
+        contact: Option<[f32; 2]>,
+    ) -> Update<AppIntent> {
+        let Some(hit) = hit else { return Update::ignored() };
+        let Some(snap) = ctx.state().snapshot.as_deref() else { return Update::ignored() };
+        let index = match ctx.parts().gallery(hit) {
+            Some(GalleryPart::Item(index) | GalleryPart::ItemTitle(index)) => index,
+            _ => return Update::ignored(),
+        };
+        let Some(menu) = snap
+            .gallery
+            .item_context_menu(index, snap.settings.platform, &snap.settings.localization)
+        else {
+            return Update::ignored();
+        };
+        let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
+        let opener = Some((hit.mount, Some(GalleryPart::Item(index).node())));
+        Update::intent(MenuSource::Frozen(AppPopupKey::GalleryItem { index }, Arc::new(menu)).open(anchor, opener))
+            .with_consumed(true)
+    }
+
+    pub(crate) fn handle_key(&mut self, ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppIntent> {
+        if ctx.state().gallery_rename.is_open() {
+            let update = ctx.state_mut().gallery_rename.key(key);
+            return self.translate_rename_update(update);
+        }
+        let Some(snap) = ctx.state().snapshot.clone() else { return Update::ignored() };
+        let gallery = &snap.gallery;
+        if key.keysym == KEYSYM_ESCAPE {
+            if gallery.select_mode {
+                return action_update(GalleryAction::ToggleSelectMode);
+            }
+            if !matches!(gallery.route, GalleryRoute::Root) {
+                return action_update(GalleryAction::LeaveStack);
+            }
+            if gallery.can_return_to_canvas {
+                return action_update(GalleryAction::ReturnToCanvas);
+            }
+            return Update::ignored();
+        }
+        if key.modifiers.primary_chord()
+            && matches!(key.keysym, POLICY_LOWER_A | POLICY_UPPER_A)
+            && !gallery.items.is_empty()
+            && !matches!(gallery.route, GalleryRoute::Trash)
+        {
+            return action_update(GalleryAction::SelectAll);
+        }
+        let current = self.focused_item_index(ctx, gallery.items.len());
+        let rtl = ctx.state().window_chrome.chrome().rtl;
+        if let Some(next) = grid_nav(
+            current.unwrap_or(0),
+            gallery.items.len(),
+            self.grid_cols,
+            rtl,
+            key,
+        ) {
+            self.focused_index = Some(next);
+            let mut out = Update::consumed().with_focus(GalleryPart::Item(next).node()).with_rebuild();
+            let scroll_key = ctx.state().gallery_scroll.key();
+            if let Some(binding) = ctx.layout().scroll_bindings.get(&scroll_key).copied() {
+                let row = next / self.grid_cols.max(1);
+                let row_h = (binding.viewport_rect.height + binding.max_scroll_y)
+                    / gallery.items.len().div_ceil(self.grid_cols.max(1)).max(1) as f32;
+                out.merge(ctx.state_mut().gallery_scroll.reveal(row as f32 * row_h, row_h, binding));
+            }
+            return out;
+        }
+        let Some(index) = current else { return Update::ignored() };
+        match key.keysym {
+            KEYSYM_RETURN | KEYSYM_KP_ENTER => self.activate_item(ctx, gallery, index),
+            KEYSYM_SPACE => {
+                if gallery.select_mode {
+                    if let Some(target) = find_drawing_ref(gallery, index).cloned() {
+                        return action_update(GalleryAction::ToggleSelect { target });
+                    }
+                    Update::consumed()
+                } else {
+                    self.activate_item(ctx, gallery, index)
+                }
+            }
+            KEYSYM_F2 if !matches!(gallery.route, GalleryRoute::Trash) => match gallery.items.get(index) {
+                Some(GalleryItem::Drawing(d)) => action_update(GalleryAction::BeginRename {
+                    target: RenameTarget::Drawing(d.id.clone()),
+                }),
+                Some(GalleryItem::Stack(s)) if !s.is_trash => action_update(GalleryAction::BeginRename {
+                    target: RenameTarget::Stack { name: s.name.clone() },
+                }),
+                _ => Update::ignored(),
+            },
+            KEYSYM_DELETE | KEYSYM_BACKSPACE => match gallery.items.get(index) {
+                Some(GalleryItem::Drawing(d)) => {
+                    if matches!(gallery.route, GalleryRoute::Trash) {
+                        action_update(GalleryAction::DeletePermanently { targets: vec![d.id.clone()] })
+                    } else {
+                        action_update(GalleryAction::Delete { targets: vec![d.id.clone()] })
+                    }
+                }
+                Some(GalleryItem::Stack(s)) if !s.is_trash => {
+                    action_update(GalleryAction::DeleteStack { name: s.name.clone() })
+                }
+                _ => Update::ignored(),
+            },
+            _ => Update::ignored(),
+        }
+    }
+
+    pub(crate) fn handle_ime(&mut self, ctx: &mut CapyEventCtx<'_>, ime: &ImeEvent) -> Update<AppIntent> {
+        if !ctx.state().gallery_rename.is_open() {
+            return Update::ignored();
+        }
+        let update = ctx.state_mut().gallery_rename.ime(ime);
+        self.translate_rename_update(update)
+    }
+
+    pub(crate) fn handle_focus_lost(&mut self, ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) -> Update<AppIntent> {
+        if !ctx.state().gallery_rename.is_open() {
+            return Update::ignored();
+        }
+        let update = ctx.state_mut().gallery_rename.blur(node);
+        self.translate_rename_update(update)
+    }
+
+    pub(crate) fn accessibility_action(
+        &mut self,
+        ctx: &mut CapyEventCtx<'_>,
+        req: &ActionRequest,
+    ) -> Option<Update<AppIntent>> {
+        if req.action != Action::Click {
+            return None;
+        }
+        let snap = ctx.state().snapshot.clone()?;
+        let gallery = &snap.gallery;
+        for index in 0..gallery.items.len() {
+            if GalleryPart::Item(index).node() == req.target_node {
+                self.focused_index = Some(index);
+                return Some(self.activate_item(ctx, gallery, index));
+            }
+        }
+        for part in [
+            GalleryPart::Back,
+            GalleryPart::NewDrawing,
+            GalleryPart::EmptyNew,
+            GalleryPart::Import,
+            GalleryPart::EmptyImport,
+            GalleryPart::EmptyReconnect,
+            GalleryPart::SelectToggle,
+            GalleryPart::SelectAll,
+            GalleryPart::BulkShare,
+            GalleryPart::BulkDuplicate,
+            GalleryPart::BulkStack,
+            GalleryPart::BulkMoveToPrimary,
+            GalleryPart::BulkDelete,
+            GalleryPart::EmptyTrash,
+            GalleryPart::BannerPrimary,
+            GalleryPart::BannerSecondary,
+            GalleryPart::BannerDismiss,
+        ] {
+            if part.node() == req.target_node {
+                return Some(self.activate_part(ctx, part));
+            }
+        }
+        None
+    }
+
+    fn focused_item_index(&self, ctx: &CapyEventCtx<'_>, count: usize) -> Option<usize> {
+        if count == 0 {
+            return None;
+        }
+        if let Some(focused) = ctx.focused() {
+            for index in 0..count {
+                if GalleryPart::Item(index).node() == focused {
+                    return Some(index);
+                }
+            }
+        }
+        self.focused_index.filter(|&index| index < count)
+    }
+
+    fn translate_rename_update(&mut self, update: Update<TextFieldEvent>) -> Update<AppIntent> {
+        update.flat_map(|event| match event {
+            TextFieldEvent::Edited(text) => action_update(GalleryAction::EditRename { text }),
+            TextFieldEvent::Submitted(_) | TextFieldEvent::Blurred(_) => {
+                action_update(GalleryAction::CommitRename)
+            }
+            TextFieldEvent::Cancelled => action_update(GalleryAction::CancelRename),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use accesskit::{Role, Toggled};
+    use ctk::text_edit::{
+        KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_F2, KEYSYM_LEFT, KEYSYM_RETURN,
+        KEYSYM_RIGHT, KEYSYM_SPACE, KeyModifiers, KeyPress,
+    };
+    use layer_ui::gallery::{
+        CloudState, FolderId, GalleryAction, GalleryDrawing, GalleryEntryId, GalleryItem,
+        GalleryRef, GalleryRoute, GalleryStack, GalleryView, RenameTarget, ScreenMode,
+    };
+    use layer_ui::{Platform, UiAction, UiSnapshot, WorkspacePreset};
+
+    use crate::tests::{apply_host_measurements, test_session_with_preset};
+    use crate::{AppOutputOp, SessionCommand, WorkspaceHost};
+
+    fn key(keysym: u32) -> KeyPress {
+        KeyPress {
+            keysym,
+            utf8: String::new(),
+            modifiers: KeyModifiers::default(),
+        }
+    }
+
+    fn sample_ref(name: &str) -> GalleryRef {
+        GalleryRef {
+            folder: FolderId::primary(),
+            entry: GalleryEntryId(format!("{name}.capy")),
+        }
+    }
+
+    fn sample_drawing(name: &str, open: bool, fallback: bool) -> GalleryItem {
+        GalleryItem::Drawing(GalleryDrawing {
+            id: sample_ref(name),
+            name: name.into(),
+            stack: None,
+            canvas_size: Some([1920, 1080]),
+            modified_ms: 1_700_000_000_000,
+            bytes: 4096,
+            open_tab: open.then_some(1),
+            on_this_device: fallback,
+            cloud: CloudState::Local,
+            deleted_ms: None,
+            original_stack: None,
+        })
+    }
+
+    fn gallery_snapshot(base: &UiSnapshot, gallery: GalleryView) -> Arc<UiSnapshot> {
+        let mut snap = base.clone();
+        snap.gallery = Arc::new(gallery);
+        Arc::new(snap)
+    }
+
+    fn gallery_actions(ops: &[AppOutputOp]) -> Vec<GalleryAction> {
+        ops.iter()
+            .filter_map(|op| match op {
+                AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action })) => {
+                    Some(action.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gallery_a11y_keyboard_navigation_rtl_and_themes() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        ctk::with_shared_measurer(|m| {
+            m.fonts().wait_until_ready();
+            m.sync_fonts();
+        });
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+
+        let alpha = sample_ref("Alpha");
+        let beta = sample_ref("Beta");
+        let mut view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![
+                sample_drawing("Alpha", true, false),
+                sample_drawing("Beta", false, true),
+                sample_drawing("Gamma", false, false),
+                sample_drawing("Delta", false, false),
+                sample_drawing("Epsilon", false, false),
+                GalleryItem::Stack(GalleryStack {
+                    name: "Studies".into(),
+                    count: 2,
+                    previews: vec![],
+                    modified_ms: 1_700_000_000_000,
+                    has_open_tab: false,
+                    has_on_this_device: false,
+                    is_trash: false,
+                }),
+            ],
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        for dark in [false, true] {
+            let _ = host.build_scene(viewport, 1.0, Some(dark), 1_000_000_000);
+        }
+
+        let tree = host.build_accessibility_tree();
+        let grid = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Grid)
+            .expect("gallery accessibility grid");
+        assert!(grid.1.children().len() >= 6);
+        let cell_nodes: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Cell)
+            .collect();
+        assert_eq!(cell_nodes.len(), 6);
+        let alpha_label = cell_nodes[0].1.label().unwrap_or_default();
+        assert!(alpha_label.contains("Alpha") && alpha_label.contains("1,920") && alpha_label.contains("Open"), "{alpha_label}");
+        let beta_label = cell_nodes[1].1.label().unwrap_or_default();
+        assert!(beta_label.contains("Beta") && beta_label.contains("1,920") && beta_label.contains("On this device"), "{beta_label}");
+
+        let ltr_x0 = cell_nodes[0].1.bounds().unwrap().x0;
+        let ltr_x1 = cell_nodes[1].1.bounds().unwrap().x0;
+        assert!(ltr_x0 < ltr_x1, "LTR item 0 ({ltr_x0}) should sit left of item 1 ({ltr_x1})");
+
+        let right = host.key_event(&key(KEYSYM_RIGHT), 1_010_000_000);
+        assert!(right.consumed);
+        let enter = host.key_event(&key(KEYSYM_RETURN), 1_020_000_000);
+        assert_eq!(
+            gallery_actions(&enter.ops),
+            vec![GalleryAction::OpenDrawing { target: beta.clone() }]
+        );
+
+        let f2 = host.key_event(&key(KEYSYM_F2), 1_030_000_000);
+        assert_eq!(
+            gallery_actions(&f2.ops),
+            vec![GalleryAction::BeginRename {
+                target: RenameTarget::Drawing(beta.clone()),
+            }]
+        );
+
+        let del = host.key_event(&key(KEYSYM_DELETE), 1_040_000_000);
+        assert_eq!(
+            gallery_actions(&del.ops),
+            vec![GalleryAction::Delete { targets: vec![beta.clone()] }]
+        );
+
+        let down = host.key_event(&key(KEYSYM_DOWN), 1_050_000_000);
+        assert!(down.consumed);
+        let down_enter = host.key_event(&key(KEYSYM_RETURN), 1_060_000_000);
+        assert!(
+            matches!(
+                gallery_actions(&down_enter.ops).as_slice(),
+                [GalleryAction::OpenDrawing { target }] if target != &beta
+            ) || matches!(
+                gallery_actions(&down_enter.ops).as_slice(),
+                [GalleryAction::EnterStack { .. }]
+            )
+        );
+
+        view.select_mode = true;
+        view.selected = BTreeSet::from([alpha.clone()]);
+        view.selected_count = 1;
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 1_070_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_080_000_000);
+        let sel_tree = host.build_accessibility_tree();
+        let sel_cells: Vec<_> = sel_tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Cell)
+            .collect();
+        assert_eq!(sel_cells[0].1.is_selected(), Some(true));
+        assert_eq!(sel_cells[0].1.toggled(), Some(Toggled::True));
+        assert_eq!(sel_cells[1].1.is_selected(), Some(false));
+        assert_eq!(sel_cells[1].1.toggled(), Some(Toggled::False));
+
+        let _ = host.key_event(&key(ctk::text_edit::KEYSYM_HOME), 1_090_000_000);
+        let space = host.key_event(&key(KEYSYM_SPACE), 1_100_000_000);
+        assert_eq!(
+            gallery_actions(&space.ops),
+            vec![GalleryAction::ToggleSelect { target: alpha.clone() }]
+        );
+        let esc = host.key_event(&key(KEYSYM_ESCAPE), 1_110_000_000);
+        assert_eq!(gallery_actions(&esc.ops), vec![GalleryAction::ToggleSelectMode]);
+
+        view.select_mode = false;
+        view.selected.clear();
+        view.selected_count = 0;
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 1_120_000_000);
+        let chrome = ctk::WindowChromeState::default().with_rtl(true);
+        host.set_window_chrome(chrome);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_130_000_000);
+        let rtl_tree = host.build_accessibility_tree();
+        let rtl_cells: Vec<_> = rtl_tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Cell)
+            .collect();
+        let rtl_x0 = rtl_cells[0].1.bounds().unwrap().x0;
+        let rtl_x1 = rtl_cells[1].1.bounds().unwrap().x0;
+        assert!(rtl_x0 > rtl_x1, "RTL item 0 ({rtl_x0}) should sit right of item 1 ({rtl_x1})");
+
+        let _ = host.key_event(&key(ctk::text_edit::KEYSYM_HOME), 1_140_000_000);
+        let left_in_rtl = host.key_event(&key(KEYSYM_LEFT), 1_150_000_000);
+        assert!(left_in_rtl.consumed);
+        let rtl_enter = host.key_event(&key(KEYSYM_RETURN), 1_160_000_000);
+        assert_eq!(
+            gallery_actions(&rtl_enter.ops),
+            vec![GalleryAction::OpenDrawing { target: beta }]
+        );
+
+        let esc_return = host.key_event(&key(KEYSYM_ESCAPE), 1_170_000_000);
+        assert_eq!(gallery_actions(&esc_return.ops), vec![GalleryAction::ReturnToCanvas]);
+    }
+
+    fn switch_sample(host: &WorkspaceHost, now_ns: u64) -> ctk::ScreenSwitchSample {
+        host.screen_switch()
+            .sample(now_ns, layer_ui_kit::CAPY_METRICS.motion.shared_element())
+    }
+
+    #[test]
+    fn transitions_sequence_chrome_hide_live_canvas_and_never_overlap_screens() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+
+        let alpha = sample_ref("Alpha");
+        let mut view = GalleryView {
+            screen: ScreenMode::Canvas,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", true, false)],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1920, 1080]),
+            active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+
+        let close_start = 2_000_000_000u64;
+        view.screen = ScreenMode::Gallery;
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), close_start);
+        for ms in [0u64, 50, 99, 100, 110, 120, 180, 239, 240] {
+            let t = close_start + ms * 1_000_000;
+            let _ = host.build_scene(viewport, 1.0, Some(true), t);
+            let s = switch_sample(&host, t);
+            assert!(
+                !(s.show_primary && s.show_secondary),
+                "close at {ms}ms overlapped canvas chrome and gallery: {s:?}"
+            );
+            assert!(s.hide_live_canvas, "close at {ms}ms must keep live canvas hidden: {s:?}");
+            if ms < 240 {
+                assert!(s.hero_rect.is_some(), "close at {ms}ms must target real tile hero: {s:?}");
+            }
+        }
+
+        let open_start = 3_000_000_000u64;
+        let mut closed_item = sample_drawing("Alpha", false, false);
+        if let GalleryItem::Drawing(d) = &mut closed_item {
+            d.open_tab = None;
+        }
+        view.items = vec![closed_item];
+        view.screen = ScreenMode::Canvas;
+        host.update_snapshot(gallery_snapshot(&base, view), open_start);
+        for ms in [0u64, 50, 99, 100, 110, 120, 180, 239, 240, 300] {
+            let t = open_start + ms * 1_000_000;
+            let _ = host.build_scene(viewport, 1.0, Some(true), t);
+            let s = switch_sample(&host, t);
+            assert!(
+                !(s.show_primary && s.show_secondary),
+                "open at {ms}ms overlapped gallery and canvas chrome: {s:?}"
+            );
+            assert!(
+                s.hide_live_canvas,
+                "open at {ms}ms must keep live canvas hidden until CanvasReady: {s:?}"
+            );
+        }
+        let ready_t = open_start + 320_000_000;
+        assert!(host.note_canvas_ready(ready_t));
+        let _ = host.build_scene(viewport, 1.0, Some(true), ready_t + 20_000_000);
+        let fade = switch_sample(&host, ready_t + 20_000_000);
+        assert!(!fade.hide_live_canvas, "late CanvasReady uncovers live canvas during cross-fade");
+        assert!(fade.hero_opacity > 0.0 && fade.hero_opacity < 1.0);
+    }
+
+    #[test]
+    fn create_flies_paper_stand_in_at_document_aspect_without_stale_texture() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+
+        let mut view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", false, false)],
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        host.set_transition_hero_texture(Some(999));
+
+        let create_start = 2_000_000_000u64;
+        view.screen = ScreenMode::Canvas;
+        view.active_drawing = None;
+        view.active_canvas_size = Some([800, 1200]);
+        view.active_paper_color = Some([0.96, 0.92, 0.84, 1.0]);
+        host.update_snapshot(gallery_snapshot(&base, view), create_start);
+        assert_eq!(host.transition_hero_texture(), None, "create must not reuse a stale texture");
+
+        let _ = host.build_scene(viewport, 1.0, Some(true), create_start);
+        let start = switch_sample(&host, create_start);
+        let start_rect = start.hero_rect.expect("create stand-in flies from slot 0");
+        let start_aspect = start_rect.width / start_rect.height;
+        assert!((start_aspect - (800.0 / 1200.0)).abs() < 0.05, "start rect aspect {start_aspect}");
+        assert!(start_rect.width < viewport[0] * 0.5, "start rect must be slot 0, not full viewport");
+
+        let hold_t = create_start + 300_000_000;
+        let _ = host.build_scene(viewport, 1.0, Some(true), hold_t);
+        let hold = switch_sample(&host, hold_t);
+        let end_rect = hold.hero_rect.expect("create stand-in holds until CanvasReady");
+        let end_aspect = end_rect.width / end_rect.height;
+        assert!((end_aspect - (800.0 / 1200.0)).abs() < 0.02, "end rect aspect {end_aspect}");
+        assert!(end_rect.height < viewport[1] * 0.95, "end rect uses fitted 0.9 margin, not full viewport");
+        assert!(hold.hide_live_canvas);
+    }
+
+    #[test]
+    fn same_target_mid_transition_press_reverses_smoothly_and_other_target_snaps() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+
+        let alpha = sample_ref("Alpha");
+        let beta = sample_ref("Beta");
+        let mut view = GalleryView {
+            screen: ScreenMode::Canvas,
+            route: GalleryRoute::Root,
+            items: vec![
+                sample_drawing("Alpha", true, false),
+                sample_drawing("Beta", false, false),
+            ],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1920, 1080]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let center_of = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+        let gallery_btn_rect = host
+            .latest_layout()
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| {
+                matches!(
+                    host.latest_layout().parts.panel(*hit),
+                    Some((
+                        layer_ui::Panel::Commands,
+                        crate::panels::PanelPart::ToolbarTile {
+                            control: layer_ui::ToolbarControl::Command { command: layer_ui::CommandId::Gallery },
+                            ..
+                        }
+                    ))
+                )
+                .then_some(*rect)
+            })
+            .expect("Paint commands Gallery tile rect");
+        let grid_spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+            viewport,
+            ctk::EdgeInsets::default(),
+            0.0,
+            false,
+            false,
+            false,
+            false,
+            2,
+        );
+        let tile0_rect = grid_spec.cell_rect_in_viewport(0, 0.0);
+        let tile0_center = center_of(tile0_rect);
+        let tile1_center = center_of(grid_spec.cell_rect_in_viewport(1, 0.0));
+
+        let close_start = 2_000_000_000u64;
+        view.screen = ScreenMode::Gallery;
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), close_start);
+        let _ = host.build_scene(viewport, 1.0, Some(true), close_start + 60_000_000);
+        host.record_submitted_scene(2);
+        host.ack_scene_presented(2);
+        assert!(switch_sample(&host, close_start + 60_000_000).active);
+
+        let down_close = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Down,
+            tile0_center,
+            viewport,
+            close_start + 60_000_000,
+        );
+        let out_down = host.dispatch_pointer_for_scene(down_close, 2, None);
+        assert!(out_down.consumed);
+        assert!(
+            !host.is_gallery_settled(),
+            "pressing the leaving tile mid-close must keep the transition active for reversal"
+        );
+        let up_close = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Up,
+            tile0_center,
+            viewport,
+            close_start + 75_000_000,
+        );
+        let out_up = host.dispatch_pointer_for_scene(up_close, 2, None);
+        assert_eq!(
+            gallery_actions(&out_up.ops),
+            vec![GalleryAction::OpenDrawing { target: alpha.clone() }],
+            "tapping the leaving tile mid-close opens it"
+        );
+
+        let reverse_open_at = close_start + 80_000_000;
+        let pre_open_rect = switch_sample(&host, reverse_open_at)
+            .hero_rect
+            .expect("hero rect right before close->open reversal");
+        assert!(
+            pre_open_rect.width > tile0_rect.width + 40.0,
+            "pre-reversal rect must still be mid-flight above tile0: {pre_open_rect:?} vs {tile0_rect:?}"
+        );
+        view.screen = ScreenMode::Canvas;
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), reverse_open_at);
+        let at_open_reverse = switch_sample(&host, reverse_open_at)
+            .hero_rect
+            .expect("hero rect at close->open reversal");
+        assert!(
+            (at_open_reverse.width - pre_open_rect.width).abs() < 1.0
+                && (at_open_reverse.x - pre_open_rect.x).abs() < 1.0
+                && (at_open_reverse.y - pre_open_rect.y).abs() < 1.0,
+            "close->open reversal must start at the pre-reversal rect: pre={pre_open_rect:?} at={at_open_reverse:?}"
+        );
+        let after_open = switch_sample(&host, reverse_open_at + 16_000_000);
+        assert!(after_open.active && after_open.target == ctk::ScreenTarget::Primary);
+        let post_open_rect = after_open.hero_rect.expect("hero rect one frame after close->open reversal");
+        assert!(
+            post_open_rect.width > pre_open_rect.width && post_open_rect.width < viewport[0],
+            "one frame after close->open reversal must glide forward from pre-reversal rect: pre={pre_open_rect:?} post={post_open_rect:?}"
+        );
+
+        let gallery_btn_center = center_of(gallery_btn_rect);
+        let _ = host.build_scene(viewport, 1.0, Some(true), reverse_open_at + 40_000_000);
+        host.record_submitted_scene(3);
+        host.ack_scene_presented(3);
+        let down_open = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Down,
+            gallery_btn_center,
+            viewport,
+            reverse_open_at + 40_000_000,
+        );
+        let out_open_down = host.dispatch_pointer_for_scene(down_open, 3, None);
+        assert!(out_open_down.consumed);
+        assert!(
+            switch_sample(&host, reverse_open_at + 40_000_000).active,
+            "pressing Gallery mid-open must keep the transition active for reversal"
+        );
+        let up_open = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Up,
+            gallery_btn_center,
+            viewport,
+            reverse_open_at + 55_000_000,
+        );
+        let out_open_up = host.dispatch_pointer_for_scene(up_open, 3, None);
+        let activated_gallery = out_open_up.ops.iter().any(|op| {
+            matches!(
+                op,
+                AppOutputOp::Action(SessionCommand::Ui(UiAction::ActivateTile { panel: layer_ui::Panel::Commands, .. }))
+            )
+        });
+        assert!(activated_gallery, "Gallery press mid-open must reverse to Gallery: {:?}", out_open_up.ops);
+
+        let reverse_close_at = reverse_open_at + 60_000_000;
+        let pre_close_rect = switch_sample(&host, reverse_close_at)
+            .hero_rect
+            .expect("hero rect right before open->close reversal");
+        view.screen = ScreenMode::Gallery;
+        host.update_snapshot(gallery_snapshot(&base, view), reverse_close_at);
+        let at_close_reverse = switch_sample(&host, reverse_close_at)
+            .hero_rect
+            .expect("hero rect at open->close reversal");
+        assert!(
+            (at_close_reverse.width - pre_close_rect.width).abs() < 1.0
+                && (at_close_reverse.x - pre_close_rect.x).abs() < 1.0
+                && (at_close_reverse.y - pre_close_rect.y).abs() < 1.0,
+            "open->close reversal must start at the pre-reversal rect: pre={pre_close_rect:?} at={at_close_reverse:?}"
+        );
+        let after_close = switch_sample(&host, reverse_close_at + 16_000_000);
+        assert!(after_close.active && after_close.target == ctk::ScreenTarget::Secondary);
+        let post_close_rect = after_close.hero_rect.expect("hero rect one frame after open->close reversal");
+        assert!(
+            post_close_rect.width < pre_close_rect.width && post_close_rect.width > tile0_rect.width,
+            "one frame after open->close reversal must glide back toward tile0 from pre-reversal rect: pre={pre_close_rect:?} post={post_close_rect:?}"
+        );
+
+        let _ = host.build_scene(viewport, 1.0, Some(true), reverse_close_at + 32_000_000);
+        host.record_submitted_scene(4);
+        host.ack_scene_presented(4);
+        let down_other = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Down,
+            tile1_center,
+            viewport,
+            reverse_close_at + 32_000_000,
+        );
+        let out_other_down = host.dispatch_pointer_for_scene(down_other, 4, None);
+        assert!(out_other_down.consumed && out_other_down.needs_rebuild);
+        assert!(
+            host.is_gallery_settled(),
+            "pressing a different tile mid-close must snap first"
+        );
+        let up_other = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Up,
+            tile1_center,
+            viewport,
+            reverse_close_at + 48_000_000,
+        );
+        let out_other_up = host.dispatch_pointer_for_scene(up_other, 4, None);
+        assert_eq!(
+            gallery_actions(&out_other_up.ops),
+            vec![GalleryAction::OpenDrawing { target: beta }],
+            "pressing another tile mid-close opens that tile"
+        );
+    }
+
+    #[test]
+    fn phone_mid_close_tap_on_open_canvas_area_hits_ui_and_opens_tile() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [412.0_f32, 891.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [412, 891], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let mut view = GalleryView {
+            screen: ScreenMode::Canvas,
+            title: "Drawings".into(),
+            items: vec![sample_drawing("Alpha", true, false)],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([412, 549]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let tile0_spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+            viewport,
+            ctk::EdgeInsets::default(),
+            0.0,
+            true,
+            false,
+            false,
+            false,
+            1,
+        );
+        let tile0 = tile0_spec.cell_rect_in_viewport(0, 0.0);
+        let tile0_center = [tile0.x + tile0.width * 0.5, tile0.y + tile0.height * 0.5];
+
+        let close_start = 2_000_000_000u64;
+        view.screen = ScreenMode::Gallery;
+        host.update_snapshot(gallery_snapshot(&base, view), close_start);
+        let closing_built = host.build_scene(viewport, 1.0, Some(false), close_start + 60_000_000);
+        host.record_submitted_scene(2);
+        host.ack_scene_presented(2);
+        assert!(switch_sample(&host, close_start + 60_000_000).active);
+        assert!(
+            closing_built.scene.hit_regions.opaque_at(tile0_center),
+            "phone mid-close scene must route tile taps to UI rather than canvas"
+        );
+
+        let down = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Down,
+            tile0_center,
+            viewport,
+            close_start + 60_000_000,
+        );
+        let out_down = host.dispatch_pointer_for_scene(down, 2, None);
+        assert!(out_down.consumed);
+        assert!(!host.is_gallery_settled());
+
+        let up = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Up,
+            tile0_center,
+            viewport,
+            close_start + 75_000_000,
+        );
+        let out_up = host.dispatch_pointer_for_scene(up, 2, None);
+        assert_eq!(
+            gallery_actions(&out_up.ops),
+            vec![GalleryAction::OpenDrawing { target: alpha }],
+            "phone tap 60ms into close must open that tile"
+        );
+    }
+
+    #[test]
+    fn closing_flight_uses_fresh_slot_zero_rect_instead_of_stale_cached_tile_rect() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+
+        let mut view = GalleryView {
+            screen: ScreenMode::Gallery,
+            title: "Drawings".into(),
+            items: vec![
+                sample_drawing("Gamma", false, false),
+                sample_drawing("Beta", false, false),
+                sample_drawing("Alpha", true, false),
+            ],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1920, 1080]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+            viewport,
+            ctk::EdgeInsets::default(),
+            0.0,
+            false,
+            false,
+            false,
+            false,
+            3,
+        );
+        let border_w = layer_ui_kit::CapyTheme::dark_default().gallery_tokens().card_border.width;
+        let slot0_rect = spec.slot_paper_rect(0, 0.0, border_w, Some(1920.0 / 1080.0));
+        let slot2_rect = spec.slot_paper_rect(2, 0.0, border_w, Some(1920.0 / 1080.0));
+        assert!((slot0_rect.x - slot2_rect.x).abs() > 100.0);
+
+        view.screen = ScreenMode::Canvas;
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 2_000_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 2_500_000_000);
+
+        view.screen = ScreenMode::Gallery;
+        view.items = vec![
+            sample_drawing("Alpha", true, false),
+            sample_drawing("Gamma", false, false),
+            sample_drawing("Beta", false, false),
+        ];
+        view.active_drawing = Some(alpha);
+        let close_start = 3_000_000_000u64;
+        host.update_snapshot(gallery_snapshot(&base, view), close_start);
+        let near_end = switch_sample(&host, close_start + 235_000_000);
+        let hero = near_end.hero_rect.expect("closing hero rect near landing");
+        assert!(
+            (hero.x - slot0_rect.x).abs() < 8.0 && (hero.y - slot0_rect.y).abs() < 8.0,
+            "closing hero must land at fresh slot 0 ({slot0_rect:?}), not stale slot 2 ({slot2_rect:?}); got {hero:?}"
+        );
+    }
+
+    #[test]
+    fn transition_hero_placement_draws_partly_off_screen_canvas_at_clipped_sub_rect() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let mut view = GalleryView {
+            screen: ScreenMode::Canvas,
+            title: "Drawings".into(),
+            items: vec![sample_drawing("Alpha", true, false)],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1920, 1080]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+
+        let hero_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
+        host.set_transition_hero_image(Some(hero_slot), [0.25, 0.0, 1.0, 0.8]);
+
+        let close_start = 2_000_000_000u64;
+        view.screen = ScreenMode::Gallery;
+        host.update_snapshot(gallery_snapshot(&base, view), close_start);
+        let built = host.build_scene(viewport, 1.0, Some(true), close_start + 10_000_000);
+        let hero_rect = switch_sample(&host, close_start + 10_000_000)
+            .hero_rect
+            .expect("hero rect during close");
+        let image_rect = built
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == hero_slot => Some(*rect),
+                _ => None,
+            })
+            .expect("hero image command");
+        assert!((image_rect.x - (hero_rect.x + 0.25 * hero_rect.width)).abs() < 1.0);
+        assert!((image_rect.width - 0.75 * hero_rect.width).abs() < 1.0);
+        assert!((image_rect.height - 0.8 * hero_rect.height).abs() < 1.0);
+    }
+}

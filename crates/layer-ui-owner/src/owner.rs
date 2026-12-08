@@ -1,3 +1,4 @@
+mod gallery;
 mod language;
 mod recovery;
 mod requests;
@@ -7,13 +8,14 @@ mod fixture;
 mod key_input;
 #[cfg(test)]
 mod shortcut_actions;
+pub use gallery::GalleryReply;
 pub use recovery::RecoveryReply;
 pub use requests::{HostCompletion, OpenedPath};
 use requests::HostRequests;
 
 use crate::capy_app::{
     CapyChrome, CapySharedState as SharedState, ComposedUi, CapyUiEvent, CapyUiMsg as UiMsg, CapyUiSender, HostServices,
-    LaunchProbeInfo, PublishedBackdropSource, PublishedNavigatorSource, command_modifiers, key_press_to_ui_input, layer_thumb_key,
+    LaunchProbeInfo, PublishedBackdropSource, SharedHostTextures, command_modifiers, key_press_to_ui_input, layer_thumb_key,
     layer_thumb_pool, to_backdrop_regions, undo_redo_shortcut,
 };
 #[cfg(test)]
@@ -148,6 +150,7 @@ pub enum ContinuousKey {
 pub enum CoalesceKey {
     Continuous(ContinuousKey),
     Thumbnails,
+    GalleryThumbs,
 }
 
 fn effect_action_continuous_key(action: &EffectAction) -> Option<ContinuousKey> {
@@ -272,6 +275,7 @@ impl ModelMsg for OwnerMsg {
             } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial)),
             OwnerMsg::DispatchProofAsync { .. } => Coalesce::Ordered,
             OwnerMsg::RequestThumbnails(_) => Coalesce::MergeUntilBarrier(CoalesceKey::Thumbnails),
+            OwnerMsg::RequestGalleryThumbs(_) => Coalesce::MergeUntilBarrier(CoalesceKey::GalleryThumbs),
             _ => Coalesce::Barrier,
         }
     }
@@ -295,6 +299,9 @@ impl ModelMsg for OwnerMsg {
                 *accepted_ns = (*accepted_ns).max(next_ns);
             }
             (OwnerMsg::RequestThumbnails(requests), OwnerMsg::RequestThumbnails(more)) => {
+                requests.extend(more);
+            }
+            (OwnerMsg::RequestGalleryThumbs(requests), OwnerMsg::RequestGalleryThumbs(more)) => {
                 requests.extend(more);
             }
             (slot, later) => *slot = later,
@@ -739,6 +746,8 @@ struct OwnerRuntime {
     pen_sequence: u64,
     painting_pen: Option<u64>,
     recovery: Option<recovery::OwnerRecovery>,
+    gallery: gallery::OwnerGallery,
+    host_textures: Arc<SharedHostTextures>,
     pen_side_button: Option<layer_ui::PenButton>,
     system: Arc<ctk_runtime::services::SystemSettings>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1158,6 +1167,7 @@ struct WorkerSpawnEnv<'a> {
     localization: &'a Arc<Localizer>,
     latency_trace: &'a Option<Arc<LatencyTrace>>,
     comp_tx: &'a CompSender,
+    host_textures: &'a Arc<SharedHostTextures>,
     #[cfg(any(test, feature = "test-support"))]
     all_stats: &'a Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
 }
@@ -1168,6 +1178,15 @@ impl WorkerSpawnEnv<'_> {
         color: layer_core::color::DocumentColor,
         (transition, start): (Option<CanvasTransition>, StartGate),
     ) -> Result<RenderWorker, String> {
+        #[cfg(test)]
+        if let Some(pool) = self.surface_lease.downcast_ref::<fixture::DetachedWorkerPool>() {
+            let renderer = pool.spawn(color, self.wake.clone());
+            renderer.clock.set_dedicated_owner(true);
+            self.host_textures.set_navigator(renderer.navigator_handle());
+            let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+            self.all_stats.lock().unwrap().push(renderer.stats.clone());
+            return Ok(renderer);
+        }
         let renderer = RenderWorker::new_with_host(
             start.host(self.loop_host.clone()).as_ref(),
             CONTENT_STAGE,
@@ -1187,7 +1206,8 @@ impl WorkerSpawnEnv<'_> {
             .send(CompMsg::SetBackdropSource(Arc::new(
                 PublishedBackdropSource(renderer.backdrop_handle()),
             )));
-        let _ = self.comp_tx.send(CompMsg::SetHostTextures(Arc::new(PublishedNavigatorSource(renderer.navigator_handle()))));
+        self.host_textures.set_navigator(renderer.navigator_handle());
+        let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
         #[cfg(any(test, feature = "test-support"))]
         self.all_stats.lock().unwrap().push(renderer.stats.clone());
         Ok(renderer)
@@ -1357,7 +1377,7 @@ impl OwnerRuntime {
     }
 
     fn frame_demand(&self, now_ns: u64) -> Demand {
-        if self.waiting_for_worker || self.canvas_stopped {
+        if self.waiting_for_worker || self.canvas_stopped || self.gallery.is_canvas_idle() {
             return Demand::Wait;
         }
         let demand = model_demand(self.session.frame_demand(), |deadline| self.session.clock_deadline_ns(deadline, now_ns));
@@ -1463,6 +1483,29 @@ impl OwnerRuntime {
         if snap.workspace_manager.as_deref() != manager {
             snap.workspace_manager = manager.cloned().map(Arc::new);
         }
+        let active_doc = self.session.engine().document();
+        let active_canvas_size = active_doc.composition().size;
+        let active_paper_color = gallery::active_document_paper_color(active_doc);
+        let gallery = self.gallery.view(
+            self.drawing_tabs.order(),
+            self.drawing_tabs.selected(),
+            active_canvas_size,
+            active_paper_color,
+            &self.localization,
+        );
+        if *snap.gallery != gallery {
+            snap.gallery = Arc::new(gallery);
+        }
+    }
+
+    pub(super) fn publish_gallery_transition_now(&mut self) {
+        let mut snap = self.snapshot.clone();
+        self.sync_tabs_snapshot(&mut snap);
+        self.snapshot = snap;
+        self.sync_window_title();
+        let arc = Arc::new(self.snapshot.clone());
+        self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
+        let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
     }
 
     fn workspace_presentation_stale(&self) -> bool {
@@ -1558,6 +1601,7 @@ impl OwnerRuntime {
             ..Default::default()
         };
         self.publish_snapshot(full_change, SnapshotSource::Action);
+        self.note_gallery_canvas_frame_ready();
     }
 
     fn focus_canvas_if_needed(&self) {
@@ -1568,7 +1612,32 @@ impl OwnerRuntime {
 
     fn dispatch_host_requests(&mut self, change: &mut UiChange) {
         if change.regions & layer_ui::regions::HOST == 0 { return; }
-        match self.requests.dispatch(&self.drawing_tabs.tabs, &mut self.session, self.shell.as_ref(), self.screen) {
+        let untitled = self.gallery.is_enabled().then(|| {
+            let stack = self.gallery.pending_new_stack.as_ref().and_then(|s| s.as_deref());
+            self.gallery_untitled_number(stack, None)
+        });
+        let creating_order = self
+            .gallery
+            .is_enabled()
+            .then(|| self.session.new_drawing_order().cloned())
+            .flatten();
+        match self.requests.dispatch(&self.drawing_tabs.tabs, &mut self.session, self.shell.as_ref(), self.screen, untitled) {
+            Ok(regions) => {
+                change.regions |= regions;
+                change.revision = self.session.state().revision;
+            }
+            Err(error) => self.session.raise_request_failure(error),
+        }
+        if self.gallery.is_enabled() {
+            let creating = self.gallery.pending_new_stack.is_some()
+                && self.session.new_drawing_view().is_none()
+                && self.requests.busy();
+            self.gallery.state.creating_new = creating;
+            if creating {
+                self.ensure_creating_gallery_tile(creating_order.as_ref());
+            }
+        }
+        match self.service_gallery_requests() {
             Ok(regions) => {
                 change.regions |= regions;
                 change.revision = self.session.state().revision;
@@ -1825,6 +1894,7 @@ impl OwnerRuntime {
             localization: &self.localization,
             latency_trace: &self.latency_trace,
             comp_tx: &self.comp_tx,
+            host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
         };
@@ -2138,7 +2208,11 @@ impl OwnerRuntime {
         if self.close_state != WindowCloseState::Open {
             return;
         }
-        if self.has_pending_document_request() || self.requests.busy() {
+        self.flush_all_gallery_tabs(layer_ui::gallery::GallerySaveTrigger::Quit);
+        if self.has_pending_document_request()
+            || self.requests.busy()
+            || self.gallery_has_pending_flush_writes()
+        {
             self.window_close_queued = true;
             return;
         }
@@ -2156,7 +2230,11 @@ impl OwnerRuntime {
 
     fn drain_queued_requests(&mut self) {
         self.settle_background();
-        if self.close_state != WindowCloseState::Open || self.has_pending_document_request() || self.requests.busy() {
+        if self.close_state != WindowCloseState::Open
+            || self.has_pending_document_request()
+            || self.requests.busy()
+            || self.gallery_has_pending_flush_writes()
+        {
             return;
         }
         if std::mem::take(&mut self.window_close_queued) {
@@ -2194,6 +2272,9 @@ impl OwnerRuntime {
             return;
         }
         let closing = self.drawing_tabs.selected();
+        if self.handle_closing_last_gallery_tab(closing) {
+            return;
+        }
         if self.services.platform() == layer_ui::Platform::Windows {
             self.take_recovered_tab(closing, true);
             self.request_window_close();
@@ -2232,6 +2313,10 @@ impl OwnerRuntime {
             return Err(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.localization).to_string());
         }
         let (center, destination) = match target {
+            layer_ui::FileDropTarget::Gallery => {
+                self.import_gallery_files(files);
+                return Ok(None);
+            }
             layer_ui::FileDropTarget::Tabs => {
                 self.queued_opens.push_back(files);
                 self.drain_queued_requests();
@@ -2338,7 +2423,10 @@ impl OwnerRuntime {
             self.backgrounded = background;
             if self.close_state == WindowCloseState::Open {
                 if background {
+                    self.flush_all_gallery_tabs(layer_ui::gallery::GallerySaveTrigger::Background);
                     self.checkpoint_recovery_soon();
+                } else {
+                    self.on_gallery_watched();
                 }
                 self.workspace_input(if background { WorkspaceInput::Suspend } else { WorkspaceInput::Resume }, wall_now_ms());
             }
@@ -2351,6 +2439,7 @@ impl OwnerRuntime {
 
     fn settle_background(&self) {
         let settled = !self.requests.busy()
+            && !self.gallery_has_pending_flush_writes()
             && self.workspaces.as_ref().is_none_or(WorkspaceController::suspend_settled)
             && self.recovery.as_ref().is_none_or(|recovery| recovery.checkpointed(web_time::Instant::now()));
         if self.backgrounded && settled {
@@ -2459,7 +2548,7 @@ impl OwnerRuntime {
     }
 
     fn render_frame(&mut self, now_ns: u64, scheduled_ns: Option<u64>) -> Result<(), String> {
-        if !self.configured_geometry {
+        if !self.configured_geometry || self.gallery.is_canvas_idle() {
             return Ok(());
         }
         let extent = self.physical_extent();
@@ -2628,6 +2717,7 @@ impl OwnerRuntime {
             localization: &self.localization,
             latency_trace: &self.latency_trace,
             comp_tx: &self.comp_tx,
+            host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
         }
@@ -2710,13 +2800,20 @@ impl OwnerRuntime {
         session.renderer_mut().geometry = Some(self.geometry());
         session.renderer_mut().present_frames = true;
 
+        let previous_selected = self.drawing_tabs.selected();
+        let previous_doc_id = self.session.engine().document().scene().artwork().id;
+        let incoming_doc_id = session.engine().document().scene().artwork().id;
         self.drawing_tabs
             .adopt_session(&mut self.session, session, startup_drawing);
+        if self.drawing_tabs.selected() == previous_selected && previous_doc_id != incoming_doc_id {
+            self.clear_gallery_tab_state(previous_selected);
+        }
         self.finish_active_session_swap()?;
         Ok(canvas_size)
     }
 
     fn select_drawing_tab(&mut self, target_id: &str) -> Result<(), String> {
+        let outgoing = self.drawing_tabs.selected();
         let geom = self.geometry();
         let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
@@ -2729,6 +2826,7 @@ impl OwnerRuntime {
             localization: &self.localization,
             latency_trace: &self.latency_trace,
             comp_tx: &self.comp_tx,
+            host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
         };
@@ -2742,6 +2840,7 @@ impl OwnerRuntime {
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
         )?;
         if switched {
+            self.flush_outgoing_gallery_tab(outgoing);
             self.finish_active_session_swap()?;
         }
         Ok(())
@@ -2749,6 +2848,7 @@ impl OwnerRuntime {
 
     fn close_active_tab(&mut self) -> Result<(), String> {
         let closing = self.drawing_tabs.selected();
+        self.flush_closing_gallery_tab_before_drop(closing);
         let geom = self.geometry();
         let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
@@ -2761,6 +2861,7 @@ impl OwnerRuntime {
             localization: &self.localization,
             latency_trace: &self.latency_trace,
             comp_tx: &self.comp_tx,
+            host_textures: &self.host_textures,
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
         };
@@ -3055,7 +3156,8 @@ impl OwnerRuntime {
         let _ = comp_tx.send(CompMsg::SetBackdropSource(Arc::new(
             PublishedBackdropSource(renderer.backdrop_handle()),
         )));
-        let _ = comp_tx.send(CompMsg::SetHostTextures(Arc::new(PublishedNavigatorSource(renderer.navigator_handle()))));
+        let host_textures = Arc::new(SharedHostTextures::new(renderer.navigator_handle()));
+        let _ = comp_tx.send(CompMsg::SetHostTextures(host_textures.clone()));
         #[cfg(any(test, feature = "test-support"))]
         let all_stats = Arc::new(std::sync::Mutex::new(vec![renderer.stats.clone()]));
 
@@ -3193,7 +3295,7 @@ impl OwnerRuntime {
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             navigator: NavigatorRequest::default(),
             system: init.platform.system_settings().current(),
-            recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform, file_work),
+            recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform.clone(), file_work),
             measurement_generation: 0,
             last_measure_style: None,
             last_panel_batch: None,
@@ -3213,11 +3315,14 @@ impl OwnerRuntime {
             pen_sequence: 0,
             painting_pen: None,
             recovery: None,
+            gallery: gallery::OwnerGallery::new(None, None, init.platform, owner_tx.clone(), None),
+            host_textures,
             pen_side_button: None,
             #[cfg(any(test, feature = "test-support"))]
             all_stats,
         };
         rt.start_recovery(owner_tx.clone());
+        rt.start_gallery(owner_tx.clone());
         let _ = rt.tick_workspaces();
         let mut snap = rt.snapshot.clone();
         rt.sync_tabs_snapshot(&mut snap);
@@ -3557,6 +3662,15 @@ impl OwnerLoopState {
             }
             OwnerMsg::LanguagePrepared(request, localization) => if self.rt.language.prepared(request, localization) { self.rt.publish_language(); },
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
+            OwnerMsg::RequestGalleryThumbs(reqs) => self.rt.request_gallery_thumbs(reqs),
+            OwnerMsg::Gallery(reply) => {
+                self.rt.on_gallery(reply);
+                *immediate_expedite = true;
+            }
+            OwnerMsg::GalleryWatched => self.rt.on_gallery_watched(),
+            OwnerMsg::GalleryArtworkCaptured { tab_id, document_id, entry_key, texture } => {
+                self.rt.on_gallery_artwork_captured(tab_id, document_id, entry_key, texture);
+            }
             OwnerMsg::LayerThumbnailReady { request, pixels } => self.rt.thumbnails.finish(
                 &self.rt.comp_tx, request, pixels, self.rt.session.engine().has_active_stroke(),
             ),
@@ -3705,7 +3819,12 @@ impl OwnerLoopState {
                         return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.rt.localization).to_string());
                     }
                     let size = self.rt.adopt_project(project, location.clone(), false)?;
-                    if let Some(name) = origin.drawing_name() { self.rt.session.name_new_drawing(name); }
+                    if let Some(name) = origin.drawing_name() {
+                        self.rt.session.name_new_drawing(name);
+                        if location.is_none() {
+                            self.rt.on_new_drawing_adopted_gallery();
+                        }
+                    }
                     if let (Some(location), Some(fingerprint)) = (location, fingerprint) {
                         self.rt.session.record_destination_fingerprint(&location, fingerprint)?;
                     }
@@ -3986,7 +4105,8 @@ impl ModelApp for OwnerLoopState {
     fn after_messages(&mut self) {
         self.rt.flush_batch_snapshot();
         self.rt.publish_language();
-        if let Err(error) = self.rt.session.renderer_mut().ready()
+        if !self.rt.gallery.is_canvas_idle()
+            && let Err(error) = self.rt.session.renderer_mut().ready()
             && let Err(stop) = self.rt.stop_canvas(error)
         {
             ctk_runtime::platform::report_error(format_args!("capy-owner canvas stop failed: {stop}"));
@@ -4019,6 +4139,7 @@ impl ModelApp for OwnerLoopState {
             self.rt.needs_present = true;
         }
         self.rt.publish_launch_progress();
+        self.rt.note_gallery_session_state();
     }
 
     fn now_ns(&self) -> u64 {
@@ -4124,6 +4245,7 @@ impl ModelApp for OwnerLoopState {
                 next.at(now_wait.saturating_add(period_ns));
             }
         }
+        if let Some(deadline) = self.rt.poll_gallery(now_wait, wall_now_ms()) { next.at(deadline); }
         next
     }
 

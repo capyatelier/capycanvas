@@ -9,6 +9,15 @@ pub enum TextureNamespace {
     Comparison,
     TileImage,
     StrokePad,
+    GalleryThumb,
+    GalleryLive,
+    TransitionHero,
+}
+
+pub const GALLERY_THUMB_POOL_CAPACITY: usize = 96;
+
+pub fn gallery_thumb_key(reference: &layer_ui::gallery::GalleryRef) -> u64 {
+    ctk::hash_key(("gallery-thumb", reference.folder.0.as_str(), reference.entry.0.as_str()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,8 +43,8 @@ impl TileImageRequest {
 }
 
 impl TextureNamespace {
-    const ALL: [Self; 9] = [Self::BrushStamp, Self::LayerThumb, Self::ProofDial, Self::BrushSwatch, Self::Waveform,
-        Self::FilterPreview, Self::Comparison, Self::TileImage, Self::StrokePad];
+    const ALL: [Self; 12] = [Self::BrushStamp, Self::LayerThumb, Self::ProofDial, Self::BrushSwatch, Self::Waveform,
+        Self::FilterPreview, Self::Comparison, Self::TileImage, Self::StrokePad, Self::GalleryThumb, Self::GalleryLive, Self::TransitionHero];
 
     pub const fn id(self) -> u32 { self as u32 + 1 }
 
