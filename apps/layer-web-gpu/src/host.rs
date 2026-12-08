@@ -47,6 +47,10 @@ impl HostServices for WebHostServices {
         Ok(Some(SettingsStore::browser()))
     }
 
+    fn paper_store(&self) -> Result<Option<layer_host::PaperStore>, String> {
+        Ok(Some(layer_host::PaperStore::browser()))
+    }
+
     fn remember_theme(&self, theme: layer_ui::Theme) {
         let storage = web_sys::window().and_then(|window| window.local_storage().ok().flatten());
         if let Some(storage) = storage {

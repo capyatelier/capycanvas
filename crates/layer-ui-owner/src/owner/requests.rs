@@ -53,6 +53,7 @@ enum ResultKind {
     Palette(Result<Option<ColorLibraryAction>, String>),
     Then(Result<FileChoice, ServiceError>, FileJob),
     Paper(Box<PaperTask>, Result<PaperResult, String>, bool),
+    PaperPicked(Box<PaperTask>, Result<FileChoice, ServiceError>, layer_host::photo_reader::Decoder),
     PaperLibrary(Box<PaperTask>, Result<PaperResult, String>, Result<PaperResult, String>),
     Lookup(Result<Arc<layer_core::Lut3d>, String>),
 }
@@ -770,12 +771,10 @@ impl HostRequests {
         let mut changes = Vec::new();
         regions |= self.service_profiles(tab, drawing, session);
         self.parked.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
-        if !std::mem::replace(&mut self.papers_listed, true) && let Some(directory) = self.services.storage_roots().ok().flatten().map(|roots| roots.papers()) {
-            let task = PaperTask::capture(session, None, directory.clone())?;
-            let decode = self.services.photo_decoder().unwrap_or(layer_host::photo_reader::local);
-            self.submit(RequestId { tab, drawing, request: 0 }, move || {
-                let papers = task.work(None::<(std::fs::File, &str)>, &AtomicBool::new(false), decode);
-                let tips = layer_host::papers::list_tips(&directory).map(PaperResult::TipEntries);
+        if !std::mem::replace(&mut self.papers_listed, true) && let Some(store) = self.services.paper_store().ok().flatten() {
+            let task = PaperTask::with_store(session, None, store)?;
+            self.submit_async(RequestId { tab, drawing, request: 0 }, move || async move {
+                let (papers, tips) = task.list_library().await;
                 ResultKind::PaperLibrary(Box::new(task), papers, tips)
             });
         }
@@ -862,20 +861,15 @@ impl HostRequests {
                 HostRequestKind::Paper { request } => {
                     let localization = session.localization().clone();
                     let unavailable = || localization.text(layer_ui::MessageId::DOCUMENTS_ERROR_CANVAS_UNAVAILABLE).to_string();
-                    let task = self.services.storage_roots().ok().flatten().map(|roots| roots.papers()).ok_or_else(unavailable)
-                        .and_then(|directory| PaperTask::capture(session, Some(req.id), directory));
+                    let task = self.services.paper_store().ok().flatten().ok_or_else(unavailable)
+                        .and_then(|store| PaperTask::with_store(session, Some(req.id), store));
                     let decode = self.services.photo_decoder().unwrap_or(layer_host::photo_reader::local);
                     match task {
-                        Ok(task) if task.imports() => self.choose_then(id, paper_chooser(&localization, request), move |file| {
-                            let (result, cancelled) = match file {
-                                Some(file) => (file.read().map_err(|e| e.to_string())
-                                    .and_then(|input| task.work(Some((input, file_stem(&file))), &AtomicBool::new(false), decode)), false),
-                                None => (Err(String::new()), true),
-                            };
-                            ResultKind::Paper(Box::new(task), result, cancelled)
+                        Ok(task) if task.imports() => self.choose_into(id, paper_chooser(&localization, request), move |choice| {
+                            ResultKind::PaperPicked(Box::new(task), choice, decode)
                         }),
-                        Ok(task) => self.submit(id, move || {
-                            let result = task.work(None::<(std::fs::File, &str)>, &AtomicBool::new(false), decode);
+                        Ok(task) => self.submit_async(id, move || async move {
+                            let result = task.work_async(None::<(std::io::Cursor<&[u8]>, &str)>, &AtomicBool::new(false), decode).await;
                             ResultKind::Paper(Box::new(task), result, false)
                         }),
                         Err(error) => self.submit(id, move || ResultKind::Action(Err(error))),
@@ -1155,6 +1149,21 @@ impl HostRequests {
                 return Ok(None);
             }
             ResultKind::Then(Err(error), _) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error.into()) }),
+            ResultKind::PaperPicked(task, Ok(choice), decode) => match choice.first() {
+                Some(file) => {
+                    self.running.insert(id, job.clone());
+                    self.submit_async(id, move || async move {
+                        let result = match file.read() {
+                            Ok(input) => task.work_async(Some((input, file_stem(&file))), job.cancellation_flag(), decode).await,
+                            Err(error) => Err(error.to_string()),
+                        };
+                        ResultKind::Paper(task, result, job.is_cancelled())
+                    });
+                    return Ok(None);
+                }
+                None => task.adopt(session, Err(String::new()), true).map(Option::unwrap_or_default),
+            },
+            ResultKind::PaperPicked(task, Err(error), _) => task.adopt(session, Err(error.into()), false).map(Option::unwrap_or_default),
             ResultKind::Paper(task, result, cancelled) => task.adopt(session, result, cancelled).map(Option::unwrap_or_default),
             ResultKind::PaperLibrary(..) => unreachable!(),
         }?;

@@ -221,64 +221,453 @@ pub fn delete(directory: &Path, id: &str) -> Result<Vec<PaperEntry>, String> {
     Ok(entries(directory, &index))
 }
 
-/// One library request, captured on the session owner, run on a file worker
-/// and adopted back on the owner.
-pub struct PaperTask {
-    capture: PaperCapture,
+#[derive(Clone, Debug)]
+pub struct PaperStore {
+    #[cfg(not(target_arch = "wasm32"))]
     directory: PathBuf,
-    localization: Arc<layer_ui::Localizer>,
 }
-impl PaperTask {
-    pub fn capture<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, request: Option<u32>, directory: PathBuf) -> Result<Self, String> {
-        Ok(Self { capture: session.capture_paper(request)?, directory, localization: session.localization().clone() })
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PaperStore {
+    pub fn directory(directory: PathBuf) -> Self { Self { directory } }
+    pub fn in_roots(roots: Option<crate::StorageRoots>) -> Option<Self> {
+        roots.map(|roots| Self::directory(roots.papers()))
     }
-    pub fn library_import<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, directory: PathBuf) -> Self {
-        Self { capture: session.capture_library_import(), directory, localization: session.localization().clone() }
+    pub async fn list_both(&self) -> (Result<PaperResult, String>, Result<PaperResult, String>) {
+        (list(&self.directory).map(PaperResult::Entries), list_tips(&self.directory).map(PaperResult::TipEntries))
     }
-    pub fn imports(&self) -> bool { matches!(self.capture.action, Some(PaperRequest::Import { .. } | PaperRequest::ImportTip)) }
-    pub fn work(&self, file: Option<(impl std::io::Read + std::io::Seek, &str)>, cancelled: &std::sync::atomic::AtomicBool, decode: crate::photo_reader::Decoder) -> Result<PaperResult, String> {
-        let failed = |error: PaperLibraryError| error.message(&self.localization);
+    pub async fn work(
+        &self,
+        capture: &PaperCapture,
+        localization: &layer_ui::Localizer,
+        file: Option<(impl std::io::Read + std::io::Seek, &str)>,
+        cancelled: &std::sync::atomic::AtomicBool,
+        decode: crate::photo_reader::Decoder,
+    ) -> Result<PaperResult, String> {
+        work_native(&self.directory, capture, localization, file, cancelled, decode)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl PaperStore {
+    pub fn browser() -> Self { Self {} }
+    pub fn in_roots(_roots: Option<crate::StorageRoots>) -> Option<Self> { None }
+    pub async fn list_both(&self) -> (Result<PaperResult, String>, Result<PaperResult, String>) {
+        (browser::list_store(browser::PAPERS, false).await.map(PaperResult::Entries),
+         browser::list_store(browser::TIPS, true).await.map(PaperResult::TipEntries))
+    }
+    pub async fn work(
+        &self,
+        capture: &PaperCapture,
+        localization: &layer_ui::Localizer,
+        file: Option<(impl std::io::Read + std::io::Seek, &str)>,
+        cancelled: &std::sync::atomic::AtomicBool,
+        decode: crate::photo_reader::Decoder,
+    ) -> Result<PaperResult, String> {
+        browser::work(capture, localization, file, cancelled, decode).await
+    }
+}
+
+fn decode_source(
+    file: impl std::io::Read + std::io::Seek,
+    name: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+    decode: crate::photo_reader::Decoder,
+    localization: &layer_ui::Localizer,
+) -> Result<SourceImage, String> {
+    let stopped = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
+    let mut images = layer_ui::ImageImportBatch::new(Default::default(), layer_core::color::RgbSpace::ProPhoto, layer_ui::photo_decode_limits());
+    images.read_with_decoder(layer_core::Cancellable { inner: file, cancelled: stopped }, name, cancelled, |mut input, limits, cancelled| decode(&mut input, limits, cancelled))
+        .map_err(|e| e.to_string())?;
+    let prepared = images.take_sources(false)?;
+    prepared.first().map(|(_, source)| source.clone()).ok_or_else(|| PaperLibraryError::Unsupported.message(localization))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn work_native(
+    directory: &Path,
+    capture: &PaperCapture,
+    localization: &layer_ui::Localizer,
+    file: Option<(impl std::io::Read + std::io::Seek, &str)>,
+    cancelled: &std::sync::atomic::AtomicBool,
+    decode: crate::photo_reader::Decoder,
+) -> Result<PaperResult, String> {
+    let failed = |error: PaperLibraryError| error.message(localization);
+    let stopped = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
+    if stopped() { return Ok(PaperResult::Entries(list(directory)?)); }
+    let retained = &capture.retained;
+    Ok(match &capture.action {
+        None => PaperResult::Entries(list(directory)?),
+        Some(PaperRequest::Load { id }) => {
+            let source = canonical_source(id, load(directory, id)?, retained)?;
+            let mask = layer_ui::paper_library::texture_mask(&source);
+            PaperResult::Loaded(id.clone(), source, mask)
+        }
+        Some(PaperRequest::Import { layer }) => {
+            let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
+            let source = decode_source(file, name, cancelled, decode, localization)?;
+            let (id, image, entries) = import(directory, &source, name, &stopped).map_err(failed)?;
+            let canonical = canonical_source(&id, image, retained)?;
+            let mask = layer_ui::paper_library::texture_mask(&canonical);
+            PaperResult::Imported(*layer, id.clone(), canonical, mask, entries)
+        }
+        Some(PaperRequest::Add { name, .. }) => {
+            let image = capture.image.as_ref().ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
+            PaperResult::Entries(store(directory, image, name).map_err(failed)?.1)
+        }
+        Some(PaperRequest::Rename { id, name }) => PaperResult::Entries(rename(directory, id, name)?),
+        Some(PaperRequest::Delete { id }) => PaperResult::Entries(delete(directory, id)?),
+        Some(PaperRequest::ImportTip) => {
+            let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
+            let source = decode_source(file, name, cancelled, decode, localization)?;
+            let (id, width, height, pixels, entries) = import_tip(directory, &source, name, &stopped).map_err(failed)?;
+            PaperResult::TipImported(id, width, height, pixels, entries)
+        }
+        Some(PaperRequest::LoadTip { id }) => {
+            let (width, height, pixels) = load_tip(directory, id)?;
+            PaperResult::TipLoaded(id.clone(), width, height, pixels)
+        }
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+mod browser {
+    use super::{MAX_PAPER_BYTES, PaperCapture, PaperEntry, PaperLibraryError, PaperRequest, PaperResult, canonical_source, decode_source, paper_identity, valid_paper_id};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::*;
+
+    const DATABASE: &str = "capy-paper-library";
+    const VERSION: u32 = 2;
+    pub(super) const PAPERS: &str = "papers";
+    pub(super) const TIPS: &str = "tips";
+
+    fn describe(error: JsValue) -> String {
+        error
+            .dyn_ref::<js_sys::Error>()
+            .map(|error| String::from(error.message()))
+            .or_else(|| error.as_string())
+            .unwrap_or_else(|| "Browser storage is unavailable".into())
+    }
+
+    async fn settle(target: &web_sys::EventTarget, done: &str, failed: &[&str]) -> Result<(), String> {
+        let promise = js_sys::Promise::new(&mut |resolve, reject| {
+            let _ = js_sys::Reflect::set(target, &format!("on{done}").into(), &resolve);
+            for failed in failed {
+                let _ = js_sys::Reflect::set(target, &format!("on{failed}").into(), &reject);
+            }
+        });
+        wasm_bindgen_futures::JsFuture::from(promise).await.map(drop).map_err(|_| "Browser storage is unavailable".to_owned())
+    }
+
+    async fn open_existing() -> Result<Option<web_sys::IdbDatabase>, String> {
+        let factory = web_sys::window().ok_or("No browser window")?.indexed_db().map_err(describe)?.ok_or("Browser storage is unavailable")?;
+        let request = factory.open(DATABASE).map_err(describe)?;
+        let absent = Rc::new(Cell::new(false));
+        let mark = absent.clone();
+        let upgrading = request.clone();
+        let upgrade = Closure::once(move || {
+            mark.set(true);
+            if let Some(transaction) = upgrading.transaction() {
+                let _ = transaction.abort();
+            }
+        });
+        request.set_onupgradeneeded(Some(upgrade.as_ref().unchecked_ref()));
+        let opened = settle(&request, "success", &["error", "blocked"]).await;
+        request.set_onupgradeneeded(None);
+        drop(upgrade);
+        if absent.get() {
+            return Ok(None);
+        }
+        opened?;
+        request.result().and_then(JsCast::dyn_into).map(Some).map_err(describe)
+    }
+
+    async fn open_for_write() -> Result<web_sys::IdbDatabase, String> {
+        if let Some(database) = open_existing().await? {
+            let names = database.object_store_names();
+            if database.version() >= f64::from(VERSION) && names.contains(PAPERS) && names.contains(TIPS) {
+                return Ok(database);
+            }
+            database.close();
+        }
+        let factory = web_sys::window().ok_or("No browser window")?.indexed_db().map_err(describe)?.ok_or("Browser storage is unavailable")?;
+        let request = factory.open_with_u32(DATABASE, VERSION).map_err(describe)?;
+        let upgrading = request.clone();
+        let upgrade = Closure::once(move || {
+            let Ok(database) = upgrading.result().and_then(JsCast::dyn_into::<web_sys::IdbDatabase>) else { return };
+            for store in [PAPERS, TIPS] {
+                if !database.object_store_names().contains(store) {
+                    let _ = database.create_object_store(store);
+                }
+            }
+        });
+        request.set_onupgradeneeded(Some(upgrade.as_ref().unchecked_ref()));
+        let opened = settle(&request, "success", &["error", "blocked"]).await;
+        request.set_onupgradeneeded(None);
+        drop(upgrade);
+        opened?;
+        request.result().and_then(JsCast::dyn_into).map_err(describe)
+    }
+
+    fn begin_tx(database: &web_sys::IdbDatabase, store_name: &str, mode: &str) -> Result<(web_sys::IdbTransaction, web_sys::IdbObjectStore), String> {
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(&options, &"durability".into(), &"strict".into()).map_err(describe)?;
+        let begin: js_sys::Function = js_sys::Reflect::get(database, &"transaction".into()).and_then(JsCast::dyn_into).map_err(describe)?;
+        let transaction: web_sys::IdbTransaction =
+            begin.call3(database, &store_name.into(), &mode.into(), &options).and_then(JsCast::dyn_into).map_err(describe)?;
+        let store = transaction.object_store(store_name).map_err(describe)?;
+        Ok((transaction, store))
+    }
+
+    fn parse_entry(id: String, value: &JsValue, tip: bool) -> Option<PaperEntry> {
+        if !valid_paper_id(&id) || !value.is_object() { return None; }
+        let name = js_sys::Reflect::get(value, &"name".into()).ok()?.as_string()?;
+        let name = layer_ui::paper_library::paper_name(&name)?;
+        let png = js_sys::Reflect::get(value, &"png".into()).ok()?.dyn_into::<js_sys::Uint8Array>().ok()?;
+        let len = png.length() as u64;
+        if len == 0 || len > MAX_PAPER_BYTES { return None; }
+        let side = if tip { layer_core::tip_masks::TIP_PREVIEW_SIZE as usize } else { layer_core::paper::PREVIEW_SIZE };
+        let expected = side * side;
+        let preview = js_sys::Reflect::get(value, &"preview".into())
+            .ok()
+            .and_then(|value| value.dyn_into::<js_sys::Uint8Array>().ok())
+            .map(|bytes| bytes.to_vec())
+            .filter(|bytes| bytes.len() == expected)
+            .or_else(|| {
+                let bytes = png.to_vec();
+                if tip {
+                    let (w, h, pixels) = layer_ui::paper_library::stored_tip(&id, &bytes).ok()?;
+                    Some(layer_core::tip_masks::tip_preview_pixels(w, h, &pixels))
+                } else {
+                    let paper = layer_ui::paper_library::stored_paper(&id, &bytes).ok()?;
+                    layer_core::paper::image_preview(&paper).ok()
+                }
+            })?;
+        Some(PaperEntry { id, name, bytes: len, preview: preview.into() })
+    }
+
+    pub(super) async fn list_store(store_name: &str, tip: bool) -> Result<Vec<PaperEntry>, String> {
+        let Some(database) = open_existing().await? else { return Ok(Vec::new()) };
+        if !database.object_store_names().contains(store_name) {
+            database.close();
+            return Ok(Vec::new());
+        }
+        let result = async {
+            let (transaction, store) = begin_tx(&database, store_name, "readonly")?;
+            let request = store.open_cursor().map_err(describe)?;
+            let entries = Rc::new(RefCell::new(Vec::new()));
+            let out = entries.clone();
+            let reading = request.clone();
+            let on_cursor = Closure::<dyn FnMut()>::new(move || {
+                let Ok(result) = reading.result() else { return };
+                let Ok(cursor) = result.dyn_into::<web_sys::IdbCursorWithValue>() else { return };
+                if let (Ok(key), Ok(value)) = (cursor.key(), cursor.value())
+                    && let Some(id) = key.as_string()
+                    && let Some(entry) = parse_entry(id, &value, tip)
+                {
+                    out.borrow_mut().push(entry);
+                }
+                let _ = cursor.continue_();
+            });
+            request.set_onsuccess(Some(on_cursor.as_ref().unchecked_ref()));
+            let settled = settle(&transaction, "complete", &["abort", "error"]).await;
+            request.set_onsuccess(None);
+            drop(on_cursor);
+            settled?;
+            Ok(entries.take())
+        }
+        .await;
+        database.close();
+        result
+    }
+
+    async fn read_record(store_name: &str, id: &str) -> Result<Option<(String, Vec<u8>, Option<Vec<u8>>)>, String> {
+        let Some(database) = open_existing().await? else { return Ok(None) };
+        if !database.object_store_names().contains(store_name) {
+            database.close();
+            return Ok(None);
+        }
+        let result = async {
+            let (transaction, store) = begin_tx(&database, store_name, "readonly")?;
+            let request = store.get(&id.into()).map_err(describe)?;
+            let reading = request.clone();
+            let found = Rc::new(RefCell::new(None));
+            let slot = found.clone();
+            let on_success = Closure::once(move || {
+                let Ok(value) = reading.result() else { return };
+                if !value.is_object() { return; }
+                let Some(name) = js_sys::Reflect::get(&value, &"name".into()).ok().and_then(|v| v.as_string()) else { return };
+                let Some(png) = js_sys::Reflect::get(&value, &"png".into()).ok().and_then(|v| v.dyn_into::<js_sys::Uint8Array>().ok()) else { return };
+                if png.length() == 0 || png.length() as u64 > MAX_PAPER_BYTES { return; }
+                let preview = js_sys::Reflect::get(&value, &"preview".into())
+                    .ok()
+                    .and_then(|v| v.dyn_into::<js_sys::Uint8Array>().ok())
+                    .map(|bytes| bytes.to_vec());
+                *slot.borrow_mut() = Some((name, png.to_vec(), preview));
+            });
+            request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+            let settled = settle(&transaction, "complete", &["abort", "error"]).await;
+            request.set_onsuccess(None);
+            drop(on_success);
+            settled?;
+            Ok(found.take())
+        }
+        .await;
+        database.close();
+        result
+    }
+
+    async fn put_record(store_name: &str, id: &str, name: &str, png: &[u8], preview: &[u8]) -> Result<(), String> {
+        let database = open_for_write().await?;
+        let result = async {
+            let (transaction, store) = begin_tx(&database, store_name, "readwrite")?;
+            let record = js_sys::Object::new();
+            js_sys::Reflect::set(&record, &"name".into(), &name.into()).map_err(describe)?;
+            js_sys::Reflect::set(&record, &"png".into(), &js_sys::Uint8Array::from(png)).map_err(describe)?;
+            js_sys::Reflect::set(&record, &"preview".into(), &js_sys::Uint8Array::from(preview)).map_err(describe)?;
+            store.put_with_key(&record, &id.into()).map_err(describe)?;
+            settle(&transaction, "complete", &["abort", "error"]).await
+        }
+        .await;
+        database.close();
+        result
+    }
+
+    async fn delete_record(store_name: &str, id: &str) -> Result<(), String> {
+        let Some(database) = open_existing().await? else { return Ok(()) };
+        if !database.object_store_names().contains(store_name) {
+            database.close();
+            return Ok(());
+        }
+        let result = async {
+            let (transaction, store) = begin_tx(&database, store_name, "readwrite")?;
+            store.delete(&id.into()).map_err(describe)?;
+            settle(&transaction, "complete", &["abort", "error"]).await
+        }
+        .await;
+        database.close();
+        result
+    }
+
+    async fn store_paper(paper: &layer_core::color::source::SourceImage, name: &str) -> Result<(String, Vec<PaperEntry>), PaperLibraryError> {
+        let id = paper_identity(paper)?;
+        let existing = read_record(PAPERS, &id).await.map_err(PaperLibraryError::Failed)?;
+        let readable = existing.as_ref().is_some_and(|(_, png, _)| layer_ui::paper_library::stored_paper(&id, png).is_ok());
+        if !readable {
+            let current = list_store(PAPERS, false).await.map_err(PaperLibraryError::Failed)?;
+            let prepared = layer_ui::paper_library::prepare_paper(&id, paper, name, &current)?;
+            put_record(PAPERS, &id, &prepared.name, &prepared.png, &prepared.preview).await.map_err(PaperLibraryError::Failed)?;
+        }
+        Ok((id, list_store(PAPERS, false).await.map_err(PaperLibraryError::Failed)?))
+    }
+
+    async fn store_tip(width: u32, height: u32, pixels: &[u8], name: &str) -> Result<(String, Vec<PaperEntry>), PaperLibraryError> {
+        let id = layer_core::tip_masks::tip_identity(width, height, pixels);
+        let existing = read_record(TIPS, &id).await.map_err(PaperLibraryError::Failed)?;
+        let readable = existing.as_ref().is_some_and(|(_, png, _)| layer_ui::paper_library::stored_tip(&id, png).is_ok());
+        if !readable {
+            let current = list_store(TIPS, true).await.map_err(PaperLibraryError::Failed)?;
+            let prepared = layer_ui::paper_library::prepare_tip(&id, width, height, pixels, name, &current)?;
+            put_record(TIPS, &id, &prepared.name, &prepared.png, &prepared.preview).await.map_err(PaperLibraryError::Failed)?;
+        }
+        Ok((id, list_store(TIPS, true).await.map_err(PaperLibraryError::Failed)?))
+    }
+
+    pub(super) async fn work(
+        capture: &PaperCapture,
+        localization: &layer_ui::Localizer,
+        file: Option<(impl std::io::Read + std::io::Seek, &str)>,
+        cancelled: &std::sync::atomic::AtomicBool,
+        decode: crate::photo_reader::Decoder,
+    ) -> Result<PaperResult, String> {
+        let failed = |error: PaperLibraryError| error.message(localization);
         let stopped = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
-        if stopped() { return Ok(PaperResult::Entries(list(&self.directory)?)); }
-        let retained = &self.capture.retained;
-        Ok(match &self.capture.action {
-            None => PaperResult::Entries(list(&self.directory)?),
+        if stopped() { return Ok(PaperResult::Entries(list_store(PAPERS, false).await?)); }
+        let retained = &capture.retained;
+        Ok(match &capture.action {
+            None => PaperResult::Entries(list_store(PAPERS, false).await?),
             Some(PaperRequest::Load { id }) => {
-                let source = canonical_source(id, load(&self.directory, id)?, retained)?;
+                if !valid_paper_id(id) { return Err("Unknown paper".into()); }
+                let (_, png, _) = read_record(PAPERS, id).await?.ok_or("Unknown paper")?;
+                let source = canonical_source(id, layer_ui::paper_library::stored_paper(id, &png)?, retained)?;
                 let mask = layer_ui::paper_library::texture_mask(&source);
                 PaperResult::Loaded(id.clone(), source, mask)
             }
             Some(PaperRequest::Import { layer }) => {
                 let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
-                let mut images = layer_ui::ImageImportBatch::new(Default::default(), layer_core::color::RgbSpace::ProPhoto, layer_ui::photo_decode_limits());
-                images.read_with_decoder(layer_core::Cancellable { inner: file, cancelled: stopped }, name, cancelled, |mut input, limits, cancelled| decode(&mut input, limits, cancelled)).map_err(|e| e.to_string())?;
-                let prepared = images.take_sources(false)?;
-                let (_, source) = prepared.first().ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
-                let (id, image, entries) = import(&self.directory, source, name, &stopped).map_err(failed)?;
-                let canonical = canonical_source(&id, image, retained)?;
+                let source = decode_source(file, name, cancelled, decode, localization)?;
+                let paper = layer_ui::paper_library::library_paper(&source, &stopped).map_err(failed)?;
+                let (id, entries) = store_paper(&paper, name).await.map_err(failed)?;
+                let canonical = canonical_source(&id, paper, retained)?;
                 let mask = layer_ui::paper_library::texture_mask(&canonical);
-                PaperResult::Imported(*layer, id.clone(), canonical, mask, entries)
+                PaperResult::Imported(*layer, id, canonical, mask, entries)
             }
             Some(PaperRequest::Add { name, .. }) => {
-                let image = self.capture.image.as_ref().ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
-                PaperResult::Entries(store(&self.directory, image, name).map_err(failed)?.1)
+                let image = capture.image.as_ref().ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
+                PaperResult::Entries(store_paper(image, name).await.map_err(failed)?.1)
             }
-            Some(PaperRequest::Rename { id, name }) => PaperResult::Entries(rename(&self.directory, id, name)?),
-            Some(PaperRequest::Delete { id }) => PaperResult::Entries(delete(&self.directory, id)?),
+            Some(PaperRequest::Rename { id, name }) => {
+                if !valid_paper_id(id) { return Err("Unknown paper".into()); }
+                let name = layer_ui::paper_library::paper_name(name).ok_or("Name the paper")?;
+                let (_, png, preview) = read_record(PAPERS, id).await?.ok_or("Unknown paper")?;
+                let preview = match preview {
+                    Some(preview) if preview.len() == layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE => preview,
+                    _ => layer_core::paper::image_preview(&layer_ui::paper_library::stored_paper(id, &png)?)?,
+                };
+                put_record(PAPERS, id, &name, &png, &preview).await?;
+                PaperResult::Entries(list_store(PAPERS, false).await?)
+            }
+            Some(PaperRequest::Delete { id }) => {
+                if !valid_paper_id(id) { return Err("Unknown paper".into()); }
+                delete_record(PAPERS, id).await?;
+                PaperResult::Entries(list_store(PAPERS, false).await?)
+            }
             Some(PaperRequest::ImportTip) => {
                 let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
-                let mut images = layer_ui::ImageImportBatch::new(Default::default(), layer_core::color::RgbSpace::ProPhoto, layer_ui::photo_decode_limits());
-                images.read_with_decoder(layer_core::Cancellable { inner: file, cancelled: stopped }, name, cancelled, |mut input, limits, cancelled| decode(&mut input, limits, cancelled)).map_err(|e| e.to_string())?;
-                let prepared = images.take_sources(false)?;
-                let (_, source) = prepared.first().ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
-                let (id, width, height, pixels, entries) = import_tip(&self.directory, source, name, &stopped).map_err(failed)?;
+                let source = decode_source(file, name, cancelled, decode, localization)?;
+                let (width, height, pixels) = layer_ui::paper_library::library_tip(&source, &stopped).map_err(failed)?;
+                let (id, entries) = store_tip(width, height, &pixels, name).await.map_err(failed)?;
                 PaperResult::TipImported(id, width, height, pixels, entries)
             }
             Some(PaperRequest::LoadTip { id }) => {
-                let (width, height, pixels) = load_tip(&self.directory, id)?;
+                if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
+                let (_, png, _) = read_record(TIPS, id).await?.ok_or("Unknown tip image")?;
+                let (width, height, pixels) = layer_ui::paper_library::stored_tip(id, &png)?;
                 PaperResult::TipLoaded(id.clone(), width, height, pixels)
             }
         })
+    }
+}
+
+pub struct PaperTask {
+    capture: PaperCapture,
+    store: PaperStore,
+    localization: Arc<layer_ui::Localizer>,
+}
+impl PaperTask {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, request: Option<u32>, directory: PathBuf) -> Result<Self, String> {
+        Self::with_store(session, request, PaperStore::directory(directory))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn library_import<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, directory: PathBuf) -> Self {
+        Self { capture: session.capture_library_import(), store: PaperStore::directory(directory), localization: session.localization().clone() }
+    }
+    pub fn with_store<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, request: Option<u32>, store: PaperStore) -> Result<Self, String> {
+        Ok(Self { capture: session.capture_paper(request)?, store, localization: session.localization().clone() })
+    }
+    pub fn imports(&self) -> bool { matches!(self.capture.action, Some(PaperRequest::Import { .. } | PaperRequest::ImportTip)) }
+    pub async fn list_library(&self) -> (Result<PaperResult, String>, Result<PaperResult, String>) {
+        self.store.list_both().await
+    }
+    pub async fn work_async(&self, file: Option<(impl std::io::Read + std::io::Seek, &str)>, cancelled: &std::sync::atomic::AtomicBool, decode: crate::photo_reader::Decoder) -> Result<PaperResult, String> {
+        self.store.work(&self.capture, &self.localization, file, cancelled, decode).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn work(&self, file: Option<(impl std::io::Read + std::io::Seek, &str)>, cancelled: &std::sync::atomic::AtomicBool, decode: crate::photo_reader::Decoder) -> Result<PaperResult, String> {
+        work_native(&self.store.directory, &self.capture, &self.localization, file, cancelled, decode)
     }
     pub fn adopt<R: layer_render::CanvasRenderer>(&self, session: &mut layer_ui::UiSession<R>, result: Result<PaperResult, String>, cancelled: bool) -> Result<Option<layer_ui::UiChange>, String> {
         session.adopt_paper(&self.capture, result, cancelled)

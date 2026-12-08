@@ -25,6 +25,7 @@ pub use model_update::{ModelLayout, ModelUpdates};
 #[cfg(not(target_arch="wasm32"))]
 pub mod open;
 pub mod papers;
+pub use papers::PaperStore;
 pub mod photo_reader;
 pub mod preparation;
 pub mod profiles;

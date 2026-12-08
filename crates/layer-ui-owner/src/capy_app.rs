@@ -300,6 +300,9 @@ pub trait HostServices: Send + Sync + 'static {
     fn export_presets(&self) -> Result<Option<layer_host::ExportPresetStore>, String> {
         self.storage_roots().map(layer_host::ExportPresetStore::in_roots)
     }
+    fn paper_store(&self) -> Result<Option<layer_host::PaperStore>, String> {
+        self.storage_roots().map(layer_host::PaperStore::in_roots)
+    }
     fn wants_launch_probe(&self) -> bool {
         false
     }

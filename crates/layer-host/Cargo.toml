@@ -28,6 +28,8 @@ wasm-bindgen-futures = "0.4.78"
 web-sys = { version = "0.3", features = [
     "DomStringList",
     "EventTarget",
+    "IdbCursor",
+    "IdbCursorWithValue",
     "IdbDatabase",
     "IdbFactory",
     "IdbObjectStore",
