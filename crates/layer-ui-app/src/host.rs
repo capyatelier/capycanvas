@@ -254,6 +254,21 @@ impl HostState {
         let max_y = self.layout.scroll_bindings.get(&key).map(|b| b.max_scroll_y);
         self.scroll_view_mut(key).is_some_and(|view| view.sync_offset(offset_y, max_y))
     }
+    fn form_hosts(&self) -> [(ComponentKey, &layer_ui_kit::components::form::FormHost<crate::dialogs::DialogItem>); 3] {
+        [
+            (ComponentKey::Popups, &self.dialogs),
+            (ComponentKey::BrushSettings, &self.brush_settings.form),
+            (ComponentKey::Calibration, &self.calibration.form),
+        ]
+    }
+    fn form_field(&self, node: NodeId) -> Option<(ComponentKey, &TextField)> {
+        self.form_hosts().into_iter().find_map(|(owner, form)| form.focused(Some(node)).map(|field| (owner, field)))
+    }
+    fn form_field_mut(&mut self, node: NodeId) -> Option<&mut TextField> {
+        [&mut self.dialogs, &mut self.brush_settings.form, &mut self.calibration.form]
+            .into_iter()
+            .find_map(|form| form.focused_field(Some(node)))
+    }
     fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> {
         self.panels.scroll_views().chain(self.dialogs.scroll_views()).chain(self.brush_settings.form.scroll_views()).chain(self.calibration.form.scroll_views())
             .chain([&self.configuration_scroll])
@@ -570,11 +585,11 @@ impl WorkspaceHost {
     }
     fn dialog_field(&self) -> Option<&TextField> {
         let (node, search) = self.dialog_focus()?;
-        if search { Some(self.state.command_search.field()) } else { self.state.dialogs.focused(Some(node)) }
+        if search { Some(self.state.command_search.field()) } else { self.state.form_field(node).map(|(_, field)| field) }
     }
     fn dialog_field_mut(&mut self) -> Option<&mut TextField> {
         let (node, search) = self.dialog_focus()?;
-        if search { Some(self.state.command_search.field_mut()) } else { self.state.dialogs.focused_field(Some(node)) }
+        if search { Some(self.state.command_search.field_mut()) } else { self.state.form_field_mut(node) }
     }
     fn focused_mount_node(&self) -> Option<(MountId, NodeId)> {
         let node = self.components.focused_node()?;
@@ -586,6 +601,7 @@ impl WorkspaceHost {
     fn focused_input_owner(&self) -> Option<ComponentKey> {
         self.focused_mount_node().filter(|(mount, node)| self.state.panels.active_editor(*mount, *node).is_some())
             .and_then(|(mount, _)| self.components.mounts().key_of(mount).copied())
+            .or_else(|| self.dialog_focus().and_then(|(node, search)| (!search).then(|| self.state.form_field(node).map(|(owner, _)| owner)).flatten()))
             .or_else(|| self.components.focused_owner())
     }
     fn focused_panel_editor(&self) -> Option<&TextField> {

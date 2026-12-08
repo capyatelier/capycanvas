@@ -6093,6 +6093,59 @@ fn brush_settings_search_takes_the_primary_modifier_of_the_keyboard() {
 }
 
 #[test]
+fn brush_settings_rename_and_search_report_ime_state_and_accept_ime_and_paste() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::BrushSettingsAction;
+    use layer_ui_kit::components::form::FormTarget as T;
+
+    ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+    let mut session = test_session_for(Platform::Android);
+    session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    let mut host = WorkspaceHost::with_platform(Platform::Android);
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let opened = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
+
+    let name_node = dialog_node(DialogItem::Brush(B::Name), T::Field);
+    assert_eq!(host.focused_a11y_node(), Some(name_node));
+    assert!(host.text_input_active());
+    assert!(host.ime_state().enabled);
+
+    let preedit = host.ime_event(&ctk::ImeEvent { preedit: Some("水彩".into()), preedit_cursor: Some((6, 6)), ..Default::default() }, 10_000_000);
+    assert!(preedit.consumed && host.ime_state().enabled);
+    let commit = host.ime_event(&ctk::ImeEvent { commit: Some("Ink Brush".into()), ..Default::default() }, 11_000_000);
+    assert!(commit.consumed);
+    let paste = host.paste_text(name_node, " Pro".into(), 12_000_000);
+    assert!(paste.consumed);
+    let submit = host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() }, 13_000_000);
+    let renamed = submit.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Rename { name, .. } } if name == "Ink Brush Pro"));
+    assert!(renamed, "{:?}", submit.ops);
+    publish_dialog(&mut host, &mut session, submit, &mut snap, 14_000_000);
+    assert_eq!(&*snap.brush_settings.as_deref().unwrap().title, "Ink Brush Pro");
+
+    let search_node = dialog_node(DialogItem::Brush(B::Search), T::Field);
+    click_dialog(&mut host, &mut session, search_node, &mut snap, 20_000_000);
+    assert_eq!(host.focused_a11y_node(), Some(search_node));
+    assert!(host.text_input_active());
+    assert!(host.ime_state().enabled);
+
+    let preedit = host.ime_event(&ctk::ImeEvent { preedit: Some("間隔".into()), preedit_cursor: Some((6, 6)), ..Default::default() }, 21_000_000);
+    assert!(preedit.consumed);
+    let commit = host.ime_event(&ctk::ImeEvent { commit: Some("spac".into()), ..Default::default() }, 22_000_000);
+    publish_dialog(&mut host, &mut session, commit, &mut snap, 23_000_000);
+    assert_eq!(snap.brush_settings.as_deref().unwrap().query, "spac");
+    let paste = host.paste_text(search_node, "ing".into(), 24_000_000);
+    publish_dialog(&mut host, &mut session, paste, &mut snap, 25_000_000);
+    assert_eq!(snap.brush_settings.as_deref().unwrap().query, "spacing");
+}
+
+#[test]
 fn t8_text_fields_open_cut_copy_paste_select_all_from_the_menu_key_and_right_click() {
     let mut h = A11yHarness::windows();
     let open = h.key(u32::from('k'), "", KeyModifiers { ctrl: true, ..Default::default() });
