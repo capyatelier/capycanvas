@@ -1066,7 +1066,7 @@ fn a_prediction_on_a_wet_layer_leaves_the_wash_flowing() {
     let watermark = r.wet.watermark(target);
     let predicted = DabBatch { kind: layer_render::DabBatchKind::Preview, stroke_end: false, ..stroke_of(&layer, wash(), 3, &contact) };
     submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[predicted], ..packet(layer.scene(), EXTENT) }).unwrap();
-    assert!(r.wet.watermark(target) == watermark && r.preview_layer_id.is_none(), "a Watercolor prediction neither injects nor draws");
+    assert!(r.wet.watermark(target) == watermark && r.preview_layers.is_empty(), "a Watercolor prediction neither injects nor draws");
 }
 
 #[test]

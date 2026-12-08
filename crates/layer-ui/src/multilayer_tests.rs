@@ -222,7 +222,7 @@ fn multi_paint_and_group_transform_previews_all_members_and_commits_in_one_step(
 
     s.layer_action(LayerAction::Lock { id: occurrence_token(hidden_b), value: true }).unwrap();
     assert!(!s.command(CommandId::ScaleRotate).enabled);
-    assert_eq!(s.transform_refusal().as_deref(), Some("The active layer is locked"));
+    assert_eq!(s.transform_refusal().as_deref(), Some("A selected layer is locked"));
     s.layer_action(LayerAction::Lock { id: occurrence_token(hidden_b), value: false }).unwrap();
     s.layer_action(LayerAction::Lock { id: occurrence_token(group), value: true }).unwrap();
     assert_eq!(s.transform_refusal().as_deref(), Some("The active layer is locked"));

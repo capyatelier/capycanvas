@@ -832,7 +832,7 @@ impl Scene {
                     output.texture().format(),
                     wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba16Float
                 )
-                && !(r.preview_contribution && r.preview_layer_id == Some(id))
+                && !(r.preview_contribution && r.has_preview_layer(id))
             {
                 let [base, _] = self.color_inputs(r, packet.scene, id, tile, accepted)?;
                 let perceptual = blend_space == layer_core::BlendSpace::Perceptual;
@@ -895,7 +895,7 @@ impl Scene {
                 }
             }
             let (source, base, input_level, over, empty) = if placement.is_some() || phase != [0; 2] || wet_nearby
-                || stamp_touches || (r.preview_contribution && r.preview_layer_id==Some(id)) {
+                || stamp_touches || (r.preview_contribution && r.has_preview_layer(id)) {
                 let (color, flow, pigment) = match &placement {
                     Some(_) => { let (page, pigment) = self.placed_material_inputs(r, packet, handle, geometry, tile, accepted)?; (page, None, pigment) }
                     None if phase != [0; 2] && r.watercolor_style(id).is_some() =>
@@ -941,7 +941,7 @@ impl Scene {
         Ok(changed)
     }
     fn has_page_preview(r:&WgpuRasterizer,id:SourceTarget,c:[u32;2])->bool {
-        r.preview_layer_id==Some(id) && r.preview_page(c).is_some()
+        r.preview_page(id,c).is_some()
     }
     fn page_inputs(&mut self, r: &WgpuRasterizer, scene: SceneView<'_>, id: SourceTarget, c: [u32; 2], accepted:&mut crate::scene::sources::AcceptedInputs) -> Result<PageInputs, GpuRasterError> {
         let [base,overlay]=accepted.color(r,scene,id,c)?;
@@ -1334,7 +1334,7 @@ mod replacement_tests {
             batch.kind=layer_render::DabBatchKind::Preview;batch.stroke_end=false;
             crate::test_support::submit_ready(&mut renderer,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),..reduced}).unwrap();
             assert_eq!(renderer.preview_level,2,"the stroke previews compact pages");
-            assert!(renderer.preview_page(center.map(|value|value as u32/PAGE_SIZE)).is_some() && renderer.preview_page(tile).is_none());
+            assert!(renderer.preview_page(id, center.map(|value|value as u32/PAGE_SIZE)).is_some() && renderer.preview_page(id, tile).is_none());
             renderer.preview_requires_base=true;
         }
         let mut scene=Scene::new(&renderer).unwrap();scene.scale_sources.prepare(&renderer,frame,&[]);

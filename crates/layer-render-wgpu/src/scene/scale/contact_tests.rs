@@ -770,7 +770,7 @@ fn a_contact_frame_after_the_first_names_its_preview_from_the_frame_without_hash
     let xs=[300.,304.,308.,312.,316.,320.,324.];
     let frames:Vec<_>=xs.windows(2).enumerate().map(|(step,pair)| {
         let counts=predicted_frame(&mut r,frame,target,&style,1,&[material_dab(pair[0],300.,&style),material_dab(pair[1],300.,&style)],step==0,0.01*(step+1) as f32);
-        (counts,r.preview_declaration.as_ref().and_then(|declaration|declaration.authored_version().ok()).map(|version|version.authored()))
+        (counts,r.preview_declaration(target).and_then(|declaration|declaration.authored_version().ok()).map(|version|version.authored()))
     }).collect();
     let contact:Vec<_>=frames.iter().enumerate().filter(|(_,(counts,_))|in_contact(counts)).map(|(step,_)|step).collect();
     assert!(contact.len()>=3,"the stroke stays in contact: {contact:?}");
@@ -1206,7 +1206,7 @@ fn a_carried_liquify_cell_beside_its_moving_tip_composes_no_texels_while_the_tip
             [(cell[0],bounds.min.x,bounds.max.x),(cell[1],bounds.min.y,bounds.max.y)].into_iter()
                 .all(|(at,low,high)|((at*span) as f32)<high+reach && (((at+1)*span) as f32)>low-reach)
         });
-        let predicted:BTreeSet<[u32;2]>=r.preview_declaration.as_ref().and_then(|preview|preview.contact_outputs())
+        let predicted:BTreeSet<[u32;2]>=r.sole_preview_declaration().and_then(|preview|preview.contact_outputs())
             .into_iter().flatten().map(|tile|tile.map(|value|value*PAGE_SIZE/span)).collect();
         let carried:Vec<_>=predicted.iter().copied().filter(|cell|!near(*cell)).collect();
         let tip=[dabs[0].center.x as u32/span,dabs[0].center.y as u32/span];
@@ -1841,7 +1841,7 @@ fn sums(texels:&[[u64;3]])->[u64;2] {[0,1].map(|renderer|texels.iter().map(|fram
 
 type PageReads=BTreeMap<[u32;2],(crate::resident::Input,Vec<[u32;4]>)>;
 fn page_reads(r:&WgpuRasterizer,target:SourceTarget,preview:bool)->PageReads {
-    let pages=if preview {&r.preview_pages}else {&r.paint_layers.iter().find(|layer|layer.id==target).unwrap().pages};
+    let pages=if preview {r.preview_pages_for(target)}else {&r.paint_layers.iter().find(|layer|layer.id==target).unwrap().pages};
     pages.iter().filter_map(|page| {
         let read=r.read_color_page(target,page,preview,None).ok()?;
         Some((page.coordinate,(read.input(),crate::test_support::float_pixels(r,&read.value().texture).into_iter().map(|pixel|pixel.map(f32::to_bits)).collect())))
@@ -2879,7 +2879,7 @@ fn a_presenter_that_misses_refinement_pictures_repaints_only_what_they_changed()
 }
 
 fn forget_material_bindings(r:&WgpuRasterizer) {
-    let pages=r.paint_layers.iter().flat_map(|layer|&layer.pages).chain(&r.preview_pages);
+    let pages=r.paint_layers.iter().flat_map(|layer|&layer.pages).chain(r.preview_layers.values().flat_map(|layer|&layer.pages));
     let coverage=r.paint_layers.iter().flat_map(|layer|&layer.coverage_pages).chain(&r.preview_coverage_pages);
     for surface in pages.flat_map(|page|std::iter::once(&page.primary).chain(&page.secondary)).chain(coverage.flat_map(|page|[&page.primary,&page.secondary])) {
         surface.clear_bindings();

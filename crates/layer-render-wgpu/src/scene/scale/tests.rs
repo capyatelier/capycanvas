@@ -177,7 +177,8 @@ fn authored_work_excludes_source_arrivals_camera_moves_and_refinement() {
             }).collect();
             Arc::new(declaration.with_seed_inputs(seeds).unwrap())
         });
-        let prepared=SignatureFrame::from_scene(frame,Declared {preview,..Default::default()}).unwrap();
+        let previews = preview.map(|declaration| [(declaration.target(), declaration)].into_iter().collect()).unwrap_or_default();
+        let prepared=SignatureFrame::from_scene(frame,Declared {previews,..Default::default()}).unwrap();
         let root=graph::compose(frame,None,None,0,frame.scene.composition().color.space,None,None).unwrap();
         prepared.authored_revision(&root).unwrap()
     }
@@ -846,7 +847,7 @@ fn clipped_contacts_do_not_require_unmaterialized_source_levels() {
         crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
         assert_eq!(display_pixels(&r), expected);
         assert!(r.paint_layers.iter().all(|layer| layer.pages.is_empty()));
-        assert!(r.preview_pages.is_empty());
+        assert!(r.preview_layers.is_empty());
 
     }
 }
@@ -2152,8 +2153,9 @@ fn scaled_composition_preserves_exact_paint_and_replaces_full_display() {
         if kind == DabBatchKind::Preview {
             assert_eq!(r.preview_level, 2);
             assert!(
-                r.preview_pages
-                    .iter()
+                r.preview_layers
+                    .values()
+                    .flat_map(|layer| &layer.pages)
                     .all(|p| p.primary.size().width == 64)
             );
             assert!(r.preview_coverage_pages.is_empty());
@@ -2245,7 +2247,7 @@ fn native_predictions_match_exact_composition_before_layer_opacity_and_blending(
                     assert_eq!(r.preview_level, 0);
                     assert!(!r.preview_contribution, "{preset:?}/{mode:?} plain scene uses native underpaint");
                     assert!(!exact.preview_contribution);
-                    assert!(r.preview_pages.iter().all(|p| p.primary.size().width == PAGE_SIZE));
+                    assert!(r.preview_pages_for(target).iter().all(|p| p.primary.size().width == PAGE_SIZE));
                 }
                 else { assert_eq!(actual, original); }
             }
@@ -2279,7 +2281,7 @@ fn compact_preview_weights_partial_edge_texels_and_retires_corrections() {
             composite_all: false,
             ..p
         }).unwrap();
-        if let Some(page) = r.preview_page([2, 1]) {
+        if let Some(page) = r.preview_page(source_at(&doc, 0), [2, 1]) {
             let wanted=r.preview_version(source_at(&doc,0),RasterPlane::Color,page.coordinate,scene::PreviewStage::Final).unwrap();
             let read=page.active().read(wanted.version(),None).unwrap();
             let compact = pixels(&r, &read.value().texture);
@@ -2303,7 +2305,7 @@ fn compact_preview_weights_partial_edge_texels_and_retires_corrections() {
         original,
         "discarding a corrected tail restores every old footprint"
     );
-    assert!(r.preview_pages.is_empty());
+    assert!(r.preview_layers.is_empty());
 }
 
 #[test]

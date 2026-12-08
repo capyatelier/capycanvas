@@ -113,11 +113,11 @@ impl Output {
     fn same_storage(&self,other:&Self)->bool {match (self,other) {
         (Self::Mask(a,_),Self::Mask(b,_))=>a==b,_=>self==other,
     }}
-    fn preview_present(&self,r:&WgpuRasterizer,level:u32)->bool {match self {
-        Self::PreviewColor(c)=>r.preview_pages.iter().any(|page|page.coordinate==*c && page.primary.size().width==PAGE_SIZE>>level),
+    fn preview_present(&self,r:&WgpuRasterizer,target:SourceTarget,level:u32)->bool {match self {
+        Self::PreviewColor(c)=>r.preview_pages_for(target).iter().any(|page|page.coordinate==*c && page.primary.size().width==PAGE_SIZE>>level),
         Self::PreviewCoverage(c,slabs,rgba)=>r.preview_coverage_pages.iter().any(|page|page.coordinate==*c
             && page.primary.size().height==PAGE_SIZE*slabs && (page.primary.format()==wgpu::TextureFormat::Rgba32Float)==*rgba),
-        Self::PreviewCompanion(c)=>r.preview_pages.iter().any(|page|page.coordinate==*c && page.secondary.is_some()),
+        Self::PreviewCompanion(c)=>r.preview_pages_for(target).iter().any(|page|page.coordinate==*c && page.secondary.is_some()),
         _=>false,
     }}
 }
@@ -479,51 +479,56 @@ impl WgpuRasterizer {
         Ok(tiles)
     }
     pub(crate) fn clear_preview_pages(&mut self) {
-        self.preview_pages.clear();self.preview_coverage_pages.clear();self.preview_working=None;self.preview_footprint.clear();
+        self.preview_layers.clear();self.preview_coverage_pages.clear();self.preview_working=None;
     }
     pub(crate) fn prepare_preview_outputs(&mut self,level:u32)->Result<(),GpuRasterError> {
         let reserved=self.restore_preflight.as_mut().and_then(|restore|restore.preview.take());
         let outputs=self.restore_preflight.as_ref().and_then(|restore|match &restore.key {
-            Key::Frame {outputs,..}=>Some(outputs.iter().map(|(_,output)|*output).filter(Output::preview).collect::<BTreeSet<_>>()),_=>None,
+            Key::Frame {outputs,..}=>Some(outputs.iter().copied().filter(|(_,output)|output.preview()).collect::<BTreeSet<_>>()),_=>None,
         }).unwrap_or_default();
-        for output in &outputs {
-            if output.preview_present(self,level) {continue;}
+        for &(target,output) in &outputs {
+            if output.preview_present(self,target,level) {continue;}
             let coordinate=output.coordinate();
             match output {
                 Output::PreviewColor(_)=>{
-                    if let Some(page)=self.preview_pages.iter_mut().find(|page|!outputs.contains(&Output::PreviewColor(page.coordinate))
-                        && page.primary.size().width==PAGE_SIZE>>level) {
+                    if let Some(pages)=self.preview_pages_mut(target)
+                        && let Some(page)=pages.iter_mut().find(|page|!outputs.contains(&(target,Output::PreviewColor(page.coordinate)))
+                            && page.primary.size().width==PAGE_SIZE>>level) {
                         page.coordinate=coordinate;page.active_secondary=false;page.clear_stroke_start();page.release_bindings();
                     }
                 },
                 Output::PreviewCoverage(_,slabs,rgba)=>{
                     if let Some(page)=self.preview_coverage_pages.iter_mut().find(|page|
-                        !outputs.contains(&Output::PreviewCoverage(page.coordinate,page.primary.size().height/PAGE_SIZE,page.primary.format()==wgpu::TextureFormat::Rgba32Float))
-                        && page.primary.size().height==PAGE_SIZE*slabs && (page.primary.format()==wgpu::TextureFormat::Rgba32Float)==*rgba) {
+                        !outputs.contains(&(target,Output::PreviewCoverage(page.coordinate,page.primary.size().height/PAGE_SIZE,page.primary.format()==wgpu::TextureFormat::Rgba32Float)))
+                        && page.primary.size().height==PAGE_SIZE*slabs && (page.primary.format()==wgpu::TextureFormat::Rgba32Float)==rgba) {
                         page.coordinate=coordinate;page.owner=None;page.active_secondary=false;page.release_bindings();
                     }
                 },_=>{},
             }
         }
-        let missing=outputs.into_iter().filter(|output|!output.preview_present(self,level)).collect::<Vec<_>>();
-        let bytes=missing.iter().map(|output|output.bytes(self,level)).sum();
-        if bytes==0 {self.preview_working=reserved;self.preview_pages.retain(|page|page.primary.size().width==PAGE_SIZE>>level);return Ok(());}
+        let missing=outputs.into_iter().filter(|&(target,output)|!output.preview_present(self,target,level)).collect::<Vec<_>>();
+        let bytes=missing.iter().map(|(_,output)|output.bytes(self,level)).sum();
+        if bytes==0 {
+            self.preview_working=reserved;
+            for layer in self.preview_layers.values_mut() {layer.pages.retain(|page|page.primary.size().width==PAGE_SIZE>>level);}
+            return Ok(());
+        }
         let reservation=match reserved.filter(|reserved|reserved.bytes()>=bytes) {
             Some(reserved)=>reserved,None=>self.admit_raster_working(bytes,crate::frame_demand::Allowance::Fresh).map_err(crate::frame_demand::Waiting::error)?,
         };
-        for output in missing {match output {
-            Output::PreviewColor(coordinate)=>self.preview_pages.push(LayerPage {derived:None,coordinate,
+        for (target,output) in missing {match output {
+            Output::PreviewColor(coordinate)=>self.preview_layers.entry(target).or_default().pages.push(LayerPage {derived:None,coordinate,
                 primary:resident::Resident::unwritten(create_page_surface(&self.device,&self.float_texture_layout,&self.sampler,[PAGE_SIZE>>level;2],self.device.working_format(),"prepared preview color",&self.raster_tiers.paint)),
                 secondary:None,active_secondary:false,primary_needs_clear:true,stroke_start:None}),
             Output::PreviewCoverage(coordinate,slabs,rgba)=>self.preview_coverage_pages.push(self.create_stroke_coverage_page(coordinate,slabs,rgba)),
             Output::PreviewCompanion(coordinate)=>{
                 let surface=resident::Resident::unwritten(self.create_page_surface(&self.raster_tiers.paint,"prepared preview companion"));
-                let page=prepared_raster_output(self.preview_pages.iter_mut().find(|page|page.coordinate==coordinate))?;
+                let page=prepared_raster_output(self.preview_pages_mut(target).and_then(|pages|pages.iter_mut().find(|page|page.coordinate==coordinate)))?;
                 page.secondary=Some(surface);
             },_=>unreachable!(),
         }}
         self.commit_raster_working(reservation);
-        self.preview_pages.retain(|page|page.primary.size().width==PAGE_SIZE>>level);
+        for layer in self.preview_layers.values_mut() {layer.pages.retain(|page|page.primary.size().width==PAGE_SIZE>>level);}
         Ok(())
     }
     #[allow(clippy::type_complexity)]
@@ -804,7 +809,7 @@ impl WgpuRasterizer {
     }
     fn unreserved_preview_bytes(&self,restore:&RestorePreflight)->u64 {
         if restore.preview.is_some() {return 0;}
-        restore.outputs().iter().filter(|(_,output)|output.preview() && !output.preview_present(self,self.preview_level)).map(|(_,output)|output.bytes(self,0)).sum()
+        restore.outputs().iter().filter(|(target,output)|output.preview() && !output.preview_present(self,*target,self.preview_level)).map(|(_,output)|output.bytes(self,0)).sum()
     }
     pub(crate) fn staged_transform_source(&self,target:SourceTarget)->Option<(&Arc<RasterData>,&PreparedPages)> {
         self.restore_preflight.as_ref()?.targets.iter().flatten().find(|entry|entry.replace && entry.target==target && entry.complete()).map(|entry|(&entry.data,&entry.pages))
@@ -1080,7 +1085,7 @@ impl WgpuRasterizer {
         liquify::Liquify::extend_required_plans(self,packet,&mut plans);
         self.prepare_raster_outputs(packet,&plans)
     }
-    pub(crate) fn prepare_brush_inputs(&mut self,preview:Option<SourceTarget>,contact:Option<Arc<scene::PreviewStamps>>)
+    pub(crate) fn prepare_brush_inputs(&mut self,preview:&BTreeSet<SourceTarget>,contact:Option<Arc<scene::PreviewStamps>>)
         ->Result<scene::sources::AcceptedInputs,GpuRasterError> {
         let held=contact.as_ref().and_then(|stamps|self.held_brush.take().filter(|held|Arc::ptr_eq(&held.stamps,stamps)));
         let restore=self.restore_preflight.as_ref().ok_or(GpuRasterError::Invariant("brush footprint is not prepared"))?;
@@ -1119,12 +1124,12 @@ impl WgpuRasterizer {
         #[cfg(test)] crate::test_support::PassCounts {material_neighborhoods:1,..Default::default()}.record();
         Ok(scene::sources::AcceptedInputs::prepare_brush(&BrushPreparation(()),residents,state))
     }
-    fn visit_brush_tile(&self,restore:&RestorePreflight,outputs:&[(SourceTarget,Output)],preview:Option<SourceTarget>,target:SourceTarget,coordinate:[u32;2],
+    fn visit_brush_tile(&self,restore:&RestorePreflight,outputs:&[(SourceTarget,Output)],preview:&BTreeSet<SourceTarget>,target:SourceTarget,coordinate:[u32;2],
         visit:&mut dyn FnMut(BrushSlot,Option<&dyn BrushReference>))->Result<(),GpuRasterError> {
         let layer=self.paint_layers.iter().find(|layer|layer.id==target);
-        let predicted=preview==Some(target);
+        let predicted=preview.contains(&target);
         let persistent=layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
-        let preview=self.preview_pages.iter().find(|page|predicted && page.coordinate==coordinate);
+        let preview=self.preview_pages_for(target).iter().find(|page|predicted && page.coordinate==coordinate);
         visit(BrushSlot::Color(false),None);
         if let Some(page)=persistent {
             for surface in std::iter::once(&page.primary).chain(page.secondary.as_ref()) {visit(BrushSlot::Color(false),Some(surface));}
@@ -1327,7 +1332,7 @@ impl WgpuRasterizer {
                 Output::StrokeStart(_,stroke,preview)=>!*preview && page.is_none()
                     || page.is_some_and(|page|page.stroke_start.as_ref().is_some_and(|start|start.state.stroke==*stroke))
                     || restore.starts.iter().any(|(id,c,s,p,_)|id==target && *c==coordinate && s==stroke && (*preview || p==preview)),
-                output if output.preview()=>output.preview_present(self,self.preview_level),
+                output if output.preview()=>output.preview_present(self,*target,self.preview_level),
                 _=>unreachable!(),
             };
             prepared_raster_output(ready.then_some(()))?;

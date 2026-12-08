@@ -716,7 +716,7 @@ fn a_clone_preview_from_persistent_accepts_the_captured_inputs_before_submit() {
         if kind==DabBatchKind::Preview {assert!(r.preview_from_persistent(batches));}
         crate::test_support::submit_ready(r,frame).unwrap_or_else(|error|panic!("{kind:?} clone batch after readiness: {error:?}"));
         if kind==DabBatchKind::Preview {
-            let page=r.preview_pages.iter().find(|page|page.coordinate==[0;2]).unwrap();
+            let page=r.preview_pages_for(PHOTO).iter().find(|page|page.coordinate==[0;2]).unwrap();
             let read=r.read_color_page(PHOTO,page,true,None).unwrap();
             let pixels=crate::test_support::float_pixels(r,&read.value().texture);
             assert!(close(pixels[96*256+96],source[96*256+96]),"the preview must use its captured clone source");
@@ -747,14 +747,14 @@ fn a_live_clone_preview_never_certifies_a_cold_donor_and_its_first_ready_frame_m
         let missed=r.retouch.as_ref().unwrap().counts.misses>misses;
         assert_eq!(missed,cold,"only the evicted donor is cold under the live preview");
         if cold {
-            let page=r.preview_page([0,0]).unwrap();
+            let page=r.preview_page(TARGET,[0,0]).unwrap();
             assert!(r.read_color_page(TARGET,page,true,None).is_err(),"a preview drawn over a cold donor is not readable as the prediction's final page");
             crate::test_support::settle_decodes(r);
             let misses=r.retouch.as_ref().unwrap().counts.misses;
             crate::test_support::submit_ready(r,frame).unwrap();
             assert_eq!(r.retouch.as_ref().unwrap().counts.misses,misses,"the released donor is ready");
         }
-        let page=r.preview_page([0,0]).unwrap();
+        let page=r.preview_page(TARGET,[0,0]).unwrap();
         crate::test_support::float_pixels(r,&r.read_color_page(TARGET,page,true,None).expect("the ready prediction is readable as its final page").value().texture)
     };
     let warm=shown(false);
@@ -806,7 +806,7 @@ fn committed_miss(fixture:&mut Fixture,style:&layer_render::DabStyle) {
     crate::test_support::settle_decodes(r);
 }
 
-fn final_preview(r:&WgpuRasterizer,coordinate:[u32;2])->bool {r.read_color_page(TARGET,r.preview_page(coordinate).unwrap(),true,None).is_ok()}
+fn final_preview(r:&WgpuRasterizer,coordinate:[u32;2])->bool {r.read_color_page(TARGET,r.preview_page(TARGET,coordinate).unwrap(),true,None).is_ok()}
 
 #[test]
 fn a_heal_waits_for_its_kernels_to_compile() {
@@ -901,7 +901,7 @@ fn a_reference_composed_from_pixels_a_cold_donor_left_behind_is_not_final() {
     let dab=clone_dab(96.,96.);
     let preview=DabBatch {kind:DabBatchKind::Preview,stroke_id:layer_core::StrokeId(2),stroke_end:false,..crate::test_support::dab_batch(PHOTO,style,dab.bounds())};
     crate::test_support::submit_ready(r,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&preview),composite_all:false,..packet}).unwrap();
-    assert!(r.read_color_page(PHOTO,r.preview_page([0,0]).unwrap(),true,None).is_err(),
+    assert!(r.read_color_page(PHOTO,r.preview_page(PHOTO,[0,0]).unwrap(),true,None).is_err(),
         "a clone of a half-opaque reference composed from the committed dab's missing pixels is not readable as the prediction's final page");
 }
 

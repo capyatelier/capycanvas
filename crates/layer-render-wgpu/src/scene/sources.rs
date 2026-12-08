@@ -132,7 +132,7 @@ impl Decisions {
 fn finished(r:&WgpuRasterizer,derived:Option<&PreviewVersion>,surface:&crate::resident::Resident<crate::PageSurface>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],
     consumer:&crate::submission::Submission,
 )->Option<Selected> {
-    let ticket=derived.filter(|ticket|r.preview_declaration.as_ref().is_some_and(|declaration|declaration.finishes(ticket,target,plane,coordinate)))?;
+    let ticket=derived.filter(|ticket|r.preview_declaration(target).is_some_and(|declaration|declaration.finishes(ticket,target,plane,coordinate)))?;
     surface.read(ticket.version(),Some(consumer)).map(Selected::resident)
 }
 fn written_choices(r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],persistent:bool,consumer:&crate::submission::Submission)
@@ -142,7 +142,7 @@ fn written_choices(r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,pla
         surface.filter(|_|persistent)?.read(r.raster_version_for(scene,target,plane,coordinate).ok()?,Some(consumer)).map(Selected::resident)
     };
     if plane==RasterPlane::Color {
-        let preview=(r.preview_layer_id==Some(target)).then(||r.preview_page(coordinate)).flatten();
+        let preview=r.preview_page(target,coordinate);
         let overlay=match preview {Some(page)=>Some(finished(r,page.derived.as_ref(),page.active(),target,plane,coordinate,consumer)?),None=>None};
         if overlay.is_some() && r.preview_requires_base {return Some([overlay,None]);}
         let base=current(layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate)).map(crate::LayerPage::active))?;
@@ -367,7 +367,7 @@ impl Inputs {
     }
     fn raw_color(&mut self,r:&WgpuRasterizer,id:SourceTarget,coordinate:[u32;2],preview:Option<PreviewStage>,expected:Option<&layer_core::raster::ContentVersion>,consumer:Option<&crate::submission::Submission>)->Result<(),GpuRasterError> {
         if let Some(expected)=expected && r.current_raster_version(id,RasterPlane::Color,coordinate)?.matches(expected)!=Some(true) {return Err(GpuRasterError::NotReady);}
-        let predicted=preview.filter(|_|r.preview_layer_id==Some(id)).and_then(|_|r.preview_page(coordinate));
+        let predicted=preview.and_then(|_|r.preview_page(id,coordinate));
         let persistent=r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
         let resident=if let Some(page)=predicted {
             let version=r.preview_expected(id,RasterPlane::Color,coordinate,preview.unwrap())?;
@@ -409,7 +409,7 @@ impl Inputs {
         let (wanted,consumer)=(declaration.wanted.as_deref(),declaration.consumer.as_ref());
         if self.record_capture(r,scene,wanted,consumer,(id,RasterPlane::Color,coordinate))? {return Ok(());}
         let persistent=r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
-        let preview=(!declaration.authored && r.preview_layer_id==Some(id)).then(||r.preview_page(coordinate)).flatten();
+        let preview=(!declaration.authored).then(||r.preview_page(id,coordinate)).flatten();
         let page=preview.filter(|_|r.preview_requires_base).or(persistent);
         let base=if !declaration.authored
             && preview.is_none_or(|_| !r.preview_requires_base)

@@ -6,11 +6,16 @@ const LIMIT:u64=32*1024*1024;
 type Key=(SourceTarget,[u32;2]);
 
 pub(super) struct Preview<'a> {
-    pub id:Option<SourceTarget>, pub level:u32, pub contribution:bool,
-    pub tiles:&'a BTreeSet<[u32;2]>,
+    pub level: u32, pub contribution: bool,
+    pub layers: &'a BTreeMap<SourceTarget, BTreeSet<[u32; 2]>>,
 }
 impl Preview<'_> {
-    fn contains(&self,c:[u32;2])->bool { self.tiles.contains(&c) }
+    fn sole_id(&self) -> Option<SourceTarget> {
+        (self.layers.len() == 1).then(|| *self.layers.keys().next().unwrap())
+    }
+    fn contains(&self, id: SourceTarget, c: [u32; 2]) -> bool {
+        self.layers.get(&id).is_some_and(|tiles| tiles.contains(&c))
+    }
 }
 
 pub(super) struct ChangedCells {
@@ -70,7 +75,7 @@ impl ChangedCells {
         if unchanged && self.admission==Some(admission) && !packet.reset_layers && !packet.composite_all
             && packet.restore_rasters.is_empty() && packet.dabs.is_empty() && packet.dab_batches.is_empty()
             && r.transform_damage.is_empty() && r.document_damage.is_empty() && r.transform_preview.is_none() && r.moving_layer.is_none() && r.moving_pixels.is_empty()
-            && r.preview_layer_id.is_none()
+            && r.preview_layers.is_empty()
             && !r.stamp.has_any_overlay() {return;}
         self.admission=None;
         self.forced.clear();
@@ -82,9 +87,9 @@ impl ChangedCells {
             .filter(|&(id,c)|!r.base_copy(packet.scene,id,c))
             .chain(tiles.iter().zip(packet.dab_batches).filter(|(_,b)|allowed && cache.native_preview_input(packet,b.target)
                 && packet.scene.target_offset(b.target)==[0; 2]).flat_map(|(t,b)|t.iter().map(|t|(b.target,t.coordinate))))
-            .chain(r.preview_layer_id.into_iter().filter(|id|!packet.commit_rasters && allowed && r.preview_contribution && cache.native_preview_input(packet,*id))
-                .flat_map(|id|r.preview_pages.iter().filter(|p|r.preview_footprint.contains(&p.coordinate))
-                    .map(move |p|(id,p.coordinate)))).collect();
+            .chain(r.preview_layers.iter().filter(|&(&id, _)| !packet.commit_rasters && allowed && r.preview_contribution && cache.native_preview_input(packet, id))
+                .flat_map(|(&id, layer)| layer.pages.iter().filter(|p| layer.footprint.contains(&p.coordinate))
+                    .map(move |p| (id, p.coordinate)))).collect();
         let bytes=16+u64::from((PAGE_SIZE/side).pow(2))*4;
         let required=self.disabled.size()+wanted.len() as u64*bytes;
         let available=r.memory.display_grant()
@@ -127,21 +132,25 @@ impl ChangedCells {
             || r.transform_damage.iter().any(|(id,_)|!matches!(id,SourceTarget::Paint(_))) {self.force_all();}
     }
     pub fn prepare_preview(&mut self,r:&WgpuRasterizer,old:Preview<'_>,new:Preview<'_>) {
-        for page in &r.preview_pages {
-            let warm=old.id==new.id && old.level==new.level && old.contribution && new.contribution
-                && old.contains(page.coordinate) && new.contains(page.coordinate) && !page.active_secondary
-                && old.id.is_some_and(|id|page.primary.preview()==Some((id,page.coordinate)))
-                && page.primary.size().width==PAGE_SIZE>>new.level && page.primary.size().height==PAGE_SIZE>>new.level
-                && page.primary.format()==r.device.working_format() && (1<<new.level)<=self.side
-                && r.pipelines.dry_material.in_place();
-            if !warm {page.primary.set_preview(None);}
-            if let Some(secondary)=&page.secondary {secondary.set_preview(None);}
+        let same_sole = old.sole_id().is_some() && old.sole_id() == new.sole_id();
+        for (&id, layer) in &r.preview_layers {
+            for page in &layer.pages {
+                let warm=same_sole && old.level==new.level && old.contribution && new.contribution
+                    && old.contains(id,page.coordinate) && new.contains(id,page.coordinate) && !page.active_secondary
+                    && page.primary.preview()==Some((id,page.coordinate))
+                    && page.primary.size().width==PAGE_SIZE>>new.level && page.primary.size().height==PAGE_SIZE>>new.level
+                    && page.primary.format()==r.device.working_format() && (1<<new.level)<=self.side
+                    && r.pipelines.dry_material.in_place();
+                if !warm {page.primary.set_preview(None);}
+                if let Some(secondary)=&page.secondary {secondary.set_preview(None);}
+            }
         }
         for state in [&old,&new] {
-            let Some(id)=state.id else {continue;};
-            for &coordinate in state.tiles {
-                if !r.preview_pages.iter().any(|p|p.coordinate==coordinate && p.primary.preview()==Some((id,coordinate))) {
-                    self.forced.insert((id,coordinate));
+            for (&id, tiles) in state.layers {
+                for &coordinate in tiles {
+                    if !r.preview_layers.get(&id).is_some_and(|layer| layer.pages.iter().any(|p|p.coordinate==coordinate && p.primary.preview()==Some((id,coordinate)))) {
+                        self.forced.insert((id,coordinate));
+                    }
                 }
             }
         }

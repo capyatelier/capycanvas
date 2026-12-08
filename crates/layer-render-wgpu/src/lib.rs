@@ -1018,6 +1018,14 @@ struct DrawingPresentation {
     navigator: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct PreviewLayer {
+    pub(crate) declaration: Option<Arc<scene::PreviewDeclaration>>,
+    pub(crate) pages: Vec<LayerPage>,
+    pub(crate) footprint: std::collections::BTreeSet<[u32; 2]>,
+    pub(crate) damage: PixelRect,
+}
+
 /// Headless-capable wgpu brush renderer. A platform presenter can sample the
 /// same composite texture rather than requesting readback.
 pub struct WgpuRasterizer {
@@ -1164,16 +1172,12 @@ pub struct WgpuRasterizer {
     #[cfg(target_arch = "wasm32")]
     analysis_backing_waiter: Option<effect_analysis::BackingWaiter>,
     tiled_sources: std::collections::BTreeMap<SourceTarget, layer_core::authored::PaintBase>,
-    preview_declaration:Option<Arc<scene::PreviewDeclaration>>,
-    preview_pages: Vec<LayerPage>,
+    preview_layers: std::collections::BTreeMap<SourceTarget, PreviewLayer>,
     preview_valid: bool,
     preview_coverage_pages: Vec<StrokeCoveragePage>,
     live_stroke: Option<StrokeId>,
     drawn: layer_render::DrawnInk,
     refusals: std::collections::VecDeque<layer_render::Refusal>,
-    preview_damage: PixelRect,
-    preview_footprint: std::collections::BTreeSet<[u32; 2]>,
-    preview_layer_id: Option<SourceTarget>,
     wet: watercolor::Wet,
     wet_plan: watercolor::Plan,
     wet_reservation: Option<residency::Reservation>,
@@ -1617,16 +1621,12 @@ impl WgpuRasterizer {
             raster_buffers: std::sync::Arc::new(raster::BufferPool::within(&raster_tiers.raster)),
             raster_tiers,
             blend_space: layer_core::BlendSpace::Linear,
-            preview_declaration:None,
-            preview_pages: Vec::with_capacity(16),
+            preview_layers: std::collections::BTreeMap::new(),
             preview_valid: false,
             preview_coverage_pages: Vec::with_capacity(8),
             live_stroke: None,
             drawn: Default::default(),
             refusals: Default::default(),
-            preview_damage: PixelRect::EMPTY,
-            preview_footprint: std::collections::BTreeSet::new(),
-            preview_layer_id: None,
             wet: watercolor::Wet::new(wet_pitch),
             wet_plan: Default::default(),
             wet_reservation: None,
@@ -2460,8 +2460,6 @@ impl WgpuRasterizer {
             self.paint_layers.clear();
             self.clear_preview_pages();
             self.scale_display = None;
-            self.preview_damage = PixelRect::EMPTY;
-            self.preview_layer_id = None;
             self.preview_requires_base = false;
             self.preview_contribution = false;
         }
@@ -2537,9 +2535,12 @@ impl WgpuRasterizer {
     }
 
     fn preview_from_persistent(&self, batches: &[DabBatch]) -> bool {
-        let mut previews = batches.iter().filter(|batch| !batch.target.is_coverage() && batch.kind == DabBatchKind::Preview && !batch.style.is_stamp() && has_brush_work(batch));
-        let Some(_batch) = previews.next() else { return false; };
-        self.fill_preview.is_none() && previews.next().is_none()
+        if self.fill_preview.is_some() { return false; }
+        let mut targets = std::collections::BTreeSet::new();
+        for batch in batches.iter().filter(|batch| !batch.target.is_coverage() && batch.kind == DabBatchKind::Preview && !batch.style.is_stamp() && has_brush_work(batch)) {
+            if !targets.insert(batch.target) { return false; }
+        }
+        !targets.is_empty()
     }
 
     fn sparse_preview(batches: &[DabBatch]) -> bool {
@@ -2604,7 +2605,7 @@ impl WgpuRasterizer {
         declaration:Option<&Arc<scene::PreviewDeclaration>>)->Option<(&StrokeStart,bool)> {
         self.paint_layers.iter().find(|layer|layer.id==batch.target).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate))
             .and_then(|page|page.stroke_start.as_ref()).filter(|start|start.state.matches(batch.stroke_id,intent)).map(|start|(start,false))
-            .or_else(||reads_preview.then(||self.preview_page(coordinate)).flatten().and_then(|page|page.stroke_start.as_ref())
+            .or_else(||reads_preview.then(||self.preview_page(batch.target, coordinate)).flatten().and_then(|page|page.stroke_start.as_ref())
                 .filter(|start|start.matches(batch.stroke_id,intent,declaration)).map(|start|(start,true)))
     }
 
@@ -2652,12 +2653,12 @@ impl WgpuRasterizer {
             let receipt=encoder.submission();
             let retained = stable_blender(&batch.style);
             let mut history=Vec::new();
-            let declaration=declares_preview.then(||self.preview_declaration.clone().ok_or(GpuRasterError::Invariant("prepared material bind group state is inconsistent"))).transpose()?;
+            let declaration=declares_preview.then(||self.preview_declaration(batch.target).cloned().ok_or(GpuRasterError::Invariant("prepared material bind group state is inconsistent"))).transpose()?;
             let accepting=declaration.as_ref().filter(|_|!donating).filter(|declaration|declaration.accepts(coordinate));
             let collecting=accepting.is_some();
             if Self::tracks_stroke_start(batch) && !(declares_preview && !reads_preview) {
                 let committed_start = declaration.as_ref().is_some_and(|declaration|declaration.committed_seed(coordinate));
-                let needed = if reads_preview { !committed_start && self.preview_pages.iter().find(|page|page.coordinate==coordinate)
+                let needed = if reads_preview { !committed_start && self.preview_pages_for(batch.target).iter().find(|page|page.coordinate==coordinate)
                     .is_some_and(|page|page.stroke_start.as_ref().is_none_or(|start|!start.matches(batch.stroke_id,intent,declaration.as_ref()))) }
                     else {self.paint_layers.iter().find(|layer|layer.id==batch.target).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate))
                         .is_some_and(|page|page.stroke_start.as_ref().is_none_or(|start|!start.state.matches(batch.stroke_id,intent)))};
@@ -2681,7 +2682,7 @@ impl WgpuRasterizer {
                     Some((read.sampled(),witness))
                 }else {None};
                 let page = if reads_preview {
-                    (!committed_start).then(|| self.preview_pages.iter_mut().find(|p| p.coordinate == coordinate)).flatten()
+                    (!committed_start).then(|| self.preview_pages_mut(batch.target).and_then(|pages| pages.iter_mut().find(|p| p.coordinate == coordinate))).flatten()
                 } else {
                     self.paint_layers.iter_mut().find(|l| l.id == batch.target)
                         .and_then(|l| l.pages.iter_mut().find(|p| p.coordinate == coordinate))
@@ -2821,7 +2822,7 @@ impl WgpuRasterizer {
             .iter()
             .map(|layer| layer.pages.len() as u64)
             .sum::<u64>();
-        let preview_pages = self.preview_pages.len() as u64;
+        let preview_pages = self.preview_layers.values().map(|layer| layer.pages.len() as u64).sum::<u64>();
         let coverage_pages = self
             .paint_layers
             .iter()
@@ -2997,19 +2998,35 @@ impl WgpuRasterizer {
         self.paint_layers.iter().find(|layer| layer.id == layer_id).and_then(|layer| layer.watercolor)
     }
 
+    pub(crate) fn has_preview_layer(&self, target: SourceTarget) -> bool {
+        self.preview_layers.contains_key(&target)
+    }
+    pub(crate) fn preview_declaration(&self, target: SourceTarget) -> Option<&Arc<scene::PreviewDeclaration>> {
+        self.preview_layers.get(&target).and_then(|layer| layer.declaration.as_ref())
+    }
+    pub(crate) fn sole_preview_declaration(&self) -> Option<&Arc<scene::PreviewDeclaration>> {
+        (self.preview_layers.len() == 1).then(|| self.preview_layers.values().next().and_then(|layer| layer.declaration.as_ref())).flatten()
+    }
+    pub(crate) fn preview_pages_for(&self, target: SourceTarget) -> &[LayerPage] {
+        self.preview_layers.get(&target).map_or(&[], |layer| layer.pages.as_slice())
+    }
+    pub(crate) fn preview_pages_mut(&mut self, target: SourceTarget) -> Option<&mut Vec<LayerPage>> {
+        self.preview_layers.get_mut(&target).map(|layer| &mut layer.pages)
+    }
+
     pub(crate) fn preview_version(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:scene::PreviewStage)
         ->Result<scene::PreviewVersion,GpuRasterError> {
         let input=self.raster_intent(target,plane,coordinate)?;
-        self.preview_declaration.as_ref().ok_or(GpuRasterError::NotReady)?.ticket(target,plane,coordinate,stage,input)
+        self.preview_declaration(target).ok_or(GpuRasterError::NotReady)?.ticket(target,plane,coordinate,stage,input)
     }
     pub(crate) fn preview_pass_expected(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:scene::PreviewStage,pass:scene::PreviewPass)
         ->Result<layer_core::raster::ContentVersion,GpuRasterError> {
-        self.preview_declaration.as_ref().ok_or(GpuRasterError::NotReady)?.version_for(target,plane,coordinate,stage,pass)
+        self.preview_declaration(target).ok_or(GpuRasterError::NotReady)?.version_for(target,plane,coordinate,stage,pass)
     }
 
     fn preview_ticket(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:scene::PreviewStage,pass:scene::PreviewPass,input:&raster::contents::Intent)
         ->Result<scene::PreviewVersion,GpuRasterError> {
-        let declaration=self.preview_declaration.as_ref().ok_or(GpuRasterError::NotReady)?;
+        let declaration=self.preview_declaration(target).ok_or(GpuRasterError::NotReady)?;
         if pass==scene::PreviewPass::Color {declaration.ticket(target,plane,coordinate,stage,input.clone())}
         else {declaration.ticket_for_accepted(target,plane,coordinate,stage,pass,input.clone())}
     }
@@ -3062,34 +3079,47 @@ impl WgpuRasterizer {
         for batch in packet.dab_batches.iter().filter(|batch|batch.kind==DabBatchKind::Preview && batch.style.execution==BrushExecution::Liquify) {
             if let Some(input)=self.liquify.as_ref().and_then(|liquify|liquify.captured_input(batch.target,batch.stroke_id,consumer)) {inputs.insert(batch.target,input);}
         }
-        let declaration=scene::PreviewDeclaration::capture_with_plans(self,packet,quality,inputs,self.fill_preview.clone(),plans,stamps.clone())?;
-        if stamps.is_none() && let (Some(held),Some(candidate))=(&self.preview_declaration,&declaration)
-            && !held.in_contact() && held.matches_metadata(candidate)?
-            && held.matches_history(|plane,coordinate,pass|self.preview_seed_versions(held,plane,coordinate,pass,from_persistent)
-                .map(|(versions,_)|scene::PreviewDeclaration::captured_version(pass,&versions)))
-            && held.reservoir_seed_matches(self.preview_reservoir_seed(held)) && held.complete() {
-            return Ok(true);
+        let declarations=scene::PreviewDeclaration::capture_with_plans_all(self,packet,quality,inputs,self.fill_preview.clone(),plans,stamps.clone())?;
+        let held_count=self.preview_layers.values().filter(|layer|layer.declaration.is_some()).count();
+        if stamps.is_none() && !declarations.is_empty() && held_count==declarations.len() {
+            let mut all_match=true;
+            for (&target,candidate) in &declarations {
+                let Some(held)=self.preview_declaration(target) else {all_match=false;break;};
+                if held.in_contact() || !held.matches_metadata(candidate)?
+                    || !held.matches_history(|plane,coordinate,pass|self.preview_seed_versions(held,plane,coordinate,pass,from_persistent)
+                        .map(|(versions,_)|scene::PreviewDeclaration::captured_version(pass,&versions)))
+                    || !held.reservoir_seed_matches(self.preview_reservoir_seed(held)) || !held.complete() {
+                    all_match=false;break;
+                }
+            }
+            if all_match {return Ok(true);}
         }
-        self.preview_declaration=declaration.map(|declaration| {
+        for (&id,layer) in &mut self.preview_layers {
+            if !declarations.contains_key(&id) {layer.declaration=None;}
+        }
+        for (target,declaration) in declarations {
             let seeds=declaration.required_seed_inputs().into_iter().filter(|(_,coordinate,pass)|*pass==scene::PreviewPass::StrokeStart || !declaration.accepted(*coordinate)).filter_map(|(plane,coordinate,pass)|
                 self.preview_seed_versions(&declaration,plane,coordinate,pass,from_persistent).map(|(versions,committed)|scene::PreviewSeed {plane,coordinate,pass,versions,committed})).collect();
             let reservoir=self.preview_reservoir_seed(&declaration);
-            declaration.with_seed_inputs(seeds).map(|declaration|Arc::new(declaration.with_reservoir_seed(reservoir)))
-        }).transpose()?;
+            let declaration=Arc::new(declaration.with_seed_inputs(seeds)?.with_reservoir_seed(reservoir));
+            self.preview_layers.entry(target).or_default().declaration=Some(declaration);
+        }
         Ok(false)
     }
 
     fn withdraw_incomplete_preview(&mut self,receipt:&submission::Submission) {
-        if self.preview_declaration.as_ref().is_none_or(|declaration|declaration.complete()) {return;}
         let incomplete=|derived:&Option<scene::PreviewVersion>|derived.as_ref().filter(|ticket|!ticket.complete()).map(|ticket|ticket.version().clone());
-        for (version,surface) in self.preview_pages.iter_mut().map(|page|(incomplete(&page.derived),page.active_mut())) {
-            if let Some(write)=version.and_then(|version|surface.revise(&version,receipt)) {write.publish(layer_core::raster::ContentName::fresh());}
+        for layer in self.preview_layers.values_mut() {
+            if layer.declaration.as_ref().is_none_or(|declaration|declaration.complete()) {continue;}
+            for (version,surface) in layer.pages.iter_mut().map(|page|(incomplete(&page.derived),page.active_mut())) {
+                if let Some(write)=version.and_then(|version|surface.revise(&version,receipt)) {write.publish(layer_core::raster::ContentName::fresh());}
+            }
         }
     }
 
     pub(crate) fn preview_expected(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:scene::PreviewStage)
         ->Result<layer_core::raster::ContentVersion,GpuRasterError> {
-        self.preview_declaration.as_ref().ok_or(GpuRasterError::NotReady)?.version(target,plane,coordinate,stage)
+        self.preview_declaration(target).ok_or(GpuRasterError::NotReady)?.version(target,plane,coordinate,stage)
     }
 
     fn encode_clear(
@@ -4016,7 +4046,7 @@ impl CanvasRenderer for WgpuRasterizer {
     fn prepare_retouch(&mut self, retouch: Option<&layer_render::RetouchPreparation>) {
         self.prepare_retouch_sources(retouch);
     }
-    fn prepare_liquify(&mut self, target: Option<SourceTarget>) { self.select_liquify_target(target); }
+    fn prepare_liquify(&mut self, targets: Vec<SourceTarget>) { self.select_liquify_targets(targets); }
     fn prepare_regions(&mut self,regions:Option<&layer_render::RegionPreparation>) {self.prepare_region_cache(regions);}
     fn take_retouch_miss(&mut self) -> Option<StrokeId> {
         self.retouch.as_mut()?.take_miss()
@@ -4038,7 +4068,9 @@ impl CanvasRenderer for WgpuRasterizer {
                 if warm_spares == 0 { retired.extend(layer.take_spare(index).map(|spare| (id, layer.pages[index].coordinate, vec![spare.value_view().clone()]))); } else { warm_spares -= 1; }
             }
         }
-        for page in &mut self.preview_pages { page.clear_stroke_start(); page.release_bindings(); }
+        for layer in self.preview_layers.values_mut() {
+            for page in &mut layer.pages { page.clear_stroke_start(); page.release_bindings(); }
+        }
         self.preview_coverage_pages.retain(|p| p.primary.size().height == PAGE_SIZE);
         for page in &self.preview_coverage_pages { page.release_bindings(); }
         for (target, coordinate, views) in retired { self.forget_bindings(Some(target), coordinate, &views, &[]); }
@@ -4543,7 +4575,9 @@ impl WgpuRasterizer {
     }
     fn clear_preview_stamps(&mut self) {
         self.preview_valid = false;
-        for page in &self.preview_pages {page.primary.set_preview(None);if let Some(secondary)=&page.secondary {secondary.set_preview(None);}}
+        for layer in self.preview_layers.values() {
+            for page in &layer.pages {page.primary.set_preview(None);if let Some(secondary)=&page.secondary {secondary.set_preview(None);}}
+        }
     }
     fn submit_frame(&mut self, packet: FramePacket<'_>, native_commit: Option<raster::native_edit::NativeFrame>, settling: bool, begun: web_time::Instant)
         -> Result<(), GpuRasterError> {
@@ -4864,8 +4898,6 @@ impl WgpuRasterizer {
                 layer.watercolor = None;
             }
             self.clear_preview_pages();
-            self.preview_damage = PixelRect::EMPTY;
-            self.preview_layer_id = None;
             self.preview_requires_base = false;
             self.preview_contribution = false;
         }
@@ -4919,19 +4951,23 @@ impl WgpuRasterizer {
             self.fill_preview_shown=None;
         }
         let fill_changed=fill_preview.as_ref().map(layer_render::FillPreview::key)!=self.fill_preview_drawn();
-        let old_preview_damage = self.preview_damage;
-        let old_preview_footprint = if packet.commit_rasters {std::mem::take(&mut self.preview_footprint)} else {Default::default()};
-        let mut new_preview_footprint = std::collections::BTreeSet::new();
-        let old_preview_layer = self.preview_layer_id;
+        let old_preview_damage = self.preview_layers.values().fold(PixelRect::EMPTY, |bounds, layer| bounds.union(layer.damage));
+        let old_preview_footprints: std::collections::BTreeMap<SourceTarget, std::collections::BTreeSet<[u32; 2]>> = if packet.commit_rasters {
+            self.preview_layers.iter_mut().filter_map(|(&id, layer)| {
+                let footprint = std::mem::take(&mut layer.footprint);
+                (!footprint.is_empty()).then_some((id, footprint))
+            }).collect()
+        } else { Default::default() };
+        let old_preview_ids: std::collections::BTreeSet<SourceTarget> = self.preview_layers.keys().copied().collect();
+        let mut new_preview_footprints: std::collections::BTreeMap<SourceTarget, std::collections::BTreeSet<[u32; 2]>> = Default::default();
+        let mut new_preview_damages: std::collections::BTreeMap<SourceTarget, PixelRect> = Default::default();
         let old_preview_level = self.preview_level;
         let old_preview_contribution = self.preview_contribution;
         let mut dirty = PixelRect::EMPTY;
         if moving_images_changed || stamp_display_dirty { dirty = PixelRect::full(packet.document_extent); }
-        let mut new_preview_damage = PixelRect::EMPTY;
-        let mut new_preview_layer = None;
         let mut new_preview_requires_base = false;
+        let mut preview_has_wet = false;
 
-        // Ranges were validated during tile planning; accumulate metrics once.
         for (batch, tiles) in packet.dab_batches.iter().zip(&batch_tiles) {
             let start = batch.first_dab as usize;
             let dabs = &packet.dabs[start..start + batch.dab_count as usize];
@@ -4944,12 +4980,11 @@ impl WgpuRasterizer {
                 continue;
             }
             if batch.kind == DabBatchKind::Preview && !is_stamp_batch(batch) {
-                new_preview_footprint.extend(Self::preview_pages(packet.dab_batches, batch, tiles, self.target_extent(batch.target)));
-                if new_preview_layer.is_some_and(|id| id != batch.target) {
-                    return Err(GpuRasterError::MultiplePreviewLayers);
-                }
-                new_preview_layer = Some(batch.target);
-                new_preview_damage = new_preview_damage.union(visual_dirty);
+                preview_has_wet |= batch.style.execution == BrushExecution::Wet;
+                new_preview_footprints.entry(batch.target).or_default()
+                    .extend(Self::preview_pages(packet.dab_batches, batch, tiles, self.target_extent(batch.target)));
+                let damage = new_preview_damages.entry(batch.target).or_insert(PixelRect::EMPTY);
+                *damage = damage.union(visual_dirty);
                 new_preview_requires_base = true;
             }
             if batch.kind != DabBatchKind::Preview {
@@ -4963,22 +4998,28 @@ impl WgpuRasterizer {
                     .saturating_add(dab_candidate_pixels(*dab, self.target_extent(batch.target)));
             }
         }
-        let preview_dirty = new_preview_damage;
+        let preview_dirty = new_preview_damages.values().fold(PixelRect::EMPTY, |bounds, &damage| bounds.union(damage));
         if let Some(fill)=&fill_preview {
-            new_preview_layer=Some(fill.target);
             let damage=pixel_rect(fill.operation.bounds(packet.scene.target_extent(fill.target)),packet.scene.target_extent(fill.target));
-            new_preview_damage=page_coordinates(damage).fold(PixelRect::EMPTY,|bounds,page|bounds.union(page_rect(page)))
+            let fill_damage=page_coordinates(damage).fold(PixelRect::EMPTY,|bounds,page|bounds.union(page_rect(page)))
                 .intersect(PixelRect::full(packet.scene.target_extent(fill.target)));
             new_preview_requires_base=true;
-            new_preview_footprint=page_coordinates(damage).collect();
-            if fill_changed {dirty=dirty.union(new_preview_damage);}
+            new_preview_footprints.insert(fill.target,page_coordinates(damage).collect());
+            new_preview_damages.insert(fill.target,fill_damage);
+            if fill_changed {dirty=dirty.union(fill_damage);}
         }
+        if new_preview_footprints.len() > 1
+            && (fill_preview.is_some() || preview_has_wet || new_preview_footprints.keys().any(|id| id.is_coverage()))
+        {
+            return Err(GpuRasterError::MultiplePreviewLayers);
+        }
+        let new_preview_ids: std::collections::BTreeSet<SourceTarget> = new_preview_footprints.keys().copied().collect();
         let new_preview_from_persistent = self.preview_from_persistent(packet.dab_batches);
         let native_dry_preview = packet.dab_batches.iter()
             .filter(|b|b.kind==DabBatchKind::Preview && has_brush_work(b))
             .all(|b|dry_material::native_dry_preview_eligible(&b.style));
         let mut preview_contribution=new_preview_from_persistent && self.scale_display.as_ref().is_some_and(|cache|
-                new_preview_layer.is_some_and(|id|cache.native_preview_input(packet,id)))
+                !new_preview_ids.is_empty() && new_preview_ids.iter().all(|&id|cache.native_preview_input(packet,id)))
             && packet.dab_batches.iter().filter(|b|b.kind==DabBatchKind::Preview && has_brush_work(b))
                 .all(|b|b.style.opacity==1. && dry_material::reduced_preview_eligible(&b.style) && b.style.mode==DabMode::Paint
                     && b.style.blend_space==packet.blend_space
@@ -4988,7 +5029,7 @@ impl WgpuRasterizer {
             && packet.dab_batches.iter().filter(|b| b.kind == DabBatchKind::Preview && has_brush_work(b))
                 .all(|b| dry_material::reduced_preview_eligible(&b.style)
                     || b.style.execution == BrushExecution::Liquify && b.style.deform.mode != LiquifyMode::Crystals))
-            .map_or(0, |cache| new_preview_layer.map_or(0, |id| cache.preview_level(self, packet, id, preview_contribution)));
+            .map_or(0, |cache| new_preview_ids.iter().map(|&id| cache.preview_level(self, packet, id, preview_contribution)).min().unwrap_or(0));
         preview_contribution &= preview_level>0 || native_dry_preview;
         if !preview_contribution && new_preview_from_persistent {new_preview_requires_base=true;}
         let mut reuse_preview = same_preview
@@ -5004,8 +5045,8 @@ impl WgpuRasterizer {
             && packet.restore_rasters.is_empty()
             && self.transform_damage.is_empty()
             && self.document_damage.is_empty()
-            && !self.preview_pages.is_empty()
-            && old_preview_layer == new_preview_layer
+            && self.preview_layers.values().any(|layer| !layer.pages.is_empty())
+            && old_preview_ids == new_preview_ids
             && old_preview_level == preview_level
             && old_preview_contribution == preview_contribution;
         let reuse_frame = reuse_preview
@@ -5047,18 +5088,19 @@ impl WgpuRasterizer {
             if !reuse_preview && (fill_preview.is_none() || fill_changed) {
                 preview_cells.prepare_preview(
                     self,
-                changed_cells::Preview {id:old_preview_layer,level:old_preview_level,contribution:old_preview_contribution,
-                    tiles:&old_preview_footprint},
-                changed_cells::Preview {id:new_preview_layer,level:preview_level,contribution:preview_contribution,
-                    tiles:&new_preview_footprint});}
+                    changed_cells::Preview { level: old_preview_level, contribution: old_preview_contribution, layers: &old_preview_footprints },
+                    changed_cells::Preview { level: preview_level, contribution: preview_contribution, layers: &new_preview_footprints },
+                );
+            }
             self.changed_cells=Some(preview_cells);
             if self.preview_level != preview_level {
-                self.preview_pages.clear();
+                for layer in self.preview_layers.values_mut() { layer.pages.clear(); }
                 self.preview_level = preview_level;
             }
-            if new_preview_layer.is_none() {
+            if new_preview_ids.is_empty() {
                 self.clear_preview_pages();
             } else {
+                self.preview_layers.retain(|id, _| new_preview_ids.contains(id));
                 if new_preview_from_persistent { self.preview_coverage_pages.clear(); }
                 self.prepare_preview_outputs(self.preview_level)?;
             }
@@ -5068,7 +5110,7 @@ impl WgpuRasterizer {
         let stamps=self.scale_display.as_ref().and_then(|cache|cache.contact_stamps(packet));
         if stamps.is_none() {self.held_brush=None;}
         self.brush_inputs=if packet.dab_batches.iter().any(|batch|!batch.target.is_coverage() && !batch.style.is_stamp()) {
-            Some(self.prepare_brush_inputs(new_preview_layer,stamps.clone())?)
+            Some(self.prepare_brush_inputs(&new_preview_ids,stamps.clone())?)
         }else {None};
 
         if !reuse_frame {
@@ -5293,7 +5335,9 @@ impl WgpuRasterizer {
             if let Some(liquify) = &mut self.liquify { liquify.publish(packet.scene, packet.dab_batches, &publication); }
             if !dirty.is_empty() { self.document_damage.push(dirty); }
             if packet.commit_rasters {
-                self.preview_footprint = old_preview_footprint;
+                for (id, footprint) in old_preview_footprints {
+                    self.preview_layers.entry(id).or_default().footprint = footprint;
+                }
                 if self.settling.is_none() {
                     self.settling = Some(artwork::PendingFrame::new(
                         Arc::new(artwork::Frame::new(painting, context.clone())), requested_view, painting.operation(),
@@ -5387,9 +5431,12 @@ impl WgpuRasterizer {
         trace_phase.next(c"capy.prediction");
         self.telemetry.phase_begin(1, &self.device, &self.queue, &mut encoder);
 
-        self.preview_damage = new_preview_damage;
-        self.preview_footprint = new_preview_footprint;
-        self.preview_layer_id = new_preview_layer;
+        self.preview_layers.retain(|id, _| new_preview_ids.contains(id));
+        for (&id, footprint) in &new_preview_footprints {
+            let layer = self.preview_layers.entry(id).or_default();
+            layer.footprint = footprint.clone();
+            layer.damage = new_preview_damages.get(&id).copied().unwrap_or(PixelRect::EMPTY);
+        }
         self.preview_requires_base = new_preview_requires_base;
         let preview_packet=FramePacket {dab_batches:original_batches,..packet};
         let preview_plans=self.preview_material_plans(preview_packet,&batch_tiles,new_preview_from_persistent)?;
@@ -5425,68 +5472,68 @@ impl WgpuRasterizer {
             }
         }
         self.encode_mask_dabs(&mut encoder,packet,original_batches,&committed_preview,true)?;
-        if let Some(layer_id) =
-            new_preview_layer.filter(|_| !reuse_preview && (fill_preview.is_none() || fill_changed))
-        {
-            let starts: Vec<_> = self.preview_pages.iter_mut().filter_map(|page| {
-                page.active_secondary = false;
-                Some((page.coordinate, page.clear_stroke_start()?))
-            }).collect();
-            for (coordinate, start) in starts { self.forget_bindings(None, coordinate, &[start], &[]); }
+        if !new_preview_ids.is_empty() && !reuse_preview && (fill_preview.is_none() || fill_changed) {
             for page in &mut self.preview_coverage_pages {
                 page.active_secondary = false;
             }
-            let copied = new_preview_damage;
             let receipt=encoder.submission();
-            if !new_preview_from_persistent {
-                for coordinate in self.preview_footprint.clone() {
-                    self.accepted_raster_output(layer_id,RasterOutput::PreviewColor(coordinate))?;
-                    let intent=self.raster_intent(layer_id,RasterPlane::Color,coordinate)?;
-                    let source=if new_preview_requires_base {
-                        self.paint_layers.iter().find(|layer|layer.id==layer_id).ok_or(GpuRasterError::MissingPaintLayer(layer_id))?
-                            .pages.iter().find(|page|page.coordinate==coordinate).map(|page|page.active().read(intent.version(),Some(&receipt))
-                                .map(|read|(read.value().texture.clone(),read.input())).ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))).transpose()?
-                    }else {None};
-                    let complete=source.as_ref().is_none_or(|(_,committed)|committed.complete());
-                    let ticket=self.preview_version(layer_id,RasterPlane::Color,coordinate,scene::PreviewStage::Seed)?.written(complete);
-                    let preview=prepared_raster_output(self.preview_pages.iter_mut().find(|page|page.coordinate==coordinate))?;
-                    let write=preview.primary.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?.completed(complete);
-                    let copied=if let Some((texture,committed))=&source {write.value().copy_from(texture,texture.size(),&mut encoder);resident::Delta::seeded(committed,PixelRect::EMPTY)}
-                    else {write.value().clear(&self.zero_pages,&mut encoder);resident::Delta::Unknown};
-                    write.encoded(ticket.version().clone()).certified(copied).publish(&receipt);preview.derived=Some(ticket);
+            for (&layer_id, footprint) in &new_preview_footprints {
+                let starts: Vec<_> = self.preview_pages_mut(layer_id).into_iter().flatten().filter_map(|page| {
+                    page.active_secondary = false;
+                    Some((page.coordinate, page.clear_stroke_start()?))
+                }).collect();
+                for (coordinate, start) in starts { self.forget_bindings(None, coordinate, &[start], &[]); }
+                let copied = new_preview_damages.get(&layer_id).copied().unwrap_or(PixelRect::EMPTY);
+                if !new_preview_from_persistent {
+                    for &coordinate in footprint {
+                        self.accepted_raster_output(layer_id,RasterOutput::PreviewColor(coordinate))?;
+                        let intent=self.raster_intent(layer_id,RasterPlane::Color,coordinate)?;
+                        let source=if new_preview_requires_base {
+                            self.paint_layers.iter().find(|layer|layer.id==layer_id).ok_or(GpuRasterError::MissingPaintLayer(layer_id))?
+                                .pages.iter().find(|page|page.coordinate==coordinate).map(|page|page.active().read(intent.version(),Some(&receipt))
+                                    .map(|read|(read.value().texture.clone(),read.input())).ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))).transpose()?
+                        }else {None};
+                        let complete=source.as_ref().is_none_or(|(_,committed)|committed.complete());
+                        let ticket=self.preview_version(layer_id,RasterPlane::Color,coordinate,scene::PreviewStage::Seed)?.written(complete);
+                        let preview=prepared_raster_output(self.preview_layers.get_mut(&layer_id).and_then(|layer| layer.pages.iter_mut().find(|page|page.coordinate==coordinate)))?;
+                        let write=preview.primary.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?.completed(complete);
+                        let copied=if let Some((texture,committed))=&source {write.value().copy_from(texture,texture.size(),&mut encoder);resident::Delta::seeded(committed,PixelRect::EMPTY)}
+                        else {write.value().clear(&self.zero_pages,&mut encoder);resident::Delta::Unknown};
+                        write.encoded(ticket.version().clone()).certified(copied).publish(&receipt);preview.derived=Some(ticket);
+                    }
                 }
-            }
-            if new_preview_requires_base && !new_preview_from_persistent
-                && (packet.scene.paint_base(layer_id).is_some() || self.native_backing(layer_id).is_some()) {
-                let mut scene = self.scene.take().map(Ok).unwrap_or_else(|| scene::Scene::new(self))?;
-                let result = scene.initialize_source_preview(self, packet.scene, layer_id, copied, &mut encoder);
-                self.scene = Some(scene);
-                result?;
-            }
-            for output in self.accepted_previews(layer_id) {
-                let RasterOutput::PreviewCoverage(coordinate,slabs,rgba)=output else {continue;};
-                let batch=prepared_raster_output(packet.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview && batch.target==layer_id
-                    && BrushPassPlan::for_style(&batch.style).coverage && stroke_coverage_slabs(&batch.style)==slabs && stable_blender(&batch.style)==rgba
-                    && !batch_pixel_rect(batch,self.target_extent(batch.target)).intersect(page_rect(coordinate)).is_empty()))?;
-                let index=prepared_raster_output(self.preview_coverage_pages.iter().position(|page|page.matches(coordinate,&batch.style)))?;
-                let intent=self.raster_intent(layer_id,RasterPlane::Color,coordinate)?;
-                let committed=self.paint_layers.iter().find(|layer|layer.id==layer_id).ok_or(GpuRasterError::MissingPaintLayer(layer_id))?
-                    .coverage_pages.iter().find(|page|page.matches(coordinate,&batch.style) && page.owner==Some(batch.stroke_id));
-                let source=committed.map(|page| {
-                    let state=page.state.as_ref().filter(|state|state.matches(batch.stroke_id,&intent)).ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))?;
-                    page.active().read(&state.version,Some(&receipt)).map(|read|(read.value().texture.clone(),read.input()))
-                        .ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))
-                }).transpose()?;
-                let proofs=source.as_ref().map(|(_,input)|input.clone()).into_iter().collect();
-                let ticket=self.preview_declaration.as_ref().ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))?
-                    .ticket_for(layer_id,RasterPlane::Color,coordinate,scene::PreviewStage::Seed,scene::PreviewPass::Coverage,intent.clone(),proofs)?;
-                let coverage=&mut self.preview_coverage_pages[index];
-                let write=coverage.primary.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?
-                    .completed(source.as_ref().is_none_or(|(_,committed)|committed.complete()));
-                if let Some((texture,_))=source {write.value().copy_from(&texture,texture.size(),&mut encoder);}
-                else {write.value().clear(&self.zero_pages,&mut encoder);}
-                let written=write.publish(ticket.version());
-                coverage.state=Some(MaterialState {stroke:batch.stroke_id,input:intent,version:written.version().clone()});
+                if new_preview_requires_base && !new_preview_from_persistent
+                    && (packet.scene.paint_base(layer_id).is_some() || self.native_backing(layer_id).is_some()) {
+                    let mut scene = self.scene.take().map(Ok).unwrap_or_else(|| scene::Scene::new(self))?;
+                    let result = scene.initialize_source_preview(self, packet.scene, layer_id, copied, &mut encoder);
+                    self.scene = Some(scene);
+                    result?;
+                }
+                for output in self.accepted_previews(layer_id) {
+                    let RasterOutput::PreviewCoverage(coordinate,slabs,rgba)=output else {continue;};
+                    let batch=prepared_raster_output(packet.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview && batch.target==layer_id
+                        && BrushPassPlan::for_style(&batch.style).coverage && stroke_coverage_slabs(&batch.style)==slabs && stable_blender(&batch.style)==rgba
+                        && !batch_pixel_rect(batch,self.target_extent(batch.target)).intersect(page_rect(coordinate)).is_empty()))?;
+                    let index=prepared_raster_output(self.preview_coverage_pages.iter().position(|page|page.matches(coordinate,&batch.style)))?;
+                    let intent=self.raster_intent(layer_id,RasterPlane::Color,coordinate)?;
+                    let committed=self.paint_layers.iter().find(|layer|layer.id==layer_id).ok_or(GpuRasterError::MissingPaintLayer(layer_id))?
+                        .coverage_pages.iter().find(|page|page.matches(coordinate,&batch.style) && page.owner==Some(batch.stroke_id));
+                    let source=committed.map(|page| {
+                        let state=page.state.as_ref().filter(|state|state.matches(batch.stroke_id,&intent)).ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))?;
+                        page.active().read(&state.version,Some(&receipt)).map(|read|(read.value().texture.clone(),read.input()))
+                            .ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))
+                    }).transpose()?;
+                    let proofs=source.as_ref().map(|(_,input)|input.clone()).into_iter().collect();
+                    let ticket=self.preview_declaration(layer_id).ok_or(GpuRasterError::Invariant("prepared submit frame inner state is inconsistent"))?
+                        .ticket_for(layer_id,RasterPlane::Color,coordinate,scene::PreviewStage::Seed,scene::PreviewPass::Coverage,intent.clone(),proofs)?;
+                    let coverage=&mut self.preview_coverage_pages[index];
+                    let write=coverage.primary.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?
+                        .completed(source.as_ref().is_none_or(|(_,committed)|committed.complete()));
+                    if let Some((texture,_))=source {write.value().copy_from(&texture,texture.size(),&mut encoder);}
+                    else {write.value().clear(&self.zero_pages,&mut encoder);}
+                    let written=write.publish(ticket.version());
+                    coverage.state=Some(MaterialState {stroke:batch.stroke_id,input:intent,version:written.version().clone()});
+                }
             }
             for (index, batch) in packet
                 .dab_batches
@@ -5512,7 +5559,8 @@ impl WgpuRasterizer {
         }
         if fill_changed && let Some(fill)=&fill_preview {
             let mut scene=self.scene.take().map(Ok).unwrap_or_else(||scene::Scene::new(self))?;
-            let result=scene.apply_operation(self,packet,fill.target,scene::PaintOperation::Preview(&fill.operation),new_preview_damage,&mut encoder);
+            let fill_damage=new_preview_damages.get(&fill.target).copied().unwrap_or(PixelRect::EMPTY);
+            let result=scene.apply_operation(self,packet,fill.target,scene::PaintOperation::Preview(&fill.operation),fill_damage,&mut encoder);
             self.scene=Some(scene);
             result?;
         }
@@ -5522,7 +5570,7 @@ impl WgpuRasterizer {
         trace_phase.next(c"capy.composition");
         self.telemetry.phase_end(1, &mut encoder);
         self.telemetry.phase_begin(2, &self.device, &self.queue, &mut encoder);
-        self.preview_valid = new_preview_layer.is_some()
+        self.preview_valid = !new_preview_ids.is_empty()
             && fill_preview.is_none()
             && packet
                 .dab_batches
@@ -5576,9 +5624,11 @@ impl WgpuRasterizer {
         if local_contacts && !reset && !packet.composite_all {
             dirty = PixelRect::EMPTY;
             let mut include = |id, local| dirty = dirty.union(brush_tiles::document_damage(packet.scene, id, local, packet.document_extent));
-            if let Some(id) = old_preview_layer.filter(|_| !reuse_preview) {
-                for &coordinate in &old_preview_footprint {
-                    if !self.liquify.as_ref().is_some_and(|l| l.preview_unchanged(id, coordinate)) { include(id, page_rect(coordinate)); }
+            if !reuse_preview {
+                for (&id, footprint) in &old_preview_footprints {
+                    for &coordinate in footprint {
+                        if !self.liquify.as_ref().is_some_and(|l| l.preview_unchanged(id, coordinate)) { include(id, page_rect(coordinate)); }
+                    }
                 }
             }
             for (batch, planned) in original_batches.iter().zip(&batch_tiles) {

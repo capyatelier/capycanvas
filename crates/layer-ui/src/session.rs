@@ -1094,7 +1094,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let painting = self.layer_interaction.tool == LayerCanvasTool::Paint || self.selection_stroke_active();
         let blocked = if self.selection_masks.target().is_some() { self.mask_brush_reason().is_some() }
             else { self.layer_interaction.tool.draws()
-            && if painting { self.engine.document().drawing_target().is_none() && !self.vector_brush_accepts(erasing) }
+            && if painting {
+                if self.engine.configured_brush().execution == layer_core::BrushExecution::Liquify && !self.selection_stroke_active() {
+                    matches!(self.engine.stroke_refusal(&event), Some(refusal) if refusal != layer_engine::StrokeRefusal::DryMask)
+                } else {
+                    self.engine.document().drawing_target().is_none() && !self.vector_brush_accepts(erasing)
+                }
+            }
                 else { (match self.layer_interaction.tool {
                     LayerCanvasTool::Figure { shape, .. } if self.figure_options.needs_path(shape) => self.state.colors.transparent(),
                     _ => false,
@@ -2764,7 +2770,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
         let enabled = object_enabled.unwrap_or_else(|| match id {
             CommandId::SearchCommands => idle && !self.state.settings_open && !self.state.customization.blocks_shortcuts() && !self.state.customization.header_editing,
-            CommandId::LiquifyReset | CommandId::LiquifyAdjust => idle && (self.operation.liquify.is_some() || self.engine.liquify_context().is_some()),
+            CommandId::LiquifyReset | CommandId::LiquifyAdjust => idle && (self.operation.liquify.is_some() || !self.engine.liquify_contexts().is_empty()),
             CommandId::QuickMask | CommandId::NewSelectionLayer => idle,
             CommandId::EditBrush => self.brush_editable() || self.brush_settings.is_some(),
             CommandId::ResetBrush => self.brush_editable() && self.tools.has_changes(self.state.brush.preset),

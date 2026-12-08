@@ -765,7 +765,7 @@ impl Scene {
         self.placement_display=false;
         self.jobs.clear(); self.source_jobs.clear();
         let stored = r.paint_layers.iter().find(|stored| stored.id == target);
-        let pages = r.preview_pages.iter().filter(|page| !page_rect(page.coordinate).intersect(damage).is_empty()
+        let pages = r.preview_pages_for(target).iter().filter(|page| !page_rect(page.coordinate).intersect(damage).is_empty()
                 && !stored.is_some_and(|stored| stored.pages.iter().any(|own| own.coordinate == page.coordinate)))
             .map(|page| page.coordinate).collect();
         self.copy_source_pages(r, scene, target, pages, true, encoder)?;
@@ -788,7 +788,7 @@ impl Scene {
             accepted.track(encoder);
             let ticket=preview.then(||r.preview_version(target,RasterPlane::Color,coordinate,PreviewStage::Seed)).transpose()?.map(|ticket|ticket.written(complete));
             let expected=match &ticket {Some(ticket)=>ticket.version().clone(),None=>r.raster_version_for(scene,target,RasterPlane::Color,coordinate)?};
-            let pages=if preview {&mut r.preview_pages}else {
+            let pages=if preview {r.preview_pages_mut(target).ok_or(GpuRasterError::Invariant("prepared copy source pages state is inconsistent"))?}else {
                 &mut r.paint_layers.iter_mut().find(|layer|layer.id==target).ok_or(GpuRasterError::MissingPaintLayer(target))?.pages
             };
             let page=pages.iter_mut().find(|page|page.coordinate==coordinate).ok_or(GpuRasterError::Invariant("prepared copy source pages state is inconsistent"))?;
@@ -1228,7 +1228,7 @@ impl Scene {
     #[allow(clippy::too_many_arguments)]
     fn draw_color(&mut self, r: &WgpuRasterizer, blend_space: layer_core::BlendSpace, target: SourceTarget, c: [u32; 2],
         [base, flow]: [Option<wgpu::TextureView>; 2], out: usize, rect: [f32; 4], convert: Convert) {
-        let preview = r.preview_layer_id == Some(target) && !r.preview_damage.intersect(page_rect(c)).is_empty();
+        let preview = r.preview_layers.get(&target).is_some_and(|layer| !layer.damage.intersect(page_rect(c)).is_empty());
         if preview && r.preview_contribution && let Some(flow)=flow.as_ref() {
             self.draw(r,out,flow.clone(),base,rect,[19.,1.,f32::from(blend_space==layer_core::BlendSpace::Perceptual),0.],true,convert);
             return;
@@ -1995,7 +1995,7 @@ impl Scene {
         let stored=&r.paint_layers[stored_index];
         let settles = settles(&op.kind,damage,extent);
         let mut coordinates: Vec<_> = if let PaintOperation::Settle(settlement)=operation {settlement.outputs.clone()}
-            else {if preview {&r.preview_pages}else{&stored.pages}.iter().filter(|p| !damage.page_local(p.coordinate).is_empty()).map(|page|page.coordinate).collect()};
+            else {if preview {r.preview_pages_for(target)}else{&stored.pages}.iter().filter(|p| !damage.page_local(p.coordinate).is_empty()).map(|page|page.coordinate).collect()};
         if edge_settings.is_some() {coordinates.sort_unstable_by_key(|coordinate|(coordinate[1],coordinate[0]));}
         for coordinate in &coordinates {
             r.accepted_raster_output(target,if preview {RasterOutput::PreviewColor(*coordinate)}else {RasterOutput::Color(*coordinate)})?;
@@ -2022,7 +2022,7 @@ impl Scene {
             let intent=r.raster_intent(target,RasterPlane::Color,c)?;
             let input=preview.then(||r.preview_expected(target,RasterPlane::Color,c,PreviewStage::BeforeFill)).transpose()?;
             let ticket=preview.then(||r.preview_version(target,RasterPlane::Color,c,PreviewStage::Final)).transpose()?;
-            let pages=if preview {&mut r.preview_pages}else {&mut r.paint_layers[stored_index].pages};
+            let pages=if preview {r.preview_pages_mut(target).ok_or(GpuRasterError::Invariant("prepared fill preview state is inconsistent"))?}else {&mut r.paint_layers[stored_index].pages};
             let page=pages.iter_mut().find(|page|page.coordinate==c).ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?;
             let receipt=encoder.submission();
             let write=if let Some(input)=input {page.active_mut().revise(&input,&receipt)}else {page.active_mut().write(&intent,&receipt)}
@@ -2045,7 +2045,7 @@ impl Scene {
             complete&=bound;
             let publication=publication.completed(complete);
             if !complete && let Some(ticket)=ticket {
-                r.preview_pages.iter_mut().find(|page|page.coordinate==c).ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?.derived=Some(ticket.written(false));
+                r.preview_pages_mut(target).and_then(|pages| pages.iter_mut().find(|page|page.coordinate==c)).ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?.derived=Some(ticket.written(false));
             }
             let resolved=views.zip(resolve.as_ref()).map(|((views,_composed),(page,record))| {
                 let view=self.pool[page.index].view.clone();
@@ -3435,7 +3435,7 @@ impl Pipelines {
         used[6] = blend
             || r.paint_layers.iter().any(|layer| layer.watercolor.is_some() && scene.source_owner(layer.id).is_some_and(|index| scene.visible(index)))
             || scene.order().iter().copied().filter(|&index| scene.visible(index) && scene.mask(index).is_some_and(|(mask, _)| mask.enabled)).any(|index|
-                scene.source_target(index).is_some_and(|target| r.preview_layer_id == Some(target) && !r.preview_requires_base
+                scene.source_target(index).is_some_and(|target| r.has_preview_layer(target) && !r.preview_requires_base
                     || batches.iter().any(|batch| batch.target == target && batch.kind == DabBatchKind::Preview)));
         for operation in scene.targets().filter(|target| !target.is_coverage()).filter_map(|target| scene.operations(target)).flatten() {
             if let Some(pipeline)=operation_pipeline(&operation.kind) {used[pipeline]=true;}

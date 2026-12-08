@@ -1178,8 +1178,8 @@ fn same_encoder_preview_pages_are_accepted_without_waiting_for_submission() {
     let declaration=Arc::new(PreviewDeclaration::from_scene(packet,Default::default(),Default::default(),PreviewQuality::default(),None,None).unwrap().unwrap());
     declaration.accept_inputs(target,layer_core::raster::RasterPlane::Color,[0;2],PreviewStage::AfterBatch(0),PreviewPass::Color,Vec::new()).unwrap();
     let name=declaration.version(target,layer_core::raster::RasterPlane::Color,[0;2],PreviewStage::Final).unwrap();
-    r.preview_declaration=Some(declaration.clone());
-    let expected=Arc::new(SignatureFrame::capture(&r,packet,Declared {preview:Some(declaration),..Default::default()}).unwrap());
+    r.preview_layers.insert(target,crate::PreviewLayer {declaration:Some(declaration.clone()),..Default::default()});
+    let expected=Arc::new(SignatureFrame::capture(&r,packet,Declared {previews:[(target,declaration)].into_iter().collect(),..Default::default()}).unwrap());
     let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
     let receipt=encoder.submission();
     let declare=|r:&WgpuRasterizer,consumer:Option<crate::submission::Submission>|super::declare(Inputs::default(),Declaration::scene(expected.clone(),consumer),
@@ -1190,29 +1190,32 @@ fn same_encoder_preview_pages_are_accepted_without_waiting_for_submission() {
     write.publish(&name);
     assert!(page.active().read(&name,None).is_none());
     assert!(page.active().read(&name,Some(&receipt)).is_some());
-    r.preview_pages.push(page);r.preview_layer_id=Some(target);r.preview_requires_base=true;
-    r.preview_damage=batch_pixel_rect(&batch,[256;2]);r.preview_footprint=[[0;2]].into();
-    assert!(r.preview_page([0;2]).is_some());
+    let preview_layer=r.preview_layers.get_mut(&target).unwrap();
+    preview_layer.pages.push(page);
+    preview_layer.damage=batch_pixel_rect(&batch,[256;2]);
+    preview_layer.footprint=[[0;2]].into();
+    r.preview_requires_base=true;
+    assert!(r.preview_page(target,[0;2]).is_some());
     let inputs=declare(&r,Some(receipt.clone())).unwrap();
     assert!(inputs.tiles.is_empty());
     assert!(inputs.bases.is_empty());
     let mut accepted=inputs.acquire(&r,crate::residency::Class::Visible).unwrap();
     let [Some(selected),None]=accepted.color(&r,packet.scene,target,[0;2]).unwrap() else {panic!("accepted preview missing")};
     assert_eq!(accepted.witnesses(target,RasterPlane::Color,[0;2]).len(),1);
-    let previews=std::mem::take(&mut r.preview_pages);
+    let previews=std::mem::take(&mut r.preview_layers.get_mut(&target).unwrap().pages);
     let [Some(kept),None]=accepted.color(&r,packet.scene,target,[0;2]).unwrap() else {panic!("accepted preview was reselected")};
     assert_eq!(kept.sampled().uncertified().view,selected.sampled().uncertified().view);
-    r.preview_pages=previews;
+    r.preview_layers.get_mut(&target).unwrap().pages=previews;
     assert!(matches!(declare(&r,None),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))));
-    let page=&r.preview_pages[0];
+    let page=&r.preview_pages_for(target)[0];
     assert!(matches!(r.read_scene_color_input(document.scene(),target,page,true,None,None),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))));
     let mut unrelated=crate::submission::CommandEncoder::new(&r.device,&Default::default());
     assert!(matches!(r.read_scene_color_input(document.scene(),target,page,true,None,Some(&unrelated.submission())),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))));
     assert!(r.read_scene_color_input(document.scene(),target,page,true,None,Some(&receipt)).unwrap().is_some());
     encoder.submit(&r.queue);
     assert!(declare(&r,None).is_ok());
-    assert!(r.read_scene_color_input(document.scene(),target,&r.preview_pages[0],true,None,None).unwrap().is_some());
-    for pixel in crate::test_support::float_pixels(&r,&r.preview_pages[0].primary.read(&name,None).unwrap().value().texture) {
+    assert!(r.read_scene_color_input(document.scene(),target,&r.preview_pages_for(target)[0],true,None,None).unwrap().is_some());
+    for pixel in crate::test_support::float_pixels(&r,&r.preview_pages_for(target)[0].primary.read(&name,None).unwrap().value().texture) {
         for (actual,expected) in pixel.into_iter().zip([0.2,0.4,0.6,1.]) {assert!((actual-expected).abs()<2e-5);}
     }
 }

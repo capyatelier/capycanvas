@@ -449,6 +449,7 @@ commands-clone-an-aligned-stroke-first = Clone an aligned stroke first
 commands-already-at-the-maximum-zoom = Already at the maximum zoom
 commands-already-at-the-minimum-zoom = Already at the minimum zoom
 commands-the-active-layer-is-locked = The active layer is locked
+commands-a-selected-layer-is-locked = A selected layer is locked
 commands-select-unlocked-paint-content-or-a-layer-mask = Select unlocked paint content or a layer mask
 commands-select-a-paint-layer = Select a paint layer
 commands-the-layer-is-already-at-the-top = The layer is already at the top

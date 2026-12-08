@@ -36,6 +36,8 @@ pub(crate) struct Recorder {
     pub(crate) last_style: Option<layer_render::DabStyle>,
     pub(crate) recorded_dabs: Vec<layer_render::Dab>,
     pub(crate) liquify_amount_batches: Vec<f32>,
+    pub(crate) prepared_liquify: Vec<SourceTarget>,
+    pub(crate) recorded_liquify_batches: Vec<layer_render::DabBatch>,
     pub(crate) dabs: usize,
     pub(crate) composites: usize,
     pub(crate) sample_requests: Vec<layer_render::ColorSampleRequest>,
@@ -194,6 +196,9 @@ impl CanvasRenderer for Recorder {
     fn prepare_moving_pixels(&mut self, pixels: Vec<(SourceTarget, layer_core::Selection)>) {
         self.moving_pixels = pixels;
     }
+    fn prepare_liquify(&mut self, targets: Vec<SourceTarget>) {
+        self.prepared_liquify = targets;
+    }
     fn paint_selection(&mut self,update:&layer_render::SelectionPaint)->Result<bool,Self::Error> {
         self.selection_updates.push(update.clone()); Ok(!self.selection_wait)
     }
@@ -316,16 +321,41 @@ impl CanvasRenderer for Recorder {
         self.frame_scene = Some(packet.scene.snapshot());
         self.liquify_amount_batches = packet.dab_batches.iter()
             .filter_map(|batch| batch.style.liquify.as_ref()?.amount).collect();
+        self.recorded_liquify_batches.extend(
+            packet.dab_batches.iter().filter(|batch| batch.style.liquify.is_some()).cloned()
+        );
         self.pending_operations.clear();
         for batch in packet.dab_batches {
             if let layer_render::DabBatchKind::RasterOperation(index) = batch.kind {
                 self.pending_operations.push((batch.target, packet.scene.operations(batch.target).unwrap()[index as usize].clone()));
             }
-            if let (SourceTarget::Paint(handle), Some(context)) = (batch.target,
-                batch.style.liquify.as_ref().filter(|context| context.amount.is_some_and(|amount| amount > 0.)))
-                && let (Some(field), Some(source)) = (&context.field, packet.scene.paint(handle)) {
-                source.raster.set_liquify(std::sync::Arc::new(layer_core::liquify::State::new(
-                    context.original.clone(), field.clone(), source, batch.style.alpha_locked)));
+            if let (SourceTarget::Paint(handle), Some(context)) = (batch.target, batch.style.liquify.as_ref())
+                && let Some(source) = packet.scene.paint(handle)
+            {
+                if context.amount.is_some_and(|amount| amount > 0.)
+                    && let Some(field) = &context.field
+                {
+                    source.raster.set_liquify(std::sync::Arc::new(layer_core::liquify::State::new(
+                        context.original.clone(), field.clone(), source, batch.style.alpha_locked)));
+                } else if context.amount.is_none()
+                    && batch.kind == layer_render::DabBatchKind::Persistent
+                    && batch.stroke_end
+                    && source.raster.liquify().is_none()
+                {
+                    #[derive(Debug)]
+                    struct RecordedField;
+                    impl layer_core::liquify::Field for RecordedField {
+                        fn content_version(&self) -> layer_core::raster::ContentVersion {
+                            layer_core::raster::ContentVersion::derive(0, &[])
+                        }
+                        fn as_any(&self) -> &dyn std::any::Any { self }
+                        fn resources(&self, visit: &mut dyn FnMut(u64, usize)) { visit(988, 4096); }
+                        fn tiles(&self) -> Vec<[u32; 2]> { vec![[0, 0]] }
+                    }
+                    let field = context.field.clone().unwrap_or_else(|| std::sync::Arc::new(RecordedField));
+                    source.raster.set_liquify(std::sync::Arc::new(layer_core::liquify::State::new(
+                        context.original.clone(), field, source, batch.style.alpha_locked)));
+                }
             }
         }
         self.dabs += packet.dabs.len();

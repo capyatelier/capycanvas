@@ -446,6 +446,7 @@ commands-clone-an-aligned-stroke-first = ทำสำเนาเส้นแบ
 commands-already-at-the-maximum-zoom = ซูมสูงสุดแล้ว
 commands-already-at-the-minimum-zoom = ซูมต่ำสุดแล้ว
 commands-the-active-layer-is-locked = เลเยอร์ปัจจุบันล็อกอยู่
+commands-a-selected-layer-is-locked = มีเลเยอร์ที่เลือกไว้ถูกล็อกอยู่
 commands-select-unlocked-paint-content-or-a-layer-mask = เลือกเนื้อหาระบายสีหรือมาสก์เลเยอร์ที่ไม่ได้ล็อก
 commands-select-a-paint-layer = เลือกเลเยอร์ระบายสี
 commands-the-layer-is-already-at-the-top = เลเยอร์อยู่บนสุดแล้ว

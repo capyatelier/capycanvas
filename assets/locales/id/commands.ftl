@@ -863,6 +863,7 @@ commands-already-at-the-maximum-zoom = Sudah pada zum maksimum
 commands-already-at-the-minimum-zoom = Sudah pada zum minimum
 
 commands-the-active-layer-is-locked = Lapisan aktif dikunci
+commands-a-selected-layer-is-locked = Lapisan yang dipilih dikunci
 
 commands-select-unlocked-paint-content-or-a-layer-mask = Pilih isi cat yang tidak dikunci atau mask lapisan
 

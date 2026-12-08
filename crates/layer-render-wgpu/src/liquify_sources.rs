@@ -39,12 +39,12 @@ impl Entry {
 }
 
 #[derive(PartialEq)]
-struct Identity { owner: u64, raster: u64, base: Option<PaintBase>, original: Option<usize> }
+struct Identity { target: SourceTarget, owner: u64, raster: u64, base: Option<PaintBase>, original: Option<usize> }
 
 pub(crate) struct LiquifySources {
-    target: Option<SourceTarget>,
+    targets: Vec<SourceTarget>,
     space: RgbSpace,
-    identity: Option<Identity>,
+    identities: Option<Vec<Identity>>,
     entries: HashMap<Leaf, Entry>,
     order: Vec<Leaf>,
     retired: Vec<(Weak<Vec<u8>>, u64)>,
@@ -80,19 +80,20 @@ fn leaves(source: &PaintSource, wanted: &mut Vec<([u32; 2], Input)>) -> bool {
 }
 
 impl LiquifySources {
-    fn new(target: Option<SourceTarget>, space: RgbSpace) -> Self {
-        Self { target, space, identity: None, entries: HashMap::new(), order: Vec::new(), retired: Vec::new(), missing: 0, charged: 0, reservation: None, synced: false, yielded: false }
+    fn new(targets: Vec<SourceTarget>, space: RgbSpace) -> Self {
+        Self { targets, space, identities: None, entries: HashMap::new(), order: Vec::new(), retired: Vec::new(), missing: 0, charged: 0, reservation: None, synced: false, yielded: false }
     }
-    fn reset(&mut self, target: Option<SourceTarget>, space: RgbSpace) {
+    fn reset(&mut self, targets: Vec<SourceTarget>, space: RgbSpace) {
         let entries = std::mem::take(&mut self.entries);
         self.retired.extend(entries.values().filter_map(Entry::read_elsewhere));
-        *self = Self { retired: std::mem::take(&mut self.retired), reservation: self.reservation.take(), ..Self::new(target, space) };
+        *self = Self { retired: std::mem::take(&mut self.retired), reservation: self.reservation.take(), ..Self::new(targets, space) };
         self.charged = self.retired.iter().map(|(_, bytes)| bytes).sum();
         self.shrink();
     }
     pub(crate) fn release(&mut self) -> bool {
         let held = self.reservation.as_ref().map_or(0, MemoryReservation::reserved_bytes);
-        self.reset(self.target, self.space);
+        let targets = std::mem::take(&mut self.targets);
+        self.reset(targets, self.space);
         self.yielded = true;
         self.reservation.as_ref().map_or(0, MemoryReservation::reserved_bytes) < held
     }
@@ -106,7 +107,7 @@ impl LiquifySources {
         if self.charged != charged { self.shrink(); }
     }
     fn filling(&self) -> bool { self.reservation.is_some() && self.missing != 0 }
-    pub(crate) fn due(&self) -> bool { self.target.is_some() && !self.yielded && (!self.synced || self.filling()) }
+    pub(crate) fn due(&self) -> bool { !self.targets.is_empty() && !self.yielded && (!self.synced || self.filling()) }
     pub(crate) fn image(&self, source: &Arc<SourceImage>, coordinate: [u32; 2], destination: RgbSpace) -> Option<PreparedSourcePixels> {
         self.entries.get(&Leaf::Image(Arc::as_ptr(source) as usize, coordinate)).filter(|_| destination == self.space)?.pixels.clone()
     }
@@ -135,18 +136,35 @@ impl LiquifySources {
     }
     fn select(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, drawing: bool) {
         let (scene, space, budget) = (packet.scene, r.document_color().space, r.factory.memory_budget());
-        if space != self.space { self.reset(self.target, space); }
+        if space != self.space {
+            let targets = std::mem::take(&mut self.targets);
+            self.reset(targets, space);
+        }
         self.synced = true;
-        let Some(SourceTarget::Paint(handle)) = self.target else { return; };
-        let Some(current) = scene.paint(handle) else { self.reset(self.target, space); self.synced = true; return; };
-        let alpha_locked = scene.source_owner(SourceTarget::Paint(handle)).and_then(|owner| scene.occurrence(owner)).is_some_and(|occurrence| occurrence.alpha_locked);
-        let original = current.raster.liquify().filter(|state| state.compatible(current, alpha_locked)).map(|state| state.original.clone());
-        let identity = Identity { owner: scene.owner(), raster: current.raster.identity(), base: current.base.clone(), original: original.as_ref().map(|source| Arc::as_ptr(source) as usize) };
-        if self.identity.as_ref() != Some(&identity) {
+        if self.targets.is_empty() { return; }
+        let mut identities = Vec::with_capacity(self.targets.len());
+        let mut sources = Vec::with_capacity(self.targets.len());
+        for &target in &self.targets {
+            let SourceTarget::Paint(handle) = target else { continue; };
+            let Some(current) = scene.paint(handle) else { continue; };
+            let alpha_locked = scene.source_owner(target).and_then(|owner| scene.occurrence(owner)).is_some_and(|occurrence| occurrence.alpha_locked);
+            let original = current.raster.liquify().filter(|state| state.compatible(current, alpha_locked)).map(|state| state.original.clone());
+            identities.push(Identity { target, owner: scene.owner(), raster: current.raster.identity(), base: current.base.clone(), original: original.as_ref().map(|source| Arc::as_ptr(source) as usize) });
+            sources.push((current, original));
+        }
+        if sources.is_empty() {
+            let targets = std::mem::take(&mut self.targets);
+            self.reset(targets, space);
+            self.synced = true;
+            return;
+        }
+        if self.identities.as_ref() != Some(&identities) {
             let mut wanted = Vec::new();
             let mut known = true;
-            for source in [Some(current), original.as_deref()].into_iter().flatten() {
-                known = leaves(source, &mut wanted) && known;
+            for (current, original) in &sources {
+                for source in [Some(*current), original.as_deref()].into_iter().flatten() {
+                    known = leaves(source, &mut wanted) && known;
+                }
             }
             let centre = r.scale_display.as_ref().and_then(scene::scale::Cache::pointer).unwrap_or_else(|| {
                 let shown = display_mips::view_bounds(packet.view, packet.document_extent, 0).unwrap_or(PixelRect::EMPTY);
@@ -166,7 +184,7 @@ impl LiquifySources {
             self.missing = self.entries.values().filter(|entry| entry.missing()).count();
             self.charged = self.entries.values().map(Entry::charged).sum::<u64>() + self.retired.iter().map(|(_, bytes)| bytes).sum::<u64>()
                 + (self.entries.capacity() * std::mem::size_of::<(Leaf, Entry)>() + self.order.capacity() * std::mem::size_of::<Leaf>()) as u64;
-            self.identity = known.then_some(identity);
+            self.identities = known.then_some(identities);
             if self.reservation.as_ref().is_some_and(|reservation| !cover(budget, reservation, self.charged)) { self.release(); return; }
         }
         if !drawing && self.reservation.is_none() && self.missing != 0 && budget.import_headroom_bytes() >= self.charged { self.reservation = budget.admit_covered_import(self.charged); }
@@ -194,15 +212,15 @@ impl LiquifySources {
 }
 
 impl WgpuRasterizer {
-    pub(crate) fn select_liquify_target(&mut self, target: Option<SourceTarget>) {
+    pub(crate) fn select_liquify_targets(&mut self, targets: Vec<SourceTarget>) {
         let space = self.document_color().space;
-        let sources = self.liquify_sources.get_or_insert_with(|| LiquifySources::new(None, space));
-        if sources.target != target { sources.reset(target, space); }
+        let sources = self.liquify_sources.get_or_insert_with(|| LiquifySources::new(Vec::new(), space));
+        if sources.targets != targets { sources.reset(targets, space); }
     }
     pub(crate) fn prepare_liquify_sources(&mut self, packet: FramePacket<'_>) {
         let Some(mut sources) = self.liquify_sources.take() else { return; };
         sources.reap();
-        let drawing = sources.target.zip(self.liquify.as_ref()).is_some_and(|(target, liquify)| liquify.drawing(target));
+        let drawing = self.liquify.as_ref().is_some_and(|liquify| sources.targets.iter().any(|target| liquify.drawing(*target)));
         if packet.dab_batches.is_empty() && !sources.yielded {
             if !drawing && self.memory.reclaim_unanswered() { sources.release(); } else { sources.select(self, packet, drawing); }
         }

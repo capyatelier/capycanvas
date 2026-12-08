@@ -3,7 +3,7 @@ use layer_core::{EffectInstance, EffectValue};
 
 fn prediction_color(r:&WgpuRasterizer,target:SourceTarget,coordinate:[u32;2])->crate::resident::Read<'_,crate::PageSurface> {
     let wanted=r.preview_version(target,RasterPlane::Color,coordinate,scene::PreviewStage::Final).unwrap();
-    r.preview_page(coordinate).unwrap().active().read(wanted.version(),None).expect("declared prediction must have been submitted")
+    r.preview_page(target, coordinate).unwrap().active().read(wanted.version(),None).expect("declared prediction must have been submitted")
 }
 
 fn attach_filter(doc: &mut Document, name: &str) -> OccurrenceHandle {
@@ -148,7 +148,7 @@ fn compact_contribution_omits_unused_paint_and_matches_bound_source() {
             let inputs=crate::dry_material::DisplayInputs::new(&r.device);r.dry_display_inputs.push(inputs);
         }
         r.preview_contribution=false;
-        r.brush_inputs=Some(r.prepare_brush_inputs(Some(target),None).unwrap());
+        r.brush_inputs=Some(r.prepare_brush_inputs(&std::collections::BTreeSet::from([target]),None).unwrap());
         let intent=r.raster_intent(target,RasterPlane::Color,[0,0]).unwrap();
         let sources=r.material_source_binding(&preview,0,[0,0],BrushEncodingTarget::Persistent,&intent,display,&mut encoder).unwrap();
         r.preview_contribution=true;
@@ -170,7 +170,7 @@ fn compact_contribution_omits_unused_paint_and_matches_bound_source() {
             let mut fallback=preview.clone();fallback.style=crate::layer_tests::preset_style(preset);fallback.style.blend_space=blend;
             assert!(!r.compact_preview_contribution(&fallback));
             let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
-            r.brush_inputs=Some(r.prepare_brush_inputs(Some(target),None).unwrap());
+            r.brush_inputs=Some(r.prepare_brush_inputs(&std::collections::BTreeSet::from([target]),None).unwrap());
             let intent=r.raster_intent(target,RasterPlane::Color,[0,0]).unwrap();
             let sources=r.material_source_binding(&fallback,0,[0,0],BrushEncodingTarget::Persistent,&intent,None,&mut encoder).unwrap();
             let receipt=encoder.submission();let intent=r.raster_intent(target,RasterPlane::Color,[0,0]).unwrap();
@@ -468,7 +468,7 @@ fn native_alpha_reuse_real_unchanged_stores_leave_gpu_flags_clear() {
                 eprintln!("{name}/{level}/{phase:?}: frames={}, input={}, pending_edits={}, pending_submission={}, dabs={}, preview={:?}/{}/{}, page={}, reusable={}",
                     engine.metrics().frames - frames, engine.metrics().input_events - input_events,
                     engine.has_pending_document_edits(), r.has_pending_submission(), r.metrics.dabs,
-                    r.preview_layer_id, r.preview_level, r.preview_contribution, r.preview_page([0,0]).is_some(),
+                    r.preview_layers.keys().collect::<Vec<_>>(), r.preview_level, r.preview_contribution, r.preview_page(target, [0,0]).is_some(),
                     r.changed_cells.as_ref().unwrap().reusable(target,[0,0]).is_some());
                 if engine.metrics().frames > frames && engine.metrics().input_events > input_events { break; }
                 assert!(std::time::Instant::now() < deadline);
@@ -476,8 +476,8 @@ fn native_alpha_reuse_real_unchanged_stores_leave_gpu_flags_clear() {
             assert!(!engine.has_pending_input());
             assert_pixels_equal(&display_pixels(engine.backend()), &before, engine.backend().scale_display.as_ref().unwrap().plan.size[0], (name, phase));
             let r = engine.backend();
-            if r.preview_layer_id == Some(target) && r.preview_contribution {
-                r.preview_page([0,0]).expect("real enabled prediction must remain live");
+            if r.has_preview_layer(target) && r.preview_contribution {
+                r.preview_page(target, [0,0]).expect("real enabled prediction must remain live");
                 if !cold_observed {
                     assert!(r.changed_cells.as_ref().unwrap().reusable(target,[0,0]).is_none(),"first prediction must force cold work");
                     cold_observed = true;
@@ -485,7 +485,7 @@ fn native_alpha_reuse_real_unchanged_stores_leave_gpu_flags_clear() {
                 }
                 warm_checks += 1;
                 let flags = r.changed_cells.as_ref().unwrap().reusable(target, [0, 0]).expect("warm real Engine prediction must be eligible for reuse");
-                let page=r.preview_page([0,0]).expect("real enabled prediction must remain live");
+                let page=r.preview_page(target, [0,0]).expect("real enabled prediction must remain live");
                 let read=prediction_color(r,target,[0,0]);let written=read.value();
                 assert_eq!(written.preview.get(),Some((target,[0,0])));assert!(!page.active_secondary);
                 written.material.output.get((r.style_buffer.clone(),written.view.clone(),None,Some(flags.clone())),
@@ -1100,17 +1100,17 @@ fn fused_prediction_tracks_actual_warm_primary_and_forces_relocated_pages() {
             batch.damage=dab.bounds();
             if step==1 {
                 let old=prediction_color(&r,target,[0,0]).value().view.clone();
-                let stamp=prediction_color(&r,target,[0,0]).value().preview.get();let contacts=r.preview_footprint.clone();
+                let stamp=prediction_color(&r,target,[0,0]).value().preview.get();let contacts=r.preview_layers.get(&target).unwrap().footprint.clone();
                 crate::test_support::submit_ready(&mut r, FramePacket {commit_rasters:false,..frame}).unwrap();
                 assert_eq!(prediction_color(&r,target,[0,0]).value().view,old);
                 assert_eq!(prediction_color(&r,target,[0,0]).value().preview.get(),stamp);
-                assert_eq!(r.preview_footprint,contacts);assert_eq!(r.preview_layer_id,Some(target));assert!(r.preview_contribution);
+                assert_eq!(r.preview_layers.get(&target).unwrap().footprint,contacts);assert!(r.has_preview_layer(target));assert!(r.preview_contribution);
             }
             let current=FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),..frame};
             crate::test_support::submit_ready(&mut r, current).unwrap();crate::test_support::submit_ready(&mut reference, FramePacket {composite_all:true,..current}).unwrap();r.wait_idle().unwrap();reference.wait_idle().unwrap();
             assert!(r.compact_preview_contribution(&batch));
             let coordinate=[position[0] as u32/PAGE_SIZE,position[1] as u32/PAGE_SIZE];
-            let page=r.preview_page(coordinate).unwrap();assert!(!page.active_secondary);
+            let page=r.preview_page(target, coordinate).unwrap();assert!(!page.active_secondary);
             let prediction=prediction_color(&r,target,coordinate);let written=prediction.value();
             assert_eq!(written.preview.get(),Some((target,coordinate)));
             let cells=r.changed_cells.as_ref().unwrap();
@@ -1130,7 +1130,7 @@ fn fused_prediction_tracks_actual_warm_primary_and_forces_relocated_pages() {
             previous=Some(written.view.clone());
         }
         crate::test_support::submit_ready(&mut r, frame).unwrap();crate::test_support::submit_ready(&mut reference, FramePacket {composite_all:true,..frame}).unwrap();
-        assert!(r.preview_pages.is_empty());
+        assert!(r.preview_layers.is_empty());
         crate::test_support::submit_settled(&mut r, frame);crate::test_support::submit_settled(&mut reference, FramePacket {composite_all:true,..frame});
         assert_pixels_equal(&display_pixels(&r),&display_pixels(&reference),r.scale_display.as_ref().unwrap().plan.size[0],(name,blend,level,"removed"));
     }}}}
@@ -1216,8 +1216,9 @@ fn source_only_dry_updates_reach_the_next_prediction_and_display() {
             }
             r.wait_idle().unwrap();reference.wait_idle().unwrap();
             assert_eq!(r.preview_level==0,opacity<1.,"only partial opacity keeps a full-native prediction");assert!(!r.preview_contribution);
-            for page in &r.preview_pages {
-                if !r.preview_footprint.contains(&page.coordinate) {continue;}
+            let footprint = &r.preview_layers.get(&target).unwrap().footprint;
+            for page in r.preview_pages_for(target) {
+                if !footprint.contains(&page.coordinate) {continue;}
                 let prediction=prediction_color(&r,target,page.coordinate);let oracle=prediction_color(&reference,target,page.coordinate);
                 assert_eq!(crate::layer_tests::page_bytes(&r,&prediction.value().texture),crate::layer_tests::page_bytes(&reference,&oracle.value().texture),"{preset:?} {mode:?} readonly={readonly} step{step} page{:?}",page.coordinate);
             }
@@ -1259,7 +1260,7 @@ fn textured_pen_effect_scene_preview_contribution_reduces_cancels_and_matches_co
     let preview = batch(target, DabBatchKind::Preview, &last, [false, false]);
     send(&mut r, &doc, &[last], std::slice::from_ref(&preview));
     assert!(r.preview_level > 0 && r.preview_contribution && r.compact_preview_contribution(&preview));
-    assert!(r.preview_pages.iter().all(|p| p.active().size().width < PAGE_SIZE) && display_pixels(&r) != display_before);
+    assert!(r.preview_pages_for(target).iter().all(|p| p.active().size().width < PAGE_SIZE) && display_pixels(&r) != display_before);
     let exact = r.readback_srgb_rgba8().unwrap();
     send(&mut r, &doc, &[], &[]);
     assert_eq!((r.readback_srgb_rgba8().unwrap(), display_pixels(&r)), (committed, display_before));

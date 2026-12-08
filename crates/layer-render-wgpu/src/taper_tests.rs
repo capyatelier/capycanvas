@@ -291,7 +291,7 @@ fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay()
                                 saw_precommit = true;
                                 assert_eq!(e.backend().paint_layers.iter().flat_map(|l| &l.pages).filter(|p| p.stroke_start.is_some()).count(), 0, "{preset:?} step={index}");
                             }
-                        if !replayed && !e.backend().preview_pages.is_empty() && !e.backend().preview_footprint.is_empty() {
+                        if !replayed && e.backend().preview_layers.values().any(|layer| !layer.pages.is_empty() && !layer.footprint.is_empty()) {
                             saw_reduced |= e.backend().preview_level > 0;
                             assert!(e.backend().preview_level > 0, "{preset:?} step={index}");
                             if index < 20 {

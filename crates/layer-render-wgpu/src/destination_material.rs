@@ -419,7 +419,7 @@ impl WgpuRasterizer {
         let started = self.telemetry.enabled.then(web_time::Instant::now);
         let extent = self.target_extent(batch.target);
         let operation = BrushPassPlan::for_style(&batch.style).material;
-        let declaration = preview.then(|| self.preview_declaration.clone()).flatten();
+        let declaration = preview.then(|| self.preview_declaration(batch.target).cloned()).flatten();
         let exchange = dabs.first().zip(dabs.last()).filter(|_| operation == MaterialOperation::Wet
             && (!preview || declaration.as_ref().is_some_and(|declaration| declaration.reservoir_consumed(batch_index))));
         let reach = exchange.map(|_| exchange_reach(&batch.style, dabs, extent));
@@ -477,8 +477,9 @@ impl WgpuRasterizer {
             }
             let delta=self.color_delta(batch,false,target,job.coordinate,job.local,&receipt);
             let layer=&mut self.paint_layers[layer_index];
-            let (color_pages,coverage_pages)=if preview {(&mut self.preview_pages,&mut self.preview_coverage_pages)}
-                else {(&mut layer.pages,&mut layer.coverage_pages)};
+            let (color_pages,coverage_pages)=if preview {
+                (&mut self.preview_layers.get_mut(&batch.target).ok_or(GpuRasterError::Invariant("prepared preview layer is missing"))?.pages, &mut self.preview_coverage_pages)
+            } else {(&mut layer.pages,&mut layer.coverage_pages)};
             let page=&mut color_pages[job.page_index];
             let destination=if preview {page.surface_mut(job.destination_secondary).overwrite(&receipt)}
                 else {page.write(job.destination_secondary,&intent,&receipt)}.ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
@@ -651,7 +652,7 @@ mod tests {
     fn predicted(r: &WgpuRasterizer, target: SourceTarget, at: [u32; 2]) -> [f32; 4] {
         let coordinate = at.map(|value| value / PAGE_SIZE);
         let expected = r.preview_expected(target, layer_core::raster::RasterPlane::Color, coordinate, crate::scene::PreviewStage::Final).unwrap();
-        let read = r.preview_page(coordinate).unwrap().active().read(expected, None).unwrap();
+        let read = r.preview_page(target, coordinate).unwrap().active().read(expected, None).unwrap();
         crate::test_support::float_pixels(r, &read.value().texture)[(at[1] % PAGE_SIZE * PAGE_SIZE + at[0] % PAGE_SIZE) as usize]
     }
 
@@ -785,7 +786,7 @@ mod tests {
             crate::layer_tests::placement::paint_mut(&mut document).raster = layer_core::raster::RasterRevision::backed(data);
             submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(document.scene(), extent) }).unwrap();
             submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, composite_all: false, ..packet(document.scene(), extent) }).unwrap();
-            let name = r.preview_declaration.as_ref().unwrap().reservoir_output(0).unwrap();
+            let name = r.preview_declaration(target).unwrap().reservoir_output(0).unwrap();
             let surface = r.reservoir.predicted.as_ref().unwrap().iter().find(|surface| surface.has_name(&name)).unwrap();
             let texels = crate::test_support::float_pixels(&r, &surface.read(name.clone(), None).unwrap().value().texture);
             (name, [texels[32 * RESERVOIR_SIZE as usize + 8], texels[32 * RESERVOIR_SIZE as usize + 56]])
@@ -865,14 +866,14 @@ mod tests {
         assert_close(prediction, persistent, "the predicted fourth contact lays the paint the first three took up");
         assert_eq!(r.reservoir.state.as_ref().unwrap().version.matches(&real.0), Some(true), "a prediction keeps the stroke's reservoir version");
         assert_eq!((r.reservoir.active_secondary, carried(&r, [32, 32])), (real.1, real.2), "a prediction leaves the stroke's reservoir unchanged");
-        let pickup = r.preview_declaration.as_ref().unwrap().reservoir_output(0).unwrap();
+        let pickup = r.preview_declaration(target).unwrap().reservoir_output(0).unwrap();
         assert!(r.reservoir.predicted.as_ref().unwrap().iter().any(|surface| surface.has_name(&pickup)), "the predicted pickup publishes its own reservoir");
         let alone = predict(&mut r, &document, &[receiver(target, DabBatchKind::Preview)]);
         assert!(alone[0] < 0.05, "a prediction without the pickup lays the stroke's reservoir: {alone:?}");
         assert_close(predict(&mut r, &document, &split(target, DabBatchKind::Preview)), prediction, "the original prediction comes back unchanged");
         paint_dry(&mut r, &document, [128., 128.], 60., [0., 1., 0., 1.]);
         let recoloured = predict(&mut r, &document, &split(target, DabBatchKind::Preview));
-        assert_ne!(r.preview_declaration.as_ref().unwrap().reservoir_output(0).unwrap().matches(&pickup), Some(true), "a new donor renames the predicted pickup");
+        assert_ne!(r.preview_declaration(target).unwrap().reservoir_output(0).unwrap().matches(&pickup), Some(true), "a new donor renames the predicted pickup");
         assert!(recoloured[1] > 0.1 && recoloured[0] < 0.05, "the fourth contact lays the new donor: {recoloured:?}");
     }
 

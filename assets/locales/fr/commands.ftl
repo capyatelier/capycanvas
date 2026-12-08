@@ -449,6 +449,7 @@ commands-clone-an-aligned-stroke-first = Dupliquer d’abord un trait aligné
 commands-already-at-the-maximum-zoom = Zoom maximal déjà atteint
 commands-already-at-the-minimum-zoom = Zoom minimal déjà atteint
 commands-the-active-layer-is-locked = Le calque actif est verrouillé
+commands-a-selected-layer-is-locked = Un calque sélectionné est verrouillé
 commands-select-unlocked-paint-content-or-a-layer-mask = Sélectionner du contenu peint déverrouillé ou un masque de calque
 commands-select-a-paint-layer = Sélectionner un calque de peinture
 commands-the-layer-is-already-at-the-top = Le calque est déjà au sommet

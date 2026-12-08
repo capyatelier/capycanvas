@@ -429,16 +429,20 @@ impl Liquify {
     pub fn extend_required_plans(r:&WgpuRasterizer,packet:FramePacket<'_>,plans:&mut [Vec<BrushTile>]) {
         let previews: Vec<_> = packet.dab_batches.iter().enumerate()
             .filter(|(_, batch)| batch.kind == DabBatchKind::Preview && has_brush_work(batch)).collect();
-        let reduced = previews.first().filter(|(_, batch)| previews.len() == 1
-            && batch.style.execution == BrushExecution::Liquify && batch.style.deform.mode != LiquifyMode::Crystals
-            && r.scale_display.as_ref().is_some_and(|cache| cache.preview_level(r, packet, batch.target, false) > 0))
-            .map(|(index, batch)| (*index, batch.target, batch.stroke_id));
+        let mut seen = BTreeSet::new();
+        let all_liquify_reduced = !previews.is_empty()
+            && previews.iter().all(|(_, batch)| seen.insert(batch.target)
+                && batch.style.execution == BrushExecution::Liquify && batch.style.deform.mode != LiquifyMode::Crystals
+                && r.scale_display.as_ref().is_some_and(|cache| cache.preview_level(r, packet, batch.target, false) > 0));
+        let reduced: Vec<_> = if all_liquify_reduced {
+            previews.iter().map(|(index, batch)| (*index, batch.target, batch.stroke_id)).collect()
+        } else { Vec::new() };
         for index in 0..packet.dab_batches.len() {
             let batch = &packet.dab_batches[index];
             if batch.style.execution != BrushExecution::Liquify { continue; }
-            let preview = reduced.is_some_and(|(i, _, _)| i == index);
+            let preview = reduced.iter().any(|&(i, _, _)| i == index);
             let resolve = batch.kind == DabBatchKind::Persistent
-                && (batch.stroke_end || reduced.is_none_or(|(_, target, id)| target != batch.target || id != batch.stroke_id))
+                && (batch.stroke_end || !reduced.iter().any(|&(_, target, id)| target == batch.target && id == batch.stroke_id))
                 && packet.dab_batches[index + 1..].iter().filter(|b| b.kind == DabBatchKind::Persistent)
                     .all(|b| b.target != batch.target || b.stroke_id != batch.stroke_id);
             if !preview && !resolve { continue; }
@@ -708,10 +712,10 @@ impl Liquify {
     fn carry_preview(r:&mut WgpuRasterizer,stroke:&Stroke,batch:&DabBatch,batch_index:usize,coordinate:[u32;2],receipt:&submission::Submission)
         ->Result<Option<layer_core::raster::ContentVersion>,GpuRasterError> {
         let Some((_,held))=stroke.preview_tiles.get(&coordinate).filter(|(inputs,_)|*inputs==stroke.preview_inputs(&coordinate)) else {return Ok(None);};
-        if !r.preview_pages.iter().any(|page|page.coordinate==coordinate && page.active().read(held,Some(receipt)).is_some_and(|read|read.complete())) {return Ok(None);}
+        if !r.preview_pages_for(batch.target).iter().any(|page|page.coordinate==coordinate && page.active().read(held,Some(receipt)).is_some_and(|read|read.complete())) {return Ok(None);}
         r.accepted_raster_output(batch.target,RasterOutput::PreviewColor(coordinate))?;
         let ticket=r.preview_version(batch.target,layer_core::raster::RasterPlane::Color,coordinate,scene::PreviewStage::AfterBatch(batch_index))?;
-        let page=prepared_raster_output(r.preview_pages.iter_mut().find(|page|page.coordinate==coordinate))?;
+        let page=prepared_raster_output(r.preview_pages_mut(batch.target).and_then(|pages| pages.iter_mut().find(|page|page.coordinate==coordinate)))?;
         let write=page.active_mut().revise(held,receipt).ok_or(GpuRasterError::Invariant("a carried Liquify preview changed"))?;
         let ticket=ticket.written(write.complete());
         let version=ticket.version().clone();
@@ -881,8 +885,8 @@ impl Liquify {
             }
             if !outputs.is_empty() {stroke.pending.as_mut().unwrap().content=layer_core::raster::ContentName::fresh();}
             stroke.pending.as_mut().unwrap().tiles.extend(outputs.drain(..).map(|(at,tile)|(at,Some(tile))));
-            let next = context.batches[batch_index + 1..].iter().find(|next| next.kind != DabBatchKind::Preview);
-            if !deferred && (batch.stroke_end || next.is_none_or(|next| next.target != batch.target || next.stroke_id != batch.stroke_id
+            let next = context.batches[batch_index + 1..].iter().find(|next| next.kind != DabBatchKind::Preview && next.target == batch.target);
+            if !deferred && (batch.stroke_end || next.is_none_or(|next| next.stroke_id != batch.stroke_id
                 || next.style != batch.style || next.stroke_start))
             {
                 color_bounds=stroke.dirty().collect();
@@ -976,7 +980,7 @@ impl Liquify {
                 (*current.as_ref()?==read.value().view)
                     .then(||resident::Delta::seeded(&read.input(),predicted.union(stroke.dirty_at(coordinate).unwrap_or(PixelRect::EMPTY))))
             }).flatten();
-            let pages=if preview {&mut r.preview_pages}else {&mut r.paint_layers[layer].pages};
+            let pages=if preview {r.preview_pages_mut(batch.target).ok_or(GpuRasterError::Invariant("prepared preview layer is missing"))?}else {&mut r.paint_layers[layer].pages};
             let page=prepared_raster_output(pages.iter_mut().find(|p|p.coordinate==*coordinate))?;
             let write=if preview {page.active_mut().overwrite(&receipt)}else {page.active_mut().write(&intent,&receipt)}
                 .ok_or(GpuRasterError::Invariant("prepared encode state is inconsistent"))?.completed(complete);

@@ -62,6 +62,7 @@ struct Stroke(Brush, StrokePath);
 #[derive(Debug)]
 enum Workload {
     Strokes(&'static [Stroke]),
+    LiquifyMulti(usize, &'static [Stroke]),
     Pencil,
     Layers,
     Painter(Preset, f32, f32),
@@ -211,6 +212,8 @@ const SCENARIOS: &[Scenario] = &[
         group: Group::Sculpt, base: DESTINATION, workload: Workload::Strokes(LIQUIFY_EXPAND) },
     Scenario { name: "liquify_crystals", features: "bilinear deformation",
         group: Group::Sculpt, base: DESTINATION, workload: Workload::Strokes(LIQUIFY_CRYSTALS) },
+    Scenario { name: "liquify_push_4", features: "4-layer bilinear deformation",
+        group: Group::Sculpt, base: DESTINATION, workload: Workload::LiquifyMulti(4, LIQUIFY_PUSH) },
 ];
 impl Scenario {
     fn select(group: Option<Group>) -> Vec<&'static Self> {
@@ -377,6 +380,7 @@ impl Canvas {
     }
 
     fn undo(&mut self) -> Result<(), String> {
+        self.settle()?;
         if !self.engine.undo().map_err(|e| e.to_string())? {
             return Err("warm-up stroke was not committed".to_owned());
         }
@@ -415,12 +419,28 @@ impl Canvas {
     }
 
     fn set_active_layer(&mut self, layer: OccurrenceHandle) -> Result<(), String> {
+        if self.engine.document().working.occurrence == Some(layer)
+            && self.engine.document().working.layer_selection.len() <= 1
+        {
+            return Ok(());
+        }
+        self.settle()?;
         self.engine
             .set_active_layer(layer)
             .map_err(|e| e.to_string())
     }
 
+    fn set_layer_selection(&mut self, layers: &[OccurrenceHandle]) -> Result<(), String> {
+        self.settle()?;
+        let mut working = self.engine.document().working.clone();
+        working.occurrence = Some(layers[0]);
+        working.target = self.engine.document().scene().source_target(layers[0]);
+        working.layer_selection = layers.iter().copied().collect();
+        self.engine.apply_edit(Edit::Working(working)).map_err(|e| e.to_string())
+    }
+
     fn add_layer(&mut self, name: &str, index: usize) -> Result<OccurrenceHandle, String> {
+        self.settle()?;
         let document=self.engine.document();
         let paint=RecordChange::insert(&document.artwork.paint,PaintSource {color_mode:Default::default(),domain:document.composition().size,raster:Default::default(),base:None,operations:Default::default()});
         let occurrence=RecordChange::insert(&document.artwork.occurrences,Occurrence::new(OccurrenceContent::Paint(paint.handle),name));
@@ -468,11 +488,11 @@ impl Canvas {
         Ok(())
     }
 
-    fn settled_rgba(&mut self) -> Result<([u32; 2], Vec<u8>), Box<dyn Error>> {
+    fn settle(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(30);
         while self.engine.has_pending_input() || self.engine.has_pending_document_edits() {
             if Instant::now() >= deadline {
-                return Err("Canvas work did not finish before readback".into());
+                return Err("Canvas work did not finish before edit".into());
             }
             self.draw()?;
             if self.engine.has_pending_input() || self.engine.has_pending_document_edits() {
@@ -480,6 +500,11 @@ impl Canvas {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        Ok(())
+    }
+
+    fn settled_rgba(&mut self) -> Result<([u32; 2], Vec<u8>), Box<dyn Error>> {
+        self.settle()?;
         let extent = self.engine.backend().document_extent();
         let rgba = self.engine
             .backend_mut()
@@ -718,6 +743,19 @@ fn prepare_scenario(kind: &Scenario, canvas: &mut Canvas) -> Result<Vec<StrokeSp
     if !kind.base.is_empty() { run_strokes(canvas, &specs(kind.base, canvas.primary), None)?; }
     Ok(match kind.workload {
         Workload::Strokes(strokes) => specs(strokes, canvas.primary),
+        Workload::LiquifyMulti(count, strokes) => {
+            canvas.settle()?;
+            let mut layers = vec![canvas.primary];
+            for index in 1..count {
+                let extra = canvas.add_layer(&format!("Liquify layer {index}"), 0)?;
+                run_strokes(canvas, &specs(kind.base, extra), None)?;
+                canvas.settle()?;
+                layers.push(extra);
+            }
+            canvas.set_layer_selection(&layers)?;
+            canvas.settle()?;
+            specs(strokes, canvas.primary)
+        }
         Workload::Pencil => pencil_hatching(canvas.primary),
         Workload::Layers => return layers(canvas),
         Workload::Painter(preset, diameter, opacity) => PAINTER_PATTERNS.iter().map(|(d, o, color, path)|
@@ -752,7 +790,9 @@ fn run_strokes(
     mut measurements: Option<&mut Vec<FrameMeasurement>>,
 ) -> Result<(), String> {
     for stroke in strokes {
-        canvas.set_active_layer(stroke.layer)?;
+        if canvas.engine.document().working.layer_selection.len() <= 1 {
+            canvas.set_active_layer(stroke.layer)?;
+        }
         canvas.set_brush(stroke.brush)?;
         for start in (0..stroke.samples.len()).step_by(EVENTS_PER_FRAME) {
             let end = (start + EVENTS_PER_FRAME).min(stroke.samples.len());

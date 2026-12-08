@@ -1441,7 +1441,7 @@ fn preview_outputs_the_raster_cannot_hold_keep_the_frame_unready_instead_of_defe
     let first=[crate::tests::test_dab([128.;2],[1.,0.,1.,1.],1.)];
     let warm=[preview(&first)];
     crate::test_support::submit_ready(&mut r,frame(&first,&warm)).unwrap();r.wait_idle().unwrap();
-    let held=r.preview_pages.len();
+    let held=r.preview_pages_for(target).len();
     let dabs=(0..64).map(|n|crate::tests::test_dab([(n%32*PAGE_SIZE+128) as f32,(n/32*PAGE_SIZE+PAGE_SIZE+128) as f32],
         [1.,0.,1.,1.],1.)).collect::<Vec<_>>();
     let batches=[preview(&dabs)];
@@ -1451,16 +1451,16 @@ fn preview_outputs_the_raster_cannot_hold_keep_the_frame_unready_instead_of_defe
     r.refresh_storage_metrics();r.publish_memory();budget.flush_reports();r.refresh_memory_limits();
     let pressure=budget.admit_import(budget.import_headroom_bytes()).unwrap();r.refresh_memory_limits();
     assert!(!r.raster_dependencies_ready(pressured,None),"the preview that cannot fit must hold for its terminal result");
-    assert_eq!(r.preview_pages.len(),held,"a refused preview allocates no pages");
+    assert_eq!(r.preview_pages_for(target).len(),held,"a refused preview allocates no pages");
     let error=crate::test_support::submit_ready(&mut r,pressured).unwrap_err();
     assert_eq!(error,GpuRasterError::StrokeMemory,"a prepared terminal result must not defer during submission");
     assert_eq!(r.take_refused_stroke(),Some(layer_render::Refusal {stroke:pressured.operation(),drawn:0}));
     assert!(r.take_refused_stroke().is_none(),"the refused operation delivers one notice");
-    assert_eq!(r.preview_pages.len(),held,"the terminal refusal allocates no pages");
+    assert_eq!(r.preview_pages_for(target).len(),held,"the terminal refusal allocates no pages");
     drop(pressure);budget.set_ram_override(Some(2<<30));budget.flush_reports();r.refresh_memory_limits();
     let batches=[DabBatch {stroke_id:layer_core::StrokeId(2),..preview(&dabs)}];
     crate::test_support::submit_ready(&mut r,frame(&dabs,&batches)).unwrap();
-    assert!(r.preview_pages.len()>=64,"the released raster holds the preview");
+    assert!(r.preview_pages_for(target).len()>=64,"the released raster holds the preview");
 }
 
 pub(crate) fn durable_color_renderer() -> (layer_core::Document, WgpuRasterizer, Arc<layer_core::raster::RasterData>) {
@@ -3210,11 +3210,12 @@ fn a_tablet_ellipse_at_fit_keeps_each_predicted_page_s_display_inputs() {
                 let phase = if sample == 0 { PenPhase::Down } else if sample + 1 == SAMPLES { PenPhase::Up } else { PenPhase::Move };
                 input.push(PenEvent { timestamp_ns: clock, ..pen(clock, phase, [1002. + 543.6 * angle.cos(), 658. + 212. * angle.sin()], SampleFlags::PRIMARY) }).unwrap();
             }
-            let shown = engine.backend().preview_footprint.clone();
+            let shown: std::collections::BTreeSet<_> = engine.backend().preview_layers.values().flat_map(|layer| layer.footprint.iter().copied()).collect();
             let before = crate::test_support::PassCounts::snapshot();
             engine.render_frame_at(clock).unwrap();
             engine.backend_mut().wait_idle().unwrap();
-            let entered = engine.backend().preview_footprint.difference(&shown).count() as u64;
+            let now: std::collections::BTreeSet<_> = engine.backend().preview_layers.values().flat_map(|layer| layer.footprint.iter().copied()).collect();
+            let entered = now.difference(&shown).count() as u64;
             frames.push((crate::test_support::PassCounts::snapshot().delta(before).display_gathers, entered));
         }
         if contact == 0 { settle(&mut engine, &mut clock); }

@@ -629,7 +629,7 @@ fn a_four_page_prediction_moves_cancels_commits_and_restores_with_and_without_re
         let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
         let prediction = send(&mut r, &layer, &[ink], &[preview.clone()], false);
         assert_ne!(prediction, original, "restored_empty={restored_empty}");
-        assert_eq!(r.preview_pages.len(), 4, "restored_empty={restored_empty}");
+        assert_eq!(r.preview_pages_for(target(&layer)).len(), 4, "restored_empty={restored_empty}");
         assert!(paint(&layer).raster.is_empty(), "restored_empty={restored_empty}");
         let mut moved = ink; moved.center = Point { x: 320., y: 320. };
         preview.damage = moved.bounds();
@@ -682,9 +682,9 @@ fn wet_preview_microbatches_seed_only_the_pages_their_plan_accepted() {
     crate::test_support::submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, composite_all: false, ..packet(document.scene(), extent) })
         .expect("a Wet Preview whose microbatches cover {0,1}² and {1,2}² pages submits");
     let accepted: std::collections::BTreeSet<_> = [[0, 0], [1, 0], [0, 1], [1, 1], [2, 1], [1, 2], [2, 2]].into();
-    let visible: std::collections::BTreeSet<_> = r.preview_pages.iter().map(|page| page.coordinate).filter(|c| r.preview_page(*c).is_some()).collect();
+    let visible: std::collections::BTreeSet<_> = r.preview_pages_for(target(&document)).iter().map(|page| page.coordinate).filter(|c| r.preview_page(target(&document), *c).is_some()).collect();
     assert_eq!(visible, accepted);
-    assert!(r.preview_page([2, 0]).is_none() && r.preview_page([0, 2]).is_none(), "pages outside every microbatch read the layer");
+    assert!(r.preview_page(target(&document), [2, 0]).is_none() && r.preview_page(target(&document), [0, 2]).is_none(), "pages outside every microbatch read the layer");
 }
 
 #[test]
@@ -722,7 +722,7 @@ fn a_stable_blender_preview_whose_contacts_miss_the_canvas_predicts_nothing() {
         preview.damage = dabs[0].bounds().union(dabs[1].bounds());
         crate::test_support::submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &[preview], composite_all: false, ..packet(document.scene(), extent) })
             .unwrap_or_else(|error| panic!("{preset:?}: a Preview whose contacts all miss the canvas submits: {error}"));
-        assert!(r.preview_layer_id.is_none(), "{preset:?}: no contact reaches the canvas, so nothing is predicted");
+        assert!(r.preview_layers.is_empty(), "{preset:?}: no contact reaches the canvas, so nothing is predicted");
     }
 }
 

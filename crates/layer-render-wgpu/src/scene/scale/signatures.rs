@@ -9,7 +9,7 @@ pub(crate) struct Declared {
     pub rasters: IdMap<SourceTarget, raster::contents::Versions>,
     pub captures: IdMap<SourceTarget, Capture>,
     pub preview_inputs: IdMap<SourceTarget, Input>,
-    pub preview: Option<Arc<PreviewDeclaration>>,
+    pub previews: IdMap<SourceTarget, Arc<PreviewDeclaration>>,
     pub fill: Option<layer_render::FillPreview>,
     pub quality: PreviewQuality,
     pub vector_preview: Option<layer_render::VectorPreview>,
@@ -17,7 +17,13 @@ pub(crate) struct Declared {
     pub vector_motion_paths: Option<Arc<[layer_core::authored::vector::PathItem]>>,
 }
 impl Declared {
-    pub fn live(r:&WgpuRasterizer)->Self {Self {preview:r.preview_declaration.clone(),fill:r.fill_preview.clone(),..Self::default()}}
+    pub fn live(r:&WgpuRasterizer)->Self {
+        Self {
+            previews: r.preview_layers.iter().filter_map(|(&id, layer)| layer.declaration.as_ref().map(|d| (id, d.clone()))).collect(),
+            fill: r.fill_preview.clone(),
+            ..Self::default()
+        }
+    }
 }
 #[derive(Clone)]
 pub(crate) struct Input { pub source:SceneSnapshot, pub version:ContentVersion }
@@ -124,7 +130,7 @@ pub(crate) struct Snapshot {
     pub scene: SceneSnapshot,
     rasters: IdMap<SourceTarget, raster::contents::Versions>,
     captures: IdMap<SourceTarget, Capture>,
-    preview: Option<Arc<PreviewDeclaration>>,
+    previews: IdMap<SourceTarget, Arc<PreviewDeclaration>>,
     vector_preview: Option<(layer_render::VectorPreview,ContentVersion)>,
     vector_motion: Option<(layer_render::VectorMotion,ContentVersion)>,
     effects: IdMap<OccurrenceHandle,Definition>,
@@ -135,20 +141,22 @@ pub(crate) struct Snapshot {
 }
 impl Snapshot {
     fn effective_versions(&self,id:SourceTarget)->Option<&raster::contents::Versions> {self.stamp_versions.get(&id).or_else(||self.rasters.get(&id))}
-    fn preview_level(&self,id:SourceTarget)->u32 {self.preview.as_ref().filter(|preview|preview.target==id).map_or(0,|preview|preview.quality.level)}
+    fn preview_level(&self,id:SourceTarget)->u32 {self.previews.get(&id).map_or(0,|preview|preview.quality.level)}
     fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:Option<DocRect>,input_level:i32,moving:bool)->u32 {
         let level=source_level(input_level,frame,moving,0);
         let halo=if frame.aligned() && !moving && input_level >= 0 {0}else {1<<level};
         let footprint=region.map_or(PixelRect::full(extent),|region|source_footprint(region,frame,extent,level,halo+self.watercolor.get(&id).map_or(0,|style|style.radius())));
-        self.preview.as_ref().filter(|preview|preview.target==id && preview.quality.level>level && preview.affects(footprint)).map_or(level,|preview|preview.quality.level)
+        self.previews.get(&id).filter(|preview|preview.quality.level>level && preview.affects(footprint)).map_or(level,|preview|preview.quality.level)
     }
     fn changed_targets(&self,before:&Self)->std::collections::BTreeSet<SourceTarget> {
         let mut changed=before.rasters.keys().chain(self.rasters.keys()).filter(|id|match (before.effective_versions(**id),self.effective_versions(**id)) {
             (Some(before),Some(after))=>[source_plane(**id),RasterPlane::WatercolorWetness].into_iter().any(|plane|before.root(plane).identity()!=after.root(plane).identity()),
             _=>true,
         }).copied().collect::<std::collections::BTreeSet<_>>();
-        if !Option::zip(self.preview.as_ref(),before.preview.as_ref()).is_some_and(|(after,before)|Arc::ptr_eq(after,before)) {
-            changed.extend(self.preview.iter().chain(&before.preview).map(|preview|preview.target()));
+        for &id in self.previews.keys().chain(before.previews.keys()) {
+            if !Option::zip(self.previews.get(&id),before.previews.get(&id)).is_some_and(|(after,before)|Arc::ptr_eq(after,before)) {
+                changed.insert(id);
+            }
         }
         changed
     }
@@ -263,11 +271,13 @@ impl Prepared {
                 for target in &desired.targets { add(desired.moving, target)?; }
             }
         }
-        if declared.preview.is_none() {
-            match PreviewDeclaration::capture(r,packet,declared.quality,declared.preview_inputs.clone(),declared.fill.clone()) {
-                Ok(preview)=>declared.preview=preview.map(Arc::new),
+        if declared.previews.is_empty() {
+            match PreviewDeclaration::capture_all(r,packet,declared.quality,declared.preview_inputs.clone(),declared.fill.clone()) {
+                Ok(previews)=>declared.previews=previews.into_iter().map(|(id,preview)|(id,Arc::new(preview))).collect(),
                 Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=> {
-                    if let Some(target)=packet.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp()).map(|batch|batch.target).or_else(||declared.fill.as_ref().map(|fill|fill.target)) {needed.push(target);}
+                    for target in packet.dab_batches.iter().filter(|batch|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp()).map(|batch|batch.target).chain(declared.fill.as_ref().map(|fill|fill.target)) {
+                        if !needed.contains(&target) {needed.push(target);}
+                    }
                 },
                 Err(error)=>return Err(error),
             }
@@ -312,18 +322,19 @@ impl Prepared {
             if let Some(data)=packet.scene.raster(target).and_then(|root|root.try_data())
                 && let Some(style)=data.map_err(GpuRasterError::Effect)?.watercolor {watercolor.insert(target,WatercolorLayerStyle {wet_edge:style.wet_edge,burnt_edge:style.burnt_edge,edge_width:style.edge_width});}
         }
-        let preview=match declared.preview.take() {
-            Some(preview)=>Some(preview),
-            None=>match PreviewDeclaration::from_scene(packet,declared.rasters.clone(),declared.preview_inputs.clone(),declared.quality,declared.fill.clone(),None) {
-                Ok(preview)=>preview.map(Arc::new),
+        let previews=if !declared.previews.is_empty() {
+            std::mem::take(&mut declared.previews)
+        } else {
+            match PreviewDeclaration::from_scene_all(packet,declared.rasters.clone(),declared.preview_inputs.clone(),declared.quality,declared.fill.clone(),None) {
+                Ok(previews)=>previews.into_iter().map(|(id,preview)|(id,Arc::new(preview))).collect(),
                 Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=> {
-                    if let Some(target)=packet.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp()).map(|batch|batch.target).or_else(||declared.fill.as_ref().map(|fill|fill.target)) {
+                    for target in packet.dab_batches.iter().filter(|batch|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp()).map(|batch|batch.target).chain(declared.fill.as_ref().map(|fill|fill.target)) {
                         declared.rasters.remove(&target);declared.captures.remove(&target);
                     }
-                    None
+                    IdMap::default()
                 },
                 Err(error)=>return Err(error),
-            },
+            }
         };
         let mut context=Recipe::new();context.add(&(packet.document_extent,packet.scene.composition().color));context.tag(&packet.blend_space);
         let effects=reads.effects.iter().filter_map(|handle|packet.scene.effect(*handle).map(|effect|(*handle,effect))).map(|(handle,effect)| {
@@ -339,7 +350,7 @@ impl Prepared {
             (motion.clone(),ContentVersion::derive(recipe(&motion.transform.0.map(f64::to_bits)),&inputs))
         });
         let mut prepared=Self::from_snapshot(Arc::new(Snapshot {scene:packet.scene.snapshot(),rasters:declared.rasters,captures:declared.captures,
-            preview,vector_preview,vector_motion,effects,moving:None,watercolor,stamp_versions:IdMap::default(),context:context.0}));
+            previews,vector_preview,vector_motion,effects,moving:None,watercolor,stamp_versions:IdMap::default(),context:context.0}));
         prepared.declarations=declared.declarations;Ok(prepared)
     }
     #[cfg(test)]
@@ -363,8 +374,11 @@ impl Prepared {
                 keys.invalidate(*id,|local|!local.intersect(bounds).is_empty() && changed.iter().any(|tile|!local.intersect(*tile).is_empty()),&mut regions);
             }else {keys.invalidate(*id,|_|true,&mut regions);}
         }
-        if !Option::zip(s.preview.as_ref(),before.preview.as_ref()).is_some_and(|(after,before)|Arc::ptr_eq(after,before)) {
-            for preview in s.preview.iter().chain(&before.preview) {keys.invalidate(preview.target(),|local|preview.affects(local),&mut regions);}
+        let preview_ids: BTreeSet<_> = s.previews.keys().chain(before.previews.keys()).copied().collect();
+        for id in preview_ids {
+            if !Option::zip(s.previews.get(&id),before.previews.get(&id)).is_some_and(|(after,before)|Arc::ptr_eq(after,before)) {
+                for preview in s.previews.get(&id).into_iter().chain(before.previews.get(&id)) {keys.invalidate(id,|local|preview.affects(local),&mut regions);}
+            }
         }
         keys.advance(&mut regions);
         *self.memo.lock().unwrap()=keys;
@@ -385,8 +399,10 @@ impl Prepared {
                 if !unchanged(RasterPlane::Color,versions,after) || !unchanged(RasterPlane::WatercolorWetness,versions,after) {return None;}
             }else if !versions.changes(after,|coordinate|{changed.insert(coordinate);}) {return None;}
         }
-        if !Option::zip(s.preview.as_ref(),before.preview.as_ref()).is_some_and(|(after,before)|Arc::ptr_eq(after,before)) {
-            for preview in s.preview.iter().chain(&before.preview) {
+        if s.previews.len()>1 || before.previews.len()>1 {return None;}
+        if !Option::zip(s.previews.get(&target),before.previews.get(&target)).is_some_and(|(after,before)|Arc::ptr_eq(after,before))
+            || s.previews.keys().chain(before.previews.keys()).any(|&id|id!=target) {
+            for preview in s.previews.values().chain(before.previews.values()) {
                 if preview.target!=target || preview.fill.is_some() {return None;}
                 changed.extend(preview.commands.iter().flat_map(|command|command.outputs.iter().copied()));
             }
@@ -447,14 +463,16 @@ impl Prepared {
                 snapshot.stamp_versions.remove(&target);
             }
         }
-        snapshot.rasters.insert(target,versions);snapshot.preview=preview;
+        snapshot.rasters.insert(target,versions);
+        snapshot.previews.clear();
+        if let Some(preview)=preview {snapshot.previews.insert(preview.target(),preview);}
         Self {declarations:self.declarations,..Self::from_snapshot(Arc::new(snapshot))}
     }
     fn versions(&self,target:SourceTarget)->Option<&raster::contents::Versions> {self.snapshot.rasters.get(&target)}
     pub(super) fn target_versions(&self,target:SourceTarget)->Option<raster::contents::Versions> {self.versions(target).cloned()}
     pub(crate) fn tile_version(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Option<ContentVersion> {self.versions(target).map(|versions|versions.tile(plane,coordinate))}
     pub fn capture_for(&self,target:SourceTarget)->Option<&Capture> {self.snapshot.captures.get(&target)}
-    pub fn preview_for(&self,target:SourceTarget)->Option<&PreviewDeclaration> {self.snapshot.preview.as_deref().filter(|preview|preview.target()==target)}
+    pub fn preview_for(&self,target:SourceTarget)->Option<&PreviewDeclaration> {self.snapshot.previews.get(&target).map(Arc::as_ref)}
     fn expected(&self,node:&graph::Node,region:DocRect,level:i32,input_level:u32)->Result<ContentVersion,GpuRasterError> {self.evaluate(Request::new(node,region,level,input_level,false,false),None)}
     fn expected_source(&self,node:&graph::Node,region:DocRect,level:i32,input_level:u32)->Result<ContentVersion,GpuRasterError> {self.evaluate(Request::new(node,region,level,input_level,false,true),None)}
     pub(super) fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:DocRect,input_level:i32,moving:bool)->u32 {
@@ -496,7 +514,7 @@ impl Prepared {
             inputs.push(if global {versions.root(plane)}else {versions.region(plane,local)});
             if watercolor.is_some() {inputs.push(if global {versions.root(RasterPlane::WatercolorWetness)}else {versions.region(RasterPlane::WatercolorWetness,local)});}
         }
-        if let Some(preview)=&s.preview && preview.target()==id && preview.affects(local) {
+        if let Some(preview)=s.previews.get(&id) && preview.affects(local) {
             inputs.push(preview.region_version(source_plane(id),local,PreviewStage::Final)?);
         }
         Ok((ContentVersion::derive(name.0,&inputs),local))
@@ -578,7 +596,7 @@ impl Prepared {
                     let versions=self.source_versions(*id)?;inputs.push(versions.root(source_plane(*id)));
                     if watercolor.is_some() {inputs.push(versions.root(RasterPlane::WatercolorWetness));}
                 }
-                if let Some(preview)=&s.preview && preview.target()==*id {inputs.push(preview.authored_version()?);}
+                if let Some(preview)=s.previews.get(id) {inputs.push(preview.authored_version()?);}
             },
             E::Objects {content,..}=>{
                 let owner=content.owner();name.add(&(2,owner,scene.visible(owner)));
@@ -817,57 +835,88 @@ struct CapturedInputs {_proofs:Vec<resident::Input>,version:ContentVersion}
 #[derive(Clone,Copy,PartialEq,Eq,Hash)]
 struct PreviewRequest {plane:usize,bounds:[u32;4],stage:PreviewStage,pass:PreviewPass}
 impl PreviewDeclaration {
-    pub fn capture(r:&WgpuRasterizer,packet:FramePacket<'_>,quality:PreviewQuality,inputs:IdMap<SourceTarget,Input>,fill:Option<layer_render::FillPreview>)->Result<Option<Self>,GpuRasterError> {
+    fn preview_targets(packet:FramePacket<'_>,fill:Option<&layer_render::FillPreview>)->Result<Vec<SourceTarget>,GpuRasterError> {
+        let mut targets=Vec::new();
+        let mut has_wet=false;
+        for batch in packet.dab_batches.iter().filter(|batch|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp()) {
+            if !targets.contains(&batch.target) {targets.push(batch.target);}
+            has_wet|=batch.style.execution==BrushExecution::Wet;
+        }
+        if let Some(fill)=fill && !targets.contains(&fill.target) {targets.push(fill.target);}
+        if targets.len()>1 && (fill.is_some() || has_wet || targets.iter().any(|target|target.is_coverage())) {
+            return Err(GpuRasterError::MultiplePreviewLayers);
+        }
+        Ok(targets)
+    }
+    pub fn capture_all(r:&WgpuRasterizer,packet:FramePacket<'_>,quality:PreviewQuality,inputs:IdMap<SourceTarget,Input>,fill:Option<layer_render::FillPreview>)->Result<IdMap<SourceTarget,Self>,GpuRasterError> {
         let plans=brush_tiles::plan_packet(packet,|target|packet.scene.target_extent(target))?;
         let rectangular=r.preview_from_persistent(packet.dab_batches) && !WgpuRasterizer::sparse_preview(packet.dab_batches);
         let plans:Vec<_>=packet.dab_batches.iter().zip(plans).map(|(batch,tiles)|brush_tiles::destinations(&tiles,batch_pixel_rect(batch,packet.scene.target_extent(batch.target)),batch.kind==DabBatchKind::Preview && rectangular,batch.first_dab).into_owned()).collect();
-        Self::capture_with_plans(r,packet,quality,inputs,fill,&plans,None)
+        Self::capture_with_plans_all(r,packet,quality,inputs,fill,&plans,None)
     }
-    pub fn capture_with_plans(r:&WgpuRasterizer,packet:FramePacket<'_>,quality:PreviewQuality,inputs:IdMap<SourceTarget,Input>,fill:Option<layer_render::FillPreview>,plans:&[Vec<BrushTile>],stamps:Option<Arc<PreviewStamps>>)->Result<Option<Self>,GpuRasterError> {
-        let target=packet.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp()).map(|batch|batch.target).or_else(||fill.as_ref().map(|fill|fill.target));
-        let Some(target)=target else {return Ok(None);};
-        let mut versions=IdMap::default();versions.insert(target,r.raster_versions(packet.scene,target)?);
-        let mut declaration=Self::from_plans(packet,versions,inputs,quality,fill,plans,stamps)?;
-        if let Some(declaration)=&mut declaration && let Some(fill)=&mut declaration.fill {
-            fill.coverage=Some(r.coverage_versions(&fill.operation.coverage)?);
+    pub fn capture_with_plans_all(r:&WgpuRasterizer,packet:FramePacket<'_>,quality:PreviewQuality,inputs:IdMap<SourceTarget,Input>,fill:Option<layer_render::FillPreview>,plans:&[Vec<BrushTile>],stamps:Option<Arc<PreviewStamps>>)->Result<IdMap<SourceTarget,Self>,GpuRasterError> {
+        let targets=Self::preview_targets(packet,fill.as_ref())?;
+        if targets.is_empty() {return Ok(IdMap::default());}
+        let mut versions=IdMap::default();
+        for &target in &targets {versions.insert(target,r.raster_versions(packet.scene,target)?);}
+        let mut declarations=Self::from_plans_all(packet,versions,inputs,quality,fill,plans,stamps)?;
+        for (&target,declaration) in &mut declarations {
+            if let Some(fill)=&mut declaration.fill {
+                fill.coverage=Some(r.coverage_versions(&fill.operation.coverage)?);
+            }
+            declaration.selection=Some(r.raster_intent(target,source_plane(target),[0;2])?);
         }
-        if let Some(declaration)=&mut declaration {declaration.selection=Some(r.raster_intent(target,source_plane(target),[0;2])?);}
-        Ok(declaration)
+        Ok(declarations)
     }
-    pub fn from_scene(packet:FramePacket<'_>,versions:IdMap<SourceTarget,raster::contents::Versions>,inputs:IdMap<SourceTarget,Input>,quality:PreviewQuality,
-        fill:Option<layer_render::FillPreview>,stamps:Option<Arc<PreviewStamps>>)->Result<Option<Self>,GpuRasterError> {
+    pub fn from_scene_all(packet:FramePacket<'_>,versions:IdMap<SourceTarget,raster::contents::Versions>,inputs:IdMap<SourceTarget,Input>,quality:PreviewQuality,
+        fill:Option<layer_render::FillPreview>,stamps:Option<Arc<PreviewStamps>>)->Result<IdMap<SourceTarget,Self>,GpuRasterError> {
         let plans=brush_tiles::plan_packet(packet,|target|packet.scene.target_extent(target))?;
         let rectangular=quality.requires_base && !WgpuRasterizer::sparse_preview(packet.dab_batches);
         let plans:Vec<_>=packet.dab_batches.iter().zip(plans).map(|(batch,tiles)|brush_tiles::destinations(&tiles,batch_pixel_rect(batch,packet.scene.target_extent(batch.target)),batch.kind==DabBatchKind::Preview && rectangular,batch.first_dab).into_owned()).collect();
-        Self::from_plans(packet,versions,inputs,quality,fill,&plans,stamps)
+        Self::from_plans_all(packet,versions,inputs,quality,fill,&plans,stamps)
     }
-    fn from_plans(packet:FramePacket<'_>,mut versions:IdMap<SourceTarget,raster::contents::Versions>,inputs:IdMap<SourceTarget,Input>,quality:PreviewQuality,
-        fill:Option<layer_render::FillPreview>,plans:&[Vec<BrushTile>],stamps:Option<Arc<PreviewStamps>>)->Result<Option<Self>,GpuRasterError> {
-        let target=packet.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp()).map(|batch|batch.target).or_else(||fill.as_ref().map(|fill|fill.target));
-        let Some(target)=target else {return Ok(None);};
-        if packet.dab_batches.iter().any(|batch|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp() && batch.target!=target) || fill.as_ref().is_some_and(|fill|fill.target!=target) {return Err(GpuRasterError::MultiplePreviewLayers);}
+    #[cfg(test)]
+    pub fn from_scene(packet:FramePacket<'_>,versions:IdMap<SourceTarget,raster::contents::Versions>,inputs:IdMap<SourceTarget,Input>,quality:PreviewQuality,
+        fill:Option<layer_render::FillPreview>,stamps:Option<Arc<PreviewStamps>>)->Result<Option<Self>,GpuRasterError> {
+        let mut all=Self::from_scene_all(packet,versions,inputs,quality,fill,stamps)?;
+        if all.len()>1 {return Err(GpuRasterError::MultiplePreviewLayers);}
+        Ok(all.drain().next().map(|(_,declaration)|declaration))
+    }
+    fn from_plans_all(packet:FramePacket<'_>,mut versions:IdMap<SourceTarget,raster::contents::Versions>,inputs:IdMap<SourceTarget,Input>,quality:PreviewQuality,
+        fill:Option<layer_render::FillPreview>,plans:&[Vec<BrushTile>],stamps:Option<Arc<PreviewStamps>>)->Result<IdMap<SourceTarget,Self>,GpuRasterError> {
+        let targets=Self::preview_targets(packet,fill.as_ref())?;
+        if targets.is_empty() {return Ok(IdMap::default());}
         let mut wet=packet.dab_batches.iter().filter(|batch|batch.kind==DabBatchKind::Preview && batch.style.execution==BrushExecution::Wet).map(|batch|batch.stroke_id);
         if wet.next().is_some_and(|stroke|wet.any(|other|other!=stroke)) {return Err(GpuRasterError::UnsupportedBrushFeature("a prediction of more than one Wet stroke"));}
         if plans.len()!=packet.dab_batches.len() {return Err(GpuRasterError::InvalidDabRange);}
-        let versions=match versions.remove(&target) {Some(versions)=>versions,None=>raster::contents::declared_versions(packet.scene,target)?};
-        let stamped=stamps.is_some() && fill.is_none();
-        let commands:Vec<PreviewCommand>=packet.dab_batches.iter().enumerate().filter(|(_,batch)|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp()).map(|(index,batch)| {
-            let end=batch.first_dab.checked_add(batch.dab_count).ok_or(GpuRasterError::InvalidDabRange)?;
-            let dabs=packet.dabs.get(batch.first_dab as usize..end as usize).ok_or(GpuRasterError::InvalidDabRange)?;
-            let outputs=if target.is_coverage() {page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(target))).collect()}else {plans[index].iter().map(|tile|tile.coordinate).collect()};
-            if stamped {return Ok(PreviewCommand {index,batch:batch.clone(),dabs:Vec::new(),outputs,definition:None});}
-            let mut definition=preview_version(packet,batch,inputs.get(&target).map(|input|&input.version))?;
-            if let Some(captured)=inputs.get(&target) {definition=definition.map(|definition|ContentVersion::derive(0x696e707574,&[definition,captured.version.clone()]));}
-            Ok(PreviewCommand {index,batch:batch.clone(),dabs:dabs.to_vec(),outputs,definition})
-        }).collect::<Result<_,GpuRasterError>>()?;
-        let fill=fill.map(|fill| {
-            let operation=fill.operation;let definition=operation_version(&operation,inputs.get(&target))?;
-            let coverage=match raster::contents::declared_coverage_versions(&operation.coverage.source) {Ok(versions)=>Some(versions),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>None,Err(error)=>return Err(error)};
-            Ok(PreviewFill {operation,definition,coverage})
-        }).transpose()?;
-        let mut context=Recipe::new();context.add(&(packet.document_extent,packet.scene.composition().color,packet.scene.color_mode(target)));context.tag(&packet.blend_space);
-        Ok(Some(Self {source:packet.scene.snapshot(),target,versions,inputs,commands,fill,quality,seed_inputs:IdMap::default(),reservoir_seed:None,selection:None,context:context.0,accepted:Arc::default(),reservoir_inputs:Arc::default(),memo:Arc::default(),
-            stamps:stamps.map(|stamps|(stamps,layer_core::raster::ContentName::fresh().stamp())),incomplete:Arc::default()}))
+        let single=targets.len()==1;
+        let mut declarations=IdMap::default();
+        for target in targets {
+            let target_versions=match versions.remove(&target) {Some(versions)=>versions,None=>raster::contents::declared_versions(packet.scene,target)?};
+            let target_fill=fill.as_ref().filter(|fill|fill.target==target).cloned();
+            let target_stamps=stamps.as_ref().filter(|_|single).cloned();
+            let stamped=target_stamps.is_some() && target_fill.is_none();
+            let commands:Vec<PreviewCommand>=packet.dab_batches.iter().enumerate().filter(|(_,batch)|batch.kind==DabBatchKind::Preview && !batch.style.is_stamp() && batch.target==target).map(|(index,batch)| {
+                let end=batch.first_dab.checked_add(batch.dab_count).ok_or(GpuRasterError::InvalidDabRange)?;
+                let dabs=packet.dabs.get(batch.first_dab as usize..end as usize).ok_or(GpuRasterError::InvalidDabRange)?;
+                let outputs=if target.is_coverage() {page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(target))).collect()}else {plans[index].iter().map(|tile|tile.coordinate).collect()};
+                if stamped {return Ok(PreviewCommand {index,batch:batch.clone(),dabs:Vec::new(),outputs,definition:None});}
+                let mut definition=preview_version(packet,batch,inputs.get(&target).map(|input|&input.version))?;
+                if let Some(captured)=inputs.get(&target) {definition=definition.map(|definition|ContentVersion::derive(0x696e707574,&[definition,captured.version.clone()]));}
+                Ok(PreviewCommand {index,batch:batch.clone(),dabs:dabs.to_vec(),outputs,definition})
+            }).collect::<Result<_,GpuRasterError>>()?;
+            let target_fill=target_fill.map(|fill| {
+                let operation=fill.operation;let definition=operation_version(&operation,inputs.get(&target))?;
+                let coverage=match raster::contents::declared_coverage_versions(&operation.coverage.source) {Ok(versions)=>Some(versions),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>None,Err(error)=>return Err(error)};
+                Ok(PreviewFill {operation,definition,coverage})
+            }).transpose()?;
+            let mut target_inputs=IdMap::default();
+            if let Some(input)=inputs.get(&target) {target_inputs.insert(target,input.clone());}
+            let mut context=Recipe::new();context.add(&(packet.document_extent,packet.scene.composition().color,packet.scene.color_mode(target)));context.tag(&packet.blend_space);
+            declarations.insert(target,Self {source:packet.scene.snapshot(),target,versions:target_versions,inputs:target_inputs,commands,fill:target_fill,quality,seed_inputs:IdMap::default(),reservoir_seed:None,selection:None,context:context.0,accepted:Arc::default(),reservoir_inputs:Arc::default(),memo:Arc::default(),
+                stamps:target_stamps.map(|stamps|(stamps,layer_core::raster::ContentName::fresh().stamp())),incomplete:Arc::default()});
+        }
+        Ok(declarations)
     }
     pub fn captured_version(pass:PreviewPass,versions:&[ContentVersion])->ContentVersion {
         let mut distinct=versions.to_vec();distinct.sort_unstable_by_key(ContentVersion::identity);distinct.dedup_by_key(|version|version.identity());

@@ -183,20 +183,19 @@ fn prediction_covers_normal_and_fallback_fragment_bindings() {
                     page.primary_needs_clear=false;
                 });
                 assert!(page.primary.read(&name,None).is_some());
-                r.preview_declaration=Some(declaration);
-                r.preview_layer_id = Some(target);
+                r.preview_layers.insert(target, crate::PreviewLayer {
+                    declaration: Some(declaration),
+                    pages: vec![page],
+                    footprint: [[0; 2]].into(),
+                    damage: PixelRect::full([256; 2]),
+                });
                 r.preview_requires_base = false;
-                r.preview_damage = PixelRect::full([256; 2]);
-                r.preview_footprint = [[0; 2]].into();
-                r.preview_pages = vec![page];
             }
             if case == "future masked Flow" {
                 assert!(before.contains(&r.scene_pipelines.pipeline[6].identity()), "preview batches must predict blending before preview pages exist");
             }
             assert_bindings(&mut r, frame, case);
-            r.preview_layer_id = None;
-            r.preview_declaration=None;
-            r.preview_pages.clear();
+            r.preview_layers.clear();
         }
     }
 }

@@ -28,7 +28,7 @@ impl WgpuRasterizer {
         let mut cache = self.scale_display.take();
         self.warm = Some(Warm::of(document));
         self.memory.park(true);
-        self.select_liquify_target(None);
+        self.select_liquify_targets(Vec::new());
         self.retire_scratch(scene.as_deref_mut(), cache.as_mut(), &mut encoder);
         if !navigator { self.navigator.release(); }
         let mut cells = cache.as_mut().map_or(Vec::new(), |cache| cache.keep_warm(view, cap / 4));

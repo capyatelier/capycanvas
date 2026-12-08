@@ -446,6 +446,7 @@ commands-clone-an-aligned-stroke-first = 먼저 샘플 지점 오프셋 유지�
 commands-already-at-the-maximum-zoom = 이미 최대 확대 배율입니다.
 commands-already-at-the-minimum-zoom = 이미 최소 확대 배율입니다.
 commands-the-active-layer-is-locked = 활성 레이어는 잠겨 있습니다.
+commands-a-selected-layer-is-locked = 선택한 레이어 중 잠긴 레이어가 있습니다.
 commands-select-unlocked-paint-content-or-a-layer-mask = 잠겨 있지 않은 페인팅 내용 또는 레이어 마스크를 선택하세요.
 commands-select-a-paint-layer = 페인팅 레이어를 선택하세요.
 commands-the-layer-is-already-at-the-top = 레이어가 이미 맨 위에 있습니다.

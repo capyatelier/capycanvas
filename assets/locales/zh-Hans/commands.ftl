@@ -446,6 +446,7 @@ commands-clone-an-aligned-stroke-first = 请先绘制对齐取样的仿制笔迹
 commands-already-at-the-maximum-zoom = 已经达到最大缩放比例
 commands-already-at-the-minimum-zoom = 已经达到最小缩放比例
 commands-the-active-layer-is-locked = 当前图层已锁定
+commands-a-selected-layer-is-locked = 所选图层中有图层已锁定
 commands-select-unlocked-paint-content-or-a-layer-mask = 请选择未锁定的绘画内容或图层蒙版
 commands-select-a-paint-layer = 请选择绘画图层
 commands-the-layer-is-already-at-the-top = 图层已经位于顶部

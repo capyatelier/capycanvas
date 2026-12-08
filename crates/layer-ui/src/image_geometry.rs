@@ -243,7 +243,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ContentUse::FitContent => (!self.cropping()).then_some(l.text(MessageId::COMMANDS_CHOOSE_THE_CROP_TOOL_FIRST)),
             ContentUse::Trim | ContentUse::RevealAll => self.canvas_geometry_refusal(),
             ContentUse::Move | ContentUse::PrepareMove if self.layer_transforming() =>
-                self.engine.document().layer_move_targets(&self.transform_roots()).err().map(|_| l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)),
+                self.engine.document().layer_move_targets(&self.engine.document().selected_roots()).err().map(|_| l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)),
             ContentUse::Transform | ContentUse::Move | ContentUse::PrepareMove => (!self.can_transform()).then_some(l.text(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)),
         }
     }
@@ -281,7 +281,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let revision = doc.revision;
         let target = doc.active_target();
-        let roots = if matches!(request.scope, ContentScope::Target(_) | ContentScope::PlacedTarget(_)) { self.transform_roots() } else { Vec::new() };
+        let roots = if matches!(request.scope, ContentScope::Target(_) | ContentScope::PlacedTarget(_)) { doc.selected_roots() } else { Vec::new() };
         if let Some(job) = &mut self.content_bounds.job && job.request == request {
             job.purpose = purpose;
             return Ok(());
@@ -319,10 +319,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn bounds_targets(&self) -> Vec<SourceTarget> {
         let doc = self.engine.document();
         if self.layer_transforming() {
-            return doc.layer_move_targets(&self.transform_roots()).unwrap_or_default().into_iter()
+            return doc.layer_move_targets(&doc.selected_roots()).unwrap_or_default().into_iter()
                 .filter_map(|h| doc.scene().paint_source(h).and_then(|_| doc.scene().source_target(h))).collect();
         }
-        if self.transform_roots().len() <= 1 && matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
+        if doc.selected_roots().len() <= 1 && matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
             return doc.active_target().into_iter().chain(self.bounds_companion()).collect();
         }
         if let Ok(targets) = self.transform_targets() {
@@ -340,7 +340,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn snap_target_ids(&self) -> Vec<OccurrenceHandle> {
         let doc = self.engine.document();
         let scene = doc.scene();
-        let roots = self.transform_roots();
+        let roots = doc.selected_roots();
         let mut excluded = doc.layer_subtrees(&roots);
         for root in roots {
             let mut parent = scene.parent(root);
@@ -394,7 +394,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn measured_target_bounds(&self) -> Option<Rect> {
         let doc = self.engine.document();
         let targets = self.bounds_targets();
-        if self.layer_transforming() && (targets.len() != 1 || self.transform_roots() != targets.iter().filter_map(|t| doc.scene().source_owner(*t)).collect::<Vec<_>>()) {
+        if self.layer_transforming() && (targets.len() != 1 || doc.selected_roots() != targets.iter().filter_map(|t| doc.scene().source_owner(*t)).collect::<Vec<_>>()) {
             return self.measured_union_bounds(&targets, [0; 2]);
         }
         let primary = targets.first().copied()?;
@@ -512,8 +512,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.content_bounds.cache.discard_changed(self.engine.document());
         let Some(job) = &self.content_bounds.job else { return 0 };
-        let roots = if job.roots.is_empty() { Vec::new() } else { self.transform_roots() };
         let doc = self.engine.document();
+        let roots = if job.roots.is_empty() { Vec::new() } else { doc.selected_roots() };
         let changed = doc.revision != job.revision || doc.owner != job.request.snapshot.owner
             || (!job.roots.is_empty() && job.roots != roots)
             || (matches!(job.purpose, ContentUse::Transform | ContentUse::Move | ContentUse::PrepareMove) && (doc.active_target() != job.target

@@ -449,6 +449,7 @@ commands-clone-an-aligned-stroke-first = Zuerst einen ausgerichteten Pinselstric
 commands-already-at-the-maximum-zoom = Maximaler Zoom bereits erreicht
 commands-already-at-the-minimum-zoom = Minimaler Zoom bereits erreicht
 commands-the-active-layer-is-locked = Die aktive Ebene ist gesperrt
+commands-a-selected-layer-is-locked = Eine ausgewählte Ebene ist gesperrt
 commands-select-unlocked-paint-content-or-a-layer-mask = Ungesperrten Malinhalt oder eine Ebenenmaske auswählen
 commands-select-a-paint-layer = Eine Malebene auswählen
 commands-the-layer-is-already-at-the-top = Die Ebene ist bereits ganz oben

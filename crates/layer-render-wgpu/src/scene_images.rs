@@ -27,7 +27,7 @@ struct InputGather {
     time: Option<u32>,
     blend_space: layer_core::BlendSpace,
     moving: Option<OccurrenceHandle>,
-    preview: Option<SourceTarget>,
+    preview: Vec<SourceTarget>,
     inputs: Vec<(OccurrenceHandle,Metadata,[Option<u64>;2])>,
     transform: Option<layer_render::TransformPreview>,
     transform_damage: Vec<(SourceTarget,PixelRect)>,
@@ -44,7 +44,7 @@ pub(super) struct ImageStages {
     stages: Vec<CachedStage>,
     scratch: Vec<Image>,
     metadata: std::collections::HashMap<OccurrenceHandle, Metadata>,
-    preview_layer: Option<SourceTarget>,
+    preview_layers: Vec<SourceTarget>,
     object_moving: Option<OccurrenceHandle>,
     blend_space: layer_core::BlendSpace,
     incomplete: bool,
@@ -447,15 +447,15 @@ impl Scene {
         let unidentified_paint = painting
             && packet.dab_batches.is_empty()
             && r.transform_damage.is_empty()
-            && self.images.preview_layer.is_none()
-            && r.preview_layer_id.is_none()
+            && self.images.preview_layers.is_empty()
+            && r.preview_layers.is_empty()
             && !r.stamp.has_any_overlay();
         let sparse = self.image_damage.clone().unwrap_or_else(||dirty.into()).intersect(bounds);
         let mut changes: std::collections::HashMap<_,scale::Damage> = order.iter().copied().map(|h|{
             let target=scene.source_target(h);let mask=scene.mask(h).map(|(m,_)|SourceTarget::Coverage(m.source));
             let changed_target=|t:SourceTarget|Some(t)==target||Some(t)==mask;
             let damage = if reset||changed.contains(&h){bounds.into()}else if painting&&(unidentified_paint
-                ||self.images.preview_layer.is_some_and(changed_target)||r.preview_layer_id.is_some_and(changed_target)
+                ||self.images.preview_layers.iter().copied().any(changed_target)||r.preview_layers.keys().copied().any(changed_target)
                 ||r.stamp.overlay_targets().any(changed_target)
                 ||r.transform_damage.iter().any(|(t,_)|changed_target(*t))||packet.dab_batches.iter().any(|b|changed_target(b.target))) {
                 sparse.clone()
@@ -549,13 +549,14 @@ impl Scene {
                     let raster_roots=|handle|targets(handle).map(|target|target.and_then(|target|scene.raster(target)).map(layer_core::raster::RasterRevision::identity));
                     let reads:Vec<_>=dependencies.iter().flat_map(|&handle|targets(handle)).flatten().collect();
                     let read_damage:Vec<_>=r.transform_damage.iter().filter(|(target,_)|reads.contains(target)).copied().collect();
+                    let preview_targets: Vec<_> = r.preview_layers.keys().copied().collect();
                     if reset || input_scope_changed || cached.input_gather.as_ref().is_none_or(|gather| gather.revision != scene.revision() || gather.time != time
-                        || gather.blend_space != packet.blend_space || gather.moving != r.moving_layer || gather.preview != r.preview_layer_id
+                        || gather.blend_space != packet.blend_space || gather.moving != r.moving_layer || gather.preview != preview_targets
                         || gather.transform!=r.transform_preview || gather.transform_damage!=read_damage || gather.lease.cancelled()
                         || gather.inputs.len()!=dependencies.len() || gather.inputs.iter().zip(&dependencies).any(|((old,value,roots),next)|old!=next||value!=&metadata[next]||*roots!=raster_roots(*next)))
                         || !packet.dabs.is_empty() || !packet.dab_batches.is_empty() || !packet.restore_rasters.is_empty() {
                         cached.input_gather = Some(InputGather { revision: scene.revision(), time, blend_space: packet.blend_space,
-                            moving: r.moving_layer, preview: r.preview_layer_id,
+                            moving: r.moving_layer, preview: preview_targets,
                             inputs:dependencies.iter().map(|handle|(*handle,metadata[handle].clone(),raster_roots(*handle))).collect(),
                             transform:r.transform_preview.clone(),transform_damage:read_damage,
                             sources:None,pages: input_dirty.pages().into_iter().collect(),lease:r.wet.lease(reads) });
@@ -606,7 +607,7 @@ impl Scene {
                                 self.images.push(cached);
                                 self.images.metadata = metadata;
                                 self.images.blend_space = packet.blend_space;
-                                self.images.preview_layer = r.preview_layer_id;
+                                self.images.preview_layers = r.preview_layers.keys().copied().collect();
                                 self.images.object_moving = object_moving;
                             }
                             return Err(error);
@@ -637,8 +638,8 @@ impl Scene {
                     let mask_dirty = if mask_reset {
                         scale::Damage::from(bounds)
                     } else if unidentified_paint
-                        || self.images.preview_layer == Some(SourceTarget::Coverage(mask.source))
-                        || r.preview_layer_id == Some(SourceTarget::Coverage(mask.source))
+                        || self.images.preview_layers.contains(&SourceTarget::Coverage(mask.source))
+                        || r.has_preview_layer(SourceTarget::Coverage(mask.source))
                         || r.has_stamp_overlay(SourceTarget::Coverage(mask.source))
                         || r.transform_damage.iter().any(|(id, _)| *id == SourceTarget::Coverage(mask.source))
                         || packet.dab_batches.iter().any(|b| b.target == SourceTarget::Coverage(mask.source))
@@ -736,7 +737,7 @@ impl Scene {
         }
         self.images.metadata = metadata;
         self.images.blend_space = packet.blend_space;
-        self.images.preview_layer = r.preview_layer_id;
+        self.images.preview_layers = r.preview_layers.keys().copied().collect();
         self.images.object_moving = object_moving;
         Ok(damage.bounds())
     }

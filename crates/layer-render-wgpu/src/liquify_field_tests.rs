@@ -666,7 +666,7 @@ fn fit_view_liquify_preview_matches_committed_display_and_cancel_restores_it() {
     batch.kind=DabBatchKind::Preview;
     crate::test_support::submit_ready(&mut preview, FramePacket{dabs:&[contact],dab_batches:std::slice::from_ref(&batch),..fit}).unwrap();
     assert_eq!(preview.preview_level,2,"Fit view must select 4-by-4 map and color preview blocks");
-    assert!(preview.preview_pages.iter().all(|page|page.active().size().width==64));
+    assert!(preview.preview_pages_for(placement::target(&doc)).iter().all(|page|page.active().size().width==64));
     let predicted=crate::scene::scale::tests::display_pixels(&preview);
     crate::test_support::submit_ready(&mut preview, fit).unwrap();
     assert!(crate::scene::scale::tests::display_pixels(&preview)==before,"cancel restores the exact display");
@@ -957,7 +957,7 @@ fn fit_preview_defers_persistent_color_until_zero_dab_end_across_tiles() {
                     let stroke=r.liquify.as_ref().unwrap().strokes.get(&target).unwrap();
                     assert!(stroke.preview_tiles.contains_key(&[0,0]),
                         "the prior tile must be cached before a later disjoint preview");
-                    let page=r.preview_pages.iter().find(|page|page.coordinate==[0,0]).unwrap();
+                    let page=r.preview_pages_for(target).iter().find(|page|page.coordinate==[0,0]).unwrap();
                     Some(crate::layer_tests::page_bytes(&r,&r.read_color_page(placement::target(&doc),page,true,None).unwrap().value().texture))
                 } else {None};
                 let dabs=[real,predicted];
@@ -1003,7 +1003,7 @@ fn fit_preview_defers_persistent_color_until_zero_dab_end_across_tiles() {
                     }
                 }
                 if let Some(pixels)=cached {
-                    let page=r.preview_pages.iter().find(|page|page.coordinate==[0,0]).unwrap();
+                    let page=r.preview_pages_for(target).iter().find(|page|page.coordinate==[0,0]).unwrap();
                     assert!(crate::layer_tests::page_bytes(&r,&r.read_color_page(placement::target(&doc),page,true,None).unwrap().value().texture)==pixels,
                         "a later frame must preserve unchanged preview tile pixels");
                 }
@@ -1091,7 +1091,7 @@ fn moving_fit_contact(reencode:bool)->Vec<MovingStep> {
             .chain(predicted_now.iter().copied()).chain(predicted_before.iter().copied()).collect::<BTreeSet<_>>();
         let footprint=r.liquify.as_ref().unwrap().strokes[&target].dirty().count();
         predicted_before=predicted_now;
-        let pages=r.preview_pages.iter().map(|page|(page.coordinate,
+        let pages=r.preview_pages_for(target).iter().map(|page|(page.coordinate,
             crate::layer_tests::page_bytes(&r,&r.read_color_page(target,page,true,None).unwrap().value().texture))).collect::<BTreeMap<_,_>>();
         steps.push((visits,changed,footprint,pages,crate::scene::scale::tests::display_pixels(&r)));
     }
@@ -1477,7 +1477,7 @@ fn reduced_push_edge_column(source:impl Fn(u32,u32)->[u8;4],center:[f32;2],radiu
     crate::test_support::submit_ready(&mut r,FramePacket{view,dabs:&[contact],dab_batches:&[preview],
         ..crate::test_support::packet(doc.scene(),extent)}).unwrap();
     assert_eq!(r.preview_level,2,"Fit preview must use a four-pixel block");
-    let page=r.preview_pages.iter().find(|page|page.coordinate==[2,0]).unwrap();
+    let page=r.preview_pages_for(placement::target(&doc)).iter().find(|page|page.coordinate==[2,0]).unwrap();
     let pixels=crate::test_support::float_pixels(&r,&r.read_color_page(placement::target(&doc),page,true,None).unwrap().value().texture);
     (0..64).map(|row|pixels[row*64]).collect()
 }
@@ -1558,7 +1558,7 @@ fn sustained_pinch_preview_keeps_opaque_center_at_finite_footprint() {
     crate::test_support::submit_ready(&mut r, FramePacket{view,composite_all:false,dabs:&[predicted;8],dab_batches:&[preview],
         ..crate::test_support::packet(doc.scene(),extent)}).unwrap();
     assert_eq!(r.preview_level,2,"Fit preview must use a four-pixel map block");
-    let page=r.preview_pages.iter().find(|page|page.coordinate==[0,0]).unwrap();
+    let page=r.preview_pages_for(target).iter().find(|page|page.coordinate==[0,0]).unwrap();
     let center=crate::test_support::float_pixels(&r,&r.read_color_page(placement::target(&doc),page,true,None).unwrap().value().texture)[31*64+31];
     let original=[83,149,211,255].map(|code|
         layer_core::color::RgbSpace::Srgb.decode(f64::from(code)/255.) as f32);
@@ -1649,7 +1649,8 @@ fn push_across_row_11(extent:[u32;2],locked:bool,adjust:Option<f32>)->(bool,Page
     (partial,pages)
 }
 fn assert_alike(whole:&Pages,blocked:&Pages,context:&str) {
-    assert!(whole.keys().eq(blocked.keys()),"{context}: both targets hold the same pages under the stroke");
+    assert!(whole.keys().eq(blocked.keys()),"{context}: both targets hold the same pages under the stroke: {:?} vs {:?}",
+        whole.keys().collect::<Vec<_>>(), blocked.keys().collect::<Vec<_>>());
     let difference=whole.iter().flat_map(|(at,pixels)|pixels.iter().zip(&blocked[at]).flat_map(|(x,y)|(0..4).map(move|c|(x[c]-y[c]).abs()))).fold(0.,f32::max);
     assert!(difference<=1e-5,"{context}: both sides of the boundary reconstruct the same pixels, largest difference {difference}");
 }
@@ -1690,4 +1691,287 @@ fn adjusting_a_push_across_page_row_11_matches_on_both_sides_of_208_pages_and_re
                 "{extent:?}: Adjust at zero returns page {at:?} pixel {index} to the photo: {pixel:?} against {original:?}");
         }
     }
+}
+
+#[test]
+fn multi_layer_liquify_matches_single_layer_parity_with_offsets_history_adjust_and_reset() {
+    use layer_core::{Edit, OccurrenceHandle, PortableId, default_brush};
+    use layer_engine::{
+        CanvasEngine, InputProducer, InstantFeedbackConfig, LiquifyTarget, PenEvent, PenPhase,
+        SampleFlags, ViewTransform, input_queue,
+    };
+    let extent = [512, 512];
+    let pixel_a = |x: u32, y: u32| -> [u8; 4] {
+        [((x * 3 + y) % 256) as u8, ((x / 16 + y / 16) % 2 * 180 + 40) as u8, ((y * 5) % 256) as u8, 255]
+    };
+    let pixel_b = |x: u32, y: u32| -> [u8; 4] {
+        let alpha = if (x / 24 + y / 24).is_multiple_of(2) { 220 } else { 110 };
+        [((x * 7) % 256) as u8, ((y * 3 + 90) % 256) as u8, (((x ^ y) * 5) % 256) as u8, alpha]
+    };
+    let pixel_c = |x: u32, y: u32| -> [u8; 4] {
+        let alpha = if (x / 20 + y / 20).is_multiple_of(3) { 0 } else { 200 };
+        [(((x + y) * 3) % 256) as u8, ((x * 11) % 256) as u8, ((y * 7 + 50) % 256) as u8, alpha]
+    };
+    let decode_pages = |pixel: fn(u32, u32) -> [u8; 4]| -> Pages {
+        [[0, 0], [1, 0], [0, 1], [1, 1]].into_iter().map(|at| {
+            let mut pixels = Vec::with_capacity((PAGE_SIZE * PAGE_SIZE) as usize);
+            for ly in 0..PAGE_SIZE {
+                for lx in 0..PAGE_SIZE {
+                    let code = pixel(at[0] * PAGE_SIZE + lx, at[1] * PAGE_SIZE + ly);
+                    let a = f32::from(code[3]) / 255.;
+                    let rgb = [0, 1, 2].map(|c| layer_core::color::RgbSpace::Srgb.decode(f64::from(code[c]) / 255.) as f32 * a);
+                    pixels.push([rgb[0], rgb[1], rgb[2], a]);
+                }
+            }
+            (at, pixels)
+        }).collect()
+    };
+    let originals: [Pages; 3] = [decode_pages(pixel_a), decode_pages(pixel_b), decode_pages(pixel_c)];
+    let make_engine = || {
+        let mut doc = Document::new(
+            PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Layer A".into(), paper: "Paper".into() },
+        );
+        let a = doc.working.occurrence.unwrap();
+        let a_target = doc.scene().source_target(a).unwrap();
+        let SourceTarget::Paint(a_handle) = a_target else { unreachable!() };
+        doc.artwork.paint.get_mut(a_handle).unwrap().base = Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, pixel_a).into(),
+        ));
+        let (b, b_target) = crate::test_support::add_paint(&mut doc.artwork, "Layer B", extent);
+        let SourceTarget::Paint(b_handle) = b_target else { unreachable!() };
+        doc.artwork.paint.get_mut(b_handle).unwrap().base = Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, pixel_b).into(),
+        ));
+        doc.artwork.occurrences.get_mut(b).unwrap().offset = [37, -29];
+        let (c, c_target) = crate::test_support::add_paint(&mut doc.artwork, "Layer C", extent);
+        let SourceTarget::Paint(c_handle) = c_target else { unreachable!() };
+        doc.artwork.paint.get_mut(c_handle).unwrap().base = Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, pixel_c).into(),
+        ));
+        let occ_c = doc.artwork.occurrences.get_mut(c).unwrap();
+        occ_c.offset = [-19, 41];
+        occ_c.alpha_locked = true;
+        let doc = Document::from_artwork(doc.artwork).unwrap();
+        let gpu = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let (input, consumer) = input_queue(256);
+        let view = layer_render::ViewState {
+            width_px: extent[0] / 4,
+            height_px: extent[1] / 4,
+            document_to_surface: [0.25, 0., 0., 0.25, 0., 0.],
+        };
+        let transform = ViewTransform {
+            revision: 0,
+            surface_to_document: [4., 0., 0., 4., 0., 0.],
+        };
+        let mut engine = CanvasEngine::new(gpu, doc, consumer, view, transform).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig {
+            enabled: true,
+            use_platform_prediction: false,
+            ..Default::default()
+        }).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::LiquifyPush);
+        brush.diameter = 160.;
+        engine.set_brush(brush).unwrap();
+        (engine, input, [a, b, c], [a_target, b_target, c_target])
+    };
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, clock: &mut u64| {
+        crate::test_support::wait_until("liquify parity frame settles", || {
+            *clock += 8_000_000;
+            engine.render_frame_for(*clock, *clock + 8_000_000).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            if engine.has_pending_input() || engine.has_pending_document_edits() {
+                Err((engine.has_pending_input(), engine.has_pending_document_edits()))
+            } else {
+                Ok(())
+            }
+        });
+    };
+
+    let select = |engine: &mut CanvasEngine<WgpuRasterizer>, rows: &[OccurrenceHandle]| {
+        let mut working = engine.document().working.clone();
+        working.occurrence = Some(rows[0]);
+        working.target = engine.document().scene().source_target(rows[0]);
+        working.layer_selection = rows.iter().copied().collect();
+        engine.apply_edit(Edit::Working(working)).unwrap();
+    };
+
+    let stroke = |engine: &mut CanvasEngine<WgpuRasterizer>,
+                  input: &mut InputProducer<PenEvent>,
+                  clock: &mut u64,
+                  points: &[[f32; 2]]| -> (usize, u32) {
+        let (mut max_previews, mut max_level) = (0, 0);
+        for (index, &[x, y]) in points.iter().enumerate() {
+            *clock += 8_000_000;
+            let phase = if index == 0 {
+                PenPhase::Down
+            } else if index + 1 == points.len() {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            input.push(crate::test_support::pen(*clock, phase, [x * 0.25, y * 0.25], SampleFlags::PRIMARY)).unwrap();
+            engine.render_frame_for(*clock, *clock + 8_000_000).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            max_previews = max_previews.max(engine.backend().preview_layers.len());
+            if engine.backend().preview_layers.len() > 1 {
+                max_level = max_level.max(engine.backend().preview_level);
+            }
+        }
+        settle(engine, clock);
+        (max_previews, max_level)
+    };
+
+    let read_pages = |engine: &CanvasEngine<WgpuRasterizer>, target: SourceTarget| -> Pages {
+        let r = engine.backend();
+        r.paint_layers.iter().find(|layer| layer.id == target)
+            .map(|layer| {
+                layer.pages.iter()
+                    .map(|page| (page.coordinate, crate::test_support::float_pixels(r, &r.read_color_page(target, page, false, None).unwrap().value().texture)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let (mut multi, mut multi_in, multi_occ, multi_targets) = make_engine();
+    let (mut solo, mut solo_in, solo_occ, solo_targets) = make_engine();
+    let (mut multi_clock, mut solo_clock) = (1_000_000_000u64, 1_000_000_000u64);
+    settle(&mut multi, &mut multi_clock);
+    settle(&mut solo, &mut solo_clock);
+    let original_composite = multi.backend_mut().readback_srgb_rgba8().unwrap();
+
+    let first_stroke = [[140., 180.], [180., 190.], [220., 200.], [260., 210.], [300., 220.]];
+    select(&mut multi, &[multi_occ[0]]);
+    select(&mut solo, &[solo_occ[0]]);
+    stroke(&mut multi, &mut multi_in, &mut multi_clock, &first_stroke);
+    stroke(&mut solo, &mut solo_in, &mut solo_clock, &first_stroke);
+    let after_first_composite = multi.backend_mut().readback_srgb_rgba8().unwrap();
+
+    let second_stroke = [
+        [200., 210.], [225., 230.], [250., 250.], [275., 270.], [300., 290.], [325., 310.],
+    ];
+    select(&mut multi, &multi_occ);
+    let (seen_previews, seen_level) = stroke(&mut multi, &mut multi_in, &mut multi_clock, &second_stroke);
+    assert_eq!(seen_previews, 3, "fit-zoom drag previews all three Liquify layers together");
+    assert!(seen_level > 0, "multi-layer Liquify uses reduced previews at fit zoom");
+
+    let mut solo_pushed = Vec::with_capacity(3);
+    for i in 0..3 {
+        select(&mut solo, &[solo_occ[i]]);
+        stroke(&mut solo, &mut solo_in, &mut solo_clock, &second_stroke);
+        solo_pushed.push(read_pages(&solo, solo_targets[i]));
+    }
+
+    let assert_matches_original = |actual: &Pages, original: &Pages, context: &str| {
+        assert!(!actual.is_empty(), "{context}: pages present");
+        for (at, pixels) in actual {
+            for (index, (pixel, orig)) in pixels.iter().zip(&original[at]).enumerate() {
+                assert!(
+                    (pixel[3] - orig[3]).abs() <= 1e-5
+                        && (orig[3] == 0. || (0..3).all(|c| (pixel[c] - orig[c]).abs() <= 1e-5)),
+                    "{context}: page {at:?} pixel {index}: {pixel:?} vs {orig:?}"
+                );
+            }
+        }
+    };
+
+    for i in 0..3 {
+        let m = read_pages(&multi, multi_targets[i]);
+        let s = &solo_pushed[i];
+        assert_alike(&m, s, &format!("after push layer {i}"));
+        let moved = m.iter().any(|(at, pixels)| {
+            pixels.iter().zip(&originals[i][at]).any(|(p, o)| (0..3).any(|c| (p[c] - o[c]).abs() > 0.05))
+        });
+        assert!(moved, "layer {i} must deform");
+    }
+    assert_eq!(
+        multi.backend_mut().readback_srgb_rgba8().unwrap(),
+        solo.backend_mut().readback_srgb_rgba8().unwrap(),
+        "composite after multi-layer push matches single-layer parity"
+    );
+    let c_after = read_pages(&multi, multi_targets[2]);
+    for (at, pixels) in &c_after {
+        for (index, (pixel, orig)) in pixels.iter().zip(&originals[2][at]).enumerate() {
+            assert!((pixel[3] - orig[3]).abs() <= 1e-5, "alpha-locked member C page {at:?} pixel {index}: {pixel:?} vs {orig:?}");
+        }
+    }
+
+    let multi_contexts = multi.liquify_contexts();
+    assert_eq!(multi_contexts.len(), 3);
+    let multi_revs: Vec<_> = multi_contexts.iter()
+        .map(|m| multi.document().target_raster(m.target).unwrap().clone())
+        .collect();
+    let multi_targets_arg: Vec<_> = multi_contexts.iter().zip(&multi_revs)
+        .map(|(m, rev)| LiquifyTarget {
+            target: m.target,
+            context: &m.context,
+            alpha_locked: m.alpha_locked,
+            expected: rev,
+        })
+        .collect();
+    multi.preview_liquify(&multi_targets_arg, 0.5).unwrap();
+    settle(&mut multi, &mut multi_clock);
+    assert_eq!(multi.backend().preview_layers.len(), 3, "Adjust preview spans all three layers");
+    multi.clear_liquify_preview();
+    multi.adjust_liquify(&multi_targets_arg, 0.5, None).unwrap();
+    settle(&mut multi, &mut multi_clock);
+
+    let mut solo_adjusted = Vec::with_capacity(3);
+    for i in 0..3 {
+        select(&mut solo, &[solo_occ[i]]);
+        let contexts = solo.liquify_contexts();
+        assert_eq!(contexts.len(), 1);
+        let rev = solo.document().target_raster(contexts[0].target).unwrap().clone();
+        solo.adjust_liquify(&[LiquifyTarget {
+            target: contexts[0].target,
+            context: &contexts[0].context,
+            alpha_locked: contexts[0].alpha_locked,
+            expected: &rev,
+        }], 0.5, None).unwrap();
+        settle(&mut solo, &mut solo_clock);
+        solo_adjusted.push(read_pages(&solo, solo_targets[i]));
+    }
+
+    for i in 0..3 {
+        let m = read_pages(&multi, multi_targets[i]);
+        let s = &solo_adjusted[i];
+        assert_alike(&m, s, &format!("after adjust 0.5 layer {i}"));
+    }
+    assert_eq!(
+        multi.backend_mut().readback_srgb_rgba8().unwrap(),
+        solo.backend_mut().readback_srgb_rgba8().unwrap(),
+        "composite after multi-layer adjust 0.5 matches single-layer parity"
+    );
+
+    let after_adjust_revs: Vec<_> = multi_contexts.iter()
+        .map(|m| multi.document().target_raster(m.target).unwrap().clone())
+        .collect();
+    let zero_arg: Vec<_> = multi_contexts.iter().zip(&after_adjust_revs)
+        .map(|(m, rev)| LiquifyTarget {
+            target: m.target,
+            context: &m.context,
+            alpha_locked: m.alpha_locked,
+            expected: rev,
+        })
+        .collect();
+    multi.adjust_liquify(&zero_arg, 0., None).unwrap();
+    settle(&mut multi, &mut multi_clock);
+    for i in 0..3 {
+        assert_matches_original(&read_pages(&multi, multi_targets[i]), &originals[i], &format!("after adjust 0 layer {i}"));
+    }
+    assert_eq!(multi.backend_mut().readback_srgb_rgba8().unwrap(), original_composite);
+
+    assert!(multi.undo().unwrap());
+    settle(&mut multi, &mut multi_clock);
+    assert!(multi.undo().unwrap());
+    settle(&mut multi, &mut multi_clock);
+    assert!(multi.undo().unwrap());
+    settle(&mut multi, &mut multi_clock);
+    assert_eq!(multi.backend_mut().readback_srgb_rgba8().unwrap(), after_first_composite);
+    assert!(multi.document().target_raster(multi_targets[0]).unwrap().liquify().is_some());
+    assert!(multi.document().target_raster(multi_targets[1]).unwrap().liquify().is_none());
+    assert!(multi.document().target_raster(multi_targets[2]).unwrap().liquify().is_none());
 }

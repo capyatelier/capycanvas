@@ -359,7 +359,7 @@ fn source_tile_decodes(r: &WgpuRasterizer, scene: SceneView<'_>, tile: [u32; 2])
 
 impl WgpuRasterizer {
     pub(super) fn ensure_exact_preview(&mut self, destination: SceneView<'_>, encoder: &mut crate::submission::CommandEncoder) -> Result<(), GpuRasterError> {
-        let drawn = self.preview_layer_id.and_then(|target| destination.source_owner(target)).is_some_and(|owner| destination.visible(owner));
+        let drawn = self.preview_layers.keys().any(|&target| destination.source_owner(target).is_some_and(|owner| destination.visible(owner)));
         if self.preview_level == 0 || !drawn { return Ok(()); }
         let frame = self.artwork_frame.clone().ok_or(GpuRasterError::InvalidExtent)?;
         let packet = frame.packet(self.document_extent);
@@ -369,14 +369,15 @@ impl WgpuRasterizer {
             brush_tiles::plan(batch, dabs, self.target_extent(batch.target), packet.scene.color_mode(batch.target))
         }).collect::<Vec<_>>();
         let quality=scene::PreviewQuality {level:self.preview_level,contribution:self.preview_contribution,requires_base:self.preview_requires_base};
-        let declaration=self.preview_declaration.clone();
+        let declarations: Vec<_> = self.preview_layers.iter().map(|(&id, layer)| (id, layer.declaration.clone())).collect();
+        let preview_targets: std::collections::BTreeSet<_> = self.preview_layers.keys().copied().collect();
         let previous=self.brush_inputs.take();
         let result=(|| {
             self.preview_level=0;self.preview_contribution=false;self.preview_requires_base=true;
             if !self.prepare_raster_outputs(packet,&tiles) {return Err(GpuRasterError::NotReady);}
             if let Some(error)=self.take_restore_failure() {return Err(error);}
             self.prepare_preview_outputs(0)?;
-            self.brush_inputs=Some(self.prepare_brush_inputs(self.preview_layer_id,None)?);
+            self.brush_inputs=Some(self.prepare_brush_inputs(&preview_targets,None)?);
             self.brush_inputs.as_ref().unwrap().clone().track(encoder);
             self.prepare_uploads(packet, &mut tiles, encoder)?;
             let plans=self.preview_material_plans(packet,&tiles,true)?;
@@ -394,7 +395,9 @@ impl WgpuRasterizer {
         self.brush_inputs=previous;
         if result.is_err() {
             self.preview_level=quality.level;self.preview_contribution=quality.contribution;self.preview_requires_base=quality.requires_base;
-            self.preview_declaration=declaration;
+            for (id, declaration) in declarations {
+                if let Some(layer) = self.preview_layers.get_mut(&id) { layer.declaration = declaration; }
+            }
         }
         result
     }

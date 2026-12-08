@@ -121,7 +121,8 @@ struct Claimed {pages:Vec<(pages::Key,pages::Held)>,refill:BTreeSet<[u32;2]>,inp
 struct Guard {inspect_mask:Option<OccurrenceHandle>,clipping:[bool;2],blend_space:layer_core::BlendSpace,watercolor:Option<WatercolorLayerStyle>}
 impl Guard {
     fn capture(r:&WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,level:&std::sync::OnceLock<u32>)->Option<Self> {
-        if let Some(preview)=&r.preview_declaration && (preview.target()!=target || preview.contact_outputs().is_none() || *level.get_or_init(||preview.level())!=preview.level()) {return None;}
+        if r.preview_layers.len()>1 {return None;}
+        if let Some(preview)=r.sole_preview_declaration() && (preview.target()!=target || preview.contact_outputs().is_none() || *level.get_or_init(||preview.level())!=preview.level()) {return None;}
         (r.transform_preview.is_none() && r.moving_layer.is_none() && r.vector_preview.is_none() && r.vector_motion.is_none() && r.fill_preview.is_none())
             .then(||Self {inspect_mask:packet.inspect_mask,clipping:r.clipping_preview,blend_space:packet.blend_space,watercolor:r.watercolor_style(target)})
     }
@@ -437,7 +438,7 @@ impl Cache {
         let Some(contact)=self.gesture.as_ref() else {return Ok(false);};
         let (root,target,tiled,level)=(contact.root.clone(),contact.target,contact.tiled,contact.level);
         let Some(current)=contact.next.as_ref().map(|(current,..)|current.clone()) else {return Ok(true);};
-        let frame=Arc::new(contact.frame.advanced(target,current,r.preview_declaration.clone(),r.stamp_overlay_signature(target)));
+        let frame=Arc::new(contact.frame.advanced(target,current,r.preview_declaration(target).cloned(),r.stamp_overlay_signature(target)));
         let known=contact.cells.iter().map(|(cell,..)|*cell).collect::<Vec<_>>();
         let mut owed=contact.owed.clone();
         for cell in reached.iter().copied().chain(self.dab_cells(r,packet)) {if !known.contains(&cell) && !owed.contains(&cell) {owed.push(cell);}}
@@ -629,7 +630,8 @@ impl Cache {
         let current=r.current_raster_versions(target).ok()?;
         let mut changed=BTreeSet::new();
         if !contact.composed.changes(&current,|coordinate|{changed.insert(coordinate);}) {return None;}
-        let predicted:BTreeSet<_>=match &r.preview_declaration {
+        if r.preview_layers.len()>1 {return None;}
+        let predicted:BTreeSet<_>=match r.sole_preview_declaration() {
             Some(preview) if preview.target()==target=>preview.contact_outputs()?.collect(),
             Some(_)=>return None,
             None=>BTreeSet::new(),
@@ -752,7 +754,7 @@ impl Cache {
         });
         let reductions=contact.level.into_iter().flat_map(|level|reductions(&scene.scale_sources.entries[&target],r,target,level,&reduced))
             .filter_map(|(key,region,tile)|contact.pages.get(&key).map(|page|(key,region,tile,page.clone()))).collect::<Vec<_>>();
-        let recorded=contact.guard.watercolor.is_none() && frame.phase==[0;2] && !r.has_stamp_overlay(target) && !(r.preview_contribution && r.preview_layer_id==Some(target));
+        let recorded=contact.guard.watercolor.is_none() && frame.phase==[0;2] && !r.has_stamp_overlay(target) && !(r.preview_contribution && r.has_preview_layer(target));
         let mut parts=stale.clone();
         let witnessed=reductions.iter().map(|(_,_,tile,_)| {
             let now=inputs.sole_color(target,*tile).filter(|witness|recorded && witness.live() && inputs.level(target,layer_core::raster::RasterPlane::Color,*tile)==0).map(descriptions);

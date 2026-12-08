@@ -939,8 +939,6 @@ impl WgpuRasterizer {
         }
         self.append_prepared_pages(target,pages)?;
         self.clear_preview_pages();
-        self.preview_damage = PixelRect::EMPTY;
-        self.preview_layer_id = None;
         if let Some(native) = &mut self.native_edit {
             native.backing.insert(target, Arc::new(data.clone()));
         }

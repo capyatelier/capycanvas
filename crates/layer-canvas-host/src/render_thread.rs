@@ -857,7 +857,7 @@ enum Command {
     MovingLayer(Option<OccurrenceHandle>),
     MovingPixels(Vec<(SourceTarget, layer_core::Selection)>),
     Retouch(Option<layer_render::RetouchPreparation>),
-    Liquify(Option<SourceTarget>),
+    Liquify(Vec<SourceTarget>),
     DiscardWash(SourceTarget),
     EndWash(SourceTarget, layer_core::raster::RasterIdentity),
     DisplayRate(u32),
@@ -1062,7 +1062,7 @@ pub struct RenderWorker {
     hidden: bool,
     report: Arc<FrameReport>,
     retouch: Option<layer_render::RetouchPreparation>,
-    liquify: Option<SourceTarget>,
+    liquify: Vec<SourceTarget>,
     regions:Option<layer_render::RegionPreparation>,
     thread: Option<WorkerThread>,
     color: layer_core::color::DocumentColor,
@@ -1383,7 +1383,7 @@ impl RenderWorker {
             hidden: false,
             report: Arc::default(),
             retouch: None,
-            liquify: None,
+            liquify: Vec::new(),
             regions:None,
             thread: None,
             color,
@@ -1785,8 +1785,8 @@ impl CanvasRenderer for RenderWorker {
             self.retouch = retouch.cloned();
         }
     }
-    fn prepare_liquify(&mut self, target: Option<SourceTarget>) {
-        if self.liquify != target && self.send(Command::Liquify(target)).is_ok() { self.liquify = target; }
+    fn prepare_liquify(&mut self, targets: Vec<SourceTarget>) {
+        if self.liquify != targets && self.send(Command::Liquify(targets.clone())).is_ok() { self.liquify = targets; }
     }
     fn prepare_regions(&mut self, regions:Option<&layer_render::RegionPreparation>) {
         if self.regions.as_ref()!=regions && self.send(Command::Regions(regions.cloned())).is_ok() {self.regions=regions.cloned();}
@@ -2714,7 +2714,7 @@ impl Worker {
                 Command::MovingLayer(layer) => self.renderer.prepare_moving_layer(layer),
                 Command::MovingPixels(pixels) => self.renderer.prepare_moving_pixels(pixels),
                 Command::Retouch(retouch) => self.renderer.prepare_retouch(retouch.as_ref()),
-                Command::Liquify(target) => self.renderer.prepare_liquify(target),
+                Command::Liquify(targets) => self.renderer.prepare_liquify(targets),
                 Command::DiscardWash(target) => self.renderer.discard_wash(target),
                 Command::EndWash(target, pending) => self.renderer.end_wash(target, pending),
                 Command::DisplayRate(hertz) => self.renderer.set_display_rate(hertz),

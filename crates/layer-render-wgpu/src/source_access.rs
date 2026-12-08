@@ -148,14 +148,15 @@ impl WgpuRasterizer {
 
     /// Pooled prediction surfaces can outlive their current footprint. Every
     /// reader must use membership as well as coordinates to avoid stale paint.
-    pub(super) fn preview_page(&self, coordinate: [u32; 2]) -> Option<&LayerPage> {
-        if !self.preview_footprint.contains(&coordinate) {return None;}
-        self.preview_pages.iter().find(|p| p.coordinate == coordinate)
+    pub(super) fn preview_page(&self, target: SourceTarget, coordinate: [u32; 2]) -> Option<&LayerPage> {
+        let layer = self.preview_layers.get(&target)?;
+        if !layer.footprint.contains(&coordinate) { return None; }
+        layer.pages.iter().find(|p| p.coordinate == coordinate)
     }
 
     pub(super) fn preview_input_tiles(&self, target: SourceTarget) -> std::collections::BTreeSet<[u32; 2]> {
-        if self.preview_layer_id != Some(target) {return Default::default();}
-        self.preview_pages.iter().map(|page| page.coordinate).filter(|c| self.preview_page(*c).is_some()).collect()
+        let Some(layer) = self.preview_layers.get(&target) else { return Default::default(); };
+        layer.pages.iter().map(|page| page.coordinate).filter(|c| layer.footprint.contains(c)).collect()
     }
 
     pub(super) fn accept_raw_neighborhood<const N:usize>(

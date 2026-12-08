@@ -633,6 +633,14 @@ impl Document {
         roots.sort_unstable_by_key(|&(pos, _)| pos);
         roots.into_iter().map(|(_, h)| h).collect()
     }
+    pub fn selected_roots(&self) -> Vec<OccurrenceHandle> {
+        let roots = self.layer_roots(&self.working.layer_selection);
+        if roots.is_empty() { self.working.occurrence.into_iter().collect() } else { roots }
+    }
+    pub fn active_alone(&self) -> Option<OccurrenceHandle> {
+        let active = self.working.occurrence?;
+        (self.selected_roots().as_slice() == [active]).then_some(active)
+    }
     pub fn relationship_roots(&self,roots:&[OccurrenceHandle])->Vec<OccurrenceHandle> {self.scene().relationship_roots(roots)}
     pub fn layer_subtrees(&self,roots:&[OccurrenceHandle])->BTreeSet<OccurrenceHandle> {self.scene().layer_subtrees(roots)}
     pub fn effect_target(&self,id:OccurrenceHandle)->Option<OccurrenceHandle> {

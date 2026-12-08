@@ -449,6 +449,7 @@ commands-clone-an-aligned-stroke-first = Clone primeiro um traço alinhado
 commands-already-at-the-maximum-zoom = Já está no zoom máximo
 commands-already-at-the-minimum-zoom = Já está no zoom mínimo
 commands-the-active-layer-is-locked = A camada ativa está bloqueada
+commands-a-selected-layer-is-locked = Uma camada selecionada está bloqueada
 commands-select-unlocked-paint-content-or-a-layer-mask = Selecione conteúdo de pintura desbloqueado ou uma máscara de camada
 commands-select-a-paint-layer = Selecione uma camada de pintura
 commands-the-layer-is-already-at-the-top = A camada já está no topo

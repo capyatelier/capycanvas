@@ -62,7 +62,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.operation.active() { return Err("Finish the current transform first".into()); }
         let doc = self.engine.document();
         let selected = self.selected_layers().clone();
-        let roots = self.transform_roots();
+        let roots = doc.selected_roots();
         let ids = doc.layer_move_targets(&roots).map_err(error)?;
         let members: Vec<_> = ids.iter().map(|id| doc.scene().occurrence(*id).cloned()
             .map(|o| (*id, o)).ok_or("The transformed layer was removed")).collect::<Result<_, _>>()?;

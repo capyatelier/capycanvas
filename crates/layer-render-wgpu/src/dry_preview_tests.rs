@@ -91,7 +91,7 @@ fn dry_preview_end_owns_its_contact_before_main_only_dabs() {
                             },
                         )
                         .unwrap();
-                        r.preview_pages
+                        r.preview_pages_for(doc.working.target.unwrap())
                             .iter()
                             .map(|page| {
                                 let expected = r.preview_expected(doc.working.target.unwrap(), layer_core::raster::RasterPlane::Color, page.coordinate, scene::PreviewStage::Final).unwrap();
@@ -246,7 +246,7 @@ fn unchanged_dry_preview_keeps_pages_and_encodes_no_gpu_work() {
         submit(&mut r, &[cap], &[preview.clone()], 0.);
         assert!(r.preview_valid);
         let pages = |r: &WgpuRasterizer| {
-            r.preview_pages
+            r.preview_pages_for(target)
                 .iter()
                 .map(|p| {
                     let expected = r.preview_expected(target, layer_core::raster::RasterPlane::Color, p.coordinate, scene::PreviewStage::Final).unwrap();
@@ -330,7 +330,7 @@ fn unchanged_dry_preview_keeps_pages_and_encodes_no_gpu_work() {
             "a discarded frame invalidates retained preview state"
         );
         submit(&mut r, &[], &[], 0.6);
-        assert!(r.preview_pages.is_empty());
+        assert!(r.preview_layers.is_empty());
         let count = r.metrics.command_passes;
         submit(&mut r, &[cap], &[preview], 0.7);
         assert!(r.metrics.command_passes > count);
@@ -429,7 +429,7 @@ fn dry_preview_ownership_uses_the_original_end_across_compacted_pages() {
                 crate::raster::staging::Output::PreviewColor(coordinate) if *owner==target=>Some(*coordinate),_=>None,
             })
             .map(|coordinate| {
-                let page=r.preview_pages.iter().find(|page|page.coordinate==coordinate).unwrap();
+                let page=r.preview_pages_for(target).iter().find(|page|page.coordinate==coordinate).unwrap();
                 let expected = r.preview_expected(target, layer_core::raster::RasterPlane::Color, coordinate, scene::PreviewStage::Final).unwrap();
                 let read = page.active().read(expected, None).unwrap();
                 assert_eq!(
@@ -595,7 +595,7 @@ fn dry_continuation_coverage(
     )
     .unwrap();
     renderer
-        .preview_pages
+        .preview_pages_for(target)
         .iter()
         .flat_map(|page| {
             let expected = renderer.preview_expected(target, layer_core::raster::RasterPlane::Color, page.coordinate, scene::PreviewStage::Final).unwrap();
@@ -720,7 +720,7 @@ fn canonical_dry_lift(
     let display_before = engine.backend_mut().readback_srgb_rgba8().unwrap();
     let preview = engine
         .backend()
-        .preview_pages
+        .preview_pages_for(target)
         .iter()
         .map(|page| {
             let expected = engine.backend().preview_expected(target, layer_core::raster::RasterPlane::Color, page.coordinate, scene::PreviewStage::Final).unwrap();

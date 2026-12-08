@@ -22,7 +22,7 @@ pub mod prediction_bench;
 pub mod recording;
 
 pub use brush::{DabGenerator, can_taper, supports_timed_emission, supports_tip_variation};
-pub use canvas::{written_paint, CanvasEngine, EngineError, EngineMetrics, ScenePreview, StrokeRefusal, WetCapture, WetCaptureError};
+pub use canvas::{written_paint, CanvasEngine, EngineError, EngineMetrics, LiquifyMember, LiquifyTarget, ScenePreview, StrokeRefusal, WetCapture, WetCaptureError};
 pub use feedback::{FeedbackConfigError, InstantFeedbackConfig};
 pub use input::{
     InputConsumer, InputProducer, PenEvent, PenInput, PenPhase, PressureCurve, TiltCurve, SampleFlags, ToolKind,

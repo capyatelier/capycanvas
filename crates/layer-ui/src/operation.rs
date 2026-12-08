@@ -345,11 +345,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_file_state();
         Ok(())
     }
-    pub(super) fn transform_roots(&self) -> Vec<OccurrenceHandle> {
-        let doc = self.engine.document();
-        let roots = doc.layer_roots(self.selected_layers());
-        if roots.is_empty() { doc.working.occurrence.into_iter().collect() } else { roots }
-    }
     pub(super) fn layer_transforming(&self) -> bool {
         let doc = self.engine.document();
         !matches!(doc.working.target, Some(SourceTarget::Coverage(_))) && doc.working.selection.is_none()
@@ -357,7 +352,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn resolve_transform(&self) -> Result<ResolvedTransform, MessageId> {
         let doc = self.engine.document();
         let scene = doc.scene();
-        let roots = self.transform_roots();
+        let roots = doc.selected_roots();
         if roots.len() <= 1 && matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
             let target = doc.working.target.unwrap();
             let owner = doc.target_owner(target).ok_or(MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK)?;
@@ -369,7 +364,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(ResolvedTransform { preview_targets, bake_targets: vec![target], roots, has_pixels: true });
         }
         let leaves = doc.paint_leaves(&roots).map_err(|reason| match reason {
-            layer_core::DrawingRefusal::Locked | layer_core::DrawingRefusal::BaseLocked => MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED,
+            layer_core::DrawingRefusal::Locked | layer_core::DrawingRefusal::BaseLocked => super::notices::locked_layer_message(doc),
             layer_core::DrawingRefusal::NoLayer | layer_core::DrawingRefusal::Group => MessageId::COMMANDS_SELECT_UNLOCKED_PAINT_CONTENT_OR_A_LAYER_MASK,
             _ => MessageId::COMMANDS_TRANSFORM_GROUPS_MOVE_ONLY,
         })?;
@@ -440,8 +435,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn move_refusal(&self) -> Option<MessageId> {
         let doc = self.engine.document();
         if self.layer_transforming() {
-            return doc.layer_move_targets(&self.transform_roots()).err().map(|reason| match reason {
+            return doc.layer_move_targets(&doc.selected_roots()).err().map(|reason| match reason {
                 layer_core::DocumentError::ProtectedOccurrence(h) if Some(h) == doc.working.occurrence => MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED,
+                layer_core::DocumentError::ProtectedOccurrence(_) => MessageId::COMMANDS_A_SELECTED_LAYER_IS_LOCKED,
                 _ => MessageId::COMMANDS_MOVE_LAYERS_NOT_TOGETHER,
             });
         }
@@ -452,7 +448,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match self.resolve_transform() {
             Ok(resolved) if resolved.has_pixels => None,
             Ok(_) => Some(MessageId::COMMANDS_MOVE_NO_PIXELS),
-            Err(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED) => Some(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED),
+            Err(message @ (MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED | MessageId::COMMANDS_A_SELECTED_LAYER_IS_LOCKED)) => Some(message),
             Err(_) => Some(MessageId::COMMANDS_MOVE_PIXELS_NEEDS_PAINT),
         }
     }
@@ -945,7 +941,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(delta) = self.operation.last_transform else { return Some(l.text(MessageId::COMMANDS_TRANSFORM_AGAIN_EMPTY)); };
         if !self.layer_transforming() { return Some(l.text(MessageId::COMMANDS_TRANSFORM_AGAIN_WHOLE_LAYER)); }
         let doc = self.engine.document();
-        let roots = self.transform_roots();
+        let roots = doc.selected_roots();
         let translation = delta.as_affine().filter(|a| a.0[..4] == Affine::IDENTITY.0[..4]).is_some();
         if translation {
             return doc.layer_move_targets(&roots).err().map(|reason| reason.to_string().into());
@@ -956,8 +952,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.require_document_idle()?;
         refused(self.transform_again_refusal())?;
         let delta = self.operation.last_transform.unwrap();
-        let roots = self.transform_roots();
         let doc = self.engine.document();
+        let roots = doc.selected_roots();
         if let Some(offset) = delta.as_affine().filter(|a| a.0[..4] == Affine::IDENTITY.0[..4]).and_then(|a| layer_core::offsets::rounded(Point { x: a.0[4], y: a.0[5] })) {
             let mut candidate = doc.clone();
             let targets = candidate.layer_move_targets(&roots).map_err(error)?;

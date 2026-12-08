@@ -11,7 +11,8 @@ impl WgpuRasterizer {
             match publication.kind {
                 MaterialOutputKind::Color=> {
                     if let Some(ticket)=publication.preview {
-                        self.preview_pages.iter_mut().find(|page|page.coordinate==publication.coordinate).ok_or(GpuRasterError::Invariant("prepared publish material state is inconsistent"))?.derived=Some(ticket);
+                        self.preview_pages_mut(batch.target).and_then(|pages| pages.iter_mut().find(|page|page.coordinate==publication.coordinate))
+                            .ok_or(GpuRasterError::Invariant("prepared publish material state is inconsistent"))?.derived=Some(ticket);
                     }else {self.record_raster_write(batch.target,written)?;}
                 },
                 MaterialOutputKind::Coverage=> {
@@ -78,10 +79,10 @@ impl WgpuRasterizer {
                 self.accepted_raster_output(batch.target,if preview {RasterOutput::PreviewCompanion(coordinate)}else {RasterOutput::Companion(coordinate)})?;
             }
             let (pages, coverage_pages) = if preview {
-                (&self.preview_pages, &self.preview_coverage_pages)
+                (self.preview_pages_for(batch.target), &self.preview_coverage_pages)
             } else {
                 (
-                    &self.paint_layers[layer_index].pages,
+                    self.paint_layers[layer_index].pages.as_slice(),
                     &self.paint_layers[layer_index].coverage_pages,
                 )
             };
@@ -153,14 +154,16 @@ impl WgpuRasterizer {
             let color_ticket=preview.then(||self.preview_material_version(batch,batch_index,RasterPlane::Color,job.coordinate,scene::PreviewPass::Color,&intent)).transpose()?;
             let coverage_ticket=(preview && job.coverage_index.is_some()).then(||self.preview_material_version(batch,batch_index,RasterPlane::Color,job.coordinate,scene::PreviewPass::Coverage,&intent)).transpose()?;
             let pipelines=&self.pipelines.dry_material;
-            let page=if preview {&self.preview_pages[job.page_index]}else {&self.paint_layers[layer_index].pages[job.page_index]};
+            let page=if preview {&self.preview_pages_for(batch.target)[job.page_index]}else {&self.paint_layers[layer_index].pages[job.page_index]};
             let tracked=in_place || (self.compact_preview_contribution(batch) && pipelines.in_place()
                 && page.derived.as_ref().is_some_and(|state|state.input().same_selection(&intent))
                 && self.changed_cells.as_ref().unwrap().preview_reusable(self,batch.target,job.coordinate,page.surface(job.destination_secondary)));
             let changed=pipelines.in_place().then(|| {
                 let cells=self.changed_cells.as_ref().unwrap();if tracked {cells.buffer(batch.target,job.coordinate).unwrap_or(&cells.disabled)}else {&cells.disabled}
             });
-            let (pages,coverage_pages)=if preview {(&mut self.preview_pages,&mut self.preview_coverage_pages)}else {
+            let (pages,coverage_pages)=if preview {
+                (&mut self.preview_layers.get_mut(&batch.target).ok_or(GpuRasterError::Invariant("prepared preview layer is missing"))?.pages, &mut self.preview_coverage_pages)
+            }else {
                 let layer=&mut self.paint_layers[layer_index];(&mut layer.pages,&mut layer.coverage_pages)};
             let page=&mut pages[job.page_index];
             let write=if preview {page.surface_mut(job.destination_secondary).overwrite(&receipt)}
@@ -198,7 +201,7 @@ impl WgpuRasterizer {
         self.publish_material(batch,written)?;
         let contribution=self.compact_preview_contribution(batch);
         let (pages, coverage_pages) = if preview {
-            (&mut self.preview_pages, &mut self.preview_coverage_pages)
+            (&mut self.preview_layers.get_mut(&batch.target).ok_or(GpuRasterError::Invariant("prepared preview layer is missing"))?.pages, &mut self.preview_coverage_pages)
         } else {
             let layer = &mut self.paint_layers[layer_index];
             (&mut layer.pages, &mut layer.coverage_pages)

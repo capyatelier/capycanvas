@@ -446,6 +446,7 @@ commands-clone-an-aligned-stroke-first = Trước tiên hãy sao chép một né
 commands-already-at-the-maximum-zoom = Đã ở mức phóng to tối đa
 commands-already-at-the-minimum-zoom = Đã ở mức thu nhỏ tối đa
 commands-the-active-layer-is-locked = Lớp hiện tại đã khóa
+commands-a-selected-layer-is-locked = Có lớp đã chọn bị khóa
 commands-select-unlocked-paint-content-or-a-layer-mask = Chọn nội dung vẽ chưa khóa hoặc mặt nạ lớp
 commands-select-a-paint-layer = Chọn lớp vẽ
 commands-the-layer-is-already-at-the-top = Lớp đã ở trên cùng

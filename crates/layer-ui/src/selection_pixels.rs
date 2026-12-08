@@ -7,16 +7,12 @@ use std::{collections::BTreeSet,sync::Arc};
 const NO_SELECTION: MessageId = MessageId::COMMANDS_MAKE_A_SELECTION_FIRST;
 
 impl<R: CanvasRenderer> UiSession<R> {
-    fn active_alone(&self) -> Option<OccurrenceHandle> {
-        let active = self.engine.document().working.occurrence?;
-        (self.transform_roots().as_slice() == [active]).then_some(active)
-    }
     fn clear_targets(&self) -> Result<Vec<OccurrenceHandle>, layer_core::DrawingRefusal> {
         let doc=self.engine.document();
-        if self.active_alone().is_some_and(|h|doc.scene().occurrence(h).is_some_and(|o|o.kind()!=LayerKind::Group)) {
+        if doc.active_alone().is_some_and(|h|doc.scene().occurrence(h).is_some_and(|o|o.kind()!=LayerKind::Group)) {
             return doc.try_drawing_content().and_then(|t|doc.scene().source_owner(t).ok_or(layer_core::DrawingRefusal::NoLayer)).map(|h|vec![h]);
         }
-        doc.paint_leaves(&self.transform_roots())
+        doc.paint_leaves(&doc.selected_roots())
     }
     pub(super) fn clear_refusal(&self) -> Option<Arc<str>> {
         let l=self.localization();let doc=self.engine.document();
@@ -24,7 +20,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.selection_masks.target().is_some() {return Some(l.text(MessageId::COMMANDS_RETURN_TO_THE_ARTWORK_FIRST));}
         if matches!(doc.working.target,Some(SourceTarget::Coverage(_))) {return Some(l.text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_MASKS_AREN_T_CLEARED_THIS_WAY_RETURN_TO_THE_LAYER_S_ARTWORK_FIRST));}
         if doc.working.selection.is_none() {return Some(l.text(MessageId::COMMANDS_MAKE_A_SELECTION_FIRST));}
-        let single_object=self.active_alone().is_some_and(|h|doc.scene().occurrence(h).is_some_and(|o|o.kind()==LayerKind::Object));
+        let single_object=doc.active_alone().is_some_and(|h|doc.scene().occurrence(h).is_some_and(|o|o.kind()==LayerKind::Object));
         let leaves=match self.clear_targets() {
             Ok(leaves)=>leaves,
             Err(layer_core::DrawingRefusal::Object|layer_core::DrawingRefusal::Vector) if single_object=>return None,
@@ -37,11 +33,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let l=self.localization();let doc=self.engine.document();
         if self.selection_masks.target().is_some() {return Some(l.text(MessageId::COMMANDS_RETURN_TO_THE_ARTWORK_FIRST));}
         if matches!(doc.working.target,Some(SourceTarget::Coverage(_))) {return Some(l.text(MessageId::COMMANDS_RETURN_TO_THE_LAYER_S_ARTWORK_FIRST));}
-        if let [handle]=self.transform_roots().as_slice() {
+        if let [handle]=doc.selected_roots().as_slice() {
             if doc.is_locked(*handle) {return Some(l.text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED));}
             if doc.scene().vector_layer(*handle).is_some() {return None;}
         }
-        if self.active_alone().is_some() && self.object_content() {return None;}
+        if doc.active_alone().is_some() && self.object_content() {return None;}
         let leaves=match self.clear_targets() {
             Ok(leaves)=>leaves,
             Err(reason)=>return Some(notices::drawing_refusal_text(reason,l)),
@@ -58,7 +54,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn clear_selection(&mut self, outside: bool) -> Result<(),String> {
         refused(self.clear_refusal())?;
-        if self.active_alone().is_some_and(|h|self.engine.document().scene().occurrence(h).is_some_and(|o|o.kind()==LayerKind::Object)) && self.refuse_object_content() {return Ok(());}
+        if self.engine.document().active_alone().is_some_and(|h|self.engine.document().scene().occurrence(h).is_some_and(|o|o.kind()==LayerKind::Object)) && self.refuse_object_content() {return Ok(());}
         let leaves=self.clear_targets().map_err(|reason|notices::drawing_refusal_text(reason,self.localization()).to_string())?;
         let mut selection=self.engine.document().working.selection.clone().ok_or_else(||self.localization().text(NO_SELECTION).to_string())?;
         selection.inverted^=outside;
@@ -79,11 +75,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn clear_selected_layers(&mut self) -> Result<(),String> {
         refused(self.clear_layer_refusal())?;
-        if let [id]=self.transform_roots().as_slice() && let Some(handle)=self.engine.document().scene().vector_handle(*id) {
+        if let [id]=self.engine.document().selected_roots().as_slice() && let Some(handle)=self.engine.document().scene().vector_handle(*id) {
             return self.layer_edit(Edit::Vector(RecordChange::replace(&self.engine.document().artwork.vectors,handle,
                 Some(layer_core::authored::vector::VectorObject::from_records(Vec::new())))?));
         }
-        if self.active_alone().is_some_and(|h|self.engine.document().scene().occurrence(h).is_some_and(|o|o.kind()==LayerKind::Object)) && self.refuse_object_content() {return Ok(());}
+        if self.engine.document().active_alone().is_some_and(|h|self.engine.document().scene().occurrence(h).is_some_and(|o|o.kind()==LayerKind::Object)) && self.refuse_object_content() {return Ok(());}
         let leaves=self.clear_targets().map_err(|reason|notices::drawing_refusal_text(reason,self.localization()).to_string())?;
         self.clear_paint_layers(&leaves)
     }

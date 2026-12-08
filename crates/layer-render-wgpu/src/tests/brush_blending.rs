@@ -1324,7 +1324,7 @@ fn partial_gpen_scaled_prediction_cancels_and_exact_queries_match_commit() {
         send(&mut preview,&[last],std::slice::from_ref(&batch));
         assert!(preview.r.preview_level>0,"partial G-Pen uses display-sized prediction");
         assert!(!preview.r.preview_contribution,"partial Opacity prediction retains complete RGBA");
-        assert!(preview.r.preview_pages.iter().all(|p|p.active().size().width<PAGE_SIZE));
+        assert!(preview.r.preview_pages_for(batch.target).iter().all(|p|p.active().size().width<PAGE_SIZE));
         let predicted=crate::scene::scale::tests::display_pixels(&preview.r);
         assert_ne!(predicted,display_before,"prediction makes a visible continuation");
         let exact_prediction=preview.r.readback_srgb_rgba8().unwrap();assert_eq!(preview.r.preview_level,0);
@@ -1365,7 +1365,7 @@ fn continuous_contact_scaled_prediction_reduces_cancels_and_matches_commit() {
         let (committed, display_before) = (preview.r.readback_srgb_rgba8().unwrap(), crate::scene::scale::tests::display_pixels(&preview.r));
         batch.stroke_start = false; batch.kind = DabBatchKind::Preview;
         send(&mut preview, 0.5, &[last], std::slice::from_ref(&batch), false);
-        assert!(preview.r.preview_level > 0 && preview.r.preview_pages.iter().all(|p| p.active().size().width < PAGE_SIZE), "{preset:?}");
+        assert!(preview.r.preview_level > 0 && preview.r.preview_pages_for(batch.target).iter().all(|p| p.active().size().width < PAGE_SIZE), "{preset:?}");
         assert_ne!(crate::scene::scale::tests::display_pixels(&preview.r), display_before, "{preset:?}");
         let exact = preview.r.readback_srgb_rgba8().unwrap();
         assert_eq!(preview.r.preview_level, 0, "{preset:?}");

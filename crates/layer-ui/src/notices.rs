@@ -166,6 +166,14 @@ impl Notices {
     }
 }
 
+pub(super) fn locked_layer_message(doc: &layer_core::Document) -> MessageId {
+    if doc.working.occurrence.is_some_and(|h| doc.is_locked(h)) {
+        MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED
+    } else {
+        MessageId::COMMANDS_A_SELECTED_LAYER_IS_LOCKED
+    }
+}
+
 pub(super) fn drawing_refusal_text(refusal: DrawingRefusal, l: &Localizer) -> std::sync::Arc<str> {
     match refusal {
         DrawingRefusal::NoLayer => l.text(MessageId::COMMANDS_REFUSAL_NOTICES_SELECT_A_LAYER_TO_DRAW_ON),
@@ -492,6 +500,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .offer_reference_below(MessageId::RESOURCES_REFERENCE_EMPTY_UNMARKED),
             Some(StrokeRefusal::Target(DrawingRefusal::Object | DrawingRefusal::Vector)) => {
                 if let Some(layer) = self.engine.document().working.occurrence { self.notify_object_refusal(layer, true); }
+            }
+            Some(StrokeRefusal::Target(DrawingRefusal::Locked)) => {
+                self.raise_message_notice(locked_layer_message(self.engine.document()));
             }
             Some(refusal) => {
                 let copy = NoticeCopy::Stroke(refusal);

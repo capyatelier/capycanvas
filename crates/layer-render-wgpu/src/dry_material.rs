@@ -904,7 +904,7 @@ mod tests {
                         let state=p.state.as_ref().filter(|state|state.matches(batch.stroke_id,&input)).unwrap();
                         (p.coordinate,page_bytes(&r,&p.active().read(&state.version,None).unwrap().value().texture))
                     }).collect::<Vec<_>>();
-                    let mut preview = r.preview_pages.iter().map(|p| {
+                    let mut preview = r.preview_pages_for(target).iter().map(|p| {
                         let expected=r.preview_expected(target,RasterPlane::Color,p.coordinate,scene::PreviewStage::Final).unwrap();
                         (p.coordinate,page_bytes(&r,&p.active().read(expected,None).unwrap().value().texture))
                     }).collect::<Vec<_>>();

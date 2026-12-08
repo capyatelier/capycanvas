@@ -451,6 +451,7 @@ commands-clone-an-aligned-stroke-first = Сначала скопируйте с�
 commands-already-at-the-maximum-zoom = Уже достигнут максимальный масштаб
 commands-already-at-the-minimum-zoom = Уже достигнут минимальный масштаб
 commands-the-active-layer-is-locked = Активный слой заблокирован
+commands-a-selected-layer-is-locked = Один из выбранных слоёв заблокирован
 commands-select-unlocked-paint-content-or-a-layer-mask = Выберите незаблокированный рисунок или маску слоя
 commands-select-a-paint-layer = Выберите рисованный слой
 commands-the-layer-is-already-at-the-top = Слой уже наверху

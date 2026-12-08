@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::test_support::{session, invoke, event, Recorder};
+use crate::session::test_support::{session, invoke, event, layer, Recorder};
 
 #[derive(Debug)]
 struct Field;
@@ -85,11 +85,11 @@ fn liquify_reset_is_one_undoable_edit_and_requires_a_session() {
     let mut s = deformed();
     let before = s.engine.document().clone();
     s.liquify_action(true).unwrap();
-    assert!(s.engine.liquify_context().is_none());
+    assert!(s.engine.liquify_contexts().is_empty());
     assert!(s.liquify_action(true).is_err());
     s.engine.undo().unwrap();
     assert_eq!(s.engine.document().artwork, before.artwork);
-    assert!(s.engine.liquify_context().is_some());
+    assert!(!s.engine.liquify_contexts().is_empty());
 }
 
 #[test]
@@ -209,14 +209,14 @@ fn liquify_busy_command_reports_canvas_interaction_with_live_session() {
     let mut s = deformed();
     let target = s.engine.document().working.target.unwrap();
     let revision = s.engine.document().target_raster(target).unwrap().identity();
-    assert!(s.engine.liquify_context().is_some());
+    assert!(!s.engine.liquify_contexts().is_empty());
     assert!(s.command_flags(CommandId::LiquifyAdjust).0);
     let hover = event(&s, 1, PenPhase::Hover, 0.);
     s.cursor_input(Some(hover));
     assert!(s.command_flags(CommandId::LiquifyAdjust).0);
 
     s.pen(event(&s, 2, PenPhase::Down, 1.));
-    assert!(s.engine.liquify_context().is_some());
+    assert!(!s.engine.liquify_contexts().is_empty());
     assert!(!s.command_flags(CommandId::LiquifyAdjust).0);
     assert_eq!(
         s.dispatch(UiAction::Invoke { command: CommandId::LiquifyAdjust }).unwrap_err(),
@@ -242,7 +242,7 @@ fn liquify_amount_zero_keeps_adjust_and_reset_available() {
         assert!(s.command_flags(CommandId::LiquifyAdjust).0);
         assert!(s.command_flags(CommandId::LiquifyReset).0);
         if amount > 0. {
-            assert!(s.engine.liquify_context().is_some());
+            assert!(!s.engine.liquify_contexts().is_empty());
         }
     }
 }
@@ -251,12 +251,12 @@ fn liquify_amount_zero_keeps_adjust_and_reset_available() {
 fn liquify_reset_at_zero_restores_original_in_one_undo_step() {
     let mut s = deformed();
     let target = s.engine.document().working.target.unwrap();
-    let original = s.engine.liquify_context().unwrap().1.original.clone();
+    let original = s.engine.liquify_contexts()[0].context.original.clone();
     s.dispatch(UiAction::Invoke { command: CommandId::LiquifyAdjust }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "liquify_amount".into(), value: 0. }).unwrap();
     s.frame(1, 1).unwrap();
     let zero = s.engine.document().target_raster(target).unwrap().identity();
-    assert!(s.engine.liquify_context().is_none());
+    assert!(s.engine.liquify_contexts().is_empty());
     assert!(s.command_flags(CommandId::LiquifyReset).0);
 
     s.dispatch(UiAction::Invoke { command: CommandId::LiquifyReset }).unwrap();
@@ -544,4 +544,311 @@ fn stale_toolbar_cancel_preserves_a_new_liquify_contact() {
     assert_ne!(s.engine.document().artwork, before);
     assert!(s.engine.undo().unwrap());
     assert_eq!(s.engine.document().artwork, original);
+}
+
+fn select_rows(s: &mut UiSession<Recorder>, rows: &[layer_core::OccurrenceHandle]) {
+    layer(s, LayerAction::Select { id: occurrence_token(rows[0]), mask: false });
+    for &row in &rows[1..] {
+        layer(s, LayerAction::SelectRow { id: occurrence_token(row), extend: false, toggle: true });
+    }
+}
+
+fn set_layer_offset(s: &mut UiSession<Recorder>, owner: layer_core::OccurrenceHandle, offset: [i64; 2]) {
+    let mut occ = s.engine.document().scene().occurrence(owner).unwrap().clone();
+    occ.offset = offset;
+    let change = RecordChange::replace(&s.engine.document().artwork.occurrences, owner, Some(occ)).unwrap();
+    s.engine.apply_edit(Edit::Occurrence(change)).unwrap();
+    s.refresh_document();
+}
+
+fn set_layer_alpha_locked(s: &mut UiSession<Recorder>, owner: layer_core::OccurrenceHandle, locked: bool) {
+    let mut occ = s.engine.document().scene().occurrence(owner).unwrap().clone();
+    occ.alpha_locked = locked;
+    let change = RecordChange::replace(&s.engine.document().artwork.occurrences, owner, Some(occ)).unwrap();
+    s.engine.apply_edit(Edit::Occurrence(change)).unwrap();
+    s.refresh_document();
+}
+
+fn liquify_stroke(s: &mut UiSession<Recorder>, start_ns: u64, points: &[[f32; 2]]) -> u64 {
+    let mut t = start_ns;
+    for (index, &[x, y]) in points.iter().enumerate() {
+        t += 8_000_000;
+        let phase = if index == 0 {
+            PenPhase::Down
+        } else if index + 1 == points.len() {
+            PenPhase::Up
+        } else {
+            PenPhase::Move
+        };
+        let mut e = event(s, t, phase, 0.8);
+        e.surface_position = layer_core::Point { x, y };
+        s.pen(e);
+        s.frame(t, t).unwrap();
+    }
+    for _ in 0..8 {
+        t += 8_000_000;
+        s.frame(t, t).unwrap();
+        if !s.engine.has_pending_input() && !s.engine.has_pending_document_edits() { break; }
+    }
+    t
+}
+
+#[test]
+fn multi_layer_and_group_liquify_stroke_commits_in_one_undo_step_skipping_adjustments() {
+    let mut s = session(Platform::Gtk);
+    let untouched = s.engine.document().working.occurrence.unwrap();
+    let untouched_target = s.engine.document().scene().source_target(untouched).unwrap();
+
+    invoke(&mut s, CommandId::AddLayer);
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    let target_a = s.engine.document().scene().source_target(layer_a).unwrap();
+
+    s.layer_action(LayerAction::New { group: true, clipped: false }).unwrap();
+    let group = s.engine.document().working.occurrence.unwrap();
+
+    invoke(&mut s, CommandId::AddLayer);
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    let target_b = s.engine.document().scene().source_target(layer_b).unwrap();
+    s.layer_action(LayerAction::Reparent { id: occurrence_token(layer_b), parent: Some(occurrence_token(group)), index: 0 }).unwrap();
+    set_layer_offset(&mut s, layer_b, [16, -8]);
+
+    s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "curves".into() } }).unwrap();
+    let curves = s.engine.document().working.occurrence.unwrap();
+    s.layer_action(LayerAction::Reparent { id: occurrence_token(curves), parent: Some(occurrence_token(group)), index: 0 }).unwrap();
+
+    select_rows(&mut s, &[layer_a, group]);
+    invoke(&mut s, CommandId::Liquify);
+    assert_eq!(s.engine.backend().prepared_liquify, vec![target_b, target_a]);
+
+    let hover = event(&s, 1, PenPhase::Hover, 0.);
+    s.cursor_input(Some(hover));
+    let mut cursor = CanvasCursor::default();
+    assert!(s.update_canvas_cursor(&mut cursor));
+    assert_ne!(cursor.mode, CursorShape::Cross);
+
+    let before_artwork = s.engine.document().artwork.clone();
+    let before_a = s.engine.document().target_raster(target_a).unwrap().identity();
+    let before_b = s.engine.document().target_raster(target_b).unwrap().identity();
+    let before_untouched = s.engine.document().target_raster(untouched_target).unwrap().identity();
+    let before_curves = s.engine.document().scene().occurrence(curves).unwrap().clone();
+
+    s.engine.backend_mut().recorded_liquify_batches.clear();
+    s.engine.backend_mut().recorded_dabs.clear();
+    liquify_stroke(&mut s, 10_000_000, &[[120., 120.], [150., 130.], [180., 140.]]);
+
+    assert_ne!(s.engine.document().target_raster(target_a).unwrap().identity(), before_a);
+    assert_ne!(s.engine.document().target_raster(target_b).unwrap().identity(), before_b);
+    assert_eq!(s.engine.document().target_raster(untouched_target).unwrap().identity(), before_untouched);
+    assert_eq!(s.engine.document().scene().occurrence(curves).unwrap(), &before_curves);
+    assert!(s.engine.document().target_raster(target_a).unwrap().liquify().is_some());
+    assert!(s.engine.document().target_raster(target_b).unwrap().liquify().is_some());
+    assert!(s.engine.document().target_raster(untouched_target).unwrap().liquify().is_none());
+
+    let persistent: Vec<_> = s.engine.backend().recorded_liquify_batches.iter()
+        .filter(|b| b.kind == layer_render::DabBatchKind::Persistent)
+        .collect();
+    assert!(persistent.iter().any(|b| b.target == target_a && b.stroke_end));
+    assert!(persistent.iter().any(|b| b.target == target_b && b.stroke_end));
+    assert!(persistent.iter().all(|b| b.target != untouched_target));
+
+    let after_artwork = s.engine.document().artwork.clone();
+    assert!(s.engine.undo().unwrap());
+    assert_eq!(s.engine.document().artwork, before_artwork);
+    assert!(s.engine.liquify_contexts().is_empty());
+    assert!(s.engine.redo().unwrap());
+    assert_eq!(s.engine.document().artwork, after_artwork);
+    assert_eq!(s.engine.liquify_contexts().len(), 2);
+}
+
+#[test]
+fn multi_layer_liquify_refuses_locked_non_paint_empty_group_and_effect_roots() {
+    let mut s = session(Platform::Gtk);
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    invoke(&mut s, CommandId::AddLayer);
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    invoke(&mut s, CommandId::Liquify);
+
+    let check_refused = |s: &mut UiSession<Recorder>, time: u64| {
+        let hover = event(s, time, PenPhase::Hover, 0.);
+        assert!(s.engine.stroke_refusal(&hover).is_some());
+        s.cursor_input(Some(hover));
+        let mut cursor = CanvasCursor::default();
+        assert!(s.update_canvas_cursor(&mut cursor));
+        assert_eq!(cursor.mode, CursorShape::Cross);
+        assert!(!s.command_flags(CommandId::LiquifyAdjust).0);
+        assert!(!s.command_flags(CommandId::LiquifyReset).0);
+        let before = s.engine.document().artwork.clone();
+        liquify_stroke(s, time + 10_000_000, &[[100., 100.], [140., 120.]]);
+        assert_eq!(s.engine.document().artwork, before);
+    };
+
+    s.layer_action(LayerAction::Lock { id: occurrence_token(layer_b), value: true }).unwrap();
+    select_rows(&mut s, &[layer_a, layer_b]);
+    s.frame(1, 1).unwrap();
+    assert!(s.engine.backend().prepared_liquify.is_empty());
+    s.dismiss_notice();
+    check_refused(&mut s, 100_000_000);
+    assert_eq!(s.state.notice.as_ref().map(|n| n.text.as_str()), Some("A selected layer is locked"));
+    assert_eq!(s.transform_refusal().as_deref(), Some("A selected layer is locked"));
+    s.layer_action(LayerAction::Lock { id: occurrence_token(layer_a), value: true }).unwrap();
+    s.dismiss_notice();
+    check_refused(&mut s, 150_000_000);
+    assert_eq!(s.state.notice.as_ref().map(|n| n.text.as_str()), Some("The active layer is locked"));
+    s.layer_action(LayerAction::Lock { id: occurrence_token(layer_a), value: false }).unwrap();
+    s.layer_action(LayerAction::Lock { id: occurrence_token(layer_b), value: false }).unwrap();
+
+    s.layer_action(LayerAction::NewVector).unwrap();
+    let vector = s.engine.document().working.occurrence.unwrap();
+    select_rows(&mut s, &[layer_a, vector]);
+    check_refused(&mut s, 200_000_000);
+
+    s.layer_action(LayerAction::New { group: true, clipped: false }).unwrap();
+    let empty_group = s.engine.document().working.occurrence.unwrap();
+    select_rows(&mut s, &[empty_group]);
+    check_refused(&mut s, 300_000_000);
+
+    s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "curves".into() } }).unwrap();
+    let curves = s.engine.document().working.occurrence.unwrap();
+    select_rows(&mut s, &[layer_a, curves]);
+    check_refused(&mut s, 400_000_000);
+
+    select_rows(&mut s, &[layer_a]);
+    layer(&mut s, LayerAction::AddMask { id: occurrence_token(layer_a), replace: false });
+    let hover = event(&s, 500_000_000, PenPhase::Hover, 0.);
+    assert_eq!(s.engine.stroke_refusal(&hover), Some(layer_engine::StrokeRefusal::DryMask));
+    assert!(s.engine.liquify_targets().is_empty());
+}
+
+#[test]
+fn multi_layer_liquify_preserves_per_member_alpha_lock_adjust_and_reset() {
+    let mut s = session(Platform::Gtk);
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    let target_a = s.engine.document().scene().source_target(layer_a).unwrap();
+    invoke(&mut s, CommandId::AddLayer);
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    let target_b = s.engine.document().scene().source_target(layer_b).unwrap();
+    set_layer_alpha_locked(&mut s, layer_b, true);
+
+    select_rows(&mut s, &[layer_a, layer_b]);
+    invoke(&mut s, CommandId::Liquify);
+    let SourceTarget::Paint(ha) = target_a else { panic!() };
+    let SourceTarget::Paint(hb) = target_b else { panic!() };
+    let original_a = s.engine.document().scene().paint(ha).unwrap().clone();
+    let original_b = s.engine.document().scene().paint(hb).unwrap().clone();
+
+    s.engine.backend_mut().recorded_liquify_batches.clear();
+    let t = liquify_stroke(&mut s, 10_000_000, &[[100., 100.], [140., 110.], [180., 120.]]);
+    let batch_a = s.engine.backend().recorded_liquify_batches.iter().rev()
+        .find(|b| b.target == target_a && b.kind == layer_render::DabBatchKind::Persistent).unwrap();
+    let batch_b = s.engine.backend().recorded_liquify_batches.iter().rev()
+        .find(|b| b.target == target_b && b.kind == layer_render::DabBatchKind::Persistent).unwrap();
+    assert!(!batch_a.style.alpha_locked);
+    assert!(batch_b.style.alpha_locked);
+
+    let after_stroke = s.engine.document().artwork.clone();
+    let checkpoint = s.engine.checkpoint();
+    invoke(&mut s, CommandId::LiquifyAdjust);
+
+    s.engine.backend_mut().recorded_liquify_batches.clear();
+    amount_contact(&mut s, ContactPhase::Down, None);
+    amount_contact(&mut s, ContactPhase::Move, Some(0.4));
+    s.frame(t + 10_000_000, t + 10_000_000).unwrap();
+    assert_eq!(s.engine.backend().liquify_amount_batches, vec![0.4, 0.4]);
+    let preview_a = s.engine.backend().recorded_liquify_batches.iter().find(|b| b.target == target_a).unwrap();
+    let preview_b = s.engine.backend().recorded_liquify_batches.iter().find(|b| b.target == target_b).unwrap();
+    assert!(!preview_a.style.alpha_locked && preview_b.style.alpha_locked);
+    assert_eq!(s.engine.document().artwork, after_stroke);
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+
+    amount_contact(&mut s, ContactPhase::Up, None);
+    s.frame(t + 20_000_000, t + 20_000_000).unwrap();
+    for amount in [0.7, 0.3] {
+        s.dispatch(UiAction::SetToolSetting { id: "liquify_amount".into(), value: amount }).unwrap();
+        s.frame(t + 30_000_000, t + 30_000_000).unwrap();
+    }
+    let adjusted = s.engine.document().artwork.clone();
+    assert_ne!(adjusted, after_stroke);
+    assert!(s.engine.undo().unwrap());
+    assert_eq!(s.engine.document().artwork, after_stroke);
+    assert!(s.engine.redo().unwrap());
+    assert_eq!(s.engine.document().artwork, adjusted);
+
+    s.refresh_tools();
+    assert!(s.operation.liquify.is_some());
+    let mut occ = s.engine.document().scene().occurrence(layer_b).unwrap().clone();
+    occ.alpha_locked = false;
+    let change = RecordChange::replace(&s.engine.document().artwork.occurrences, layer_b, Some(occ)).unwrap();
+    s.engine.apply_edit(Edit::Occurrence(change)).unwrap();
+    assert_eq!(s.adjust_liquify(0.5), Err("Liquify target changed".into()));
+    s.refresh_tools();
+    assert!(s.operation.liquify.is_none());
+    set_layer_alpha_locked(&mut s, layer_b, true);
+    s.refresh_tools();
+
+    let before_reset = s.engine.document().artwork.clone();
+    invoke(&mut s, CommandId::LiquifyReset);
+    assert!(s.engine.liquify_contexts().is_empty());
+    assert_eq!(s.engine.document().scene().paint(ha).unwrap(), &original_a);
+    assert_eq!(s.engine.document().scene().paint(hb).unwrap(), &original_b);
+    assert!(s.engine.undo().unwrap());
+    assert_eq!(s.engine.document().artwork, before_reset);
+    assert_eq!(s.engine.liquify_contexts().len(), 2);
+}
+
+#[test]
+fn multi_layer_liquify_joins_member_with_earlier_own_field_and_reconstructs_selectively() {
+    let mut s = session(Platform::Gtk);
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    let target_a = s.engine.document().scene().source_target(layer_a).unwrap();
+    invoke(&mut s, CommandId::AddLayer);
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    let target_b = s.engine.document().scene().source_target(layer_b).unwrap();
+    set_layer_offset(&mut s, layer_b, [24, -12]);
+
+    let SourceTarget::Paint(ha) = target_a else { panic!() };
+    let SourceTarget::Paint(hb) = target_b else { panic!() };
+    let original_a = s.engine.document().scene().paint(ha).unwrap().clone();
+    let original_b = s.engine.document().scene().paint(hb).unwrap().clone();
+
+    select_rows(&mut s, &[layer_a]);
+    invoke(&mut s, CommandId::Liquify);
+    let t = liquify_stroke(&mut s, 10_000_000, &[[100., 100.], [140., 110.], [180., 120.]]);
+    assert!(s.engine.document().target_raster(target_a).unwrap().liquify().is_some());
+    assert!(s.engine.document().target_raster(target_b).unwrap().liquify().is_none());
+    let rev_b_before = s.engine.document().target_raster(target_b).unwrap().identity();
+
+    select_rows(&mut s, &[layer_b, layer_a]);
+    let contexts = s.engine.liquify_contexts();
+    assert_eq!(contexts.len(), 1);
+    assert_eq!(contexts[0].target, target_a);
+
+    s.engine.set_brush(layer_core::default_brush(layer_core::DefaultBrushPreset::LiquifyReconstruct)).unwrap();
+    s.engine.backend_mut().recorded_liquify_batches.clear();
+    let t = liquify_stroke(&mut s, t + 20_000_000, &[[100., 100.], [140., 110.], [180., 120.]]);
+    assert_eq!(s.engine.document().target_raster(target_b).unwrap().identity(), rev_b_before);
+    let recon_targets: Vec<_> = s.engine.backend().recorded_liquify_batches.iter()
+        .filter(|b| b.kind == layer_render::DabBatchKind::Persistent)
+        .map(|b| b.target)
+        .collect();
+    assert!(!recon_targets.is_empty() && recon_targets.iter().all(|&target| target == target_a));
+
+    s.engine.set_brush(layer_core::default_brush(layer_core::DefaultBrushPreset::LiquifyPush)).unwrap();
+    s.engine.backend_mut().recorded_liquify_batches.clear();
+    liquify_stroke(&mut s, t + 20_000_000, &[[110., 110.], [150., 120.], [190., 130.]]);
+
+    let first_a = s.engine.backend().recorded_liquify_batches.iter()
+        .find(|b| b.target == target_a && b.kind == layer_render::DabBatchKind::Persistent)
+        .unwrap().style.liquify.as_ref().unwrap();
+    let first_b = s.engine.backend().recorded_liquify_batches.iter()
+        .find(|b| b.target == target_b && b.kind == layer_render::DabBatchKind::Persistent)
+        .unwrap().style.liquify.as_ref().unwrap();
+    assert!(first_a.field.is_some());
+    assert!(first_b.field.is_none());
+    assert_eq!(first_a.original.as_ref(), &original_a);
+    assert_eq!(first_b.original.as_ref(), &original_b);
+    assert_eq!(s.engine.liquify_contexts().len(), 2);
+
+    invoke(&mut s, CommandId::LiquifyReset);
+    assert_eq!(s.engine.document().scene().paint(ha).unwrap(), &original_a);
+    assert_eq!(s.engine.document().scene().paint(hb).unwrap(), &original_b);
 }

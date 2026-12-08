@@ -599,7 +599,7 @@ fn display_predictions_wider_than_the_input_sets_match_single_page_predictions()
         assert!(r.dry_display_gathers(&stroke), "the prediction averages its inputs at display resolution");
         let predicted: Vec<_> = predicted.iter().map(|&page| {
             let expected = r.preview_expected(target(&document), layer_core::raster::RasterPlane::Color, page, scene::PreviewStage::Final).unwrap();
-            page_bytes(&r, &r.preview_page(page).unwrap().active().read(expected, None).unwrap().value().texture)
+            page_bytes(&r, &r.preview_page(target(&document), page).unwrap().active().read(expected, None).unwrap().value().texture)
         }).collect();
         (r.dry_display_inputs.len(), predicted)
     };
@@ -676,7 +676,7 @@ pub(crate) fn reduced_color_scaled_preview(mut r: WgpuRasterizer, mode: layer_co
     stroke.damage = ink.bounds(); stroke.kind = DabBatchKind::Preview; stroke.stroke_end = false;
     send(&mut r, &mut document, &[ink], &[stroke.clone()], false);
     assert!(r.preview_level > 0);
-    assert!(r.preview_pages.iter().all(|p| p.active().size().width < 256));
+    assert!(r.preview_pages_for(target(&document)).iter().all(|p| p.active().size().width < 256));
     let prediction = crate::scene::scale::tests::display_pixels(&r);
     assert_ne!(prediction, original);
     for pixel in &prediction {
@@ -851,10 +851,10 @@ fn a_color_png_preview_declaration_is_not_reused_after_its_batch_index_changes()
     let quality = scene::PreviewQuality { level: 2, contribution: false, requires_base: true };
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
     assert!(!r.prepare_preview_declaration(first, quality, &first_plans, true, None, &encoder.submission()).unwrap());
-    let authored_before = r.preview_declaration.as_ref().unwrap().authored_version();
+    let authored_before = r.preview_declaration(target(&document)).unwrap().authored_version();
     assert!(!r.prepare_preview_declaration(next, quality, &next_plans, true, None, &encoder.submission()).unwrap(),
         "a Preview declaration retains packet-local batch indices and cannot be reused after the prefix disappears");
-    let authored_after = r.preview_declaration.as_ref().unwrap().authored_version().unwrap();
+    let authored_after = r.preview_declaration(target(&document)).unwrap().authored_version().unwrap();
     assert_eq!(authored_before.unwrap().matches(&authored_after), Some(true), "packet-local indices cannot change authored pixels");
     assert!(r.prepare_preview_declaration(next, quality, &next_plans, true, None, &encoder.submission()).unwrap(), "an unchanged execution layout still reuses its declaration");
 }

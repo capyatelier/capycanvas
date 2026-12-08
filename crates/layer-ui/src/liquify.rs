@@ -6,22 +6,30 @@ use std::sync::Arc;
 #[path = "liquify_tests.rs"]
 mod tests;
 
-pub(super) struct Adjustment {
+struct AdjustmentMember {
     target: SourceTarget,
     context: Arc<Context>,
     alpha_locked: bool,
     revision: RasterRevision,
+}
+
+pub(super) struct Adjustment {
+    selection: Vec<SourceTarget>,
+    members: Vec<AdjustmentMember>,
     amount: f32,
     checkpoint: Option<u64>,
     gesture: Option<f32>,
 }
 
 impl Adjustment {
-    fn valid(&self, document: &layer_core::Document, checkpoint: u64) -> bool {
-        document.working.target == Some(self.target) && document.target_raster(self.target).is_some_and(|r| r.identity() == self.revision.identity())
+    fn valid(&self, document: &layer_core::Document, selection: &[SourceTarget], checkpoint: u64) -> bool {
+        self.selection == selection
             && self.checkpoint.is_none_or(|c| c == checkpoint)
-            && document.scene().source_owner(self.target).is_some_and(|owner| !document.is_locked(owner)
-                && document.scene().occurrence(owner).is_some_and(|o| o.alpha_locked == self.alpha_locked))
+            && self.members.iter().all(|member| {
+                document.target_raster(member.target).is_some_and(|r| r.identity() == member.revision.identity())
+                    && document.scene().source_owner(member.target).is_some_and(|owner| !document.is_locked(owner)
+                        && document.scene().occurrence(owner).is_some_and(|o| o.alpha_locked == member.alpha_locked))
+            })
     }
 }
 
@@ -29,19 +37,42 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn liquify_action(&mut self, reset: bool) -> Result<(), String> {
         self.require_document_idle()?;
         if !reset && self.operation.liquify.take().is_some() { self.refresh_tools(); return Ok(()); }
-        let (target, context, alpha_locked) = self.engine.liquify_context().or_else(|| self.operation.liquify.as_ref()
-            .filter(|a| a.valid(self.engine.document(), self.engine.checkpoint()))
-            .map(|a| (a.target, a.context.clone(), a.alpha_locked)))
-            .ok_or_else(|| self.localization().text(MessageId::COMMANDS_LIQUIFY_NO_CHANGES).to_string())?;
+        let selection = self.engine.liquify_selection_targets();
+        let live = self.engine.liquify_contexts();
+        let members: Vec<layer_engine::LiquifyMember> = if !live.is_empty() {
+            live
+        } else if let Some(a) = self.operation.liquify.as_ref()
+            .filter(|a| a.valid(self.engine.document(), &selection, self.engine.checkpoint()))
+        {
+            a.members.iter().map(|m| layer_engine::LiquifyMember {
+                target: m.target,
+                context: m.context.clone(),
+                alpha_locked: m.alpha_locked,
+            }).collect()
+        } else {
+            return Err(self.localization().text(MessageId::COMMANDS_LIQUIFY_NO_CHANGES).to_string());
+        };
         if reset {
-            let SourceTarget::Paint(handle) = target else { unreachable!() };
-            let edit = Edit::Paint(RecordChange::replace(&self.engine.document().artwork.paint, handle,
-                Some((*context.original).clone())).map_err(error)?);
+            let mut edits: Vec<Edit> = members.into_iter().map(|member| {
+                let SourceTarget::Paint(handle) = member.target else { unreachable!() };
+                Ok(Edit::Paint(RecordChange::replace(&self.engine.document().artwork.paint, handle,
+                    Some((*member.context.original).clone())).map_err(error)?))
+            }).collect::<Result<_, String>>()?;
+            let edit = if edits.len() == 1 { edits.pop().unwrap() } else { Edit::Batch(edits) };
             self.operation.liquify = None;
             self.layer_edit(edit)?;
         } else {
             self.operation.liquify = Some(Adjustment {
-                target, revision: context.current.raster.clone(), context, alpha_locked, amount: 1., checkpoint: None, gesture: None,
+                selection,
+                members: members.into_iter().map(|m| AdjustmentMember {
+                    target: m.target,
+                    revision: m.context.current.raster.clone(),
+                    context: m.context,
+                    alpha_locked: m.alpha_locked,
+                }).collect(),
+                amount: 1.,
+                checkpoint: None,
+                gesture: None,
             });
         }
         self.refresh_tools();
@@ -52,12 +83,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         let adjustment = self.operation.liquify.as_mut().ok_or("Open Liquify Adjust first")?;
         if amount == adjustment.amount { return Ok(()); }
         let preview = adjustment.gesture.is_some();
+        let targets: Vec<_> = adjustment.members.iter().map(|m| layer_engine::LiquifyTarget {
+            target: m.target,
+            context: &m.context,
+            alpha_locked: m.alpha_locked,
+            expected: &m.revision,
+        }).collect();
         if preview {
-            self.engine.preview_liquify(adjustment.target, &adjustment.context,
-                adjustment.alpha_locked, amount, &adjustment.revision).map_err(error)?;
+            self.engine.preview_liquify(&targets, amount).map_err(error)?;
         } else {
-            adjustment.revision = self.engine.adjust_liquify(adjustment.target, &adjustment.context,
-                adjustment.alpha_locked, amount, &adjustment.revision, adjustment.checkpoint).map_err(error)?;
+            let revisions = self.engine.adjust_liquify(&targets, amount, adjustment.checkpoint).map_err(error)?;
+            for (member, revision) in adjustment.members.iter_mut().zip(revisions) {
+                member.revision = revision;
+            }
             adjustment.checkpoint = Some(self.engine.checkpoint());
         }
         adjustment.amount = amount;
@@ -99,8 +137,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn liquify_controls(&mut self) {
+        let selection = self.engine.liquify_selection_targets();
         let document = self.engine.document();
-        if self.operation.liquify.as_ref().is_some_and(|a| !a.valid(document, self.engine.checkpoint()))
+        if self.operation.liquify.as_ref().is_some_and(|a| !a.valid(document, &selection, self.engine.checkpoint()))
         { self.engine.clear_liquify_preview(); self.operation.liquify = None; }
         if self.layer_interaction.tool != LayerCanvasTool::Paint
             || self.engine.configured_brush().execution != layer_core::BrushExecution::Liquify { return; }

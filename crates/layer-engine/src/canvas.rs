@@ -98,11 +98,37 @@ struct StrokeTarget {
 }
 
 #[derive(Clone, Debug)]
+pub struct LiquifyMember {
+    pub target: SourceTarget,
+    #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
+    pub context: Arc<layer_core::liquify::Context>,
+    pub alpha_locked: bool,
+}
+
+pub struct LiquifyTarget<'a> {
+    pub target: SourceTarget,
+    pub context: &'a layer_core::liquify::Context,
+    pub alpha_locked: bool,
+    pub expected: &'a layer_core::raster::RasterRevision,
+}
+
+#[derive(Clone, Debug)]
+struct ExtraLiquifyTarget {
+    target: SourceTarget,
+    before: layer_core::raster::RasterRevision,
+    style: DabStyle,
+    delta: [f32; 2],
+    room: TileRoom,
+}
+
+#[derive(Clone, Debug)]
 struct ActiveStroke {
     paint_color: Option<layer_core::color::RgbColor>,
     before: layer_core::raster::RasterRevision,
     id: StrokeId,
     target: SourceTarget,
+    primary_delta: [f32; 2],
+    extra_targets: Vec<ExtraLiquifyTarget>,
     tool: StrokeTool,
     brush: BrushSnapshot,
     style: DabStyle,
@@ -159,8 +185,7 @@ impl TileRoom {
     fn whole(&self) -> usize {
         (self.pages[0] as usize).saturating_mul(self.pages[1] as usize).saturating_mul(self.layer_planes)
     }
-    fn admits(&mut self, dab: Dab) -> bool {
-        if self.free >= self.whole() { return true; }
+    fn fresh_tiles(&self, dab: Dab) -> Vec<[u32; 2]> {
         let reached: Vec<_> = if self.watercolor { layer_render::watercolor_footprint(&[dab], true, self.pages).collect() } else {
             let damage = damage_for_dabs(&[dab]);
             let page = |value: f32, pages: u32| ((value / layer_core::raster::TILE_SIZE as f32).max(0.) as u32).min(pages);
@@ -168,16 +193,23 @@ impl TileRoom {
             let rows = page(damage.min.y.floor(), self.pages[1])..page(damage.max.y.ceil() + layer_core::raster::TILE_SIZE as f32 - 1., self.pages[1]);
             rows.flat_map(|y| columns.clone().map(move |x| [x, y])).collect()
         };
-        let fresh: Vec<_> = reached.into_iter().filter(|coordinate| !self.added.contains(coordinate)
-            && self.before.as_ref().is_none_or(|data| !data.tiles.contains_key(&layer_core::raster::TileKey { plane: self.plane, coordinate: *coordinate }))).collect();
+        reached.into_iter().filter(|coordinate| !self.added.contains(coordinate)
+            && self.before.as_ref().is_none_or(|data| !data.tiles.contains_key(&layer_core::raster::TileKey { plane: self.plane, coordinate: *coordinate }))).collect()
+    }
+    fn admits(&mut self, dab: Dab) -> bool {
+        if self.free >= self.whole() { return true; }
+        let fresh = self.fresh_tiles(dab);
         if fresh.len() > self.free { self.refused = true; return false; }
         self.free -= fresh.len();
         self.added.extend(fresh);
         true
     }
-    fn bound(&self, before: &layer_core::raster::RasterRevision) -> usize {
-        if self.free >= self.whole() { return self.whole(); }
+    fn bound_with_free(&self, before: &layer_core::raster::RasterRevision, free: usize) -> usize {
+        if free >= self.whole() { return self.whole(); }
         before.tile_bound(self.whole()).saturating_add(self.added.len()).min(self.whole())
+    }
+    fn bound(&self, before: &layer_core::raster::RasterRevision) -> usize {
+        self.bound_with_free(before, self.free)
     }
 }
 
@@ -217,6 +249,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     frame_clock_ns: Option<u64>,
     completed_stroke: Option<Stroke>,
     completed_publication: Option<layer_core::raster::RasterRevision>,
+    completed_extra_publications: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
     completed_before: Option<layer_core::raster::RasterRevision>,
     completed_dab_limit: Option<u32>,
     stamp_journal: crate::stamp_journal::StampJournal,
@@ -230,11 +263,11 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     pending_frame: Option<PreparedFrame>,
     rebuild_completed: bool,
     estimates: corrections::Estimates,
-    stroke_dabs: std::collections::BTreeMap<StrokeId, u64>,
+    stroke_dabs: std::collections::BTreeMap<(StrokeId, SourceTarget), u64>,
     pending_chunk_dabs: Vec<Dab>,
     dabs: Vec<Dab>,
     batches: Vec<DabBatch>,
-    liquify_preview: Option<DabBatch>,
+    liquify_preview: Vec<DabBatch>,
     transform_preview: Option<layer_render::TransformPreview>,
     transform_selection: std::sync::OnceLock<Option<layer_core::Selection>>,
     selection_display: Option<Option<layer_core::Selection>>,
@@ -312,6 +345,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             frame_clock_ns: None,
             completed_stroke: None,
             completed_publication: None,
+            completed_extra_publications: Vec::new(),
             completed_before: None,
             completed_dab_limit: None,
             stamp_journal: crate::stamp_journal::StampJournal::new(),
@@ -329,7 +363,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             pending_chunk_dabs: Vec::with_capacity(MAX_SMUDGE_DABS_PER_BATCH),
             dabs: Vec::with_capacity(DAB_CAPACITY),
             batches: Vec::with_capacity(BATCH_CAPACITY),
-            liquify_preview: None,
+            liquify_preview: Vec::new(),
             transform_preview: None,
             transform_selection: Default::default(),
             selection_display: None,
@@ -386,7 +420,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
-            finalized_real_points:_,active_stroke:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_before:_,
+            finalized_real_points:_,active_stroke:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
@@ -613,11 +647,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some(ruler) = ruler {
             point.position = ruler.project(point.position);
         }
-        let target = self
-            .active_stroke
-            .as_ref()
-            .map_or_else(|| self.document().drawing_target().or(self.document().working.target), |s| Some(s.target));
-        let offset = layer_core::offsets::point(target.map_or_default(|target| self.document().target_offset(target)));
+        let offset = self.stroke_space_offset(&event);
         // Stroke dynamics run in layer-local coordinates; outlines are returned
         // in document coordinates, including for translated layers.
         point.position.x -= offset.x;
@@ -1158,13 +1188,73 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         brush.validate()?;
         self.settings.brush = brush;
         self.refresh_retouch();
-        self.backend.prepare_liquify(self.liquify_target());
+        self.backend.prepare_liquify(self.liquify_targets());
         Ok(())
     }
 
-    fn liquify_target(&self) -> Option<SourceTarget> {
-        (self.settings.brush.execution == BrushExecution::Liquify && self.settings.retouch.is_none())
-            .then(|| self.document().try_drawing_target().ok()).flatten().filter(|target| matches!(target, SourceTarget::Paint(_)))
+    pub fn liquify_selection_targets(&self) -> Vec<SourceTarget> {
+        self.liquify_stroke_targets(StrokeTool::Brush)
+            .map(|targets| targets.into_iter().filter(|t| matches!(t.target, SourceTarget::Paint(_))).map(|t| t.target).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn liquify_targets(&self) -> Vec<SourceTarget> {
+        if self.settings.brush.execution != BrushExecution::Liquify || self.settings.retouch.is_some() {
+            return Vec::new();
+        }
+        self.liquify_stroke_targets(self.settings.tool)
+            .map(|targets| targets.into_iter().filter(|t| matches!(t.target, SourceTarget::Paint(_))).map(|t| t.target).collect())
+            .unwrap_or_default()
+    }
+
+    fn liquify_stroke_targets(&self, tool: StrokeTool) -> Result<Vec<StrokeTarget>, StrokeRefusal> {
+        let document = self.document();
+        let single_active = matches!(document.working.target, Some(SourceTarget::Coverage(_)))
+            || document.active_alone().is_some_and(|h| {
+                document.scene().occurrence(h).is_some_and(|o| o.kind() != layer_core::LayerKind::Group)
+            });
+        if single_active {
+            return Ok(vec![self.stroke_target(tool)?]);
+        }
+        let leaves = document.paint_leaves(&document.selected_roots()).map_err(StrokeRefusal::Target)?;
+        let mut out = Vec::with_capacity(leaves.len());
+        for handle in leaves {
+            let target = document.scene().source_target(handle).ok_or(StrokeRefusal::Target(DrawingRefusal::NoLayer))?;
+            document.validate_content_write(target).map_err(StrokeRefusal::Target)?;
+            let alpha_locked = document.scene().occurrence(handle).is_some_and(|o| o.alpha_locked);
+            if alpha_locked && tool == StrokeTool::Eraser {
+                return Err(StrokeRefusal::AlphaLocked);
+            }
+            out.push(StrokeTarget { target, mask: false, alpha_locked, inverted: false });
+        }
+        Ok(out)
+    }
+
+    fn stroke_space_offset(&self, event: &PenEvent) -> layer_core::Point {
+        if let Some(active) = &self.active_stroke {
+            if active.style.execution == BrushExecution::Liquify && !matches!(active.target, SourceTarget::Coverage(_)) {
+                return layer_core::Point { x: 0., y: 0. };
+            }
+            return layer_core::offsets::point(self.document().target_offset(active.target));
+        }
+        let target = self.stroke_primary_target(self.stroke_tool(event));
+        if self.settings.brush.execution == BrushExecution::Liquify
+            && self.settings.retouch.is_none()
+            && !matches!(target, Some(SourceTarget::Coverage(_)))
+        {
+            return layer_core::Point { x: 0., y: 0. };
+        }
+        layer_core::offsets::point(target.map_or_default(|target| self.document().target_offset(target)))
+    }
+
+    fn stroke_primary_target(&self, tool: StrokeTool) -> Option<SourceTarget> {
+        if self.settings.brush.execution == BrushExecution::Liquify && self.settings.retouch.is_none()
+            && let Ok(targets) = self.liquify_stroke_targets(tool)
+            && let Some(first) = targets.first()
+        {
+            return Some(first.target);
+        }
+        self.document().drawing_target().or(self.document().working.target)
     }
 
     pub fn set_tool(&mut self, tool: StrokeTool) {
@@ -1371,12 +1461,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         let owned = self.completed_stroke.as_ref()
             .and_then(|stroke| self.document().target_raster(stroke.target))
-            .is_some_and(|revision| revision.identity() == publication.identity());
-        if !owned || publication.failed() {
+            .is_some_and(|revision| revision.identity() == publication.identity())
+            && self.completed_extra_publications.iter().all(|(target, extra)| {
+                self.document().target_raster(*target).is_some_and(|revision| revision.identity() == extra.identity())
+            });
+        let failed = publication.failed() || self.completed_extra_publications.iter().any(|(_, extra)| extra.failed());
+        let backed = publication.host_backed() && self.completed_extra_publications.iter().all(|(_, extra)| extra.host_backed());
+        if !owned || failed {
             self.release_completed_stroke();
-        } else if publication.host_backed() {
+        } else if backed {
             if self.completed_stroke.as_ref().is_some_and(|stroke| stroke.retouch.is_some()) {
                 self.completed_publication = None;
+                self.completed_extra_publications.clear();
             } else {
                 self.release_completed_stroke();
             }
@@ -1385,6 +1481,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn release_completed_stroke(&mut self) {
         self.completed_stroke = None;
         self.completed_publication = None;
+        self.completed_extra_publications.clear();
         self.completed_before = None;
         self.completed_dab_limit = None;
         self.completed_clone_start = None;
@@ -1440,7 +1537,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     /// Why a stroke that starts with `event` would not paint as configured.
     /// Pen-down in `process_event` applies the same rule.
     pub fn stroke_refusal(&self, event: &PenEvent) -> Option<StrokeRefusal> {
-        match self.stroke_target(self.stroke_tool(event)) {
+        let tool = self.stroke_tool(event);
+        if self.settings.brush.execution == BrushExecution::Liquify && self.settings.retouch.is_none() {
+            return match self.liquify_stroke_targets(tool) {
+                Err(refusal) => Some(refusal),
+                Ok(targets) if targets.iter().any(|target| target.mask) => Some(StrokeRefusal::DryMask),
+                Ok(_) => None,
+            };
+        }
+        match self.stroke_target(tool) {
             Err(refusal) => Some(refusal),
             Ok(target)
                 if target.mask && self.settings.brush.execution_class() != BrushExecution::Dry =>
@@ -1633,27 +1738,31 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
-    pub fn liquify_context(&self) -> Option<(SourceTarget, Arc<layer_core::liquify::Context>, bool)> {
+    pub fn liquify_contexts(&self) -> Vec<LiquifyMember> {
         let document = self.document();
-        let target = document.working.target?;
-        let SourceTarget::Paint(handle) = target else { return None; };
-        let owner = document.scene().source_owner(target)?;
-        if document.is_locked(owner) { return None; }
-        let alpha_locked = document.scene().occurrence(owner)?.alpha_locked;
-        let context = layer_core::liquify::Context::for_source(document.scene().paint(handle)?, alpha_locked);
-        context.field.is_some().then(|| (target, Arc::new(context), alpha_locked))
+        let Ok(targets) = self.liquify_stroke_targets(StrokeTool::Brush) else { return Vec::new(); };
+        targets.into_iter().filter_map(|member| {
+            let SourceTarget::Paint(handle) = member.target else { return None; };
+            let context = layer_core::liquify::Context::for_source(document.scene().paint(handle)?, member.alpha_locked);
+            context.field.is_some().then(|| LiquifyMember {
+                target: member.target,
+                context: Arc::new(context),
+                alpha_locked: member.alpha_locked,
+            })
+        }).collect()
     }
 
     #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
-    fn liquify_batch(&mut self, target: SourceTarget, context: &layer_core::liquify::Context,
-        alpha_locked: bool, amount: f32, expected: &layer_core::raster::RasterRevision,
-        kind: DabBatchKind) -> Result<DabBatch, DocumentError> {
+    fn liquify_batch(&self, stroke_id: StrokeId, allowed: &[StrokeTarget], member: &LiquifyTarget<'_>,
+        amount: f32, kind: DabBatchKind) -> Result<DabBatch, DocumentError> {
+        let LiquifyTarget { target, context, alpha_locked, expected } = *member;
         if !amount.is_finite() || !(0. ..=1.).contains(&amount) { return Err("Invalid Liquify amount".into()); }
         let document = self.document();
         let SourceTarget::Paint(handle) = target else { return Err("Liquify requires a paint source".into()); };
         let owner = document.scene().source_owner(target).ok_or("Missing Liquify target")?;
         let mut current = document.scene().paint(handle).ok_or("Missing Liquify target")?.clone();
-        if document.working.target != Some(target) || document.is_locked(owner)
+        if !allowed.iter().any(|member| member.target == target && member.alpha_locked == alpha_locked)
+            || document.is_locked(owner)
             || document.scene().occurrence(owner).is_none_or(|o| o.alpha_locked != alpha_locked)
             || current.raster.identity() != expected.identity() { return Err("Liquify target changed".into()); }
         current.raster = context.current.raster.clone();
@@ -1670,55 +1779,69 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         style.liquify = Some(Arc::new(context));
         Ok(DabBatch {
             preview_end: None,
-            stroke_id: self.editor.allocate_stroke_id(),
+            stroke_id,
             target,
             kind,
             stroke_start: true, stroke_end: kind == DabBatchKind::Persistent, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage })
     }
 
-    pub fn preview_liquify(&mut self, target: SourceTarget, context: &layer_core::liquify::Context,
-        alpha_locked: bool, amount: f32, expected: &layer_core::raster::RasterRevision) -> Result<(), DocumentError> {
+    pub fn preview_liquify(&mut self, members: &[LiquifyTarget<'_>], amount: f32) -> Result<(), DocumentError> {
+        if members.is_empty() { return Err("Missing Liquify target".into()); }
         if self.active_stroke.is_some() || self.pending_up.is_some()
             || self.batches.iter().any(|batch| batch.kind != DabBatchKind::Preview)
-            || self.pending_frame.is_some() && self.liquify_preview.is_none() {
+            || self.pending_frame.is_some() && self.liquify_preview.is_empty() {
             return Err(DocumentError::InvalidLayerOperation("Raster backing is busy; retry the edit"));
         }
-        self.require_handed_off([target])?;
-        let batch = self.liquify_batch(target, context, alpha_locked, amount, expected, DabBatchKind::Preview)?;
+        let targets: Vec<_> = members.iter().map(|m| m.target).collect();
+        self.require_handed_off(targets)?;
+        let allowed = self.liquify_stroke_targets(StrokeTool::Brush).map_err(|_| DocumentError::InvalidLayerOperation("Liquify target changed"))?;
+        let stroke_id = self.editor.allocate_stroke_id();
+        let batches: Vec<_> = members.iter()
+            .map(|m| self.liquify_batch(stroke_id, &allowed, m, amount, DabBatchKind::Preview))
+            .collect::<Result<_, _>>()?;
         self.clear_liquify_preview();
-        self.liquify_preview = Some(batch);
+        self.liquify_preview = batches;
         self.raster_dirty = true;
         Ok(())
     }
 
     pub fn clear_liquify_preview(&mut self) {
-        if let Some(preview) = self.liquify_preview.take() {
-            self.batches.retain(|batch| batch.kind != DabBatchKind::Preview || batch.stroke_id != preview.stroke_id);
+        if !self.liquify_preview.is_empty() {
+            let ids: Vec<_> = self.liquify_preview.drain(..).map(|batch| batch.stroke_id).collect();
+            self.batches.retain(|batch| batch.kind != DabBatchKind::Preview || !ids.contains(&batch.stroke_id));
             if self.batches.is_empty() { self.pending_frame = None; }
             self.raster_dirty = true;
         }
     }
 
-    pub fn adjust_liquify(&mut self, target: SourceTarget, context: &layer_core::liquify::Context,
-        alpha_locked: bool, amount: f32, expected: &layer_core::raster::RasterRevision,
-        amend: Option<u64>) -> Result<layer_core::raster::RasterRevision, DocumentError> {
+    pub fn adjust_liquify(&mut self, members: &[LiquifyTarget<'_>], amount: f32,
+        amend: Option<u64>) -> Result<Vec<layer_core::raster::RasterRevision>, DocumentError> {
+        if members.is_empty() { return Err("Missing Liquify target".into()); }
         self.clear_liquify_preview();
-        self.require_handed_off([target])?;
+        let targets: Vec<_> = members.iter().map(|m| m.target).collect();
+        self.require_handed_off(targets.iter().copied())?;
         if amend != Some(self.checkpoint()) || self.pending_up.is_some() || self.pending_frame.is_some() {
             self.flush_pending_edits()?;
         }
-        let batch = self.liquify_batch(target, context, alpha_locked, amount, expected, DabBatchKind::Persistent)?;
-        let revision = layer_core::raster::RasterRevision::pending();
-        let edit = Edit::SetRaster { target, revision: revision.clone() };
+        let allowed = self.liquify_stroke_targets(StrokeTool::Brush).map_err(|_| DocumentError::InvalidLayerOperation("Liquify target changed"))?;
+        let stroke_id = self.editor.allocate_stroke_id();
+        let batches: Vec<_> = members.iter()
+            .map(|m| self.liquify_batch(stroke_id, &allowed, m, amount, DabBatchKind::Persistent))
+            .collect::<Result<_, _>>()?;
+        let revisions: Vec<_> = members.iter().map(|_| layer_core::raster::RasterRevision::pending()).collect();
+        let mut edits: Vec<_> = members.iter().zip(&revisions)
+            .map(|(m, revision)| Edit::SetRaster { target: m.target, revision: revision.clone() })
+            .collect();
+        let edit = if edits.len() == 1 { edits.pop().unwrap() } else { Edit::Batch(edits) };
         if amend == Some(self.checkpoint()) {
             self.editor.amend(edit)?;
-            self.batches.retain(|batch| batch.target != target
+            self.batches.retain(|batch| !targets.contains(&batch.target)
                 || batch.style.liquify.as_ref().is_none_or(|context| context.amount.is_none()));
         } else { self.editor.perform(edit)?; }
         self.release_completed_stroke();
-        self.batches.push(batch);
+        self.batches.extend(batches);
         self.raster_dirty = true;
-        Ok(revision)
+        Ok(revisions)
     }
 
     pub fn apply_edit(&mut self, edit: Edit) -> Result<(), DocumentError> {
@@ -1948,17 +2071,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn number_stroke_dabs(&mut self) {
         let mut next = self.stroke_dabs.clone();
         for batch in self.batches.iter_mut().filter(|batch| batch.kind == DabBatchKind::Persistent) {
-            batch.first_stroke_dab = if batch.stroke_start { 0 } else { next.get(&batch.stroke_id).copied().unwrap_or(0) };
-            next.insert(batch.stroke_id, batch.first_stroke_dab + u64::from(batch.dab_count));
+            let key = (batch.stroke_id, batch.target);
+            batch.first_stroke_dab = if batch.stroke_start { 0 } else { next.get(&key).copied().unwrap_or(0) };
+            next.insert(key, batch.first_stroke_dab + u64::from(batch.dab_count));
         }
     }
 
     fn carry_stroke_dabs(&mut self) {
         for batch in self.batches.iter().filter(|batch| batch.kind == DabBatchKind::Persistent) {
-            self.stroke_dabs.insert(batch.stroke_id, batch.first_stroke_dab + u64::from(batch.dab_count));
+            self.stroke_dabs.insert((batch.stroke_id, batch.target), batch.first_stroke_dab + u64::from(batch.dab_count));
         }
         let active = self.active_stroke.as_ref().map(|active| active.id);
-        self.stroke_dabs.retain(|stroke, _| Some(*stroke) == active);
+        self.stroke_dabs.retain(|(stroke, _), _| Some(*stroke) == active);
     }
 
     fn submit_prepared_frame(
@@ -2004,7 +2128,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let selection = self.display_selection().map(|s| s.into_owned());
         self.backend.set_vector_selection(self.editor.document().working.vector_items.as_ref());
         self.backend.set_working_layer(self.editor.document().working.occurrence);
-        self.backend.prepare_liquify(self.liquify_target());
+        self.backend.prepare_liquify(self.liquify_targets());
         let result = self
             .backend
             .set_selection_outline(selection.as_ref())
@@ -2043,7 +2167,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             }
         }
         if result.is_ok() && let Some(active) = &self.active_stroke {
-            let own = |batch: &&DabBatch| batch.stroke_id == active.id && batch.kind == DabBatchKind::Persistent;
+            let own = |batch: &&DabBatch| batch.stroke_id == active.id && batch.target == active.target && batch.kind == DabBatchKind::Persistent;
             if packet.dab_batches.iter().filter(own).any(|batch| batch.stroke_start) { self.admitted_samples.clear(); }
             let dabs: u64 = packet.dab_batches.iter().filter(own).map(|batch| u64::from(batch.dab_count)).sum();
             let (total, samples) = self.admitted_samples.last().copied().unwrap_or_default();
@@ -2200,13 +2324,21 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn withdraw_operation(&mut self, stroke: StrokeId) {
         let completed = stroke.0 != 0 && self.completed_stroke.as_ref().is_some_and(|completed| completed.id == stroke);
-        let owned: Vec<_> = if stroke.0 != 0 { self.completed_publication.iter().filter(|_| completed).cloned().collect() } else {
+        let owned: Vec<_> = if stroke.0 != 0 {
+            self.completed_publication.iter()
+                .chain(self.completed_extra_publications.iter().map(|(_, rev)| rev))
+                .filter(|_| completed).cloned().collect()
+        } else {
             let kept = self.completed_publication.as_ref();
-            pending_rasters(self.document()).filter(|root| !self.handed_rasters.1.contains(root) && kept != Some(root)).cloned().collect()
+            pending_rasters(self.document()).filter(|root| {
+                !self.handed_rasters.1.contains(root)
+                    && kept != Some(root)
+                    && !self.completed_extra_publications.iter().any(|(_, extra)| extra == *root)
+            }).cloned().collect()
         };
         for root in owned { let _ = root.publish(Err(MEMORY_REFUSAL.into())); }
         let active = self.active_stroke.as_ref().is_some_and(|active| active.id == stroke);
-        if active { self.cancel_active(); self.liquify_preview = None; }
+        if active { self.cancel_active(); self.liquify_preview.clear(); }
         if layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, stroke, false) || active { self.pending_frame = None; }
         if stroke.0 == 0 {
             self.restore_rasters.retain(|(target, root)| self.wet.awaits_restore(*target, root.identity()));
@@ -2247,7 +2379,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         let mut keep_pending_stamp = false;
         if active || self.batches.iter().any(|batch| batch.stroke_id == id) {
-            (self.pending_frame, self.pending_up, self.liquify_preview) = (None, None, None);
+            (self.pending_frame, self.pending_up) = (None, None);
+            self.liquify_preview.clear();
             self.pending_chunk_dabs.clear();
             layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, id, true);
             if let Some(stroke) = self.active_stroke.as_mut().filter(|_| active) {
@@ -2298,7 +2431,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.cancel_active();
         }
         self.pending_up = None;
-        self.liquify_preview = None;
+        self.liquify_preview.clear();
         self.rebuild_completed = false;
         self.release_completed_stroke();
         self.recently_published_stamp = None;
@@ -2532,11 +2665,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some(active) = &mut self.active_stroke {
             active.ruler = ruler;
         }
-        let target_id = self
-            .active_stroke
-            .as_ref()
-            .map_or_else(|| self.document().drawing_target().or(self.document().working.target), |s| Some(s.target));
-        let offset = layer_core::offsets::point(target_id.map_or_default(|target| self.document().target_offset(target)));
+        let offset = self.stroke_space_offset(&event);
         transform.surface_to_document[4] -= offset.x;
         transform.surface_to_document[5] -= offset.y;
         match event.phase {
@@ -2544,20 +2673,47 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 self.estimates.clear();
                 self.transform_preview = None;
                 let mut tool = self.stroke_tool(&event);
-                let Ok(StrokeTarget {
+                let mut brush = self.stroke_brush(&event);
+                let is_liquify = brush.execution == BrushExecution::Liquify && self.settings.retouch.is_none();
+                let mut resolved_targets = if is_liquify {
+                    let Ok(targets) = self.liquify_stroke_targets(tool) else { return Ok(()); };
+                    targets
+                } else {
+                    let Ok(target) = self.stroke_target(tool) else { return Ok(()); };
+                    vec![target]
+                };
+                if is_liquify && brush.deform.mode == layer_core::LiquifyMode::Reconstruct
+                    && !resolved_targets.first().is_some_and(|t| t.mask)
+                {
+                    let doc = self.document();
+                    resolved_targets.retain(|member| {
+                        let SourceTarget::Paint(handle) = member.target else { return false; };
+                        doc.scene().paint(handle)
+                            .is_some_and(|source| layer_core::liquify::Context::for_source(source, member.alpha_locked).field.is_some())
+                    });
+                    if resolved_targets.is_empty() { return Ok(()); }
+                }
+                let StrokeTarget {
                     target,
                     mask: is_mask,
                     alpha_locked,
                     inverted,
-                }) = self.stroke_target(tool)
-                else {
-                    return Ok(());
+                } = resolved_targets.remove(0);
+                let primary_offset = layer_core::offsets::point(self.document().target_offset(target));
+                let liquify_document_space = is_liquify && !is_mask;
+                let primary_delta = if liquify_document_space {
+                    transform.surface_to_document[4] += offset.x;
+                    transform.surface_to_document[5] += offset.y;
+                    [-primary_offset.x, -primary_offset.y]
+                } else {
+                    transform.surface_to_document[4] += offset.x - primary_offset.x;
+                    transform.surface_to_document[5] += offset.y - primary_offset.y;
+                    [0., 0.]
                 };
                 if self.retouch_refusal(target).is_some() {
                     return Ok(());
                 }
                 let id = self.editor.allocate_stroke_id();
-                let mut brush = self.stroke_brush(&event);
                 let mut feedback = self.settings.instant_feedback;
                 if is_mask {
                     brush = brush.normalized_for_mask();
@@ -2580,7 +2736,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     && let Some(source) = self.document().scene().paint(handle)
                 {
                     style.liquify = Some(std::sync::Arc::new(layer_core::liquify::Context::for_source(source, alpha_locked)));
-                    if brush.deform.mode == layer_core::LiquifyMode::Reconstruct && style.liquify.as_ref().is_some_and(|c| c.field.is_none()) { return Ok(()); }
                 }
                 self.late_clone = self.late_clone();
                 style.blend_space = if is_mask { layer_core::BlendSpace::Linear } else { self.document().composition().blend };
@@ -2589,6 +2744,37 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 style.selection = self.document().working.selection.as_ref().map(|selection| {
                     std::sync::Arc::new(selection.translated(layer_core::offsets::point(self.document().target_offset(target).map(|v| -v))))
                 });
+                let free_tiles = layer_core::ProjectLimits::default().tile_capacity().saturating_sub(self.document().saved_tiles());
+                let extra_targets: Vec<ExtraLiquifyTarget> = resolved_targets.into_iter().filter_map(|member| {
+                    let SourceTarget::Paint(handle) = member.target else { return None; };
+                    let doc = self.document();
+                    let source = doc.scene().paint(handle)?;
+                    let mut member_style = style.clone();
+                    member_style.alpha_locked = member.alpha_locked;
+                    member_style.liquify = Some(std::sync::Arc::new(layer_core::liquify::Context::for_source(source, member.alpha_locked)));
+                    let member_offset = layer_core::offsets::point(doc.target_offset(member.target));
+                    member_style.selection = doc.working.selection.as_ref().map(|selection| {
+                        std::sync::Arc::new(selection.translated(layer_core::offsets::point(doc.target_offset(member.target).map(|v| -v))))
+                    });
+                    let member_before = doc.target_raster(member.target)?.clone();
+                    let member_room = TileRoom {
+                        before: member_before.try_data().and_then(Result::ok),
+                        plane: layer_core::raster::RasterPlane::Color,
+                        layer_planes: 2,
+                        pages: doc.target_extent(member.target).map(|side| side.div_ceil(layer_core::raster::TILE_SIZE)),
+                        free: free_tiles,
+                        added: Default::default(),
+                        refused: false,
+                        watercolor: false,
+                    };
+                    Some(ExtraLiquifyTarget {
+                        target: member.target,
+                        before: member_before,
+                        style: member_style,
+                        delta: [-member_offset.x, -member_offset.y],
+                        room: member_room,
+                    })
+                }).collect();
                 let before = self.document().target_raster(target).unwrap().clone();
                 if brush.is_stamp() {
                     let admitted = self.stamp_journal.begin(id, target, Some(before.clone()));
@@ -2596,13 +2782,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 self.recently_published_stamp = None;
                 (self.completed_stroke, self.completed_publication, self.completed_before, self.completed_dab_limit, self.completed_clone_start) = (None, None, None, None, None);
+                self.completed_extra_publications.clear();
                 self.admitted_samples.clear();
                 let room = TileRoom {
                     before: before.try_data().and_then(Result::ok),
                     plane: if is_mask { layer_core::raster::RasterPlane::Mask } else { layer_core::raster::RasterPlane::Color },
                     layer_planes: if is_mask { 1 } else { 2 },
                     pages: self.document().target_extent(target).map(|side| side.div_ceil(layer_core::raster::TILE_SIZE)),
-                    free: layer_core::ProjectLimits::default().tile_capacity().saturating_sub(self.document().saved_tiles()),
+                    free: free_tiles,
                     added: Default::default(),
                     refused: false,
                     watercolor: !is_mask && style.execution == BrushExecution::Watercolor && style.mode == layer_render::DabMode::Paint,
@@ -2620,6 +2807,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     before,
                     id,
                     target,
+                    primary_delta,
+                    extra_targets,
                     tool,
                     brush,
                     style,
@@ -2823,9 +3012,33 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let refused = active.room.refused;
         let generated = self.dabs.len();
         let mut kept = start;
+        let total_whole = active.room.whole().saturating_add(active.extra_targets.iter().map(|e| e.room.whole()).sum::<usize>());
         for index in start..generated {
             let dab = self.dabs[index];
-            if active.room.admits(dab) {
+            let primary_dab = translate_dab(dab, active.primary_delta);
+            let admitted = if active.extra_targets.is_empty() {
+                active.room.admits(primary_dab)
+            } else if active.room.free >= total_whole {
+                true
+            } else {
+                let primary_fresh = active.room.fresh_tiles(primary_dab);
+                let extra_fresh: Vec<_> = active.extra_targets.iter()
+                    .map(|extra| extra.room.fresh_tiles(translate_dab(dab, extra.delta)))
+                    .collect();
+                let total = primary_fresh.len() + extra_fresh.iter().map(Vec::len).sum::<usize>();
+                if total > active.room.free {
+                    active.room.refused = true;
+                    false
+                } else {
+                    active.room.free -= total;
+                    active.room.added.extend(primary_fresh);
+                    for (extra, fresh) in active.extra_targets.iter_mut().zip(extra_fresh) {
+                        extra.room.added.extend(fresh);
+                    }
+                    true
+                }
+            };
+            if admitted {
                 self.dabs[kept] = dab;
                 kept += 1;
             }
@@ -2965,7 +3178,20 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if self.dabs.len() == start {
                 continue;
             }
-            let damage = damage_for_dabs(&self.dabs[start..]);
+            let primary_count = self.dabs.len() - start;
+            let raw_damage = damage_for_dabs(&self.dabs[start..]);
+            let (primary_delta, extras): ([f32; 2], Vec<_>) = {
+                let active = self.active_stroke.as_ref().expect("stroke remains active");
+                (
+                    active.primary_delta,
+                    active.extra_targets.iter().map(|e| (e.target, e.style.clone(), e.delta)).collect(),
+                )
+            };
+            let extra_slices: Vec<_> = extras.into_iter().map(|(extra_target, extra_style, delta)| {
+                let (first_dab, extra_damage) = push_translated_dabs(&mut self.dabs, start, primary_count, delta, raw_damage);
+                (extra_target, extra_style, first_dab, extra_damage)
+            }).collect();
+            let damage = translate_dabs_in_place(&mut self.dabs[start..start + primary_count], primary_delta, raw_damage);
             push_batches(
                 &mut self.batches,
                 &self.dabs,
@@ -2977,12 +3203,31 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     stroke_start,
                     stroke_end: false,
                     first_dab: start.min(u32::MAX as usize) as u32,
-                    dab_count: (self.dabs.len() - start).min(u32::MAX as usize) as u32,
+                    dab_count: primary_count.min(u32::MAX as usize) as u32,
                     first_stroke_dab: 0,
                     style: style.clone(),
                     damage,
                 },
             );
+            for (extra_target, extra_style, first_dab, extra_damage) in extra_slices {
+                push_batches(
+                    &mut self.batches,
+                    &self.dabs,
+                    DabBatch {
+                        preview_end: None,
+                        stroke_id,
+                        target: extra_target,
+                        kind: DabBatchKind::Persistent,
+                        stroke_start,
+                        stroke_end: false,
+                        first_dab: first_dab.min(u32::MAX as usize) as u32,
+                        dab_count: primary_count.min(u32::MAX as usize) as u32,
+                        first_stroke_dab: 0,
+                        style: extra_style,
+                        damage: extra_damage,
+                    },
+                );
+            }
             let active = self.active_stroke.as_mut().expect("stroke remains active");
             active.persistent_started = true;
             active.committed_chunk_dabs = active.committed_chunk_dabs.saturating_add(chunk_len);
@@ -2997,29 +3242,35 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn finish_persistent_stroke(&mut self) {
         let active = self.active_stroke.as_ref().expect("stroke is active");
-        if let Some(batch) =
-            self.batches.iter_mut().rev().find(|batch| {
-                batch.stroke_id == active.id && batch.kind == DabBatchKind::Persistent
-            })
-        {
-            batch.stroke_end = true;
-            return;
+        let targets: Vec<_> = std::iter::once((active.target, active.style.clone()))
+            .chain(active.extra_targets.iter().map(|e| (e.target, e.style.clone())))
+            .collect();
+        let (id, started) = (active.id, active.persistent_started);
+        for (target, style) in targets {
+            if let Some(batch) =
+                self.batches.iter_mut().rev().find(|batch| {
+                    batch.stroke_id == id && batch.target == target && batch.kind == DabBatchKind::Persistent
+                })
+            {
+                batch.stroke_end = true;
+                continue;
+            }
+            // Preserve pen-up even when spacing emitted no contact in this frame.
+            // Stateful renderers still need to finalize accumulated stroke state.
+            self.batches.push(DabBatch {
+                preview_end: None,
+                stroke_id: id,
+                target,
+                kind: DabBatchKind::Persistent,
+                stroke_start: !started,
+                stroke_end: true,
+                first_dab: self.dabs.len().min(u32::MAX as usize) as u32,
+                dab_count: 0,
+                first_stroke_dab: 0,
+                style,
+                damage: Rect::EMPTY,
+            });
         }
-        // Preserve pen-up even when spacing emitted no contact in this frame.
-        // Stateful renderers still need to finalize accumulated stroke state.
-        self.batches.push(DabBatch {
-            preview_end: None,
-            stroke_id: active.id,
-            target: active.target,
-            kind: DabBatchKind::Persistent,
-            stroke_start: !active.persistent_started,
-            stroke_end: true,
-            first_dab: self.dabs.len().min(u32::MAX as usize) as u32,
-            dab_count: 0,
-            first_stroke_dab: 0,
-            style: active.style.clone(),
-            damage: Rect::EMPTY,
-        });
     }
 
     fn build_predicted_preview(
@@ -3028,7 +3279,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         presentation_timestamp_ns: Option<u64>,
         boundary: bool,
     ) {
-        if let Some(batch) = &self.liquify_preview { self.batches.push(batch.clone()); }
+        self.batches.extend(self.liquify_preview.iter().cloned());
         self.prepare_landing();
         let Some(active) = self.active_stroke.as_mut() else {
             return;
@@ -3102,27 +3353,56 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if self.dabs.len() == start && !(active.persistent_started && active.style.execution == BrushExecution::Liquify) {
             return;
         }
-        let damage = damage_for_dabs(&self.dabs[start..]);
+        let primary_count = self.dabs.len().saturating_sub(start);
+        let raw_damage = damage_for_dabs(&self.dabs[start..]);
+        let preview_end = self.dabs[start..]
+            .iter()
+            .rposition(|dab| dab.is_completion() && dab.previous_contact[2..] == [0.; 2])
+            .map(|index| index as u32);
+        let (stroke_id, primary_target, stroke_start, primary_style, primary_delta) =
+            (active.id, active.target, !active.persistent_started, active.style.clone(), active.primary_delta);
+        let extras: Vec<_> = active.extra_targets.iter().map(|e| (e.target, e.style.clone(), e.delta)).collect();
+        let extra_slices: Vec<_> = extras.into_iter().map(|(extra_target, extra_style, delta)| {
+            let (first_dab, extra_damage) = push_translated_dabs(&mut self.dabs, start, primary_count, delta, raw_damage);
+            (extra_target, extra_style, first_dab, extra_damage)
+        }).collect();
+        let damage = translate_dabs_in_place(&mut self.dabs[start..start + primary_count], primary_delta, raw_damage);
         push_batches(
             &mut self.batches,
             &self.dabs,
             DabBatch {
-                preview_end: self.dabs[start..]
-                    .iter()
-                    .rposition(|dab| dab.is_completion() && dab.previous_contact[2..] == [0.; 2])
-                    .map(|index| index as u32),
-                stroke_id: active.id,
-                target: active.target,
+                preview_end,
+                stroke_id,
+                target: primary_target,
                 kind: DabBatchKind::Preview,
-                stroke_start: !active.persistent_started,
+                stroke_start,
                 stroke_end: false,
                 first_dab: start.min(u32::MAX as usize) as u32,
-                dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize) as u32,
+                dab_count: primary_count.min(u32::MAX as usize) as u32,
                 first_stroke_dab: 0,
-                style: active.style.clone(),
+                style: primary_style,
                 damage,
             },
         );
+        for (extra_target, extra_style, first_dab, extra_damage) in extra_slices {
+            push_batches(
+                &mut self.batches,
+                &self.dabs,
+                DabBatch {
+                    preview_end,
+                    stroke_id,
+                    target: extra_target,
+                    kind: DabBatchKind::Preview,
+                    stroke_start,
+                    stroke_end: false,
+                    first_dab: first_dab.min(u32::MAX as usize) as u32,
+                    dab_count: primary_count.min(u32::MAX as usize) as u32,
+                    first_stroke_dab: 0,
+                    style: extra_style,
+                    damage: extra_damage,
+                },
+            );
+        }
     }
 
     #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
@@ -3181,7 +3461,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     }
                     if liquify {
                         if point_index + 1 != stroke.points.len() { continue; }
-                        damage = damage_for_dabs(&self.dabs);
+                        let delta = if matches!(stroke.target, SourceTarget::Coverage(_)) {
+                            [0., 0.]
+                        } else {
+                            let o = layer_core::offsets::point(self.document().target_offset(stroke.target));
+                            [-o.x, -o.y]
+                        };
+                        let raw_damage = damage_for_dabs(&self.dabs);
+                        damage = translate_dabs_in_place(&mut self.dabs, delta, raw_damage);
                     }
                     if self.dabs.len() == start {
                         continue;
@@ -3246,25 +3533,53 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 replay_dabs.truncate(active.committed_chunk_dabs.min(replay_dabs.len()));
                 if !replay_dabs.is_empty() {
                     let start = self.dabs.len();
+                    let primary_count = replay_dabs.len();
                     self.dabs.extend_from_slice(&replay_dabs);
-                    let damage = damage_for_dabs(&self.dabs[start..]);
+                    let raw_damage = damage_for_dabs(&self.dabs[start..]);
+                    let (stroke_id, primary_target, primary_style, primary_delta) =
+                        (active.id, active.target, active.style.clone(), active.primary_delta);
+                    let extras: Vec<_> = active.extra_targets.iter().map(|e| (e.target, e.style.clone(), e.delta)).collect();
+                    let extra_slices: Vec<_> = extras.into_iter().map(|(extra_target, extra_style, delta)| {
+                        let (first_dab, extra_damage) = push_translated_dabs(&mut self.dabs, start, primary_count, delta, raw_damage);
+                        (extra_target, extra_style, first_dab, extra_damage)
+                    }).collect();
+                    let damage = translate_dabs_in_place(&mut self.dabs[start..start + primary_count], primary_delta, raw_damage);
                     push_batches(
                         &mut self.batches,
                         &self.dabs,
                         DabBatch {
                             preview_end: None,
-                            stroke_id: active.id,
-                            target: active.target,
+                            stroke_id,
+                            target: primary_target,
                             kind: DabBatchKind::Persistent,
                             stroke_start: true,
                             stroke_end: false,
                             first_dab: start.min(u32::MAX as usize) as u32,
-                            dab_count: replay_dabs.len().min(u32::MAX as usize) as u32,
+                            dab_count: primary_count.min(u32::MAX as usize) as u32,
                             first_stroke_dab: 0,
-                            style: active.style.clone(),
+                            style: primary_style,
                             damage,
                         },
                     );
+                    for (extra_target, extra_style, first_dab, extra_damage) in extra_slices {
+                        push_batches(
+                            &mut self.batches,
+                            &self.dabs,
+                            DabBatch {
+                                preview_end: None,
+                                stroke_id,
+                                target: extra_target,
+                                kind: DabBatchKind::Persistent,
+                                stroke_start: true,
+                                stroke_end: false,
+                                first_dab: first_dab.min(u32::MAX as usize) as u32,
+                                dab_count: primary_count.min(u32::MAX as usize) as u32,
+                                first_stroke_dab: 0,
+                                style: extra_style,
+                                damage: extra_damage,
+                            },
+                        );
+                    }
                 }
                 return;
             }
@@ -3424,13 +3739,34 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         publication.bound_pending_tiles(tile_bound);
         self.completed_before = Some(active.before);
         self.completed_clone_start = active.clone_start;
-        self.editor
-            .perform(Edit::SetRaster {
+        let mut extra_publications = Vec::with_capacity(active.extra_targets.len());
+        let edit = if active.extra_targets.is_empty() {
+            Edit::SetRaster {
                 target: active.target,
                 revision: publication.clone(),
-            })
+            }
+        } else {
+            let mut edits = Vec::with_capacity(active.extra_targets.len() + 1);
+            edits.push(Edit::SetRaster {
+                target: active.target,
+                revision: publication.clone(),
+            });
+            for extra in active.extra_targets {
+                let extra_pub = layer_core::raster::RasterRevision::pending();
+                extra_pub.bound_pending_tiles(extra.room.bound_with_free(&extra.before, active.room.free));
+                edits.push(Edit::SetRaster {
+                    target: extra.target,
+                    revision: extra_pub.clone(),
+                });
+                extra_publications.push((extra.target, extra_pub));
+            }
+            Edit::Batch(edits)
+        };
+        self.editor
+            .perform(edit)
             .map_err(EngineError::Document)?;
         self.completed_publication = Some(publication);
+        self.completed_extra_publications = extra_publications;
         if active.persistent_started
             && let Some(color) = active.paint_color
         {
@@ -3550,6 +3886,35 @@ fn push_slice(
         damage: damage_for_dabs(slice),
     });
     *started = true;
+}
+
+fn translate_dab(mut dab: Dab, delta: [f32; 2]) -> Dab {
+    dab.center.x += delta[0];
+    dab.center.y += delta[1];
+    dab
+}
+
+fn translate_dabs_in_place(dabs: &mut [Dab], delta: [f32; 2], damage: Rect) -> Rect {
+    if delta == [0., 0.] || dabs.is_empty() {
+        return damage;
+    }
+    for dab in dabs.iter_mut() {
+        dab.center.x += delta[0];
+        dab.center.y += delta[1];
+    }
+    damage_for_dabs(dabs)
+}
+
+fn push_translated_dabs(dabs: &mut Vec<Dab>, start: usize, count: usize, delta: [f32; 2], damage: Rect) -> (usize, Rect) {
+    if delta == [0., 0.] || count == 0 {
+        return (start, damage);
+    }
+    let first = dabs.len();
+    dabs.reserve(count);
+    for index in start..start + count {
+        dabs.push(translate_dab(dabs[index], delta));
+    }
+    (first, damage_for_dabs(&dabs[first..]))
 }
 
 fn push_batches(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBatch) {
@@ -4018,28 +4383,31 @@ mod tests {
         original.raster = original.raster.without_liquify();
         source.raster.set_liquify(Arc::new(layer_core::liquify::State::new(
             Arc::new(original), Arc::new(PreviewField), &source, false)));
-        let (_, context, alpha_locked) = engine.liquify_context().unwrap();
+        let member = engine.liquify_contexts().into_iter().next().unwrap();
         let expected = source.raster.clone();
-        engine.preview_liquify(target, &context, alpha_locked, 0.5, &expected).unwrap();
+        let slice = [LiquifyTarget { target: member.target, context: &member.context, alpha_locked: member.alpha_locked, expected: &expected }];
+        engine.preview_liquify(&slice, 0.5).unwrap();
         engine.clear_liquify_preview();
 
-        let other = engine.liquify_batch(target, &context, alpha_locked, 0.5, &expected, DabBatchKind::Persistent).unwrap();
+        let allowed = engine.liquify_stroke_targets(StrokeTool::Brush).unwrap();
+        let stroke_id = engine.editor.allocate_stroke_id();
+        let other = engine.liquify_batch(stroke_id, &allowed, &slice[0], 0.5, DabBatchKind::Persistent).unwrap();
         engine.batches.push(other);
-        assert!(engine.preview_liquify(target, &context, alpha_locked, 0.4, &expected).is_err());
-        assert!(engine.liquify_preview.is_none());
+        assert!(engine.preview_liquify(&slice, 0.4).is_err());
+        assert!(engine.liquify_preview.is_empty());
         engine.batches.clear();
 
         engine.pending_frame = Some(PreparedFrame { reset: false, time: 0., steps: None, held: false });
-        assert!(engine.preview_liquify(target, &context, alpha_locked, 0.4, &expected).is_err());
-        assert!(engine.liquify_preview.is_none());
+        assert!(engine.preview_liquify(&slice, 0.4).is_err());
+        assert!(engine.liquify_preview.is_empty());
         engine.pending_frame = None;
 
         engine.set_brush(default_brush(DefaultBrushPreset::LiquifyPush)).unwrap();
         input.push(event(1, PenPhase::Down, 32.)).unwrap();
         engine.render_frame_at(10_000_000).unwrap();
         assert!(engine.active_stroke.is_some());
-        assert!(engine.preview_liquify(target, &context, alpha_locked, 0.4, &expected).is_err());
-        assert!(engine.liquify_preview.is_none());
+        assert!(engine.preview_liquify(&slice, 0.4).is_err());
+        assert!(engine.liquify_preview.is_empty());
     }
 
     #[test]
@@ -11099,6 +11467,130 @@ mod tests {
                     accepted_bounds
                 );
             }
+        }
+    }
+
+    #[test]
+    fn liquify_dabs_match_document_space_translation_across_layer_offsets() {
+        use layer_core::authored::{Artwork, Occurrence, OccurrenceContent, PaintSource, PortableId};
+        use layer_core::color::LayerColorMode;
+        #[derive(Default)]
+        struct Capture {
+            inner: RecordingRenderer,
+            by_target: std::collections::BTreeMap<SourceTarget, Vec<Dab>>,
+        }
+        impl CanvasRenderer for Capture {
+            type Error = BackendError;
+            fn document_color(&self) -> layer_core::color::DocumentColor { self.inner.document_color() }
+            fn resize_surface(&mut self, w: u32, h: u32) -> Result<(), Self::Error> { self.inner.resize_surface(w, h) }
+            fn prepare_asset(&mut self, a: &AssetId, i: HostImage<'_>) -> Result<(), Self::Error> { self.inner.prepare_asset(a, i) }
+            fn release_asset(&mut self, a: &AssetId) { self.inner.release_asset(a) }
+            fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+                for b in packet.dab_batches.iter().filter(|b| b.kind == DabBatchKind::Persistent) {
+                    let s = b.first_dab as usize;
+                    let e = s + b.dab_count as usize;
+                    self.by_target.entry(b.target).or_default().extend_from_slice(&packet.dabs[s..e]);
+                }
+                self.inner.submit(packet)
+            }
+            fn poll_pending(&mut self, v: ViewState) -> Result<(), Self::Error> { self.inner.poll_pending(v) }
+            fn has_pending_submission(&self) -> bool { self.inner.has_pending_submission() }
+            fn wet_status(&mut self) -> layer_render::WetStatus { self.inner.wet_status() }
+            fn end_wash(&mut self, t: SourceTarget, p: layer_core::raster::RasterIdentity) { self.inner.end_wash(t, p) }
+            fn set_display_rate(&mut self, h: u32) { self.inner.set_display_rate(h) }
+        }
+        let offsets = [[0, 0], [-24, 5], [15, 16], [6, -22]];
+        let make_doc = || {
+            let mut art = Artwork::new([640, 480]).unwrap();
+            let mut rows = Vec::new();
+            let mut targets = Vec::new();
+            for (n, offset) in offsets.into_iter().enumerate() {
+                let paint = art.paint.insert(PortableId::random(), PaintSource {
+                    color_mode: LayerColorMode::FullColor, domain: [640, 480], raster: Default::default(), base: None, operations: Arc::default(),
+                }).unwrap();
+                let mut occ = Occurrence::new(OccurrenceContent::Paint(paint), format!("Paint {n}"));
+                occ.offset = offset;
+                rows.push(art.occurrences.insert(PortableId::random(), occ).unwrap());
+                targets.push(SourceTarget::Paint(paint));
+            }
+            let root = art.compositions.get(art.root).unwrap().result;
+            art.stacks.get_mut(root).unwrap().entries = rows.clone();
+            (Document::from_artwork(art).unwrap(), rows, targets)
+        };
+        let d2s = [0.9140625f32, 0., 0., 0.9140625, 366.5, 272.625];
+        let inv = 1. / 0.9140625f32;
+        let s2d = [inv, 0., 0., inv, -366.5 * inv, -272.625 * inv];
+        let transform = ViewTransform { revision: 1, surface_to_document: s2d };
+        let v = ViewState { width_px: 1280, height_px: 900, document_to_surface: d2s };
+        let run = |indices: &[usize]| {
+            let (doc, rows, targets) = make_doc();
+            let mut cap = Capture::default();
+            cap.inner.size = [1280, 900];
+            let (mut input, consumer) = input_queue(256);
+            let mut engine = CanvasEngine::new(cap, doc, consumer, v, transform).unwrap();
+            let mut w = engine.document().working.clone();
+            w.occurrence = Some(rows[indices[0]]);
+            w.target = Some(targets[indices[0]]);
+            w.layer_selection = indices.iter().map(|&i| rows[i]).collect();
+            engine.apply_edit(Edit::Working(w)).unwrap();
+            let mut brush = default_brush(DefaultBrushPreset::LiquifyPush);
+            brush.diameter = 180.;
+            engine.set_brush(brush).unwrap();
+            let start_ns = 3_000_000_000u64;
+            for i in 0..21u64 {
+                let u = 195. + i as f32 * 7.;
+                let vv = 185. + i as f32 * 3.;
+                let ts = start_ns + i * 16_000_000;
+                input.push(PenEvent {
+                    sequence: i + 1,
+                    timestamp_ns: ts,
+                    phase: if i == 0 { PenPhase::Down } else { PenPhase::Move },
+                    tool: ToolKind::Pen,
+                    device_id: 0,
+                    surface_position: Point { x: d2s[0] * u + d2s[4], y: d2s[3] * vv + d2s[5] },
+                    pressure: 1.,
+                    tilt_radians: [0.; 2],
+                    twist_radians: 0.,
+                    distance: 0.,
+                    view_revision: 1,
+                    flags: SampleFlags::NONE,
+                }).unwrap();
+                engine.render_frame_at(ts).unwrap();
+            }
+            let up_ts = start_ns + 21 * 16_000_000;
+            input.push(PenEvent {
+                sequence: 22,
+                timestamp_ns: up_ts,
+                phase: PenPhase::Up,
+                tool: ToolKind::Pen,
+                device_id: 0,
+                surface_position: Point { x: d2s[0] * (195. + 20. * 7.) + d2s[4], y: d2s[3] * (185. + 20. * 3.) + d2s[5] },
+                pressure: 0.,
+                tilt_radians: [0.; 2],
+                twist_radians: 0.,
+                distance: 0.,
+                view_revision: 1,
+                flags: SampleFlags::NONE,
+            }).unwrap();
+            let mut now = up_ts;
+            for _ in 0..40 {
+                engine.render_frame_at(now).unwrap();
+                now += 16_000_000;
+            }
+            (targets, std::mem::take(&mut engine.backend_mut().by_target))
+        };
+        let (doc_targets, doc_run) = run(&[0]);
+        let doc_dabs = &doc_run[&doc_targets[0]];
+        assert!(!doc_dabs.is_empty());
+        let (multi_targets, multi) = run(&[1, 2, 3]);
+        for n in 1..4 {
+            let expected: Vec<_> = doc_dabs
+                .iter()
+                .map(|&dab| translate_dab(dab, [-offsets[n][0] as f32, -offsets[n][1] as f32]))
+                .collect();
+            assert_eq!(multi[&multi_targets[n]], expected, "multi-layer member {n} dabs diverged from translated document-space dabs");
+            let (single_targets, single) = run(&[n]);
+            assert_eq!(single[&single_targets[n]], expected, "single-layer member {n} dabs diverged from translated document-space dabs");
         }
     }
 }

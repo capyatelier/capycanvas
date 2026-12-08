@@ -446,6 +446,7 @@ commands-clone-an-aligned-stroke-first = 先に、サンプル位置のずれを
 commands-already-at-the-maximum-zoom = すでに最大のズームです。
 commands-already-at-the-minimum-zoom = すでに最小のズームです。
 commands-the-active-layer-is-locked = 編集中のレイヤーはロックされています。
+commands-a-selected-layer-is-locked = 選択したレイヤーがロックされています。
 commands-select-unlocked-paint-content-or-a-layer-mask = ロックされていない描画内容か、レイヤーマスクを選んでください。
 commands-select-a-paint-layer = 描画レイヤーを選んでください。
 commands-the-layer-is-already-at-the-top = このレイヤーはすでに最上部です。

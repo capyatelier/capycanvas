@@ -3463,3 +3463,217 @@ fn watercolor_drying_time_panel_slider_scales_drying_and_persists_across_relaunc
         let _ = std::fs::remove_dir_all(directory);
     }
 }
+
+#[test]
+fn multi_layer_liquify_push_export_matches_individual_layers() {
+    use ctk_headless::{HeadlessEvent, PenPhase, PenTool, PresentationMode};
+    use ctk_runtime::services::FileChoice;
+    use layer_core::authored::{Artwork, Occurrence, OccurrenceContent, PaintSource, PortableId};
+    use layer_core::color::{DocumentColor, LayerColorMode};
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TILE_SIZE, TileBlob, TileKey};
+    use layer_core::{DefaultBrushPreset, Document, LayerBlend};
+    use layer_ui::LayerAction;
+    use layer_ui_owner::FileHandle;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    const EXTENT: [u32; 2] = [640, 480];
+    const LONG: Duration = Duration::from_secs(90);
+
+    let make_raster = |n: usize| -> RasterRevision {
+        let mut data = RasterData::default();
+        let desc = DocumentColor::default().paint_descriptor();
+        for ty in 0..EXTENT[1].div_ceil(TILE_SIZE) {
+            for tx in 0..EXTENT[0].div_ceil(TILE_SIZE) {
+                let mut pixels = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+                for y in 0..TILE_SIZE {
+                    for x in 0..TILE_SIZE {
+                        let px = tx * TILE_SIZE + x;
+                        let py = ty * TILE_SIZE + y;
+                        let inside = px < EXTENT[0] && py < EXTENT[1];
+                        let bounds = (96..544).contains(&px) && (96..384).contains(&py);
+                        let boundary = px == 96 || px == 543 || py == 96 || py == 383;
+                        let pattern = (px / (25 + 5 * n as u32) + py / (33 + 7 * n as u32)).is_multiple_of(3);
+                        let mut color: [u8; 4] = match n {
+                            0 => [198, 64, 77, 255],
+                            1 => [42, 173, 106, 255],
+                            2 => [32, 117, 231, 255],
+                            _ => [245, 241, 235, 255],
+                        };
+                        if n < 3 {
+                            color[0] = color[0].saturating_sub((px % 70) as u8);
+                            color[1] = color[1].saturating_sub((py % 40) as u8);
+                        }
+                        if inside && (n == 3 || bounds && (boundary || pattern)) {
+                            let i = ((y * TILE_SIZE + x) * 4) as usize;
+                            pixels[i..i + 4].copy_from_slice(&color);
+                        }
+                    }
+                }
+                if pixels.iter().any(|&v| v != 0) {
+                    data.tiles.insert(
+                        TileKey { plane: RasterPlane::Color, coordinate: [tx, ty] },
+                        RasterTile::backed(TileBlob::encode(desc, &pixels).unwrap()),
+                    );
+                }
+            }
+        }
+        RasterRevision::backed(data)
+    };
+
+    let make_project = |alpha_lock: bool| -> Document {
+        let mut art = Artwork::new(EXTENT).unwrap();
+        let mut rows = Vec::new();
+        for n in 0..4 {
+            let paint = art.paint.insert(
+                PortableId::random(),
+                PaintSource {
+                    color_mode: LayerColorMode::FullColor,
+                    domain: EXTENT,
+                    raster: make_raster(n),
+                    base: None,
+                    operations: Arc::default(),
+                },
+            ).unwrap();
+            let mut occurrence = Occurrence::new(
+                OccurrenceContent::Paint(paint),
+                if n == 3 { "Background".into() } else { format!("Paint {n}") },
+            );
+            occurrence.offset = if n < 3 { [[-24, 5], [15, 16], [6, -22]][n] } else { [0, 0] };
+            occurrence.opacity = [0.65, 0.8, 1., 1.][n];
+            if n == 1 { occurrence.blend = LayerBlend::Multiply; }
+            occurrence.alpha_locked = alpha_lock && n == 2;
+            rows.push(art.occurrences.insert(PortableId::random(), occurrence).unwrap());
+        }
+        let root = art.compositions.get(art.root).unwrap().result;
+        art.stacks.get_mut(root).unwrap().entries = rows;
+        Document::from_artwork(art).unwrap()
+    };
+
+    let snap = |app: &HeadlessApp| -> Arc<layer_ui::UiSnapshot> {
+        app.app().shared.model.snapshot.load().as_ref().as_ref().unwrap().clone()
+    };
+    let wait_for = |app: &HeadlessApp, done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| {
+        assert!(
+            app.wait_until(LONG, || {
+                app.advance_frame();
+                done(&snap(app))
+            }),
+            "wait failed; host={:?}",
+            snap(app).host
+        );
+    };
+    let invoke_cmd = |app: &HeadlessApp, command: CommandId| {
+        let s = snap(app);
+        let state = s.commands.iter().find(|c| c.id == command).unwrap();
+        assert!(state.enabled, "{command:?}: {:?}", state.disabled_reason);
+        app.app().dispatch(UiAction::Invoke { command }).unwrap();
+    };
+    let select = |app: &HeadlessApp, ids: &[u64]| {
+        app.app().dispatch(UiAction::Layer { action: LayerAction::Select { id: ids[0], mask: false } }).unwrap();
+        for &id in &ids[1..] {
+            app.app().dispatch(UiAction::Layer { action: LayerAction::ToggleSelection { id } }).unwrap();
+        }
+        wait_for(app, &|s| ids.iter().all(|id| s.document.layers.iter().any(|r| r.id == *id && r.selected)));
+        app.wait_idle(LONG).unwrap();
+    };
+    let push_stroke = |app: &HeadlessApp, ids: &[u64]| {
+        select(app, ids);
+        invoke_cmd(app, CommandId::Liquify);
+        app.app().dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::LiquifyPush as u32 }).unwrap();
+        app.app().dispatch(UiAction::SetBrushSize { value: 180. }).unwrap();
+        app.wait_compiled(LONG).unwrap();
+        let before = snap(app);
+        let revisions = |s: &layer_ui::UiSnapshot| -> Vec<u64> {
+            ids.iter().map(|id| s.document.layers.iter().find(|r| r.id == *id).unwrap().paint_revision).collect()
+        };
+        let old = revisions(&before);
+        let [a, b, c, d, x, y] = before.camera.document_to_surface();
+        let points: Vec<_> = (0..21).map(|i| {
+            let u = 195. + i as f32 * 7.;
+            let v = 185. + i as f32 * 3.;
+            ([a * u + c * v + x, b * u + d * v + y], 1.)
+        }).collect();
+        app.presentation().set_mode(PresentationMode::Manual);
+        for (index, &(position_logical, pressure)) in points.iter().enumerate() {
+            if index > 0 { app.advance_ms(16); }
+            let phase = if index == 0 { PenPhase::Down } else { PenPhase::Move };
+            let stamp = app.inject(HeadlessEvent::Pen {
+                phase, position_logical, pressure, tilt_radians: [0.; 2], twist_radians: 0., distance: 0., tool: PenTool::Pen,
+            });
+            app.sync_shell();
+            app.app().query_owner().unwrap();
+            app.tick_vblank_at(stamp);
+        }
+        app.advance_ms(16);
+        app.inject(HeadlessEvent::Pen {
+            phase: PenPhase::Up, position_logical: points.last().unwrap().0, pressure: 0.,
+            tilt_radians: [0.; 2], twist_radians: 0., distance: 0., tool: PenTool::Pen,
+        });
+        app.inject(HeadlessEvent::PenLeave);
+        app.sync_shell();
+        app.presentation().set_mode(PresentationMode::Auto);
+        wait_for(app, &|s| revisions(s).iter().zip(&old).all(|(l, r)| l != r));
+        let after = app.wait_compiled(LONG).unwrap();
+        assert_eq!(after.host_error, None);
+    };
+    let export_rgba = |app: &HeadlessApp, target: &Path| -> Vec<u8> {
+        invoke_cmd(app, CommandId::ExportDocument);
+        wait_for(app, &|s| s.export_dialog.as_ref().is_some_and(|d| d.view.preview_ready));
+        let id = snap(app).export_dialog.as_ref().unwrap().id;
+        app.services().answer(FileChoice::Selected(vec![FileHandle::local(target)]));
+        app.app().dispatch(UiAction::RespondExportDialog { id, export: true }).unwrap();
+        wait_for(app, &|s| s.export_dialog.is_none() && s.host.requests.is_empty() && s.progress.is_none() && target.exists());
+        assert_eq!(snap(app).host.host_error, None);
+        let file = std::fs::File::open(target).unwrap();
+        let decoder = png::Decoder::new(file);
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        buf.truncate(info.buffer_size());
+        buf
+    };
+    let opened = |app: &HeadlessApp, doc: Document| -> Vec<u64> {
+        app.app().open_project(doc).unwrap();
+        app.wait_compiled(LONG).unwrap();
+        wait_for(app, &|s| s.document.layers.iter().filter(|r| r.label.starts_with("Paint ")).count() == 3);
+        snap(app).document.layers.iter().filter(|r| r.label.starts_with("Paint ")).map(|r| r.id).collect()
+    };
+
+    let out = unique_workspaces_dir("multilayer-liquify-parity");
+    let app = HeadlessApp::launch(
+        HeadlessAppConfig::default().with_initial_size([1280, 900]).with_scale(1.).with_stepped_loops(),
+    ).unwrap();
+    app.wait_ready(LONG).unwrap();
+    for alpha_lock in [false, true] {
+        let tag = if alpha_lock { "locked" } else { "push" };
+        let doc = make_project(alpha_lock);
+        let ids = opened(&app, doc.clone());
+        push_stroke(&app, &ids);
+        let multi = export_rgba(&app, &out.join(format!("{tag}-multi.png")));
+
+        let ids = opened(&app, doc);
+        for id in ids {
+            push_stroke(&app, &[id]);
+        }
+        let single = export_rgba(&app, &out.join(format!("{tag}-single.png")));
+
+        assert_eq!(multi.len(), single.len());
+        let mut diff_pixels = 0usize;
+        let mut max_err = 0u8;
+        for (a, b) in multi.as_chunks::<4>().0.iter().zip(single.as_chunks::<4>().0.iter()) {
+            let err = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+            if err > 0 {
+                diff_pixels += 1;
+                max_err = max_err.max(err);
+            }
+        }
+        assert_eq!(
+            (diff_pixels, max_err),
+            (0, 0),
+            "{tag}: multi-layer Liquify export diverged from individual strokes ({diff_pixels} pixels, max {max_err}/255)"
+        );
+    }
+    app.close();
+    let _ = std::fs::remove_dir_all(out);
+}

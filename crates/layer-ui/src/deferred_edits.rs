@@ -161,8 +161,8 @@ fn wet_writes(document: &layer_core::Document, action: &UiAction) -> Option<Vec<
         UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => return wet_writes(document, action),
         UiAction::Invoke { command: command @ (MergeDown | MergeGroup | MergeVisible | FlattenImage) } => return merged(super::merges::merge_kind(document, *command)?),
         UiAction::Layer { action: LayerAction::Flatten } => return merged(layer_core::MergeKind::Flatten),
-        UiAction::Invoke { command: Cut | ClearLayer | ClearSelected | ClearOutside } => active.chain(selected).collect(),
-        UiAction::Invoke { command: FillSelection | CutSelectionToLayer | DiscardPaintEdits | LiquifyAdjust | LiquifyReset
+        UiAction::Invoke { command: Cut | ClearLayer | ClearSelected | ClearOutside | LiquifyAdjust | LiquifyReset } => active.chain(selected).collect(),
+        UiAction::Invoke { command: FillSelection | CutSelectionToLayer | DiscardPaintEdits
             | ApplyLayerMask | RasterizeLayer | ConvertToObject | RasterizeSource | RepairSourceProfile } | UiAction::Layer { action: LayerAction::FillSelection } => active.collect(),
         UiAction::Layer { action: LayerAction::DeleteSelected } => selected.collect(),
         UiAction::Layer { action: LayerAction::Clear { id } } => {

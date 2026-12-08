@@ -446,6 +446,7 @@ commands-clone-an-aligned-stroke-first = Önce hizalı bir fırça darbesini klo
 commands-already-at-the-maximum-zoom = Zaten en yüksek yakınlaştırma düzeyinde
 commands-already-at-the-minimum-zoom = Zaten en düşük yakınlaştırma düzeyinde
 commands-the-active-layer-is-locked = Etkin katman kilitli
+commands-a-selected-layer-is-locked = Seçili bir katman kilitli
 commands-select-unlocked-paint-content-or-a-layer-mask = Kilitsiz boya içeriği veya katman maskesi seçin
 commands-select-a-paint-layer = Bir boya katmanı seçin
 commands-the-layer-is-already-at-the-top = Katman zaten en üstte
