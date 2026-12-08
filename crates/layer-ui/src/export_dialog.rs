@@ -276,9 +276,15 @@ impl ExportDialogState {
         Ok(recipe)
     }
     fn edit(&mut self, action: ExportDraftAction) {
+        if self.output == ExportDialogOutput::Sdr && self.fields.format == ExportFormat::Svg && self.page == ExportDialogPage::Color {
+            self.page = ExportDialogPage::Root;
+        }
         let recipe = self.fields.clone().with_profile(self.profiles[self.fields.profile].clone()).draft_canonical(action).recipe;
         let profile = self.intern(recipe.profile.clone());
         self.fields = recipe.with_profile(profile);
+        if self.output == ExportDialogOutput::Sdr && self.fields.format == ExportFormat::Svg && self.page == ExportDialogPage::Color {
+            self.page = ExportDialogPage::Root;
+        }
     }
     fn size(&mut self) {
         if matches!(self.fields.size, ExportSize::Fit { .. }) {
@@ -462,6 +468,7 @@ impl ExportDialogState {
         let error=result.err().map(|error|error.message(localizer));
         let show_metadata=!self.context.source.metadata().is_empty();
         let transparent=self.preview.transparent.unwrap_or(true);
+        let svg = !hdr && self.fields.format == ExportFormat::Svg;
         ExportDialogView {
             dialog:copy.dialog,numeric:ExportNumericControls::default(),page:self.page,fields:self.fields.clone(),
             profile_revision:self.profile_revision,original_profiles,profiles,preview_revision:self.preview_revision,preview_ready:self.preview.ready,
@@ -472,8 +479,8 @@ impl ExportDialogState {
             resolutions:vec![ExportChoice {value:ExportResolution::Master,label:copy.keep_resolution.clone()},ExportChoice {value:ExportResolution::Ppi(self.ppi),label:copy.custom.clone()},ExportChoice {value:ExportResolution::Omit,label:copy.omit.clone()}],
             bounds:self.bounds,enlarge:self.enlarge,ppi:self.ppi,flatten:self.flatten,dither:self.dither,clip:self.clip,
             show_output,show_size:matches!(self.fields.size,ExportSize::Fit {..}),show_ppi:matches!(self.fields.resolution,ExportResolution::Ppi(_)),
-            show_color:!hdr||(jpeg&&(transparent||self.flatten)),show_background:!hdr||jpeg,show_depth:!hdr&&draft.depths.len()>1,depth_enabled:draft.depths.len()>1,show_conversion:!hdr,conversion_open:self.conversion,
-            show_dither:!hdr&&draft.dithers.len()>1,show_quality:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif)||(!hdr&&self.fields.format==ExportFormat::Jpeg),
+            show_color:(!hdr&&!svg)||(jpeg&&(transparent||self.flatten)),show_background:(!hdr&&!svg)||jpeg,show_depth:!hdr&&!svg&&draft.depths.len()>1,depth_enabled:!svg&&draft.depths.len()>1,show_conversion:!hdr,conversion_open:self.conversion,
+            show_dither:!hdr&&!svg&&draft.dithers.len()>1,show_quality:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif)||(!hdr&&self.fields.format==ExportFormat::Jpeg),
             show_flatten:jpeg&&(transparent||self.flatten),show_rendition:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif),
             show_clip:hdr&&self.output!=ExportDialogOutput::Exr&&(self.clip||self.preview.range_exceeded),
             show_metadata:show_metadata&&metadata.available,show_location:show_metadata&&metadata.location,show_metadata_note:show_metadata&&metadata.note.is_some(),metadata,
@@ -683,5 +690,26 @@ mod tests {
         state.apply(ExportDialogAction::Preset {index:3}).unwrap();
         state.apply(ExportDialogAction::Output {value:ExportDialogOutput::Sdr}).unwrap();
         assert_eq!(state.recipe().unwrap(),recipe);assert_eq!(view(&state).preview_revision,revision);
+    }
+    #[test]
+    fn svg_export_hides_bit_depth_and_transparency_choices() {
+        let seed = state(Default::default());
+        let mut caps = seed.context.capabilities.clone();
+        caps.formats.push(ExportFormat::Svg);
+        let mut state = ExportDialogState::new(
+            ExportDialogContext::new(seed.context.source.clone(), caps, Vec::new()),
+            ExportPresets::default(),
+        ).unwrap();
+        let png = view(&state);
+        assert!(png.show_color && png.show_background && png.show_depth && png.show_conversion);
+        state.apply(ExportDialogAction::Navigate { page: ExportDialogPage::Color }).unwrap();
+        state.apply(ExportDialogAction::Edit { action: ExportDraftAction::Format(ExportFormat::Svg) }).unwrap();
+        let svg = view(&state);
+        assert_eq!(svg.page, ExportDialogPage::Root);
+        assert!(svg.show_conversion, "Format row stays visible for SVG");
+        assert!(!svg.show_color && !svg.show_background && !svg.show_depth && !svg.show_dither);
+        state.apply(ExportDialogAction::Edit { action: ExportDraftAction::Format(ExportFormat::Png) }).unwrap();
+        let restored = view(&state);
+        assert!(restored.show_color && restored.show_background && restored.show_depth);
     }
 }

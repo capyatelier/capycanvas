@@ -113,7 +113,7 @@ impl SnapshotRenderer {
         scene: Arc<SceneSnapshot>,
         scope: SceneScope,
         extent: [u32; 2],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Option<Vec<u8>>, String> {
         let gpu = self.renderer.snapshot_gpu();
         let mut scoped = gpu.capture_scene(scene, scope, self.control.clone()).map_err(|e| e.to_string())?;
         scoped.set_output_extent(extent)?;
@@ -123,9 +123,19 @@ impl SnapshotRenderer {
             profile: layer_core::color::ColorProfile::Builtin(layer_core::color::RgbSpace::Srgb),
             profile_assumed: false,
         };
+        let mut has_pixels = false;
         let mut png = std::io::Cursor::new(Vec::new());
-        scoped.write_png(&mut png, &target, layer_core::color::OutputEncoding::default(), None)?;
-        Ok(png.into_inner())
+        let metadata = scoped.output_metadata.clone();
+        scoped.write_rows(&target, layer_core::color::OutputEncoding::default(), None, |extent, target, row| {
+            layer_color::photo::write_png_rows(&mut png, extent, target, &metadata, |y, buf| {
+                row(y, buf)?;
+                if !has_pixels && buf.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
+                    has_pixels = true;
+                }
+                Ok(())
+            })
+        })?;
+        Ok(has_pixels.then(|| png.into_inner()))
     }
     /// Profiled output writes a copy. Callers publish their temporary file only
     /// after success; cancellation, codec or capture failure may leave it partial.

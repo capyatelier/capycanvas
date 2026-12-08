@@ -312,7 +312,9 @@ fn emit_raster_image(
     } else {
         base.clone()
     };
-    let png = renderer.render_scoped_png(scoped_scene, SceneScope::Members(members.into()), out_extent)?;
+    let Some(png) = renderer.render_scoped_png(scoped_scene, SceneScope::Members(members.into()), out_extent)? else {
+        return Ok(());
+    };
     let encoded = base64_encode(&png);
     let _ = write!(out, "<image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"", doc_extent[0], doc_extent[1]);
     if opacity < 0.9999 {
@@ -370,29 +372,36 @@ fn emit_stack(
         let Some(occ) = scene.occurrence(h) else { continue };
         let modifiers = has_visible_modifiers(scene, h);
         match occ.content {
+            OccurrenceContent::Paint(ph)
+                if !modifiers
+                    && scene.artwork().paint.get(ph).is_some_and(|p| p.base.is_none() && p.operations.is_empty() && p.raster.is_empty()) => {}
             OccurrenceContent::Vector(vh) if !modifiers => {
                 if let Some(vector) = scene.artwork().vectors.get(vh) {
                     emit_vector_layer(out, vector, scene.occurrence_offset64(h), occ.opacity, occ.blend);
                 }
             }
             OccurrenceContent::Stack(_) if !modifiers && !(occ.blend == LayerBlend::PassThrough && occ.opacity < 0.9999) => {
-                let mut styles = Vec::new();
-                if let Some(mode) = css_blend_mode(occ.blend) {
-                    styles.push(format!("mix-blend-mode:{mode}"));
+                let mut inner = String::new();
+                emit_stack(&mut inner, renderer, scene, Some(h), doc_extent, out_extent)?;
+                if !inner.is_empty() {
+                    let mut styles = Vec::new();
+                    if let Some(mode) = css_blend_mode(occ.blend) {
+                        styles.push(format!("mix-blend-mode:{mode}"));
+                    }
+                    if occ.blend != LayerBlend::PassThrough {
+                        styles.push("isolation:isolate".into());
+                    }
+                    out.push_str("<g");
+                    if occ.opacity < 0.9999 {
+                        let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(occ.opacity)));
+                    }
+                    if !styles.is_empty() {
+                        let _ = write!(out, " style=\"{}\"", styles.join(";"));
+                    }
+                    out.push_str(">\n");
+                    out.push_str(&inner);
+                    out.push_str("</g>\n");
                 }
-                if occ.blend != LayerBlend::PassThrough {
-                    styles.push("isolation:isolate".into());
-                }
-                out.push_str("<g");
-                if occ.opacity < 0.9999 {
-                    let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(occ.opacity)));
-                }
-                if !styles.is_empty() {
-                    let _ = write!(out, " style=\"{}\"", styles.join(";"));
-                }
-                out.push_str(">\n");
-                emit_stack(out, renderer, scene, Some(h), doc_extent, out_extent)?;
-                out.push_str("</g>\n");
             }
             OccurrenceContent::Effect(_) if !modifiers && scene.effect(h).and_then(|e| e.constant_color()).is_some() => {
                 let color = scene.effect(h).and_then(|e| e.constant_color()).unwrap();
@@ -739,5 +748,43 @@ mod tests {
         task.write(&mut px_bytes, Default::default()).unwrap();
         let px_svg = String::from_utf8(px_bytes.into_inner()).unwrap();
         assert!(px_svg.contains("width=\"128\" height=\"96\" viewBox=\"0 0 128 96\""), "pixel dimensions:\n{px_svg}");
+    }
+
+    #[test]
+    fn svg_export_skips_empty_paint_layers() {
+        let document = Document::new(
+            layer_core::authored::PortableId::random(),
+            128,
+            96,
+            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let mut editor = Editor::new(document);
+        let line = PathItem::new(
+            ItemId(1),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([16., 48.]), Anchor::corner([112., 48.])], false)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(Stroke::new(
+                Paint::color(RgbColor::new(RgbSpace::Srgb, [0.1, 0.1, 0.1, 1.0]).unwrap()),
+                8.0,
+            ))])),
+        );
+        let (_, edit) = editor.document().create_vector_layer_edit("Vector 1", VectorObject::from_records(vec![Record::Path(line)]), None, 0).unwrap();
+        editor.perform(edit).unwrap();
+
+        let document = editor.document().clone();
+        let gpu = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let mut host = NativeHost::new(layer_ui::Platform::Mac).unwrap();
+        *host.session = UiSession::new(Renderer(Some(gpu.into())), document, [128, 96], layer_ui::Platform::Mac).unwrap();
+
+        host.session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+        let request = host.session.state().requests.last().unwrap().id;
+        let mut task = ExportTask::capture(&host.session, request, "Art.capy", RgbSpace::Srgb).unwrap();
+        let svg_recipe = ExportRecipe::web_share().draft_canonical(ExportDraftAction::Format(ExportFormat::Svg)).recipe;
+        task.configure(svg_recipe).unwrap();
+        let mut svg_bytes = Cursor::new(Vec::new());
+        task.write(&mut svg_bytes, Default::default()).unwrap();
+        let svg = String::from_utf8(svg_bytes.into_inner()).unwrap();
+
+        assert!(svg.contains("<path "), "vector path exported:\n{svg}");
+        assert!(!svg.contains("<image "), "empty paint layers must not emit embedded PNGs:\n{svg}");
     }
 }
