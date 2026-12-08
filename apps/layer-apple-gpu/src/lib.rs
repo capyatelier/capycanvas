@@ -6,11 +6,13 @@ mod menu_bar;
 #[cfg(target_vendor = "apple")]
 mod host {
     use crate::canvas::{self, MetalCanvasParent};
-    use ctk_apple::{AppleEmbeddedSurface, AppleRuntimePlatform};
+    use ctk_apple::{AppleCloudStatus, AppleEmbeddedSurface, AppleRuntimePlatform};
+    use layer_host::gallery::{GalleryBackendError, GalleryFolderRoot};
     use layer_host::storage::StorageRoots;
+    use layer_ui::gallery::{CloudState, FolderId, FolderRole, GalleryFolderKind};
     use layer_ui::{Platform, ScreenInfo};
     use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, WindowControlOrder};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
@@ -30,6 +32,96 @@ mod host {
                 temp: std::env::temp_dir().join(APP_ID),
             })
         })).as_ref().map_err(Clone::clone)
+    }
+
+    fn apple_cloud_state(path: &Path) -> CloudState {
+        match ctk_apple::probe_cloud_status(path) {
+            AppleCloudStatus::Local => CloudState::Local,
+            AppleCloudStatus::Evicted => CloudState::Evicted,
+            AppleCloudStatus::Downloading => CloudState::Downloading { progress_permille: 0 },
+            AppleCloudStatus::Uploading => CloudState::Uploading,
+            AppleCloudStatus::Conflict => CloudState::Conflict,
+        }
+    }
+
+    fn apple_start_download(path: &Path) -> Result<(), GalleryBackendError> {
+        ctk_apple::start_cloud_download(path).map_err(GalleryBackendError::Io)
+    }
+
+    fn apple_gallery_roots(roots: &StorageRoots) -> Vec<GalleryFolderRoot> {
+        if let Some(override_dir) = roots.test_gallery_override() {
+            let mut out = vec![GalleryFolderRoot {
+                id: FolderId::primary(),
+                role: FolderRole::Primary,
+                kind: GalleryFolderKind::Documents { folder_name: None },
+                path: override_dir.clone(),
+                access_override: None,
+            }];
+            let fallback = roots.fallback_gallery();
+            if fallback != override_dir {
+                out.push(GalleryFolderRoot {
+                    id: FolderId::fallback(),
+                    role: FolderRole::Fallback,
+                    kind: GalleryFolderKind::OnDevice,
+                    path: fallback,
+                    access_override: None,
+                });
+            }
+            return out;
+        }
+        let home_docs = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents"));
+        let local_docs = if cfg!(target_os = "ios") {
+            home_docs.unwrap_or_else(|| roots.fallback_gallery())
+        } else {
+            home_docs
+                .map(|docs| docs.join("Capy Canvas"))
+                .unwrap_or_else(|| roots.fallback_gallery())
+        };
+        const RELEASE_BUNDLE_ID: &str = "art.capycanvas.CapyCanvas";
+        if let Some(icloud_docs) = ctk_apple::icloud_documents_dir(cfg!(feature = "release-identity"), RELEASE_BUNDLE_ID) {
+            return vec![
+                GalleryFolderRoot {
+                    id: FolderId::primary(),
+                    role: FolderRole::Primary,
+                    kind: GalleryFolderKind::ICloudDrive,
+                    path: icloud_docs,
+                    access_override: None,
+                },
+                GalleryFolderRoot {
+                    id: FolderId::fallback(),
+                    role: FolderRole::Fallback,
+                    kind: GalleryFolderKind::OnDevice,
+                    path: local_docs,
+                    access_override: None,
+                },
+            ];
+        }
+        if cfg!(target_os = "ios") {
+            vec![GalleryFolderRoot {
+                id: FolderId::primary(),
+                role: FolderRole::Primary,
+                kind: GalleryFolderKind::OnDevice,
+                path: local_docs,
+                access_override: None,
+            }]
+        } else {
+            vec![
+                GalleryFolderRoot {
+                    id: FolderId::primary(),
+                    role: FolderRole::Primary,
+                    kind: GalleryFolderKind::Documents { folder_name: None },
+                    path: local_docs,
+                    access_override: None,
+                },
+                GalleryFolderRoot {
+                    id: FolderId::fallback(),
+                    role: FolderRole::Fallback,
+                    kind: GalleryFolderKind::OnDevice,
+                    path: roots.fallback_gallery(),
+                    access_override: None,
+                },
+            ]
+        }
     }
 
     struct AppleHostServices;
@@ -64,6 +156,27 @@ mod host {
 
         fn settings_store(&self) -> Result<Option<layer_ui_owner::SettingsStore>, String> {
             storage().map(|roots| Some(layer_ui_owner::SettingsStore::file(roots.settings())))
+        }
+
+        fn gallery_backend(
+            &self,
+            roots: Option<&StorageRoots>,
+        ) -> Option<Arc<dyn layer_ui_owner::GalleryBackend>> {
+            let roots = roots?;
+            let folders = apple_gallery_roots(roots);
+            let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
+            let backend = layer_ui_owner::NativeGalleryBackend::new(folders, cache)
+                .with_cloud_probe(Arc::new(apple_cloud_state))
+                .with_download_starter(Arc::new(apple_start_download));
+            Some(Arc::new(backend))
+        }
+
+        fn watch_gallery(
+            &self,
+            roots: &[PathBuf],
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> Option<Box<dyn Send + Sync>> {
+            ctk_apple::watch_gallery_dirs(roots, wake)
         }
     }
 
@@ -161,6 +274,8 @@ mod tests {
         let family = values(ios, "UIDeviceFamily");
         assert!(family.contains("<integer>1</integer>") && family.contains("<integer>2</integer>"), "{family}");
         assert!(values(ios, "UISupportedInterfaceOrientations").contains("UIInterfaceOrientationLandscapeLeft"));
+        assert!(values(ios, "UIFileSharingEnabled").contains("<true/>"));
+        assert!(values(ios, "LSSupportsOpeningDocumentsInPlace").contains("<true/>"));
         for plist in [ios, include_str!("../macOS/Info.plist")] {
             assert!(plist.contains("<string>art.capycanvas.project</string>") && plist.contains("<key>CFBundleDocumentTypes</key>"));
             assert!(values(plist, "CFBundleLocalizations").contains("<string>ja</string>"));

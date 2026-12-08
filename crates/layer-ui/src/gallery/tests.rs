@@ -420,6 +420,14 @@ fn save_folder_policy_and_localized_folder_labels() {
     assert_eq!(state.save_folder_id(), FolderId::fallback());
     assert_eq!(state.move_to_primary_label(&en), None);
 
+    state.folders[0].access = GalleryAccessState::ReconnectAvailable;
+    assert_eq!(state.save_folder_id(), FolderId::primary());
+    assert_eq!(state.move_to_primary_label(&en).as_deref(), Some("Move to Dokumente"));
+    assert!(state.banner_view(&en).is_some());
+
+    state.folders[0].access = GalleryAccessState::SafariEvictionRisk;
+    assert_eq!(state.save_folder_id(), FolderId::primary());
+
     state.folders[0].access = GalleryAccessState::Ready;
     assert_eq!(state.save_folder_id(), FolderId::primary());
     assert_eq!(state.move_to_primary_label(&en).as_deref(), Some("Move to Dokumente"));

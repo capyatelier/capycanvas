@@ -337,6 +337,8 @@ impl ShellState {
                     self.stopped.store(true, Ordering::Release);
                     self.host.finish();
                 }
+                ShellCmd::BackUnhandled => self.host.move_to_back(),
+                ShellCmd::SetBackNavigable(enabled) => self.host.set_back_enabled(enabled),
                 ShellCmd::Minimize
                 | ShellCmd::Maximize
                 | ShellCmd::Unmaximize
@@ -346,8 +348,7 @@ impl ShellState {
                 | ShellCmd::ShowWindowMenu(_)
                 | ShellCmd::SetLogicalSize(_)
                 | ShellCmd::SetTitle(_)
-                | ShellCmd::SetUnsavedWork(_)
-                | ShellCmd::BackUnhandled => {}
+                | ShellCmd::SetUnsavedWork(_) => {}
                 ShellCmd::SetImeState(state) => {
                     self.ime.set_state(state);
                     self.host.set_text_input(&EditorState::of(&self.ime));
@@ -376,6 +377,10 @@ impl ShellState {
                 }
                 ShellEvent::Locales => self.services.locales_changed(),
                 ShellEvent::Back => self.route_input(RouterInput::Back { time_ns: ctk_runtime::linux::monotonic_ns() }),
+                ShellEvent::BackGesture(phase) => self.route_input(RouterInput::BackGesture {
+                    phase,
+                    time_ns: ctk_runtime::linux::monotonic_ns(),
+                }),
                 ShellEvent::Platform(ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state)) => {
                     self.activity = state;
                     self.publish_lifecycle();

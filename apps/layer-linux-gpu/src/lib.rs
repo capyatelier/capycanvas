@@ -107,7 +107,8 @@ impl HostServices for LinuxHostServices {
         layer_linux_common::storage::downloads()
     }
 
-    fn gallery_backend(&self, roots: &layer_ui_owner::StorageRoots) -> Option<Arc<dyn layer_ui_owner::GalleryBackend>> {
+    fn gallery_backend(&self, roots: Option<&layer_ui_owner::StorageRoots>) -> Option<Arc<dyn layer_ui_owner::GalleryBackend>> {
+        let roots = roots?;
         let folders = layer_linux_common::storage::gallery_roots(roots);
         let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
         Some(Arc::new(layer_ui_owner::NativeGalleryBackend::new(folders, cache)))

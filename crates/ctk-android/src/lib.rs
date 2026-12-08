@@ -19,7 +19,11 @@ mod shell;
 
 pub use display::{DisplayColor, current_display_color};
 #[cfg(target_os = "android")]
-pub use host::{NativeWindow, OpenedFilesSink, forward_opened_files};
+pub use host::{
+    NativeWindow, OpenedFilesSink, forward_opened_files, gallery_has_saf_tree,
+    gallery_initial_tree_uri, gallery_list, gallery_mkdir, gallery_open_read, gallery_remove,
+    gallery_rename, gallery_write_from_file, watch_gallery,
+};
 #[cfg(target_os = "android")]
 pub use pacing::FrameTimeline;
 #[cfg(target_os = "android")]
@@ -27,6 +31,20 @@ pub use shell::{AndroidEmbeddedSurface, AndroidRuntimePlatform};
 
 pub(crate) fn locale_tags(list: &str) -> Vec<String> {
     list.split(',').map(str::trim).filter(|tag| !tag.is_empty()).map(str::to_owned).collect()
+}
+
+pub(crate) fn back_gesture_phase(
+    phase: i32,
+    progress: f32,
+) -> Option<ctk_runtime::router::BackGesturePhase> {
+    use ctk_runtime::router::BackGesturePhase;
+    match phase {
+        0 => Some(BackGesturePhase::Started),
+        1 => Some(BackGesturePhase::Progress(progress.clamp(0.0, 1.0))),
+        2 => Some(BackGesturePhase::Committed),
+        3 => Some(BackGesturePhase::Cancelled),
+        _ => None,
+    }
 }
 
 pub fn jni_entry<T>(fallback: T, body: impl FnOnce() -> T) -> T {
@@ -45,6 +63,17 @@ mod jni_tests {
     fn a_panicking_jni_call_returns_its_fallback_instead_of_unwinding_into_java() {
         assert_eq!(super::jni_entry(-1, || -> i32 { std::panic::resume_unwind(Box::new("load failed")) }), -1);
         assert_eq!(super::jni_entry(-1, || 3), 3);
+    }
+
+    #[test]
+    fn back_gesture_codes_decode_predictive_back_phases() {
+        use ctk_runtime::router::BackGesturePhase;
+        assert_eq!(super::back_gesture_phase(0, 0.0), Some(BackGesturePhase::Started));
+        assert_eq!(super::back_gesture_phase(1, 0.4), Some(BackGesturePhase::Progress(0.4)));
+        assert_eq!(super::back_gesture_phase(1, 1.8), Some(BackGesturePhase::Progress(1.0)));
+        assert_eq!(super::back_gesture_phase(2, 1.0), Some(BackGesturePhase::Committed));
+        assert_eq!(super::back_gesture_phase(3, 0.0), Some(BackGesturePhase::Cancelled));
+        assert_eq!(super::back_gesture_phase(9, 0.0), None);
     }
 
     #[test]

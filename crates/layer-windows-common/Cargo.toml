@@ -7,12 +7,13 @@ license.workspace = true
 
 [dependencies]
 layer-host = { path = "../layer-host" }
+layer-ui = { path = "../layer-ui" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 layer-color = { path = "../layer-color" }
 layer-canvas-host = { path = "../layer-canvas-host" }
 wgpu.workspace = true
-windows = { version = "0.62.2", features = ["Storage_Search", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_Threading"] }
+windows = { version = "0.62.2", features = ["Storage_Search", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_Com", "Win32_System_IO", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 layer-core = { path = "../layer-core", features = ["test-support"] }

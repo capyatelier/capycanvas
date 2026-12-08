@@ -38,7 +38,11 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.FrameLayout
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
+import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import java.io.File
 
 object CtkShell {
     private val layerNames = arrayOf("ctk-canvas", "ctk-menu", "ctk-tooltip")
@@ -53,6 +57,9 @@ object CtkShell {
     private var activity: Activity? = null
     private var onFirstSurface: (() -> Unit)? = null
     private var activities = 0
+    private var backCallback: Any? = null
+    private var backRegistered = false
+    @Volatile private var backEnabled = true
     @Volatile private var textInput = TextInput(false, 0, 0, "", 0, 0, -1, -1)
 
     private class TextInput(
@@ -135,9 +142,50 @@ object CtkShell {
             override fun onLowMemory() = nativeTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
         })
         if (Build.VERSION.SDK_INT >= 33) {
-            activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { nativeBack() }
+            backRegistered = false
+            backCallback = createBackCallback()
+            syncBackRegistration(activity)
         }
         return presence
+    }
+
+    private fun createBackCallback(): OnBackInvokedCallback =
+        if (Build.VERSION.SDK_INT >= 34) {
+            object : OnBackAnimationCallback {
+                override fun onBackStarted(backEvent: BackEvent) = nativeBackGesture(0, backEvent.progress)
+                override fun onBackProgressed(backEvent: BackEvent) = nativeBackGesture(1, backEvent.progress)
+                override fun onBackInvoked() = nativeBackGesture(2, 1f)
+                override fun onBackCancelled() = nativeBackGesture(3, 0f)
+            }
+        } else {
+            OnBackInvokedCallback { nativeBack() }
+        }
+
+    private fun syncBackRegistration(activity: Activity) {
+        if (Build.VERSION.SDK_INT < 33) return
+        val callback = backCallback as? OnBackInvokedCallback ?: return
+        val want = backEnabled
+        if (want == backRegistered) return
+        if (want) {
+            activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+        } else {
+            activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+        }
+        backRegistered = want
+    }
+
+    @JvmStatic
+    fun setBackEnabled(enabled: Boolean) {
+        backEnabled = enabled
+        val activity = activity ?: return
+        if (Build.VERSION.SDK_INT >= 33) {
+            activity.runOnUiThread { syncBackRegistration(activity) }
+        }
+    }
+
+    @JvmStatic
+    fun moveToBack() {
+        activity?.let { it.runOnUiThread { it.moveTaskToBack(true) } }
     }
 
     private fun hideSystemBars(activity: Activity) {
@@ -421,22 +469,72 @@ object CtkShell {
     fun stopped(presence: Int) = nativeLifecycle(presence, 4)
 
     @JvmStatic
-    fun chooseFiles(id: Int, save: Boolean, multiple: Boolean, name: String, mimeTypes: Array<String>, initialUri: String?) {
+    fun chooseFiles(id: Int, save: Boolean, folder: Boolean, multiple: Boolean, name: String, mimeTypes: Array<String>, initialUri: String?) {
         val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null) }
-        val intent = Intent(if (save) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = if (save || mimeTypes.size == 1) mimeTypes.first() else "*/*"
-            if (save) putExtra(Intent.EXTRA_TITLE, name)
-            else {
-                if (mimeTypes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
-                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+        val intent = if (folder) {
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(URI_GRANTS or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+                initialUri?.let { putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(it)) }
             }
-            initialUri?.let { putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(it)) }
+        } else {
+            Intent(if (save) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = if (save || mimeTypes.size == 1) mimeTypes.first() else "*/*"
+                if (save) putExtra(Intent.EXTRA_TITLE, name)
+                else {
+                    if (mimeTypes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+                }
+                initialUri?.let { putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(it)) }
+            }
         }
         activity.runOnUiThread {
             try { activity.startActivityForResult(intent, CHOOSER_REQUEST + id) }
             catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null) } }
         }
+    }
+
+    @JvmStatic
+    fun galleryHasSafTree(treeUri: String): Boolean =
+        activity?.let { CtkGalleryStorage.hasSafTree(it, treeUri) } ?: false
+
+    @JvmStatic
+    fun galleryInitialTreeUri(folderName: String): String =
+        CtkGalleryStorage.initialTreeUri(folderName)
+
+    @JvmStatic
+    fun galleryList(folderName: String, treeUri: String?): Array<String> =
+        activity?.let { CtkGalleryStorage.list(it, folderName, treeUri) }
+            ?: arrayOf("E:UNREACHABLE:Activity unavailable")
+
+    @JvmStatic
+    fun galleryWriteFromFile(folderName: String, treeUri: String?, relPath: String, tempPath: String, noReplace: Boolean): String =
+        activity?.let { CtkGalleryStorage.writeFromFile(it, folderName, treeUri, relPath, tempPath, noReplace) }
+            ?: "E:UNREACHABLE:Activity unavailable"
+
+    @JvmStatic
+    fun galleryRename(folderName: String, treeUri: String?, fromRel: String, toRel: String, noReplace: Boolean): String =
+        activity?.let { CtkGalleryStorage.rename(it, folderName, treeUri, fromRel, toRel, noReplace) }
+            ?: "E:UNREACHABLE:Activity unavailable"
+
+    @JvmStatic
+    fun galleryRemove(folderName: String, treeUri: String?, relPath: String, recursive: Boolean): String =
+        activity?.let { CtkGalleryStorage.remove(it, folderName, treeUri, relPath, recursive) }
+            ?: "E:UNREACHABLE:Activity unavailable"
+
+    @JvmStatic
+    fun galleryMkdir(folderName: String, treeUri: String?, relPath: String): String =
+        activity?.let { CtkGalleryStorage.mkdir(it, folderName, treeUri, relPath) }
+            ?: "E:UNREACHABLE:Activity unavailable"
+
+    @JvmStatic
+    fun galleryStartWatch() {
+        activity?.let { act -> CtkGalleryStorage.startWatch(act) { nativeGalleryChanged() } }
+    }
+
+    @JvmStatic
+    fun galleryStopWatch() {
+        activity?.let { CtkGalleryStorage.stopWatch(it) }
     }
 
     @JvmStatic
@@ -548,5 +646,7 @@ object CtkShell {
     @JvmStatic private external fun nativeTrimMemory(level: Int)
     @JvmStatic private external fun nativeInsets(presence: Int, keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float)
     @JvmStatic private external fun nativeBack()
+    @JvmStatic private external fun nativeBackGesture(phase: Int, progress: Float)
+    @JvmStatic private external fun nativeGalleryChanged()
     @JvmStatic private external fun nativeDisplay(sdk: Int, wideGamut: Boolean, hdrTypes: IntArray, maxLuminance: Float)
 }

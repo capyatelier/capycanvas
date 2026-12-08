@@ -1,0 +1,523 @@
+package art.capycanvas.ctk
+
+import android.content.ContentResolver
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.database.ContentObserver
+import android.net.Uri
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+
+object CtkGalleryStorage {
+    private const val MIME_CAPY = "application/octet-stream"
+    private const val MIME_DIR = DocumentsContract.Document.MIME_TYPE_DIR
+    private const val EXTERNAL_AUTHORITY = "com.android.externalstorage.documents"
+
+    private var observer: ContentObserver? = null
+
+    fun initialTreeUri(folderName: String): String =
+        DocumentsContract.buildDocumentUri(
+            EXTERNAL_AUTHORITY,
+            "primary:${Environment.DIRECTORY_DOCUMENTS}/$folderName"
+        ).toString()
+
+    fun hasSafTree(context: Context, treeUriString: String): Boolean {
+        if (treeUriString.isBlank()) return false
+        val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull() ?: return false
+        val granted = context.contentResolver.persistedUriPermissions.any {
+            it.uri == treeUri && it.isReadPermission && it.isWritePermission
+        }
+        if (!granted) return false
+        return runCatching {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val rootDoc = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            context.contentResolver.query(
+                rootDoc,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                null,
+                null,
+                null
+            )?.use { it.moveToFirst() } == true
+        }.getOrDefault(false)
+    }
+
+    fun startWatch(context: Context, onChanged: () -> Unit) {
+        stopWatch(context)
+        val contentObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                onChanged()
+            }
+        }
+        runCatching {
+            context.contentResolver.registerContentObserver(
+                MediaStore.Files.getContentUri("external"),
+                true,
+                contentObserver
+            )
+            observer = contentObserver
+        }
+    }
+
+    fun stopWatch(context: Context) {
+        observer?.let {
+            runCatching { context.contentResolver.unregisterContentObserver(it) }
+            observer = null
+        }
+    }
+
+    fun list(context: Context, folderName: String, treeUriString: String?): Array<String> {
+        return try {
+            val rows = if (!treeUriString.isNullOrBlank()) {
+                listSaf(context, Uri.parse(treeUriString))
+            } else {
+                listMediaStore(context, folderName)
+            }
+            rows.toTypedArray()
+        } catch (error: Exception) {
+            arrayOf(formatError(error))
+        }
+    }
+
+    fun writeFromFile(
+        context: Context,
+        folderName: String,
+        treeUriString: String?,
+        relPath: String,
+        tempPath: String,
+        noReplace: Boolean
+    ): String {
+        return try {
+            val source = File(tempPath)
+            if (!source.isFile) return "E:IO:Staged package is missing"
+            if (!treeUriString.isNullOrBlank()) {
+                writeSaf(context, Uri.parse(treeUriString), relPath, source, noReplace)
+            } else {
+                writeMediaStore(context, folderName, relPath, source, noReplace)
+            }
+        } catch (error: Exception) {
+            formatError(error)
+        }
+    }
+
+    fun rename(
+        context: Context,
+        folderName: String,
+        treeUriString: String?,
+        fromRel: String,
+        toRel: String,
+        noReplace: Boolean
+    ): String {
+        return try {
+            if (!treeUriString.isNullOrBlank()) {
+                renameSaf(context, Uri.parse(treeUriString), fromRel, toRel, noReplace)
+            } else {
+                renameMediaStore(context, folderName, fromRel, toRel, noReplace)
+            }
+            "OK"
+        } catch (error: Exception) {
+            formatError(error)
+        }
+    }
+
+    fun remove(
+        context: Context,
+        folderName: String,
+        treeUriString: String?,
+        relPath: String,
+        recursive: Boolean
+    ): String {
+        return try {
+            if (!treeUriString.isNullOrBlank()) {
+                removeSaf(context, Uri.parse(treeUriString), relPath)
+            } else {
+                removeMediaStore(context, folderName, relPath, recursive)
+            }
+            "OK"
+        } catch (error: Exception) {
+            formatError(error)
+        }
+    }
+
+    fun mkdir(
+        context: Context,
+        folderName: String,
+        treeUriString: String?,
+        relPath: String
+    ): String {
+        return try {
+            if (!treeUriString.isNullOrBlank()) {
+                val treeUri = Uri.parse(treeUriString)
+                val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+                ensureSafDir(context, treeUri, rootId, relPath.split('/').filter { it.isNotEmpty() })
+            }
+            "OK"
+        } catch (error: Exception) {
+            formatError(error)
+        }
+    }
+
+    private fun baseMediaRelPath(folderName: String): String =
+        "${Environment.DIRECTORY_DOCUMENTS}/$folderName/"
+
+    private fun mediaStoreDirAndLeaf(folderName: String, relPath: String): Pair<String, String> {
+        val clean = relPath.trim('/')
+        val slash = clean.lastIndexOf('/')
+        return if (slash < 0) {
+            baseMediaRelPath(folderName) to clean
+        } else {
+            "${baseMediaRelPath(folderName)}${clean.substring(0, slash)}/" to clean.substring(slash + 1)
+        }
+    }
+
+    private fun listMediaStore(context: Context, folderName: String): List<String> {
+        val resolver = context.contentResolver
+        val base = baseMediaRelPath(folderName)
+        val collection = MediaStore.Files.getContentUri("external")
+        val projection = arrayOf(
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.DISPLAY_NAME,
+            MediaStore.Files.FileColumns.RELATIVE_PATH,
+            MediaStore.Files.FileColumns.SIZE,
+            MediaStore.Files.FileColumns.DATE_MODIFIED
+        )
+        val selection = "${MediaStore.Files.FileColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0"
+        val args = arrayOf("$base%")
+        val out = ArrayList<String>()
+        val stacks = LinkedHashSet<String>()
+        resolver.query(collection, projection, selection, args, null)?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+            val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+            val relIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.RELATIVE_PATH)
+            val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.SIZE)
+            val modIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_MODIFIED)
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idIdx)
+                val name = cursor.getString(nameIdx) ?: continue
+                val relDir = cursor.getString(relIdx) ?: continue
+                if (!relDir.startsWith(base)) continue
+                val sub = relDir.removePrefix(base).trim('/')
+                if (sub.contains('/')) continue
+                if (sub.isNotEmpty() && stacks.add(sub)) {
+                    out += "D\t$sub\t0\t0\t"
+                }
+                val relPath = if (sub.isEmpty()) name else "$sub/$name"
+                val size = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                val modifiedMs = cursor.getLong(modIdx).coerceAtLeast(0L) * 1000L
+                val uri = ContentUris.withAppendedId(collection, id).toString()
+                out += "F\t$relPath\t$size\t$modifiedMs\t$uri"
+            }
+        }
+        return out
+    }
+
+    private fun findMediaStoreUri(context: Context, folderName: String, relPath: String): Uri? {
+        val (dir, leaf) = mediaStoreDirAndLeaf(folderName, relPath)
+        val collection = MediaStore.Files.getContentUri("external")
+        val projection = arrayOf(MediaStore.Files.FileColumns._ID)
+        val selection = "${MediaStore.Files.FileColumns.RELATIVE_PATH} = ? AND ${MediaStore.Files.FileColumns.DISPLAY_NAME} = ?"
+        return context.contentResolver.query(collection, projection, selection, arrayOf(dir, leaf), null)?.use { cursor ->
+            if (cursor.moveToFirst()) ContentUris.withAppendedId(collection, cursor.getLong(0)) else null
+        }
+    }
+
+    private fun writeMediaStore(
+        context: Context,
+        folderName: String,
+        relPath: String,
+        source: File,
+        noReplace: Boolean
+    ): String {
+        val resolver = context.contentResolver
+        val existing = findMediaStoreUri(context, folderName, relPath)
+        if (noReplace && existing != null) return "E:ALREADY_EXISTS:$relPath"
+        val collection = MediaStore.Files.getContentUri("external")
+        val targetUri: Uri
+        val createdNew: Boolean
+        if (existing != null) {
+            targetUri = existing
+            createdNew = false
+        } else {
+            val (dir, leaf) = mediaStoreDirAndLeaf(folderName, relPath)
+            val values = ContentValues().apply {
+                put(MediaStore.Files.FileColumns.DISPLAY_NAME, leaf)
+                put(MediaStore.Files.FileColumns.MIME_TYPE, MIME_CAPY)
+                put(MediaStore.Files.FileColumns.RELATIVE_PATH, dir)
+                put(MediaStore.Files.FileColumns.IS_PENDING, 1)
+            }
+            targetUri = resolver.insert(collection, values)
+                ?: return "E:UNREACHABLE:Could not create $relPath"
+            createdNew = true
+        }
+        try {
+            resolver.openOutputStream(targetUri, "wt")?.use { out ->
+                FileInputStream(source).use { input -> input.copyTo(out, 65536) }
+                out.flush()
+            } ?: throw IOException("Could not open output stream for $relPath")
+            if (createdNew) {
+                val publish = ContentValues().apply { put(MediaStore.Files.FileColumns.IS_PENDING, 0) }
+                resolver.update(targetUri, publish, null, null)
+            }
+        } catch (error: Exception) {
+            if (createdNew) runCatching { resolver.delete(targetUri, null, null) }
+            throw error
+        }
+        val size = source.length()
+        val modifiedMs = System.currentTimeMillis()
+        return "OK\t$size\t$modifiedMs\t$targetUri"
+    }
+
+    private fun renameMediaStore(
+        context: Context,
+        folderName: String,
+        fromRel: String,
+        toRel: String,
+        noReplace: Boolean
+    ) {
+        val resolver = context.contentResolver
+        val fileUri = findMediaStoreUri(context, folderName, fromRel)
+        if (fileUri != null) {
+            if (noReplace && findMediaStoreUri(context, folderName, toRel) != null) {
+                throw AlreadyExistsException(toRel)
+            }
+            val (destDir, destLeaf) = mediaStoreDirAndLeaf(folderName, toRel)
+            val values = ContentValues().apply {
+                put(MediaStore.Files.FileColumns.RELATIVE_PATH, destDir)
+                put(MediaStore.Files.FileColumns.DISPLAY_NAME, destLeaf)
+            }
+            val updated = resolver.update(fileUri, values, null, null)
+            if (updated <= 0) throw IOException("Could not move $fromRel")
+            return
+        }
+        val base = baseMediaRelPath(folderName)
+        val oldDir = "$base${fromRel.trim('/')}/"
+        val newDir = "$base${toRel.trim('/')}/"
+        val collection = MediaStore.Files.getContentUri("external")
+        val ids = ArrayList<Long>()
+        resolver.query(
+            collection,
+            arrayOf(MediaStore.Files.FileColumns._ID),
+            "${MediaStore.Files.FileColumns.RELATIVE_PATH} = ?",
+            arrayOf(oldDir),
+            null
+        )?.use { cursor ->
+            while (cursor.moveToNext()) ids += cursor.getLong(0)
+        }
+        for (id in ids) {
+            val uri = ContentUris.withAppendedId(collection, id)
+            val values = ContentValues().apply {
+                put(MediaStore.Files.FileColumns.RELATIVE_PATH, newDir)
+            }
+            resolver.update(uri, values, null, null)
+        }
+    }
+
+    private fun removeMediaStore(
+        context: Context,
+        folderName: String,
+        relPath: String,
+        recursive: Boolean
+    ) {
+        val resolver = context.contentResolver
+        val fileUri = findMediaStoreUri(context, folderName, relPath)
+        if (fileUri != null) {
+            resolver.delete(fileUri, null, null)
+            return
+        }
+        if (recursive) {
+            val dir = "${baseMediaRelPath(folderName)}${relPath.trim('/')}/"
+            val collection = MediaStore.Files.getContentUri("external")
+            resolver.delete(
+                collection,
+                "${MediaStore.Files.FileColumns.RELATIVE_PATH} = ?",
+                arrayOf(dir)
+            )
+        }
+    }
+
+    private data class SafChild(
+        val docId: String,
+        val name: String,
+        val mime: String,
+        val size: Long,
+        val modifiedMs: Long
+    )
+
+    private fun querySafChildren(context: Context, treeUri: Uri, parentDocId: String): List<SafChild> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        )
+        val out = ArrayList<SafChild>()
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
+            val modIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(idIdx) ?: continue
+                val name = cursor.getString(nameIdx) ?: continue
+                val mime = cursor.getString(mimeIdx) ?: ""
+                val size = if (cursor.isNull(sizeIdx)) 0L else cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                val mod = if (cursor.isNull(modIdx)) 0L else cursor.getLong(modIdx).coerceAtLeast(0L)
+                out += SafChild(id, name, mime, size, mod)
+            }
+        }
+        return out
+    }
+
+    private fun listSaf(context: Context, treeUri: Uri): List<String> {
+        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        val out = ArrayList<String>()
+        for (child in querySafChildren(context, treeUri, rootId)) {
+            if (child.name.startsWith(".tmp-")) continue
+            val isDir = child.mime == MIME_DIR
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.docId).toString()
+            if (isDir) {
+                out += "D\t${child.name}\t0\t0\t$docUri"
+                for (grand in querySafChildren(context, treeUri, child.docId)) {
+                    if (grand.name.startsWith(".tmp-") || grand.mime == MIME_DIR) continue
+                    val grandUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, grand.docId).toString()
+                    out += "F\t${child.name}/${grand.name}\t${grand.size}\t${grand.modifiedMs}\t$grandUri"
+                }
+            } else {
+                out += "F\t${child.name}\t${child.size}\t${child.modifiedMs}\t$docUri"
+            }
+        }
+        return out
+    }
+
+    private fun findSafChild(context: Context, treeUri: Uri, parentDocId: String, name: String): SafChild? =
+        querySafChildren(context, treeUri, parentDocId).firstOrNull { it.name == name }
+
+    private fun ensureSafDir(context: Context, treeUri: Uri, rootId: String, segments: List<String>): String {
+        var current = rootId
+        for (segment in segments) {
+            val existing = findSafChild(context, treeUri, current, segment)
+            if (existing != null && existing.mime == MIME_DIR) {
+                current = existing.docId
+            } else {
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, current)
+                val created = DocumentsContract.createDocument(context.contentResolver, parentUri, MIME_DIR, segment)
+                    ?: throw IOException("Could not create folder $segment")
+                current = DocumentsContract.getDocumentId(created)
+            }
+        }
+        return current
+    }
+
+    private fun resolveSafParentAndLeaf(
+        context: Context,
+        treeUri: Uri,
+        relPath: String,
+        createDirs: Boolean
+    ): Pair<String, String>? {
+        val parts = relPath.split('/').filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return null
+        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        val dirs = parts.dropLast(1)
+        val parentId = if (createDirs) {
+            ensureSafDir(context, treeUri, rootId, dirs)
+        } else {
+            var current = rootId
+            for (dir in dirs) {
+                val found = findSafChild(context, treeUri, current, dir) ?: return null
+                if (found.mime != MIME_DIR) return null
+                current = found.docId
+            }
+            current
+        }
+        return parentId to parts.last()
+    }
+
+    private fun writeSaf(
+        context: Context,
+        treeUri: Uri,
+        relPath: String,
+        source: File,
+        noReplace: Boolean
+    ): String {
+        val (parentId, leaf) = resolveSafParentAndLeaf(context, treeUri, relPath, true)
+            ?: return "E:INVALID:$relPath"
+        val existing = findSafChild(context, treeUri, parentId, leaf)
+        if (noReplace && existing != null) return "E:ALREADY_EXISTS:$relPath"
+        val targetUri = if (existing != null) {
+            DocumentsContract.buildDocumentUriUsingTree(treeUri, existing.docId)
+        } else {
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId)
+            DocumentsContract.createDocument(context.contentResolver, parentUri, MIME_CAPY, leaf)
+                ?: return "E:UNREACHABLE:Could not create $relPath"
+        }
+        context.contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+            FileInputStream(source).use { input -> input.copyTo(out, 65536) }
+            out.flush()
+        } ?: throw IOException("Could not write $relPath")
+        val size = source.length()
+        val modifiedMs = System.currentTimeMillis()
+        return "OK\t$size\t$modifiedMs\t$targetUri"
+    }
+
+    private fun renameSaf(
+        context: Context,
+        treeUri: Uri,
+        fromRel: String,
+        toRel: String,
+        noReplace: Boolean
+    ) {
+        val (fromParentId, fromLeaf) = resolveSafParentAndLeaf(context, treeUri, fromRel, false)
+            ?: throw java.io.FileNotFoundException(fromRel)
+        val src = findSafChild(context, treeUri, fromParentId, fromLeaf)
+            ?: throw java.io.FileNotFoundException(fromRel)
+        val (toParentId, toLeaf) = resolveSafParentAndLeaf(context, treeUri, toRel, true)
+            ?: throw IOException("Invalid destination $toRel")
+        if (noReplace && findSafChild(context, treeUri, toParentId, toLeaf) != null) {
+            throw AlreadyExistsException(toRel)
+        }
+        val srcUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, src.docId)
+        if (fromParentId == toParentId) {
+            DocumentsContract.renameDocument(context.contentResolver, srcUri, toLeaf)
+                ?: throw IOException("Could not rename $fromRel")
+        } else {
+            val srcParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, fromParentId)
+            val dstParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, toParentId)
+            val moved = DocumentsContract.moveDocument(context.contentResolver, srcUri, srcParentUri, dstParentUri)
+                ?: throw IOException("Could not move $fromRel")
+            if (fromLeaf != toLeaf) {
+                DocumentsContract.renameDocument(context.contentResolver, moved, toLeaf)
+            }
+        }
+    }
+
+    private fun removeSaf(context: Context, treeUri: Uri, relPath: String) {
+        val (parentId, leaf) = resolveSafParentAndLeaf(context, treeUri, relPath, false) ?: return
+        val found = findSafChild(context, treeUri, parentId, leaf) ?: return
+        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, found.docId)
+        DocumentsContract.deleteDocument(context.contentResolver, uri)
+    }
+
+    private class AlreadyExistsException(message: String) : IOException(message)
+
+    private fun formatError(error: Exception): String {
+        val detail = error.message ?: error.javaClass.simpleName
+        val lower = detail.lowercase()
+        return when {
+            error is AlreadyExistsException -> "E:ALREADY_EXISTS:$detail"
+            error is java.io.FileNotFoundException -> "E:NOT_FOUND:$detail"
+            error is SecurityException -> "E:UNREACHABLE:$detail"
+            lower.contains("enospc") || lower.contains("no space") -> "E:DISK_FULL:$detail"
+            lower.contains("read-only") || lower.contains("erofs") -> "E:READ_ONLY:$detail"
+            else -> "E:IO:$detail"
+        }
+    }
+}

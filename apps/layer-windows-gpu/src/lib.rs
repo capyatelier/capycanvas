@@ -126,6 +126,27 @@ mod host {
             unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as _)) };
             text.map(PathBuf::from)
         }
+
+        fn gallery_backend(
+            &self,
+            roots: Option<&layer_host::StorageRoots>,
+        ) -> Option<Arc<dyn layer_ui_owner::GalleryBackend>> {
+            let roots = roots?;
+            let folders = layer_windows_common::storage::gallery_roots(roots);
+            let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
+            let backend = layer_ui_owner::NativeGalleryBackend::new(folders, cache)
+                .with_cloud_probe(Arc::new(layer_windows_common::storage::probe_cloud_state))
+                .with_download_starter(Arc::new(layer_windows_common::storage::start_cloud_download));
+            Some(Arc::new(backend))
+        }
+
+        fn watch_gallery(
+            &self,
+            roots: &[PathBuf],
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> Option<Box<dyn Send + Sync>> {
+            layer_windows_common::gallery_watch::watch(roots, wake)
+        }
     }
 
     pub fn launch_app_with_options(

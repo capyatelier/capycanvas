@@ -11,7 +11,7 @@ use ctk_runtime::platform::ShellLaunchConfig;
 use ctk_runtime::state::ShellCmd;
 use ctk_scene::CursorIcon;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::services::{DragSession, DropPhase};
@@ -21,7 +21,7 @@ use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
 use crate::fingers::posted_finger;
 use crate::pencil::{PencilInput, PencilTouch};
 use content_input::{DeviceIdentity, PenPhase, ToolKind};
-use ctk_runtime::services::{Completion, FileChoice, FileChooserMode, FileChooserRequest};
+use ctk_runtime::services::{Completion, FileChoice, FileChooserMode, FileChooserRequest, ServiceError};
 use block2::RcBlock;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSDisplayGamut, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSModalResponseOK,
@@ -787,8 +787,10 @@ impl NativeWindow for AppKitWindow {
                 (save, Box::new(move || chosen.URL().and_then(|url| url.absoluteString()).map(|url| url.to_string()).into_iter().collect()))
             }
         };
-        let types = crate::services::content_types(&crate::services::chooser_extensions(filters));
-        let _: () = unsafe { msg_send![&*panel, setAllowedContentTypes: &*types] };
+        if !matches!(request.mode, FileChooserMode::OpenFolder) {
+            let types = crate::services::content_types(&crate::services::chooser_extensions(filters));
+            let _: () = unsafe { msg_send![&*panel, setAllowedContentTypes: &*types] };
+        }
         panel.setMessage(Some(&NSString::from_str(&request.title)));
         panel.setPrompt(Some(&NSString::from_str(&request.accept_label)));
         if let Some(folder) = request.folder.as_ref().and_then(|folder| folder.local_path()) {
@@ -802,6 +804,33 @@ impl NativeWindow for AppKitWindow {
             }
         });
         let _: () = unsafe { msg_send![&*panel, beginSheetModalForWindow: &*self.window, completionHandler: &*finished] };
+    }
+
+    fn share_files(&self, paths: Vec<std::path::PathBuf>, done: Completion<()>) {
+        if paths.is_empty() {
+            done(Err(ServiceError::Failed("No shareable local files".into())));
+            return;
+        }
+        let Some(class) = AnyClass::get(c"NSSharingServicePicker") else {
+            done(Err(ServiceError::Unsupported));
+            return;
+        };
+        let urls: Vec<Retained<NSURL>> = paths.iter().map(|p| crate::services::file_url(p)).collect();
+        let items = NSArray::from_retained_slice(&urls);
+        let picker: Retained<AnyObject> = unsafe {
+            let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class, alloc];
+            msg_send![alloc, initWithItems: &*items]
+        };
+        let bounds = self.view.bounds();
+        let anchor = NSRect::new(
+            NSPoint::new(bounds.size.width * 0.5, bounds.size.height * 0.5),
+            NSSize::new(1.0, 1.0),
+        );
+        let edge: NSUInteger = 1;
+        let _: () = unsafe {
+            msg_send![&*picker, showRelativeToRect: anchor, ofView: &*self.view, preferredEdge: edge]
+        };
+        done(Ok(()));
     }
 
     fn lifecycle(&self) -> Lifecycle {

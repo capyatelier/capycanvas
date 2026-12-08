@@ -140,6 +140,15 @@ pub enum GalleryAccessState {
     SafariEvictionRisk,
 }
 
+impl GalleryAccessState {
+    pub fn is_writable(&self) -> bool {
+        matches!(
+            self,
+            Self::Ready | Self::ReconnectAvailable | Self::SafariEvictionRisk
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GalleryFolderKind {
@@ -536,7 +545,7 @@ impl GalleryState {
 
     pub fn save_folder_id(&self) -> FolderId {
         if let Some(primary) = self.primary_folder()
-            && primary.access == GalleryAccessState::Ready
+            && primary.access.is_writable()
         {
             return primary.id.clone();
         }
@@ -695,7 +704,7 @@ impl GalleryState {
 
     pub fn move_to_primary_label(&self, localization: &Localizer) -> Option<String> {
         let primary = self.primary_folder()?;
-        if primary.role != FolderRole::Primary || primary.access != GalleryAccessState::Ready {
+        if primary.role != FolderRole::Primary || !primary.access.is_writable() {
             return None;
         }
         let folder = primary.label(localization);

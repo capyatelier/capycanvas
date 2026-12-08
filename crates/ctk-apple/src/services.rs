@@ -46,7 +46,7 @@ pub(crate) fn with_languages(settings: &SystemSettings, languages: Vec<String>) 
     SystemSettings { languages, ..settings.clone() }
 }
 
-#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn save_placeholder(name: &str) -> std::io::Result<PathBuf> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let folder = std::env::temp_dir()
@@ -97,8 +97,9 @@ pub(crate) use apple::{accessed_url, folder_content_types};
 #[cfg(target_vendor = "apple")]
 mod apple {
     use ctk_runtime::services::{
-        ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending, PlatformServices,
-        ServiceError, SystemSettings, SystemSettingsSource, complete_on_worker,
+        ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest,
+        FileHandle, Pending, PlatformServices, ServiceCapabilities, ServiceError, SystemSettings,
+        SystemSettingsSource, complete_on_worker,
     };
     use block2::RcBlock;
     use objc2::rc::Retained;
@@ -181,39 +182,52 @@ mod apple {
             dispatch2::DispatchQueue::main().exec_async(move || done(open_link(&uri)));
         }
 
-        fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
-            ctk_runtime::services::ServiceCapabilities { share_files: cfg!(target_os = "ios"), ..Default::default() }
+        fn capabilities(&self) -> ServiceCapabilities {
+            ServiceCapabilities {
+                show_in_files: cfg!(target_os = "macos"),
+                share_files: true,
+                folder_picker: true,
+            }
         }
 
-        fn share_files(&self, files: Vec<ctk_runtime::services::FileHandle>, done: Completion<()>) {
-            #[cfg(target_os = "ios")]
+        fn reveal_file(&self, file: &FileHandle, done: Completion<()>) {
+            #[cfg(target_os = "macos")]
             {
-                std::thread::spawn(move || {
-                    let prepared: Result<Vec<std::path::PathBuf>, ServiceError> = files.into_iter().map(|file| {
-                        if let Some(path) = file.local_path() { return Ok(path.to_path_buf()); }
-                        let dest = super::save_placeholder(file.name()).map_err(|e| ServiceError::Failed(e.to_string()))?;
-                        let mut bytes = Vec::new();
-                        std::io::Read::read_to_end(&mut file.read().map_err(|e| ServiceError::Failed(e.to_string()))?, &mut bytes)
-                            .map_err(|e| ServiceError::Failed(e.to_string()))?;
-                        std::fs::write(&dest, &bytes).map_err(|e| ServiceError::Failed(e.to_string()))?;
-                        Ok(dest)
-                    }).collect();
-                    match prepared {
-                        Ok(paths) => dispatch2::DispatchQueue::main().exec_async(move || match crate::shell::native_window() {
-                            Some(native) => native.share_files(paths, done),
-                            None => done(Err(ServiceError::Failed("The window closed".into()))),
-                        }),
-                        Err(e) => done(Err(e)),
-                    }
+                let Some(path) = file.local_path().map(std::path::Path::to_path_buf) else {
+                    complete_on_worker(done, || Err(ServiceError::Unsupported));
+                    return;
+                };
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    done(reveal_path_in_finder(&path));
                 });
             }
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(target_os = "macos"))]
             {
-                let _ = files;
+                let _ = file;
                 complete_on_worker(done, || Err(ServiceError::Unsupported));
             }
         }
 
+        fn share_files(&self, files: Vec<FileHandle>, done: Completion<()>) {
+            std::thread::spawn(move || {
+                let prepared: Result<Vec<std::path::PathBuf>, ServiceError> = files.into_iter().map(|file| {
+                    if let Some(path) = file.local_path() { return Ok(path.to_path_buf()); }
+                    let dest = super::save_placeholder(file.name()).map_err(|e| ServiceError::Failed(e.to_string()))?;
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut file.read().map_err(|e| ServiceError::Failed(e.to_string()))?, &mut bytes)
+                        .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                    std::fs::write(&dest, &bytes).map_err(|e| ServiceError::Failed(e.to_string()))?;
+                    Ok(dest)
+                }).collect();
+                match prepared {
+                    Ok(paths) => dispatch2::DispatchQueue::main().exec_async(move || match crate::shell::native_window() {
+                        Some(native) => native.share_files(paths, done),
+                        None => done(Err(ServiceError::Failed("The window closed".into()))),
+                    }),
+                    Err(e) => done(Err(e)),
+                }
+            });
+        }
         fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
     }
 
@@ -227,6 +241,17 @@ mod apple {
         let Some(class) = AnyClass::get(c"NSWorkspace") else { return false };
         let workspace: Retained<AnyObject> = unsafe { msg_send![class, sharedWorkspace] };
         unsafe { msg_send![&*workspace, openURL: url] }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reveal_path_in_finder(path: &std::path::Path) -> Result<(), ServiceError> {
+        let Some(class) = AnyClass::get(c"NSWorkspace") else {
+            return Err(ServiceError::Unsupported);
+        };
+        let workspace: Retained<AnyObject> = unsafe { msg_send![class, sharedWorkspace] };
+        let urls = NSArray::from_retained_slice(&[file_url(path)]);
+        let _: () = unsafe { msg_send![&*workspace, activateFileViewerSelectingURLs: &*urls] };
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]

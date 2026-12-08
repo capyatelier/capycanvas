@@ -317,6 +317,10 @@ pub trait CtkApp: MaybeSend + 'static {
     fn next_timer_ns(&self) -> Option<u64> {
         None
     }
+
+    fn back_navigable(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Default)]
@@ -576,6 +580,7 @@ pub fn start_ui_loop<App: CtkApp>(
             reconciler: PlatformReconciler::new(),
             last_platform: Arc::default(),
             parent_platform: None,
+            last_back_navigable: None,
             dirty: AppDirty::default(), repaint: false,
             a11y_activated: false,
             accessible_from: 0,
@@ -626,6 +631,7 @@ struct UiLoop<App: CtkApp> {
     reconciler: PlatformReconciler,
     last_platform: Arc<FramePlatform>,
     parent_platform: Option<(u64, Arc<FramePlatform>)>,
+    last_back_navigable: Option<bool>,
     dirty: AppDirty,
     repaint: bool,
     a11y_activated: bool,
@@ -1305,6 +1311,12 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                 self.shell.send(ShellCmd::SetCursor(next_cursor));
             }
 
+        }
+
+        let back_navigable = self.app.back_navigable();
+        if self.last_back_navigable != Some(back_navigable) {
+            self.last_back_navigable = Some(back_navigable);
+            self.shell.send(ShellCmd::SetBackNavigable(back_navigable));
         }
 
         if std::mem::take(&mut self.a11y_activated) {

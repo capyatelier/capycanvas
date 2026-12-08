@@ -2,8 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ctk_runtime::services::{
-    ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending,
-    PlatformServices, ServiceError, SystemSettings, SystemSettingsSource, complete_on_worker,
+    ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest,
+    FileHandle, Pending, PlatformServices, ServiceCapabilities, ServiceError, SystemSettings,
+    SystemSettingsSource, complete_on_worker,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -108,7 +109,51 @@ impl PlatformServices for Win32Services {
         complete_on_worker(done, move || open_uri(owner, &uri).map_err(|error| ServiceError::Failed(error.to_string())));
     }
 
+    fn capabilities(&self) -> ServiceCapabilities {
+        ServiceCapabilities {
+            show_in_files: true,
+            share_files: false,
+            folder_picker: true,
+        }
+    }
+
+    fn reveal_file(&self, file: &FileHandle, done: Completion<()>) {
+        let Some(path) = file.local_path().map(std::path::Path::to_path_buf) else {
+            done(Err(ServiceError::Unsupported));
+            return;
+        };
+        complete_on_worker(done, move || {
+            reveal_path(&path).map_err(|error| ServiceError::Failed(error.to_string()))
+        });
+    }
+
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
+}
+
+fn reveal_path(path: &std::path::Path) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    use windows::core::HSTRING;
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
+    let target = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let wide = HSTRING::from(target);
+    let pidl = unsafe { ILCreateFromPathW(&wide) };
+    let result = if pidl.is_null() {
+        Err(E_FAIL.into())
+    } else {
+        let res = unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) };
+        unsafe { ILFree(Some(pidl as *const _)) };
+        res
+    };
+    unsafe { CoUninitialize() };
+    result
 }
 
 fn open_uri(window: usize, uri: &str) -> windows::core::Result<()> {

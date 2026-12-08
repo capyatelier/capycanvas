@@ -80,6 +80,7 @@ pub(crate) enum ShellEvent {
     Locales,
     Platform(ctk_runtime::lifecycle::PlatformEvent),
     Back,
+    BackGesture(ctk_runtime::router::BackGesturePhase),
 }
 
 pub(crate) trait Wake: Send + Sync {
@@ -114,6 +115,191 @@ pub(crate) struct Host {
 static HOST: OnceLock<Host> = OnceLock::new();
 pub type OpenedFilesSink = Box<dyn Fn(Vec<FileHandle>) + Send + Sync>;
 static OPENED: Mutex<(Vec<FileHandle>, Option<OpenedFilesSink>)> = Mutex::new((Vec::new(), None));
+static GALLERY_WATCH: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+struct AndroidGalleryWatchGuard;
+
+impl Drop for AndroidGalleryWatchGuard {
+    fn drop(&mut self) {
+        *GALLERY_WATCH.lock().unwrap() = None;
+        if let Ok(host) = host() {
+            host.call_static("galleryStopWatch", "()V", &[]);
+        }
+    }
+}
+
+pub fn watch_gallery(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send + Sync>> {
+    let host = host().ok()?;
+    *GALLERY_WATCH.lock().unwrap() = Some(wake);
+    host.call_static("galleryStartWatch", "()V", &[]);
+    Some(Box::new(AndroidGalleryWatchGuard))
+}
+
+pub fn gallery_has_saf_tree(tree_uri: &str) -> bool {
+    let Ok(host) = host() else {
+        return false;
+    };
+    host.with_env(|env| {
+        let uri = env.new_string(tree_uri)?;
+        host.call(env, "galleryHasSafTree", "(Ljava/lang/String;)Z", &[JValue::Object(&uri)])?.z()
+    })
+    .unwrap_or(false)
+}
+
+pub fn gallery_initial_tree_uri(folder_name: &str) -> Option<String> {
+    let host = host().ok()?;
+    host.with_env(|env| {
+        let folder = env.new_string(folder_name)?;
+        let out = host.call(env, "galleryInitialTreeUri", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&folder)])?.l()?;
+        if out.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(String::from(env.get_string(&JString::from(out))?)))
+    })
+    .flatten()
+}
+
+pub fn gallery_list(folder_name: &str, tree_uri: Option<&str>) -> Result<Vec<String>, String> {
+    let host = host()?;
+    host.with_env(|env| {
+        let folder = env.new_string(folder_name)?;
+        let tree = optional_string(env, tree_uri)?;
+        let rows = host
+            .call(
+                env,
+                "galleryList",
+                "(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
+                &[JValue::Object(&folder), JValue::Object(&tree)],
+            )?
+            .l()?;
+        Ok(strings(env, &JObjectArray::from(rows)))
+    })
+    .ok_or_else(|| "Android gallery listing failed".to_owned())
+}
+
+pub fn gallery_open_read(uri: &str) -> std::io::Result<std::fs::File> {
+    host().map_err(std::io::Error::other)?.open_content(uri, "r")
+}
+
+pub fn gallery_write_from_file(
+    folder_name: &str,
+    tree_uri: Option<&str>,
+    rel_path: &str,
+    temp_path: &str,
+    no_replace: bool,
+) -> Result<String, String> {
+    let host = host()?;
+    host.with_env(|env| {
+        let folder = env.new_string(folder_name)?;
+        let tree = optional_string(env, tree_uri)?;
+        let rel = env.new_string(rel_path)?;
+        let temp = env.new_string(temp_path)?;
+        let reply = host
+            .call(
+                env,
+                "galleryWriteFromFile",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;",
+                &[
+                    JValue::Object(&folder),
+                    JValue::Object(&tree),
+                    JValue::Object(&rel),
+                    JValue::Object(&temp),
+                    JValue::Bool(no_replace.into()),
+                ],
+            )?
+            .l()?;
+        Ok(String::from(env.get_string(&JString::from(reply))?))
+    })
+    .ok_or_else(|| "Android gallery write failed".to_owned())
+}
+
+pub fn gallery_rename(
+    folder_name: &str,
+    tree_uri: Option<&str>,
+    from_rel: &str,
+    to_rel: &str,
+    no_replace: bool,
+) -> Result<String, String> {
+    let host = host()?;
+    host.with_env(|env| {
+        let folder = env.new_string(folder_name)?;
+        let tree = optional_string(env, tree_uri)?;
+        let from = env.new_string(from_rel)?;
+        let to = env.new_string(to_rel)?;
+        let reply = host
+            .call(
+                env,
+                "galleryRename",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;",
+                &[
+                    JValue::Object(&folder),
+                    JValue::Object(&tree),
+                    JValue::Object(&from),
+                    JValue::Object(&to),
+                    JValue::Bool(no_replace.into()),
+                ],
+            )?
+            .l()?;
+        Ok(String::from(env.get_string(&JString::from(reply))?))
+    })
+    .ok_or_else(|| "Android gallery rename failed".to_owned())
+}
+
+pub fn gallery_remove(
+    folder_name: &str,
+    tree_uri: Option<&str>,
+    rel_path: &str,
+    recursive: bool,
+) -> Result<String, String> {
+    let host = host()?;
+    host.with_env(|env| {
+        let folder = env.new_string(folder_name)?;
+        let tree = optional_string(env, tree_uri)?;
+        let rel = env.new_string(rel_path)?;
+        let reply = host
+            .call(
+                env,
+                "galleryRemove",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;",
+                &[
+                    JValue::Object(&folder),
+                    JValue::Object(&tree),
+                    JValue::Object(&rel),
+                    JValue::Bool(recursive.into()),
+                ],
+            )?
+            .l()?;
+        Ok(String::from(env.get_string(&JString::from(reply))?))
+    })
+    .ok_or_else(|| "Android gallery remove failed".to_owned())
+}
+
+pub fn gallery_mkdir(
+    folder_name: &str,
+    tree_uri: Option<&str>,
+    rel_path: &str,
+) -> Result<String, String> {
+    let host = host()?;
+    host.with_env(|env| {
+        let folder = env.new_string(folder_name)?;
+        let tree = optional_string(env, tree_uri)?;
+        let rel = env.new_string(rel_path)?;
+        let reply = host
+            .call(
+                env,
+                "galleryMkdir",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(&folder),
+                    JValue::Object(&tree),
+                    JValue::Object(&rel),
+                ],
+            )?
+            .l()?;
+        Ok(String::from(env.get_string(&JString::from(reply))?))
+    })
+    .ok_or_else(|| "Android gallery folder creation failed".to_owned())
+}
 
 pub fn forward_opened_files(sink: Option<OpenedFilesSink>) {
     let mut opened = OPENED.lock().unwrap();
@@ -267,6 +453,14 @@ impl Host {
         self.call_static("finish", "()V", &[]);
     }
 
+    pub(crate) fn move_to_back(&self) {
+        self.call_static("moveToBack", "()V", &[]);
+    }
+
+    pub(crate) fn set_back_enabled(&self, enabled: bool) {
+        self.call_static("setBackEnabled", "(Z)V", &[JValue::Bool(enabled.into())]);
+    }
+
     pub(crate) fn choose_files(&self, intent: ChooserIntent, done: Completion<FileChoice>) {
         let id = {
             let mut choices = self.choices.lock().unwrap();
@@ -282,8 +476,9 @@ impl Host {
                 Some(uri) => JObject::from(env.new_string(uri)?),
                 None => JObject::null(),
             };
-            self.call(env, "chooseFiles", "(IZZLjava/lang/String;[Ljava/lang/String;Ljava/lang/String;)V", &[
-                JValue::Int(id), JValue::Bool(intent.save.into()), JValue::Bool(intent.multiple.into()),
+            self.call(env, "chooseFiles", "(IZZZLjava/lang/String;[Ljava/lang/String;Ljava/lang/String;)V", &[
+                JValue::Int(id), JValue::Bool(intent.save.into()), JValue::Bool(intent.folder.into()),
+                JValue::Bool(intent.multiple.into()),
                 JValue::Object(&name), JValue::Object(&mime_types), JValue::Object(&initial),
             ]).map(drop)
         });
@@ -378,7 +573,7 @@ impl Host {
     }
 }
 
-fn string_array<'local>(env: &mut JNIEnv<'local>, items: impl ExactSizeIterator<Item = &'static str>) -> jni::errors::Result<JObjectArray<'local>> {
+fn string_array<'local, 'a>(env: &mut JNIEnv<'local>, items: impl ExactSizeIterator<Item = &'a str>) -> jni::errors::Result<JObjectArray<'local>> {
     let array = env.new_object_array(items.len() as jint, "java/lang/String", JObject::null())?;
     for (index, item) in items.enumerate() {
         let item = env.new_string(item)?;
@@ -652,6 +847,29 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeBack(_: JNIEnv, _:
     crate::jni_entry((), || {
         if let Some(host) = HOST.get() {
             host.post(ShellEvent::Back);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeBackGesture(
+    _: JNIEnv,
+    _: JClass,
+    phase: jint,
+    progress: jfloat,
+) {
+    crate::jni_entry((), || {
+        if let (Some(host), Some(phase)) = (HOST.get(), crate::back_gesture_phase(phase, progress)) {
+            host.post(ShellEvent::BackGesture(phase));
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeGalleryChanged(_: JNIEnv, _: JClass) {
+    crate::jni_entry((), || {
+        if let Some(wake) = GALLERY_WATCH.lock().unwrap().as_ref().cloned() {
+            wake();
         }
     })
 }

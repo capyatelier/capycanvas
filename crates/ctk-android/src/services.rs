@@ -5,6 +5,7 @@ const CUSTOM_TYPES_ALSO_OFFERED_AS: &str = "application/octet-stream";
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ChooserIntent {
     pub(crate) save: bool,
+    pub(crate) folder: bool,
     pub(crate) multiple: bool,
     pub(crate) name: String,
     pub(crate) mime_types: Vec<&'static str>,
@@ -20,15 +21,16 @@ pub(crate) fn chooser_intent(request: &FileChooserRequest) -> ChooserIntent {
             if !mime_types.contains(mime) { mime_types.push(*mime); }
         }
     }
-    let (save, multiple, name) = match &request.mode {
-        FileChooserMode::Open { multiple } => (false, *multiple, String::new()),
-        FileChooserMode::OpenFolder => (false, false, String::new()),
-        FileChooserMode::Save { name } => (true, false, name.clone()),
+    let (save, folder, multiple, name) = match &request.mode {
+        FileChooserMode::Open { multiple } => (false, false, *multiple, String::new()),
+        FileChooserMode::OpenFolder => (false, true, false, String::new()),
+        FileChooserMode::Save { name } => (true, false, false, name.clone()),
     };
     if save { mime_types.truncate(1); }
-    if mime_types.is_empty() { mime_types.push(if save { CUSTOM_TYPES_ALSO_OFFERED_AS } else { "*/*" }); }
+    if folder { mime_types.clear(); }
+    if !folder && mime_types.is_empty() { mime_types.push(if save { CUSTOM_TYPES_ALSO_OFFERED_AS } else { "*/*" }); }
     let initial_uri = request.folder.as_ref().map(|folder| folder.uri()).filter(|uri| uri.starts_with("content://")).map(str::to_owned);
-    ChooserIntent { save, multiple, name, mime_types, initial_uri }
+    ChooserIntent { save, folder, multiple, name, mime_types, initial_uri }
 }
 
 pub(crate) fn mime_type(extension: &str) -> &'static str {
@@ -134,8 +136,9 @@ pub(crate) use platform::AndroidServices;
 mod platform {
     use crate::host::Host;
     use ctk_runtime::services::{
-        ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending, PlatformServices,
-        ServiceError, SystemSettings, SystemSettingsSource, complete_on_worker,
+        ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest,
+        FileHandle, Pending, PlatformServices, ServiceCapabilities, ServiceError, SystemSettings,
+        SystemSettingsSource, complete_on_worker,
     };
     use std::io::Read;
     use std::sync::Mutex;
@@ -212,11 +215,15 @@ mod platform {
             complete_on_worker(done, move || host.open_uri(&uri));
         }
 
-        fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
-            ctk_runtime::services::ServiceCapabilities { share_files: true, ..Default::default() }
+        fn capabilities(&self) -> ServiceCapabilities {
+            ServiceCapabilities {
+                show_in_files: false,
+                share_files: true,
+                folder_picker: true,
+            }
         }
 
-        fn share_files(&self, files: Vec<ctk_runtime::services::FileHandle>, done: Completion<()>) {
+        fn share_files(&self, files: Vec<FileHandle>, done: Completion<()>) {
             let host = self.host;
             complete_on_worker(done, move || {
                 let mut prepared = Vec::with_capacity(files.len());
@@ -247,12 +254,15 @@ mod tests {
     #[test]
     fn mob_1_a_chooser_request_becomes_a_storage_access_intent() {
         let open = chooser_intent(&request(FileChooserMode::Open { multiple: true }, vec!["capy", "png", "JPG", "jpeg", "icc"], None));
-        assert_eq!(open, ChooserIntent { save: false, multiple: true, name: String::new(),
+        assert_eq!(open, ChooserIntent { save: false, folder: false, multiple: true, name: String::new(),
             mime_types: vec!["application/octet-stream", "image/png", "image/jpeg", "application/vnd.iccprofile"], initial_uri: None });
         let folder = FileHandle::new(TestFile("content://com.android.externalstorage.documents/tree/primary%3APictures"));
-        let save = chooser_intent(&request(FileChooserMode::Save { name: "Sketch.png".into() }, vec!["png"], Some(folder)));
-        assert_eq!(save, ChooserIntent { save: true, multiple: false, name: "Sketch.png".into(), mime_types: vec!["image/png"],
+        let save = chooser_intent(&request(FileChooserMode::Save { name: "Sketch.png".into() }, vec!["png"], Some(folder.clone())));
+        assert_eq!(save, ChooserIntent { save: true, folder: false, multiple: false, name: "Sketch.png".into(), mime_types: vec!["image/png"],
             initial_uri: Some("content://com.android.externalstorage.documents/tree/primary%3APictures".into()) });
+        let tree = chooser_intent(&request(FileChooserMode::OpenFolder, vec![], Some(folder)));
+        assert_eq!(tree, ChooserIntent { save: false, folder: true, multiple: false, name: String::new(),
+            mime_types: Vec::new(), initial_uri: Some("content://com.android.externalstorage.documents/tree/primary%3APictures".into()) });
         let remembered = chooser_intent(&request(FileChooserMode::Open { multiple: false }, vec![], Some(FileHandle::local("/sdcard/Pictures"))));
         assert_eq!((remembered.mime_types, remembered.initial_uri), (vec!["*/*"], None), "a file path is not a storage access location");
         assert_eq!(chooser_intent(&request(FileChooserMode::Save { name: "a.capystrokes".into() }, vec!["capystrokes"], None)).mime_types,

@@ -3,8 +3,8 @@ use crate::capy_app::{CapyUiEvent, GalleryWatchGuard, gallery_thumb_key, gallery
 use crate::owner_state::OwnerMsg;
 use ctk_runtime::platform::{JobLane, Outcome};
 use ctk_runtime::services::{
-    FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices,
-    ServiceError,
+    FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformFile,
+    PlatformServices, ReadSeek, ServiceError,
 };
 use ctk_runtime::state::{CompMsg, Delivery, UiMsg};
 use layer_core::PortableId;
@@ -12,7 +12,7 @@ use layer_core::package::codec::PreparedPackage;
 use layer_core::package::preview::Preview;
 use layer_host::gallery::{
     GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryListing, GallerySaveResult,
-    premultiply_rgba,
+    OpenedGalleryFile, premultiply_rgba,
 };
 use layer_ui::gallery::{
     CloudState, DocumentOrigin, FolderId, GalleryAction, GalleryCapabilities, GalleryDrawing,
@@ -27,7 +27,6 @@ use layer_ui::{
 use layer_ui_app::TextureNamespace;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -80,10 +79,131 @@ pub(crate) enum GalleryDone {
         error: Option<String>,
     },
     ExportCopyChosen {
-        source: PathBuf,
+        source: GalleryRef,
         result: Result<FileChoice, ServiceError>,
     },
+    SharePrepared(Vec<FileHandle>),
+    ReconnectChosen(Result<FileChoice, ServiceError>),
     PlatformOp(Result<(), String>),
+}
+
+enum GalleryMutation {
+    RenameDrawing { id: GalleryRef, new_name: String },
+    RenameStack { old_name: String, new_name: String },
+    Duplicate { targets: Vec<GalleryRef>, dest_folder: FolderId },
+    MoveToStack { targets: Vec<GalleryRef>, stack_name: String },
+    Unstack { targets: Vec<GalleryRef> },
+    MoveToTrash { targets: Vec<GalleryRef>, now_ms: u64 },
+    RestoreFromTrash { targets: Vec<GalleryRef> },
+    DeletePermanently { targets: Vec<GalleryRef> },
+    EmptyTrash,
+    MoveToPrimary { targets: Vec<GalleryRef> },
+    ReconnectFolder { uri: String, name: String },
+}
+
+struct MemoryGalleryFile {
+    name: String,
+    uri: String,
+    bytes: Arc<[u8]>,
+}
+
+impl PlatformFile for MemoryGalleryFile {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn uri(&self) -> &str {
+        &self.uri
+    }
+    fn local_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+    fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+        Ok(Box::new(std::io::Cursor::new(Arc::clone(&self.bytes))))
+    }
+    fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Gallery share handle is read-only",
+        ))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct NativeOpenerGalleryFile {
+    name: String,
+    uri: String,
+    open: layer_host::gallery::NativeFileOpener,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PlatformFile for NativeOpenerGalleryFile {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn uri(&self) -> &str {
+        &self.uri
+    }
+    fn local_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+    fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+        Ok(Box::new((self.open)()?))
+    }
+    fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Gallery handle is read-only",
+        ))
+    }
+}
+
+struct UriFolderFile {
+    uri: String,
+}
+
+impl PlatformFile for UriFolderFile {
+    fn name(&self) -> &str {
+        ""
+    }
+    fn uri(&self) -> &str {
+        &self.uri
+    }
+    fn local_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+    fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Folder handle is not readable",
+        ))
+    }
+    fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Folder handle is not writable",
+        ))
+    }
+}
+
+fn opened_gallery_handle(file: OpenedGalleryFile) -> Option<FileHandle> {
+    if let Some(path) = file.local_path {
+        return Some(FileHandle::local(path));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(open) = file.open_native {
+        return Some(FileHandle::new(NativeOpenerGalleryFile {
+            name: file.name,
+            uri: file.uri,
+            open,
+        }));
+    }
+    file.bytes_data.map(|bytes| {
+        FileHandle::new(MemoryGalleryFile {
+            name: file.name,
+            uri: file.uri,
+            bytes: Arc::from(bytes),
+        })
+    })
 }
 
 pub struct GalleryReply(pub(crate) GalleryDone);
@@ -433,9 +553,9 @@ impl OwnerGallery {
         let backend = Arc::clone(backend);
         let owner = self.owner.clone();
         let now_ms = wall_now_ms();
-        lane.request(
+        lane.request_async(
             || false,
-            move || backend.list(now_ms),
+            move || async move { backend.list(now_ms).await },
             move |outcome| {
                 let result = match outcome {
                     Outcome::Done(result) => result,
@@ -457,9 +577,9 @@ impl OwnerGallery {
         self.stamp_check_in_flight = true;
         let backend = Arc::clone(backend);
         let owner = self.owner.clone();
-        lane.request(
+        lane.request_async(
             || false,
-            move || backend.directory_stamp(),
+            move || async move { backend.directory_stamp().await },
             move |outcome| {
                 if let Outcome::Done(stamp) = outcome {
                     owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::StampChecked(stamp))));
@@ -616,9 +736,7 @@ impl OwnerRuntime {
 
     pub(super) fn start_gallery(&mut self, owner_tx: OwnerSender) {
         let roots = self.services.storage_roots().ok().flatten();
-        let backend = roots
-            .as_ref()
-            .and_then(|roots| self.services.gallery_backend(roots));
+        let backend = self.services.gallery_backend(roots.as_ref());
         let lane = backend
             .as_ref()
             .and_then(|_| match self.loop_host.job_lane("capy-gallery") {
@@ -636,14 +754,10 @@ impl OwnerRuntime {
         };
         let watch_roots = backend.local_watch_roots();
         let watch_owner = owner_tx.clone();
-        let watcher = if watch_roots.is_empty() {
-            None
-        } else {
-            self.services.watch_gallery(
-                &watch_roots,
-                Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched)),
-            )
-        };
+        let watcher = self.services.watch_gallery(
+            &watch_roots,
+            Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched)),
+        );
         let platform = self.requests.platform();
         self.gallery = OwnerGallery::new(Some(lane), Some(backend), platform, owner_tx, watcher);
         if self.recovery.is_none()
@@ -1138,7 +1252,37 @@ impl OwnerRuntime {
                 self.gallery.state.clear_selection();
                 self.publish_gallery_snapshot();
             }
-            GalleryAction::ReconnectFolder | GalleryAction::RetryFolder => {
+            GalleryAction::ReconnectFolder => {
+                if self.gallery.capabilities.folder_picker {
+                    let initial_folder = self
+                        .gallery
+                        .backend
+                        .as_ref()
+                        .and_then(|backend| backend.reconnect_initial_uri())
+                        .map(|uri| FileHandle::new(UriFolderFile { uri }));
+                    let request = FileChooserRequest {
+                        mode: FileChooserMode::OpenFolder,
+                        title: self.localization.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER),
+                        accept_label: self.localization.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER),
+                        filters: Vec::new(),
+                        folder: initial_folder,
+                    };
+                    let owner = self.gallery.owner.clone();
+                    let _ = self.gallery.platform.choose_files(
+                        request,
+                        Box::new(move |result| {
+                            owner.send(OwnerMsg::Gallery(GalleryReply(
+                                GalleryDone::ReconnectChosen(result),
+                            )));
+                        }),
+                    );
+                } else {
+                    self.gallery.state.banner = None;
+                    self.gallery.refresh_list();
+                    self.publish_gallery_snapshot();
+                }
+            }
+            GalleryAction::RetryFolder => {
                 self.gallery.state.banner = None;
                 self.gallery.refresh_list();
                 self.publish_gallery_snapshot();
@@ -1731,23 +1875,24 @@ impl OwnerRuntime {
                 };
                 let target = match existing_ref {
                     Some(target) => target,
-                    None => match backend.create_unique_entry(
-                        &save_folder,
-                        stack.as_deref(),
-                        &desired_name,
-                    ) {
+                    None => match backend
+                        .create_unique_entry(&save_folder, stack.as_deref(), &desired_name)
+                        .await
+                    {
                         Ok(target) => target,
                         Err(error) => {
                             return (token, Err(error), preview_png);
                         }
                     },
                 };
-                let result = backend.write_package(
-                    &target,
-                    expected_fp.as_ref(),
-                    &device_name,
-                    &mut |mut writer| prepared.write(&mut writer, &cancelled),
-                );
+                let result = backend
+                    .write_package(
+                        &target,
+                        expected_fp.as_ref(),
+                        &device_name,
+                        Box::new(move |mut writer| prepared.write(&mut writer, &cancelled)),
+                    )
+                    .await;
                 (token, result, preview_png)
             },
             move |outcome| {
@@ -1933,9 +2078,15 @@ impl OwnerRuntime {
             }
             let backend = Arc::clone(backend);
             let owner = self.gallery.owner.clone();
-            lane.request(
+            lane.request_async(
                 || false,
-                move || backend.read_thumbnail(&reference, modified_ms, bytes).ok().flatten(),
+                move || async move {
+                    backend
+                        .read_thumbnail(&reference, modified_ms, bytes)
+                        .await
+                        .ok()
+                        .flatten()
+                },
                 move |outcome| {
                     let result = match outcome {
                         Outcome::Done(result) => result,
@@ -2047,6 +2198,7 @@ impl OwnerRuntime {
                         if let Some(path) = file.local_path() {
                             backend
                                 .import_file(&save_folder, path, &desired, stack.as_deref())
+                                .await
                                 .map(|_| ())
                                 .map_err(|e| e.to_string())
                         } else {
@@ -2058,6 +2210,7 @@ impl OwnerRuntime {
                                 &desired,
                                 &device_name,
                             )
+                            .await
                         }
                     } else {
                         import_image_as_capy(
@@ -2072,6 +2225,7 @@ impl OwnerRuntime {
                             &localization,
                             &cancelled,
                         )
+                        .await
                     };
                     match outcome {
                         Ok(()) => imported += 1,
@@ -2126,9 +2280,11 @@ impl OwnerRuntime {
                         let backend = Arc::clone(backend);
                         let target = target.clone();
                         let owner = self.gallery.owner.clone();
-                        lane.request(
+                        lane.request_async(
                             || false,
-                            move || backend.start_download(&target).map_err(|e| e.to_string()),
+                            move || async move {
+                                backend.start_download(&target).await.map_err(|e| e.to_string())
+                            },
                             move |outcome| {
                                 if let Outcome::Done(result) = outcome {
                                     owner.send(OwnerMsg::Gallery(GalleryReply(
@@ -2187,10 +2343,10 @@ impl OwnerRuntime {
                 let backend = Arc::clone(backend);
                 let owner = self.gallery.owner.clone();
                 let target_clone = target.clone();
-                lane.request(
+                lane.request_async(
                     || false,
-                    move || {
-                        let observed = backend.observe_file(&target_clone, expected_fp.as_ref());
+                    move || async move {
+                        let observed = backend.observe_file(&target_clone, expected_fp.as_ref()).await;
                         resolve_open_conflict(dirty, expected_fp.as_ref(), &observed)
                     },
                     move |outcome| {
@@ -2218,20 +2374,23 @@ impl OwnerRuntime {
         let decoder = self.services.photo_decoder();
         let policy = self.session.state().settings.photo_open;
         let localization = self.localization.clone();
-        lane.request(
+        lane.request_async(
             || false,
-            move || {
-                let path = backend
-                    .open_path(&target)
+            move || async move {
+                let opened_file = backend.open_file(&target).await.map_err(|e| e.to_string())?;
+                let bytes = opened_file.bytes;
+                let modified_ms = opened_file.modified_ms;
+                let fallback_location = opened_file
+                    .local_path
+                    .as_deref()
+                    .map(|path| gallery_file_location(path, &target))
+                    .unwrap_or_else(|| DocumentLocation {
+                        uri: opened_file.uri.clone(),
+                        name: opened_file.name.clone(),
+                    });
+                let local_path = opened_file.local_path.clone();
+                let file = opened_gallery_handle(opened_file)
                     .ok_or_else(|| localization.text(MessageId::COMMON_ACTION_FAILED).to_string())?;
-                let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-                let bytes = meta.len();
-                let modified_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_millis() as u64);
-                let file = FileHandle::local(path.clone());
                 let cancelled = AtomicBool::new(false);
                 let opened = super::requests::read_open(
                     file,
@@ -2245,9 +2404,12 @@ impl OwnerRuntime {
                     return Err(localization.text(MessageId::COMMON_ACTION_FAILED).to_string());
                 };
                 let (document, location, fingerprint) = *drawing;
-                let fingerprint =
-                    fingerprint.or_else(|| DestinationFingerprint::observe_path(&path, None));
-                let location = location.unwrap_or_else(|| gallery_file_location(&path, &target));
+                let fingerprint = fingerprint.or_else(|| {
+                    local_path
+                        .as_deref()
+                        .and_then(|path| DestinationFingerprint::observe_path(path, None))
+                });
+                let location = location.unwrap_or(fallback_location);
                 Ok((target, document, location, fingerprint, modified_ms, bytes))
             },
             move |outcome| {
@@ -2296,18 +2458,51 @@ impl OwnerRuntime {
         close_tabs: Vec<GalleryRef>,
         renamed_stack: Option<(String, String)>,
         clear_selection: bool,
-        work: impl FnOnce(&dyn GalleryBackend) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>
-            + Send
-            + 'static,
+        mutation: GalleryMutation,
     ) {
         let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
             return;
         };
         let backend = Arc::clone(backend);
         let owner = self.gallery.owner.clone();
-        lane.request(
+        lane.request_async(
             || false,
-            move || work(backend.as_ref()),
+            move || async move {
+                match mutation {
+                    GalleryMutation::RenameDrawing { id, new_name } => {
+                        backend.rename_drawing(&id, &new_name).await.map(|next| vec![(id, next)])
+                    }
+                    GalleryMutation::RenameStack { old_name, new_name } => {
+                        backend.rename_stack(&old_name, &new_name).await
+                    }
+                    GalleryMutation::Duplicate { targets, dest_folder } => {
+                        for target in &targets {
+                            backend.duplicate_drawing(target, &dest_folder).await?;
+                        }
+                        Ok(Vec::new())
+                    }
+                    GalleryMutation::MoveToStack { targets, stack_name } => {
+                        backend.move_to_stack(&targets, &stack_name).await
+                    }
+                    GalleryMutation::Unstack { targets } => backend.unstack(&targets).await,
+                    GalleryMutation::MoveToTrash { targets, now_ms } => {
+                        backend.move_to_trash(&targets, now_ms).await
+                    }
+                    GalleryMutation::RestoreFromTrash { targets } => {
+                        backend.restore_from_trash(&targets).await
+                    }
+                    GalleryMutation::DeletePermanently { targets } => {
+                        backend.delete_permanently(&targets).await.map(|()| Vec::new())
+                    }
+                    GalleryMutation::EmptyTrash => backend.empty_trash().await.map(|()| Vec::new()),
+                    GalleryMutation::MoveToPrimary { targets } => {
+                        backend.move_to_primary(&targets).await
+                    }
+                    GalleryMutation::ReconnectFolder { uri, name } => {
+                        backend.reconnect_folder(&uri, &name).await.map(|()| Vec::new())
+                    }
+                }
+            },
             move |outcome| {
                 let result = match outcome {
                     Outcome::Done(result) => result,
@@ -2346,27 +2541,33 @@ impl OwnerRuntime {
         self.publish_gallery_snapshot();
         match draft.target {
             RenameTarget::Drawing(id) => {
-                self.run_gallery_mutation(Vec::new(), None, false, move |backend| {
-                    backend.rename_drawing(&id, &valid).map(|next| vec![(id, next)])
-                });
+                self.run_gallery_mutation(
+                    Vec::new(),
+                    None,
+                    false,
+                    GalleryMutation::RenameDrawing { id, new_name: valid },
+                );
             }
             RenameTarget::Stack { name: old_name } => {
                 let renamed_stack = Some((old_name.clone(), valid.clone()));
-                self.run_gallery_mutation(Vec::new(), renamed_stack, false, move |backend| {
-                    backend.rename_stack(&old_name, &valid)
-                });
+                self.run_gallery_mutation(
+                    Vec::new(),
+                    renamed_stack,
+                    false,
+                    GalleryMutation::RenameStack { old_name, new_name: valid },
+                );
             }
         }
     }
 
     fn duplicate_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
         let dest_folder = self.gallery.state.save_folder_id();
-        self.run_gallery_mutation(Vec::new(), None, true, move |backend| {
-            for target in &targets {
-                backend.duplicate_drawing(target, &dest_folder)?;
-            }
-            Ok(Vec::new())
-        });
+        self.run_gallery_mutation(
+            Vec::new(),
+            None,
+            true,
+            GalleryMutation::Duplicate { targets, dest_folder },
+        );
     }
 
     fn stack_gallery_targets(&mut self, targets: Vec<GalleryRef>, into_stack: Option<String>) {
@@ -2377,13 +2578,16 @@ impl OwnerRuntime {
             let existing = self.gallery.state.existing_stack_names();
             default_stack_name(&existing, &self.localization)
         });
-        self.run_gallery_mutation(Vec::new(), None, true, move |backend| {
-            backend.move_to_stack(&targets, &stack_name)
-        });
+        self.run_gallery_mutation(
+            Vec::new(),
+            None,
+            true,
+            GalleryMutation::MoveToStack { targets, stack_name },
+        );
     }
 
     fn unstack_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
-        self.run_gallery_mutation(Vec::new(), None, true, move |backend| backend.unstack(&targets));
+        self.run_gallery_mutation(Vec::new(), None, true, GalleryMutation::Unstack { targets });
     }
 
     fn delete_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
@@ -2392,67 +2596,88 @@ impl OwnerRuntime {
         }
         let close_tabs = targets.clone();
         let now_ms = wall_now_ms();
-        self.run_gallery_mutation(close_tabs, None, true, move |backend| {
-            backend.move_to_trash(&targets, now_ms)
-        });
+        self.run_gallery_mutation(
+            close_tabs,
+            None,
+            true,
+            GalleryMutation::MoveToTrash { targets, now_ms },
+        );
     }
 
     fn restore_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
-        self.run_gallery_mutation(Vec::new(), None, true, move |backend| {
-            backend.restore_from_trash(&targets)
-        });
+        self.run_gallery_mutation(
+            Vec::new(),
+            None,
+            true,
+            GalleryMutation::RestoreFromTrash { targets },
+        );
     }
 
     fn delete_permanently_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
         let close_tabs = targets.clone();
-        self.run_gallery_mutation(close_tabs, None, true, move |backend| {
-            backend.delete_permanently(&targets).map(|()| Vec::new())
-        });
+        self.run_gallery_mutation(
+            close_tabs,
+            None,
+            true,
+            GalleryMutation::DeletePermanently { targets },
+        );
     }
 
     fn empty_gallery_trash(&mut self) {
-        self.run_gallery_mutation(Vec::new(), None, true, |backend| {
-            backend.empty_trash().map(|()| Vec::new())
-        });
+        self.run_gallery_mutation(Vec::new(), None, true, GalleryMutation::EmptyTrash);
     }
 
     fn move_gallery_targets_to_primary(&mut self, targets: Vec<GalleryRef>) {
-        self.run_gallery_mutation(Vec::new(), None, true, move |backend| {
-            backend.move_to_primary(&targets)
-        });
+        self.run_gallery_mutation(
+            Vec::new(),
+            None,
+            true,
+            GalleryMutation::MoveToPrimary { targets },
+        );
     }
 
     fn share_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
-        let Some(backend) = &self.gallery.backend else {
-            return;
-        };
-        let paths: Vec<PathBuf> = targets
-            .iter()
-            .filter_map(|target| backend.open_path(target))
-            .collect();
-        if paths.is_empty() {
+        if targets.is_empty() {
             return;
         }
+        let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
+            return;
+        };
         let owner = self.gallery.owner.clone();
         if self.gallery.capabilities.share_files {
-            let handles = paths.into_iter().map(FileHandle::local).collect();
-            self.gallery.platform.share_files(
-                handles,
-                Box::new(move |result| {
-                    owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::PlatformOp(
-                        result.map_err(String::from),
-                    ))));
-                }),
+            let backend = Arc::clone(backend);
+            lane.request_async(
+                || false,
+                move || async move {
+                    let mut handles = Vec::with_capacity(targets.len());
+                    for target in targets {
+                        if let Ok(opened) = backend.open_file(&target).await
+                            && let Some(handle) = opened_gallery_handle(opened)
+                        {
+                            handles.push(handle);
+                        }
+                    }
+                    handles
+                },
+                move |outcome| {
+                    if let Outcome::Done(handles) = outcome
+                        && !handles.is_empty()
+                    {
+                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::SharePrepared(
+                            handles,
+                        ))));
+                    }
+                },
             );
             return;
         }
-        let source = paths[0].clone();
+        let source = targets[0].clone();
         let name = self
             .gallery
             .state
             .drawings
             .iter()
-            .find(|d| d.id == targets[0])
+            .find(|d| d.id == source)
             .map_or("Drawing", |d| d.name.as_str());
         let request = gallery_export_copy_chooser(name, &self.localization);
         let _ = self.gallery.platform.choose_files(
@@ -3081,14 +3306,22 @@ impl OwnerRuntime {
                 let Some(dest) = files.into_iter().next() else {
                     return;
                 };
-                let Some(lane) = &self.gallery.lane else {
+                let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
                     return;
                 };
+                let backend = Arc::clone(backend);
                 let owner = self.gallery.owner.clone();
                 lane.request_async(
                     || false,
                     move || async move {
-                        let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
+                        let opened = backend.open_file(&source).await.map_err(|e| e.to_string())?;
+                        let bytes = match opened.bytes_data {
+                            Some(bytes) => bytes,
+                            None => match opened.local_path {
+                                Some(path) => std::fs::read(&path).map_err(|e| e.to_string())?,
+                                None => return Err("Drawing file is unavailable".into()),
+                            },
+                        };
                         dest.commit_bytes(bytes).await.map_err(String::from)
                     },
                     move |outcome| {
@@ -3101,6 +3334,37 @@ impl OwnerRuntime {
                     },
                 );
             }
+            GalleryDone::SharePrepared(handles) => {
+                let owner = self.gallery.owner.clone();
+                self.gallery.platform.share_files(
+                    handles,
+                    Box::new(move |result| {
+                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::PlatformOp(
+                            result.map_err(String::from),
+                        ))));
+                    }),
+                );
+            }
+            GalleryDone::ReconnectChosen(result) => match result {
+                Ok(FileChoice::Selected(files)) => {
+                    if let Some(folder) = files.into_iter().next() {
+                        let uri = folder.uri().to_owned();
+                        let name = folder.name().to_owned();
+                        self.gallery.state.banner = None;
+                        self.run_gallery_mutation(
+                            Vec::new(),
+                            None,
+                            false,
+                            GalleryMutation::ReconnectFolder { uri, name },
+                        );
+                    }
+                }
+                Ok(FileChoice::Cancelled) => {}
+                Err(error) => {
+                    self.session.notify_window(String::from(error));
+                    self.publish_gallery_snapshot();
+                }
+            },
             GalleryDone::PlatformOp(Err(error)) => {
                 self.session.notify_window(error);
                 self.publish_gallery_snapshot();
@@ -3110,7 +3374,7 @@ impl OwnerRuntime {
     }
 }
 
-fn import_stream_capy(
+async fn import_stream_capy(
     backend: &dyn GalleryBackend,
     file: &FileHandle,
     folder: &FolderId,
@@ -3124,17 +3388,22 @@ fn import_stream_capy(
         .map_err(|e| e.to_string())?;
     let target = backend
         .create_unique_entry(folder, stack, desired_name)
+        .await
         .map_err(|e| e.to_string())?;
     backend
-        .write_package(&target, None, device_name, &mut |writer| {
-            writer.write_all(&bytes).map_err(|e| e.to_string())
-        })
+        .write_package(
+            &target,
+            None,
+            device_name,
+            Box::new(move |writer| writer.write_all(&bytes).map_err(|e| e.to_string())),
+        )
+        .await
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn import_image_as_capy(
+async fn import_image_as_capy(
     backend: &dyn GalleryBackend,
     file: &FileHandle,
     folder: &FolderId,
@@ -3164,11 +3433,17 @@ fn import_image_as_capy(
     let prepared = PreparedPackage::prepare(&capture, None, cancelled)?;
     let target = backend
         .create_unique_entry(folder, stack, desired_name)
+        .await
         .map_err(|e| e.to_string())?;
+    let cancel_copy = Arc::new(AtomicBool::new(cancelled.load(std::sync::atomic::Ordering::Relaxed)));
     backend
-        .write_package(&target, None, device_name, &mut |mut writer| {
-            prepared.write(&mut writer, cancelled)
-        })
+        .write_package(
+            &target,
+            None,
+            device_name,
+            Box::new(move |mut writer| prepared.write(&mut writer, &cancel_copy)),
+        )
+        .await
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -3185,6 +3460,7 @@ mod tests {
     use crate::owner::{ContactPhase, Demand, PointerButton, WindowCloseState};
     use crate::owner::fixture::OwnerFixture;
     use layer_ui::gallery::{GalleryItem, GalleryRoute, ScreenMode};
+    use std::path::PathBuf;
     use std::time::Duration;
 
     fn temp_roots(label: &str) -> (PathBuf, layer_host::StorageRoots) {
@@ -3754,14 +4030,16 @@ mod tests {
         }));
 
         let saved_ref = owner.runtime().gallery.state.drawings[0].id.clone();
-        let summary = owner
-            .runtime()
-            .gallery
-            .backend
-            .as_ref()
-            .unwrap()
-            .read_summary(&saved_ref)
-            .unwrap();
+        let summary = pollster::block_on(
+            owner
+                .runtime()
+                .gallery
+                .backend
+                .as_ref()
+                .unwrap()
+                .read_summary(&saved_ref),
+        )
+        .unwrap();
         assert_eq!(summary.canvas_size, Some([412, 549]));
         if let Some(preview) = summary.preview {
             let [pw, ph] = preview.size();
@@ -4682,27 +4960,27 @@ mod tests {
             self.inner.initial_folders()
         }
 
-        fn list(&self, now_ms: u64) -> Result<GalleryListing, GalleryBackendError> {
+        fn list(&self, now_ms: u64) -> layer_host::gallery::GalleryFuture<'_, Result<GalleryListing, GalleryBackendError>> {
             self.inner.list(now_ms)
         }
 
-        fn directory_stamp(&self) -> u64 {
+        fn directory_stamp(&self) -> layer_host::gallery::GalleryFuture<'_, u64> {
             self.inner.directory_stamp()
         }
 
-        fn read_summary(
-            &self,
-            id: &GalleryRef,
-        ) -> Result<layer_core::package::codec::PackageSummary, GalleryBackendError> {
+        fn read_summary<'a>(
+            &'a self,
+            id: &'a GalleryRef,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<layer_core::package::codec::PackageSummary, GalleryBackendError>> {
             self.inner.read_summary(id)
         }
 
-        fn read_thumbnail(
-            &self,
-            id: &GalleryRef,
+        fn read_thumbnail<'a>(
+            &'a self,
+            id: &'a GalleryRef,
             modified_ms: u64,
             bytes: u64,
-        ) -> Result<Option<GalleryDecodedThumb>, GalleryBackendError> {
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> {
             self.inner.read_thumbnail(id, modified_ms, bytes)
         }
 
@@ -4710,131 +4988,140 @@ mod tests {
             self.inner.open_path(id)
         }
 
-        fn observe_file(
-            &self,
-            id: &GalleryRef,
-            expected: Option<&DestinationFingerprint>,
-        ) -> layer_ui::gallery::FileObservation {
+        fn open_file<'a>(
+            &'a self,
+            id: &'a GalleryRef,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+            self.inner.open_file(id)
+        }
+
+        fn observe_file<'a>(
+            &'a self,
+            id: &'a GalleryRef,
+            expected: Option<&'a DestinationFingerprint>,
+        ) -> layer_host::gallery::GalleryFuture<'a, layer_ui::gallery::FileObservation> {
             self.inner.observe_file(id, expected)
         }
 
-        fn write_package(
-            &self,
-            target: &GalleryRef,
-            expected: Option<&DestinationFingerprint>,
-            device_name: &str,
-            write: &mut dyn FnMut(&mut dyn std::io::Write) -> Result<(), String>,
-        ) -> Result<GallerySaveResult, GalleryBackendError> {
-            let write_number = {
-                let mut state = self.state.lock().unwrap();
-                state.writes_started += 1;
-                let number = state.writes_started;
-                while state.hold_writes {
-                    state = self.released.wait(state).unwrap();
-                }
-                number
-            };
-            let injected_error = {
-                let state = self.state.lock().unwrap();
-                state
-                    .fail_on_write
-                    .as_ref()
-                    .filter(|(n, _)| *n == write_number)
-                    .map(|(_, msg)| msg.clone())
-            };
-            let result = match injected_error {
-                Some(message) => Err(GalleryBackendError::Io(message)),
-                None => self.inner.write_package(target, expected, device_name, write),
-            };
-            self.state.lock().unwrap().writes_finished += 1;
-            result
+        fn write_package<'a>(
+            &'a self,
+            target: &'a GalleryRef,
+            expected: Option<&'a DestinationFingerprint>,
+            device_name: &'a str,
+            write: layer_host::gallery::PackageWriter,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> {
+            Box::pin(async move {
+                let write_number = {
+                    let mut state = self.state.lock().unwrap();
+                    state.writes_started += 1;
+                    let number = state.writes_started;
+                    while state.hold_writes {
+                        state = self.released.wait(state).unwrap();
+                    }
+                    number
+                };
+                let injected_error = {
+                    let state = self.state.lock().unwrap();
+                    state
+                        .fail_on_write
+                        .as_ref()
+                        .filter(|(n, _)| *n == write_number)
+                        .map(|(_, msg)| msg.clone())
+                };
+                let result = match injected_error {
+                    Some(message) => Err(GalleryBackendError::Io(message)),
+                    None => self.inner.write_package(target, expected, device_name, write).await,
+                };
+                self.state.lock().unwrap().writes_finished += 1;
+                result
+            })
         }
 
-        fn create_unique_entry(
-            &self,
-            folder: &FolderId,
-            stack: Option<&str>,
-            desired_name: &str,
-        ) -> Result<GalleryRef, GalleryBackendError> {
+        fn create_unique_entry<'a>(
+            &'a self,
+            folder: &'a FolderId,
+            stack: Option<&'a str>,
+            desired_name: &'a str,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> {
             self.inner.create_unique_entry(folder, stack, desired_name)
         }
 
-        fn rename_drawing(
-            &self,
-            id: &GalleryRef,
-            new_name: &str,
-        ) -> Result<GalleryRef, GalleryBackendError> {
+        fn rename_drawing<'a>(
+            &'a self,
+            id: &'a GalleryRef,
+            new_name: &'a str,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> {
             self.inner.rename_drawing(id, new_name)
         }
 
-        fn rename_stack(
-            &self,
-            old_name: &str,
-            new_name: &str,
-        ) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
+        fn rename_stack<'a>(
+            &'a self,
+            old_name: &'a str,
+            new_name: &'a str,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
             self.inner.rename_stack(old_name, new_name)
         }
 
-        fn duplicate_drawing(
-            &self,
-            id: &GalleryRef,
-            dest_folder: &FolderId,
-        ) -> Result<GalleryRef, GalleryBackendError> {
+        fn duplicate_drawing<'a>(
+            &'a self,
+            id: &'a GalleryRef,
+            dest_folder: &'a FolderId,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> {
             self.inner.duplicate_drawing(id, dest_folder)
         }
 
-        fn move_to_stack(
-            &self,
-            ids: &[GalleryRef],
-            stack_name: &str,
-        ) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
+        fn move_to_stack<'a>(
+            &'a self,
+            ids: &'a [GalleryRef],
+            stack_name: &'a str,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
             self.inner.move_to_stack(ids, stack_name)
         }
 
-        fn unstack(
-            &self,
-            ids: &[GalleryRef],
-        ) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
+        fn unstack<'a>(
+            &'a self,
+            ids: &'a [GalleryRef],
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
             self.inner.unstack(ids)
         }
 
-        fn move_to_trash(
-            &self,
-            ids: &[GalleryRef],
+        fn move_to_trash<'a>(
+            &'a self,
+            ids: &'a [GalleryRef],
             now_ms: u64,
-        ) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
             self.inner.move_to_trash(ids, now_ms)
         }
 
-        fn restore_from_trash(
-            &self,
-            ids: &[GalleryRef],
-        ) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
+        fn restore_from_trash<'a>(
+            &'a self,
+            ids: &'a [GalleryRef],
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
             self.inner.restore_from_trash(ids)
         }
 
-        fn delete_permanently(&self, ids: &[GalleryRef]) -> Result<(), GalleryBackendError> {
+        fn delete_permanently<'a>(&'a self, ids: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<(), GalleryBackendError>> {
             self.inner.delete_permanently(ids)
         }
 
-        fn empty_trash(&self) -> Result<(), GalleryBackendError> {
+        fn empty_trash(&self) -> layer_host::gallery::GalleryFuture<'_, Result<(), GalleryBackendError>> {
             self.inner.empty_trash()
         }
 
-        fn move_to_primary(
-            &self,
-            ids: &[GalleryRef],
-        ) -> Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError> {
+        fn move_to_primary<'a>(
+            &'a self,
+            ids: &'a [GalleryRef],
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
             self.inner.move_to_primary(ids)
         }
 
-        fn import_file(
-            &self,
-            folder: &FolderId,
-            source_path: &std::path::Path,
-            desired_name: &str,
-            stack: Option<&str>,
-        ) -> Result<GalleryRef, GalleryBackendError> {
+        fn import_file<'a>(
+            &'a self,
+            folder: &'a FolderId,
+            source_path: &'a std::path::Path,
+            desired_name: &'a str,
+            stack: Option<&'a str>,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> {
             self.inner.import_file(folder, source_path, desired_name, stack)
         }
     }

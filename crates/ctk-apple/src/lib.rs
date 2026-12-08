@@ -9,6 +9,8 @@ mod errors;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod display;
 mod drop;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod gallery_fs;
 #[cfg(target_vendor = "apple")]
 mod layers;
 #[cfg(target_os = "macos")]
@@ -56,6 +58,12 @@ pub use clock::{thread_cpu_ms, uptime_ns};
 #[cfg(target_vendor = "apple")]
 pub use presented::{PresentationFeedback, PresentedSink};
 pub use display::{DisplayColor, DisplaySample};
+pub use gallery_fs::{AppleCloudStatus, classify_cloud_status, should_use_icloud_container};
+#[cfg(target_vendor = "apple")]
+pub use gallery_fs::{
+    bundle_identifier, icloud_documents_dir, probe_cloud_status, start_cloud_download,
+    watch_gallery_dirs,
+};
 pub use services::on_opened_files;
 #[cfg(target_vendor = "apple")]
 pub use shell::{AppleEmbeddedSurface, AppleRuntimePlatform};

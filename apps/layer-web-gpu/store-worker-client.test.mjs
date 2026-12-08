@@ -293,3 +293,140 @@ test('a worker port binds replies, wakes failed reads and rejects everything on 
   await assert.rejects(run(request('read_source')),{message:'Connection stopped'});
   assert.deepEqual(events,['wake','close','wake']);assert.equal(messages.length,2);
 });
+
+function memoryOpfsRoot() {
+  function makeDir(name='') {
+    const dirs=new Map(),files=new Map();
+    const dir={
+      kind:'directory',name,
+      async *entries(){
+        for(const [k,v] of dirs)yield [k,v];
+        for(const [k,v] of files)yield [k,v];
+      },
+      async getDirectoryHandle(child,{create=false}={}){
+        if(files.has(child))throw Object.assign(Error('Type mismatch'),{name:'TypeMismatchError'});
+        if(!dirs.has(child)){if(!create)throw Object.assign(Error('Not found'),{name:'NotFoundError'});dirs.set(child,makeDir(child));}
+        return dirs.get(child);
+      },
+      async getFileHandle(child,{create=false}={}){
+        if(dirs.has(child))throw Object.assign(Error('Type mismatch'),{name:'TypeMismatchError'});
+        if(!files.has(child)){
+          if(!create)throw Object.assign(Error('Not found'),{name:'NotFoundError'});
+          const entry={bytes:new Uint8Array(0),modified:Date.now(),openSync:0,maxOpenSync:0};
+          const handle={
+            kind:'file',name:child,_entry:entry,
+            async getFile(){return {size:entry.bytes.byteLength,lastModified:entry.modified,async arrayBuffer(){return entry.bytes.slice().buffer;}};},
+            async createSyncAccessHandle(){
+              entry.openSync++;entry.maxOpenSync=Math.max(entry.maxOpenSync,entry.openSync);
+              return {
+                truncate(size){entry.bytes=entry.bytes.slice(0,size);},
+                write(buf,{at=0}={}){const next=new Uint8Array(Math.max(entry.bytes.length,at+buf.byteLength));next.set(entry.bytes,0);next.set(buf,at);entry.bytes=next;entry.modified=Date.now();return buf.byteLength;},
+                flush(){},
+                close(){entry.openSync--;},
+              };
+            },
+            async move(targetDir,newName){
+              files.delete(handle.name);
+              handle.name=newName;
+              targetDir._files.set(newName,handle);
+            },
+          };
+          files.set(child,handle);
+        }
+        return files.get(child);
+      },
+      async removeEntry(child,{recursive=false}={}){
+        if(files.delete(child))return;
+        if(dirs.has(child)){if(!recursive&&dirs.get(child)._files.size>0)throw Error('Not empty');dirs.delete(child);return;}
+        throw Object.assign(Error('Not found'),{name:'NotFoundError'});
+      },
+      _files:files,_dirs:dirs,
+    };
+    return dir;
+  }
+  return makeDir('');
+}
+
+test('OPFS gallery worker supports atomic write, no-replace, list, read, rename, remove and closes SyncAccessHandles',async()=>{
+  const tasks=[],replies=[],opfs=memoryOpfsRoot();
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},MessageChannel:channels(tasks),
+    self:{location:{origin:'https://gallery.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Number,Date,Math,Error,Object,Set,Map,
+    createLegacyRestartReader,createFileHandleStore,createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  async function run(operation,metadata={},buffers=[]){
+    scope.self.onmessage({data:{id:replies.length+1,request:request(operation,metadata,buffers)}});
+    await tasks.shift()();
+    return replies.at(-1);
+  }
+  const bytes=new TextEncoder().encode('capy-drawing-v1');
+  const written=await run('gallery-write',{path:'Sketch.capy',no_replace:true},[bytes]);
+  assert.equal(written.error,undefined);assert.equal(written.result.size,bytes.byteLength);
+  const gallery=await opfs.getDirectoryHandle('capy-gallery');
+  const sketchHandle=await gallery.getFileHandle('Sketch.capy');
+  assert.equal(sketchHandle._entry.openSync,0,'SyncAccessHandle must be closed before write returns');
+
+  const collision=await run('gallery-write',{path:'Sketch.capy',no_replace:true},[bytes]);
+  assert.equal(collision.errorName,'AlreadyExistsError');
+
+  const copied=await run('gallery-write',{path:'Studies/Sketch Copy.capy',no_replace:true},[bytes]);
+  assert.equal(copied.error,undefined);assert.equal(copied.result.size,bytes.byteLength);
+
+  const renamed=await run('gallery-rename',{from:'Studies',to:'Portraits',no_replace:true});
+  assert.equal(renamed.error,undefined);
+
+  const listed=await run('gallery-list',{});
+  assert.deepEqual(Array.from(listed.result.entries,e=>[e.path,e.directory]),[
+    ['Portraits',true],
+    ['Portraits/Sketch Copy.capy',false],
+    ['Sketch.capy',false],
+  ]);
+
+  const read=await run('gallery-read',{path:'Portraits/Sketch Copy.capy'});
+  assert.equal(new TextDecoder().decode(read.result.buffers[0]),'capy-drawing-v1');
+
+  const removed=await run('gallery-remove',{path:'Portraits',recursive:true});
+  assert.equal(removed.error,undefined);
+  const after=await run('gallery-list',{});
+  assert.deepEqual(Array.from(after.result.entries,e=>e.path),['Sketch.capy']);
+});
+
+test('gallery mutations serialize under capy-gallery navigator lock and broadcast changes',async()=>{
+  const originalWorker=globalThis.Worker,originalNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator'),originalBc=globalThis.BroadcastChannel;
+  const workers=[],lockLog=[],broadcasts=[];
+  let lockChain=Promise.resolve();
+  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{locks:{request(name,optionsOrCb,maybeCb){
+    const cb=typeof optionsOrCb==='function'?optionsOrCb:maybeCb;
+    const run=lockChain.then(async()=>{lockLog.push(['enter',name]);try{return await cb({});}finally{lockLog.push(['exit',name]);}});
+    lockChain=run.catch(()=>{});
+    return run;
+  }}}});
+  globalThis.BroadcastChannel=class {
+    constructor(name){this.name=name;}
+    postMessage(msg){broadcasts.push([this.name,msg]);}
+  };
+  globalThis.Worker=class {
+    constructor(){this.messages=[];workers.push(this);}
+    postMessage(message){this.messages.push(message);}
+    terminate(){}
+    reply(message,result){this.onmessage({data:{id:message.id,result}});}
+  };
+  try {
+    const run=createStoreWorker(()=>{});
+    const first=run(request('gallery-write',{path:'A.capy'},[Uint8Array.of(1)]));
+    const second=run(request('gallery-rename',{from:'A.capy',to:'B.capy'}));
+    for(let i=0;i<6;i++)await Promise.resolve();
+    assert.equal(workers[0].messages.length,1,'second mutation must wait for capy-gallery lock');
+    workers[0].reply(workers[0].messages[0],{size:1,modified_ms:10});
+    await first;
+    for(let i=0;i<6;i++)await Promise.resolve();
+    assert.equal(workers[0].messages.length,2,'second mutation starts after first exits lock');
+    workers[0].reply(workers[0].messages[1],{ok:true});
+    await second;
+    assert.deepEqual(lockLog,[['enter','capy-gallery'],['exit','capy-gallery'],['enter','capy-gallery'],['exit','capy-gallery']]);
+    assert.deepEqual(broadcasts,[['capy-gallery',{type:'changed'}],['capy-gallery',{type:'changed'}]]);
+  } finally {
+    globalThis.Worker=originalWorker;
+    if(originalNavigator)Object.defineProperty(globalThis,'navigator',originalNavigator);else delete globalThis.navigator;
+    if(originalBc)globalThis.BroadcastChannel=originalBc;else delete globalThis.BroadcastChannel;
+  }
+});

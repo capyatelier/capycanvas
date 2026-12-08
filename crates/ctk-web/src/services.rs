@@ -1,7 +1,7 @@
 use crate::formats::{app_media_type, clipboard_format};
 use ctk_runtime::services::{
-    AppData, ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending, PlatformServices,
-    ServiceError, SystemSettings, SystemSettingsSource,
+    AppData, ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest,
+    Pending, PlatformServices, ServiceError, SystemSettings, SystemSettingsSource,
 };
 use std::sync::{Arc, Mutex};
 use wasm_bindgen::JsCast;

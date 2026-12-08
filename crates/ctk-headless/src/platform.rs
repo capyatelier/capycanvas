@@ -869,7 +869,7 @@ impl ShellBridge {
             ShellCmd::RequestClose => {
                 self.request_close();
             }
-            ShellCmd::BackUnhandled => {}
+            ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) => {}
             ShellCmd::CloseWindow => {
                 self.close_window();
             }

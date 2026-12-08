@@ -192,9 +192,9 @@ impl HostServices for FixtureServices {
 
     fn gallery_backend(
         &self,
-        roots: &layer_host::StorageRoots,
+        roots: Option<&layer_host::StorageRoots>,
     ) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
-        self.3.clone().or_else(|| crate::capy_app::default_gallery_backend(roots))
+        self.3.clone().or_else(|| roots.and_then(crate::capy_app::default_gallery_backend))
     }
 }
 

@@ -3,194 +3,300 @@ use layer_core::package::codec::{CapturedPreview, PreparedPackage};
 use layer_core::package::preview::Preview;
 use layer_core::{Document, DocumentNames, Editor, PortableId};
 use layer_ui::gallery::{
-    CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GALLERY_TRASH_RETENTION_MS,
-    GalleryAccessState, GalleryEntryId, GalleryRef,
+    CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE,
+    GALLERY_TRASH_RETENTION_MS, GalleryAccessState, GalleryEntryId, GalleryFolderKind, GalleryRef,
 };
+use layer_ui::{DestinationFingerprint, FingerprintWriter};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+fn block<T>(fut: GalleryFuture<'_, T>) -> T { pollster::block_on(fut) }
+
+fn write_pkg(
+    backend: &dyn GalleryBackend,
+    id: &GalleryRef,
+    expected: Option<&DestinationFingerprint>,
+    device: &str,
+    bytes: Vec<u8>,
+) -> Result<GallerySaveResult, GalleryBackendError> {
+    block(backend.write_package(id, expected, device, Box::new(move |w| w.write_all(&bytes).map_err(|e| e.to_string()))))
+}
 
 fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "capy-gallery-host-{label}-{}",
-        PortableId::random()
-    ));
+    let dir = std::env::temp_dir().join(format!("capy-gallery-host-{label}-{}", PortableId::random()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 fn sample_package_bytes(size: [u32; 2], color: [u8; 4]) -> Vec<u8> {
-    let document = Document::new(
-        PortableId::random(),
-        size[0],
-        size[1],
-        DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
-    );
-    let capture = Editor::new(document).capture(1, Default::default()).unwrap();
+    let doc = Document::new(PortableId::random(), size[0], size[1], DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+    let capture = Editor::new(doc).capture(1, Default::default()).unwrap();
     let pixels: Arc<[u8]> = color.into_iter().cycle().take(4 * 4 * 4).collect::<Vec<_>>().into();
-    let preview = Preview::from_rgba([4, 4], pixels).unwrap();
     let captured = CapturedPreview {
         checkpoint: capture.checkpoint,
-        context: capture
-            .artwork
-            .outputs
-            .get(capture.artwork.default_output)
-            .unwrap()
-            .context
-            .clone(),
-        preview,
+        context: capture.artwork.outputs.get(capture.artwork.default_output).unwrap().context.clone(),
+        preview: Preview::from_rgba([4, 4], pixels).unwrap(),
     };
     let cancel = AtomicBool::new(false);
-    let prepared = PreparedPackage::prepare(&capture, Some(captured), &cancel).unwrap();
     let mut out = Vec::new();
-    prepared.write(&mut out, &cancel).unwrap();
+    PreparedPackage::prepare(&capture, Some(captured), &cancel).unwrap().write(&mut out, &cancel).unwrap();
     out
 }
 
-fn make_backend(root: &Path, fallback: Option<&Path>, cache: &Path) -> NativeGalleryBackend {
-    let mut roots = vec![GalleryFolderRoot {
-        id: FolderId::primary(),
-        role: FolderRole::Primary,
-        kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None },
-        path: root.to_path_buf(),
-        access_override: None,
-    }];
-    if let Some(fb) = fallback {
-        roots.push(GalleryFolderRoot {
-            id: FolderId::fallback(),
-            role: FolderRole::Fallback,
-            kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
-            path: fb.to_path_buf(),
-            access_override: None,
-        });
+#[derive(Clone)]
+struct MemFile { bytes: Vec<u8>, modified_ms: u64 }
+
+#[derive(Default)]
+struct MemFolderData {
+    dirs: BTreeSet<String>,
+    files: BTreeMap<String, MemFile>,
+    access: Option<GalleryAccessState>,
+}
+
+type BeforeCommitHook = Box<dyn FnOnce(&mut BTreeMap<FolderId, MemFolderData>) + Send>;
+type MemCloudProbe = Arc<dyn Fn(&FolderId, &str) -> CloudState + Send + Sync>;
+
+struct MemoryStore {
+    folders: Vec<StoreFolder>,
+    case_insensitive: bool,
+    data: Mutex<BTreeMap<FolderId, MemFolderData>>,
+    cloud_probe: Option<MemCloudProbe>,
+    before_commit: Mutex<Option<BeforeCommitHook>>,
+}
+
+impl MemoryStore {
+    fn new(with_fallback: bool, case_insensitive: bool) -> Self {
+        let mut folders = vec![StoreFolder {
+            id: FolderId::primary(), role: FolderRole::Primary,
+            kind: GalleryFolderKind::Documents { folder_name: None }, initial_access: GalleryAccessState::Ready,
+        }];
+        let mut data = BTreeMap::from([(FolderId::primary(), MemFolderData::default())]);
+        if with_fallback {
+            folders.push(StoreFolder {
+                id: FolderId::fallback(), role: FolderRole::Fallback,
+                kind: GalleryFolderKind::OnDevice, initial_access: GalleryAccessState::Ready,
+            });
+            data.insert(FolderId::fallback(), MemFolderData::default());
+        }
+        Self { folders, case_insensitive, data: Mutex::new(data), cloud_probe: None, before_commit: Mutex::new(None) }
     }
-    NativeGalleryBackend::new(roots, ThumbnailCache::new(cache.to_path_buf()))
+
+    fn with_cloud_probe(mut self, probe: MemCloudProbe) -> Self { self.cloud_probe = Some(probe); self }
+    fn set_access(&self, folder: &FolderId, access: GalleryAccessState) { self.data.lock().unwrap().entry(folder.clone()).or_default().access = Some(access); }
+    fn put_dir(&self, folder: &FolderId, rel: &str) { self.data.lock().unwrap().entry(folder.clone()).or_default().dirs.insert(rel.to_owned()); }
+    fn put_file(&self, folder: &FolderId, rel: &str, bytes: Vec<u8>, ms: u64) { Self::put_file_in(&mut self.data.lock().unwrap(), folder, rel, bytes, ms); }
+    fn read_bytes(&self, folder: &FolderId, rel: &str) -> Option<Vec<u8>> { self.data.lock().unwrap().get(folder)?.files.get(rel).map(|m| m.bytes.clone()) }
+    fn has_dir(&self, folder: &FolderId, rel: &str) -> bool { self.data.lock().unwrap().get(folder).is_some_and(|f| f.dirs.contains(rel)) }
+    fn is_empty_folder(&self, folder: &FolderId) -> bool { self.data.lock().unwrap().get(folder).is_none_or(|f| f.dirs.is_empty() && f.files.is_empty()) }
+    fn inject_before_commit(&self, hook: BeforeCommitHook) { *self.before_commit.lock().unwrap() = Some(hook); }
+    fn fire_before_commit(&self, data: &mut BTreeMap<FolderId, MemFolderData>) { if let Some(h) = self.before_commit.lock().unwrap().take() { h(data); } }
+    fn cloud_of(&self, folder: &FolderId, rel: &str) -> CloudState { self.cloud_probe.as_ref().map_or(CloudState::Local, |p| p(folder, rel)) }
+
+    fn put_file_in(data: &mut BTreeMap<FolderId, MemFolderData>, folder: &FolderId, rel: &str, bytes: Vec<u8>, modified_ms: u64) {
+        let entry = data.entry(folder.clone()).or_default();
+        let (dir, _) = split_rel(rel);
+        if !dir.is_empty() {
+            let mut prefix = String::new();
+            for part in dir.split('/') {
+                if !prefix.is_empty() { prefix.push('/'); }
+                prefix.push_str(part);
+                entry.dirs.insert(prefix.clone());
+            }
+        }
+        entry.files.insert(rel.to_owned(), MemFile { bytes, modified_ms });
+    }
+
+    fn find_file(&self, fd: &MemFolderData, rel: &str) -> Option<String> {
+        if fd.files.contains_key(rel) { return Some(rel.to_owned()); }
+        self.case_insensitive.then(|| fd.files.keys().find(|k| k.eq_ignore_ascii_case(rel)).cloned()).flatten()
+    }
+
+    fn find_dir(&self, fd: &MemFolderData, rel: &str) -> Option<String> {
+        if fd.dirs.contains(rel) { return Some(rel.to_owned()); }
+        self.case_insensitive.then(|| fd.dirs.iter().find(|k| k.eq_ignore_ascii_case(rel)).cloned()).flatten()
+    }
+}
+
+impl GalleryStore for MemoryStore {
+    fn folders(&self) -> Vec<StoreFolder> { self.folders.clone() }
+    fn case_insensitive(&self) -> bool { self.case_insensitive }
+    fn probe_cloud<'a>(&'a self, folder: &'a FolderId, rel: &'a str) -> GalleryFuture<'a, CloudState> { ready(self.cloud_of(folder, rel)) }
+
+    fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
+        ready(self.data.lock().unwrap().get(folder).map_or(GalleryAccessState::Unreachable, |f| f.access.clone().unwrap_or(GalleryAccessState::Ready)))
+    }
+
+    fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
+        let guard = self.data.lock().unwrap();
+        let Some(fd) = guard.get(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
+        let mut flat: Vec<(&str, bool, u64, u64)> = fd.dirs.iter().map(|d| (d.as_str(), true, 0, 0)).collect();
+        flat.extend(fd.files.iter().map(|(p, f)| (p.as_str(), false, f.modified_ms, f.bytes.len() as u64)));
+        let mut entries = flat_entries_in_dir(&flat, rel_dir);
+        for e in entries.iter_mut().filter(|e| !e.is_dir) { e.cloud = self.cloud_of(folder, &join_rel(rel_dir, &e.name)); }
+        ready(Ok(entries))
+    }
+
+    fn open_read<'a>(&'a self, folder: &'a FolderId, rel: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
+        let guard = self.data.lock().unwrap();
+        let Some(fd) = guard.get(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
+        if self.find_dir(fd, rel).is_some() { return ready(Err(GalleryBackendError::Io("Is a directory".into()))); }
+        let Some(key) = self.find_file(fd, rel) else { return ready(Err(GalleryBackendError::NotFound(rel.to_owned()))) };
+        ready(Ok(StoreRead::Bytes(fd.files[&key].bytes.clone())))
+    }
+
+    fn open_gallery_file<'a>(&'a self, folder: &'a FolderId, rel: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+        let guard = self.data.lock().unwrap();
+        let Some(fd) = guard.get(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
+        let Some(key) = self.find_file(fd, rel) else { return ready(Err(GalleryBackendError::NotFound(rel.to_owned()))) };
+        let f = &fd.files[&key];
+        ready(Ok(OpenedGalleryFile {
+            name: split_rel(rel).1.to_owned(), uri: format!("mem://{}/{rel}", folder.0),
+            local_path: None, bytes_data: Some(f.bytes.clone()), open_native: None,
+            modified_ms: f.modified_ms, bytes: f.bytes.len() as u64,
+        }))
+    }
+
+    fn write_new<'a>(&'a self, folder: &'a FolderId, rel: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        let mut buf = Vec::new();
+        let mut fp = FingerprintWriter::new(&mut buf);
+        if let Err(err) = write(&mut fp) { return ready(Err(GalleryBackendError::Io(err))); }
+        let fingerprint = fp.finish();
+        let mut guard = self.data.lock().unwrap();
+        self.fire_before_commit(&mut guard);
+        let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
+        if self.find_file(fd, rel).is_some() || self.find_dir(fd, rel).is_some() {
+            return ready(Err(GalleryBackendError::AlreadyExists(rel.to_owned())));
+        }
+        let bytes = buf.len() as u64;
+        Self::put_file_in(&mut guard, folder, rel, buf, 1_000);
+        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: 1_000, bytes, local_path: None }))
+    }
+
+    fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+        let mut buf = Vec::new();
+        let mut fp = FingerprintWriter::new(&mut buf);
+        if let Err(err) = write(&mut fp) { return ready(Err(GalleryBackendError::Io(err))); }
+        let fingerprint = fp.finish();
+        let mut guard = self.data.lock().unwrap();
+        self.fire_before_commit(&mut guard);
+        let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
+        if self.find_dir(fd, rel).is_some() { return ready(Err(GalleryBackendError::Io("Is a directory".into()))); }
+        if let Some(exp) = expected && let Some(key) = self.find_file(fd, rel) {
+            let mut cur = FingerprintWriter::new(std::io::sink());
+            let _ = cur.write_all(&fd.files[&key].bytes);
+            if cur.finish() != *exp { return ready(Err(GalleryBackendError::AlreadyExists("Conflict".into()))); }
+        }
+        let bytes = buf.len() as u64;
+        if let Some(old) = self.find_file(fd, rel) && old != rel { fd.files.remove(&old); }
+        Self::put_file_in(&mut guard, folder, rel, buf, 2_000);
+        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: 2_000, bytes, local_path: None }))
+    }
+
+    fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from: &'a str, to: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        let mut guard = self.data.lock().unwrap();
+        self.fire_before_commit(&mut guard);
+        let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
+        if let Some(src_dir) = self.find_dir(fd, from) {
+            let same_ci = self.case_insensitive && src_dir.eq_ignore_ascii_case(to);
+            if !same_ci && (self.find_dir(fd, to).is_some() || self.find_file(fd, to).is_some()) {
+                return ready(Err(GalleryBackendError::AlreadyExists(to.to_owned())));
+            }
+            fd.dirs.remove(&src_dir);
+            fd.dirs.insert(to.to_owned());
+            let prefix = format!("{src_dir}/");
+            let moving: Vec<_> = fd.files.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            for (k, v) in moving { fd.files.remove(&k); fd.files.insert(format!("{to}/{}", &k[prefix.len()..]), v); }
+            return ready(Ok(()));
+        }
+        let Some(src_key) = self.find_file(fd, from) else { return ready(Err(GalleryBackendError::NotFound(from.to_owned()))) };
+        let same_ci = self.case_insensitive && src_key.eq_ignore_ascii_case(to);
+        if !same_ci && (self.find_file(fd, to).is_some() || self.find_dir(fd, to).is_some()) {
+            return ready(Err(GalleryBackendError::AlreadyExists(to.to_owned())));
+        }
+        let file = fd.files.remove(&src_key).unwrap();
+        Self::put_file_in(&mut guard, folder, to, file.bytes, file.modified_ms);
+        ready(Ok(()))
+    }
+
+    fn remove<'a>(&'a self, folder: &'a FolderId, rel: &'a str, recursive: bool) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        let mut guard = self.data.lock().unwrap();
+        let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
+        if let Some(k) = self.find_file(fd, rel) { fd.files.remove(&k); return ready(Ok(())); }
+        if let Some(d) = self.find_dir(fd, rel) {
+            let prefix = format!("{d}/");
+            let has_children = fd.files.keys().any(|k| k.starts_with(&prefix)) || fd.dirs.iter().any(|x| x.starts_with(&prefix));
+            if has_children && !recursive { return ready(Err(GalleryBackendError::Io("Not empty".into()))); }
+            fd.dirs.remove(&d);
+            if recursive { fd.files.retain(|k, _| !k.starts_with(&prefix)); fd.dirs.retain(|x| !x.starts_with(&prefix)); }
+            return ready(Ok(()));
+        }
+        ready(Err(GalleryBackendError::NotFound(rel.to_owned())))
+    }
+
+    fn mkdir<'a>(&'a self, folder: &'a FolderId, rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        let mut guard = self.data.lock().unwrap();
+        let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
+        fd.dirs.insert(rel.to_owned());
+        ready(Ok(()))
+    }
 }
 
 #[test]
-fn native_backend_crud_stacks_trash_restore_and_move_to_primary() {
-    let dir = temp_dir("crud");
-    let primary = dir.join("primary");
-    let fallback = dir.join("fallback");
-    let cache = dir.join("cache");
-    let backend = make_backend(&primary, Some(&fallback), &cache);
-
-    let initial = backend.list(1_000).unwrap();
-    assert!(initial.entries.is_empty());
-    assert_eq!(initial.folders.len(), 2);
-    assert_eq!(initial.folders[0].access, GalleryAccessState::Ready);
-    assert_eq!(initial.folders[1].access, GalleryAccessState::Ready);
-    assert!(!primary.exists(), "listing an empty folder must not write to disk");
+fn policy_crud_stacks_trash_restore_and_move_to_primary() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(true, false));
+    let init = block(b.list(1_000)).unwrap();
+    assert!(init.entries.is_empty() && init.folders.len() == 2);
 
     let pkg_a = sample_package_bytes([1200, 800], [200, 40, 20, 255]);
     let pkg_b = sample_package_bytes([640, 480], [20, 120, 220, 128]);
-    let target_a = backend.create_unique_entry(&FolderId::primary(), None, "Harbour").unwrap();
-    let saved_a = backend
-        .write_package(&target_a, None, "Desktop", &mut |w| {
-            w.write_all(&pkg_a).map_err(|e| e.to_string())
-        })
-        .unwrap();
+    let target_a = block(b.create_unique_entry(&FolderId::primary(), None, "Harbour")).unwrap();
+    let saved_a = write_pkg(&b, &target_a, None, "Desktop", pkg_a).unwrap();
     assert_eq!(saved_a.name, "Harbour");
     assert!(saved_a.conflict_copy.is_none());
 
-    let dup_a = backend.duplicate_drawing(&saved_a.id, &FolderId::primary()).unwrap();
-    assert_eq!(dup_a.entry.0, "Harbour 2.capy");
-
-    let renamed = backend.rename_drawing(&dup_a, "Harbour Dawn").unwrap();
+    let dup = block(b.duplicate_drawing(&saved_a.id, &FolderId::primary())).unwrap();
+    assert_eq!(dup.entry.0, "Harbour 2.capy");
+    let renamed = block(b.rename_drawing(&dup, "Harbour Dawn")).unwrap();
     assert_eq!(renamed.entry.0, "Harbour Dawn.capy");
 
-    let stacked = backend.move_to_stack(&[saved_a.id.clone(), renamed.clone()], "Seascapes").unwrap();
-    assert_eq!(stacked.len(), 2);
-    assert_eq!(stacked[0].1.entry.0, "Seascapes/Harbour.capy");
-    assert_eq!(stacked[1].1.entry.0, "Seascapes/Harbour Dawn.capy");
+    let stacked = block(b.move_to_stack(&[saved_a.id.clone(), renamed], "Seascapes")).unwrap();
+    assert_eq!((stacked[0].1.entry.0.as_str(), stacked[1].1.entry.0.as_str()), ("Seascapes/Harbour.capy", "Seascapes/Harbour Dawn.capy"));
+    assert_eq!(block(b.rename_stack("Seascapes", "Ocean")).unwrap().len(), 2);
+    assert!(b.store().has_dir(&FolderId::primary(), "Ocean") && !b.store().has_dir(&FolderId::primary(), "Seascapes"));
 
-    let renamed_stack = backend.rename_stack("Seascapes", "Ocean").unwrap();
-    assert_eq!(renamed_stack.len(), 2);
-    assert!(primary.join("Ocean").is_dir());
-    assert!(!primary.join("Seascapes").exists());
+    let ocean_a = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Ocean/Harbour.capy").unwrap() };
+    let ocean_b = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Ocean/Harbour Dawn.capy").unwrap() };
+    assert_eq!(block(b.unstack(std::slice::from_ref(&ocean_a))).unwrap()[0].1.entry.0, "Harbour.capy");
+    let listed = block(b.list(2_000)).unwrap();
+    assert_eq!(listed.entries.iter().find(|e| e.drawing.name == "Harbour").unwrap().drawing.canvas_size, Some([1200, 800]));
 
-    let ocean_a = GalleryRef {
-        folder: FolderId::primary(),
-        entry: GalleryEntryId::new("Ocean/Harbour.capy").unwrap(),
-    };
-    let ocean_b = GalleryRef {
-        folder: FolderId::primary(),
-        entry: GalleryEntryId::new("Ocean/Harbour Dawn.capy").unwrap(),
-    };
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&ocean_b), 5_000)).unwrap();
+    assert!(!b.store().has_dir(&FolderId::primary(), "Ocean"));
+    let t_item = block(b.list(6_000)).unwrap().entries.into_iter().find(|e| e.drawing.deleted_ms.is_some()).unwrap();
+    assert_eq!((t_item.drawing.deleted_ms, t_item.drawing.original_stack.as_deref(), t_item.drawing.stack), (Some(5_000), Some("Ocean"), None));
+    assert_eq!(block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap()[0].1.entry.0, "Ocean/Harbour Dawn.capy");
 
-    let unstacked = backend.unstack(std::slice::from_ref(&ocean_a)).unwrap();
-    assert_eq!(unstacked[0].1.entry.0, "Harbour.capy");
+    let fb_id = block(b.create_unique_entry(&FolderId::fallback(), None, "Harbour")).unwrap();
+    write_pkg(&b, &fb_id, None, "Desktop", pkg_b).unwrap();
+    assert!(block(b.list(7_000)).unwrap().entries.iter().find(|e| e.drawing.id == fb_id).unwrap().drawing.on_this_device);
 
-    let listing = backend.list(2_000).unwrap();
-    assert_eq!(listing.entries.len(), 2);
-    let root_entry = listing.entries.iter().find(|e| e.drawing.name == "Harbour").unwrap();
-    assert_eq!(root_entry.drawing.canvas_size, Some([1200, 800]));
-    assert_eq!(root_entry.drawing.stack, None);
-
-    let trashed = backend.move_to_trash(std::slice::from_ref(&ocean_b), 5_000).unwrap();
-    assert!(trashed[0].1.entry.0.starts_with(&format!("{GALLERY_TRASH_DIR}/")));
-    assert!(!primary.join("Ocean").exists(), "empty stack dir pruned after moving last drawing");
-
-    let listed_trashed = backend.list(6_000).unwrap();
-    let trash_item = listed_trashed
-        .entries
-        .iter()
-        .find(|e| e.drawing.deleted_ms.is_some())
-        .unwrap();
-    assert_eq!(trash_item.drawing.deleted_ms, Some(5_000));
-    assert_eq!(trash_item.drawing.original_stack.as_deref(), Some("Ocean"));
-
-    let restored = backend.restore_from_trash(std::slice::from_ref(&trashed[0].1)).unwrap();
-    assert_eq!(restored[0].1.entry.0, "Ocean/Harbour Dawn.capy");
-
-    let fb_entry = backend.create_unique_entry(&FolderId::fallback(), None, "Harbour").unwrap();
-    backend
-        .write_package(&fb_entry, None, "Desktop", &mut |w| {
-            w.write_all(&pkg_b).map_err(|e| e.to_string())
-        })
-        .unwrap();
-    let merged = backend.list(7_000).unwrap();
-    assert_eq!(merged.folders.len(), 2, "non-empty fallback folder merges into listing");
-    let fb_listed = merged.entries.iter().find(|e| e.drawing.id == fb_entry).unwrap();
-    assert!(fb_listed.drawing.on_this_device);
-
-    let moved_primary = backend.move_to_primary(std::slice::from_ref(&fb_entry)).unwrap();
-    assert_eq!(moved_primary[0].1.folder, FolderId::primary());
-    assert_eq!(moved_primary[0].1.entry.0, "Harbour 2.capy");
-
-    let after_move = backend.list(8_000).unwrap();
-    assert!(!after_move.entries.iter().any(|e| e.drawing.on_this_device));
-
-    let thumb = backend
-        .read_thumbnail(
-            &moved_primary[0].1,
-            after_move.entries.iter().find(|e| e.drawing.id == moved_primary[0].1).unwrap().drawing.modified_ms,
-            after_move.entries.iter().find(|e| e.drawing.id == moved_primary[0].1).unwrap().drawing.bytes,
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!((thumb.width, thumb.height), (4, 4));
-    assert_eq!(&thumb.rgba[..4], &[10, 60, 110, 128], "preview pixels are premultiplied RGBA8");
-
-    let _ = fs::remove_dir_all(&dir);
+    let moved = block(b.move_to_primary(std::slice::from_ref(&fb_id))).unwrap();
+    assert_eq!((&moved[0].1.folder, moved[0].1.entry.0.as_str()), (&FolderId::primary(), "Harbour 2.capy"));
+    let after = block(b.list(8_000)).unwrap();
+    assert!(!after.entries.iter().any(|e| e.drawing.on_this_device));
+    let me = after.entries.iter().find(|e| e.drawing.id == moved[0].1).unwrap();
+    let thumb = block(b.read_thumbnail(&moved[0].1, me.drawing.modified_ms, me.drawing.bytes)).unwrap().unwrap();
+    assert_eq!((thumb.width, thumb.height, &thumb.rgba[..4]), (4, 4, &[10, 60, 110, 128][..]));
 }
 
 #[test]
 fn duplicate_is_a_new_drawing_with_the_same_layers_and_pixels() {
-    let dir = temp_dir("duplicate-identity");
-    let backend = make_backend(&dir.join("primary"), None, &dir.join("cache"));
-    let bytes = sample_package_bytes([320, 200], [200, 40, 20, 255]);
-    let target = backend.create_unique_entry(&FolderId::primary(), None, "Harbour").unwrap();
-    let saved = backend
-        .write_package(&target, None, "Desktop", &mut |w| w.write_all(&bytes).map_err(|e| e.to_string()))
-        .unwrap();
-    let copy = backend.duplicate_drawing(&saved.id, &FolderId::primary()).unwrap();
-
     let cancel = AtomicBool::new(false);
-    let open = |id: &GalleryRef| {
-        let bytes = fs::read(backend.open_path(id).unwrap()).unwrap();
+    let open_bytes = |bytes: Vec<u8>| {
         let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
         match layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap() {
             layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } => artwork,
@@ -205,7 +311,44 @@ fn duplicate_is_a_new_drawing_with_the_same_layers_and_pixels() {
         PreparedPackage::prepare(&capture, None, &cancel).unwrap().write(&mut out, &cancel).unwrap();
         out
     };
-    let (original, mut duplicate) = (open(&saved.id), open(&copy));
+
+    let bytes = sample_package_bytes([320, 200], [200, 40, 20, 255]);
+
+    let mem = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let mem_target = block(mem.create_unique_entry(&FolderId::primary(), None, "Harbour")).unwrap();
+    let mem_saved = write_pkg(&mem, &mem_target, None, "Web", bytes.clone()).unwrap();
+    let mem_copy = block(mem.duplicate_drawing(&mem_saved.id, &FolderId::primary())).unwrap();
+    let (mem_orig, mut mem_dup) = (
+        open_bytes(mem.store().read_bytes(&FolderId::primary(), &mem_saved.id.entry.0).unwrap()),
+        open_bytes(mem.store().read_bytes(&FolderId::primary(), &mem_copy.entry.0).unwrap()),
+    );
+    assert_ne!(mem_dup.id, mem_orig.id, "a duplicate is a new drawing");
+    mem_dup.id = mem_orig.id;
+    assert!(package(&mem_dup) == package(&mem_orig), "a duplicate keeps every layer and pixel");
+
+    mem.store().put_file(&FolderId::primary(), "Corrupt.capy", b"not-a-package".to_vec(), 1_000);
+    let corrupt_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Corrupt.capy").unwrap() };
+    assert!(block(mem.duplicate_drawing(&corrupt_ref, &FolderId::primary())).is_err());
+    assert!(mem.store().read_bytes(&FolderId::primary(), "Corrupt 2.capy").is_none());
+
+    let dir = temp_dir("duplicate-identity");
+    let native = NativeGalleryBackend::new(
+        vec![GalleryFolderRoot {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::Documents { folder_name: None },
+            path: dir.join("primary"),
+            access_override: None,
+        }],
+        ThumbnailCache::new(dir.join("cache")),
+    );
+    let target = block(native.create_unique_entry(&FolderId::primary(), None, "Harbour")).unwrap();
+    let saved = write_pkg(&native, &target, None, "Desktop", bytes).unwrap();
+    let copy = block(native.duplicate_drawing(&saved.id, &FolderId::primary())).unwrap();
+    let (original, mut duplicate) = (
+        open_bytes(fs::read(native.open_path(&saved.id).unwrap()).unwrap()),
+        open_bytes(fs::read(native.open_path(&copy).unwrap()).unwrap()),
+    );
     assert_ne!(duplicate.id, original.id, "a duplicate is a new drawing");
     duplicate.id = original.id;
     assert!(package(&duplicate) == package(&original), "a duplicate keeps every layer and pixel");
@@ -213,448 +356,250 @@ fn duplicate_is_a_new_drawing_with_the_same_layers_and_pixels() {
 }
 
 #[test]
-fn native_backend_creates_conflict_copy_and_expires_old_trash() {
-    let dir = temp_dir("conflict-trash");
-    let primary = dir.join("primary");
-    let cache = dir.join("cache");
-    let backend = make_backend(&primary, None, &cache);
+fn policy_creates_conflict_copy_and_expires_old_trash() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let (v1, v2, v3) = (sample_package_bytes([800, 600], [10, 20, 30, 255]), sample_package_bytes([800, 600], [40, 50, 60, 255]), sample_package_bytes([800, 600], [70, 80, 90, 255]));
+    let id = block(b.create_unique_entry(&FolderId::primary(), None, "Sketch")).unwrap();
+    let saved = write_pkg(&b, &id, None, "Linux", v1).unwrap();
 
-    let pkg_v1 = sample_package_bytes([800, 600], [10, 20, 30, 255]);
-    let pkg_v2 = sample_package_bytes([800, 600], [40, 50, 60, 255]);
-    let pkg_v3 = sample_package_bytes([800, 600], [70, 80, 90, 255]);
-    let id = backend.create_unique_entry(&FolderId::primary(), None, "Sketch").unwrap();
-    let saved = backend
-        .write_package(&id, None, "Linux", &mut |w| w.write_all(&pkg_v1).map_err(|e| e.to_string()))
-        .unwrap();
+    b.store().put_file(&FolderId::primary(), &id.entry.0, v2.clone(), 2_000);
+    assert!(matches!(block(b.observe_file(&id, Some(&saved.fingerprint))), FileObservation::Present(fp) if fp != saved.fingerprint));
+    let conflict = write_pkg(&b, &id, Some(&saved.fingerprint), "Linux", v3.clone()).unwrap();
+    assert_eq!(conflict.conflict_copy.as_deref(), Some("Sketch (Linux)"));
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), &id.entry.0), Some(v2));
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), &conflict.id.entry.0), Some(v3));
 
-    fs::write(saved.local_path.as_ref().unwrap(), &pkg_v2).unwrap();
-    let observed = backend.observe_file(&id, Some(&saved.fingerprint));
-    assert!(matches!(observed, FileObservation::Present(fp) if fp != saved.fingerprint));
-
-    let conflict_saved = backend
-        .write_package(&id, Some(&saved.fingerprint), "Linux", &mut |w| {
-            w.write_all(&pkg_v3).map_err(|e| e.to_string())
-        })
-        .unwrap();
-    assert_eq!(conflict_saved.conflict_copy.as_deref(), Some("Sketch (Linux)"));
-    assert_eq!(fs::read(saved.local_path.as_ref().unwrap()).unwrap(), pkg_v2);
-    assert_eq!(fs::read(conflict_saved.local_path.as_ref().unwrap()).unwrap(), pkg_v3);
-
-    let trashed = backend.move_to_trash(std::slice::from_ref(&id), 1_000).unwrap();
-    assert_eq!(backend.list(1_000 + GALLERY_TRASH_RETENTION_MS - 1).unwrap().entries.len(), 2);
-    let after_expiry = backend.list(1_000 + GALLERY_TRASH_RETENTION_MS).unwrap();
-    assert_eq!(after_expiry.entries.len(), 1);
-    assert!(!primary.join(&trashed[0].1.entry.0).exists());
-
-    let _ = fs::remove_dir_all(&dir);
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&id), 1_000)).unwrap();
+    assert_eq!(block(b.list(1_000 + GALLERY_TRASH_RETENTION_MS - 1)).unwrap().entries.len(), 2);
+    assert_eq!(block(b.list(1_000 + GALLERY_TRASH_RETENTION_MS)).unwrap().entries.len(), 1);
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), &trashed[0].1.entry.0), None);
 }
 
 #[test]
-fn native_backend_never_opens_evicted_cloud_files_and_serves_cached_thumbnail() {
-    let dir = temp_dir("cloud-evicted");
-    let primary = dir.join("primary");
-    let cache = dir.join("cache");
+fn policy_never_opens_evicted_cloud_files_and_serves_cached_thumbnail() {
     let evicted = Arc::new(AtomicBool::new(false));
-    let evicted_flag = evicted.clone();
     let probe_calls = Arc::new(AtomicUsize::new(0));
-    let probe_count = probe_calls.clone();
+    let (ef, pc) = (Arc::clone(&evicted), Arc::clone(&probe_calls));
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false).with_cloud_probe(Arc::new(move |_, _| {
+        pc.fetch_add(1, Ordering::Relaxed);
+        if ef.load(Ordering::Acquire) { CloudState::Evicted } else { CloudState::Local }
+    })));
+    let id = block(b.create_unique_entry(&FolderId::primary(), None, "CloudArt")).unwrap();
+    write_pkg(&b, &id, None, "Desktop", sample_package_bytes([1024, 768], [250, 100, 50, 255])).unwrap();
+    assert_eq!(block(b.list(100)).unwrap().entries[0].drawing.canvas_size, Some([1024, 768]));
 
-    let backend = make_backend(&primary, None, &cache).with_cloud_probe(Arc::new(move |_| {
-        probe_count.fetch_add(1, Ordering::Relaxed);
-        if evicted_flag.load(Ordering::Acquire) {
-            CloudState::Evicted
-        } else {
-            CloudState::Local
-        }
-    }));
-
-    let pkg = sample_package_bytes([1024, 768], [250, 100, 50, 255]);
-    let id = backend.create_unique_entry(&FolderId::primary(), None, "CloudArt").unwrap();
-    let saved = backend
-        .write_package(&id, None, "Desktop", &mut |w| w.write_all(&pkg).map_err(|e| e.to_string()))
-        .unwrap();
-
-    let first_list = backend.list(100).unwrap();
-    assert_eq!(first_list.entries[0].drawing.canvas_size, Some([1024, 768]));
-
-    fs::write(saved.local_path.as_ref().unwrap(), b"not-a-zip-evicted-stub").unwrap();
+    b.store().put_file(&FolderId::primary(), &id.entry.0, b"evicted-stub".to_vec(), 500);
     evicted.store(true, Ordering::Release);
-
-    let second_list = backend.list(200).unwrap();
-    assert_eq!(second_list.entries[0].drawing.cloud, CloudState::Evicted);
-    assert_eq!(second_list.entries[0].drawing.canvas_size, Some([1024, 768]));
-    let cached_thumb = backend.read_thumbnail(&id, 999, 123).unwrap();
-    assert!(cached_thumb.is_some(), "evicted file must serve last cached thumbnail without opening");
-    assert!(backend.read_summary(&id).is_err());
+    let second = block(b.list(200)).unwrap();
+    assert_eq!((second.entries[0].drawing.cloud, second.entries[0].drawing.canvas_size), (CloudState::Evicted, Some([1024, 768])));
+    assert!(block(b.read_thumbnail(&id, 999, 123)).unwrap().is_some());
+    assert!(block(b.read_summary(&id)).is_err());
     assert!(probe_calls.load(Ordering::Relaxed) >= 2);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn native_backend_detects_directory_stamp_changes_and_ignores_nested_subfolders() {
-    let dir = temp_dir("stamp-depth");
-    let primary = dir.join("primary");
-    let cache = dir.join("cache");
-    fs::create_dir_all(primary.join("StackA/TooDeep")).unwrap();
+fn policy_detects_directory_stamp_changes_and_ignores_nested_subfolders() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
     let pkg = sample_package_bytes([512, 512], [12, 34, 56, 255]);
-    fs::write(primary.join("StackA/TooDeep/Ignored.capy"), &pkg).unwrap();
-    fs::write(primary.join("StackA/Visible.capy"), &pkg).unwrap();
-
-    let backend = make_backend(&primary, None, &cache);
-    let stamp_before = backend.directory_stamp();
-    let listed = backend.list(1_000).unwrap();
+    b.store().put_file(&FolderId::primary(), "StackA/TooDeep/Ignored.capy", pkg.clone(), 1_000);
+    b.store().put_file(&FolderId::primary(), "StackA/Visible.capy", pkg.clone(), 1_000);
+    let before = block(b.directory_stamp());
+    let listed = block(b.list(1_000)).unwrap();
     assert_eq!(listed.entries.len(), 1);
     assert_eq!(listed.entries[0].drawing.name, "Visible");
-    assert!(primary.join("StackA/TooDeep/Ignored.capy").exists(), "deep subfolders are untouched");
+    assert!(b.store().read_bytes(&FolderId::primary(), "StackA/TooDeep/Ignored.capy").is_some());
 
-    fs::write(primary.join("External.capy"), &pkg).unwrap();
-    let stamp_after = backend.directory_stamp();
-    assert_ne!(stamp_before, stamp_after);
+    b.store().put_file(&FolderId::primary(), "External.capy", pkg, 2_000);
+    assert_ne!(before, block(b.directory_stamp()));
+}
 
+#[test]
+fn policy_trash_never_purges_unrecorded_or_unreadable_index_files_by_mtime_and_records_before_move() {
+    let sixty_days = 60 * 24 * 60 * 60 * 1000;
+    let old_ms = 1_000_000_u64;
+    let now = old_ms + sixty_days;
+    let pkg = sample_package_bytes([512, 512], [20, 40, 60, 255]);
+    let old_rel = format!("{GALLERY_TRASH_DIR}/Old.capy");
+    let meta_rel = format!("{GALLERY_TRASH_DIR}/{GALLERY_TRASH_META_FILE}");
+
+    let no_idx = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    no_idx.store().put_file(&FolderId::primary(), &old_rel, pkg.clone(), old_ms);
+    assert_eq!(block(no_idx.list(now)).unwrap().entries[0].drawing.deleted_ms, Some(now));
+    assert_eq!(block(no_idx.list(now + 5_000)).unwrap().entries[0].drawing.deleted_ms, Some(now));
+    assert!(block(no_idx.list(now + GALLERY_TRASH_RETENTION_MS)).unwrap().entries.is_empty());
+
+    let corrupt = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    corrupt.store().put_file(&FolderId::primary(), &old_rel, pkg.clone(), old_ms);
+    corrupt.store().put_file(&FolderId::primary(), &meta_rel, b"{bad".to_vec(), old_ms);
+    assert_eq!(block(corrupt.list(now + sixty_days)).unwrap().entries.len(), 1);
+    corrupt.store().put_file(&FolderId::primary(), "KeepMe.capy", pkg.clone(), now);
+    let live = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("KeepMe.capy").unwrap() };
+    assert!(block(corrupt.move_to_trash(&[live], now)).is_err());
+    assert!(corrupt.store().read_bytes(&FolderId::primary(), "KeepMe.capy").is_some());
+
+    let blocked = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    blocked.store().put_dir(&FolderId::primary(), &meta_rel);
+    blocked.store().put_file(&FolderId::primary(), "Keep.capy", pkg.clone(), now);
+    let keep = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Keep.capy").unwrap() };
+    assert!(block(blocked.move_to_trash(&[keep], now)).is_err());
+    assert!(blocked.store().read_bytes(&FolderId::primary(), "Keep.capy").is_some());
+
+    let big = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    big.store().put_file(&FolderId::primary(), &old_rel, pkg, old_ms);
+    big.store().put_file(&FolderId::primary(), &meta_rel, vec![b' '; 4 * 1024 * 1024 + 1], old_ms);
+    assert_eq!(block(big.list(now)).unwrap().entries.len(), 1);
+}
+
+#[test]
+fn policy_case_only_rename_respects_case_sensitivity_without_overwriting_distinct_variant() {
+    let lower = sample_package_bytes([300, 200], [10, 20, 30, 255]);
+    let upper = sample_package_bytes([400, 300], [200, 150, 100, 255]);
+    let lower_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("cat.capy").unwrap() };
+
+    let cs = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    cs.store().put_file(&FolderId::primary(), "cat.capy", lower.clone(), 1_000);
+    cs.store().put_file(&FolderId::primary(), "Cat.capy", upper.clone(), 1_000);
+    assert!(matches!(block(cs.rename_drawing(&lower_ref, "Cat")), Err(GalleryBackendError::AlreadyExists(_))));
+    assert_eq!(cs.store().read_bytes(&FolderId::primary(), "Cat.capy"), Some(upper));
+    block(cs.delete_permanently(&[GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Cat.capy").unwrap() }])).unwrap();
+    assert_eq!(block(cs.rename_drawing(&lower_ref, "Cat")).unwrap().entry.0, "Cat.capy");
+
+    let ci = FolderGallery::with_memory_cache(MemoryStore::new(false, true));
+    ci.store().put_file(&FolderId::primary(), "cat.capy", lower.clone(), 1_000);
+    assert_eq!(block(ci.rename_drawing(&lower_ref, "Cat")).unwrap().entry.0, "Cat.capy");
+    assert_eq!(ci.store().read_bytes(&FolderId::primary(), "Cat.capy"), Some(lower));
+}
+
+#[test]
+fn policy_concurrent_destination_never_gets_overwritten_on_move_duplicate_restore_import_or_conflict() {
+    let external = temp_dir("mem-import");
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let keep = sample_package_bytes([256, 256], [250, 10, 10, 255]);
+    let moving = sample_package_bytes([512, 512], [10, 250, 10, 255]);
+    let race = |store: &MemoryStore, rel: &'static str, bytes: Vec<u8>| {
+        store.inject_before_commit(Box::new(move |data| MemoryStore::put_file_in(data, &FolderId::primary(), rel, bytes, 1_500)));
+    };
+
+    b.store().put_dir(&FolderId::primary(), "Studies");
+    b.store().put_file(&FolderId::primary(), "Harbour.capy", moving.clone(), 1_000);
+    race(b.store(), "Studies/Harbour.capy", keep.clone());
+    let moved = block(b.move_to_stack(&[GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Harbour.capy").unwrap() }], "Studies")).unwrap();
+    assert_eq!(moved[0].1.entry.0, "Studies/Harbour 2.capy");
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), "Studies/Harbour.capy"), Some(keep.clone()));
+
+    race(b.store(), "Harbour 2.capy", keep.clone());
+    let unstacked = block(b.unstack(std::slice::from_ref(&moved[0].1))).unwrap();
+    assert_eq!(unstacked[0].1.entry.0, "Harbour 2 2.capy");
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), "Harbour 2.capy"), Some(keep.clone()));
+
+    b.store().put_file(&FolderId::primary(), "Solo.capy", moving.clone(), 1_000);
+    let solo = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Solo.capy").unwrap() };
+    race(b.store(), "Solo 2.capy", keep.clone());
+    let duplicated = block(b.duplicate_drawing(&solo, &FolderId::primary())).unwrap();
+    assert_eq!(duplicated.entry.0, "Solo 3.capy");
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), "Solo 2.capy"), Some(keep.clone()));
+    let solo_summary = block(b.read_summary(&solo)).unwrap();
+    let dup_summary = block(b.read_summary(&duplicated)).unwrap();
+    assert_eq!(dup_summary.canvas_size, Some([512, 512]));
+    assert_ne!(dup_summary.document_id, solo_summary.document_id);
+
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&solo), 10_000)).unwrap();
+    race(b.store(), "Solo.capy", keep.clone());
+    assert_eq!(block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap()[0].1.entry.0, "Solo 4.capy");
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), "Solo.capy"), Some(keep.clone()));
+
+    let import_src = external.join("Imported.capy");
+    fs::write(&import_src, &moving).unwrap();
+    race(b.store(), "Imported.capy", keep.clone());
+    assert_eq!(block(b.import_file(&FolderId::primary(), &import_src, "Imported", None)).unwrap().entry.0, "Imported 2.capy");
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), "Imported.capy"), Some(keep));
+
+    let sketch = block(b.create_unique_entry(&FolderId::primary(), None, "Sketch")).unwrap();
+    let (v1, v2, v3, raced) = (
+        sample_package_bytes([400, 400], [1, 2, 3, 255]), sample_package_bytes([400, 400], [4, 5, 6, 255]),
+        sample_package_bytes([400, 400], [7, 8, 9, 255]), sample_package_bytes([400, 400], [99, 88, 77, 255]),
+    );
+    let saved = write_pkg(&b, &sketch, None, "Linux", v1).unwrap();
+    b.store().put_file(&FolderId::primary(), &sketch.entry.0, v2.clone(), 2_000);
+    race(b.store(), "Sketch (Linux).capy", raced.clone());
+    let conflict = write_pkg(&b, &sketch, Some(&saved.fingerprint), "Linux", v3.clone()).unwrap();
+    assert_eq!(conflict.conflict_copy.as_deref(), Some("Sketch (Linux) 2"));
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), &sketch.entry.0), Some(v2));
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), "Sketch (Linux).capy"), Some(raced));
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), &conflict.id.entry.0), Some(v3));
+    let _ = fs::remove_dir_all(&external);
+}
+
+#[test]
+fn policy_blocked_or_unwritable_primary_never_writes_and_routes_duplicate_and_import_to_fallback() {
+    let external = temp_dir("blocked-import");
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(true, false));
+    b.store().set_access(&FolderId::primary(), GalleryAccessState::Unreachable);
+    let listed = block(b.list(1_000)).unwrap();
+    assert_eq!((listed.folders[0].access.clone(), listed.folders[1].access.clone()), (GalleryAccessState::Unreachable, GalleryAccessState::Ready));
+    assert!(block(b.create_unique_entry(&FolderId::primary(), None, "Nope")).is_err());
+
+    let src = external.join("Imported.capy");
+    fs::write(&src, sample_package_bytes([512, 512], [30, 140, 200, 255])).unwrap();
+    let imp = block(b.import_file(&FolderId::fallback(), &src, "Imported", None)).unwrap();
+    let dup = block(b.duplicate_drawing(&imp, &FolderId::fallback())).unwrap();
+    assert_eq!((imp.folder, dup.folder), (FolderId::fallback(), FolderId::fallback()));
+    assert!(b.store().is_empty_folder(&FolderId::primary()));
+    assert!(block(b.list(2_000)).unwrap().entries.iter().all(|e| e.drawing.on_this_device));
+    let _ = fs::remove_dir_all(&external);
+}
+
+#[test]
+fn fs_store_smoke_atomic_write_rename_no_replace_empty_list_and_readonly() {
+    let dir = temp_dir("fs-smoke");
+    let (primary, fallback, cache) = (dir.join("primary"), dir.join("fallback"), dir.join("cache"));
+    let b = NativeGalleryBackend::new(
+        vec![
+            GalleryFolderRoot { id: FolderId::primary(), role: FolderRole::Primary, kind: GalleryFolderKind::Documents { folder_name: None }, path: primary.clone(), access_override: None },
+            GalleryFolderRoot { id: FolderId::fallback(), role: FolderRole::Fallback, kind: GalleryFolderKind::OnDevice, path: fallback, access_override: None },
+        ],
+        ThumbnailCache::new(cache.clone()),
+    );
+    assert_eq!(block(b.list(1_000)).unwrap().folders[0].access, GalleryAccessState::Ready);
+    assert!(!primary.exists());
+
+    let pkg = sample_package_bytes([800, 600], [100, 150, 200, 255]);
+    let id = block(b.create_unique_entry(&FolderId::primary(), None, "Harbour")).unwrap();
+    assert!(write_pkg(&b, &id, None, "Linux", pkg.clone()).unwrap().local_path.unwrap().is_file());
+
+    let (lower, upper) = (primary.join("cat.capy"), primary.join("Cat.capy"));
+    fs::write(&lower, &pkg).unwrap();
+    fs::write(&upper, b"distinct").unwrap();
+    if !layer_core::atomic_file::is_same_file(&lower, &upper).unwrap() {
+        let lower_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("cat.capy").unwrap() };
+        assert!(matches!(block(b.rename_drawing(&lower_ref, "Cat")), Err(GalleryBackendError::AlreadyExists(_))));
+        assert_eq!(fs::read(&upper).unwrap(), b"distinct");
+    }
+
+    #[cfg(unix)]
+    if Path::new("/usr").is_dir() && !layer_core::atomic_file::can_write_dir(Path::new("/usr")) {
+        let ro = NativeGalleryBackend::new(
+            vec![GalleryFolderRoot { id: FolderId::primary(), role: FolderRole::Primary, kind: GalleryFolderKind::Documents { folder_name: None }, path: PathBuf::from("/usr"), access_override: None }],
+            ThumbnailCache::new(cache),
+        );
+        assert_eq!(block(ro.list(2_000)).unwrap().folders[0].access, GalleryAccessState::ReadOnly);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn thumbnail_cache_evicts_over_entry_and_byte_limits() {
     let dir = temp_dir("thumb-evict");
-    let pixels: Arc<[u8]> = vec![255u8; 16 * 16 * 4].into();
-    let png = Preview::from_rgba([16, 16], pixels).unwrap().encoded().to_vec();
+    let png = Preview::from_rgba([16, 16], vec![255u8; 16 * 16 * 4].into()).unwrap().encoded().to_vec();
     let cache = ThumbnailCache::with_limits(dir.clone(), (png.len() as u64 + 64) * 2, 2);
-
-    let id = |name: &str| GalleryRef {
-        folder: FolderId::primary(),
-        entry: GalleryEntryId::new(name).unwrap(),
-    };
+    let id = |n: &str| GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new(n).unwrap() };
     cache.put(&id("a.capy"), 1, 100, Some([100, 100]), &png).unwrap();
     cache.put(&id("b.capy"), 2, 100, Some([100, 100]), &png).unwrap();
     cache.put(&id("c.capy"), 3, 100, Some([100, 100]), &png).unwrap();
-
-    let remaining = fs::read_dir(&dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("thumb"))
-        .count();
-    assert_eq!(remaining, 2);
+    assert_eq!(fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("thumb")).count(), 2);
     assert!(cache.get_exact(&id("c.capy"), 3, 100).is_some());
-
     cache.invalidate(&id("c.capy"));
     assert!(cache.get_exact(&id("c.capy"), 3, 100).is_none());
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn trash_never_purges_unrecorded_or_unreadable_index_files_by_mtime_and_records_before_move() {
-    use layer_ui::gallery::GALLERY_TRASH_META_FILE;
-    use std::time::{Duration, UNIX_EPOCH};
-
-    let sixty_days_ms = 60 * 24 * 60 * 60 * 1000;
-    let old_mtime_ms = 1_000_000_u64;
-    let now_ms = old_mtime_ms + sixty_days_ms;
-    let pkg = sample_package_bytes([512, 512], [20, 40, 60, 255]);
-
-    let dir_no_index = temp_dir("trash-no-index");
-    let primary = dir_no_index.join("primary");
-    let cache = dir_no_index.join("cache");
-    let trash_dir = primary.join(GALLERY_TRASH_DIR);
-    fs::create_dir_all(&trash_dir).unwrap();
-    let old_file = trash_dir.join("Old.capy");
-    fs::write(&old_file, &pkg).unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&old_file)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_millis(old_mtime_ms))
-        .unwrap();
-
-    let backend = make_backend(&primary, None, &cache);
-    let first = backend.list(now_ms).unwrap();
-    assert_eq!(first.entries.len(), 1);
-    assert_eq!(first.entries[0].drawing.deleted_ms, Some(now_ms));
-    assert!(old_file.exists());
-
-    let second = backend.list(now_ms + 5_000).unwrap();
-    assert_eq!(second.entries.len(), 1);
-    assert_eq!(second.entries[0].drawing.deleted_ms, Some(now_ms));
-    assert!(old_file.exists());
-
-    let expired = backend.list(now_ms + GALLERY_TRASH_RETENTION_MS).unwrap();
-    assert!(expired.entries.is_empty());
-    assert!(!old_file.exists());
-    let _ = fs::remove_dir_all(&dir_no_index);
-
-    let dir_corrupt = temp_dir("trash-corrupt-index");
-    let primary = dir_corrupt.join("primary");
-    let cache = dir_corrupt.join("cache");
-    let trash_dir = primary.join(GALLERY_TRASH_DIR);
-    fs::create_dir_all(&trash_dir).unwrap();
-    let old_file = trash_dir.join("Old.capy");
-    fs::write(&old_file, &pkg).unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&old_file)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_millis(old_mtime_ms))
-        .unwrap();
-    fs::write(trash_dir.join(GALLERY_TRASH_META_FILE), b"{not valid json").unwrap();
-
-    let backend = make_backend(&primary, None, &cache);
-    let first = backend.list(now_ms).unwrap();
-    assert_eq!(first.entries.len(), 1);
-    assert!(old_file.exists());
-    let second = backend.list(now_ms + sixty_days_ms).unwrap();
-    assert_eq!(second.entries.len(), 1);
-    assert!(old_file.exists());
-
-    let live_path = primary.join("KeepMe.capy");
-    fs::write(&live_path, &pkg).unwrap();
-    let live_ref = GalleryRef {
-        folder: FolderId::primary(),
-        entry: GalleryEntryId::new("KeepMe.capy").unwrap(),
-    };
-    assert!(
-        backend.move_to_trash(&[live_ref], now_ms).is_err(),
-        "move_to_trash must fail if trash index cannot be loaded or written"
-    );
-    assert!(live_path.exists(), "source file must remain untouched when trash record fails");
-    let _ = fs::remove_dir_all(&dir_corrupt);
-
-    let dir_blocked = temp_dir("trash-blocked-meta");
-    let primary = dir_blocked.join("primary");
-    let cache = dir_blocked.join("cache");
-    let trash_dir = primary.join(GALLERY_TRASH_DIR);
-    fs::create_dir_all(trash_dir.join(GALLERY_TRASH_META_FILE)).unwrap();
-    let live_path = primary.join("Untouched.capy");
-    fs::write(&live_path, &pkg).unwrap();
-    let live_ref = GalleryRef {
-        folder: FolderId::primary(),
-        entry: GalleryEntryId::new("Untouched.capy").unwrap(),
-    };
-    let backend = make_backend(&primary, None, &cache);
-    assert!(backend.move_to_trash(&[live_ref], now_ms).is_err());
-    assert!(live_path.exists());
-    let _ = fs::remove_dir_all(&dir_blocked);
-
-    let dir_oversized = temp_dir("trash-oversized-meta");
-    let primary = dir_oversized.join("primary");
-    let cache = dir_oversized.join("cache");
-    let trash_dir = primary.join(GALLERY_TRASH_DIR);
-    fs::create_dir_all(&trash_dir).unwrap();
-    let old_file = trash_dir.join("Old.capy");
-    fs::write(&old_file, &pkg).unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&old_file)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_millis(old_mtime_ms))
-        .unwrap();
-    let oversized_meta = fs::File::create(trash_dir.join(GALLERY_TRASH_META_FILE)).unwrap();
-    oversized_meta.set_len(4 * 1024 * 1024 + 1).unwrap();
-    let backend = make_backend(&primary, None, &cache);
-    assert_eq!(backend.list(now_ms).unwrap().entries.len(), 1);
-    assert!(old_file.exists());
-    let _ = fs::remove_dir_all(&dir_oversized);
-}
-
-#[test]
-fn case_only_rename_never_overwrites_distinct_case_variant() {
-    let dir = temp_dir("case-rename");
-    let primary = dir.join("primary");
-    let cache = dir.join("cache");
-    fs::create_dir_all(&primary).unwrap();
-    let lower_bytes = sample_package_bytes([300, 200], [10, 20, 30, 255]);
-    let upper_bytes = sample_package_bytes([400, 300], [200, 150, 100, 255]);
-    let lower_path = primary.join("cat.capy");
-    let upper_path = primary.join("Cat.capy");
-    fs::write(&lower_path, &lower_bytes).unwrap();
-    fs::write(&upper_path, &upper_bytes).unwrap();
-
-    let case_sensitive = !layer_core::atomic_file::is_same_file(&lower_path, &upper_path).unwrap();
-    let backend = make_backend(&primary, None, &cache);
-    let lower_ref = GalleryRef {
-        folder: FolderId::primary(),
-        entry: GalleryEntryId::new("cat.capy").unwrap(),
-    };
-    if case_sensitive {
-        let err = backend.rename_drawing(&lower_ref, "Cat").unwrap_err();
-        assert!(matches!(err, GalleryBackendError::AlreadyExists(_)));
-        assert_eq!(fs::read(&lower_path).unwrap(), lower_bytes);
-        assert_eq!(fs::read(&upper_path).unwrap(), upper_bytes);
-
-        let direct_err = layer_core::atomic_file::rename_no_replace(&lower_path, &upper_path).unwrap_err();
-        assert_eq!(direct_err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&lower_path).unwrap(), lower_bytes);
-        assert_eq!(fs::read(&upper_path).unwrap(), upper_bytes);
-
-        fs::remove_file(&upper_path).unwrap();
-    }
-    let renamed = backend.rename_drawing(&lower_ref, "Cat").unwrap();
-    assert_eq!(renamed.entry.0, "Cat.capy");
-    assert_eq!(fs::read(&upper_path).unwrap(), lower_bytes);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn concurrent_destination_never_gets_overwritten_on_move_duplicate_restore_import_or_conflict() {
-    let dir = temp_dir("noreplace-races");
-    let primary = dir.join("primary");
-    let cache = dir.join("cache");
-    let external = dir.join("external");
-    fs::create_dir_all(&primary).unwrap();
-    fs::create_dir_all(&external).unwrap();
-    let backend = make_backend(&primary, None, &cache);
-
-    let keep_bytes = sample_package_bytes([256, 256], [250, 10, 10, 255]);
-    let moving_bytes = sample_package_bytes([512, 512], [10, 250, 10, 255]);
-
-    fs::create_dir_all(primary.join("Studies")).unwrap();
-    fs::write(primary.join("Studies/Harbour.capy"), &keep_bytes).unwrap();
-    fs::write(primary.join("Harbour.capy"), &moving_bytes).unwrap();
-    let root_harbour = GalleryRef {
-        folder: FolderId::primary(),
-        entry: GalleryEntryId::new("Harbour.capy").unwrap(),
-    };
-    let moved = backend
-        .move_to_stack_with_seed(&[root_harbour], "Studies", Some(Vec::new()))
-        .unwrap();
-    assert_eq!(moved[0].1.entry.0, "Studies/Harbour 2.capy");
-    assert_eq!(fs::read(primary.join("Studies/Harbour.capy")).unwrap(), keep_bytes);
-    assert_eq!(fs::read(primary.join("Studies/Harbour 2.capy")).unwrap(), moving_bytes);
-
-    fs::write(primary.join("Harbour 2.capy"), &keep_bytes).unwrap();
-    let unstacked = backend
-        .unstack_with_seed(std::slice::from_ref(&moved[0].1), Some(Vec::new()))
-        .unwrap();
-    assert_eq!(unstacked[0].1.entry.0, "Harbour 2 2.capy");
-    assert_eq!(fs::read(primary.join("Harbour 2.capy")).unwrap(), keep_bytes);
-    assert_eq!(fs::read(primary.join("Harbour 2 2.capy")).unwrap(), moving_bytes);
-
-    fs::write(primary.join("Solo.capy"), &moving_bytes).unwrap();
-    fs::write(primary.join("Solo 2.capy"), &keep_bytes).unwrap();
-    let solo_ref = GalleryRef {
-        folder: FolderId::primary(),
-        entry: GalleryEntryId::new("Solo.capy").unwrap(),
-    };
-    let duplicated = backend
-        .duplicate_drawing_with_seed(&solo_ref, &FolderId::primary(), Some(vec!["Solo".into()]))
-        .unwrap();
-    assert_eq!(duplicated.entry.0, "Solo 3.capy");
-    assert_eq!(fs::read(primary.join("Solo 2.capy")).unwrap(), keep_bytes);
-    assert_eq!(backend.read_summary(&duplicated).unwrap().canvas_size, Some([512, 512]));
-
-    let trashed = backend
-        .move_to_trash(std::slice::from_ref(&solo_ref), 10_000)
-        .unwrap();
-    fs::write(primary.join("Solo.capy"), &keep_bytes).unwrap();
-    let restored = backend
-        .restore_from_trash_with_seed(&[trashed[0].1.clone()], Some(Vec::new()))
-        .unwrap();
-    assert_eq!(restored[0].1.entry.0, "Solo 4.capy");
-    assert_eq!(fs::read(primary.join("Solo.capy")).unwrap(), keep_bytes);
-    assert_eq!(fs::read(primary.join("Solo 4.capy")).unwrap(), moving_bytes);
-
-    let import_src = external.join("Imported.capy");
-    fs::write(&import_src, &moving_bytes).unwrap();
-    fs::write(primary.join("Imported.capy"), &keep_bytes).unwrap();
-    let imported = backend
-        .import_file_with_seed(&FolderId::primary(), &import_src, "Imported", None, Some(Vec::new()))
-        .unwrap();
-    assert_eq!(imported.entry.0, "Imported 2.capy");
-    assert_eq!(fs::read(primary.join("Imported.capy")).unwrap(), keep_bytes);
-    assert_eq!(fs::read(primary.join("Imported 2.capy")).unwrap(), moving_bytes);
-
-    let sketch_id = backend.create_unique_entry(&FolderId::primary(), None, "Sketch").unwrap();
-    let v1 = sample_package_bytes([400, 400], [1, 2, 3, 255]);
-    let v2 = sample_package_bytes([400, 400], [4, 5, 6, 255]);
-    let v3 = sample_package_bytes([400, 400], [7, 8, 9, 255]);
-    let raced_conflict = sample_package_bytes([400, 400], [99, 88, 77, 255]);
-    let saved = backend
-        .write_package(&sketch_id, None, "Linux", &mut |w| {
-            w.write_all(&v1).map_err(|e| e.to_string())
-        })
-        .unwrap();
-    fs::write(saved.local_path.as_ref().unwrap(), &v2).unwrap();
-    let raced_path = primary.join("Sketch (Linux).capy");
-    let raced_once = AtomicBool::new(false);
-    let conflict = backend
-        .write_package(&sketch_id, Some(&saved.fingerprint), "Linux", &mut |w| {
-            if !raced_once.swap(true, Ordering::AcqRel) {
-                fs::write(&raced_path, &raced_conflict).unwrap();
-            }
-            w.write_all(&v3).map_err(|e| e.to_string())
-        })
-        .unwrap();
-    assert_eq!(conflict.conflict_copy.as_deref(), Some("Sketch (Linux) 2"));
-    assert_eq!(fs::read(saved.local_path.as_ref().unwrap()).unwrap(), v2);
-    assert_eq!(fs::read(&raced_path).unwrap(), raced_conflict);
-    assert_eq!(fs::read(conflict.local_path.as_ref().unwrap()).unwrap(), v3);
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn blocked_or_unwritable_primary_never_writes_and_routes_duplicate_and_import_to_fallback() {
-    let dir = temp_dir("blocked-primary");
-    let blocked_primary = dir.join("sandbox-tmpfs-docs");
-    let fallback = dir.join("fallback");
-    let external = dir.join("external");
-    let cache = dir.join("cache");
-    fs::create_dir_all(&external).unwrap();
-
-    let backend = NativeGalleryBackend::new(
-        vec![
-            GalleryFolderRoot {
-                id: FolderId::primary(),
-                role: FolderRole::Primary,
-                kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None },
-                path: blocked_primary.clone(),
-                access_override: Some(GalleryAccessState::Unreachable),
-            },
-            GalleryFolderRoot {
-                id: FolderId::fallback(),
-                role: FolderRole::Fallback,
-                kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
-                path: fallback.clone(),
-                access_override: None,
-            },
-        ],
-        ThumbnailCache::new(cache.clone()),
-    );
-
-    let listing = backend.list(1_000).unwrap();
-    assert_eq!(listing.folders.len(), 2);
-    assert_eq!(listing.folders[0].access, GalleryAccessState::Unreachable);
-    assert_eq!(listing.folders[1].access, GalleryAccessState::Ready);
-    assert!(backend.local_watch_roots().iter().all(|p| p != &blocked_primary));
-    assert!(backend.create_unique_entry(&FolderId::primary(), None, "Nope").is_err());
-    assert!(!blocked_primary.exists());
-
-    let pkg = sample_package_bytes([512, 512], [30, 140, 200, 255]);
-    let src_file = external.join("Imported.capy");
-    fs::write(&src_file, &pkg).unwrap();
-    let imported = backend
-        .import_file(&FolderId::fallback(), &src_file, "Imported", None)
-        .unwrap();
-    assert_eq!(imported.folder, FolderId::fallback());
-    let dup = backend.duplicate_drawing(&imported, &FolderId::fallback()).unwrap();
-    assert_eq!(dup.folder, FolderId::fallback());
-    assert!(!blocked_primary.exists(), "blocked primary path must never be created or written");
-
-    let after = backend.list(2_000).unwrap();
-    assert_eq!(after.entries.len(), 2);
-    assert!(after.entries.iter().all(|e| e.drawing.on_this_device));
-
-    #[cfg(unix)]
-    {
-        let foreign = Path::new("/usr");
-        if foreign.is_dir() && !layer_core::atomic_file::can_write_dir(foreign) {
-            let ro_backend = make_backend(foreign, Some(&fallback), &cache);
-            let ro_listing = ro_backend.list(3_000).unwrap();
-            assert_eq!(ro_listing.folders[0].access, GalleryAccessState::ReadOnly);
-        }
-    }
-
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -673,14 +618,14 @@ fn nested_uncreated_root_is_ready_before_first_import_and_after_creation() {
         vec![GalleryFolderRoot {
             id: FolderId::primary(),
             role: FolderRole::Primary,
-            kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+            kind: GalleryFolderKind::OnDevice,
             path: gallery_root.clone(),
             access_override: None,
         }],
         ThumbnailCache::new(cache.clone()),
     );
 
-    let initial = backend.list(1_000).unwrap();
+    let initial = block(backend.list(1_000)).unwrap();
     assert_eq!(initial.folders[0].access, GalleryAccessState::Ready);
     assert!(initial.entries.is_empty());
 
@@ -688,21 +633,17 @@ fn nested_uncreated_root_is_ready_before_first_import_and_after_creation() {
     let pkg_b = sample_package_bytes([96, 96], [40, 90, 220, 255]);
     let src_a = external.join("HeroPoster.capy");
     fs::write(&src_a, &pkg_a).unwrap();
-    backend.import_file(&FolderId::primary(), &src_a, "HeroPoster", None).unwrap();
+    block(backend.import_file(&FolderId::primary(), &src_a, "HeroPoster", None)).unwrap();
 
-    let mid = backend.list(2_000).unwrap();
+    let mid = block(backend.list(2_000)).unwrap();
     assert_eq!(mid.folders[0].access, GalleryAccessState::Ready);
     assert_eq!(mid.entries.len(), 1);
     assert_eq!(mid.entries[0].drawing.name, "HeroPoster");
 
-    let target_b = backend.create_unique_entry(&FolderId::primary(), None, "CleanStudy").unwrap();
-    backend
-        .write_package(&target_b, None, "Desktop", &mut |w| {
-            w.write_all(&pkg_b).map_err(|e| e.to_string())
-        })
-        .unwrap();
+    let target_b = block(backend.create_unique_entry(&FolderId::primary(), None, "CleanStudy")).unwrap();
+    write_pkg(&backend, &target_b, None, "Desktop", pkg_b).unwrap();
 
-    let after = backend.list(3_000).unwrap();
+    let after = block(backend.list(3_000)).unwrap();
     assert_eq!(after.folders[0].access, GalleryAccessState::Ready);
     assert_eq!(after.entries.len(), 2);
 
@@ -712,13 +653,13 @@ fn nested_uncreated_root_is_ready_before_first_import_and_after_creation() {
         vec![GalleryFolderRoot {
             id: FolderId::primary(),
             role: FolderRole::Primary,
-            kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+            kind: GalleryFolderKind::OnDevice,
             path: file_blocker.join("nested").join("gallery"),
             access_override: None,
         }],
         ThumbnailCache::new(cache),
     );
-    assert_eq!(blocked.list(4_000).unwrap().folders[0].access, GalleryAccessState::Unreachable);
+    assert_eq!(block(blocked.list(4_000)).unwrap().folders[0].access, GalleryAccessState::Unreachable);
 
     let _ = fs::remove_dir_all(&dir);
 }

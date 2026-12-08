@@ -3,7 +3,10 @@ use ctk_loop::LoopHost;
 use ctk_runtime::router::InputDevice;
 use ctk_web::{FrameLoopHost, KeyboardPlatform, WebEmbedded, WebPlatform};
 use layer_ui::PenDeviceInfo;
-use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, HostStore, OwnerMsg, SettingsStore};
+use layer_ui_owner::{
+    CanvasHostInit, GalleryWatchGuard, GalleryWatchWake, GpuApp, HostServices, HostStore, OwnerMsg,
+    SettingsStore,
+};
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -14,6 +17,22 @@ const ROOT_ID: &str = "capy";
 struct WebHostServices {
     workspaces: JsValue,
     platform: layer_ui::Platform,
+}
+
+struct WebGalleryBroadcast {
+    channel: JsValue,
+    _on_message: Closure<dyn FnMut(JsValue)>,
+}
+
+impl Drop for WebGalleryBroadcast {
+    fn drop(&mut self) {
+        let _ = js_sys::Reflect::set(&self.channel, &"onmessage".into(), &JsValue::NULL);
+        if let Ok(close) = js_sys::Reflect::get(&self.channel, &"close".into())
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let _ = close.call0(&self.channel);
+        }
+    }
 }
 
 impl WebHostServices {
@@ -62,6 +81,42 @@ impl HostServices for WebHostServices {
         if let Some(storage) = storage {
             let _ = storage.set_item(layer_ui::THEME_HINT_KEY, theme.hint());
         }
+    }
+
+    fn gallery_backend(
+        &self,
+        _roots: Option<&layer_host::StorageRoots>,
+    ) -> Option<Arc<dyn layer_ui_owner::GalleryBackend>> {
+        Some(Arc::new(layer_host::gallery::OpfsGalleryBackend::new()))
+    }
+
+    fn watch_gallery(
+        &self,
+        _roots: &[std::path::PathBuf],
+        wake: GalleryWatchWake,
+    ) -> Option<GalleryWatchGuard> {
+        let ctor: js_sys::Function = js_sys::Reflect::get(&js_sys::global(), &"BroadcastChannel".into())
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        let channel = js_sys::Reflect::construct(
+            &ctor,
+            &js_sys::Array::of1(&JsValue::from_str("capy-gallery")),
+        )
+        .ok()?;
+        let on_message = Closure::<dyn FnMut(JsValue)>::new(move |_event: JsValue| {
+            wake();
+        });
+        js_sys::Reflect::set(
+            &channel,
+            &"onmessage".into(),
+            on_message.as_ref().unchecked_ref(),
+        )
+        .ok()?;
+        Some(Box::new(WebGalleryBroadcast {
+            channel,
+            _on_message: on_message,
+        }))
     }
 }
 

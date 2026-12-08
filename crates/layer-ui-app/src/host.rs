@@ -935,6 +935,24 @@ impl WorkspaceHost {
             && self.state.screen_switch.target() == ctk::ScreenTarget::Secondary
     }
 
+    pub fn back_navigable(&self) -> bool {
+        if !self.is_gallery_settled() {
+            return true;
+        }
+        if self.popup_takes_keys()
+            || self.text_input_active()
+            || self.state.gallery_rename.is_open()
+        {
+            return true;
+        }
+        let Some(snap) = self.state.snapshot.as_deref() else {
+            return false;
+        };
+        snap.customization.drawer.is_some()
+            || snap.gallery.select_mode
+            || !matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Root)
+    }
+
     fn snap_screen_switch_and_rebuild(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
         if !self.state.screen_switch.is_animating() {
             return None;

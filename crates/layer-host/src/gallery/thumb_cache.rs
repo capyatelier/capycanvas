@@ -1,4 +1,4 @@
-use super::{GalleryDecodedThumb, entry_cache_hash};
+use super::{GalleryDecodedThumb, entry_cache_hash, premultiply_rgba};
 use layer_core::package::preview::{MAX_PREVIEW_BYTES, Preview};
 use layer_core::package::session_store::{atomic_replace, read_bounded};
 use layer_ui::gallery::GalleryRef;
@@ -31,8 +31,6 @@ impl CachedThumbnail {
         })
     }
 }
-
-pub use super::premultiply_rgba;
 
 #[derive(Clone, Debug)]
 pub struct ThumbnailCache {

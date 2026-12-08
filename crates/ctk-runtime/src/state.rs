@@ -1488,6 +1488,7 @@ pub enum ShellCmd {
     ClosePopup { slot: PopupSlot, generation: u64 },
     SetImeState(ImeCursorState),
     BackUnhandled,
+    SetBackNavigable(bool),
     RequestClose,
     CloseWindow,
     SetUnsavedWork(bool),

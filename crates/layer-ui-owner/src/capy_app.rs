@@ -367,8 +367,8 @@ pub trait HostServices: Send + Sync + 'static {
     fn on_latency_trace(&self, _trace: &layer_canvas_host::latency_trace::LatencyTrace) {}
     fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> { None }
     fn downloads_dir(&self) -> Option<PathBuf> { None }
-    fn gallery_backend(&self, roots: &layer_host::StorageRoots) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
-        default_gallery_backend(roots)
+    fn gallery_backend(&self, roots: Option<&layer_host::StorageRoots>) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
+        roots.and_then(default_gallery_backend)
     }
     fn watch_gallery(
         &self,
@@ -1631,6 +1631,10 @@ impl CtkApp for CapyCtkApp {
 
     fn next_timer_ns(&self) -> Option<u64> {
         self.host.next_timer_ns().into_iter().chain(self.owner_repeat.as_ref().and_then(ctk::HeldKey::deadline)).min()
+    }
+
+    fn back_navigable(&self) -> bool {
+        self.host.back_navigable()
     }
 }
 

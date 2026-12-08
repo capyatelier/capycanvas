@@ -23,7 +23,22 @@ export function createPortTransport(port,wake=()=>{},onFailure=()=>{},offerParen
 export function createStoreWorker(wake) {
   const worker=new Worker(new URL('./store-worker.js',import.meta.url),{type:'module'});
   const pending=new Map(),claims=new Map(),connections=new Map();
-  let next=0,failed;
+  let next=0,failed,galleryChannel;
+  function notifyGalleryChanged() {
+    if(typeof BroadcastChannel!=='function')return;
+    galleryChannel??=new BroadcastChannel('capy-gallery');
+    try {galleryChannel.postMessage({type:'changed'});}catch{}
+  }
+  const GALLERY_MUTATIONS=new Set(['gallery-write','gallery-rename','gallery-remove','gallery-mkdir']);
+  function runGalleryMutation(request) {
+    const execute=async()=>{
+      const result=await send(request);
+      notifyGalleryChanged();
+      return result;
+    };
+    if(navigator?.locks?.request)return navigator.locks.request('capy-gallery',execute);
+    return execute();
+  }
   function fail(error) {
     failed??=error;
     for(const job of pending.values())job.reject(failed);
@@ -76,7 +91,8 @@ export function createStoreWorker(wake) {
     await held.retired;
   }
   const transport=request=>request.operation==='claim'?claim(request.metadata.name,request.metadata.legacy):
-    request.operation==='release'?release(request.metadata.name,request.metadata.legacy):send(request);
+    request.operation==='release'?release(request.metadata.name,request.metadata.legacy):
+    GALLERY_MUTATIONS.has(request.operation)?runGalleryMutation(request):send(request);
   transport.connect=onFailure=> {
     if(failed)throw failed;
     const id=++next,channel=new MessageChannel();connections.set(id,onFailure);
