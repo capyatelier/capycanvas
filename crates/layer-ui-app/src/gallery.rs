@@ -1256,20 +1256,42 @@ mod tests {
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
         let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
 
+        let pending = GalleryRef::pending(FolderId::primary(), 2);
+        let pending_tile = GalleryItem::Drawing(GalleryDrawing {
+            id: pending.clone(),
+            name: "Untitled 1".into(),
+            stack: None,
+            canvas_size: Some([800, 1200]),
+            modified_ms: 1_700_000_000_000,
+            bytes: 0,
+            open_tab: Some(2),
+            on_this_device: false,
+            cloud: CloudState::Local,
+            deleted_ms: None,
+            original_stack: None,
+        });
+
         let mut view = GalleryView {
             screen: ScreenMode::Gallery,
             route: GalleryRoute::Root,
-            items: vec![sample_drawing("Alpha", false, false)],
+            items: vec![sample_drawing("Alpha", true, false)],
             ..GalleryView::default()
         };
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-        host.set_transition_hero_whole(Some(999));
+        host.set_transition_hero_presented(Some((
+            crate::textures::TextureNamespace::TransitionHero.texture(0),
+            [0.0, 0.0, 1.0, 1.0],
+        )));
+        host.set_transition_hero_whole(Some(
+            crate::textures::TextureNamespace::TransitionHero.texture(1),
+        ));
 
         let create_start = 2_000_000_000u64;
         view.screen = ScreenMode::Canvas;
-        view.active_drawing = None;
+        view.items.insert(0, pending_tile);
+        view.active_drawing = Some(pending);
         view.active_canvas_size = Some([800, 1200]);
         view.active_paper_color = Some([0.96, 0.92, 0.84, 1.0]);
         host.update_snapshot(gallery_snapshot(&base, view), create_start);
@@ -1375,6 +1397,7 @@ mod tests {
             !host.is_gallery_settled(),
             "pressing the leaving tile mid-close must keep the transition active for reversal"
         );
+        let _ = host.build_scene(viewport, 1.0, Some(true), close_start + 70_000_000);
         let up_close = ctk::PointerEvent::mouse(
             ctk::MouseButton::Primary,
             ctk::PointerPhase::Up,
@@ -1386,7 +1409,7 @@ mod tests {
         assert_eq!(
             gallery_actions(&out_up.ops),
             vec![GalleryAction::OpenDrawing { target: alpha.clone() }],
-            "tapping the leaving tile mid-close opens it"
+            "tapping the leaving tile mid-close opens it even with an intermediate frame before release"
         );
 
         let reverse_open_at = close_start + 80_000_000;
@@ -1420,19 +1443,52 @@ mod tests {
         let _ = host.build_scene(viewport, 1.0, Some(true), reverse_open_at + 40_000_000);
         host.record_submitted_scene(3);
         host.ack_scene_presented(3);
+
+        let ctrl_down = ctk::KeyPress {
+            keysym: 0xffe3,
+            utf8: String::new(),
+            modifiers: ctk::KeyModifiers { ctrl: true, ..Default::default() },
+        };
+        let _ = host.key_press(&ctrl_down, ctk::KeyPhase::Down(None), reverse_open_at + 40_000_000);
+        assert!(
+            switch_sample(&host, reverse_open_at + 40_000_000).active,
+            "pressing bare Control_L mid-open must not snap to full canvas"
+        );
+        let shift_down = ctk::KeyPress {
+            keysym: 0xffe1,
+            utf8: String::new(),
+            modifiers: ctk::KeyModifiers { ctrl: true, shift: true, ..Default::default() },
+        };
+        let _ = host.key_press(&shift_down, ctk::KeyPhase::Down(None), reverse_open_at + 41_000_000);
+        assert!(
+            switch_sample(&host, reverse_open_at + 41_000_000).active,
+            "pressing bare Shift_L mid-open must not snap to full canvas"
+        );
+        let gallery_chord = ctk::KeyPress {
+            keysym: 0x0047,
+            utf8: String::new(),
+            modifiers: ctk::KeyModifiers { ctrl: true, shift: true, ..Default::default() },
+        };
+        let _ = host.key_press(&gallery_chord, ctk::KeyPhase::Down(None), reverse_open_at + 42_000_000);
+        assert!(
+            switch_sample(&host, reverse_open_at + 42_000_000).active,
+            "pressing Primary+Shift+G mid-open must keep the transition active for smooth reversal"
+        );
+
         let down_open = ctk::PointerEvent::mouse(
             ctk::MouseButton::Primary,
             ctk::PointerPhase::Down,
             gallery_btn_center,
             viewport,
-            reverse_open_at + 40_000_000,
+            reverse_open_at + 45_000_000,
         );
         let out_open_down = host.dispatch_pointer_for_scene(down_open, 3, None);
         assert!(out_open_down.consumed);
         assert!(
-            switch_sample(&host, reverse_open_at + 40_000_000).active,
+            switch_sample(&host, reverse_open_at + 45_000_000).active,
             "pressing Gallery mid-open must keep the transition active for reversal"
         );
+        let _ = host.build_scene(viewport, 1.0, Some(true), reverse_open_at + 50_000_000);
         let up_open = ctk::PointerEvent::mouse(
             ctk::MouseButton::Primary,
             ctk::PointerPhase::Up,
@@ -1561,6 +1617,7 @@ mod tests {
         let out_down = host.dispatch_pointer_for_scene(down, 2, None);
         assert!(out_down.consumed);
         assert!(!host.is_gallery_settled());
+        let _ = host.build_scene(viewport, 1.0, Some(false), close_start + 70_000_000);
 
         let up = ctk::PointerEvent::mouse(
             ctk::MouseButton::Primary,

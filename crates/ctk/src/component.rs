@@ -482,6 +482,11 @@ impl<C: Component> Components<C> {
     pub fn holds_for_drag(&self) -> bool { self.gestures.as_ref().is_some_and(|g| g.held_for_drag()) }
     pub fn has_capture(&self) -> bool { self.has_mounted_contact() || self.dispatcher.has_capture() }
     pub fn captured_owner(&self) -> Option<C::Key> { self.dispatcher.captured_owner() }
+    pub fn pointer_owner(&self) -> Option<C::Key> {
+        self.dispatcher
+            .captured_owner()
+            .or_else(|| self.gestures.as_ref().and_then(gestures::MountedContacts::owner))
+    }
     pub fn a11y_owner_of(&self, node: NodeId) -> Option<C::Key> {
         self.a11y_owners.borrow().owner_of(node)
     }

@@ -116,6 +116,18 @@ impl<C: Component> MountedContacts<C> {
         group
     }
     pub(super) fn held_for_drag(&self) -> bool { self.held }
+    pub(super) fn owner(&self) -> Option<C::Key> {
+        self.winner
+            .as_ref()
+            .map(|((hit, _), _)| hit.owner.clone())
+            .or_else(|| self.press.as_ref().map(|(owner, _)| owner.clone()))
+            .or_else(|| {
+                self.paths
+                    .first()
+                    .and_then(|path| path.first())
+                    .map(|((hit, _), _)| hit.owner.clone())
+            })
+    }
     fn holds(&self) -> bool { crate::allows_long_press(self.source) || self.direct }
     pub(super) fn deadline(&self) -> Option<u64> {
         (!self.suppressed && self.winner.is_none() && (self.holds() || self.paths.first()?.iter().any(|(_, o)| o.0 & GestureOffers::DRAG_AFTER_HOLD != 0)) &&

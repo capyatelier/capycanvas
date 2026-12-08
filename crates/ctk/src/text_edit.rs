@@ -186,6 +186,10 @@ pub struct KeyName {
 }
 
 impl KeyPress {
+    pub fn is_modifier(&self) -> bool {
+        matches!(self.keysym, 0xffe1..=0xffee | 0xfe03 | 0xff7f)
+    }
+
     pub fn name(&self) -> Option<KeyName> {
         let named = |name: &str| Some(KeyName { name: name.into(), latin: None });
         let character = |c: char| (!c.is_control()).then(|| KeyName { name: c.into(), latin: None });

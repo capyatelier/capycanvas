@@ -706,16 +706,26 @@ pub(crate) fn build_scene_inner(
         state.screen_switch.retarget(tile_rect, bounds.clip_rect, motion_tokens);
     }
     let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
-    let captured_owner = components.captured_owner();
+    let captured_owner = components.pointer_owner();
     let gallery_visible = switch_sample.show_secondary || captured_owner == Some(ComponentKey::Gallery);
-    let gallery_interactive = !switch_sample.active && switch_sample.target == ctk::ScreenTarget::Secondary;
+    let gallery_interactive = (!switch_sample.active && switch_sample.target == ctk::ScreenTarget::Secondary)
+        || captured_owner == Some(ComponentKey::Gallery);
     let canvas_chrome_visible = switch_sample.show_primary
         || matches!(
             captured_owner,
-            Some(ComponentKey::Header | ComponentKey::Phone | ComponentKey::Workspace | ComponentKey::Panel(..))
+            Some(
+                ComponentKey::Header
+                    | ComponentKey::Phone
+                    | ComponentKey::Workspace
+                    | ComponentKey::Group(..)
+                    | ComponentKey::Drawer(..)
+                    | ComponentKey::Panel(..)
+            )
         );
     let transition_backdrop_fill = switch_sample.hide_live_canvas && switch_sample.secondary_opacity < 1.0;
-    let transition_backdrop_interactive = switch_sample.active && switch_sample.target == ctk::ScreenTarget::Secondary;
+    let transition_backdrop_interactive = switch_sample.active
+        && switch_sample.target == ctk::ScreenTarget::Secondary
+        && captured_owner != Some(ComponentKey::Gallery);
     let transition_backdrop_visible = transition_backdrop_fill || transition_backdrop_interactive;
     let gallery_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.secondary_opacity);
     let canvas_chrome_effect = if switch_sample.primary_chrome_opacity < 1.0 {

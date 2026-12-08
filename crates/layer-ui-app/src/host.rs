@@ -1397,10 +1397,11 @@ impl WorkspaceHost {
         };
         match self.state.screen_switch.target() {
             ctk::ScreenTarget::Primary => {
-                let Some(ctk::KeyName { name, .. }) = key.name() else {
+                let Some(ctk::KeyName { name, latin }) = key.name() else {
                     return false;
                 };
-                let chord = layer_ui::KeyChord::new(&name, crate::command_modifiers(key.modifiers));
+                let key_name = layer_ui::shortcut_key(&name, latin.as_deref());
+                let chord = layer_ui::KeyChord::new(key_name, crate::command_modifiers(key.modifiers));
                 snap.settings
                     .settings
                     .action_keys(&UiAction::Invoke { command: CommandId::Gallery }, snap.settings.platform)
@@ -1416,6 +1417,9 @@ impl WorkspaceHost {
     }
 
     pub fn key_press(&mut self, key: &KeyPress, phase: ctk::KeyPhase, now_ns: u64) -> UiEventOutcome {
+        if matches!(phase, ctk::KeyPhase::Down(_)) && key.is_modifier() {
+            return self.key_press_inner(key, phase, now_ns);
+        }
         if matches!(phase, ctk::KeyPhase::Down(_)) && self.is_same_target_key_reversal(key) {
             if self.state.screen_switch.target() == ctk::ScreenTarget::Secondary {
                 return UiEventOutcome {

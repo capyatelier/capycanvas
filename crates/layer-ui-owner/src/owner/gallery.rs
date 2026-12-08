@@ -902,6 +902,7 @@ impl OwnerRuntime {
             ),
         );
         self.gallery.canvas_idle = false;
+        self.clear_gallery_hero_textures();
         self.ensure_pending_gallery_tile(tab_id, leaving_ms);
         self.gallery.state.select_mode = false;
         self.gallery.state.selected.clear();
