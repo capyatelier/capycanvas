@@ -609,22 +609,24 @@ impl WgpuRasterizer {
         } else {
             dry_material::Reach::of(brush)
         };
+        let [painting, erasing] = &styles;
         let mut strokes = Needs::default();
-        for style in &styles {
-            strokes.stroke(self, style, reach, mask, true);
-            strokes.require(&startup.compiler, BRUSH);
-        }
+        strokes.stroke(self, painting, reach, mask, true);
+        strokes.require(&startup.compiler, BRUSH);
+        let mut eraser = Needs::default();
+        eraser.stroke(self, erasing, reach, mask, true);
         let mut current = Needs::default();
         if let Some(native) = &self.native_edit {
             let gray = document.scene().targets().any(|target|
                 document.scene().color_mode(target) != layer_core::color::LayerColorMode::FullColor);
             current.compute.extend(native.required_pipelines(document.composition().color.depth, gray).cloned());
         }
-        for style in &styles {
-            strokes.style_helpers(self, style, mask, true);
+        for (needs, style) in [(&mut strokes, painting), (&mut eraser, erasing)] {
+            needs.style_helpers(self, style, mask, true);
             for far in self.pipelines.destination_material.far(style, BrushPassPlan::for_style(style)).filter(|_| !mask && !watercolor::simulates(style)) { startup.compiler.warm(far, OTHER, generation); }
         }
         strokes.require(&startup.compiler, BRUSH);
+        eraser.warm(&startup.compiler, OTHER, generation);
         startup.papers.clear();
         for style in &styles {
             startup.masks.style(&startup.compiler, style, BRUSH);
@@ -1632,32 +1634,37 @@ mod gpu_tests {
             layer_core::DefaultBrushPreset::CloneStamp, layer_core::DefaultBrushPreset::LiquifyPush]
             .map(|preset| {
                 let brush = layer_core::default_brush(preset);
-                let mut required = Needs::default();
-                for tool in [StrokeTool::Brush, StrokeTool::Eraser] {
+                let tools = [StrokeTool::Brush, StrokeTool::Eraser].map(|tool| {
                     let style = layer_render::DabStyle { blend_space: document.composition().blend,
                         ..layer_render::DabStyle::for_brush(&brush, tool) };
+                    let mut required = Needs::default();
                     required.style(&renderer, &style, dry_material::Reach::of(&brush), false, true);
-                }
-                assert!(!required.ready(), "unselected {preset:?} must begin cold");
-                (preset, required)
+                    required
+                });
+                assert!(tools.iter().all(|required| !required.ready()), "unselected {preset:?} must begin cold");
+                (preset, tools)
             });
         renderer.shader_idle(true, false);
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.complete, format_args!("Startup compilation timed out"));
         assert!(renderer.scene_pipelines.pipeline.iter().enumerate().all(|(i,pipeline)| i < 4 || i == 6 || !pipeline.ready()), "unused operation families must remain cold after idle startup");
-        for (preset, required) in &unselected {
-            assert!(!required.ready(), "unselected {preset:?} must remain cold after idle startup");
+        for (preset, tools) in &unselected {
+            assert!(tools.iter().all(|required| !required.ready()), "unselected {preset:?} must remain cold after idle startup");
         }
         let transforms = renderer.transforms.as_ref().unwrap();
         assert!(transforms.pipelines().into_iter().chain(transforms.mesh_pipelines()).all(|p| !p.ready())
             && transforms.display_pipelines().into_iter().all(|p| !p.ready()),
             "unselected transforms and warps must remain cold after idle startup");
         renderer.shader_idle(false, false);
-        for (preset, required) in &unselected {
+        for (preset, [painting, erasing]) in &unselected {
             renderer.prepare_startup(&document, &layer_core::default_brush(*preset), false).unwrap();
             crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.brush_ready,
                 format_args!("{preset:?} demand compilation timed out"));
-            assert!(required.ready(), "{preset:?} painting and physical eraser must be ready before input");
+            assert!(painting.ready(), "{preset:?} painting must be ready before input");
+            let compiler = &renderer.compilation;
+            assert!(erasing.render.iter().all(|r| r.ready() || crate::compile::tests::requested(compiler, r, OTHER))
+                && erasing.compute.iter().all(|r| r.ready() || crate::compile::tests::requested(compiler, r, OTHER)),
+                "{preset:?} physical eraser compiles after the selected brush");
         }
         for (preset, _) in &unselected {
             renderer.prepare_startup(&document, &layer_core::default_brush(*preset), false).unwrap();
@@ -2015,6 +2022,38 @@ mod gpu_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_selected_brush_is_ready_before_the_physical_eraser_compiles() {
+        let color=Default::default();let reference=WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut r=crate::test_support::staged_renderer(&reference,color);
+        let document=Document::new(layer_core::PortableId::random(),64,64,
+            layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+        let brush=layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+        let [painting,erasing]=[StrokeTool::Brush,StrokeTool::Eraser].map(|tool| {
+            let mut needs=Needs::default();
+            needs.style(&r,&brush_style(&document,&brush,tool),dry_material::Reach::of(&brush),false,true);
+            needs
+        });
+        let ids=|needs:&Needs| needs.render.iter().map(Deferred::identity).chain(needs.compute.iter().map(Deferred::identity)).collect::<Vec<_>>();
+        let painted=ids(&painting);
+        let eraser_only:Vec<_>=erasing.compute.iter().filter(|recipe| !painted.contains(&recipe.identity())).collect();
+        assert!(!eraser_only.is_empty(),"the Watercolor eraser stamps with kernels of its own");
+        r.shader_idle(false,false);r.prepare_startup(&document,&brush,false).unwrap();
+        let deadline=std::time::Instant::now()+Duration::from_secs(60);
+        crate::test_support::wait_startup(&mut r,deadline,|p|p.brush_ready,format_args!("Watercolor readiness"));
+        let queued_after=eraser_only.iter().all(|recipe| !recipe.ready()
+            && crate::compile::tests::requested(&r.compilation,*recipe,OTHER)
+            && !crate::compile::tests::requested(&r.compilation,*recipe,BRUSH));
+        r.shader_idle(true,true);
+        while !eraser_only.iter().all(|recipe| recipe.ready()) {
+            r.poll_startup().unwrap();
+            assert!(std::time::Instant::now()<deadline,"the physical eraser compiles once the host is idle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(r);drop(reference);finish_shader_compiler_shutdown();
+        assert!(queued_after,"input waits only for the selected brush; the physical eraser compiles after it");
     }
 
     #[test]

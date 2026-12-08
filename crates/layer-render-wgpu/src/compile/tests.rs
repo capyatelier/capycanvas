@@ -45,7 +45,7 @@ pub(crate) fn ordered_demands(scope: &Scope, class: Class) -> Vec<usize> {
 }
 
 #[test]
-fn startup_declares_stroke_kernels_before_eraser_helpers_and_document_work() {
+fn startup_declares_painting_kernels_before_document_work() {
     let color = Default::default();
     let reference = crate::WgpuRasterizer::new_native_headless(color).unwrap();
     let mut renderer = crate::test_support::staged_renderer(&reference, color);
@@ -62,11 +62,8 @@ fn startup_declares_stroke_kernels_before_eraser_helpers_and_document_work() {
     let batch = renderer.compilation.batch();
     renderer.prepare_startup(&document, &brush, false).unwrap();
     let mut expected = Vec::new();
-    for tool in [
-        layer_core::StrokeTool::Brush,
-        layer_core::StrokeTool::Eraser,
-    ] {
-        let mut style = layer_render::DabStyle::for_brush(&brush, tool);
+    {
+        let mut style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
         style.blend_space = document.composition().blend;
         style.paper = style
             .grain

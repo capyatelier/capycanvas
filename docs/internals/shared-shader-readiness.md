@@ -20,7 +20,10 @@ failures on pipelines requested by a later transform frame.
 
 Android declares its viewport and configured chrome during renderer installation,
 before startup admits the selected brush. Startup declares the selected brush's stroke
-kernels, then physical eraser kernels, helpers and document work. Required
+kernels, helpers and document work; brush readiness and the launch cover wait for
+those only. The physical eraser's own kernels, such as a Watercolor eraser's stamp
+resolve, compile next at Visible priority, and an eraser contact that arrives first
+waits for them like any other uncovered style. Required
 recipes share declaration order. Native document dependencies include the display
 hierarchy's reduction kernels. Transform, warp, region tools and other brushes
 prepare on first use. Unused filter programs retain recipes. Shared pipeline

@@ -1565,8 +1565,8 @@ feature requirements.
 ## Startup
 
 GPU preparation is staged so the platform can display its controls first.
-Startup prepares the canvas, then the open document, then the selected brush and
-eraser; unused brushes and filters compile on first use
+Startup prepares the canvas, then the open document, then the selected brush; the
+physical eraser compiles right after, and unused brushes and filters compile on first use
 ([shader readiness](shared-shader-readiness.md)). Required
 dependencies are ready before drawing uses them, so pipeline creation never lands
 in a small stroke update. A contact that begins before its brush is ready follows

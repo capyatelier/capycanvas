@@ -33,7 +33,7 @@ warm-cache 2-second miss is shared with the control. Evidence is in
 `artifacts/compile-speed/mb-runtime-android-mp11/latency-clean/`.
 These timings predate the caption delay and external-interaction follow-ups.
 
-Startup prepares the document, selected brush and physical eraser. Other brushes,
+Startup prepares the document and selected brush, then the physical eraser. Other brushes,
 transform and warp prepare on first use and retain their shader handles. The
 reference-tier startup and first-use rows remain unqualified for this policy.
 The historical measurements below predate removal of the app's opaque driver
