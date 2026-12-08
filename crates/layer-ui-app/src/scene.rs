@@ -650,6 +650,7 @@ pub(crate) fn build_scene_inner(
     let parts = crate::targets::ScenePartTables(state.parts_builder.snapshot());
     let scroll_bindings = assembly.hits.scroll_bindings(&assembly.scrolls, |hit| parts.scroll_key(*hit));
     state.panels.sync_rename_box();
+    state.panels.sync_pending_reveals();
     let mut scroll_damage = Vec::new();
     if let Some(snap) = snapshot.as_deref() {
         for id in snap.bubbles.iter().flat_map(|b| b.view.brush_previews()) {

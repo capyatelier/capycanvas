@@ -23,15 +23,33 @@ use crate::popup::{AppPopupKey, MenuSource, PanelMenuKey};
 use crate::targets::A11yBinding;
 
 pub struct ToolSetPanel {
+    panel: Panel,
     pub(crate) scroll: ScrollView,
     press: Option<ChoicePress>,
+    last_selected: Option<u32>,
+    pending_reveal: std::cell::Cell<Option<u32>>,
+    reveal_offset: std::cell::Cell<Option<(f32, f32)>>,
 }
 
 impl ToolSetPanel {
-    pub fn new(scroll_key: ScrollAreaKey) -> Self { Self { scroll: ScrollView::new(scroll_key), press: None } }
+    pub fn new(panel: Panel, scroll_key: ScrollAreaKey) -> Self {
+        Self {
+            panel,
+            scroll: ScrollView::new(scroll_key),
+            press: None,
+            last_selected: None,
+            pending_reveal: std::cell::Cell::new(None),
+            reveal_offset: std::cell::Cell::new(None),
+        }
+    }
     pub(crate) fn is_tearing(&self) -> bool { self.press.as_ref().is_some_and(|press| press.pull.is_pulled()) }
     pub(super) fn view(panel: Panel, snapshot: &UiSnapshot) -> &ToolSetView {
         snapshot.brush.tool_panels.view(panel, &snapshot.brush.tool_set)
+    }
+    pub(super) fn sync_pending_reveal(&mut self) {
+        if let Some((offset, max_scroll)) = self.reveal_offset.take() {
+            self.scroll.sync_offset(offset, Some(max_scroll));
+        }
     }
 }
 
@@ -52,7 +70,8 @@ impl PanelModule for ToolSetPanel {
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let panel = ctx.panel;
-        let pres = Self::view(panel, ctx.snapshot).presentation(panel, false);
+        let view = Self::view(panel, ctx.snapshot);
+        let pres = view.presentation(panel, false);
         let m = ctx.theme.metrics;
         let mounted = ToolSetMounted::new(body, panel, pres, &m, |text, style| ctx.paint.measure_text(text, style, None).width);
         let list_node = tool_node(ctx, BRUSHES_LIST_NODE_ID);
@@ -67,7 +86,22 @@ impl PanelModule for ToolSetPanel {
             });
         };
         if let Some(viewport) = mounted.viewport {
-            ctx.with_scroll(viewport, mounted.content_height(), |ctx, scope| draw(ctx, scope.offset_y));
+            let content_height = mounted.content_height();
+            let mut offset_override = None;
+            if let Some(target_id) = self.pending_reveal.take()
+                && viewport.height > 0.0
+                && let Some(index) = view.subtools.iter().position(|item| item.action == UiAction::SelectBrush { id: target_id })
+                && let Some(rect) = mounted.subtool_rect(index)
+            {
+                let max_scroll = (content_height - viewport.height).max(0.0);
+                let delta = ctk::widget::scrollbar::reveal_delta(rect.y - viewport.y, rect.height, self.scroll.offset_y(), viewport.height);
+                if delta != 0.0 {
+                    let target = (self.scroll.offset_y() + delta).clamp(0.0, max_scroll);
+                    self.reveal_offset.set(Some((target, max_scroll)));
+                    offset_override = Some(target);
+                }
+            }
+            ctx.with_scroll_at(viewport, content_height, offset_override, |ctx, scope| draw(ctx, scope.offset_y));
         } else { draw(ctx, 0.); }
     }
 
@@ -121,6 +155,23 @@ impl PanelModule for ToolSetPanel {
                 Some(update) => update,
                 None => dispatch_standard_panel_event(Some(scroll), None, PanelEvent::ContextMenu { part, anchor, opener, ctx }),
             },
+            PanelEvent::Reconcile { snapshot, .. } => {
+                let view = Self::view(self.panel, snapshot);
+                let next_id = view.subtools.iter().find_map(|item| {
+                    item.selected.then_some(&item.action).and_then(|action| match action {
+                        UiAction::SelectBrush { id } => Some(*id),
+                        _ => None,
+                    })
+                });
+                let changed = next_id != self.last_selected;
+                let had_prev = self.last_selected.is_some();
+                self.last_selected = next_id;
+                if changed && had_prev && next_id.is_some() {
+                    self.pending_reveal.set(next_id);
+                    return Update::consumed().with_rebuild();
+                }
+                Update::ignored()
+            }
             other => dispatch_standard_panel_event(Some(scroll), None, other),
         }
     }

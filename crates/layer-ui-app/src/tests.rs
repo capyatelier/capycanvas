@@ -15626,3 +15626,40 @@ fn configuration_fields_under_the_checks_drive_the_brush_colour_and_layer_like_g
     let actions = field(&layers, Panel::Layers, PanelControl::LayerActions);
     assert!(tap(&mut layers, actions, 2_000_000_000).iter().any(|a| matches!(a, UiAction::Invoke { command } if layer_ui::CommandId::LAYERS.contains(command))), "the first layer action runs");
 }
+
+#[test]
+fn tool_set_reveals_newly_duplicated_offscreen_brush() {
+    use layer_ui::BrushSettingsAction;
+    let viewport = [1100.0, 760.0];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible { panel: Panel::Brushes, visible: true },
+    });
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Brushes) {
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Brushes });
+    }
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    let mut host = WorkspaceHost::new();
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    for i in 0..16 {
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+        if i == 15 {
+            let id = session.state().brush.preset;
+            session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Rename { id, name: "宽画笔拷贝".into() } }).unwrap();
+        } else {
+            session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename }).unwrap();
+        }
+    }
+    snap = snap_from(&mut session, Some(&snap), 2);
+    host.update_snapshot(snap.clone(), 1_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+    let brushes_key = crate::panel_ctx::scroll_keys::for_panel(Panel::Brushes);
+    let binding = host.latest_layout().scroll_bindings.get(&brushes_key).copied().expect("Brushes scroll binding");
+    assert!(binding.max_scroll_y > 0.0);
+    assert!(binding.built_offset_y > 0.0);
+    assert!((host.scroll_offset(brushes_key) - binding.built_offset_y).abs() < 0.5);
+}

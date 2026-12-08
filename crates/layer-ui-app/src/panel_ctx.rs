@@ -437,8 +437,14 @@ impl<'a> PanelContentContext<'a> {
     pub fn with_scroll<R>(
         &mut self, viewport: Rect, content_height: f32, f: impl FnOnce(&mut Self, ScrollScope) -> R,
     ) -> R {
+        self.with_scroll_at(viewport, content_height, None, f)
+    }
+
+    pub fn with_scroll_at<R>(
+        &mut self, viewport: Rect, content_height: f32, offset_override: Option<f32>, f: impl FnOnce(&mut Self, ScrollScope) -> R,
+    ) -> R {
         let scroll = self.scroll_state.expect("scrolling panels own a ScrollView");
-        let (key, offset_y, mount, parts) = (scroll.key(), scroll.offset_y(), self.panel_mount, &mut *self.parts);
+        let (key, offset_y, mount, parts) = (scroll.key(), offset_override.unwrap_or_else(|| scroll.offset_y()), self.panel_mount, &mut *self.parts);
         let spec = ScrollSpec { key: PropertyTarget::Scroll(key), viewport, content_height, offset_y, axis: ctk::GestureAxis::Vertical };
         let guard = self.paint.begin_scroll(self.allocator, spec, |_, max_scroll_y| {
             let part = PanelPart::ScrollArea { key, max_scroll_y };

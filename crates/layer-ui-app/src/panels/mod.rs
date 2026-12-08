@@ -564,7 +564,7 @@ impl PanelBody {
     fn new(panel: Panel, sk: ScrollAreaKey, secondary: Option<MountId>) -> Self {
         match panel {
             Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, secondary))),
-            Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(sk)),
+            Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(panel, sk)),
             Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk, secondary))),
             Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform => Self::Standard(StandardPanel::new(panel, sk)),
             Panel::Color => Self::Color(ColorPanel::new()),
@@ -837,6 +837,13 @@ impl PanelRegistry {
                 || i.body.sliders().is_some_and(SliderGroup::has_active)
                 || i.body.scroll().is_some_and(ScrollView::has_active_drag)
         })
+    }
+    pub(crate) fn sync_pending_reveals(&mut self) {
+        for instance in self.instances.values_mut() {
+            if let PanelBody::ToolSet(panel) = &mut instance.body {
+                panel.sync_pending_reveal();
+            }
+        }
     }
     pub fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> { self.instances.values().filter_map(|i| i.body.scroll()) }
     pub fn scroll_views_mut(&mut self) -> impl Iterator<Item = &mut ScrollView> { self.instances.values_mut().filter_map(|i| i.body.scroll_mut()) }

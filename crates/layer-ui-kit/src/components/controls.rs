@@ -1040,6 +1040,14 @@ impl<'a> ToolSetMounted<'a> {
     pub fn content_height(&self) -> f32 {
         self.layout.as_ref().zip(self.viewport).map_or(0., |(l, vp)| l.content_height() + vp.height - self.content.height)
     }
+    pub fn subtool_rect(&self, index: usize) -> Option<Rect> {
+        let l = self.layout.as_ref()?;
+        (index < l.sub_count).then(|| {
+            ctk::VirtualList::new(l.sub_count, l.sub_stride, l.sub_row_h)
+                .row(self.content.width, index)
+                .translate(self.content.x, self.content.y + l.groups_h)
+        })
+    }
     pub fn list_node(&self, loc: &Localizer) -> accesskit::Node {
         ctk::a11y::labeled_node(accesskit::Role::List, "", loc.text(layer_ui::MessageId::WORKSPACE_PANEL_BRUSHES).as_ref(), self.viewport)
     }
