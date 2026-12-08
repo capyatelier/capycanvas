@@ -1,4 +1,6 @@
 mod frame;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod linux;
 #[cfg(not(target_arch = "wasm32"))]
 mod stepped;
 mod worker;

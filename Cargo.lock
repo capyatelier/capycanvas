@@ -878,6 +878,9 @@ dependencies = [
 [[package]]
 name = "ctk-loop"
 version = "1.2.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "ctk-render"
@@ -907,7 +910,6 @@ dependencies = [
  "ctk-loop",
  "ctk-render",
  "ctk-scene",
- "libc",
  "serde",
  "web-time",
  "wgpu",

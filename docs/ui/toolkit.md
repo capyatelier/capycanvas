@@ -17,7 +17,7 @@ top of them.
 | | `ctk-scene` | Windowless scene model: geometry, properties, damage and cursors. |
 | | `ctk-render` | The `wgpu` renderer for scenes: compositor, layer cache, text, icons and path masks. |
 | | `ctk-runtime` | The traits a shell implements, the input router, lifecycle, frame pacing, IME and platform services. |
-| | `ctk-loop` | The frame loop, stepped clock and worker. |
+| | `ctk-loop` | The frame loop, stepped clock and worker, and the Linux and Android kernel clock and loop waker. |
 | | `ctk-headless` | A windowless platform for tests and the driver. |
 | Shells | `ctk-wayland`, `ctk-win32`, `ctk-android`, `ctk-apple`, `ctk-web` | One per operating system. |
 | Capy | `layer-ui-kit` | Capy's components, theme, icons and metrics. |

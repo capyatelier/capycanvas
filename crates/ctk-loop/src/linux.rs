@@ -1,4 +1,4 @@
-use crate::platform::{LoopHost, LoopWaker, RuntimeClock, ThreadLoopHost};
+use crate::{LoopHost, LoopWaker, RuntimeClock, ThreadLoopHost};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

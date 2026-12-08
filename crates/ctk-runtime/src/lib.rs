@@ -5,7 +5,7 @@ pub mod compositor;
 pub mod ime;
 pub mod lifecycle;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub mod linux;
+pub use ctk_loop::linux;
 pub mod model;
 pub mod pacing;
 pub mod platform;
