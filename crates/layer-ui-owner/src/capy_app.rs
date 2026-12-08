@@ -1077,7 +1077,7 @@ impl CtkApp for CapyCtkApp {
         }
     }
 
-    fn notify(&mut self, event: AppEvent<UiSnapshot, CapyUiEvent>) -> NotifyOutcome {
+    fn notify(&mut self, event: AppEvent<UiSnapshot, CapyUiEvent>) -> NotifyOutcome<CapyAction> {
         match event {
             AppEvent::Snapshot { snapshot, now_ns } => {
                 let status_changed = self.host.snapshot().is_none_or(|prev| {
@@ -1142,16 +1142,23 @@ impl CtkApp for CapyCtkApp {
             AppEvent::ScrollOffsetSync { key, offset_y } => {
                 let changed = self.host.sync_scroll_offset(key, offset_y);
                 NotifyOutcome {
-                    repaint: false,
                     dirty: AppDirty { rebuild: changed, ..Default::default() },
                     scroll_sync: Some((key, self.host.scroll_offset(key))),
+                    ..Default::default()
                 }
             }
             AppEvent::ScenePresented { scene_seq, retain_from, scroll_offsets, pointer, now_ns } => {
                 let popup_changed = self.host.ack_scene_presented_retaining(scene_seq, retain_from);
                 let scroll_changed = self.host.ack_presented_scrolls(scene_seq, scroll_offsets);
-                let out = self.host.presented_hover(pointer.map(|sample| (sample.pos, sample.source, sample.modifiers)), now_ns);
-                AppDirty { rebuild: out.needs_rebuild || popup_changed, a11y: out.a11y_changed || out.popup_changed || popup_changed || scroll_changed }.into()
+                let hover = self.host.presented_hover(
+                    pointer.map(|sample| (sample.pos, sample.source, sample.modifiers)),
+                    now_ns,
+                );
+                let popup_changed = popup_changed || hover.popup_changed;
+                let mut out = NotifyOutcome::from(self.convert_outcome(hover, now_ns));
+                out.dirty.rebuild |= popup_changed;
+                out.dirty.a11y |= popup_changed || scroll_changed;
+                out
             }
             AppEvent::CompositorSettled { now_ns } => {
                 let changed = self.host.on_compositor_settled(now_ns);
@@ -2160,6 +2167,101 @@ mod tests {
         assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 540_000_000 }), [true], "then at the repeat rate");
         assert_eq!(owner_keys(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(key.keysym)), input_ns: 0, now_ns: 550_000_000 }), [false]);
         assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 600_000_000 }), [] as [bool; 0]);
+    }
+
+    #[test]
+    fn a_menu_dismissed_outside_reaches_the_owner_closed_so_the_next_canvas_contact_draws() {
+        use ctk::{PointerPhase, PointerSource};
+        use ctk_runtime::ui::{AppInput, CtkApp};
+        let viewport = [1600., 1000.];
+        let (_, snap, _) = measured_presentation_session(viewport);
+        let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let sink = CapyActionSink::new(owner.clone());
+        let mut app = CapyCtkApp::new(
+            Arc::new(AtomicBool::new(false)),
+            owner,
+            Arc::new(CapyChrome::default()),
+        );
+        let mut seq = 0;
+        let mut render = |app: &mut CapyCtkApp, now_ns| {
+            if seq != 0 {
+                let out = app.notify(AppEvent::ScenePresented {
+                    scene_seq: seq,
+                    retain_from: seq,
+                    scroll_offsets: Arc::from([]),
+                    pointer: None,
+                    now_ns,
+                });
+                for op in out.ops {
+                    if let OutcomeOp::Action(action) = op {
+                        sink.send_action(action);
+                    }
+                }
+            }
+            for action in app.build_scene(viewport, 1., now_ns).actions {
+                sink.send_action(action);
+            }
+            seq += 1;
+            app.on_scene_submitted(seq);
+        };
+        let deliver = |out: ctk_runtime::ui::InputOutcome<CapyAction>| {
+            for op in out.ops {
+                if let OutcomeOp::Action(action) = op {
+                    sink.send_action(action);
+                }
+            }
+        };
+        app.notify(AppEvent::Snapshot {
+            snapshot: Arc::new(snap),
+            now_ns: 0,
+        });
+        render(&mut app, 1);
+        let menu = app
+            .host
+            .target_rect(TargetQuery::MainMenu)
+            .expect("the main menu button");
+        let pos = [menu.x + menu.width * 0.5, menu.y + menu.height * 0.5];
+        for (phase, now_ns) in [(PointerPhase::Down, 2), (PointerPhase::Up, 3)] {
+            deliver(app.handle_input(AppInput::Pointer {
+                phase,
+                source: PointerSource::Touch { id: 1 },
+                pos,
+                viewport,
+                modifiers: Default::default(),
+                press_grant: None,
+                presentation: None,
+                input_ns: now_ns,
+                now_ns,
+            }));
+        }
+        render(&mut app, 4);
+        let generation = app
+            .active_popup(PopupSlot::Menu, 1.)
+            .expect("the tapped menu is open")
+            .id;
+        deliver(app.handle_input(AppInput::PopupDismissed {
+            slot: PopupSlot::Menu,
+            generation,
+        }));
+        render(&mut app, 5);
+        render(&mut app, 6);
+        let popup_open = inbox
+            .try_iter()
+            .filter_map(|msg| match msg {
+                OwnerMsg::Chrome { facts, .. } => Some(facts.popup_open),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            popup_open.first(),
+            Some(&true),
+            "opening the menu tells the owner a popup is open"
+        );
+        assert_eq!(
+            popup_open.last(),
+            Some(&false),
+            "the owner learns the menu closed, so it stops treating canvas contacts as dismissals: {popup_open:?}"
+        );
     }
 
     #[test]

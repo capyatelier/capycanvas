@@ -208,14 +208,25 @@ pub enum AppEvent<S = (), Q = ()> {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct NotifyOutcome {
+pub struct NotifyOutcome<A = ()> {
     pub repaint: bool,
     pub dirty: AppDirty,
     pub scroll_sync: Option<(ScrollAreaKey, f32)>,
+    pub ops: Vec<OutcomeOp<A>>,
 }
 
-impl NotifyOutcome {
+impl<A> Default for NotifyOutcome<A> {
+    fn default() -> Self {
+        Self {
+            repaint: false,
+            dirty: AppDirty::default(),
+            scroll_sync: None,
+            ops: Vec::new(),
+        }
+    }
+}
+
+impl<A> NotifyOutcome<A> {
     pub fn rebuild(rebuild: bool) -> Self {
         AppDirty {
             rebuild,
@@ -225,10 +236,20 @@ impl NotifyOutcome {
     }
 }
 
-impl From<AppDirty> for NotifyOutcome {
+impl<A> From<AppDirty> for NotifyOutcome<A> {
     fn from(dirty: AppDirty) -> Self {
         Self {
             dirty,
+            ..Default::default()
+        }
+    }
+}
+
+impl<A> From<InputOutcome<A>> for NotifyOutcome<A> {
+    fn from(out: InputOutcome<A>) -> Self {
+        Self {
+            dirty: out.dirty,
+            ops: out.ops,
             ..Default::default()
         }
     }
@@ -254,7 +275,10 @@ pub trait CtkApp: MaybeSend + 'static {
     }
 
     fn handle_input(&mut self, input: AppInput) -> InputOutcome<Self::Action>;
-    fn notify(&mut self, event: AppEvent<Self::Snapshot, Self::Query>) -> NotifyOutcome;
+    fn notify(
+        &mut self,
+        event: AppEvent<Self::Snapshot, Self::Query>,
+    ) -> NotifyOutcome<Self::Action>;
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<Self::Action>;
     fn prepare_repaint(&mut self) {}
     fn on_scene_submitted(&mut self, _scene_seq: u64) {}
@@ -610,12 +634,13 @@ impl<App: CtkApp> UiLoop<App> {
         let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
         let sc = self.scale.max(0.5) as f32;
         for query in std::mem::take(&mut self.pending_queries) {
-            let _ = self.app.notify(AppEvent::Custom {
+            let out = self.app.notify(AppEvent::Custom {
                 query,
                 viewport: vp,
                 scale: sc,
                 now_ns,
             });
+            self.apply_notify_outcome(out);
         }
     }
 
@@ -949,7 +974,8 @@ impl<App: CtkApp> UiLoop<App> {
         }
     }
 
-    fn apply_notify_outcome(&mut self, out: NotifyOutcome) {
+    fn apply_notify_outcome(&mut self, out: NotifyOutcome<App::Action>) {
+        self.dispatch_ops(out.ops, 0, 0);
         self.dirty.merge(out.dirty);
         self.repaint |= out.repaint;
         if let Some((key, offset_y)) = out.scroll_sync {
@@ -1021,14 +1047,18 @@ impl<App: CtkApp> UiLoop<App> {
         input_ns: u64,
         input_seq: u64,
     ) {
-        for op in out.ops {
+        self.dispatch_ops(out.ops, input_ns, input_seq);
+        self.dirty.merge(out.dirty);
+    }
+
+    fn dispatch_ops(&mut self, ops: Vec<OutcomeOp<App::Action>>, input_ns: u64, input_seq: u64) {
+        for op in ops {
             match op {
                 OutcomeOp::Action(action) => self.action_sink.send_action(action),
                 OutcomeOp::Effect(effect) => self.send_effect(effect, input_ns, input_seq),
                 OutcomeOp::WindowCommand(cmd) => self.send_window_command(cmd),
             }
         }
-        self.dirty.merge(out.dirty);
     }
 }
 
@@ -1721,7 +1751,7 @@ pub(crate) mod tests {
             out
         }
 
-        fn notify(&mut self, event: AppEvent<u32, ToyQuery>) -> NotifyOutcome {
+        fn notify(&mut self, event: AppEvent<u32, ToyQuery>) -> NotifyOutcome<&'static str> {
             let (tag, out) = match event {
                 AppEvent::Snapshot { snapshot, .. } => {
                     self.animating = true;
@@ -1741,9 +1771,9 @@ pub(crate) mod tests {
                     (
                         "scroll_sync",
                         NotifyOutcome {
-                            repaint: false,
                             dirty: AppDirty { rebuild: true, ..Default::default() },
                             scroll_sync: Some((key, self.scroll_offset)),
+                            ..Default::default()
                         },
                     )
                 }
