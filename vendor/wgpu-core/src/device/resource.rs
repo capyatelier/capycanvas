@@ -79,7 +79,6 @@ pub(crate) struct CommandIndices {
     ///
     /// [`last_successful_submission_index`]: Device::last_successful_submission_index
     pub(crate) active_submission_index: hal::FenceValue,
-    pub(crate) last_non_presentation_submission_index: hal::FenceValue,
     pub(crate) next_acceleration_structure_build_command_index: u64,
 }
 
@@ -533,7 +532,6 @@ impl Device {
                 rank::DEVICE_COMMAND_INDICES,
                 CommandIndices {
                     active_submission_index: 0,
-                    last_non_presentation_submission_index: 0,
                     // By starting at one, we can put the result in a NonZeroU64.
                     next_acceleration_structure_build_command_index: 1,
                 },

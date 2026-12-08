@@ -1233,7 +1233,7 @@ impl ViewportPresenter {
                 label: Some("viewport presentation"),
             });
         self.encode(renderer, &mut encoder, target, view, surround_linear)?;
-        let submitted = renderer.device.submit_for_present(&renderer.queue,[encoder.finish()])
+        let submitted = renderer.device.submit(&renderer.queue,[encoder.finish()])
             .ok_or_else(||GpuRasterError::WaitFailed("GPU device service retired".into()))?;
         if let Some(timer) = &mut self.timing {
             timer.submitted(renderer.queue());
@@ -1364,7 +1364,7 @@ impl ViewportPresenter {
             [0.; 4],
             true,
         )?;
-        renderer.device.submit_for_present(&renderer.queue,[encoder.finish()])
+        renderer.device.submit(&renderer.queue,[encoder.finish()])
             .ok_or_else(||GpuRasterError::WaitFailed("GPU device service retired".into()))?;
         if let Some(timer) = &mut self.timing {
             timer.submitted(renderer.queue());

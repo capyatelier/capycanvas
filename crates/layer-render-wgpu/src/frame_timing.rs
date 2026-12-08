@@ -294,7 +294,7 @@ impl GpuFrameTimer {
         if !self.begin_encoded(&mut encoder, frame) {
             return false;
         }
-        if self.device.submit_for_present(queue,[encoder.finish()]).is_none() {self.active=None;return false;}
+        if self.device.submit(queue,[encoder.finish()]).is_none() {self.active=None;return false;}
         true
     }
     pub fn end(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -305,7 +305,7 @@ impl GpuFrameTimer {
             label: Some("frame GPU end"),
         });
         self.end_encoded(&mut encoder);
-        if self.device.submit_for_present(queue,[encoder.finish()]).is_none() {self.active=None;return;}
+        if self.device.submit(queue,[encoder.finish()]).is_none() {self.active=None;return;}
         self.submitted(queue);
     }
     /// Resolve only after the marker submission has completed. On Metal,
@@ -317,7 +317,7 @@ impl GpuFrameTimer {
     pub fn poll(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if !self.has_completed() {return;}
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor {label:Some("completed frame timestamps")});
-        self.resolve_completed(&mut encoder);self.device.submit_for_present(queue,[encoder.finish()]);
+        self.resolve_completed(&mut encoder);self.device.submit(queue,[encoder.finish()]);
     }
     pub(crate) fn resolve_completed(&mut self,encoder:&mut wgpu::CommandEncoder) {
         for slot in &mut self.slots {
@@ -449,7 +449,7 @@ mod tests {
                 pass.draw(0..3, 0..1);
             }
             if encoded { timer.end_encoded(&mut encoder); }
-            queue.submit_for_present([encoder.finish()]);
+            queue.submit([encoder.finish()]);
             timer.submitted(&queue);
             device.wait_queue().unwrap();
             timer.poll(&device, &queue);
@@ -489,7 +489,7 @@ mod tests {
         // This deliberate CPU stall must not become a reported GPU spike.
         std::thread::sleep(std::time::Duration::from_millis(200));
         timer.end_encoded(&mut encoder);
-        queue.submit_for_present([encoder.finish()]);
+        queue.submit([encoder.finish()]);
         timer.submitted(&queue);
         device.wait_queue().unwrap();
         timer.poll(&device, &queue);
@@ -543,7 +543,7 @@ mod tests {
                     });
                     let mut encoder = device.create_command_encoder(&Default::default());
                     encoder.clear_buffer(&buffer, 0, None);
-                    queue.submit_for_present([encoder.finish()]);
+                    queue.submit([encoder.finish()]);
                     timer.end(&device, &queue);
                     expected.push(frame);
                 }

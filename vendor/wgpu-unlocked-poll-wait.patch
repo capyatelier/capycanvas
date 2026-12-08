@@ -224,13 +224,13 @@ index 8a8676278..4d9104977 100644
 +    });
 +    let entered = entered_rx.recv_timeout(Duration::from_secs(5));
 +    let start = std::time::Instant::now();
-+    let presented = f.queue.try_present(&f.surface);
++    let presented = f.queue.present(&f.surface);
 +    let blocked = start.elapsed();
 +    let _ = resume_tx.send(());
 +    let polled = waiter.join();
 +    assert_eq!(entered, Ok(target), "the poll never reached its fence wait");
 +    assert!(blocked < Duration::from_secs(1), "presentation waited {blocked:?} for a poll's GPU wait");
-+    assert!(matches!(presented, Ok(Some(wgt::SurfaceStatus::Good))), "completed artwork must present: {presented:?}");
++    assert!(matches!(presented, Ok(wgt::SurfaceStatus::Good)), "the acquired output must present: {presented:?}");
 +    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
 +    assert!(matches!(polled, Ok(Ok(_))), "the waiting poll failed: {polled:?}");
 +}

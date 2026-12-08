@@ -89,15 +89,9 @@ latency. Camera changes switch to FIFO presentation. A new paint contact or a
 workspace gesture with an unchanged camera and viewport can return to shared
 presentation. A camera or viewport change revokes that workspace gesture's
 eligibility until it ends; another layout update cannot switch it back.
-Buffered navigation permits two GPU frames in flight. Viewport redraws and
-timestamp observations do not become artwork dependencies. Before presenting,
-the queue checks completion of preceding artwork, uploads and background jobs
-under the same lock that excludes concurrent submissions. If they are pending,
-the host retains the acquired image and retries without waiting on the GPU;
-ordinary cached navigation enters native presentation immediately. Driver
-presentation backpressure can still delay the canvas owner; the tier tables
-record that response cost separately from presented frame rate. Surface
-retirement discards any held image before releasing the swapchain.
+Buffered navigation permits two GPU frames in flight. Driver presentation
+backpressure can still delay the canvas owner; the tier tables record that
+response cost separately from presented frame rate.
 Each switch resets damage history, so its first frame is a full redraw. A driver
 without shared presentation or present fences presents ink through FIFO with a
 frame latency of one, as soon as each frame is submitted; camera changes switch

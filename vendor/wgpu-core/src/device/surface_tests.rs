@@ -314,7 +314,6 @@ struct PresentationProbe {
     presents: core::sync::atomic::AtomicUsize,
     discards: core::sync::atomic::AtomicUsize,
     damage: std::sync::Mutex<Vec<wgt::SurfaceDamageRect>>,
-    expect_unlocked_present: AtomicBool,
     device: std::sync::Mutex<Option<alloc::sync::Weak<Device>>>,
 }
 
@@ -442,21 +441,14 @@ impl hal::DynQueue for PresentationQueue {
     }
     unsafe fn present(&self, _: &dyn hal::DynSurface, _: Box<dyn hal::DynSurfaceTexture>) -> Result<(), hal::SurfaceError> {
         let device = self.probe.device.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
-        let expect_unlocked = self.probe.expect_unlocked_present.load(Ordering::Acquire);
         let admitted = std::thread::spawn(move || {
             let indices_ok = device.command_indices.try_write().is_some();
-            if expect_unlocked {
-                let _snatch = device.snatchable_lock.read();
-            }
+            let _snatch = device.snatchable_lock.read();
             indices_ok
         })
         .join()
         .unwrap();
-        if expect_unlocked {
-            assert!(admitted, "command_indices held during unlocked HAL present");
-        } else {
-            assert!(!admitted, "background submission entered during deferred HAL present");
-        }
+        assert!(admitted, "command_indices held during unlocked HAL present");
         self.probe.presents.fetch_add(1, Ordering::AcqRel);
         if self.probe.fail_present.swap(false, Ordering::AcqRel) {
             Err(hal::SurfaceError::Device(hal::DeviceError::Lost))
@@ -544,116 +536,24 @@ impl PresentationFixture {
         queue.prepare_surface_texture_for_present(&texture).unwrap();
         Self { device, queue, surface, texture, probe }
     }
-    fn watermark(&self) -> u64 { self.device.command_indices.read().last_non_presentation_submission_index }
     fn assert_retained(&self) {
         let presentation = self.surface.presentation.lock();
         assert!(Arc::ptr_eq(presentation.as_ref().unwrap().acquired_texture.as_ref().unwrap(), &self.texture));
         let snatch = self.device.snatchable_lock.read();
         assert!(self.texture.inner.get(&snatch).maybe_valid().is_some());
     }
-    fn complete(&self) {
-        self.probe.hold_submissions.store(false, Ordering::Release);
-        self.queue.submit_for_present(&[]).unwrap();
-    }
 }
 impl Drop for PresentationFixture {
     fn drop(&mut self) {
         self.probe.hold_submissions.store(false, Ordering::Release);
-        let _ = self.queue.submit_for_present(&[]);
+        let _ = self.queue.submit(&[]);
         let _ = self.surface.discard();
     }
 }
 
 #[test]
-fn pending_artwork_defers_without_consuming_output_then_presents_once() {
+fn failed_submission_releases_guards_before_reentrant_callback() {
     let f = PresentationFixture::new();
-    f.probe.hold_submissions.store(true, Ordering::Release);
-    let artwork = f.queue.submit(&[]).unwrap();
-    f.queue.submit_for_present(&[]).unwrap();
-    assert_eq!(f.watermark(), artwork);
-    let mut deferred_submission = None;
-    for _ in 0..3 {
-        assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-        let submitted = f.device.last_successful_submission_index.load(Ordering::Acquire);
-        if let Some(previous) = deferred_submission { assert_eq!(submitted, previous, "deferred retries queued more GPU work"); }
-        deferred_submission = Some(submitted);
-        f.assert_retained();
-        assert_eq!(f.probe.presents.load(Ordering::Acquire), 0);
-    }
-    f.complete();
-    assert!(matches!(f.queue.try_present(&f.surface), Ok(Some(wgt::SurfaceStatus::Good))));
-    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
-    assert!(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.is_none());
-    assert!(matches!(f.queue.try_present(&f.surface), Err(crate::present::SurfaceError::NothingToPresent)));
-}
-
-#[test]
-fn pending_viewports_and_abandoned_submission_indices_do_not_gate_present() {
-    let f = PresentationFixture::new();
-    let baseline = f.watermark();
-    f.probe.hold_submissions.store(true, Ordering::Release);
-    f.queue.submit_for_present(&[]).unwrap();
-    f.queue.on_submitted_work_done(Box::new(|| {}));
-    f.queue.prepare_surface_texture_for_present(&f.texture).unwrap();
-    f.queue.submit_for_present(&[]).unwrap();
-    assert_eq!(f.watermark(), baseline);
-    let finished = unsafe { f.device.raw().get_fence_value(f.device.fence.as_ref()) }.unwrap();
-    assert!(finished < f.device.last_successful_submission_index.load(Ordering::Acquire));
-    assert!(matches!(f.queue.try_present(&f.surface), Ok(Some(wgt::SurfaceStatus::Good))));
-    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
-    assert!(f.device.command_indices.try_write().is_some());
-}
-
-#[test]
-fn background_submission_after_viewport_is_in_present_dependency() {
-    let f = PresentationFixture::new();
-    f.probe.hold_submissions.store(true, Ordering::Release);
-    f.queue.submit_for_present(&[]).unwrap();
-    let background = f.queue.submit(&[]).unwrap();
-    assert_eq!(f.watermark(), background);
-    assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-    f.assert_retained();
-    f.complete();
-    assert!(f.queue.try_present(&f.surface).unwrap().is_some());
-}
-
-#[test]
-fn viewport_submission_flushing_pending_writes_retains_artwork_dependency() {
-    let f = PresentationFixture::new();
-    let buffer = f.device.create_buffer(&crate::resource::BufferDescriptor {
-        label: None, size: 4, usage: wgt::BufferUsages::COPY_DST, mapped_at_creation: false,
-    }).unwrap();
-    f.queue.write_buffer(buffer, 0, &[1, 2, 3, 4]).unwrap();
-    f.probe.hold_submissions.store(true, Ordering::Release);
-    let mixed = f.queue.submit_for_present(&[]).unwrap();
-    assert_eq!(f.watermark(), mixed);
-    assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-    f.assert_retained();
-    f.complete();
-    assert!(f.queue.try_present(&f.surface).unwrap().is_some());
-}
-
-#[test]
-fn deferred_surface_can_be_discarded_and_reacquired() {
-    let f = PresentationFixture::new();
-    f.probe.hold_submissions.store(true, Ordering::Release);
-    f.queue.submit(&[]).unwrap();
-    assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-    f.surface.discard().unwrap();
-    assert_eq!(f.probe.discards.load(Ordering::Acquire), 1);
-    let replacement = f.surface.get_current_texture().unwrap().texture.unwrap();
-    assert!(!Arc::ptr_eq(&replacement, &f.texture));
-    assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-    assert!(Arc::ptr_eq(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.as_ref().unwrap(), &replacement));
-    f.complete();
-    assert!(f.queue.try_present(&f.surface).unwrap().is_some());
-    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
-}
-
-#[test]
-fn failed_submission_does_not_advance_artwork_watermark() {
-    let f = PresentationFixture::new();
-    let baseline = f.watermark();
     let called = Arc::new(AtomicBool::new(false));
     let callback_called = called.clone();
     let callback_device = f.device.clone();
@@ -666,12 +566,11 @@ fn failed_submission_does_not_advance_artwork_watermark() {
     }));
     f.probe.fail_submission.store(true, Ordering::Release);
     assert!(f.queue.submit(&[]).is_err());
-    assert_eq!(f.watermark(), baseline);
     assert!(called.load(Ordering::Acquire));
 }
 
 #[test]
-fn try_present_device_error_releases_guards_before_reentrant_callback() {
+fn present_device_error_releases_guards_before_reentrant_callback() {
     let f = PresentationFixture::new();
     let called = Arc::new(AtomicBool::new(false));
     let callback_called = called.clone();
@@ -684,7 +583,7 @@ fn try_present_device_error_releases_guards_before_reentrant_callback() {
         callback_called.store(true, Ordering::Release);
     }));
     f.probe.fail_present.store(true, Ordering::Release);
-    assert!(f.queue.try_present(&f.surface).is_err());
+    assert!(f.queue.present(&f.surface).is_err());
     assert!(called.load(Ordering::Acquire));
     assert!(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.is_none());
 }
@@ -710,7 +609,7 @@ fn output_replaced_during_preparation_is_not_consumed() {
         receiver.recv_timeout(Duration::from_secs(1)).expect("surface remained locked during GPU preparation");
         concurrent.join().unwrap();
     }));
-    assert!(matches!(f.queue.try_present(&f.surface), Err(crate::present::SurfaceError::NothingToPresent)));
+    assert!(matches!(f.queue.present(&f.surface), Err(crate::present::SurfaceError::NothingToPresent)));
     assert_eq!(f.probe.presents.load(Ordering::Acquire), 0);
     assert!(Arc::ptr_eq(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.as_ref().unwrap(), &replacement));
     f.surface.presentation.lock().as_mut().unwrap().acquired_texture.take();
@@ -720,7 +619,7 @@ fn output_replaced_during_preparation_is_not_consumed() {
 fn failed_preparation_releases_acquired_output() {
     let f = PresentationFixture::new();
     f.device.lose("presentation preparation failure");
-    assert!(f.queue.try_present(&f.surface).is_err());
+    assert!(f.queue.present(&f.surface).is_err());
     assert!(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.is_none());
     let snatch = f.device.snatchable_lock.read();
     assert!(f.texture.inner.get(&snatch).maybe_valid().is_none());
@@ -728,18 +627,13 @@ fn failed_preparation_releases_acquired_output() {
 
 #[cfg(feature = "trace")]
 #[test]
-fn traced_global_surface_entrypoints_preserve_admission_and_lock_order() {
+fn traced_global_surface_entrypoints_preserve_lock_order() {
     let f = PresentationFixture::new();
     let mut descriptor = wgt::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgt::Backends::empty();
     let global = crate::global::Global::new("traced surface admission", descriptor, None);
     let id = global.surfaces.prepare(None).assign(f.surface.clone());
-    f.probe.hold_submissions.store(true, Ordering::Release);
-    f.queue.submit(&[]).unwrap();
-    assert!(global.surface_try_present(id).unwrap().is_none());
-    f.assert_retained();
-    f.complete();
-    assert!(matches!(global.surface_try_present(id), Ok(Some(wgt::SurfaceStatus::Good))));
+    assert!(matches!(global.surface_present(id), Ok(wgt::SurfaceStatus::Good)));
     assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
     assert!(global.surface_get_current_texture(id, None).unwrap().texture.is_some());
     global.surface_texture_discard(id).unwrap();
@@ -789,7 +683,7 @@ fn concurrent_waits_sample_completion_with_the_lifetime_tracker() {
         let (completed_tx, completed_rx) = mpsc::channel();
         let completer = std::thread::spawn(move || {
             probe.hold_submissions.store(false, Ordering::Release);
-            let released = queue.submit_for_present(&[]).unwrap();
+            let released = queue.submit(&[]).unwrap();
             queue.on_submitted_work_done(Box::new(move || { second[1].fetch_add(1, Ordering::AcqRel); }));
             let result = device.poll(wgt::PollType::Wait {
                 submission_index: Some(released), timeout: Some(Duration::from_millis(10)),
@@ -829,13 +723,13 @@ fn presentation_does_not_wait_for_a_poll_that_waits_on_the_gpu() {
     });
     let entered = entered_rx.recv_timeout(Duration::from_secs(5));
     let start = std::time::Instant::now();
-    let presented = f.queue.try_present(&f.surface);
+    let presented = f.queue.present(&f.surface);
     let blocked = start.elapsed();
     let _ = resume_tx.send(());
     let polled = waiter.join();
     assert_eq!(entered, Ok(target), "the poll never reached its fence wait");
     assert!(blocked < Duration::from_secs(1), "presentation waited {blocked:?} for a poll's GPU wait");
-    assert!(matches!(presented, Ok(Some(wgt::SurfaceStatus::Good))), "completed artwork must present: {presented:?}");
+    assert!(matches!(presented, Ok(wgt::SurfaceStatus::Good)), "the acquired output must present: {presented:?}");
     assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
     assert!(matches!(polled, Ok(Ok(_))), "the waiting poll failed: {polled:?}");
 }
@@ -868,7 +762,6 @@ fn a_level_a_pass_writes_then_samples_is_submitted_writable_after_an_earlier_cop
 #[test]
 fn present_with_damage_forwards_rects_and_releases_device_locks() {
     let f = PresentationFixture::new();
-    f.probe.expect_unlocked_present.store(true, Ordering::Release);
     let rects = [
         wgt::SurfaceDamageRect { x: 16, y: 32, width: 128, height: 64 },
         wgt::SurfaceDamageRect { x: 256, y: 0, width: 64, height: 64 },

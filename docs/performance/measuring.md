@@ -50,7 +50,7 @@ latencies have their own limits under [Responsiveness](responsiveness.md).
 
 **Navigation regression gate.** Submission and presentation changes must preserve
 overlapping viewport frames; do not wait for each viewport's GPU completion
-before queuing its presentation. Fence unfinished artwork dependencies separately. Before
+before queuing its presentation. Before
 acceptance, compare baseline and candidate on affected reference tiers at factory
 settings: default canvas and paper, plus the tier photo at Fit with Navigator
 closed/open. Reject changes that turn a passing rate or p99 target into a miss,

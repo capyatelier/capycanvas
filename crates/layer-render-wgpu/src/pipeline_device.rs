@@ -286,9 +286,6 @@ impl PipelineDevice {
     pub(crate) fn submit(&self,queue:&wgpu::Queue,commands:impl IntoIterator<Item=wgpu::CommandBuffer>)->Option<wgpu::SubmissionIndex> {
         self.queue_submit(||queue.submit(commands))
     }
-    pub(crate) fn submit_for_present(&self,queue:&wgpu::Queue,commands:impl IntoIterator<Item=wgpu::CommandBuffer>)->Option<wgpu::SubmissionIndex> {
-        self.queue_submit(||queue.submit_for_present(commands))
-    }
     fn queue_submit(&self,work:impl FnOnce()->wgpu::SubmissionIndex)->Option<wgpu::SubmissionIndex> {
         #[cfg(test)] crate::test_support::PassCounts {submissions:1,..Default::default()}.record();
         #[cfg(not(target_arch="wasm32"))]

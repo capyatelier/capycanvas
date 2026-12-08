@@ -253,8 +253,6 @@ discarded commands invalidate that reuse. Camera changes preserve changed-cell
 masks while their cache admission and artwork remain unchanged. The shared
 command encoder treats passes, copies, clears and mutable raw access as resource
 work; its separate diagnostics accessor records only bounded timestamp work.
-Empty or diagnostic submissions can overlap viewport frames without hiding real
-artwork dependencies from native presentation.
 
 Capture preparation includes constant-generator shader fallbacks. Exact bounds
 and image captures can extend outside the composition after a crop or offset;

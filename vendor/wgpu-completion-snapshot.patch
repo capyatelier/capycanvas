@@ -317,7 +317,7 @@ index 5ecf40304..1985af307 100644
 +        let (completed_tx, completed_rx) = mpsc::channel();
 +        let completer = std::thread::spawn(move || {
 +            probe.hold_submissions.store(false, Ordering::Release);
-+            let released = queue.submit_for_present(&[]).unwrap();
++            let released = queue.submit(&[]).unwrap();
 +            queue.on_submitted_work_done(Box::new(move || { second[1].fetch_add(1, Ordering::AcqRel); }));
 +            let result = device.poll(wgt::PollType::Wait {
 +                submission_index: Some(released), timeout: Some(Duration::from_millis(10)),

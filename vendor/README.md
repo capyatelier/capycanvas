@@ -343,15 +343,13 @@ Window-free noop-backend tests check the handoffs and callback reentry with
 
 `wgpu-ordered-submission-index.patch` orders `SubmissionIndex` by queue order. The renderer's latest submission keeps the greatest index it has seen, so a submission recorded after a newer one, on another thread or around a completion callback that submits, does not replace it. Every WebGPU submission has index zero, so the last one recorded wins. The renderer's `a_submission_recorded_after_a_newer_one_does_not_replace_it` covers it.
 
-`wgpu-presentation-admission.patch` separates successful artwork submissions from
-bounded viewport and timestamp submissions. `Queue::try_present` checks the
-artwork fence without waiting and excludes concurrent submissions through the
-native present call. A deferred image keeps its ownership; repeated retries do
-not enqueue preparation work. Fatal errors release the matching acquired image
-and invoke callbacks after releasing the guards. Pending queue uploads remain
-artwork dependencies even when a viewport submission flushes them. Headless
-surface tests exercise pending fences, overlapping viewports, concurrent output
-replacement, failed submissions and callback reentry with ranked locks.
+`wgpu-presentation-admission.patch` releases the acquired image when
+presentation finds the device invalid or its preparation fails, and checks that
+the surface still belongs to the presenting device before consuming the output.
+Queue writes release the pending-writes lock before the snatch lock, and traced
+surface entry points record without holding the presentation lock. Headless
+surface tests cover output replacement during preparation, failed preparation,
+submission and presentation, and callback reentry with ranked locks.
 
 Remove each patch when an upstream release supplies its equivalent fix, and
 remove these snapshots when no patch remains necessary.

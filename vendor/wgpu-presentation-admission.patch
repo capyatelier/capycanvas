@@ -1,103 +1,30 @@
 diff --git a/wgpu-core/src/device/queue.rs b/wgpu-core/src/device/queue.rs
-index 92f576059..44ad85501 100644
+index 92f576059..000dadb1c 100644
 --- a/wgpu-core/src/device/queue.rs
 +++ b/wgpu-core/src/device/queue.rs
-@@ -130 +130 @@ impl Queue {
--        let submission = self
-+        let mut submission = self
-@@ -144,0 +145 @@ impl Queue {
-+        submission.presentation = !pending_writes.is_recording;
-@@ -613,0 +615 @@ pub(crate) struct PendingSubmission<'a> {
-+    presentation: bool,
-@@ -682,2 +683,0 @@ impl Queue {
+@@ -682,2 +681,0 @@ impl Queue {
 -        drop(snatch_guard);
 -
-@@ -685 +684,0 @@ impl Queue {
+@@ -685 +682,0 @@ impl Queue {
 -
-@@ -686,0 +686 @@ impl Queue {
+@@ -686,0 +684 @@ impl Queue {
 +        drop(snatch_guard);
-@@ -735,2 +734,0 @@ impl Queue {
+@@ -735,2 +732,0 @@ impl Queue {
 -        drop(snatch_guard);
 -
-@@ -738 +735,0 @@ impl Queue {
+@@ -738 +733,0 @@ impl Queue {
 -
-@@ -739,0 +737 @@ impl Queue {
+@@ -739,0 +735 @@ impl Queue {
 +        drop(snatch_guard);
-@@ -1351,0 +1350,15 @@ impl Queue {
-+    ) -> Result<SubmissionIndex, (SubmissionIndex, QueueSubmitError)> {
-+        self.submit_inner(command_buffers, false)
-+    }
-+
-+    pub fn submit_for_present(
-+        &self,
-+        command_buffers: &[Arc<CommandBuffer>],
-+    ) -> Result<SubmissionIndex, (SubmissionIndex, QueueSubmitError)> {
-+        self.submit_inner(command_buffers, true)
-+    }
-+
-+    fn submit_inner(
-+        &self,
-+        command_buffers: &[Arc<CommandBuffer>],
-+        presentation: bool,
-@@ -1360,0 +1374 @@ impl Queue {
-+        submission.presentation = presentation;
-@@ -1530,0 +1545 @@ impl Queue {
-+            submission.presentation &= !pending_writes.is_recording;
-@@ -1615,0 +1631 @@ impl Queue {
-+            presentation: false,
-@@ -1644 +1660 @@ impl Queue {
--            command_index_guard,
-+            mut command_index_guard,
-@@ -1647,0 +1664 @@ impl Queue {
-+            presentation,
-@@ -1719,0 +1737 @@ impl Queue {
-+            drop(submit_surface_textures);
-@@ -1721 +1738,0 @@ impl Queue {
--                drop(submit_surface_textures);
-@@ -1727,0 +1745,4 @@ impl Queue {
-+            if !presentation {
-+                command_index_guard.last_non_presentation_submission_index = submit_index;
-+            }
-+
-@@ -1976,0 +1998,17 @@ impl Global {
-+    ) -> Result<SubmissionIndex, (SubmissionIndex, QueueSubmitError)> {
-+        self.queue_submit_inner(queue_id, command_buffer_ids, false)
-+    }
-+
-+    pub fn queue_submit_for_present(
-+        &self,
-+        queue_id: QueueId,
-+        command_buffer_ids: &[id::CommandBufferId],
-+    ) -> Result<SubmissionIndex, (SubmissionIndex, QueueSubmitError)> {
-+        self.queue_submit_inner(queue_id, command_buffer_ids, true)
-+    }
-+
-+    fn queue_submit_inner(
-+        &self,
-+        queue_id: QueueId,
-+        command_buffer_ids: &[id::CommandBufferId],
-+        presentation: bool,
-@@ -1985 +2023,2 @@ impl Global {
--        queue.submit(&command_buffers)
-+        if presentation { queue.submit_for_present(&command_buffers) }
-+        else { queue.submit(&command_buffers) }
-diff --git a/wgpu-core/src/device/resource.rs b/wgpu-core/src/device/resource.rs
-index 4962366a4..c55844f0d 100644
---- a/wgpu-core/src/device/resource.rs
-+++ b/wgpu-core/src/device/resource.rs
-@@ -81,0 +82 @@ pub(crate) struct CommandIndices {
-+    pub(crate) last_non_presentation_submission_index: hal::FenceValue,
-@@ -534,0 +536 @@ impl Device {
-+                    last_non_presentation_submission_index: 0,
 diff --git a/wgpu-core/src/device/surface_tests.rs b/wgpu-core/src/device/surface_tests.rs
-index 94dc1152c..5ecf40304 100644
+index 94dc1152c..612418024 100644
 --- a/wgpu-core/src/device/surface_tests.rs
 +++ b/wgpu-core/src/device/surface_tests.rs
 @@ -300,3 +299,0 @@ fn presentation_retains_live_output_through_preparation_and_serializes_hal_hando
 -        if failure == Some(false) {
 -            surface.release().unwrap();
 -        }
-@@ -307,0 +305,317 @@ fn presentation_retains_live_output_through_preparation_and_serializes_hal_hando
+@@ -307,0 +305,213 @@ fn presentation_retains_live_output_through_preparation_and_serializes_hal_hando
 +
 +#[derive(Default)]
 +struct PresentationProbe {
@@ -208,116 +135,18 @@ index 94dc1152c..5ecf40304 100644
 +        queue.prepare_surface_texture_for_present(&texture).unwrap();
 +        Self { device, queue, surface, texture, probe }
 +    }
-+    fn watermark(&self) -> u64 { self.device.command_indices.read().last_non_presentation_submission_index }
-+    fn assert_retained(&self) {
-+        let presentation = self.surface.presentation.lock();
-+        assert!(Arc::ptr_eq(presentation.as_ref().unwrap().acquired_texture.as_ref().unwrap(), &self.texture));
-+        let snatch = self.device.snatchable_lock.read();
-+        assert!(self.texture.inner.get(&snatch).maybe_valid().is_some());
-+    }
-+    fn complete(&self) {
-+        self.probe.hold_submissions.store(false, Ordering::Release);
-+        self.queue.submit_for_present(&[]).unwrap();
-+    }
 +}
 +impl Drop for PresentationFixture {
 +    fn drop(&mut self) {
 +        self.probe.hold_submissions.store(false, Ordering::Release);
-+        let _ = self.queue.submit_for_present(&[]);
++        let _ = self.queue.submit(&[]);
 +        let _ = self.surface.discard();
 +    }
 +}
 +
 +#[test]
-+fn pending_artwork_defers_without_consuming_output_then_presents_once() {
++fn failed_submission_releases_guards_before_reentrant_callback() {
 +    let f = PresentationFixture::new();
-+    f.probe.hold_submissions.store(true, Ordering::Release);
-+    let artwork = f.queue.submit(&[]).unwrap();
-+    f.queue.submit_for_present(&[]).unwrap();
-+    assert_eq!(f.watermark(), artwork);
-+    let mut deferred_submission = None;
-+    for _ in 0..3 {
-+        assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-+        let submitted = f.device.last_successful_submission_index.load(Ordering::Acquire);
-+        if let Some(previous) = deferred_submission { assert_eq!(submitted, previous, "deferred retries queued more GPU work"); }
-+        deferred_submission = Some(submitted);
-+        f.assert_retained();
-+        assert_eq!(f.probe.presents.load(Ordering::Acquire), 0);
-+    }
-+    f.complete();
-+    assert!(matches!(f.queue.try_present(&f.surface), Ok(Some(wgt::SurfaceStatus::Good))));
-+    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
-+    assert!(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.is_none());
-+    assert!(matches!(f.queue.try_present(&f.surface), Err(crate::present::SurfaceError::NothingToPresent)));
-+}
-+
-+#[test]
-+fn pending_viewports_and_abandoned_submission_indices_do_not_gate_present() {
-+    let f = PresentationFixture::new();
-+    let baseline = f.watermark();
-+    f.probe.hold_submissions.store(true, Ordering::Release);
-+    f.queue.submit_for_present(&[]).unwrap();
-+    f.queue.on_submitted_work_done(Box::new(|| {}));
-+    f.queue.prepare_surface_texture_for_present(&f.texture).unwrap();
-+    f.queue.submit_for_present(&[]).unwrap();
-+    assert_eq!(f.watermark(), baseline);
-+    let finished = unsafe { f.device.raw().get_fence_value(f.device.fence.as_ref()) }.unwrap();
-+    assert!(finished < f.device.last_successful_submission_index.load(Ordering::Acquire));
-+    assert!(matches!(f.queue.try_present(&f.surface), Ok(Some(wgt::SurfaceStatus::Good))));
-+    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
-+    assert!(f.device.command_indices.try_write().is_some());
-+}
-+
-+#[test]
-+fn background_submission_after_viewport_is_in_present_dependency() {
-+    let f = PresentationFixture::new();
-+    f.probe.hold_submissions.store(true, Ordering::Release);
-+    f.queue.submit_for_present(&[]).unwrap();
-+    let background = f.queue.submit(&[]).unwrap();
-+    assert_eq!(f.watermark(), background);
-+    assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-+    f.assert_retained();
-+    f.complete();
-+    assert!(f.queue.try_present(&f.surface).unwrap().is_some());
-+}
-+
-+#[test]
-+fn viewport_submission_flushing_pending_writes_retains_artwork_dependency() {
-+    let f = PresentationFixture::new();
-+    let buffer = f.device.create_buffer(&crate::resource::BufferDescriptor {
-+        label: None, size: 4, usage: wgt::BufferUsages::COPY_DST, mapped_at_creation: false,
-+    }).unwrap();
-+    f.queue.write_buffer(buffer, 0, &[1, 2, 3, 4]).unwrap();
-+    f.probe.hold_submissions.store(true, Ordering::Release);
-+    let mixed = f.queue.submit_for_present(&[]).unwrap();
-+    assert_eq!(f.watermark(), mixed);
-+    assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-+    f.assert_retained();
-+    f.complete();
-+    assert!(f.queue.try_present(&f.surface).unwrap().is_some());
-+}
-+
-+#[test]
-+fn deferred_surface_can_be_discarded_and_reacquired() {
-+    let f = PresentationFixture::new();
-+    f.probe.hold_submissions.store(true, Ordering::Release);
-+    f.queue.submit(&[]).unwrap();
-+    assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-+    f.surface.discard().unwrap();
-+    assert_eq!(f.probe.discards.load(Ordering::Acquire), 1);
-+    let replacement = f.surface.get_current_texture().unwrap().texture.unwrap();
-+    assert!(!Arc::ptr_eq(&replacement, &f.texture));
-+    assert!(f.queue.try_present(&f.surface).unwrap().is_none());
-+    assert!(Arc::ptr_eq(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.as_ref().unwrap(), &replacement));
-+    f.complete();
-+    assert!(f.queue.try_present(&f.surface).unwrap().is_some());
-+    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
-+}
-+
-+#[test]
-+fn failed_submission_does_not_advance_artwork_watermark() {
-+    let f = PresentationFixture::new();
-+    let baseline = f.watermark();
 +    let called = Arc::new(AtomicBool::new(false));
 +    let callback_called = called.clone();
 +    let callback_device = f.device.clone();
@@ -330,12 +159,11 @@ index 94dc1152c..5ecf40304 100644
 +    }));
 +    f.probe.fail_submission.store(true, Ordering::Release);
 +    assert!(f.queue.submit(&[]).is_err());
-+    assert_eq!(f.watermark(), baseline);
 +    assert!(called.load(Ordering::Acquire));
 +}
 +
 +#[test]
-+fn try_present_device_error_releases_guards_before_reentrant_callback() {
++fn present_device_error_releases_guards_before_reentrant_callback() {
 +    let f = PresentationFixture::new();
 +    let called = Arc::new(AtomicBool::new(false));
 +    let callback_called = called.clone();
@@ -348,7 +176,7 @@ index 94dc1152c..5ecf40304 100644
 +        callback_called.store(true, Ordering::Release);
 +    }));
 +    f.probe.fail_present.store(true, Ordering::Release);
-+    assert!(f.queue.try_present(&f.surface).is_err());
++    assert!(f.queue.present(&f.surface).is_err());
 +    assert!(called.load(Ordering::Acquire));
 +    assert!(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.is_none());
 +}
@@ -374,7 +202,7 @@ index 94dc1152c..5ecf40304 100644
 +        receiver.recv_timeout(Duration::from_secs(1)).expect("surface remained locked during GPU preparation");
 +        concurrent.join().unwrap();
 +    }));
-+    assert!(matches!(f.queue.try_present(&f.surface), Err(crate::present::SurfaceError::NothingToPresent)));
++    assert!(matches!(f.queue.present(&f.surface), Err(crate::present::SurfaceError::NothingToPresent)));
 +    assert_eq!(f.probe.presents.load(Ordering::Acquire), 0);
 +    assert!(Arc::ptr_eq(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.as_ref().unwrap(), &replacement));
 +    f.surface.presentation.lock().as_mut().unwrap().acquired_texture.take();
@@ -384,7 +212,7 @@ index 94dc1152c..5ecf40304 100644
 +fn failed_preparation_releases_acquired_output() {
 +    let f = PresentationFixture::new();
 +    f.device.lose("presentation preparation failure");
-+    assert!(f.queue.try_present(&f.surface).is_err());
++    assert!(f.queue.present(&f.surface).is_err());
 +    assert!(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.is_none());
 +    let snatch = f.device.snatchable_lock.read();
 +    assert!(f.texture.inner.get(&snatch).maybe_valid().is_none());
@@ -392,18 +220,13 @@ index 94dc1152c..5ecf40304 100644
 +
 +#[cfg(feature = "trace")]
 +#[test]
-+fn traced_global_surface_entrypoints_preserve_admission_and_lock_order() {
++fn traced_global_surface_entrypoints_preserve_lock_order() {
 +    let f = PresentationFixture::new();
 +    let mut descriptor = wgt::InstanceDescriptor::new_without_display_handle();
 +    descriptor.backends = wgt::Backends::empty();
 +    let global = crate::global::Global::new("traced surface admission", descriptor, None);
 +    let id = global.surfaces.prepare(None).assign(f.surface.clone());
-+    f.probe.hold_submissions.store(true, Ordering::Release);
-+    f.queue.submit(&[]).unwrap();
-+    assert!(global.surface_try_present(id).unwrap().is_none());
-+    f.assert_retained();
-+    f.complete();
-+    assert!(matches!(global.surface_try_present(id), Ok(Some(wgt::SurfaceStatus::Good))));
++    assert!(matches!(global.surface_present(id), Ok(wgt::SurfaceStatus::Good)));
 +    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
 +    assert!(global.surface_get_current_texture(id, None).unwrap().texture.is_some());
 +    global.surface_texture_discard(id).unwrap();
@@ -416,25 +239,22 @@ index 94dc1152c..5ecf40304 100644
 +    assert_eq!(f.probe.presents.load(Ordering::Acquire), 2);
 +}
 diff --git a/wgpu-core/src/present.rs b/wgpu-core/src/present.rs
-index d842a94e1..5e0ccd23d 100644
+index d842a94e1..bb29ca23c 100644
 --- a/wgpu-core/src/present.rs
 +++ b/wgpu-core/src/present.rs
-@@ -290 +290,2 @@ impl Surface {
+@@ -290,6 +290,5 @@ impl Surface {
 -        profiling::scope!("Surface::present");
-+        self.present_inner(false).map(Option::unwrap)
-+    }
-@@ -292,4 +293,6 @@ impl Surface {
+-
 -        let presentation = self.presentation.lock();
 -        let present = match presentation.as_ref() {
 -            Some(present) => present,
 -            None => return Err(SurfaceError::NotConfigured),
-+    fn present_inner(&self, defer: bool) -> Result<Option<Status>, SurfaceError> {
 +        let (queue, texture) = {
 +            let presentation = self.presentation.lock();
 +            let present = presentation.as_ref().ok_or(SurfaceError::NotConfigured)?;
 +            (present.device.check_is_valid().and_then(|_| present.device.get_queue().ok_or(DeviceError::Lost)),
 +                present.acquired_texture.clone())
-@@ -297,9 +300,7 @@ impl Surface {
+@@ -297,9 +296,7 @@ impl Surface {
 -
 -        present.device.check_is_valid()?;
 -        let queue = present
@@ -445,55 +265,40 @@ index d842a94e1..5e0ccd23d 100644
 -
 -        queue.present(self)
 +        match queue {
-+            Ok(queue) => queue.present_inner(self, defer),
++            Ok(queue) => queue.present(self),
 +            Err(error) => {
 +                if let Some(texture) = texture { self.release_current(&texture); }
 +                Err(SurfaceError::from(error))
 +            }
 +        }
-@@ -311 +312,2 @@ impl Queue {
--        profiling::scope!("Queue::present");
-+        self.present_inner(surface, false).map(Option::unwrap)
-+    }
-@@ -313,6 +315,3 @@ impl Queue {
--        let texture = {
--            let presentation = surface.presentation.lock();
+@@ -312 +309 @@ impl Queue {
+-
++        let device = &self.device;
+@@ -315,8 +312 @@ impl Queue {
 -            let present = match presentation.as_ref() {
 -                Some(present) => present,
 -                None => return Err(SurfaceError::NotConfigured),
 -            };
-+    pub fn try_present(&self, surface: &Surface) -> Result<Option<Status>, SurfaceError> {
-+        self.present_inner(surface, true)
-+    }
-@@ -320 +319,4 @@ impl Queue {
+-
 -            let device = &self.device;
-+    fn presentation_ready(&self, indices: &crate::device::resource::CommandIndices) -> Result<bool, hal::DeviceError> {
-+        unsafe { self.device.raw().get_fence_value(self.device.fence.as_ref()) }
-+            .map(|completed| completed >= indices.last_non_presentation_submission_index)
-+    }
-@@ -322 +324,6 @@ impl Queue {
+-
 -            // Check the surface is configured for this device.
-+    fn present_inner(&self, surface: &Surface, defer: bool) -> Result<Option<Status>, SurfaceError> {
-+        profiling::scope!("Queue::present");
-+        let device = &self.device;
-+        let texture = {
-+            let presentation = surface.presentation.lock();
 +            let present = presentation.as_ref().ok_or(SurfaceError::NotConfigured)?;
-@@ -326,4 +333,2 @@ impl Queue {
+@@ -326,4 +316,2 @@ impl Queue {
 -                        res: self.error_ident(),
 -                        res_device: device.error_ident(),
 -                        target: None,
 -                        target_device: present.device.error_ident(),
 +                        res: self.error_ident(), res_device: device.error_ident(),
 +                        target: None, target_device: present.device.error_ident(),
-@@ -333,5 +338 @@ impl Queue {
+@@ -333,5 +321 @@ impl Queue {
 -
 -            present
 -                .acquired_texture
 -                .clone()
 -                .ok_or(SurfaceError::NothingToPresent)?
 +            present.acquired_texture.clone().ok_or(SurfaceError::NothingToPresent)?
-@@ -339,11 +340,9 @@ impl Queue {
+@@ -339,31 +323,21 @@ impl Queue {
 -
 -        // If the texture was never rendered to, clear it and transition to
 -        // PRESENT state before presenting.
@@ -505,16 +310,7 @@ index d842a94e1..5e0ccd23d 100644
 -        let present = presentation.as_mut().ok_or(SurfaceError::NotConfigured)?;
 -        if !present.acquired_texture.as_ref().is_some_and(|current| Arc::ptr_eq(current, &texture)) {
 -            return Err(SurfaceError::NothingToPresent);
-+        if defer {
-+            let ready = {
-+                let indices = device.command_indices.read();
-+                self.presentation_ready(&indices)
-+            }.map_err(|error| {
-+                surface.release_current(&texture);
-+                SurfaceError::from(device.handle_hal_error(error))
-+            })?;
-+            if !ready { return Ok(None); }
-@@ -351,19 +350,34 @@ impl Queue {
+-        }
 -        drop(present.acquired_texture.take());
 -
 -        let mut exclusive_snatch_guard = device.snatchable_lock.write();
@@ -546,47 +342,21 @@ index d842a94e1..5e0ccd23d 100644
 +                return Err(SurfaceError::NothingToPresent);
 +            }
 +            let mut snatch = device.snatchable_lock.write();
-+            let indices = device.command_indices.write();
-+            let ready = if defer {
-+                self.presentation_ready(&indices)
-+            } else { Ok(true) };
-+            match ready {
-+                Err(error) => {
-+                    present.acquired_texture.take();
-+                    texture.inner.snatch(&mut snatch);
-+                    Err(hal::SurfaceError::Device(error))
-+                },
-+                Ok(false) => return Ok(None),
-+                Ok(true) => {
-+                    present.acquired_texture.take();
-+                    match texture.inner.snatch(&mut snatch).maybe_valid() {
-+                        None => return Err(SurfaceError::TextureDestroyed),
-+                        Some(resource::TextureInner::Surface { raw }) => {
-+                            let raw_surface = surface.raw(device.backend()).unwrap();
-+                            unsafe { self.raw().present(raw_surface, raw) }
-+                        }
-+                        _ => unreachable!(),
-+                    }
++            let _command_indices = device.command_indices.write();
++            present.acquired_texture.take();
++            match texture.inner.snatch(&mut snatch).maybe_valid() {
++                None => return Err(SurfaceError::TextureDestroyed),
++                Some(resource::TextureInner::Surface { raw }) => {
++                    let raw_surface = surface.raw(device.backend()).unwrap();
++                    unsafe { self.raw().present(raw_surface, raw) }
 +                }
-@@ -371 +384,0 @@ impl Queue {
++                _ => unreachable!(),
+@@ -371 +344,0 @@ impl Queue {
 -            _ => unreachable!(),
-@@ -373,2 +385,0 @@ impl Queue {
+@@ -373,2 +345,0 @@ impl Queue {
 -        drop(presentation);
 -
-@@ -376 +387 @@ impl Queue {
--            Ok(()) => Ok(Status::Good),
-+            Ok(()) => Ok(Some(Status::Good)),
-@@ -378,3 +389,3 @@ impl Queue {
--                hal::SurfaceError::Timeout => Ok(Status::Timeout),
--                hal::SurfaceError::Occluded => Ok(Status::Occluded),
--                hal::SurfaceError::Lost => Ok(Status::Lost),
-+                hal::SurfaceError::Timeout => Ok(Some(Status::Timeout)),
-+                hal::SurfaceError::Occluded => Ok(Some(Status::Occluded)),
-+                hal::SurfaceError::Lost => Ok(Some(Status::Lost)),
-@@ -384 +395 @@ impl Queue {
--                hal::SurfaceError::Outdated => Ok(Status::Outdated),
-+                hal::SurfaceError::Outdated => Ok(Some(Status::Outdated)),
-@@ -394,0 +406,18 @@ impl Surface {
+@@ -394,0 +366,18 @@ impl Surface {
 +    #[cfg(feature = "trace")]
 +    fn record(&self, action: Action<'_, crate::command::PointerReferences>) {
 +        let device = self.presentation.lock().as_ref().map(|present| present.device.clone());
@@ -605,7 +375,7 @@ index d842a94e1..5e0ccd23d 100644
 +        }
 +    }
 +
-@@ -468,8 +497,3 @@ impl Global {
+@@ -468,8 +457,3 @@ impl Global {
 -        if let Some(present) = surface.presentation.lock().as_ref() {
 -            if let Some(ref mut trace) = *present.device.trace.lock() {
 -                if let Some(texture) = present.acquired_texture.as_ref() {
@@ -617,141 +387,24 @@ index d842a94e1..5e0ccd23d 100644
 +        if let Some(texture) = output.texture.as_ref() {
 +            if let Some(ref mut trace) = *texture.device.trace.lock() {
 +                trace.add(Action::GetSurfaceTexture { id: texture.to_trace(), parent: surface.to_trace() });
-@@ -492,5 +516 @@ impl Global {
+@@ -492,5 +476 @@ impl Global {
 -        if let Some(present) = surface.presentation.lock().as_ref() {
 -            if let Some(ref mut trace) = *present.device.trace.lock() {
 -                trace.add(Action::Present(surface.to_trace()));
 -            }
 -        }
 +        surface.record(Action::Present(surface.to_trace()));
-@@ -500,0 +521,8 @@ impl Global {
-+    pub fn surface_try_present(&self, surface_id: id::SurfaceId) -> Result<Option<Status>, SurfaceError> {
-+        let surface = self.surfaces.get(surface_id);
-+        let status = surface.present_inner(true)?;
-+        #[cfg(feature = "trace")]
-+        if status.is_some() { surface.record(Action::Present(surface.to_trace())); }
-+        Ok(status)
-+    }
-+
-@@ -505,5 +533 @@ impl Global {
+@@ -505,5 +485 @@ impl Global {
 -        if let Some(present) = surface.presentation.lock().as_ref() {
 -            if let Some(ref mut trace) = *present.device.trace.lock() {
 -                trace.add(Action::DiscardSurfaceTexture(surface.to_trace()));
 -            }
 -        }
 +        surface.record(Action::DiscardSurfaceTexture(surface.to_trace()));
-@@ -518,5 +542 @@ impl Global {
+@@ -518,5 +494 @@ impl Global {
 -        if let Some(present) = surface.presentation.lock().as_ref() {
 -            if let Some(ref mut trace) = *present.device.trace.lock() {
 -                trace.add(Action::ReleaseSurfaceTexture(surface.to_trace()));
 -            }
 -        }
 +        surface.record(Action::ReleaseSurfaceTexture(surface.to_trace()));
-diff --git a/wgpu/src/api/queue.rs b/wgpu/src/api/queue.rs
-index 13b4a2660..deaa685d2 100644
---- a/wgpu/src/api/queue.rs
-+++ b/wgpu/src/api/queue.rs
-@@ -279,0 +280,10 @@ impl Queue {
-+        self.submit_inner(command_buffers, false)
-+    }
-+
-+    /// Submit bounded display rendering without making it an artwork dependency.
-+    pub fn submit_for_present<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-+        self.submit_inner(command_buffers, true)
-+    }
-+
-+    fn submit_inner<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I, presentation: bool) -> SubmissionIndex {
-+        let _ = presentation;
-@@ -288 +298,5 @@ impl Queue {
--        let index = self.inner.submit(&mut command_buffers);
-+        let index = match &self.inner {
-+            #[cfg(wgpu_core)]
-+            dispatch::DispatchQueue::Core(queue) if presentation => queue.submit_commands(&mut command_buffers, true),
-+            _ => self.inner.submit(&mut command_buffers),
-+        };
-@@ -381,0 +396,16 @@ impl Queue {
-+    /// Present when preceding artwork work has completed, retaining the image on deferral.
-+    /// Native backends check the dependency while excluding concurrent queue submissions.
-+    pub fn try_present(&self, mut surface_texture: SurfaceTexture) -> Result<(), SurfaceTexture> {
-+        surface_texture.presented = true;
-+        let ready = match &self.inner {
-+            #[cfg(wgpu_core)]
-+            dispatch::DispatchQueue::Core(queue) => queue.try_present(&surface_texture.detail),
-+            #[cfg(any(webgpu, custom))]
-+            _ => { self.inner.present(&surface_texture.detail); true }
-+        };
-+        if ready { Ok(()) } else {
-+            surface_texture.presented = false;
-+            Err(surface_texture)
-+        }
-+    }
-+
-diff --git a/wgpu/src/backend/wgpu_core.rs b/wgpu/src/backend/wgpu_core.rs
-index d4bf9c6a5..477349f05 100644
---- a/wgpu/src/backend/wgpu_core.rs
-+++ b/wgpu/src/backend/wgpu_core.rs
-@@ -1947,0 +1948,39 @@ impl Drop for CoreDevice {
-+impl CoreQueue {
-+    pub(crate) fn submit_commands(
-+        &self,
-+        command_buffers: &mut dyn Iterator<Item = dispatch::DispatchCommandBuffer>,
-+        presentation: bool,
-+    ) -> u64 {
-+        let temp_command_buffers = command_buffers.collect::<SmallVec<[_; 4]>>();
-+        let command_buffer_ids = temp_command_buffers
-+            .iter()
-+            .map(|cmdbuf| cmdbuf.as_core().id)
-+            .collect::<SmallVec<[_; 4]>>();
-+
-+        let result = if presentation { self.context.0.queue_submit_for_present(self.id, &command_buffer_ids) }
-+            else { self.context.0.queue_submit(self.id, &command_buffer_ids) };
-+        let index = match result {
-+            Ok(index) => index,
-+            Err((index, err)) => {
-+                self.context
-+                    .handle_error_nolabel(&self.error_sink, err, "Queue::submit");
-+                index
-+            }
-+        };
-+
-+        drop(temp_command_buffers);
-+
-+        index
-+    }
-+
-+    pub(crate) fn try_present(&self, detail: &dispatch::DispatchSurfaceOutputDetail) -> bool {
-+        match self.context.0.surface_try_present(detail.as_core().surface_id) {
-+            Ok(status) => status.is_some(),
-+            Err(error) => {
-+                self.context.handle_error_nolabel(&self.error_sink, error, "Queue::try_present");
-+                true
-+            }
-+        }
-+    }
-+}
-+
-@@ -2099,22 +2138,2 @@ impl dispatch::QueueInterface for CoreQueue {
--    fn submit(
--        &self,
--        command_buffers: &mut dyn Iterator<Item = dispatch::DispatchCommandBuffer>,
--    ) -> u64 {
--        let temp_command_buffers = command_buffers.collect::<SmallVec<[_; 4]>>();
--        let command_buffer_ids = temp_command_buffers
--            .iter()
--            .map(|cmdbuf| cmdbuf.as_core().id)
--            .collect::<SmallVec<[_; 4]>>();
--
--        let index = match self.context.0.queue_submit(self.id, &command_buffer_ids) {
--            Ok(index) => index,
--            Err((index, err)) => {
--                self.context
--                    .handle_error_nolabel(&self.error_sink, err, "Queue::submit");
--                index
--            }
--        };
--
--        drop(temp_command_buffers);
--
--        index
-+    fn submit(&self, commands: &mut dyn Iterator<Item = dispatch::DispatchCommandBuffer>) -> u64 {
-+        self.submit_commands(commands, false)

@@ -298,14 +298,10 @@ impl Surface {
     }
 
     pub fn present(&self) -> Result<Status, SurfaceError> {
-        self.present_inner(false, &[]).map(Option::unwrap)
+        self.present_with_damage(&[])
     }
 
     pub fn present_with_damage(&self, damage: &[wgt::SurfaceDamageRect]) -> Result<Status, SurfaceError> {
-        self.present_inner(false, damage).map(Option::unwrap)
-    }
-
-    fn present_inner(&self, defer: bool, damage: &[wgt::SurfaceDamageRect]) -> Result<Option<Status>, SurfaceError> {
         let (queue, texture) = {
             let presentation = self.presentation.lock();
             let present = presentation.as_ref().ok_or(SurfaceError::NotConfigured)?;
@@ -313,7 +309,7 @@ impl Surface {
                 present.acquired_texture.clone())
         };
         match queue {
-            Ok(queue) => queue.present_inner(self, defer, damage),
+            Ok(queue) => queue.present_with_damage(self, damage),
             Err(error) => {
                 if let Some(texture) = texture { self.release_current(&texture); }
                 Err(SurfaceError::from(error))
@@ -324,23 +320,10 @@ impl Surface {
 
 impl Queue {
     pub fn present(&self, surface: &Surface) -> Result<Status, SurfaceError> {
-        self.present_inner(surface, false, &[]).map(Option::unwrap)
+        self.present_with_damage(surface, &[])
     }
 
     pub fn present_with_damage(&self, surface: &Surface, damage: &[wgt::SurfaceDamageRect]) -> Result<Status, SurfaceError> {
-        self.present_inner(surface, false, damage).map(Option::unwrap)
-    }
-
-    pub fn try_present(&self, surface: &Surface) -> Result<Option<Status>, SurfaceError> {
-        self.present_inner(surface, true, &[])
-    }
-
-    fn presentation_ready(&self, indices: &crate::device::resource::CommandIndices) -> Result<bool, hal::DeviceError> {
-        unsafe { self.device.raw().get_fence_value(self.device.fence.as_ref()) }
-            .map(|completed| completed >= indices.last_non_presentation_submission_index)
-    }
-
-    fn present_inner(&self, surface: &Surface, defer: bool, damage: &[wgt::SurfaceDamageRect]) -> Result<Option<Status>, SurfaceError> {
         profiling::scope!("Queue::present");
         let device = &self.device;
         let texture = {
@@ -356,16 +339,6 @@ impl Queue {
             }
             present.acquired_texture.clone().ok_or(SurfaceError::NothingToPresent)?
         };
-        if defer {
-            let ready = {
-                let indices = device.command_indices.read();
-                self.presentation_ready(&indices)
-            }.map_err(|error| {
-                surface.release_current(&texture);
-                SurfaceError::from(device.handle_hal_error(error))
-            })?;
-            if !ready { return Ok(None); }
-        }
         self.prepare_surface_texture_for_present(&texture).map_err(|error| {
             surface.release_current(&texture);
             error
@@ -377,52 +350,28 @@ impl Queue {
                 || present.acquired_texture.as_ref().is_none_or(|current| !Arc::ptr_eq(current, &texture)) {
                 return Err(SurfaceError::NothingToPresent);
             }
-            if defer {
+            let raw = {
                 let mut snatch = device.snatchable_lock.write();
-                let indices = device.command_indices.write();
-                match self.presentation_ready(&indices) {
-                    Err(error) => {
-                        present.acquired_texture.take();
-                        texture.inner.snatch(&mut snatch);
-                        Err(hal::SurfaceError::Device(error))
-                    }
-                    Ok(false) => return Ok(None),
-                    Ok(true) => {
-                        present.acquired_texture.take();
-                        match texture.inner.snatch(&mut snatch).maybe_valid() {
-                            None => return Err(SurfaceError::TextureDestroyed),
-                            Some(resource::TextureInner::Surface { raw }) => {
-                                let raw_surface = surface.raw(device.backend()).unwrap();
-                                unsafe { self.raw().present_with_damage(raw_surface, raw, damage) }
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
+                present.acquired_texture.take();
+                match texture.inner.snatch(&mut snatch).maybe_valid() {
+                    None => return Err(SurfaceError::TextureDestroyed),
+                    Some(resource::TextureInner::Surface { raw }) => raw,
+                    _ => unreachable!(),
                 }
-            } else {
-                let raw = {
-                    let mut snatch = device.snatchable_lock.write();
-                    present.acquired_texture.take();
-                    match texture.inner.snatch(&mut snatch).maybe_valid() {
-                        None => return Err(SurfaceError::TextureDestroyed),
-                        Some(resource::TextureInner::Surface { raw }) => raw,
-                        _ => unreachable!(),
-                    }
-                };
-                let raw_surface = surface.raw(device.backend()).unwrap();
-                unsafe { self.raw().present_with_damage(raw_surface, raw, damage) }
-            }
+            };
+            let raw_surface = surface.raw(device.backend()).unwrap();
+            unsafe { self.raw().present_with_damage(raw_surface, raw, damage) }
         };
         match result {
-            Ok(()) => Ok(Some(Status::Good)),
+            Ok(()) => Ok(Status::Good),
             Err(err) => match err {
-                hal::SurfaceError::Timeout => Ok(Some(Status::Timeout)),
-                hal::SurfaceError::Occluded => Ok(Some(Status::Occluded)),
-                hal::SurfaceError::Lost => Ok(Some(Status::Lost)),
+                hal::SurfaceError::Timeout => Ok(Status::Timeout),
+                hal::SurfaceError::Occluded => Ok(Status::Occluded),
+                hal::SurfaceError::Lost => Ok(Status::Lost),
                 hal::SurfaceError::Device(err) => {
                     Err(SurfaceError::from(device.handle_hal_error(err)))
                 }
-                hal::SurfaceError::Outdated => Ok(Some(Status::Outdated)),
+                hal::SurfaceError::Outdated => Ok(Status::Outdated),
                 hal::SurfaceError::Other(msg) => {
                     log::error!("present error: {msg}");
                     Err(SurfaceError::Invalid)
@@ -563,14 +512,6 @@ impl Global {
         surface.record(Action::Present(surface.to_trace()));
 
         surface.present_with_damage(damage)
-    }
-
-    pub fn surface_try_present(&self, surface_id: id::SurfaceId) -> Result<Option<Status>, SurfaceError> {
-        let surface = self.surfaces.get(surface_id);
-        let status = surface.present_inner(true, &[])?;
-        #[cfg(feature = "trace")]
-        if status.is_some() { surface.record(Action::Present(surface.to_trace())); }
-        Ok(status)
     }
 
     pub fn surface_texture_discard(&self, surface_id: id::SurfaceId) -> Result<(), SurfaceError> {

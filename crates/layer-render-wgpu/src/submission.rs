@@ -339,7 +339,7 @@ impl CommandEncoder {
             label: Some("submission prologue"),
         }))
     }
-    /// Record bounded timestamp commands without an artwork dependency.
+    /// Record bounded timestamp commands that do not count as work.
     pub fn diagnostics(&mut self) -> &mut wgpu::CommandEncoder {
         self.compute = None;
         self.current_mut()
@@ -370,8 +370,8 @@ impl CommandEncoder {
         let current=self.current.take().map(|current|(current,self.wash_mark.take()));
         let work=|| {
             let mut chunks=self.earlier.into_iter().map(|chunk|(chunk.commands,chunk.wash)).chain(current).map(|(encoder,mark)| {if let Some(mark)=mark {let _=mark.submitted.set((mark.clock)());} encoder});
-            let mut index=submit_traced(queue,self.prologue.take().into_iter().chain(chunks.next()),!self.resource_work);
-            for encoder in chunks {index=submit_traced(queue,[encoder],!self.resource_work);}
+            let mut index=submit_traced(queue,self.prologue.take().into_iter().chain(chunks.next()));
+            for encoder in chunks {index=submit_traced(queue,[encoder]);}
             self.latest.lock().unwrap().record(&index,completed,true);
             index
         };
@@ -426,7 +426,7 @@ impl DerefMut for CommandEncoder {
     }
 }
 
-fn submit_traced(queue: &wgpu::Queue, encoders: impl IntoIterator<Item = wgpu::CommandEncoder>, presentation: bool) -> wgpu::SubmissionIndex {
+fn submit_traced(queue: &wgpu::Queue, encoders: impl IntoIterator<Item = wgpu::CommandEncoder>) -> wgpu::SubmissionIndex {
     let mut trace = crate::performance_trace::Span::new(c"capy.command_finish");
     let commands = encoders.into_iter().map(|encoder| {
         #[cfg(test)]
@@ -434,7 +434,7 @@ fn submit_traced(queue: &wgpu::Queue, encoders: impl IntoIterator<Item = wgpu::C
         encoder.finish()
     }).collect::<Vec<_>>();
     trace.next(c"capy.queue_submit");
-    if presentation { queue.submit_for_present(commands) } else { queue.submit(commands) }
+    queue.submit(commands)
 }
 
 pub(crate) trait ColorPass {
