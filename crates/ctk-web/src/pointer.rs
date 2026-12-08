@@ -1,0 +1,677 @@
+use content_input::{
+    BatchMeta, ContactNormalizer, ContentBatch, InputDevice, PenPhase, Sample, SampleFlags, SurfaceBounds, ToolKind,
+};
+use ctk::PointerPhase;
+use std::sync::Arc;
+
+pub(crate) const ORIGIN_OFFSET_MS: f64 = 1_000.0;
+const ORIGIN_OFFSET_NS: u64 = 1_000_000_000;
+const MAX_EVENT_LEAD_NS: u64 = 2_000_000;
+const FOREIGN_CLOCK_DRIFT_NS: u64 = 60_000_000_000;
+const ZERO_STAMP_GRACE_NS: u64 = 2_000_000_000;
+const MAX_PREDICTION_HORIZON_NS: u64 = 250_000_000;
+const SURFACE_MARGIN_LOGICAL: f32 = 64.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebPointerKind {
+    Down,
+    Move,
+    Up,
+    Cancel,
+    Leave,
+    LostCapture,
+}
+
+impl WebPointerKind {
+    pub(crate) fn from_dom(kind: &str) -> Option<Self> {
+        match kind {
+            "pointerdown" => Some(Self::Down),
+            "pointermove" => Some(Self::Move),
+            "pointerup" => Some(Self::Up),
+            "pointercancel" => Some(Self::Cancel),
+            "pointerleave" => Some(Self::Leave),
+            "lostpointercapture" => Some(Self::LostCapture),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RawWebPointerSample {
+    pub(crate) pointer_id: i32,
+    pub(crate) pointer_type: String,
+    pub(crate) client_xy: [f64; 2],
+    pub(crate) buttons: u16,
+    pub(crate) pressure: f32,
+    pub(crate) tilt_deg: [i32; 2],
+    pub(crate) twist_deg: i32,
+    pub(crate) time_stamp_ms: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RawWebPointerEvent {
+    pub(crate) kind: WebPointerKind,
+    pub(crate) sample: RawWebPointerSample,
+    pub(crate) root_origin_xy: [f64; 2],
+    pub(crate) scale: f64,
+    pub(crate) coalesced: Vec<RawWebPointerSample>,
+    pub(crate) predicted: Vec<RawWebPointerSample>,
+    pub(crate) receipt_ns: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct WebPenOutput {
+    pub(crate) batches: Vec<ContentBatch>,
+    pub(crate) leave: Option<(u64, u64)>,
+    pub(crate) capture_pointer: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WebTouchSample {
+    pub(crate) pointer_id: i32,
+    pub(crate) phase: PointerPhase,
+    pub(crate) position_logical: [f32; 2],
+    pub(crate) event_ns: u64,
+    pub(crate) receipt_ns: u64,
+}
+
+pub(crate) fn checked_event_ns(time_stamp_ms: f64) -> Option<u64> {
+    if !time_stamp_ms.is_finite() || time_stamp_ms < 0.0 {
+        return None;
+    }
+    let shifted = (time_stamp_ms + ORIGIN_OFFSET_MS) * 1_000_000.0;
+    if !shifted.is_finite() || shifted < 0.0 || shifted > u64::MAX as f64 {
+        return None;
+    }
+    Some(shifted.round() as u64)
+}
+
+fn is_foreign_clock(sample_ns: u64, sample_ms: f64, receipt_ns: u64) -> bool {
+    (sample_ms == 0.0 && receipt_ns > ORIGIN_OFFSET_NS + ZERO_STAMP_GRACE_NS)
+        || sample_ns.abs_diff(receipt_ns) > FOREIGN_CLOCK_DRIFT_NS
+}
+
+fn coalesced_real_time_ns(sample_ms: f64, parent_ns: u64, parent_clock_valid: bool, receipt_ns: u64) -> Option<u64> {
+    let ns = checked_event_ns(sample_ms)?;
+    if is_foreign_clock(ns, sample_ms, receipt_ns) {
+        return None;
+    }
+    if parent_clock_valid && ns > parent_ns.saturating_add(MAX_EVENT_LEAD_NS) {
+        return None;
+    }
+    Some(ns.min(parent_ns).min(receipt_ns))
+}
+
+fn predicted_time_ns(sample_ms: f64, receipt_ns: u64) -> Option<u64> {
+    let ns = checked_event_ns(sample_ms)?;
+    if is_foreign_clock(ns, sample_ms, receipt_ns) {
+        return None;
+    }
+    if ns > receipt_ns.saturating_add(MAX_PREDICTION_HORIZON_NS) {
+        return None;
+    }
+    Some(ns)
+}
+
+pub(crate) fn logical_from_client(client_xy: [f64; 2], root_origin_xy: [f64; 2]) -> Option<[f32; 2]> {
+    if !client_xy[0].is_finite()
+        || !client_xy[1].is_finite()
+        || !root_origin_xy[0].is_finite()
+        || !root_origin_xy[1].is_finite()
+    {
+        return None;
+    }
+    let logical = [(client_xy[0] - root_origin_xy[0]) as f32, (client_xy[1] - root_origin_xy[1]) as f32];
+    (logical[0].is_finite() && logical[1].is_finite()).then_some(logical)
+}
+
+fn physical_from_client(client_xy: [f64; 2], root_origin_xy: [f64; 2], scale: f64) -> Option<[f32; 2]> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let [lx, ly] = logical_from_client(client_xy, root_origin_xy)?;
+    let scale = scale as f32;
+    let physical = [lx * scale, ly * scale];
+    (physical[0].is_finite() && physical[1].is_finite()).then_some(physical)
+}
+
+fn pen_tool_and_flags(buttons: u16) -> (ToolKind, SampleFlags) {
+    let eraser = buttons & 32 != 0;
+    let tool = if eraser { ToolKind::Eraser } else { ToolKind::Pen };
+    let flags = SampleFlags(SampleFlags::MEASURED_TILT.0 | if eraser { SampleFlags::INVERTED.0 } else { 0 });
+    (tool, flags)
+}
+
+fn build_pen_sample(
+    raw: &RawWebPointerSample,
+    phase: PenPhase,
+    time_ns: u64,
+    root_origin_xy: [f64; 2],
+    scale: f64,
+) -> Option<Sample> {
+    let position = physical_from_client(raw.client_xy, root_origin_xy, scale)?;
+    Some(Sample {
+        position,
+        pressure: raw.pressure,
+        tilt: [(raw.tilt_deg[0] as f32).to_radians(), (raw.tilt_deg[1] as f32).to_radians()],
+        twist: (raw.twist_deg as f32).to_radians(),
+        distance: 0.0,
+        time_ns,
+        phase,
+        estimate: None,
+    })
+}
+
+pub(crate) struct WebPointerNormalizer {
+    pen_device: Arc<InputDevice>,
+    normalizer: ContactNormalizer,
+    active_pen: Option<i32>,
+    active_tool: ToolKind,
+    active_flags: SampleFlags,
+}
+
+impl WebPointerNormalizer {
+    pub(crate) fn new(pen_device: Arc<InputDevice>) -> Self {
+        Self {
+            pen_device,
+            normalizer: ContactNormalizer::new(),
+            active_pen: None,
+            active_tool: ToolKind::Pen,
+            active_flags: SampleFlags::MEASURED_TILT,
+        }
+    }
+
+    pub(crate) fn set_physical_size(&mut self, physical: [u32; 2], scale: f64) {
+        let scale = if scale.is_finite() { scale.max(0.5) as f32 } else { 1.0 };
+        let bounds = SurfaceBounds::from_size(physical[0] as f32, physical[1] as f32)
+            .with_margin(SURFACE_MARGIN_LOGICAL * scale);
+        self.normalizer.set_bounds(Some(bounds));
+    }
+
+    pub(crate) fn cancel_active_pen(&mut self, receipt_ns: u64) -> Option<ContentBatch> {
+        let pointer_id = self.active_pen.take()?;
+        let contact = crate::formats::pen_contact(pointer_id);
+        let meta = BatchMeta::new(Arc::clone(&self.pen_device), contact, self.active_tool, self.active_flags, receipt_ns);
+        self.normalizer.cancel_active(meta)
+    }
+
+    pub(crate) fn normalize_pen(&mut self, event: &RawWebPointerEvent) -> WebPenOutput {
+        let mut output = WebPenOutput::default();
+        if event.sample.pointer_type != "pen" {
+            return output;
+        }
+        let pointer_id = event.sample.pointer_id;
+        let contact = crate::formats::pen_contact(pointer_id);
+        let parent_checked_ns = checked_event_ns(event.sample.time_stamp_ms)
+            .filter(|&ns| !is_foreign_clock(ns, event.sample.time_stamp_ms, event.receipt_ns));
+        let parent_clock_valid = parent_checked_ns.is_some();
+        let parent_ns = parent_checked_ns.map_or(event.receipt_ns, |ns| ns.min(event.receipt_ns));
+
+        match event.kind {
+            WebPointerKind::Leave => {
+                if self.active_pen.is_none() {
+                    output.leave = Some((contact, parent_ns));
+                }
+                return output;
+            }
+            WebPointerKind::LostCapture => {
+                if self.active_pen == Some(pointer_id) {
+                    self.active_pen = None;
+                    let meta = BatchMeta::new(
+                        Arc::clone(&self.pen_device),
+                        contact,
+                        self.active_tool,
+                        self.active_flags,
+                        event.receipt_ns,
+                    );
+                    if let Some(batch) = self.normalizer.cancel_active(meta) {
+                        output.batches.push(batch);
+                    }
+                }
+                return output;
+            }
+            WebPointerKind::Down => {
+                if self.active_pen.is_some() {
+                    return output;
+                }
+                let Some(sample) = build_pen_sample(&event.sample, PenPhase::Down, parent_ns, event.root_origin_xy, event.scale) else {
+                    return output;
+                };
+                let (tool, flags) = pen_tool_and_flags(event.sample.buttons);
+                let meta = BatchMeta::new(Arc::clone(&self.pen_device), contact, tool, flags, event.receipt_ns);
+                self.normalizer.normalize_real_into(meta, &[sample], |batch| output.batches.push(batch));
+                if self.normalizer.is_active() {
+                    self.active_pen = Some(pointer_id);
+                    self.active_tool = tool;
+                    self.active_flags = flags;
+                    output.capture_pointer = Some(pointer_id);
+                }
+                return output;
+            }
+            WebPointerKind::Up | WebPointerKind::Cancel => {
+                if self.active_pen != Some(pointer_id) {
+                    return output;
+                }
+                self.active_pen = None;
+                let phase = if event.kind == WebPointerKind::Up { PenPhase::Up } else { PenPhase::Cancel };
+                let sample = build_pen_sample(&event.sample, phase, parent_ns, event.root_origin_xy, event.scale)
+                    .unwrap_or(Sample {
+                        position: [f32::NAN, f32::NAN],
+                        pressure: 0.0,
+                        tilt: [0.0, 0.0],
+                        twist: 0.0,
+                        distance: 0.0,
+                        time_ns: parent_ns,
+                        phase,
+                        estimate: None,
+                    });
+                let meta = BatchMeta::new(
+                    Arc::clone(&self.pen_device),
+                    contact,
+                    self.active_tool,
+                    self.active_flags,
+                    event.receipt_ns,
+                );
+                self.normalizer.normalize_real_into(meta, &[sample], |batch| output.batches.push(batch));
+                return output;
+            }
+            WebPointerKind::Move => {}
+        }
+
+        if let Some(active_id) = self.active_pen {
+            if active_id != pointer_id {
+                return output;
+            }
+            let contact_held = (event.sample.buttons & 1 != 0)
+                || (event.sample.pressure.is_finite() && event.sample.pressure > 0.0);
+            if !contact_held {
+                self.active_pen = None;
+                let sample = build_pen_sample(&event.sample, PenPhase::Up, parent_ns, event.root_origin_xy, event.scale)
+                    .unwrap_or(Sample {
+                        position: [f32::NAN, f32::NAN],
+                        pressure: 0.0,
+                        tilt: [0.0, 0.0],
+                        twist: 0.0,
+                        distance: 0.0,
+                        time_ns: parent_ns,
+                        phase: PenPhase::Up,
+                        estimate: None,
+                    });
+                let meta = BatchMeta::new(
+                    Arc::clone(&self.pen_device),
+                    contact,
+                    self.active_tool,
+                    self.active_flags,
+                    event.receipt_ns,
+                );
+                self.normalizer.normalize_real_into(meta, &[sample], |batch| output.batches.push(batch));
+                return output;
+            }
+
+            let raw_real = collect_coalesced_pen(
+                event,
+                pointer_id,
+                PenPhase::Move,
+                parent_ns,
+                parent_clock_valid,
+            );
+            let meta = BatchMeta::new(
+                Arc::clone(&self.pen_device),
+                contact,
+                self.active_tool,
+                self.active_flags,
+                event.receipt_ns,
+            );
+            self.normalizer.normalize_real_into(meta, &raw_real, |batch| output.batches.push(batch));
+
+            if !event.predicted.is_empty() {
+                let mut raw_predicted = Vec::with_capacity(event.predicted.len());
+                for sub in &event.predicted {
+                    if sub.pointer_id != pointer_id || sub.pointer_type != "pen" {
+                        continue;
+                    }
+                    let Some(time_ns) = predicted_time_ns(sub.time_stamp_ms, event.receipt_ns) else {
+                        continue;
+                    };
+                    if let Some(sample) = build_pen_sample(sub, PenPhase::Move, time_ns, event.root_origin_xy, event.scale) {
+                        raw_predicted.push(sample);
+                    }
+                }
+                let meta = BatchMeta::new(
+                    Arc::clone(&self.pen_device),
+                    contact,
+                    self.active_tool,
+                    self.active_flags,
+                    event.receipt_ns,
+                );
+                self.normalizer.normalize_predicted_into(meta, &raw_predicted, |batch| output.batches.push(batch));
+            }
+            return output;
+        }
+
+        let (tool, flags) = pen_tool_and_flags(event.sample.buttons);
+        let raw_hover = collect_coalesced_pen(
+            event,
+            pointer_id,
+            PenPhase::Hover,
+            parent_ns,
+            parent_clock_valid,
+        );
+        let meta = BatchMeta::new(Arc::clone(&self.pen_device), contact, tool, flags, event.receipt_ns);
+        self.normalizer.normalize_real_into(meta, &raw_hover, |batch| output.batches.push(batch));
+        output
+    }
+
+    pub(crate) fn normalize_touch(&self, event: &RawWebPointerEvent) -> Vec<WebTouchSample> {
+        let phase = match event.kind {
+            WebPointerKind::Down => PointerPhase::Down,
+            WebPointerKind::Move => PointerPhase::Move,
+            WebPointerKind::Up => PointerPhase::Up,
+            WebPointerKind::Cancel => PointerPhase::Cancel,
+            WebPointerKind::Leave | WebPointerKind::LostCapture => return Vec::new(),
+        };
+        let pointer_id = event.sample.pointer_id;
+        let pointer_type = event.sample.pointer_type.as_str();
+        let parent_checked_ns = checked_event_ns(event.sample.time_stamp_ms)
+            .filter(|&ns| !is_foreign_clock(ns, event.sample.time_stamp_ms, event.receipt_ns));
+        let parent_clock_valid = parent_checked_ns.is_some();
+        let parent_ns = parent_checked_ns.map_or(event.receipt_ns, |ns| ns.min(event.receipt_ns));
+
+        let mut samples = Vec::new();
+        if phase == PointerPhase::Move && !event.coalesced.is_empty() {
+            let mut last_ns = 0u64;
+            for sub in &event.coalesced {
+                if sub.pointer_id != pointer_id || sub.pointer_type != pointer_type {
+                    continue;
+                }
+                let Some(event_ns) = coalesced_real_time_ns(sub.time_stamp_ms, parent_ns, parent_clock_valid, event.receipt_ns) else {
+                    continue;
+                };
+                if event_ns < last_ns {
+                    continue;
+                }
+                let Some(position_logical) = logical_from_client(sub.client_xy, event.root_origin_xy) else {
+                    continue;
+                };
+                last_ns = event_ns;
+                samples.push(WebTouchSample {
+                    pointer_id,
+                    phase,
+                    position_logical,
+                    event_ns,
+                    receipt_ns: event.receipt_ns,
+                });
+            }
+        }
+        if samples.is_empty()
+            && let Some(position_logical) = logical_from_client(event.sample.client_xy, event.root_origin_xy)
+        {
+            samples.push(WebTouchSample {
+                pointer_id,
+                phase,
+                position_logical,
+                event_ns: parent_ns,
+                receipt_ns: event.receipt_ns,
+            });
+        }
+        samples
+    }
+}
+
+fn collect_coalesced_pen(
+    event: &RawWebPointerEvent,
+    pointer_id: i32,
+    phase: PenPhase,
+    parent_ns: u64,
+    parent_clock_valid: bool,
+) -> Vec<Sample> {
+    let mut collected = Vec::new();
+    for sub in &event.coalesced {
+        if sub.pointer_id != pointer_id || sub.pointer_type != "pen" {
+            continue;
+        }
+        let Some(time_ns) = coalesced_real_time_ns(sub.time_stamp_ms, parent_ns, parent_clock_valid, event.receipt_ns) else {
+            continue;
+        };
+        let Some(sample) = build_pen_sample(sub, phase, time_ns, event.root_origin_xy, event.scale) else {
+            continue;
+        };
+        if collected
+            .last()
+            .is_some_and(|prev: &Sample| prev.position == sample.position && prev.time_ns == sample.time_ns)
+        {
+            continue;
+        }
+        collected.push(sample);
+    }
+    if collected.is_empty()
+        && let Some(sample) = build_pen_sample(&event.sample, phase, parent_ns, event.root_origin_xy, event.scale)
+    {
+        collected.push(sample);
+    }
+    collected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use content_input::{Axes, BatchKind, DeviceFeatures};
+
+    fn pen_normalizer() -> WebPointerNormalizer {
+        let device = Arc::new(InputDevice::pen(
+            1,
+            Axes(Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0),
+            DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::HOVER.0),
+            2,
+        ));
+        let mut normalizer = WebPointerNormalizer::new(device);
+        normalizer.set_physical_size([2732, 2048], 2.0);
+        normalizer
+    }
+
+    fn raw_sample(pointer_id: i32, pointer_type: &str, client_xy: [f64; 2], buttons: u16, pressure: f32, time_stamp_ms: f64) -> RawWebPointerSample {
+        RawWebPointerSample {
+            pointer_id,
+            pointer_type: pointer_type.to_owned(),
+            client_xy,
+            buttons,
+            pressure,
+            tilt_deg: [12, -8],
+            twist_deg: 0,
+            time_stamp_ms,
+        }
+    }
+
+    #[test]
+    fn webkit_coalesced_equal_backwards_foreign_and_interleaved_touch_stay_in_polyline_reach_and_monotonic() {
+        let mut norm = pen_normalizer();
+        let origin = [0.0, 74.0];
+        let scale = 2.0;
+
+        let path_logical = [
+            [100.0, 200.0],
+            [120.0, 204.0],
+            [140.0, 210.0],
+            [160.0, 218.0],
+            [180.0, 224.0],
+            [200.0, 230.0],
+        ];
+        let mut emitted_real = Vec::new();
+
+        let down = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(7, "pen", [path_logical[0][0] + origin[0], path_logical[0][1] + origin[1]], 1, 0.5, 5000.0),
+            root_origin_xy: origin,
+            scale,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(5001.0).unwrap(),
+        };
+        let out = norm.normalize_pen(&down);
+        assert_eq!(out.capture_pointer, Some(7));
+        emitted_real.extend(out.batches);
+
+        let touch_palm = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(42, "touch", [900.0, 900.0], 1, 0.9, 5003.0),
+            root_origin_xy: origin,
+            scale,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(5004.0).unwrap(),
+        };
+        assert!(norm.normalize_pen(&touch_palm).batches.is_empty());
+
+        let second_pen = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(99, "pen", [800.0, 800.0], 1, 0.8, 5004.0),
+            root_origin_xy: origin,
+            scale,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(5005.0).unwrap(),
+        };
+        assert!(norm.normalize_pen(&second_pen).batches.is_empty());
+
+        let move_with_webkit_faults = RawWebPointerEvent {
+            kind: WebPointerKind::Move,
+            sample: raw_sample(7, "pen", [path_logical[4][0] + origin[0], path_logical[4][1] + origin[1]], 0, 0.65, 5012.0),
+            root_origin_xy: origin,
+            scale,
+            coalesced: vec![
+                raw_sample(7, "pen", [path_logical[1][0] + origin[0], path_logical[1][1] + origin[1]], 0, 0.55, 5000.0),
+                raw_sample(42, "touch", [950.0, 950.0], 1, 0.9, 5002.0),
+                raw_sample(99, "pen", [950.0, 950.0], 1, 0.9, 5003.0),
+                raw_sample(7, "pen", [path_logical[2][0] + origin[0], path_logical[2][1] + origin[1]], 0, 0.6, 5004.0),
+                raw_sample(7, "pen", [600.0, 600.0], 1, 0.7, 5001.0),
+                raw_sample(7, "pen", [700.0, 700.0], 1, 0.7, 0.0),
+                raw_sample(7, "pen", [720.0, 720.0], 1, 0.7, f64::NAN),
+                raw_sample(7, "pen", [740.0, 740.0], 1, 0.7, 1_765_000_000_000.0),
+                raw_sample(7, "pen", [760.0, 760.0], 1, 0.7, 5040.0),
+                raw_sample(7, "pen", [50000.0, 50000.0], 1, 0.7, 5008.0),
+                raw_sample(7, "pen", [path_logical[3][0] + origin[0], path_logical[3][1] + origin[1]], 0, 0.62, 5008.0),
+                raw_sample(7, "pen", [path_logical[4][0] + origin[0], path_logical[4][1] + origin[1]], 0, 0.65, 5012.0),
+            ],
+            predicted: vec![
+                raw_sample(7, "pen", [190.0 + origin[0], 226.0 + origin[1]], 1, 0.65, 5010.0),
+                raw_sample(42, "touch", [900.0, 900.0], 1, 0.9, 5020.0),
+                raw_sample(7, "pen", [195.0 + origin[0], 228.0 + origin[1]], 1, 0.65, 5020.0),
+                raw_sample(7, "pen", [205.0 + origin[0], 232.0 + origin[1]], 1, 0.65, 5028.0),
+                raw_sample(7, "pen", [800.0 + origin[0], 800.0 + origin[1]], 1, 0.65, 5900.0),
+            ],
+            receipt_ns: checked_event_ns(5013.0).unwrap(),
+        };
+        let move_out = norm.normalize_pen(&move_with_webkit_faults);
+        let predicted_batches: Vec<_> = move_out.batches.iter().filter(|b| b.kind() == BatchKind::Predicted).cloned().collect();
+        emitted_real.extend(move_out.batches.into_iter().filter(|b| b.kind() == BatchKind::Real));
+
+        assert_eq!(predicted_batches.len(), 1);
+        let pred_times: Vec<_> = predicted_batches[0].samples().iter().map(|s| s.time_ns).collect();
+        assert_eq!(pred_times, vec![checked_event_ns(5020.0).unwrap(), checked_event_ns(5028.0).unwrap()]);
+
+        let up = RawWebPointerEvent {
+            kind: WebPointerKind::Up,
+            sample: raw_sample(7, "pen", [path_logical[5][0] + origin[0], path_logical[5][1] + origin[1]], 0, 0.0, 5011.0),
+            root_origin_xy: origin,
+            scale,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(5016.0).unwrap(),
+        };
+        emitted_real.extend(norm.normalize_pen(&up).batches);
+
+        let all_real: Vec<_> = emitted_real.iter().flat_map(|batch| {
+            assert_eq!(batch.validate(), Ok(()));
+            assert_eq!(batch.contact(), 7);
+            batch.samples()
+        }).collect();
+
+        assert_eq!(all_real.first().unwrap().phase, PenPhase::Down);
+        assert_eq!(all_real.last().unwrap().phase, PenPhase::Up);
+        assert_eq!(all_real.len(), 6);
+
+        let min_x = path_logical[0][0] as f32 * scale as f32;
+        let max_x = path_logical[5][0] as f32 * scale as f32;
+        let min_y = path_logical[0][1] as f32 * scale as f32;
+        let max_y = path_logical[5][1] as f32 * scale as f32;
+        let mut prev_ns = 0u64;
+        for sample in &all_real {
+            assert!(sample.time_ns >= prev_ns, "real timestamps must be monotonic");
+            prev_ns = sample.time_ns;
+            assert!(
+                sample.position[0] >= min_x && sample.position[0] <= max_x
+                    && sample.position[1] >= min_y && sample.position[1] <= max_y,
+                "sample {:?} left polyline reach [{min_x}..{max_x}, {min_y}..{max_y}]",
+                sample.position
+            );
+        }
+    }
+
+    #[test]
+    fn lost_pointer_capture_and_cancel_active_pen_close_open_stroke() {
+        let mut norm = pen_normalizer();
+        let down = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(3, "pen", [100.0, 120.0], 1, 0.5, 100.0),
+            root_origin_xy: [10.0, 20.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(101.0).unwrap(),
+        };
+        assert_eq!(norm.normalize_pen(&down).batches.len(), 1);
+
+        let lost = RawWebPointerEvent {
+            kind: WebPointerKind::LostCapture,
+            sample: raw_sample(3, "pen", [0.0, 0.0], 0, 0.0, 105.0),
+            root_origin_xy: [10.0, 20.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(106.0).unwrap(),
+        };
+        let canceled = norm.normalize_pen(&lost);
+        assert_eq!(canceled.batches.len(), 1);
+        assert_eq!(canceled.batches[0].first().phase, PenPhase::Cancel);
+        assert_eq!(canceled.batches[0].first().position, [180.0, 200.0]);
+
+        let down2 = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(5, "pen", [200.0, 220.0], 1, 0.5, 200.0),
+            root_origin_xy: [10.0, 20.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(201.0).unwrap(),
+        };
+        assert_eq!(norm.normalize_pen(&down2).batches.len(), 1);
+        let blur_cancel = norm.cancel_active_pen(checked_event_ns(210.0).unwrap()).expect("active pen cancels on blur");
+        assert_eq!(blur_cancel.first().phase, PenPhase::Cancel);
+        assert!(norm.cancel_active_pen(checked_event_ns(220.0).unwrap()).is_none());
+    }
+
+    #[test]
+    fn touch_normalization_uses_client_origin_and_filters_mismatched_and_backwards_coalesced() {
+        let norm = pen_normalizer();
+        let event = RawWebPointerEvent {
+            kind: WebPointerKind::Move,
+            sample: raw_sample(11, "touch", [310.0, 274.0], 1, 0.5, 5020.0),
+            root_origin_xy: [10.0, 74.0],
+            scale: 2.0,
+            coalesced: vec![
+                raw_sample(11, "touch", [300.0, 274.0], 1, 0.5, 5016.0),
+                raw_sample(12, "touch", [900.0, 900.0], 1, 0.5, 5017.0),
+                raw_sample(11, "pen", [900.0, 900.0], 1, 0.5, 5018.0),
+                raw_sample(11, "touch", [800.0, 800.0], 1, 0.5, 5010.0),
+                raw_sample(11, "touch", [310.0, 274.0], 1, 0.5, 5020.0),
+            ],
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(5021.0).unwrap(),
+        };
+        let samples = norm.normalize_touch(&event);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].position_logical, [290.0, 200.0]);
+        assert_eq!(samples[1].position_logical, [300.0, 200.0]);
+        assert!(samples[1].event_ns >= samples[0].event_ns);
+    }
+}

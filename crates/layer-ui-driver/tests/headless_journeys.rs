@@ -2789,14 +2789,24 @@ fn coalesced_finger_samples_paint_with_their_device_times() {
 
 #[test]
 fn pencil_estimate_updates_reach_only_the_stroke_still_being_drawn() {
-    use content_input::{Axes, BatchKind, ContentBatch, DeviceClass, DeviceFeatures, Estimate, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
+    use content_input::{Axes, BatchKind, BatchMeta, ContactNormalizer, DeviceClass, DeviceFeatures, Estimate, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
     use layer_engine::recording::{Event, Record};
     use std::sync::Arc;
     let device = Arc::new(InputDevice { id: 9, class: DeviceClass::Pen, identity: Default::default(), axes: Axes::PRESSURE,
         features: DeviceFeatures::ESTIMATES, buttons: 0, tilt_frame: InputDevice::UPRIGHT_TILT });
     let estimate = |more_expected| Some(Estimate { token: std::num::NonZeroU64::MIN, more_expected });
-    let pencil = |kind, phase, position, pressure, time_ns, estimate| HeadlessEvent::Contact(Box::new(ContentBatch::new(Arc::clone(&device), 9,
-        ToolKind::Pen, kind, SampleFlags::NONE, time_ns, SampleRun::new(Sample { position, pressure, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate }))));
+    let mut normalizer = ContactNormalizer::new();
+    let mut pencil = |kind, phase, position, pressure, time_ns, estimate| {
+        let sample = Sample { position, pressure, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate };
+        let meta = BatchMeta::new(Arc::clone(&device), 9, ToolKind::Pen, SampleFlags::NONE, time_ns);
+        let batch = match kind {
+            BatchKind::Real => normalizer.normalize_real_one(meta, sample),
+            BatchKind::Predicted => normalizer.normalize_predicted(meta, &[sample]).pop(),
+            BatchKind::Correction => normalizer.normalize_correction_one(meta, sample),
+        }
+        .expect("normalized pencil batch");
+        HeadlessEvent::Contact(Box::new(batch))
+    };
     let records = recorded_strokes("pencil-estimates", |headless, at| {
         let timeout = Duration::from_secs(10);
         let start = headless.clock().now_ns();

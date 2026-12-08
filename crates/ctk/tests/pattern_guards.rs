@@ -454,3 +454,15 @@ fn g15_web_non_text_surface_policy_is_centralized_with_webkit_guards() {
         }
     }
 }
+
+#[test]
+fn g16_web_pointer_uses_client_coordinates_and_all_hosts_normalize_contacts() {
+    let offset_reads = scan_in(&["ctk-web"], |line| count(line, &[".offset_x(", ".offset_y(", "js_name = offsetX", "js_name = offsetY"]));
+    assert!(offset_reads.is_empty(), "G16 ctk-web must derive pointer coordinates from clientX/clientY minus root rect, never offsetX/offsetY: {offset_reads:?}");
+    let raw_batches = scan_in(&SCOPE, |line| count(line, &["ContentBatch::new(", "SampleRun::new("]));
+    assert!(raw_batches.is_empty(), "G16 hosts must construct ContentBatch exclusively through content_input::ContactNormalizer: {raw_batches:?}");
+    for host in ["ctk-web", "ctk-apple", "ctk-android", "ctk-wayland", "ctk-win32", "ctk-headless"] {
+        let uses = scan_in(&[host], |line| count(line, &["ContactNormalizer"]));
+        assert!(!uses.is_empty(), "G16 host {host} must normalize contact input through content_input::ContactNormalizer");
+    }
+}

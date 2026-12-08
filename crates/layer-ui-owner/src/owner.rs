@@ -3263,19 +3263,19 @@ impl OwnerLoopState {
         immediate_expedite: &mut bool,
     ) {
         self.rt.session.register_pen_device(info);
-        if batch.kind == content_input::BatchKind::Real { self.rt.sync_pen_side_button(batch.button); }
-        if batch.device.features.contains(content_input::DeviceFeatures::PREDICTION) {
+        if batch.kind() == content_input::BatchKind::Real { self.rt.sync_pen_side_button(batch.button()); }
+        if batch.device().features.contains(content_input::DeviceFeatures::PREDICTION) {
             let predicted = self.rt.session.set_platform_prediction_available(true);
             self.rt.session.defer_publication(predicted);
         }
         let view_revision = self.rt.session.state().camera.revision;
-        for sample in batch.samples.as_slice() {
+        for sample in batch.samples() {
             self.rt.pen_sequence += 1;
             let event = PenEvent { view_revision, ..PenEvent::from_sample(&batch, sample, self.rt.pen_sequence) };
             if !self.rt.workspace_admits(&event.phase) {
                 continue;
             }
-            match batch.kind {
+            match batch.kind() {
                 content_input::BatchKind::Real => self.handle_pen_event(event, pen_down_arrived, immediate_expedite),
                 content_input::BatchKind::Predicted => {
                     if self.rt.painting_pen == Some(event.device_id)
@@ -4479,7 +4479,7 @@ pub fn clear_frame_pace(
 fn pen_surface_contact<R: CanvasRenderer>(session: &mut UiSession<R>, sequence: &mut u64, batch: &content_input::ContentBatch, info: &layer_ui::PenDeviceInfo) {
     session.register_pen_device(info);
     let view_revision = session.state().camera.revision;
-    for sample in batch.samples.as_slice() {
+    for sample in batch.samples() {
         *sequence += 1;
         session.calibration_input(PenEvent { view_revision, ..PenEvent::from_sample(batch, sample, *sequence) });
     }
@@ -6749,10 +6749,11 @@ mod tests {
             axes: content_input::Axes::PRESSURE, features: content_input::DeviceFeatures::HOVER, buttons: 2, tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
         });
         let info = Arc::new(crate::capy_app::headless_pen_device_info(&device));
+        let mut normalizer = content_input::ContactNormalizer::new();
         let mut hover = |button, time_ns| {
             let sample = content_input::Sample { position: [600., 400.], pressure: 0., tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase: PenPhase::Hover, estimate: None };
-            let batch = content_input::ContentBatch { button, ..content_input::ContentBatch::new(Arc::clone(&device), 4, content_input::ToolKind::Pen,
-                content_input::BatchKind::Real, content_input::SampleFlags::NONE, time_ns, content_input::SampleRun::new(sample)) };
+            let meta = content_input::BatchMeta::new(Arc::clone(&device), 4, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, time_ns).with_button(button);
+            let batch = normalizer.normalize_real(meta, &[sample]).pop().unwrap();
             owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&info) });
             owner.turn();
             owner.session().command(CommandId::Eyedropper).selected
@@ -6776,9 +6777,10 @@ mod tests {
         let sample = |phase, pressure, time_ns| content_input::Sample { position: [600., 400.], pressure, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
         let mut sequence = 0;
         let revision = session.engine().document().revision;
+        let mut normalizer = content_input::ContactNormalizer::new();
         for (phase, pressure, time_ns) in [(PenPhase::Down, 0.6, 1_000_000), (PenPhase::Move, 0.8, 2_000_000)] {
-            let batch = content_input::ContentBatch::new(Arc::clone(&device), 4, content_input::ToolKind::Pen, content_input::BatchKind::Real,
-                content_input::SampleFlags::NONE, 1, content_input::SampleRun::new(sample(phase, pressure, time_ns)));
+            let meta = content_input::BatchMeta::new(Arc::clone(&device), 4, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, 1);
+            let batch = normalizer.normalize_real(meta, &[sample(phase, pressure, time_ns)]).pop().unwrap();
             pen_surface_contact(&mut session, &mut sequence, &batch, &info);
         }
         assert!(session.input_ui_pending());

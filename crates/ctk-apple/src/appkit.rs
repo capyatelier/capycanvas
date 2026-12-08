@@ -544,7 +544,7 @@ impl CtkView {
             return false;
         }
         let Some(scale) = with_state(|state| f64::from(state.scale())) else { return true };
-        let batch = self.ivars().tablet.borrow().hover(&self.tablet_touch(event), scale, uptime_ns());
+        let batch = self.ivars().tablet.borrow_mut().hover(&self.tablet_touch(event), scale, uptime_ns());
         if let Some(batch) = batch {
             with_state(|state| state.contact(batch));
         }

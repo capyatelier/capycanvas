@@ -31,7 +31,7 @@ impl InputTimestamp {
     }
 }
 
-pub use content_input::{BatchKind, ContentBatch, InputDevice, PenPhase, Sample};
+pub use content_input::{BatchKind, BatchMeta, ContactNormalizer, ContentBatch, InputDevice, PenPhase, Sample, ValidatedSample};
 
 #[derive(Debug, PartialEq)]
 pub struct ContactInput {
@@ -1239,18 +1239,18 @@ impl InputRouter {
         if batch.validate().is_err() {
             return;
         }
-        let tool_id = batch.contact;
+        let tool_id = batch.contact();
         let scale = scale.max(f32::EPSILON);
-        let logical = |sample: &Sample| [sample.position[0] / scale, sample.position[1] / scale];
+        let logical = |sample: &ValidatedSample| [sample.position[0] / scale, sample.position[1] / scale];
         let (first, last) = (*batch.first(), *batch.last());
-        let deliver = match batch.kind {
+        let deliver = match batch.kind() {
             BatchKind::Real => {
                 self.flush_touch(&mut *emit);
                 let mut deliver = true;
                 if first.phase == PenPhase::Down {
                     deliver = self.route_pen(tool_id, surface, PenPhase::Down, logical(&first), modifiers, press_grant, first.time_ns, &mut *emit);
                 }
-                if first.phase != PenPhase::Down || batch.samples.as_slice().len() > 1 {
+                if first.phase != PenPhase::Down || batch.samples().len() > 1 {
                     let routed = self.route_pen(tool_id, surface, last.phase, logical(&last), modifiers, None, last.time_ns, &mut *emit);
                     deliver = routed && deliver;
                 }
@@ -1263,7 +1263,7 @@ impl InputRouter {
             }
         };
         if !deliver {
-            if batch.kind == BatchKind::Real && surface.is_none() && self.shared.ui.presented_hits.load().regions.pen_surface_at(logical(&last)) {
+            if batch.kind() == BatchKind::Real && surface.is_none() && self.shared.ui.presented_hits.load().regions.pen_surface_at(logical(&last)) {
                 emit(RouterAction::PenSurfaceContact { batch });
             }
             return;
@@ -1577,6 +1577,7 @@ mod tests {
         router: InputRouter,
         comp_rx: mpsc::Receiver<CompMsg>,
         ui_rx: mpsc::Receiver<ShellUiMsg>,
+        normalizers: HashMap<u64, ContactNormalizer>,
     }
 
     impl RouterFixture {
@@ -1595,6 +1596,7 @@ mod tests {
                 router,
                 comp_rx,
                 ui_rx,
+                normalizers: HashMap::new(),
             }
         }
 
@@ -1625,7 +1627,10 @@ mod tests {
             press_grant: Option<PressGrant>,
             ns: u64,
         ) -> (bool, Vec<RouterAction>) {
-            let batch = test_batch(tool, BatchKind::Real, &[test_sample(phase, pos, ns)]);
+            let normalizer = self.normalizers.entry(tool).or_default();
+            let Some(batch) = try_test_batch_with(normalizer, tool, content_input::PressButton::Primary, BatchKind::Real, &[test_sample(phase, pos, ns)]) else {
+                return (false, Vec::new());
+            };
             let actions = self.send(RouterInput::Contact(ContactInput { surface, batch, scale: 1., modifiers, press_grant }));
             let to_content = actions.iter().any(|action| matches!(action, RouterAction::ContentContact { .. }));
             let mut routed = Vec::new();
@@ -1646,7 +1651,13 @@ mod tests {
         Sample { position, pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None }
     }
 
-    fn test_batch(tool: u64, kind: BatchKind, samples: &[Sample]) -> ContentBatch {
+    fn try_test_batch_with(
+        normalizer: &mut ContactNormalizer,
+        tool: u64,
+        button: content_input::PressButton,
+        kind: BatchKind,
+        samples: &[Sample],
+    ) -> Option<ContentBatch> {
         let device = Arc::new(InputDevice {
             id: tool,
             class: content_input::DeviceClass::Pen,
@@ -1656,21 +1667,24 @@ mod tests {
             buttons: 1,
             tilt_frame: InputDevice::UPRIGHT_TILT,
         });
-        let mut run = content_input::SampleRun::new(samples[0]);
-        for &sample in &samples[1..] {
-            run.push(sample).unwrap();
-        }
-        ContentBatch {
-            device,
-            contact: tool,
-            tool: content_input::ToolKind::Pen,
-            button: content_input::PressButton::Primary,
-            kind,
-            flags: content_input::SampleFlags::NONE,
-            view_revision: 0,
-            received_ns: samples[0].time_ns,
-            samples: run,
-        }
+        let meta = BatchMeta::new(device, tool, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, samples[0].time_ns)
+            .with_button(button);
+        let mut batches = match kind {
+            BatchKind::Real => normalizer.normalize_real(meta, samples),
+            BatchKind::Predicted => normalizer.normalize_predicted(meta, samples),
+            BatchKind::Correction => normalizer.normalize_correction(meta, samples),
+        };
+        batches.pop()
+    }
+
+    fn test_batch_with(
+        normalizer: &mut ContactNormalizer,
+        tool: u64,
+        button: content_input::PressButton,
+        kind: BatchKind,
+        samples: &[Sample],
+    ) -> ContentBatch {
+        try_test_batch_with(normalizer, tool, button, kind, samples).expect("normalized test batch")
     }
 
     fn test_grant(serial: u32) -> PressGrant {
@@ -2113,9 +2127,16 @@ mod tests {
         let drop = |phase| RouterInput::Drop(DropInput {
             phase, surface: None, position_logical: [500.0, 500.0], kinds: DataKinds::FILES, payload: None, feedback: DropFeedback::default(), time_ns: 30,
         });
-        let pen = |phase| RouterInput::Contact(ContactInput {
-            surface: None, batch: test_batch(9, BatchKind::Real, &[test_sample(phase, [500.0, 500.0], 30)]), scale: 1.0, modifiers, press_grant: None,
-        });
+        let pen = |phase| {
+            let mut normalizer = ContactNormalizer::new();
+            RouterInput::Contact(ContactInput {
+                surface: None,
+                batch: test_batch_with(&mut normalizer, 9, content_input::PressButton::Primary, BatchKind::Real, &[test_sample(phase, [500.0, 500.0], 30)]),
+                scale: 1.0,
+                modifiers,
+                press_grant: None,
+            })
+        };
         let other_touch = TouchInput { slot: 2, surface: None, phase: PointerPhase::Down, position_logical: Some([600.0, 500.0]), press_grant: None, time };
         let menu = PopupSurface { slot: PopupSlot::Menu, generation: 9 };
         let sideways = ScrollMotion::pixels(ScrollSource::Wheel, [12.0, 0.0]);
@@ -2249,8 +2270,9 @@ mod tests {
         assert!(!is_candidate(f.send(touch(2, Up, 348.))));
         assert!(!f.pen(9, PenPhase::Up, [64., 150.], 3).0);
         f.ui_rx.try_iter().for_each(drop);
+        let mut normalizer = ContactNormalizer::new();
         for (phase, x) in [(PenPhase::Down, 316.), (PenPhase::Move, 350.), (PenPhase::Up, 350.)] {
-            let batch = test_batch(9, BatchKind::Real, &[test_sample(phase, [x, 200.], 4)]);
+            let batch = test_batch_with(&mut normalizer, 9, content_input::PressButton::Primary, BatchKind::Real, &[test_sample(phase, [x, 200.], 4)]);
             let drawn = f.send(RouterInput::Contact(ContactInput { surface: None, batch, scale: 1., modifiers: KeyModifiers::default(), press_grant: None }));
             assert!(matches!(drawn.first(), Some(RouterAction::ContentContact { route: ContactRoute::Direct, .. })), "the pen draws in the touch edge reach: {drawn:?}");
         }
@@ -2531,6 +2553,9 @@ mod tests {
         ));
         let mut leave_actions = Vec::new();
         f.router.pen_leave(2, 228, |a| leave_actions.push(a));
+        if let Some(normalizer) = f.normalizers.get_mut(&2) {
+            normalizer.reset();
+        }
         assert!(leave_actions.is_empty(), "chrome capture did not own a content hover");
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
@@ -2977,22 +3002,24 @@ mod tests {
     fn a_pen_batch_reaches_content_whole_and_predictions_follow_only_content_contacts() {
         let mut f = RouterFixture::new();
         let contact = |batch| RouterInput::Contact(ContactInput { surface: None, batch, scale: 2., modifiers: KeyModifiers::default(), press_grant: None });
-        let real = test_batch(7, BatchKind::Real, &[
+        let mut pen7 = ContactNormalizer::new();
+        let mut pen9 = ContactNormalizer::new();
+        let real = test_batch_with(&mut pen7, 7, content_input::PressButton::Primary, BatchKind::Real, &[
             test_sample(PenPhase::Down, [1200.0, 800.0], 1),
             test_sample(PenPhase::Move, [1210.0, 800.0], 2),
             test_sample(PenPhase::Move, [1220.0, 800.0], 3),
         ]);
         let actions = f.send(contact(real.clone()));
         assert!(matches!(actions.as_slice(), [RouterAction::ContentContact { batch, route: ContactRoute::Direct }] if *batch == real));
-        let predicted = test_batch(7, BatchKind::Predicted, &[test_sample(PenPhase::Move, [1230.0, 800.0], 4)]);
+        let predicted = test_batch_with(&mut pen7, 7, content_input::PressButton::Primary, BatchKind::Predicted, &[test_sample(PenPhase::Move, [1230.0, 800.0], 4)]);
         assert_eq!(f.send(contact(predicted)).len(), 1);
         assert!(f.ui_rx.try_recv().is_err());
 
-        let chrome = test_batch(9, BatchKind::Real, &[test_sample(PenPhase::Down, [240.0, 160.0], 5), test_sample(PenPhase::Move, [250.0, 160.0], 6)]);
+        let chrome = test_batch_with(&mut pen9, 9, content_input::PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Down, [240.0, 160.0], 5), test_sample(PenPhase::Move, [250.0, 160.0], 6)]);
         assert!(f.send(contact(chrome)).is_empty());
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer { phase: PointerPhase::Down, position_logical: [120.0, 80.0], .. }));
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer { phase: PointerPhase::Move, position_logical: [125.0, 80.0], .. }));
-        let ignored = test_batch(9, BatchKind::Predicted, &[test_sample(PenPhase::Move, [260.0, 160.0], 7)]);
+        let ignored = test_batch_with(&mut pen9, 9, content_input::PressButton::Primary, BatchKind::Predicted, &[test_sample(PenPhase::Move, [260.0, 160.0], 7)]);
         assert!(f.send(contact(ignored)).is_empty());
     }
 
@@ -3003,16 +3030,18 @@ mod tests {
         regions.3 = Arc::from([Rect::new(100.0, 50.0, 100.0, 100.0)]);
         f.shared.ui.set_hit_regions(regions);
         let contact = |batch| RouterInput::Contact(ContactInput { surface: None, batch, scale: 2., modifiers: KeyModifiers::default(), press_grant: None });
-        let hover = test_batch(9, BatchKind::Real, &[test_sample(PenPhase::Hover, [240.0, 160.0], 1)]);
+        let mut pen9 = ContactNormalizer::new();
+        let mut pen11 = ContactNormalizer::new();
+        let hover = test_batch_with(&mut pen9, 9, content_input::PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Hover, [240.0, 160.0], 1)]);
         assert!(matches!(f.send(contact(hover.clone())).as_slice(), [RouterAction::PenSurfaceContact { batch }] if *batch == hover));
-        let press = test_batch(9, BatchKind::Real, &[test_sample(PenPhase::Down, [240.0, 160.0], 2), test_sample(PenPhase::Move, [250.0, 170.0], 3)]);
+        let press = test_batch_with(&mut pen9, 9, content_input::PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Down, [240.0, 160.0], 2), test_sample(PenPhase::Move, [250.0, 170.0], 3)]);
         assert!(matches!(f.send(contact(press.clone())).as_slice(), [RouterAction::PenSurfaceContact { batch }] if *batch == press));
         assert!(f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, position_logical: [120.0, 80.0], .. })));
-        let predicted = test_batch(9, BatchKind::Predicted, &[test_sample(PenPhase::Move, [260.0, 170.0], 4)]);
+        let predicted = test_batch_with(&mut pen9, 9, content_input::PressButton::Primary, BatchKind::Predicted, &[test_sample(PenPhase::Move, [260.0, 170.0], 4)]);
         assert!(f.send(contact(predicted)).is_empty());
-        let outside = test_batch(9, BatchKind::Real, &[test_sample(PenPhase::Move, [500.0, 170.0], 5)]);
+        let outside = test_batch_with(&mut pen9, 9, content_input::PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Move, [500.0, 170.0], 5)]);
         assert!(f.send(contact(outside)).is_empty(), "the panel keeps the drag but samples outside its surface stay private");
-        let chrome = test_batch(11, BatchKind::Real, &[test_sample(PenPhase::Hover, [100.0, 600.0], 6)]);
+        let chrome = test_batch_with(&mut pen11, 11, content_input::PressButton::Primary, BatchKind::Real, &[test_sample(PenPhase::Hover, [100.0, 600.0], 6)]);
         assert!(f.send(contact(chrome)).is_empty());
     }
 
@@ -3023,10 +3052,11 @@ mod tests {
         for button in [PressButton::Middle, PressButton::Secondary, PressButton::Other] {
             for held_before in [false, true] {
                 let mut f = RouterFixture::new();
+                let mut pen7 = ContactNormalizer::new();
                 let stroke = [(PenPhase::Down, [600.0, 400.0]), (PenPhase::Move, [650.0, 420.0]), (PenPhase::Move, [700.0, 400.0]), (PenPhase::Up, [700.0, 400.0])];
                 for (index, (phase, position)) in stroke.into_iter().enumerate() {
-                    let mut batch = test_batch(7, BatchKind::Real, &[test_sample(phase, position, 1 + index as u64)]);
-                    if held_before || index == 2 { batch.button = button; }
+                    let active_button = if held_before || index == 2 { button } else { PressButton::Primary };
+                    let batch = test_batch_with(&mut pen7, 7, active_button, BatchKind::Real, &[test_sample(phase, position, 1 + index as u64)]);
                     let actions = f.send(contact(batch.clone()));
                     assert!(matches!(actions.as_slice(), [RouterAction::ContentContact { batch: routed, route: ContactRoute::Direct }] if *routed == batch),
                         "{button:?} held_before={held_before} {phase:?}: {actions:?}");

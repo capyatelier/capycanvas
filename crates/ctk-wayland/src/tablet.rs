@@ -1,4 +1,4 @@
-use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, DeviceIdentity, InputDevice, PenPhase, PressButton, Sample, SampleFlags, SampleRun, ToolKind};
+use content_input::{Axes, BatchMeta, ContactNormalizer, ContentBatch, DeviceFeatures, DeviceIdentity, InputDevice, PenPhase, PressButton, Sample, SampleFlags, ToolKind};
 use ctk_runtime::state::PopupSurface;
 use std::collections::HashMap;
 use std::path::Path;
@@ -154,6 +154,7 @@ pub(crate) struct TabletRegistry {
     pub(crate) tools: HashMap<ObjectId, ToolState>,
     next_device_id: u64,
     clock: crate::clock::WaylandEventClock,
+    normalizer: ContactNormalizer,
 }
 
 pub(crate) struct CommittedPenFrame {
@@ -252,27 +253,30 @@ impl TabletRegistry {
         tool.pending_motion = false;
 
         let logical_position = tool.logical_position;
-        let batch = phase.map(|phase| {
-            let sample = Sample {
-                position: [
-                    (logical_position[0] - content_origin_logical[0]) * scale,
-                    (logical_position[1] - content_origin_logical[1]) * scale,
-                ],
-                pressure: if tool.has_pressure {
-                    tool.pressure
-                } else if tool.is_down {
-                    1.0
-                } else {
-                    0.0
-                },
-                tilt: [tool.tilt_deg[0].to_radians(), tool.tilt_deg[1].to_radians()],
-                twist: tool.rotation_deg.to_radians(),
-                distance: tool.distance,
-                time_ns: timestamp_ns,
-                phase,
-                estimate: None,
-            };
-            ContentBatch { button: tool.held_button, ..ContentBatch::new(device, device_id, tool.tool_type, BatchKind::Real, flags, timestamp_ns, SampleRun::new(sample)) }
+        let tool_type = tool.tool_type;
+        let held_button = tool.held_button;
+        let sample = phase.map(|phase| Sample {
+            position: [
+                (logical_position[0] - content_origin_logical[0]) * scale,
+                (logical_position[1] - content_origin_logical[1]) * scale,
+            ],
+            pressure: if tool.has_pressure {
+                tool.pressure
+            } else if tool.is_down {
+                1.0
+            } else {
+                0.0
+            },
+            tilt: [tool.tilt_deg[0].to_radians(), tool.tilt_deg[1].to_radians()],
+            twist: tool.rotation_deg.to_radians(),
+            distance: tool.distance,
+            time_ns: timestamp_ns,
+            phase,
+            estimate: None,
+        });
+        let batch = sample.and_then(|sample| {
+            let meta = BatchMeta::new(device, device_id, tool_type, flags, timestamp_ns).with_button(held_button);
+            self.normalizer.normalize_real_one(meta, sample)
         });
 
         Some(CommittedPenFrame {
@@ -393,7 +397,7 @@ mod tests {
             let tool = registry.part(&tool_id).unwrap();
             tool.button_serials.extend(buttons.iter().map(|&(code, pressed)| (code, pressed, 1)));
             tool.pending_motion = true;
-            registry.commit_frame(&tool_id, [0.0, 0.0], 1.0, 1, 1).unwrap().batch.unwrap().button
+            registry.commit_frame(&tool_id, [0.0, 0.0], 1.0, 1, 1).unwrap().batch.unwrap().button()
         };
         assert_eq!(frame(&[]), PressButton::Primary);
         assert_eq!(frame(&[(0x14b, true)]), PressButton::Middle, "the lower side button");
@@ -444,10 +448,10 @@ mod tests {
         let warm_batch = warm.batch.unwrap();
         assert_eq!(warm_batch.last().phase, PenPhase::Down);
         assert_eq!(registry.tools[&tool_id].hover_position(), None);
-        assert_eq!(&*warm_batch.device.identity.name, "Wacom Intuos Pro");
-        assert_eq!((warm_batch.device.identity.vendor, warm_batch.device.identity.product), (Some(0x056a), Some(0x0357)));
+        assert_eq!(&*warm_batch.device().identity.name, "Wacom Intuos Pro");
+        assert_eq!((warm_batch.device().identity.vendor, warm_batch.device().identity.product), (Some(0x056a), Some(0x0357)));
         assert_eq!(warm_batch.last().position, [240.0, 480.0]);
-        let warm_device = Arc::clone(&warm_batch.device);
+        let warm_device = Arc::clone(warm_batch.device());
 
         let (samples_emitted, allocs) = count_heap_allocs(|| {
             let mut emitted = 0usize;
@@ -465,7 +469,7 @@ mod tests {
                 assert!(frame.button_serials.is_empty());
                 let batch = frame.batch.unwrap();
                 assert_eq!(batch.last().phase, PenPhase::Move);
-                assert!(Arc::ptr_eq(&batch.device, &warm_device));
+                assert!(Arc::ptr_eq(batch.device(), &warm_device));
                 emitted += 1;
             }
 
@@ -478,7 +482,7 @@ mod tests {
             let up_batch = up.batch.unwrap();
             assert_eq!(up_batch.last().phase, PenPhase::Up);
             assert_eq!(registry.tools[&tool_id].hover_position(), Some(registry.tools[&tool_id].logical_position));
-            assert!(Arc::ptr_eq(&up_batch.device, &warm_device));
+            assert!(Arc::ptr_eq(up_batch.device(), &warm_device));
             emitted += 1;
 
             for step in 1..=16u32 {
@@ -490,7 +494,7 @@ mod tests {
                     .unwrap();
                 let batch = hover.batch.unwrap();
                 assert_eq!(batch.last().phase, PenPhase::Hover);
-                assert!(Arc::ptr_eq(&batch.device, &warm_device));
+                assert!(Arc::ptr_eq(batch.device(), &warm_device));
                 emitted += 1;
             }
             emitted

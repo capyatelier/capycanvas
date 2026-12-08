@@ -34,19 +34,19 @@ pub struct PenEvent {
     pub flags: SampleFlags,
 }
 impl PenEvent {
-    pub fn from_sample(batch: &content_input::ContentBatch, sample: &content_input::Sample, sequence: u64) -> Self {
+    pub fn from_sample(batch: &content_input::ContentBatch, sample: &content_input::ValidatedSample, sequence: u64) -> Self {
         Self {
-            device_id: batch.device.id,
+            device_id: batch.device().id,
             sequence: sample.estimate.map_or(sequence, |estimate| estimate.token.get()),
             timestamp_ns: sample.time_ns,
-            view_revision: batch.view_revision,
+            view_revision: batch.view_revision(),
             surface_position: Point { x: sample.position[0], y: sample.position[1] },
             pressure: sample.pressure,
             tilt_radians: sample.tilt,
             twist_radians: sample.twist,
             distance: sample.distance,
             phase: sample.phase,
-            tool: batch.tool,
+            tool: batch.tool(),
             flags: batch.sample_flags(sample),
         }
     }
@@ -94,9 +94,23 @@ impl PenInput {
                     let slot=contact.or_else(||self.contacts.iter().position(Option::is_none))?;
                     self.contacts[slot]=Some(event);
                 },
-                PenPhase::Move => if let Some(slot)=contact {self.contacts[slot]=Some(event);},
-                PenPhase::Up|PenPhase::Cancel => if let Some(slot)=contact {self.contacts[slot]=None;},
+                PenPhase::Move => if let Some(slot)=contact {
+                    if let Some(previous)=self.contacts[slot] && event.timestamp_ns < previous.timestamp_ns {
+                        return None;
+                    }
+                    self.contacts[slot]=Some(event);
+                },
+                PenPhase::Up|PenPhase::Cancel => if let Some(slot)=contact
+                    && let Some(previous)=self.contacts[slot].take()
+                {
+                    event.timestamp_ns=event.timestamp_ns.max(previous.timestamp_ns);
+                },
                 PenPhase::Hover=>{},
+            }
+        } else if event.flags.contains(SampleFlags::PREDICTED) {
+            let previous=contact.and_then(|slot|self.contacts[slot])?;
+            if event.timestamp_ns <= previous.timestamp_ns {
+                return None;
             }
         }
         Some(event)
@@ -349,10 +363,19 @@ impl StrokeBuilder {
         let Some(start_ns) = self.start_ns else {
             return;
         };
-        let point = calibrated_stroke_point(event, transform, curve, &self.tilt, start_ns);
+        if !event.is_finite() {
+            return;
+        }
+        let mut point = calibrated_stroke_point(event, transform, curve, &self.tilt, start_ns);
         if event.flags.contains(SampleFlags::PREDICTED) {
+            if self.real.last().is_some_and(|last| point.elapsed_micros <= last.elapsed_micros) {
+                return;
+            }
             extend_prediction(&mut self.predicted, point);
         } else {
+            if let Some(last) = self.real.last() {
+                point.elapsed_micros = point.elapsed_micros.max(last.elapsed_micros);
+            }
             self.predicted.clear();
             self.last_event = Some(event);
             self.real.push(point);
@@ -710,5 +733,29 @@ mod tests {
             "the platform tip reads one ascending trajectory from the latest delivery");
         builder.push(event(5, false), ViewTransform::IDENTITY, PressureCurve::default());
         assert!(builder.predicted_points().is_empty());
+    }
+
+    #[test]
+    fn pen_input_and_stroke_builder_enforce_monotonic_time_and_future_only_predictions() {
+        let mut input = PenInput::default();
+        let down = PenEvent { phase: PenPhase::Down, timestamp_ns: 10_000_000, ..event(1, false) };
+        assert!(input.filter(down).is_some());
+        let backwards_move = PenEvent { phase: PenPhase::Move, timestamp_ns: 9_000_000, ..event(2, false) };
+        assert!(input.filter(backwards_move).is_none());
+        let stale_prediction = PenEvent { phase: PenPhase::Move, timestamp_ns: 10_000_000, ..event(3, true) };
+        assert!(input.filter(stale_prediction).is_none());
+        let future_prediction = PenEvent { phase: PenPhase::Move, timestamp_ns: 18_000_000, ..event(4, true) };
+        assert!(input.filter(future_prediction).is_some());
+        let backwards_up = PenEvent { phase: PenPhase::Up, timestamp_ns: 8_000_000, ..event(5, false) };
+        let filtered_up = input.filter(backwards_up).expect("lift never drops");
+        assert_eq!(filtered_up.timestamp_ns, 10_000_000);
+
+        let mut builder = StrokeBuilder::with_capacity(8);
+        builder.begin(down, ViewTransform::IDENTITY, PressureCurve::default());
+        builder.push(PenEvent { phase: PenPhase::Move, timestamp_ns: 15_000_000, ..event(6, false) }, ViewTransform::IDENTITY, PressureCurve::default());
+        builder.push(PenEvent { phase: PenPhase::Move, timestamp_ns: 12_000_000, ..event(7, false) }, ViewTransform::IDENTITY, PressureCurve::default());
+        builder.push(PenEvent { phase: PenPhase::Move, timestamp_ns: 14_000_000, ..event(8, true) }, ViewTransform::IDENTITY, PressureCurve::default());
+        assert!(builder.predicted_points().is_empty());
+        assert!(builder.real_points().windows(2).all(|pair| pair[1].elapsed_micros >= pair[0].elapsed_micros));
     }
 }

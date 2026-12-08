@@ -935,7 +935,7 @@ fn a_press_on_a_closed_menu_keeps_a_later_tap_buffered_for_its_cancel() {
 struct PenContacts(mpsc::Sender<(PenPhase, content_input::SampleFlags)>);
 impl ContentEventSink for PenContacts {
     fn on_content_event(&self, event: RoutedContentEvent) {
-        if let RoutedContentEvent::Contact { batch, .. } = event { self.0.send((batch.last().phase, batch.flags)).unwrap(); }
+        if let RoutedContentEvent::Contact { batch, .. } = event { self.0.send((batch.last().phase, batch.flags())).unwrap(); }
     }
 }
 

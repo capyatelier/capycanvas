@@ -205,6 +205,7 @@ struct ShellState {
     menu: Option<PlacedPopup>,
     tooltip: Option<PlacedPopup>,
     pens: HashMap<(i32, bool), Arc<content_input::InputDevice>>,
+    pen_normalizer: content_input::ContactNormalizer,
     ime: ImeComposer,
     mouse_buttons: i32,
     services: Arc<AndroidServices>,
@@ -464,22 +465,26 @@ impl ShellState {
             phase: if index == last || matches!(phase, PenPhase::Hover) { phase } else { PenPhase::Move },
             estimate: None,
         }).collect();
-        let kind = if predicted { content_input::BatchKind::Predicted } else { content_input::BatchKind::Real };
         let tool = if tool == Tool::Eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
         let scale = self.scale() as f32;
-        for mut run in content_input::SampleRun::runs(&content) {
-            let last = run.as_slice()[run.as_slice().len() - 1];
+        let meta = content_input::BatchMeta::new(Arc::clone(device), device.id, tool, content_input::SampleFlags::MEASURED_TILT, receipt_ns);
+        let mut batches = Vec::new();
+        if predicted {
+            self.pen_normalizer.normalize_predicted_into(meta, &content, |batch| batches.push(batch));
+        } else {
+            self.pen_normalizer.normalize_real_into(meta, &content, |batch| batches.push(batch));
+        }
+        for batch in batches {
+            let last = *batch.last();
             let popup = self.popup_hit(self.logical(last.position));
-            if let Some((_, local)) = popup {
-                let origin = [last.position[0] - local[0] * scale, last.position[1] - local[1] * scale];
-                let moved: Vec<_> = run.as_slice().iter().map(|sample| content_input::Sample {
-                    position: [sample.position[0] - origin[0], sample.position[1] - origin[1]],
-                    ..*sample
-                }).collect();
-                run = content_input::SampleRun::runs(&moved).next().unwrap_or(run);
-            }
-            let batch = content_input::ContentBatch::new(Arc::clone(device), device.id, tool, kind,
-                content_input::SampleFlags::MEASURED_TILT, receipt_ns, run);
+            let batch = match popup {
+                Some((_, local)) => {
+                    let offset = [local[0] * scale - last.position[0], local[1] * scale - last.position[1]];
+                    let Some(shifted) = batch.translated(offset) else { continue };
+                    shifted
+                }
+                None => batch,
+            };
             let surface = popup.map(|(surface, _)| surface);
             self.route_input(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers, press_grant: None }));
         }
@@ -596,6 +601,7 @@ fn spawn_shell_thread(
                 menu: None,
                 tooltip: None,
                 pens: HashMap::new(),
+                pen_normalizer: content_input::ContactNormalizer::new(),
                 ime: ImeComposer::default(),
                 mouse_buttons: 0,
                 services,

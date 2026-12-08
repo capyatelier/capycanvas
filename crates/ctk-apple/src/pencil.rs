@@ -1,6 +1,6 @@
 use content_input::{
-    Axes, BatchKind, ContentBatch, DeviceFeatures, DeviceIdentity, Estimate, InputDevice, PenPhase, Sample,
-    SampleFlags, SampleRun, ToolKind,
+    Axes, BatchMeta, ContactNormalizer, ContentBatch, DeviceFeatures, DeviceIdentity, Estimate, InputDevice, PenPhase, Sample,
+    SampleFlags, ToolKind,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -155,6 +155,7 @@ pub(crate) struct PencilInput {
     contacts: HashMap<usize, Contact>,
     serials: u64,
     estimates: Estimates,
+    normalizer: ContactNormalizer,
 }
 
 impl Default for PencilInput {
@@ -165,7 +166,7 @@ impl Default for PencilInput {
             DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::ESTIMATES.0 | DeviceFeatures::HOVER.0),
             0,
         );
-        Self { device: Arc::new(device), tool: ToolKind::Pen, contacts: HashMap::new(), serials: 0, estimates: Estimates::default() }
+        Self { device: Arc::new(device), tool: ToolKind::Pen, contacts: HashMap::new(), serials: 0, estimates: Estimates::default(), normalizer: ContactNormalizer::new() }
     }
 }
 
@@ -197,13 +198,14 @@ impl PencilInput {
         }
     }
 
-    fn batch(&self, kind: BatchKind, flags: SampleFlags, received_ns: u64, samples: SampleRun) -> ContentBatch {
-        ContentBatch::new(Arc::clone(&self.device), self.device.id, self.tool, kind, flags, received_ns, samples)
+    fn meta(&self, flags: SampleFlags, received_ns: u64) -> BatchMeta {
+        BatchMeta::new(Arc::clone(&self.device), self.device.id, self.tool, flags, received_ns)
     }
 
-    fn correction(&self, pending: &Pending, received_ns: u64) -> ContentBatch {
+    fn correction(&mut self, pending: &Pending, received_ns: u64) -> Option<ContentBatch> {
         let sample = Sample { estimate: Some(pending.estimate()), ..pending.sample };
-        self.batch(BatchKind::Correction, pending.flags, received_ns, SampleRun::new(sample))
+        let meta = self.meta(pending.flags, received_ns);
+        self.normalizer.normalize_correction_one(meta, sample)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -227,15 +229,16 @@ impl PencilInput {
             let mut sample = touch.sample(scale, sample_phase);
             sample.time_ns = sample.time_ns.max(contact.last_ns.unwrap_or(0));
             let (estimate, released) = self.estimates.capture(touch, &contact, scale, sample);
-            if let Some(released) = released {
-                emit(self.correction(&released, received_ns));
+            if let Some(released) = released
+                && let Some(batch) = self.correction(&released, received_ns)
+            {
+                emit(batch);
             }
             contact.last_ns = Some(sample.time_ns);
             real.push(Sample { estimate, ..sample });
         }
-        for run in SampleRun::runs(&real) {
-            emit(self.batch(BatchKind::Real, contact.flags, received_ns, run));
-        }
+        let meta = self.meta(contact.flags, received_ns);
+        self.normalizer.normalize_real_into(meta, &real, &mut emit);
         if terminal {
             if phase == PenPhase::Cancel {
                 self.estimates.pending.retain(|_, pending| pending.contact != contact.serial);
@@ -243,21 +246,21 @@ impl PencilInput {
             return;
         }
         let ahead: Vec<_> = predicted.iter().map(|touch| touch.sample(scale, PenPhase::Move)).collect();
-        for run in SampleRun::runs(&ahead) {
-            emit(self.batch(BatchKind::Predicted, contact.flags, received_ns, run));
-        }
+        let meta = self.meta(contact.flags, received_ns);
+        self.normalizer.normalize_predicted_into(meta, &ahead, &mut emit);
         self.contacts.insert(key, contact);
     }
 
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) fn update(&mut self, touch: &PencilTouch, received_ns: u64) -> Option<ContentBatch> {
         let corrected = self.estimates.correct(touch.update?, touch)?;
-        Some(self.correction(&corrected, received_ns))
+        self.correction(&corrected, received_ns)
     }
 
-    pub(crate) fn hover(&self, touch: &PencilTouch, scale: f64, received_ns: u64) -> Option<ContentBatch> {
+    pub(crate) fn hover(&mut self, touch: &PencilTouch, scale: f64, received_ns: u64) -> Option<ContentBatch> {
         let sample = touch.sample(scale, PenPhase::Hover);
-        (!self.drawing()).then(|| self.batch(BatchKind::Real, SampleFlags::MEASURED_TILT, received_ns, SampleRun::new(sample)))
+        let meta = self.meta(SampleFlags::MEASURED_TILT, received_ns);
+        (!self.drawing()).then(|| self.normalizer.normalize_real_one(meta, sample)).flatten()
     }
 }
 
@@ -274,7 +277,7 @@ mod tests {
         tablet.set_tool(ToolKind::Eraser);
         tablet.touches(1, PenPhase::Down, &[touch], &[], 2., 9, |batch| batches.push(batch));
         let sample = batches[0].last();
-        assert_eq!((batches[0].tool, sample.position, sample.pressure), (ToolKind::Eraser, [20., 40.], 0.6));
+        assert_eq!((batches[0].tool(), sample.position, sample.pressure), (ToolKind::Eraser, [20., 40.], 0.6));
         let expected = [0.5 * std::f32::consts::FRAC_PI_2, -0.25 * std::f32::consts::FRAC_PI_2];
         assert!(sample.tilt.iter().zip(expected).all(|(tilt, expected)| (tilt - expected).abs() < 1e-5), "{:?}", sample.tilt);
         assert!((sample.twist - 30f32.to_radians()).abs() < 1e-6);
@@ -290,14 +293,14 @@ mod tests {
     fn send(pencil: &mut PencilInput, phase: PenPhase, coalesced: &[PencilTouch], predicted: &[PencilTouch]) -> Vec<ContentBatch> {
         let mut batches = Vec::new();
         pencil.touches(7, phase, coalesced, predicted, 2., 99, |batch| batches.push(batch));
-        assert!(batches.iter().all(|batch| batch.validate().is_ok() && batch.device.id == pencil.contact()));
+        assert!(batches.iter().all(|batch| batch.validate().is_ok() && batch.device().id == pencil.contact()));
         batches
     }
 
-    type Shape = (BatchKind, Vec<(PenPhase, Option<(u64, bool)>)>);
+    type Shape = (content_input::BatchKind, Vec<(PenPhase, Option<(u64, bool)>)>);
 
     fn shape(batches: &[ContentBatch]) -> Vec<Shape> {
-        batches.iter().map(|batch| (batch.kind, batch.samples.as_slice().iter()
+        batches.iter().map(|batch| (batch.kind(), batch.samples().iter()
             .map(|sample| (sample.phase, sample.estimate.map(|estimate| (estimate.token.get(), estimate.more_expected)))).collect())).collect()
     }
 
@@ -350,20 +353,20 @@ mod tests {
             let name = path.display();
             let mut issued = std::collections::HashSet::new();
             let mut last_real_ns = 0;
-            let real: Vec<&Sample> = batches.iter().filter(|batch| batch.kind == BatchKind::Real).flat_map(|batch| batch.samples.as_slice()).filter(|sample| sample.phase != PenPhase::Hover).collect();
+            let real: Vec<&content_input::ValidatedSample> = batches.iter().filter(|batch| batch.kind() == content_input::BatchKind::Real).flat_map(|batch| batch.samples()).filter(|sample| sample.phase != PenPhase::Hover).collect();
             assert_eq!(real.first().map(|sample| sample.phase), Some(PenPhase::Down), "{name}: a contact starts with Down");
             assert!(matches!(real.last().map(|sample| sample.phase), Some(PenPhase::Up | PenPhase::Cancel)), "{name}: a contact ends with a lift");
             for batch in &batches {
-                assert!(batch.validate().is_ok(), "{name}: {:?} batch is invalid", batch.kind);
-                for sample in batch.samples.as_slice() {
-                    match batch.kind {
-                        BatchKind::Real if sample.phase != PenPhase::Hover => {
+                assert!(batch.validate().is_ok(), "{name}: {:?} batch is invalid", batch.kind());
+                for sample in batch.samples() {
+                    match batch.kind() {
+                        content_input::BatchKind::Real if sample.phase != PenPhase::Hover => {
                             assert!(sample.time_ns >= last_real_ns, "{name}: real samples never go back in time");
                             last_real_ns = sample.time_ns;
                             issued.extend(sample.estimate.map(|estimate| estimate.token));
                         }
-                        BatchKind::Predicted => assert!(sample.estimate.is_none() && sample.phase == PenPhase::Move, "{name}: predictions are plain moves"),
-                        BatchKind::Correction => assert!(sample.estimate.is_some_and(|estimate| issued.contains(&estimate.token)), "{name}: a correction follows its sample"),
+                        content_input::BatchKind::Predicted => assert!(sample.estimate.is_none() && sample.phase == PenPhase::Move, "{name}: predictions are plain moves"),
+                        content_input::BatchKind::Correction => assert!(sample.estimate.is_some_and(|estimate| issued.contains(&estimate.token)), "{name}: a correction follows its sample"),
                         _ => {}
                     }
                 }
@@ -376,7 +379,7 @@ mod tests {
 
     #[test]
     fn uikit_pencil_touches_become_real_predicted_and_correction_batches_keyed_by_estimate_tokens() {
-        use BatchKind::{Correction, Predicted, Real};
+        use content_input::BatchKind::{Correction, Predicted, Real};
         use PenPhase::{Down, Move, Up};
         let mut pencil = PencilInput::default();
         let features = pencil.device.features;
@@ -384,15 +387,15 @@ mod tests {
         assert_eq!(pencil.device.axes.0 & (Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0), Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0);
         let down = send(&mut pencil, Down, &[touch(10., 1_000, Some(40), FORCE | ROLL)], &[touch(12., 9_000, None, 0)]);
         assert_eq!(shape(&down), [(Real, vec![(Down, Some((1, true)))]), (Predicted, vec![(Move, None)])]);
-        assert!(down[0].flags.contains(SampleFlags::BARREL_TWIST) && down[0].flags.contains(SampleFlags::MEASURED_TILT));
+        assert!(down[0].flags().contains(SampleFlags::BARREL_TWIST) && down[0].flags().contains(SampleFlags::MEASURED_TILT));
         assert_eq!((down[0].first().position, down[0].first().tilt, down[0].first().time_ns), ([20., 40.], [FRAC_PI_4 as f32, 0.], 1_000));
         assert!(pencil.hover(&touch(0., 1_500, None, 0), 2., 99).is_none(), "an active Pencil contact suppresses hover");
 
         let history: Vec<_> = (0..10).map(|step| touch(11. + step as f64, 1_000 + step * 100, (step == 4).then_some(41), FORCE * u8::from(step == 4))).collect();
         let moved = send(&mut pencil, Move, &history, &[]);
-        assert_eq!(moved.iter().map(|batch| (batch.kind, batch.samples.as_slice().len())).collect::<Vec<_>>(), [(Real, 8), (Real, 1)],
+        assert_eq!(moved.iter().map(|batch| (batch.kind(), batch.samples().len())).collect::<Vec<_>>(), [(Real, 8), (Real, 1)],
             "a redelivered sample is skipped and nine new ones split into runs of eight");
-        assert_eq!(moved[0].samples.as_slice()[3].estimate.map(|estimate| (estimate.token.get(), estimate.more_expected)), Some((2, true)));
+        assert_eq!(moved[0].samples()[3].estimate.map(|estimate| (estimate.token.get(), estimate.more_expected)), Some((2, true)));
 
         let partial = pencil.update(&PencilTouch { pressure: 0.75, location: [500., 500.], ..touch(0., 7_000, Some(40), ROLL) }, 120).unwrap();
         assert_eq!(shape(std::slice::from_ref(&partial)), [(Correction, vec![(Down, Some((1, true)))])]);

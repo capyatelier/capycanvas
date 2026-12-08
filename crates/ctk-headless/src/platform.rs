@@ -619,14 +619,15 @@ struct ShellBridge {
     next_press_gen: u64,
     active_grants: HashMap<u64, (u64, u32, bool)>,
     pen_device: Arc<content_input::InputDevice>,
+    pen_normalizer: content_input::ContactNormalizer,
 }
 
 impl ShellBridge {
     #[allow(clippy::too_many_arguments)]
-    fn pen_batch(&self, phase: PenPhase, position: [f32; 2], pressure: f32, tilt: [f32; 2], twist: f32, distance: f32, tool: PenTool, now: u64) -> content_input::ContentBatch {
+    fn pen_batch(&mut self, phase: PenPhase, position: [f32; 2], pressure: f32, tilt: [f32; 2], twist: f32, distance: f32, tool: PenTool, now: u64) -> Option<content_input::ContentBatch> {
         let sample = content_input::Sample { position, pressure, tilt, twist, distance, time_ns: now, phase, estimate: None };
-        content_input::ContentBatch::new(Arc::clone(&self.pen_device), self.pen_device.id, to_pen_tool(tool), content_input::BatchKind::Real,
-            content_input::SampleFlags::NONE, now, content_input::SampleRun::new(sample))
+        let meta = content_input::BatchMeta::new(Arc::clone(&self.pen_device), self.pen_device.id, to_pen_tool(tool), content_input::SampleFlags::NONE, now);
+        self.pen_normalizer.normalize_real_one(meta, sample)
     }
 
     fn issue_grant(&mut self, contact_id: u64) -> PressGrant {
@@ -990,8 +991,8 @@ impl ShellBridge {
                     generation: active.generation,
                 });
                 let mut dismiss = None;
+                let Some(batch) = self.pen_batch(to_pen_phase(phase), [position_logical[0] * scale, position_logical[1] * scale], 0.5, [0.; 2], 0., 0., PenTool::Pen, now) else { return };
                 let sink = self.content_sink.as_ref();
-                let batch = self.pen_batch(to_pen_phase(phase), [position_logical[0] * scale, position_logical[1] * scale], 0.5, [0.; 2], 0., 0., PenTool::Pen, now);
                 let contact = ContactInput { surface: popup_surface, batch, scale, modifiers: self.modifiers, press_grant: None };
                 self.router.handle(RouterInput::Contact(contact), |action| {
                     if let Some(surface) = dispatch_content_action(sink, action) {
@@ -1070,8 +1071,8 @@ impl ShellBridge {
                     None
                 };
                 let mut dismiss = None;
+                let Some(batch) = self.pen_batch(pen_phase, [position_logical[0] * scale, position_logical[1] * scale], pressure, tilt_radians, twist_radians, distance, tool, now) else { return };
                 let sink = self.content_sink.as_ref();
-                let batch = self.pen_batch(pen_phase, [position_logical[0] * scale, position_logical[1] * scale], pressure, tilt_radians, twist_radians, distance, tool, now);
                 let contact = ContactInput { surface: None, batch, scale, modifiers: self.modifiers, press_grant };
                 self.router.handle(RouterInput::Contact(contact), |action| {
                     if let Some(surface) = dispatch_content_action(sink, action) {
@@ -1216,6 +1217,7 @@ fn run_headless_shell(
         next_press_gen: 0,
         active_grants: HashMap::new(),
         pen_device,
+        pen_normalizer: content_input::ContactNormalizer::new(),
     };
 
     let focus_changed = bridge.window.apply_configure(

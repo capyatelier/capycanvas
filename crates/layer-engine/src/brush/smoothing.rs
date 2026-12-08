@@ -46,8 +46,13 @@ impl PositionSmoother {
             return raw;
         };
         let next = if elapsed == 0. {
-            self.curve.as_mut().unwrap().append(point, curve::calibrated_support(tau, self.interval));
-            if previous.is_some_and(|p| p.elapsed_micros > 0) { last } else { raw }
+            if previous.is_some_and(|p| p.elapsed_micros > 0) {
+                self.curve.as_mut().unwrap().append(point, curve::calibrated_support(tau, self.interval));
+                last
+            } else {
+                self.curve = Some(curve::Curve::new(point));
+                raw
+            }
         } else {
             self.curve.as_mut().unwrap().append(point, curve::calibrated_support(tau, self.interval))
         };
@@ -140,6 +145,21 @@ mod tests {
         for (a, b) in slow.iter().zip(&fast) { assert!((a.x * 20. - b.x).abs() < 0.001); }
         let zoomed = filter(&points(60.), BrushStabilization { input_scale: 2., ..settings });
         assert_eq!(slow, zoomed);
+    }
+
+    #[test]
+    fn equal_zero_timestamps_followed_by_timed_sample_never_snap_back_to_origin() {
+        let points = [
+            point(0., 0., 0.5, 0),
+            point(25., 0., 0.6, 0),
+            point(50., 0., 0.7, 0),
+            point(60., 0., 0.7, 1000),
+            point(70., 0., 0.7, 2000),
+        ];
+        let output = filter(&points, BrushStabilization { strength: 0.1, ..Default::default() });
+        for pair in output.windows(2) {
+            assert!(pair[1].x >= pair[0].x - 1e-3, "smoothed x snapped backwards: {output:?}");
+        }
     }
 
 }

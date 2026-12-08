@@ -857,6 +857,7 @@ struct ShellState {
     pen_devices: HashMap<(usize, Option<Arc<str>>), PenDevice>,
     pen_keys: HashMap<u32, Option<Arc<str>>>,
     pen_down_ids: HashMap<u32, bool>,
+    pen_normalizer: content_input::ContactNormalizer,
     next_press_gen: u64,
     active_win32_grants: HashMap<u64, (u64, bool)>,
     mouse_primary_grant_gen: Option<u64>,
@@ -1429,7 +1430,18 @@ impl ShellState {
         let device_id = device.id;
         self.contact_cursor_input(msg, Some(ctk::CursorDevice::Pen(device_id)));
         let scale = self.scale.max(0.5) as f32;
-        let mut pending: Option<(ContactInput, bool)> = None;
+        struct PendingPenRun {
+            surface: Option<PopupSurface>,
+            in_contact: bool,
+            tool: content_input::ToolKind,
+            button: content_input::PressButton,
+            flags: content_input::SampleFlags,
+            press_grant: Option<PressGrant>,
+            received_ns: u64,
+            samples: [content_input::Sample; content_input::SampleRun::CAPACITY],
+            len: usize,
+        }
+        let mut pending: Option<PendingPenRun> = None;
         let mut leave = None;
 
         for (idx, pen) in entries.iter().rev().enumerate() {
@@ -1512,19 +1524,7 @@ impl ShellState {
                 phase,
                 estimate: None,
             };
-            let hover = phase == PenPhase::Hover;
-            let joins = pending.as_mut().filter(|(contact, pending_hover)| {
-                contact.surface == popup_surface && *pending_hover == hover && phase != PenPhase::Down
-                    && !matches!(contact.batch.last().phase, PenPhase::Up | PenPhase::Cancel)
-            });
-            if let Some((contact, _)) = joins
-                && contact.batch.samples.push(sample).is_ok()
-            {
-                continue;
-            }
-            if let Some((contact, _)) = pending.take() {
-                self.route_input(RouterInput::Contact(contact));
-            }
+            let contact_active = phase != PenPhase::Hover;
             let is_eraser = (pen.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0;
             let flags = content_input::SampleFlags(
                 device_flags.0
@@ -1533,12 +1533,50 @@ impl ShellState {
             );
             let tool = if is_eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
             let button = if (pen.penFlags & PEN_FLAG_BARREL) != 0 { content_input::PressButton::Middle } else { content_input::PressButton::Primary };
-            let batch = content_input::ContentBatch { button, ..content_input::ContentBatch::new(Arc::clone(&device), device_id, tool, content_input::BatchKind::Real, flags, qpc_now_ns(),
-                content_input::SampleRun::new(sample)) };
-            pending = Some((ContactInput { surface: popup_surface, batch, scale, modifiers, press_grant }, hover));
+            let joins = pending.as_mut().filter(|run| {
+                run.surface == popup_surface
+                    && run.in_contact == contact_active
+                    && run.tool == tool
+                    && run.button == button
+                    && run.flags == flags
+                    && phase != PenPhase::Down
+                    && run.len < content_input::SampleRun::CAPACITY
+                    && !matches!(run.samples[run.len - 1].phase, PenPhase::Up | PenPhase::Cancel)
+            });
+            if let Some(run) = joins {
+                run.samples[run.len] = sample;
+                run.len += 1;
+                continue;
+            }
+            if let Some(run) = pending.take() {
+                let meta = content_input::BatchMeta::new(Arc::clone(&device), device_id, run.tool, run.flags, run.received_ns).with_button(run.button);
+                let mut batches = Vec::new();
+                self.pen_normalizer.normalize_real_into(meta, &run.samples[..run.len], |batch| batches.push(batch));
+                let mut grant = run.press_grant;
+                for batch in batches {
+                    self.route_input(RouterInput::Contact(ContactInput { surface: run.surface, batch, scale, modifiers, press_grant: grant.take() }));
+                }
+            }
+            pending = Some(PendingPenRun {
+                surface: popup_surface,
+                in_contact: contact_active,
+                tool,
+                button,
+                flags,
+                press_grant,
+                received_ns: qpc_now_ns(),
+                samples: [sample; content_input::SampleRun::CAPACITY],
+                len: 1,
+            });
         }
-        if let Some((contact, _)) = pending {
-            self.route_input(RouterInput::Contact(contact));
+        if let Some(run) = pending {
+            let meta = content_input::BatchMeta::new(Arc::clone(&device), device_id, run.tool, run.flags, run.received_ns).with_button(run.button);
+            let mut batches = Vec::new();
+            self.pen_normalizer.normalize_real_into(meta, &run.samples[..run.len], |batch| batches.push(batch));
+            let mut grant = run.press_grant;
+            for batch in batches {
+                self.route_input(RouterInput::Contact(ContactInput { surface: run.surface, batch, scale, modifiers, press_grant: grant.take() }));
+            }
         }
         if let Some(time_ns) = leave {
             self.route_input(RouterInput::ContactLeave { contact: device_id, time_ns });
@@ -2373,6 +2411,7 @@ fn spawn_win32_shell_thread(
                     pen_devices: HashMap::new(),
                     pen_keys: HashMap::new(),
                     pen_down_ids: HashMap::new(),
+                    pen_normalizer: content_input::ContactNormalizer::new(),
                     next_press_gen: 0,
                     active_win32_grants: HashMap::new(),
                     mouse_primary_grant_gen: None,

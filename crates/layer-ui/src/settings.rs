@@ -350,8 +350,7 @@ impl Settings {
         native_available: bool,
     ) -> layer_engine::InstantFeedbackConfig {
         let mut config = self.feedback_config();
-        if platform == Platform::Gtk {
-            // GDK current-event and history timestamps are integer milliseconds.
+        if platform == Platform::Gtk || platform.web() {
             config.timestamp_resolution_micros = 1_000;
         }
         config.use_platform_prediction &= native_available;

@@ -1,4 +1,6 @@
+use std::f32::consts::FRAC_PI_2;
 use std::num::NonZeroU64;
+use std::ops::Deref;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +87,23 @@ impl Sample {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ValidatedSample(Sample);
+
+impl ValidatedSample {
+    pub fn as_sample(&self) -> &Sample {
+        &self.0
+    }
+}
+
+impl Deref for ValidatedSample {
+    type Target = Sample;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchKind {
     Real,
@@ -103,35 +122,35 @@ pub enum PressButton {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampleRun {
-    samples: [Sample; Self::CAPACITY],
+    samples: [ValidatedSample; Self::CAPACITY],
     len: u8,
 }
 
 impl SampleRun {
     pub const CAPACITY: usize = 8;
 
-    pub fn new(first: Sample) -> Self {
+    fn new(first: ValidatedSample) -> Self {
         Self { samples: [first; Self::CAPACITY], len: 1 }
     }
 
-    pub fn push(&mut self, sample: Sample) -> Result<(), Sample> {
-        let Some(slot) = self.samples.get_mut(self.len as usize) else { return Err(sample) };
-        *slot = sample;
-        self.len += 1;
-        Ok(())
-    }
-
-    pub fn as_slice(&self) -> &[Sample] {
+    pub fn as_slice(&self) -> &[ValidatedSample] {
         &self.samples[..self.len as usize]
     }
 
-    pub fn runs(samples: &[Sample]) -> impl Iterator<Item = Self> + '_ {
-        samples.chunks(Self::CAPACITY).map(|chunk| {
-            let mut run = Self::new(chunk[0]);
-            run.samples[..chunk.len()].copy_from_slice(chunk);
-            run.len = chunk.len() as u8;
-            run
-        })
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn first(&self) -> &ValidatedSample {
+        &self.samples[0]
+    }
+
+    pub fn last(&self) -> &ValidatedSample {
+        &self.samples[self.len as usize - 1]
     }
 }
 
@@ -200,6 +219,62 @@ impl InputDevice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceBounds {
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+}
+
+impl SurfaceBounds {
+    pub fn from_size(width: f32, height: f32) -> Self {
+        Self { min: [0.0, 0.0], max: [width.max(0.0), height.max(0.0)] }
+    }
+
+    pub fn with_margin(self, margin: f32) -> Self {
+        let margin = if margin.is_finite() { margin.max(0.0) } else { 0.0 };
+        Self {
+            min: [self.min[0] - margin, self.min[1] - margin],
+            max: [self.max[0] + margin, self.max[1] + margin],
+        }
+    }
+
+    pub fn contains(self, position: [f32; 2]) -> bool {
+        position[0].is_finite()
+            && position[1].is_finite()
+            && position[0] >= self.min[0]
+            && position[0] <= self.max[0]
+            && position[1] >= self.min[1]
+            && position[1] <= self.max[1]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchMeta {
+    pub device: Arc<InputDevice>,
+    pub contact: u64,
+    pub tool: ToolKind,
+    pub button: PressButton,
+    pub flags: SampleFlags,
+    pub view_revision: u64,
+    pub received_ns: u64,
+}
+
+impl BatchMeta {
+    pub fn new(device: Arc<InputDevice>, contact: u64, tool: ToolKind, flags: SampleFlags, received_ns: u64) -> Self {
+        Self { device, contact, tool, button: PressButton::Primary, flags, view_revision: 0, received_ns }
+    }
+
+    pub fn with_button(mut self, button: PressButton) -> Self {
+        self.button = button;
+        self
+    }
+
+    pub fn with_view_revision(mut self, view_revision: u64) -> Self {
+        self.view_revision = view_revision;
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchError {
     Empty,
@@ -209,39 +284,103 @@ pub enum BatchError {
     PredictedEstimate,
     CorrectionWithoutEstimate,
     TimeReversed,
+    NonFinite,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContentBatch {
-    pub device: Arc<InputDevice>,
-    pub contact: u64,
-    pub tool: ToolKind,
-    pub button: PressButton,
-    pub kind: BatchKind,
-    pub flags: SampleFlags,
-    pub view_revision: u64,
-    pub received_ns: u64,
-    pub samples: SampleRun,
+    device: Arc<InputDevice>,
+    contact: u64,
+    tool: ToolKind,
+    button: PressButton,
+    kind: BatchKind,
+    flags: SampleFlags,
+    view_revision: u64,
+    received_ns: u64,
+    samples: SampleRun,
 }
 
 impl ContentBatch {
-    pub fn new(device: Arc<InputDevice>, contact: u64, tool: ToolKind, kind: BatchKind, flags: SampleFlags, received_ns: u64, samples: SampleRun) -> Self {
-        Self { device, contact, tool, button: PressButton::Primary, kind, flags, view_revision: 0, received_ns, samples }
+    fn from_validated(meta: &BatchMeta, kind: BatchKind, samples: SampleRun) -> Self {
+        Self {
+            device: Arc::clone(&meta.device),
+            contact: meta.contact,
+            tool: meta.tool,
+            button: meta.button,
+            kind,
+            flags: meta.flags,
+            view_revision: meta.view_revision,
+            received_ns: meta.received_ns,
+            samples,
+        }
     }
 
-    pub fn last(&self) -> &Sample {
-        let samples = self.samples.as_slice();
-        &samples[samples.len() - 1]
+    pub fn device(&self) -> &Arc<InputDevice> {
+        &self.device
     }
 
-    pub fn first(&self) -> &Sample {
-        &self.samples.as_slice()[0]
+    pub fn contact(&self) -> u64 {
+        self.contact
+    }
+
+    pub fn tool(&self) -> ToolKind {
+        self.tool
+    }
+
+    pub fn button(&self) -> PressButton {
+        self.button
+    }
+
+    pub fn kind(&self) -> BatchKind {
+        self.kind
+    }
+
+    pub fn flags(&self) -> SampleFlags {
+        self.flags
+    }
+
+    pub fn view_revision(&self) -> u64 {
+        self.view_revision
+    }
+
+    pub fn received_ns(&self) -> u64 {
+        self.received_ns
+    }
+
+    pub fn samples(&self) -> &[ValidatedSample] {
+        self.samples.as_slice()
+    }
+
+    pub fn first(&self) -> &ValidatedSample {
+        self.samples.first()
+    }
+
+    pub fn last(&self) -> &ValidatedSample {
+        self.samples.last()
+    }
+
+    pub fn translated(mut self, offset: [f32; 2]) -> Option<Self> {
+        if !offset[0].is_finite() || !offset[1].is_finite() {
+            return None;
+        }
+        for sample in &mut self.samples.samples[..self.samples.len as usize] {
+            let x = sample.0.position[0] + offset[0];
+            let y = sample.0.position[1] + offset[1];
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            sample.0.position = [x, y];
+        }
+        Some(self)
     }
 
     pub fn validate(&self) -> Result<(), BatchError> {
         let samples = self.samples.as_slice();
         let last = samples.len().checked_sub(1).ok_or(BatchError::Empty)?;
         for (index, sample) in samples.iter().enumerate() {
+            if !sample_is_finite(sample.as_sample()) {
+                return Err(BatchError::NonFinite);
+            }
             let misplaced = match sample.phase {
                 PenPhase::Down => index != 0,
                 PenPhase::Up | PenPhase::Cancel => index != last,
@@ -257,6 +396,7 @@ impl ContentBatch {
         match self.kind {
             BatchKind::Predicted if samples.iter().any(|sample| sample.phase != PenPhase::Move) => return Err(BatchError::PredictedPhase),
             BatchKind::Predicted if samples.iter().any(|sample| sample.estimate.is_some()) => return Err(BatchError::PredictedEstimate),
+            BatchKind::Predicted if samples.windows(2).any(|pair| pair[1].time_ns <= pair[0].time_ns) => return Err(BatchError::TimeReversed),
             BatchKind::Correction if samples.iter().any(|sample| sample.estimate.is_none()) => return Err(BatchError::CorrectionWithoutEstimate),
             BatchKind::Real if samples.windows(2).any(|pair| pair[1].time_ns < pair[0].time_ns) => return Err(BatchError::TimeReversed),
             _ => {}
@@ -264,7 +404,7 @@ impl ContentBatch {
         Ok(())
     }
 
-    pub fn sample_flags(&self, sample: &Sample) -> SampleFlags {
+    pub fn sample_flags(&self, sample: &ValidatedSample) -> SampleFlags {
         SampleFlags(
             SampleFlags::PRIMARY.0
                 | (self.flags.0 & SampleFlags::DEVICE.0)
@@ -275,51 +415,457 @@ impl ContentBatch {
     }
 }
 
+fn sample_is_finite(sample: &Sample) -> bool {
+    [
+        sample.position[0],
+        sample.position[1],
+        sample.pressure,
+        sample.tilt[0],
+        sample.tilt[1],
+        sample.twist,
+        sample.distance,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveContact {
+    device_id: u64,
+    contact: u64,
+    last_time_ns: u64,
+    last_position: [f32; 2],
+    last_tilt: [f32; 2],
+    last_twist: f32,
+    last_distance: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContactNormalizer {
+    bounds: Option<SurfaceBounds>,
+    active: Option<ActiveContact>,
+    last_hover_ns: Option<u64>,
+}
+
+impl ContactNormalizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_bounds(bounds: SurfaceBounds) -> Self {
+        Self { bounds: Some(bounds), active: None, last_hover_ns: None }
+    }
+
+    pub fn set_bounds(&mut self, bounds: Option<SurfaceBounds>) {
+        self.bounds = bounds;
+    }
+
+    pub fn bounds(&self) -> Option<SurfaceBounds> {
+        self.bounds
+    }
+
+    pub fn active_contact(&self) -> Option<(u64, u64)> {
+        self.active.map(|active| (active.device_id, active.contact))
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn reset(&mut self) {
+        self.active = None;
+        self.last_hover_ns = None;
+    }
+
+    fn sanitize(&self, mut sample: Sample) -> Option<Sample> {
+        if !sample_is_finite(&sample) {
+            return None;
+        }
+        if let Some(bounds) = self.bounds && !bounds.contains(sample.position) {
+            return None;
+        }
+        sample.pressure = sample.gated_pressure().clamp(0.0, 1.0);
+        sample.tilt = sample.tilt.map(|angle| angle.clamp(-FRAC_PI_2, FRAC_PI_2));
+        sample.distance = sample.distance.max(0.0);
+        Some(sample)
+    }
+
+    pub fn normalize_real_one(&mut self, meta: BatchMeta, sample: Sample) -> Option<ContentBatch> {
+        let mut out = None;
+        self.normalize_real_into(meta, std::slice::from_ref(&sample), |batch| out = Some(batch));
+        out
+    }
+
+    pub fn normalize_real(&mut self, meta: BatchMeta, raw: &[Sample]) -> Vec<ContentBatch> {
+        let mut out = Vec::new();
+        self.normalize_real_into(meta, raw, |batch| out.push(batch));
+        out
+    }
+
+    pub fn normalize_real_into(&mut self, meta: BatchMeta, raw: &[Sample], mut emit: impl FnMut(ContentBatch)) {
+        if raw.is_empty() {
+            return;
+        }
+        let mut run: Option<SampleRun> = None;
+        let mut push_sample = |sample: ValidatedSample, emit: &mut dyn FnMut(ContentBatch)| {
+            if let Some(current) = &mut run {
+                if current.len as usize == SampleRun::CAPACITY {
+                    let completed = run.replace(SampleRun::new(sample)).unwrap();
+                    emit(ContentBatch::from_validated(&meta, BatchKind::Real, completed));
+                } else {
+                    current.samples[current.len as usize] = sample;
+                    current.len += 1;
+                }
+            } else {
+                run = Some(SampleRun::new(sample));
+            }
+        };
+
+        let all_hover = raw.iter().all(|sample| sample.phase == PenPhase::Hover);
+        if all_hover {
+            if self.active.is_some() {
+                return;
+            }
+            for &sample in raw {
+                let Some(sample) = self.sanitize(sample) else { continue };
+                if self.last_hover_ns.is_some_and(|last| sample.time_ns < last) {
+                    continue;
+                }
+                self.last_hover_ns = Some(sample.time_ns);
+                push_sample(ValidatedSample(sample), &mut emit);
+            }
+            if let Some(completed) = run {
+                emit(ContentBatch::from_validated(&meta, BatchKind::Real, completed));
+            }
+            return;
+        }
+
+        let key = (meta.device.id, meta.contact);
+        if let Some(active) = self.active && (active.device_id, active.contact) != key {
+            return;
+        }
+
+        let mut terminated = false;
+        for &raw_sample in raw {
+            if terminated || raw_sample.phase == PenPhase::Hover {
+                continue;
+            }
+            match raw_sample.phase {
+                PenPhase::Down => {
+                    if self.active.is_some() {
+                        continue;
+                    }
+                    let Some(sample) = self.sanitize(raw_sample) else { continue };
+                    self.active = Some(ActiveContact {
+                        device_id: meta.device.id,
+                        contact: meta.contact,
+                        last_time_ns: sample.time_ns,
+                        last_position: sample.position,
+                        last_tilt: sample.tilt,
+                        last_twist: sample.twist,
+                        last_distance: sample.distance,
+                    });
+                    self.last_hover_ns = None;
+                    push_sample(ValidatedSample(sample), &mut emit);
+                }
+                PenPhase::Move => {
+                    let Some(sample) = self.sanitize(raw_sample) else { continue };
+                    let Some(active) = &mut self.active else { continue };
+                    if sample.time_ns < active.last_time_ns {
+                        continue;
+                    }
+                    active.last_time_ns = sample.time_ns;
+                    active.last_position = sample.position;
+                    active.last_tilt = sample.tilt;
+                    active.last_twist = sample.twist;
+                    active.last_distance = sample.distance;
+                    push_sample(ValidatedSample(sample), &mut emit);
+                }
+                PenPhase::Up | PenPhase::Cancel => {
+                    let Some(active) = self.active.take() else { continue };
+                    let terminal = match self.sanitize(raw_sample) {
+                        Some(mut sample) => {
+                            sample.time_ns = sample.time_ns.max(active.last_time_ns);
+                            sample
+                        }
+                        None => Sample {
+                            position: active.last_position,
+                            pressure: 0.0,
+                            tilt: active.last_tilt,
+                            twist: active.last_twist,
+                            distance: active.last_distance,
+                            time_ns: raw_sample.time_ns.max(active.last_time_ns),
+                            phase: PenPhase::Cancel,
+                            estimate: None,
+                        },
+                    };
+                    push_sample(ValidatedSample(terminal), &mut emit);
+                    terminated = true;
+                }
+                PenPhase::Hover => {}
+            }
+        }
+
+        if let Some(completed) = run {
+            emit(ContentBatch::from_validated(&meta, BatchKind::Real, completed));
+        }
+    }
+
+    pub fn normalize_predicted(&mut self, meta: BatchMeta, raw: &[Sample]) -> Vec<ContentBatch> {
+        let mut out = Vec::new();
+        self.normalize_predicted_into(meta, raw, |batch| out.push(batch));
+        out
+    }
+
+    pub fn normalize_predicted_into(&mut self, meta: BatchMeta, raw: &[Sample], mut emit: impl FnMut(ContentBatch)) {
+        let Some(active) = self.active else { return };
+        if (active.device_id, active.contact) != (meta.device.id, meta.contact) || raw.is_empty() {
+            return;
+        }
+        let mut prev_ns = active.last_time_ns;
+        let mut run: Option<SampleRun> = None;
+        for &raw_sample in raw {
+            if raw_sample.phase != PenPhase::Move || raw_sample.estimate.is_some() {
+                continue;
+            }
+            let Some(sample) = self.sanitize(raw_sample) else { continue };
+            if sample.time_ns <= prev_ns {
+                continue;
+            }
+            prev_ns = sample.time_ns;
+            let validated = ValidatedSample(sample);
+            if let Some(current) = &mut run {
+                if current.len as usize == SampleRun::CAPACITY {
+                    let completed = run.replace(SampleRun::new(validated)).unwrap();
+                    emit(ContentBatch::from_validated(&meta, BatchKind::Predicted, completed));
+                } else {
+                    current.samples[current.len as usize] = validated;
+                    current.len += 1;
+                }
+            } else {
+                run = Some(SampleRun::new(validated));
+            }
+        }
+        if let Some(completed) = run {
+            emit(ContentBatch::from_validated(&meta, BatchKind::Predicted, completed));
+        }
+    }
+
+    pub fn normalize_correction_one(&mut self, meta: BatchMeta, sample: Sample) -> Option<ContentBatch> {
+        let mut out = None;
+        self.normalize_correction_into(meta, std::slice::from_ref(&sample), |batch| out = Some(batch));
+        out
+    }
+
+    pub fn normalize_correction(&mut self, meta: BatchMeta, raw: &[Sample]) -> Vec<ContentBatch> {
+        let mut out = Vec::new();
+        self.normalize_correction_into(meta, raw, |batch| out.push(batch));
+        out
+    }
+
+    pub fn normalize_correction_into(&mut self, meta: BatchMeta, raw: &[Sample], mut emit: impl FnMut(ContentBatch)) {
+        if raw.is_empty() {
+            return;
+        }
+        let mut run: Option<SampleRun> = None;
+        for &raw_sample in raw {
+            if raw_sample.estimate.is_none() {
+                continue;
+            }
+            let Some(sample) = self.sanitize(raw_sample) else { continue };
+            let validated = ValidatedSample(sample);
+            if let Some(current) = &mut run {
+                if current.len as usize == SampleRun::CAPACITY {
+                    let completed = run.replace(SampleRun::new(validated)).unwrap();
+                    emit(ContentBatch::from_validated(&meta, BatchKind::Correction, completed));
+                } else {
+                    current.samples[current.len as usize] = validated;
+                    current.len += 1;
+                }
+            } else {
+                run = Some(SampleRun::new(validated));
+            }
+        }
+        if let Some(completed) = run {
+            emit(ContentBatch::from_validated(&meta, BatchKind::Correction, completed));
+        }
+    }
+
+    pub fn cancel_active(&mut self, meta: BatchMeta) -> Option<ContentBatch> {
+        let active = self.active?;
+        if (active.device_id, active.contact) != (meta.device.id, meta.contact) {
+            return None;
+        }
+        self.active = None;
+        let cancel = Sample {
+            position: active.last_position,
+            pressure: 0.0,
+            tilt: active.last_tilt,
+            twist: active.last_twist,
+            distance: active.last_distance,
+            time_ns: meta.received_ns.max(active.last_time_ns),
+            phase: PenPhase::Cancel,
+            estimate: None,
+        };
+        Some(ContentBatch::from_validated(&meta, BatchKind::Real, SampleRun::new(ValidatedSample(cancel))))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample(phase: PenPhase, time_ns: u64) -> Sample {
-        Sample { position: [1., 2.], pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None }
-    }
-
-    fn batch(kind: BatchKind, samples: &[Sample]) -> ContentBatch {
-        let mut run = SampleRun::new(samples[0]);
-        for &sample in &samples[1..] {
-            run.push(sample).unwrap();
-        }
-        let device = Arc::new(InputDevice {
-            id: 1,
+    fn device(id: u64) -> Arc<InputDevice> {
+        Arc::new(InputDevice {
+            id,
             class: DeviceClass::Pen,
             identity: DeviceIdentity::default(),
             axes: Axes::PRESSURE,
-            features: DeviceFeatures::HISTORY,
+            features: DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0),
             buttons: 1,
             tilt_frame: InputDevice::UPRIGHT_TILT,
-        });
-        ContentBatch { device, contact: 7, tool: ToolKind::Pen, button: PressButton::Primary, kind, flags: SampleFlags::MEASURED_TILT,
-            view_revision: 3, received_ns: 10, samples: run }
+        })
+    }
+
+    fn meta(device: &Arc<InputDevice>, contact: u64, received_ns: u64) -> BatchMeta {
+        BatchMeta::new(Arc::clone(device), contact, ToolKind::Pen, SampleFlags::MEASURED_TILT, received_ns)
+            .with_view_revision(3)
+    }
+
+    fn sample(phase: PenPhase, position: [f32; 2], time_ns: u64) -> Sample {
+        Sample { position, pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None }
     }
 
     #[test]
-    fn a_batch_keeps_contact_phases_in_order_and_derives_engine_flags_from_its_kind() {
-        let real = batch(BatchKind::Real, &[sample(PenPhase::Down, 1), sample(PenPhase::Move, 2), sample(PenPhase::Up, 3)]);
-        assert_eq!(real.validate(), Ok(()));
-        assert_eq!(real.last().phase, PenPhase::Up);
-        assert_eq!(batch(BatchKind::Real, &[sample(PenPhase::Move, 1), sample(PenPhase::Down, 2)]).validate(), Err(BatchError::PhaseOrder));
-        assert_eq!(batch(BatchKind::Real, &[sample(PenPhase::Move, 2), sample(PenPhase::Move, 1)]).validate(), Err(BatchError::TimeReversed));
-        assert_eq!(batch(BatchKind::Real, &[sample(PenPhase::Hover, 1), sample(PenPhase::Move, 2)]).validate(), Err(BatchError::MixedHover));
-        assert_eq!(batch(BatchKind::Predicted, &[sample(PenPhase::Up, 1)]).validate(), Err(BatchError::PredictedPhase));
-        assert_eq!(batch(BatchKind::Correction, &[sample(PenPhase::Move, 1)]).validate(), Err(BatchError::CorrectionWithoutEstimate));
-        let predicted = batch(BatchKind::Predicted, &[sample(PenPhase::Move, 4)]);
-        assert_eq!(predicted.sample_flags(predicted.last()), SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::MEASURED_TILT.0 | SampleFlags::PREDICTED.0));
-        let mut run = SampleRun::new(sample(PenPhase::Move, 0));
-        for time in 1..SampleRun::CAPACITY as u64 {
-            run.push(sample(PenPhase::Move, time)).unwrap();
-        }
-        assert!(run.push(sample(PenPhase::Move, 9)).is_err());
-        let history: Vec<_> = (0..11).map(|time| sample(PenPhase::Move, time)).collect();
-        let runs: Vec<_> = SampleRun::runs(&history).collect();
-        assert_eq!((runs.len(), runs[0].as_slice().len(), runs[1].as_slice()[2].time_ns), (2, 8, 10));
+    fn normalizer_enforces_phase_order_monotonic_time_and_splits_runs_of_eight() {
+        let dev = device(1);
+        let mut norm = ContactNormalizer::new();
+        let batches = norm.normalize_real(
+            meta(&dev, 7, 10),
+            &[
+                sample(PenPhase::Down, [1., 2.], 10),
+                sample(PenPhase::Move, [2., 2.], 15),
+                sample(PenPhase::Move, [99., 99.], 12),
+                sample(PenPhase::Move, [3., 2.], 15),
+                sample(PenPhase::Up, [4., 2.], 11),
+            ],
+        );
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.validate(), Ok(()));
+        let times: Vec<_> = batch.samples().iter().map(|s| (s.phase, s.position, s.time_ns, s.pressure)).collect();
+        assert_eq!(
+            times,
+            vec![
+                (PenPhase::Down, [1., 2.], 10, 0.5),
+                (PenPhase::Move, [2., 2.], 15, 0.5),
+                (PenPhase::Move, [3., 2.], 15, 0.5),
+                (PenPhase::Up, [4., 2.], 15, 0.0),
+            ]
+        );
+        assert!(!norm.is_active());
+
+        let mut history = vec![sample(PenPhase::Down, [0., 0.], 100)];
+        history.extend((1..11u64).map(|step| sample(PenPhase::Move, [step as f32, 0.], 100 + step)));
+        let split = norm.normalize_real(meta(&dev, 7, 200), &history);
+        assert_eq!((split.len(), split[0].samples().len(), split[1].samples().len()), (2, 8, 3));
+        assert_eq!(split[1].last().time_ns, 110);
+    }
+
+    #[test]
+    fn normalizer_isolates_a_single_active_contact_and_blocks_interleaved_pointers() {
+        let dev = device(1);
+        let mut norm = ContactNormalizer::new();
+        assert!(norm.normalize_real(meta(&dev, 7, 10), &[sample(PenPhase::Move, [5., 5.], 10)]).is_empty());
+
+        let down = norm.normalize_real(meta(&dev, 7, 10), &[sample(PenPhase::Down, [10., 10.], 10)]);
+        assert_eq!(down.len(), 1);
+        assert_eq!(norm.active_contact(), Some((1, 7)));
+
+        assert!(norm.normalize_real(meta(&dev, 9, 12), &[sample(PenPhase::Down, [500., 500.], 12)]).is_empty());
+        assert!(norm.normalize_real(meta(&dev, 9, 13), &[sample(PenPhase::Move, [510., 500.], 13)]).is_empty());
+        assert!(norm.normalize_real(meta(&dev, 7, 14), &[sample(PenPhase::Hover, [20., 20.], 14)]).is_empty());
+        assert!(norm.normalize_predicted(meta(&dev, 9, 14), &[sample(PenPhase::Move, [520., 500.], 20)]).is_empty());
+
+        let moved = norm.normalize_real(meta(&dev, 7, 15), &[sample(PenPhase::Move, [20., 10.], 15)]);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].first().position, [20., 10.]);
+
+        let up = norm.normalize_real(meta(&dev, 7, 20), &[sample(PenPhase::Up, [25., 10.], 20)]);
+        assert_eq!(up.len(), 1);
+        assert!(!norm.is_active());
+    }
+
+    #[test]
+    fn normalizer_enforces_finite_in_space_bounds_and_safe_cancel_on_corrupted_lift() {
+        let dev = device(1);
+        let mut norm = ContactNormalizer::with_bounds(SurfaceBounds::from_size(1000.0, 800.0).with_margin(50.0));
+        assert!(norm.normalize_real(meta(&dev, 1, 10), &[sample(PenPhase::Down, [f32::NAN, 10.], 10)]).is_empty());
+        assert!(norm.normalize_real(meta(&dev, 1, 10), &[sample(PenPhase::Down, [1500., 10.], 10)]).is_empty());
+
+        let batches = norm.normalize_real(
+            meta(&dev, 1, 20),
+            &[
+                sample(PenPhase::Down, [100., 100.], 10),
+                sample(PenPhase::Move, [f32::INFINITY, 100.], 12),
+                sample(PenPhase::Move, [-200., 100.], 14),
+                sample(PenPhase::Move, [120., 110.], 16),
+                sample(PenPhase::Up, [f32::NAN, 110.], 15),
+            ],
+        );
+        assert_eq!(batches.len(), 1);
+        let emitted = batches[0].samples();
+        assert_eq!(emitted.len(), 3);
+        assert_eq!(emitted[0].position, [100., 100.]);
+        assert_eq!(emitted[1].position, [120., 110.]);
+        assert_eq!((emitted[2].phase, emitted[2].position, emitted[2].time_ns), (PenPhase::Cancel, [120., 110.], 16));
+        assert!(!norm.is_active());
+    }
+
+    #[test]
+    fn normalizer_accepts_only_strictly_future_monotonic_predictions_for_active_contact() {
+        let dev = device(1);
+        let mut norm = ContactNormalizer::new();
+        assert!(norm.normalize_predicted(meta(&dev, 1, 10), &[sample(PenPhase::Move, [20., 20.], 20)]).is_empty());
+
+        norm.normalize_real(meta(&dev, 1, 10), &[sample(PenPhase::Down, [10., 10.], 100)]);
+        let predicted = norm.normalize_predicted(
+            meta(&dev, 1, 100),
+            &[
+                sample(PenPhase::Move, [11., 10.], 100),
+                sample(PenPhase::Move, [12., 10.], 90),
+                sample(PenPhase::Move, [13., 10.], 108),
+                sample(PenPhase::Move, [14., 10.], 108),
+                sample(PenPhase::Move, [15., 10.], 104),
+                sample(PenPhase::Up, [16., 10.], 116),
+                sample(PenPhase::Move, [17., 10.], 116),
+            ],
+        );
+        assert_eq!(predicted.len(), 1);
+        assert_eq!(predicted[0].validate(), Ok(()));
+        let times: Vec<_> = predicted[0].samples().iter().map(|s| s.time_ns).collect();
+        assert_eq!(times, vec![108, 116]);
+        assert_eq!(
+            predicted[0].sample_flags(predicted[0].last()),
+            SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::MEASURED_TILT.0 | SampleFlags::PREDICTED.0)
+        );
+    }
+
+    #[test]
+    fn normalizer_validates_corrections_and_cancel_active() {
+        let dev = device(1);
+        let mut norm = ContactNormalizer::new();
+        norm.normalize_real(meta(&dev, 1, 10), &[sample(PenPhase::Down, [10., 20.], 50)]);
+        let canceled = norm.cancel_active(meta(&dev, 1, 40)).expect("active contact cancels");
+        assert_eq!((canceled.first().phase, canceled.first().position, canceled.first().time_ns), (PenPhase::Cancel, [10., 20.], 50));
+        assert!(!norm.is_active());
+
+        let token = NonZeroU64::new(7).unwrap();
+        let bad = sample(PenPhase::Move, [10., 20.], 50);
+        let good = Sample { estimate: Some(Estimate { token, more_expected: false }), ..bad };
+        let corrections = norm.normalize_correction(meta(&dev, 1, 60), &[bad, good]);
+        assert_eq!(corrections.len(), 1);
+        assert_eq!(corrections[0].samples().len(), 1);
+        assert_eq!(corrections[0].validate(), Ok(()));
     }
 }

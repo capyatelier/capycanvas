@@ -722,11 +722,11 @@ impl ContentEventSink for CapyContentSink {
             }
             RoutedContentEvent::Scroll(scroll) => self.owner.send(OwnerMsg::Scroll(scroll)),
             RoutedContentEvent::Contact { batch, .. } => {
-                let info = self.resolve_pen_info(&batch.device);
+                let info = self.resolve_pen_info(batch.device());
                 self.owner.send(OwnerMsg::Contact { batch, info });
             }
             RoutedContentEvent::PenSurfaceContact { batch } => {
-                let info = self.resolve_pen_info(&batch.device);
+                let info = self.resolve_pen_info(batch.device());
                 self.owner.send(OwnerMsg::PenSurfaceContact { batch, info });
             }
             RoutedContentEvent::ContentGeometry { layout } => {
@@ -1515,9 +1515,10 @@ mod tests {
         let turned = Arc::new(InputDevice { tilt_frame: [[0., 1.], [-1., 0.]], ..InputDevice::clone(&upright) });
         let sample = content_input::Sample { position: [1., 1.], pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns: 1,
             phase: PenPhase::Hover, estimate: None };
+        let mut normalizer = content_input::ContactNormalizer::new();
         for (device, swap) in [(&upright, false), (&upright, false), (&turned, true)] {
-            let batch = content_input::ContentBatch::new(Arc::clone(device), 4, content_input::ToolKind::Pen, content_input::BatchKind::Real,
-                content_input::SampleFlags::NONE, 1, content_input::SampleRun::new(sample));
+            let meta = content_input::BatchMeta::new(Arc::clone(device), 4, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, 1);
+            let batch = normalizer.normalize_real(meta, &[sample]).pop().unwrap();
             sink.on_content_event(RoutedContentEvent::Contact { batch, route: ctk_runtime::router::ContactRoute::Direct });
             let Ok(OwnerMsg::Contact { info, .. }) = inbox.try_recv() else { panic!("expected a pen contact") };
             assert_eq!(info.native_to_surface.swap, swap);
@@ -1889,10 +1890,11 @@ mod tests {
 
         let (_, label_p, _) = &blend_choices[1];
         let pen_device = Arc::new(test_pen_device(7, 0, 0, "Pen", 0, 0));
-        let pen = |router: &mut InputRouter, surface: Option<PopupSurface>, phase, position: [f32; 2], time_ns| {
+        let mut normalizer = content_input::ContactNormalizer::new();
+        let mut pen = |router: &mut InputRouter, surface: Option<PopupSurface>, phase, position: [f32; 2], time_ns| {
             let sample = content_input::Sample { position, pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
-            let batch = content_input::ContentBatch::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::BatchKind::Real,
-                content_input::SampleFlags::NONE, time_ns, content_input::SampleRun::new(sample));
+            let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, time_ns);
+            let batch = normalizer.normalize_real(meta, &[sample]).pop().unwrap();
             let mut to_content = false;
             router.handle(RouterInput::Contact(ContactInput { surface, batch, scale: 1., modifiers: mods, press_grant: None }), |action| {
                 to_content |= matches!(action, RouterAction::ContentContact { .. });

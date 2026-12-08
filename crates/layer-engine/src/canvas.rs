@@ -10957,4 +10957,135 @@ mod tests {
             assert_eq!(preview_dabs, live_dabs, "{preset:?} {tool:?} {taper_mode:?}");
         }
     }
+
+    #[test]
+    fn equal_and_backwards_timestamps_never_throw_pencil_dabs_beyond_input_path() {
+        for (smoothing, feedback_enabled) in [(0.0, false), (0.1, false), (0.0, true), (0.1, true)] {
+            let (mut input, mut live) = engine("pencil-monotonic", 1024, 512);
+            let mut brush = default_brush(DefaultBrushPreset::Pencil);
+            brush.diameter = 14.0;
+            brush.opacity = 0.7;
+            brush.stabilization.strength = smoothing;
+            live.set_brush(brush).unwrap();
+            live.set_instant_feedback(InstantFeedbackConfig {
+                enabled: feedback_enabled,
+                use_platform_prediction: false,
+                timestamp_resolution_micros: 1_000,
+                ..Default::default()
+            })
+            .unwrap();
+            live.render_frame().unwrap();
+            let transform = *live.transforms.back().unwrap();
+            let view_revision = transform.revision;
+            let device = std::sync::Arc::new(content_input::InputDevice::pen(
+                1,
+                content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0),
+                content_input::DeviceFeatures::HISTORY,
+                1,
+            ));
+
+            let path = [
+                (120.0f32, 220.0f32, 0u64),
+                (140.0, 222.0, 0),
+                (160.0, 226.0, 0),
+                (180.0, 232.0, 1),
+                (200.0, 238.0, 1),
+                (380.0, 420.0, 0),
+                (220.0, 244.0, 4),
+                (240.0, 250.0, 2),
+                (260.0, 256.0, 8),
+                (280.0, 260.0, 8),
+                (300.0, 264.0, 12),
+                (320.0, 268.0, 11),
+            ];
+            let base_ns = 1_000_000_000u64;
+            let mut normalizer = content_input::ContactNormalizer::with_bounds(
+                content_input::SurfaceBounds::from_size(1024.0, 512.0),
+            );
+            let mut pen_input = crate::PenInput::default();
+            let mut accepted_bounds = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+            let mut seq = 0u64;
+            let raw: Vec<content_input::Sample> = path
+                .iter()
+                .enumerate()
+                .map(|(index, &(x, y, ms))| {
+                    let phase = if index == 0 {
+                        PenPhase::Down
+                    } else if index + 1 == path.len() {
+                        PenPhase::Up
+                    } else {
+                        PenPhase::Move
+                    };
+                    content_input::Sample {
+                        position: [x, y],
+                        pressure: if phase == PenPhase::Up { 0.0 } else { 0.65 },
+                        tilt: [0.3, -0.2],
+                        twist: 0.0,
+                        distance: 0.0,
+                        time_ns: base_ns + ms * 1_000_000,
+                        phase,
+                        estimate: None,
+                    }
+                })
+                .collect();
+            let meta = content_input::BatchMeta::new(
+                device,
+                1,
+                ToolKind::Pen,
+                SampleFlags::MEASURED_TILT,
+                base_ns + 20_000_000,
+            )
+            .with_view_revision(view_revision);
+            for batch in normalizer.normalize_real(meta, &raw) {
+                for sample in batch.samples() {
+                    seq += 1;
+                    let ev = PenEvent::from_sample(&batch, sample, seq);
+                    if let Some(filtered) = pen_input.filter(ev) {
+                        let doc_pos = transform.map(filtered.surface_position);
+                        accepted_bounds.0 = accepted_bounds.0.min(doc_pos.x);
+                        accepted_bounds.1 = accepted_bounds.1.max(doc_pos.x);
+                        accepted_bounds.2 = accepted_bounds.2.min(doc_pos.y);
+                        accepted_bounds.3 = accepted_bounds.3.max(doc_pos.y);
+                        input.push(filtered).unwrap();
+                        live.render_frame_at(filtered.timestamp_ns + 1_000_000).unwrap();
+                        let reach = if feedback_enabled { 48.0 } else { 14.0 };
+                        for dab in live.backend().persistent.iter().chain(&live.backend().preview) {
+                            assert!(
+                                dab.center.x >= accepted_bounds.0 - reach
+                                    && dab.center.x <= accepted_bounds.1 + reach
+                                    && dab.center.y >= accepted_bounds.2 - reach
+                                    && dab.center.y <= accepted_bounds.3 + reach,
+                                "smoothing={smoothing} feedback={feedback_enabled}: dab {:?} left path reach {:?}",
+                                dab.center,
+                                accepted_bounds
+                            );
+                        }
+                    }
+                }
+            }
+            let mut clock = base_ns + 20_000_000;
+            while live.completed_stroke.is_none()
+                || live.has_pending_input()
+                || live.has_pending_document_edits()
+            {
+                clock += 5_000_000;
+                live.render_frame_at(clock).unwrap();
+            }
+            let committed = live.completed_stroke.clone().expect("pencil stroke committed");
+            let mut dabs = Vec::new();
+            DabGenerator::generate(&committed, live.document().composition().color.space, &mut dabs);
+            assert!(!dabs.is_empty());
+            for dab in &dabs {
+                assert!(
+                    dab.center.x >= accepted_bounds.0 - 14.0
+                        && dab.center.x <= accepted_bounds.1 + 14.0
+                        && dab.center.y >= accepted_bounds.2 - 14.0
+                        && dab.center.y <= accepted_bounds.3 + 14.0,
+                    "smoothing={smoothing} feedback={feedback_enabled}: committed dab {:?} left path reach {:?}",
+                    dab.center,
+                    accepted_bounds
+                );
+            }
+        }
+    }
 }

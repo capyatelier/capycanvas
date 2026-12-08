@@ -18,6 +18,8 @@ mod ime;
 mod languages;
 #[cfg(target_arch = "wasm32")]
 mod launch;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod pointer;
 #[cfg(target_arch = "wasm32")]
 mod services;
 #[cfg(target_arch = "wasm32")]

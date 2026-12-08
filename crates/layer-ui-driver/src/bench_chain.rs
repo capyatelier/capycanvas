@@ -1557,12 +1557,14 @@ pub fn run_native_bench_chain(app_id: &str, launch_app: AppLauncher) {
                             buttons: 1,
                             tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
                         });
-                        let send = |phase, position: [f32; 2], pressure| {
+                        let mut normalizer = content_input::ContactNormalizer::new();
+                        let mut send = |phase, position: [f32; 2], pressure| {
                             let time_ns = monotonic_ns();
                             let sample = content_input::Sample { position, pressure, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
-                            let batch = content_input::ContentBatch::new(Arc::clone(&device), 99, content_input::ToolKind::Pen,
-                                content_input::BatchKind::Real, content_input::SampleFlags::NONE, time_ns, content_input::SampleRun::new(sample));
-                            owner.send(layer_ui_owner::owner_state::OwnerMsg::Contact { batch, info: Arc::clone(&info) });
+                            let meta = content_input::BatchMeta::new(Arc::clone(&device), 99, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, time_ns);
+                            if let Some(batch) = normalizer.normalize_real_one(meta, sample) {
+                                owner.send(layer_ui_owner::owner_state::OwnerMsg::Contact { batch, info: Arc::clone(&info) });
+                            }
                         };
                         let mut seq = 1u64;
                         let mut phase = layer_engine::PenPhase::Down;

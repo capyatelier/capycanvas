@@ -20,7 +20,7 @@ use ctk_runtime::platform::{
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput,
 };
-use content_input::{ContentBatch, Sample, SampleRun};
+use content_input::ContentBatch;
 use ctk_runtime::router::ContactInput;
 use ctk_runtime::state::{
     CanvasGeometryGate, CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
@@ -712,17 +712,18 @@ impl ShellState {
     }
 
 
-    pub(crate) fn contact(&mut self, mut batch: ContentBatch) {
+    pub(crate) fn contact(&mut self, batch: ContentBatch) {
         let scale = self.scale();
         let [x, y] = batch.last().position;
         let popup = self.popup_hit([x / scale, y / scale]);
-        if let Some((_, [local_x, local_y])) = popup {
-            let origin = [x - local_x * scale, y - local_y * scale];
-            let moved: Vec<_> = batch.samples.as_slice().iter()
-                .map(|sample| Sample { position: [sample.position[0] - origin[0], sample.position[1] - origin[1]], ..*sample })
-                .collect();
-            batch.samples = SampleRun::runs(&moved).next().unwrap_or(batch.samples);
-        }
+        let batch = match popup {
+            Some((_, [local_x, local_y])) => {
+                let offset = [local_x * scale - x, local_y * scale - y];
+                let Some(shifted) = batch.translated(offset) else { return };
+                shifted
+            }
+            None => batch,
+        };
         let surface = popup.map(|(surface, _)| surface);
         self.route(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers: crate::text_input::no_modifiers(), press_grant: None }));
     }

@@ -1,13 +1,16 @@
 use crate::a11y::WebAccessibility;
 use crate::clock::{event_ns, now_ns};
 use crate::host::{self, FrameLoopHost};
+use crate::pointer::{
+    RawWebPointerEvent, RawWebPointerSample, WebPointerKind, WebPointerNormalizer, logical_from_client,
+};
 use crate::surface_policy::{
     SurfaceEvent, SurfacePointerKind, apply_editable_text_surface, apply_non_text_surface, classify_event_target,
     should_prevent_default,
 };
 use ctk_loop::{ExitNotice, Handled, LoopBody, LoopWaker, ShellJoin};
-use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
-use ctk::{KeyModifiers, MouseButton, PointerPhase};
+use content_input::{Axes, DeviceFeatures, InputDevice};
+use ctk::{KeyModifiers, MouseButton};
 use crate::ime::{DomText, WebTextInput, input_mode};
 use ctk_runtime::ime::{ImeComposer, ImeFocus};
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
@@ -30,14 +33,19 @@ use wasm_bindgen::JsCast;
 
 #[wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(extends = web_sys::MouseEvent)]
+    type PreciseMouseEvent;
+    #[wasm_bindgen(method, getter, js_name = clientX)]
+    fn client_x(this: &PreciseMouseEvent) -> f64;
+    #[wasm_bindgen(method, getter, js_name = clientY)]
+    fn client_y(this: &PreciseMouseEvent) -> f64;
+
     #[wasm_bindgen(extends = web_sys::PointerEvent)]
-    type PreciseEvent;
-    #[wasm_bindgen(method, getter, js_name = offsetX)]
-    fn offset_x(this: &PreciseEvent) -> f64;
-    #[wasm_bindgen(method, getter, js_name = offsetY)]
-    fn offset_y(this: &PreciseEvent) -> f64;
+    type PrecisePointerEvent;
+    #[wasm_bindgen(method, js_name = getCoalescedEvents)]
+    fn coalesced_events(this: &PrecisePointerEvent) -> js_sys::Array;
     #[wasm_bindgen(method, js_name = getPredictedEvents)]
-    fn predicted_events(this: &PreciseEvent) -> js_sys::Array;
+    fn predicted_events(this: &PrecisePointerEvent) -> js_sys::Array;
 }
 
 const LAYERS: [&str; 3] = ["content", "menu", "tooltip"];
@@ -134,7 +142,9 @@ struct WebShell {
     scale: f64,
     physical: [u32; 2],
     serial: u32,
-    pen: Arc<InputDevice>,
+    pointers: WebPointerNormalizer,
+    has_coalesced: bool,
+    has_predicted: bool,
     cursors: ctk::CursorDecision,
     cursor_device: ctk::CursorDevice,
     keyboard: crate::browser::KeyboardPlatform,
@@ -186,8 +196,15 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
         let text = text_target(&document, &root);
         let (link, bind) = ShellLink::new(shared, comp_tx, ui_tx);
         let frame_gate = Arc::new(FrameCallbackGate::default());
-        let pen = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0),
-            DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::HOVER.0 | DeviceFeatures::ERASER.0), 2));
+        let has_coalesced = pointer_event_has_method("getCoalescedEvents");
+        let has_predicted = pointer_event_has_method("getPredictedEvents");
+        let features = DeviceFeatures(
+            (if has_coalesced { DeviceFeatures::HISTORY.0 } else { 0 })
+                | (if has_predicted { DeviceFeatures::PREDICTION.0 } else { 0 })
+                | DeviceFeatures::HOVER.0
+                | DeviceFeatures::ERASER.0,
+        );
+        let pen = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0), features, 2));
         let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio()).max(0.5);
         EXIT.with(|exit| *exit.borrow_mut() = Exit::default());
         #[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]
@@ -200,7 +217,9 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             scale,
             physical: [0, 0],
             serial: 0,
-            pen,
+            pointers: WebPointerNormalizer::new(pen),
+            has_coalesced,
+            has_predicted,
             cursors: ctk::CursorDecision::uniform(ctk_scene::CursorIcon::Default),
             cursor_device: ctk::CursorDevice::Pointer,
             keyboard: crate::browser::browser_keyboard_platform(),
@@ -341,7 +360,10 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     });
     on(document, "keyup", |shell, event| { shell.key(event, false); });
     on(&window, "focus", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(true)));
-    on(&window, "blur", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(false)));
+    on(&window, "blur", |shell, _| {
+        shell.cancel_active_pen(now_ns());
+        shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(false));
+    });
     let pages: [(&web_sys::EventTarget, &'static str); 5] =
         [(document, "visibilitychange"), (document, "freeze"), (document, "resume"), (&window, "pagehide"), (&window, "pageshow")];
     for (target, name) in pages {
@@ -370,6 +392,13 @@ fn leave_guard() -> Option<Listener> {
     });
     target.add_event_listener_with_callback("beforeunload", closure.as_ref().unchecked_ref()).ok()?;
     Some(Listener { target, name: "beforeunload", closure })
+}
+
+fn pointer_event_has_method(name: &str) -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"PointerEvent".into())
+        .and_then(|ctor| js_sys::Reflect::get(&ctor, &"prototype".into()))
+        .and_then(|prototype| js_sys::Reflect::get(&prototype, &name.into()))
+        .is_ok_and(|value| value.is_function())
 }
 
 fn observes_device_pixels() -> bool {
@@ -425,6 +454,7 @@ impl WebShell {
         }
         self.physical = physical;
         self.scale = scale;
+        self.pointers.set_physical_size(physical, scale);
         let canvas = &self.layers[0];
         canvas.set_width(physical[0]);
         canvas.set_height(physical[1]);
@@ -466,7 +496,7 @@ impl WebShell {
         let Some(transfer) = event.data_transfer() else { return };
         if !transfer.types().iter().any(|kind| kind.as_string().as_deref() == Some("Files")) { return; }
         event.prevent_default();
-        let position = [event.offset_x() as f32, event.offset_y() as f32];
+        let Some(position) = self.mouse_logical(event.as_ref()) else { return };
         let time_ns = event_ns(event.time_stamp());
         match event.type_().as_str() {
             "dragleave" => {
@@ -538,9 +568,68 @@ impl WebShell {
     }
 
     fn lifecycle(&mut self, state: Lifecycle) {
+        if !state.presents() {
+            self.cancel_active_pen(now_ns());
+        }
         let link = &self.input.link;
         PlatformEvent::Lifecycle(state).publish(&link.core, &link.comp_tx, &link.ui_tx);
         host::set_visible(state.presents());
+    }
+
+    fn root_origin(&self) -> [f64; 2] {
+        let rect = self.root.get_bounding_client_rect();
+        [rect.left(), rect.top()]
+    }
+
+    fn mouse_logical(&self, event: &web_sys::MouseEvent) -> Option<[f32; 2]> {
+        let precise: &PreciseMouseEvent = event.unchecked_ref();
+        logical_from_client([precise.client_x(), precise.client_y()], self.root_origin())
+    }
+
+    fn raw_pointer_event(&self, kind: WebPointerKind, event: &web_sys::PointerEvent, include_predicted: bool, receipt_ns: u64) -> RawWebPointerEvent {
+        let coalesced = if self.has_coalesced && kind == WebPointerKind::Move {
+            event
+                .unchecked_ref::<PrecisePointerEvent>()
+                .coalesced_events()
+                .iter()
+                .filter_map(|value| value.dyn_into::<web_sys::PointerEvent>().ok())
+                .map(|sub| raw_pointer_sample(&sub))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let predicted = if include_predicted && self.has_predicted && kind == WebPointerKind::Move {
+            event
+                .unchecked_ref::<PrecisePointerEvent>()
+                .predicted_events()
+                .iter()
+                .filter_map(|value| value.dyn_into::<web_sys::PointerEvent>().ok())
+                .map(|sub| raw_pointer_sample(&sub))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        RawWebPointerEvent {
+            kind,
+            sample: raw_pointer_sample(event),
+            root_origin_xy: self.root_origin(),
+            scale: self.scale,
+            coalesced,
+            predicted,
+            receipt_ns,
+        }
+    }
+
+    fn cancel_active_pen(&mut self, receipt_ns: u64) {
+        let Some(batch) = self.pointers.cancel_active_pen(receipt_ns) else { return };
+        let closed = self.input.route(RouterInput::Contact(ContactInput {
+            surface: None,
+            batch,
+            scale: self.scale as f32,
+            modifiers: KeyModifiers::default(),
+            press_grant: None,
+        }));
+        self.hide_popups(closed);
     }
 
     fn surface_event(&mut self, event: web_sys::Event) {
@@ -570,11 +659,15 @@ impl WebShell {
             self.cursor_device = device;
             self.apply_cursor();
         }
-        if kind == "lostpointercapture" && event.pointer_type() != "mouse" { return; }
         match event.pointer_type().as_str() {
             "mouse" => self.mouse(&kind, &event),
             "pen" => self.pen(&kind, &event),
-            _ => self.touch(&kind, &event),
+            _ => {
+                if kind == "lostpointercapture" {
+                    return;
+                }
+                self.touch(&kind, &event);
+            }
         }
     }
 
@@ -585,7 +678,7 @@ impl WebShell {
     }
 
     fn mouse(&mut self, kind: &str, event: &web_sys::PointerEvent) {
-        let position = logical(event);
+        let Some(position) = self.mouse_logical(event.as_ref()) else { return };
         let (scale, modifiers, time_ns) = (self.scale as f32, modifiers(self.keyboard, event), event_ns(event.time_stamp()));
         let closed = match kind {
             "pointermove" => self.input.mouse_move(position, scale, modifiers, Some(ctk_runtime::router::MouseButtons(crate::browser::held_mouse_buttons(event.buttons(), self.control_click))), time_ns),
@@ -617,18 +710,13 @@ impl WebShell {
     }
 
     fn touch(&mut self, kind: &str, event: &web_sys::PointerEvent) {
-        let phase = match kind {
-            "pointerdown" => PointerPhase::Down,
-            "pointermove" => PointerPhase::Move,
-            "pointerup" => PointerPhase::Up,
-            "pointercancel" => PointerPhase::Cancel,
-            _ => return,
-        };
+        let Some(pointer_kind) = WebPointerKind::from_dom(kind) else { return };
         let receipt_ns = now_ns();
+        let raw = self.raw_pointer_event(pointer_kind, event, false, receipt_ns);
         let mut closed = Vec::new();
-        for sample in samples(event, phase == PointerPhase::Move) {
-            let time = InputTimestamp::new(event_ns(sample.time_stamp()).min(receipt_ns), receipt_ns);
-            closed.extend(self.input.touch(event.pointer_id(), phase, logical(&sample), self.scale as f32, time));
+        for sample in self.pointers.normalize_touch(&raw) {
+            let time = InputTimestamp::new(sample.event_ns, sample.receipt_ns);
+            closed.extend(self.input.touch(sample.pointer_id, sample.phase, sample.position_logical, self.scale as f32, time));
         }
         self.hide_popups(closed);
         host::wake();
@@ -640,62 +728,16 @@ impl WebShell {
     }
 
     fn pen(&mut self, kind: &str, event: &web_sys::PointerEvent) {
+        let Some(pointer_kind) = WebPointerKind::from_dom(kind) else { return };
         let receipt_ns = now_ns();
-        let contact = crate::formats::pen_contact(event.pointer_id());
-        let pressed = event.buttons() & 1 != 0;
-        let phase = match kind {
-            "pointerdown" => {
-                let _ = self.root.set_pointer_capture(event.pointer_id());
-                PenPhase::Down
-            }
-            "pointermove" if pressed => PenPhase::Move,
-            "pointermove" => PenPhase::Hover,
-            "pointerup" => PenPhase::Up,
-            "pointercancel" => PenPhase::Cancel,
-            _ => {
-                let closed = self.input.route(RouterInput::ContactLeave { contact, time_ns: event_ns(event.time_stamp()) });
-                return self.hide_popups(closed);
-            }
-        };
-        let eraser = event.buttons() & 32 != 0;
-        let tool = if eraser { ToolKind::Eraser } else { ToolKind::Pen };
-        let flags = SampleFlags(SampleFlags::MEASURED_TILT.0 | if eraser { SampleFlags::INVERTED.0 } else { 0 });
-        let real: Vec<Sample> = samples(event, phase == PenPhase::Move || phase == PenPhase::Hover)
-            .iter()
-            .map(|sample| self.pen_sample(sample, PenPhase::Move, receipt_ns))
-            .collect();
-        let mut closed = self.route_pen(contact, tool, flags, BatchKind::Real, with_phase(real, phase), modifiers(self.keyboard, event), receipt_ns);
-        if phase == PenPhase::Move {
-            let predicted: Vec<Sample> = event.unchecked_ref::<PreciseEvent>().predicted_events().iter()
-                .filter_map(|value| value.dyn_into::<web_sys::PointerEvent>().ok())
-                .map(|sample| self.pen_sample(&sample, PenPhase::Move, receipt_ns))
-                .collect();
-            closed.extend(self.route_pen(contact, tool, flags, BatchKind::Predicted, predicted, modifiers(self.keyboard, event), receipt_ns));
+        let raw = self.raw_pointer_event(pointer_kind, event, true, receipt_ns);
+        let output = self.pointers.normalize_pen(&raw);
+        if let Some(pointer_id) = output.capture_pointer {
+            let _ = self.root.set_pointer_capture(pointer_id);
         }
-        self.hide_popups(closed);
-    }
-
-    fn pen_sample(&self, event: &web_sys::PointerEvent, phase: PenPhase, receipt_ns: u64) -> Sample {
-        let [x, y] = logical(event);
-        let scale = self.scale as f32;
-        Sample {
-            position: [x * scale, y * scale],
-            pressure: event.pressure(),
-            tilt: [(event.tilt_x() as f32).to_radians(), (event.tilt_y() as f32).to_radians()],
-            twist: (event.twist() as f32).to_radians(),
-            distance: 0.0,
-            time_ns: event_ns(event.time_stamp()).min(receipt_ns),
-            phase,
-            estimate: None,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn route_pen(&mut self, contact: u64, tool: ToolKind, flags: SampleFlags, kind: BatchKind, samples: Vec<Sample>,
-        modifiers: KeyModifiers, receipt_ns: u64) -> Vec<PopupSlot> {
+        let modifiers = modifiers(self.keyboard, event);
         let mut closed = Vec::new();
-        for run in SampleRun::runs(&samples) {
-            let batch = ContentBatch::new(Arc::clone(&self.pen), contact, tool, kind, flags, receipt_ns, run);
+        for batch in output.batches {
             closed.extend(self.input.route(RouterInput::Contact(ContactInput {
                 surface: None,
                 batch,
@@ -704,7 +746,10 @@ impl WebShell {
                 press_grant: None,
             })));
         }
-        closed
+        if let Some((contact, time_ns)) = output.leave {
+            closed.extend(self.input.route(RouterInput::ContactLeave { contact, time_ns }));
+        }
+        self.hide_popups(closed);
     }
 
     fn wheel(&mut self, event: web_sys::Event) {
@@ -716,7 +761,7 @@ impl WebShell {
             web_sys::WheelEvent::DOM_DELTA_PAGE => ScrollMotion::wheel(delta.map(|pages| (pages * 120.0 * 3.0).round() as i32)),
             _ => ScrollMotion::pixels(ScrollSource::Wheel, delta),
         };
-        let position = [event.offset_x() as f32, event.offset_y() as f32];
+        let Some(position) = self.mouse_logical(event.as_ref()) else { return };
         let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
         let closed = self.input.scroll(position, self.scale as f32, motion, modifiers, event_ns(event.time_stamp()));
         self.hide_popups(closed);
@@ -875,9 +920,19 @@ impl LoopBody for ShellCommands {
     }
 }
 
-fn logical(event: &web_sys::PointerEvent) -> [f32; 2] {
-    let precise: &PreciseEvent = event.unchecked_ref();
-    [precise.offset_x() as f32, precise.offset_y() as f32]
+fn raw_pointer_sample(event: &web_sys::PointerEvent) -> RawWebPointerSample {
+    let mouse: &web_sys::MouseEvent = event.as_ref();
+    let precise: &PreciseMouseEvent = mouse.unchecked_ref();
+    RawWebPointerSample {
+        pointer_id: event.pointer_id(),
+        pointer_type: event.pointer_type(),
+        client_xy: [precise.client_x(), precise.client_y()],
+        buttons: event.buttons(),
+        pressure: event.pressure(),
+        tilt_deg: [event.tilt_x(), event.tilt_y()],
+        twist_deg: event.twist(),
+        time_stamp_ms: event.time_stamp(),
+    }
 }
 
 fn modifiers(keyboard: crate::browser::KeyboardPlatform, event: &web_sys::PointerEvent) -> KeyModifiers {
@@ -886,24 +941,6 @@ fn modifiers(keyboard: crate::browser::KeyboardPlatform, event: &web_sys::Pointe
 
 fn held_modifiers(keyboard: crate::browser::KeyboardPlatform, [ctrl, shift, alt, logo]: [bool; 4]) -> KeyModifiers {
     KeyModifiers { ctrl, shift, alt, logo, primary_modifier: keyboard.primary_modifier() }
-}
-
-fn samples(event: &web_sys::PointerEvent, coalesced: bool) -> Vec<web_sys::PointerEvent> {
-    let history: Vec<_> = if coalesced {
-        event.get_coalesced_events().iter().filter_map(|value| value.dyn_into::<web_sys::PointerEvent>().ok()).collect()
-    } else {
-        Vec::new()
-    };
-    if history.is_empty() { vec![event.clone()] } else { history }
-}
-
-fn with_phase(mut samples: Vec<Sample>, phase: PenPhase) -> Vec<Sample> {
-    let last = samples.len().saturating_sub(1);
-    for (index, sample) in samples.iter_mut().enumerate() {
-        sample.phase = if index == last || phase == PenPhase::Hover { phase } else { PenPhase::Move };
-        sample.pressure = sample.gated_pressure();
-    }
-    samples
 }
 
 struct WebShellHandle(Arc<dyn LoopWaker>);
