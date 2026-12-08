@@ -65,6 +65,20 @@ fn liquify_adjust_unchanged_amount_keeps_history_and_pending_adjustment_stays_op
 }
 
 #[test]
+fn liquify_adjust_shows_amount_in_the_tool_panel_without_a_saved_panel_choice() {
+    let mut s = deformed();
+    let panel = |s: &UiSession<Recorder>| s.state.tool_panel_settings().map(|setting| setting.id).collect::<Vec<_>>();
+    assert!(s.state.key_settings.is_some());
+    assert!(!panel(&s).contains(&"liquify_amount"));
+    invoke(&mut s, CommandId::LiquifyAdjust);
+    assert!(panel(&s).contains(&"liquify_amount"));
+    assert!(!s.tools.panel.contains_key(&s.state.brush.preset));
+    invoke(&mut s, CommandId::LiquifyAdjust);
+    for frame in 1..=3 { s.frame(frame, frame).unwrap(); }
+    assert!(!panel(&s).contains(&"liquify_amount"));
+}
+
+#[test]
 fn liquify_adjust_zero_keeps_controls_until_reset_and_undo_restores_deformation() {
     let mut s = deformed();
     let before = s.engine.document().clone();

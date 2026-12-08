@@ -1179,7 +1179,7 @@ pub(crate) fn row(id: &str) -> &str {
     }
 }
 
-const ALWAYS_IN_PANEL: [&str; 6] = ["size", "flow", "strength", "watercolor_strength", "smoothing_strength", "drying_time"];
+const ALWAYS_IN_PANEL: [&str; 7] = ["size", "flow", "strength", "watercolor_strength", "smoothing_strength", "drying_time", "liquify_amount"];
 
 pub(crate) fn always_in_panel(id: &str) -> bool {
     ALWAYS_IN_PANEL.contains(&id)
