@@ -879,6 +879,7 @@ dependencies = [
 name = "ctk-loop"
 version = "1.2.0"
 dependencies = [
+ "error-sink",
  "libc",
 ]
 
@@ -1119,6 +1120,10 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "error-sink"
+version = "1.2.0"
 
 [[package]]
 name = "etagere"
@@ -2022,8 +2027,8 @@ version = "1.2.0"
 dependencies = [
  "ash",
  "crc32fast",
- "ctk-loop",
  "display-geometry",
+ "error-sink",
  "futures-channel",
  "futures-util",
  "image-webp",

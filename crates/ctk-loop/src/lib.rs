@@ -10,19 +10,7 @@ pub use frame::{Delivery, FrameKind, FramePeriod, FrameRequests, FrameScheduler,
 pub use stepped::SteppedLoopHost;
 pub use worker::{PendingJobs, Settled, WorkerCall, WorkerDone, WorkerJob, WorkerLane, WorkerReply, WorkerRunner, lane_workers};
 
-static ERROR_SINK: OnceLock<fn(&str)> = OnceLock::new();
-
-pub fn set_error_sink(sink: fn(&str)) {
-    let _ = ERROR_SINK.set(sink);
-}
-
-pub fn report_error(message: impl std::fmt::Display) {
-    let text = message.to_string();
-    match ERROR_SINK.get() {
-        Some(sink) => sink(&text),
-        None => eprintln!("{text}"),
-    }
-}
+pub use error_sink::{report_error, set_error_sink};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;

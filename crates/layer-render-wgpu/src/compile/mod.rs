@@ -330,7 +330,7 @@ impl Needs {
 }
 
 fn report(message: std::fmt::Arguments<'_>) {
-    ctk_loop::report_error(message);
+    error_sink::report_error(message);
 }
 
 fn wake_owners(wakes:impl IntoIterator<Item=(u64,Arc<dyn Fn()+Send+Sync>)>,mut fail:impl FnMut(u64,String)) {

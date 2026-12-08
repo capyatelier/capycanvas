@@ -1,0 +1,9 @@
+[package]
+name = "error-sink"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Process-wide error reporting that each platform shell routes to its log"
+
+[dependencies]
