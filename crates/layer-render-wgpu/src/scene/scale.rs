@@ -1241,7 +1241,7 @@ impl Cache {
         } else if !composes.is_empty() || !copies.is_empty() || !halves.is_empty() || self.graph.prepared.is_some() || transition {
             let root = self.graph.root.clone().expect("prepared composition graph");
             let input = input_plan(self.plan, packet.scene,Some(self.graph.objects()));
-            let tiled = use_tiles(r, self.plan, packet, Some(scene)) && !(self.plan.level > 0 && root.fused_transform(r));
+            let tiled = use_tiles(r, self.plan, packet, Some(scene)) && !(self.plan.level > 0 && self.graph.fused_transform(r, &root));
             let view=work_view(packet,0);
             composes.sort_by_cached_key(|region|(!budget.required(class(*region)),!self.streaming(*region).is_ok_and(|streaming|streaming),centre_distance(view,*region)));
             let sources=match pivot {Some(allowance) if !stroking=>self.prepare_edit_sources(scene,r,packet,encoder,budget,allowance)?,_=>Default::default()};
@@ -1491,7 +1491,7 @@ impl Cache {
         let Some(root)=self.graph.root.clone() else {return Ok(built);};
         let declarations=self.declarations();
         let input=input_plan(self.plan,packet.scene,Some(self.graph.objects()));
-        let tiled=use_tiles(r,self.plan,packet,Some(scene)) && !(self.plan.level>0 && root.fused_transform(r));
+        let tiled=use_tiles(r,self.plan,packet,Some(scene)) && !(self.plan.level>0 && self.graph.fused_transform(r,&root));
         let at_rest=self.at_rest(r,packet);
         let mut regions=regions;
         regions.sort_by_cached_key(|region|!self.streaming(*region).is_ok_and(|streaming|streaming));

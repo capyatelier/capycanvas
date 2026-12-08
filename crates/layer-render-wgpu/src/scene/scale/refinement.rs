@@ -215,7 +215,7 @@ impl Cache {
         if self.graph.parts.is_none() || self.pivot_missing(region) {return Vec::new();}
         let root=self.graph.root.as_ref().unwrap();
         let tiled=(self.graph.pivot_candidates.is_some() || use_tiles(r,self.plan,packet,Some(scene)))
-            && !(self.plan.level>0 && root.fused_transform(r));
+            && !(self.plan.level>0 && self.graph.fused_transform(r,root));
         self.region_sources_in(scene,r,packet,region,tiled,true)
     }
     fn pivot_pending_requests(&self,scene:&Scene,r:&WgpuRasterizer,packet:FramePacket<'_>)->Vec<(SourceTarget,SourceRequest)> {

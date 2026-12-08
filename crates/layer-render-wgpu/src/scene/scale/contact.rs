@@ -232,7 +232,7 @@ impl Contact {
 
 impl Cache {
     fn tiled(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,root:&graph::Node)->bool {
-        use_tiles(r,self.plan,packet,Some(scene)) && !(self.plan.level>0 && root.fused_transform(r))
+        use_tiles(r,self.plan,packet,Some(scene)) && !(self.plan.level>0 && self.graph.fused_transform(r,root))
     }
     pub(crate) fn contact_id(&self)->Option<u64> {self.gesture.as_ref().map(|contact|contact.id)}
     #[cfg(test)]

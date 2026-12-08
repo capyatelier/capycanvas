@@ -1874,7 +1874,7 @@ fn post_prepare_pivot_rechecks_readiness_live_after_preparation() {
     let check_live=|r:&WgpuRasterizer,context:&str| {
         let cache=r.scale_display.as_ref().unwrap();
         let scene=r.scene.as_ref().unwrap();
-        let tiled=use_tiles(r,cache.plan,frame,Some(scene)) && !(cache.plan.level>0 && cache.graph.root.as_ref().unwrap().fused_transform(r));
+        let tiled=use_tiles(r,cache.plan,frame,Some(scene)) && !(cache.plan.level>0 && cache.graph.fused_transform(r,cache.graph.root.as_ref().unwrap()));
         let before=crate::test_support::PassCounts::snapshot();
         let fast=cache.pivot_requests(scene,r,frame,cache.plan.bounds);
         let counts=crate::test_support::PassCounts::snapshot().delta(before);

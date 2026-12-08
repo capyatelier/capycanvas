@@ -148,17 +148,6 @@ impl Expression {
         };
         table.insert(interned.clone());interned
     }
-    fn fused_target(&self)->Option<SourceTarget> {
-        match self {
-            Self::Source {id,..}=>Some(*id),
-            Self::Opacity {input,..}=>input.fused_target(),
-            Self::Combine {front,back,blend:0,flags:0} if matches!(back.as_ref(),Self::Color(_))=>front.fused_target(),
-            _=>None,
-        }
-    }
-    pub(super) fn fused_transform(&self, r: &WgpuRasterizer) -> bool {
-        self.fused_target().is_some_and(|id|r.transforms.as_ref().is_some_and(|t|t.display_source(id)))
-    }
 }
 
 struct Authored {
@@ -323,6 +312,19 @@ impl Graph {
         Ok(())
     }
     pub fn caches(&self, node: &Node) -> bool { self.cached.contains(node) }
+    pub(super) fn fused_transform(&self, r: &WgpuRasterizer, node: &Node) -> bool {
+        fn uncached(graph: &Graph, r: &WgpuRasterizer, node: &Node, is_root: bool) -> bool {
+            if !is_root && graph.caches(node) { return false; }
+            match node.as_ref() {
+                Expression::Source { id, .. } => r.transforms.as_ref().is_some_and(|t| t.display_source(*id)),
+                Expression::Opacity { input, .. } => uncached(graph, r, input, false),
+                Expression::Combine { front, back, blend: 0, flags: 0 } if matches!(back.as_ref(), Expression::Color(_)) =>
+                    !graph.caches(back) && uncached(graph, r, front, false),
+                _ => false,
+            }
+        }
+        uncached(self, r, node, true)
+    }
     pub fn active(&self) -> Option<OccurrenceHandle> { self.parts.as_ref().and(self.active) }
     pub fn storage_bytes(&self) -> u64 { self.objects.storage_bytes() }
 

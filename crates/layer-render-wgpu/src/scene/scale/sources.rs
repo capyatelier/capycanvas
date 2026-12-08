@@ -292,7 +292,8 @@ impl Cache {
         let mut areas=if target==Root::Store {roots.iter().map(|node|(self.page_key(node.clone(),region),region)).collect()}else {Vec::new()};
         areas.extend(self.held_halves(region).into_iter().map(|(key,cell,_)|(key,cell)));
         areas.extend(sources);
-        let cost=root.cost();let scratch=if cost.0==0 {0}else {cost.1 as usize+1};
+        let cost=root.cost();
+        let scratch=if cost.0==0 || roots.iter().all(|node|self.graph.fused_transform(r,node)) {0}else {cost.1 as usize+1};
         self.accept_working(scene,r,interest,areas,native,[scratch,0],input,tiled,class,objects,allowance,closed,stream,encoder)
     }
     fn plan_writes(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,
