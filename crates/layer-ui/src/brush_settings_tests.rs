@@ -2671,3 +2671,65 @@ fn parked_paper_sync_merges_only_completed_entry_respects_eviction_and_does_zero
     assert_eq!(uploads.load(Ordering::Relaxed), 0, "parked paper syncs must do zero GPU re-uploads");
     assert!(tab_b.papers.image(&warm_tex_id).is_none(), "image cache eviction limit must still apply");
 }
+
+#[test]
+fn plain_title_click_without_dragging_does_not_save_workspace_position() {
+    use crate::{BrushSettingsAction, ContactPhase};
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let viewport = [1600.0, 1000.0];
+    s.set_viewport(viewport, [1600, 1000]).unwrap();
+    assert!(s.state.workspace.layout.brush_settings_position.is_none());
+    let before = s.state.brush_settings.as_ref().unwrap().bounds;
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Down, position: [420.0, 112.0], viewport } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Move, position: [422.0, 113.0], viewport } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Up, position: [422.0, 113.0], viewport } }).unwrap();
+    assert!(s.state.workspace.layout.brush_settings_position.is_none());
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().bounds, before);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Down, position: [420.0, 112.0], viewport } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Move, position: [460.0, 140.0], viewport } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Up, position: [460.0, 140.0], viewport } }).unwrap();
+    assert!(s.state.workspace.layout.brush_settings_position.is_some());
+}
+
+#[test]
+fn pen_amount_reset_resets_only_that_dynamic_leaving_base_and_siblings_intact() {
+    use crate::{BrushSettingsAction, PenInput};
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 88.0 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenAmount { setting: "size".into(), input: PenInput::Pressure, amount: 0.75 } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenAmount { setting: "size".into(), input: PenInput::Tilt, amount: 0.55 } }).unwrap();
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "size@pressure".into() } }).unwrap();
+    let brush = s.engine.configured_brush();
+    assert!((brush.diameter - 88.0).abs() < 0.01, "base size must not reset when resetting size@pressure");
+    assert!((crate::tool_settings::value(brush, "size@tilt").unwrap() - 0.55).abs() < 0.01, "sibling dynamic must stay intact");
+    let default_pressure = crate::tool_settings::value(&s.tools.type_defaults(s.state.brush.preset).unwrap(), "size@pressure").unwrap();
+    assert!((crate::tool_settings::value(brush, "size@pressure").unwrap() - default_pressure).abs() < 0.01);
+}
+
+#[test]
+fn cancelling_curve_drag_with_escape_restores_brush_history_and_redo() {
+    use crate::{BrushSettingsAction, ContactPhase, CurveEditorAction, CurveEditorTarget, PenInput};
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.25 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().can_redo);
+
+    let epoch = s.state.brush_settings.as_ref().unwrap().pen.active.iter()
+        .find(|i| i.input == PenInput::Pressure).unwrap().curve.controls.epoch;
+    let target = CurveEditorTarget::BrushInput { input: PenInput::Pressure };
+    s.dispatch(UiAction::CurveEditor {
+        target: target.clone(),
+        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [100.0, 100.0], extent: [200.0, 200.0] },
+    }).unwrap();
+    s.dispatch(UiAction::CurveEditor {
+        target: target.clone(),
+        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Move, point: [100.0, 40.0], extent: [200.0, 200.0] },
+    }).unwrap();
+    s.dispatch(UiAction::CurveEditor {
+        target,
+        action: CurveEditorAction::Key { epoch, key_event: "Escape".into(), pressed: true, repeat: false, modifiers: Default::default() },
+    }).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().can_redo, "cancelling curve drag must preserve Redo");
+}

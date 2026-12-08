@@ -167,6 +167,7 @@ pub enum BrushMenuAction {
 pub(crate) struct BrushCurveDrag {
     pub input: PenInput,
     pub baseline: Vec<[f32; 2]>,
+    pub history: BrushEdits,
     pub index: Option<usize>,
     pub press: [f32; 2],
     pub extent: [f32; 2],

@@ -174,11 +174,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     let defaults = self.tools.type_defaults(preset)?;
                     let brush = self.engine.configured_brush();
-                    let base = tool_settings::stored(tool_settings::base_setting(&id), brush);
+                    let raw_base = tool_settings::base_setting(&id);
+                    let base = tool_settings::stored(raw_base, brush);
                     if !self.tool_setting_offered(base) { return Err("This setting is not used by the selected tool".into()); }
-                    let edits = std::iter::once(base).chain(tool_settings::dynamics_of(base).map(|(dynamic, _)| dynamic))
-                        .filter_map(|id| Some((id, tool_settings::value(&defaults, id)?)))
-                        .filter(|&(id, default)| tool_settings::value(brush, id).is_some_and(|current| current != default)).collect::<Vec<_>>();
+                    let edits: Vec<_> = if raw_base != id {
+                        let dynamic = tool_settings::dynamics_of(base).map(|(dynamic, _)| dynamic)
+                            .find(|&dynamic| dynamic == id)
+                            .ok_or("This setting is not used by the selected tool")?;
+                        tool_settings::value(&defaults, dynamic)
+                            .filter(|&default| tool_settings::value(brush, dynamic).is_some_and(|current| current != default))
+                            .map(|default| (dynamic, default))
+                            .into_iter().collect()
+                    } else {
+                        std::iter::once(base).chain(tool_settings::dynamics_of(base).map(|(dynamic, _)| dynamic))
+                            .filter_map(|id| Some((id, tool_settings::value(&defaults, id)?)))
+                            .filter(|&(id, default)| tool_settings::value(brush, id).is_some_and(|current| current != default)).collect()
+                    };
                     self.edit_brush(edits)?;
                 }
             }
@@ -804,6 +815,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let epoch = session.curve_epoch;
         let mut changed = false;
         let mut reset = false;
+        let mut restored_history = None;
         match action {
             crate::CurveEditorAction::Contact { epoch: action_epoch, phase, point, extent } => {
                 if action_epoch != epoch || point.iter().any(|v| !v.is_finite()) {
@@ -814,6 +826,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if extent.iter().any(|v| !v.is_finite() || *v <= 0.0) {
                             return Ok(());
                         }
+                        let history = session.history.clone();
                         session.history.break_coalescing();
                         let baseline = points.clone();
                         let hit = super::effects::curves::hit(&points, point, extent);
@@ -835,6 +848,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             session.curve_drag = Some(brush_settings::BrushCurveDrag {
                                 input,
                                 baseline,
+                                history,
                                 index: Some(index),
                                 press: point,
                                 extent,
@@ -882,6 +896,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     ContactPhase::Cancel => {
                         if let Some(drag) = session.curve_drag.take().filter(|d| d.input == input) {
                             points = drag.baseline;
+                            restored_history = Some(drag.history);
                             session.curve_selected.remove(&input);
                             changed = true;
                         }
@@ -895,6 +910,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if point_count.is_some_and(|count| count != points.len()) {
                     if let Some(drag) = session.curve_drag.take().filter(|d| d.input == input) {
                         points = drag.baseline;
+                        restored_history = Some(drag.history);
                         changed = true;
                     }
                     session.curve_selected.remove(&input);
@@ -915,6 +931,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if key_event == "Escape" {
                     if let Some(drag) = session.curve_drag.take().filter(|d| d.input == input) {
                         points = drag.baseline;
+                        restored_history = Some(drag.history);
                         session.curve_selected.remove(&input);
                         changed = true;
                     }
@@ -985,6 +1002,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_brush_settings();
             }
         } else if changed {
+            if let Some(history) = restored_history
+                && let Some(session) = self.brush_settings.as_mut()
+            {
+                session.history = history;
+            }
             self.tools.set_curve(preset, input, points)?;
             self.select_brush(preset)?;
         } else {

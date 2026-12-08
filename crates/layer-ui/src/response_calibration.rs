@@ -44,10 +44,12 @@ pub(super) struct PointDrag<R> { baseline: R, index: Option<usize>, press: [f32;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ResponseArea { pub bounds: Bounds, pub caption_buttons: [Bounds; 2] }
 
+const FLOATING_DRAG_THRESHOLD: f32 = 4.0;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FloatingFrame {
     pub bounds: Option<Bounds>,
-    drag: Option<(Bounds, [f32; 2])>,
+    drag: Option<(Bounds, [f32; 2], bool)>,
 }
 
 impl FloatingFrame {
@@ -83,20 +85,33 @@ impl FloatingFrame {
             return None;
         }
         match phase {
-            ContactPhase::Down => { self.drag = self.bounds.map(|b| (b, position)); None }
+            ContactPhase::Down => { self.drag = self.bounds.map(|b| (b, position, false)); None }
             ContactPhase::Move | ContactPhase::Up => {
-                let (mut b, press) = self.drag?;
-                b.x += position[0] - press[0];
-                b.y += position[1] - press[1];
+                let (origin, press, mut moved) = self.drag?;
+                let (dx, dy) = (position[0] - press[0], position[1] - press[1]);
+                if !moved && dx.hypot(dy) >= FLOATING_DRAG_THRESHOLD {
+                    moved = true;
+                }
+                if !moved {
+                    if phase == ContactPhase::Up { self.drag = None; }
+                    return None;
+                }
+                let b = Bounds { x: origin.x + dx, y: origin.y + dy, ..origin };
                 let clamped = Self::clamp(b, area);
                 self.bounds = Some(clamped);
-                if phase == ContactPhase::Up { self.drag = None; Some(clamped) } else { None }
+                if phase == ContactPhase::Up {
+                    self.drag = None;
+                    Some(clamped)
+                } else {
+                    self.drag = Some((origin, press, true));
+                    None
+                }
             }
             ContactPhase::Cancel => { self.cancel(); None }
         }
     }
     pub fn cancel(&mut self) {
-        if let Some((b, _)) = self.drag.take() { self.bounds = Some(b); }
+        if let Some((b, _, _)) = self.drag.take() { self.bounds = Some(b); }
     }
 }
 
