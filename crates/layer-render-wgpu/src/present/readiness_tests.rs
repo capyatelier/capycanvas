@@ -6,7 +6,7 @@ fn picker() -> layer_render::ColorPickerOverlay {
 }
 
 #[test]
-fn first_ready_frame_requires_its_viewport_pair_and_no_other_variant() {
+fn first_ready_frame_without_a_stand_in_requires_only_its_main_viewport_entry() {
     let extent = [64; 2];
     let document = crate::scene::scale::tests::document_at(extent);
     let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
@@ -19,10 +19,10 @@ fn first_ready_frame_requires_its_viewport_pair_and_no_other_variant() {
     assert!(presenter.recipes.paper.get().is_none(), "an unlit canvas needs no lit viewport recipes");
     pollster::block_on(r.compilation.prepare_all([&presenter.pipeline[0], &presenter.surround_pipeline,
         &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline])).unwrap();
-    let cold_stand_in = !presenter.pipelines_ready(&r)
-        && crate::compile::tests::requested(&r.compilation, &presenter.pipeline[1], crate::startup::DOCUMENT);
-    pollster::block_on(r.compilation.prepare_all([&presenter.pipeline[1]])).unwrap();
+    let stand_in = r.presentation_page(None).is_some_and(|page| page.stand_in_scale() != 0.);
     let ready = presenter.pipelines_ready(&r);
+    let stand_in_after = crate::compile::tests::requested(&r.compilation, &presenter.pipeline[1], crate::startup::VALIDATION)
+        && !crate::compile::tests::requested(&r.compilation, &presenter.pipeline[1], crate::startup::DOCUMENT);
     let (_, target) = crate::create_target(r.device(), extent, wgpu::TextureFormat::Rgba8Unorm, "first viewport variant");
     let mut encoder = r.device().create_command_encoder(&Default::default());
     presenter.encode(&r, &mut encoder, &target, crate::test_support::view(extent), [0.; 4]).unwrap();
@@ -33,12 +33,13 @@ fn first_ready_frame_requires_its_viewport_pair_and_no_other_variant() {
     drop(batch);
     drop(r);
     crate::finish_shader_compiler_shutdown();
-    assert!(cold_stand_in, "the first frame waits for its stand-in entry, which it requires");
-    assert!(ready && encoded, "the frame draws once both entries of its pair compile, while the lit variants stay cold");
+    assert!(!stand_in, "the first ready frame presents a page without a stand-in");
+    assert!(stand_in_after, "the stand-in entry compiles after the frame, which does not wait for it");
+    assert!(ready && encoded, "the frame draws once its main entry compiles, while the lit variants stay cold");
 }
 
 #[test]
-fn a_lit_canvas_requests_its_viewport_pair_with_startup_before_any_frame_shows() {
+fn a_lit_canvas_requests_its_viewport_entry_with_startup_before_any_frame_shows() {
     let mut document = crate::layer_tests::paper_shade::rough_gray_paper();
     crate::layer_tests::paper_shade::set_paper(
         &mut document,
@@ -71,9 +72,8 @@ fn a_lit_canvas_requests_its_viewport_pair_with_startup_before_any_frame_shows()
         .paper
         .get()
         .expect("startup knows the canvas is lit before its first frame");
-    let requested = paper.iter().all(|pipeline| {
-        crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::DOCUMENT)
-    });
+    let requested =
+        crate::compile::tests::requested(&renderer.compilation, &paper[0], crate::startup::DOCUMENT);
     let unlit = presenter.pipeline.iter().any(|pipeline| {
         crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::DOCUMENT)
     });
@@ -83,7 +83,7 @@ fn a_lit_canvas_requests_its_viewport_pair_with_startup_before_any_frame_shows()
     crate::finish_shader_compiler_shutdown();
     assert!(
         requested,
-        "the lit pair compiles with the startup set, not after the first frame discovers it"
+        "the lit main entry compiles with the startup set, not after the first frame discovers it"
     );
     assert!(!unlit, "the unlit pair is not requested for a lit canvas");
 }
@@ -117,13 +117,13 @@ fn first_lit_frame_gates_its_variant_without_idle_frames_from_any_warm_class() {
     let paper = presenter.recipes.paper.get().unwrap().clone();
     assert!(presenter.viewport_pipelines(&renderer).0, "configured lighting selects the lit recipe before it is ready");
     assert!(!presenter.pipelines_ready(&renderer));
-    assert!(paper.iter().all(|pipeline| crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::DOCUMENT)), "both lit entries, the stand-in included, are required before the lit canvas presents");
+    assert!(crate::compile::tests::requested(&renderer.compilation, &paper[0], crate::startup::DOCUMENT), "the lit main entry is required before the lit canvas presents");
+    assert!(!crate::compile::tests::requested(&renderer.compilation, &paper[1], crate::startup::DOCUMENT), "a canvas without a stand-in page does not wait for the stand-in entry");
     assert!(presenter.pipeline.iter().all(|pipeline| !crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::DOCUMENT)));
     pollster::block_on(renderer.compilation.prepare_all([&paper[0], &presenter.surround_pipeline,
         &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline])).unwrap();
-    assert!(!presenter.pipelines_ready(&renderer), "the lit canvas waits for its stand-in entry");
+    assert!(presenter.pipelines_ready(&renderer), "the lit canvas presents without its stand-in entry");
     pollster::block_on(renderer.compilation.prepare_all([&paper[1]])).unwrap();
-    assert!(presenter.pipelines_ready(&renderer));
     drop(batch);
     crate::test_support::wait_startup(&mut renderer,deadline,|progress|progress.complete,format_args!("required viewport requests retire"));
     let batch=renderer.compilation.batch();

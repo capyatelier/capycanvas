@@ -715,7 +715,7 @@ impl ViewportPresenter {
 
     pub fn prepare_paper_lighting(&mut self, renderer: &WgpuRasterizer) -> bool {
         let (lit, pipelines) = self.viewport_pipelines(renderer);
-        lit && pipelines.is_some_and(|pipelines| renderer.compilation.require(pipelines, crate::startup::DOCUMENT)) && renderer.paper_shade().is_some()
+        lit && pipelines.is_some_and(|pipelines| renderer.compilation.require(&pipelines[..drawn_entries(renderer)], crate::startup::DOCUMENT)) && renderer.paper_shade().is_some()
     }
 
     fn paper_pipelines(&self, renderer: &WgpuRasterizer) -> &[crate::Deferred<wgpu::RenderPipeline>; 2] {
@@ -769,15 +769,19 @@ impl ViewportPresenter {
 
     pub fn pipelines_ready(&self, renderer: &WgpuRasterizer) -> bool {
         let (lit, pipelines) = self.viewport_pipelines(renderer);
+        let drawn = drawn_entries(renderer);
         if pipelines.is_none()
             && !self.standalone_overview
             && renderer.presentation.document.is_some()
         {
             let shown = self.shown_pipelines(renderer, lit_paper(renderer));
-            renderer.compilation.require(shown, crate::startup::DOCUMENT);
+            renderer.compilation.require(&shown[..drawn], crate::startup::DOCUMENT);
+        }
+        for stand_in in pipelines.iter().flat_map(|pair| &pair[drawn..]) {
+            renderer.compilation.warm(stand_in, crate::startup::VALIDATION, renderer.compilation.generation());
         }
         let overview = self.standalone_overview || !self.overviews.is_empty();
-        let ready = renderer.compilation.require(pipelines.into_iter().flatten().chain([&self.surround_pipeline,&self.cursor_pipeline,&self.recipes.transition.pipeline])
+        let ready = renderer.compilation.require(pipelines.into_iter().flat_map(|pair| &pair[..drawn]).chain([&self.surround_pipeline,&self.cursor_pipeline,&self.recipes.transition.pipeline])
             .chain(self.overview_pipeline.iter().filter(|_| overview))
             .chain(self.backdrop.iter().flat_map(|backdrop|backdrop.pipelines()))
             .chain(self.panels.iter().flat_map(|panels|[&panels.pipeline,&panels.mask_pipeline])),crate::startup::DOCUMENT);
@@ -1981,6 +1985,10 @@ impl ViewportPresenter {
         if !overview_only { self.panel_surfaces_changed = false; }
         Ok(())
     }
+}
+
+fn drawn_entries(renderer: &WgpuRasterizer) -> usize {
+    1 + usize::from(renderer.presentation_page(None).is_some_and(|page| page.stand_in_scale() != 0.))
 }
 
 fn lit_paper(renderer: &WgpuRasterizer) -> bool {
