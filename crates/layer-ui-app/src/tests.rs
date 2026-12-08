@@ -1714,7 +1714,11 @@ pub(super) fn apply_host_measurements(
 }
 
 fn drawing_panel_fixture(preset: WorkspacePreset) -> (UiSession<DummyRenderer>, WorkspaceHost, crate::inventory::WorkspaceInventory) {
-    ctk::with_shared_measurer(|measurer| measurer.fonts().wait_until_ready());
+    layer_ui_kit::CapyTheme::install_ui_font();
+    ctk::with_shared_measurer(|measurer| {
+        measurer.fonts().wait_until_ready();
+        measurer.sync_fonts();
+    });
     let viewport = [1440., 900.];
     let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], preset);
     session.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
@@ -1760,7 +1764,7 @@ fn mounted_divider_inventory_matches_the_painted_toolbar_and_column_lines() {
     for dark in [false, true] {
         let (frame, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
         let lines = |panel: &str| inv.panels[panel].elements.iter().filter(|e| e.kind == ElementKind::Separator).map(|e| e.rect).collect::<Vec<_>>();
-        let commands = [375., 499., 585., 709.].map(|x| [x, 57., 1., 18.]);
+        let commands = [413., 537., 623., 747.].map(|x| [x, 57., 1., 18.]);
         let tools = [203., 289.].map(|y| [15., y, 56., 1.]);
         let rail = [127., 175.].map(|y| [1407., y, 18., 1.]);
         assert_eq!(lines("Commands"), commands);
