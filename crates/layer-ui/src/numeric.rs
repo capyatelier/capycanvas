@@ -250,6 +250,19 @@ impl NumericControl {
             ..Self::number(0.5, 2048.0, 1.0, 1).unit("px")
         }
     }
+    pub fn watercolor_drying() -> Self {
+        Self {
+            kind: NumericKind::Slider,
+            mapping: NumericMapping::Log,
+            default_value: Some(f64::from(layer_core::WatercolorDrying::DEFAULT_SECONDS)),
+            ..Self::number(
+                f64::from(layer_core::WatercolorDrying::MIN_SECONDS),
+                f64::from(layer_core::WatercolorDrying::MAX_SECONDS),
+                1.0,
+                0,
+            ).unit("s")
+        }
+    }
     pub fn whole_pixels(min: f64, max: f64) -> Self {
         Self {
             slider_snap: NumericSliderSnap::Resolution,

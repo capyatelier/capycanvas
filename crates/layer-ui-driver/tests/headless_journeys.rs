@@ -3255,3 +3255,211 @@ fn crashed_drawings_are_offered_after_relaunch_and_discard_or_later_them() {
     headless.close();
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[test]
+fn watercolor_drying_time_panel_slider_scales_drying_and_persists_across_relaunch() {
+    use ctk_headless::MouseButton;
+    use layer_core::{DefaultBrushPreset, WatercolorDrying};
+
+    for theme in [Theme::Dark, Theme::Light] {
+        let directory = unique_workspaces_dir(&format!("watercolor-drying-{theme:?}"));
+        let settings_path = directory.join("settings.json");
+        let launch = || {
+            let headless = HeadlessApp::launch(
+                HeadlessAppConfig::default()
+                    .with_initial_size([1400, 900])
+                    .with_settings_path(settings_path.clone()),
+            )
+            .expect("launch");
+            headless.wait_ready(Duration::from_secs(30)).expect("ready");
+            headless
+        };
+        let slider_rect = |headless: &HeadlessApp| -> Option<[f32; 4]> {
+            headless.advance_frame();
+            let tree = headless.accessibility().latest_tree()?;
+            let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("tool-setting-drying_time-slider"))?;
+            let bounds = node.bounds()?;
+            Some([
+                bounds.x0 as f32,
+                bounds.y0 as f32,
+                (bounds.x1 - bounds.x0) as f32,
+                (bounds.y1 - bounds.y0) as f32,
+            ])
+        };
+        let current_drying = |headless: &HeadlessApp| -> Option<WatercolorDrying> {
+            headless
+                .app()
+                .shared
+                .model
+                .snapshot
+                .load()
+                .as_ref()
+                .as_ref()
+                .map(|snap| snap.settings.settings.watercolor_drying)
+        };
+        let drying_label = |headless: &HeadlessApp| -> Option<String> {
+            let tree = headless.accessibility().latest_tree()?;
+            let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("tool-setting-drying_time-slider"))?;
+            node.label().map(str::to_owned)
+        };
+        let drag_slider_to = |headless: &HeadlessApp, rect: [f32; 4], fraction: f32| {
+            let mid_y = rect[1] + rect[3] * 0.5;
+            let start = [rect[0] + rect[2] * 0.5, mid_y];
+            let end = [rect[0] + rect[2] * fraction, mid_y];
+            headless.pointer_move(start);
+            headless.sync_shell();
+            headless.pointer_press(MouseButton::Primary, start);
+            headless.sync_shell();
+            for step in 1..=6 {
+                let t = step as f32 / 6.0;
+                headless.pointer_move([start[0] + (end[0] - start[0]) * t, mid_y]);
+                headless.advance_ms(16);
+                headless.sync_shell();
+            }
+            headless.pointer_release(MouseButton::Primary, end);
+            headless.advance_frame();
+            headless.sync_shell();
+        };
+
+        let headless = launch();
+        let app = headless.app();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        assert!(
+            headless.wait_until(Duration::from_secs(30), || {
+                headless.advance_frame();
+                app.query_owner().is_ok_and(|q| q.paint_ready) && slider_rect(&headless).is_some()
+            }),
+            "{theme:?}: WatercolorWash paint_ready and Drying time slider visible"
+        );
+        let rect = slider_rect(&headless).unwrap();
+        assert_eq!(drying_label(&headless).as_deref(), Some("Drying time"));
+        assert_eq!(current_drying(&headless), Some(WatercolorDrying::default()));
+
+        let hover_point = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
+        headless.pointer_move(hover_point);
+        headless.advance_ms(600);
+        headless.sync_shell();
+        assert!(
+            headless.wait_until(Duration::from_secs(5), || {
+                headless.advance_ms(50);
+                headless.sync_shell();
+                headless.accessibility().latest_tree().is_some_and(|tree| {
+                    tree.nodes.iter().any(|(_, n)| {
+                        n.role() == Role::Tooltip
+                            && n.label() == Some("How long a fully loaded stroke stays wet.")
+                    })
+                })
+            }),
+            "{theme:?}: Drying time slider shows tooltip on hover"
+        );
+
+        app.dispatch(UiAction::SetToolSetting { id: "water_load".into(), value: 1.0 }).unwrap();
+        drag_slider_to(&headless, rect, 0.02);
+        assert!(
+            headless.wait_until(Duration::from_secs(5), || {
+                headless.advance_frame();
+                current_drying(&headless).is_some_and(|d| d.seconds() <= 4.0)
+            }),
+            "{theme:?}: dragging left sets fast drying time, got {:?}",
+            current_drying(&headless)
+        );
+        let fast_seconds = current_drying(&headless).unwrap().seconds();
+
+        let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+        let stroke_y_fast = (area[1] + area[3] * 0.42) as f32;
+        let stroke_x0 = (area[0] + area[2] * 0.40) as f32;
+        let fast_points: Vec<([f32; 2], f32)> = (0..12)
+            .map(|i| ([stroke_x0 + i as f32 * 10.0, stroke_y_fast], 1.0))
+            .collect();
+        headless.pen_stroke(&fast_points, 12);
+        let fast_start = std::time::Instant::now();
+        let mut saw_fast_wet = false;
+        let fast_dried_in = loop {
+            headless.advance_frame();
+            let q = app.query_owner().unwrap();
+            if !q.frames_idle {
+                saw_fast_wet = true;
+            } else if saw_fast_wet && fast_start.elapsed() >= Duration::from_millis(500) {
+                break fast_start.elapsed();
+            }
+            assert!(
+                fast_start.elapsed() < Duration::from_secs(15),
+                "{theme:?}: fast stroke ({fast_seconds}s) did not dry in time"
+            );
+            std::thread::sleep(Duration::from_millis(16));
+        };
+        assert!(
+            fast_dried_in < Duration::from_secs(10),
+            "{theme:?}: fast stroke ({fast_seconds}s) dried in {fast_dried_in:?}"
+        );
+
+        let rect = slider_rect(&headless).unwrap();
+        drag_slider_to(&headless, rect, 0.98);
+        assert!(
+            headless.wait_until(Duration::from_secs(5), || {
+                headless.advance_frame();
+                current_drying(&headless).is_some_and(|d| d.seconds() >= 100.0)
+            }),
+            "{theme:?}: dragging right sets slow drying time, got {:?}",
+            current_drying(&headless)
+        );
+        let slow_saved = current_drying(&headless).unwrap();
+        assert!(
+            headless.wait_until(Duration::from_secs(5), || {
+                headless.advance_frame();
+                std::fs::read_to_string(&settings_path)
+                    .ok()
+                    .map(|text| layer_ui::Settings::restore(&text).watercolor_drying)
+                    == Some(slow_saved)
+            }),
+            "{theme:?}: slow drying time persisted to settings.json"
+        );
+
+        let stroke_y_slow = (area[1] + area[3] * 0.62) as f32;
+        let slow_points: Vec<([f32; 2], f32)> = (0..12)
+            .map(|i| ([stroke_x0 + i as f32 * 10.0, stroke_y_slow], 1.0))
+            .collect();
+        headless.pen_stroke(&slow_points, 12);
+        let slow_start = std::time::Instant::now();
+        let check_window = fast_dried_in + Duration::from_secs(2);
+        while slow_start.elapsed() < check_window {
+            headless.advance_frame();
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let slow_state = app.query_owner().unwrap();
+        assert!(
+            !slow_state.frames_idle,
+            "{theme:?}: slow stroke ({}s) must still be wet after {check_window:?} (fast stroke dried in {fast_dried_in:?})",
+            slow_saved.seconds()
+        );
+        headless.close();
+
+        let relaunched = launch();
+        relaunched
+            .app()
+            .dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 })
+            .unwrap();
+        assert!(
+            relaunched.wait_until(Duration::from_secs(30), || {
+                relaunched.advance_frame();
+                slider_rect(&relaunched).is_some() && current_drying(&relaunched) == Some(slow_saved)
+            }),
+            "{theme:?}: relaunch kept saved Drying time {slow_saved:?}, got {:?}",
+            current_drying(&relaunched)
+        );
+        let restored_value = relaunched
+            .app()
+            .shared
+            .model
+            .snapshot
+            .load()
+            .as_ref()
+            .as_ref()
+            .and_then(|snap| snap.brush.setting("drying_time"))
+            .map(|s| s.value);
+        assert_eq!(restored_value, Some(slow_saved.seconds()));
+        relaunched.close();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}

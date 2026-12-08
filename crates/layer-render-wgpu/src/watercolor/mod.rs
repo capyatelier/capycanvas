@@ -127,15 +127,14 @@ pub(crate) fn pitch_for_adapter(info: &wgpu::AdapterInfo) -> CellPitch {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Look {
-    pub drying: f32,
+pub(crate) struct StepLook {
     pub rewet_lift: f32,
     pub pin: f32,
 }
 #[cfg(test)]
-impl Default for Look {
+impl Default for StepLook {
     fn default() -> Self {
-        Self { drying: DEFAULT_EVAPORATION, rewet_lift: 1., pin: DEFAULT_PIN }
+        Self { rewet_lift: 1., pin: DEFAULT_PIN }
     }
 }
 
@@ -647,6 +646,7 @@ pub(crate) struct Phase {
     brush_dirty_mask: u8,
     sampled: usize,
     dryness: Dryness,
+    step_params_dirty: bool,
     coarse: coarse::CoarsePhase,
 }
 
@@ -827,6 +827,8 @@ pub(crate) struct WetLayer {
     brush_ridge_k: [f32; BRUSH_SLOTS as usize],
     inject_receipt: Option<Submission>,
     dryness: Dryness,
+    evaporation: f32,
+    step_params_dirty: bool,
     step_params: wgpu::Buffer,
     finished: Option<(Finish, wgpu::Buffer)>,
     groups: BTreeMap<(Entry, usize, usize, usize), wgpu::BindGroup>,
@@ -961,6 +963,8 @@ impl WetLayer {
             brush_ridge_k: [0.0; BRUSH_SLOTS as usize],
             inject_receipt: None,
             dryness,
+            evaporation: DEFAULT_EVAPORATION,
+            step_params_dirty: false,
             step_params: crate::initialized_buffer(device, &wgpu::util::BufferInitDescriptor { label: Some("Watercolor step parameters"),
                 contents: &Params::default().bytes(extent, grain), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST })?,
             finished: None,
@@ -991,18 +995,29 @@ impl WetLayer {
     pub(crate) fn clear_pending_coarse(&mut self) { self.coarse.clear_pending(); }
     pub(crate) fn tile_count(&self) -> u32 { self.tiles.len() as u32 }
     pub(crate) fn extent(&self) -> [u32; 2] { self.extent }
+    #[cfg(test)]
+    pub(crate) fn evaporation(&self) -> f32 { self.evaporation }
+    #[cfg(test)]
+    pub(crate) fn step_params_dirty(&self) -> bool { self.step_params_dirty }
+    pub(crate) fn set_evaporation(&mut self, evaporation: f32) {
+        let evaporation = if evaporation.is_finite() { evaporation.max(0.0) } else { DEFAULT_EVAPORATION };
+        if self.evaporation.to_bits() != evaporation.to_bits() {
+            self.evaporation = evaporation;
+            self.step_params_dirty = true;
+        }
+    }
     pub(crate) fn phase(&self) -> Phase {
         Phase {
             parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, reach_needs_water: self.reach_needs_water,
             reach_reset: self.reach_reset, fresh: self.fresh.clone(), hold_dirty: self.hold_dirty, brush_dirty_mask: self.brush_dirty_mask,
-            sampled: self.sampled, dryness: self.dryness.clone(), coarse: self.coarse.phase(),
+            sampled: self.sampled, dryness: self.dryness.clone(), step_params_dirty: self.step_params_dirty, coarse: self.coarse.phase(),
         }
     }
     pub(crate) fn set_phase(&mut self, phase: Phase) {
         let coarse_phase;
         Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, reach_needs_water: self.reach_needs_water,
             reach_reset: self.reach_reset, fresh: self.fresh, hold_dirty: self.hold_dirty, brush_dirty_mask: self.brush_dirty_mask,
-            sampled: self.sampled, dryness: self.dryness, coarse: coarse_phase } = phase;
+            sampled: self.sampled, dryness: self.dryness, step_params_dirty: self.step_params_dirty, coarse: coarse_phase } = phase;
         self.coarse.set_phase(coarse_phase);
     }
     pub(crate) fn steps(&self) -> u64 { self.dryness.steps }
@@ -2648,6 +2663,11 @@ impl WetLayer {
         self.prepare(encoder, uploads)?;
         self.settle_brushes(encoder, u8::MAX)?;
         if self.tiles.is_empty() { return Ok(()); }
+        if self.step_params_dirty {
+            let params = Params { evaporation: self.evaporation, ..Params::default() };
+            uploads.write(encoder, &self.step_params, &params.bytes(self.extent, self.grain))?;
+            self.step_params_dirty = false;
+        }
         let pitch = self.pitch();
         let side = pitch.slot_cells();
         let (input, output) = (self.parity, 1 - self.parity);
@@ -2749,14 +2769,20 @@ impl WetLayer {
     }
 
     #[cfg(test)]
-    pub(crate) fn step_lattice_with_look(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tick: Tick, look: Look) -> Result<(), GpuRasterError> {
-        let params = Params { evaporation: look.drying, relift: look.rewet_lift * DEFAULT_RELIFT, pin: look.pin, finish: Finish::default() };
+    pub(crate) fn step_lattice_with_look(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tick: Tick, look: StepLook) -> Result<(), GpuRasterError> {
+        if look == StepLook::default() {
+            return self.step_lattice(encoder, uploads, tick);
+        }
+        let params = Params { evaporation: self.evaporation, relift: look.rewet_lift * DEFAULT_RELIFT, pin: look.pin, finish: Finish::default() };
         uploads.write(encoder, &self.step_params, &params.bytes(self.extent, self.grain))?;
-        self.step_lattice(encoder, uploads, tick)
+        self.step_params_dirty = false;
+        let result = self.step_lattice(encoder, uploads, tick);
+        self.step_params_dirty = true;
+        result
     }
 
     #[cfg(test)]
-    pub(crate) fn step_with_look(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tick: Tick, look: Look) -> Result<(), GpuRasterError> {
+    pub(crate) fn step_with_look(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tick: Tick, look: StepLook) -> Result<(), GpuRasterError> {
         self.step_coarse(encoder, uploads)?;
         self.step_lattice_with_look(encoder, uploads, tick, look)
     }

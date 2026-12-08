@@ -621,6 +621,50 @@ impl WatercolorTip {
     pub const ALL: [Self; 5] = [Self::Round, Self::Flat, Self::Mop, Self::Rigger, Self::Filbert];
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum WatercolorDrying {
+    Timed { seconds: f32 },
+}
+
+impl WatercolorDrying {
+    pub const MIN_SECONDS: f32 = 3.0;
+    pub const DEFAULT_SECONDS: f32 = 20.0;
+    pub const MAX_SECONDS: f32 = 120.0;
+
+    pub fn timed(seconds: f32) -> Self {
+        Self::Timed { seconds }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(*self, Self::Timed { seconds } if seconds == Self::DEFAULT_SECONDS)
+    }
+
+    pub fn seconds(self) -> f32 {
+        match self {
+            Self::Timed { seconds } => seconds,
+        }
+    }
+
+    pub fn evaporation(self) -> f32 {
+        match self {
+            Self::Timed { seconds } => {
+                if !seconds.is_finite() || seconds == Self::DEFAULT_SECONDS {
+                    1.0
+                } else {
+                    Self::DEFAULT_SECONDS / seconds.clamp(Self::MIN_SECONDS, Self::MAX_SECONDS)
+                }
+            }
+        }
+    }
+}
+
+impl Default for WatercolorDrying {
+    fn default() -> Self {
+        Self::Timed { seconds: Self::DEFAULT_SECONDS }
+    }
+}
+
 fn default_true() -> bool {
     true
 }

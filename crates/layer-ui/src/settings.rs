@@ -151,6 +151,8 @@ pub struct Settings {
     pub vector_eraser: VectorEraser,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keep_outline_widths: bool,
+    #[serde(skip_serializing_if = "WatercolorDrying::is_default")]
+    pub watercolor_drying: WatercolorDrying,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keymap: Option<crate::keymaps::KeymapRef>,
     /// Per-preset slider values, shared by every placement of that slider.
@@ -234,6 +236,7 @@ impl Default for Settings {
             eraser_end: EraserEnd::default(),
             vector_eraser: VectorEraser::default(),
             keep_outline_widths: false,
+            watercolor_drying: WatercolorDrying::default(),
             keymap: None,
             slider_bookmarks: BTreeMap::new(),
         }
@@ -327,6 +330,9 @@ impl Settings {
             let (control, value, label) = self.numeric_field(id).unwrap();
             control.validate(value, label).map_err(|reason| reason.message(localization))?;
         }
+        NumericControl::watercolor_drying()
+            .validate(self.watercolor_drying.seconds(), MessageId::TOOL_SETTING_DRYING_TIME)
+            .map_err(|reason| reason.message(localization))?;
         self.feedback_config().validate().map_err(|e| e.to_string())?;
         self.validate_shortcuts()
     }
@@ -3422,5 +3428,52 @@ mod numeric_input_tests {
             assert_eq!(settings.pan_speed, 1.5);
         }
         settings.validate_localized(&localization).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod watercolor_drying_saved_state_tests {
+    use super::*;
+
+    #[test]
+    fn watercolor_drying_omits_default_round_trips_and_salvages_invalid_or_newer_values() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.watercolor_drying, WatercolorDrying::default());
+        assert_eq!(defaults.watercolor_drying.evaporation().to_bits(), 1.0f32.to_bits());
+        let saved_default = serde_json::to_value(&defaults).unwrap();
+        assert!(saved_default.get("watercolor_drying").is_none());
+
+        let custom = Settings { watercolor_drying: WatercolorDrying::timed(45.0), wheel_zoom: true, ..Settings::default() };
+        let saved_custom = serde_json::to_string(&custom).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved_custom).unwrap()["watercolor_drying"],
+            serde_json::json!({"mode": "timed", "seconds": 45.0})
+        );
+        let restored = Settings::restore(&saved_custom);
+        assert_eq!(restored.watercolor_drying, WatercolorDrying::timed(45.0));
+        assert!(restored.wheel_zoom);
+
+        let with_extra = Settings::restore(r#"{"watercolor_drying":{"mode":"timed","seconds":60.0,"extra":true},"wheel_zoom":true}"#);
+        assert_eq!(with_extra.watercolor_drying, WatercolorDrying::timed(60.0));
+        assert!(with_extra.wheel_zoom);
+
+        let missing = Settings::restore(r#"{"wheel_zoom":true}"#);
+        assert_eq!(missing.watercolor_drying, WatercolorDrying::default());
+        assert!(missing.wheel_zoom);
+
+        for invalid in [
+            r#"{"watercolor_drying":{"mode":"never"},"wheel_zoom":true}"#,
+            r#"{"watercolor_drying":{"mode":"timed","seconds":0.0},"wheel_zoom":true}"#,
+            r#"{"watercolor_drying":{"mode":"timed","seconds":2.9},"wheel_zoom":true}"#,
+            r#"{"watercolor_drying":{"mode":"timed","seconds":121.0},"wheel_zoom":true}"#,
+            r#"{"watercolor_drying":{"mode":"timed","seconds":"fast"},"wheel_zoom":true}"#,
+            r#"{"watercolor_drying":{"mode":"future"},"wheel_zoom":true}"#,
+            r#"{"watercolor_drying":null,"wheel_zoom":true}"#,
+            r#"{"watercolor_drying":42,"wheel_zoom":true}"#,
+        ] {
+            let salvaged = Settings::restore(invalid);
+            assert_eq!(salvaged.watercolor_drying, WatercolorDrying::default(), "{invalid}");
+            assert!(salvaged.wheel_zoom, "{invalid}");
+        }
     }
 }

@@ -1352,6 +1352,7 @@ pub(crate) fn view(input: BrushSettingsInput<'_>, session: &BrushSettingsSession
         target.choices.push(BrushSettingsChoice { option: option.clone(), description: about(id), changed, basic, in_use, default_tooltip, menu });
     }
     for setting in input.controls {
+        if setting.id == "drying_time" { continue; }
         let stored = tool_settings::stored(setting.id, input.brush);
         let default = tool_settings::value(input.defaults, stored);
         let changed = !tool_settings::is_working_setting(setting.id) && default != Some(setting.value);

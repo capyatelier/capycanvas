@@ -861,6 +861,7 @@ enum Command {
     DiscardWash(SourceTarget),
     EndWash(SourceTarget, layer_core::raster::RasterIdentity),
     DisplayRate(u32),
+    WatercolorEvaporation(f32),
     Regions(Option<layer_render::RegionPreparation>),
     StampDisplay(layer_render::StampDisplay),
     ExpeditePendingMerge,
@@ -1643,6 +1644,7 @@ impl CanvasRenderer for RenderWorker {
         let _ = self.send(Command::EndWash(target, pending));
     }
     fn set_display_rate(&mut self, hertz: u32) { let _ = self.send(Command::DisplayRate(hertz)); }
+    fn set_watercolor_evaporation(&mut self, evaporation: f32) { let _ = self.send(Command::WatercolorEvaporation(evaporation)); }
     fn shader_input(&mut self) { if let Some(activity) = &self.shader_activity { activity.input(); } }
     fn shader_idle(&self, idle: bool, speculative_idle: bool) { if let Some(activity) = &self.shader_activity { activity.idle(idle, speculative_idle); } }
     fn preparation_key(&self, document: &layer_core::Document) -> Option<Arc<dyn layer_render::PreparationKey>> {
@@ -2716,6 +2718,7 @@ impl Worker {
                 Command::DiscardWash(target) => self.renderer.discard_wash(target),
                 Command::EndWash(target, pending) => self.renderer.end_wash(target, pending),
                 Command::DisplayRate(hertz) => self.renderer.set_display_rate(hertz),
+                Command::WatercolorEvaporation(evaporation) => self.renderer.set_watercolor_evaporation(evaporation),
                 Command::Regions(regions)=>self.renderer.prepare_regions(regions.as_ref()),
                 Command::RetireStrokeSources => self.renderer.retire_stroke_sources(),
                 Command::Startup(generation, inputs) => {

@@ -103,6 +103,7 @@ pub(crate) struct Recorder {
     pub(crate) capture_failure: Option<&'static str>,
     pub(crate) wet: layer_render::WetStatus,
     pub(crate) ended: Vec<(layer_core::authored::SourceTarget, layer_core::raster::RasterIdentity)>,
+    pub(crate) watercolor_evaporations: Vec<f32>,
 }
 const MEMORY_REFUSAL: &str = "Not enough memory to finish this edit";
 impl CanvasRenderer for Recorder {
@@ -114,6 +115,7 @@ impl CanvasRenderer for Recorder {
     }
     fn end_wash(&mut self, target: layer_core::authored::SourceTarget, pending: layer_core::raster::RasterIdentity) { self.ended.push((target, pending)); }
     fn set_display_rate(&mut self, _: u32) {}
+    fn set_watercolor_evaporation(&mut self, evaporation: f32) { self.watercolor_evaporations.push(evaporation); }
     type Error = BackendError;
     fn is_memory_refusal(error: &Self::Error) -> bool { error.0 == MEMORY_REFUSAL }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { (!self.memory_refusals.is_empty()).then(|| self.memory_refusals.remove(0)) }

@@ -506,6 +506,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.prepared_retouch = None;
         backend.adopt_committed_pages(&mut self.backend);
         if let Some(hertz) = self.display_rate() { backend.set_display_rate(hertz); }
+        if let Some(evaporation) = self.wet.evaporation { backend.set_watercolor_evaporation(evaporation); }
         self.pending_frame=None;
         Ok(std::mem::replace(&mut self.backend, backend))
     }

@@ -266,6 +266,7 @@ tool-setting-distance = Jarak rembesan
 tool-setting-distortion = Distorsi
 
 tool-setting-dry-flow = Rembesan kering
+tool-setting-drying-time = Waktu pengeringan
 
 tool-setting-edge-width = Lebar tepi
 
@@ -607,6 +608,7 @@ tool-setting-about-wet-flow = Seberapa bebas warna mengalir ke cat basah.
 tool-setting-about-dry-flow = Seberapa mudah warna merambat ke kertas kering.
 tool-setting-about-distance = Seberapa jauh warna bisa merembes dalam satu langkah.
 tool-setting-about-water-load = Seberapa banyak air yang ditinggalkan setiap goresan di kertas.
+tool-setting-about-drying-time = Berapa lama goresan yang sarat air tetap basah.
 tool-setting-about-watercolor-edge-softness = Seberapa lembut tepi sapuan.
 tool-setting-about-watercolor-tip = Bentuk bulu kuas saat menyentuh kertas.
 tool-setting-about-watercolor-character = Seberapa jelas bekas bulu kuas pada sapuan.

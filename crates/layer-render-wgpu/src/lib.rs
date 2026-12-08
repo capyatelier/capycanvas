@@ -3795,6 +3795,9 @@ impl WgpuRasterizer {
             result => result.map(|()|changed),
         }
     }
+    pub fn watercolor_evaporation(&self) -> f32 {
+        self.wet.evaporation()
+    }
     fn hold_background(&mut self, refinement: bool, encoder: &submission::CommandEncoder) {
         self.background_refinement = refinement;
         self.background_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3813,11 +3816,13 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.finish_wash_at(target, Some(pending)); }
     fn set_display_rate(&mut self, hertz: u32) { self.wet.set_display_rate(hertz); }
+    fn set_watercolor_evaporation(&mut self, evaporation: f32) { self.wet.set_evaporation(evaporation); }
     fn is_preparation_pending(error: &Self::Error) -> bool { error.is_preparation_pending() }
     fn is_memory_refusal(error: &Self::Error) -> bool { matches!(error, GpuRasterError::StrokeMemory | GpuRasterError::WholeDrawingFilter { .. }) }
     fn adopt_committed_pages(&mut self, previous:&mut Self) {
         #[cfg(not(target_arch="wasm32"))]
         self.adopt_raster_preparation_wake(previous);
+        self.wet.set_evaporation(previous.wet.evaporation());
         let current_device:&wgpu::Device=&self.device;
         let previous_device:&wgpu::Device=&previous.device;
         if current_device!=previous_device || previous.device_lost {return;}

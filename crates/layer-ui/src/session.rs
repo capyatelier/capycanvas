@@ -4333,6 +4333,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::ResetToolSetting { id } => {
                 if id == "liquify_amount" { return self.dispatch(UiAction::SetToolSetting { id, value: 1. }); }
+                if id == "drying_time" {
+                    if !self.tool_setting_offered(&id) {
+                        return Err("This setting is not used by the selected tool".into());
+                    }
+                    return self.dispatch(UiAction::SetToolSetting { id, value: WatercolorDrying::DEFAULT_SECONDS });
+                }
                 if id == "tip_order" {
                     return self.brush_settings_action(crate::BrushSettingsAction::ResetSetting { id });
                 }
@@ -4393,65 +4399,87 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return self.dispatch(UiAction::SetToolSetting { id, value });
             }
             UiAction::ToolSettingContact { id, phase, value } => {
-                if id != "liquify_amount" {
+                if id == "drying_time" {
+                    if !self.tool_setting_offered(&id) {
+                        return Err("This setting is not used by the selected tool".into());
+                    }
+                    let changed_drying = match value {
+                        Some(value) => self.set_watercolor_drying(value)?,
+                        None => false,
+                    };
+                    if phase == ContactPhase::Up {
+                        save_settings = true;
+                    }
+                    (if changed_drying || save_settings { BRUSH | SETTINGS } else { 0 }, false)
+                } else if id != "liquify_amount" {
                     return if let Some(value) = value { self.dispatch(UiAction::SetToolSetting { id, value }) }
                         else { Ok(UiChange::default()) };
+                } else {
+                    if phase != ContactPhase::Down && !self.liquify_preview_active() { return Ok(UiChange::default()); }
+                    if phase == ContactPhase::Down { self.liquify_contact(phase)?; }
+                    if let Some(value) = value.filter(|_| matches!(phase, ContactPhase::Move | ContactPhase::Up)) {
+                        self.adjust_liquify(value)?;
+                    }
+                    if phase != ContactPhase::Down { self.liquify_contact(phase)?; }
+                    return Ok(self.changed(BRUSH | if phase == ContactPhase::Move { 0 } else { COMMANDS }
+                        | if phase == ContactPhase::Up { DOCUMENT } else { 0 }, true));
                 }
-                if phase != ContactPhase::Down && !self.liquify_preview_active() { return Ok(UiChange::default()); }
-                if phase == ContactPhase::Down { self.liquify_contact(phase)?; }
-                if let Some(value) = value.filter(|_| matches!(phase, ContactPhase::Move | ContactPhase::Up)) {
-                    self.adjust_liquify(value)?;
-                }
-                if phase != ContactPhase::Down { self.liquify_contact(phase)?; }
-                return Ok(self.changed(BRUSH | if phase == ContactPhase::Move { 0 } else { COMMANDS }
-                    | if phase == ContactPhase::Up { DOCUMENT } else { 0 }, true));
             }
             UiAction::SetToolSetting { id, value } => {
                 if id == "liquify_amount" {
                     self.adjust_liquify(value)?;
                     return Ok(self.changed(if self.liquify_preview_active() { BRUSH } else { BRUSH | DOCUMENT | COMMANDS }, true));
                 }
-                if id.starts_with("tonal_") {
-                    if !self.tonal_active() {return Err("Choose Tonal range first".into());}
-                    self.selection_tools.options.tonal.edit(&id,value, &self.state.localization)?;self.queue_tonal(None)?;self.refresh_tools();
-                    return Ok(self.changed(BRUSH | COMMANDS,true));
-                } else if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
-                    return Err("This setting is not used by the selected tool".into());
+                if id == "drying_time" {
+                    if !self.tool_setting_offered(&id) {
+                        return Err("This setting is not used by the selected tool".into());
+                    }
+                    let changed_drying = self.set_watercolor_drying(value)?;
+                    save_settings |= changed_drying;
+                    (if changed_drying { BRUSH | SETTINGS } else { 0 }, false)
+                } else {
+                    if id.starts_with("tonal_") {
+                        if !self.tonal_active() {return Err("Choose Tonal range first".into());}
+                        self.selection_tools.options.tonal.edit(&id,value, &self.state.localization)?;self.queue_tonal(None)?;self.refresh_tools();
+                        return Ok(self.changed(BRUSH | COMMANDS,true));
+                    } else if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
+                        return Err("This setting is not used by the selected tool".into());
+                    }
+                    if (self.layer_interaction.tool.region().is_some() || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }))
+                        && id != "opacity" && !id.starts_with("selection_")
+                    {
+                        self.edit_region_setting(&id, value)?;
+                        self.refresh_tools();
+                        return Ok(self.changed(BRUSH, false));
+                    }
+                    if id.starts_with("selection_brush_") {
+                        self.selection_tools.options.brush.edit(&id, value, &self.state.localization)?;
+                        self.refresh_tools();
+                        return Ok(self.changed(BRUSH, true));
+                    }
+                    if id.starts_with("selection_") {
+                        self.selection_tools.options.edit(&id, value, &self.state.localization)?;
+                        self.abandon_region();
+                        if self.tonal_active() {self.queue_tonal(None)?;}
+                        self.refresh_tools();
+                        return Ok(self.changed(BRUSH, true));
+                    }
+                    if id.starts_with("transform_") {
+                        self.set_transform_control(&id, value)?;
+                        return Ok(self.changed(BRUSH, true));
+                    }
+                    if id.starts_with("figure_") {
+                        self.figure_options.edit(&id, value, &self.state.localization)?;
+                        self.refresh_tools();
+                        return Ok(self.changed(BRUSH, false));
+                    }
+                    if id.starts_with("crop_") {
+                        self.set_crop_control(&id, value)?;
+                        return Ok(self.changed(BRUSH | DOCUMENT, true));
+                    }
+                    self.edit_brush([(id.as_str(), value)])?;
+                    (BRUSH, false)
                 }
-                if (self.layer_interaction.tool.region().is_some() || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }))
-                    && id != "opacity" && !id.starts_with("selection_")
-                {
-                    self.edit_region_setting(&id, value)?;
-                    self.refresh_tools();
-                    return Ok(self.changed(BRUSH, false));
-                }
-                if id.starts_with("selection_brush_") {
-                    self.selection_tools.options.brush.edit(&id, value, &self.state.localization)?;
-                    self.refresh_tools();
-                    return Ok(self.changed(BRUSH, true));
-                }
-                if id.starts_with("selection_") {
-                    self.selection_tools.options.edit(&id, value, &self.state.localization)?;
-                    self.abandon_region();
-                    if self.tonal_active() {self.queue_tonal(None)?;}
-                    self.refresh_tools();
-                    return Ok(self.changed(BRUSH, true));
-                }
-                if id.starts_with("transform_") {
-                    self.set_transform_control(&id, value)?;
-                    return Ok(self.changed(BRUSH, true));
-                }
-                if id.starts_with("figure_") {
-                    self.figure_options.edit(&id, value, &self.state.localization)?;
-                    self.refresh_tools();
-                    return Ok(self.changed(BRUSH, false));
-                }
-                if id.starts_with("crop_") {
-                    self.set_crop_control(&id, value)?;
-                    return Ok(self.changed(BRUSH | DOCUMENT, true));
-                }
-                self.edit_brush([(id.as_str(), value)])?;
-                (BRUSH, false)
             }
             UiAction::SelectLayer { id } => {
                 self.require_idle()?;
@@ -6551,6 +6579,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.pressure_calibration.source().is_none() && self.state.settings.pressure_curve != settings.pressure_curve {
             self.engine.set_pressure_curve(settings.pressure_curve.clone().into());
         }
+        self.engine.set_watercolor_evaporation(settings.watercolor_drying.evaporation());
         let mask_mode_changed = self.state.settings.selection_painting != settings.selection_painting;
         let bindings_changed = self.state.settings.shortcuts != settings.shortcuts || self.state.settings.keymap != settings.keymap;
         if self.state.settings.snap_rotation != settings.snap_rotation
@@ -6566,6 +6595,52 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_shortcuts(bindings_changed);
         self.refresh_tools();
         Ok(())
+    }
+
+    fn set_watercolor_drying(&mut self, value: f32) -> Result<bool, String> {
+        NumericControl::watercolor_drying()
+            .validate(value, MessageId::TOOL_SETTING_DRYING_TIME)
+            .map_err(|reason| reason.message(&self.state.localization))?;
+        let next = WatercolorDrying::timed(value);
+        if self.state.settings.watercolor_drying == next {
+            return Ok(false);
+        }
+        self.state.settings.watercolor_drying = next;
+        self.engine.set_watercolor_evaporation(next.evaporation());
+        self.refresh_tools();
+        Ok(true)
+    }
+
+    fn watercolor_drying_controls(&mut self) {
+        if self.cropping()
+            || self.operation.active()
+            || self.layer_interaction.tool != LayerCanvasTool::Paint
+            || self.engine.configured_brush().execution != layer_core::BrushExecution::Watercolor
+        {
+            return;
+        }
+        let label_id = MessageId::TOOL_SETTING_DRYING_TIME;
+        let setting = ToolSetting {
+            preview: false,
+            id: "drying_time",
+            label_id,
+            label: self.state.localization.text(label_id),
+            group_id: "",
+            group: "".into(),
+            numeric: NumericControl::watercolor_drying(),
+            value: self.state.settings.watercolor_drying.seconds(),
+            details: ToolSettingDetails {
+                description: self.state.localization.text(MessageId::TOOL_SETTING_ABOUT_DRYING_TIME),
+                ..Default::default()
+            },
+        };
+        let at = self
+            .state
+            .tool_settings
+            .iter()
+            .position(|setting| setting.id == "smoothing_strength" || !setting.group_id.is_empty())
+            .unwrap_or(self.state.tool_settings.len());
+        self.state.tool_settings.insert(at, setting);
     }
 
     pub(super) fn reconfigure_active_brush(&mut self) -> Result<(), String> {
@@ -6878,6 +6953,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Vec::new()
         };
         self.liquify_controls();
+        self.watercolor_drying_controls();
         self.state.key_settings = self.brush_editable().then(|| {
             tool_settings::panel_ids(self.tools.panel.get(&self.state.brush.preset).map(Vec::as_slice), self.state.brush.base, self.engine.configured_brush(), &self.state.tool_settings)
         });
@@ -20193,6 +20269,69 @@ mod tests {
         assert!(app.engine.backend().stamp_display.is_empty());
         assert!(app.command(CommandId::Undo).enabled);
         assert!(!app.command(CommandId::Redo).enabled);
+    }
+
+    #[test]
+    fn watercolor_drying_slider_is_shared_persisted_and_propagated_to_engine() {
+        let mut s = session(Platform::Gtk);
+        s.select_brush(DefaultBrushPreset::Pencil as u32).unwrap();
+        assert!(!s.state.tool_settings.iter().any(|setting| setting.id == "drying_time"));
+        assert!(s.dispatch(UiAction::SetToolSetting { id: "drying_time".into(), value: 30.0 }).is_err());
+
+        s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+        let control = s.state.tool_panel_settings().find(|setting| setting.id == "drying_time").cloned().unwrap();
+        assert_eq!(control.label.as_ref(), "Drying time");
+        assert_eq!(control.details.description.as_ref(), "How long a fully loaded stroke stays wet.");
+        assert_eq!(control.value, WatercolorDrying::DEFAULT_SECONDS);
+        assert_eq!(control.numeric.mapping, NumericMapping::Log);
+        assert_eq!(control.numeric.min, f64::from(WatercolorDrying::MIN_SECONDS));
+        assert_eq!(control.numeric.max, f64::from(WatercolorDrying::MAX_SECONDS));
+        assert_eq!(control.numeric.resolve(f64::from(control.value), NumericOperation::Format).unwrap().text, "20 s");
+        assert_eq!(crate::tool_setting_icon("drying_time"), "water");
+        assert!(s.state.tool_settings_panel().numbers().any(|number| number.setting.id == "drying_time"));
+
+        s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+        assert!(s.state.brush_settings.as_ref().unwrap().row("drying_time").is_none());
+        s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Close }).unwrap();
+
+        let save_count = |s: &UiSession<Recorder>| {
+            s.state.requests.iter().filter(|request| matches!(request.kind, HostRequestKind::SaveSettings { .. })).count()
+        };
+        let saves_before = save_count(&s);
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Down, value: Some(30.0) }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Move, value: Some(45.0) }).unwrap();
+        assert_eq!(save_count(&s), saves_before);
+        assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::timed(45.0));
+        assert_eq!(s.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits), Some(WatercolorDrying::timed(45.0).evaporation().to_bits()));
+
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Up, value: Some(45.0) }).unwrap();
+        assert_eq!(save_count(&s), saves_before + 1);
+        let saved = s.state.requests.iter().rev().find_map(|request| match &request.kind {
+            HostRequestKind::SaveSettings { settings } => Some((**settings).clone()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(saved.watercolor_drying, WatercolorDrying::timed(45.0));
+
+        s.dispatch(UiAction::SetToolSetting { id: "water_load".into(), value: 0.4 }).unwrap();
+        s.select_brush(DefaultBrushPreset::FlatWash as u32).unwrap();
+        assert_eq!(s.state.tool_panel_settings().find(|setting| setting.id == "drying_time").unwrap().value, 45.0);
+        s.select_brush(DefaultBrushPreset::WatercolorDetail as u32).unwrap();
+        assert_eq!(s.state.tool_panel_settings().find(|setting| setting.id == "drying_time").unwrap().value, 45.0);
+        s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::ResetBrush }).unwrap();
+        assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::timed(45.0));
+        assert_eq!(s.state.tool_panel_settings().find(|setting| setting.id == "drying_time").unwrap().value, 45.0);
+
+        let mut second = session(Platform::Gtk);
+        second.inherit_window_state(&s).unwrap();
+        assert_eq!(second.state.settings.watercolor_drying, WatercolorDrying::timed(45.0));
+        assert_eq!(second.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits), Some(WatercolorDrying::timed(45.0).evaporation().to_bits()));
+
+        assert!(s.dispatch(UiAction::SetToolSetting { id: "drying_time".into(), value: 2.0 }).is_err());
+        assert!(s.dispatch(UiAction::SetToolSetting { id: "drying_time".into(), value: 200.0 }).is_err());
+        s.dispatch(UiAction::ResetToolSetting { id: "drying_time".into() }).unwrap();
+        assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::default());
+        assert_eq!(s.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits), Some(1.0f32.to_bits()));
     }
     mod filter_drawer_tests {
         use super::*;

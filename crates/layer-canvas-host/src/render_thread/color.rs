@@ -278,7 +278,9 @@ impl Worker {
             return Err("Prepared color renderer is missing".into());
         }
         let candidate = self.prepared_color.take().unwrap();
+        let evaporation = self.renderer.watercolor_evaporation();
         self.renderer = *candidate.renderer;
+        self.renderer.set_watercolor_evaporation(evaporation);
         self.overlays = None;
         self.presenter = candidate.presenter;
         if let Ok(mut slot) = self.backdrop.lock() { *slot = None; }

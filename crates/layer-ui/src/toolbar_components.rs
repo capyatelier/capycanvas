@@ -741,7 +741,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "tilt_gradation" => "pen-tilt",
         "bristle_scale" => "bristle-scale",
         "paint" | "bristle_load" => "paint-load",
-        "water_load" | "watercolor_capacity" => "water",
+        "water_load" | "watercolor_capacity" | "drying_time" => "water",
         "pull" => "color-pickup",
         "dilution" => "dilution",
         "wet_edge" => "edge-strength",

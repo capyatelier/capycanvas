@@ -4727,3 +4727,48 @@ fn coarse_packed_batch_slot_reuse_full_first_bake_preserves_underpaint_outside_w
         }
     }
 }
+
+#[test]
+fn slow_drying_scales_forced_freeze_and_updates_live_washes() {
+    use layer_core::WatercolorDrying;
+
+    let mut r = pinned_renderer(Default::default()).unwrap();
+    let slow = WatercolorDrying::timed(WatercolorDrying::MAX_SECONDS).evaporation();
+    r.set_watercolor_evaporation(slow);
+    let mut layer = paint_document(EXTENT, "slow forced freeze");
+    draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
+    let target = target(&layer);
+    std::thread::sleep(Duration::from_millis(20));
+    idle(&mut r, &layer);
+    assert!(!frozen(&r, target));
+    assert_eq!(r.wet.target(target).unwrap().layer.evaporation().to_bits(), slow.to_bits());
+    assert!(!r.wet.target(target).unwrap().layer.step_params_dirty());
+
+    let paper = r.wet.timeline_mut().paper();
+    let inked = r.wet.target(target).unwrap().state.inked;
+    r.wet.timeline_mut().age(inked + 25 * 360 - paper);
+    std::thread::sleep(Duration::from_millis(20));
+    idle(&mut r, &layer);
+    assert!(!frozen(&r, target), "slow drying wash must stay wet past twenty paper seconds");
+
+    let paper = r.wet.timeline_mut().paper();
+    r.wet.timeline_mut().age(inked + 120 * 360 - paper);
+    std::thread::sleep(Duration::from_millis(20));
+    idle(&mut r, &layer);
+    assert!(frozen(&r, target), "slow drying wash freezes once scaled progress reaches the cap");
+
+    let fast = WatercolorDrying::timed(WatercolorDrying::MIN_SECONDS).evaporation();
+    draw(&mut r, &mut layer, wash(), 2, blue([300., 300.], 40.), false);
+    r.set_watercolor_evaporation(fast);
+    assert_eq!(r.wet.target(target).unwrap().layer.evaporation().to_bits(), fast.to_bits());
+    assert!(r.wet.target(target).unwrap().layer.step_params_dirty());
+    std::thread::sleep(Duration::from_millis(20));
+    idle(&mut r, &layer);
+    assert!(!r.wet.target(target).unwrap().layer.step_params_dirty());
+    r.set_watercolor_evaporation(fast);
+    assert!(!r.wet.target(target).unwrap().layer.step_params_dirty());
+
+    let mut replacement = pinned_renderer(Default::default()).unwrap();
+    replacement.adopt_committed_pages(&mut r);
+    assert_eq!(replacement.watercolor_evaporation().to_bits(), fast.to_bits());
+}

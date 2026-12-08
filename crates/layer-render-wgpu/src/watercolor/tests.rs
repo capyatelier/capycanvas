@@ -26,6 +26,23 @@ fn prewet(water: f32, dye: f32) -> Cell {
     Cell { state: [water, dye, dye, dye], pops: [water / 6.; 4], deposit: [0.; 4], word: u32::MAX }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    drying: f32,
+    rewet_lift: f32,
+    pin: f32,
+}
+impl Default for Look {
+    fn default() -> Self {
+        Self { drying: DEFAULT_EVAPORATION, rewet_lift: 1., pin: DEFAULT_PIN }
+    }
+}
+impl Look {
+    fn step_look(self) -> StepLook {
+        StepLook { rewet_lift: self.rewet_lift, pin: self.pin }
+    }
+}
+
 const TRANSPORT: Look = Look { drying: 0., rewet_lift: 0., pin: 0.7 };
 const FLOOD: Look = Look { pin: 0., ..TRANSPORT };
 
@@ -163,7 +180,8 @@ impl Harness {
     }
     fn step(&self, encoder: &mut CommandEncoder, layer: &mut WetLayer, tick: Tick, look: Look) {
         let mut uploads = crate::Uploads::new(&self.r.device, 4096);
-        layer.step_with_look(encoder, &mut uploads, tick, look).unwrap();
+        layer.set_evaporation(look.drying);
+        layer.step_with_look(encoder, &mut uploads, tick, look.step_look()).unwrap();
         uploads.finish(encoder);
     }
     fn tile_field(&self, layer: &WetLayer, field: usize, tile: [u32; 2]) -> Vec<u8> {
@@ -1379,10 +1397,11 @@ fn a_list_that_changes_within_one_submission_grows_each_tick_from_its_own_list()
     h.run(|encoder| full.sample(encoder));
     for (layer, skips) in [(&mut skipping, true), (&mut full, false)] {
         h.run_with_uploads(|encoder, uploads| {
-            layer.step_with_look(encoder, uploads, tick(8), PARCHING).unwrap();
+            layer.set_evaporation(PARCHING.drying);
+            layer.step_with_look(encoder, uploads, tick(8), PARCHING.step_look()).unwrap();
             if skips { assert_eq!(layer.growing.listed(), [drying], "tick 8 grows only the tile that dried since tick 4"); }
             inject_simple(layer, encoder, uploads, &[wash([2.5 * 256., 128.], 30.)]).unwrap();
-            for serial in 9..13 { layer.step_with_look(encoder, uploads, tick(serial), PARCHING).unwrap(); }
+            for serial in 9..13 { layer.step_with_look(encoder, uploads, tick(serial), PARCHING.step_look()).unwrap(); }
         });
     }
     assert_eq!(skipping.growing.listed(), [dry], "tick 12 grows only the tile the dab wet");
@@ -1445,7 +1464,8 @@ fn a_retry_that_needs_the_last_submitted_list_grows_from_its_own_upload() {
     let mut abandoned = CommandEncoder::new(&h.r.device, &Default::default());
     let mut uploads = crate::Uploads::new(&h.r.device, 4096);
     inject_simple(&mut skipping, &mut abandoned, &mut uploads, &[wash([128., 128.], 30.)]).unwrap();
-    for serial in 9..13 { skipping.step_with_look(&mut abandoned, &mut uploads, tick(serial), FLOOD).unwrap(); }
+    skipping.set_evaporation(FLOOD.drying);
+    for serial in 9..13 { skipping.step_with_look(&mut abandoned, &mut uploads, tick(serial), FLOOD.step_look()).unwrap(); }
     uploads.finish(&abandoned);
     assert_eq!(skipping.growing.listed(), [dry, wet], "the abandoned tick 12 also grows the tile its dab wet");
     drop(abandoned);
@@ -3786,7 +3806,8 @@ fn carry_and_step_sum_per_tile_bake_bounds_and_forward_combined_bound() {
     h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
     write_prepared_disp(&h, &layer, |_| [0.025, 0., 0., 0.]);
     run_prepared_carry(&h, &mut layer, true, true);
-    h.run_with_uploads(|encoder, uploads| layer.step_lattice_with_look(encoder, uploads, tick(1), TRANSPORT).unwrap());
+    layer.set_evaporation(TRANSPORT.drying);
+    h.run_with_uploads(|encoder, uploads| layer.step_lattice_with_look(encoder, uploads, tick(1), TRANSPORT.step_look()).unwrap());
     let after = bake_tile(&mut layer, [0, 0]);
     let max_baked = before.iter().zip(&after)
         .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
@@ -3836,9 +3857,10 @@ fn two_due_ticks_in_one_submission_match_two_separate_submissions() {
     }
 
     batched.push_coarse_forces(&f2);
+    batched.set_evaporation(TRANSPORT.drying);
     h.run_with_uploads(|encoder, uploads| {
-        batched.step_with_look(encoder, uploads, tick(2), TRANSPORT).unwrap();
-        batched.step_with_look(encoder, uploads, tick(3), TRANSPORT).unwrap();
+        batched.step_with_look(encoder, uploads, tick(2), TRANSPORT.step_look()).unwrap();
+        batched.step_with_look(encoder, uploads, tick(3), TRANSPORT.step_look()).unwrap();
     });
 
     split.push_coarse_forces(&f2);
@@ -3960,7 +3982,8 @@ fn carry_v2_separates_water_from_pigment_drift_handles_stationary_flip_and_full_
     let after_stat = h.tile_rgba(&stationary, 0, [0, 0])[32 * 64 + 32];
     assert_eq!(after_stat[0], 1.0, "stationary carry tick must copy current water (1.0), not flip to stale spare (2.0): {after_stat:?}");
     assert_eq!(after_stat[1], 0.2, "stationary carry tick must copy current pigment (0.2), not stale spare (0.9): {after_stat:?}");
-    h.run_with_uploads(|encoder, uploads| stationary.step_lattice_with_look(encoder, uploads, tick(1), TRANSPORT).unwrap());
+    stationary.set_evaporation(TRANSPORT.drying);
+    h.run_with_uploads(|encoder, uploads| stationary.step_lattice_with_look(encoder, uploads, tick(1), TRANSPORT.step_look()).unwrap());
     let after_lat = h.tile_rgba(&stationary, 0, [0, 0])[32 * 64 + 32];
     assert!((after_lat[0] - 1.0).abs() < 1e-4, "following lattice tick must see 1.0, not stale 2.0: {after_lat:?}");
 
@@ -4203,7 +4226,8 @@ fn split_dispatch_lists_deliver_flux_across_seam_before_settle() {
     let s1 = layer.slot([1, 0]).unwrap();
     h.run_with_uploads(|encoder, uploads| {
         layer.split_resident_for_test(encoder, uploads, &[&[s0], &[s1]]).unwrap();
-        layer.step_lattice_with_look(encoder, uploads, Tick { grow: false }, TRANSPORT).unwrap();
+        layer.set_evaporation(TRANSPORT.drying);
+        layer.step_lattice_with_look(encoder, uploads, Tick { grow: false }, TRANSPORT.step_look()).unwrap();
     });
     let recv = h.tile_rgba(&layer, 0, [0, 0])[32 * 64 + 63];
     let donor = h.tile_rgba(&layer, 0, [1, 0])[32 * 64];
@@ -7314,7 +7338,8 @@ fn water_masks_survive_atlas_growth_history_restore_and_abandoned_work() {
             let mut abandoned_enc = CommandEncoder::new(&h.r.device, &Default::default());
             let mut abandoned_uploads = crate::Uploads::new(&h.r.device, 4096);
             let mut scratch = actual.clone();
-            scratch.step_with_look(&mut abandoned_enc, &mut abandoned_uploads, tick(1), look).unwrap();
+            scratch.set_evaporation(look.drying);
+            scratch.step_with_look(&mut abandoned_enc, &mut abandoned_uploads, tick(1), look.step_look()).unwrap();
             drop(abandoned_enc);
         }
         let before_growth_suck = patch_water(&actual);
@@ -9509,5 +9534,127 @@ fn coarse_force_cull_matches_unculled_across_multi_chunk_speed_limit_and_leading
             "{pitch:?}: batch-boundary speed-limit fixture must span >1 batch",
         );
         assert_matches_ordered(&batch_boundary, true, None, "batch-boundary overflow at speed limit");
+    }
+}
+
+#[test]
+fn drying_time_calibration_matches_slider_seconds_and_default_is_bit_exact() {
+    use layer_core::{DefaultBrushPreset, StrokeTool, WatercolorDrying};
+
+    let h = Harness::new(true);
+    let extent = [512, 512];
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+
+    let build_stroke = |pitch: CellPitch| {
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+        brush.diameter = 64.0;
+        if let Some(transport) = brush.transport.as_mut() {
+            transport.water_load = 1.0;
+        }
+        let style = layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let dt = 1.0f32 / 120.0;
+        let step_px = 300.0 * dt;
+        let length_px = 160.0f32;
+        let steps = (length_px / step_px).round() as usize;
+        let x0 = 256.0 - 0.5 * length_px;
+        let mut first = crate::tests::test_dab([x0, 256.0], [0.1, 0.2, 0.7, 1.0], brush.flow);
+        first.radii = [32.0; 2];
+        first.contact = [1.0, 0.0, 1.0, 0.0];
+        first.previous_contact = [0.0, 1.0, 0.0, 0.0];
+        let (mut record, init, tip) = wet::StrokeRecord::open(0, &first, &style, pitch);
+        let mut dabs = Vec::new();
+        let mut coarse = Vec::new();
+        for step in 0..=steps {
+            let mut dab = first;
+            if step > 0 {
+                dab.center.x = x0 + step as f32 * step_px;
+                dab.motion = [step_px, 0.0];
+                dab.previous_contact = [dt, 1.0, 0.0, 0.0];
+            }
+            if let Some((gpu, force)) = record.advance(&dab, &style) {
+                dabs.push(gpu);
+                if let Some(force) = force { coarse.push(force); }
+            }
+        }
+        (init, tip, dabs, coarse)
+    };
+
+    let paint_layer = |pitch: CellPitch, init: &BrushRecordInit, tip: [f32; 2], dabs: &[Dab], coarse: &[CoarseForce]| {
+        let mut layer = h.layer_at_pitch(pitch, &tiles, extent);
+        h.run_with_uploads(|encoder, uploads| {
+            layer.open_brush(encoder, uploads, 0, init, tip).unwrap();
+            layer.inject_stroke(encoder, uploads, 0, dabs, true, true).unwrap();
+            layer.settle_brushes(encoder, 1).unwrap();
+        });
+        if !coarse.is_empty() { layer.push_coarse_forces(coarse); }
+        layer
+    };
+
+    let step_production = |layer: &mut WetLayer, serials: std::ops::Range<u64>| {
+        h.run_with_uploads(|encoder, uploads| {
+            for serial in serials {
+                layer.step(encoder, uploads, tick(serial)).unwrap();
+            }
+        });
+    };
+
+    let (fine_init, fine_tip, fine_dabs, fine_coarse) = build_stroke(CellPitch::Fine);
+    let mut untouched = paint_layer(CellPitch::Fine, &fine_init, fine_tip, &fine_dabs, &fine_coarse);
+    let mut configured = paint_layer(CellPitch::Fine, &fine_init, fine_tip, &fine_dabs, &fine_coarse);
+    assert!(!configured.step_params_dirty());
+    configured.set_evaporation(WatercolorDrying::default().evaporation());
+    assert!(!configured.step_params_dirty());
+    step_production(&mut untouched, 0..60);
+    step_production(&mut configured, 0..60);
+    for &tile in &tiles {
+        for field in 0..4 {
+            assert_eq!(h.tile_field(&untouched, field, tile), h.tile_field(&configured, field, tile));
+        }
+    }
+
+    configured.set_evaporation(WatercolorDrying::timed(45.0).evaporation());
+    assert!(configured.step_params_dirty());
+    step_production(&mut configured, 60..61);
+    assert!(!configured.step_params_dirty());
+    configured.set_evaporation(WatercolorDrying::timed(45.0).evaporation());
+    assert!(!configured.step_params_dirty());
+
+    let max_water = |layer: &WetLayer| -> f32 {
+        tiles.iter().flat_map(|&tile| h.tile_rgba(layer, 0, tile)).map(|cell| cell[0]).fold(0.0f32, f32::max)
+    };
+    let measure_drying_seconds = |pitch: CellPitch, seconds: f32, init: &BrushRecordInit, tip: [f32; 2], dabs: &[Dab], coarse: &[CoarseForce]| -> f64 {
+        let mut layer = paint_layer(pitch, init, tip, dabs, coarse);
+        let evaporation = WatercolorDrying::timed(seconds).evaporation();
+        layer.set_evaporation(evaporation);
+        let mut ticks = 0u64;
+        let mut water = max_water(&layer);
+        while water >= 0.03 && ticks < 15_000 {
+            let stride = if water > 0.15 {
+                ((water - 0.10) / (0.075 * evaporation * (1.0 / 60.0)) * 0.35).clamp(1.0, 60.0) as u64
+            } else if water > 0.05 { 2 } else { 1 };
+            step_production(&mut layer, ticks..(ticks + stride));
+            ticks += stride;
+            water = max_water(&layer);
+        }
+        assert!(water < 0.03, "{pitch:?} T={seconds}s did not dry within {ticks} ticks: water={water}");
+        ticks as f64 / 60.0
+    };
+
+    let t_fast = measure_drying_seconds(CellPitch::Fine, WatercolorDrying::MIN_SECONDS, &fine_init, fine_tip, &fine_dabs, &fine_coarse);
+    let t_default_fine = measure_drying_seconds(CellPitch::Fine, WatercolorDrying::DEFAULT_SECONDS, &fine_init, fine_tip, &fine_dabs, &fine_coarse);
+    let t_slow = measure_drying_seconds(CellPitch::Fine, WatercolorDrying::MAX_SECONDS, &fine_init, fine_tip, &fine_dabs, &fine_coarse);
+
+    let (coarse_init, coarse_tip, coarse_dabs, coarse_forces) = build_stroke(CellPitch::Coarse);
+    let t_default_coarse = measure_drying_seconds(CellPitch::Coarse, WatercolorDrying::DEFAULT_SECONDS, &coarse_init, coarse_tip, &coarse_dabs, &coarse_forces);
+
+    assert!(t_fast < t_default_fine && t_default_fine < t_slow, "drying times must increase monotonically: {t_fast:.2}s, {t_default_fine:.2}s, {t_slow:.2}s");
+    for (label, target, actual) in [
+        ("fine 3s", f64::from(WatercolorDrying::MIN_SECONDS), t_fast),
+        ("fine 20s", f64::from(WatercolorDrying::DEFAULT_SECONDS), t_default_fine),
+        ("coarse 20s", f64::from(WatercolorDrying::DEFAULT_SECONDS), t_default_coarse),
+        ("fine 120s", f64::from(WatercolorDrying::MAX_SECONDS), t_slow),
+    ] {
+        let ratio = actual / target;
+        assert!((0.85..=1.15).contains(&ratio), "{label}: expected within 15% of {target}s, measured {actual:.2}s (ratio {ratio:.3})");
     }
 }

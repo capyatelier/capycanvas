@@ -118,7 +118,7 @@ pub use brush_settings::{
     BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION, BRUSH_SETTINGS_SIDEBAR_WIDTH, BRUSH_SETTINGS_STRIP_HEIGHT,
     BRUSH_SETTINGS_WIDTH, DOCUMENT_PAPER_TEXTURE,
 };
-pub use layer_core::BrushTipOrder;
+pub use layer_core::{BrushTipOrder, WatercolorDrying};
 mod toolbar_components;
 pub use toolbar_components::*;
 mod tool_panel;

@@ -1019,6 +1019,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "dry_flow" => MessageId::TOOL_SETTING_ABOUT_DRY_FLOW,
         "distance" => MessageId::TOOL_SETTING_ABOUT_DISTANCE,
         "water_load" => MessageId::TOOL_SETTING_ABOUT_WATER_LOAD,
+        "drying_time" => MessageId::TOOL_SETTING_ABOUT_DRYING_TIME,
         "watercolor_edge_softness" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_EDGE_SOFTNESS,
         "watercolor_tip" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_TIP,
         "watercolor_character" | "watercolor_character_scale" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_CHARACTER,
@@ -1178,7 +1179,7 @@ pub(crate) fn row(id: &str) -> &str {
     }
 }
 
-const ALWAYS_IN_PANEL: [&str; 5] = ["size", "flow", "strength", "watercolor_strength", "smoothing_strength"];
+const ALWAYS_IN_PANEL: [&str; 6] = ["size", "flow", "strength", "watercolor_strength", "smoothing_strength", "drying_time"];
 
 pub(crate) fn always_in_panel(id: &str) -> bool {
     ALWAYS_IN_PANEL.contains(&id)

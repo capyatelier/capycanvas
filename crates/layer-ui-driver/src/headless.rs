@@ -31,6 +31,7 @@ pub struct HeadlessAppConfig {
     pub workspaces_dir: Option<PathBuf>,
     pub storage_roots: Option<layer_ui_owner::StorageRoots>,
     pub downloads_dir: Option<PathBuf>,
+    pub settings_path: Option<PathBuf>,
     pub screen: Option<ScreenInfo>,
 }
 
@@ -43,6 +44,7 @@ impl Default for HeadlessAppConfig {
             workspaces_dir: None,
             storage_roots: None,
             downloads_dir: None,
+            settings_path: None,
             screen: Some(ScreenInfo {
                 extent: [1600, 1000],
                 ppi: Some(96),
@@ -99,6 +101,11 @@ impl HeadlessAppConfig {
 
     pub fn with_downloads_dir(mut self, dir: PathBuf) -> Self {
         self.downloads_dir = Some(dir);
+        self
+    }
+
+    pub fn with_settings_path(mut self, path: PathBuf) -> Self {
+        self.settings_path = Some(path);
         self
     }
 }
@@ -340,11 +347,14 @@ struct HeadlessHostServices {
     storage_roots: Option<layer_ui_owner::StorageRoots>,
     downloads_dir: Option<PathBuf>,
     settings_path: PathBuf,
+    remove_settings_on_drop: bool,
 }
 
 impl Drop for HeadlessHostServices {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.settings_path);
+        if self.remove_settings_on_drop {
+            let _ = std::fs::remove_file(&self.settings_path);
+        }
     }
 }
 
@@ -565,11 +575,16 @@ impl HeadlessApp {
             extent: initial_size,
             ppi: Some(96),
         }));
+        let remove_settings_on_drop = config.settings_path.is_none();
+        let settings_path = config.settings_path.unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("capy-headless-settings-{}.json", layer_core::PortableId::random()))
+        });
         let services: Arc<dyn HostServices> = Arc::new(HeadlessHostServices {
             workspaces_dir: config.workspaces_dir,
             storage_roots: config.storage_roots,
             downloads_dir: config.downloads_dir,
-            settings_path: std::env::temp_dir().join(format!("capy-headless-settings-{}.json", layer_core::PortableId::random())),
+            settings_path,
+            remove_settings_on_drop,
         });
         let (platform_box, controller_rx) = HeadlessRuntimePlatform::new(config.window);
         let platform_services = platform_box.services();

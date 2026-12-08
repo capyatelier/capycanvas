@@ -83,6 +83,7 @@ pub(super) struct WetTargets {
     changed_at: Option<web_time::Instant>,
     held: bool,
     display: Display,
+    pub(super) evaporation: Option<f32>,
 }
 
 struct PenDown {
@@ -459,6 +460,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn display_rate(&self) -> Option<u32> { self.wet.display.hertz }
+
+    pub fn set_watercolor_evaporation(&mut self, evaporation: f32) {
+        if self.watercolor_evaporation().to_bits() != evaporation.to_bits() {
+            self.wet.evaporation = Some(evaporation);
+            self.backend.set_watercolor_evaporation(evaporation);
+        }
+    }
+
+    pub fn watercolor_evaporation(&self) -> f32 {
+        self.wet.evaporation.unwrap_or(1.0)
+    }
 
     pub(super) fn poll_wet(&mut self) -> Result<(), DocumentError> {
         let layer_render::WetStatus { wet, dropped, quiet, unowned, restores } = self.backend.wet_status();

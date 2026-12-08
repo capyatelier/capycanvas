@@ -19,6 +19,7 @@ impl CanvasRenderer for AttachedRenderer {
         if let Some(gpu) = self.0.as_deref_mut() { gpu.end_wash(target, pending); }
     }
     fn set_display_rate(&mut self, hertz: u32) { if let Some(gpu) = self.0.as_deref_mut() { gpu.set_display_rate(hertz); } }
+    fn set_watercolor_evaporation(&mut self, evaporation: f32) { if let Some(gpu) = self.0.as_deref_mut() { gpu.set_watercolor_evaporation(evaporation); } }
     fn is_preparation_pending(error: &Self::Error) -> bool { WgpuRasterizer::is_preparation_pending(error) }
     fn is_memory_refusal(error: &Self::Error) -> bool { WgpuRasterizer::is_memory_refusal(error) }
     fn preflight_image_object_affine(&self, scene: layer_core::SceneView<'_>, object: layer_core::authored::ImageObjectHandle,

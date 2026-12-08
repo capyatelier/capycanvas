@@ -397,6 +397,7 @@ fn complete_settings()->Settings {
         "quick_pinch_restore":false,"snap_rotation":false,"pass_through_groups":true,
         "feedback":false,"platform_prediction":false,"prediction_ms":12.,
         "eraser_end":{"tool":"pencil","erase":false},"vector_eraser":"whole_paths","keep_outline_widths":true,
+        "watercolor_drying":{"mode":"timed","seconds":45.},
         "slider_bookmarks":{"2":{"size":[19.],"strength":[0.4]}},
         "new_document":{
             "paper":"coverage","setups":[{"name":"Coverage","group":"yours","setup":setup}],

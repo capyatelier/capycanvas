@@ -1079,6 +1079,7 @@ pub trait CanvasRenderer {
     fn wet_status(&mut self) -> WetStatus;
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity);
     fn set_display_rate(&mut self, hertz: u32);
+    fn set_watercolor_evaporation(&mut self, _evaporation: f32) {}
     /// Classifies internal preparation state for the shared submission invariant.
     fn is_preparation_pending(_error: &Self::Error) -> bool { false }
     fn is_memory_refusal(_error: &Self::Error) -> bool { false }

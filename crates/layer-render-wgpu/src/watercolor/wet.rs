@@ -620,6 +620,8 @@ pub(crate) struct WashState {
     pub projection: u64,
     pub written: BTreeMap<[u32; 2], Written>,
     pub inked: u64,
+    forced_progress: f64,
+    forced_paper_at: u64,
     pub selection: Option<Arc<crate::selection_clip::SelectionClip>>,
     pub binary: bool,
     pub(crate) momentum: bool,
@@ -635,7 +637,7 @@ pub(crate) struct WashState {
 impl WashState {
     pub(super) fn new(context: Context, binary: bool) -> Self {
         Self { context, binary, bases: BTreeMap::new(), stroke: StrokeId(0), projection: 0, written: BTreeMap::new(),
-                inked: 0, selection: None, momentum: true, clear_coarse_on_resume: false, requests: BTreeSet::new(),
+                inked: 0, forced_progress: 0.0, forced_paper_at: 0, selection: None, momentum: true, clear_coarse_on_resume: false, requests: BTreeSet::new(),
                 epoch: 0, dry_since: None, samples: VecDeque::new(), stepped: 0, observed: 0 }
     }
 }
@@ -765,6 +767,8 @@ struct Step {
     captured: Option<(RasterIdentity, u64)>,
     ended: bool,
     frozen: (bool, u64),
+    forced_progress: f64,
+    forced_paper_at: u64,
     samples: usize,
     stepped: u64,
     momentum: bool,
@@ -775,7 +779,8 @@ struct Step {
 impl Step {
     fn of(wet: &WetTarget) -> Self {
         Self { phase: wet.layer.phase(), projection: wet.state.projection, written: wet.state.written.clone(), fresh: wet.fresh.clone(), captured: wet.captured,
-            ended: wet.ended, frozen: (wet.frozen, wet.freeze), samples: wet.state.samples.len(), stepped: wet.state.stepped,
+            ended: wet.ended, frozen: (wet.frozen, wet.freeze), forced_progress: wet.state.forced_progress, forced_paper_at: wet.state.forced_paper_at,
+            samples: wet.state.samples.len(), stepped: wet.state.stepped,
             momentum: wet.state.momentum, clear_coarse_on_resume: wet.state.clear_coarse_on_resume,
             strokes: wet.strokes.clone(), brush_slots_used: wet.brush_slots_used }
     }
@@ -783,6 +788,7 @@ impl Step {
         wet.layer.set_phase(self.phase);
         (wet.state.projection, wet.state.written, wet.fresh, wet.captured, wet.ended, wet.state.stepped) = (self.projection, self.written, self.fresh, self.captured, self.ended, self.stepped);
         (wet.frozen, wet.freeze) = self.frozen;
+        (wet.state.forced_progress, wet.state.forced_paper_at) = (self.forced_progress, self.forced_paper_at);
         (wet.state.momentum, wet.state.clear_coarse_on_resume) = (self.momentum, self.clear_coarse_on_resume);
         (wet.strokes, wet.brush_slots_used) = (self.strokes, self.brush_slots_used);
         wet.state.samples.truncate(self.samples);
@@ -958,6 +964,7 @@ pub(crate) struct Wet {
     frames: u64,
     budget: usize,
     display_hz: u32,
+    evaporation: f32,
     mode_epoch: u64,
     strain: u8,
     headroom: bool,
@@ -1011,7 +1018,7 @@ impl Wet {
         let (sender, receiver) = mpsc::channel();
         Self { pitch, state: WetState::default(), history: Default::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None,
             sender, receiver, dropped: Vec::new(), unowned: Vec::new(), restored: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0, frames: 0,
-            budget: FIRST_BUDGET, display_hz: 60, mode_epoch: 0, strain: 0, headroom: false, step_samples: 0, timer: None,
+            budget: FIRST_BUDGET, display_hz: 60, evaporation: super::DEFAULT_EVAPORATION, mode_epoch: 0, strain: 0, headroom: false, step_samples: 0, timer: None,
             ladder: Ladder::default(), frame_prepared: false, frame_decisions: BTreeMap::new(), frame_due: None,
             frame_steps: 0, frame_step_full: None, frame_step_tiles: 0,
             frame_step_sample: None, pending_frame_gpu: BTreeMap::new(), strained: 0,
@@ -1209,6 +1216,20 @@ impl Wet {
         self.mode_epoch += 1;
         self.headroom = false;
         (self.strained, self.spare) = (0, 0);
+    }
+    pub(crate) fn evaporation(&self) -> f32 { self.evaporation }
+    pub(crate) fn set_evaporation(&mut self, evaporation: f32) {
+        let evaporation = if evaporation.is_finite() { evaporation.max(0.0) } else { super::DEFAULT_EVAPORATION };
+        if self.evaporation.to_bits() == evaporation.to_bits() { return; }
+        let paper = self.state.timeline.paper();
+        let previous = self.evaporation;
+        self.evaporation = evaporation;
+        for wet in self.state.targets.values_mut() {
+            if !wet.frozen && !wet.ended {
+                advance_forced(wet, paper, previous);
+            }
+            wet.layer.set_evaporation(evaporation);
+        }
     }
     fn active_step_ns(&self) -> u64 {
         let mut any_active = false;
@@ -1566,7 +1587,7 @@ impl Wet {
             (words[slot as usize * 5 + 2], words[slot as usize * 5 + 3]) = (change.to_bits(), borders);
         }
         let sample = Sample { ticket: 0, session: wet.session, paper: 0, epoch: wet.state.epoch, steps: wet.state.stepped, taken: wet.layer.steps(), slots, words: Some(Some((words.into(), false))) };
-        observe(wet, sample, &mut self.state.freezes, &mut self.changes);
+        observe(wet, sample, self.evaporation, &mut self.state.freezes, &mut self.changes);
     }
     pub(crate) fn wrote(&mut self, target: SourceTarget, tile: [u32; 2]) {
         self.writes += 1;
@@ -1642,7 +1663,8 @@ impl Wet {
         for lease in self.leases(target) { lease.cancelled.store(true, Ordering::Release); }
     }
 
-    pub(crate) fn create(&mut self, target: SourceTarget, layer: WetLayer, state: WashState, charge: crate::residency::Charge) -> &mut WetTarget {
+    pub(crate) fn create(&mut self, target: SourceTarget, mut layer: WetLayer, state: WashState, charge: crate::residency::Charge) -> &mut WetTarget {
+        layer.set_evaporation(self.evaporation);
         self.touch(target);
         self.state.sessions += 1;
         let session = self.state.sessions;
@@ -1935,6 +1957,8 @@ impl Wet {
                 wet.state.dry_since = None;
                 wet.state.epoch += 1;
                 wet.state.inked = paper;
+                wet.state.forced_progress = 0.0;
+                wet.state.forced_paper_at = paper;
             }
         }
         if any_mutated {
@@ -2063,7 +2087,8 @@ impl Wet {
         }
         for &target in &stepping {
             let wet = self.state.targets.get_mut(&target).unwrap();
-            if paper.saturating_sub(wet.paper_offset).saturating_sub(wet.state.inked) >= FORCED_PAPER { freeze(wet, &mut self.state.freezes); }
+            advance_forced(wet, paper, self.evaporation);
+            if wet.state.forced_progress >= FORCED_PAPER as f64 { freeze(wet, &mut self.state.freezes); }
         }
         Ok(stepping)
     }
@@ -2156,10 +2181,11 @@ impl Wet {
             sample.words = Some(activity.words);
         }
         let freezes = &mut self.state.freezes;
+        let evaporation = self.evaporation;
         for wet in self.state.targets.values_mut() {
             while wet.state.samples.front().is_some_and(|sample| sample.words.is_some()) {
                 let sample = wet.state.samples.pop_front().unwrap();
-                observe(wet, sample, freezes, &mut self.changes);
+                observe(wet, sample, evaporation, freezes, &mut self.changes);
             }
         }
         let mut settled = Vec::new();
@@ -2303,7 +2329,24 @@ impl Wet {
     }
 }
 
-fn observe(wet: &mut WetTarget, sample: Sample, freezes: &mut u64, changes: &mut Vec<Option<f32>>) {
+fn advance_forced(wet: &mut WetTarget, paper: u64, evaporation: f32) {
+    let current = paper.saturating_sub(wet.paper_offset);
+    let delta = current.saturating_sub(wet.state.forced_paper_at);
+    if delta > 0 {
+        wet.state.forced_progress += delta as f64 * f64::from(evaporation.max(0.0));
+        wet.state.forced_paper_at = current;
+    }
+}
+
+fn settled_paper(evaporation: f32) -> u64 {
+    if evaporation > 0.0 {
+        (SETTLED_PAPER as f64 / f64::from(evaporation)).ceil().min(u64::MAX as f64) as u64
+    } else {
+        u64::MAX
+    }
+}
+
+fn observe(wet: &mut WetTarget, sample: Sample, evaporation: f32, freezes: &mut u64, changes: &mut Vec<Option<f32>>) {
     let observed = std::mem::replace(&mut wet.state.observed, sample.steps);
     let Some(Some((words, coarse_moving))) = sample.words else {
         wet.state.dry_since = None;
@@ -2344,7 +2387,7 @@ fn observe(wet: &mut WetTarget, sample: Sample, freezes: &mut u64, changes: &mut
     if wet.frozen || wet.ended || sample.epoch != wet.state.epoch { return; }
     if wettest >= SETTLE { wet.state.dry_since = None; return; }
     let since = *wet.state.dry_since.get_or_insert(sample.paper);
-    if sample.paper.saturating_sub(since) >= SETTLED_PAPER { freeze(wet, freezes); }
+    if sample.paper.saturating_sub(since) >= settled_paper(evaporation) { freeze(wet, freezes); }
 }
 
 fn freeze(wet: &mut WetTarget, freezes: &mut u64) {
