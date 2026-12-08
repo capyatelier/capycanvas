@@ -72,12 +72,14 @@ impl RendererFactory {
         #[cfg(target_arch = "wasm32")]
         let facts = layer_core::DeviceMemoryFacts { unified: true, ..Default::default() };
         let memory_device = budget.register_device(facts);
+        let adapter_info = adapter.get_info();
         let mut shared = pipeline_device::DeviceRecipes::from(device);
+        shared.watercolor_carry = crate::watercolor::carry_variant_for_adapter(&adapter_info);
         shared.transient_memory = Some(budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)));
         #[cfg(not(target_arch = "wasm32"))]
         let allocator_memory = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device));
         
-        Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter.get_info())), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device,
+        Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter_info)), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device,
             #[cfg(target_arch = "wasm32")] memory_summary: Default::default(),
             #[cfg(target_arch = "wasm32")] renderer_setup: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] memory: Default::default(),

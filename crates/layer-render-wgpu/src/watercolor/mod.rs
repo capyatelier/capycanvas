@@ -125,6 +125,19 @@ pub(crate) fn pitch_for_adapter(info: &wgpu::AdapterInfo) -> CellPitch {
     if LOW_TIER.iter().any(|t| name.contains(t)) { CellPitch::Coarse } else { CellPitch::Fine }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CarryVariant { #[default] Standard, Compact }
+
+pub(crate) fn carry_variant_for_adapter(info: &wgpu::AdapterInfo) -> CarryVariant {
+    if info.backend != wgpu::Backend::Metal { return CarryVariant::Standard; }
+    let name = info.name.to_ascii_lowercase();
+    if name.contains("apple a10x") || name.contains("apple a10 ") || name.ends_with("apple a10") {
+        CarryVariant::Compact
+    } else {
+        CarryVariant::Standard
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StepLook {
@@ -441,9 +454,17 @@ pub(crate) struct Pipelines {
 }
 impl Pipelines {
     pub(crate) fn for_pitch(device: &PipelineDevice, queue: &wgpu::Queue, pitch: CellPitch) -> Self {
-        Self::with_sim(device, queue, include_str!("sim.wgsl"), pitch)
+        Self::with_sources(device, queue, include_str!("sim.wgsl"), pitch, device.watercolor_carry())
     }
+    #[cfg(test)]
     fn with_sim(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str, pitch: CellPitch) -> Self {
+        Self::with_sources(device, queue, sim, pitch, device.watercolor_carry())
+    }
+    #[cfg(test)]
+    fn with_carry(device: &PipelineDevice, queue: &wgpu::Queue, pitch: CellPitch, carry: CarryVariant) -> Self {
+        Self::with_sources(device, queue, include_str!("sim.wgsl"), pitch, carry)
+    }
+    fn with_sources(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str, pitch: CellPitch, carry: CarryVariant) -> Self {
         let header = pitch.shader_header();
         let source = crate::compose_wgsl(&[&header, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
             include_str!("../native_tiles/color_mode.wgsl"), sim, include_str!("ribbon.wgsl")]);
@@ -466,7 +487,7 @@ impl Pipelines {
             };
             (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, constants))
         }).unzip();
-        let coarse = coarse::CoarsePipelines::new(device, pitch);
+        let coarse = coarse::CoarsePipelines::new(device, pitch, carry);
         let all_kernels = pipelines.iter().chain(coarse.kernels()).cloned().collect();
         let unselected = device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor without selection"),
             size: 48, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });

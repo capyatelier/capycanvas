@@ -420,19 +420,31 @@ pub(crate) struct CoarsePipelines {
 }
 
 impl CoarsePipelines {
-    pub(crate) fn new(device: &PipelineDevice, pitch: CellPitch) -> Self {
-        let source = format!("{}\n{}", pitch.shader_header(), include_str!("coarse.wgsl"));
+    pub(crate) fn new(device: &PipelineDevice, pitch: CellPitch, carry: super::CarryVariant) -> Self {
+        let header = pitch.shader_header();
+        let compact = matches!(carry, super::CarryVariant::Compact);
+        let source = if compact {
+            format!("{header}\n{}\n{}", include_str!("coarse.wgsl"), include_str!("coarse_carry_compact.wgsl"))
+        } else {
+            format!("{header}\n{}", include_str!("coarse.wgsl"))
+        };
         let module = Deferred::wgsl(device, "Watercolor coarse simulation", source);
         let (layouts, pipelines) = COARSE_ENTRIES
             .iter()
-            .map(|&(name, bindings)| {
+            .enumerate()
+            .map(|(index, &(name, bindings))| {
                 let layout = crate::bindings::layout(device, name, &bindings.iter().map(|b| b.entry()).collect::<Vec<_>>());
                 let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some(name),
                     bind_group_layouts: &[Some(&layout)],
                     immediate_size: 0,
                 });
-                (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, Vec::new()))
+                let entry = match (compact, index) {
+                    (true, i) if i == CoarseEntry::CarryFwdHw as usize => "carry_fwd_hw_compact",
+                    (true, i) if i == CoarseEntry::CarryMcHw as usize => "carry_mc_hw_compact",
+                    _ => name,
+                };
+                (layout, Deferred::specialized(device, name, &pipeline_layout, &module, entry, Vec::new()))
             })
             .unzip();
         Self { layouts, pipelines }

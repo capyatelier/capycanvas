@@ -9658,3 +9658,134 @@ fn drying_time_calibration_matches_slider_seconds_and_default_is_bit_exact() {
         assert!((0.85..=1.15).contains(&ratio), "{label}: expected within 15% of {target}s, measured {actual:.2}s (ratio {ratio:.3})");
     }
 }
+
+#[test]
+fn compact_carry_adapter_selection() {
+    let pick = |name: &str, backend: wgpu::Backend| {
+        let mut info = wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, backend);
+        info.name = name.into();
+        carry_variant_for_adapter(&info)
+    };
+    for name in ["Apple A10X GPU", "Apple A10 GPU", "Apple A10", "apple a10x gpu"] {
+        assert_eq!(pick(name, wgpu::Backend::Metal), CarryVariant::Compact);
+    }
+    for (name, backend) in [
+        ("Apple A10X GPU", wgpu::Backend::Vulkan),
+        ("Apple A10 GPU", wgpu::Backend::Vulkan),
+        ("Apple A11 GPU", wgpu::Backend::Metal),
+        ("Apple A12 GPU", wgpu::Backend::Metal),
+        ("Apple A12X GPU", wgpu::Backend::Metal),
+        ("Apple A17 Pro", wgpu::Backend::Metal),
+        ("Apple M1", wgpu::Backend::Metal),
+        ("Apple M4 Max", wgpu::Backend::Metal),
+        ("Apple A100 GPU", wgpu::Backend::Metal),
+        ("Mali-G52 MC2", wgpu::Backend::Vulkan),
+        ("NVIDIA GeForce RTX 4090", wgpu::Backend::Vulkan),
+    ] {
+        assert_eq!(pick(name, backend), CarryVariant::Standard, "{name} on {backend:?}");
+    }
+}
+
+#[test]
+fn compact_carry_is_bit_exact_across_seams_absent_tiles_and_selection() {
+    let h = Harness::new(true);
+    let compile_variant = |pitch: CellPitch, carry: CarryVariant| {
+        let p = Arc::new(Pipelines::with_carry(&h.r.device, &h.r.queue, pitch, carry));
+        crate::compile::execute(|| for kernel in p.kernels() { let _ = kernel.compile(); });
+        p
+    };
+    let bake_tiles = |layer: &mut WetLayer, tiles: &[[u32; 2]]| -> Vec<Vec<[f32; 4]>> {
+        let rect = crate::PixelRect::full([PAGE_SIZE; 2]);
+        tiles.iter().map(|&tile| {
+            let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+            h.run_with_uploads(|encoder, uploads| {
+                layer.prepare_bake(encoder, uploads, &[tile], Finish::default(), |_| rect).unwrap();
+                layer.bake_region(encoder, tile, None, &out.create_view(&Default::default()), Finish::default(), rect).unwrap();
+            });
+            float_pixels(&h.r, &out)
+        }).collect()
+    };
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let standard = compile_variant(pitch, CarryVariant::Standard);
+        let compact = compile_variant(pitch, CarryVariant::Compact);
+        let scale = pitch.scale();
+        let s = pitch.scale_f32();
+        let slot = pitch.slot_cells();
+
+        let seam_extent = [768, 512];
+        let seam_tiles = [[0, 0], [1, 0], [0, 1], [2, 0]];
+        let seam_forces = [
+            CoarseForce::from_velocity([slot as f32 - 3.0, 20.0 / s], 14.0 / s, [3.2 / s, 1.1 / s], 1.0),
+            CoarseForce::from_velocity([4.0 / s, 6.0 / s], 12.0 / s, [-2.8 / s, -2.1 / s], 1.0),
+            CoarseForce::from_velocity([slot as f32 * 2.0 + 3.0, 18.0 / s], 14.0 / s, [-3.5 / s, 1.7 / s], 1.0),
+            CoarseForce::from_velocity([24.0 / s, slot as f32 - 2.0], 16.0 / s, [2.4 / s, 2.9 / s], 1.0),
+        ];
+        let run_seam = |pipelines: Arc<Pipelines>| {
+            let mut layer = h.layer_with(pipelines, &seam_tiles, seam_extent);
+            for &tile in &seam_tiles {
+                h.set_tile(&layer, tile, |[x, y]| {
+                    let w = if ((x + y) % 7) == 0 { 0.45 } else { 1.65 + 0.25 * ((x * 3 + y * 5) % 4) as f32 };
+                    let r = (((x * 11 + y * 3) % 17) as f32) / 16.0;
+                    let g = (((x * 5 + y * 13) % 19) as f32) / 18.0;
+                    let b = (((x * 7 + y * 7) % 13) as f32) / 12.0;
+                    Cell { state: [w, r, g, b], pops: [w / 6.0; 4], deposit: [0.0, 0.0, 0.0, w], word: u32::MAX }
+                });
+            }
+            let before = h.tile_field(&layer, 0, [0, 0]);
+            layer.push_coarse_forces(&seam_forces);
+            h.steps(&mut layer, 0..8, TRANSPORT);
+            assert_ne!(h.tile_field(&layer, 0, [0, 0]), before, "{pitch:?}: seam carry must move state");
+            let fields: Vec<Vec<Vec<u8>>> = seam_tiles.iter().map(|&t| (0..4).map(|f| h.tile_field(&layer, f, t)).collect()).collect();
+            let baked = bake_tiles(&mut layer, &seam_tiles);
+            (fields, baked)
+        };
+        let (std_fields, std_baked) = run_seam(standard.clone());
+        let (cmp_fields, cmp_baked) = run_seam(compact.clone());
+        assert_eq!(std_fields, cmp_fields, "{pitch:?}: compact carry seam/absent-tile fields diverged");
+        assert_eq!(std_baked, cmp_baked, "{pitch:?}: compact carry seam/absent-tile baked output diverged");
+
+        let sel_extent = [512, 512];
+        let sel_tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+        let selection = make_selection_buffer(&h, sel_extent, |gx, gy| {
+            let cx = gx / scale;
+            let cy = gy / scale;
+            let wall = cx == slot - 1 && cy < slot + 12;
+            let hole = cx >= 12 / scale && cx <= 18 / scale && cy >= 14 / scale && cy <= 20 / scale;
+            let checker_corner = (cx == 28 / scale && cy == 28 / scale) || (cx == 29 / scale && cy == 29 / scale);
+            let slit = cy == slot && (cx < slot - 6 || cx > slot + 6);
+            !(wall || hole || checker_corner || slit)
+        });
+        let sel_forces = [
+            CoarseForce::from_velocity([slot as f32 - 3.0, 24.0 / s], 18.0 / s, [3.6 / s, 1.4 / s], 1.0),
+            CoarseForce::from_velocity([16.0 / s, 18.0 / s], 14.0 / s, [2.7 / s, -2.5 / s], 1.0),
+            CoarseForce::from_velocity([28.0 / s, 28.0 / s], 12.0 / s, [-3.1 / s, 2.2 / s], 1.0),
+            CoarseForce::from_velocity([slot as f32, slot as f32], 16.0 / s, [1.8 / s, 3.4 / s], 1.0),
+        ];
+        let run_selected = |pipelines: Arc<Pipelines>| {
+            let mut layer = h.layer_with(pipelines, &sel_tiles, sel_extent);
+            layer.select(Some(&selection));
+            for &tile in &sel_tiles {
+                h.set_tile(&layer, tile, |[x, y]| {
+                    let left = x < slot - 1;
+                    let w = 1.75;
+                    let r = if left { 0.85 } else { 0.0 };
+                    let g = if left { 0.0 } else { 0.75 };
+                    let b = (((x + y) % 9) as f32) / 8.0;
+                    Cell { state: [w, r, g, b], pops: [w / 6.0; 4], deposit: [0.0, 0.0, 0.0, w], word: u32::MAX }
+                });
+            }
+            let before = h.tile_field(&layer, 0, [0, 0]);
+            layer.push_coarse_forces(&sel_forces);
+            h.steps(&mut layer, 0..8, TRANSPORT);
+            assert_ne!(h.tile_field(&layer, 0, [0, 0]), before, "{pitch:?}: selected carry must move state");
+            let fields: Vec<Vec<Vec<u8>>> = sel_tiles.iter().map(|&t| (0..4).map(|f| h.tile_field(&layer, f, t)).collect()).collect();
+            let baked = bake_tiles(&mut layer, &sel_tiles);
+            (fields, baked)
+        };
+        let (std_sel_fields, std_sel_baked) = run_selected(standard);
+        let (cmp_sel_fields, cmp_sel_baked) = run_selected(compact);
+        assert_eq!(std_sel_fields, cmp_sel_fields, "{pitch:?}: compact carry selected fields diverged");
+        assert_eq!(std_sel_baked, cmp_sel_baked, "{pitch:?}: compact carry selected baked output diverged");
+    }
+}

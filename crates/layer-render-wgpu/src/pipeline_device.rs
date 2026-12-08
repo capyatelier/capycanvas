@@ -73,6 +73,7 @@ pub(crate) struct DeviceRecipes {
     pub native_publication: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<super::raster::native_edit::Recipes>>>>,
     pub native_transfers: std::sync::Arc<std::sync::Mutex<super::native_tiles::transfer::Tables>>,
     latest_submission: std::sync::Arc<std::sync::Mutex<crate::submission::LatestSubmission>>,
+    pub(crate) watercolor_carry: crate::watercolor::CarryVariant,
 }
 impl DeviceRecipes {
     #[cfg(not(target_arch="wasm32"))]
@@ -96,6 +97,7 @@ impl From<&PipelineDevice> for DeviceRecipes {
             native_publication: device.native_publication.clone(),
             native_transfers: device.native_transfers.clone(),
             latest_submission: device.latest_submission.clone(),
+            watercolor_carry: device.watercolor_carry,
         }
     }
 }
@@ -128,6 +130,7 @@ pub(crate) struct PipelineDevice {
     pub native_publication: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<super::raster::native_edit::Recipes>>>>,
     pub native_transfers: std::sync::Arc<std::sync::Mutex<super::native_tiles::transfer::Tables>>,
     pub(crate) latest_submission: std::sync::Arc<std::sync::Mutex<crate::submission::LatestSubmission>>,
+    watercolor_carry: crate::watercolor::CarryVariant,
 }
 impl From<wgpu::Device> for PipelineDevice {
     fn from(device: wgpu::Device) -> Self {
@@ -162,6 +165,7 @@ impl From<wgpu::Device> for PipelineDevice {
                 0,
             )),
             latest_submission: Default::default(),
+            watercolor_carry: Default::default(),
         }
     }
 }
@@ -188,6 +192,7 @@ impl PipelineDevice {
         self.native_publication = recipes.native_publication.clone();
         self.native_transfers = recipes.native_transfers.clone();
         self.latest_submission = recipes.latest_submission.clone();
+        self.watercolor_carry = recipes.watercolor_carry;
         self
     }
     pub fn with_recipes(&self, recipes: &Self) -> Self {
@@ -200,6 +205,7 @@ impl PipelineDevice {
             dehaze_pipelines: recipes.dehaze_pipelines.clone(),
             watercolor_pipelines: recipes.watercolor_pipelines.clone(),
             timestamp_marker: recipes.timestamp_marker.clone(),
+            watercolor_carry: recipes.watercolor_carry,
             ..self.clone()
         }
     }
@@ -209,6 +215,7 @@ impl PipelineDevice {
             poll: self.poll.recipe(),
             #[cfg(not(target_arch = "wasm32"))]
             saved_pipelines: self.saved_pipelines.clone(),
+            watercolor_carry: self.watercolor_carry,
             ..Self::from(self.device.clone()) }
     }
     pub(crate) fn for_compilation(&self) -> Self {
@@ -315,6 +322,7 @@ impl PipelineDevice {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn saved_pipelines(&self) -> Option<&std::sync::Arc<crate::SavedPipelines>> { self.saved_pipelines.as_ref() }
+    pub(crate) fn watercolor_carry(&self) -> crate::watercolor::CarryVariant { self.watercolor_carry }
     /// A working attachment choice, independent of native integer backing and
     /// document primaries. All deferred recipes retain this same choice.
     pub fn working_format(&self) -> wgpu::TextureFormat {

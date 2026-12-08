@@ -16,6 +16,7 @@ const parts = await Promise.all([
   readFile(join(shaderRoot, 'watercolor/ribbon.wgsl'), 'utf8'),
 ]);
 const coarseSource = await readFile(join(shaderRoot, 'watercolor/coarse.wgsl'), 'utf8');
+const compactCarrySource = await readFile(join(shaderRoot, 'watercolor/coarse_carry_compact.wgsl'), 'utf8');
 const pitches = [
   ['4px', 'const CELL_PX: u32 = 4;\nconst SLOT: i32 = 64;\nconst PITCH: i32 = 66;\nconst SUB_PITCH: i32 = 258;\nconst SCALE: f32 = 1.0;'],
   ['8px', 'const CELL_PX: u32 = 8;\nconst SLOT: i32 = 32;\nconst PITCH: i32 = 34;\nconst SUB_PITCH: i32 = 130;\nconst SCALE: f32 = 2.0;'],
@@ -42,6 +43,7 @@ try {
     for (const [name, code] of [
       ['sim+ribbon', `${[header, ...parts].join('\n')}\n`],
       ['coarse', `${header}\n${coarseSource}\n`],
+      ['coarse+carry-compact', `${header}\n${coarseSource}\n${compactCarrySource}\n`],
     ]) {
       const messages = await cdp.evaluate(`(async (code) => {
         const adapter = await navigator.gpu.requestAdapter();
