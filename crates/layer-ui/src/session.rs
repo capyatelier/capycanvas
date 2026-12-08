@@ -4211,7 +4211,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::SelectBrush { id } => {
                 self.select_brush(id)?;
-                (BRUSH, false)
+                let closed = self.close_phone_tool_drawer();
+                (BRUSH | if closed { CUSTOMIZATION } else { 0 }, false)
             }
             UiAction::BrushSettings { action } => return self.brush_settings_action(action),
             UiAction::CycleTool { family } => {
@@ -5992,7 +5993,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::EraseTouchedPart | CommandId::EraseWholePaths | CommandId::EraseToIntersection => {
                 self.state.settings.vector_eraser = vector_eraser(command).unwrap_or_default();
                 self.refresh_tools();
-                Ok((SETTINGS | BRUSH | COMMANDS, false))
+                let closed = self.close_phone_tool_drawer();
+                Ok((SETTINGS | BRUSH | COMMANDS | if closed { CUSTOMIZATION } else { 0 }, false))
             }
             CommandId::WarpSplitVertical | CommandId::WarpSplitHorizontal | CommandId::WarpSplitCross | CommandId::WarpSelectPoints | CommandId::WarpResetGrid => {
                 self.warp_command(command)?;
@@ -6754,6 +6756,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_tool(tool);
         self.refresh_tools();
         Ok(())
+    }
+
+    fn close_phone_tool_drawer(&mut self) -> bool {
+        let closes = self.state.customization.drawer.as_ref().is_some_and(|drawer| {
+            matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) | PhoneDrawerAnchor::ToolSettings })
+        });
+        if closes { self.state.customization.drawer = None; }
+        closes
     }
 
     fn select_brush(&mut self, id: u32) -> Result<(), String> {

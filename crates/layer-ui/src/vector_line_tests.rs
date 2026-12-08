@@ -4274,3 +4274,30 @@ fn erase_to_intersection_follows_pen_tip_even_with_a_180px_eraser() {
     let v_ys = [v_sub.anchor(0).point()[1], v_sub.anchor(v_sub.len() - 1).point()[1]];
     assert!((v_ys[0].min(v_ys[1]) - 300.).abs() < 2. && (v_ys[0].max(v_ys[1]) - 420.).abs() < 2., "only top overshoot removed: {v_ys:?}");
 }
+
+#[test]
+fn phone_drawer_closes_on_vector_eraser_mode_and_brush_choice() {
+    let mut s = session(Platform::Gtk);
+    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.set_viewport([412., 891.], [412, 891]).unwrap();
+    invoke(&mut s, CommandId::NewVectorLayer);
+
+    let eraser_tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
+        .find(|t| t.control == ToolbarControl::Command { command: CommandId::Eraser }).unwrap().id;
+    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: eraser_tile } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: eraser_tile } }).unwrap();
+    assert!(s.state.customization.drawer.is_some(), "second tap opens phone eraser drawer");
+
+    let change = s.dispatch(UiAction::Invoke { command: CommandId::EraseToIntersection }).unwrap();
+    assert!(s.state.customization.drawer.is_none(), "picking eraser mode closes phone drawer");
+    assert_ne!(change.regions & regions::CUSTOMIZATION, 0);
+
+    let pen_tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
+        .find(|t| t.control == ToolbarControl::Command { command: CommandId::Pen }).unwrap().id;
+    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: pen_tile } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: pen_tile } }).unwrap();
+    assert!(s.state.customization.drawer.is_some());
+    let change = s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 }).unwrap();
+    assert!(s.state.customization.drawer.is_none(), "picking a brush closes phone drawer");
+    assert_ne!(change.regions & regions::CUSTOMIZATION, 0);
+}

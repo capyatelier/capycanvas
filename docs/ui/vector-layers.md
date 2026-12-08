@@ -198,7 +198,8 @@ the eraser brushes:
   using picking's 6 screen pixel reach regardless of eraser size, out to the
   nearest crossings with other paths, or with itself, on either side; a path
   that crosses nothing goes entirely. Crossing positions do not depend on
-  eraser size, and new caps end at the crossing.
+  eraser size, and new caps end at the crossing. On phones, choosing an eraser
+  mode closes the drawer so the next stroke erases directly.
 
 The chosen mode is saved with the preferences. The first piece keeps the path's
 identity and the others get new ones. The eraser's width is the brush size, and
