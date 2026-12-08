@@ -820,6 +820,58 @@ fn edit_points_moves_adds_deletes_and_switches_anchors() {
 }
 
 #[test]
+fn bending_a_segment_keeps_smooth_and_symmetric_neighbors_smooth() {
+    use layer_core::authored::vector::{Anchor, AnchorKind, ItemId, PathGeometry, PathItem, Subpath};
+    let (mut s, layer) = vector_session();
+    let anchors = [
+        Anchor::new([100., 300.], [-20., -10.], [25., 0.], AnchorKind::CORNER),
+        Anchor::new([250., 300.], [-40., 0.], [30., 0.], AnchorKind::SMOOTH),
+        Anchor::new([450., 300.], [-35., 0.], [35., 0.], AnchorKind::SYMMETRIC),
+        Anchor::new([600., 300.], [-25., 0.], [20., 15.], AnchorKind::CORNER),
+    ];
+    let path = PathItem::new(
+        ItemId(1),
+        Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap()),
+        straight(1, &[[0., 0.], [1., 0.]], false).style,
+    );
+    put_paths(&mut s, layer, vec![path]);
+    invoke(&mut s, CommandId::SelectAll);
+    invoke(&mut s, CommandId::EditPoints);
+    let subpath = |s: &UiSession<Recorder>| {
+        s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1.geometry.subpaths()[0].clone()
+    };
+    let mid = subpath(&s).segment(1).point(0.5);
+    let from = surface_at(&s, mid);
+    let to = surface_at(&s, [mid[0], mid[1] - 40.]);
+    press(&mut s, 100, &[from, Point { x: from.x, y: (from.y + to.y) * 0.5 }, to]);
+    let sp = subpath(&s);
+    let collinear = |a: [f64; 2], b: [f64; 2]| {
+        let (la, lb) = (a[0].hypot(a[1]), b[0].hypot(b[1]));
+        let cross = (a[0] * b[1] - a[1] * b[0]).abs() / (la * lb);
+        let dot = (a[0] * b[0] + a[1] * b[1]) / (la * lb);
+        cross < 0.02 && dot < -0.99
+    };
+    let a1 = *sp.anchor(1);
+    let a2 = *sp.anchor(2);
+    assert_eq!(a1.kind, AnchorKind::SMOOTH, "smooth neighbor stays smooth");
+    assert_eq!(a2.kind, AnchorKind::SMOOTH, "symmetric neighbor stays smooth");
+    assert!(collinear(a1.in_handle(), a1.out_handle()), "smooth opposite handle stays collinear: {:?} / {:?}", a1.in_handle(), a1.out_handle());
+    assert!((a1.in_handle()[0].hypot(a1.in_handle()[1]) - 40.).abs() < 0.5, "smooth opposite handle keeps its length");
+    assert!(collinear(a2.in_handle(), a2.out_handle()), "symmetric opposite handle stays collinear: {:?} / {:?}", a2.in_handle(), a2.out_handle());
+    assert!((a2.out_handle()[0].hypot(a2.out_handle()[1]) - 35.).abs() < 0.5, "symmetric opposite handle keeps its length");
+
+    let mid0 = sp.segment(0).point(0.5);
+    let from0 = surface_at(&s, mid0);
+    let to0 = surface_at(&s, [mid0[0], mid0[1] + 35.]);
+    press(&mut s, 200, &[from0, Point { x: from0.x, y: (from0.y + to0.y) * 0.5 }, to0]);
+    let sp = subpath(&s);
+    assert_eq!(sp.anchor(0).kind, AnchorKind::CORNER, "corner anchor stays corner");
+    assert_eq!(sp.anchor(0).in_handle(), [-20., -10.], "corner opposite handle stays untouched");
+    assert_eq!(sp.anchor(1).kind, AnchorKind::SMOOTH, "smooth neighbor stays smooth");
+    assert!(collinear(sp.anchor(1).in_handle(), sp.anchor(1).out_handle()));
+}
+
+#[test]
 #[ignore = "crowded vector layer session costs"]
 fn crowded_vector_layer_session_costs() {
     use layer_core::authored::vector::*;

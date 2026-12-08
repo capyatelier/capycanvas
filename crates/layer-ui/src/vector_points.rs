@@ -32,6 +32,22 @@ fn anchor_of(object: &VectorObject, r: PointRef) -> Option<Anchor> {
     ((r.at.anchor as usize) < subpath.len()).then(|| *subpath.anchor(r.at.anchor as usize))
 }
 fn distance(a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) }
+fn bend_anchor(anchor: Anchor, outgoing: bool, push: [f64; 2]) -> Anchor {
+    let current = if outgoing { anchor.out_handle() } else { anchor.in_handle() };
+    let handle = [current[0] + push[0], current[1] + push[1]];
+    let other = if outgoing { anchor.in_handle() } else { anchor.out_handle() };
+    let (kind, other) = match anchor.kind {
+        AnchorKind::SMOOTH | AnchorKind::SYMMETRIC => {
+            let length = other[0].hypot(other[1]);
+            let h = handle[0].hypot(handle[1]);
+            let aligned = if h > 1e-9 && length > 0. { [-handle[0] / h * length, -handle[1] / h * length] } else { other };
+            (AnchorKind::SMOOTH, aligned)
+        }
+        kind => (kind, other),
+    };
+    let (incoming, outgoing) = if outgoing { (other, handle) } else { (handle, other) };
+    Anchor::new(anchor.point(), incoming, outgoing, kind)
+}
 
 impl<R: CanvasRenderer> UiSession<R> {
     fn points_layer(&self) -> Option<OccurrenceHandle> {
@@ -194,12 +210,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let k = 1. / (3. * t * (1. - t));
                 let push = [delta[0] * k, delta[1] * k];
                 let (first, second) = (*subpath.anchor(a), *subpath.anchor(b));
-                let out = first.out_handle();
-                let incoming = second.in_handle();
                 let at = |anchor| AnchorRef { subpath: hit.subpath, anchor: anchor as u32 };
                 changes.entry(id).or_default().extend([
-                    (at(a), Anchor::new(first.point(), first.in_handle(), [out[0] + push[0], out[1] + push[1]], AnchorKind::CORNER)),
-                    (at(b), Anchor::new(second.point(), [incoming[0] + push[0], incoming[1] + push[1]], second.out_handle(), AnchorKind::CORNER)),
+                    (at(a), bend_anchor(first, true, push)),
+                    (at(b), bend_anchor(second, false, push)),
                 ]);
             }
         }
