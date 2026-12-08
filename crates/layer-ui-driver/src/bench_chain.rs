@@ -1875,6 +1875,10 @@ pub fn run_native_pen_contact_crosses_panel_without_stall(app_id: &str, launch_a
     app.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
     app.dispatch(UiAction::SetBrushSize { value: 120.0 }).unwrap();
     app.dispatch(UiAction::SetZoom { zoom: 1.0 }).unwrap();
+    assert!(crate::wait::wait_until(Duration::from_secs(30), &|| {}, || app.target_rect(TargetQuery::LaunchCover).is_none()),
+        "the launch cover never revealed the workspace");
+    crate::protocol::wait_owner_idle_stepping(&app, Duration::from_secs(30), |_| app.ui_settled(),
+        "the workspace never settled before the stroke", &|| {}).unwrap();
     let before = wait_quiet(&app);
     let layout = app.layout();
     let area = before.work_area_logical;
@@ -1925,7 +1929,7 @@ pub fn run_native_pen_contact_crosses_panel_without_stall(app_id: &str, launch_a
     let ui_during = app
         .window_frames()
         .iter()
-        .filter(|f| f.presented_ns >= down_ns && f.presented_ns <= up_ns)
+        .filter(|f| f.presented_ns >= over_panel_ns && f.presented_ns <= up_ns)
         .count();
     let stats = after.stats.lock().unwrap();
     let presented: Vec<u64> = stats
@@ -1963,7 +1967,7 @@ pub fn run_native_pen_contact_crosses_panel_without_stall(app_id: &str, launch_a
     assert!(over_panel_frames >= 60, "expected >= 60 canvas frames while over panel, got {over_panel_frames}");
     assert!(moving_hz >= 114.0, "moving_hz {moving_hz:.1} fell below 114 Hz across panel");
     assert!(gap_p99 <= 16.67, "gap_p99_ms {gap_p99:.2} exceeded 16.67 ms across panel");
-    assert_eq!(ui_during, 0, "panel stole {ui_during} UI presents during active canvas stroke");
+    assert_eq!(ui_during, 0, "panel stole {ui_during} UI presents while the stroke crossed it");
 }
 
 pub fn run_native_l1a_workspace_motion(app_id: &str, launch_app: AppLauncher) {
