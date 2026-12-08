@@ -105,6 +105,7 @@ mod tests {
             assert!(!waiting.needs_present());
 
             s.renderer_mut().showing_drawing = true;
+            assert!(s.frame_demand() != layer_render::FrameDemand::Wait, "a drawing that starts showing between frames brings the frame that fades it in");
             let start = s.frame(2_000_000_000, 2_000_000_000).unwrap();
             assert_eq!(s.renderer_mut().canvas_transition.drawing, Some(1.));
             assert!(start.presentation_wake && s.frame_demand() != layer_render::FrameDemand::Wait);

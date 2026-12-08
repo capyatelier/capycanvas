@@ -5607,6 +5607,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.content_bounds.busy()
             || self.conversion_busy()
             || self.notices.publishing()
+            || self.canvas_transition_edges_changed()
     }
     pub fn frame_deferring_publication(&mut self, now_ns: u64, presentation_ns: u64) -> Result<(), String> {
         let change = self.frame(now_ns, presentation_ns)?;
