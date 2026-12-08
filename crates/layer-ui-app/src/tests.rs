@@ -13001,6 +13001,106 @@ fn frequency_separation_sheet_slides_its_radius_cancels_on_escape_and_applies() 
 }
 
 #[test]
+fn sketch_drawer_category_taps_replace_the_mounted_brushes_without_reopening() {
+    use layer_ui::ToolGroup;
+    let viewport = [1180., 820.];
+    for platform in [Platform::Ios, Platform::Gtk, Platform::Web, Platform::WebApple] {
+        for (pen, dark) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut session = test_session_with_preset(platform, [2360, 1640], WorkspacePreset::Painter);
+            let mut snap = apply_host_measurements(&mut session, viewport, 2., 1);
+            let mut host = WorkspaceHost::with_platform(platform);
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            let mut now = 0;
+            let mut scene_seq = 0;
+            let present = |host: &mut WorkspaceHost, now, seq: &mut u64| {
+                let built = host.build_scene(viewport, 2., Some(dark), now);
+                *seq += 1;
+                host.record_submitted_scene(*seq);
+                host.ack_scene_presented(*seq);
+                built
+            };
+            let tap = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>,
+                       snap: &mut Arc<UiSnapshot>, now: &mut u64, pos| {
+                let mut actions = Vec::new();
+                for phase in [ContactPhase::Down, ContactPhase::Up] {
+                    *now += 50_000_000;
+                    let out = if pen { host.pen_event(phase, pos, viewport, *now) }
+                        else { host.touch_event(1, phase, pos, viewport, *now) };
+                    let mut change = UiChange::default();
+                    for op in out.ops {
+                        match op {
+                            AppOutputOp::Action(SessionCommand::Ui(action)) => {
+                                change = change.merged(session.dispatch(action.clone()).unwrap());
+                                actions.push(action);
+                            }
+                            AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }) => {
+                                change = change.merged(session.input(layer_ui::UiInput::Chrome { event, facts, viewport }).unwrap().change);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if change.regions != 0 {
+                        *snap = Arc::new(snap.publish_session(session, change, host.next_action_seq()));
+                        assert!(host.update_snapshot(snap.clone(), *now));
+                    }
+                }
+                actions
+            };
+            present(&mut host, now, &mut scene_seq);
+            let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+            let tool = host.target_rect(TargetQuery::HeaderTool(layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush })).expect("Sketch drawing brush");
+            tap(&mut host, &mut session, &mut snap, &mut now, center(tool));
+            present(&mut host, now, &mut scene_seq);
+            now += 500_000_000;
+            present(&mut host, now, &mut scene_seq);
+            let anchor = snap.customization.drawer.as_ref().expect("open Sketch drawer").anchor;
+            let rows = |host: &WorkspaceHost| {
+                let tree = A11yTree(host.build_accessibility_tree());
+                tree.0.nodes.iter().filter(|(id, n)| n.author_id().is_some_and(|a| a.starts_with("tool-subtool-"))
+                    && tree.has_ancestor_prefix(*id, "tool-drawer"))
+                    .map(|(_, n)| n.label().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>()
+            };
+            for group in [ToolGroup::Watercolor, ToolGroup::Pencil, ToolGroup::Paint, ToolGroup::Pen] {
+                let target = UiAction::SelectBrushSet { group };
+                let before = rows(&host);
+                assert!(!before.is_empty(), "{platform:?} pen={pen} dark={dark}: initial mounted drawer rows");
+                let rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                    host.latest_layout().parts.with_panel(*hit, |panel, part| {
+                        (panel == Panel::BrushSets && part.button_action() == Some(&target)).then_some(*r)
+                    }).flatten()
+                }).expect("group in the open drawer");
+                let pos = center(rect);
+                if pen {
+                    now += 1_000_000;
+                    host.pointer_hover_with(Some(pos), Some(ctk::PointerSource::Pen { tool_id: 0 }), KeyModifiers::default(), now);
+                }
+                host.build_scene(viewport, 2., Some(dark), now);
+                scene_seq += 1;
+                host.record_submitted_scene(scene_seq);
+                let prior = session.state().brush.preset;
+                let actions = tap(&mut host, &mut session, &mut snap, &mut now, pos);
+                assert!(actions.contains(&target), "{platform:?} pen={pen} dark={dark}: {group:?} tap: {actions:?}");
+                assert_ne!(session.state().brush.preset, prior, "{platform:?} pen={pen} dark={dark}: {group:?}");
+                assert_eq!(snap.customization.drawer.as_ref().map(|d| d.anchor), Some(anchor));
+                host.ack_scene_presented(scene_seq);
+                assert_eq!(snap.brush.tool_panels.brush_sets.groups.iter().find(|item| item.selected).map(|item| &item.action), Some(&target));
+                let expected = snap.brush.tool_panels.tools.subtools.iter().map(|item| item.label.to_string()).collect::<std::collections::BTreeSet<_>>();
+                let frame = present(&mut host, now, &mut scene_seq);
+                let after = rows(&host);
+                assert_ne!(before, expected, "{platform:?} pen={pen} dark={dark}: {group:?} different category");
+                assert_eq!(after, expected, "{platform:?} pen={pen} dark={dark}: {group:?} first frame after tap");
+                let selected = snap.brush.tool_panels.tools.subtools.iter().find(|item| item.selected).expect("selected brush row");
+                let (_, bounds) = frame.scene.text_runs_in_view().find(|(run, _)| run.text == selected.label)
+                    .unwrap_or_else(|| panic!("{platform:?} pen={pen} dark={dark}: {group:?} paints the new selected brush"));
+                assert!(frame.scene.full_redraw || frame.scene.dirty_rects.iter().any(|r| !r.intersect(bounds).is_empty()),
+                    "{platform:?} pen={pen} dark={dark}: {group:?} damages the changed drawer contents");
+            }
+        }
+    }
+}
+
+#[test]
 fn ipad_touch_opens_brush_settings_from_the_brush_tool_drawer_inside_the_safe_area_and_edits_by_touch() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
