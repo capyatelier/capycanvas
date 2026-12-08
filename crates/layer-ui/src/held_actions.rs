@@ -90,9 +90,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(restore) = restore {
             self.interaction.spring = Some(crate::interaction::Spring { key, restore, used: false });
         }
-        let change = self.dispatch(action);
-        if started && change.is_err() { self.interaction.spring = None; }
-        change
+        match self.dispatch(action) {
+            Ok(change) => Ok(change),
+            Err(error) => {
+                if started { self.interaction.spring = None; }
+                self.notify(error);
+                Ok(self.changed(0, false))
+            }
+        }
     }
 
     pub(super) fn release_spring(&mut self, key: &str) -> UiChange {

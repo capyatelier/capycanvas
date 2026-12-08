@@ -590,3 +590,36 @@ fn a_changed_drawing_cancels_a_photo_move_without_editing() {
     assert_eq!(s.engine.document().artwork, changed.artwork);
     assert!(s.document_idle_reason().is_none());
 }
+
+#[test]
+fn enter_surfaces_transform_apply_refusal_like_the_apply_button() {
+    let mut s = content_session([12000, 12000]);
+    let before = s.engine.document().revision;
+    invoke(&mut s, CommandId::ScaleRotate);
+    reply_bounds(&mut s, [0., 0., 12000., 12000.]);
+    assert!(s.command(CommandId::ApplyTransform).enabled);
+    s.dispatch(UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.1 }).unwrap();
+
+    let button_change = s.dispatch_user_action(UiAction::Invoke { command: CommandId::ApplyTransform }).unwrap();
+    let expected = notice_text(&s).expect("Apply button surfaces the memory limit refusal").to_string();
+    assert!(expected.contains("Undo/Redo memory limit"), "{expected}");
+    assert_ne!(button_change.regions & regions::HOST, 0);
+    assert_eq!(s.engine.document().revision, before);
+
+    s.dismiss_notice();
+    assert_eq!(notice_text(&s), None);
+
+    let reply = s.input(UiInput::Key {
+        latin: None,
+        key: "Enter".into(),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::default(),
+        editing: false,
+        divider: None,
+    }).expect("Enter shortcut surfaces refusal instead of failing input");
+    assert!(reply.handled);
+    assert_ne!(reply.change.regions & regions::HOST, 0);
+    assert_eq!(notice_text(&s), Some(expected.as_str()));
+    assert_eq!(s.engine.document().revision, before);
+}
