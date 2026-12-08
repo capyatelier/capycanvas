@@ -33,8 +33,11 @@ Card" does, it uses the first GPU Vulkan lists instead.
 ## Build and run
 
 ```bash
-cargo run --locked --profile dev-perf -p layer-linux-gpu
+apps/layer-linux-gpu/run.sh
 ```
+
+The script uses `/mnt/localssd/<checkout-name>-target` when the SSD is writable,
+unless `CARGO_TARGET_DIR` is set, and otherwise uses Cargo's normal build directory.
 
 `--window-size=412x891` opens a phone-sized window. Sizes are logical pixels;
 both dimensions must be at least 280. The option sets the initial size and is

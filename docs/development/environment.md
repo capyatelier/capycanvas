@@ -36,14 +36,14 @@ repeated edit/run builds.
 
 | Command | Profile |
 | --- | --- |
-| `cargo run --profile dev-perf -p layer-linux-gpu` and `-p layer-windows-gpu`, `apps/layer-web-gpu/run.sh` and `build.sh`, Android debug APKs | `dev-perf`: release optimization, incremental, line tables |
+| `apps/layer-linux-gpu/run.sh`, `cargo run --profile dev-perf -p layer-windows-gpu`, `apps/layer-web-gpu/run.sh` and `build.sh`, Android debug APKs | `dev-perf`: release optimization, incremental, line tables |
 | `cargo test` for shared crates | `test` (unoptimized) |
 | Native journeys through `tools/performance/workspace-motion.sh` | `release` |
 | Apple and Windows Debug builds | `dev` |
 | Windows `run.cmd`, `build.ps1` and `test-without-gpu.ps1` defaults, Apple and Windows Release builds, Android release APKs, the Linux package | `release` |
 | Web package (`apps/layer-web-gpu/package.mjs`) | `web-release`: ThinLTO, one codegen unit |
 
-`CAPY_RUST_PROFILE` overrides the Web script; Android also accepts
+`CAPY_RUST_PROFILE` overrides the Linux and Web scripts; Android also accepts
 `-PcapyRustProfile`. Windows `run.cmd` and `build.ps1` accept `-RustProfile dev-perf`,
 and VM fixtures accept `--profile dev-perf`, without changing their Release defaults.
 Compare performance only between builds of the same profile.
@@ -106,7 +106,7 @@ generated code; qualify frame performance before changing the launcher default.
 | `CHROME` | `tools/cdp.mjs` browser tests and smokes | `google-chrome` |
 | `CAPY_CHROME` | `tools/visual/` captures | macOS Chrome path |
 | `CAPY_ANDROID_SERIAL` | Android scripts and docs | `emulator-5554` in `run.sh` |
-| `CAPY_RUST_PROFILE` | Web scripts | `dev-perf` |
+| `CAPY_RUST_PROFILE` | Linux and Web scripts | `dev-perf` |
 | `CAPY_STORAGE_DIR` | Native clients: one private folder for all stored files; a relative name is inside the app's temporary folder | Platform folders |
 
 The package preview uses port 4173.

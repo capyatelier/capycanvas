@@ -1,13 +1,49 @@
 // Verify the development entry points and explicit distribution profile override.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
+let defaultLinuxTarget;
+try {
+  accessSync("/mnt/localssd", constants.W_OK);
+  if (statSync("/mnt/localssd").isDirectory()) {
+    defaultLinuxTarget = `/mnt/localssd/${basename(root)}-target`;
+  }
+} catch (error) {
+  if (!["ENOENT", "EACCES", "EROFS"].includes(error.code)) throw error;
+}
+for (const [target, profile, args] of [
+  [undefined, undefined, []],
+  ["custom target", "dev", ["--window-size=412x891", "a drawing.capy"]],
+]) {
+  test(`linux: target=${target || "default"}, profile=${profile || "default"}`, (t) => {
+    const bin = mkdtempSync(join(tmpdir(), "capy-profile-"));
+    t.after(() => rmSync(bin, { recursive: true, force: true }));
+    const log = join(bin, "command.json");
+    writeFileSync(join(bin, "cargo"), `#!${process.execPath}
+require("node:fs").writeFileSync(process.env.COMMAND_LOG,
+  JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), target: process.env.CARGO_TARGET_DIR }));
+`, { mode: 0o755 });
+    const env = { ...process.env, PATH: `${bin}:/usr/bin:/bin`, COMMAND_LOG: log };
+    delete env.CARGO_TARGET_DIR;
+    delete env.CAPY_RUST_PROFILE;
+    if (target) env.CARGO_TARGET_DIR = target;
+    if (profile) env.CAPY_RUST_PROFILE = profile;
+    const result = spawnSync(join(root, "apps/layer-linux-gpu/run.sh"), args, {
+      cwd: bin, env, encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const command = JSON.parse(readFileSync(log, "utf8"));
+    assert.equal(command.cwd, resolve(root));
+    assert.equal(command.target, target ?? defaultLinuxTarget);
+    assert.deepEqual(command.args, ["run", "--locked", "--profile", profile || "dev-perf", "-p", "layer-linux-gpu", "--", ...args]);
+  });
+}
 for (const [platform, profile, explicit, expected] of [
   ["web", "", "", "dev-perf"],
   ["web", "release", "", "release"],
