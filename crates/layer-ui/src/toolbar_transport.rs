@@ -309,7 +309,7 @@ fn brush_size_tile_queries_round_trip_native_label_measurements() {
 fn published_tool_set_metrics_match_typed_panel_presentations() {
     let localizer = Localizer::shared(UiLanguage::English);
     let item = |action: &UiAction| ToolSetItem {
-        enabled: true, disabled_reason: None, label: "Select".into(), icon: "select",
+        enabled: true, disabled_reason: None, tooltip: None, label: "Select".into(), icon: "select",
         action: action.clone(), tap_action: None, selected: false, preview: None, changed: false,
     };
     for panel in [Panel::Brushes, Panel::BrushSets, Panel::SculptSets, Panel::Tools] {

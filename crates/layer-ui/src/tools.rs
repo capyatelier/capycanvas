@@ -470,6 +470,8 @@ pub struct ToolSetItem {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<Arc<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<Arc<str>>,
     pub label: Arc<str>,
     pub icon: &'static str,
     pub action: UiAction,
@@ -650,7 +652,7 @@ pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, memory: &To
             LayerCanvasTool::Crop => (MessageId::TOOL_MODE_CROP, "crop"),
             _ => return ToolSetView::default(),
         };
-        let item = ToolSetItem { enabled: true, disabled_reason: None,
+        let item = ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
             label: localizer.text(label),
             icon,
             selected: true,
@@ -667,7 +669,7 @@ pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, memory: &To
         };
     }
     let active = group(brush.base);
-    let item = |id: u32, label: Arc<str>| ToolSetItem { enabled: true, disabled_reason: None,
+    let item = |id: u32, label: Arc<str>| ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
         label,
         icon: icon(memory.base_id(id)),
         action: UiAction::SelectBrush { id },
@@ -682,7 +684,7 @@ pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, memory: &To
         groups: ToolGroup::ALL
             .into_iter()
             .filter(|g| g.holds(brush.tool))
-            .map(|g| ToolSetItem { enabled: true, disabled_reason: None,
+            .map(|g| ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
                 label: g.localized_label(localizer),
                 icon: g.icon(),
                 action: UiAction::SelectToolGroup { group: g },

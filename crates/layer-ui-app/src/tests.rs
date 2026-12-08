@@ -2321,9 +2321,11 @@ fn brush_preview_rows_use_their_natural_height_in_a_fitted_drawer_and_minimum_in
         assert_eq!(rows[0].text.as_deref(), Some("G-Pen"));
         assert_eq!([rows[0].rect[1], rows[0].rect[3], rows[1].rect[1]], [first_y, row_height, first_y + row_height + 2.]);
         if drawer {
-            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 761.]);
-            assert_eq!(rows.len(), 10);
-            assert_eq!(rows.last().unwrap().rect[1] + row_height + layer_ui::PANEL_CONTENT_INSET, panel.rect[1] + panel.rect[3]);
+            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 807.]);
+            assert_eq!(rows.len(), 11);
+            assert_eq!(rows.last().unwrap().text.as_deref(), Some("New vector layer"));
+            assert_eq!(rows.last().unwrap().rect[3], 44.);
+            assert_eq!(rows.last().unwrap().rect[1] + rows.last().unwrap().rect[3] + layer_ui::PANEL_CONTENT_INSET, panel.rect[1] + panel.rect[3]);
 
             let short = [viewport[0], 700.];
             let snapshot = apply_host_measurements(&mut session, short, 1., 1);

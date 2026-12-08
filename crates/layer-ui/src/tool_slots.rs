@@ -247,6 +247,7 @@ impl ToolSlotId {
                 .localized_label(localization)
                 .to_string(),
             Self::ManualSelection => CommandId::Select.localized_label(localization).to_string(),
+            Self::Operation => CommandId::Move.localized_label(localization).to_string(),
             Self::Figure => CommandId::Figure.localized_label(localization).to_string(),
             Self::Ruler => CommandId::Ruler.localized_label(localization).to_string(),
             Self::Blend => CommandId::Blend.localized_label(localization).to_string(),
@@ -323,6 +324,16 @@ impl ToolVariant {
         if let Self::Command { command } = self {
             state.commands.iter().find(|c| c.id == command).and_then(|c| c.icon).unwrap_or(self.icon())
         } else { self.icon() }
+    }
+    pub(crate) fn label_in(self, state: &UiState) -> String {
+        if matches!(self, Self::Command { command: CommandId::Move }) {
+            return state.localization.text(if state.layer_tools.vector_editing {
+                MessageId::TOOL_SELECT_PATHS
+            } else {
+                MessageId::TOOL_OPERATION_MOVE
+            }).to_string();
+        }
+        self.label(&state.localization)
     }
     pub(crate) fn label(self, localization: &Localizer) -> String {
         let id = match self {
@@ -476,7 +487,7 @@ impl UiState {
         let mut choice = tool_choice_localized(resolved, &self.localization);
         let tool_label = choice.label.clone();
         choice.control = ToolbarControl::ToolSlot { slot };
-        choice.label = variant.label(&self.localization);
+        choice.label = variant.label_in(self);
         if !matches!(variant, ToolVariant::BrushGroup { .. }) { choice.icon = variant.icon_in(self); }
         choice.selected = variant.is_active(self);
         let command = if let ToolbarControl::Brush { id } = resolved { tools::tool(id).command() } else { variant.command() };
@@ -525,7 +536,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (variant, ToolSetItem {
                 enabled: command.enabled,
                 disabled_reason,
-                label: variant.label(self.localization()).into(),
+                tooltip: None,
+                label: variant.label_in(&self.state).into(),
                 icon: variant.icon_in(&self.state),
                 action: anchor.map_or_else(|| self.variant_action(variant), |anchor| UiAction::ChooseToolVariant { anchor, variant }),
                 tap_action: None,
@@ -602,17 +614,45 @@ impl<R: CanvasRenderer> UiSession<R> {
         view
     }
 
+    fn paint_pen_vector_row(&self) -> Option<ToolSetItem> {
+        if self.layer_interaction.tool != LayerCanvasTool::Paint
+            || self.state.brush.tool != Tool::Pen
+            || self.editing_vector_layer().is_some()
+            || self.selection_masks.target().is_some()
+        {
+            return None;
+        }
+        let doc = self.engine.document();
+        let editing_paint = doc.working.occurrence.is_some_and(|h| doc.scene().paint_source(h).is_some());
+        if !editing_paint { return None; }
+        let state = self.command(CommandId::NewVectorLayer);
+        Some(ToolSetItem {
+            enabled: state.enabled,
+            disabled_reason: state.disabled_reason,
+            tooltip: None,
+            label: state.label,
+            icon: state.icon.unwrap_or("add-vector-layer"),
+            action: UiAction::Invoke { command: CommandId::NewVectorLayer },
+            tap_action: None,
+            selected: false,
+            preview: None,
+            changed: false,
+        })
+    }
+
     pub(super) fn current_tool_set(&self) -> ToolSetView {
         let Some((group, anchor)) = self.active_tool_group() else {
             let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, &self.tools, true, self.localization()));
             self.fold_path_brushes(&mut view);
             view.subtools.splice(0..0, self.vector_eraser_modes());
+            view.subtools.extend(self.paint_pen_vector_row());
             return view;
         };
         let mut view = self.group_tool_set(group, anchor);
         self.fold_path_brushes(&mut view);
         if group == ToolControlGroup::Selection { view.subtools.splice(0..0, self.vector_path_tools()); }
         view.subtools.splice(0..0, self.vector_eraser_modes());
+        view.subtools.extend(self.paint_pen_vector_row());
         view
     }
 

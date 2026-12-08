@@ -673,6 +673,7 @@ brush-menu-delete = Hapus
 brush-settings-pen-amount = Seberapa banyak { $input } mengubah { $setting }
 tool-setting-about-texture-image = Kertas atau pola mana yang terlihat menembus cat.
 brush-settings-choose-brush-to-edit = Pilih kuas untuk diedit
+tool-other-brushes = Kuas lain
 tool-other-brushes-paint-on-paint-layer = Kuas lain melukis di lapisan cat
 tool-figures-arc = Busur
 tool-figures-circle = Lingkaran

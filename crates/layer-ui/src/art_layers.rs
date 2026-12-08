@@ -978,7 +978,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         };
         let id = doc.artwork.occurrences.next_handle();
-        let mut layer = Occurrence::new(content, self.numbered_document_name(name, occurrence_token(id)));
+        let number = match kind {
+            NewContent::Vector => (1u64..)
+                .find(|&n| {
+                    let candidate = self.numbered_document_name(name, n);
+                    !doc.artwork.occurrences.iter().any(|(_, _, occurrence)| occurrence.name.as_ref() == candidate)
+                })
+                .unwrap_or_else(|| occurrence_token(id)),
+            _ => occurrence_token(id),
+        };
+        let mut layer = Occurrence::new(content, self.numbered_document_name(name, number));
         if kind == NewContent::Group { layer.blend = self.new_group_blend(); }
         layer.attachment = if clipped || under_clip { Attachment::Clip } else { Attachment::None };
         let mut working = doc.working.clone();

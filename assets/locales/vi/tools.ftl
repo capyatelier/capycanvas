@@ -511,6 +511,7 @@ brush-menu-delete = Xóa
 brush-settings-pen-amount = { $input } thay đổi { $setting } bao nhiêu
 tool-setting-about-texture-image = Giấy hoặc họa tiết nào lộ qua lớp sơn.
 brush-settings-choose-brush-to-edit = Chọn một cọ để chỉnh sửa
+tool-other-brushes = Các cọ khác
 tool-other-brushes-paint-on-paint-layer = Các cọ khác vẽ trên lớp vẽ
 tool-figures-arc = Cung tròn
 tool-figures-circle = Hình tròn

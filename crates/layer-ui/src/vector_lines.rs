@@ -189,7 +189,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             usable.push(ToolSetItem {
                 enabled: true,
                 disabled_reason: None,
-                label: self.localization().text(MessageId::TOOL_OTHER_BRUSHES_PAINT_ON_PAINT_LAYER),
+                tooltip: Some(self.localization().text(MessageId::TOOL_OTHER_BRUSHES_PAINT_ON_PAINT_LAYER)),
+                label: self.localization().text(MessageId::TOOL_OTHER_BRUSHES),
                 icon: if expanded { "chevron-down" } else { "go-next" },
                 action: UiAction::ToggleOtherBrushes,
                 tap_action: None,
@@ -206,7 +207,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn vector_eraser_modes(&self) -> Vec<ToolSetItem> {
         if self.vector_erasing_layer(false).is_none() { return Vec::new(); }
         [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection].into_iter().map(|command| ToolSetItem {
-            enabled: true, disabled_reason: None, label: command.localized_label(self.localization()), icon: command.icon().unwrap_or("eraser"),
+            enabled: true, disabled_reason: None, tooltip: None, label: command.localized_label(self.localization()), icon: command.icon().unwrap_or("eraser"),
             action: UiAction::Invoke { command }, tap_action: None, selected: super::vector_eraser(command) == Some(self.state.settings.vector_eraser), preview: None, changed: false,
         }).collect()
     }
@@ -217,7 +218,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (CommandId::EditPoints, LayerCanvasTool::EditPoints, CommandId::EditPoints.localized_label(l))]
             .into_iter().map(|(command, tool, label)| {
                 let state = self.command(command);
-                ToolSetItem { enabled: state.enabled, disabled_reason: state.disabled_reason, label, icon: command.icon().unwrap_or("move"),
+                ToolSetItem { enabled: state.enabled, disabled_reason: state.disabled_reason, tooltip: None, label, icon: command.icon().unwrap_or("move"),
                 action: UiAction::Invoke { command }, tap_action: None, selected: self.layer_interaction.tool == tool, preview: None, changed: false,
             }}).collect()
     }

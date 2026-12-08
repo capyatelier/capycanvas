@@ -512,6 +512,7 @@ brush-menu-delete = Delete
 brush-settings-pen-amount = How much { $input } changes { $setting }
 tool-setting-about-texture-image = Which paper or pattern shows through the paint.
 brush-settings-choose-brush-to-edit = Choose a brush to edit
+tool-other-brushes = Other brushes
 tool-other-brushes-paint-on-paint-layer = Other brushes paint on a paint layer
 tool-figures-arc = Arc
 tool-figures-circle = Circle

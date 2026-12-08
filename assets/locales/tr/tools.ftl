@@ -511,6 +511,7 @@ brush-menu-delete = Sil
 brush-settings-pen-amount = { $input } girdisinin { $setting } ayarını ne kadar değiştirdiği
 tool-setting-about-texture-image = Boyanın içinden hangi kâğıdın ya da desenin göründüğü.
 brush-settings-choose-brush-to-edit = Düzenlemek için bir fırça seçin
+tool-other-brushes = Diğer fırçalar
 tool-other-brushes-paint-on-paint-layer = Diğer fırçalar boya katmanında boyar
 tool-figures-arc = Yay
 tool-figures-circle = Daire

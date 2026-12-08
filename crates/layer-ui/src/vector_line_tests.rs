@@ -3888,13 +3888,15 @@ fn brush_list_follows_vector_layer_and_expands_folded_brushes() {
     assert!(paint_subtools.contains(&UiAction::SelectBrush { id: DefaultBrushPreset::RoughGPen as u32 }));
 
     invoke(&mut s, CommandId::NewVectorLayer);
-    let fold_label = s.localization().text(MessageId::TOOL_OTHER_BRUSHES_PAINT_ON_PAINT_LAYER);
+    let fold_label = s.localization().text(MessageId::TOOL_OTHER_BRUSHES);
+    let fold_tip = s.localization().text(MessageId::TOOL_OTHER_BRUSHES_PAINT_ON_PAINT_LAYER);
     let collapsed = &s.state.tool_set.subtools;
     assert_eq!(collapsed.len(), 3, "G-Pen, Monoline, and one folded row: {:?}", collapsed.iter().map(|i| &i.label).collect::<Vec<_>>());
     assert_eq!(collapsed[0].action, UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
     assert_eq!(collapsed[1].action, UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 });
     assert_eq!(collapsed[2].action, UiAction::ToggleOtherBrushes);
     assert_eq!(collapsed[2].label, fold_label);
+    assert_eq!(collapsed[2].tooltip.as_deref(), Some(fold_tip.as_ref()));
     assert_eq!(collapsed[2].icon, "go-next");
     assert!(s.state.tool_set.groups.is_empty(), "dimmed brush group chips stay folded while collapsed");
 
@@ -4180,4 +4182,60 @@ fn figure_on_vector_layer_uses_vector_pen_width_not_eraser_size() {
     assert!((s.state.tool_settings.iter().find(|setting| setting.id == "size").unwrap().value - 12.).abs() < 0.01);
     invoke(&mut s, CommandId::Eraser);
     assert_eq!(s.state.brush.diameter, 180., "editing Figure width does not alter Eraser diameter");
+}
+
+#[test]
+fn move_label_and_outline_width_copy_match_across_surfaces() {
+    let mut s = session(Platform::Gtk);
+    s.state.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+    invoke(&mut s, CommandId::Move);
+    let paint_move = s.state.tool_set.subtools.iter().find(|i| i.action == UiAction::Invoke { command: CommandId::Move }
+        || matches!(i.action, UiAction::ChooseToolVariant { variant: ToolVariant::Command { command: CommandId::Move }, .. })).expect("Move in Operation Tool Set");
+    assert_eq!(paint_move.label.as_ref(), "Move");
+    let op_tile = s.state.resolve_slot(ToolSlotId::Operation);
+    assert!(op_tile.2.contains("Move · Operation"), "Operation tile keeps group name: {}", op_tile.2);
+
+    invoke(&mut s, CommandId::NewVectorLayer);
+    invoke(&mut s, CommandId::Move);
+    let vector_move = s.state.tool_set.subtools.iter().find(|i| i.action == UiAction::Invoke { command: CommandId::Move }
+        || matches!(i.action, UiAction::ChooseToolVariant { variant: ToolVariant::Command { command: CommandId::Move }, .. })).expect("Select paths in Operation Tool Set");
+    assert_eq!(vector_move.label.as_ref(), "Select paths");
+    let op_tile = s.state.resolve_slot(ToolSlotId::Operation);
+    assert!(op_tile.2.contains("Select paths · Operation"), "Operation tile keeps group name on vector layer: {}", op_tile.2);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Ellipse, paint: FigurePaint::Outline } } }).unwrap();
+    let figure_size = s.state.tool_settings.iter().find(|setting| setting.id == "size").expect("Figure width setting");
+    assert_eq!(figure_size.label.as_ref(), "Outline width");
+    assert_eq!(figure_size.numeric, NumericControl::outline_width());
+}
+
+#[test]
+fn pen_drawer_on_paint_layer_ends_with_new_vector_layer_and_numbers_from_vector_1() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::Pen);
+    let last = s.state.tool_set.subtools.last().expect("Pen tool set has items");
+    assert_eq!(last.action, UiAction::Invoke { command: CommandId::NewVectorLayer });
+    assert_eq!(last.label.as_ref(), "New vector layer");
+
+    let tile = s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+        .find(|t| t.control.drawer_columns().is_some()).unwrap().id;
+    s.state.customization.drawer = Some(ContentDrawer {
+        layer_properties: None,
+        anchor: DrawerAnchor::Tile { panel: Panel::Toolbar, tile },
+        columns: vec![vec![Panel::Brushes]],
+        tool_set: None,
+        sets_column: false,
+        dismissal: DrawerDismissal::OutsideContact,
+        tabs: None,
+        compact: false,
+    });
+    invoke(&mut s, CommandId::NewVectorLayer);
+    assert!(s.state.customization.drawer.is_none(), "New vector layer from Pen drawer closes the tool drawer");
+    let first_name = s.state.layer_tools.editing_layer.as_ref().expect("editing vector layer").label.clone();
+    assert_eq!(first_name, "Vector 1");
+    assert!(!s.state.tool_set.subtools.iter().any(|i| i.action == UiAction::Invoke { command: CommandId::NewVectorLayer }));
+
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let second_name = s.state.layer_tools.editing_layer.as_ref().expect("second vector layer").label.clone();
+    assert_eq!(second_name, "Vector 2");
 }

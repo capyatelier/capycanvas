@@ -227,14 +227,14 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
                 } else { ctx.push_part_cursor(rect, CursorIcon::Default, part); }
             } else { ctx.push_action_hit(rect, key, action); }
         }
-        if let Some(reason) = item.disabled_reason.as_deref() {
+        if let Some(tip) = item.disabled_reason.as_deref().or(item.tooltip.as_deref()) {
             let tip_key = if item.enabled {
                 PanelPartKey::Action(key)
             } else {
                 ctx.push_part_cursor(rect, CursorIcon::Default, PanelPart::Local { key });
                 PanelPartKey::Local(key)
             };
-            ctx.parts.declare_tip(&tip_key, reason);
+            ctx.parts.declare_tip(&tip_key, tip);
         }
     }
     if choice.declares {
@@ -255,12 +255,12 @@ mod tests {
     #[test]
     fn brushes_measure_uses_54px_row_on_56px_stride_and_shaped_tool_set_columns() {
         let make_group = |lbl: &str| ToolSetItem {
-            enabled: true, disabled_reason: None, label: lbl.into(), icon: "brush",
+            enabled: true, disabled_reason: None, tooltip: None, label: lbl.into(), icon: "brush",
             action: UiAction::Invoke { command: CommandId::EditBrush },
             tap_action: None, selected: false, preview: None, changed: false,
         };
         let make_brush = |id: u32| ToolSetItem {
-            enabled: true, disabled_reason: None, label: format!("Brush {id}").into(), icon: "brush",
+            enabled: true, disabled_reason: None, tooltip: None, label: format!("Brush {id}").into(), icon: "brush",
             action: UiAction::SelectBrush { id },
             tap_action: Some(UiAction::Invoke { command: CommandId::EditBrush }),
             selected: id == 1, preview: Some(id), changed: id == 1,
@@ -309,12 +309,12 @@ mod tests {
     #[test]
     fn tools_panel_presentation_retains_both_groups_and_subtools() {
         let group = ToolSetItem {
-            enabled: true, disabled_reason: None, label: "Inking".into(), icon: "brush",
+            enabled: true, disabled_reason: None, tooltip: None, label: "Inking".into(), icon: "brush",
             action: UiAction::Invoke { command: CommandId::EditBrush },
             tap_action: None, selected: true, preview: None, changed: false,
         };
         let subtool = ToolSetItem {
-            enabled: true, disabled_reason: None, label: "Pen".into(), icon: "brush",
+            enabled: true, disabled_reason: None, tooltip: None, label: "Pen".into(), icon: "brush",
             action: UiAction::SelectBrush { id: 1 },
             tap_action: None, selected: true, preview: Some(1), changed: false,
         };

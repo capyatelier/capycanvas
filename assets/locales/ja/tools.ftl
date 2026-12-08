@@ -511,6 +511,7 @@ brush-menu-delete = 削除
 brush-settings-pen-amount = { $input }で{ $setting }が変わる量
 tool-setting-about-texture-image = 絵の具越しに見える紙や模様。
 brush-settings-choose-brush-to-edit = 編集するブラシを選択
+tool-other-brushes = その他のブラシ
 tool-other-brushes-paint-on-paint-layer = その他のブラシはペイントレイヤーで描きます
 tool-figures-arc = 円弧
 tool-figures-circle = 正円

@@ -5,8 +5,10 @@
 A vector layer stores paths instead of pixels
 ([model](../reference/authored-model.md), [rendering](../internals/rendering.md#vector-layers)).
 **New vector layer** is the second button in the Layers panel footer, the item
-after New layer in **Layer › New**, and a command with Ctrl+Alt+Shift+N that
-command search also finds by words such as ink, line art and linework. Krita's
+after New layer in **Layer › New**, the last row of the Pen drawer on a paint
+layer, and a command with Ctrl+Alt+Shift+N that
+command search also finds by words such as ink, line art and linework. New
+vector layers number among vector layers starting at **Vector 1**. Krita's
 Shift+Insert stays Paste, as in every preset. The New submenu is there in every layer state,
 including while a mask or selection layer is edited and with no layer. Vector
 rows carry a path badge on their thumbnail, and Properties names the layer
@@ -36,7 +38,7 @@ Making or selecting a vector layer while painting with a brush that cannot
 draw paths switches to the last pen that drew paths, G-Pen at first; going back
 to a paint layer while still painting brings that brush back, unless a brush or
 tool was chosen meanwhile.
-On a vector layer, the Tool Set lists brushes that draw paths first and folds the rest behind one expandable row (**Other brushes paint on a paint layer**). Expanding that row reveals dimmed brushes whose tooltips explain why they cannot draw paths (including a pen whose settings stop it: size jitter, grain, or hardness or flow below the pen's own), and they stay choosable; unavailable brush group chips stay dimmed and folded until expanded. Pens leave out Spacing, Tip angle and Rotation
+On a vector layer, the Tool Set lists brushes that draw paths first and folds the rest behind one expandable row (**Other brushes**, with a tooltip explaining that other brushes paint on a paint layer). Expanding that row reveals dimmed brushes whose tooltips explain why they cannot draw paths (including a pen whose settings stop it: size jitter, grain, or hardness or flow below the pen's own), and they stay choosable; unavailable brush group chips stay dimmed and folded until expanded. Pens leave out Spacing, Tip angle and Rotation
 variation there, and the eraser shows only its size, because nothing else
 shapes paths.
 

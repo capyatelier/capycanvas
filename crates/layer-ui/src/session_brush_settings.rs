@@ -1210,7 +1210,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .cloned().collect::<Vec<_>>();
         let localization = &self.state.localization;
         let dropdown = |id, label, items| ToolOption::Choice { id, label, segmented: false, labeled: true, columns: None, beside: None, before: None, heading: None, items };
-        let item = |id: &'static str, label, value: u8, selected| crate::ToolSetItem { enabled: true, disabled_reason: None, label: localization.text(label), icon: "",
+        let item = |id: &'static str, label, value: u8, selected| crate::ToolSetItem { enabled: true, disabled_reason: None, tooltip: None, label: localization.text(label), icon: "",
             action: UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }, tap_action: None, selected, preview: None, changed: false };
         for choice in tool_settings::CHOICES.iter().filter(|choice| {
             choice.applies(brush)

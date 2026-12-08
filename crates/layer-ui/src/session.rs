@@ -6380,7 +6380,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::NewVectorLayer => {
                 self.layer_action(LayerAction::NewVector)?;
-                Ok((0, true))
+                let closed = self.state.customization.drawer.as_ref().is_some_and(|drawer| {
+                    drawer.columns.iter().flatten().any(|panel| matches!(panel, Panel::Brushes | Panel::Tools))
+                });
+                if closed { self.state.customization.drawer = None; }
+                Ok((if closed { CUSTOMIZATION } else { 0 }, true))
             }
             CommandId::DeleteLayer => {
                 self.layer_action(LayerAction::DeleteSelected)?;
@@ -6828,7 +6832,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             view.subtools = [
                 (MessageId::TOOL_COLOR_PICKER, "color-picker", ColorPickerStyle::Glass),
                 (MessageId::COMMAND_EYEDROPPER, "eyedropper", ColorPickerStyle::Eyedropper),
-            ].into_iter().map(|(label, icon, style)| ToolSetItem { enabled: true, disabled_reason: None,
+            ].into_iter().map(|(label, icon, style)| ToolSetItem { enabled: true, disabled_reason: None, tooltip: None,
                 label: self.state.localization.text(label), icon, selected: self.state.color_picker.style == style,
                 action: UiAction::ColorPicker { action: ColorPickerAction::Style { style } }, tap_action: None, preview: None, changed: false,
             }).collect();
@@ -7101,6 +7105,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .map(|(value, label)| ToolSetItem {
                     enabled: true,
                     disabled_reason: None,
+                    tooltip: None,
                     label: self.state.localization.text(label),
                     icon: ToolGroup::Watercolor.icon(),
                     action: UiAction::SetToolSetting { id: choice.id.into(), value: f32::from(value) },
@@ -11308,7 +11313,7 @@ mod tests {
                 s.dispatch(set.action).unwrap();
                 assert_eq!(s.state.customization.drawer.as_ref(), Some(&drawer));
                 assert_eq!(s.state.tool_panels.brush_sets.groups.iter().filter(|g| g.selected).count(), 1);
-                let tool = s.state.tool_set.subtools.last().unwrap().clone();
+                let tool = s.state.tool_set.subtools.iter().rev().find(|item| item.preview.is_some()).unwrap().clone();
                 s.dispatch(tool.action).unwrap();
                 let preset = tool.preview.unwrap();
                 let size = preset as f32 + 12.;

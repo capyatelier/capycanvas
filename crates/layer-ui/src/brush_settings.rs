@@ -1657,6 +1657,7 @@ pub(crate) fn view(input: BrushSettingsInput<'_>, session: &BrushSettingsSession
                 .map(|order| crate::ToolSetItem {
                     enabled: true,
                     disabled_reason: None,
+                    tooltip: None,
                     label: localizer.text(tip_order_label(order)),
                     icon: "",
                     action: crate::UiAction::BrushSettings {

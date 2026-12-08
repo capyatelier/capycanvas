@@ -886,6 +886,59 @@ pub(crate) fn measure_text_width_shared(text: &str, style: TypeStyle) -> f32 {
     with_shared_measurer(|m| m.measure(req).width)
 }
 
+enum SubRows {
+    Uniform { list: ctk::VirtualList, total_h: f32 },
+    Mixed(Vec<(f32, f32)>),
+}
+
+impl SubRows {
+    fn new(subtools: &[ToolSetItem], preview_h: f32, plain_h: f32, spacing: f32) -> Self {
+        let count = subtools.len();
+        let preview_count = subtools.iter().filter(|i| i.preview.is_some()).count();
+        if preview_count == 0 || preview_count == count {
+            let row_h = if preview_count > 0 { preview_h } else { plain_h };
+            let total_h = count as f32 * row_h + count.saturating_sub(1) as f32 * spacing;
+            return Self::Uniform { list: ctk::VirtualList::new(count, row_h + spacing, row_h), total_h };
+        }
+        let mut y = 0.0;
+        let rows = subtools.iter().map(|item| {
+            let h = if item.preview.is_some() { preview_h } else { plain_h };
+            let span = (y, h);
+            y += h + spacing;
+            span
+        }).collect();
+        Self::Mixed(rows)
+    }
+
+    fn row(&self, width: f32, index: usize) -> Rect {
+        match self {
+            Self::Uniform { list, .. } => list.row(width, index),
+            Self::Mixed(rows) => {
+                let (y, h) = rows[index];
+                Rect::new(0.0, y, width, h)
+            }
+        }
+    }
+
+    fn rows(&self, top: f32, viewport_height: f32) -> std::ops::Range<usize> {
+        match self {
+            Self::Uniform { list, .. } => list.rows(top, viewport_height),
+            Self::Mixed(rows) => {
+                let start = rows.partition_point(|&(y, h)| top + y + h <= 0.0);
+                let end = rows.partition_point(|&(y, _)| top + y < viewport_height);
+                start..end.max(start)
+            }
+        }
+    }
+
+    fn total_height(&self) -> f32 {
+        match self {
+            Self::Uniform { total_h, .. } => *total_h,
+            Self::Mixed(rows) => rows.last().map_or(0.0, |&(y, h)| y + h),
+        }
+    }
+}
+
 pub struct ToolSetLayout {
     pub col_widths: Vec<f32>,
     pub group_row_h: f32,
@@ -897,6 +950,7 @@ pub struct ToolSetLayout {
     pub sub_row_h: f32,
     pub sub_stride: f32,
     pub sub_count: usize,
+    sub_rows: SubRows,
 }
 
 impl ToolSetLayout {
@@ -928,13 +982,20 @@ impl ToolSetLayout {
         } else {
             groups_block_h
         };
-        let has_previews = pres.subtools.iter().any(|i| i.preview.is_some());
         let count = pres.subtools.len();
+        let preview_count = pres.subtools.iter().filter(|i| i.preview.is_some()).count();
+        let plain_count = count - preview_count;
         let gaps = count.saturating_sub(1) as f32 * pres.spacing;
-        let sub_row_h = if has_previews {
+        let sub_row_h = if preview_count > 0 {
             let [minimum, natural] = TOOL_PREVIEW_METRICS.heights(m.control_height);
-            available_height.map_or(natural, |height| ((height - groups_h - gaps) / count as f32).clamp(minimum, natural))
-        } else { pres.plain_height };
+            let plain_h = plain_count as f32 * pres.plain_height;
+            available_height.map_or(natural, |height| {
+                ((height - groups_h - gaps - plain_h) / preview_count as f32).clamp(minimum, natural)
+            })
+        } else {
+            pres.plain_height
+        };
+        let sub_rows = SubRows::new(pres.subtools, sub_row_h, pres.plain_height, pres.spacing);
         Self {
             col_widths,
             group_row_h: pres.group_height,
@@ -946,6 +1007,7 @@ impl ToolSetLayout {
             sub_row_h,
             sub_stride: sub_row_h + pres.spacing,
             sub_count: count,
+            sub_rows,
         }
     }
 
@@ -977,7 +1039,7 @@ impl ToolSetLayout {
     }
 
     pub fn content_height(&self) -> f32 {
-        self.groups_h + self.sub_count as f32 * self.sub_row_h + self.sub_count.saturating_sub(1) as f32 * self.group_gap
+        self.groups_h + self.sub_rows.total_height()
     }
 }
 
@@ -1045,7 +1107,7 @@ impl<'a> ToolSetMounted<'a> {
     pub fn subtool_rect(&self, index: usize) -> Option<Rect> {
         let l = self.layout.as_ref()?;
         (index < l.sub_count).then(|| {
-            ctk::VirtualList::new(l.sub_count, l.sub_stride, l.sub_row_h)
+            l.sub_rows
                 .row(self.content.width, index)
                 .translate(self.content.x, self.content.y + l.groups_h)
         })
@@ -1057,10 +1119,9 @@ impl<'a> ToolSetMounted<'a> {
         let geometry = self.layout.as_ref().zip(self.viewport);
         for group in [true, false] {
             let items = if group { self.pres.groups } else { self.pres.subtools };
-            let list = geometry.map(|(l, _)| ctk::VirtualList::new(l.sub_count, l.sub_stride, l.sub_row_h));
             let visible = geometry.map_or(0..0, |(l, vp)| if group {
                 0..if l.col_widths.is_empty() { 0 } else { items.len() }
-            } else { list.unwrap().rows(l.groups_h + self.content.y - vp.y - scroll_y, vp.height) });
+            } else { l.sub_rows.rows(l.groups_h + self.content.y - vp.y - scroll_y, vp.height) });
             if !group && let Some((l, _)) = geometry && l.has_divider {
                 visit(ToolSetPart::Divider(l.divider_rect(self.content, m)));
             }
@@ -1070,7 +1131,7 @@ impl<'a> ToolSetMounted<'a> {
                 let content = self.content;
                 let rect = geometry.and_then(|(l, _)| if group {
                     (!l.col_widths.is_empty()).then(|| l.group_cell_rect(content, index))
-                } else { Some(list.unwrap().row(content.width, index).translate(content.x, content.y + l.groups_h)) });
+                } else { Some(l.sub_rows.row(content.width, index).translate(content.x, content.y + l.groups_h)) });
                 let paint = visible.contains(&index) && rect.is_some_and(|r| !group || ctk::in_scroll_hit_range(r.translate(0.0, -scroll_y), self.viewport.unwrap()));
                 if !paint && index >= count { continue; }
                 visit(ToolSetPart::Choice(ToolSetChoice { item: &items[index], index, group_rows: group.then_some(self.pres.groups_are_rows),
@@ -1602,7 +1663,7 @@ mod tests {
             id: "brush", label: "Brush".into(), segmented: false, labeled: true,
             columns: None, beside: None, before: None, heading: None,
             items: vec![ToolSetItem {
-                enabled: true, disabled_reason: None, label: "A very long handwritten brush preset name".into(),
+                enabled: true, disabled_reason: None, tooltip: None, label: "A very long handwritten brush preset name".into(),
                 icon: "pen", action: layer_ui::UiAction::Invoke { command: layer_ui::CommandId::Pen },
                 tap_action: None, selected: true, preview: None, changed: false,
             }],
@@ -1924,6 +1985,7 @@ mod tests {
         let item = layer_ui::ToolSetItem {
             enabled: true,
             disabled_reason: Some("Doesn't draw on vector layers".into()),
+            tooltip: None,
             label: "Pencil".into(),
             icon: "pencil",
             action: layer_ui::UiAction::SelectToolGroup { group: layer_ui::ToolGroup::Pencil },

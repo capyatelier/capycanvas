@@ -511,6 +511,7 @@ brush-menu-delete = Eliminar
 brush-settings-pen-amount = Cuánto cambia { $input } { $setting }
 tool-setting-about-texture-image = Qué papel o patrón se ve a través de la pintura.
 brush-settings-choose-brush-to-edit = Elige un pincel para editar
+tool-other-brushes = Otros pinceles
 tool-other-brushes-paint-on-paint-layer = Otros pinceles pintan en una capa de pintura
 tool-figures-arc = Arco
 tool-figures-circle = Círculo

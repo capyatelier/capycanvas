@@ -514,6 +514,7 @@ brush-menu-delete = Удалить
 brush-settings-pen-amount = Насколько «{ $input }» меняет «{ $setting }»
 tool-setting-about-texture-image = Какая бумага или узор проступает сквозь краску.
 brush-settings-choose-brush-to-edit = Выберите кисть для изменения
+tool-other-brushes = Остальные кисти
 tool-other-brushes-paint-on-paint-layer = Остальные кисти рисуют на слое рисования
 tool-figures-arc = Дуга
 tool-figures-circle = Круг
