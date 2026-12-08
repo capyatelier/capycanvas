@@ -137,7 +137,9 @@ watercolor brush requires it. Native publication omits gray color variants until
 the document contains a gray paint source. Presentation prepares backdrop blur
 only when backdrop regions are configured.
 Surface creation declares the bound viewport variant, surround, cursor and
-held-canvas recipes. Prediction and encoding share the display-source selector,
+held-canvas recipes. Once startup has prepared the drawing, which applies its
+paper lighting, the presenter requires the viewport pair it will show, the lit
+pair for lit paper, before the first canvas frame. Prediction and encoding share the display-source selector,
 including retained display backups. The first ready canvas frame declares the
 other viewport variants at Validation priority, which runs without idle admission
 behind required work. A later source change promotes only its bound variant.

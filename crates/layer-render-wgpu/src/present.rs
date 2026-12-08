@@ -748,8 +748,12 @@ impl ViewportPresenter {
 
     fn viewport_pipelines(&self, renderer: &WgpuRasterizer) -> (bool, Option<&[crate::Deferred<wgpu::RenderPipeline>; 2]>) {
         let showing = renderer.presentation.showing && !self.standalone_overview;
-        let lit = showing && (renderer.paper_lighting.is_some() || renderer.paper_overlay.is_some());
-        (lit, showing.then(|| if lit { self.paper_pipelines(renderer) } else { &self.pipeline }))
+        let lit = showing && lit_paper(renderer);
+        (lit, showing.then(|| self.shown_pipelines(renderer, lit)))
+    }
+
+    fn shown_pipelines(&self, renderer: &WgpuRasterizer, lit: bool) -> &[crate::Deferred<wgpu::RenderPipeline>; 2] {
+        if lit { self.paper_pipelines(renderer) } else { &self.pipeline }
     }
 
     pub(crate) fn bound_viewport(&self, renderer: &WgpuRasterizer, view: ViewState) -> (usize, bool, &crate::Deferred<wgpu::RenderPipeline>) {
@@ -765,6 +769,13 @@ impl ViewportPresenter {
 
     pub fn pipelines_ready(&self, renderer: &WgpuRasterizer) -> bool {
         let (lit, pipelines) = self.viewport_pipelines(renderer);
+        if pipelines.is_none()
+            && !self.standalone_overview
+            && renderer.presentation.document.is_some()
+        {
+            let shown = self.shown_pipelines(renderer, lit_paper(renderer));
+            renderer.compilation.require(shown, crate::startup::DOCUMENT);
+        }
         let overview = self.standalone_overview || !self.overviews.is_empty();
         let ready = renderer.compilation.require(pipelines.into_iter().flatten().chain([&self.surround_pipeline,&self.cursor_pipeline,&self.recipes.transition.pipeline])
             .chain(self.overview_pipeline.iter().filter(|_| overview))
@@ -1970,6 +1981,10 @@ impl ViewportPresenter {
         if !overview_only { self.panel_surfaces_changed = false; }
         Ok(())
     }
+}
+
+fn lit_paper(renderer: &WgpuRasterizer) -> bool {
+    renderer.paper_lighting.is_some() || renderer.paper_overlay.is_some()
 }
 
 fn plain_frame(camera: &[f32; 160], proof: [u32; 4], screen: &[f32; 16]) -> bool {

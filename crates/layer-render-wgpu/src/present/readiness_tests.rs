@@ -38,6 +38,57 @@ fn first_ready_frame_requires_its_viewport_pair_and_no_other_variant() {
 }
 
 #[test]
+fn a_lit_canvas_requests_its_viewport_pair_with_startup_before_any_frame_shows() {
+    let mut document = crate::layer_tests::paper_shade::rough_gray_paper();
+    crate::layer_tests::paper_shade::set_paper(
+        &mut document,
+        &[(
+            layer_core::paper::RELIEF,
+            layer_core::EffectValue::Number(150.),
+        )],
+    );
+    let reference = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    let mut renderer =
+        crate::test_support::staged_renderer(&reference, document.composition().color);
+    let batch = renderer.compilation.batch();
+    renderer
+        .prepare_startup(
+            &document,
+            &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),
+            false,
+        )
+        .unwrap();
+    let presenter = ViewportPresenter::for_surface(
+        &renderer,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        SdrSurfaceColor::Srgb,
+    )
+    .unwrap();
+    assert!(!renderer.presentation.showing);
+    assert!(!presenter.pipelines_ready(&renderer));
+    let paper = presenter
+        .recipes
+        .paper
+        .get()
+        .expect("startup knows the canvas is lit before its first frame");
+    let requested = paper.iter().all(|pipeline| {
+        crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::DOCUMENT)
+    });
+    let unlit = presenter.pipeline.iter().any(|pipeline| {
+        crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::DOCUMENT)
+    });
+    drop(batch);
+    drop(presenter);
+    drop(renderer);
+    crate::finish_shader_compiler_shutdown();
+    assert!(
+        requested,
+        "the lit pair compiles with the startup set, not after the first frame discovers it"
+    );
+    assert!(!unlit, "the unlit pair is not requested for a lit canvas");
+}
+
+#[test]
 fn first_lit_frame_gates_its_variant_without_idle_frames_from_any_warm_class() {
     use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
     let mut document = crate::layer_tests::paper_shade::rough_gray_paper();

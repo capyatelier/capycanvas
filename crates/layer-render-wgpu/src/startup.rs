@@ -553,8 +553,10 @@ impl WgpuRasterizer {
         };
         let prepared = self.prepare_startup_into(&mut startup, document, brush, transform);
         self.startup = Some(startup);
-        if prepared.is_ok() { self.declare_context(document, brush); }
-        prepared
+        prepared?;
+        self.update_paper_lighting(document.scene())?;
+        self.declare_context(document, brush);
+        Ok(())
     }
     pub fn prepare_context(&mut self, document: &Document, brush: &BrushSnapshot, context: layer_render::PreparationContext) {
         self.preparation = context;
