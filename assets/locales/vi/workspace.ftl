@@ -686,3 +686,4 @@ workspace-reset-phone-confirm = Khôi phục thanh công cụ điện thoại ba
 workspace-tool-description-duplicate-vector-paths = Nhân bản các đường dẫn đã chọn trên lớp vector hiện tại.
 workspace-tool-description-smooth-points = Làm mượt các điểm đã chọn để hai tay cầm luôn thẳng hàng.
 workspace-tool-description-corner-points = Đổi các điểm đã chọn thành góc để hai tay cầm di chuyển độc lập.
+workspace-tool-description-simplify-paths = Giảm bớt các điểm thừa trên đường dẫn đã chọn.

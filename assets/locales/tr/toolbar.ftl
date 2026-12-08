@@ -46,3 +46,4 @@ toolbar-editing-layer = Düzenleniyor: { $name }
 toolbar-editing-mask = Maske düzenleniyor: { $name }
 toolbar-layer-count = { $count } katman
 toolbar-stale-action = Bu eylem önceki bir tuval seçimine veya dönüşümüne ait
+toolbar-edit-shape = Şekli düzenle

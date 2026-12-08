@@ -717,3 +717,6 @@ command-duplicate-vector-paths = Yolları çoğalt
 command-smooth-points = Yumuşak
 command-corner-points = Köşe
 commands-select-points-first = Önce bir yol üzerindeki noktaları seçin
+command-simplify-paths = Basitleştir…
+commands-simplify-title = Basitleştir
+commands-simplify-tolerance = Tolerans

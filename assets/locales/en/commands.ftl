@@ -720,3 +720,6 @@ command-duplicate-vector-paths = Duplicate paths
 command-smooth-points = Smooth
 command-corner-points = Corner
 commands-select-points-first = Select points on a path first
+command-simplify-paths = Simplify…
+commands-simplify-title = Simplify
+commands-simplify-tolerance = Tolerance

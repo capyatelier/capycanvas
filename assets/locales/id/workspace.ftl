@@ -1266,3 +1266,4 @@ workspace-reset-phone-confirm = Pulihkan bilah alat ponsel awal ruang kerja ini.
 workspace-tool-description-duplicate-vector-paths = Gandakan jalur yang dipilih pada lapisan vektor aktif.
 workspace-tool-description-smooth-points = Jadikan titik yang dipilih halus agar pegangannya tetap sejajar.
 workspace-tool-description-corner-points = Jadikan titik yang dipilih sudut agar pegangannya bergerak bebas.
+workspace-tool-description-simplify-paths = Kurangi titik berlebih pada jalur yang dipilih.

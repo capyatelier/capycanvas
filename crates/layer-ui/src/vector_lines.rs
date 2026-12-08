@@ -1,15 +1,50 @@
 use super::*;
 use layer_core::authored::vector::{Cap, Eraser, ItemId, Join, Paint, PaintEntry, PathItem, Record, Stroke, Style, VectorObject};
-use layer_engine::{SampleFlags, VectorSample, VectorStroke};
+use layer_engine::{SampleFlags, SnappedCandidate, SnappedShapeKind, SnappedShapeSet, VectorSample, VectorStroke};
 use std::sync::Arc;
 
 const LINE_TOLERANCE: f64 = 0.5;
+const SNAP_HOLD_NS: u64 = 500_000_000;
+const SNAP_STILL_RADIUS_PX: f32 = 8.0;
+const SNAP_MIN_LENGTH_PX: f32 = 24.0;
 
-struct Line { layer: OccurrenceHandle, stroke: VectorStroke, paint: Paint, shown: Vec<VectorSample>, continues: Option<(PathItem, bool)> }
+struct Line {
+    layer: OccurrenceHandle,
+    stroke: VectorStroke,
+    paint: Paint,
+    shown: Vec<VectorSample>,
+    continues: Option<(PathItem, bool)>,
+    surface_length: f32,
+    last_surface: [f32; 2],
+    still_anchor: [f32; 2],
+    still_event_ns: u64,
+    still_frame_ns: Option<u64>,
+    snapped: Option<(SnappedShapeSet, f64)>,
+    snapped_shown: bool,
+}
+
+pub(super) struct RecentSnap {
+    pub(super) layer: OccurrenceHandle,
+    pub(super) item: ItemId,
+    pub(super) revision: u64,
+    pub(super) set: SnappedShapeSet,
+    paint: Paint,
+    width: f64,
+}
+
 struct Erasing { layer: OccurrenceHandle, original: VectorObject, current: VectorObject, shown: VectorObject, last: [f64; 2], pending: Vec<[f64; 2]>, radius: f64, mode: layer_core::authored::vector::EraseMode }
 
 #[derive(Default)]
-pub(super) struct VectorLines { line: Option<Line>, erasing: Option<Erasing>, revision: u64, pen: Option<u32>, restore: Option<(u32, u32)>, on_vector: bool, pub(super) other_brushes_expanded: bool }
+pub(super) struct VectorLines {
+    line: Option<Line>,
+    erasing: Option<Erasing>,
+    revision: u64,
+    pen: Option<u32>,
+    restore: Option<(u32, u32)>,
+    on_vector: bool,
+    pub(super) other_brushes_expanded: bool,
+    pub(super) recent_snap: Option<RecentSnap>,
+}
 impl VectorLines {
     pub fn active(&self) -> bool { self.line.is_some() }
     pub fn erasing(&self) -> bool { self.erasing.is_some() }
@@ -23,6 +58,29 @@ fn path(id: ItemId, paint: &Paint, line: (layer_core::authored::vector::PathGeom
     stroke.join = Join::Round;
     stroke.profile = profile.map(Arc::new);
     PathItem::new(id, Arc::new(geometry), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])))
+}
+
+fn snapped_path(id: ItemId, paint: &Paint, width: f64, candidate: &SnappedCandidate) -> PathItem {
+    let mut stroke = Stroke::new(paint.clone(), width.max(0.5));
+    stroke.cap = Cap::Round;
+    stroke.join = Join::Round;
+    let mut item = PathItem::new(id, Arc::new(candidate.geometry.clone()), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])));
+    item.shape = candidate.shape.map(Arc::new);
+    item
+}
+
+pub(super) fn snapped_kind_label(kind: SnappedShapeKind, l: &Localizer) -> Arc<str> {
+    l.text(match kind {
+        SnappedShapeKind::Line => MessageId::TOOL_FIGURES_LINE,
+        SnappedShapeKind::Arc => MessageId::TOOL_FIGURES_ARC,
+        SnappedShapeKind::Ellipse => MessageId::TOOL_FIGURES_ELLIPSE,
+        SnappedShapeKind::Circle => MessageId::TOOL_FIGURES_CIRCLE,
+        SnappedShapeKind::Rectangle => MessageId::TOOL_FIGURES_RECTANGLE,
+        SnappedShapeKind::Square => MessageId::TOOL_FIGURES_SQUARE,
+        SnappedShapeKind::Triangle => MessageId::TOOL_FIGURES_TRIANGLE,
+        SnappedShapeKind::Polygon(_) => MessageId::TOOL_FIGURES_POLYGON,
+        SnappedShapeKind::Polyline => MessageId::TOOL_FIGURES_POLYLINE,
+    })
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
@@ -250,12 +308,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn vector_line_pen(&mut self, event: PenEvent) -> Result<(), String> {
         if event.flags.contains(SampleFlags::PREDICTED) {
-            if event.phase == PenPhase::Move { self.push_vector_sample(event); }
+            if event.phase == PenPhase::Move && self.vector_lines.line.as_ref().is_some_and(|l| l.snapped.is_none()) {
+                self.push_vector_sample(event);
+            }
             return Ok(());
         }
         match event.phase {
             PenPhase::Down => {
                 self.cancel_vector_line();
+                self.vector_lines.recent_snap = None;
                 let Some(layer) = self.vector_drawing_layer() else { return Ok(()) };
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
                 let brush = self.engine.configured_brush();
@@ -267,11 +328,53 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let local = [f64::from(p.x) - offset[0], f64::from(p.y) - offset[1]];
                 let continues = self.selected_open_end(layer, local, 6. * self.document_per_surface_pixel());
                 let stroke = self.engine.begin_vector_stroke(self.vector_lines.revision + 1, event, offset, LINE_TOLERANCE * self.document_per_surface_pixel());
-                self.vector_lines.line = Some(Line { layer, stroke, paint: Paint::color(color), shown: Vec::new(), continues });
+                let surface = [event.surface_position.x, event.surface_position.y];
+                self.vector_lines.line = Some(Line {
+                    layer,
+                    stroke,
+                    paint: Paint::color(color),
+                    shown: Vec::new(),
+                    continues,
+                    surface_length: 0.,
+                    last_surface: surface,
+                    still_anchor: surface,
+                    still_event_ns: event.timestamp_ns,
+                    still_frame_ns: None,
+                    snapped: None,
+                    snapped_shown: false,
+                });
             }
-            PenPhase::Move => self.push_vector_sample(event),
-            PenPhase::Up => {
+            PenPhase::Move => {
+                let surface = [event.surface_position.x, event.surface_position.y];
+                let mut should_snap = false;
+                if let Some(line) = &mut self.vector_lines.line {
+                    if line.snapped.is_some() {
+                        return Ok(());
+                    }
+                    let step = (surface[0] - line.last_surface[0]).hypot(surface[1] - line.last_surface[1]);
+                    line.surface_length += step;
+                    line.last_surface = surface;
+                    let drift = (surface[0] - line.still_anchor[0]).hypot(surface[1] - line.still_anchor[1]);
+                    if drift > SNAP_STILL_RADIUS_PX {
+                        line.still_anchor = surface;
+                        line.still_event_ns = event.timestamp_ns;
+                        line.still_frame_ns = None;
+                    } else if line.continues.is_none()
+                        && line.surface_length >= SNAP_MIN_LENGTH_PX
+                        && event.timestamp_ns.saturating_sub(line.still_event_ns) >= SNAP_HOLD_NS
+                    {
+                        should_snap = true;
+                    }
+                }
                 self.push_vector_sample(event);
+                if should_snap {
+                    self.try_snap_active_line();
+                }
+            }
+            PenPhase::Up => {
+                if self.vector_lines.line.as_ref().is_some_and(|l| l.snapped.is_none()) {
+                    self.push_vector_sample(event);
+                }
                 self.finish_vector_line()?;
             }
             PenPhase::Cancel => self.cancel_vector_line(),
@@ -283,8 +386,44 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(line) = &mut self.vector_lines.line else { return };
         self.engine.push_vector_stroke(&mut line.stroke, event);
     }
+    fn try_snap_active_line(&mut self) -> bool {
+        let Some(line) = &mut self.vector_lines.line else { return false };
+        if line.snapped.is_some() || line.continues.is_some() || line.surface_length < SNAP_MIN_LENGTH_PX {
+            return false;
+        }
+        let samples = line.stroke.samples();
+        let points: Vec<[f64; 2]> = samples.iter().map(|s| s.0).collect();
+        let Some(set) = layer_engine::snap_stroke(&points) else { return false };
+        let max_width = f64::from(line.stroke.brush().diameter).max(0.5);
+        let width = if samples.is_empty() {
+            max_width
+        } else {
+            (2. * samples.iter().map(|s| s.1).sum::<f64>() / samples.len() as f64).clamp(0.5, max_width)
+        };
+        let owner = line.layer;
+        let preview_path = snapped_path(ItemId(1), &line.paint, width, set.current());
+        line.snapped = Some((set, width));
+        line.snapped_shown = true;
+        self.vector_lines.revision += 1;
+        let preview = layer_render::VectorPreview { owner, path: Arc::new(preview_path), revision: self.vector_lines.revision };
+        self.engine.backend_mut().set_vector_preview(Some(preview));
+        true
+    }
     pub(super) fn sync_vector_line_preview(&mut self, now_ns: u64, presentation_ns: u64) {
+        let should_snap = self.vector_lines.line.as_mut().is_some_and(|line| {
+            if line.snapped.is_some() || line.continues.is_some() || line.surface_length < SNAP_MIN_LENGTH_PX {
+                return false;
+            }
+            let since = *line.still_frame_ns.get_or_insert(now_ns);
+            now_ns.saturating_sub(since) >= SNAP_HOLD_NS
+        });
+        if should_snap && self.try_snap_active_line() {
+            return;
+        }
         let Some(line) = &mut self.vector_lines.line else { return };
+        if line.snapped.is_some() {
+            return;
+        }
         let samples = line.stroke.preview(Some(now_ns), Some(presentation_ns));
         if samples == line.shown { return; }
         let Some(preview) = layer_engine::polyline(&samples) else { return };
@@ -305,6 +444,24 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn finish_vector_line(&mut self) -> Result<(), String> {
         let Some(line) = self.vector_lines.line.take() else { return Ok(()) };
         let result = (|| {
+            if let Some((set, width)) = line.snapped {
+                let document = self.engine.document();
+                let object = document.scene().vector_layer(line.layer).ok_or("The vector layer was removed")?;
+                let id = object.allocate_id();
+                let item = snapped_path(id, &line.paint, width, set.current());
+                let edit = document.vector_object_edit(line.layer, object.insert_front(vec![Record::Path(item)])).map_err(|e| e.to_string())?;
+                self.layer_edit(edit)?;
+                self.vector_lines.recent_snap = (set.candidates.len() > 1).then(|| RecentSnap {
+                    layer: line.layer,
+                    item: id,
+                    revision: self.engine.document().revision,
+                    set,
+                    paint: line.paint,
+                    width,
+                });
+                self.layer_interaction.changed = true;
+                return Ok(());
+            }
             let Some(fitted) = line.stroke.fitted() else { return Ok(()) };
             let document = self.engine.document();
             let object = document.scene().vector_layer(line.layer).ok_or("The vector layer was removed")?;
@@ -319,8 +476,55 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.backend_mut().set_vector_preview(None);
         result
     }
+    pub(super) fn active_recent_snap(&self) -> Option<&RecentSnap> {
+        let snap = self.vector_lines.recent_snap.as_ref()?;
+        let document = self.engine.document();
+        if snap.revision != document.revision || self.editing_vector_layer() != Some(snap.layer) || document.is_locked(snap.layer) || snap.set.candidates.len() <= 1 {
+            return None;
+        }
+        let object = document.scene().vector_layer(snap.layer)?;
+        object.paths().any(|(_, p)| p.id == snap.item).then_some(snap)
+    }
+    pub(super) fn recent_snap_bounds(&self) -> Option<[f32; 4]> {
+        let snap = self.active_recent_snap()?;
+        let document = self.engine.document();
+        let object = document.scene().vector_layer(snap.layer)?;
+        let (_, path) = object.paths().find(|(_, p)| p.id == snap.item)?;
+        let [ox, oy] = document.scene().occurrence_offset64(snap.layer);
+        let [x0, y0, x1, y1] = path.bounds();
+        Some([(x0 + ox) as f32, (y0 + oy) as f32, (x1 + ox) as f32, (y1 + oy) as f32])
+    }
+    pub(super) fn clear_recent_snap(&mut self) -> bool {
+        let had = self.active_recent_snap().is_some();
+        self.vector_lines.recent_snap = None;
+        had
+    }
+    pub(super) fn choose_snapped_shape(&mut self, index: usize) -> Result<(), String> {
+        let (layer, item_id, paint, width, candidate) = {
+            let Some(snap) = self.active_recent_snap() else {
+                return Err(self.localization().text(MessageId::TOOLBAR_STALE_ACTION).to_string());
+            };
+            let candidate = snap.set.candidates.get(index).ok_or_else(|| self.localization().text(MessageId::TOOLBAR_STALE_ACTION).to_string())?.clone();
+            if snap.set.chosen == index {
+                return Ok(());
+            }
+            (snap.layer, snap.item, snap.paint.clone(), snap.width, candidate)
+        };
+        let document = self.engine.document();
+        let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?;
+        let (position, _) = object.paths().find(|(_, p)| p.id == item_id).ok_or("The shape was removed")?;
+        let replacement = snapped_path(item_id, &paint, width, &candidate);
+        let edit = document.vector_object_edit(layer, object.with_paths(vec![(position, replacement)]).map_err(str::to_string)?).map_err(|e| e.to_string())?;
+        self.layer_edit(edit)?;
+        if let Some(snap) = self.vector_lines.recent_snap.as_mut() {
+            snap.set.chosen = index;
+            snap.revision = self.engine.document().revision;
+        }
+        self.layer_interaction.changed = true;
+        Ok(())
+    }
     pub(super) fn correct_vector_line(&mut self, event: PenEvent) -> bool {
-        let Some(line) = self.vector_lines.line.as_mut().filter(|line| line.stroke.corrects(&event)) else { return false };
+        let Some(line) = self.vector_lines.line.as_mut().filter(|line| line.snapped.is_none() && line.stroke.corrects(&event)) else { return false };
         self.engine.push_vector_stroke(&mut line.stroke, event);
         true
     }

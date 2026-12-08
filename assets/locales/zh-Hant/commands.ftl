@@ -716,3 +716,6 @@ command-duplicate-vector-paths = 複製路徑
 command-smooth-points = 平滑
 command-corner-points = 尖角
 commands-select-points-first = 請先選取路徑上的點
+command-simplify-paths = 簡化…
+commands-simplify-title = 簡化
+commands-simplify-tolerance = 容差

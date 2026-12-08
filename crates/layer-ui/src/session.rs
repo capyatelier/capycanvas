@@ -152,6 +152,9 @@ mod blending;
 #[path = "retouch_layers.rs"]
 mod retouch_layers;
 pub use retouch_layers::{FrequencySeparationAction, FrequencySeparationView};
+#[path = "vector_simplify.rs"]
+mod vector_simplify;
+pub use vector_simplify::{SimplifyPathsAction, SimplifyPathsView};
 #[path = "selection_refine.rs"]
 mod selection_refine;
 pub use selection_refine::{RefineKind, SelectionRefineView};
@@ -361,6 +364,7 @@ pub struct UiSession<R: CanvasRenderer> {
     paper_picker: Option<paper_picker_dialog::PaperPickerDialog>,
     new_drawing_order: Option<NewDrawingOrder>,
     frequency_separation: Option<retouch_layers::SeparationDraft>,
+    vector_simplify: Option<vector_simplify::SimplifyDraft>,
     content_bounds: image_geometry::ContentBounds,
     conversion: Option<layer_conversions::PendingConversion>,
     rulers: rulers::RulerInteraction,
@@ -662,6 +666,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             paper_picker: None,
             new_drawing_order: None,
             frequency_separation: None,
+            vector_simplify: None,
             content_bounds: Default::default(),
             conversion: None,
             rulers: Default::default(),
@@ -2904,7 +2909,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::FinishPath | CommandId::CancelPath => self.vector_paths.drafting(),
             CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath
             | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath
-            | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints => false,
+            | CommandId::SimplifyPaths | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints => false,
             CommandId::MaskSelection => {
                 idle && document.working.selection.is_some()
                     && self.selection_masks.target().is_none()
@@ -3905,6 +3910,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.frequency_separation_action(action)?;
                 (if radius { 0 } else { DOCUMENT | BRUSH | COMMANDS }, true)
+            }
+            UiAction::SimplifyPaths { action } => {
+                let tolerance = matches!(action, SimplifyPathsAction::Tolerance { .. });
+                if tolerance {
+                    self.require_idle()?;
+                }
+                self.simplify_paths_action(action)?;
+                (if tolerance { 0 } else { DOCUMENT | BRUSH | COMMANDS }, true)
+            }
+            UiAction::ChooseSnappedShape { index } => {
+                self.require_document_idle()?;
+                self.choose_snapped_shape(index)?;
+                (DOCUMENT | BRUSH | COMMANDS | CANVAS_BAR, true)
             }
             UiAction::LayerDropPreview { .. } => unreachable!(),
             UiAction::LayerContextMenu { request, target } => {
@@ -5490,6 +5508,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.region_tools.runnable()
             || self.selection_masks.refine.as_ref().is_some_and(|d| d.unsettled())
             || self.frequency_separation.as_ref().is_some_and(|d| d.unpublished())
+            || self.vector_simplify.as_ref().is_some_and(|d| d.unpublished())
             || self.painted_selections.busy()
             || self.deferred_edits_runnable()
             || self.content_bounds.busy()
@@ -5602,6 +5621,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.tonal_tools.draft.as_ref().is_some_and(|d| d.revision!=self.engine.document().revision) {self.cancel_tonal();}
         self.advance_refine(now_ns)?;
         changed |= self.advance_frequency_separation(now_ns);
+        changed |= self.advance_simplify_paths(now_ns);
         changed |= self.poll_region_tool()?;
         changed |= self.poll_deferred_edits();
         if std::mem::take(&mut self.operation.changed) {
@@ -6360,7 +6380,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((0, true))
             }
             CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath
-            | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath
+            | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath | CommandId::SimplifyPaths
             | CommandId::DuplicateVectorPaths | CommandId::SmoothPoints | CommandId::CornerPoints => {
                 Err(self.localization().text(MessageId::COMMANDS_SELECT_PATHS_ON_A_VECTOR_LAYER).to_string())
             }
@@ -7046,6 +7066,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.canvas_size = self.canvas_size_view();
         self.state.layer_tools.image_size = self.image_size_view();
         self.state.layer_tools.frequency_separation = self.frequency_separation_view();
+        self.state.layer_tools.simplify_paths = self.simplify_paths_view();
         let _ = self.prepare_transform_snapping();
         if !self.operation.transforming() {self.state.tool_extra.extend(self.gradient_tool_options());}
         self.state.tool_extra.extend(self.region_controls());

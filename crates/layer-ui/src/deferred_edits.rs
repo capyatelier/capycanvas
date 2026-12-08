@@ -105,7 +105,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
                 | NewDocument | OpenDocument | ExportDocument | ExportAgain | UseReferenceBelow | SelectAll | Deselect | InvertSelection
                 | GrowSelection | ShrinkSelection | FeatherSelection | BorderSelection | SmoothSelection | TransformSelectionOutline
                 | NewDodgeBurnLayer | BlendPerceptual | BlendLinear | LoadSelectionLayer | InvertSelectionLayer | InvertLayerMask
-                | LayerMaskEnabled | FrequencySeparation | CanvasSize | ImageSize)).then_some(Writes),
+                | LayerMaskEnabled | FrequencySeparation | SimplifyPaths | CanvasSize | ImageSize)).then_some(Writes),
         UiAction::Layer { action } => match action {
             LayerAction::DuplicateSelected | LayerAction::Duplicate { .. } => Some(Reads),
             LayerAction::Flatten | LayerAction::Clear { .. } | LayerAction::RasterizeSource { .. } | LayerAction::ColorMode { .. }
@@ -142,6 +142,8 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
         UiAction::CanvasSize { action } => matches!(action, CanvasSizeAction::Apply).then_some(Writes),
         UiAction::ImageSize { action } => matches!(action, ImageSizeAction::Apply).then_some(Writes),
         UiAction::FrequencySeparation { action } => matches!(action, FrequencySeparationAction::Apply).then_some(Reads),
+        UiAction::SimplifyPaths { action } => matches!(action, SimplifyPathsAction::Apply).then_some(Writes),
+        UiAction::ChooseSnappedShape { .. } => Some(Writes),
         UiAction::Tonal { .. } => Some(Reads),
         _ => None,
     }
@@ -512,7 +514,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. }
                 | UiAction::Effect { .. } | UiAction::FilterPicker { .. }
                 | UiAction::CanvasSize { .. } | UiAction::ImageSize { .. }
-                | UiAction::FrequencySeparation { .. } | UiAction::Tonal { .. }
+                | UiAction::FrequencySeparation { .. } | UiAction::SimplifyPaths { .. } | UiAction::ChooseSnappedShape { .. } | UiAction::Tonal { .. }
                 | UiAction::TransformReference { .. } | UiAction::ToolbarEdit { .. }
                 | UiAction::CanvasBarEdit { .. })))
             && !(self.deferred_edits.is_empty() && configures_brush && !self.fill_waits_for_commit())

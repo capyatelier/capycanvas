@@ -689,3 +689,4 @@ workspace-reset-phone-confirm = Ripristina la barra degli strumenti iniziale del
 workspace-tool-description-duplicate-vector-paths = Duplica i tracciati selezionati sul livello vettoriale attivo.
 workspace-tool-description-smooth-points = Rende morbidi i punti selezionati per mantenere allineate le loro maniglie.
 workspace-tool-description-corner-points = Trasforma i punti selezionati in angoli così le maniglie si muovono in modo indipendente.
+workspace-tool-description-simplify-paths = Riduce i punti in eccesso sui tracciati selezionati.

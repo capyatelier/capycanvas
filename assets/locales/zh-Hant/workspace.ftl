@@ -715,3 +715,4 @@ workspace-reset-phone-confirm = 恢復此工作區起始的手機工具列。可
 workspace-tool-description-duplicate-vector-paths = 複製目前向量圖層上選取的路徑。
 workspace-tool-description-smooth-points = 將選取的點設為平滑，讓兩側控制柄保持共線。
 workspace-tool-description-corner-points = 將選取的點設為尖角，讓兩側控制柄能獨立移動。
+workspace-tool-description-simplify-paths = 減少所選路徑上多餘的控制點。

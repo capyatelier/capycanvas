@@ -716,3 +716,6 @@ command-duplicate-vector-paths = パスを複製
 command-smooth-points = スムーズ
 command-corner-points = 角
 commands-select-points-first = 先にパス上の点を選択してください
+command-simplify-paths = 単純化…
+commands-simplify-title = 単純化
+commands-simplify-tolerance = 許容値

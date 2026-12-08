@@ -320,7 +320,7 @@ pub(crate) fn presentation(snap: Option<&UiSnapshot>, resolved: Option<&layer_ui
 }
 
 pub(crate) fn shows_page(state: &HostState) -> bool {
-    single_pane(state) && state.snapshot.as_deref().and_then(OpenDialog::of).is_some_and(|dialog| !matches!(dialog, OpenDialog::Refine(_) | OpenDialog::Separation(_)))
+    single_pane(state) && state.snapshot.as_deref().and_then(OpenDialog::of).is_some_and(|dialog| !matches!(dialog, OpenDialog::Refine(_) | OpenDialog::Separation(_) | OpenDialog::Simplify(_)))
 }
 
 fn single_pane(state: &HostState) -> bool {

@@ -2,10 +2,11 @@ use crate::input::{StrokeBuilder, to_stroke_point};
 use crate::feedback::{PredictionState, PreviewTip, TipInput, finalized_count, tip_times};
 use crate::{CanvasEngine, DabGenerator, InstantFeedbackConfig, PenEvent, PenPhase, PressureCurve, SampleFlags, ViewTransform};
 use crate::brush::tapers;
-use layer_core::authored::vector::{Anchor, AnchorKind, PathGeometry, Subpath, WidthKnot, WidthProfile};
+use layer_core::authored::vector::{Anchor, AnchorKind, PaintEntry, PathGeometry, PathItem, Stroke, Style, Subpath, WidthKnot, WidthProfile};
 use layer_core::{BrushSnapshot, RulerConstraint, StrokeId, StrokePoint};
 use layer_render::{CanvasRenderer, Dab};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub type Sample = ([f64; 2], f64);
 
@@ -271,6 +272,189 @@ pub fn fit_polyline(points: &[[f64; 2]], tolerance: f64, closed: bool) -> Option
     let mut fit = PolylineFit::new(points.to_vec(), tolerance, closed);
     while !fit.advance(20_000) {}
     fit.take()
+}
+
+struct SubpathArc {
+    samples: Vec<(f64, u32, f64)>,
+    total: f64,
+}
+
+fn subpath_arc(subpath: &Subpath, base: u32, tolerance: f64) -> (Vec<[f64; 2]>, SubpathArc) {
+    let mut points = Vec::new();
+    let mut samples = Vec::new();
+    let mut total = 0.;
+    let first = subpath.anchor(0).point();
+    points.push(first);
+    samples.push((0., base, 0.));
+    let mut prev = first;
+    for (i, segment) in subpath.segments().enumerate() {
+        let seg = base + i as u32;
+        segment.flatten(tolerance, |p, t| {
+            let step = distance(prev, p);
+            if step > 1e-9 {
+                total += step;
+                prev = p;
+                points.push(p);
+                samples.push((total, seg, t));
+            }
+        });
+    }
+    if subpath.closed && points.len() > 2 && distance(points[0], *points.last().unwrap()) < 1e-6 {
+        points.pop();
+    }
+    (points, SubpathArc { samples, total })
+}
+
+fn arc_at_segment_t(arc: &SubpathArc, segment: u32, t: f64) -> f64 {
+    let target = f64::from(segment) + t;
+    let pos = arc.samples.partition_point(|&(_, seg, st)| f64::from(seg) + st <= target);
+    if pos == 0 {
+        return arc.samples.first().map_or(0., |s| s.0);
+    }
+    if pos >= arc.samples.len() {
+        return arc.total;
+    }
+    let (s0, seg0, t0) = arc.samples[pos - 1];
+    let (s1, seg1, t1) = arc.samples[pos];
+    let u0 = f64::from(seg0) + t0;
+    let u1 = f64::from(seg1) + t1;
+    let span = u1 - u0;
+    if span > 1e-12 {
+        s0 + (s1 - s0) * ((target - u0) / span).clamp(0., 1.)
+    } else {
+        s0
+    }
+}
+
+fn segment_t_at_arc(arc: &SubpathArc, dist: f64) -> Option<(u32, f64)> {
+    if arc.samples.is_empty() {
+        return None;
+    }
+    if dist <= 0. {
+        let (_, seg, t) = arc.samples[0];
+        return Some((seg, t));
+    }
+    if dist >= arc.total {
+        let (_, seg, t) = *arc.samples.last().unwrap();
+        return Some((seg, t));
+    }
+    let pos = arc.samples.partition_point(|&(s, _, _)| s < dist);
+    if pos == 0 {
+        let (_, seg, t) = arc.samples[0];
+        return Some((seg, t));
+    }
+    let (s0, seg0, t0) = arc.samples[pos - 1];
+    let (s1, seg1, t1) = arc.samples[pos];
+    let span = s1 - s0;
+    let f = if span > 1e-12 { ((dist - s0) / span).clamp(0., 1.) } else { 0. };
+    if seg0 == seg1 {
+        Some((seg0, (t0 + (t1 - t0) * f).clamp(0., 1.)))
+    } else {
+        Some((seg1, (t1 * f).clamp(0., 1.)))
+    }
+}
+
+fn remap_profile(
+    profile: &WidthProfile,
+    subpaths: &[(u32, usize, u32, usize, bool, SubpathArc, SubpathArc)],
+) -> Option<WidthProfile> {
+    let mut knots: Vec<WidthKnot> = Vec::new();
+    let push_knot = |knots: &mut Vec<WidthKnot>, seg: u32, t: f64, left: f64, right: f64| {
+        let knot = WidthKnot::new(seg, t.clamp(0., 1.), left.max(0.), right.max(0.));
+        if let Some(last) = knots.last()
+            && (last.segment(), last.t()) >= (knot.segment(), knot.t())
+        {
+            return;
+        }
+        knots.push(knot);
+    };
+    for (old_base, old_count, new_base, new_count, changed, old_arc, new_arc) in subpaths {
+        if *new_count == 0 {
+            continue;
+        }
+        let old_end = *old_base + *old_count as u32;
+        if !changed {
+            for knot in profile.knots() {
+                if knot.segment() >= *old_base && knot.segment() < old_end {
+                    push_knot(&mut knots, *new_base + (knot.segment() - *old_base), knot.t(), knot.left(), knot.right());
+                }
+            }
+            continue;
+        }
+        let mut marks: Vec<(f64, f64, f64)> = Vec::new();
+        let [l0, r0] = profile.at(*old_base, 0.);
+        marks.push((0., l0, r0));
+        if old_arc.total > 1e-9 {
+            for knot in profile.knots() {
+                if knot.segment() >= *old_base && knot.segment() < old_end {
+                    let s = arc_at_segment_t(old_arc, knot.segment(), knot.t()) / old_arc.total;
+                    marks.push((s.clamp(0., 1.), knot.left(), knot.right()));
+                }
+            }
+        }
+        let last_old = old_end.saturating_sub(1);
+        let [l1, r1] = profile.at(last_old, 1.);
+        marks.push((1., l1, r1));
+        for (frac, left, right) in marks {
+            if let Some((seg, t)) = segment_t_at_arc(new_arc, frac * new_arc.total) {
+                push_knot(&mut knots, seg, t, left, right);
+            }
+        }
+    }
+    WidthProfile::new(knots).ok()
+}
+
+pub fn simplify_path(path: &PathItem, tolerance: f64) -> Option<PathItem> {
+    if !tolerance.is_finite() || tolerance <= 0. {
+        return None;
+    }
+    let flatten_tol = (tolerance * 0.1).clamp(0.05, 0.5);
+    let mut new_subpaths = Vec::with_capacity(path.geometry.subpaths().len());
+    let mut remap_info = Vec::with_capacity(path.geometry.subpaths().len());
+    let mut old_base = 0u32;
+    let mut new_base = 0u32;
+    let mut any_changed = false;
+    for subpath in path.geometry.subpaths() {
+        let old_count = subpath.segment_count();
+        let (points, old_arc) = subpath_arc(subpath, old_base, flatten_tol);
+        let candidate = if subpath.len() <= 2 && !subpath.closed && subpath.segments().all(|s| s.is_line()) {
+            None
+        } else {
+            fit_polyline(&points, tolerance, subpath.closed).filter(|fitted| fitted.len() < subpath.len())
+        };
+        let (next, changed) = match candidate {
+            Some(fitted) => (fitted, true),
+            None => (subpath.clone(), false),
+        };
+        any_changed |= changed;
+        let new_count = next.segment_count();
+        let (_, new_arc) = if changed {
+            subpath_arc(&next, new_base, flatten_tol)
+        } else {
+            (Vec::new(), SubpathArc { samples: Vec::new(), total: 0. })
+        };
+        remap_info.push((old_base, old_count, new_base, new_count, changed, old_arc, new_arc));
+        new_subpaths.push(next);
+        old_base += old_count as u32;
+        new_base += new_count as u32;
+    }
+    if !any_changed {
+        return None;
+    }
+    let geometry = Arc::new(PathGeometry::new(new_subpaths).ok()?);
+    let mut updated = path.with_geometry(geometry.clone());
+    if path.style.strokes().any(|s| s.profile.is_some()) {
+        let entries = path.style.entries.iter().map(|entry| match entry {
+            PaintEntry::Stroke(stroke) => {
+                let profile = stroke.profile.as_ref().and_then(|p| remap_profile(p, &remap_info)).map(Arc::new);
+                PaintEntry::Stroke(Stroke { profile, ..stroke.clone() })
+            }
+            other => other.clone(),
+        }).collect();
+        updated = updated.with_style(Arc::new(Style::new(entries)));
+    }
+    updated.validate().ok()?;
+    Some(updated)
 }
 
 pub fn polyline(samples: &[Sample]) -> Option<(PathGeometry, Option<WidthProfile>, f64)> {
@@ -1112,6 +1296,32 @@ mod tests {
         assert!(error <= 0.25, "two-anchor curve error {error}");
         let path = layer_core::authored::vector::PathItem::new(layer_core::authored::vector::ItemId(1), std::sync::Arc::new(PathGeometry::new(vec![subpath]).unwrap()), std::sync::Arc::new(layer_core::authored::vector::Style::new(Vec::new())));
         assert!(points.iter().all(|p| path.nearest_segment(*p, 0.001).unwrap().distance <= 0.25));
+    }
+
+    #[test]
+    fn simplify_path_reduces_shaky_points_and_remaps_width_profile() {
+        let anchors: Vec<Anchor> = (0..40).map(|i| {
+            let x = f64::from(i) * 8.;
+            let y = 100. + (f64::from(i) * 0.2).sin() * 24. + if i % 2 == 0 { 1.2 } else { -1.2 };
+            Anchor::corner([x, y])
+        }).collect();
+        let geometry = Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap());
+        let knots = (0..39).map(|i| {
+            let f = 0.3 + 0.7 * (f64::from(i) / 38.);
+            WidthKnot::new(i, 0., f, f)
+        }).chain(std::iter::once(WidthKnot::new(38, 1., 1., 1.))).collect();
+        let mut stroke = Stroke::new(layer_core::authored::vector::Paint::color(layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0., 0., 0., 1.]).unwrap()), 10.);
+        stroke.profile = Some(Arc::new(WidthProfile::new(knots).unwrap()));
+        let path = PathItem::new(layer_core::authored::vector::ItemId(1), geometry, Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])));
+
+        let simplified = simplify_path(&path, 4.0).expect("shaky path simplifies");
+        assert!(simplified.geometry.anchor_count() < path.geometry.anchor_count());
+        assert!(simplified.geometry.anchor_count() <= 10, "anchors: {}", simplified.geometry.anchor_count());
+        assert!(simplified.validate().is_ok());
+        let new_profile = simplified.style.strokes().next().unwrap().profile.as_ref().expect("profile preserved");
+        assert!((new_profile.at(0, 0.)[0] - 0.3).abs() < 0.15);
+        let last_seg = simplified.geometry.segment_count().saturating_sub(1) as u32;
+        assert!((new_profile.at(last_seg, 1.)[0] - 1.0).abs() < 0.15);
     }
 
 }

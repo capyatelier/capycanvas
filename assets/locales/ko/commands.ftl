@@ -716,3 +716,6 @@ command-duplicate-vector-paths = 패스 복제
 command-smooth-points = 부드럽게
 command-corner-points = 모서리
 commands-select-points-first = 먼저 패스의 점을 선택하세요
+command-simplify-paths = 단순화…
+commands-simplify-title = 단순화
+commands-simplify-tolerance = 허용치

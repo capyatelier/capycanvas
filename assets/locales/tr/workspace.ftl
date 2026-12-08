@@ -689,3 +689,4 @@ workspace-reset-phone-confirm = Bu çalışma alanının başlangıçtaki telefo
 workspace-tool-description-duplicate-vector-paths = Etkin vektör katmanındaki seçili yolları çoğaltır.
 workspace-tool-description-smooth-points = Tutamaçların hizalı kalması için seçili noktaları yumuşatır.
 workspace-tool-description-corner-points = Tutamaçların bağımsız hareket etmesi için seçili noktaları köşeye çevirir.
+workspace-tool-description-simplify-paths = Seçili yollardaki fazla noktaları azalt.

@@ -1382,6 +1382,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::ReversePath => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_REVERSE_PATH).to_string(),
                 CommandId::MakeCompoundPath => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_MAKE_COMPOUND_PATH).to_string(),
                 CommandId::ReleaseCompoundPath => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_RELEASE_COMPOUND_PATH).to_string(),
+                CommandId::SimplifyPaths => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SIMPLIFY_PATHS).to_string(),
                 CommandId::DuplicateVectorPaths => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_DUPLICATE_VECTOR_PATHS).to_string(),
                 CommandId::SmoothPoints => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SMOOTH_POINTS).to_string(),
                 CommandId::CornerPoints => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_CORNER_POINTS).to_string(),

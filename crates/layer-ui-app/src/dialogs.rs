@@ -4,7 +4,7 @@ use ctk_scene::Rect;
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
-    ColorLibraryAction, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, NumericControl, NumericKind, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
+    ColorLibraryAction, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, SimplifyPathsView, NumericControl, NumericKind, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
     DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ImportPromptAction, ImportPromptView, PackageAction, SourceDialogAction, SourceDialogView, ColorChangeChoices, ColorChangeDialogAction, ColorChangeDialogView, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
@@ -92,6 +92,7 @@ pub(crate) enum OpenDialog<'a> {
     ColorEditor(&'a ColorEditorDialogView, (f32, SdrRendition)),
     Refine(&'a SelectionRefineView),
     Separation(&'a FrequencySeparationView),
+    Simplify(&'a SimplifyPathsView),
     ImportPrompt(&'a ImportPromptView),
     Source(&'a SourceDialogView),
     ColorChange(&'a ColorChangeDialogView),
@@ -125,6 +126,7 @@ fn color(action: ColorEditorAction) -> UiAction { color_dialog(ColorEditorDialog
 fn paper_color(action: ColorEditorAction) -> UiAction { new_drawing(NewDrawingAction::Color { action }) }
 fn refine(action: SelectionAction) -> UiAction { UiAction::Selection { action } }
 fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::FrequencySeparation { action } }
+fn simplify(action: SimplifyPathsAction) -> UiAction { UiAction::SimplifyPaths { action } }
 fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { action } }
 fn paper(action: PaperPickerAction) -> UiAction { UiAction::PaperPicker { action } }
 
@@ -140,7 +142,7 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn beneath(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).nth(1) }
 
     fn stack(snap: &'a UiSnapshot) -> impl Iterator<Item = Self> {
-        let open: [fn(&'a UiSnapshot) -> Option<Self>; 19] = [
+        let open: [fn(&'a UiSnapshot) -> Option<Self>; 20] = [
             |snap| snap.toolbar_prompt.as_deref().map(Self::ToolbarPrompt),
             |snap| snap.profile_manager.as_deref().map(Self::ProfileManager),
             |snap| snap.color_editor.as_deref().filter(|view| !view.picking).map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))),
@@ -157,6 +159,7 @@ impl<'a> OpenDialog<'a> {
             |snap| snap.workspace_manager.as_deref().filter(|view| view.dialog_open()).map(Self::Workspace),
             |snap| snap.document.layer_tools.selection_resize.as_ref().map(Self::Refine),
             |snap| snap.document.layer_tools.frequency_separation.as_ref().map(Self::Separation),
+            |snap| snap.document.layer_tools.simplify_paths.as_ref().map(Self::Simplify),
             |snap| snap.import_prompt.as_deref().map(Self::ImportPrompt),
             |snap| snap.source_dialog.as_deref().map(Self::Source),
             |snap| snap.color_change_dialog.as_deref().map(Self::ColorChange),
@@ -183,7 +186,7 @@ impl<'a> OpenDialog<'a> {
                 Some(_) => 1,
             },
             Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage),
-            Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_)
+            Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_)
                 | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) => 0,
             Self::Export(export) => u8::from(export.view.page != ExportDialogPage::Root),
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
@@ -208,6 +211,7 @@ impl<'a> OpenDialog<'a> {
             Self::ColorEditor(..) => ctk::hash_key(("color-editor", self.subpage(single_pane))),
             Self::Refine(_) => ctk::hash_key("selection-refine"),
             Self::Separation(_) => ctk::hash_key("frequency-separation"),
+            Self::Simplify(_) => ctk::hash_key("simplify-paths"),
             Self::ImportPrompt(prompt) => ctk::hash_key(("import-prompt", prompt.id(), matches!(prompt, ImportPromptView::Package { .. }))),
             Self::Source(view) => ctk::hash_key(("source-edit", view.id)),
             Self::ColorChange(view) => ctk::hash_key(("color-change", view.id)),
@@ -274,13 +278,13 @@ impl<'a> OpenDialog<'a> {
             Self::PaperPicker(view) => view.rename.as_ref().map(|rename| (DialogItem::PaperName, FormValue::Text(&rename.name))).into_iter().collect(),
             Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.form.editor.search))],
             Self::ColorEditor(..) => self.color_form().map(|form| form.field_values().collect()).unwrap_or_default(),
-            Self::Refine(_) | Self::Separation(_) => Vec::new(),
+            Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) => Vec::new(),
         }
     }
 
     pub(crate) fn swipe(&self, single_pane: bool) -> Option<(bool, UiAction)> {
         match self {
-            Self::Refine(_) | Self::Separation(_) => self.header(DialogHeaderAction::Cancel, single_pane).map(|action| (true, action)),
+            Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) => self.header(DialogHeaderAction::Cancel, single_pane).map(|action| (true, action)),
             _ => self.swipe_back(single_pane).map(|action| (false, action)),
         }
     }
@@ -304,7 +308,7 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(..) => Some(DialogItem::PresetSearch),
             Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch)),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
-            Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) | Self::PaperPicker(_) => None,
+            Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) | Self::PaperPicker(_) => None,
             Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => None,
             Self::ProfileManager(_) => Some(DialogItem::ProfileSearch),
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
@@ -324,7 +328,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Preferences(_), DialogEscape::Back) => self.header(DialogHeaderAction::Back, single_pane),
             (Self::Preferences(_), DialogEscape::Cancel) => Some(UiAction::CloseSettings),
             (Self::ToolPicker(_), DialogEscape::ClearSearch) => Some(customize(CustomizationAction::PickerSearch { query: String::new() })),
-            (Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Workspace(_) | Self::Refine(_) | Self::Separation(_), _) =>
+            (Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Workspace(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_), _) =>
                 self.header(DialogHeaderAction::Cancel, single_pane),
             (Self::Export(export), _) => self.header(if export.view.page == ExportDialogPage::Root { DialogHeaderAction::Cancel } else { DialogHeaderAction::Back },
                 single_pane),
@@ -389,6 +393,8 @@ impl<'a> OpenDialog<'a> {
             (Self::Refine(_), _) => Some(refine(SelectionAction::CancelResize)),
             (Self::Separation(_), DialogHeaderAction::Primary) => Some(separation(FrequencySeparationAction::Apply)),
             (Self::Separation(_), _) => Some(separation(FrequencySeparationAction::Cancel)),
+            (Self::Simplify(_), DialogHeaderAction::Primary) => Some(simplify(SimplifyPathsAction::Apply)),
+            (Self::Simplify(_), _) => Some(simplify(SimplifyPathsAction::Cancel)),
             (Self::ImportPrompt(prompt), DialogHeaderAction::Primary) => Some(UiAction::ImportPrompt { id: prompt.id(), action: ImportPromptAction::Use }),
             (Self::ImportPrompt(prompt), _) => Some(UiAction::ImportPrompt { id: prompt.id(), action: ImportPromptAction::Cancel }),
             (Self::Source(view), DialogHeaderAction::Primary) => view.ready.then(|| UiAction::SourceDialog { id: view.id, action: SourceDialogAction::Apply }),
@@ -684,6 +690,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Export(export), DialogItem::ExportPpi) => Some(export_action(export, ExportDialogAction::Ppi { value: value as u32 })),
             (Self::Refine(_), DialogItem::Radius) => Some(refine(SelectionAction::ResizeRadius { radius: value as f32 })),
             (Self::Separation(_), DialogItem::Radius) => Some(separation(FrequencySeparationAction::Radius { radius: value as f32 })),
+            (Self::Simplify(_), DialogItem::Radius) => Some(simplify(SimplifyPathsAction::Tolerance { tolerance: value as f32 })),
             _ => None,
         }
     }
@@ -737,6 +744,7 @@ impl<'a> OpenDialog<'a> {
             }
             Self::Refine(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
             Self::Separation(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
+            Self::Simplify(view) => (view.dialog, &*view.title, [0.0; 2], None, preview_form(fields, &view.label, &view.numeric, view.tolerance)),
             Self::ImportPrompt(prompt) => import_prompt_form(prompt),
             Self::Source(view) => (view.dialog, &*view.title, [0.0; 2], None, source_form(view)),
             Self::ColorChange(view) => (view.dialog, &*view.title, [0.0; 2], None, color_change_form(view)),
@@ -783,7 +791,7 @@ impl<'a> OpenDialog<'a> {
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
             Self::ColorEditor(..) => FormStyle::Picker,
-            Self::NewDrawing(..) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
+            Self::NewDrawing(..) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
         let proof = |properties: &'a DocumentPropertiesPublished| PageButton {
@@ -829,7 +837,7 @@ impl<'a> OpenDialog<'a> {
             scrollbars,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
             stack: match self {
-                Self::Preferences(_) | Self::Export(_) | Self::Workspace(_) | Self::Refine(_) | Self::Separation(_) => Some(ctk::StackTransition::Over),
+                Self::Preferences(_) | Self::Export(_) | Self::Workspace(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) => Some(ctk::StackTransition::Over),
                 Self::NewDrawing(..) | Self::ColorEditor(..) => Some(ctk::StackTransition::Sheet),
                 _ => None,
             }.map(|transition| (transition, fields.page_swipe())),
@@ -854,6 +862,7 @@ impl<'a> OpenDialog<'a> {
         match (*self, item) {
             (Self::Refine(view), DialogItem::Radius) => Some((&view.numeric, view.radius)),
             (Self::Separation(view), DialogItem::Radius) => Some((&view.numeric, view.radius)),
+            (Self::Simplify(view), DialogItem::Radius) => Some((&view.numeric, view.tolerance)),
             (Self::Preferences(view), DialogItem::Preference(id)) => view.pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows)
                 .find_map(|row| match &row.kind {
                     PreferenceKind::Number { control, value } if row.id == id && control.kind == NumericKind::Slider => Some((control, *value)),
@@ -895,8 +904,8 @@ impl<'a> OpenDialog<'a> {
             (Self::Workspace(_), _) => (cancel, true, CapyButton::Standard),
             (Self::ColorEditor(view, _), DialogHeaderAction::Cancel) => (&view.cancel, true, CapyButton::Standard),
             (Self::ColorEditor(view, _), _) => (&view.form.copy.use_color, true, CapyButton::Accent),
-            (Self::Refine(_) | Self::Separation(_), DialogHeaderAction::Primary) => (apply, true, CapyButton::Standard),
-            (Self::Refine(_) | Self::Separation(_), _) => (cancel, true, CapyButton::Standard),
+            (Self::Refine(_) | Self::Separation(_) | Self::Simplify(_), DialogHeaderAction::Primary) => (apply, true, CapyButton::Standard),
+            (Self::Refine(_) | Self::Separation(_) | Self::Simplify(_), _) => (cancel, true, CapyButton::Standard),
             (Self::ImportPrompt(ImportPromptView::Interpret { confirm, .. }), DialogHeaderAction::Primary) => (confirm, true, CapyButton::Accent),
             (Self::ImportPrompt(ImportPromptView::Interpret { cancel, .. }), _) => (cancel, true, CapyButton::Standard),
             (Self::ImportPrompt(ImportPromptView::Package { summary, .. }), _) => (&summary.close, true, CapyButton::Standard),

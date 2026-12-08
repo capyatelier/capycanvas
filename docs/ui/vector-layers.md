@@ -36,11 +36,11 @@ Making or selecting a vector layer while painting with a brush that cannot
 draw paths switches to the last pen that drew paths, G-Pen at first; going back
 to a paint layer while still painting brings that brush back, unless a brush or
 tool was chosen meanwhile.
-On a vector layer the Tool panel dims brushes and brush groups that cannot draw
-paths, including a pen whose settings stop it: size jitter, grain, or hardness
-or flow below the pen's own. Their tooltips say why, and they stay choosable. Pens leave out Spacing, Tip angle and Rotation
+On a vector layer, the Tool Set lists brushes that draw paths first and folds the rest behind one expandable row (**Other brushes paint on a paint layer**). Expanding that row reveals dimmed brushes whose tooltips explain why they cannot draw paths (including a pen whose settings stop it: size jitter, grain, or hardness or flow below the pen's own), and they stay choosable; unavailable brush group chips stay dimmed and folded until expanded. Pens leave out Spacing, Tip angle and Rotation
 variation there, and the eraser shows only its size, because nothing else
 shapes paths.
+
+Holding the pen still for about 0.5 s at the end of a vector stroke snaps it to the closest matching line, arc, circle, ellipse, rectangle, square, triangle, polygon or polyline. The snapped fit previews live and commits at pen-up in one undo step as a live shape (rectangle, ellipse or polygon) or plain path (line, arc or polyline). The **Edit shape ▾** canvas bar then lets you swap between close fits (such as circle and ellipse, or square and rectangle) in one undo step.
 A refused stroke shows the canvas cursor's refusal before contact and a notice
 naming the brush, such as "Pencil doesn't work on vector layers.", with **Use G-Pen** (the last pen that drew paths), **New Paint
 Layer** above it and **Rasterize Layer**. Choosing a brush, Sculpt tool or other
@@ -88,10 +88,15 @@ does not limit them. While drawing, they show their outline.
 
 ## Properties
 
+While **Move** or **Edit Points** has paths selected, familiar controls restyle them directly: changing a color from the Color panel, Palettes or Eyedropper recolors the selection (the outline on outline-only paths, the fill on fill-only paths, and foreground for outline / background for fill on paths with both), and the Size slider sets the selected paths' outline width. Each color or width scrub previews live and commits one undo step on release.
+
 With paths selected, the layer's Properties add Fill, Fill color, Outline,
 Outline color, Outline width, Line ends (Flat, Round, Square) and Corners
-(Sharp, Round, Beveled), with **Overlaps** (Filled, Holes) for filled paths and
-**Sharp corner limit** for sharp corners. They show the front-most selected path, and a label
+(Sharp, Round, Beveled), with **Overlaps** (Filled, Holes) for filled paths,
+**Sharp corner limit** for sharp corners, and live-shape settings for selected
+live shapes (**Corner radius** for rectangles, **Corners** for polygons, and
+**Points** and **Inner radius** for stars) until the shape is edited point by
+point. They show the front-most selected path, and a label
 ends in "(mixed)" when the selected paths differ. An edit applies
 to every selected path: colors change the first fill and the top outline, a path
 whose style holds more fills or outlines keeps the others, and paths that shared
@@ -101,35 +106,40 @@ step.
 
 ## Edit Points
 
-**Edit Points** (A), beside Move and Scale-Rotate, edits the anchors of the
-selected paths; pressing another path selects it. Squares mark the anchors,
+**Edit Points** (A; B in the GIMP keymap), beside Move and Scale-Rotate, edits the anchors of the
+selected paths; hovering a path with a pen or mouse highlights it, and pressing another path selects it. Squares mark the anchors,
 filled when selected, and selected anchors show their handles.
 
 - Click an anchor to select it, Shift-click to add or remove it, or drag a
-  marquee on empty canvas to select the anchors inside.
+  marquee on empty canvas to select the anchors inside. Tapping empty canvas
+  deselects.
 - Drag selected anchors to move them (Shift keeps 45° steps). Drag a handle to
   turn the curve; a smooth anchor keeps its handles in line and a symmetric one
   mirrors them, unless Alt breaks them into a corner.
-- Drag a segment to bend it; click a segment to add an anchor without changing
-  the curve. The new anchor lands at the click, including on straight segments.
+- Drag a segment to bend it; smooth and symmetric neighbor anchors keep their
+  opposite handle collinear while corners stay corners. Click a segment to add
+  an anchor without changing the curve; the new anchor lands at the click,
+  including on straight segments.
 - Double-click an anchor to switch it between corner and smooth.
 - **Clear Selected** (Delete) removes the selected anchors and joins their
   neighbors; a path left with one anchor goes. Width profiles keep the widths
   at the remaining anchors.
 
-Editing an anchor turns a rectangle or ellipse into a plain path. Anchor and
+Editing an anchor turns a rectangle, ellipse, polygon or star into a plain path. Anchor and
 handle selection belongs to the selected paths in that layer; a history change
 cannot transfer it to a different anchor. A drag that returns to the original
 geometry adds no undo step. Each other drag, click or deletion is one undo step.
-The Edit Points tool options offer Split at
-point, Join paths, Close path and Reverse direction.
+The [canvas action bar](canvas-action-bar.md) offers **Smooth**, **Corner**
+(which frees handles so touch needs no Alt), **Delete**, **More** (Split at
+point, Join paths, Close path, Reverse direction) and **Done** (returning to the
+selected paths). The Edit Points tool options offer the same path commands.
 
 ## Path commands
 
 **Edit › Path** acts on the selected paths, each command in one undo step, and
 keeps outline widths and width profiles along the result:
 
-- **Join paths** connects the nearest ends of two open paths, merging ends
+- **Join paths** (Ctrl+J in keymaps where Ctrl+J is free) connects the nearest ends of two open paths, merging ends
   within 6 screen pixels and otherwise adding a straight segment; the front
   path keeps its identity and style. With one open path selected it closes it.
 - **Close path** adds a segment from each selected open path's end to its
@@ -137,9 +147,12 @@ keeps outline widths and width profiles along the result:
 - **Split at point** cuts the selected paths at the anchors selected in Edit
   Points; a closed path opens there, and the pieces stay selected.
 - **Reverse direction** runs each path the other way.
-- **Make compound path** combines the selected paths into one that cuts holes
+- **Make compound path** (Ctrl+8 where free) combines the selected paths into one that cuts holes
   where they overlap, with the back-most path's style and place. **Release
   compound path** makes each part its own path again.
+- **Simplify…** opens a live-preview tolerance slider that refits selected paths
+  with fewer anchors while remapping their width profiles by arc length,
+  committing one undo step on Apply.
 
 When a command can't act on the selected paths, it says what to select, such
 as one or two open paths to join or a compound path to release. Joining or
@@ -161,8 +174,10 @@ Alt drags only the outgoing handle. Shift keeps the new anchor at 45° steps fro
 the last. Dragging a handle back to its anchor retracts it. The canvas bar's Remove Point (Backspace), Cancel (Escape) and Finish
 (Enter) work as for polygon selections; Undo also removes the last anchor, and
 with none left cancels the draft, without undoing earlier steps. Forward Delete
-keeps its Clear Selected binding and never removes a draft anchor. Clicking the
-first anchor closes the path. The finished path uses Figure's paint mode, line width and colors, with
+keeps its Clear Selected binding and never removes a draft anchor. While hovering
+with a mouse or pen, the draft previews the curved segment leaving the last
+anchor's outgoing handle and shows a close ring around the first anchor within
+close reach; clicking the first anchor closes the path. The finished path uses Figure's paint mode, line width and colors, with
 sharp corners and flat ends, and is selected, in one undo step. On a paint
 layer the draft shows as an outline and Finish paints it into the layer.
 
@@ -214,18 +229,31 @@ itself, and selects it. Gradient offers New Paint Layer Below.
 
 ## Moving paths
 
-**Scale/rotate** on a vector layer chooses Move, whether or not paths are
-selected, and shows as the active tool while Move or Edit Points is. Sketch,
-which has no Move button, reaches paths this way, and its Select drawer on a
-vector layer starts with **Select paths** (Move) and **Edit points**.
+**Scale/rotate** on a vector layer reads **Select paths**, chooses Move (selecting every pickable path when entered with nothing selected), and shows as the active tool while Move or Edit Points is active. Sketch,
+which has no Move button, reaches paths this way (including from the phone Sketch
+toolbar's ninth Transform tile), Paint's Operation tile shows Move on a vector
+layer, and Sketch's Select drawer on a vector layer starts with **Select paths**
+(Move) and **Edit points**. Command search finds Edit Points (direct selection,
+node, anchor, bezier, handles), Path (pen tool, bezier, curve), Eraser (trim,
+intersection) and Move/Transform on vector layers (select, selection) by their
+familiar names. Clip Studio's keymap keeps Move on O alongside K and binds held
+Ctrl to temporary Move.
 
 With **Move** on a vector layer, whether or not pixels are selected:
 
-- Pressing a path selects the front-most visible, unlocked path under the pen
-  within 6 screen pixels and drags it. Pressing a selected path drags the whole
-  selection. Shift adds a path to the selection or removes it.
+- Hovering a pickable path with a mouse or pen highlights it. Pressing a path
+  selects the front-most visible, unlocked path under the pen within 6 screen
+  pixels and drags it. Dragging any selected path drags the whole selection;
+  tapping a path inside a multi-selection without dragging narrows the selection
+  to that path alone. Shift adds a path to the selection or removes it.
 - Pressing empty canvas and dragging draws a marquee that selects the paths it
-  fully encloses; Shift adds them. A click on empty canvas clears the selection.
+  fully encloses; Shift adds them. A tap or click on empty canvas clears the
+  selection.
+- Selecting paths opens the [selected paths canvas bar](canvas-action-bar.md)
+  beside the selection (on the bottom edge on phones) with **Edit points**,
+  **Flip Horizontal**, **Duplicate paths**, **Delete** and **More** (Flip Vertical,
+  quarter turns, Arrange ▸, Join, Close, Reverse, Make/Release compound path and
+  Simplify…); each action is one undo step with no Cancel or Apply.
 - A dashed box marks the selection's bounds, with the eight scale handles and
   the rotate handle image layers use. Dragging a side or corner scales the
   selected paths and their outline widths from the opposite edge (Shift keeps
@@ -257,10 +285,10 @@ With **Move** on a vector layer, whether or not pixels are selected:
 - **Clear Selected** (Delete), labelled **Delete** while paths or anchors are
   selected, removes them.
 - **Edit > Arrange** and the Move tool options restack the selected paths within
-  their layer: Bring to front, Bring forward, Send backward and Send to back.
+  their layer: Bring to front (Ctrl+Shift+] where free), Bring forward (Ctrl+]),
+  Send backward (Ctrl+[) and Send to back (Ctrl+Shift+[).
   Forward and backward step a run of selected paths past one neighboring path;
-  unknown content from a newer app version is never stepped over. These commands
-  have no default keys.
+  unknown content from a newer app version is never stepped over.
 
 A drag commits one translation edit at pen-up. During the drag the moving paths
 draw above the rest of their layer; they return to their place in the layer's
@@ -381,8 +409,16 @@ same path as fitting at pen-up.
 `polygon_and_star_options_hold_three_to_a_hundred_corners_and_inner_radii_up_to_one`,
 `the_eraser_mode_and_outline_width_choice_come_back_with_the_preferences`,
 `every_vector_tool_result_reopens_from_a_package_unchanged`,
-`edit_transform_shows_the_move_frame_and_outline_widths_can_stay` and
-`the_eraser_cuts_or_removes_vector_paths_in_one_undo_step` in
+`edit_transform_shows_the_move_frame_and_outline_widths_can_stay`,
+`the_eraser_cuts_or_removes_vector_paths_in_one_undo_step`,
+`transform_selects_lines_on_vector_layers_and_tap_narrows_selection`,
+`vector_canvas_bars_cover_selected_paths_and_points`,
+`familiar_color_size_and_live_shape_controls_restyle_selected_vector_paths`,
+`brush_list_follows_vector_layer_and_expands_folded_brushes`,
+`holding_a_vector_pen_stroke_snaps_to_shape_and_edit_shape_swaps_close_fits`,
+`simplify_paths_previews_cancels_and_applies_in_one_undo_step`,
+`vector_command_search_aliases_find_tools_and_path_actions`, and
+`vector_hover_cues_highlight_paths_preview_curves_and_show_close_ring` in
 [`vector_line_tests.rs`](../../crates/layer-ui/src/vector_line_tests.rs) cover
 the session rules. There,
 `sample_bursts_preview_once_per_frame_and_commit_what_frame_by_frame_previews_commit`
@@ -400,8 +436,10 @@ every update, and
 `moving_or_turning_a_large_path_selection_republishes_nothing_until_release`
 checks that a drag of 2,000 selected paths publishes nothing until release; the
 ignored `crowded_vector_gesture_costs` times those gestures, panning and the
-eraser modes on 20,000 paths. `vector_layer_shortcuts_hold_in_every_keymap_preset` in
-[`keymap_tests.rs`](../../crates/layer-ui/src/keymap_tests.rs) checks their keys. `vector_paths_follow_rotation_flip_and_resize` in
+eraser modes on 20,000 paths. `vector_layer_shortcuts_hold_in_every_keymap_preset`,
+`clip_studio_and_gimp_keymaps_reach_vector_selection_and_points` and
+`illustrator_vector_keys_bind_where_free_across_keymaps` in
+[`keymap_tests.rs`](../../crates/layer-ui/src/keymap_tests.rs) check their keys. `vector_paths_follow_rotation_flip_and_resize` in
 [`canvas_geometry_tests.rs`](../../crates/layer-core/src/canvas_geometry_tests.rs),
 `merging_a_vector_layer_down_bakes_its_paths` and
 `merge_down_keeps_paths_only_when_the_upper_vector_layer_holds_nothing_unknown` in

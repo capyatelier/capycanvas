@@ -1300,3 +1300,6 @@ command-duplicate-vector-paths = Duplikat jalur
 command-smooth-points = Halus
 command-corner-points = Sudut
 commands-select-points-first = Pilih titik pada jalur terlebih dahulu
+command-simplify-paths = Sederhanakan…
+commands-simplify-title = Sederhanakan
+commands-simplify-tolerance = Toleransi

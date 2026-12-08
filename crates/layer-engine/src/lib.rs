@@ -9,12 +9,14 @@ mod canvas;
 mod feedback;
 mod input;
 mod selection_stroke;
+mod shape_snap;
 mod stamp_journal;
 mod vector_stroke;
 #[cfg(test)]
 mod test_support;
 pub use selection_stroke::SelectionStroke;
-pub use vector_stroke::{VectorStroke, Sample as VectorSample, polyline, fit_polyline, PolylineFit};
+pub use shape_snap::{SnappedCandidate, SnappedShapeKind, SnappedShapeSet, snap_stroke};
+pub use vector_stroke::{VectorStroke, Sample as VectorSample, polyline, fit_polyline, simplify_path, PolylineFit};
 #[cfg(feature = "prediction-bench")]
 pub mod prediction_bench;
 pub mod recording;

@@ -246,7 +246,7 @@ pub use session::{ScreenDetails, ScreenState};
 pub use session::{CanvasAnchor, CanvasAnchorChoice, CanvasSizeAction, CanvasSizeUnit, CanvasSizeView, CanvasUnitChoice};
 pub use session::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageSizeView};
 pub use session::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorField, ColorEditorFormView, ColorPickStrip, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, PaperRenameView, NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
-pub use session::{FrequencySeparationAction, FrequencySeparationView};
+pub use session::{FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, SimplifyPathsView};
 pub use session::{DocumentSwitch, HdrView, LayerControls, PreparedWorkspace, ProofMode, UiSession, SelectionBrushOptions, SelectionMenu, SelectionAction, RefineKind, SelectionRefineView, SelectionDisplayOptions, MaskEditingView, SelectionTool, SelectionConstraint, SelectionOptions, SelectionMode};
 pub use settings::{
     ChoicePresentation, DeviceClass, FingerDrawing, HostRequest, HostRequestKind, Platform,
@@ -654,6 +654,7 @@ command_ids! {
     ReversePath,
     MakeCompoundPath,
     ReleaseCompoundPath,
+    SimplifyPaths,
     DuplicateVectorPaths,
     SmoothPoints,
     CornerPoints,
@@ -935,6 +936,7 @@ impl CommandId {
             Self::ReversePath => "reverse-path",
             Self::MakeCompoundPath => "make-compound-path",
             Self::ReleaseCompoundPath => "release-compound-path",
+            Self::SimplifyPaths => "simplify-paths",
             Self::DuplicateVectorPaths => "copy",
             Self::SmoothPoints => "smooth-points",
             Self::CornerPoints => "corner-points",
@@ -1247,6 +1249,7 @@ impl CommandId {
             Self::ReversePath => MessageId::COMMAND_REVERSE_PATH,
             Self::MakeCompoundPath => MessageId::COMMAND_MAKE_COMPOUND_PATH,
             Self::ReleaseCompoundPath => MessageId::COMMAND_RELEASE_COMPOUND_PATH,
+            Self::SimplifyPaths => MessageId::COMMAND_SIMPLIFY_PATHS,
             Self::DuplicateVectorPaths => MessageId::COMMAND_DUPLICATE_VECTOR_PATHS,
             Self::SmoothPoints => MessageId::COMMAND_SMOOTH_POINTS,
             Self::CornerPoints => MessageId::COMMAND_CORNER_POINTS,
@@ -1807,6 +1810,8 @@ pub enum UiAction {
     PalettePrompt { action: PalettePromptAction },
     PaperPicker { action: PaperPickerAction },
     FrequencySeparation { action: FrequencySeparationAction },
+    SimplifyPaths { action: SimplifyPathsAction },
+    ChooseSnappedShape { index: usize },
     Tonal { action: TonalAction },
     TransformReference { reference: CanvasAnchor },
     ActivateHeaderItem {

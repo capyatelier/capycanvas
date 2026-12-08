@@ -716,3 +716,6 @@ command-duplicate-vector-paths = ทำซ้ำพาธ
 command-smooth-points = เรียบ
 command-corner-points = มุม
 commands-select-points-first = เลือกจุดบนเส้นทางก่อน
+command-simplify-paths = ลดความซับซ้อน…
+commands-simplify-title = ลดความซับซ้อน
+commands-simplify-tolerance = ค่าความคลาดเคลื่อน

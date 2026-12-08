@@ -720,3 +720,6 @@ command-duplicate-vector-paths = Pfade duplizieren
 command-smooth-points = Glatt
 command-corner-points = Ecke
 commands-select-points-first = Wähle zuerst Punkte auf einem Pfad aus
+command-simplify-paths = Vereinfachen…
+commands-simplify-title = Vereinfachen
+commands-simplify-tolerance = Toleranz

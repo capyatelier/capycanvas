@@ -718,3 +718,6 @@ command-duplicate-vector-paths = Nhân bản đường
 command-smooth-points = Mượt
 command-corner-points = Góc
 commands-select-points-first = Hãy chọn các điểm trên đường dẫn trước
+command-simplify-paths = Đơn giản hóa…
+commands-simplify-title = Đơn giản hóa
+commands-simplify-tolerance = Dung sai

@@ -1300,7 +1300,7 @@ fn path_commands_join_split_close_reverse_and_compound_selected_paths() {
     let edit = s.application_menu(ApplicationMenu::Edit);
     let path_menu = edit.sections.iter().flatten().find(|item| item.label == s.localization().text(MessageId::MENU_PATH).as_ref()).expect("Edit › Path");
     let commands: Vec<_> = path_menu.sections.iter().flatten().filter_map(|item| match item.action { Some(UiAction::Invoke { command }) => Some(command), _ => None }).collect();
-    assert_eq!(commands, [CommandId::JoinPaths, CommandId::ClosePath, CommandId::SplitPath, CommandId::ReversePath, CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath]);
+    assert_eq!(commands, [CommandId::JoinPaths, CommandId::ClosePath, CommandId::SplitPath, CommandId::ReversePath, CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath, CommandId::SimplifyPaths]);
     assert!(!s.command(CommandId::JoinPaths).enabled);
     invoke(&mut s, CommandId::SelectAll);
     for (command, enabled) in [(CommandId::JoinPaths, true), (CommandId::ClosePath, true), (CommandId::SplitPath, false), (CommandId::ReversePath, true), (CommandId::MakeCompoundPath, true), (CommandId::ReleaseCompoundPath, false)] {
@@ -3574,7 +3574,7 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
         CommandId::TransformFlipVertical, CommandId::TransformRotateLeft, CommandId::TransformRotateRight,
         CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack,
         CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath,
-        CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath,
+        CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath, CommandId::SimplifyPaths,
     ] {
         assert!(flat_actions.contains(&UiAction::Invoke { command: expected }), "More missing {expected:?}");
     }
@@ -3913,4 +3913,121 @@ fn brush_list_follows_vector_layer_and_expands_folded_brushes() {
     invoke(&mut s, CommandId::Pen);
     let restored_paint: Vec<_> = s.state.tool_set.subtools.iter().map(|i| i.action.clone()).collect();
     assert_eq!(restored_paint, paint_subtools, "paint layer brush list is completely unchanged");
+}
+
+#[test]
+fn simplify_paths_previews_cancels_and_applies_in_one_undo_step() {
+    use layer_core::authored::vector::{Anchor, ItemId, PathGeometry, PathItem, Subpath};
+    let (mut s, handle) = vector_session();
+    let anchors: Vec<Anchor> = (0..36)
+        .map(|i| {
+            let x = 100. + f64::from(i) * 14.;
+            let y = 240. + (f64::from(i) * 0.25).sin() * 28. + if i % 2 == 0 { 1.5 } else { -1.5 };
+            Anchor::corner([x, y])
+        })
+        .collect();
+    let shaky = PathItem::new(
+        ItemId(5),
+        Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap()),
+        straight(1, &[[0., 0.], [1., 0.]], false).style,
+    );
+    put_paths(&mut s, handle, vec![shaky]);
+    invoke(&mut s, CommandId::ScaleRotate);
+    assert!(s.command(CommandId::SimplifyPaths).enabled);
+
+    let before_undo = s.engine.undo_len();
+    invoke(&mut s, CommandId::SimplifyPaths);
+    let view = s.state.layer_tools.simplify_paths.clone().expect("Simplify dialog opens");
+    assert_eq!(view.tolerance, 2.0);
+    assert!(s.renderer_mut().vector_motion_paths.is_some(), "Simplify previews live on canvas");
+
+    s.dispatch(UiAction::SimplifyPaths { action: SimplifyPathsAction::Tolerance { tolerance: 6.0 } }).unwrap();
+    assert_eq!(s.state.layer_tools.simplify_paths.as_ref().unwrap().tolerance, 6.0);
+    let preview_anchors = s.renderer_mut().vector_motion_paths.as_ref().unwrap()[0].geometry.anchor_count();
+    assert!(preview_anchors < 36, "preview reduced points: {preview_anchors}");
+
+    s.dispatch(UiAction::SimplifyPaths { action: SimplifyPathsAction::Cancel }).unwrap();
+    assert!(s.state.layer_tools.simplify_paths.is_none());
+    assert!(s.renderer_mut().vector_motion_paths.is_none());
+    assert_eq!(s.engine.undo_len(), before_undo, "Cancel leaves zero undo steps");
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.anchor_count(), 36);
+
+    invoke(&mut s, CommandId::SimplifyPaths);
+    s.dispatch(UiAction::SimplifyPaths { action: SimplifyPathsAction::Tolerance { tolerance: 5.0 } }).unwrap();
+    s.dispatch(UiAction::SimplifyPaths { action: SimplifyPathsAction::Apply }).unwrap();
+    assert!(s.state.layer_tools.simplify_paths.is_none());
+    assert!(s.renderer_mut().vector_motion_paths.is_none());
+    assert_eq!(s.engine.undo_len(), before_undo + 1, "Apply is one undo step");
+    let final_anchors = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.anchor_count();
+    assert!(final_anchors < 15, "applied path simplified to {final_anchors} anchors");
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.anchor_count(), 36);
+}
+
+#[test]
+fn holding_a_vector_pen_stroke_snaps_to_shape_and_edit_shape_swaps_close_fits() {
+    use layer_core::authored::vector::ShapeKind;
+    let (mut s, handle) = vector_session();
+    let mut seq = 1u64;
+    let mut t = 1_000_000_000u64;
+    let mut send = |s: &mut UiSession<Recorder>, phase: PenPhase, doc_pt: [f64; 2], time_ns: u64| {
+        let mut e = event(s, seq, phase, 0.7);
+        seq += 1;
+        e.timestamp_ns = time_ns;
+        e.surface_position = surface_at(s, doc_pt);
+        s.pen(e);
+    };
+
+    let n = 48;
+    for i in 0..n {
+        let a = std::f64::consts::TAU * (f64::from(i) / f64::from(n)) * 0.98;
+        let pt = [420. + 130. * a.cos(), 340. + 120. * a.sin()];
+        send(&mut s, if i == 0 { PenPhase::Down } else { PenPhase::Move }, pt, t);
+        s.frame(t, t).unwrap();
+        t += 10_000_000;
+    }
+    let hold_pt = [420. + 130. * (std::f64::consts::TAU * 0.98).cos(), 340. + 120. * (std::f64::consts::TAU * 0.98).sin()];
+    s.frame(t + 200_000_000, t + 200_000_000).unwrap();
+    assert!(s.renderer_mut().vector_preview.as_ref().is_some_and(|p| p.path.shape.is_none()), "short pause does not snap yet");
+
+    t += 550_000_000;
+    s.frame(t, t).unwrap();
+    let preview = s.renderer_mut().vector_preview.as_ref().expect("snapped shape previews before pen-up");
+    assert!(matches!(preview.path.shape.as_deref().map(|sh| sh.kind), Some(ShapeKind::Ellipse)));
+
+    let before_undo = s.engine.undo_len();
+    send(&mut s, PenPhase::Up, hold_pt, t + 10_000_000);
+    s.frame(t + 20_000_000, t + 20_000_000).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint, "stays on pen tool after snap");
+    assert_eq!(s.engine.undo_len(), before_undo + 1, "snap commit is one undo step");
+    let committed = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.clone();
+    let committed_shape = committed.shape.as_deref().expect("committed as live shape");
+    assert_eq!(committed_shape.kind, ShapeKind::Ellipse);
+    assert!((committed_shape.size[0] - committed_shape.size[1]).abs() < 1e-3, "near-round stroke snaps to circle first");
+
+    let bar = s.state.canvas_bar.as_ref().expect("Edit shape bar appears after snap");
+    assert_eq!(bar.context.kind, CanvasBarKind::VectorSnap);
+    assert_eq!(bar.items.len(), 1);
+    assert_eq!(bar.items[0].menu, Some(CanvasBarMenu::EditShape));
+    assert!(!bar.items[0].icon_only);
+    let menu = s.canvas_bar_choice_menu(bar.context, "edit_shape").expect("Edit shape dropdown");
+    let labels: Vec<&str> = menu.sections[0].iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels[0], "Circle");
+    assert_eq!(labels[1], "Ellipse");
+    assert_eq!(menu.sections[0][0].selected, Some(true));
+
+    let swap_action = menu.sections[0][1].action.clone().unwrap();
+    s.dispatch(swap_action).unwrap();
+    s.frame(t + 40_000_000, t + 40_000_000).unwrap();
+    let swapped = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.clone();
+    assert_eq!(swapped.id, committed.id, "swap replaces the snapped shape in place");
+    let swapped_shape = swapped.shape.as_deref().unwrap();
+    assert_eq!(swapped_shape.kind, ShapeKind::Ellipse);
+    assert!((swapped_shape.size[0] - swapped_shape.size[1]).abs() > 4., "swapped to ellipse proportions");
+
+    invoke(&mut s, CommandId::Undo);
+    let undone = s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.clone();
+    assert!((undone.shape.as_deref().unwrap().size[0] - undone.shape.as_deref().unwrap().size[1]).abs() < 1e-3, "undo reverts swap in one step");
+    assert!(s.state.canvas_bar.is_none(), "undo clears recent snap bar");
 }

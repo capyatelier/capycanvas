@@ -720,3 +720,6 @@ command-duplicate-vector-paths = Dupliquer les tracés
 command-smooth-points = Lisse
 command-corner-points = Angle
 commands-select-points-first = Sélectionnez d'abord des points sur un tracé
+command-simplify-paths = Simplifier…
+commands-simplify-title = Simplifier
+commands-simplify-tolerance = Tolérance

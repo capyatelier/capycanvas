@@ -721,3 +721,6 @@ command-duplicate-vector-paths = Duplicar caminhos
 command-smooth-points = Suave
 command-corner-points = Canto
 commands-select-points-first = Selecione pontos em um caminho primeiro
+command-simplify-paths = Simplificar…
+commands-simplify-title = Simplificar
+commands-simplify-tolerance = Tolerância

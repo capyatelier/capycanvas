@@ -692,3 +692,4 @@ workspace-reset-phone-confirm = Restaurer la barre d’outils initiale du télé
 workspace-tool-description-duplicate-vector-paths = Duplique les tracés sélectionnés sur le calque vectoriel actif.
 workspace-tool-description-smooth-points = Rend les points sélectionnés lisses pour garder leurs poignées alignées.
 workspace-tool-description-corner-points = Convertit les points sélectionnés en angles pour déplacer leurs poignées séparément.
+workspace-tool-description-simplify-paths = Réduire les points superflus des tracés sélectionnés.

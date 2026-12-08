@@ -189,6 +189,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 vec![command(CommandId::ScaleRotate), command(CommandId::TransformAgain), ContextMenuItem::submenu(&self.localization().text(MessageId::MENU_PATH), vec![
                     [CommandId::JoinPaths, CommandId::ClosePath, CommandId::SplitPath, CommandId::ReversePath].map(command).into(),
                     [CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath].map(command).into(),
+                    vec![command(CommandId::SimplifyPaths)],
                 ]), ContextMenuItem::submenu(&self.localization().text(MessageId::MENU_ARRANGE), vec![
                     [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack].map(command).into(),
                 ])],
@@ -412,8 +413,9 @@ mod tests {
             for command in [CommandId::ClearLayer, CommandId::RasterizeSource, CommandId::DiscardPaintEdits, CommandId::AssignProfile, CommandId::ConvertColorSpace, CommandId::ChangeBitDepth] {
                 assert!(!commands.contains(&command), "{platform:?}: {command:?} belongs outside Edit");
             }
+            assert!(commands.contains(&CommandId::SimplifyPaths));
             check(&session, &session.application_menu(ApplicationMenu::Image).sections, &mut commands);
-            assert_eq!(commands.len(), 46, "{platform:?}: all remaining Edit/Image commands survive exactly once");
+            assert_eq!(commands.len(), 47, "{platform:?}: all remaining Edit/Image commands survive exactly once");
         }
     }
 

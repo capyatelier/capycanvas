@@ -20,6 +20,7 @@ pub enum CanvasBarKind {
     CloneSource,
     VectorPaths,
     VectorPoints,
+    VectorSnap,
 }
 impl CanvasBarKind {
     /// Kinds that keep their completion at the bottom edge while the bar is turned off.
@@ -52,6 +53,7 @@ pub enum CanvasBarMenu {
     Mask,
     Refine,
     WarpGrid,
+    EditShape,
 }
 impl CanvasBarMenu {
     pub fn id(self) -> &'static str {
@@ -61,6 +63,7 @@ impl CanvasBarMenu {
             Self::Mask => "mask",
             Self::Refine => "refine",
             Self::WarpGrid => "warp_grid",
+            Self::EditShape => "edit_shape",
         }
     }
     pub fn label(self, localizer: &Localizer) -> std::sync::Arc<str> {
@@ -70,15 +73,17 @@ impl CanvasBarMenu {
             Self::Mask => MessageId::TOOLBAR_MASK,
             Self::Refine => MessageId::TOOLBAR_REFINE,
             Self::WarpGrid => MessageId::TOOL_ACTION_GROUP_TRANSFORM_WARP_GRID,
+            Self::EditShape => MessageId::TOOLBAR_EDIT_SHAPE,
         })
     }
-    pub fn icon(self) -> &'static str {
+    pub fn icon(self) -> Option<&'static str> {
         match self {
-            Self::Copy => "copy",
-            Self::Adjust => "add-filter",
-            Self::Mask => "mask",
-            Self::Refine => "feather",
-            Self::WarpGrid => "warp",
+            Self::Copy => Some("copy"),
+            Self::Adjust => Some("add-filter"),
+            Self::Mask => Some("mask"),
+            Self::Refine => Some("feather"),
+            Self::WarpGrid => Some("warp"),
+            Self::EditShape => None,
         }
     }
     /// The command a host that does not open the menu runs.
@@ -87,14 +92,14 @@ impl CanvasBarMenu {
             Self::Copy => Some(CommandId::CopySelectionToLayer),
             Self::Mask => Some(CommandId::MaskSelection),
             Self::Refine => Some(CommandId::FeatherSelection),
-            Self::Adjust | Self::WarpGrid => None,
+            Self::Adjust | Self::WarpGrid | Self::EditShape => None,
         }
     }
     /// Commands whose state the menu button shows.
     fn shown(self) -> &'static [CommandId] {
         match self {
             Self::WarpGrid => &WARP_GRIDS,
-            Self::Copy | Self::Adjust | Self::Mask | Self::Refine => &[],
+            Self::Copy | Self::Adjust | Self::Mask | Self::Refine | Self::EditShape => &[],
         }
     }
 }
@@ -147,7 +152,7 @@ impl CanvasBarItem {
             };
             return Some(CanvasBarDropdown {
                 menu: CanvasBarMenuId::Named(menu), label: &self.label, caption: &self.label, tooltip,
-                icon: self.icon.or(Some(menu.icon())), enabled,
+                icon: self.icon.or_else(|| menu.icon()), enabled,
             });
         }
         let ToolOption::Choice { id, label, segmented: false, items, .. } = &self.option else { return None };
@@ -285,6 +290,7 @@ pub(super) struct CanvasBarKey {
     toolbar: ToolbarContext,
     transaction: u64,
     guide: Option<u64>,
+    snap_choice: Option<(u64, usize)>,
     label: Option<CanvasBarCaption>,
     narrow: bool,
     anchor: Option<[f32; 4]>,
@@ -486,22 +492,40 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn vector_plan(&self) -> Option<Plan> {
         self.editing_vector_layer()?;
-        self.selected_vector_items()?;
         let placement = self.phone_layout().is_some().then_some(CanvasBarPlacement::BottomEdge);
-        match self.layer_interaction.tool {
-            LayerCanvasTool::Move => Some(Plan {
-                kind: CanvasBarKind::VectorPaths,
+        if self.layer_interaction.tool == LayerCanvasTool::Paint {
+            self.active_recent_snap()?;
+            return Some(Plan {
+                kind: CanvasBarKind::VectorSnap,
                 label: None,
-                items: vec![
+                items: vec![PlanItem::Menu(CanvasBarMenu::EditShape)],
+                completion: Vec::new(),
+                placement,
+            });
+        }
+        let selection = self.selected_vector_items()?;
+        match self.layer_interaction.tool {
+            LayerCanvasTool::Move => {
+                let mut items = Vec::new();
+                if self.active_recent_snap().is_some_and(|snap| selection.items.len() == 1 && selection.items.contains(&snap.item)) {
+                    items.push(PlanItem::Menu(CanvasBarMenu::EditShape));
+                    items.push(PlanItem::Divider);
+                }
+                items.extend([
                     PlanItem::Command(CommandId::EditPoints),
                     PlanItem::Divider,
                     PlanItem::Command(CommandId::TransformFlipHorizontal),
                     PlanItem::Command(CommandId::DuplicateVectorPaths),
                     PlanItem::Command(CommandId::ClearSelected),
-                ],
-                completion: Vec::new(),
-                placement,
-            }),
+                ]);
+                Some(Plan {
+                    kind: CanvasBarKind::VectorPaths,
+                    label: None,
+                    items,
+                    completion: Vec::new(),
+                    placement,
+                })
+            }
             LayerCanvasTool::EditPoints => Some(Plan {
                 kind: CanvasBarKind::VectorPoints,
                 label: None,
@@ -660,6 +684,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     vec![ContextMenuItem::submenu(self.localization().text(MessageId::MENU_ARRANGE).as_ref(), vec![arrange])],
                     [CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath].iter().map(item).collect(),
                     [CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath].iter().map(item).collect(),
+                    vec![item(&CommandId::SimplifyPaths)],
                 ]
             }
             CanvasBarKind::VectorPoints => vec![
@@ -739,11 +764,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CanvasBarKind::CloneSource => self.clone_disc_bounds(),
             CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => self.selected_vector_bounds(),
+            CanvasBarKind::VectorSnap => self.recent_snap_bounds(),
         }
     }
 
     pub(super) fn canvas_bar_contact(&self) -> bool {
-        self.interaction.pointer.is_some() || self.touch.is_active() || self.vector_moves.gesturing() || self.vector_points.gesturing()
+        self.interaction.pointer.is_some() || self.touch.is_active() || self.vector_moves.gesturing() || self.vector_points.gesturing() || self.vector_lines.active()
     }
 
     /// Escape dismisses what the bar edits: a selected object, guide or Clone
@@ -754,6 +780,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if self.clear_object_selection()? {
             return Ok(Some(self.changed(regions::DOCUMENT | regions::COMMANDS, true)));
+        }
+        if self.state.canvas_bar.as_ref().is_some_and(|bar| bar.context.kind == CanvasBarKind::VectorSnap)
+            && self.clear_recent_snap()
+        {
+            self.refresh_commands();
+            return Ok(Some(self.changed(regions::COMMANDS | regions::CANVAS_BAR, true)));
         }
         if self.clone_source_plan().is_some() {
             self.retouch.bar = false;
@@ -800,6 +832,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             toolbar: ToolbarContext { generation: 0, ..self.state.toolbar_context() },
             transaction: if self.operation.active() { self.operation.serial() } else { 0 },
             guide: self.selected_ruler_token().filter(|_| plan.kind == CanvasBarKind::Guide),
+            snap_choice: self.active_recent_snap().map(|snap| (snap.revision, snap.set.chosen)),
             label: plan.label.clone(),
             narrow: narrow.filter(|(kind, _)| *kind == plan.kind).map_or_else(|| self.canvas_bar_narrow(plan.kind), |(_, value)| value),
             anchor: self.canvas_bar_anchor(plan.kind),
@@ -949,11 +982,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     items: Vec::new(),
                 },
             },
-            icon_only: current.is_none(),
+            icon_only: current.is_none() && menu.icon().is_some(),
             label: current.unwrap_or_else(|| menu.label(self.localization())),
             accent: false,
             menu: Some(menu),
-            icon: Some(menu.icon()),
+            icon: menu.icon(),
             separated: false,
         }
     }
@@ -1018,6 +1051,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }],
             ],
             CanvasBarMenu::Adjust => vec![self.selection_filter_items()],
+            CanvasBarMenu::EditShape => self.active_recent_snap().map(|snap| {
+                vec![snap.set.candidates.iter().enumerate().map(|(index, candidate)| ContextMenuItem {
+                    selected: Some(index == snap.set.chosen),
+                    exclusive: true,
+                    ..ContextMenuItem::command(
+                        super::vector_lines::snapped_kind_label(candidate.kind, self.localization()).as_ref(),
+                        UiAction::ChooseSnappedShape { index },
+                    )
+                }).collect()]
+            }).unwrap_or_default(),
         };
         ContextMenu { title: menu.label(self.localization()).to_string(), sections }
             .with_shortcuts(&self.state.settings, self.state.platform)
@@ -1179,10 +1222,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let to_logical = self.document_to_logical();
                 self.guide_handles().into_iter().map(to_logical).collect()
             }
-            CanvasBarKind::Selection | CanvasBarKind::CloneSource | CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints => {
+            CanvasBarKind::Selection | CanvasBarKind::CloneSource | CanvasBarKind::VectorPaths | CanvasBarKind::VectorPoints | CanvasBarKind::VectorSnap => {
                 let [x0, y0, x1, y1] = match kind {
                     CanvasBarKind::Selection => match self.canvas_bar.selection.as_ref().and_then(|s| s.1) { Some(bounds) => bounds, None => return Vec::new() },
                     CanvasBarKind::CloneSource => match self.clone_disc_bounds() { Some(bounds) => bounds, None => return Vec::new() },
+                    CanvasBarKind::VectorSnap => match self.recent_snap_bounds() { Some(bounds) => bounds, None => return Vec::new() },
                     _ => match self.selected_vector_bounds() { Some(bounds) => bounds, None => return Vec::new() },
                 };
                 let to_logical = self.document_to_logical();
@@ -1358,7 +1402,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::Crop
             | CanvasBarKind::CloneSource
             | CanvasBarKind::VectorPaths
-            | CanvasBarKind::VectorPoints => Vec::new(),
+            | CanvasBarKind::VectorPoints
+            | CanvasBarKind::VectorSnap => Vec::new(),
         };
         let menus: Vec<_> = bar.items.iter().filter_map(|item| item.menu).map(|menu| self.canvas_bar_menu_sections(menu)).collect();
         let offered: Vec<&UiAction> = menus.iter().flat_map(|sections| menu_actions(sections)).chain(menu_actions(&extras)).collect();

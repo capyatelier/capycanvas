@@ -716,3 +716,6 @@ command-duplicate-vector-paths = 复制路径
 command-smooth-points = 平滑
 command-corner-points = 尖角
 commands-select-points-first = 请先选择路径上的点
+command-simplify-paths = 简化…
+commands-simplify-title = 简化
+commands-simplify-tolerance = 容差

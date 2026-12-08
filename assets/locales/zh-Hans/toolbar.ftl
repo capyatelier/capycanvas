@@ -46,3 +46,4 @@ toolbar-editing-layer = 正在编辑{ $name }
 toolbar-editing-mask = 正在编辑{ $name }的蒙版
 toolbar-layer-count = { $count } 个图层
 toolbar-stale-action = 此操作属于之前的画布选区或变换
+toolbar-edit-shape = 编辑形状

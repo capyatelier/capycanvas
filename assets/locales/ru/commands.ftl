@@ -723,3 +723,6 @@ command-duplicate-vector-paths = Дублировать контуры
 command-smooth-points = Плавный
 command-corner-points = Угол
 commands-select-points-first = Сначала выберите точки на контуре
+command-simplify-paths = Упростить…
+commands-simplify-title = Упростить
+commands-simplify-tolerance = Допуск

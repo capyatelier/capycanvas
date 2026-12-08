@@ -49,3 +49,4 @@ toolbar-layer-count = { $count ->
    *[other] { $count } Ebenen
     }
 toolbar-stale-action = Diese Aktion gehört zu einer früheren Leinwandauswahl oder Transformation
+toolbar-edit-shape = Form bearbeiten

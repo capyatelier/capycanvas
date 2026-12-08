@@ -692,3 +692,4 @@ workspace-reset-phone-confirm = Die ursprüngliche Telefon-Werkzeugleiste dieses
 workspace-tool-description-duplicate-vector-paths = Dupliziert die ausgewählten Pfade auf der aktiven Vektorebene.
 workspace-tool-description-smooth-points = Macht die ausgewählten Punkte glatt, sodass ihre Griffe ausgerichtet bleiben.
 workspace-tool-description-corner-points = Macht die ausgewählten Punkte zu Ecken, sodass sich ihre Griffe unabhängig bewegen.
+workspace-tool-description-simplify-paths = Überflüssige Punkte auf ausgewählten Pfaden reduzieren.

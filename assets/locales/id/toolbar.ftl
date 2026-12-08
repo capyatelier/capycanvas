@@ -118,3 +118,4 @@ toolbar-editing-mask = Mengedit mask { $name }
 toolbar-layer-count = { $count } lapisan
 
 toolbar-stale-action = Tindakan ini milik seleksi atau transformasi kanvas sebelumnya
+toolbar-edit-shape = Edit bentuk

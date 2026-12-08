@@ -351,7 +351,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ScaleRotate => idle && !self.engine.document().is_locked(layer),
             CommandId::TransformFlipHorizontal | CommandId::TransformFlipVertical
             | CommandId::TransformRotateLeft | CommandId::TransformRotateRight | CommandId::ReversePath
-            | CommandId::DuplicateVectorPaths => idle && self.vector_paths_editable(),
+            | CommandId::DuplicateVectorPaths | CommandId::SimplifyPaths => idle && self.vector_paths_editable(),
             CommandId::SmoothPoints | CommandId::CornerPoints => {
                 idle && self.vector_paths_editable() && self.vector_point_anchor_kinds().is_some()
             }
@@ -463,6 +463,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             })(),
             (CommandId::SmoothPoints, _) => self.set_selected_vector_point_kind(true),
             (CommandId::CornerPoints, _) => self.set_selected_vector_point_kind(false),
+            (CommandId::SimplifyPaths, _) => self.open_simplify_paths(),
             (CommandId::JoinPaths | CommandId::ClosePath | CommandId::SplitPath | CommandId::ReversePath | CommandId::MakeCompoundPath | CommandId::ReleaseCompoundPath, _) => self.vector_path_operation(layer, id),
             _ => return None,
         })
