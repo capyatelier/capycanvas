@@ -476,9 +476,10 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     pub fn apply_update<C: Component<Key = O>, Msg>(
         &mut self,
         components: &mut Components<C>,
-        upd: Update<Msg>,
+        mut upd: Update<Msg>,
         out: &mut WindowOutcome<Msg>,
     ) {
+        upd.resolve_initial_focus(components.focus().primary_input());
         let mut had_effects = false;
         let mut had_focus = false;
         for op in upd.ops {
@@ -493,6 +494,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
                     }
                     had_focus = true;
                 }
+                UpdateOp::InitialTextFocus(_) => unreachable!(),
                 UpdateOp::Intent(_) | UpdateOp::WindowCommand(_) => {}
             }
             out.ops.push(op);

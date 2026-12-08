@@ -9893,6 +9893,39 @@ fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
 }
 
 #[test]
+fn touch_palette_browser_opens_without_ime_and_explicit_field_contact_can_edit_and_dismiss() {
+    let mut h = A11yHarness::on(Platform::Ios);
+    h.host.set_accessibility_active(true);
+    p6_show_panel(&mut h.session, Panel::Palettes);
+    h.sync(vec![]);
+    assert!(!h.host.ime_state().enabled);
+    let footer = rect_center(non_empty_bounds(h.tree().req("palette-chooser").1));
+    let tap = |h: &mut A11yHarness, at| {
+        let mut actions: Vec<_> = h.touch(1, ContactPhase::Down, at).into_ui_actions().collect();
+        actions.extend(h.touch(1, ContactPhase::Up, at).into_ui_actions());
+        h.sync(actions);
+    };
+    tap(&mut h, footer);
+    let tree = h.tree();
+    let (search, field) = tree.0.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::SearchInput && n.label() == Some("Find a palette")).expect("palette browser opened");
+    assert_ne!(tree.focus(), *search);
+    assert!(!h.host.ime_state().enabled, "opening a browser on iPad must not open the keyboard");
+    let point = rect_center(non_empty_bounds(field));
+    tap(&mut h, point);
+    assert_eq!(h.tree().focus(), *search);
+    assert!(h.host.ime_state().enabled, "tapping the field enables text input");
+    let time = h.tick();
+    let outcome = h.host.focus_canvas(time);
+    h.sync(outcome.into_ui_actions());
+    assert!(!h.host.ime_state().enabled);
+    tap(&mut h, footer);
+    assert!(!h.host.ime_state().enabled);
+    assert!(!h.tree().0.nodes.iter().any(|(id, _)| id == search));
+    tap(&mut h, footer);
+    assert!(!h.host.ime_state().enabled, "reopening must not restore the keyboard");
+}
+
+#[test]
 fn palette_footer_opens_searchable_mounted_choices_and_returns_focus_after_selection() {
     let mut h = A11yHarness::windows();
     p6_show_panel(&mut h.session, Panel::Palettes);

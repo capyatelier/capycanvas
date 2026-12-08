@@ -975,7 +975,7 @@ impl<C: Component> Components<C> {
         if gestures::observe_direct(&mut self.gestures, &event) {
             return (Update::consumed(), CaptureTransition::Unchanged);
         }
-        let (resp, transition) = self.dispatcher.dispatch_pointer(
+        let (mut resp, transition) = self.dispatcher.dispatch_pointer(
             &event, hit_owner.clone(),
             |owner, ev| {
                 let Some(&idx) = index.get(&owner) else { return Update::ignored() };
@@ -1052,6 +1052,7 @@ impl<C: Component> Components<C> {
         }
         if !self.dispatcher.has_capture() { self.interaction.take_pressed(); }
         let mut combined = Update::ignored();
+        resp.resolve_initial_focus(self.focus.primary_input());
         if let Some(node) = resp.last_focus() {
             if let Some(owner) = hit_owner.or_else(|| self.dispatcher.captured_owner()) {
                 self.focus_owners
@@ -1110,7 +1111,8 @@ impl<C: Component> Components<C> {
         } else {
             FocusModality::Pointer
         };
-        let resp = self.entries[idx].handle(ctx, hit, hit_rect, input);
+        let mut resp = self.entries[idx].handle(ctx, hit, hit_rect, input);
+        resp.resolve_initial_focus(self.focus.primary_input());
         if let Some(node) = resp.last_focus() {
             self.focus_owners
                 .entry(node)
@@ -1159,6 +1161,7 @@ impl<C: Component> Components<C> {
         if transition != CaptureTransition::Unchanged {
             self.interaction.take_pressed();
         }
+        resp.resolve_initial_focus(self.focus.primary_input());
         if let Some(node) = resp.last_focus() {
             let modality = self.focus.modality();
             let (_, mut lost) = self.transition_focus(ctx, Some(node), modality);
@@ -1220,7 +1223,8 @@ impl<C: Component> Components<C> {
         } else if allow_fallback {
             self.entries.iter_mut().find_map(|c| c.accessibility_action(ctx, req))
         } else { None };
-        if let Some(r) = resp {
+        if let Some(mut r) = resp {
+            r.resolve_initial_focus(self.focus.primary_input());
             if let Some(node) = r.last_focus() {
                 let (_, mut lost) = self.transition_focus(ctx, Some(node), FocusModality::Keyboard);
                 lost.merge(r);

@@ -72,6 +72,7 @@ pub enum UpdateOp<I> {
     Intent(I),
     Effect(Effect),
     Focus(NodeId),
+    InitialTextFocus(NodeId),
     WindowCommand(WindowCommand),
 }
 
@@ -81,6 +82,7 @@ impl<I> UpdateOp<I> {
             Self::Intent(i) => UpdateOp::Intent(f(i)),
             Self::Effect(e) => UpdateOp::Effect(e),
             Self::Focus(n) => UpdateOp::Focus(n),
+            Self::InitialTextFocus(n) => UpdateOp::InitialTextFocus(n),
             Self::WindowCommand(c) => UpdateOp::WindowCommand(c),
         }
     }
@@ -225,6 +227,21 @@ impl<I> Update<I> {
         self
     }
 
+    pub fn with_initial_text_focus(mut self, node: NodeId) -> Self {
+        self.ops.push(UpdateOp::InitialTextFocus(node));
+        self
+    }
+
+    pub(crate) fn resolve_initial_focus(&mut self, input: crate::PrimaryInput) {
+        self.ops.retain_mut(|op| {
+            if let UpdateOp::InitialTextFocus(node) = op {
+                if input == crate::PrimaryInput::Touch { return false; }
+                *op = UpdateOp::Focus(*node);
+            }
+            true
+        });
+    }
+
     pub fn requests_capture(&self) -> bool {
         matches!(self.capture, CaptureAction::Request | CaptureAction::FollowPointerCursor | CaptureAction::Scroll)
     }
@@ -318,6 +335,7 @@ impl<I> Update<I> {
                 UpdateOp::Intent(i) => out.merge(f(i)),
                 UpdateOp::Effect(e) => out.push_effect(e),
                 UpdateOp::Focus(n) => out.push_focus(n),
+                UpdateOp::InitialTextFocus(n) => out.ops.push(UpdateOp::InitialTextFocus(n)),
                 UpdateOp::WindowCommand(cmd) => out.ops.push(UpdateOp::WindowCommand(cmd)),
             }
         }
@@ -340,6 +358,19 @@ impl<I> Update<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_a_field_is_not_a_focus_request_on_touch_primary_hosts() {
+        for (input, initial) in [(crate::PrimaryInput::Mouse, Some(NodeId(2))), (crate::PrimaryInput::Touch, None)] {
+            let mut update = Update::<()>::consumed().with_initial_text_focus(NodeId(2)).with_ime_changed();
+            update.resolve_initial_focus(input);
+            assert_eq!(update.last_focus(), initial);
+            assert!(update.rebuild && update.ime_changed);
+            let mut direct = Update::<()>::consumed().with_focus(NodeId(2));
+            direct.resolve_initial_focus(input);
+            assert_eq!(direct.last_focus(), Some(NodeId(2)));
+        }
+    }
 
     #[test]
     fn flat_map_preserves_original_and_expanded_operation_order_and_flags() {

@@ -85,6 +85,7 @@ pub struct FocusManager {
     focused_mount: Option<MountId>,
     focused_takes_text: bool,
     modality: FocusModality,
+    primary_input: crate::PrimaryInput,
     ime_composing: bool,
     next_scope_id: u64,
 }
@@ -108,10 +109,14 @@ impl FocusManager {
             focused_mount: None,
             focused_takes_text: false,
             modality: FocusModality::Programmatic,
+            primary_input: crate::PrimaryInput::Mouse,
             ime_composing: false,
             next_scope_id: 1,
         }
     }
+
+    pub fn set_primary_input(&mut self, input: crate::PrimaryInput) { self.primary_input = input; }
+    pub fn primary_input(&self) -> crate::PrimaryInput { self.primary_input }
 
     pub fn begin_frame(&mut self) {
         self.entries.clear();
@@ -246,7 +251,12 @@ impl FocusManager {
             self.scopes.push(FocusScope { id: modal.scope, kind: FocusScopeKind::ModalDialog, opener });
         }
         if self.focused.is_none_or(|node| !self.in_scope(node, modal.scope)) {
-            self.set_focus(Some(modal.initial), self.modality);
+            let initial = if self.primary_input == crate::PrimaryInput::Touch
+                && self.entries.iter().any(|entry| entry.node == modal.initial && entry.takes_text)
+            {
+                self.entries.iter().find(|entry| entry.scope == modal.scope && !entry.takes_text).map(|entry| entry.node)
+            } else { Some(modal.initial) };
+            self.set_focus(initial, self.modality);
         }
         self.focused != prev
     }
@@ -405,6 +415,28 @@ impl FocusManager {
 mod tests {
     use super::*;
     use crate::text_edit::{KeyModifiers, KEYSYM_SPACE};
+
+    #[test]
+    fn touch_modal_does_not_focus_its_initial_text_field_until_selected() {
+        let mut mounts = MountRegistry::new();
+        let mount = mounts.mount(&"dialog");
+        let field = NodeId(20);
+        let close = NodeId(21);
+        let scope = FocusScopeId::modal(NodeId(10));
+        for (input, expected) in [(crate::PrimaryInput::Touch, close), (crate::PrimaryInput::Mouse, field)] {
+            let mut focus = FocusManager::new();
+            focus.set_primary_input(input);
+            for (node, takes_text) in [(field, true), (close, false)] {
+                focus.register(FocusEntry { node, mount, part_key: node.0, scope, takes_text, takes_space: !takes_text });
+            }
+            assert!(focus.sync_modal(Some(ModalFocus { scope, initial: field }), &mounts));
+            assert_eq!(focus.focused(), Some(expected));
+            focus.set_focus(Some(field), FocusModality::Pointer);
+            assert!(focus.focused_takes_text());
+            assert!(!focus.sync_modal(Some(ModalFocus { scope, initial: field }), &mounts));
+            assert_eq!(focus.focused(), Some(field));
+        }
+    }
 
     #[test]
     fn focus_traversal_traps_modal_and_restores_opener_on_pop() {

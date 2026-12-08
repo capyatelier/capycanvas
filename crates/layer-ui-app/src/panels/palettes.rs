@@ -118,7 +118,7 @@ impl PalettesPanel {
             self.scroll.sync_offset(0., None);
             self.search.prepare_node(local_node(ctx, search_key()));
             let node = self.search.begin(&std::mem::take(&mut self.last_query), ctx.scale, None).unwrap();
-            return update.with_rebuild().with_ime_changed().with_focus(node);
+            return update.with_rebuild().with_ime_changed().with_initial_text_focus(node);
         }
         if let PanelPart::PaletteChoice(id) = part {
             if !self.search.opened() || !ctx.snapshot.is_some_and(|s| s.brush.color_library.palettes.iter().any(|p| p.id == *id)) {

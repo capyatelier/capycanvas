@@ -489,6 +489,7 @@ impl WorkspaceHost {
     pub fn with_platform(platform: Platform) -> Self {
         let mut components = Components::new();
         components.set_fallback_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
+        if platform.touch_primary() { components.focus_mut().set_primary_input(ctk::PrimaryInput::Touch); }
         let keys = scene::static_component_keys();
         components.sync_order(&keys, CapyComponent::from_key);
         let header_mount = components.mounts().get(&ComponentKey::Header).expect("header mounted");
@@ -1374,7 +1375,7 @@ impl WorkspaceHost {
             match op {
                 UpdateOp::Effect(e) => out.ops.push(AppOutputOp::Effect(e)),
                 UpdateOp::WindowCommand(c) => out.ops.push(AppOutputOp::WindowCommand(c)),
-                UpdateOp::Focus(_) => {}
+                UpdateOp::Focus(_) | UpdateOp::InitialTextFocus(_) => {}
                 UpdateOp::Intent(intent) => match intent {
                     AppIntent::Session(crate::SessionCommand::Ui(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id, close } })) =>
                         out.ops.push(AppOutputOp::Action(if close { SessionCommand::CloseDrawingTab(id.to_string()) } else { SessionCommand::SelectDrawingTab(id.to_string()) })),

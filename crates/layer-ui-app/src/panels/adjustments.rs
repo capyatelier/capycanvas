@@ -36,11 +36,15 @@ impl AdjustmentsPanel {
     fn toggle_search(&mut self, scale: Option<f32>) -> Update<AppIntent> {
         let action = AppIntent::from(UiAction::FilterPicker { action: FilterPickerAction::ToggleSearch });
         let mut update = Update::intent(action).with_rebuild().with_ime_changed();
-        let focus = match scale {
-            Some(scale) if !self.search.opened() => self.search.begin("", scale, None),
-            _ => { self.search.close(); self.toggle_node.get() }
-        };
-        if let Some(node) = focus { update = update.with_focus(node); }
+        match scale {
+            Some(scale) if !self.search.opened() => {
+                if let Some(node) = self.search.begin("", scale, None) { update = update.with_initial_text_focus(node); }
+            }
+            _ => {
+                self.search.close();
+                if let Some(node) = self.toggle_node.get() { update = update.with_focus(node); }
+            }
+        }
         update
     }
 }
