@@ -1,5 +1,6 @@
 use ctk_runtime::lifecycle::{Lifecycle, MemoryPressure};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 const ON_START: i32 = 1;
 const ON_RESUME: i32 = 2;
@@ -47,6 +48,15 @@ impl Attachment {
             present();
         }
         *attached
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CurrentActivity(AtomicI32);
+
+impl CurrentActivity {
+    pub(crate) fn admits(&self, activity: i32) -> bool {
+        self.0.fetch_max(activity, Ordering::AcqRel) <= activity
     }
 }
 
@@ -105,6 +115,46 @@ mod tests {
         assert!(!attachment.present(&mut || record(&presents, "after detach")), "no present reaches layers the window let go of");
         assert!(!attachment.attached());
         assert_eq!(*presents.lock().unwrap(), ["attached", "in flight", "detached"], "surfaceDestroyed returns only after the present in flight");
+    }
+
+    #[test]
+    fn a_finished_activity_s_late_stop_and_surface_loss_leave_its_relaunched_successor_shown() {
+        use super::{
+            CurrentActivity, ON_PAUSE, ON_RESUME, ON_START, ON_STOP, from_activity, presented,
+        };
+        use ctk_runtime::lifecycle::Lifecycle::{Active, Hidden};
+        const ON_CREATE: i32 = 0;
+        let current = CurrentActivity::default();
+        let (mut lifecycle, mut attached) = (Hidden, false);
+        let callbacks = [
+            (1, Some(ON_CREATE), None),
+            (1, Some(ON_START), None),
+            (1, Some(ON_RESUME), None),
+            (1, None, Some(true)),
+            (1, Some(ON_PAUSE), None),
+            (2, Some(ON_CREATE), None),
+            (2, Some(ON_START), None),
+            (2, Some(ON_RESUME), None),
+            (2, None, Some(true)),
+            (1, Some(ON_STOP), None),
+            (1, None, Some(false)),
+        ];
+        for (activity, callback, surface) in callbacks {
+            if !current.admits(activity) {
+                continue;
+            }
+            if let Some(state) = callback.and_then(from_activity) {
+                lifecycle = state;
+            }
+            if let Some(surface) = surface {
+                attached = surface;
+            }
+        }
+        assert_eq!(
+            presented(lifecycle, attached),
+            Active,
+            "Android stops and destroys the finished activity after the relaunched one resumes"
+        );
     }
 
     #[test]

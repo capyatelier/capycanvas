@@ -40,7 +40,7 @@ import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.FrameLayout
 import android.window.OnBackInvokedDispatcher
 
-object CtkShell : SurfaceHolder.Callback {
+object CtkShell {
     private val layerNames = arrayOf("ctk-canvas", "ctk-menu", "ctk-tooltip")
     private const val CHOOSER_REQUEST = 0x4300
     private const val CHOOSER_IDS = 256
@@ -52,8 +52,7 @@ object CtkShell : SurfaceHolder.Callback {
     private var host: SurfaceView? = null
     private var activity: Activity? = null
     private var onFirstSurface: (() -> Unit)? = null
-    private var surfaceSize = intArrayOf(0, 0)
-    private var transformListening = false
+    private var activities = 0
     @Volatile private var textInput = TextInput(false, 0, 0, "", 0, 0, -1, -1)
 
     private class TextInput(
@@ -101,13 +100,12 @@ object CtkShell : SurfaceHolder.Callback {
         }
     }
 
-    fun attach(activity: Activity, onFirstSurface: () -> Unit) {
+    fun attach(activity: Activity, onFirstSurface: () -> Unit): Int {
+        val presence = ++activities
+        nativeLifecycle(presence, 0)
         this.activity = activity
         this.onFirstSurface = onFirstSurface
-        val view = InputView(activity).apply {
-            setZOrderOnTop(true)
-            holder.addCallback(this@CtkShell)
-        }
+        val view = InputView(activity, presence).apply { setZOrderOnTop(true) }
         host = view
         activity.setContentView(FrameLayout(activity).apply {
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -118,7 +116,7 @@ object CtkShell : SurfaceHolder.Callback {
                 }
                 val keyboard = (insets.getInsets(WindowInsets.Type.ime()).bottom - safe.bottom).coerceAtLeast(0)
                 val corners = roundedCorners(activity, insets, safe)
-                nativeInsets(keyboard.toFloat(), corners[0], corners[1], corners[2], corners[3])
+                nativeInsets(presence, keyboard.toFloat(), corners[0], corners[1], corners[2], corners[3])
                 WindowInsets.CONSUMED
             }
         })
@@ -139,6 +137,7 @@ object CtkShell : SurfaceHolder.Callback {
         if (Build.VERSION.SDK_INT >= 33) {
             activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { nativeBack() }
         }
+        return presence
     }
 
     private fun hideSystemBars(activity: Activity) {
@@ -172,7 +171,9 @@ object CtkShell : SurfaceHolder.Callback {
 
     fun back() = nativeBack()
 
-    private class InputView(context: Context) : SurfaceView(context) {
+    private class InputView(context: Context, private val presence: Int) : SurfaceView(context), SurfaceHolder.Callback {
+        private var surfaceSize = intArrayOf(0, 0)
+        private var transformListening = false
         private var predictor: MotionPredictor? = null
         private var predictorDevice: Int? = null
         private var accent = 0
@@ -193,6 +194,51 @@ object CtkShell : SurfaceHolder.Callback {
         init {
             isFocusable = true
             isFocusableInTouchMode = true
+            holder.addCallback(this)
+        }
+
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            val parent = surfaceControl ?: return
+            val existing = layers
+            val created = existing ?: Array(layerNames.size) { index ->
+                SurfaceControl.Builder().setName(layerNames[index]).setBufferSize(1, 1).setOpaque(index == 0).build()
+            }
+            SurfaceControl.Transaction().apply {
+                created.forEachIndexed { index, layer ->
+                    reparent(layer, parent)
+                    setLayer(layer, index + 1)
+                    if (existing == null) setVisibility(layer, index == 0)
+                }
+            }.apply()
+            if (existing == null) {
+                layers = created
+                nativeAttach(Array(created.size) { Surface(created[it]) })
+                activity?.window?.decorView?.requestApplyInsets()
+            }
+        }
+
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            surfaceSize = intArrayOf(width, height)
+            reportDisplay(this)
+            listenForTransform()
+            configure(bufferTransformHint(this))
+            onFirstSurface?.also { onFirstSurface = null }?.invoke()
+        }
+
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            val current = nativeConfigure(presence, 0, 0, resources.displayMetrics.density, smallestDisplayDp(this), display?.refreshRate ?: 60f, false, bufferTransformHint(this))
+            if (current) layers?.let { detached -> SurfaceControl.Transaction().apply { detached.forEach { reparent(it, null) } }.apply() }
+        }
+
+        private fun configure(transformHint: Int) {
+            nativeConfigure(presence, surfaceSize[0], surfaceSize[1], resources.displayMetrics.density, smallestDisplayDp(this), display?.refreshRate ?: 60f, true, transformHint)
+        }
+
+        private fun listenForTransform() {
+            if (transformListening || Build.VERSION.SDK_INT < 33) return
+            val root = rootSurfaceControl ?: return
+            root.addOnBufferTransformHintChangedListener { hint -> configure(hint) }
+            transformListening = true
         }
 
         override fun onCheckIsTextEditor(): Boolean = textInput.enabled
@@ -280,45 +326,6 @@ object CtkShell : SurfaceHolder.Callback {
         }
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        val parent = host?.surfaceControl ?: return
-        val existing = layers
-        val created = existing ?: Array(layerNames.size) { index ->
-            SurfaceControl.Builder().setName(layerNames[index]).setBufferSize(1, 1).setOpaque(index == 0).build()
-        }
-        SurfaceControl.Transaction().apply {
-            created.forEachIndexed { index, layer ->
-                reparent(layer, parent)
-                setLayer(layer, index + 1)
-                if (existing == null) setVisibility(layer, index == 0)
-            }
-        }.apply()
-        if (existing == null) {
-            layers = created
-            nativeAttach(Array(created.size) { Surface(created[it]) })
-            activity?.window?.decorView?.requestApplyInsets()
-        }
-    }
-
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        val view = host ?: return
-        surfaceSize = intArrayOf(width, height)
-        reportDisplay(view)
-        listenForTransform(view)
-        configure(view, bufferTransformHint(view))
-        onFirstSurface?.also { onFirstSurface = null }?.invoke()
-    }
-
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        val view = host ?: return
-        nativeConfigure(0, 0, view.resources.displayMetrics.density, smallestDisplayDp(view), view.display?.refreshRate ?: 60f, false, bufferTransformHint(view))
-        layers?.let { detached -> SurfaceControl.Transaction().apply { detached.forEach { reparent(it, null) } }.apply() }
-    }
-
-    private fun configure(view: SurfaceView, transformHint: Int) {
-        nativeConfigure(surfaceSize[0], surfaceSize[1], view.resources.displayMetrics.density, smallestDisplayDp(view), view.display?.refreshRate ?: 60f, true, transformHint)
-    }
-
     private fun smallestDisplayDp(view: SurfaceView): Float {
         val bounds = view.context.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
         return minOf(bounds.width(), bounds.height()) / view.resources.displayMetrics.density
@@ -326,13 +333,6 @@ object CtkShell : SurfaceHolder.Callback {
 
     private fun bufferTransformHint(view: SurfaceView): Int =
         if (Build.VERSION.SDK_INT >= 33) view.rootSurfaceControl?.bufferTransformHint ?: 0 else 0
-
-    private fun listenForTransform(view: SurfaceView) {
-        if (transformListening || Build.VERSION.SDK_INT < 33) return
-        val root = view.rootSurfaceControl ?: return
-        root.addOnBufferTransformHintChangedListener { hint -> if (host === view) configure(view, hint) }
-        transformListening = true
-    }
 
     @JvmStatic
     fun placeLayer(layer: Int, x: Int, y: Int, width: Int, height: Int, visible: Boolean) {
@@ -415,10 +415,10 @@ object CtkShell : SurfaceHolder.Callback {
         nativeDisplay(Build.VERSION.SDK_INT, view.resources.configuration.isScreenWideColorGamut, hdrTypes, capabilities?.desiredMaxLuminance ?: 0f)
     }
 
-    fun started() = nativeLifecycle(1)
-    fun resumed() = nativeLifecycle(2)
-    fun paused() = nativeLifecycle(3)
-    fun stopped() = nativeLifecycle(4)
+    fun started(presence: Int) = nativeLifecycle(presence, 1)
+    fun resumed(presence: Int) = nativeLifecycle(presence, 2)
+    fun paused(presence: Int) = nativeLifecycle(presence, 3)
+    fun stopped(presence: Int) = nativeLifecycle(presence, 4)
 
     @JvmStatic
     fun chooseFiles(id: Int, save: Boolean, multiple: Boolean, name: String, mimeTypes: Array<String>, initialUri: String?) {
@@ -506,7 +506,7 @@ object CtkShell : SurfaceHolder.Callback {
     }
 
     @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
-    @JvmStatic private external fun nativeConfigure(width: Int, height: Int, density: Float, smallestDisplayDp: Float, refreshHz: Float, visible: Boolean, transformHint: Int)
+    @JvmStatic private external fun nativeConfigure(presence: Int, width: Int, height: Int, density: Float, smallestDisplayDp: Float, refreshHz: Float, visible: Boolean, transformHint: Int): Boolean
     @JvmStatic private external fun nativeMotion(event: MotionEvent, predicted: Boolean, predictionAvailable: Boolean)
     @JvmStatic private external fun nativeDrag(action: Int, x: Float, y: Float, mimeTypes: Array<String>): Boolean
     @JvmStatic private external fun nativeAccessibilityNode(view: View, virtualViewId: Int): AccessibilityNodeInfo?
@@ -520,9 +520,9 @@ object CtkShell : SurfaceHolder.Callback {
     @JvmStatic private external fun nativeChosen(id: Int, uris: Array<String>?, names: Array<String>?)
     @JvmStatic private external fun nativeOpened(uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeLocalesChanged()
-    @JvmStatic private external fun nativeLifecycle(callback: Int)
+    @JvmStatic private external fun nativeLifecycle(presence: Int, callback: Int)
     @JvmStatic private external fun nativeTrimMemory(level: Int)
-    @JvmStatic private external fun nativeInsets(keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float)
+    @JvmStatic private external fun nativeInsets(presence: Int, keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float)
     @JvmStatic private external fun nativeBack()
     @JvmStatic private external fun nativeDisplay(sdk: Int, wideGamut: Boolean, hdrTypes: IntArray, maxLuminance: Float)
 }

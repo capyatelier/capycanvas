@@ -8,30 +8,32 @@ import android.os.Bundle
 import art.capycanvas.ctk.CtkShell
 
 class GpuActivity : Activity() {
+    private var presence = 0
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         System.loadLibrary("layer_android_gpu")
-        CtkShell.attach(this) { launch(filesDir.path, noBackupFilesDir.path, cacheDir.path, getSharedPreferences("capy-canvas", MODE_PRIVATE)) }
+        presence = CtkShell.attach(this) { launch(filesDir.path, noBackupFilesDir.path, cacheDir.path, getSharedPreferences("capy-canvas", MODE_PRIVATE)) }
         if (savedInstanceState == null) CtkShell.openIntent(this, intent)
     }
 
     override fun onStart() {
         super.onStart()
-        CtkShell.started()
+        CtkShell.started(presence)
     }
 
     override fun onResume() {
         super.onResume()
-        CtkShell.resumed()
+        CtkShell.resumed(presence)
     }
 
     override fun onPause() {
-        CtkShell.paused()
+        CtkShell.paused(presence)
         super.onPause()
     }
 
     override fun onStop() {
-        CtkShell.stopped()
+        CtkShell.stopped(presence)
         super.onStop()
     }
 

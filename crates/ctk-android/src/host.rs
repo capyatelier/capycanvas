@@ -1,7 +1,7 @@
 use crate::a11y::AccessibilityState;
 use crate::drag;
 use crate::ime::EditorState;
-use crate::lifecycle::Attachment;
+use crate::lifecycle::{Attachment, CurrentActivity};
 use crate::motion::MotionEvent;
 use crate::services::{ChooserIntent, ClipContents};
 use ctk_runtime::services::{Completion, DataPayload, DragSession, DropPhase, FileChoice, FileHandle, PlatformFile, ReadSeek, ServiceError};
@@ -102,6 +102,7 @@ struct Choices {
 
 pub(crate) struct Host {
     attachment: Arc<Attachment>,
+    current: CurrentActivity,
     vm: JavaVM,
     shell: GlobalRef,
     windows: [Arc<NativeWindow>; Layer::ALL.len()],
@@ -395,6 +396,7 @@ fn attach(env: &mut JNIEnv, class: &JClass, surfaces: &JObjectArray) -> Result<(
     }
     let host = Host {
         attachment,
+        current: CurrentActivity::default(),
         vm: env.get_java_vm().map_err(error)?,
         shell: env.new_global_ref(class).map_err(error)?,
         windows: windows.try_into().map_err(|_| "Android provided the wrong number of layers")?,
@@ -422,6 +424,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeAttach<'local>(
 pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
     _: JNIEnv,
     _: JClass,
+    activity: jint,
     width: jint,
     height: jint,
     density: jfloat,
@@ -429,9 +432,11 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
     refresh_hz: jfloat,
     visible: jboolean,
     transform_hint: jint,
-) {
-    crate::jni_entry((), || {
-        let Some(host) = HOST.get() else { return };
+) -> jboolean {
+    crate::jni_entry(JNI_FALSE, || {
+        let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) else {
+            return JNI_FALSE;
+        };
         host.attachment.set(visible != 0);
         host.update_view(|view| {
             if width > 0 && height > 0 {
@@ -443,6 +448,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
             view.visible = visible != 0;
             view.buffer_quarter_turns = buffer_quarter_turns(transform_hint);
         });
+        JNI_TRUE
     })
 }
 
@@ -561,9 +567,16 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeOpened<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeLifecycle(_: JNIEnv, _: JClass, callback: jint) {
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeLifecycle(
+    _: JNIEnv,
+    _: JClass,
+    activity: jint,
+    callback: jint,
+) {
     crate::jni_entry((), || {
-        if let (Some(host), Some(state)) = (HOST.get(), crate::lifecycle::from_activity(callback)) {
+        if let Some(host) = HOST.get().filter(|host| host.current.admits(activity))
+            && let Some(state) = crate::lifecycle::from_activity(callback)
+        {
             host.post(ShellEvent::Platform(ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state)));
         }
     })
@@ -582,6 +595,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeTrimMemory(_: JNIE
 pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeInsets(
     _: JNIEnv,
     _: JClass,
+    activity: jint,
     keyboard: jfloat,
     top_left: jfloat,
     top_right: jfloat,
@@ -589,7 +603,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeInsets(
     bottom_left: jfloat,
 ) {
     crate::jni_entry((), || {
-        if let Some(host) = HOST.get() {
+        if let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) {
             host.update_view(|view| {
                 view.keyboard_px = keyboard;
                 view.corners_px = [top_left, top_right, bottom_right, bottom_left];
