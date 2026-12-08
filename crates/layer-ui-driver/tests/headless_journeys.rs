@@ -3373,25 +3373,15 @@ fn watercolor_drying_time_panel_slider_scales_drying_and_persists_across_relaunc
             .map(|i| ([stroke_x0 + i as f32 * 10.0, stroke_y_fast], 1.0))
             .collect();
         headless.pen_stroke(&fast_points, 12);
-        let fast_start = std::time::Instant::now();
         let mut saw_fast_wet = false;
-        let fast_dried_in = loop {
-            headless.advance_frame();
-            let q = app.query_owner().unwrap();
-            if !q.frames_idle {
-                saw_fast_wet = true;
-            } else if saw_fast_wet && fast_start.elapsed() >= Duration::from_millis(500) {
-                break fast_start.elapsed();
-            }
-            assert!(
-                fast_start.elapsed() < Duration::from_secs(15),
-                "{theme:?}: fast stroke ({fast_seconds}s) did not dry in time"
-            );
-            std::thread::sleep(Duration::from_millis(16));
-        };
         assert!(
-            fast_dried_in < Duration::from_secs(10),
-            "{theme:?}: fast stroke ({fast_seconds}s) dried in {fast_dried_in:?}"
+            headless.wait_until(Duration::from_secs(10), || {
+                headless.advance_frame();
+                let idle = app.query_owner().unwrap().frames_idle;
+                saw_fast_wet |= !idle;
+                saw_fast_wet && idle
+            }),
+            "{theme:?}: fast stroke ({fast_seconds}s) did not dry within 10 s"
         );
 
         let rect = slider_rect(&headless).unwrap();
@@ -3421,16 +3411,16 @@ fn watercolor_drying_time_panel_slider_scales_drying_and_persists_across_relaunc
             .map(|i| ([stroke_x0 + i as f32 * 10.0, stroke_y_slow], 1.0))
             .collect();
         headless.pen_stroke(&slow_points, 12);
-        let slow_start = std::time::Instant::now();
-        let check_window = fast_dried_in + Duration::from_secs(2);
-        while slow_start.elapsed() < check_window {
+        let mut saw_slow_wet = false;
+        let slow_dried = headless.wait_until(Duration::from_secs(12), || {
             headless.advance_frame();
-            std::thread::sleep(Duration::from_millis(16));
-        }
-        let slow_state = app.query_owner().unwrap();
+            let idle = app.query_owner().unwrap().frames_idle;
+            saw_slow_wet |= !idle;
+            saw_slow_wet && idle
+        });
         assert!(
-            !slow_state.frames_idle,
-            "{theme:?}: slow stroke ({}s) must still be wet after {check_window:?} (fast stroke dried in {fast_dried_in:?})",
+            saw_slow_wet && !slow_dried,
+            "{theme:?}: slow stroke ({}s) must still be wet 12 s after it was drawn (the fast stroke dried within 10 s)",
             slow_saved.seconds()
         );
         headless.close();
