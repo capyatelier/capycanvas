@@ -1023,6 +1023,7 @@ pub enum HostRequestKind {
     PaletteCommand { command: crate::PaletteCommand },
     AdjacentDrawing { forward: bool },
     Drawings,
+    Gallery { action: crate::GalleryAction },
     SelectDrawing { id: u64, close: bool },
     SdrRendition,
     SoftProofSetup,

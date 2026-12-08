@@ -18,6 +18,12 @@ pub struct PreparedPackage {
 }
 #[derive(Clone, Debug)]
 pub struct OutputInfo { pub id: PortableId, pub name: Arc<str> }
+#[derive(Clone, Debug)]
+pub struct PackageSummary {
+    pub document_id: Option<PortableId>,
+    pub canvas_size: Option<[u32; 2]>,
+    pub preview: Option<Preview>,
+}
 #[derive(Debug)]
 pub enum OpenOutcome {
     Candidate { artwork: Artwork, source: ImmutableBacking, preview: Option<Preview>, memory: crate::DocumentMemory },
@@ -268,6 +274,75 @@ async fn open_decoded(source:ImmutableBacking,limits:crate::ProjectLimits,cancel
         Err(super::values::DecodeError::Unsupported(reason))=>Ok(OpenOutcome::Preserved {source,outputs:output_inventory(&manifest),preview:matching_preview(&manifest,preview),reason}),
         Err(error)=>Ok(failed(source,preview,error)),
     }
+}
+
+pub fn read_summary(source: &ImmutableBacking, limits: crate::ProjectLimits, cancelled: &AtomicBool) -> Result<PackageSummary, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    { pollster::block_on(read_summary_async(source, limits, cancelled)) }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut future = std::pin::pin!(read_summary_async(source, limits, cancelled));
+        match future.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => Err("Use asynchronous package summary reading for pending sources".into()),
+        }
+    }
+}
+
+pub async fn read_summary_async(source: &ImmutableBacking, limits: crate::ProjectLimits, cancelled: &AtomicBool) -> Result<PackageSummary, String> {
+    active(cancelled)?;
+    let directory = Directory::read_async(source, cancelled, 262_144, limits.metadata_bytes).await.map_err(|error| error.to_string())?;
+    let mut preview = if let Some(member) = directory.member("preview.png") {
+        directory.read_member_async(source, cancelled, member, MAX_PREVIEW_BYTES).await.ok().and_then(|bytes| Preview::decode(bytes.into()).ok())
+    } else {
+        None
+    };
+    let manifest_member = directory.member("manifest.json").ok_or_else(|| "Missing package manifest".to_string())?;
+    let bytes = directory.read_member_async(source, cancelled, manifest_member, limits.metadata_bytes.min(usize::MAX as u64) as usize)
+        .await.map_err(|error| error.to_string())?;
+    active(cancelled)?;
+    let value = match super::parse_json(&bytes, ManifestLimits::default().traversal_nodes) {
+        Ok(value) => value,
+        Err(_) => return Ok(PackageSummary { document_id: None, canvas_size: None, preview }),
+    };
+    if value.get("format").and_then(Value::as_str) != Some("capy.canvas") || value.get("version").and_then(Value::as_u64) != Some(1) {
+        return Ok(PackageSummary { document_id: None, canvas_size: None, preview });
+    }
+    let document_id = value.get("document").and_then(Value::as_str).and_then(|id| id.parse().ok());
+    let root_id = value.get("root").and_then(|v| resources::reference_id(v).ok());
+    let default_output_id = value.get("default_output").and_then(|v| resources::reference_id(v).ok());
+    let mut canvas_size = None;
+    let mut found_output = default_output_id.is_none();
+    if let Some(objects) = value.get("objects").and_then(Value::as_array) {
+        for record in objects {
+            let Some(id) = record.get("id").and_then(Value::as_str).and_then(|id| id.parse::<PortableId>().ok()) else { continue };
+            if canvas_size.is_none() && Some(id) == root_id && record.get("type").and_then(Value::as_str) == Some("capy.composition/2") {
+                canvas_size = parse_composition_size(&record["data"]["size"]);
+            }
+            if !found_output && Some(id) == default_output_id && record.get("type").and_then(Value::as_str) == Some("capy.output/2") {
+                found_output = true;
+                if let Some(current) = preview.as_ref() {
+                    let expected = json!({"member": "preview.png", "size": current.size(), "color": "srgb"});
+                    if record["data"].get("representation") != Some(&expected) {
+                        preview = None;
+                    }
+                }
+            }
+            if canvas_size.is_some() && found_output { break; }
+        }
+    }
+    if default_output_id.is_some() && !found_output {
+        preview = None;
+    }
+    Ok(PackageSummary { document_id, canvas_size, preview })
+}
+
+fn parse_composition_size(value: &Value) -> Option<[u32; 2]> {
+    let items = value.as_array()?;
+    if items.len() != 2 { return None; }
+    let w = u32::try_from(items[0].as_u64()?).ok()?;
+    let h = u32::try_from(items[1].as_u64()?).ok()?;
+    (w > 0 && h > 0 && w <= crate::MAX_EXTENT && h <= crate::MAX_EXTENT).then_some([w, h])
 }
 
 pub fn copy_original(source:&ImmutableBacking,output:&mut impl Write,cancelled:&AtomicBool) -> Result<(),String> {

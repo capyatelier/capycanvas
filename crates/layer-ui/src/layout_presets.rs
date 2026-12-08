@@ -50,6 +50,7 @@ impl WorkspacePreset {
         let mut layout = match self {
             Self::Painter => {
                 let mut layout = Self::painter_layout(platform);
+                layout.gallery_placed = true;
                 layout.resolve_phone_defaults(self).expect("phone toolbar defaults");
                 return layout;
             },
@@ -97,17 +98,28 @@ impl WorkspacePreset {
         if self == Self::Illustrator {
             Self::paint_sliders(&mut layout);
             if crate::CommandId::OneFingerDrag.available_on(platform) {
-                Self::lead_commands(&mut layout, &[ToolbarControl::Command { command: crate::CommandId::OneFingerDrag }, ToolbarControl::Divider]);
+                Self::lead_commands(&mut layout, &[
+                    ToolbarControl::Command { command: crate::CommandId::Gallery },
+                    ToolbarControl::Command { command: crate::CommandId::OneFingerDrag },
+                    ToolbarControl::Divider,
+                ]);
+            } else {
+                Self::lead_commands(&mut layout, &[
+                    ToolbarControl::Command { command: crate::CommandId::Gallery },
+                    ToolbarControl::Divider,
+                ]);
             }
         }
         let group = layout.panel_group(Panel::Color).unwrap();
         if self == Self::Photographer {
+            Self::lead_commands(&mut layout, &[ToolbarControl::Command { command: crate::CommandId::Gallery }]);
             if let Some(DockNode::Tabs {panels,active,..})=layout.node_mut(group) {
                 *panels=vec![Panel::Histogram,Panel::Waveform];
                 *active=Panel::Histogram;
             }
             fit_right_column(&mut layout);
         }
+        layout.gallery_placed = true;
         layout.resolve_phone_defaults(self).expect("phone toolbar defaults");
         layout
     }
@@ -374,7 +386,8 @@ impl DockLayout {
     /// Ordinary open/close remains transient; Photo uses a fixed outer column.
     pub(crate) fn open_default_columns(&mut self, platform: crate::Platform) {
         if self.collapsed.len() == 1
-            && crate::durable_layout(self) == WorkspacePreset::Illustrator.layout(platform)
+            && Self::canonical_for_equality(self)
+                == Self::canonical_for_equality(&WorkspacePreset::Illustrator.layout(platform))
         {
             for stack in &mut self.column_stacks {
                 if self.collapsed.iter().any(|c| c.root == stack.column) {
@@ -978,6 +991,54 @@ mod tests {
             moved.move_item([1400., 1000.], DockItem::Group { group: 10 }, DockTarget::Tab { group: 7, index: None }).unwrap();
             assert_eq!(moved.fit_height_groups, [14]);
             assert!((column(&layout, 1000.) - column(&resized, 1000.)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn upgraded_pre_gallery_paint_workspace_keeps_right_column_and_panel_geometry() {
+        for platform in Platform::ALL {
+            let fresh = {
+                let mut layout = WorkspacePreset::Illustrator.layout(platform);
+                layout.open_default_columns(platform);
+                layout
+            };
+
+            let mut legacy = WorkspacePreset::Illustrator.layout(platform);
+            let gallery_control = ToolbarControl::Command { command: crate::CommandId::Gallery };
+            legacy.gallery_placed = false;
+            for panel in &mut legacy.panels {
+                if let Ok(tiles) = panel.tiles_mut() {
+                    tiles.retain(|t| t.control != gallery_control);
+                }
+            }
+            if !crate::CommandId::OneFingerDrag.available_on(platform) {
+                let cmds = legacy.panel_mut(Panel::Commands).unwrap().tiles_mut().unwrap();
+                if matches!(cmds.first().map(|t| t.control), Some(ToolbarControl::Divider)) {
+                    cmds.remove(0);
+                }
+            }
+            let saved_json = serde_json::to_vec(&crate::durable_layout(&legacy)).unwrap();
+
+            let mut upgraded: DockLayout = serde_json::from_slice(&saved_json).unwrap();
+            assert!(!upgraded.gallery_placed);
+            upgraded.resolve_gallery_defaults(WorkspacePreset::Illustrator).unwrap();
+            upgraded.open_default_columns(platform);
+
+            assert!(
+                !upgraded.starting_layout_available(&WorkspacePreset::Illustrator.layout(platform), false),
+                "unmodified upgraded Paint layout must match its baseline on {platform:?}"
+            );
+
+            let fresh_resolved = fresh.workspace(1440., 900., crate::HEADER_HEIGHT, crate::STATUS_HEIGHT);
+            let upgraded_resolved = upgraded.workspace(1440., 900., crate::HEADER_HEIGHT, crate::STATUS_HEIGHT);
+            assert_eq!(upgraded_resolved.work_area, fresh_resolved.work_area, "{platform:?}");
+            assert_eq!(upgraded_resolved.collapsed.len(), fresh_resolved.collapsed.len(), "{platform:?}");
+            assert_eq!(upgraded_resolved.groups.len(), fresh_resolved.groups.len(), "{platform:?}");
+            for (actual, expected) in upgraded_resolved.groups.iter().zip(&fresh_resolved.groups) {
+                assert_eq!(actual.id, expected.id, "{platform:?}");
+                assert_eq!(actual.active, expected.active, "{platform:?}");
+                assert_eq!(actual.bounds, expected.bounds, "{platform:?} group {:?}", actual.active);
+            }
         }
     }
 }

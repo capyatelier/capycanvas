@@ -1,0 +1,1095 @@
+pub mod conflicts;
+pub mod naming;
+pub mod schedule;
+pub mod trash;
+
+#[cfg(test)]
+mod tests;
+
+pub use conflicts::{
+    FileObservation, OpenConflictAction, SaveConflictAction, resolve_open_conflict,
+    resolve_save_conflict,
+};
+pub use naming::{
+    MAX_NAME_BYTES, NameError, conflict_copy_name, default_stack_name, is_forbidden_char,
+    is_reserved_windows_name, next_untitled_name, next_untitled_number, sanitize_name, unique_name,
+    validate_drawing_name, validate_name, validate_stack_name,
+};
+pub use schedule::{GALLERY_IDLE_SAVE_MS, GallerySaveSchedule, GallerySaveTrigger};
+pub use trash::{
+    GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE, GALLERY_TRASH_RETENTION_DAYS,
+    GALLERY_TRASH_RETENTION_MS, TrashIndex, TrashRecord, expired_trash_files, restore_target,
+};
+
+use crate::{ContextMenu, ContextMenuItem, FluentArgs, Localizer, MessageId, Platform, UiAction};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const GALLERY_STACK_PREVIEW_LIMIT: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FolderId(pub String);
+
+impl FolderId {
+    pub fn primary() -> Self {
+        Self("primary".into())
+    }
+
+    pub fn fallback() -> Self {
+        Self("fallback".into())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.0.is_empty()
+            || self.0.len() > 128
+            || self.0.chars().any(char::is_control)
+            || self.0.contains('/')
+            || self.0.contains('\\')
+        {
+            return Err("Invalid gallery folder identity".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderRole {
+    Primary,
+    Fallback,
+    Custom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GalleryEntryId(pub String);
+
+impl GalleryEntryId {
+    pub fn new(relative: impl Into<String>) -> Result<Self, String> {
+        let id = Self(relative.into());
+        id.validate()?;
+        Ok(id)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.0.is_empty()
+            || self.0.len() > 1024
+            || self.0.starts_with('/')
+            || self.0.ends_with('/')
+            || self.0.contains('\\')
+            || self.0.contains('\0')
+            || self.0.chars().any(char::is_control)
+            || self.0.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err("Invalid gallery entry identity".into());
+        }
+        Ok(())
+    }
+
+    pub fn file_name(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GalleryRef {
+    pub folder: FolderId,
+    pub entry: GalleryEntryId,
+}
+
+impl GalleryRef {
+    pub fn pending(folder: FolderId, tab_id: u64) -> Self {
+        Self {
+            folder,
+            entry: GalleryEntryId(format!(".pending-{tab_id}.capy")),
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.entry.0.starts_with(".pending-")
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.folder.validate()?;
+        self.entry.validate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudState {
+    #[default]
+    Local,
+    Evicted,
+    Downloading { progress_permille: u16 },
+    Uploading,
+    Conflict,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GalleryAccessState {
+    #[default]
+    Ready,
+    Unreachable,
+    ReadOnly,
+    DiskFull { name: String },
+    ReconnectAvailable,
+    SafariEvictionRisk,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GalleryFolderKind {
+    Documents { folder_name: Option<String> },
+    #[default]
+    OnDevice,
+    ICloudDrive,
+    Browser,
+}
+
+impl GalleryFolderKind {
+    pub fn label(&self, localization: &Localizer) -> String {
+        match self {
+            Self::Documents { folder_name: Some(name) } if !name.trim().is_empty() => name.clone(),
+            Self::Documents { .. } => localization.text(MessageId::GALLERY_FOLDER_DOCUMENTS).to_string(),
+            Self::OnDevice => localization.text(MessageId::GALLERY_FOLDER_ON_DEVICE).to_string(),
+            Self::ICloudDrive => localization.text(MessageId::GALLERY_FOLDER_ICLOUD).to_string(),
+            Self::Browser => localization.text(MessageId::GALLERY_FOLDER_BROWSER).to_string(),
+        }
+    }
+
+    pub fn subtitle(&self, localization: &Localizer) -> String {
+        match self {
+            Self::Documents { .. } | Self::ICloudDrive => {
+                format!("{} / Capy Canvas", self.label(localization))
+            }
+            Self::OnDevice | Self::Browser => self.label(localization),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryFolder {
+    pub id: FolderId,
+    pub role: FolderRole,
+    pub kind: GalleryFolderKind,
+    pub access: GalleryAccessState,
+}
+
+impl GalleryFolder {
+    pub fn label(&self, localization: &Localizer) -> String {
+        self.kind.label(localization)
+    }
+
+    pub fn subtitle(&self, localization: &Localizer) -> String {
+        self.kind.subtitle(localization)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenMode {
+    #[default]
+    Canvas,
+    Gallery,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DocumentOrigin {
+    #[default]
+    External,
+    GalleryPending,
+    Gallery { folder: FolderId, entry: GalleryEntryId },
+}
+
+impl DocumentOrigin {
+    pub fn is_gallery(&self) -> bool {
+        !matches!(self, Self::External)
+    }
+
+    pub fn gallery_ref(&self) -> Option<GalleryRef> {
+        match self {
+            Self::Gallery { folder, entry } => Some(GalleryRef {
+                folder: folder.clone(),
+                entry: entry.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::External | Self::GalleryPending => Ok(()),
+            Self::Gallery { folder, entry } => {
+                folder.validate()?;
+                entry.validate()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GalleryRoute {
+    #[default]
+    Root,
+    Stack { name: String },
+    Trash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryDrawing {
+    pub id: GalleryRef,
+    pub name: String,
+    pub stack: Option<String>,
+    pub canvas_size: Option<[u32; 2]>,
+    pub modified_ms: u64,
+    pub bytes: u64,
+    pub cloud: CloudState,
+    pub on_this_device: bool,
+    pub open_tab: Option<u64>,
+    pub deleted_ms: Option<u64>,
+    pub original_stack: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryStack {
+    pub name: String,
+    pub count: usize,
+    pub previews: Vec<GalleryRef>,
+    pub modified_ms: u64,
+    pub is_trash: bool,
+    pub has_open_tab: bool,
+    pub has_on_this_device: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GalleryItem {
+    Drawing(GalleryDrawing),
+    Stack(GalleryStack),
+}
+
+impl GalleryItem {
+    pub fn modified_ms(&self) -> u64 {
+        match self {
+            Self::Drawing(drawing) => drawing.modified_ms,
+            Self::Stack(stack) => stack.modified_ms,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Drawing(drawing) => &drawing.name,
+            Self::Stack(stack) => &stack.name,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryCapabilities {
+    pub show_in_files: bool,
+    pub share_files: bool,
+    pub folder_picker: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GalleryBulkActionKind {
+    Share,
+    Duplicate,
+    Stack,
+    MoveToPrimary,
+    Delete,
+    Restore,
+    DeletePermanently,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryBulkAction {
+    pub kind: GalleryBulkActionKind,
+    pub label: String,
+    pub enabled: bool,
+    pub destructive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RenameTarget {
+    Drawing(GalleryRef),
+    Stack { name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryRenameDraft {
+    pub target: RenameTarget,
+    pub text: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GalleryBannerActionKind {
+    Retry,
+    SaveCopy,
+    ChooseFolder,
+    Dismiss,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryBannerAction {
+    pub kind: GalleryBannerActionKind,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryBannerView {
+    pub text: String,
+    pub actions: Vec<GalleryBannerAction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GalleryAction {
+    OpenScreen,
+    ReturnToCanvas,
+    OpenDrawing { target: GalleryRef },
+    EnterStack { name: String },
+    EnterTrash,
+    LeaveStack,
+    CreateNew,
+    Import,
+    BeginRename { target: RenameTarget },
+    EditRename { text: String },
+    CommitRename,
+    CancelRename,
+    Duplicate { targets: Vec<GalleryRef> },
+    Stack { targets: Vec<GalleryRef>, into_stack: Option<String> },
+    Unstack { targets: Vec<GalleryRef> },
+    Delete { targets: Vec<GalleryRef> },
+    Restore { targets: Vec<GalleryRef> },
+    DeletePermanently { targets: Vec<GalleryRef> },
+    EmptyTrash,
+    MoveToPrimary { targets: Vec<GalleryRef> },
+    Share { targets: Vec<GalleryRef> },
+    RevealInFiles { target: GalleryRef },
+    ToggleSelectMode,
+    ToggleSelect { target: GalleryRef },
+    SelectAll,
+    ClearSelection,
+    ReconnectFolder,
+    RetryFolder,
+    DismissNotice,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryState {
+    pub screen: ScreenMode,
+    pub route: GalleryRoute,
+    pub folders: Vec<GalleryFolder>,
+    pub drawings: Vec<GalleryDrawing>,
+    #[serde(default)]
+    pub pending_drawings: Vec<GalleryDrawing>,
+    #[serde(default)]
+    pub listed: bool,
+    #[serde(default)]
+    pub saving_count: usize,
+    #[serde(default)]
+    pub creating_new: bool,
+    pub select_mode: bool,
+    pub selected: BTreeSet<GalleryRef>,
+    pub rename: Option<GalleryRenameDraft>,
+    pub safari_notice_dismissed: bool,
+    pub banner: Option<GalleryAccessState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GalleryView {
+    pub screen: ScreenMode,
+    pub route: GalleryRoute,
+    pub title: String,
+    pub subtitle: String,
+    pub back_label: Option<String>,
+    pub items: Vec<GalleryItem>,
+    pub empty: bool,
+    pub select_mode: bool,
+    pub selected_count: usize,
+    pub bulk_actions: Vec<GalleryBulkAction>,
+    pub rename: Option<GalleryRenameDraft>,
+    pub banner: Option<GalleryBannerView>,
+    pub can_return_to_canvas: bool,
+    pub trash_note: Option<String>,
+    pub active_canvas_size: Option<[u32; 2]>,
+    pub active_paper_color: Option<[f32; 4]>,
+}
+
+pub fn launch_screen(
+    restored_screen: Option<ScreenMode>,
+    has_saved_session: bool,
+    gallery_has_drawings: bool,
+) -> ScreenMode {
+    if has_saved_session {
+        return restored_screen.unwrap_or(ScreenMode::Canvas);
+    }
+    if gallery_has_drawings {
+        ScreenMode::Gallery
+    } else {
+        ScreenMode::Canvas
+    }
+}
+
+pub fn show_in_files_label(platform: Platform, localization: &Localizer) -> std::sync::Arc<str> {
+    localization.text(match platform {
+        Platform::Mac => MessageId::GALLERY_ACTION_SHOW_IN_FINDER,
+        Platform::Windows => MessageId::GALLERY_ACTION_SHOW_IN_EXPLORER,
+        _ => MessageId::GALLERY_ACTION_SHOW_IN_FILES,
+    })
+}
+
+pub fn format_dimensions(size: [u32; 2]) -> String {
+    format!("{} × {}", format_grouped_u32(size[0]), format_grouped_u32(size[1]))
+}
+
+fn format_grouped_u32(value: u32) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        let remaining = digits.len() - idx;
+        if idx > 0 && remaining.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn gallery_item_a11y_label(item: &GalleryItem, localization: &Localizer) -> String {
+    match item {
+        GalleryItem::Drawing(drawing) => match drawing.canvas_size {
+            Some([width, height]) => {
+                let mut args = FluentArgs::new();
+                args.set("name", drawing.name.as_str());
+                args.set("width", width);
+                args.set("height", height);
+                let id = if drawing.open_tab.is_some() {
+                    MessageId::GALLERY_A11Y_DRAWING_OPEN
+                } else {
+                    MessageId::GALLERY_A11Y_DRAWING
+                };
+                localization.format(id, &args)
+            }
+            None if drawing.open_tab.is_some() => {
+                format!("{}, {}", drawing.name, localization.text(MessageId::GALLERY_BADGE_OPEN))
+            }
+            None => drawing.name.clone(),
+        },
+        GalleryItem::Stack(stack) => {
+            let mut args = FluentArgs::new();
+            args.set("name", stack.name.as_str());
+            args.set("count", stack.count);
+            localization.format(MessageId::GALLERY_A11Y_STACK, &args)
+        }
+    }
+}
+
+impl GalleryState {
+    pub fn primary_folder(&self) -> Option<&GalleryFolder> {
+        self.folders.iter().find(|folder| folder.role == FolderRole::Primary).or_else(|| self.folders.first())
+    }
+
+    pub fn fallback_folder(&self) -> Option<&GalleryFolder> {
+        self.folders.iter().find(|folder| folder.role == FolderRole::Fallback)
+    }
+
+    pub fn primary_folder_id(&self) -> FolderId {
+        self.primary_folder().map_or_else(FolderId::primary, |folder| folder.id.clone())
+    }
+
+    pub fn save_folder_id(&self) -> FolderId {
+        if let Some(primary) = self.primary_folder()
+            && primary.access == GalleryAccessState::Ready
+        {
+            return primary.id.clone();
+        }
+        if let Some(fallback) = self.fallback_folder() {
+            return fallback.id.clone();
+        }
+        self.primary_folder_id()
+    }
+
+    fn effective_drawings(&self) -> impl Iterator<Item = &GalleryDrawing> {
+        self.drawings.iter().chain(self.pending_drawings.iter().filter(|pending| {
+            pending.open_tab.is_none_or(|tab_id| {
+                !self
+                    .drawings
+                    .iter()
+                    .any(|saved| saved.deleted_ms.is_none() && saved.open_tab == Some(tab_id))
+            }) && !self.drawings.iter().any(|saved| saved.id == pending.id)
+        }))
+    }
+
+    pub fn has_non_trashed_drawings(&self) -> bool {
+        self.effective_drawings().any(|drawing| drawing.deleted_ms.is_none())
+    }
+
+    pub fn trash_count(&self) -> usize {
+        self.drawings.iter().filter(|drawing| drawing.deleted_ms.is_some()).count()
+    }
+
+    pub fn drawings_in_stack(&self, stack_name: &str) -> Vec<&GalleryDrawing> {
+        let mut items: Vec<_> = self
+            .effective_drawings()
+            .filter(|d| d.deleted_ms.is_none() && d.stack.as_deref() == Some(stack_name))
+            .collect();
+        items.sort_by(|a, b| {
+            b.modified_ms
+                .cmp(&a.modified_ms)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items
+    }
+
+    pub fn existing_names_in_scope(&self, stack: Option<&str>) -> Vec<&str> {
+        self.effective_drawings()
+            .filter(|d| d.deleted_ms.is_none() && d.stack.as_deref() == stack)
+            .map(|d| d.name.as_str())
+            .collect()
+    }
+
+    pub fn existing_stack_names(&self) -> Vec<&str> {
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for drawing in self.effective_drawings().filter(|d| d.deleted_ms.is_none()) {
+            if let Some(stack) = drawing.stack.as_deref() {
+                names.insert(stack);
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    pub fn visible_items(&self, localization: &Localizer) -> Vec<GalleryItem> {
+        match &self.route {
+            GalleryRoute::Root => {
+                let mut items = Vec::new();
+                let mut stacks: BTreeMap<String, Vec<&GalleryDrawing>> = BTreeMap::new();
+                let mut trashed: Vec<&GalleryDrawing> = Vec::new();
+                for drawing in self.effective_drawings() {
+                    if drawing.deleted_ms.is_some() {
+                        trashed.push(drawing);
+                    } else if let Some(stack) = &drawing.stack {
+                        stacks.entry(stack.clone()).or_default().push(drawing);
+                    } else {
+                        items.push(GalleryItem::Drawing(drawing.clone()));
+                    }
+                }
+                for (name, mut members) in stacks {
+                    members.sort_by(|a, b| {
+                        b.modified_ms
+                            .cmp(&a.modified_ms)
+                            .then_with(|| a.name.cmp(&b.name))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    let modified_ms = members.first().map_or(0, |d| d.modified_ms);
+                    let has_open_tab = members.iter().any(|d| d.open_tab.is_some());
+                    let has_on_this_device = members.iter().any(|d| d.on_this_device);
+                    let previews = members
+                        .iter()
+                        .take(GALLERY_STACK_PREVIEW_LIMIT)
+                        .map(|d| d.id.clone())
+                        .collect();
+                    items.push(GalleryItem::Stack(GalleryStack {
+                        name,
+                        count: members.len(),
+                        previews,
+                        modified_ms,
+                        is_trash: false,
+                        has_open_tab,
+                        has_on_this_device,
+                    }));
+                }
+                items.sort_by(|a, b| {
+                    b.modified_ms()
+                        .cmp(&a.modified_ms())
+                        .then_with(|| a.name().cmp(b.name()))
+                });
+                if !trashed.is_empty() {
+                    trashed.sort_by(|a, b| {
+                        b.deleted_ms
+                            .unwrap_or(b.modified_ms)
+                            .cmp(&a.deleted_ms.unwrap_or(a.modified_ms))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                    let modified_ms = trashed
+                        .first()
+                        .map_or(0, |d| d.deleted_ms.unwrap_or(d.modified_ms));
+                    let previews = trashed
+                        .iter()
+                        .take(GALLERY_STACK_PREVIEW_LIMIT)
+                        .map(|d| d.id.clone())
+                        .collect();
+                    items.push(GalleryItem::Stack(GalleryStack {
+                        name: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
+                        count: trashed.len(),
+                        previews,
+                        modified_ms,
+                        is_trash: true,
+                        has_open_tab: false,
+                        has_on_this_device: false,
+                    }));
+                }
+                items
+            }
+            GalleryRoute::Stack { name } => self
+                .drawings_in_stack(name)
+                .into_iter()
+                .cloned()
+                .map(GalleryItem::Drawing)
+                .collect(),
+            GalleryRoute::Trash => {
+                let mut trashed: Vec<_> = self
+                    .drawings
+                    .iter()
+                    .filter(|d| d.deleted_ms.is_some())
+                    .cloned()
+                    .collect();
+                trashed.sort_by(|a, b| {
+                    b.deleted_ms
+                        .unwrap_or(b.modified_ms)
+                        .cmp(&a.deleted_ms.unwrap_or(a.modified_ms))
+                        .then_with(|| a.name.cmp(&b.name))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                trashed.into_iter().map(GalleryItem::Drawing).collect()
+            }
+        }
+    }
+
+    pub fn move_to_primary_label(&self, localization: &Localizer) -> Option<String> {
+        let primary = self.primary_folder()?;
+        if primary.role != FolderRole::Primary || primary.access != GalleryAccessState::Ready {
+            return None;
+        }
+        let folder = primary.label(localization);
+        let mut args = FluentArgs::new();
+        args.set("folder", folder.as_str());
+        Some(localization.format(MessageId::GALLERY_ACTION_MOVE_TO_FOLDER, &args))
+    }
+
+    pub fn validate_rename(&self, target: &RenameTarget, text: &str, localization: &Localizer) -> Result<String, String> {
+        match target {
+            RenameTarget::Drawing(id) => {
+                let current = self.effective_drawings().find(|d| &d.id == id);
+                let stack = current.and_then(|d| d.stack.as_deref());
+                let current_name = current.map(|d| d.name.as_str());
+                let existing = self.existing_names_in_scope(stack);
+                validate_drawing_name(text, &existing, current_name).map_err(|error| error.message(localization))
+            }
+            RenameTarget::Stack { name } => {
+                let existing = self.existing_stack_names();
+                validate_stack_name(text, &existing, Some(name.as_str())).map_err(|error| error.message(localization))
+            }
+        }
+    }
+
+    pub fn begin_rename(&mut self, target: RenameTarget) {
+        let text = match &target {
+            RenameTarget::Drawing(id) => self
+                .effective_drawings()
+                .find(|d| &d.id == id)
+                .map(|d| d.name.clone())
+                .unwrap_or_default(),
+            RenameTarget::Stack { name } => name.clone(),
+        };
+        self.rename = Some(GalleryRenameDraft {
+            target,
+            text,
+            error: None,
+        });
+    }
+
+    pub fn edit_rename(&mut self, text: String, localization: &Localizer) {
+        let Some(target) = self.rename.as_ref().map(|draft| draft.target.clone()) else {
+            return;
+        };
+        let error = self.validate_rename(&target, &text, localization).err();
+        if let Some(draft) = self.rename.as_mut() {
+            draft.text = text;
+            draft.error = error;
+        }
+    }
+
+    pub fn cancel_rename(&mut self) {
+        self.rename = None;
+    }
+
+    pub fn toggle_select_mode(&mut self) {
+        self.select_mode = !self.select_mode;
+        if !self.select_mode {
+            self.selected.clear();
+        }
+        self.rename = None;
+    }
+
+    pub fn toggle_select(&mut self, target: GalleryRef) {
+        if !self.selected.remove(&target) {
+            self.selected.insert(target);
+        }
+    }
+
+    pub fn select_all_visible(&mut self, localization: &Localizer) {
+        self.selected.clear();
+        for item in self.visible_items(localization) {
+            match item {
+                GalleryItem::Drawing(drawing) => {
+                    self.selected.insert(drawing.id);
+                }
+                GalleryItem::Stack(stack) if !stack.is_trash => {
+                    let ids: Vec<GalleryRef> = self.drawings_in_stack(&stack.name).into_iter().map(|d| d.id.clone()).collect();
+                    self.selected.extend(ids);
+                }
+                GalleryItem::Stack(_) => {}
+            }
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+    }
+
+    pub fn prune_selection(&mut self) {
+        let live: BTreeSet<GalleryRef> = self.effective_drawings().map(|d| d.id.clone()).collect();
+        self.selected.retain(|id| live.contains(id));
+        if matches!(self.route, GalleryRoute::Trash) && self.trash_count() == 0 {
+            self.route = GalleryRoute::Root;
+            self.select_mode = false;
+            self.selected.clear();
+        }
+        if let GalleryRoute::Stack { name } = &self.route
+            && self.drawings_in_stack(name).is_empty()
+        {
+            self.route = GalleryRoute::Root;
+        }
+    }
+
+    pub fn selection_actions(
+        &self,
+        capabilities: GalleryCapabilities,
+        localization: &Localizer,
+    ) -> Vec<GalleryBulkAction> {
+        let count = self.selected.len();
+        let any = count > 0;
+        if matches!(self.route, GalleryRoute::Trash) {
+            return vec![
+                GalleryBulkAction {
+                    kind: GalleryBulkActionKind::Restore,
+                    label: localization.text(MessageId::GALLERY_ACTION_RESTORE).to_string(),
+                    enabled: any,
+                    destructive: false,
+                },
+                GalleryBulkAction {
+                    kind: GalleryBulkActionKind::DeletePermanently,
+                    label: localization.text(MessageId::GALLERY_ACTION_DELETE_PERMANENTLY).to_string(),
+                    enabled: any,
+                    destructive: true,
+                },
+            ];
+        }
+        let mut actions = vec![
+            GalleryBulkAction {
+                kind: GalleryBulkActionKind::Share,
+                label: localization
+                    .text(if capabilities.share_files {
+                        MessageId::GALLERY_ACTION_SHARE
+                    } else {
+                        MessageId::GALLERY_ACTION_EXPORT
+                    })
+                    .to_string(),
+                enabled: any,
+                destructive: false,
+            },
+            GalleryBulkAction {
+                kind: GalleryBulkActionKind::Duplicate,
+                label: localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
+                enabled: any,
+                destructive: false,
+            },
+        ];
+        if matches!(self.route, GalleryRoute::Root) {
+            actions.push(GalleryBulkAction {
+                kind: GalleryBulkActionKind::Stack,
+                label: localization.text(MessageId::GALLERY_ACTION_STACK).to_string(),
+                enabled: count >= 2,
+                destructive: false,
+            });
+        }
+        let any_on_device = self
+            .effective_drawings()
+            .any(|d| self.selected.contains(&d.id) && d.on_this_device);
+        if any_on_device && let Some(label) = self.move_to_primary_label(localization) {
+            actions.push(GalleryBulkAction {
+                kind: GalleryBulkActionKind::MoveToPrimary,
+                label,
+                enabled: true,
+                destructive: false,
+            });
+        }
+        actions.push(GalleryBulkAction {
+            kind: GalleryBulkActionKind::Delete,
+            label: localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
+            enabled: any,
+            destructive: true,
+        });
+        actions
+    }
+
+    pub fn item_context_menu(
+        &self,
+        item: &GalleryItem,
+        platform: Platform,
+        capabilities: GalleryCapabilities,
+        localization: &Localizer,
+    ) -> ContextMenu {
+        let cmd = |label: String, action: GalleryAction| {
+            ContextMenuItem::command(label, UiAction::Gallery { action })
+        };
+        match item {
+            GalleryItem::Drawing(drawing) if drawing.deleted_ms.is_some() => ContextMenu {
+                title: drawing.name.clone(),
+                sections: vec![
+                    vec![cmd(
+                        localization.text(MessageId::GALLERY_ACTION_RESTORE).to_string(),
+                        GalleryAction::Restore { targets: vec![drawing.id.clone()] },
+                    )],
+                    vec![cmd(
+                        localization.text(MessageId::GALLERY_ACTION_DELETE_PERMANENTLY).to_string(),
+                        GalleryAction::DeletePermanently { targets: vec![drawing.id.clone()] },
+                    )],
+                ],
+            },
+            GalleryItem::Drawing(drawing) => {
+                let mut primary = vec![
+                    cmd(
+                        localization.text(MessageId::GALLERY_ACTION_RENAME).to_string(),
+                        GalleryAction::BeginRename { target: RenameTarget::Drawing(drawing.id.clone()) },
+                    ),
+                    cmd(
+                        localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
+                        GalleryAction::Duplicate { targets: vec![drawing.id.clone()] },
+                    ),
+                ];
+                if drawing.stack.is_some() {
+                    primary.push(cmd(
+                        localization.text(MessageId::GALLERY_ACTION_UNSTACK).to_string(),
+                        GalleryAction::Unstack { targets: vec![drawing.id.clone()] },
+                    ));
+                }
+                if drawing.on_this_device && let Some(label) = self.move_to_primary_label(localization) {
+                    primary.push(cmd(
+                        label,
+                        GalleryAction::MoveToPrimary { targets: vec![drawing.id.clone()] },
+                    ));
+                }
+                let mut delivery = vec![cmd(
+                    localization
+                        .text(if capabilities.share_files {
+                            MessageId::GALLERY_ACTION_SHARE
+                        } else {
+                            MessageId::GALLERY_ACTION_EXPORT
+                        })
+                        .to_string(),
+                    GalleryAction::Share { targets: vec![drawing.id.clone()] },
+                )];
+                if capabilities.show_in_files {
+                    delivery.push(cmd(
+                        show_in_files_label(platform, localization).to_string(),
+                        GalleryAction::RevealInFiles { target: drawing.id.clone() },
+                    ));
+                }
+                ContextMenu {
+                    title: drawing.name.clone(),
+                    sections: vec![
+                        primary,
+                        delivery,
+                        vec![cmd(
+                            localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
+                            GalleryAction::Delete { targets: vec![drawing.id.clone()] },
+                        )],
+                    ],
+                }
+            }
+            GalleryItem::Stack(stack) if stack.is_trash => ContextMenu {
+                title: stack.name.clone(),
+                sections: vec![
+                    vec![cmd(
+                        localization.text(MessageId::GALLERY_ACTION_OPEN).to_string(),
+                        GalleryAction::EnterTrash,
+                    )],
+                    vec![cmd(
+                        localization.text(MessageId::GALLERY_ACTION_EMPTY_DELETED).to_string(),
+                        GalleryAction::EmptyTrash,
+                    )],
+                ],
+            },
+            GalleryItem::Stack(stack) => {
+                let members: Vec<GalleryRef> = self
+                    .drawings_in_stack(&stack.name)
+                    .into_iter()
+                    .map(|d| d.id.clone())
+                    .collect();
+                let mut actions = vec![
+                    cmd(
+                        localization.text(MessageId::GALLERY_ACTION_OPEN).to_string(),
+                        GalleryAction::EnterStack { name: stack.name.clone() },
+                    ),
+                    cmd(
+                        localization.text(MessageId::GALLERY_ACTION_RENAME).to_string(),
+                        GalleryAction::BeginRename { target: RenameTarget::Stack { name: stack.name.clone() } },
+                    ),
+                ];
+                if stack.has_on_this_device && let Some(label) = self.move_to_primary_label(localization) {
+                    let on_device: Vec<GalleryRef> = self
+                        .drawings_in_stack(&stack.name)
+                        .into_iter()
+                        .filter(|d| d.on_this_device)
+                        .map(|d| d.id.clone())
+                        .collect();
+                    if !on_device.is_empty() {
+                        actions.push(cmd(label, GalleryAction::MoveToPrimary { targets: on_device }));
+                    }
+                }
+                ContextMenu {
+                    title: stack.name.clone(),
+                    sections: vec![
+                        actions,
+                        vec![cmd(
+                            localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
+                            GalleryAction::Delete { targets: members },
+                        )],
+                    ],
+                }
+            }
+        }
+    }
+
+    pub fn banner_view(&self, localization: &Localizer) -> Option<GalleryBannerView> {
+        let state = self
+            .banner
+            .as_ref()
+            .or_else(|| self.primary_folder().map(|folder| &folder.access))?;
+        match state {
+            GalleryAccessState::Ready => None,
+            GalleryAccessState::Unreachable => {
+                let folder = self
+                    .primary_folder()
+                    .map(|folder| folder.label(localization))
+                    .unwrap_or_else(|| localization.text(MessageId::GALLERY_FOLDER_DOCUMENTS).to_string());
+                let mut args = FluentArgs::new();
+                args.set("folder", folder.as_str());
+                Some(GalleryBannerView {
+                    text: localization.format(MessageId::GALLERY_BANNER_UNREACHABLE, &args),
+                    actions: vec![GalleryBannerAction {
+                        kind: GalleryBannerActionKind::Retry,
+                        label: localization.text(MessageId::GALLERY_ACTION_RETRY).to_string(),
+                    }],
+                })
+            }
+            GalleryAccessState::ReadOnly => Some(GalleryBannerView {
+                text: localization.text(MessageId::GALLERY_BANNER_READ_ONLY).to_string(),
+                actions: vec![GalleryBannerAction {
+                    kind: GalleryBannerActionKind::SaveCopy,
+                    label: localization.text(MessageId::GALLERY_ACTION_SAVE_COPY).to_string(),
+                }],
+            }),
+            GalleryAccessState::DiskFull { name } => {
+                let mut args = FluentArgs::new();
+                args.set("name", name.as_str());
+                Some(GalleryBannerView {
+                    text: localization.format(MessageId::GALLERY_BANNER_DISK_FULL, &args),
+                    actions: vec![GalleryBannerAction {
+                        kind: GalleryBannerActionKind::SaveCopy,
+                        label: localization.text(MessageId::GALLERY_ACTION_SAVE_COPY).to_string(),
+                    }],
+                })
+            }
+            GalleryAccessState::ReconnectAvailable => Some(GalleryBannerView {
+                text: localization.text(MessageId::GALLERY_BANNER_RECONNECT_ANDROID).to_string(),
+                actions: vec![GalleryBannerAction {
+                    kind: GalleryBannerActionKind::ChooseFolder,
+                    label: localization.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER).to_string(),
+                }],
+            }),
+            GalleryAccessState::SafariEvictionRisk if !self.safari_notice_dismissed => Some(GalleryBannerView {
+                text: localization.text(MessageId::GALLERY_NOTICE_SAFARI_STORAGE).to_string(),
+                actions: vec![GalleryBannerAction {
+                    kind: GalleryBannerActionKind::Dismiss,
+                    label: localization.text(MessageId::COMMON_CLOSE).to_string(),
+                }],
+            }),
+            GalleryAccessState::SafariEvictionRisk => None,
+        }
+    }
+
+    pub fn view(
+        &self,
+        capabilities: GalleryCapabilities,
+        can_return_to_canvas: bool,
+        localization: &Localizer,
+    ) -> GalleryView {
+        let items = self.visible_items(localization);
+        let (title, subtitle, back_label, trash_note) = match &self.route {
+            GalleryRoute::Root => (
+                localization.text(MessageId::GALLERY_TITLE).to_string(),
+                self.primary_folder().map(|f| f.subtitle(localization)).unwrap_or_default(),
+                None,
+                None,
+            ),
+            GalleryRoute::Stack { name } => (
+                name.clone(),
+                {
+                    let mut args = FluentArgs::new();
+                    args.set("count", items.len());
+                    localization.format(MessageId::GALLERY_STACK_COUNT, &args)
+                },
+                Some(localization.text(MessageId::GALLERY_BACK).to_string()),
+                None,
+            ),
+            GalleryRoute::Trash => (
+                localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
+                {
+                    let mut args = FluentArgs::new();
+                    args.set("count", items.len());
+                    localization.format(MessageId::GALLERY_STACK_COUNT, &args)
+                },
+                Some(localization.text(MessageId::GALLERY_BACK).to_string()),
+                Some(localization.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE).to_string()),
+            ),
+        };
+        let has_open_tab = self
+            .effective_drawings()
+            .any(|d| d.deleted_ms.is_none() && d.open_tab.is_some());
+        let empty = self.listed
+            && items.is_empty()
+            && self.saving_count == 0
+            && !self.creating_new
+            && !has_open_tab;
+        GalleryView {
+            screen: self.screen,
+            route: self.route.clone(),
+            title,
+            subtitle,
+            back_label,
+            items,
+            empty,
+            select_mode: self.select_mode,
+            selected_count: self.selected.len(),
+            bulk_actions: self.selection_actions(capabilities, localization),
+            rename: self.rename.clone(),
+            banner: self.banner_view(localization),
+            can_return_to_canvas,
+            trash_note,
+            active_canvas_size: None,
+            active_paper_color: None,
+        }
+    }
+}

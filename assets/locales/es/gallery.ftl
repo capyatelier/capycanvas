@@ -1,0 +1,75 @@
+gallery-title = Dibujos
+gallery-description = Explora y abre dibujos
+gallery-empty-new = Nuevo dibujo
+gallery-empty-import = Importar…
+gallery-select = Seleccionar
+gallery-select-all = Seleccionar todo
+gallery-select-done = Listo
+gallery-selected-count = { $count ->
+    [one] { $count } seleccionado
+   *[other] { $count } seleccionados
+}
+gallery-import = Importar…
+gallery-new-drawing = Nuevo dibujo…
+gallery-back = Dibujos
+gallery-stack-default-name = Pila
+gallery-stack-count = { $count ->
+    [one] { $count } dibujo
+   *[other] { $count } dibujos
+}
+gallery-recently-deleted = Eliminados recientemente
+gallery-recently-deleted-note = Los dibujos aquí se borran después de 30 días.
+gallery-badge-open = Abierto
+gallery-badge-on-device = En este dispositivo
+gallery-badge-cloud = Sin descargar
+gallery-badge-downloading = Descargando…
+gallery-action-open = Abrir
+gallery-action-rename = Renombrar
+gallery-action-duplicate = Duplicar
+gallery-action-stack = Apilar
+gallery-action-unstack = Sacar de la pila
+gallery-action-share = Compartir…
+gallery-action-export = Exportar…
+gallery-action-save-copy = Guardar una copia…
+gallery-action-show-in-files = Mostrar en Archivos
+gallery-action-show-in-finder = Mostrar en Finder
+gallery-action-show-in-explorer = Mostrar en el Explorador
+gallery-action-move-to-folder = Mover a { $folder }
+gallery-action-delete = Eliminar
+gallery-action-restore = Restaurar
+gallery-action-delete-permanently = Eliminar permanentemente
+gallery-action-empty-deleted = Vaciar eliminados recientemente…
+gallery-action-retry = Reintentar
+gallery-action-choose-folder = Elegir carpeta…
+gallery-action-reconnect-folder = Reconectar carpeta…
+gallery-folder-documents = Documentos
+gallery-folder-icloud = iCloud Drive
+gallery-folder-on-device = En este dispositivo
+gallery-folder-browser = Este navegador
+gallery-notice-conflict = Se conservaron ambas copias de «{ $name }». Tu copia se guardó como «{ $copy }».
+gallery-notice-icloud-off = iCloud Drive está desactivado. Los nuevos dibujos se guardan en este dispositivo.
+gallery-notice-icloud-on = iCloud Drive está activado. Los nuevos dibujos se guardan en iCloud Drive.
+gallery-notice-safari-storage = Safari puede eliminar los dibujos guardados en el navegador si no abres Capy Canvas durante 7 días. Añádelo a la pantalla de inicio o exporta copias.
+gallery-banner-unreachable = No se puede acceder a { $folder }. Por ahora, los nuevos dibujos se guardan en este dispositivo.
+gallery-banner-read-only = Tu carpeta de dibujos es de solo lectura. Guarda una copia en otro lugar para conservar los cambios.
+gallery-banner-disk-full = No hay espacio suficiente para guardar «{ $name }». Libera espacio o guarda una copia en otro lugar.
+gallery-banner-reconnect-android = ¿Ya tienes dibujos en Documents/Capy Canvas? Elige esa carpeta para mostrarlos aquí.
+gallery-error-name-empty = Escribe un nombre.
+gallery-error-name-characters = Los nombres no pueden incluir /, \, :, *, ?, ", <, > ni |.
+gallery-error-name-leading-dot = Los nombres no pueden empezar con un punto.
+gallery-error-name-trailing = Los nombres no pueden terminar con un espacio ni con un punto.
+gallery-error-name-reserved = Ese nombre no puede usarse para un archivo.
+gallery-error-name-too-long = Ese nombre es demasiado largo.
+gallery-error-name-exists = Ya existe un dibujo llamado «{ $name }» aquí.
+gallery-error-stack-exists = Ya existe una pila llamada «{ $name }».
+gallery-confirm-empty-deleted = { $count ->
+    [one] ¿Eliminar permanentemente { $count } dibujo? Esta acción no se puede deshacer.
+   *[other] ¿Eliminar permanentemente { $count } dibujos? Esta acción no se puede deshacer.
+}
+gallery-confirm-delete-permanently = ¿Eliminar permanentemente «{ $name }»? Esta acción no se puede deshacer.
+gallery-a11y-drawing = { $name }, { $width } por { $height }
+gallery-a11y-drawing-open = { $name }, { $width } por { $height }, abierto
+gallery-a11y-stack = { $count ->
+    [one] { $name }, { $count } dibujo
+   *[other] { $name }, { $count } dibujos
+}

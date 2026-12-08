@@ -36,6 +36,8 @@ mod camera;
 mod zoom_tool;
 pub use zoom_tool::{ZoomDirection, ZoomDrag, ZoomToolAction, ZoomToolSettings};
 mod document_tabs;
+pub mod gallery;
+pub use gallery::*;
 mod phone;
 mod dialog_presentation;
 mod menu_presentation;
@@ -390,6 +392,7 @@ pub const FILE_MENU: MenuSpec = MenuSpec {
     id: ApplicationMenu::File,
     sections: &[
         &[
+            CommandId::Gallery,
             CommandId::NewDocument,
             CommandId::OpenDocument,
             CommandId::ImportImage,
@@ -677,6 +680,7 @@ command_ids! {
     Website,
     SourceCode,
     Drawings,
+    Gallery,
     ShowCanvasActionBar,
     TransformFlipHorizontal,
     TransformFlipVertical,
@@ -1006,6 +1010,7 @@ impl CommandId {
             Self::ResetLayout => "reset-layout",
             Self::PutBackBubbles => "toolbar",
             Self::NewWindow | Self::Drawings => "new-window",
+            Self::Gallery => "gallery",
             Self::CloseWindow => "close",
             Self::ShowCanvasActionBar => "toolbar",
             Self::TransformFlipHorizontal => "flip-horizontal",
@@ -1325,6 +1330,7 @@ impl CommandId {
             Self::NewWindow => MessageId::COMMAND_NEW_WINDOW,
             Self::CloseWindow => MessageId::COMMAND_CLOSE_WINDOW,
             Self::Drawings => MessageId::COMMAND_DRAWINGS,
+            Self::Gallery => MessageId::COMMAND_GALLERY,
             Self::ShowCanvasActionBar => MessageId::COMMAND_SHOW_CANVAS_ACTION_BAR,
             Self::TransformFlipHorizontal => MessageId::COMMAND_TRANSFORM_FLIP_HORIZONTAL,
             Self::TransformFlipVertical => MessageId::COMMAND_TRANSFORM_FLIP_VERTICAL,
@@ -1782,6 +1788,7 @@ pub struct UiState {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiAction {
     Phone { action: PhoneAction },
+    Gallery { action: GalleryAction },
     TextEdit { action: TextEditAction },
     DrawingTabOrder { redo: bool },
     FileDrop { id: u32, intent: ImportIntent },

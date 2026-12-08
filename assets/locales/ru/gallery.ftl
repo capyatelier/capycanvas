@@ -1,0 +1,75 @@
+gallery-title = Рисунки
+gallery-description = Просмотр и открытие рисунков
+gallery-empty-new = Новый рисунок
+gallery-empty-import = Импорт…
+gallery-select = Выбрать
+gallery-select-all = Выбрать все
+gallery-select-done = Готово
+gallery-selected-count = Выбрано: { $count }
+gallery-import = Импорт…
+gallery-new-drawing = Новый рисунок…
+gallery-back = Рисунки
+gallery-stack-default-name = Стопка
+gallery-stack-count = { $count ->
+    [one] { $count } рисунок
+    [few] { $count } рисунка
+   *[many] { $count } рисунков
+}
+gallery-recently-deleted = Недавно удалённые
+gallery-recently-deleted-note = Рисунки отсюда удаляются через 30 дней.
+gallery-badge-open = Открыт
+gallery-badge-on-device = На этом устройстве
+gallery-badge-cloud = Не загружен
+gallery-badge-downloading = Загрузка…
+gallery-action-open = Открыть
+gallery-action-rename = Переименовать
+gallery-action-duplicate = Дублировать
+gallery-action-stack = Собрать в стопку
+gallery-action-unstack = Убрать из стопки
+gallery-action-share = Поделиться…
+gallery-action-export = Экспорт…
+gallery-action-save-copy = Сохранить копию…
+gallery-action-show-in-files = Показать в «Файлах»
+gallery-action-show-in-finder = Показать в Finder
+gallery-action-show-in-explorer = Показать в Проводнике
+gallery-action-move-to-folder = Переместить в { $folder }
+gallery-action-delete = Удалить
+gallery-action-restore = Восстановить
+gallery-action-delete-permanently = Удалить навсегда
+gallery-action-empty-deleted = Очистить «Недавно удалённые»…
+gallery-action-retry = Повторить
+gallery-action-choose-folder = Выбрать папку…
+gallery-action-reconnect-folder = Подключить папку снова…
+gallery-folder-documents = Документы
+gallery-folder-icloud = iCloud Drive
+gallery-folder-on-device = На этом устройстве
+gallery-folder-browser = Этот браузер
+gallery-notice-conflict = Сохранены обе копии «{ $name }». Ваша копия сохранена как «{ $copy }».
+gallery-notice-icloud-off = iCloud Drive выключен. Новые рисунки сохраняются на этом устройстве.
+gallery-notice-icloud-on = iCloud Drive включён. Новые рисунки сохраняются в iCloud Drive.
+gallery-notice-safari-storage = Safari может удалить рисунки, хранящиеся в браузере, если не открывать Capy Canvas 7 дней. Добавьте приложение на экран «Домой» или экспортируйте копии.
+gallery-banner-unreachable = Не удаётся открыть { $folder }. Пока новые рисунки сохраняются на этом устройстве.
+gallery-banner-read-only = Папка с рисунками доступна только для чтения. Сохраните копию в другое место, чтобы не потерять изменения.
+gallery-banner-disk-full = Недостаточно места для сохранения «{ $name }». Освободите место или сохраните копию в другое место.
+gallery-banner-reconnect-android = В Documents/Capy Canvas уже есть рисунки? Выберите эту папку, чтобы показать их здесь.
+gallery-error-name-empty = Введите название.
+gallery-error-name-characters = Название не может содержать /, \, :, *, ?, ", <, > или |.
+gallery-error-name-leading-dot = Название не может начинаться с точки.
+gallery-error-name-trailing = Название не может заканчиваться пробелом или точкой.
+gallery-error-name-reserved = Это имя нельзя использовать для файла.
+gallery-error-name-too-long = Слишком длинное название.
+gallery-error-name-exists = Рисунок с названием «{ $name }» уже есть здесь.
+gallery-error-stack-exists = Стопка с названием «{ $name }» уже есть.
+gallery-confirm-empty-deleted = { $count ->
+    [one] Удалить навсегда { $count } рисунок? Это действие нельзя отменить.
+    [few] Удалить навсегда { $count } рисунка? Это действие нельзя отменить.
+   *[many] Удалить навсегда { $count } рисунков? Это действие нельзя отменить.
+}
+gallery-confirm-delete-permanently = Удалить «{ $name }» навсегда? Это действие нельзя отменить.
+gallery-a11y-drawing = { $name }, { $width } на { $height }
+gallery-a11y-drawing-open = { $name }, { $width } на { $height }, открыт
+gallery-a11y-stack = { $count ->
+    [one] { $name }, { $count } рисунок
+    [few] { $name }, { $count } рисунка
+   *[many] { $name }, { $count } рисунков
+}

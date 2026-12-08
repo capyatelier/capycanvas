@@ -3459,6 +3459,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (mut changed, mut wake) = match action {
             UiAction::TextEdit { .. } => return Err("Text editing runs in the focused text field".into()),
             UiAction::DrawingTabOrder { .. } => return Err("The drawing tab order belongs to the document owner".into()),
+            UiAction::Gallery { action } => {
+                self.request(HostRequestKind::Gallery { action })?;
+                (HOST, false)
+            }
             UiAction::Phone { action } => {
                 let mut cancelled = 0;
                 match action {
@@ -6484,6 +6488,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::Drawings => {
                 self.request(HostRequestKind::Drawings)?;
+                Ok((HOST, false))
+            }
+            CommandId::Gallery => {
+                self.request(HostRequestKind::Gallery { action: GalleryAction::OpenScreen })?;
                 Ok((HOST, false))
             }
             CommandId::ShowCanvasActionBar => {

@@ -45,6 +45,7 @@ fn generate(directory:&Path)->SessionDocumentState {
         capture.state.camera.center=[12.,34.];capture.state.camera.rotation=0.25;capture.state.camera.flipped=[true,true];
         capture.state.camera.zoom_locked=true;capture.state.camera.rotation_locked=true;
         capture.state.unsaved_name=Some("Coverage drawing".into());capture.state.unpublished=true;capture.state.recovered=true;
+        capture.state.gallery=Some(crate::DocumentOrigin::Gallery {folder:crate::FolderId::primary(),entry:crate::GalleryEntryId::new("Coverage.capy").unwrap()});
         let mut store=pollster::block_on(layer_core::package::session_store::SessionStore::open(&directory.join(key))).unwrap();
         pollster::block_on(capture.checkpoint(&mut store,&AtomicBool::new(false))).unwrap();
         drop(store);std::fs::remove_file(directory.join(key).join(".lock")).unwrap();

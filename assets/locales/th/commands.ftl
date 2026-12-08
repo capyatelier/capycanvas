@@ -18,6 +18,7 @@ command-rasterize-source = แปลงต้นฉบับเป็นรา�
 command-rasterize-layer = แปลงเลเยอร์เป็นราสเตอร์
 command-convert-to-object = แปลงเป็นเลเยอร์วัตถุ
 command-rasterize-and-apply-mask = แปลงเป็นราสเตอร์และใช้มาสก์
+command-gallery = แกลเลอรี
 command-new-document = ใหม่…
 command-open-document = เปิด…
 command-save-document = บันทึก

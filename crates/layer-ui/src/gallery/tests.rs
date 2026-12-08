@@ -1,0 +1,430 @@
+use super::*;
+use crate::{DestinationFingerprint, Localizer, Platform, UiLanguage};
+
+fn fp(byte: u8) -> DestinationFingerprint {
+    DestinationFingerprint {
+        bytes: 1024 + u64::from(byte),
+        sha256: format!("{:064x}", byte),
+    }
+}
+
+fn drawing(folder: FolderId, path: &str, name: &str, stack: Option<&str>, modified_ms: u64) -> GalleryDrawing {
+    GalleryDrawing {
+        id: GalleryRef {
+            folder: folder.clone(),
+            entry: GalleryEntryId::new(path).unwrap(),
+        },
+        name: name.into(),
+        stack: stack.map(str::to_owned),
+        canvas_size: Some([4096, 3072]),
+        modified_ms,
+        bytes: 4096,
+        cloud: CloudState::Local,
+        on_this_device: folder == FolderId::fallback(),
+        open_tab: None,
+        deleted_ms: None,
+        original_stack: None,
+    }
+}
+
+#[test]
+fn naming_validates_cross_platform_rules_and_collisions() {
+    let en = Localizer::shared(UiLanguage::English);
+    assert_eq!(validate_name("Harbour at dusk").unwrap(), "Harbour at dusk");
+    assert_eq!(validate_name("   ").unwrap_err(), NameError::Empty);
+    assert_eq!(validate_name("a/b").unwrap_err(), NameError::InvalidCharacters);
+    assert_eq!(validate_name("a\\b").unwrap_err(), NameError::InvalidCharacters);
+    assert_eq!(validate_name("a:b").unwrap_err(), NameError::InvalidCharacters);
+    assert_eq!(validate_name("a*b?").unwrap_err(), NameError::InvalidCharacters);
+    assert_eq!(validate_name("a\nb").unwrap_err(), NameError::InvalidCharacters);
+    assert_eq!(validate_name(".hidden").unwrap_err(), NameError::LeadingDot);
+    assert_eq!(validate_name("trailing.").unwrap_err(), NameError::TrailingDotOrSpace);
+    assert_eq!(validate_name("trailing ").unwrap_err(), NameError::TrailingDotOrSpace);
+    assert_eq!(validate_name("CON").unwrap_err(), NameError::Reserved);
+    assert_eq!(validate_name("lpt1.txt").unwrap_err(), NameError::Reserved);
+    assert_eq!(validate_name(&"a".repeat(MAX_NAME_BYTES + 1)).unwrap_err(), NameError::TooLong);
+    assert!(!NameError::Reserved.message(&en).is_empty());
+
+    assert_eq!(
+        validate_drawing_name("harbour", &["Harbour"], None).unwrap_err(),
+        NameError::AlreadyExists { name: "harbour".into() }
+    );
+    assert_eq!(validate_drawing_name("harbour", &["Harbour"], Some("Harbour")).unwrap(), "harbour");
+    assert_eq!(
+        validate_stack_name("Commissions", &["commissions"], None).unwrap_err(),
+        NameError::StackExists { name: "Commissions".into() }
+    );
+
+    assert_eq!(unique_name("Harbour", &["Harbour", "harbour 2"]), "Harbour 3");
+    assert_eq!(next_untitled_number(&[], &en), 1);
+    assert_eq!(next_untitled_number(&["Untitled 1", "untitled 2"], &en), 3);
+    assert_eq!(next_untitled_name(&["Untitled 1", "untitled 2"], &en), "Untitled 3");
+    assert_eq!(conflict_copy_name("Harbour", "iPad", &[]), "Harbour (iPad)");
+    assert_eq!(conflict_copy_name("Harbour", "iPad", &["Harbour (iPad)"]), "Harbour (iPad) 2");
+    assert_eq!(sanitize_name("..bad:name/file*.capy.", "Drawing"), "bad name file");
+    assert_eq!(sanitize_name("CON.capy", "Drawing"), "Drawing");
+}
+
+#[test]
+fn save_schedule_coalesces_pauses_and_handles_staged_blanks() {
+    let mut staged = GallerySaveSchedule::for_staged_blank(1);
+    assert!(staged.is_staged_untouched());
+    assert!(!staged.is_dirty(1));
+    assert!(!staged.should_write(GallerySaveTrigger::LeaveToGallery, 1, 500_000));
+    assert!(!staged.should_write(GallerySaveTrigger::Quit, 1, 500_000));
+    assert!(staged.should_write(GallerySaveTrigger::ManualSave, 1, 100));
+
+    staged.note_edit(2, 10_000);
+    assert!(!staged.is_staged_untouched());
+    assert!(staged.is_dirty(2));
+    assert_eq!(staged.next_due_ms(2), Some(10_000 + GALLERY_IDLE_SAVE_MS));
+    assert!(!staged.should_write(GallerySaveTrigger::IdlePause, 2, 10_000 + GALLERY_IDLE_SAVE_MS - 1));
+    assert!(staged.should_write(GallerySaveTrigger::IdlePause, 2, 10_000 + GALLERY_IDLE_SAVE_MS));
+    assert!(staged.should_write(GallerySaveTrigger::LeaveToGallery, 2, 10_001));
+    assert!(staged.should_write(GallerySaveTrigger::Background, 2, 10_001));
+    assert!(staged.should_write(GallerySaveTrigger::SwitchTab, 2, 10_001));
+
+    staged.begin_write(2);
+    assert!(!staged.should_write(GallerySaveTrigger::Quit, 2, 20_000));
+    staged.note_edit(3, 15_000);
+    staged.finish_write(2, true, 3, 16_000);
+    assert!(staged.is_dirty(3));
+    assert!(staged.should_write(GallerySaveTrigger::LeaveToGallery, 3, 16_001));
+
+    staged.begin_write(3);
+    staged.finish_write(3, true, 3, 17_000);
+    assert!(!staged.is_dirty(3));
+    assert_eq!(staged.next_due_ms(3), None);
+    assert!(!staged.should_write(GallerySaveTrigger::LeaveToGallery, 3, 500_000));
+}
+
+#[test]
+fn conflict_policy_never_merges_and_restores_deleted_open_drawings() {
+    let a = fp(1);
+    let b = fp(2);
+    assert_eq!(resolve_open_conflict(false, Some(&a), &FileObservation::Present(a.clone())), OpenConflictAction::UseOpenTab);
+    assert_eq!(resolve_open_conflict(false, Some(&a), &FileObservation::Present(b.clone())), OpenConflictAction::ReloadRemoteDropUndo);
+    assert_eq!(resolve_open_conflict(true, Some(&a), &FileObservation::Present(b.clone())), OpenConflictAction::KeepLocalDirty);
+    assert_eq!(resolve_open_conflict(true, Some(&a), &FileObservation::Missing), OpenConflictAction::UseOpenTab);
+    assert_eq!(resolve_open_conflict(false, Some(&a), &FileObservation::Unreadable), OpenConflictAction::DeferOffline);
+
+    assert_eq!(resolve_save_conflict("Harbour", "iPad", &[], Some(&a), &FileObservation::Present(a.clone())), SaveConflictAction::WriteInPlace);
+    assert_eq!(resolve_save_conflict("Harbour", "iPad", &[], Some(&a), &FileObservation::Missing), SaveConflictAction::WriteInPlace);
+    assert_eq!(
+        resolve_save_conflict("Harbour", "iPad", &["Harbour (iPad)"], Some(&a), &FileObservation::Present(b)),
+        SaveConflictAction::WriteConflictCopy { copy_name: "Harbour (iPad) 2".into() }
+    );
+    assert_eq!(resolve_save_conflict("Harbour", "iPad", &[], Some(&a), &FileObservation::Unreadable), SaveConflictAction::DeferOffline);
+}
+
+#[test]
+fn trash_retention_is_30_days_lenient_and_clock_safe() {
+    let raw = br#"{"entries":{"a.capy":{"deleted_ms":1000,"original_stack":"Studies","future":1},"bad":"nope"},"unknown":true}"#;
+    let index = TrashIndex::parse_lenient(raw);
+    assert_eq!(index.deleted_ms("a.capy", 99), 1000);
+    assert_eq!(index.original_stack("a.capy"), Some("Studies"));
+    assert_eq!(index.deleted_ms("missing.capy", 55), 55);
+    assert_eq!(TrashIndex::parse_lenient(b"{broken").entries.len(), 0);
+
+    let now = 1000 + GALLERY_TRASH_RETENTION_MS;
+    assert_eq!(expired_trash_files([("old.capy", 1000), ("fresh.capy", 1001), ("future.capy", now + 500)], now), vec!["old.capy"]);
+    assert!(expired_trash_files([("old.capy", 5000)], 1000).is_empty());
+
+    assert_eq!(
+        restore_target("Fern", Some("Studies"), &["Fern"]),
+        (Some("Studies".into()), "Fern 2".into())
+    );
+}
+
+#[test]
+fn launch_screen_follows_first_launch_and_last_screen_rules() {
+    assert_eq!(launch_screen(None, false, false), ScreenMode::Canvas);
+    assert_eq!(launch_screen(None, false, true), ScreenMode::Gallery);
+    assert_eq!(launch_screen(Some(ScreenMode::Gallery), true, false), ScreenMode::Gallery);
+    assert_eq!(launch_screen(Some(ScreenMode::Canvas), true, true), ScreenMode::Canvas);
+    assert_eq!(launch_screen(None, true, true), ScreenMode::Canvas);
+}
+
+#[test]
+fn gallery_state_merges_fallback_folders_stacks_and_hides_empty_trash() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        folders: vec![
+            GalleryFolder {
+                id: FolderId::primary(),
+                role: FolderRole::Primary,
+                kind: GalleryFolderKind::ICloudDrive,
+                access: GalleryAccessState::Ready,
+            },
+            GalleryFolder {
+                id: FolderId::fallback(),
+                role: FolderRole::Fallback,
+                kind: GalleryFolderKind::OnDevice,
+                access: GalleryAccessState::Ready,
+            },
+        ],
+        drawings: vec![
+            drawing(FolderId::primary(), "A.capy", "A", None, 200),
+            drawing(FolderId::fallback(), "Local.capy", "Local", None, 300),
+            drawing(FolderId::primary(), "Work/P1.capy", "P1", Some("Work"), 150),
+            drawing(FolderId::fallback(), "Work/P2.capy", "P2", Some("Work"), 250),
+        ],
+        ..Default::default()
+    };
+
+    let items = state.visible_items(&en);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].name(), "Local");
+    assert_eq!(items[1].name(), "Work");
+    assert_eq!(items[2].name(), "A");
+    let GalleryItem::Stack(stack) = &items[1] else { panic!("expected stack") };
+    assert_eq!(stack.count, 2);
+    assert!(!stack.is_trash);
+    assert!(stack.has_on_this_device);
+
+    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
+    let local_menu = state.item_context_menu(&items[0], Platform::Mac, caps, &en);
+    assert!(local_menu.sections.iter().flatten().any(|item| item.label == "Move to iCloud Drive"));
+    assert!(local_menu.sections.iter().flatten().any(|item| item.label == "Show in Finder"));
+
+    let primary_menu = state.item_context_menu(&items[2], Platform::Windows, caps, &en);
+    assert!(!primary_menu.sections.iter().flatten().any(|item| item.label == "Move to iCloud Drive"));
+    assert!(primary_menu.sections.iter().flatten().any(|item| item.label == "Show in Explorer"));
+
+    let mut deleted = drawing(FolderId::primary(), ".recently-deleted/Old.capy", "Old", None, 100);
+    deleted.deleted_ms = Some(400);
+    state.drawings.push(deleted);
+    let with_trash = state.visible_items(&en);
+    assert_eq!(with_trash.len(), 4);
+    assert!(matches!(&with_trash[3], GalleryItem::Stack(s) if s.is_trash && s.count == 1));
+
+    state.toggle_select_mode();
+    let local_id = GalleryRef { folder: FolderId::fallback(), entry: GalleryEntryId::new("Local.capy").unwrap() };
+    state.toggle_select(local_id);
+    let actions = state.selection_actions(caps, &en);
+    assert!(actions.iter().any(|a| a.kind == GalleryBulkActionKind::MoveToPrimary && a.label == "Move to iCloud Drive"));
+}
+
+#[test]
+fn gallery_command_is_placed_in_every_built_in_workspace_menu_and_shortcut() {
+    use crate::{CommandId, HeaderItem, HeaderZone, Panel, ToolbarControl, WorkspacePreset};
+    let gallery_control = ToolbarControl::Command { command: CommandId::Gallery };
+    assert!(!crate::BubbleSource::tears_without_hold(gallery_control));
+    assert_eq!(crate::FILE_MENU.sections[0][0], CommandId::Gallery);
+    for platform in Platform::ALL {
+        let defs = crate::shortcuts::definitions(platform);
+        let (_, section) = defs.iter().find(|(d, _)| d.id == CommandId::Gallery.shortcut_id()).expect("Gallery shortcut");
+        assert_eq!(*section, crate::shortcuts::ShortcutSection::File);
+        let chords = crate::shortcuts::defaults(&CommandId::Gallery.shortcut_id());
+        assert_eq!(chords.len(), 1, "{platform:?}");
+        assert!(chords[0].available(platform), "shortcut must be available on {platform:?}");
+        assert_eq!(chords[0].key, "g");
+        assert!(chords[0].command && chords[0].shift && !chords[0].alt);
+
+        let sketch = WorkspacePreset::Painter.layout(platform);
+        let left: Vec<_> = sketch.header.zones[HeaderZone::Left.index()].iter().map(|e| e.item).collect();
+        let capy_pos = left.iter().position(|i| *i == HeaderItem::Capy).unwrap();
+        let gallery_pos = left.iter().position(|i| *i == HeaderItem::Tool { control: gallery_control }).unwrap();
+        assert_eq!(gallery_pos, capy_pos + 1, "Sketch puts Gallery right of Capy on {platform:?}");
+        if platform != Platform::Mac {
+            let menu_pos = left.iter().position(|i| *i == HeaderItem::Menu).unwrap();
+            assert_eq!(gallery_pos + 1, menu_pos, "Sketch puts Gallery left of Menu on {platform:?}");
+            assert!(left[gallery_pos].joins_bar() && left[menu_pos].joins_bar());
+        }
+
+        let paint = WorkspacePreset::Illustrator.layout(platform);
+        let paint_cmds: Vec<_> = paint.panel(Panel::Commands).unwrap().tiles().iter().map(|t| t.control).collect();
+        assert_eq!(paint_cmds[0], gallery_control);
+        if CommandId::OneFingerDrag.available_on(platform) {
+            assert_eq!(paint_cmds[1], ToolbarControl::Command { command: CommandId::OneFingerDrag });
+        } else {
+            assert_eq!(paint_cmds[1], ToolbarControl::Divider);
+        }
+
+        let photo = WorkspacePreset::Photographer.layout(platform);
+        let photo_cmds: Vec<_> = photo.panel(Panel::Commands).unwrap().tiles().iter().map(|t| t.control).collect();
+        assert_eq!(photo_cmds[0], gallery_control);
+        assert_eq!(photo_cmds[1], ToolbarControl::Command { command: CommandId::NewDocument });
+    }
+}
+
+#[test]
+fn pre_gallery_built_in_layouts_receive_gallery_once_and_respect_user_removal() {
+    use crate::{CommandId, HeaderItem, HeaderZone, Panel, ToolbarControl, WorkspacePreset};
+    let gallery_control = ToolbarControl::Command { command: CommandId::Gallery };
+    for preset in WorkspacePreset::ALL {
+        let mut legacy = preset.layout(Platform::Gtk);
+        legacy.gallery_placed = false;
+        for zone in &mut legacy.header.zones {
+            zone.retain(|e| e.item != HeaderItem::Tool { control: gallery_control });
+        }
+        for panel in &mut legacy.panels {
+            if let Ok(tiles) = panel.tiles_mut() {
+                tiles.retain(|t| t.control != gallery_control);
+            }
+        }
+        assert!(!legacy.has_gallery_command());
+        legacy.resolve_gallery_defaults(preset).unwrap();
+        assert!(legacy.gallery_placed);
+        assert!(legacy.has_gallery_command());
+        legacy.validate().unwrap();
+        match preset {
+            WorkspacePreset::Painter => {
+                let left: Vec<_> = legacy.header.zones[HeaderZone::Left.index()].iter().map(|e| e.item).collect();
+                let g = left.iter().position(|i| *i == HeaderItem::Tool { control: gallery_control }).unwrap();
+                let m = left.iter().position(|i| *i == HeaderItem::Menu).unwrap();
+                assert_eq!(g + 1, m);
+            }
+            WorkspacePreset::Illustrator => {
+                let cmds: Vec<_> = legacy.panel(Panel::Commands).unwrap().tiles().iter().map(|t| t.control).collect();
+                assert_eq!(cmds[0], gallery_control);
+                assert_eq!(cmds[1], ToolbarControl::Command { command: CommandId::OneFingerDrag });
+            }
+            WorkspacePreset::Photographer => {
+                let cmds: Vec<_> = legacy.panel(Panel::Commands).unwrap().tiles().iter().map(|t| t.control).collect();
+                assert_eq!(cmds[0], gallery_control);
+                assert_eq!(cmds[1], ToolbarControl::Command { command: CommandId::NewDocument });
+            }
+        }
+        for zone in &mut legacy.header.zones {
+            zone.retain(|e| e.item != HeaderItem::Tool { control: gallery_control });
+        }
+        for panel in &mut legacy.panels {
+            if let Ok(tiles) = panel.tiles_mut() {
+                tiles.retain(|t| t.control != gallery_control);
+            }
+        }
+        legacy.resolve_gallery_defaults(preset).unwrap();
+        assert!(!legacy.has_gallery_command(), "explicit user removal must not be re-added");
+    }
+}
+
+#[test]
+fn gallery_drawings_close_without_prompt_while_external_drawings_still_ask() {
+    use crate::{DocumentRequest, HostRequestKind, LayerAction, session::test_support::{layer, session}};
+    let mut gallery_session = session(Platform::Gtk);
+    gallery_session.set_document_origin(DocumentOrigin::Gallery {
+        folder: FolderId::primary(),
+        entry: GalleryEntryId::new("Study.capy").unwrap(),
+    }).unwrap();
+    layer(&mut gallery_session, LayerAction::New { group: false, clipped: false });
+    assert!(gallery_session.state().document_file.modified);
+    gallery_session.request_document_close().unwrap();
+    assert!(gallery_session.state().document_file.close_ready);
+    assert!(!gallery_session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::ConfirmClose { .. } })));
+
+    let mut external_session = session(Platform::Gtk);
+    layer(&mut external_session, LayerAction::New { group: false, clipped: false });
+    external_session.request_document_close().unwrap();
+    assert!(!external_session.state().document_file.close_ready);
+    assert!(external_session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::ConfirmClose { .. } })));
+
+    let untitled_state = external_session.capture_session().unwrap().state;
+    assert!(untitled_state.upgrades_to_gallery());
+    let manifest = crate::SessionManifest::default().with_last_screen(ScreenMode::Gallery).unwrap();
+    assert_eq!(manifest.last_screen, Some(ScreenMode::Gallery));
+    let round_trip = crate::SessionManifest::parse(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(round_trip.last_screen, Some(ScreenMode::Gallery));
+}
+
+#[test]
+fn save_folder_policy_and_localized_folder_labels() {
+    let en = Localizer::shared(UiLanguage::English);
+    let de = Localizer::shared(UiLanguage::German);
+    let ja = Localizer::shared(UiLanguage::Japanese);
+
+    assert_eq!(GalleryFolderKind::Documents { folder_name: None }.label(&en), "Documents");
+    assert_eq!(GalleryFolderKind::Documents { folder_name: None }.label(&de), "Dokumente");
+    assert_eq!(GalleryFolderKind::Documents { folder_name: None }.label(&ja), "書類");
+    assert_eq!(
+        GalleryFolderKind::Documents { folder_name: Some("Dokumente".into()) }.label(&en),
+        "Dokumente"
+    );
+    assert_eq!(GalleryFolderKind::OnDevice.label(&en), "On this device");
+    assert_eq!(GalleryFolderKind::ICloudDrive.label(&en), "iCloud Drive");
+    assert_eq!(GalleryFolderKind::Browser.label(&en), "This browser");
+
+    let mut state = GalleryState {
+        folders: vec![
+            GalleryFolder {
+                id: FolderId::primary(),
+                role: FolderRole::Primary,
+                kind: GalleryFolderKind::Documents { folder_name: Some("Dokumente".into()) },
+                access: GalleryAccessState::Unreachable,
+            },
+            GalleryFolder {
+                id: FolderId::fallback(),
+                role: FolderRole::Fallback,
+                kind: GalleryFolderKind::OnDevice,
+                access: GalleryAccessState::Ready,
+            },
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(state.save_folder_id(), FolderId::fallback());
+    assert_eq!(state.move_to_primary_label(&en), None);
+    let banner = state.banner_view(&en).expect("unreachable notice");
+    assert_eq!(
+        banner.text,
+        "Can’t reach Dokumente. New drawings are saved on this device for now."
+    );
+
+    state.folders[0].access = GalleryAccessState::ReadOnly;
+    assert_eq!(state.save_folder_id(), FolderId::fallback());
+    assert_eq!(state.move_to_primary_label(&en), None);
+
+    state.folders[0].access = GalleryAccessState::Ready;
+    assert_eq!(state.save_folder_id(), FolderId::primary());
+    assert_eq!(state.move_to_primary_label(&en).as_deref(), Some("Move to Dokumente"));
+    assert!(state.banner_view(&en).is_none());
+}
+
+#[test]
+fn gallery_empty_state_waits_for_listing_saves_creation_and_pending_tiles() {
+    let en = Localizer::shared(UiLanguage::English);
+    let caps = GalleryCapabilities::default();
+    let mut state = GalleryState::default();
+
+    assert!(!state.view(caps, false, &en).empty, "unlisted gallery must not flash empty state");
+
+    state.listed = true;
+    assert!(state.view(caps, false, &en).empty, "listed empty gallery with nothing open or saving shows empty state");
+
+    state.saving_count = 1;
+    assert!(!state.view(caps, false, &en).empty);
+    state.saving_count = 0;
+
+    state.creating_new = true;
+    assert!(!state.view(caps, false, &en).empty);
+    state.creating_new = false;
+
+    let pending_id = GalleryRef::pending(FolderId::primary(), 7);
+    assert!(pending_id.is_pending());
+    state.pending_drawings.push(GalleryDrawing {
+        id: pending_id.clone(),
+        name: "Untitled 1".into(),
+        stack: None,
+        canvas_size: Some([1200, 900]),
+        modified_ms: 500,
+        bytes: 0,
+        cloud: CloudState::Local,
+        on_this_device: false,
+        open_tab: Some(7),
+        deleted_ms: None,
+        original_stack: None,
+    });
+    let view = state.view(caps, true, &en);
+    assert!(!view.empty);
+    assert_eq!(view.items.len(), 1);
+    assert_eq!(view.items[0].name(), "Untitled 1");
+    assert_eq!(state.existing_names_in_scope(None), vec!["Untitled 1"]);
+
+    let mut saved = drawing(FolderId::primary(), "Untitled 1.capy", "Untitled 1", None, 600);
+    saved.open_tab = Some(7);
+    state.drawings.push(saved);
+    let deduped = state.view(caps, true, &en);
+    assert_eq!(deduped.items.len(), 1, "saved drawing supersedes pending tile for the same tab");
+}

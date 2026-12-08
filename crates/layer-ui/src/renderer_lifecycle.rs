@@ -463,12 +463,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn command_without_renderer(command: CommandId) -> bool {
         Self::command_without_document(command) || matches!(command,
             CommandId::CancelTransform | CommandId::SaveDocument | CommandId::SaveDocumentAs
-                | CommandId::CloseDocument | CommandId::Drawings | CommandId::NextDrawing | CommandId::PreviousDrawing)
+                | CommandId::CloseDocument | CommandId::Drawings | CommandId::Gallery | CommandId::NextDrawing | CommandId::PreviousDrawing)
     }
 
     pub(super) fn action_without_renderer(action: &UiAction) -> bool {
         match action {
             UiAction::Invoke { command } => Self::command_without_renderer(*command),
+            UiAction::Gallery { .. } => true,
             UiAction::OpenSettings { .. } | UiAction::Preferences { .. } | UiAction::SetTheme { .. } => true,
             UiAction::CanvasSize { action } => *action == CanvasSizeAction::Cancel,
             UiAction::ImageSize { action } => *action == ImageSizeAction::Cancel,

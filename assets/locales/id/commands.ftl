@@ -35,6 +35,7 @@ command-rasterize-layer = Rasterisasi Lapisan
 command-convert-to-object = Ubah ke Lapisan Objek
 command-rasterize-and-apply-mask = Rasterisasi dan Terapkan Mask
 
+command-gallery = Galeri
 command-new-document = Baru…
 
 command-open-document = Buka…

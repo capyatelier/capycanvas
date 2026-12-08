@@ -100,6 +100,7 @@ pub enum PhoneAction {
 #[derive(Clone, Debug, Serialize)]
 pub struct PhoneBarView {
     pub tools: Vec<crate::TileView>,
+    pub gallery: crate::TileView,
     pub settings: crate::TileView,
     pub capy: std::sync::Arc<str>,
 }
@@ -107,7 +108,13 @@ impl crate::UiState {
     pub fn phone_bar(&self) -> Option<PhoneBarView> {
         self.phone.platform.filter(|platform| platform.presents_phone_layout())?;
         self.workspace.layout.phone.as_ref()?;
-        Some(PhoneBarView { tools: self.phone_tools(), settings: self.phone_settings(), capy: self.phone.capy_caption(true, &self.localization) })
+        Some(PhoneBarView { tools: self.phone_tools(), gallery: self.phone_gallery(), settings: self.phone_settings(), capy: self.phone.capy_caption(true, &self.localization) })
+    }
+    pub fn phone_gallery(&self) -> crate::TileView {
+        let control = ToolbarControl::Command { command: crate::CommandId::Gallery };
+        let choice = crate::customization::tool_choice_localized(control, &self.localization);
+        let label = choice.label.clone();
+        crate::customization::control_view(self, control, None, None, Default::default(), choice, &label)
     }
     pub fn phone_settings(&self) -> crate::TileView {
         let choice = crate::customization::tool_choice_localized(PhoneLayout::SETTINGS, &self.localization);
@@ -145,6 +152,9 @@ impl PhoneState {
         phone.keyboard = self.keyboard;
         if self.hidden {
             phone.capy_hit = Bounds::default();
+            phone.gallery = Bounds::default();
+            phone.gallery_hit = Bounds::default();
+            phone.gallery_target = Bounds::default();
             phone.size = Bounds::default();
             phone.strength = Bounds::default();
             phone.settings = Bounds::default();
@@ -174,6 +184,12 @@ pub struct PhoneLayout {
     pub capy: Bounds,
     pub capy_hit: Bounds,
     pub capy_target: Bounds,
+    #[serde(default)]
+    pub gallery: Bounds,
+    #[serde(default)]
+    pub gallery_hit: Bounds,
+    #[serde(default)]
+    pub gallery_target: Bounds,
     pub size: Bounds,
     pub strength: Bounds,
     pub settings: Bounds,
@@ -220,9 +236,9 @@ impl PhoneBarContact {
     pub fn begin(layout: &PhoneLayout, point: [f32; 2], native_button: bool) -> Option<Self> {
         let contains = |b: &Bounds| b.width > 0. && b.height > 0. && b.contains(point[0], point[1]);
         let title = contains(&layout.title);
-        (layout.bars.iter().chain(&layout.tool_hits).chain([&layout.capy_hit, &layout.settings_hit, &layout.title]).any(contains)
+        (layout.bars.iter().chain(&layout.tool_hits).chain([&layout.capy_hit, &layout.gallery_hit, &layout.settings_hit, &layout.title]).any(contains)
             && !native_button && ![layout.size, layout.strength].iter().any(contains)).then(|| Self {
-                editable: !title && ![layout.capy_hit, layout.settings_hit].iter().any(contains),
+                editable: !title && ![layout.capy_hit, layout.gallery_hit, layout.settings_hit].iter().any(contains),
                 index: if title { None } else { layout.tool_hits.iter().position(contains).or_else(|| layout.tools.iter().position(contains)) }, origin: point, point,
                 key: Some((layout.edge, layout.bars[0], layout.work_area, layout.title)), ..Default::default()
             })
@@ -446,7 +462,7 @@ impl PhoneLayout {
         if scale < 1. {
             let mut p = Self::place(layout, viewport.map(|v| (v / scale).max(320.)), insets.map(|v| v / scale), native, native_counts, swapped, movable)?;
             let scaled = |b: &mut Bounds| { b.x *= scale; b.y *= scale; b.width *= scale; b.height *= scale; };
-            for b in [&mut p.capy, &mut p.capy_hit, &mut p.capy_target, &mut p.size, &mut p.strength, &mut p.settings, &mut p.settings_hit, &mut p.work_area, &mut p.title]
+            for b in [&mut p.capy, &mut p.capy_hit, &mut p.capy_target, &mut p.gallery, &mut p.gallery_hit, &mut p.gallery_target, &mut p.size, &mut p.strength, &mut p.settings, &mut p.settings_hit, &mut p.work_area, &mut p.title]
                 .into_iter().chain(&mut p.tools).chain(&mut p.tool_hits).chain(&mut p.chips).chain(&mut p.controls).chain(&mut p.bars) { scaled(b); }
             p.tile *= scale;
             p.icon *= scale;
@@ -506,15 +522,16 @@ impl PhoneLayout {
         } else {
             0.
         };
-        let slider = (length - capy_start - 2. * tile - 6.).max(2.) / 2.;
+        let slider = (length - capy_start - 3. * tile - 8.).max(2.) / 2.;
         let mut capy = point(other, capy_start, tile);
-        let mut size = point(other, capy_start + tile + 2., slider);
-        let mut strength = point(other, capy_start + tile + 4. + slider, slider);
+        let mut gallery = point(other, capy_start + tile + 2., tile);
+        let mut size = point(other, capy_start + 2. * tile + 4., slider);
+        let mut strength = point(other, capy_start + 2. * tile + 6. + slider, slider);
         let mut settings = point(other, length - tile, tile);
         let mut chips = [if count > 0 { point(edge, tool_start, along - tool_start - Self::TOOL_GAP) } else { Bounds::default() },
             point(other, capy_start, length - capy_start)];
         if !vertical && swapped {
-            for b in [&mut capy, &mut size, &mut strength, &mut settings, &mut chips[1]] {
+            for b in [&mut capy, &mut gallery, &mut size, &mut strength, &mut settings, &mut chips[1]] {
                 b.x = available.x + available.width - (b.x - available.x) - b.width;
             }
         }
@@ -536,7 +553,7 @@ impl PhoneLayout {
             }
         };
         Some(Self { keyboard: 0., tile, icon: tile * crate::HeaderSize::Medium.icon() as f32 / 48., capy_icon: tile * 440. / 512.,
-            edge, capy, capy_hit: hit(capy, other), capy_target: hit(capy, other), size, strength, settings, settings_hit: hit(settings, other), tools,
+            edge, capy, capy_hit: hit(capy, other), capy_target: hit(capy, other), gallery, gallery_hit: hit(gallery, other), gallery_target: hit(gallery, other), size, strength, settings, settings_hit: hit(settings, other), tools,
             tool_hits: std::array::from_fn(|i| if tiles.get(i).is_some_and(|t| t.control != ToolbarControl::Divider) { hit(tools[i], edge) } else { Bounds::default() }),
             chips, controls, bars, title: if movable && vertical { Bounds { x: work_area.x, y: 0., width: work_area.width, height: 24. } } else { Bounds::default() }, work_area })
     }
@@ -552,7 +569,7 @@ mod tests {
             for swapped in [false, true] {
                 let p = PhoneLayout::resolve(&layout, viewport, [0.; 4], [0., 48.], [0, 1], swapped, false).unwrap();
                 let center = |b: Bounds| [b.x + b.width * 0.5, b.y + b.height * 0.5];
-                for b in p.tools.into_iter().filter(|b| b.width > 0.).chain([p.capy, p.settings]) {
+                for b in p.tools.into_iter().filter(|b| b.width > 0.).chain([p.capy, p.gallery, p.settings]) {
                     let mut contact = PhoneBarContact::begin(&p, center(b), false).unwrap();
                     assert!(!contact.move_window(false));
                     assert!(contact.move_window(true));
@@ -584,13 +601,13 @@ mod tests {
                 assert_eq!(hidden.capy, visible.capy);
                 assert_eq!(hidden.capy_target, visible.capy_target);
                 assert_eq!(hidden.capy_hit, Bounds::default());
-                for bounds in visible.tool_hits.iter().chain(&visible.bars).chain([&visible.capy_hit, &visible.settings_hit]) {
+                for bounds in visible.tool_hits.iter().chain(&visible.bars).chain([&visible.capy_hit, &visible.gallery_hit, &visible.settings_hit]) {
                     let point = [bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.];
                     assert!(PhoneBarContact::begin(&hidden, point, false).is_none());
                 }
                 assert_eq!(hidden.chips[1], visible.capy);
                 assert!(hidden.tools.iter().chain(&hidden.tool_hits).chain(&hidden.controls).chain(&hidden.bars)
-                    .chain([&hidden.chips[0], &hidden.size, &hidden.strength, &hidden.settings, &hidden.settings_hit])
+                    .chain([&hidden.chips[0], &hidden.gallery, &hidden.gallery_hit, &hidden.gallery_target, &hidden.size, &hidden.strength, &hidden.settings, &hidden.settings_hit])
                     .all(|b| *b == Bounds::default()));
             }
         }
@@ -659,7 +676,7 @@ mod tests {
                                 assert!((p.tile - expected).abs() < 0.01);
                             }
                             assert!(p.work_area.width > 0. && p.work_area.height > 0.);
-                            let sliders = [p.size, p.strength, p.settings];
+                            let sliders = [p.gallery, p.size, p.strength, p.settings];
                             for (chip, contents) in [
                                 (p.chips[0], p.tools.as_slice()),
                                 (p.chips[1], sliders.as_slice()),
@@ -671,12 +688,20 @@ mod tests {
                                 }
                                 for controls in p.controls { assert!(chip.intersection(controls).is_none()); }
                             }
-                            let gap = if viewport[0] > viewport[1] {
-                                p.size.y - p.capy.y - p.capy.height
+                            let capy_gallery_gap = if viewport[0] > viewport[1] {
+                                p.gallery.y - p.capy.y - p.capy.height
                             } else if swapped {
-                                p.capy.x - p.size.x - p.size.width
+                                p.capy.x - p.gallery.x - p.gallery.width
                             } else {
-                                p.size.x - p.capy.x - p.capy.width
+                                p.gallery.x - p.capy.x - p.capy.width
+                            };
+                            assert!((capy_gallery_gap - 2. * (short / 320.).min(1.)).abs() < 0.01);
+                            let gap = if viewport[0] > viewport[1] {
+                                p.size.y - p.gallery.y - p.gallery.height
+                            } else if swapped {
+                                p.gallery.x - p.size.x - p.size.width
+                            } else {
+                                p.size.x - p.gallery.x - p.gallery.width
                             };
                             assert!((gap - 2. * (short / 320.).min(1.)).abs() < 0.01);
                             let gap = if viewport[0] > viewport[1] {

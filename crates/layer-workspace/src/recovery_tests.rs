@@ -114,6 +114,7 @@ fn starting_layout(id: &str, platform: Platform) -> layer_ui::DockLayout {
 fn opened_layout(name: &str, layout: layer_ui::DockLayout) -> layer_ui::DockLayout {
     let mut entity = Entity::workspace(name, layer_ui::LayoutHistory::new(&layout), Default::default(), layout, 0);
     entity.resolve_phone().unwrap();
+    entity.resolve_gallery().unwrap();
     EntityHead::from(entity).layout().unwrap().clone()
 }
 fn stored_layout<S: WorkspaceStore + 'static>(controller: &WorkspaceController<S>, id: &str) -> layer_ui::DockLayout {
@@ -184,6 +185,7 @@ fn released_layout(id: &str) -> layer_ui::DockLayout {
     retain(&mut content);
     let mut entity = Entity { id: id.into(), metadata: Metadata::new(ItemKind::Workspace, "Released", 0), content: serde_json::from_value(content).unwrap(), working: Some(Default::default()) };
     entity.resolve_phone().unwrap();
+    entity.resolve_gallery().unwrap();
     EntityHead::from(entity).layout().unwrap().clone()
 }
 

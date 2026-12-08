@@ -1,0 +1,75 @@
+gallery-title = Dessins
+gallery-description = Parcourir et ouvrir les dessins
+gallery-empty-new = Nouveau dessin
+gallery-empty-import = Importer…
+gallery-select = Sélectionner
+gallery-select-all = Tout sélectionner
+gallery-select-done = Terminé
+gallery-selected-count = { $count ->
+    [one] { $count } sélectionné
+   *[other] { $count } sélectionnés
+}
+gallery-import = Importer…
+gallery-new-drawing = Nouveau dessin…
+gallery-back = Dessins
+gallery-stack-default-name = Pile
+gallery-stack-count = { $count ->
+    [one] { $count } dessin
+   *[other] { $count } dessins
+}
+gallery-recently-deleted = Supprimés récemment
+gallery-recently-deleted-note = Les dessins ici sont supprimés au bout de 30 jours.
+gallery-badge-open = Ouvert
+gallery-badge-on-device = Sur cet appareil
+gallery-badge-cloud = Non téléchargé
+gallery-badge-downloading = Téléchargement…
+gallery-action-open = Ouvrir
+gallery-action-rename = Renommer
+gallery-action-duplicate = Dupliquer
+gallery-action-stack = Empiler
+gallery-action-unstack = Retirer de la pile
+gallery-action-share = Partager…
+gallery-action-export = Exporter…
+gallery-action-save-copy = Enregistrer une copie…
+gallery-action-show-in-files = Afficher dans Fichiers
+gallery-action-show-in-finder = Afficher dans le Finder
+gallery-action-show-in-explorer = Afficher dans l’Explorateur
+gallery-action-move-to-folder = Déplacer vers { $folder }
+gallery-action-delete = Supprimer
+gallery-action-restore = Restaurer
+gallery-action-delete-permanently = Supprimer définitivement
+gallery-action-empty-deleted = Vider Supprimés récemment…
+gallery-action-retry = Réessayer
+gallery-action-choose-folder = Choisir un dossier…
+gallery-action-reconnect-folder = Reconnecter le dossier…
+gallery-folder-documents = Documents
+gallery-folder-icloud = iCloud Drive
+gallery-folder-on-device = Sur cet appareil
+gallery-folder-browser = Ce navigateur
+gallery-notice-conflict = Les deux copies de « { $name } » ont été conservées. Votre copie a été enregistrée sous « { $copy } ».
+gallery-notice-icloud-off = iCloud Drive est désactivé. Les nouveaux dessins sont enregistrés sur cet appareil.
+gallery-notice-icloud-on = iCloud Drive est activé. Les nouveaux dessins sont enregistrés dans iCloud Drive.
+gallery-notice-safari-storage = Safari peut supprimer les dessins conservés dans le navigateur si vous n’ouvrez pas Capy Canvas pendant 7 jours. Ajoutez-le à l’écran d’accueil ou exportez des copies.
+gallery-banner-unreachable = Impossible d’accéder à { $folder }. Pour l’instant, les nouveaux dessins sont enregistrés sur cet appareil.
+gallery-banner-read-only = Votre dossier de dessins est en lecture seule. Enregistrez une copie ailleurs pour conserver vos modifications.
+gallery-banner-disk-full = Espace insuffisant pour enregistrer « { $name } ». Libérez de l’espace ou enregistrez une copie ailleurs.
+gallery-banner-reconnect-android = Vous avez déjà des dessins dans Documents/Capy Canvas ? Choisissez ce dossier pour les afficher ici.
+gallery-error-name-empty = Saisissez un nom.
+gallery-error-name-characters = Les noms ne peuvent pas contenir /, \, :, *, ?, ", <, > ni |.
+gallery-error-name-leading-dot = Les noms ne peuvent pas commencer par un point.
+gallery-error-name-trailing = Les noms ne peuvent pas se terminer par un espace ou un point.
+gallery-error-name-reserved = Ce nom ne peut pas être utilisé pour un fichier.
+gallery-error-name-too-long = Ce nom est trop long.
+gallery-error-name-exists = Un dessin nommé « { $name } » existe déjà ici.
+gallery-error-stack-exists = Une pile nommée « { $name } » existe déjà.
+gallery-confirm-empty-deleted = { $count ->
+    [one] Supprimer définitivement { $count } dessin ? Cette action est irréversible.
+   *[other] Supprimer définitivement { $count } dessins ? Cette action est irréversible.
+}
+gallery-confirm-delete-permanently = Supprimer définitivement « { $name } » ? Cette action est irréversible.
+gallery-a11y-drawing = { $name }, { $width } par { $height }
+gallery-a11y-drawing-open = { $name }, { $width } par { $height }, ouvert
+gallery-a11y-stack = { $count ->
+    [one] { $name }, { $count } dessin
+   *[other] { $name }, { $count } dessins
+}

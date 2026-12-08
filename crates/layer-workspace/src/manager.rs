@@ -94,8 +94,12 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                     stored.entity.content = self.starting_content(&stored.entity.id);
                 }
                 stored.entity.resolve_phone()?;
+                stored.entity.resolve_gallery()?;
             }
-            StoreResponse::Item(entity) => entity.resolve_phone()?,
+            StoreResponse::Item(entity) => {
+                entity.resolve_phone()?;
+                entity.resolve_gallery()?;
+            }
             _ => {}
         }
         Ok(response)
@@ -431,6 +435,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 if !written {
                     model::admit_revision(&mut revision)?;
                     model::resolve_phone(id, &mut revision.layout)?;
+                    model::resolve_gallery(id, &mut revision.layout)?;
                 }
                 Ok(*revision)
             }

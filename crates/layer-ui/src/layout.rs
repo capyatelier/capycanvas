@@ -1182,6 +1182,8 @@ mod floating_drop_tests;
 pub struct DockLayout {
     #[serde(default, deserialize_with = "crate::lenient::optional_vec")]
     pub phone: Option<Vec<ToolbarTile>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gallery_placed: bool,
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
     pub header: crate::HeaderLayout,
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
@@ -2049,6 +2051,7 @@ impl Default for DockLayout {
         Self {
             panels: PanelConfig::defaults(),
             phone: None,
+            gallery_placed: false,
             header: Default::default(),
             canvas_info: Default::default(),
             canvas_bar: true,
@@ -2122,13 +2125,24 @@ impl DockLayout {
         Ok(candidate)
     }
     pub fn starting_layout_available(&self, starting: &Self, phone: bool) -> bool {
-        let Ok(mut candidate) = self.starting_layout_candidate(starting, phone) else { return false; };
-        let mut current = self.clone();
-        for layout in [&mut current, &mut candidate] {
-            for tile in layout.phone.iter_mut().flatten() { tile.id = 0; }
-            layout.next_tile_id = 0;
+        let Ok(candidate) = self.starting_layout_candidate(starting, phone) else { return false; };
+        Self::canonical_for_equality(self) != Self::canonical_for_equality(&candidate)
+    }
+    pub(crate) fn canonical_for_equality(layout: &Self) -> Self {
+        let mut normalized = crate::durable_layout(layout);
+        normalized.next_tile_id = 0;
+        for panel in &mut normalized.panels {
+            if let Ok(tiles) = panel.tiles_mut() {
+                for tile in tiles {
+                    tile.id = 0;
+                }
+            }
         }
-        crate::durable_layout(&current) != crate::durable_layout(&candidate)
+        for tile in normalized.phone.iter_mut().flatten() {
+            tile.id = 0;
+        }
+        normalized.header.clear_ids();
+        normalized
     }
     pub fn resolve_phone_defaults(&mut self, preset: crate::WorkspacePreset) -> Result<(), String> {
         if self.phone.is_some() {
@@ -2137,6 +2151,75 @@ impl DockLayout {
         let mut tiles = Vec::new();
         splice_toolbar(&mut tiles, &mut self.next_tile_id, ToolbarSplice::insert(None, preset.phone_controls())?, false, None)?;
         self.phone = Some(tiles);
+        Ok(())
+    }
+    pub fn has_gallery_command(&self) -> bool {
+        let control = ToolbarControl::Command { command: crate::CommandId::Gallery };
+        self.header.entries().any(|entry| entry.item == crate::HeaderItem::Tool { control })
+            || self.panels.iter().any(|panel| panel.tiles().iter().any(|tile| tile.control == control))
+    }
+    pub fn resolve_gallery_defaults(&mut self, preset: crate::WorkspacePreset) -> Result<(), String> {
+        if self.gallery_placed {
+            return Ok(());
+        }
+        self.gallery_placed = true;
+        if self.has_gallery_command() {
+            return Ok(());
+        }
+        let gallery = ToolbarControl::Command { command: crate::CommandId::Gallery };
+        match preset {
+            crate::WorkspacePreset::Painter => {
+                let left = &self.header.zones[crate::HeaderZone::Left.index()];
+                let before = left
+                    .iter()
+                    .find(|entry| entry.item == crate::HeaderItem::Menu)
+                    .map(|entry| entry.id)
+                    .or_else(|| {
+                        left.iter()
+                            .position(|entry| entry.item == crate::HeaderItem::Capy)
+                            .and_then(|idx| left.get(idx + 1))
+                            .map(|entry| entry.id)
+                    })
+                    .or_else(|| left.first().map(|entry| entry.id));
+                self.header.add(
+                    crate::HeaderZone::Left,
+                    before,
+                    &[crate::HeaderItem::Tool { control: gallery }],
+                )?;
+            }
+            crate::WorkspacePreset::Illustrator => {
+                if let Ok(panel) = self.panel(Panel::Commands) {
+                    let tiles = panel.tiles();
+                    let touch = tiles
+                        .iter()
+                        .find(|t| t.control == ToolbarControl::Command { command: crate::CommandId::OneFingerDrag })
+                        .map(|t| t.id);
+                    if let Some(before) = touch {
+                        self.insert_tools(Panel::Commands, Some(before), &[gallery])?;
+                    } else if let Some(new_doc) = tiles
+                        .iter()
+                        .find(|t| t.control == ToolbarControl::Command { command: crate::CommandId::NewDocument })
+                        .map(|t| t.id)
+                    {
+                        self.insert_tools(Panel::Commands, Some(new_doc), &[gallery, ToolbarControl::Divider])?;
+                    } else {
+                        let first = tiles.first().map(|t| t.id);
+                        self.insert_tools(Panel::Commands, first, &[gallery])?;
+                    }
+                }
+            }
+            crate::WorkspacePreset::Photographer => {
+                if let Ok(panel) = self.panel(Panel::Commands) {
+                    let tiles = panel.tiles();
+                    let before = tiles
+                        .iter()
+                        .find(|t| t.control == ToolbarControl::Command { command: crate::CommandId::NewDocument })
+                        .map(|t| t.id)
+                        .or_else(|| tiles.first().map(|t| t.id));
+                    self.insert_tools(Panel::Commands, before, &[gallery])?;
+                }
+            }
+        }
         Ok(())
     }
     fn edit_phone(&mut self, edit: impl FnOnce(&mut Vec<ToolbarTile>, &mut u32) -> Result<(), String>) -> Result<(), String> {

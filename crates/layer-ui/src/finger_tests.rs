@@ -639,9 +639,13 @@ fn paint_commands_start_with_one_finger_drag_on_touch_platforms() {
     for platform in Platform::ALL {
         let layout = WorkspacePreset::Illustrator.layout(platform);
         let controls = layout.panel(Panel::Commands).unwrap().tiles().iter().map(|tile| tile.control).collect::<Vec<_>>();
+        let gallery = ToolbarControl::Command { command: CommandId::Gallery };
         let tile = ToolbarControl::Command { command: CommandId::OneFingerDrag };
         let touch = platform != Platform::Mac;
-        assert_eq!(controls.starts_with(&[tile, ToolbarControl::Divider]), touch, "{platform:?}");
+        assert_eq!(controls.starts_with(&[gallery, tile, ToolbarControl::Divider]), touch, "{platform:?}");
+        if !touch {
+            assert!(controls.starts_with(&[gallery, ToolbarControl::Divider]), "{platform:?}");
+        }
         assert_eq!(controls.iter().filter(|control| **control == tile).count(), usize::from(touch), "{platform:?}");
         for preset in [WorkspacePreset::Painter, WorkspacePreset::Photographer] {
             let layout = preset.layout(platform);

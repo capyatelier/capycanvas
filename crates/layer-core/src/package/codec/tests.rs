@@ -777,3 +777,56 @@ fn an_opened_package_decodes_only_into_room_another_owner_has_released() {
     assert!(snapshot.ram_physical_bytes+snapshot.reserved_bytes<=limit,"physical {} reserved {} limit {limit}",snapshot.ram_physical_bytes,snapshot.reserved_bytes);
     drop(memory);
 }
+
+#[test]
+fn read_summary_reads_size_and_preview_without_touching_tile_packs() {
+    struct SpySource { bytes: Arc<[u8]>, reads: Mutex<Vec<(u64, u64)>> }
+    impl ByteSource for SpySource {
+        fn byte_len(&self) -> u64 { self.bytes.len() as u64 }
+        fn poll(&self, offset: u64, len: usize) -> Result<RangeState, String> {
+            self.reads.lock().unwrap().push((offset, offset + len as u64));
+            Ok(RangeState::Ready(super::super::ByteRange::new(self.bytes.clone(), offset as usize..offset as usize + len)?))
+        }
+    }
+    let artwork = fixture(SampleDepth::U8);
+    let bytes = serialize(&prepare(&artwork, true));
+    let directory = Directory::read(&mut Cursor::new(&bytes), 262_144, 64 * 1024 * 1024).unwrap();
+    let pack = directory.member("data/tiles-1.bin").expect("tile pack present");
+    let pack_range = pack.offset..pack.offset + pack.length;
+    assert!(pack.length > 0);
+    let spy = Arc::new(SpySource { bytes: bytes.clone().into(), reads: Mutex::new(Vec::new()) });
+    let summary = read_summary(&ImmutableBacking::new(spy.clone()).unwrap(), Default::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(summary.document_id, Some(artwork.id));
+    assert_eq!(summary.canvas_size, Some([256, 256]));
+    assert_eq!(summary.preview.as_ref().map(Preview::size), Some([2, 1]));
+    for &(start, end) in spy.reads.lock().unwrap().iter() {
+        assert!(end <= pack_range.start || start >= pack_range.end, "summary read {start}..{end} overlapped tile pack {pack_range:?}");
+    }
+    let without_preview = serialize(&prepare(&artwork, false));
+    let no_preview_summary = read_summary(&backing(without_preview), Default::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(no_preview_summary.document_id, Some(artwork.id));
+    assert_eq!(no_preview_summary.canvas_size, Some([256, 256]));
+    assert!(no_preview_summary.preview.is_none());
+    let mismatched = rewrite(&bytes, |manifest| {
+        for obj in manifest["objects"].as_array_mut().unwrap() {
+            if obj["type"] == "capy.output/2" {
+                obj["data"]["representation"]["size"] = json!([9, 9]);
+            }
+        }
+    });
+    let mismatched_summary = read_summary(&backing(mismatched), Default::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(mismatched_summary.canvas_size, Some([256, 256]));
+    assert!(mismatched_summary.preview.is_none());
+    let mut corrupt = bytes.clone();
+    let preview_member = directory.member("preview.png").unwrap();
+    corrupt[preview_member.offset as usize + 12] ^= 0xff;
+    let corrupt_summary = read_summary(&backing(corrupt), Default::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(corrupt_summary.canvas_size, Some([256, 256]));
+    assert!(corrupt_summary.preview.is_none());
+    let future_envelope = rewrite(&bytes, |manifest| { manifest["version"] = json!(99); });
+    let future_summary = read_summary(&backing(future_envelope), Default::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(future_summary.document_id, None);
+    assert_eq!(future_summary.canvas_size, None);
+    assert_eq!(future_summary.preview.as_ref().map(Preview::size), Some([2, 1]));
+    assert!(read_summary(&backing(bytes), Default::default(), &AtomicBool::new(true)).is_err());
+}

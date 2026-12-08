@@ -1,0 +1,72 @@
+gallery-title = Zeichnungen
+gallery-description = Zeichnungen durchsuchen und öffnen
+gallery-empty-new = Neue Zeichnung
+gallery-empty-import = Importieren…
+gallery-select = Auswählen
+gallery-select-all = Alle auswählen
+gallery-select-done = Fertig
+gallery-selected-count = { $count } ausgewählt
+gallery-import = Importieren…
+gallery-new-drawing = Neue Zeichnung…
+gallery-back = Zeichnungen
+gallery-stack-default-name = Stapel
+gallery-stack-count = { $count ->
+    [one] { $count } Zeichnung
+   *[other] { $count } Zeichnungen
+}
+gallery-recently-deleted = Zuletzt gelöscht
+gallery-recently-deleted-note = Zeichnungen hier werden nach 30 Tagen entfernt.
+gallery-badge-open = Geöffnet
+gallery-badge-on-device = Auf diesem Gerät
+gallery-badge-cloud = Nicht geladen
+gallery-badge-downloading = Wird geladen…
+gallery-action-open = Öffnen
+gallery-action-rename = Umbenennen
+gallery-action-duplicate = Duplizieren
+gallery-action-stack = Stapeln
+gallery-action-unstack = Aus Stapel entfernen
+gallery-action-share = Teilen…
+gallery-action-export = Exportieren…
+gallery-action-save-copy = Kopie speichern…
+gallery-action-show-in-files = In Dateien anzeigen
+gallery-action-show-in-finder = Im Finder anzeigen
+gallery-action-show-in-explorer = Im Explorer anzeigen
+gallery-action-move-to-folder = Nach { $folder } verschieben
+gallery-action-delete = Löschen
+gallery-action-restore = Wiederherstellen
+gallery-action-delete-permanently = Endgültig löschen
+gallery-action-empty-deleted = Zuletzt gelöscht leeren…
+gallery-action-retry = Erneut versuchen
+gallery-action-choose-folder = Ordner wählen…
+gallery-action-reconnect-folder = Ordner erneut verbinden…
+gallery-folder-documents = Dokumente
+gallery-folder-icloud = iCloud Drive
+gallery-folder-on-device = Auf diesem Gerät
+gallery-folder-browser = Dieser Browser
+gallery-notice-conflict = Beide Kopien von „{ $name }“ wurden behalten. Deine Kopie wurde als „{ $copy }“ gespeichert.
+gallery-notice-icloud-off = iCloud Drive ist aus. Neue Zeichnungen werden auf diesem Gerät gespeichert.
+gallery-notice-icloud-on = iCloud Drive ist an. Neue Zeichnungen werden in iCloud Drive gespeichert.
+gallery-notice-safari-storage = Safari löscht möglicherweise im Browser gespeicherte Zeichnungen, wenn du Capy Canvas 7 Tage lang nicht öffnest. Zum Home-Bildschirm hinzufügen oder Kopien exportieren.
+gallery-banner-unreachable = { $folder } ist nicht erreichbar. Neue Zeichnungen werden vorerst auf diesem Gerät gespeichert.
+gallery-banner-read-only = Dein Zeichnungsordner ist schreibgeschützt. Speichere eine Kopie an einem anderen Ort, um Änderungen zu behalten.
+gallery-banner-disk-full = Nicht genug Speicherplatz zum Speichern von „{ $name }“. Gib Speicherplatz frei oder speichere eine Kopie anderswo.
+gallery-banner-reconnect-android = Hast du bereits Zeichnungen in Documents/Capy Canvas? Wähle diesen Ordner, um sie hier anzuzeigen.
+gallery-error-name-empty = Gib einen Namen ein.
+gallery-error-name-characters = Namen dürfen /, \, :, *, ?, ", <, > und | nicht enthalten.
+gallery-error-name-leading-dot = Namen dürfen nicht mit einem Punkt beginnen.
+gallery-error-name-trailing = Namen dürfen nicht mit einem Leerzeichen oder Punkt enden.
+gallery-error-name-reserved = Dieser Name kann nicht für eine Datei verwendet werden.
+gallery-error-name-too-long = Dieser Name ist zu lang.
+gallery-error-name-exists = Hier gibt es bereits eine Zeichnung namens „{ $name }“.
+gallery-error-stack-exists = Es gibt bereits einen Stapel namens „{ $name }“.
+gallery-confirm-empty-deleted = { $count ->
+    [one] { $count } Zeichnung endgültig löschen? Dies kann nicht rückgängig gemacht werden.
+   *[other] { $count } Zeichnungen endgültig löschen? Dies kann nicht rückgängig gemacht werden.
+}
+gallery-confirm-delete-permanently = „{ $name }“ endgültig löschen? Dies kann nicht rückgängig gemacht werden.
+gallery-a11y-drawing = { $name }, { $width } mal { $height }
+gallery-a11y-drawing-open = { $name }, { $width } mal { $height }, geöffnet
+gallery-a11y-stack = { $count ->
+    [one] { $name }, { $count } Zeichnung
+   *[other] { $name }, { $count } Zeichnungen
+}

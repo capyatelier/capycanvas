@@ -93,6 +93,8 @@ pub struct SessionDocumentState {
     pub last_export: Option<SessionExport>,
     #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="deserialize_saved_rasters")]
     pub saved_rasters: Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub gallery: Option<crate::DocumentOrigin>,
 }
 fn deserialize_saved_rasters<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<u64>,D::Error> {
     let value=serde_json::Value::deserialize(deserializer)?;
@@ -102,8 +104,15 @@ fn deserialize_last_export<'de,D:serde::Deserializer<'de>>(deserializer:D)->Resu
     Option::<SessionExport>::deserialize(deserializer)
 }
 impl SessionDocumentState {
+    pub fn upgrades_to_gallery(&self) -> bool {
+        self.gallery.is_none() && self.location.is_none()
+    }
+    pub fn resolved_origin(&self) -> crate::DocumentOrigin {
+        self.gallery.clone().unwrap_or(crate::DocumentOrigin::External)
+    }
     fn validate(&self)->Result<(),String> {
         if let Some(location)=&self.location {location.validate().map_err(|_|"Invalid session save destination")?;}
+        if let Some(gallery)=&self.gallery {gallery.validate()?;}
         if self.unsaved_name.as_ref().is_some_and(|name|name.len()>1024 || name.chars().any(char::is_control)) {return Err("Invalid session drawing name".into());}
         if let Some(destination)=&self.destination {destination.validate()?;}
         if let Some(last)=&self.last_export {
@@ -251,6 +260,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.state.document_file.export_uri=restore.state.last_export.as_ref().map(|last|last.location.uri.clone());
         self.files.last_export=restore.last_export;
         self.state.document_file.location=restore.state.location;
+        self.state.document_file.origin=restore.state.gallery.unwrap_or(crate::DocumentOrigin::External);
         self.state.document_file.unsaved_name=restore.state.unsaved_name;
         self.state.document_file.recovered=restore.state.recovered || recovered;
         self.sync_camera();self.refresh_document();self.refresh_commands();
@@ -302,6 +312,8 @@ pub struct SessionManifest {
     pub clean_exit:bool,
     pub restoring:Vec<SessionRestoreAttempt>,
     pub blocked:Vec<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub last_screen:Option<crate::ScreenMode>,
 }
 impl SessionManifest {
     pub async fn read_index(store:&layer_core::package::session_store::MetadataStore)->Result<Option<Self>,String> {
@@ -328,6 +340,16 @@ impl SessionManifest {
             return Err("Invalid saved session".into());
         }
         Ok(())
+    }
+    pub fn with_last_screen(&self, screen: crate::ScreenMode) -> Result<Self, String> {
+        if self.last_screen == Some(screen) {
+            self.validate()?;
+            return Ok(self.clone());
+        }
+        let mut next = self.next()?;
+        next.last_screen = Some(screen);
+        next.validate()?;
+        Ok(next)
     }
     pub fn parse(bytes:&[u8])->Result<Self,String> {
         if bytes.len()>MAX_MANIFEST_BYTES {return Err("Saved session is too large".into());}

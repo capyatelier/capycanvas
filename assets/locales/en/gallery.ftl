@@ -1,0 +1,72 @@
+gallery-title = Drawings
+gallery-description = Browse and open drawings
+gallery-empty-new = New drawing
+gallery-empty-import = Import…
+gallery-select = Select
+gallery-select-all = Select All
+gallery-select-done = Done
+gallery-selected-count = { $count } selected
+gallery-import = Import…
+gallery-new-drawing = New drawing…
+gallery-back = Drawings
+gallery-stack-default-name = Stack
+gallery-stack-count = { $count ->
+    [one] { $count } drawing
+   *[other] { $count } drawings
+}
+gallery-recently-deleted = Recently deleted
+gallery-recently-deleted-note = Drawings here are removed after 30 days.
+gallery-badge-open = Open
+gallery-badge-on-device = On this device
+gallery-badge-cloud = Not downloaded
+gallery-badge-downloading = Downloading…
+gallery-action-open = Open
+gallery-action-rename = Rename
+gallery-action-duplicate = Duplicate
+gallery-action-stack = Stack
+gallery-action-unstack = Remove from stack
+gallery-action-share = Share…
+gallery-action-export = Export…
+gallery-action-save-copy = Save a Copy…
+gallery-action-show-in-files = Show in Files
+gallery-action-show-in-finder = Show in Finder
+gallery-action-show-in-explorer = Show in Explorer
+gallery-action-move-to-folder = Move to { $folder }
+gallery-action-delete = Delete
+gallery-action-restore = Restore
+gallery-action-delete-permanently = Delete permanently
+gallery-action-empty-deleted = Empty Recently deleted…
+gallery-action-retry = Retry
+gallery-action-choose-folder = Choose folder…
+gallery-action-reconnect-folder = Reconnect folder…
+gallery-folder-documents = Documents
+gallery-folder-icloud = iCloud Drive
+gallery-folder-on-device = On this device
+gallery-folder-browser = This browser
+gallery-notice-conflict = Kept both copies of “{ $name }”. Your copy was saved as “{ $copy }”.
+gallery-notice-icloud-off = iCloud Drive is off. New drawings are saved on this device.
+gallery-notice-icloud-on = iCloud Drive is on. New drawings are saved in iCloud Drive.
+gallery-notice-safari-storage = Safari may delete drawings kept in the browser if you don’t open Capy Canvas for 7 days. Add it to your Home Screen, or export copies.
+gallery-banner-unreachable = Can’t reach { $folder }. New drawings are saved on this device for now.
+gallery-banner-read-only = Your drawings folder is read-only. Save a copy elsewhere to keep changes.
+gallery-banner-disk-full = Not enough storage space to save “{ $name }”. Free space or save a copy elsewhere.
+gallery-banner-reconnect-android = Already have drawings in Documents/Capy Canvas? Choose that folder to show them here.
+gallery-error-name-empty = Enter a name.
+gallery-error-name-characters = Names can’t include /, \, :, *, ?, ", <, > or |.
+gallery-error-name-leading-dot = Names can’t start with a dot.
+gallery-error-name-trailing = Names can’t end with a space or dot.
+gallery-error-name-reserved = That name can’t be used for a file.
+gallery-error-name-too-long = That name is too long.
+gallery-error-name-exists = A drawing named “{ $name }” already exists here.
+gallery-error-stack-exists = A stack named “{ $name }” already exists.
+gallery-confirm-empty-deleted = { $count ->
+    [one] Permanently delete { $count } drawing? This can’t be undone.
+   *[other] Permanently delete { $count } drawings? This can’t be undone.
+}
+gallery-confirm-delete-permanently = Permanently delete “{ $name }”? This can’t be undone.
+gallery-a11y-drawing = { $name }, { $width } by { $height }
+gallery-a11y-drawing-open = { $name }, { $width } by { $height }, open
+gallery-a11y-stack = { $count ->
+    [one] { $name }, { $count } drawing
+   *[other] { $name }, { $count } drawings
+}

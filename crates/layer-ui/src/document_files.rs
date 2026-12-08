@@ -120,6 +120,8 @@ pub struct DocumentFileState {
     pub epoch: u64,
     pub revision: u64,
     pub location: Option<DocumentLocation>,
+    #[serde(default)]
+    pub origin: DocumentOrigin,
     pub export_uri: Option<String>,
     /// Suggested master name for an opened photo; never a save destination.
     pub unsaved_name: Option<String>,
@@ -136,7 +138,7 @@ impl Default for DocumentFileState {
 }
 impl DocumentFileState {
     pub fn localized(localization: &Localizer) -> Self {
-        Self { epoch: 0, revision: 0, location: None, export_uri: None, unsaved_name: None, modified: false, recovered: false,
+        Self { epoch: 0, revision: 0, location: None, origin: DocumentOrigin::External, export_uri: None, unsaved_name: None, modified: false, recovered: false,
             busy: false, close_ready: false, untitled: localization.text(MessageId::DOCUMENTS_UNTITLED) }
     }
     pub fn set_localization(&mut self, localization: &Localizer) {
@@ -470,10 +472,10 @@ pub(super) struct DocumentFiles {
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
         let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
-        let DocumentFileState {epoch:_,revision:_,location,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
+        let DocumentFileState {epoch:_,revision:_,location,origin,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
             unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
-            saved_rasters:saved_rasters.persisted()}
+            saved_rasters:saved_rasters.persisted(),gallery:origin.is_gallery().then(||origin.clone())}
     }
 }
 
@@ -1120,6 +1122,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.pending.as_ref().is_some_and(|(id, _)| matches!(self.document_request(*id), Ok(DocumentRequest::New | DocumentRequest::Open | DocumentRequest::Paste { mode: PasteMode::NewImage })))
     }
 
+    pub fn set_document_origin(&mut self, origin: DocumentOrigin) -> Result<UiChange, String> {
+        origin.validate()?;
+        self.state.document_file.origin = origin;
+        self.refresh_commands();
+        Ok(self.changed(regions::DOCUMENT | regions::COMMANDS, false))
+    }
+
     pub fn request_document_close(&mut self) -> Result<UiChange, String> {
         self.request_close(false)
     }
@@ -1133,7 +1142,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let modified = if saved { self.files_modified() } else { self.state.document_file.modified };
         if self.files.pending.is_some() {
             self.files.close_after = true;
-        } else if modified {
+        } else if modified && !self.state.document_file.origin.is_gallery() {
             self.request_document(DocumentRequest::ConfirmClose {
                 title: {
                     let mut args = FluentArgs::new();

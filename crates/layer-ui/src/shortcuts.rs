@@ -654,6 +654,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "command.RotateLeft" => key("-", false, false),
         "command.RotateRight" => return vec![key("^", false, false), key("^", false, true)],
         "command.Drawings" => key("a", true, true),
+        "command.Gallery" => key("g", true, true),
         "command.NextDrawing" => return vec![key("tab", true, false), key("pagedown", true, false), KeyChord { key: "pagedown".into(), command: false, shift: false, alt: true }],
         "command.PreviousDrawing" => return vec![key("tab", true, true), key("pageup", true, false), KeyChord { key: "pageup".into(), command: false, shift: false, alt: true }],
         "command.Eyedropper" => key("i", false, false),
@@ -785,7 +786,7 @@ fn command_section(command: CommandId) -> ShortcutSection {
         C::SdrRendition | C::PreviewSdr | C::SoftProofSetup | C::SoftProof | C::GamutWarning | C::Histogram
         | C::AssignProfile | C::ConvertColorSpace | C::ChangeBitDepth | C::BlendPerceptual | C::BlendLinear => ShortcutSection::Color,
         C::NewDocument | C::OpenDocument | C::SaveDocument | C::SaveDocumentAs | C::ExportDocument | C::ExportAgain | C::CloseDocument
-        | C::ImportImage | C::DocumentProperties | C::NewWindow | C::CloseWindow | C::NextDrawing | C::PreviousDrawing | C::Drawings => ShortcutSection::File,
+        | C::ImportImage | C::DocumentProperties | C::NewWindow | C::CloseWindow | C::NextDrawing | C::PreviousDrawing | C::Drawings | C::Gallery => ShortcutSection::File,
         C::About | C::Website | C::SourceCode => ShortcutSection::Help,
         _ => ShortcutSection::Window,
     }

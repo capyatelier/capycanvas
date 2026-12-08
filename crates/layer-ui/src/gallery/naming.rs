@@ -1,0 +1,188 @@
+use crate::{FluentArgs, Localizer, MessageId};
+use serde::{Deserialize, Serialize};
+
+pub const MAX_NAME_BYTES: usize = 180;
+
+const RESERVED_WINDOWS_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NameError {
+    Empty,
+    InvalidCharacters,
+    LeadingDot,
+    TrailingDotOrSpace,
+    Reserved,
+    TooLong,
+    AlreadyExists { name: String },
+    StackExists { name: String },
+}
+
+impl NameError {
+    pub fn message(&self, localization: &Localizer) -> String {
+        match self {
+            Self::Empty => localization.text(MessageId::GALLERY_ERROR_NAME_EMPTY).to_string(),
+            Self::InvalidCharacters => localization.text(MessageId::GALLERY_ERROR_NAME_CHARACTERS).to_string(),
+            Self::LeadingDot => localization.text(MessageId::GALLERY_ERROR_NAME_LEADING_DOT).to_string(),
+            Self::TrailingDotOrSpace => localization.text(MessageId::GALLERY_ERROR_NAME_TRAILING).to_string(),
+            Self::Reserved => localization.text(MessageId::GALLERY_ERROR_NAME_RESERVED).to_string(),
+            Self::TooLong => localization.text(MessageId::GALLERY_ERROR_NAME_TOO_LONG).to_string(),
+            Self::AlreadyExists { name } => {
+                let mut args = FluentArgs::new();
+                args.set("name", name.as_str());
+                localization.format(MessageId::GALLERY_ERROR_NAME_EXISTS, &args)
+            }
+            Self::StackExists { name } => {
+                let mut args = FluentArgs::new();
+                args.set("name", name.as_str());
+                localization.format(MessageId::GALLERY_ERROR_STACK_EXISTS, &args)
+            }
+        }
+    }
+}
+
+pub fn is_forbidden_char(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+pub fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    RESERVED_WINDOWS_NAMES.iter().any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
+pub fn validate_name(raw: &str) -> Result<String, NameError> {
+    let trimmed = raw.trim_start();
+    if trimmed.trim().is_empty() {
+        return Err(NameError::Empty);
+    }
+    if trimmed.chars().any(is_forbidden_char) {
+        return Err(NameError::InvalidCharacters);
+    }
+    if trimmed.starts_with('.') {
+        return Err(NameError::LeadingDot);
+    }
+    if trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err(NameError::TrailingDotOrSpace);
+    }
+    if trimmed.len() > MAX_NAME_BYTES {
+        return Err(NameError::TooLong);
+    }
+    if is_reserved_windows_name(trimmed) {
+        return Err(NameError::Reserved);
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_drawing_name(raw: &str, existing: &[&str], current: Option<&str>) -> Result<String, NameError> {
+    let name = validate_name(raw)?;
+    if current.is_some_and(|same| same.eq_ignore_ascii_case(&name)) {
+        return Ok(name);
+    }
+    if existing.iter().any(|other| other.eq_ignore_ascii_case(&name)) {
+        return Err(NameError::AlreadyExists { name });
+    }
+    Ok(name)
+}
+
+pub fn validate_stack_name(raw: &str, existing: &[&str], current: Option<&str>) -> Result<String, NameError> {
+    let name = validate_name(raw)?;
+    if current.is_some_and(|same| same.eq_ignore_ascii_case(&name)) {
+        return Ok(name);
+    }
+    if existing.iter().any(|other| other.eq_ignore_ascii_case(&name)) {
+        return Err(NameError::StackExists { name });
+    }
+    Ok(name)
+}
+
+pub fn sanitize_name(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim_matches(['.', ' ']);
+    let stripped = trimmed.strip_suffix(".capy").or_else(|| trimmed.strip_suffix(".CAPY")).unwrap_or(trimmed);
+    let mut cleaned = String::with_capacity(stripped.len());
+    let mut prev_space = false;
+    for ch in stripped.chars() {
+        let out = if is_forbidden_char(ch) { ' ' } else { ch };
+        if out.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(out);
+            prev_space = false;
+        }
+    }
+    let cleaned = cleaned.trim_start_matches(['.', ' ']).trim_end_matches(['.', ' ']);
+    let candidate = if cleaned.is_empty() || is_reserved_windows_name(cleaned) {
+        fallback
+    } else {
+        cleaned
+    };
+    truncate_utf8(candidate, MAX_NAME_BYTES).trim_end_matches(['.', ' ']).to_owned()
+}
+
+pub fn unique_name(base: &str, existing: &[&str]) -> String {
+    let base = truncate_utf8(base.trim_end_matches(['.', ' ']), MAX_NAME_BYTES);
+    let taken = |candidate: &str| existing.iter().any(|other| other.eq_ignore_ascii_case(candidate));
+    if !base.is_empty() && !taken(base) {
+        return base.to_owned();
+    }
+    for number in 2u32.. {
+        let suffix = format!(" {number}");
+        let stem = truncate_utf8(base, MAX_NAME_BYTES.saturating_sub(suffix.len())).trim_end_matches(['.', ' ']);
+        let candidate = format!("{stem}{suffix}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+pub fn next_untitled_number(existing: &[&str], localization: &Localizer) -> u64 {
+    let taken = |candidate: &str| existing.iter().any(|other| other.eq_ignore_ascii_case(candidate));
+    for number in 1u64.. {
+        let mut args = FluentArgs::new();
+        args.set("number", number);
+        let candidate = localization.format(MessageId::DOCUMENTS_UNTITLED_NUMBERED, &args);
+        if !taken(&candidate) {
+            return number;
+        }
+    }
+    unreachable!()
+}
+
+pub fn next_untitled_name(existing: &[&str], localization: &Localizer) -> String {
+    let number = next_untitled_number(existing, localization);
+    let mut args = FluentArgs::new();
+    args.set("number", number);
+    localization.format(MessageId::DOCUMENTS_UNTITLED_NUMBERED, &args)
+}
+
+pub fn conflict_copy_name(base: &str, device: &str, existing: &[&str]) -> String {
+    let device = sanitize_name(device, "Copy");
+    let suffix = format!(" ({device})");
+    let stem = truncate_utf8(base.trim_end_matches(['.', ' ']), MAX_NAME_BYTES.saturating_sub(suffix.len()))
+        .trim_end_matches(['.', ' ']);
+    let combined = format!("{stem}{suffix}");
+    unique_name(&combined, existing)
+}
+
+pub fn default_stack_name(existing: &[&str], localization: &Localizer) -> String {
+    let base = localization.text(MessageId::GALLERY_STACK_DEFAULT_NAME);
+    unique_name(&base, existing)
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}

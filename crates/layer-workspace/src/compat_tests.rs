@@ -143,7 +143,7 @@ fn portable(mut entity: Entity) -> Value {
     serde_json::to_value(entity).unwrap()
 }
 
-fn with_phone_defaults(mut entity: Entity) -> Entity {
+fn with_read_defaults(mut entity: Entity) -> Entity {
     let original = entity.clone();
     entity.resolve_phone().unwrap();
     if let (ItemContent::Workspace { history: before, baseline: first }, ItemContent::Workspace { history: after, baseline: next }) = (&original.content, &entity.content) {
@@ -161,6 +161,20 @@ fn with_phone_defaults(mut entity: Entity) -> Entity {
                 desktop["phone"] = Value::Null;
                 desktop["next_tile_id"] = old["next_tile_id"].clone();
                 assert_eq!(desktop, old);
+            }
+        }
+    }
+    let before_gallery = entity.clone();
+    entity.resolve_gallery().unwrap();
+    if let (ItemContent::Workspace { history: before, baseline: first }, ItemContent::Workspace { history: after, baseline: next }) = (&before_gallery.content, &entity.content) {
+        let builtin = DEFAULT_WORKSPACES.iter().any(|(id, _)| *id == entity.id);
+        let old = std::iter::once(first.as_ref()).chain(before.revisions.values().map(|revision| &revision.layout));
+        let new = std::iter::once(next.as_ref()).chain(after.revisions.values().map(|revision| &revision.layout));
+        for (old, new) in old.zip(new) {
+            if !builtin || old.gallery_placed {
+                assert_eq!(old, new);
+            } else {
+                assert!(new.gallery_placed && new.has_gallery_command());
             }
         }
     }
@@ -313,7 +327,7 @@ fn check_inputs(directory: &Path, check: impl Fn(&str, Value)) {
             assert!(!head.fallback && !head.replaced);
             let loaded = pollster::block_on(controller.manager.item(&entity.id)).unwrap();
             assert_eq!(head.entity, loaded.clone().into());
-            assert_eq!(portable(loaded),portable(with_phone_defaults(entity.clone())));
+            assert_eq!(portable(loaded),portable(with_read_defaults(entity.clone())));
         }
         crate::controller_tests::close_native(controller,&mut host);
     }

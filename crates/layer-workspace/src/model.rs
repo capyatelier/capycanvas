@@ -521,6 +521,12 @@ pub(crate) fn admit_revision(revision: &mut LayoutRevision) -> Result<(), StoreE
 pub(crate) fn resolve_phone(workspace: &str, layout: &mut DockLayout) -> Result<(), StoreError> {
     layout.resolve_phone_defaults(phone_preset(workspace)).map_err(StoreError::invalid)
 }
+pub(crate) fn resolve_gallery(workspace: &str, layout: &mut DockLayout) -> Result<(), StoreError> {
+    if let Some((_, preset)) = DEFAULT_WORKSPACES.iter().find(|(key, _)| *key == workspace) {
+        layout.resolve_gallery_defaults(*preset).map_err(StoreError::invalid)?;
+    }
+    Ok(())
+}
 fn phone_preset(id: &str) -> layer_ui::WorkspacePreset {
     DEFAULT_WORKSPACES
         .iter()
@@ -568,7 +574,9 @@ impl Entity {
         let working = (metadata.kind == ItemKind::Workspace).then(|| WorkspaceWorkingState::restore(working.unwrap_or_default()));
         let entity = Self { id, metadata, content, working };
         entity.validate()?;
-        entity.clone().resolve_phone()?;
+        let mut resolved = entity.clone();
+        resolved.resolve_phone()?;
+        resolved.resolve_gallery()?;
         Ok(entity)
     }
     pub(crate) fn resolve_phone(&mut self) -> Result<(), StoreError> {
@@ -577,6 +585,16 @@ impl Entity {
                 .chain(history.revisions.values_mut().map(|r| &mut r.layout))
             {
                 resolve_phone(&self.id, layout)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn resolve_gallery(&mut self) -> Result<(), StoreError> {
+        if let ItemContent::Workspace { history, baseline } = &mut self.content {
+            for layout in std::iter::once(baseline.as_mut())
+                .chain(history.revisions.values_mut().map(|r| &mut r.layout))
+            {
+                resolve_gallery(&self.id, layout)?;
             }
         }
         Ok(())
@@ -655,6 +673,14 @@ impl EntityHead {
         if let HeadContent::Workspace { head, baseline } = &mut self.content {
             for layout in [baseline.as_mut(), &mut head.current.layout] {
                 resolve_phone(&self.id, layout)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn resolve_gallery(&mut self) -> Result<(), StoreError> {
+        if let HeadContent::Workspace { head, baseline } = &mut self.content {
+            for layout in [baseline.as_mut(), &mut head.current.layout] {
+                resolve_gallery(&self.id, layout)?;
             }
         }
         Ok(())

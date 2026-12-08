@@ -319,6 +319,13 @@ impl HeaderLayout {
         }
     }
 
+    pub(crate) fn clear_ids(&mut self) {
+        for entry in self.zones.iter_mut().flatten() {
+            entry.id = 0;
+        }
+        self.next_id = 0;
+    }
+
     fn with_platform_controls(mut self, platform: Platform) -> Self {
         if platform.web() {
             let settings = self.zones[2]
@@ -443,6 +450,7 @@ impl HeaderLayout {
             [
                 vec![
                     Capy,
+                    tool(CommandId::Gallery),
                     Menu,
                     Tool {
                         control: ToolbarControl::Panel {
@@ -1591,11 +1599,13 @@ mod tests {
         assert_eq!(h, original);
         assert!(h.move_item(99, HeaderZone::Right, None).is_err());
         assert_eq!(h, original);
-        h.move_item(2, HeaderZone::Center, None).unwrap();
-        assert_eq!(h.location(2), Some((HeaderZone::Center, 1)));
-        h.remove(2).unwrap();
+        let menu_id = h.entries().find(|e| e.item == HeaderItem::Menu).unwrap().id;
+        let max_id = h.entries().map(|e| e.id).max().unwrap();
+        h.move_item(menu_id, HeaderZone::Center, None).unwrap();
+        assert_eq!(h.location(menu_id), Some((HeaderZone::Center, 1)));
+        h.remove(menu_id).unwrap();
         h.add(HeaderZone::Left, None, &[HeaderItem::Menu]).unwrap();
-        assert!(h.entries().find(|e| e.item == HeaderItem::Menu).unwrap().id > 11);
+        assert!(h.entries().find(|e| e.item == HeaderItem::Menu).unwrap().id > max_id);
         h.validate().unwrap();
         let saved = serde_json::to_string(&h).unwrap();
         assert_eq!(serde_json::from_str::<HeaderLayout>(&saved).unwrap(), h);
