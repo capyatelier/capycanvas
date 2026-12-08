@@ -60,7 +60,7 @@ impl Navigator {
         let store=cache.pages.lock().unwrap();let scene=store.expected()?.scene();
         Some((scene.owner(),scene.revision()))
     }
-    pub fn scale(&self) -> f32 { self.cache.as_ref().map_or(1., |c| (1 << c.plan.level) as f32) }
+    pub fn scale(&self) -> f32 { self.cache.as_ref().map_or(1., |c| display_mips::doc_per_texel(c.plan.level)) }
     pub fn storage_bytes(&self) -> u64 { self.cache.as_ref().map_or(0, Cache::window_bytes) }
     pub(crate) fn release(&mut self) { self.cache = None; self.contact = None; }
 
@@ -185,7 +185,7 @@ impl Navigator {
                 #[cfg(test)]
                 RENDER_GRAPHS.with(|count|count.set(count.get()+1));
                 let written=cache.render_graph(&mut scene,r,packet,&mut Encoding {encoder,commands:&mut commands, retained:0, budget},Destination::Navigator)?;
-                let [_,_,width,height]=paint_transform::texel_rect(written.window_local(cache.plan.bounds),1<<cache.plan.level);
+                let [_,_,width,height]=display_mips::texel_rect(written.window_local(cache.plan.bounds),cache.plan.level);
                 Ok(u64::from(width)*u64::from(height))
             }
         })();

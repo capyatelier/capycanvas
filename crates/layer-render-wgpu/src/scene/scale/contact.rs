@@ -70,7 +70,7 @@ impl Patch {
         if !tiled || contact.guard.watercolor.is_some() || !contact.drawn_directly {return None;}
         match contact.level {
             None=>(contact.plan.level==0 && contact.stamp_stroke.is_none()).then_some(Self::Tile),
-            Some(level)=>(level==contact.plan.level && frame.origin()==[0;2]).then_some(Self::Level),
+            Some(level)=>(level as i32==contact.plan.level && frame.origin()==[0;2]).then_some(Self::Level),
         }
     }
     fn stroked(self,unit:&Unit,jobs:&[crate::scene::Job],target:SourceTarget,cell:[u32;2],texels:[u32;2])->Option<Stroked> {
@@ -247,7 +247,7 @@ impl Cache {
     pub(super) fn contact_proves(&self,witness:Option<&Witness>)->bool {self.gesture.as_ref().is_some_and(|contact|contact.proves(witness).is_ok())}
     pub(super) fn holds_advanced_frame(&self)->bool {self.gesture.as_ref().is_some_and(|contact|contact.exit.get().is_none() && contact.diverged)}
     pub(super) fn stroke_scope(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,touched:&[PixelRect],from:Option<[f32;2]>)->Vec<PixelRect> {
-        let (level,extent,bounds)=(self.plan.level,self.plan.extent,self.plan.bounds);let span=PAGE_SIZE<<level;
+        let (level,extent,bounds)=(self.plan.level,self.plan.extent,self.plan.bounds);let span=display_mips::cell_span(level);
         let near=|reach:DocRect|reach.expand(span).in_frame(extent).intersect(bounds);
         let back=|reach:DocRect|{
             let centre=[0,1].map(|axis|(reach.min[axis] as f32+reach.max[axis] as f32)*0.5);
@@ -283,7 +283,7 @@ impl Cache {
     }
     fn stroked_cells(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,scope:&[PixelRect])->Vec<PixelRect> {
         let tiles=local_reach(r,packet,target,[0;2]).into_iter().flat_map(page_coordinates).map(page_rect).collect::<Vec<_>>();
-        let (reads,span)=(self.cell_reads(target,scope),PAGE_SIZE<<self.plan.level);
+        let (reads,span)=(self.cell_reads(target,scope),display_mips::cell_span(self.plan.level));
         let mut cells=self.dab_cells(r,packet);
         let read=scope.iter().filter(|cell|!cells.contains(cell) && reads.get(&[cell.min_x()/span,cell.min_y()/span])
             .is_some_and(|reads|reads.iter().any(|read|tiles.iter().any(|tile|!tile.intersect(*read).is_empty())))).copied().collect::<Vec<_>>();
@@ -356,7 +356,7 @@ impl Cache {
     )->Result<sources::Prepared,GpuRasterError> {
         let mut prepared=sources::Prepared::default();
         let (Some([x,y]),Some(root))=(self.pointer,self.graph.root.clone()) else {return Ok(prepared);};
-        let span=(PAGE_SIZE<<self.plan.level) as f32;
+        let span=display_mips::cell_span(self.plan.level) as f32;
         let near=PixelRect::new((x-span).max(0.) as u32,(y-span).max(0.) as u32,(x+span).max(0.) as u32+1,(y+span).max(0.) as u32+1).intersect(self.plan.bounds);
         let tiled=self.tiled(r,packet,scene,&root);
         let inside:BTreeSet<SourceTarget>=self.pivot_half_nodes().into_iter().flatten().flat_map(|node|node.reads().0).collect();
@@ -500,8 +500,8 @@ impl Cache {
             let (mut wanted,class)=(self.region_sources(scene,r,packet,cell,tiled),prepare(cell));
             let mut claims=Vec::<(pages::Key,PixelRect,u32)>::new();
             for request in wanted.iter().filter(|(id,request)|*id==target && request.plan.level>0).map(|(_,request)|request) {
-                let (source,level)=(&scene.scale_sources.entries[&target],request.plan.level);
-                for coordinate in request.required.regions.iter().flat_map(|area|pages::coordinates(*area,level)) {
+                let (source,level)=(&scene.scale_sources.entries[&target],request.plan.level as u32);
+                for coordinate in request.required.regions.iter().flat_map(|area|pages::coordinates(*area,request.plan.level)) {
                     let key=source.key(r,target,level,coordinate);let valid=key.plan().bounds.intersect(PixelRect::full(key.extent));
                     if held.contains(&key) || claims.iter().any(|(claim,..)|*claim==key) || self.pages.lock().unwrap().has(&key,valid,pages::Accuracy::Display,level) {continue;}
                     claims.push((key,valid,level));
@@ -509,9 +509,9 @@ impl Cache {
             }
             if class.is_none() && !claims.is_empty() {continue;}
             for (id,request) in &mut wanted {
-                let (source,level)=(&scene.scale_sources.entries[id],request.plan.level);
+                let (source,level)=(&scene.scale_sources.entries[id],request.plan.level as u32);
                 let mut unheld=Vec::new();
-                for area in &request.required.regions {for coordinate in pages::coordinates(*area,level) {
+                for area in &request.required.regions {for coordinate in pages::coordinates(*area,request.plan.level) {
                     let key=source.key(r,*id,level,coordinate);
                     if !held.contains(&key) && !claims.iter().any(|(claim,..)|*claim==key) {unheld.push(key.plan().bounds.intersect(*area));}
                 }}
@@ -541,11 +541,12 @@ impl Cache {
         let mut areas=IdMap::<pages::Key,(PixelRect,u32)>::default();
         for (id,request) in &requests {
             let source=&scene.scale_sources.entries[id];
+            let req_level = request.plan.level as u32;
             for area in &request.required.regions {for coordinate in pages::coordinates(*area,request.plan.level) {
-                let key=source.key(r,*id,request.plan.level,coordinate);
+                let key=source.key(r,*id,req_level,coordinate);
                 let region=key.plan().bounds.intersect(*area).intersect(PixelRect::full(key.extent));
                 if region.is_empty() {continue;}
-                let held=areas.entry(key).or_insert((region,request.plan.level));held.0=held.0.union(region);
+                let held=areas.entry(key).or_insert((region,req_level));held.0=held.0.union(region);
             }}
         }
         for (key,_,page) in self.held_halves(bounds) {pages.insert(key,page);}
@@ -569,12 +570,12 @@ impl Cache {
             let Some(declared)=declared.ok().filter(|inputs|inputs.objects().is_empty()) else {continue;};
             cells.push((cell,declared,node));
         }
-        let level=level.or_else(||requests.iter().find(|(id,_)|*id==target).map(|(_,request)|request.plan.level));
+        let level=level.or_else(||requests.iter().find(|(id,_)|*id==target).map(|(_,request)|request.plan.level as u32));
         let reductions=match level.filter(|_|!tiles.is_empty()) {Some(level)=>Self::declare_reductions(scene,r,packet,frame,target,level,tiles,encoder),None=>Ok(Default::default())};
         let Some(mut inputs)=reductions.ok().and_then(|inputs|inputs.accept_query(r,Some(scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh).ok()) else {return Ok(None);};
         for claimed in claimed {inputs.adopt(claimed)?;}
         let cell_reads=self.cell_reads(target,&cells.iter().map(|(cell,..)|*cell).collect::<Vec<_>>());
-        let span=PAGE_SIZE<<self.plan.level;
+        let span=display_mips::cell_span(self.plan.level);
         cells.retain(|(cell,..)|cell_reads.contains_key(&[cell.min_x()/span,cell.min_y()/span]));
         Ok(Some(Declared {cells,inputs,pages,level,cell_reads,waits,refill}))
     }
@@ -723,7 +724,7 @@ impl Cache {
         let (tiled,target)=(contact.tiled,contact.target);
         let (plan,frame)=(contact.plan,contact.source);
         let patch=Patch::of(contact,tiled,frame);
-        let (side,span)=(1u32<<plan.level,PAGE_SIZE<<plan.level);
+        let span=display_mips::cell_span(plan.level);
         let mut reduced=contact.reduced_tiles(std::iter::empty());reduced.extend(&contact.refill);
         let mut inputs=std::mem::take(&mut contact.inputs);
         let cells=std::mem::take(&mut contact.cells);
@@ -811,16 +812,16 @@ impl Cache {
                 })();
                 match result {
                     Ok(())=>{
-                        let [_,_,width,height]=paint_transform::texel_rect(PixelRect::full([region.width(),region.height()]),side);
+                        let [_,_,width,height]=display_mips::texel_rect(PixelRect::full([region.width(),region.height()]),plan.level);
                         let now=patch.and_then(|patch|patch.stroked(&unit,&scene.jobs[start..],target,cell,[width,height]))
                             .map(|stroked|(stroked,unit.reads.iter().map(pages::Held::stamp).collect::<Vec<_>>()));
                         let texels=now.as_ref().zip(before)
                             .filter(|((_,reads),before)|drawn.as_ref().is_some_and(|shown|shown.same(&before.submission)) && *reads==before.reads)
                             .and_then(|((now,_),before)|before.changed(now,region))
-                            .map(|changed|paint_transform::texel_rect(changed.window_local(region),side));
+                            .map(|changed|display_mips::texel_rect(changed.window_local(region),plan.level));
                         if let Some(texels)=texels {crop(&mut scene.jobs[start..],texels);}
                         if let Some((stroked,reads))=now {fresh.push((cell,stroked,reads));}
-                        let written=texels.map_or(region,|[x,y,width,height]|PixelRect::new(x*side,y*side,(x+width)*side,(y+height)*side).translated([region.min_x(),region.min_y()]).intersect(region));
+                        let written=texels.map_or(region,|[x,y,width,height]|display_mips::texel_to_doc(PixelRect::new(x,y,x+width,y+height),[region.min_x(),region.min_y()],plan.level,region));
                         for write in &mut unit.window {write.witness=witness(cell); write.region=written;}
                         unit.work=scene.planned_work(start);units.push(unit);
                         composed.push((written,lag.map_or(written,|lag|written.intersect(lag))));
@@ -860,7 +861,7 @@ impl Cache {
         if let Some(Some(frame))=contact.exit.get() && !contact.written.values().any(|(_,_,submission)|submission.discarded()) {
             let tipped:BTreeSet<_>=contact.phased(&contact.predicted).chain(contact.phased(&contact.stamp_preview)).collect();
             let mut store=self.pages.lock().unwrap();
-            for (_,(key,region,submission)) in contact.written.iter().filter(|(tile,_)|!tipped.contains(*tile)) {store.materialize_source(key,*region,key.level,frame,submission);}
+            for (_,(key,region,submission)) in contact.written.iter().filter(|(tile,_)|!tipped.contains(*tile)) {store.materialize_source(key,*region,key.level as u32,frame,submission);}
         }
         if !matches!(contact.exit.get(),Some(Some(_))) {self.requeue_keyless_cells();}
         let Contact {inputs,pages,..}=contact;

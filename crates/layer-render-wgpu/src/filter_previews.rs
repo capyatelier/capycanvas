@@ -328,7 +328,7 @@ impl Scene {
         let scene = frame.scene.view();
         let effect = scene.effect(handle).ok_or(GpuRasterError::InvalidExtent)?;
         self.effects.retain(scene);
-        let prepared = self.effects.prepare(r, scene, &[handle], effects::Execution::Preview, frame.time, grid.level,
+        let prepared = self.effects.prepare(r, scene, &[handle], effects::Execution::Preview, frame.time, grid.level.max(0) as u32,
             preview_space(effect, frame.blend_space))?;
         {
             let ready = self.effects.enqueue(&r.compilation, startup::VALIDATION);

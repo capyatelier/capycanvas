@@ -5,16 +5,16 @@ use graph::Expression;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Resolution { Level, Native, Display }
 
-pub(super) fn resolution(scene: SceneView<'_>, chain: &[OccurrenceHandle], level: u32, at_rest: bool) -> Resolution {
+pub(super) fn resolution(scene: SceneView<'_>, chain: &[OccurrenceHandle], level: i32, at_rest: bool) -> Resolution {
     let program = |handle: &OccurrenceHandle| scene.effect(*handle).unwrap().program;
     if chain.iter().any(|handle| native_pointwise_alpha(program(handle))) && (level > 0 || !chain.iter().any(|handle| program(handle).fusion_boundary())) {
         return Resolution::Native;
     }
-    if level == 0 || !chain.iter().any(|handle| program(handle).resolution == layer_core::EffectResolution::Native) { return Resolution::Level; }
+    if level <= 0 || !chain.iter().any(|handle| program(handle).resolution == layer_core::EffectResolution::Native) { return Resolution::Level; }
     if at_rest { Resolution::Native } else { Resolution::Display }
 }
 
-fn chain_resolution(scene: SceneView<'_>, chain: &[(OccurrenceHandle, u64, u32)], level: u32, at_rest: bool) -> Resolution {
+fn chain_resolution(scene: SceneView<'_>, chain: &[(OccurrenceHandle, u64, u32)], level: i32, at_rest: bool) -> Resolution {
     resolution(scene, &chain.iter().map(|(handle, ..)| *handle).collect::<Vec<_>>(), level, at_rest)
 }
 
@@ -22,9 +22,9 @@ fn chain_resolution(scene: SceneView<'_>, chain: &[(OccurrenceHandle, u64, u32)]
 pub(super) struct Footprint { pub reduced: BTreeMap<SourceTarget, Vec<DocRect>>, pub native: BTreeMap<SourceTarget, Vec<DocRect>> }
 impl Footprint {
     pub(super) fn domains(&self) -> [BTreeSet<SourceTarget>; 2] { [self.reduced.keys().copied().collect(), self.native.keys().copied().collect()] }
-    pub(super) fn approximate(node: &Expression, scene: SceneView<'_>, level: u32, at_rest: bool) -> bool { Self::resolves(node, scene, level, at_rest, Resolution::Display) }
-    pub(super) fn captures(node: &Expression, scene: SceneView<'_>, level: u32, at_rest: bool) -> bool { Self::resolves(node, scene, level, at_rest, Resolution::Native) }
-    fn resolves(node: &Expression, scene: SceneView<'_>, level: u32, at_rest: bool, wanted: Resolution) -> bool {
+    pub(super) fn approximate(node: &Expression, scene: SceneView<'_>, level: i32, at_rest: bool) -> bool { Self::resolves(node, scene, level, at_rest, Resolution::Display) }
+    pub(super) fn captures(node: &Expression, scene: SceneView<'_>, level: i32, at_rest: bool) -> bool { Self::resolves(node, scene, level, at_rest, Resolution::Native) }
+    fn resolves(node: &Expression, scene: SceneView<'_>, level: i32, at_rest: bool, wanted: Resolution) -> bool {
         match node {
             Expression::Opacity { input, .. } => Self::resolves(input, scene, level, at_rest, wanted),
             Expression::Combine { front, back, .. } => Self::resolves(front, scene, level, at_rest, wanted) || Self::resolves(back, scene, level, at_rest, wanted),
@@ -33,13 +33,13 @@ impl Footprint {
             _ => false,
         }
     }
-    pub(super) fn of(node: &Expression, scene: SceneView<'_>, region: impl Into<Damage>, extent: [u32; 2], level: u32, at_rest: bool) -> Self {
+    pub(super) fn of(node: &Expression, scene: SceneView<'_>, region: impl Into<Damage>, extent: [u32; 2], level: i32, at_rest: bool) -> Self {
         let mut footprint = Self::default();
         footprint.visit(node, scene, region.into().intersect(PixelRect::full(extent)).regions.into_iter().map(DocRect::from).collect(), extent, level, at_rest, false);
         footprint
     }
     #[expect(clippy::too_many_arguments, reason = "The walk carries the region, grid and domain of each node it visits")]
-    fn visit(&mut self, node: &Expression, scene: SceneView<'_>, region: Vec<DocRect>, extent: [u32; 2], level: u32, at_rest: bool, native: bool) {
+    fn visit(&mut self, node: &Expression, scene: SceneView<'_>, region: Vec<DocRect>, extent: [u32; 2], level: i32, at_rest: bool, native: bool) {
         if region.iter().all(|area| area.is_empty()) { return; }
         match node {
             Expression::Source { id, .. } => {
@@ -54,11 +54,11 @@ impl Footprint {
             }
             Expression::Effect { input, chain, masks, .. } => {
                 let captured = chain_resolution(scene, chain, level, at_rest) == Resolution::Native;
-                let grid = if captured { 0 } else { level };
-                let output: Vec<DocRect> = if captured { region.iter().map(|area| area.aligned(1 << level)).collect() } else { region };
+                let grid = if captured { 0 } else { level.max(0) as u32 };
+                let output: Vec<DocRect> = if captured { region.iter().map(|area| area.aligned(display_mips::doc_align(level))).collect() } else { region };
                 let spatial: Vec<_> = chain.iter().map(|(handle, ..)| scene.effect(*handle).unwrap()).filter(|effect| !effect.program.passes.is_empty()).collect();
                 let reads = if spatial.is_empty() { output.clone() } else {
-                    let support = input.support(scene, extent, level);
+                    let support = input.support(scene, extent, level.max(0) as u32);
                     output.iter().map(|area| spatial.iter().fold(*area, |area, effect| crate::effects::document_pass_regions(*effect, area, support, grid)[0])).collect()
                 };
                 self.visit(input, scene, reads, extent, level, at_rest, native || captured);
@@ -121,10 +121,10 @@ pub(super) fn stripes(cell: PixelRect, level: u32, fits: &mut impl FnMut(PixelRe
     Some(parts)
 }
 
-pub(super) fn view_grid(transform: [f32; 6], mut fits_device: impl FnMut(u32) -> bool) -> Option<u32> {
-    let normal = display_mips::view_level(transform, 4)?;
-    let coarsest = display_mips::view_level(transform, display_mips::MAX_LEVEL)?;
-    (normal..=coarsest.max(normal)).find(|level| fits_device(*level))
+pub(super) fn view_grid(transform: [f32; 6], min_level: i32, mut fits_device: impl FnMut(i32) -> bool) -> Option<i32> {
+    let normal = display_mips::view_level_signed(transform, min_level, 4)?;
+    let coarsest = display_mips::view_level_signed(transform, min_level, display_mips::MAX_LEVEL as i32)?;
+    (normal..=coarsest.max(normal)).find(|&level| fits_device(level))
 }
 
 #[cfg(test)]
@@ -207,10 +207,10 @@ mod tests {
         let native = crate::effects::damage_radius(scene.effect(crystallize).unwrap(), 0).unwrap();
         let reduced = crate::effects::damage_radius(scene.effect(crystallize).unwrap(), level).unwrap();
         assert!(native < reduced, "the level grid rounds each pass up by a level texel: {native} vs {reduced}");
-        let at_rest = Footprint::of(&node, scene, cell, extent, level, true);
+        let at_rest = Footprint::of(&node, scene, cell, extent, level as i32, true);
         assert!(at_rest.reduced.is_empty());
         assert_eq!(bounds(&at_rest.native[&ink(&doc)]), DocRect::from(cell.expand(native, extent)));
-        let moving = Footprint::of(&node, scene, cell, extent, level, false);
+        let moving = Footprint::of(&node, scene, cell, extent, level as i32, false);
         assert!(moving.native.is_empty());
         assert_eq!(bounds(&moving.reduced[&ink(&doc)]), DocRect::from(cell.expand(reduced, extent)));
         let full = Footprint::of(&node, scene, cell, extent, 0, true);
@@ -278,19 +278,19 @@ mod tests {
             let plan = display_mips::Plan::at(extent, level);
             for coordinate in pages::coordinates(plan.bounds, level) {
                 let cell = pages::bounds(coordinate, level, extent);
-                let node = root(&doc, level);
+                let node = root(&doc, level as u32);
                 let footprint = Footprint::of(&node, doc.scene(), cell, extent, level, true);
                 let planned = declared(&doc, &footprint.reduced);
                 for write in writes(&planned).filter(|write| write.source == id) {
-                    let page = level_texels(page_rect(write.coordinate), level);
-                    let written = write.texels(&planned, level);
+                    let page = level_texels(page_rect(write.coordinate), level as u32);
+                    let written = write.texels(&planned, level as u32);
                     assert_eq!(written.intersect(page), written, "level {level}: a write stays inside its page");
                     for y in written.min_y()..written.max_y() {
                         for x in written.min_x()..written.max_x() { assert!(texels.insert([x, y]), "level {level}: texel {x},{y} written twice"); }
                     }
                 }
             }
-            let local = level_texels(frame.local(DocRect::from(PixelRect::full(extent)), doc.scene().target_extent(id)), level);
+            let local = level_texels(frame.local(DocRect::from(PixelRect::full(extent)), doc.scene().target_extent(id)), level as u32);
             assert_eq!(texels.len() as u64, local.area(), "level {level}: every texel of the layer inside the drawing is written");
         }
     }
@@ -344,17 +344,17 @@ mod tests {
         assert_eq!(root_bytes(4), 1 << 30);
         let budget = (1u64 << 30) - 1;
         let mut tried = Vec::new();
-        let level = view_grid(transform, |level| {tried.push(level); (side >> level) <= 8192 && root_bytes(level) <= budget});
+        let level = view_grid(transform, 0, |level| {tried.push(level); (side >> level as u32) <= 8192 && root_bytes(level as u32) <= budget});
         assert_eq!(level, Some(5));
         assert_eq!(tried, vec![4, 5]);
-        assert_eq!(view_grid(transform, |level| root_bytes(level) <= 16 << 20), Some(7));
-        assert_eq!(view_grid(transform, |level| root_bytes(level) < 16 << 20), None, "a texel wider than a device pixel is never a candidate");
-        assert_eq!(view_grid([1., 0., 0., 1., 0., 0.], |level| level > 0), None, "100% admits only level zero");
+        assert_eq!(view_grid(transform, 0, |level| root_bytes(level as u32) <= 16 << 20), Some(7));
+        assert_eq!(view_grid(transform, 0, |level| root_bytes(level as u32) < 16 << 20), None, "a texel wider than a device pixel is never a candidate");
+        assert_eq!(view_grid([1., 0., 0., 1., 0., 0.], 0, |level| level > 0), None, "100% admits only level zero");
     }
 
     struct Worksheet { cells: usize, writes: Vec<(SourceTarget, [u32; 2], [u32; 4])>, coordinates: BTreeSet<[u32; 2]> }
     fn worksheet(doc: &Document, plan: display_mips::Plan) -> Worksheet {
-        let node = root(doc, plan.level);
+        let node = root(doc, plan.level as u32);
         let authored = |id: SourceTarget, coordinate: [u32; 2]| match id {
             SourceTarget::Paint(paint) => doc.artwork.paint.get(paint).and_then(|paint| paint.raster.try_data()).and_then(Result::ok)
                 .is_some_and(|data| data.tiles.contains_key(&layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate })),
@@ -371,7 +371,7 @@ mod tests {
             for write in writes(&planned) {
                 if write.read(&authored) == Read::Uniform { assert!(empty(write.source), "{write:?} skips an authored tile"); continue; }
                 sheet.coordinates.insert(write.coordinate);
-                let texels = write.texels(&planned, plan.level);
+                let texels = write.texels(&planned, plan.level as u32);
                 sheet.writes.push((write.source, write.coordinate, [texels.min_x(), texels.min_y(), texels.max_x(), texels.max_y()]));
             }
         }
@@ -395,7 +395,7 @@ mod tests {
         let frame = tablet(&doc, [1366; 2], 1. / 3.);
         let level = display_mips::view_level(frame.view.document_to_surface, 4).unwrap();
         assert_eq!(level, 1);
-        let plan = view_plan(frame, level).unwrap();
+        let plan = view_plan(frame, level as i32).unwrap();
         assert_eq!((plan.bounds, plan.size), (PixelRect::full([4096; 2]), [2048; 2]));
         let sheet = worksheet(&doc, plan);
         assert_eq!(sheet.cells, 64);

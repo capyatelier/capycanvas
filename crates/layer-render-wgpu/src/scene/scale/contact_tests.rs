@@ -26,7 +26,7 @@ fn each_contact_frame_matches_a_fresh_renderer(doc:&layer_core::Document,view:la
     let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view;frame.blend_space=doc.composition().blend;
     let mut r=renderer(doc);layer_render::CanvasRenderer::set_working_layer(&mut r,doc.working.occurrence);
     crate::test_support::submit_settled(&mut r,frame);
-    assert_eq!(r.scale_display.as_ref().unwrap().plan.level,level);
+    assert_eq!(r.scale_display.as_ref().unwrap().plan.level,level as i32);
     let batch=|dabs:&[layer_render::Dab],start:bool|layer_render::DabBatch {stroke_start:start,stroke_end:false,dab_count:dabs.len() as u32,
         damage:dabs.iter().map(|dab|dab.bounds()).reduce(|a,b|a.union(b)).unwrap(),..crate::test_support::dab_batch(target,style.clone(),dabs[0].bounds())};
     let mut held=None;
@@ -1293,7 +1293,7 @@ fn chill(r:&WgpuRasterizer,doc:&Document,lower:SourceTarget,holes:&[PixelRect])-
     evict_composite_pages(cache,holes);
     for hole in holes {
         cache.evict_window(*hole);
-        for level in 0..=cache.plan.level {cache.pages.lock().unwrap().discard_source_chunks(lower,level,*hole);}
+        for level in 0..=cache.plan.level as u32 {cache.pages.lock().unwrap().discard_source_chunks(lower,level,*hole);}
     }
     let photo=doc.scene().paint_base(lower).unwrap().image.storage().clone();
     let stored=SourceImage {tiles:photo.tiles.iter().filter(|(tile,_)|holes.iter().any(|hole|!page_rect(**tile).intersect(*hole).is_empty())).map(|(tile,blob)|(*tile,blob.clone())).collect(),..(*photo).clone()};
@@ -1419,7 +1419,7 @@ fn a_stroke_begun_over_an_all_cold_fit_view_reduces_the_pages_it_claims_only_fro
     let store=chill(&r,&doc,lower,&holes);
     {
         let cache=r.scale_display.as_ref().unwrap();
-        for hole in &holes {for level in 0..=plan.level {cache.pages.lock().unwrap().discard_source_chunks(ink,level,*hole);}}
+        for hole in &holes {for level in 0..=plan.level as u32 {cache.pages.lock().unwrap().discard_source_chunks(ink,level,*hole);}}
     }
     let original=display_pixels(&r);
     let texel=(500/4*(extent[0]/4)+xs[0] as u32/4) as usize;
@@ -1666,7 +1666,7 @@ fn an_edited_pivot_prepares_its_next_stroke_sources_when_the_frame_budget_is_spe
     crate::test_support::submit_settled(&mut r,frame);
     assert!(r.scale_display.as_ref().unwrap().pivot_edited(),"the stroke edits the pivot");
     let (mut cache,mut scene)=(r.scale_display.take().unwrap(),r.scene.take().unwrap());
-    for level in 0..=cache.plan.level {cache.pages.lock().unwrap().remove_source_level(target,level);}
+    for level in 0..=cache.plan.level as u32 {cache.pages.lock().unwrap().remove_source_level(target,level);}
     let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
     let admitted={
         let mut budget=crate::test_support::work(false);budget.spend(budget.remaining());
@@ -2237,7 +2237,7 @@ impl<'a> Zoomed<'a> {
             tips=dabs[1..=self.tips].to_vec();
         }
         let compact=r.preview_level>0 || r.preview_contribution;
-        let held=r.scale_display.as_ref().unwrap().gesture.as_ref()?.pages.iter().filter(|(key,_)|key.source==Some(target) && key.level==level)
+        let held=r.scale_display.as_ref().unwrap().gesture.as_ref()?.pages.iter().filter(|(key,_)|key.source==Some(target) && key.level==level as i32)
             .map(|(key,page)|(key.clone(),page.clone())).collect::<Vec<_>>();
         let texels=|r:&WgpuRasterizer,page:&pages::Held|pixels(r,&page.texture).into_iter().map(|texel|texel.map(f32::to_bits)).collect::<Vec<_>>();
         let reduced=held.iter().map(|(_,page)|texels(&r,page)).collect::<Vec<_>>();
@@ -2270,13 +2270,13 @@ impl<'a> Zoomed<'a> {
         let (plan,float)=(cache.plan,cache.texture().format()==wgpu::TextureFormat::Rgba32Float);
         let same=|patched:&WgpuRasterizer,whole:&WgpuRasterizer|differing(&display_pixels(patched),&display_pixels(whole),float)==0;
         let sequence=|r:&WgpuRasterizer|r.scale_display.as_ref().unwrap().contact_id();
-        let composed=|r:&WgpuRasterizer|r.metrics.frame_composited_pages.iter().flat_map(|(_,tile)|pages::coordinates(page_rect(*tile),level)).collect::<BTreeSet<_>>();
+        let composed=|r:&WgpuRasterizer|r.metrics.frame_composited_pages.iter().flat_map(|(_,tile)|pages::coordinates(page_rect(*tile),level as i32)).collect::<BTreeSet<_>>();
         let (mut held,mut drawn,mut compared,mut texels)=([None;2],BTreeSet::new(),0,[0;2]);
         for (step,(ink,tip)) in RETRACE.into_iter().enumerate() {
             let dabs=[self.at(ink),self.at(tip)];
             texels[0]+=stroke_frame(&mut patched,frame,target,&self.style,&dabs,true,step).composed_texels;
             let cache=whole.scale_display.as_ref().unwrap();
-            for cell in composed(&patched).intersection(&drawn) {cache.evict_window(pages::bounds(*cell,level,plan.extent));}
+            for cell in composed(&patched).intersection(&drawn) {cache.evict_window(pages::bounds(*cell,level as i32,plan.extent));}
             texels[1]+=stroke_frame(&mut whole,frame,target,&self.style,&dabs,true,step).composed_texels;
             let now=[sequence(&patched),sequence(&whole)];
             if now[1].is_none() || now[1]!=held[1] {drawn.clear();}else {drawn.extend(composed(&whole));}
@@ -2334,7 +2334,7 @@ impl<'a> Zoomed<'a> {
         let mut r=self.settled(&doc,frame);
         let cache=r.scale_display.as_ref().unwrap();
         let (plan,float)=(cache.plan,cache.texture().format()==wgpu::TextureFormat::Rgba32Float);
-        assert_eq!(plan.level,level,"{case}: the view's level");
+        assert_eq!(plan.level,level as i32,"{case}: the view's level");
         let sequence=|r:&WgpuRasterizer|r.scale_display.as_ref().unwrap().contact_id();
         let mut restarts=0;
         let texels=STROKE.into_iter().take(*frames).enumerate().map(|(step,(ink,tip))| {
@@ -2343,8 +2343,8 @@ impl<'a> Zoomed<'a> {
             let patched=stroke_frame(&mut r,frame,target,style,&dabs[..=*tips],true,step).composed_texels;
             let (shown,held)=(bits(&r),sequence(&r));
             let tiles=r.metrics.frame_composited_pages.iter().map(|(_,tile)|*tile).collect::<BTreeSet<_>>();
-            let cells=tiles.iter().flat_map(|tile|pages::coordinates(page_rect(*tile),level)).collect::<BTreeSet<_>>()
-                .into_iter().map(|cell|pages::bounds(cell,level,plan.extent)).collect::<Vec<_>>();
+            let cells=tiles.iter().flat_map(|tile|pages::coordinates(page_rect(*tile),level as i32)).collect::<BTreeSet<_>>()
+                .into_iter().map(|cell|pages::bounds(cell,level as i32,plan.extent)).collect::<Vec<_>>();
             let narrowed=cells.iter().copied().filter(|cell|page_coordinates(*cell).any(|tile|!tiles.contains(&tile))).collect::<Vec<_>>();
             if !redraws {assert!(narrowed.is_empty(),"{case}, frame {step}: every cell is composed whole, not {narrowed:?}");return [patched,patched];}
             let whole=redraw_whole(&mut r,frame,target,style,&dabs[1..=*tips],&cells,step);

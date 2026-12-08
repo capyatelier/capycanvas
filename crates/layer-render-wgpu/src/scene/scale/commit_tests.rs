@@ -50,7 +50,7 @@ fn a_ready_parent_commits_before_unrelated_cold_source_preparation_spends_its_fr
         },Class::Prefetch,crate::frame_demand::Allowance::Fresh,&mut work).unwrap();}
         attempt.r.uploads.finish(&encoder);encoder.submit(&attempt.r.queue);crate::test_support::complete(&attempt.r);
         let key=attempt.scene.scale_sources.entries[&id].key(&attempt.r,id,1,[2,0]);
-        ready.push(attempt.cache.pages.lock().unwrap().get(&key,middle,pages::Accuracy::Display,key.level,crate::residency::Class::Visible).expect("each direct middle-parent source input must be committed before the attempt"));
+        ready.push(attempt.cache.pages.lock().unwrap().get(&key,middle,pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).expect("each direct middle-parent source input must be committed before the attempt"));
     }
     attempt.scene.scale_sources.prepare(&attempt.r,FramePacket {composite_all:false,..frame},&[]);
     assert_eq!(ready.len(),28);
@@ -60,7 +60,7 @@ fn a_ready_parent_commits_before_unrelated_cold_source_preparation_spends_its_fr
     assert!(result.is_ok() || matches!(result,Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))),"{result:?}");
     for (index,&id) in ids.iter().enumerate() {
         let key=attempt.scene.scale_sources.entries[&id].key(&attempt.r,id,1,[2,0]);
-        let input=attempt.cache.pages.lock().unwrap().get(&key,middle,pages::Accuracy::Display,key.level,crate::residency::Class::Visible).expect("unrelated gathering cannot invalidate the isolated ready inputs");
+        let input=attempt.cache.pages.lock().unwrap().get(&key,middle,pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).expect("unrelated gathering cannot invalidate the isolated ready inputs");
         assert!(Arc::ptr_eq(input.image(),ready[index].image()));
     }
     let shown=attempt.cache.shown_cells();
@@ -74,7 +74,7 @@ fn a_ready_parent_commits_before_unrelated_cold_source_preparation_spends_its_fr
             let mut source=[0.;4];
             for yy in 0..2 {for xx in 0..2 {
                 let pixel=[31+(seed*23%180),(1024+x*2+xx)%173,(y*2+yy)%191];
-                for c in 0..3 {source[c]+=rgb.decode(f64::from(pixel[c])/255.) as f32*alpha/4.;}
+                for c in 0..3 {source[c]+=rgb.decode(pixel[c] as f64/255.) as f32*alpha/4.;}
             }}
             source[3]=alpha;
             for c in 0..4 {expected[c]=source[c]+expected[c]*(1.-alpha);}
@@ -117,7 +117,7 @@ fn a_ready_display_page_commits_during_continuous_input_without_an_idle_frame() 
         for coordinate in page_coordinates(PixelRect::full(extent)) {
             let key=attempt.scene.scale_sources.entries[&target].key(&attempt.r,target,0,coordinate);
             let region=pages::bounds(coordinate,0,extent);
-            assert!(attempt.cache.pages.lock().unwrap().get(&key,region,pages::Accuracy::Display,key.level,crate::residency::Class::Visible).is_some(),
+            assert!(attempt.cache.pages.lock().unwrap().get(&key,region,pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some(),
                 "all twenty real source pages must be ready before continuous input: {coordinate:?}, cache_limit={}, free={}",attempt.r.memory.display_owner().grant().gpu_bytes,attempt.r.source_tiles.borrow().free_slots());
         }
     }
@@ -329,7 +329,7 @@ impl Attempt {
         let store=GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources(sources[warm..].iter().map(Arc::as_ref)),false);
         let scene=r.scene.take().unwrap_or_else(||Scene::new(&r).unwrap());
         prepare_fixture_frame(&r,frame(&doc,level),&scene);
-        let cache=Cache::new(&r,Request {plan:display_mips::Plan::at(extent,level),evaluation:Evaluation::Display},doc.scene().order().len());
+        let cache=Cache::new(&r,Request {plan:display_mips::Plan::at(extent,level as i32),evaluation:Evaluation::Display},doc.scene().order().len());
         let commands=RegionRecords::new(&r);
         let mut cold:Vec<_>=sources[warm..].iter().flat_map(|source|page_coordinates(PixelRect::full(extent))
             .map(move|coordinate|(Arc::as_ptr(source) as usize,coordinate))).collect();cold.sort();
@@ -339,7 +339,7 @@ impl Attempt {
         let Self {r,doc,scene,cache,commands,live,..}=self;
         let dab=crate::tests::test_dab([1.,1.],[0.;4],1.);
         let stroke=layer_render::DabBatch {stroke_start:true,stroke_end:true,..dab_batch(source_at(doc,0),crate::tests::test_style(layer_core::BrushExecution::Dry),dab.bounds())};
-        let frame=if *live {FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&stroke),..frame(doc,cache.plan.level)}}else {frame(doc,cache.plan.level)};
+        let frame=if *live {FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&stroke),..frame(doc,cache.plan.level as u32)}}else {frame(doc,cache.plan.level as u32)};
         let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
         scene.begin_frame();commands.begin();scene.scale_sources.prepare(r,frame,&[]);
         let before=PassCounts::snapshot();
@@ -384,7 +384,7 @@ impl Attempt {
     }
     fn stream(&mut self)->Result<PixelRect,GpuRasterError> {
         let Self {r,doc,scene,cache,commands,..}=self;
-        let frame=frame(doc,cache.plan.level);
+        let frame=frame(doc,cache.plan.level as u32);
         let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
         scene.begin_frame();commands.begin();scene.scale_sources.prepare(r,frame,&[]);
         crate::scene::scale::tests::prepare_fixture_frame(r,frame,scene);
@@ -405,7 +405,7 @@ impl Attempt {
         }
         assert!(self.cache.coverage_complete());
         let mut reference=WgpuRasterizer::new_native_headless(self.doc.composition().color).unwrap();
-        crate::test_support::submit_published(&mut reference,frame(&self.doc,self.cache.plan.level));
+        crate::test_support::submit_published(&mut reference,frame(&self.doc,self.cache.plan.level as u32));
         let expected=pixels(&reference,reference.scale_display.as_ref().unwrap().texture());
         let actual=pixels(&self.r,self.cache.texture());
         assert_eq!(actual.len(),expected.len());
@@ -692,7 +692,7 @@ fn wanted_page_inputs_release_cancelled_leases_and_preserve_source_working_capac
         let displayed=cache.displays(region);
         let mut store=cache.pages.lock().unwrap();
         let accepted=store.accepted_coordinates(&key,cache.required_input_level()).any(|coordinate|!page_rect(coordinate).intersect(region).is_empty());
-        assert!(accepted || displayed || store.get(&key,region,pages::Accuracy::Display,key.level,crate::residency::Class::Visible).is_some(),"step {step}: a current-view unit must keep getting accepted or committed");
+        assert!(accepted || displayed || store.get(&key,region,pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some(),"step {step}: a current-view unit must keep getting accepted or committed");
         drop(store);
         if step%17==16 {gate.gate.release();crate::test_support::settle_decodes(&mut r);for _ in wakes.try_iter() {}}
     }
@@ -716,7 +716,7 @@ fn wanted_page_inputs_cancel_same_region_when_only_mode_key_or_format_changes() 
         let free=attempt.r.source_tiles.borrow().free_slots();
         let lease={let sources=attempt.r.source_tiles.borrow();sources.lease(sources.prepared_view(&source,[0;2]).unwrap()).unwrap()};
         let image=store.claim(&attempt.r,key.clone(),u64::MAX,crate::scene::scale::pages::WindowId::default(),crate::residency::Class::Visible).unwrap();drop(image);
-        pages::hold_fixture_inputs(&mut store,&key,region,Evaluation::Display,vec![lease].into(),key.level);
+        pages::hold_fixture_inputs(&mut store,&key,region,Evaluation::Display,vec![lease].into(),key.level as u32);
         assert!(store.pinned_bytes()>0);assert_eq!(attempt.r.source_tiles.borrow().free_slots()+1,free);
         let mut wanted=key.clone();let mut mode=Evaluation::Display;
         match change {
@@ -726,7 +726,7 @@ fn wanted_page_inputs_cancel_same_region_when_only_mode_key_or_format_changes() 
         }
         if change==0 {assert!(wanted==key,"evaluation mode is not part of the authored page key");}
         store.set_expected(Arc::new(SignatureFrame::from_snapshot(store.expected().unwrap().snapshot())));
-        store.retain_work(&[pages::Interest::new(wanted,mode,region,key.level)]);
+        store.retain_work(&[pages::Interest::new(wanted,mode,region,key.level as u32)]);
         assert_eq!(store.pinned_bytes(),0,"same-region change {change} retained an obsolete accepted unit");
         assert_eq!(attempt.r.source_tiles.borrow().free_slots(),free,"same-region change {change} did not release its source lease before new admission");
     }
@@ -763,7 +763,7 @@ fn accepted_native_inputs_reuse_their_existing_normalization_workspace() {
         assert!(!read.pending.is_empty(),"cold exact normalization must still be unrecorded");
         for pending in read.pending {pending.set_prepared(Some(pixels.clone()));}
     }
-    pages::hold_fixture_inputs(&mut cache.pages.lock().unwrap(),&key,region,cache.evaluation,inputs,key.level);
+    pages::hold_fixture_inputs(&mut cache.pages.lock().unwrap(),&key,region,cache.evaluation,inputs,key.level as u32);
     let slots=r.source_tiles.borrow().allocated_slots();let workspace=r.source_tiles.borrow().non_slot_bytes();
     assert_eq!(slots,count);
     let validation=r.device.push_error_scope(wgpu::ErrorFilter::Validation);

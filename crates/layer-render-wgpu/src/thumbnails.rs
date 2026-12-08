@@ -832,10 +832,10 @@ impl PreviewPipeline {
 }
 
 fn generator_grid(extent: [u32; 2]) -> display_mips::Plan {
-    display_mips::Plan::at(extent, extent.into_iter().max().unwrap().div_ceil(32).next_power_of_two().ilog2())
+    display_mips::Plan::at(extent, extent.into_iter().max().unwrap().div_ceil(32).next_power_of_two().ilog2() as i32)
 }
 fn object_grid(extent: [u32; 2]) -> display_mips::Plan {
-    display_mips::Plan::at(extent, extent.into_iter().max().unwrap().div_ceil(PAGE_SIZE).next_power_of_two().ilog2())
+    display_mips::Plan::at(extent, extent.into_iter().max().unwrap().div_ceil(PAGE_SIZE).next_power_of_two().ilog2() as i32)
 }
 
 

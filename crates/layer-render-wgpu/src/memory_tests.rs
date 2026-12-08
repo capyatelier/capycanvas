@@ -2919,7 +2919,7 @@ fn a_gigapixel_fit_on_a_tablet_budget_selects_the_finest_level_whose_window_fits
     let mut frame=packet(doc.scene(),[side;2]);
     frame.view.width_px=1024;frame.view.height_px=1024;frame.view.document_to_surface=[1./128.,0.,0.,1./128.,0.,0.];
     let request=crate::scene::scale::request(&r,frame).unwrap();
-    let bytes=|level:u32|[level,level+1].map(|level|u64::from(side>>level).pow(2)*16).into_iter().sum::<u64>();
+    let bytes=|level:i32|[level,level+1].map(|level|u64::from(side>>level as u32).pow(2)*16).into_iter().sum::<u64>();
     let limit=r.memory.display_limit();
     assert!(bytes(4)>limit,"the level-4 root and next exceed the tablet's display room of {limit} bytes");
     assert!(request.plan.level>4 && request.plan.level<=7 && bytes(request.plan.level)<=limit && bytes(request.plan.level-1)>limit,

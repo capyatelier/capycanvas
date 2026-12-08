@@ -138,7 +138,7 @@ fn a_parked_drawing_keeps_the_halves_nearest_its_last_dab_and_its_next_dab_build
     assert!(half_bytes > r.warm_tab_bytes() / 4, "setup: {half_bytes} bytes of halves must exceed their warm allowance");
     assert!(r.park_warm(&doc, frame.view, false), "warm {} cap {}", r.warm_bytes(), r.warm_tab_bytes());
     let kept = r.scale_display.as_ref().unwrap().half_pages();
-    let under = |(_, cell): &(u32, PixelRect)| cell.min_x() as f32 <= at[0] && at[0] < cell.max_x() as f32 && cell.min_y() as f32 <= at[1] && at[1] < cell.max_y() as f32;
+    let under = |(_, cell): &(i32, PixelRect)| cell.min_x() as f32 <= at[0] && at[0] < cell.max_x() as f32 && cell.min_y() as f32 <= at[1] && at[1] < cell.max_y() as f32;
     assert!(kept.iter().filter(|half| under(half)).count() == 2, "both halves of the last dab's cell stay warm: kept {kept:?} of {halves:?}");
     assert!(kept.len() < halves.len(), "halves far from the last dab are released: kept {} of {}", kept.len(), halves.len());
     assert!(r.resume_retained(&doc));
@@ -332,7 +332,7 @@ fn the_first_dab_after_resuming_far_from_the_last_one_shows_within_three_frames(
     submit_settled(&mut r, frame);
     assert!(r.park_warm(&doc, frame.view, false), "setup: warm {} MiB cap {} MiB", r.warm_bytes() >> 20, r.warm_tab_bytes() >> 20);
     let far = [200., 200.];
-    let covers = |(_, cell): &(u32, PixelRect)| cell.min_x() as f32 <= far[0] && far[0] < cell.max_x() as f32 && cell.min_y() as f32 <= far[1] && far[1] < cell.max_y() as f32;
+    let covers = |(_, cell): &(i32, PixelRect)| cell.min_x() as f32 <= far[0] && far[0] < cell.max_x() as f32 && cell.min_y() as f32 <= far[1] && far[1] < cell.max_y() as f32;
     assert!(!r.scale_display.as_ref().unwrap().half_pages().iter().any(covers), "setup: the far cell's halves are released at park");
     assert!(r.resume_retained(&doc));
     let page = (r.scale_display.as_ref().unwrap().plan.level, [far[0] as u32 / PAGE_SIZE, far[1] as u32 / PAGE_SIZE]);

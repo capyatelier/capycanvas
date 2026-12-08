@@ -21,6 +21,7 @@ struct Camera {
     motion_inverse: vec4<f32>,
     levels: vec4<f32>,
     fill_reveal: vec4<f32>,
+    stand_in: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var moved: texture_2d<f32>;
@@ -29,7 +30,7 @@ struct Selection { rect: vec4<u32>, info: vec4<u32>, values: array<u32> }
 @group(0) @binding(3) var<storage, read> selection: Selection;
 @group(0) @binding(11) var saved_selection: texture_2d<u32>;
 @group(0) @binding(4) var coarse: texture_2d<f32>;
-struct DisplayCache { scale: u32, padding: u32, padding2: u32, written_pages: u32, window: vec4<u32>, written:array<u32> }
+struct DisplayCache { scale: f32, padding: u32, padding2: u32, written_pages: u32, window: vec4<u32>, written:array<u32> }
 @group(0) @binding(5) var<storage, read> cache: DisplayCache;
 @group(0) @binding(6) var kept: texture_2d<f32>;
 @group(0) @binding(13) var navigator: texture_2d<f32>;
@@ -78,16 +79,17 @@ fn mip_coordinate(p: f32, extent: f32, scale: f32) -> f32 {
 fn coarse_point(p: vec2<f32>) -> vec4<f32> {
     let extent = camera.offset_document.zw;
     let scale = camera.levels.y;
-    let q = vec2(mip_coordinate(p.x, extent.x, scale), mip_coordinate(p.y, extent.y, scale));
-    let low = vec2<u32>(floor(q));
-    let high = min(low+1u, textureDimensions(coarse)-1u);
-    let t = fract(q);
+    let max_coord = vec2<f32>(textureDimensions(coarse) - 1u);
+    let q = vec2(mip_coordinate(p.x, extent.x, scale), mip_coordinate(p.y, extent.y, scale)) - camera.stand_in.xy;
+    let low = vec2<u32>(clamp(floor(q), vec2(0.), max_coord));
+    let high = min(low + 1u, textureDimensions(coarse) - 1u);
+    let t = clamp(q - vec2<f32>(low), vec2(0.), vec2(1.));
     return mix(mix(textureLoad(coarse, vec2<i32>(low), 0), textureLoad(coarse, vec2<i32>(i32(high.x), i32(low.y)), 0), t.x),
         mix(textureLoad(coarse, vec2<i32>(i32(low.x), i32(high.y)), 0), textureLoad(coarse, vec2<i32>(high), 0), t.x), t.y);
 }
 fn detail_point(p: vec2<f32>) -> vec4<f32> {
     let extent = camera.offset_document.zw;
-    let scale = f32(cache.scale);
+    let scale = cache.scale;
     var q = vec2(mip_coordinate(p.x, extent.x, scale), mip_coordinate(p.y, extent.y, scale));
     if !grid_complete() {
         let lo=floor(q)+.5;let hi=ceil(q)+.5;
@@ -100,7 +102,8 @@ fn detail_point(p: vec2<f32>) -> vec4<f32> {
 }
 fn grid_complete()->bool {return cache.written_pages==((cache.window.z-cache.window.x+255u)/256u)*((cache.window.w-cache.window.y+255u)/256u);}
 fn grid_written(p:vec2<f32>)->bool {
-    let point=vec2<u32>(p/f32(cache.scale));
+    if cache.scale<=0. {return false;}
+    let point=vec2<u32>(p/cache.scale);
     if any(point<cache.window.xy) || any(point>=cache.window.zw) {return false;}
     if grid_complete() {return true;}
     let local=(point-cache.window.xy)/256u;
@@ -196,7 +199,7 @@ fn root_pair_cell(cell: vec2<f32>, root_size: vec2<f32>, scale: f32) -> vec4<f32
     let start = min(cell * 2., root_size - 1.);
     let window_end = min(camera.offset_document.zw, vec2<f32>(cache.window.zw) * scale);
     let doc_start = (start + vec2<f32>(cache.window.xy)) * scale;
-    let footprint = min(vec2(scale * 2.), max(window_end - doc_start, vec2(1.)));
+    let footprint = min(vec2(scale * 2.), max(window_end - doc_start, vec2(scale)));
     let second = max(footprint - vec2(scale), vec2(0.));
     return level_sample(moved, moved_level, (start + second / footprint + .5) / root_size);
 }
@@ -222,7 +225,7 @@ fn grid_artwork_at(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, stand_in: bool) -
         return vec4<f32>(0.);
     }
     if !grid_complete() {return detail_point(p);}
-    let scale = f32(cache.scale);
+    let scale = cache.scale;
     let coarser = clamp(log2(max(length(dx), length(dy)) / scale) * 5. - 4., 0., 1.);
     if coarser == 0. { return detail_point(p); }
     let next_scale = camera.levels.w;

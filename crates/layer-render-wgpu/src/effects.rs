@@ -84,7 +84,7 @@ pub(super) fn image_grid(output: display_mips::Plan, front: display_mips::Plan, 
         data[offset..offset + 4].copy_from_slice(&[plan.doc_bounds.min[0] as f32, plan.doc_bounds.min[1] as f32,
             plan.bounds.width() as f32, plan.bounds.height() as f32]);
     }
-    data[24..27].copy_from_slice(&[front, original, output].map(|p| (1 << p.level) as f32));
+    data[24..27].copy_from_slice(&[front, original, output].map(|p| display_mips::doc_per_texel(p.level)));
     data[28..30].copy_from_slice(&[output.bounds.width() as f32, output.bounds.height() as f32]);
     data[14..16].copy_from_slice(&front.support.min.map(|v| v as f32));
     data[30..32].copy_from_slice(&front.support.max.map(|v| v as f32));

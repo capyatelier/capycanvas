@@ -513,7 +513,7 @@ fn run(name: &str, case: Case) {
     while crate::compile::tests::queued_recipes(&subject.compilation) != 0 { subject.compilation.check().unwrap(); subject.wait_idle().unwrap(); }
     crate::test_support::submit_settled(subject, FramePacket { composite_all: true, ..base });
     crate::test_support::submit_settled(&mut oracle.reference, FramePacket { composite_all: true, scene: copy.scene(), ..base });
-    assert_eq!(oracle.subject.scale_display.as_ref().unwrap().plan.level, level, "{name}: the view shows level {level}");
+    assert_eq!(oracle.subject.scale_display.as_ref().unwrap().plan.level, level as i32, "{name}: the view shows level {level}");
     let context = format!("{name} seed {}{}", case.seed, schedule.map_or(String::new(), |schedule| format!(" ({:?} from frame {} until frame {})", schedule.fault, schedule.at, schedule.until)));
     let history = History::new(&oracle, sequence.iter().map(|frame| case.zoom.view(frame.pan)), level);
     let mut checker = Checker { context: context.clone(), level, history, owing: BTreeMap::new(), painted: Vec::new(), schedule };

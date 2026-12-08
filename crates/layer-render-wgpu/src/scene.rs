@@ -190,7 +190,7 @@ enum Job {
     Transform(Box<paint_transform::PreparedRegion>),
     VectorResample {
         source: wgpu::TextureView, origin: [i64; 2], target: wgpu::TextureView, target_origin: [i64; 2],
-        side: u32, size: [u32; 2], inverse: layer_core::authored::Affine64,
+        side: f32, size: [u32; 2], inverse: layer_core::authored::Affine64,
     },
     Reduce { output: wgpu::TextureView, sources: [wgpu::TextureView; 4], values: [u32; 20], size: [u32; 2], kernel: Reduction, format: wgpu::TextureFormat },
     DecodedTile(std::sync::Arc<sources::PendingTile>),

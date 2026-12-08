@@ -469,7 +469,7 @@ fn cold_multilayer_idle_refinement_finishes_with_a_bounded_source_batch() {
     assert!(r.source_tiles.borrow().free_slots() >= SOURCE_SLOTS + 4);
     let cache=r.scale_display.as_ref().unwrap();
     for id in doc.scene().order().iter().filter_map(|&owner|doc.scene().source_target(owner)) {
-        for level in 0..=cache.plan.level {cache.pages.lock().unwrap().remove_source_level(id,level);}
+        for level in 0..=cache.plan.level as u32 {cache.pages.lock().unwrap().remove_source_level(id,level);}
     }
     let pages = page_coordinates(PixelRect::full(extent)).count();
     crate::scene::sources::Inputs::begin_accepted_reads();
@@ -1105,7 +1105,7 @@ fn owe_the_overview_its_compose_behind_a_full_store(r:&mut WgpuRasterizer,frame:
     pages::evict_composite_pages_where(overview,&[overview.plan.bounds],|key|key.level==overview.plan.level);
     overview.evict_window(overview.plan.bounds);
     let mut store=cache.pages.lock().unwrap();
-    for level in 0..=overview.plan.level {store.remove_source_level(source,level);}
+    for level in 0..=overview.plan.level as u32 {store.remove_source_level(source,level);}
     let tier=store.tier();tier.update_limit(0);
     tier
 }
@@ -1489,14 +1489,14 @@ fn moved_selection_builds_the_new_halves_after_the_previous_release(extent:[u32;
     crate::test_support::submit_settled(&mut r,zoomed(&doc,extent,zoom));
     let frame=FramePacket {composite_all:false,..zoomed(&doc,extent,zoom)};
     let previous=r.scale_display.as_ref().unwrap().pivot_halves();
-    assert_eq!(r.scale_display.as_ref().unwrap().plan.level,level);
-    pages::evict_composite_pages_where(r.scale_display.as_ref().unwrap(),&[PixelRect::full(extent)],|key|key.level>=level || key.coordinate==[0,0]);
+    assert_eq!(r.scale_display.as_ref().unwrap().plan.level,level as i32);
+    pages::evict_composite_pages_where(r.scale_display.as_ref().unwrap(),&[PixelRect::full(extent)],|key|key.level>=level as i32 || key.coordinate==[0,0]);
     refine_frame(&mut r,frame,true);
     let (in_flight,pinned_below,unpinned)={
         let cache=r.scale_display.as_ref().unwrap();let store=cache.pages.lock().unwrap();
         let halves:Vec<_>=store.retained_pages().into_iter().filter(|page|page.key.source.is_none() && previous.contains(&page.key.expression)).collect();
         (cache.streamed_interests(frame.view).any(|interest|previous.contains(&interest.key.expression)),
-            halves.iter().any(|page|page.key.level<level && !page.written.is_empty() && store.pinned(&page.key)),
+            halves.iter().any(|page|page.key.level<level as i32 && !page.written.is_empty() && store.pinned(&page.key)),
             halves.iter().filter(|page|!store.pinned(&page.key)).map(|page|page.key.bytes()).sum::<u64>())
     };
     assert!(in_flight,"the spent frame leaves a half of the edited pivot in flight");
@@ -1601,7 +1601,7 @@ fn a_stroked_fit_photo_whose_pivot_was_refused_after_its_reclaim_parks_and_an_un
     drive(&mut r);
     {
         let cache=r.scale_display.as_ref().unwrap();let mut store=cache.pages.lock().unwrap();
-        for level in 0..=cache.plan.level {store.remove_source_level(source_at(&doc,0),level);}
+        for level in 0..=cache.plan.level as u32 {store.remove_source_level(source_at(&doc,0),level);}
     }
     crate::test_support::complete(&r);r.device.retirement_handle().flush().unwrap();
     let display=r.scene_tiers.display.clone();

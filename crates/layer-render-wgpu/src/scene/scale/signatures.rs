@@ -136,9 +136,9 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     fn effective_versions(&self,id:SourceTarget)->Option<&raster::contents::Versions> {self.stamp_versions.get(&id).or_else(||self.rasters.get(&id))}
     fn preview_level(&self,id:SourceTarget)->u32 {self.preview.as_ref().filter(|preview|preview.target==id).map_or(0,|preview|preview.quality.level)}
-    fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:Option<DocRect>,input_level:u32,moving:bool)->u32 {
+    fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:Option<DocRect>,input_level:i32,moving:bool)->u32 {
         let level=source_level(input_level,frame,moving,0);
-        let halo=if frame.aligned() && !moving {0}else {1<<level};
+        let halo=if frame.aligned() && !moving && input_level >= 0 {0}else {1<<level};
         let footprint=region.map_or(PixelRect::full(extent),|region|source_footprint(region,frame,extent,level,halo+self.watercolor.get(&id).map_or(0,|style|style.radius())));
         self.preview.as_ref().filter(|preview|preview.target==id && preview.quality.level>level && preview.affects(footprint)).map_or(level,|preview|preview.quality.level)
     }
@@ -170,9 +170,9 @@ impl PartialEq for Expression {fn eq(&self,other:&Self)->bool {Arc::ptr_eq(&self
 impl Eq for Expression {}
 impl Hash for Expression {fn hash<H:Hasher>(&self,state:&mut H) {Arc::as_ptr(&self.0).hash(state);}}
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Request {node:Expression,region:[i64;4],level:u32,input_level:u32,global:bool,source_chunk:bool}
+struct Request {node:Expression,region:[i64;4],level:i32,input_level:u32,global:bool,source_chunk:bool}
 impl Request {
-    fn new(node:&graph::Node,region:DocRect,level:u32,input_level:u32,global:bool,source_chunk:bool)->Self {
+    fn new(node:&graph::Node,region:DocRect,level:i32,input_level:u32,global:bool,source_chunk:bool)->Self {
         Self {node:Expression(node.clone()),region:[region.min[0],region.min[1],region.max[0],region.max[1]],level,input_level,global,source_chunk}
     }
     fn region(&self)->DocRect {DocRect {min:[self.region[0],self.region[1]],max:[self.region[2],self.region[3]]}}
@@ -197,7 +197,7 @@ impl Keys {
             || entry.dependents.iter().any(|parent|Self::kept(entries,parent,epoch,kept)));
         kept.insert(request,keep);keep
     }
-    fn invalidate(&mut self,id:SourceTarget,changed:impl Fn(PixelRect)->bool,regions:&mut Vec<(u32,DocRect)>) {
+    fn invalidate(&mut self,id:SourceTarget,changed:impl Fn(PixelRect)->bool,regions:&mut Vec<(i32,DocRect)>) {
         let Some(readers)=self.readers.get_mut(&id) else {return;};
         let mut stale=readers.iter().filter(|(_,local)|changed(**local)).map(|(request,_)|request.clone()).collect::<Vec<_>>();
         for request in &stale {readers.remove(request);}
@@ -208,7 +208,7 @@ impl Keys {
             }
         }
     }
-    fn advance(&mut self,regions:&mut Vec<(u32,DocRect)>) {
+    fn advance(&mut self,regions:&mut Vec<(i32,DocRect)>) {
         if self.entries.len()>2*self.kept+256 {
             let mut kept=IdMap::with_capacity_and_hasher(self.entries.len(),Default::default());
             for request in self.entries.keys() {Self::kept(&self.entries,request,self.epoch,&mut kept);}
@@ -346,7 +346,7 @@ impl Prepared {
     pub fn snapshot(&self)->Arc<Snapshot> {self.snapshot.clone()}
     pub fn from_snapshot(snapshot:Arc<Snapshot>)->Self {Self {snapshot,memo:Mutex::new(Keys::default()),authored:Mutex::new(IdMap::default()),declarations:0}}
     pub(super) fn declarations(&self)->u64 {self.declarations}
-    pub(super) fn carry(&self,previous:&Self)->Option<Vec<(u32,DocRect)>> {
+    pub(super) fn carry(&self,previous:&Self)->Option<Vec<(i32,DocRect)>> {
         let mut keys=std::mem::take(&mut *previous.memo.lock().unwrap());
         let (s,before)=(&*self.snapshot,&*previous.snapshot);
         if !s.continues(before) {return None;}
@@ -368,7 +368,7 @@ impl Prepared {
         }
         keys.advance(&mut regions);
         *self.memo.lock().unwrap()=keys;
-        let mut levels=BTreeMap::<u32,DocRect>::new();
+        let mut levels=BTreeMap::<i32,DocRect>::new();
         for (level,region) in regions {let bounds=levels.entry(level).or_default();*bounds=bounds.union(region);}
         Some(levels.into_iter().collect())
     }
@@ -406,7 +406,7 @@ impl Prepared {
             && artwork.objects.same_root(&held.artwork.objects) && artwork.vectors.same_root(&held.artwork.vectors)
             && artwork.coverage.same_root(&held.artwork.coverage) && artwork.effects.same_root(&held.artwork.effects)
     }
-    pub(super) fn reader_regions(&self,target:SourceTarget,level:u32)->Vec<(PixelRect,Vec<DocRect>)> {
+    pub(super) fn reader_regions(&self,target:SourceTarget,level:i32)->Vec<(PixelRect,Vec<DocRect>)> {
         let memo=self.memo.lock().unwrap();
         let Some(readers)=memo.readers.get(&target) else {return Vec::new();};
         readers.iter().map(|(request,local)| {
@@ -420,7 +420,7 @@ impl Prepared {
             (*local,regions)
         }).collect()
     }
-    pub(super) fn cell_reads(&self,target:SourceTarget,node:&graph::Node,level:u32,input_level:u32,cells:&[([u32;2],PixelRect)])->IdMap<[u32;2],Arc<[PixelRect]>> {
+    pub(super) fn cell_reads(&self,target:SourceTarget,node:&graph::Node,level:i32,input_level:u32,cells:&[([u32;2],PixelRect)])->IdMap<[u32;2],Arc<[PixelRect]>> {
         let memo=self.memo.lock().unwrap();
         let roots:IdMap<Request,[u32;2]>=cells.iter().map(|(coordinate,region)|(Request::new(node,(*region).into(),level,input_level,false,false),*coordinate))
             .filter(|(request,_)|memo.entries.contains_key(request)).collect();
@@ -455,9 +455,9 @@ impl Prepared {
     pub(crate) fn tile_version(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Option<ContentVersion> {self.versions(target).map(|versions|versions.tile(plane,coordinate))}
     pub fn capture_for(&self,target:SourceTarget)->Option<&Capture> {self.snapshot.captures.get(&target)}
     pub fn preview_for(&self,target:SourceTarget)->Option<&PreviewDeclaration> {self.snapshot.preview.as_deref().filter(|preview|preview.target()==target)}
-    fn expected(&self,node:&graph::Node,region:DocRect,level:u32,input_level:u32)->Result<ContentVersion,GpuRasterError> {self.evaluate(Request::new(node,region,level,input_level,false,false),None)}
-    fn expected_source(&self,node:&graph::Node,region:DocRect,level:u32,input_level:u32)->Result<ContentVersion,GpuRasterError> {self.evaluate(Request::new(node,region,level,input_level,false,true),None)}
-    pub(super) fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:DocRect,input_level:u32,moving:bool)->u32 {
+    fn expected(&self,node:&graph::Node,region:DocRect,level:i32,input_level:u32)->Result<ContentVersion,GpuRasterError> {self.evaluate(Request::new(node,region,level,input_level,false,false),None)}
+    fn expected_source(&self,node:&graph::Node,region:DocRect,level:i32,input_level:u32)->Result<ContentVersion,GpuRasterError> {self.evaluate(Request::new(node,region,level,input_level,false,true),None)}
+    pub(super) fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:DocRect,input_level:i32,moving:bool)->u32 {
         self.snapshot.source_level(id,frame,extent,Some(region),input_level,moving)
     }
     pub(super) fn expected_key(&self,key:&pages::Key,region:PixelRect,input_level:u32)->Result<ContentVersion,GpuRasterError> {
@@ -484,8 +484,10 @@ impl Prepared {
         if let SourceTarget::Coverage(coverage)=id && let Some((use_,source))=scene.source_owner(id).and_then(|owner|scene.mask(owner)).filter(|(use_,_)|use_.source==coverage) {
             name.add(&(use_.inverted,source.default_coverage.to_bits()));
         }
-        let moving=!pigment_only && s.moving==scene.source_owner(id);let level=s.source_level(id,frame,extent,(!global).then_some(region),input_level,moving);name.add(&level);
-        let halo=if frame.aligned() && !moving {0}else {1<<level};let watercolor=s.watercolor.get(&id).copied().filter(|_|!pigment_only);name.watercolor(watercolor);
+        let moving=!pigment_only && s.moving==scene.source_owner(id);
+        let source_input = if request.level < 0 { request.level } else { input_level as i32 };
+        let level=s.source_level(id,frame,extent,(!global).then_some(region),source_input,moving);name.add(&level);
+        let halo=if frame.aligned() && !moving && request.level >= 0 {0}else {1<<level};let watercolor=s.watercolor.get(&id).copied().filter(|_|!pigment_only);name.watercolor(watercolor);
         let local=if global {PixelRect::full(extent)}else {source_footprint(region,frame,extent,level,halo+watercolor.map_or(0,|style|style.radius()))};
         if let Some(capture)=s.captures.get(&id) {inputs.push(capture.content(region,global,pigment_only)?);}
         else {
@@ -602,9 +604,9 @@ impl Prepared {
     }
 }
 
-fn vector_reach(region:DocRect,offset:[u64;2],level:u32,global:bool)->[f64;4] {
+fn vector_reach(region:DocRect,offset:[u64;2],level:i32,global:bool)->[f64;4] {
     if global {return [f64::NEG_INFINITY,f64::NEG_INFINITY,f64::INFINITY,f64::INFINITY];}
-    let [x,y]=offset.map(f64::from_bits);let pad=f64::from(1u32<<level);
+    let [x,y]=offset.map(f64::from_bits);let pad=f64::from(display_mips::doc_per_texel(level)).max(1.);
     [region.min[0] as f64-x-pad,region.min[1] as f64-y-pad,region.max[0] as f64-x+pad,region.max[1] as f64-y+pad]
 }
 fn over_operands<'a>(node:&'a graph::Node,operands:&mut Vec<&'a graph::Node>) {
@@ -1162,7 +1164,7 @@ pub(super) mod tests {
     use crate::test_support::{packet,dab_batch};
 
     pub(in crate::scene::scale) fn cached_len(frame:&Prepared)->usize {frame.memo.lock().unwrap().entries.len()}
-    pub(in crate::scene::scale) fn cached_cells(frame:&Prepared,node:&graph::Node,level:u32)->IdMap<[i64;4],ContentVersion> {
+    pub(in crate::scene::scale) fn cached_cells(frame:&Prepared,node:&graph::Node,level:i32)->IdMap<[i64;4],ContentVersion> {
         frame.memo.lock().unwrap().entries.iter().filter(|(request,_)|Arc::ptr_eq(&request.node.0,node) && request.level==level && !request.global && !request.source_chunk)
             .map(|(request,entry)|(request.region,entry.version.clone())).collect()
     }

@@ -114,7 +114,7 @@ impl Fit {
         assert_ne!(self.session.engine().document().revision,revision,"the stroke commits");
         served
     }
-    fn level(&self)->u32 {self.renderer().scale_display.as_ref().unwrap().plan.level}
+    fn level(&self)->i32 {self.renderer().scale_display.as_ref().unwrap().plan.level}
 }
 
 #[test]

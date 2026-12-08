@@ -489,7 +489,7 @@ fn frames_over_the_derived_budget_rescan_only_after_growth_or_a_stale_level() {
     let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
     let at = |zoom: f32, editor: &layer_core::Editor, r: &mut WgpuRasterizer| submit_ready(r, FramePacket {
         view: layer_render::ViewState { width_px: 300, height_px: 200, document_to_surface: [zoom, 0., 0., zoom, 0., 0.] }, composite_all: false, ..packet(editor.document().scene(), [300, 200]) });
-    let entries = |r: &WgpuRasterizer, level: u32| -> usize { r.scene.as_ref().unwrap().vectors.layers.values().flat_map(|layer| layer.items.iter().flatten()).map(|item| item.derived.iter().filter(|d| d.level == level).count()).sum() };
+    let entries = |r: &WgpuRasterizer, level: i32| -> usize { r.scene.as_ref().unwrap().vectors.layers.values().flat_map(|layer| layer.items.iter().flatten()).map(|item| item.derived.iter().filter(|d| d.level == level).count()).sum() };
     at(0.5, &editor, &mut r);
     assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 1);
     assert_eq!(r.scale_display.as_ref().unwrap().plan.bounds, PixelRect::full([300, 200]));
@@ -1462,6 +1462,61 @@ fn crowded_vector_layer_zoom_frames() {
 }
 
 #[test]
+#[ignore = "crowded vector layer high-zoom pan and zoom benchmark"]
+fn crowded_vector_layer_high_zoom_frames() {
+    let extent = [4000u32, 3000u32];
+    let (editor, _) = crowded(extent, 50_000);
+    let at = |zoom: f32, cx: f32, cy: f32| layer_render::ViewState {
+        width_px: 1920,
+        height_px: 1200,
+        document_to_surface: [zoom, 0., 0., zoom, 960. - cx * zoom, 600. - cy * zoom],
+    };
+    for (label, from, to, pan_from, pan_to) in [
+        ("zoom 1.0->4.0", 1.0f32, 4.0f32, [2000., 1500.], [2000., 1500.]),
+        ("zoom 4.0->16.0", 4.0, 16.0, [2000., 1500.], [2000., 1500.]),
+        ("pan at 4.0", 4.0, 4.0, [1700., 1500.], [2300., 1500.]),
+        ("pan at 16.0", 16.0, 16.0, [1900., 1500.], [2100., 1500.]),
+    ] {
+        let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+        let (_texture, target) = crate::create_target(r.device(), [1920, 1200], wgpu::TextureFormat::Rgba8UnormSrgb, "high zoom presentation");
+        let mut presenter = crate::present::ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb).unwrap();
+        presenter.set_target_retention(crate::TargetRetention::Kept);
+        let start_view = at(from, pan_from[0], pan_from[1]);
+        submit_ready(&mut r, FramePacket { view: start_view, ..packet(editor.document().scene(), extent) });
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &target, start_view, [1.; 4]).unwrap();
+        r.wait_idle().unwrap();
+        let mut frames = Vec::new();
+        for i in 0..=60 {
+            let t = i as f32 / 60.;
+            let zoom = from * (to / from).powf(t);
+            let cx = pan_from[0] + (pan_to[0] - pan_from[0]) * t;
+            let cy = pan_from[1] + (pan_to[1] - pan_from[1]) * t;
+            let view = at(zoom, cx, cy);
+            let start = std::time::Instant::now();
+            r.submit(FramePacket { view, composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            presenter.present(&r, &target, view, [1.; 4]).unwrap();
+            let cpu = start.elapsed().as_secs_f64() * 1e3;
+            r.wait_idle().unwrap();
+            frames.push((cpu, start.elapsed().as_secs_f64() * 1e3));
+        }
+        let end_view = at(to, pan_to[0], pan_to[1]);
+        let start = std::time::Instant::now();
+        let mut settling = 0;
+        while r.next_frame() == layer_render::FrameDemand::Work && settling < 2000 {
+            r.submit(FramePacket { view: end_view, composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            presenter.present(&r, &target, end_view, [1.; 4]).unwrap();
+            r.wait_idle().unwrap();
+            settling += 1;
+        }
+        report(&format!("{label} over 50000 paths (level {})", r.scale_display.as_ref().unwrap().plan.level), &mut frames);
+        eprintln!("  settled after {settling} more frames, {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+#[test]
 fn a_navigator_finer_than_the_display_derives_its_paths_in_frames_that_compose_nothing_else() {
     let extent = [4096u32, 4096u32];
     let (editor, _) = crowded(extent, 3000);
@@ -1840,4 +1895,178 @@ fn paths_derived_off_the_canvas_thread_wake_the_held_bake_after_their_last_chunk
     wake.recv_timeout(std::time::Duration::from_secs(30)).expect("the derivation wakes the frame it holds");
     assert_eq!(results.try_iter().map(|baked| baked.len()).sum::<usize>(), 600, "every derived path is delivered before the wake");
     assert!(matches!(results.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)), "the woken frame sees the derivation finished");
+}
+
+#[test]
+fn vector_layers_render_sharp_past_one_hundred_percent_zoom() {
+    let extent = [400u32, 300u32];
+    let diag = stroke(1, &[[100., 100.], [200., 200.]], 2., [0., 0., 0., 1.]);
+    let (editor, _) = document(extent, vec![diag]);
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let (tex, target) = create_color_target(&r.device, [256, 256], "sharp zoom present");
+    let mut presenter = crate::test_support::float_presenter(&r);
+    presenter.set_target_retention(crate::TargetRetention::Kept);
+
+    for (zoom, expected_level) in [(4.0f32, -2), (8.0f32, -3), (16.0f32, -4)] {
+        let view = layer_render::ViewState {
+            width_px: 256,
+            height_px: 256,
+            document_to_surface: [zoom, 0., 0., zoom, 128. - 150. * zoom, 128. - 150. * zoom],
+        };
+        submit_ready(&mut r, FramePacket { view, ..packet(editor.document().scene(), extent) });
+        assert_eq!(r.scale_display.as_ref().unwrap().plan.level, expected_level, "zoom {zoom}");
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &target, view, [1., 1., 1., 1.]).unwrap();
+        r.wait_idle().unwrap();
+        let shown = float_pixels(&r, &tex);
+        let center_row = 128usize;
+        let transitions: usize = (0..255)
+            .filter(|&x| (shown[center_row * 256 + x][0] - shown[center_row * 256 + x + 1][0]).abs() > 0.05)
+            .count();
+        assert!(transitions >= 2, "zoom {zoom}: diagonal stroke must be visible across viewport center");
+        if zoom == 8.0 {
+            let inside = shown[120 * 256 + 130][0];
+            let outside = shown[120 * 256 + 133][0];
+            assert!(inside < 0.1 && outside > 0.9, "800% diagonal edge must transition within 3 surface pixels (0.375 doc px), got inside={inside} outside={outside}");
+            let shifted_inside = shown[124 * 256 + 134][0];
+            let shifted_outside = shown[124 * 256 + 137][0];
+            assert!(shifted_inside < 0.1 && shifted_outside > 0.9, "800% diagonal edge must step smoothly at sub-doc y+4, got inside={shifted_inside} outside={shifted_outside}");
+        }
+    }
+
+    let mut raster_art = layer_core::authored::Artwork::new(extent).unwrap();
+    crate::test_support::add_paint(&mut raster_art, "Paint", extent);
+    let raster_doc = layer_core::Document::from_artwork(raster_art).unwrap();
+    let mut rr = WgpuRasterizer::new_native_headless(raster_doc.composition().color).unwrap();
+    let view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [4., 0., 0., 4., -400., -400.] };
+    submit_ready(&mut rr, FramePacket { view, ..packet(raster_doc.scene(), extent) });
+    assert_eq!(rr.scale_display.as_ref().unwrap().plan.level, 0, "raster-only drawings stay at level 0");
+}
+
+#[test]
+fn sharp_zoom_bounds_memory_to_visible_area_on_large_canvas() {
+    let extent = [4000u32, 3000u32];
+    let records = vec![
+        shape(1, [0., 0., 4000., 3000.], [0.9, 0.85, 0.8, 1.]),
+        stroke(2, &[[0., 0.], [2000., 1500.], [4000., 3000.]], 8., [0.1, 0.1, 0.1, 1.]),
+        stroke(3, &[[0., 3000.], [2000., 1500.], [4000., 0.]], 6., [0.8, 0.1, 0.2, 1.]),
+    ];
+    let (editor, _) = document(extent, records);
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let zoom = 16.0f32;
+    let view_at = |cx: f32, cy: f32| layer_render::ViewState {
+        width_px: 1024,
+        height_px: 768,
+        document_to_surface: [zoom, 0., 0., zoom, 512. - cx * zoom, 384. - cy * zoom],
+    };
+    submit_ready(&mut r, FramePacket { view: view_at(2000., 1500.), ..packet(editor.document().scene(), extent) });
+    let cache = r.scale_display.as_ref().unwrap();
+    assert_eq!(cache.plan.level, -4);
+    assert!(cache.plan.size[0] <= 2048 && cache.plan.size[1] <= 2048, "1600% window {:?} must stay bounded to visible area", cache.plan.size);
+    let derived_bytes: usize = r.scene.as_ref().unwrap().vectors.layers.values().map(|l| l.derived_bytes).sum();
+    assert!(derived_bytes < 8 << 20, "1600% derived geometry {derived_bytes} bytes must stay bounded to visible chunks");
+    assert!(r.scene.as_ref().unwrap().vectors.storage_bytes() < 32 << 20);
+
+    let panned = view_at(2120., 1590.);
+    submit_ready(&mut r, FramePacket { view: panned, composite_all: false, ..packet(editor.document().scene(), extent) });
+    let mut fresh = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready(&mut fresh, FramePacket { view: panned, ..packet(editor.document().scene(), extent) });
+    assert_eq!(r.scale_display.as_ref().unwrap().plan, fresh.scale_display.as_ref().unwrap().plan);
+    assert!(max_error(&display(&r), &display(&fresh)) < HALF_FLOAT_ROUNDING);
+}
+
+#[test]
+fn mixed_raster_and_vector_at_high_zoom_has_no_border_halo_or_tile_seam() {
+    let extent = [512u32, 256u32];
+    let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let (paint_layer, _) = crate::test_support::add_paint(&mut artwork, "Paint", extent);
+    let source = layer_core::color::source::rgba8_source(extent, |_, _| [220, 40, 40, 255]);
+    let paint_id = match artwork.occurrences.get(paint_layer).unwrap().content {
+        layer_core::authored::OccurrenceContent::Paint(id) => id,
+        _ => unreachable!(),
+    };
+    artwork.paint.get_mut(paint_id).unwrap().base = Some(layer_core::authored::PaintBase::new(source.into()));
+    let mut editor = layer_core::Editor::new(layer_core::Document::from_artwork(artwork).unwrap());
+    let (_, edit) = editor.document().create_vector_layer_edit(
+        "Ink",
+        VectorObject::from_records(vec![stroke(1, &[[10., 180.], [500., 220.]], 4., [0., 0., 0., 1.])]),
+        None,
+        0,
+    ).unwrap();
+    editor.perform(edit).unwrap();
+
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let edge_view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [4., 0., 0., 4., 0., 0.] };
+    submit_ready(&mut r, FramePacket { view: edge_view, ..packet(editor.document().scene(), extent) });
+    let cache = r.scale_display.as_ref().unwrap();
+    assert_eq!(cache.plan.level, -2);
+    let pixels = display(&r);
+    let w = cache.plan.size[0] as usize;
+    for y in 0..16 {
+        for x in 0..8 {
+            let p = pixels[y * w + x];
+            assert!(p[3] > 0.99, "border texel ({x},{y}) must not have transparent halo: {p:?}");
+            assert!(p[0] > 0.5 && p[1] < 0.1, "border texel ({x},{y}) keeps solid red: {p:?}");
+        }
+    }
+
+    let seam_view = layer_render::ViewState { width_px: 256, height_px: 256, document_to_surface: [4., 0., 0., 4., 128. - 256. * 4., 0.] };
+    submit_ready(&mut r, FramePacket { view: seam_view, composite_all: false, ..packet(editor.document().scene(), extent) });
+    let cache = r.scale_display.as_ref().unwrap();
+    assert_eq!(cache.plan.level, -2);
+    let pixels = display(&r);
+    let w = cache.plan.size[0] as usize;
+    let bx = ((256 - cache.plan.bounds.min_x()) * 4) as usize;
+    for y in 0..16 {
+        for x in (bx - 4)..(bx + 4) {
+            let p = pixels[y * w + x];
+            assert!(p[3] > 0.99, "tile seam texel ({x},{y}) must stay opaque: {p:?}");
+            assert!(p[0] > 0.5 && p[1] < 0.1, "tile seam texel ({x},{y}) must stay uniform red: {p:?}");
+        }
+    }
+}
+
+#[test]
+fn zooming_past_one_hundred_percent_keeps_finer_stand_in_and_sharp_vector_motion() {
+    let extent = [2048u32, 1536u32];
+    let (mut editor, layer) = document(extent, vec![
+        stroke(1, &[[880., 680.], [1120., 840.]], 4., [0.1, 0.2, 0.8, 1.]),
+        shape(2, [920., 700., 1060., 820.], [0.9, 0.4, 0.1, 0.9]),
+    ]);
+    let mut r = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    let v1 = layer_render::ViewState { width_px: 1280, height_px: 960, document_to_surface: [1., 0., 0., 1., 640. - 1000., 480. - 760.] };
+    let v4 = layer_render::ViewState { width_px: 1280, height_px: 960, document_to_surface: [4., 0., 0., 4., 640. - 1000. * 4., 480. - 760. * 4.] };
+    submit_ready(&mut r, FramePacket { view: v1, ..packet(editor.document().scene(), extent) });
+    assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 0);
+
+    let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+    loop {
+        r.submit(FramePacket { view: v4, composite_all: false, ..packet(editor.document().scene(), extent) }).unwrap();
+        r.wait_idle().unwrap();
+        assert_eq!(r.scale_display.as_ref().unwrap().plan.level, -2);
+        let page = r.presentation_page(Some(v4)).expect("zoomed transition must remain presentable");
+        if !r.metrics.frame_composited_pages.is_empty() {
+            assert_eq!(page.stand_in_scale(), 1.0, "zooming 1x->4x across >4 pages must keep the level-0 stand-in while finer cells refine");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "level -2 must start refining within timeout");
+    }
+    submit_ready(&mut r, FramePacket { view: v4, composite_all: false, ..packet(editor.document().scene(), extent) });
+
+    let items: Arc<std::collections::BTreeSet<ItemId>> = Arc::new(std::collections::BTreeSet::from([ItemId(1)]));
+    let offset = [12., -8.];
+    r.set_vector_selection(Some(&layer_core::authored::VectorItemSelection { layer, items: items.clone() }));
+    r.set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation(offset) }));
+    submit_ready(&mut r, FramePacket { view: v4, composite_all: false, ..packet(editor.document().scene(), extent) });
+    assert_eq!(r.scale_display.as_ref().unwrap().plan.level, -2);
+
+    let object = editor.document().scene().vector_layer(layer).unwrap();
+    let moved = object.transform_items(&items, translation(offset), false).unwrap();
+    editor.perform(editor.document().vector_object_edit(layer, moved).unwrap()).unwrap();
+    r.set_vector_motion(None);
+    r.set_vector_selection(None);
+    submit_ready(&mut r, FramePacket { view: v4, composite_all: true, ..packet(editor.document().scene(), extent) });
+    let mut fresh = WgpuRasterizer::new_native_headless(editor.document().composition().color).unwrap();
+    submit_ready(&mut fresh, FramePacket { view: v4, ..packet(editor.document().scene(), extent) });
+    assert!(max_error(&display(&r), &display(&fresh)) < HALF_FLOAT_ROUNDING);
 }

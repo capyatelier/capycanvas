@@ -161,7 +161,7 @@ fn assert_picture(actual:&mut Harness,reference:&mut Harness) {
         let bi=source_image(b,bc,&b.scene.as_ref().unwrap().scale_sources.entries[&other],other,plan);
         close(&pixels(a,&ai.texture),&pixels(b,&bi.texture));
     }
-    close(&retained_level_pixels(a,ac,ac.plan.level),&retained_level_pixels(b,bc,bc.plan.level));
+    close(&retained_level_pixels(a,ac,ac.plan.level as u32),&retained_level_pixels(b,bc,bc.plan.level as u32));
 }
 fn pending_restore_after_history(redo:bool,zoom:bool) {
     use std::sync::atomic::Ordering;

@@ -12,7 +12,7 @@ pub(crate) struct Floor {
 
 impl Floor {
     fn new(r: &WgpuRasterizer, document: Document) -> Self {
-        let words = [1u32, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let words = [1f32.to_bits(), 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let geometry = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("floor page geometry"),
             contents: &words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(),
@@ -32,8 +32,8 @@ impl Floor {
         }
     }
 
-    fn level(extent: [u32; 2], source: u32) -> u32 {
-        display_mips::Plan::new(extent).map_or(source, |plan| plan.level.max(source))
+    fn level(extent: [u32; 2], source: i32) -> i32 {
+        display_mips::Plan::new(extent).map_or(source.max(0), |plan| plan.level.max(source))
     }
     fn wants(&self, source: &pages::CommittedImage, settled: bool) -> bool {
         let Some(image) = self.image() else { return true; };
@@ -91,9 +91,9 @@ impl Floor {
             commands.begin();
             let mut values = [0; 20];
             values[..8].copy_from_slice(&[0, 0, plan.size[0], plan.size[1], input.plan.bounds.width(), input.plan.bounds.height(),
-                1 << (plan.level - input.plan.level), (input.plan.level << 8) | 8]);
-            values[14] = ((input.plan.bounds.min_x() >> input.plan.level) as f32).to_bits();
-            values[15] = ((input.plan.bounds.min_y() >> input.plan.level) as f32).to_bits();
+                1 << (plan.level - input.plan.level) as u32, ((input.plan.level as u32) << 8) | 8]);
+            values[14] = (display_mips::doc_to_texel_floor(input.plan.bounds.min_x(), input.plan.level) as f32).to_bits();
+            values[15] = (display_mips::doc_to_texel_floor(input.plan.bounds.min_y(), input.plan.level) as f32).to_bits();
             let binding = RegionRecords::binding(r, &input.view, &r.empty_view, &output.view);
             let result = commands.reduce(r, encoder, values, &binding, "reduce the display floor", format);
             scene.scale_commands = Some(commands);

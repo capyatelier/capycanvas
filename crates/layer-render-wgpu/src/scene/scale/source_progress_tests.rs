@@ -131,7 +131,7 @@ fn deferred_fine_objects_keep_committed_coarse_pages_without_backup() {
         }
         abandoned.commit(write,0,&mut encoder);
         drop(encoder);
-        assert!(abandoned.get(&key,area,pages::Accuracy::Display,key.level,crate::residency::Class::Visible).is_none(),"abandoned page writes must not publish coverage");
+        assert!(abandoned.get(&key,area,pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_none(),"abandoned page writes must not publish coverage");
         assert!(abandoned.retained_pages().is_empty());
         let replacement=pages::Key {expression:Arc::new(graph::Expression::Color([0;4])),..key};
         assert!(cache.pages.lock().unwrap().get(&replacement,area,pages::Accuracy::Exact,0,crate::residency::Class::Visible).is_none(),"a different content key cannot resurrect the previous drawing's pages");

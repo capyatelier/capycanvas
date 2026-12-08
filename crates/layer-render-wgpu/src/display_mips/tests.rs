@@ -3,8 +3,8 @@ use super::*;
 use layer_core::color::{DocumentColor, SampleDepth, RgbSpace};
 
 impl Plan {
-    pub fn level_size(self, level: u32) -> [u32; 2] {
-        [self.bounds.width(), self.bounds.height()].map(|v| v.div_ceil(1 << level))
+    pub fn level_size(self, level: i32) -> [u32; 2] {
+        texel_size([self.bounds.width(), self.bounds.height()], level)
     }
 }
 
@@ -22,7 +22,7 @@ fn large_photo_display_plans_bound_pixels_without_changing_document_dimensions()
         assert_eq!(plan.extent, extent);
         assert!(plan.size.into_iter().all(|v| v <= MAX_SIDE));
         assert_eq!(plan.size, extent.map(|v| v.div_ceil(1 << plan.level)));
-        assert!(plan.pixel_bytes_through(plan.level) <= 6 * 1024 * 1024);
+        assert!(plan.pixel_bytes_through(plan.level as u32) <= 6 * 1024 * 1024);
         if plan.level > 0 {
             assert!(
                 extent
@@ -43,7 +43,7 @@ fn whole_layer_records_at_the_widest_square_fit_one_uniform_buffer() {
     let image = Image::with_mips(&r, Plan::at([PAGE_SIZE; 2], 4), MAX_LEVEL);
     let views: Vec<_> = std::iter::once(&image.view).chain(&image.reduced).collect();
     let scope = r.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    drop(CompleteUpdates::from_level(&r.device, &pipelines, Plan::at([layer_core::MAX_EXTENT + PAGE_SIZE; 2], MAX_LEVEL), 4, &views));
+    drop(CompleteUpdates::from_level(&r.device, &pipelines, Plan::at([layer_core::MAX_EXTENT + PAGE_SIZE; 2], MAX_LEVEL as i32), 4, &views));
     assert!(pollster::block_on(scope.pop()).is_none());
 }
 
@@ -76,11 +76,11 @@ fn upload(r: &WgpuRasterizer, extent: [u32; 2], pixels: &[[f32; 4]]) -> wgpu::Te
     texture
 }
 
-fn mip_pixels(r: &WgpuRasterizer, image: &Image, level: u32) -> Vec<[f32; 4]> {
+fn mip_pixels(r: &WgpuRasterizer, image: &Image, level: i32) -> Vec<[f32; 4]> {
     let size = image.plan.level_size(level);
     let target = create_color_target(&r.device, size, "mip readback").0;
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
-    encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo { mip_level: level-image.plan.level,
+    encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo { mip_level: (level - image.plan.level) as u32,
         ..image.texture.as_image_copy() }, target.as_image_copy(), target.size());
     encoder.submit(&r.queue);
     pixels(r, &target)
@@ -117,7 +117,7 @@ fn queued_tile_mips_match_float64_area_reference_through_partial_edges_and_updat
         }
         image.generate_mips(&r.device, &pipelines, &mut encoder);
         encoder.submit(&r.queue);
-        let levels: Vec<_> = (plan.level..=last).map(|level| (level, mip_pixels(&r, &image, level))).collect();
+        let levels: Vec<_> = (plan.level..=last as i32).map(|level| (level, mip_pixels(&r, &image, level))).collect();
         for (level, actual) in &levels {
             let scale = 1 << level;
             let size = extent.map(|n| n.div_ceil(scale));
@@ -171,16 +171,47 @@ fn queued_tile_mips_match_float64_area_reference_through_partial_edges_and_updat
             for y in 0..size[1] {
                 for x in 0..size[0] {
                     let index = (y * size[0] + x) as usize;
-                    assert_eq!(
-                        updated[index],
-                        if x * scale < PAGE_SIZE && y * scale < PAGE_SIZE {
-                            changed
-                        } else {
-                            actual[index]
-                        }
-                    );
+        assert_eq!(
+            updated[index],
+            if x * scale < PAGE_SIZE && y * scale < PAGE_SIZE {
+                changed
+            } else {
+                actual[index]
+            }
+        );
                 }
             }
         }
+    }
+}
+
+#[test]
+fn signed_view_levels_and_fine_windows_scale_past_one_hundred_percent() {
+    let at = |zoom: f32| [zoom, 0., 0., zoom, 0., 0.];
+    for (zoom, expected) in [
+        (0.5, 1),
+        (1.0, 0),
+        (1.5, -1),
+        (2.0, -1),
+        (2.5, -2),
+        (4.0, -2),
+        (8.0, -3),
+        (16.0, -4),
+        (32.0, -4),
+    ] {
+        assert_eq!(view_level_signed(at(zoom), -MAX_FINE_LEVEL, 4), Some(expected), "zoom {zoom}");
+    }
+    assert_eq!(view_level_signed(at(4.0), 0, 4), Some(0));
+
+    let extent = [4000, 3000];
+    for level in -MAX_FINE_LEVEL..=0 {
+        let span = cell_span(level);
+        let bounds = PixelRect::new(1024, 512, 1024 + span, 512 + span);
+        let plan = Plan::window(extent, level, bounds);
+        assert_eq!(plan.size, [PAGE_SIZE; 2], "level {level} cell size");
+        let texels = texel_rect(bounds.window_local(bounds), level);
+        assert_eq!(texels, [0, 0, PAGE_SIZE, PAGE_SIZE], "level {level} texel rect");
+        let doc = texel_to_doc(PixelRect::new(0, 0, PAGE_SIZE, PAGE_SIZE), [bounds.min_x(), bounds.min_y()], level, bounds);
+        assert_eq!(doc, bounds, "level {level} doc round-trip");
     }
 }

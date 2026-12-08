@@ -45,7 +45,7 @@ pub(crate) struct CommittedImage {
 struct Current {frame:Arc<SignatureFrame>,derived:bool}
 pub(super) struct WindowSource {image:Image,versions:Vec<Recorded>,current:Option<Current>,authored:Option<layer_core::raster::ContentStamp>}
 impl WindowSource {
-    pub(super) fn level(&self)->u32 {self.image.plan.level}
+    pub(super) fn level(&self)->i32 {self.image.plan.level}
     pub(super) fn current(&self)->bool {self.current.is_some()}
 }
 impl CommittedImage {
@@ -72,8 +72,7 @@ impl Window {
     fn take_changes(&mut self,since:Option<u64>)->(u64,PixelRect) {
         let (plan,changed)=(self.image.plan,std::mem::replace(&mut self.changed,PixelRect::EMPTY));
         let known=since==Some(std::mem::replace(&mut self.taken,new_take()));
-        let region=if known {PixelRect::new(changed.min_x()<<plan.level,changed.min_y()<<plan.level,changed.max_x()<<plan.level,changed.max_y()<<plan.level)
-            .translated([plan.bounds.min_x(),plan.bounds.min_y()]).intersect(plan.bounds)}else {plan.bounds};
+        let region=if known {display_mips::texel_to_doc(changed,[plan.bounds.min_x(),plan.bounds.min_y()],plan.level,plan.bounds)}else {plan.bounds};
         (self.taken,region)
     }
 }
@@ -94,9 +93,15 @@ impl<'a> PresentedPage<'a> {
         let [root,next]=self.detail.map_or([empty;2],|images|images.map(CommittedImage::view));
         [root,self.stand_in.map_or(root,CommittedImage::view),next]
     }
-    pub fn stand_in_scale(&self)->f32 {self.stand_in.map_or(0.,|image|(1u32<<image.image.plan.level) as f32)}
+    pub fn stand_in_scale(&self)->f32 {self.stand_in.map_or(0.,|image|display_mips::doc_per_texel(image.image.plan.level))}
+    pub fn stand_in_origin(&self)->[f32;2] {
+        self.stand_in.map_or([0.;2],|image| {
+            let plan=image.image.plan;
+            [display_mips::doc_to_texel_floor(plan.bounds.min_x(),plan.level) as f32, display_mips::doc_to_texel_floor(plan.bounds.min_y(),plan.level) as f32]
+        })
+    }
     pub fn stand_in_perceptual(&self)->bool {self.stand_in.and_then(CommittedImage::whole)==Some(layer_core::BlendSpace::Perceptual)}
-    pub fn next_scale(&self)->f32 {self.detail.map_or(0.,|[_,next]|(1u32<<next.image.plan.level) as f32)}
+    pub fn next_scale(&self)->f32 {self.detail.map_or(0.,|[_,next]|display_mips::doc_per_texel(next.image.plan.level))}
     pub fn geometry(&self)->&'a wgpu::Buffer {self.geometry}
     #[cfg(test)]
     pub(crate) fn storm_coverage(&self,view:layer_render::ViewState,stand_in_drawn:bool)->crate::test_support::StormCoverage {
@@ -205,7 +210,7 @@ pub(crate) fn layer_pages(r:&WgpuRasterizer)->BTreeSet<SourceTarget> {
     r.scene.as_ref().map_or_else(BTreeSet::new,|scene|scene.scale_pages.lock().unwrap().pages.keys().filter_map(|key|key.source).collect())
 }
 #[cfg(test)]
-pub(crate) fn composite_pages_at(r:&WgpuRasterizer,level:u32)->usize {
+pub(crate) fn composite_pages_at(r:&WgpuRasterizer,level:i32)->usize {
     r.scene.as_ref().map_or(0,|scene|scene.scale_pages.lock().unwrap().pages.keys().filter(|key|key.source.is_none() && key.level==level).count())
 }
 impl Cache {
@@ -241,7 +246,7 @@ impl Cache {
         !cells.is_empty() && cells.len()==coordinates(region.intersect(self.plan.bounds),self.plan.level).count()
     }
     #[cfg(test)]
-    pub(crate) fn half_pages(&self)->Vec<(u32,PixelRect)> {
+    pub(crate) fn half_pages(&self)->Vec<(i32,PixelRect)> {
         let halves=self.pivot_halves();
         self.pages.lock().unwrap().pages.keys().filter(|key|key.source.is_none() && halves.contains(&key.expression)).map(|key|(key.level,key.plan().bounds)).collect()
     }
@@ -303,8 +308,8 @@ impl Cache {
         !reached.is_empty() && reached.into_iter().all(|index|cells.cells[index].shown.as_ref().is_some_and(|shown|!shown.exact))
     }
     #[cfg(test)]
-    pub(crate) fn shows_current_reduced_grid(&self,level:u32,region:PixelRect)->bool {
-        if level==0 || self.plan.level!=level || self.pixels.committed_root().is_none() {return false;}
+    pub(crate) fn shows_current_reduced_grid(&self,level:i32,region:PixelRect)->bool {
+        if level<=0 || self.plan.level!=level || self.pixels.committed_root().is_none() {return false;}
         let Some((store,cells,_))=self.cells() else {return false;};
         let Some(frame)=store.expected() else {return false;};
         let reached=Cells::reached(self.plan,region);
@@ -354,7 +359,7 @@ pub(super) struct Key {
     pub extent: [u32; 2],
     pub color: layer_core::color::DocumentColor,
     pub blend_space: layer_core::BlendSpace,
-    pub level: u32,
+    pub level: i32,
     pub coordinate: [u32; 2],
     pub format: wgpu::TextureFormat,
 }
@@ -388,21 +393,22 @@ impl Interest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::scene) enum Accuracy { Display, Exact }
 
-pub(super) fn coordinates(bounds:PixelRect,level:u32)->impl DoubleEndedIterator<Item=[u32;2]>+Clone {
-    let side=1<<level;
-    page_coordinates(PixelRect::new(bounds.min_x()/side,bounds.min_y()/side,bounds.max_x().div_ceil(side),bounds.max_y().div_ceil(side)))
+pub(super) fn coordinates(bounds:PixelRect,level:i32)->impl DoubleEndedIterator<Item=[u32;2]>+Clone {
+    let [x,y,w,h]=display_mips::texel_rect(bounds,level);
+    page_coordinates(PixelRect::new(x,y,x+w,y+h))
 }
-pub(super) fn bounds(coordinate:[u32;2],level:u32,extent:[u32;2])->PixelRect {
-    let span=PAGE_SIZE<<level;let [x,y]=coordinate.map(|value|value*span);
+pub(super) fn bounds(coordinate:[u32;2],level:i32,extent:[u32;2])->PixelRect {
+    let span=display_mips::cell_span(level);let [x,y]=coordinate.map(|value|value*span);
     PixelRect::new(x,y,x.saturating_add(span).min(extent[0]),y.saturating_add(span).min(extent[1]))
 }
-fn children(coordinate:[u32;2],level:u32,extent:[u32;2])->impl Iterator<Item=[u32;2]> {
+fn children(coordinate:[u32;2],level:i32,extent:[u32;2])->impl Iterator<Item=[u32;2]> {
+    let span=display_mips::cell_span(level-1);
     (0..2).flat_map(move|y|(0..2).map(move|x|[coordinate[0]*2+x,coordinate[1]*2+y]))
-        .filter(move|coordinate|coordinate.iter().zip(extent).all(|(coordinate,extent)|u64::from(*coordinate)*u64::from(PAGE_SIZE<<(level-1))<u64::from(extent)))
+        .filter(move|coordinate|coordinate.iter().zip(extent).all(|(coordinate,extent)|u64::from(*coordinate)*u64::from(span)<u64::from(extent)))
 }
 #[derive(Clone,Default,Debug,PartialEq,Eq)]
 pub(in crate::scene) struct PageSet {
-    level:u32,
+    level:i32,
     entries:std::collections::HashSet<[u32;2]>,
 }
 impl std::ops::Deref for PageSet {
@@ -410,14 +416,13 @@ impl std::ops::Deref for PageSet {
     fn deref(&self)->&Self::Target {&self.entries}
 }
 impl PageSet {
-    fn new(level:u32)->Self {Self {level,entries:Default::default()}}
+    fn new(level:i32)->Self {Self {level,entries:Default::default()}}
     pub(super) fn covers(&self,area:PixelRect)->bool {coordinates(area,self.level).all(|coordinate|self.contains(&coordinate))}
     #[cfg(test)]
     pub(super) fn regions(&self,area:PixelRect)->Vec<PixelRect> {
-        let side=1<<self.level;
-        let texels=PixelRect::new(area.min_x()/side,area.min_y()/side,area.max_x().div_ceil(side),area.max_y().div_ceil(side));
-        page_regions(self.entries.iter().copied(),texels).into_iter().map(|region|PixelRect::new(
-            region.min_x()*side,region.min_y()*side,region.max_x()*side,region.max_y()*side).intersect(area)).collect()
+        let [x,y,w,h]=display_mips::texel_rect(area,self.level);
+        let texels=PixelRect::new(x,y,x+w,y+h);
+        page_regions(self.entries.iter().copied(),texels).into_iter().map(|region|display_mips::texel_to_doc(region,[0;2],self.level,area)).collect()
     }
 }
 #[cfg(test)]
@@ -429,7 +434,7 @@ pub(in crate::scene) struct Coverage {
 }
 #[cfg(test)]
 impl Coverage {
-    pub(super) fn new(level:u32)->Self {Self {written:PageSet::new(level),matching:PageSet::new(level),exact:PageSet::new(level)}}
+    pub(super) fn new(level:i32)->Self {Self {written:PageSet::new(level),matching:PageSet::new(level),exact:PageSet::new(level)}}
     pub fn ready(&self,area:PixelRect,accuracy:Accuracy)->bool {
         coordinates(area,self.matching.level).all(|coordinate|self.matching.contains(&coordinate) && (accuracy==Accuracy::Display || self.exact.contains(&coordinate)))
     }
@@ -518,7 +523,7 @@ struct WrittenCoverage {
     submissions:std::collections::HashMap<[u32;2],submission::Submission>,
 }
 impl WrittenCoverage {
-    fn new(level:u32)->Self {Self {written:PageSet::new(level),exact:PageSet::new(level),submissions:Default::default()}}
+    fn new(level:i32)->Self {Self {written:PageSet::new(level),exact:PageSet::new(level),submissions:Default::default()}}
     fn commit(&mut self,area:PixelRect,accuracy:Accuracy,submission:&submission::Submission) {
         for coordinate in coordinates(area,self.written.level) {
             self.written.entries.insert(coordinate);self.exact.entries.remove(&coordinate);
@@ -568,7 +573,7 @@ impl Page {
         if area.intersect(self.image.plan.bounds)!=area {return false;}
         let Some(frame)=frame else {return false;};
         if area.is_empty() {return true;}
-        let level=self.coverage.written.level;let span=PAGE_SIZE<<level;
+        let level=self.coverage.written.level;let span=display_mips::cell_span(level);
         let min=[area.min_x()/span,area.min_y()/span];
         let max=[(area.max_x()-1)/span,(area.max_y()-1)/span];
         if min==max {
@@ -604,7 +609,7 @@ struct Entries {keys:Vec<Key>}
 type Columns = BTreeMap<u32,BTreeMap<u32,Entries>>;
 #[derive(Default)]
 struct Index {
-    owners:std::collections::HashMap<(Option<SourceTarget>,[u32;2]),BTreeMap<u32,Columns>>,
+    owners:std::collections::HashMap<(Option<SourceTarget>,[u32;2]),BTreeMap<i32,Columns>>,
     allocated:u64,
 }
 fn tree_entry_bytes<T>()->u64 {(std::mem::size_of::<T>()+3*std::mem::size_of::<usize>()) as u64}
@@ -612,7 +617,7 @@ impl Index {
     fn insert(&mut self,key:&Key) {
         let allocated=&mut self.allocated;
         let levels=self.owners.entry((key.source,key.extent)).or_default();
-        let columns=levels.entry(key.level).or_insert_with(|| {*allocated+=tree_entry_bytes::<(u32,Columns)>();Default::default()});
+        let columns=levels.entry(key.level).or_insert_with(|| {*allocated+=tree_entry_bytes::<(i32,Columns)>();Default::default()});
         let rows=columns.entry(key.coordinate[0]).or_insert_with(|| {*allocated+=tree_entry_bytes::<(u32,BTreeMap<u32,Entries>)>();Default::default()});
         let entries=rows.entry(key.coordinate[1]).or_insert_with(|| {*allocated+=tree_entry_bytes::<(u32,Entries)>();Entries::default()});
         debug_assert!(!entries.keys.contains(key));
@@ -632,14 +637,14 @@ impl Index {
             rows.remove(&key.coordinate[1]);
         }
         if rows.is_empty() {self.allocated-=tree_entry_bytes::<(u32,BTreeMap<u32,Entries>)>();columns.remove(&key.coordinate[0]);}
-        if columns.is_empty() {self.allocated-=tree_entry_bytes::<(u32,Columns)>();levels.remove(&key.level);}
+        if columns.is_empty() {self.allocated-=tree_entry_bytes::<(i32,Columns)>();levels.remove(&key.level);}
         if levels.is_empty() {self.owners.remove(&owner);}
     }
     #[cfg(test)]
-    fn overlapping<'a>(&'a self,key:&Key,area:PixelRect,levels:std::ops::RangeInclusive<u32>)->impl Iterator<Item=&'a Key>+'a {
+    fn overlapping<'a>(&'a self,key:&Key,area:PixelRect,levels:std::ops::RangeInclusive<i32>)->impl Iterator<Item=&'a Key>+'a {
         self.owners.get(&(key.source,key.extent)).into_iter().flat_map(move|owned|owned.range(levels.clone()))
             .flat_map(move|(level,columns)| {
-                let span=PAGE_SIZE<<level;
+                let span=display_mips::cell_span(*level);
                 columns.range(area.min_x()/span..area.max_x().div_ceil(span)).flat_map(move|(_,rows)|
                     rows.range(area.min_y()/span..area.max_y().div_ceil(span)).flat_map(|(_,entries)|&entries.keys))
             }).inspect(|_| {
@@ -648,7 +653,7 @@ impl Index {
             })
     }
     fn storage_bytes(&self)->u64 {
-        self.allocated+self.owners.capacity() as u64*(std::mem::size_of::<((Option<SourceTarget>,[u32;2]),BTreeMap<u32,Columns>)>()+1) as u64
+        self.allocated+self.owners.capacity() as u64*(std::mem::size_of::<((Option<SourceTarget>,[u32;2]),BTreeMap<i32,Columns>)>()+1) as u64
     }
 }
 #[cfg(not(target_arch="wasm32"))]
@@ -713,7 +718,7 @@ impl Victims {
             +self.windows.capacity()*(std::mem::size_of::<(WindowId,Share)>()+1)) as u64
     }
 }
-enum Change {Page(Key),Keys(u32,DocRect,Option<PixelRect>),Reset}
+enum Change {Page(Key),Keys(i32,DocRect,Option<PixelRect>),Reset}
 struct Changes {first:u64,log:std::collections::VecDeque<Change>}
 impl Default for Changes {
     fn default()->Self {
@@ -894,7 +899,7 @@ impl Store {
         coverage
     }
     #[cfg(test)]
-    fn present<'a>(&'a self,key:&'a Key,area:PixelRect,levels:std::ops::RangeInclusive<u32>)->impl Iterator<Item=(&'a Key,&'a Page)>+'a {
+    fn present<'a>(&'a self,key:&'a Key,area:PixelRect,levels:std::ops::RangeInclusive<i32>)->impl Iterator<Item=(&'a Key,&'a Page)>+'a {
         self.index.overlapping(key,area,levels).map(|candidate|(candidate,&self.pages[candidate])).filter(move|(candidate,page)|candidate.source==key.source && candidate.extent==key.extent
             && !candidate.plan().bounds.intersect(area).is_empty()
             && (!page.optional || candidate.expression==key.expression))
@@ -913,19 +918,22 @@ impl Store {
     }
     #[cfg(test)]
     pub(super) fn written(&self,key:&Key,area:PixelRect)->PageSet {
-        let mut written:Vec<_>=(0..=display_mips::MAX_LEVEL).map(PageSet::new).collect();
-        for (candidate,page) in self.present(key,area,0..=display_mips::MAX_LEVEL) {
-            written[candidate.level as usize].entries.extend(page.coverage.valid_written().copied());
+        let min_level = -display_mips::MAX_FINE_LEVEL;
+        let max_level = display_mips::MAX_LEVEL as i32;
+        let idx = |level: i32| (level - min_level) as usize;
+        let mut written:Vec<_>=(min_level..=max_level).map(PageSet::new).collect();
+        for (candidate,page) in self.present(key,area,min_level..=max_level) {
+            written[idx(candidate.level)].entries.extend(page.coverage.valid_written().copied());
         }
-        for level in 1..=key.level {
-            let parents=written[level as usize-1].iter().map(|coordinate|coordinate.map(|value|value/2)).collect::<std::collections::HashSet<_>>();
+        for level in (min_level + 1)..=key.level {
+            let parents=written[idx(level - 1)].iter().map(|coordinate|coordinate.map(|value|value/2)).collect::<std::collections::HashSet<_>>();
             for coordinate in parents {
-                if children(coordinate,level,key.extent).all(|child|written[level as usize-1].contains(&child)) {written[level as usize].entries.insert(coordinate);}
+                if children(coordinate,level,key.extent).all(|child|written[idx(level - 1)].contains(&child)) {written[idx(level)].entries.insert(coordinate);}
             }
         }
         let mut covered=PageSet::new(key.level);
         for coordinate in coordinates(area,key.level) {
-            if (key.level..=display_mips::MAX_LEVEL).any(|level|written[level as usize].contains(&coordinate.map(|value|value>>(level-key.level)))) {
+            if (key.level..=max_level).any(|level|written[idx(level)].contains(&coordinate.map(|value|value>>(level-key.level) as u32))) {
                 covered.entries.insert(coordinate);
             }
         }
@@ -1300,7 +1308,7 @@ impl Store {
         self.get(key,key.plan().bounds,Accuracy::Exact,0,Class::Refinement).is_none()
     }
     pub(super) fn reduction(&mut self,key:&Key,required_input_level:u32,class:Class)->Option<(Vec<(Key,Held)>,Accuracy)> {
-        if key.level==0 {return None;}
+        if key.level<=0 {return None;}
         let mut accuracy=Accuracy::Exact;
         let mut images=Vec::new();
         for child in key.finer() {
@@ -1360,7 +1368,7 @@ pub(super) fn unproven_exact_page(cache:&Cache,key:&Key) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn indexed_key(coordinate:[u32;2],level:u32)->Key {
+    fn indexed_key(coordinate:[u32;2],level:i32)->Key {
         Key {source:None,expression:Arc::new(graph::Expression::Color([1f32.to_bits();4])),extent:[65536;2],
             color:Default::default(),blend_space:layer_core::BlendSpace::Linear,level,coordinate,format:wgpu::TextureFormat::Rgba16Float}
     }
@@ -1539,23 +1547,23 @@ mod tests {
         let key=indexed_key([17,42],0);let area=key.plan().bounds;
         let coarse=indexed_key(key.coordinate.map(|value|value/8),3);index.insert(&coarse);
         let before=crate::test_support::PassCounts::snapshot();
-        let found=index.overlapping(&key,area,0..=display_mips::MAX_LEVEL).cloned().collect::<std::collections::HashSet<_>>();
+        let found=index.overlapping(&key,area,0..=display_mips::MAX_LEVEL as i32).cloned().collect::<std::collections::HashSet<_>>();
         assert!(found==[key.clone(),coarse.clone()].into());
         assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).store_page_visits,2);
         for kept in [&key,&coarse] {index.remove(kept);}
-        assert!(index.overlapping(&key,area,0..=display_mips::MAX_LEVEL).next().is_none());
+        assert!(index.overlapping(&key,area,0..=display_mips::MAX_LEVEL as i32).next().is_none());
     }
     #[test]
     fn seeded_page_index_changes_match_a_full_scan_after_each_operation() {
         let mut index=Index::default();let mut retained=std::collections::HashSet::new();let mut seed=0x139au64;
         for _ in 0..1024 {
             seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let level=(seed>>48) as u32%4;
+            let level=((seed>>48) as u32%4) as i32;
             let coordinate=[(seed>>8) as u32%32,(seed>>24) as u32%32];let key=indexed_key(coordinate,level);
             if retained.remove(&key) {index.remove(&key);}else {retained.insert(key.clone());index.insert(&key);}
             let area=PixelRect::new(coordinate[0]*PAGE_SIZE,coordinate[1]*PAGE_SIZE,(coordinate[0]+3)*PAGE_SIZE,(coordinate[1]+2)*PAGE_SIZE);
             let expected=retained.iter().filter(|key|!key.plan().bounds.intersect(area).is_empty()).cloned().collect::<std::collections::HashSet<_>>();
-            let actual=index.overlapping(&key,area,0..=display_mips::MAX_LEVEL).cloned().collect::<std::collections::HashSet<_>>();
+            let actual=index.overlapping(&key,area,0..=display_mips::MAX_LEVEL as i32).cloned().collect::<std::collections::HashSet<_>>();
             assert!(actual==expected);
         }
         for key in retained {index.remove(&key);}
@@ -1615,7 +1623,7 @@ mod tests {
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
         for key in [&visible,&branch] {
             let image=store.claim(&r,key.clone(),2*bytes,WindowId::default(),crate::residency::Class::Visible).unwrap();
-            let write=store.prepare_write(key.clone(),image.plan.bounds,Accuracy::Display,key.level).unwrap();
+            let write=store.prepare_write(key.clone(),image.plan.bounds,Accuracy::Display,key.level as u32).unwrap();
             drop(encoder.color_pass("committed Store class",&image.view,wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
             store.commit(write,0,&mut encoder);
         }
@@ -1757,9 +1765,9 @@ pub(super) struct Cells {cells:Vec<Cell>,template:Option<Key>,input_level:u32,po
 impl Cells {
     pub(super) fn is_refused(&self,index:usize,r:&WgpuRasterizer)->bool {self.cells.get(index).is_some_and(|cell|cell.refused(r))}
     fn index(plan:display_mips::Plan,coordinate:[u32;2])->usize {
-        let side=1<<plan.level;
-        let [x,y]=[plan.bounds.min_x()/side/PAGE_SIZE,plan.bounds.min_y()/side/PAGE_SIZE];
-        let width=plan.bounds.max_x().div_ceil(side).div_ceil(PAGE_SIZE)-x;
+        let span=display_mips::cell_span(plan.level);
+        let [x,y]=[plan.bounds.min_x()/span,plan.bounds.min_y()/span];
+        let width=plan.bounds.max_x().div_ceil(span)-x;
         ((coordinate[1]-y)*width+coordinate[0]-x) as usize
     }
     fn reached(plan:display_mips::Plan,area:PixelRect)->Vec<usize> {
@@ -1847,12 +1855,12 @@ impl RegionRecords {
             for &(copy,output) in copies {
                 if direct(copy,output) {continue;}
                 let (plan,image,key)=(output.plan,&copy.image,&copy.key);
-                let (target_side,source_side)=(1<<plan.level,(1<<image.plan.level) as f32);
-                let [x,y,width,height]=paint_transform::texel_rect(copy.region.window_local(plan.bounds),target_side);
+                let (target_side,source_side)=(display_mips::doc_per_texel(plan.level),display_mips::doc_per_texel(image.plan.level));
+                let [x,y,width,height]=display_mips::texel_rect(copy.region.window_local(plan.bounds),plan.level);
                 let matrix=key.color.space.linear_transform(color.space);
                 let origin=[(copy.region.min_x()-image.plan.bounds.min_x()) as f32/source_side,(copy.region.min_y()-image.plan.bounds.min_y()) as f32/source_side];
                 let mut words=[0u32;24];
-                words[..8].copy_from_slice(&[x,y,width,height,origin[0].to_bits(),origin[1].to_bits(),(target_side as f32/source_side).to_bits(),working_color::space_id(key.color.space) as u32]);
+                words[..8].copy_from_slice(&[x,y,width,height,origin[0].to_bits(),origin[1].to_bits(),(target_side/source_side).to_bits(),working_color::space_id(key.color.space) as u32]);
                 for (row_index,row) in matrix.into_iter().enumerate() {words[8+row_index*4..11+row_index*4].copy_from_slice(&row.map(|value|(value as f32).to_bits()));}
                 words[20]=u32::from(key.blend_space==layer_core::BlendSpace::Perceptual);words[21]=u32::from(blend==layer_core::BlendSpace::Perceptual);
                 let mut bytes=[0u8;96];Self::write_words(&mut bytes,&words);
@@ -1864,7 +1872,7 @@ impl RegionRecords {
         let (mut slot,mut pass,mut written)=(0u32,None::<wgpu::ComputePass<'static>>,Vec::<(wgpu::Texture,PixelRect)>::new());
         for &(copy,output) in copies {
             if !direct(copy,output) {
-                let [x,y,width,height]=paint_transform::texel_rect(copy.region.window_local(output.plan.bounds),1<<output.plan.level);
+                let [x,y,width,height]=display_mips::texel_rect(copy.region.window_local(output.plan.bounds),output.plan.level);
                 let (area,binding,offset)=(PixelRect::new(x,y,x+width,y+height),Self::binding(r,&copy.image.view,&r.empty_view,&output.view),base+slot*self.stride);
                 slot+=1;
                 if written.iter().any(|(texture,previous)|*texture==output.texture && !previous.intersect(area).is_empty()) {drop(pass.take());written.clear();}
@@ -1875,9 +1883,8 @@ impl RegionRecords {
                 pass.dispatch_workgroups(width.div_ceil(8),height.div_ceil(8),1);written.push((output.texture.clone(),area));
             } else {
                 drop(pass.take());written.clear();
-                let side=1<<output.plan.level;
-                let [sx,sy,width,height]=paint_transform::texel_rect(copy.region.window_local(copy.image.plan.bounds),side);
-                let [x,y,_,_]=paint_transform::texel_rect(copy.region.window_local(output.plan.bounds),side);
+                let [sx,sy,width,height]=display_mips::texel_rect(copy.region.window_local(copy.image.plan.bounds),output.plan.level);
+                let [x,y,_,_]=display_mips::texel_rect(copy.region.window_local(output.plan.bounds),output.plan.level);
                 encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo {origin:wgpu::Origin3d {x:sx,y:sy,z:0},..copy.image.texture.as_image_copy()},
                     wgpu::TexelCopyTextureInfo {origin:wgpu::Origin3d {x,y,z:0},..output.texture.as_image_copy()},wgpu::Extent3d {width,height,depth_or_array_layers:1});
             }
@@ -1887,7 +1894,7 @@ impl RegionRecords {
 
 }
 impl Cache {
-    pub(super) fn required_input_level(&self)->u32 {if self.evaluation==Evaluation::Native {0}else {self.plan.level}}
+    pub(super) fn required_input_level(&self)->u32 {if self.evaluation==Evaluation::Native || self.plan.level < 0 {0}else {self.plan.level as u32}}
     pub(crate) fn waiting_for_name(&self,r:&WgpuRasterizer)->bool {
         self.waiting_cells(r) || self.overview.as_ref().is_some_and(|overview|overview.waiting_for_name(r))
     }
@@ -1907,7 +1914,7 @@ impl Cache {
         if self.presents(frame) {self.pixels.hold_current(frame);}
     }
     pub(super) fn page_key(&self, expression: graph::Node, region: PixelRect) -> Key {
-        let span=PAGE_SIZE<<self.plan.level;
+        let span=display_mips::cell_span(self.plan.level);
         let expression=if self.graph.root.as_ref()==Some(&expression) {self.graph.content.clone().unwrap_or(expression)}else {expression};
         Key {source:None,expression,extent:self.plan.extent,color:self.color,blend_space:self.graph.blend_space(),level:self.plan.level,
             coordinate:[region.min_x()/span,region.min_y()/span],format:self.precision.format()}
@@ -1918,7 +1925,7 @@ impl Cache {
         let required_input_level=self.required_input_level();
         let Some(above)=self.graph.motion.as_ref().map(|halves|halves[0].clone()) else {return Ok(());};
         if graph::Expression::is_clear(&above) {return Ok(());}
-        let Some(region)=r.vector_motion_region(packet.document_extent).map(|region|paint_transform::aligned(region,1<<self.plan.level,self.plan.extent)
+        let Some(region)=r.vector_motion_region(packet.document_extent).map(|region|paint_transform::aligned(region,display_mips::doc_align(self.plan.level),self.plan.extent)
             .intersect(self.plan.bounds)).filter(|region|!region.is_empty()) else {return Ok(());};
         let plan=display_mips::Plan::window(self.plan.extent,self.plan.level,region);
         let mut copies=Vec::new();let mut revision=0;let mut missing=Vec::new();
@@ -2079,9 +2086,10 @@ impl Cache {
         let count=written.iter().map(|word|word.count_ones()).sum::<u32>();
         self.complete=count as usize==cell_count;
         let level=self.plan.level;let window=self.plan.bounds;
-        let data=[count,window.min_x()>>level,window.min_y()>>level,window.max_x().div_ceil(1<<level),window.max_y().div_ceil(1<<level)];
+        let data=[count,display_mips::doc_to_texel_floor(window.min_x(),level),display_mips::doc_to_texel_floor(window.min_y(),level),
+            display_mips::doc_to_texel_ceil(window.max_x(),level),display_mips::doc_to_texel_ceil(window.max_y(),level)];
         let mut header=[0u8;32];
-        RegionRecords::write_words(&mut header[..12],&[1<<level,0,0]);
+        RegionRecords::write_words(&mut header[..12],&[display_mips::doc_per_texel(level).to_bits(),0,0]);
         RegionRecords::write_words(&mut header[12..32],&data);
         r.uploads.write_mapped(encoder,&self.geometry,0,self.geometry.size(),|mapped| {
             mapped.slice(..32).copy_from_slice(&header);
@@ -2103,7 +2111,6 @@ impl Cache {
         self.end_contact(encoder);
         let Some(window)=self.pixels.committed_root().map(|root|root.image().clone()) else {return Ok(());};
         let Some(frame)=self.pages.lock().unwrap().expected().cloned() else {return Ok(());};
-        let side=1<<self.plan.level;
         let cells=self.cells.get_mut().unwrap();
         for cell in &mut cells.cells {
             let Some(shown)=cell.shown.as_mut().filter(|shown|shown.direct && !shown.submission.discarded()) else {continue;};
@@ -2113,8 +2120,8 @@ impl Cache {
             let Ok(mut reservation)=r.admit_tier(Some(scene),&tier,Class::Visible,recorded.key.bytes(),crate::frame_demand::Allowance::Fresh) else {continue;};
             let mut store=self.pages.lock().unwrap();
             let Ok(image)=store.claim_reserved(r,recorded.key.clone(),self.window,Class::Visible,&mut reservation) else {continue;};
-            let [x,y,width,height]=paint_transform::texel_rect(recorded.region.window_local(window.plan.bounds),side);
-            let [px,py,_,_]=paint_transform::texel_rect(recorded.region.window_local(image.plan.bounds),side);
+            let [x,y,width,height]=display_mips::texel_rect(recorded.region.window_local(window.plan.bounds),self.plan.level);
+            let [px,py,_,_]=display_mips::texel_rect(recorded.region.window_local(image.plan.bounds),self.plan.level);
             encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo {origin:wgpu::Origin3d {x,y,z:0},..window.texture.as_image_copy()},
                 wgpu::TexelCopyTextureInfo {origin:wgpu::Origin3d {x:px,y:py,z:0},..image.texture.as_image_copy()},wgpu::Extent3d {width,height,depth_or_array_layers:1});
             image.track(encoder);
@@ -2411,7 +2418,7 @@ impl Cache {
             .any(|(cell,coordinate)|!cell.written() && !bounds(coordinate,self.plan.level,self.plan.extent).intersect(visible).is_empty()))
     }
     pub(super) fn derive_cells(&self,finer:Option<(&Cache,PixelRect)>) {
-        let Some((finer,changed))=finer.filter(|(finer,_)|finer.plan.level<self.plan.level) else {
+        let Some((finer,changed))=finer.filter(|(finer,_)|finer.plan.level>=0 && finer.plan.level<self.plan.level) else {
             let mut cells=self.cells.lock().unwrap();
             for cell in &mut cells.cells {cell.derive(false);}
             return;
@@ -2434,8 +2441,8 @@ impl Cache {
         }
     }
     pub(super) fn absorptions(&self,finer:&Cache,changed:PixelRect)->Vec<PixelRect> {
-        if finer.plan.level>=self.plan.level || changed.is_empty() {return Vec::new();}
-        let side=1u32<<self.plan.level;
+        if finer.plan.level<0 || finer.plan.level>=self.plan.level || changed.is_empty() {return Vec::new();}
+        let side=display_mips::doc_align(self.plan.level);
         let align=|area:PixelRect|PixelRect::new(area.min_x()/side*side,area.min_y()/side*side,
             area.max_x().div_ceil(side)*side,area.max_y().div_ceil(side)*side).intersect(self.plan.bounds);
         let finer_cells=finer.cells.lock().unwrap();
@@ -2458,7 +2465,7 @@ impl Cache {
         parts
     }
     pub(super) fn produces_for(&self,reader:&Cache)->bool {
-        self.transform.is_none() && self.plan.bounds==PixelRect::full(self.plan.extent) && reader.plan.bounds==self.plan.bounds && self.plan.level<=reader.plan.level
+        self.transform.is_none() && self.plan.level>=0 && self.plan.bounds==PixelRect::full(self.plan.extent) && reader.plan.bounds==self.plan.bounds && self.plan.level<=reader.plan.level
             && self.cells().is_some_and(|(_,cells,_)|cells.cells.iter().any(Cell::live))
     }
     pub(super) fn owes_native(&self,r:&WgpuRasterizer,view:layer_render::ViewState,region:PixelRect)->bool {
@@ -2482,7 +2489,7 @@ impl Cache {
         if self.transform.is_some() || self.plan.bounds!=PixelRect::full(self.plan.extent) || reader.plan.bounds!=self.plan.bounds {return None;}
         let store=self.pages.lock().unwrap();let frame=store.expected()?;
         let key=reader.page_key(reader.graph.content.as_ref().or(reader.graph.root.as_ref())?.clone(),reader.plan.bounds);
-        [self.pixels.committed_root(),self.pixels.committed_next()].into_iter().flatten().filter(|window|window.image.plan.level<=reader.plan.level)
+        [self.pixels.committed_root(),self.pixels.committed_next()].into_iter().flatten().filter(|window|window.image.plan.level>=0 && window.image.plan.level<=reader.plan.level)
             .filter_map(|window|match window.current_at(frame,&key) {
                 Some(true)=>Some((window,window.current.clone().map(|current|Current {derived:true,..current}))),
                 _=>publication_matches(frame,&key,reader.plan.bounds,reader.required_input_level(),
@@ -2495,7 +2502,7 @@ impl Cache {
         if self.contact_id()!=Some(contact) || self.transform.is_some() || self.plan.bounds!=PixelRect::full(self.plan.extent) || reader.plan.bounds!=self.plan.bounds {return None;}
         let store=self.pages.lock().unwrap();let frame=store.expected()?;
         [self.pixels.committed_root(),self.pixels.committed_next()].into_iter().flatten()
-            .filter(|window|window.image.plan.level<=reader.plan.level && window.authored.is_some()
+            .filter(|window|window.image.plan.level>=0 && window.image.plan.level<=reader.plan.level && window.authored.is_some()
                 && window.current.as_ref().is_some_and(|current|Arc::ptr_eq(&current.frame,frame)))
             .max_by_key(|window|window.image.plan.level)
             .map(|window|WindowSource {image:window.image.clone(),versions:window.versions.clone(),
@@ -3253,10 +3260,10 @@ pub(super) mod query_tests {
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
         for key in [&near,&far] {
             let image=cache.pages.lock().unwrap().claim(r,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap();
-            let write=cache.pages.lock().unwrap().prepare_write(key.clone(),key.plan().bounds,Accuracy::Display,key.level).unwrap();
+            let write=cache.pages.lock().unwrap().prepare_write(key.clone(),key.plan().bounds,Accuracy::Display,key.level as u32).unwrap();
             {let _pass=encoder.color_pass("accepted Display grant fixture",&image.view,wgpu::LoadOp::Clear(wgpu::Color::WHITE));}
             cache.pages.lock().unwrap().commit(write,0,&mut encoder);
-            accept_fixture_inputs(&mut cache.pages.lock().unwrap(),key,key.plan().bounds,Evaluation::Display,vec![(key.clone(),key.plan().bounds,image)],key.level);
+            accept_fixture_inputs(&mut cache.pages.lock().unwrap(),key,key.plan().bounds,Evaluation::Display,vec![(key.clone(),key.plan().bounds,image)],key.level as u32);
         }
         encoder.submit(&r.queue);crate::test_support::complete(r);
         let far_pin=cache.pages.lock().unwrap().pages[&far].image.clone();
@@ -3276,8 +3283,8 @@ pub(super) mod query_tests {
         assert!(report.gpu_bytes<=r.memory.display_owner().grant().gpu_bytes.max(report.pinned_gpu_bytes),"Display physical must reconcile within the frame completion");
         assert!(r.memory.display_owner().grant().gpu_bytes>=report.pinned_gpu_bytes);
         let pages=cache.pages.lock().unwrap();assert_eq!(pages.bytes(),store_bytes,"accepted Store pages are guards, not optional victims");
-        assert!(pages.accepted(&near,near.plan().bounds,near.level));
-        let held=pages.accepted_coordinates(&near,near.level).collect::<Vec<_>>();
+        assert!(pages.accepted(&near,near.plan().bounds,near.level as u32));
+        let held=pages.accepted_coordinates(&near,near.level as u32).collect::<Vec<_>>();
         let visible=display_mips::view_bounds(frame.view,extent,0).unwrap();
         assert_eq!(nearest_pages(visible,frame.view,1,held,|_|true),vec![[0,0]]);
         assert!(Arc::strong_count(&far_pin)>1);
@@ -3319,7 +3326,7 @@ pub(super) mod query_tests {
         }
         renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);crate::test_support::complete(&renderer);
         let mut scene=renderer.scene.take().unwrap_or_else(||Scene::new(&renderer).unwrap());
-        let mut cache=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,level,window),evaluation:Evaluation::Display},document.scene().order().len());
+        let mut cache=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,level as i32,window),evaluation:Evaluation::Display},document.scene().order().len());
         let mut commands=RegionRecords::new(&renderer);
         let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
         scene.begin_frame();commands.begin();scene.scale_sources.prepare(&renderer,frame,&[]);
@@ -3384,19 +3391,19 @@ pub(super) mod query_tests {
         let key=cache.page_key(cache.graph.root.clone().unwrap(),bounds([0;2],1,extent));
         let image=cache.pages.lock().unwrap().claim(&renderer,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap();
         let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
-        let write=cache.pages.lock().unwrap().prepare_write(key.clone(),image.plan.bounds,Accuracy::Display,key.level).unwrap();
+        let write=cache.pages.lock().unwrap().prepare_write(key.clone(),image.plan.bounds,Accuracy::Display,key.level as u32).unwrap();
         drop(encoder.color_pass("committed other-level page",&image.view,wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
         cache.pages.lock().unwrap().commit(write,0,&mut encoder);
         let mut pending=key.clone();pending.level=2;
         drop(cache.pages.lock().unwrap().claim(&renderer,pending.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap());
         let input=Arc::new(());
-        hold_fixture_inputs(&mut cache.pages.lock().unwrap(),&pending,pending.plan().bounds,Evaluation::Display,vec![input.clone().into()].into(),pending.level);
+        hold_fixture_inputs(&mut cache.pages.lock().unwrap(),&pending,pending.plan().bounds,Evaluation::Display,vec![input.clone().into()].into(),pending.level as u32);
         renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);crate::test_support::complete(&renderer);
-        assert!(cache.pages.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Display,key.level,crate::residency::Class::Visible).is_some());
+        assert!(cache.pages.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some());
         let mut fine=Cache::new(&renderer,Request {plan:display_mips::Plan::at(extent,0),evaluation:Evaluation::Display},1);
         fine.pages=cache.pages.clone();
         fine.prepare_root(&renderer,frame,&scene.scale_sources,false).unwrap();
-        assert!(cache.pages.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Display,key.level,crate::residency::Class::Visible).is_some(),"a refinement at level zero cannot stale another level's committed pixels");
+        assert!(cache.pages.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some(),"a refinement at level zero cannot stale another level's committed pixels");
         assert_eq!(Arc::strong_count(&input),2,"a refinement cannot cancel another level's accepted inputs");
         assert!(crate::test_support::float_pixels(&renderer,&image.texture).iter().all(|pixel|*pixel==[1.;4]));
     }
@@ -3426,7 +3433,7 @@ pub(super) mod query_tests {
         assert!(overview.presentation().is_some() && overview.picture().is_none(),"a committed record that is not whole is no picture");
         renderer.scale_display=Some(cache);
         let cache=renderer.scale_display.as_ref().unwrap();
-        assert!(cache.stand_in().is_none(),"an overview whose record is not whole is no stand-in");
+        assert!(cache.stand_in(cache.plan.bounds).is_none(),"an overview whose record is not whole is no stand-in");
         assert!(cache.presentable().is_some());
         let page=renderer.presentation_page(None).unwrap();
         let views=page.views(&renderer.empty_view);
@@ -3711,11 +3718,11 @@ pub(super) mod query_tests {
         let key=overview.page_key(overview.graph.root.clone().unwrap(),overview.plan.bounds);
         drop(overview.pages.lock().unwrap().claim(&renderer,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap());
         let owner=Arc::new(());
-        hold_fixture_inputs(&mut overview.pages.lock().unwrap(),&key,key.plan().bounds,overview.evaluation,vec![owner.clone().into()].into(),key.level);
+        hold_fixture_inputs(&mut overview.pages.lock().unwrap(),&key,key.plan().bounds,overview.evaluation,vec![owner.clone().into()].into(),key.level as u32);
         for (level,evaluation) in [(1,Evaluation::Native),(3,Evaluation::Tiled(2)),(0,Evaluation::Display),(2,Evaluation::Native)] {
             let frame=FramePacket {composite_all:false,..display_frame(&document,level)};
             scene.scale_sources.prepare(&renderer,frame,&[]);
-            (cache,_)=Cache::select(Some(cache),&renderer,frame,Request {plan:display_mips::Plan::window(extent,level,half),evaluation});
+            (cache,_)=Cache::select(Some(cache),&renderer,frame,Request {plan:display_mips::Plan::window(extent,level as i32,half),evaluation});
             crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);
             cache.prepare_graph(&renderer,frame,&scene).unwrap();
             let global=if cache.plan==overview_plan(cache.plan) {&cache}else {cache.overview.as_deref().unwrap()};
@@ -3727,7 +3734,7 @@ pub(super) mod query_tests {
     fn regional_object_overview<'a>(renderer:&WgpuRasterizer,document:&'a layer_core::Document,owner:OccurrenceHandle)
         ->(display_mips::Plan,FramePacket<'a>,Box<Scene>,crate::scene::objects::CollectionJob) {
         let plan=overview_plan(display_mips::Plan::at(document.composition().size,0));
-        let mut frame=display_frame(document,plan.level);frame.view.width_px=PAGE_SIZE;frame.view.height_px=PAGE_SIZE;
+        let mut frame=display_frame(document,plan.level as u32);frame.view.width_px=PAGE_SIZE;frame.view.height_px=PAGE_SIZE;
         let mut scene=Scene::new(renderer).unwrap();scene.scale_sources.prepare(renderer,frame,&[]);
         let content=scene.object_spatial.content(frame.scene,owner).unwrap();
         let leaf=scene.collection_job(renderer,frame,owner,content,
@@ -3825,7 +3832,7 @@ pub(super) mod query_tests {
         let key=cache.page_key(cache.graph.root.clone().unwrap(),cache.plan.bounds);
         let image=cache.pages.lock().unwrap().claim(&renderer,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap();
         let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
-        let write=cache.pages.lock().unwrap().prepare_write(key.clone(),image.plan.bounds,Accuracy::Display,key.level).unwrap();
+        let write=cache.pages.lock().unwrap().prepare_write(key.clone(),image.plan.bounds,Accuracy::Display,key.level as u32).unwrap();
         drop(encoder.color_pass("first cropped page",&image.view,wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
         cache.pages.lock().unwrap().commit(write,0,&mut encoder);
         cache.copy_level(&scene,&mut renderer,&mut encoder,&mut commands).unwrap();
@@ -3836,7 +3843,7 @@ pub(super) mod query_tests {
             let region=bounds(coordinate,overview.plan.level,extent);
             let key=overview.page_key(overview.graph.root.clone().unwrap(),region);
             let image=overview.pages.lock().unwrap().claim(&renderer,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap();
-            let write=overview.pages.lock().unwrap().prepare_write(key.clone(),image.plan.bounds,Accuracy::Display,key.level).unwrap();
+            let write=overview.pages.lock().unwrap().prepare_write(key.clone(),image.plan.bounds,Accuracy::Display,key.level as u32).unwrap();
             drop(encoder.color_pass("global fallback page",&image.view,wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
             overview.pages.lock().unwrap().commit(write,0,&mut encoder);
         }
@@ -4026,17 +4033,17 @@ pub(super) mod query_tests {
         let other=Key {coordinate:[1,0],..parent.clone()};drop(store.claim(&r,other.clone(),3*bytes,WindowId::default(),crate::residency::Class::Visible).unwrap());
         for key in [&parent,&other] {
             let shared=store.allocated(&child,crate::residency::Class::Visible).unwrap();
-            accept_fixture_inputs(&mut store,key,key.plan().bounds,Evaluation::Display,vec![(child.clone(),child.plan().bounds,shared)],key.level);
+            accept_fixture_inputs(&mut store,key,key.plan().bounds,Evaluation::Display,vec![(child.clone(),child.plan().bounds,shared)],key.level as u32);
         }
         assert_eq!(store.bytes(),3*bytes);assert_eq!(store.pinned_bytes(),3*bytes);
         let (held,missing,extra)=store.reserve_inputs(&direct);
         assert!(missing.is_empty());assert_eq!(extra,0);drop(held);
-        store.finish_fixture_inputs(&parent,parent.plan().bounds,parent.level);
-        let held=store.accepted_coordinates(&parent,parent.level).collect::<Vec<_>>();assert_eq!(held,vec![[1,0]]);
+        store.finish_fixture_inputs(&parent,parent.plan().bounds,parent.level as u32);
+        let held=store.accepted_coordinates(&parent,parent.level as u32).collect::<Vec<_>>();assert_eq!(held,vec![[1,0]]);
         let view=layer_render::ViewState {width_px:256,height_px:256,document_to_surface:[1.,0.,0.,1.,0.,0.]};
         assert_eq!(nearest_pages(PixelRect::new(0,0,512,256),view,1,held,|_|true),vec![[0,0]],
             "an accepted farther page cannot precede the current focus");
-        store.finish_fixture_inputs(&other,other.plan().bounds,other.level);store.trim(0,crate::residency::Class::Authored);
+        store.finish_fixture_inputs(&other,other.plan().bounds,other.level as u32);store.trim(0,crate::residency::Class::Authored);
         assert_eq!(store.bytes(),0);assert_eq!(store.pinned_bytes(),0);
     }
 
@@ -4051,25 +4058,25 @@ pub(super) mod query_tests {
         let mut store=fixture_store(crate::test_support::packet(document.scene(),old.extent));
         for (key,inputs) in [(&old,&interests[0]),(&next,&interests[1])] {
             drop(store.claim(&r,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap());
-            hold_fixture_inputs(&mut store,key,key.plan().bounds,Evaluation::Display,inputs.iter().cloned().map(Into::into).collect::<Vec<_>>().into(),key.level);
+            hold_fixture_inputs(&mut store,key,key.plan().bounds,Evaluation::Display,inputs.iter().cloned().map(Into::into).collect::<Vec<_>>().into(),key.level as u32);
         }
         assert!(interests.iter().flatten().all(|interest|Arc::strong_count(interest)==2));
         store.set_expected(Arc::new(SignatureFrame::from_snapshot(store.expected().unwrap().snapshot())));
-        store.retain_work(&[Interest::new(next.clone(),Evaluation::Display,next.plan().bounds,next.level)]);
+        store.retain_work(&[Interest::new(next.clone(),Evaluation::Display,next.plan().bounds,next.level as u32)]);
         assert!(interests[0].iter().all(|interest|Arc::strong_count(interest)==1),"off-view accepted result interest ends at the wanted-set change");
         assert!(interests[1].iter().all(|interest|Arc::strong_count(interest)==2));
         assert_eq!(store.pinned_bytes(),store.pages[&next].image.bytes());
         assert!(!store.pages.contains_key(&old));
-        let inputs=store.take_fixture_inputs(&next,next.plan().bounds,next.level);
+        let inputs=store.take_fixture_inputs(&next,next.plan().bounds,next.level as u32);
         assert_eq!(inputs.len(),32,"the new view retains its admitted inputs and can run");
         let image=store.allocated(&next,crate::residency::Class::Visible).unwrap();
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-        let write=store.prepare_write(next.clone(),next.plan().bounds,Accuracy::Display,next.level).unwrap();
+        let write=store.prepare_write(next.clone(),next.plan().bounds,Accuracy::Display,next.level as u32).unwrap();
         drop(encoder.color_pass("next accepted view",&image.view,wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
         crate::scene::sources::Lease::track(inputs.into_iter().collect(),&mut encoder);
         store.commit(write,0,&mut encoder);
         r.uploads.finish(&encoder);r.last_submission=encoder.submit(&r.queue);r.wait_idle().unwrap();
-        assert!(store.get(&next,next.plan().bounds,Accuracy::Display,next.level,crate::residency::Class::Visible).is_some());
+        assert!(store.get(&next,next.plan().bounds,Accuracy::Display,next.level as u32,crate::residency::Class::Visible).is_some());
         assert!(crate::test_support::float_pixels(&r,&image.texture).iter().all(|pixel|*pixel==[1.;4]));
         drop(image);store.trim(0,crate::residency::Class::Authored);
         assert!(interests.iter().flatten().all(|interest|Arc::strong_count(interest)==1));
@@ -4091,20 +4098,20 @@ pub(super) mod query_tests {
             for key in [&parent,&other,&source] {drop(store.claim(&r,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap());}
             for (index,key) in [&parent,&other].into_iter().enumerate() {
                 let shared=store.allocated(&source,crate::residency::Class::Visible).unwrap();
-                accept_fixture_inputs(&mut store,key,key.plan().bounds,Evaluation::Display,vec![(source.clone(),chunks[index],shared.clone())],key.level);
-                if self_destination {accept_fixture_inputs(&mut store,&source,chunks[index],Evaluation::Display,vec![(source.clone(),chunks[index],shared.clone())],source.level);}
-                hold_fixture_inputs(&mut store,&source,chunks[index],Evaluation::Display,vec![interests[index].clone().into()].into(),source.level);
+                accept_fixture_inputs(&mut store,key,key.plan().bounds,Evaluation::Display,vec![(source.clone(),chunks[index],shared.clone())],key.level as u32);
+                if self_destination {accept_fixture_inputs(&mut store,&source,chunks[index],Evaluation::Display,vec![(source.clone(),chunks[index],shared.clone())],source.level as u32);}
+                hold_fixture_inputs(&mut store,&source,chunks[index],Evaluation::Display,vec![interests[index].clone().into()].into(),source.level as u32);
             }
             assert_eq!(Arc::strong_count(&interests[0]),2);assert_eq!(Arc::strong_count(&interests[1]),2);
-            if finish {store.finish_fixture_inputs(&parent,parent.plan().bounds,parent.level);}
+            if finish {store.finish_fixture_inputs(&parent,parent.plan().bounds,parent.level as u32);}
             store.set_expected(Arc::new(SignatureFrame::from_snapshot(store.expected().unwrap().snapshot())));
-            store.retain_work(&[Interest::new(other.clone(),Evaluation::Display,other.plan().bounds,other.level),Interest::new(source.clone(),Evaluation::Display,source.plan().bounds,source.level)]);
+            store.retain_work(&[Interest::new(other.clone(),Evaluation::Display,other.plan().bounds,other.level as u32),Interest::new(source.clone(),Evaluation::Display,source.plan().bounds,source.level as u32)]);
             assert_eq!(Arc::strong_count(&interests[0]),1,"another parent using the same source key must not keep the cancelled chunk: self_destination={self_destination} finish={finish}");
             assert_eq!(Arc::strong_count(&interests[1]),2);assert!(!store.pages.contains_key(&parent));
-            assert!(store.accepted(&other,other.plan().bounds,other.level));
-            store.finish_fixture_inputs(&other,other.plan().bounds,other.level);
+            assert!(store.accepted(&other,other.plan().bounds,other.level as u32));
+            store.finish_fixture_inputs(&other,other.plan().bounds,other.level as u32);
             store.set_expected(Arc::new(SignatureFrame::from_snapshot(store.expected().unwrap().snapshot())));
-            store.retain_work(&[Interest::new(source.clone(),Evaluation::Display,source.plan().bounds,source.level)]);
+            store.retain_work(&[Interest::new(source.clone(),Evaluation::Display,source.plan().bounds,source.level as u32)]);
             assert_eq!(Arc::strong_count(&interests[1]),1);store.trim(0,crate::residency::Class::Visible);assert_eq!(store.bytes(),0);
         }}
     }
@@ -4371,7 +4378,7 @@ pub(super) mod query_tests {
         assert!(cache.coverage_snapshot().exact.is_empty());
         let mut key=cache.page_key(cache.graph.root.clone().unwrap(),page_rect([0;2]));
         let store=cache.pages.clone();
-        assert!(store.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Display,key.level,crate::residency::Class::Visible).is_some());
+        assert!(store.lock().unwrap().get(&key,key.plan().bounds,Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some());
         key.format=wgpu::TextureFormat::Rgba32Float;
         refine(&mut renderer,frame);
         let cache=renderer.scale_display.as_ref().unwrap();
@@ -4679,7 +4686,7 @@ pub(super) mod query_tests {
                 let coarse=Key {level:5,..key.clone()};
                 let image=cache.pages.lock().unwrap().claim(&r,coarse.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap();
                 let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-                let write=cache.pages.lock().unwrap().prepare_write(coarse.clone(),image.plan.bounds,Accuracy::Display,coarse.level).unwrap();
+                let write=cache.pages.lock().unwrap().prepare_write(coarse.clone(),image.plan.bounds,Accuracy::Display,coarse.level as u32).unwrap();
                 drop(encoder.color_pass("committed coarse fallback",&image.view,wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
                 cache.pages.lock().unwrap().commit(write,0,&mut encoder);held.push(image);
                 encoder.submit(&r.queue);crate::test_support::complete(&r);
@@ -4737,7 +4744,7 @@ pub(super) mod query_tests {
         let cache=renderer.scale_display.as_ref().unwrap();
         let key=cache.page_key(cache.graph.root.clone().unwrap(),page_rect([0;2]));
         let store=cache.pages.clone();
-        assert!(store.lock().unwrap().get(&key,page_rect([0;2]),Accuracy::Display,key.level,crate::residency::Class::Visible).is_some());
+        assert!(store.lock().unwrap().get(&key,page_rect([0;2]),Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some());
         assert!(store.lock().unwrap().get(&key,page_rect([0;2]),Accuracy::Exact,0,crate::residency::Class::Visible).is_none(),
             "Display composition is not an exact capture");
         let coarse=Key {level:1,coordinate:[0;2],..key.clone()};
@@ -4774,18 +4781,18 @@ impl Store {
         for key in keys {self.remove(&key);}
     }
     pub(super) fn remove_source_level(&mut self,id:SourceTarget,level:u32) {
-        let keys=self.pages.keys().filter(|key|key.source==Some(id) && key.level==level).cloned().collect::<Vec<_>>();
+        let keys=self.pages.keys().filter(|key|key.source==Some(id) && key.level==level as i32).cloned().collect::<Vec<_>>();
         for key in keys {self.remove(&key);}
     }
     pub(super) fn discard_source_chunks(&mut self,id:SourceTarget,level:u32,area:PixelRect) {
         for (key,page) in &mut self.pages {
-            if key.source!=Some(id) || key.level!=level {continue;}
+            if key.source!=Some(id) || key.level!=level as i32 {continue;}
             for coordinate in coordinates(area.intersect(key.plan().bounds),page.coverage.written.level) {
                 page.versions.remove(&coordinate);page.coverage.written.entries.remove(&coordinate);page.coverage.exact.entries.remove(&coordinate);page.coverage.submissions.remove(&coordinate);
             }
         }
         for (key,inputs) in &mut self.inputs {
-            if key.source==Some(id) && key.level==level {inputs.retain(|input|area.intersect(input.region).is_empty());}
+            if key.source==Some(id) && key.level==level as i32 {inputs.retain(|input|area.intersect(input.region).is_empty());}
         }
     }
     #[cfg(test)]
@@ -4794,7 +4801,7 @@ impl Store {
         self.pages.iter().filter(|(_,page)|page.coverage.written.is_empty() || page.coverage.valid_written().next().is_some())
             .map(|(key,page)|RetainedPage {key:key.clone(),texture:page.image.texture.clone(),
                 written:PageSet {level:page.coverage.written.level,entries:page.coverage.valid_written().copied().collect()},current:PageSet {level:page.coverage.written.level,entries:page.coverage.valid_written().copied().filter(|coordinate|
-                    page.matches(self.expected.as_deref(),bounds(*coordinate,page.coverage.written.level,key.extent),key.level)).collect()},exact:page.coverage.exact.clone()}).collect()
+                    page.matches(self.expected.as_deref(),bounds(*coordinate,page.coverage.written.level,key.extent),key.level.max(0) as u32)).collect()},exact:page.coverage.exact.clone()}).collect()
     }
 }
 
@@ -4854,7 +4861,7 @@ mod required_window_publication_tests {
             let key=cache.page_key(branch.clone(),region);
             let image=cache.claim_page(&scene,&r,key.clone(),crate::residency::Class::Visible).unwrap().unwrap();
             let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-            let write=cache.pages.lock().unwrap().prepare_write(key.clone(),region,Accuracy::Display,key.level).unwrap();
+            let write=cache.pages.lock().unwrap().prepare_write(key.clone(),region,Accuracy::Display,key.level as u32).unwrap();
             drop(encoder.color_pass("optional subexpression retention",&image.view,wgpu::LoadOp::Clear(wgpu::Color::GREEN)));
             cache.pages.lock().unwrap().commit(write,0,&mut encoder);
             cache.pages.lock().unwrap().set_optional(&key);
@@ -5142,7 +5149,7 @@ mod fit_return_tests {
         let side=8;let extent=[side*PAGE_SIZE;2];
         let document=super::super::tests::document_at(extent);
         let mut store=fixture_store(crate::test_support::packet(document.scene(),extent));
-        let key=|level:u32,coordinate:[u32;2]|Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),extent,color:r.document_color(),
+        let key=|level:i32,coordinate:[u32;2]|Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),extent,color:r.document_color(),
             blend_space:layer_core::BlendSpace::Linear,level,coordinate,format:wgpu::TextureFormat::Rgba8Unorm};
         let stale=key(3,[0,0]);
         let page=store.claim(&r,stale.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap().bytes();
@@ -5163,7 +5170,7 @@ mod fit_return_tests {
         let side=8;let extent=[side*PAGE_SIZE;2];
         let document=super::super::tests::document_at(extent);
         let mut store=fixture_store(crate::test_support::packet(document.scene(),extent));
-        let key=|level:u32,coordinate:[u32;2]|Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),extent,color:r.document_color(),
+        let key=|level:i32,coordinate:[u32;2]|Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),extent,color:r.document_color(),
             blend_space:layer_core::BlendSpace::Linear,level,coordinate,format:wgpu::TextureFormat::Rgba8Unorm};
         let page=store.claim(&r,key(0,[0,0]),u64::MAX,WindowId::default(),Class::Visible).unwrap().bytes();
         drop(store.claim(&r,key(3,[0,0]),u64::MAX,WindowId::default(),Class::Visible).unwrap());store.set_optional(&key(3,[0,0]));
@@ -5178,7 +5185,7 @@ mod fit_return_tests {
         let side=8;let extent=[side*PAGE_SIZE;2];
         let document=super::super::tests::document_at(extent);
         let mut store=fixture_store(crate::test_support::packet(document.scene(),extent));
-        let key=|level:u32,coordinate:[u32;2]|Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),extent,color:r.document_color(),
+        let key=|level:i32,coordinate:[u32;2]|Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),extent,color:r.document_color(),
             blend_space:layer_core::BlendSpace::Linear,level,coordinate,format:wgpu::TextureFormat::Rgba8Unorm};
         let [active,other,background]=[WindowId::new(),WindowId::new(),WindowId::new()];
         let page=store.claim(&r,key(3,[0,0]),u64::MAX,background,Class::Visible).unwrap().bytes();
@@ -5195,7 +5202,7 @@ mod fit_return_tests {
         let side=16;let extent=[side*PAGE_SIZE;2];let fit=3;
         let document=super::super::tests::document_at(extent);
         let mut store=fixture_store(crate::test_support::packet(document.scene(),extent));
-        let key=|level:u32,coordinate:[u32;2]|Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),extent,color:r.document_color(),
+        let key=|level:i32,coordinate:[u32;2]|Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),extent,color:r.document_color(),
             blend_space:layer_core::BlendSpace::Linear,level,coordinate,format:wgpu::TextureFormat::Rgba8Unorm};
         let fit_keys=coordinates(PixelRect::full(extent),fit).map(|coordinate|key(fit,coordinate)).collect::<Vec<_>>();
         let page=fit_keys.iter().map(|key|store.claim(&r,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap().bytes()).max().unwrap();
@@ -5375,7 +5382,7 @@ mod stage2_tests {
             crate::test_support::submit_settled(&mut r,frame);
             crate::test_support::complete(&r);
             let cache=r.scale_display.as_ref().unwrap();
-            assert_eq!((cache.plan.level,cache.view_cells()),(expected_level,expected_cells));
+            assert_eq!((cache.plan.level,cache.view_cells()),(expected_level as i32,expected_cells));
 
             let before=crate::test_support::PassCounts::snapshot();
             let _=cache.select_cells(&r,cache.plan.bounds,Accuracy::Display,false,&|_|Class::Visible).unwrap();
@@ -5383,8 +5390,8 @@ mod stage2_tests {
             assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).expected_keys,0,
                 "{expected_cells} cells: settled view runs zero expected_key lookups");
 
-            let cell0=bounds([0,0],expected_level,extent);
-            cache.pages.lock().unwrap().changes.push(Change::Keys(expected_level,DocRect::from(cell0),None));
+            let cell0=bounds([0,0],expected_level as i32,extent);
+            cache.pages.lock().unwrap().changes.push(Change::Keys(expected_level as i32,DocRect::from(cell0),None));
             assert_eq!(cache.contact_cells(),vec![cell0]);
             assert_eq!(cache.stale_cells(),vec![cell0]);
             let before=crate::test_support::PassCounts::snapshot();

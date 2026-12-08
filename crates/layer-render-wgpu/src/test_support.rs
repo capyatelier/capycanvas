@@ -117,7 +117,7 @@ pub(crate) fn compositions<T>(run:impl FnOnce()->T)->(T,Vec<Composed>) {
 std::thread_local! {static SOURCE_ARRAYS:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};}
 pub(crate) fn record_source_array() {SOURCE_ARRAYS.with(|created|created.set(created.get()+1));}
 pub(crate) fn source_arrays()->u64 {SOURCE_ARRAYS.with(std::cell::Cell::get)}
-type SourcePreparation=(layer_core::SourceTarget,u32,[u32;2]);
+type SourcePreparation=(layer_core::SourceTarget,i32,[u32;2]);
 std::thread_local! {static SOURCE_PREPARATIONS:std::cell::RefCell<Option<crate::IdMap<SourcePreparation,u32>>>=const {std::cell::RefCell::new(None)};}
 pub(crate) fn record_source_preparation(page:SourcePreparation) {SOURCE_PREPARATIONS.with(|pages|if let Some(pages)=pages.borrow_mut().as_mut() {*pages.entry(page).or_default()+=1;});}
 pub(crate) fn count_source_preparations() {SOURCE_PREPARATIONS.with(|pages|*pages.borrow_mut()=Some(Default::default()));}

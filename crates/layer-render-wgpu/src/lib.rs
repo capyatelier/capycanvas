@@ -382,7 +382,7 @@ pub struct GpuRasterMetrics {
     /// Texels that display level reductions read: four for each filtered
     /// sample and one for each load.
     pub display_reduction_reads: u64,
-    pub frame_composited_pages: Vec<(u32, [u32; 2])>,
+    pub frame_composited_pages: Vec<(i32, [u32; 2])>,
     /// 16-pixel tiles the vector coverage kernel drew.
     pub vector_tiles: u64,
     /// Layer pages reduced into thumbnail levels.
@@ -1820,7 +1820,7 @@ impl WgpuRasterizer {
         let [sw, sh] = plan.size.map(|v| v as f32);
         let [a, b, c, d, tx, ty] = motion.transform.inverse()?.0.map(|v| v as f32);
         let [rx0, ry0, rx1, ry1] = [region.min_x(), region.min_y(), region.max_x(), region.max_y()].map(|v| v as f32);
-        Some(([view, above.unwrap_or(&self.empty_view)], [x, y, (1u32 << level) as f32, 1., tx, ty, w, h, sx, sy, (1u32 << plan.level) as f32, 1., sw, sh, 0., 0., rx0, ry0, rx1, ry1, a, b, c, d], moved, revision))
+        Some(([view, above.unwrap_or(&self.empty_view)], [x, y, display_mips::doc_per_texel(level), 1., tx, ty, w, h, sx, sy, display_mips::doc_per_texel(plan.level), 1., sw, sh, 0., 0., rx0, ry0, rx1, ry1, a, b, c, d], moved, revision))
     }
     /// Benchmark/export synchronization only. Live drawing never calls this.
     pub fn wait_idle(&mut self) -> Result<(), GpuRasterError> {
@@ -5529,7 +5529,7 @@ impl WgpuRasterizer {
 
         self.transform_sources = None;
         if let Some(preview) = self.transform_preview.clone().filter(|preview| self.refused_transform.as_ref() != Some(preview)) {
-            let level = self.scale_display.as_ref().filter(|cache| cache.evaluation != scene::scale::Evaluation::Native).map(|cache| cache.plan.level).filter(|level| *level > 0);
+            let level = self.scale_display.as_ref().filter(|cache| cache.evaluation != scene::scale::Evaluation::Native).map(|cache| cache.plan.level).filter(|level| *level > 0).map(|level| level as u32);
             let mut transforms = self.transforms.take().expect("retained transform renderer");
             let result = transforms.update_preview(self, &mut encoder, &preview, packet.scene, level);
             self.transforms = Some(transforms);

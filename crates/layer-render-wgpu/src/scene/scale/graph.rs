@@ -269,7 +269,7 @@ impl Graph {
         }
         self.motion.take();
         let mut halves = |split: &super::super::MotionSplit, moving: &(OccurrenceHandle, Moving)| -> Result<[Node; 2], GpuRasterError> {
-            let mut half = |scope| compose(FramePacket { scene: packet.scene.with_scope(scope), ..packet }, Some(sources), Some(&self.effects), plan.level, r.device.working_space(), None, Some(moving))
+            let mut half = |scope| compose(FramePacket { scene: packet.scene.with_scope(scope), ..packet }, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), None, Some(moving))
                 .map(|node| if Expression::is_clear(&node) { node } else { Arc::new(Expression::Combine { front: node, back: Expression::color([0.; 4]), blend: 0, flags: 0 }) })
                 .map(|node| Expression::intern(&node, &mut self.interned));
             Ok([half(&split.0)?, half(&split.1)?])
@@ -279,12 +279,12 @@ impl Graph {
         self.active = active;
         let (root, parts) = match &self.motion {
             Some([above, below]) => (Expression::combine(above.clone(), below.clone(), layer_core::LayerBlend::Normal, 0), None),
-            None => split_root(packet, Some(sources), Some(&self.effects), plan.level, r.device.working_space(), Some(&mut self.objects), sources.moving.as_ref(), self.active)?,
+            None => split_root(packet, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), Some(&mut self.objects), sources.moving.as_ref(), self.active)?,
         };
         let root = Expression::intern(&root, &mut self.interned);
         let parts = parts.map(|parts| Parts { nodes: parts.nodes.map(|node| Expression::intern(&node, &mut self.interned)), ..parts });
         let content = if self.root.as_ref() == Some(&root) { self.content.clone() } else {
-            let whole = if parts.is_some() { compose(packet, Some(sources), Some(&self.effects), plan.level, r.device.working_space(), Some(&mut self.objects), sources.moving.as_ref())? } else { root.clone() };
+            let whole = if parts.is_some() { compose(packet, Some(sources), Some(&self.effects), plan.level.max(0) as u32, r.device.working_space(), Some(&mut self.objects), sources.moving.as_ref())? } else { root.clone() };
             Some(Expression::intern(&Expression::content(&whole), &mut self.interned))
         };
         let mut all = HashSet::new();
@@ -498,11 +498,10 @@ impl Evaluator<'_> {
             let write=self.cache.pages.lock().unwrap().prepare_write(key.clone(),image.plan.bounds,accuracy,required_input_level)?;
             for (_,input) in inputs {
                 let covered=input.plan.bounds.intersect(image.plan.bounds);
-                let side=1<<image.plan.level;
-                let [x,y,width,height]=paint_transform::texel_rect(covered.window_local(image.plan.bounds),side);
+                let [x,y,width,height]=display_mips::texel_rect(covered.window_local(image.plan.bounds),image.plan.level);
                 let sources=[input.view.clone(),self.r.empty_view.clone(),self.r.empty_view.clone(),self.r.empty_view.clone()];
                 let mut values=[0;20];
-                values[..8].copy_from_slice(&[x,y,width,height,input.plan.bounds.width(),input.plan.bounds.height(),2,(input.plan.level<<8)|8]);
+                values[..8].copy_from_slice(&[x,y,width,height,input.plan.bounds.width(),input.plan.bounds.height(),2,((input.plan.level as u32)<<8)|8]);
                 values[14]=((x*2) as f32).to_bits();values[15]=((y*2) as f32).to_bits();
                 self.scene.jobs.push(Job::Reduce {output:image.view.clone(),sources,values,size:[width,height],kernel:Reduction::Pages,format:image.texture.format()});
                 self.unit.reads.push(input);
@@ -673,7 +672,7 @@ fn native_level_retained_branches_batch_live_graph_pages_and_keep_islands_separa
             assert!(!effects.is_empty());
             for node in effects {for coordinate in pages::coordinates(cache.plan.bounds,cache.plan.level) {
                 let key=cache.page_key(node.clone(),pages::bounds(coordinate,cache.plan.level,extent));
-                assert!(cache.pages.lock().unwrap().get(&key,key.plan().bounds,pages::Accuracy::Display,key.level,crate::residency::Class::Visible).is_some(),
+                assert!(cache.pages.lock().unwrap().get(&key,key.plan().bounds,pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_some(),
                     "every retained effect branch page must remain committed and current");
             }}
         }

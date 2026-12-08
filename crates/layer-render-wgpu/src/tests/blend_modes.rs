@@ -308,7 +308,7 @@ fn live_at(r: &mut WgpuRasterizer, scene: SceneView<'_>, level: u32, blend_space
     let frame = FramePacket { view, reset_layers: true, blend_space, ..packet(scene, EXTENT) };
     let read = |r: &WgpuRasterizer| -> Vec<Rgba> {
         let display = r.scale_display.as_ref().unwrap();
-        assert_eq!(display.plan.level, level);
+        assert_eq!(display.plan.level, level as i32);
         crate::test_support::float_pixels(r, display.texture()).into_iter().map(|p| p.map(f64::from)).collect()
     };
     let Some(moving) = moving else {
@@ -318,7 +318,7 @@ fn live_at(r: &mut WgpuRasterizer, scene: SceneView<'_>, level: u32, blend_space
     };
     layer_render::CanvasRenderer::prepare_moving_layer(r, Some(moving));
     crate::test_support::submit_published(r, frame);
-    assert!(r.scale_display.as_ref().unwrap().shows_current_reduced_grid(level, PixelRect::full(EXTENT)), "level {level}: a live transform presents the reduced composition");
+    assert!(r.scale_display.as_ref().unwrap().shows_current_reduced_grid(level as i32, PixelRect::full(EXTENT)), "level {level}: a live transform presents the reduced composition");
     let pixels = read(r);
     layer_render::CanvasRenderer::prepare_moving_layer(r, None);
     pixels

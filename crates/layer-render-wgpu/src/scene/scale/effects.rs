@@ -44,8 +44,9 @@ impl Evaluator<'_> {
         let boundary = !effect.program.passes.is_empty();
         let plan = self.working_plan();
         let region = self.region;
-        let input_node_support = input.support(self.packet.scene, self.packet.document_extent,self.input.level);
-        let regions = if boundary { crate::effects::document_pass_regions(effect, region, input_node_support, plan.level).into_iter().map(|region| region.intersect(plan.doc_bounds)).collect() } else { vec![region; 2] };
+        let effect_level = plan.level.max(0) as u32;
+        let input_node_support = input.support(self.packet.scene, self.packet.document_extent, self.input.level.max(0) as u32);
+        let regions = if boundary { crate::effects::document_pass_regions(effect, region, input_node_support, effect_level).into_iter().map(|region| region.intersect(plan.doc_bounds)).collect() } else { vec![region; 2] };
         let input = self.with_region(regions[0], |compositor| {
             let value = compositor.evaluate(input)?;
             let value = compositor.effect_input(value)?;
@@ -74,9 +75,9 @@ impl Evaluator<'_> {
                 let target = self.target()?;
                 (target.view, target.slot)
             };
-            let [x, y, width, height] = paint_transform::texel_rect(plan.doc_bounds.local(region), 1 << plan.level);
+            let [x, y, width, height] = display_mips::texel_rect(plan.doc_bounds.local(region), plan.level);
             let mut front = plan;
-            front.support = crate::effects::pass_input_support(effect, pass, input_support, plan.level).unwrap_or(input_support);
+            front.support = crate::effects::pass_input_support(effect, pass, input_support, effect_level).unwrap_or(input_support);
             let mut original = plan;
             original.support = input_support;
             let mut data = crate::effects::image_grid(plan, front, original);
@@ -89,7 +90,7 @@ impl Evaluator<'_> {
                 data[16..24].fill(0.);
             }
             let stage = if boundary { crate::effects::Execution::Image(pass) } else { crate::effects::Execution::Fused };
-            let prepared = self.scene.effects.prepare(self.r, self.packet.scene, &handles, stage, self.packet.time_seconds, plan.level, self.packet.blend_space)?;
+            let prepared = self.scene.effects.prepare(self.r, self.packet.scene, &handles, stage, self.packet.time_seconds, effect_level, self.packet.blend_space)?;
             self.scene.jobs.push(Job::Effect {
                 target: target.clone(), sources: [previous, input.view().unwrap().clone(), self.r.empty_view.clone(), self.r.empty_paper_view.clone()],
                 data, prepared, masks: views.clone(),source_target:None,changed_cells:None,
@@ -106,7 +107,7 @@ impl Evaluator<'_> {
         let target = match output { Some(target) => target, None => self.target()? };
         let handle = *handles.last().unwrap();
         if !self.packet.scene.effect(handle).unwrap().program.fusion_boundary() {
-            let side = if target.plan.level == 0 { PAGE_SIZE } else { 1 << target.plan.level };
+            let side = if target.plan.level <= 0 { PAGE_SIZE } else { 1 << target.plan.level as u32 };
             let bounds = self.region.aligned(side).intersect(target.plan.doc_bounds);
             self.capture_native_jobs(handle, &target, bounds)?;
         } else {
@@ -116,7 +117,7 @@ impl Evaluator<'_> {
                 self.cache.exact_tile = Some(strip);
             }
             let mut strip = self.cache.exact_tile.clone().unwrap();
-            let side = 1 << target.plan.level;
+            let side = display_mips::doc_align(target.plan.level);
             let region = self.region.aligned(side).intersect(target.plan.doc_bounds);
             for y in (region.min[1]..region.max[1]).step_by(strip.texture.height() as usize) {
                 for x in (region.min[0]..region.max[0]).step_by(strip.texture.width() as usize) {

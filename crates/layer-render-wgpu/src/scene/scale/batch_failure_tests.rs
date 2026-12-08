@@ -139,7 +139,7 @@ fn stream_fixture(
     }
     let mut scene = r.scene.take().unwrap_or_else(|| Scene::new(&r).unwrap());
     scene.begin_frame(); scene.scale_sources.prepare(&r, frame, &[]);
-    let plan = display_mips::Plan::at(extent, level);
+    let plan = display_mips::Plan::at(extent, level as i32);
     let mut cache = Cache::new(&r, Request { plan, evaluation: Evaluation::Display }, doc.scene().order().len());
     prepare_fixture_frame(&r, frame, &scene);
     cache.prepare_graph(&r, frame, &scene).unwrap();

@@ -23,14 +23,14 @@ pub(super) fn evict_composite_pages(cache:&Cache,areas:&[PixelRect]) {pages::evi
 pub(crate) fn evict_view(r:&WgpuRasterizer) {let cache=r.scale_display.as_ref().unwrap();evict_composite_pages(cache,&[cache.plan.bounds]);cache.evict_window(cache.plan.bounds);}
 
 fn source_chunks(cache:&Cache,id:SourceTarget,level:u32)->BTreeSet<[u32;2]> {
-    cache.pages.lock().unwrap().retained_pages().into_iter().filter(|page|page.key.source==Some(id) && page.key.level==level)
+    cache.pages.lock().unwrap().retained_pages().into_iter().filter(|page|page.key.source==Some(id) && page.key.level==level as i32)
         .flat_map(|page|page.current.iter().copied().collect::<Vec<_>>()).collect()
 }
 
 fn source_levels(cache:&Cache,id:SourceTarget)->BTreeMap<u32,BTreeSet<[u32;2]>> {
     let mut levels=BTreeMap::<u32,BTreeSet<[u32;2]>>::new();
     for page in cache.pages.lock().unwrap().retained_pages().into_iter().filter(|page|page.key.source==Some(id) && !page.current.is_empty()) {
-        levels.entry(page.key.level).or_default().extend(page.current.iter().copied());
+        levels.entry(page.key.level as u32).or_default().extend(page.current.iter().copied());
     }
     levels
 }
@@ -42,7 +42,7 @@ pub(crate) fn source_textures(r:&WgpuRasterizer,id:SourceTarget,level:Option<u32
 
 fn source_textures_in(cache:&Cache,id:SourceTarget,level:Option<u32>)->Vec<wgpu::Texture> {
     let mut pages=cache.pages.lock().unwrap().retained_pages().into_iter()
-        .filter(|page|page.key.source==Some(id) && level.is_none_or(|level|page.key.level==level) && !page.current.is_empty()).collect::<Vec<_>>();
+        .filter(|page|page.key.source==Some(id) && level.is_none_or(|level|page.key.level==level as i32) && !page.current.is_empty()).collect::<Vec<_>>();
     pages.sort_by_key(|page|(page.key.level,page.key.coordinate));
     pages.into_iter().map(|page|page.texture).collect()
 }
@@ -75,7 +75,7 @@ pub(crate) fn source_cache_info(r:&WgpuRasterizer,id:SourceTarget,level:Option<u
 pub(crate) fn linear_pigment_pages(r:&WgpuRasterizer,id:SourceTarget,level:u32)->(Vec<wgpu::Texture>,u64) {
     let cache=r.scale_display.as_ref().unwrap();
     let mut pages=cache.pages.lock().unwrap().retained_pages().into_iter().filter(|page|
-        page.key.source==Some(id) && page.key.level==level && page.key.blend_space==layer_core::BlendSpace::Linear
+        page.key.source==Some(id) && page.key.level==level as i32 && page.key.blend_space==layer_core::BlendSpace::Linear
             && matches!(&*page.key.expression,graph::Expression::Source {pigment_only:true,..}) && !page.current.is_empty()).collect::<Vec<_>>();
     pages.sort_by_key(|page|page.key.coordinate);
     (pages.into_iter().map(|page|page.texture).collect(),r.scene.as_ref().unwrap().scale_sources.entries[&id].updates)
@@ -85,8 +85,8 @@ fn source_image(r:&WgpuRasterizer,cache:&Cache,source:&sources::Source,id:Source
     let mut store=cache.pages.lock().unwrap();
     let inputs=page_coordinates(plan.bounds).map(|coordinate| {
         let region=page_rect(coordinate).intersect(plan.bounds);
-        let key=source.key(r,id,plan.level,coordinate.map(|value|value>>plan.level));
-        let image=store.get(&key,region,pages::Accuracy::Display,key.level,crate::residency::Class::Visible).expect("every sampled source chunk must be committed and current");
+        let key=source.key(r,id,plan.level as u32,coordinate.map(|value|value>>plan.level as u32));
+        let image=store.get(&key,region,pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).expect("every sampled source chunk must be committed and current");
         (key,image,region)
     }).collect::<Vec<_>>();
     let output=Image::new(r,plan,"committed source test window");
@@ -102,10 +102,10 @@ fn source_image(r:&WgpuRasterizer,cache:&Cache,source:&sources::Source,id:Source
 }
 
 pub(crate) fn source_copy_ready(r:&WgpuRasterizer,scene:SceneView<'_>,id:SourceTarget,extent:[u32;2],level:u32)->bool {
-    let output=display_mips::Image::with_mips(r,display_mips::Plan::at(extent,level),level);
+    let output=display_mips::Image::with_mips(r,display_mips::Plan::at(extent,level as i32),level);
     let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-    pages::coordinates(PixelRect::full(extent),level).all(|coordinate|
-        r.scene.as_ref().unwrap().copy_reduced_source(r,scene,id,extent,level,pages::bounds(coordinate,level,extent),&output,&mut encoder))
+    pages::coordinates(PixelRect::full(extent),level as i32).all(|coordinate|
+        r.scene.as_ref().unwrap().copy_reduced_source(r,scene,id,extent,level,pages::bounds(coordinate,level as i32,extent),&output,&mut encoder))
 }
 
 pub(crate) fn publication_pending(r: &WgpuRasterizer) -> bool {
@@ -275,9 +275,9 @@ fn retained_root_pages(cache: &Cache) -> Vec<pages::RetainedPage> {
 }
 
 fn retained_level_pixels(r: &WgpuRasterizer, cache: &Cache, level: u32) -> Vec<[f32;4]> {
-    let plan=display_mips::Plan::at(cache.plan.extent,level);
+    let plan=display_mips::Plan::at(cache.plan.extent,level as i32);
     let mut output=vec![[f32::NAN;4];(plan.size[0]*plan.size[1]) as usize];
-    for page in retained_root_pages(cache).into_iter().filter(|page|page.key.level==level) {
+    for page in retained_root_pages(cache).into_iter().filter(|page|page.key.level==level as i32) {
         let local=page.key.plan();let data=pixels(r,&page.texture);
         for region in page.exact.regions(local.bounds) {
             let [sx,sy,width,height]=paint_transform::texel_rect(region.window_local(local.bounds),1<<level);
@@ -1112,7 +1112,7 @@ fn view_windows_reuse_overlap_and_preserve_global_sampling() {
             revision = Some(current);
             let cache = r.scale_display.as_ref().unwrap();
             let level = display_mips::view_level(transform, 4).unwrap();
-            assert_eq!(cache.plan.level, level);
+            assert_eq!(cache.plan.level, level as i32);
             assert!(cache.graph.root.is_some());
             if detail == 0 { assert!(cache.plan.bounds.area() < PixelRect::full(extent).area() / 2); }
             if let Some(overview) = &cache.overview { assert!(overview.plan.level > cache.plan.level); }
@@ -1695,7 +1695,7 @@ fn pivot_edit_work(layers: usize) -> Vec<(u64,Option<u64>)> {
     crate::test_support::submit_published(&mut exact, frame(doc.scene(), extent));
     assert!(!r.scene.as_ref().unwrap().scale_sources.entries.contains_key(&source_at(&doc,middle)));
     let plan = r.scale_display.as_ref().unwrap().plan;
-    let pages_under = |cell: PixelRect, levels: std::ops::Range<u32>| levels.map(|level| pages::coordinates(cell, level).count()).sum::<usize>();
+    let pages_under = |cell: PixelRect, levels: std::ops::Range<i32>| levels.map(|level| pages::coordinates(cell, level).count()).sum::<usize>();
     let mut work = Vec::new();
     let mut pivot = None;
     for (step, index) in [middle, 0, layers, middle, 0].into_iter().flat_map(|index| [index; 2]).enumerate() {
@@ -1724,7 +1724,7 @@ fn pivot_edit_work(layers: usize) -> Vec<(u64,Option<u64>)> {
             assert!(commits <= commit_bound,
                 "{layers} layers, step={step} layer={index} {kind:?}: {commits} committed pages exceed {commit_bound} for {} touched cells (building halves: {building})", cells.len());
             if !building {
-                let texels=cells.iter().map(|cell|cell_plan::level_texels(*cell,plan.level).area()).sum::<u64>();
+                let texels=cells.iter().map(|cell|cell_plan::level_texels(*cell,plan.level as u32).area()).sum::<u64>();
                 let bound=PARTS as u64*texels;
                 assert!(counts.composed_texels<=bound,"{layers} layers, step={step} layer={index} {kind:?}: composing the active cell with its two prepared halves is bounded by touched current-level texels: {} > {bound}",counts.composed_texels);
             }
@@ -2593,7 +2593,7 @@ fn analytic_display_resample(transform: layer_core::Projective) {
         let values=crate::scene::resample::Resample::values(crate::scene::resample::Request {moved:&moved,kept:&ImageTransform::default(),
             clip:layer_core::Affine::IDENTITY,extent,texels,
             display:pixel_transform::DisplayLevel {side:1,extent,opacity:0.65,backdrop:[0.1,0.05,0.15,0.5],encode},
-            target:plan,source:plan,origins:[[0;2];2],max_lod:0,outside:0.,keep_source:false,identity:false,mesh_offset:[0.;2]}).unwrap();
+            target:plan,source:plan,origins:[[0;2];2],max_lod:0,outside:0.,keep_source:false,identity:false,mesh_offset:[0.;2],clamp_edges:0}).unwrap();
         let uniforms=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:None,contents:&values,usage:wgpu::BufferUsages::UNIFORM});
         let compute=(transform.0[6..]==[0.,0.,1.]).then(||crate::test_support::page_texture(&r,wgpu::TextureFormat::Rgba32Float));
         let fragment=crate::test_support::page_texture(&r,wgpu::TextureFormat::Rgba32Float);

@@ -46,12 +46,13 @@ impl Source {
         std::array::from_fn(|i| if self.mask.is_some() { extent[i] } else { extent[i].div_ceil(side) * side }.min(window[i]))
     }
     pub(super) fn interest(&self,r:&WgpuRasterizer,id:SourceTarget,plan:display_mips::Plan,region:PixelRect,evaluation:Evaluation)->pages::Interest {
-        let span=PAGE_SIZE<<plan.level;
-        pages::Interest::new(self.key(r,id,plan.level,[region.min_x()/span,region.min_y()/span]),evaluation,region,plan.level)
+        let level = plan.level as u32;
+        let span=PAGE_SIZE<<level;
+        pages::Interest::new(self.key(r,id,level,[region.min_x()/span,region.min_y()/span]),evaluation,region,level)
     }
     pub(super) fn key(&self,r:&WgpuRasterizer,id:SourceTarget,level:u32,coordinate:[u32;2])->pages::Key {
         pages::Key {source:Some(id),expression:self.node.clone(),extent:self.valid_extent(level),color:r.document_color(),blend_space:self.blend_space,
-            level,coordinate,format:wgpu::TextureFormat::Rgba32Float}
+            level:level as i32,coordinate,format:wgpu::TextureFormat::Rgba32Float}
     }
 }
 
@@ -196,8 +197,9 @@ impl Cache {
         let level=expected.map_or(0,|expected|expected.source_level(id,frame,extent,region.into(),input.level,moving));
         let plan=source_plan(input,frame,extent,moving,level);
         if tiled && self.plan.level==0 && plan.level==0 {return None;}
-        let (required,covered)=local_damage(required,PixelRect::EMPTY,frame,extent,plan.level,moving);
-        let required=required.intersect(PixelRect::full(scene.scale_sources.entries[&id].valid_extent(plan.level)));
+        let plan_level = plan.level as u32;
+        let (required,covered)=local_damage(required,PixelRect::EMPTY,frame,extent,plan_level,input.level,moving);
+        let required=required.intersect(PixelRect::full(scene.scale_sources.entries[&id].valid_extent(plan_level)));
         Some((id,SourceRequest {plan,required,covered}))
     }
     pub(super) fn region_sources_in(&self,scene:&Scene,r:&WgpuRasterizer,packet:FramePacket<'_>,region:PixelRect,tiled:bool,halves_ready:bool)->Vec<(SourceTarget,SourceRequest)> {
@@ -303,11 +305,12 @@ impl Cache {
             if !seen.insert((id,coordinate)) {continue;}
             let plan=requests.iter().find(|(source,_)|*source==id).map(|(_,request)|request.plan).unwrap();
             let source=&scene.scale_sources.entries[&id];
-            let region=page_rect(coordinate).intersect(PixelRect::full(source.valid_extent(plan.level)));
+            let plan_level = plan.level as u32;
+            let region=page_rect(coordinate).intersect(PixelRect::full(source.valid_extent(plan_level)));
             if region.is_empty() {continue;}
-            let key=source.key(r,id,plan.level,coordinate.map(|value|value>>plan.level));
+            let key=source.key(r,id,plan_level,coordinate.map(|value|value>>plan_level));
             match areas.iter_mut().find(|(held,_)|*held==key) {Some((_,area))=>*area=area.union(region),None=>areas.push((key.clone(),region))}
-            if self.pages.lock().unwrap().has(&key,region,pages::Accuracy::Display,plan.level) {continue;}
+            if self.pages.lock().unwrap().has(&key,region,pages::Accuracy::Display,plan_level) {continue;}
             stream.push(page,self.declare_write(scene,r,packet,encoder,id,plan,coordinate,class)?)?;
         }
         Ok((areas,stream))
@@ -400,11 +403,12 @@ impl Cache {
     pub(super) fn request_ready_locked(pages:&mut pages::Store,scene:&Scene,r:&WgpuRasterizer,id:SourceTarget,request:&SourceRequest)->bool {
         let source=&scene.scale_sources.entries[&id];
         let level=request.plan.level;
+        let level_u32 = level as u32;
         let mut key=None::<pages::Key>;
         request.required.regions.iter().all(|area|pages::coordinates(*area,level).all(|coordinate| {
-            let key=match &mut key {Some(key)=>{key.coordinate=coordinate;key},None=>key.insert(source.key(r,id,level,coordinate))};
+            let key=match &mut key {Some(key)=>{key.coordinate=coordinate;key},None=>key.insert(source.key(r,id,level_u32,coordinate))};
             let region=key.plan().bounds.intersect(*area).intersect(PixelRect::full(key.extent));
-            region.is_empty() || pages.get(key,region,pages::Accuracy::Display,level,Class::Visible).is_some()
+            region.is_empty() || pages.get(key,region,pages::Accuracy::Display,level_u32,Class::Visible).is_some()
         }))
     }
     pub(super) fn source_ready(&self,scene:&Scene,r:&WgpuRasterizer,id:SourceTarget,request:&SourceRequest)->bool {
@@ -512,10 +516,11 @@ impl Cache {
                         #[cfg(test)]
                         let _record=crate::scene::sources::record_reads(&accepted);
                         for write in &stream.steps[index].writes {
-                            if self.pages.lock().unwrap().has(&write.key,write.region,pages::Accuracy::Display,write.plan.level) {continue;}
+                            let write_level = write.plan.level as u32;
+                            if self.pages.lock().unwrap().has(&write.key,write.region,pages::Accuracy::Display,write_level) {continue;}
                             budget.begin_source(class);
                             let image=self.pages.lock().unwrap().allocated(&write.key,class).ok_or(GpuRasterError::Invariant("a streamed source write has no admitted page"))?;
-                            unit.pages.push(self.pages.lock().unwrap().prepare_write(write.key.clone(),write.region,pages::Accuracy::Display,write.plan.level)?);
+                            unit.pages.push(self.pages.lock().unwrap().prepare_write(write.key.clone(),write.region,pages::Accuracy::Display,write_level)?);
                             scene.record_write(r,packet,write,&image,&mut unit,&mut accepted)?;
                         }
                     }
@@ -586,11 +591,12 @@ impl Cache {
         id:SourceTarget,plan:display_mips::Plan,coordinate:[u32;2],class:Class,
     )->Result<SourceWrite,GpuRasterError> {
         let source=&scene.scale_sources.entries[&id];
-        let region=page_rect(coordinate).intersect(PixelRect::full(source.valid_extent(plan.level)));
-        let key=source.key(r,id,plan.level,coordinate.map(|value|value>>plan.level));
-        let derived=(0..plan.level).rev().find_map(|level| {
+        let plan_level = plan.level as u32;
+        let region=page_rect(coordinate).intersect(PixelRect::full(source.valid_extent(plan_level)));
+        let key=source.key(r,id,plan_level,coordinate.map(|value|value>>plan_level));
+        let derived=(0..plan_level).rev().find_map(|level| {
             let input=source.key(r,id,level,coordinate.map(|value|value>>level));
-            self.pages.lock().unwrap().get(&input,region,pages::Accuracy::Display,plan.level,class).map(|image|(input,image))
+            self.pages.lock().unwrap().get(&input,region,pages::Accuracy::Display,plan_level,class).map(|image|(input,image))
         });
         let (phase,material)=(source.phase,source.watercolor.is_some() && source.raw_material);
         let scratch=if derived.is_some() {[0,0]}else if matches!(id,SourceTarget::Coverage(_)) {[0,usize::from(phase!=[0;2])]}
@@ -614,18 +620,19 @@ impl Cache {
         if !self.pages.same(&scene.scale_pages) {self.pages=scene.scale_pages.clone();}
         let SourceRequest {plan,required,covered}=request;
         let source=&scene.scale_sources.entries[&id];
+        let plan_level = plan.level as u32;
         let candidates=nearest_pages(required.bounds().intersect(plan.bounds),work_view(packet,0),budget.source_pages(class),std::iter::empty(),|coordinate| {
-            let region=page_rect(*coordinate).intersect(PixelRect::full(source.valid_extent(plan.level)));
-            let key=source.key(r,id,plan.level,coordinate.map(|value|value>>plan.level));
+            let region=page_rect(*coordinate).intersect(PixelRect::full(source.valid_extent(plan_level)));
+            let key=source.key(r,id,plan_level,coordinate.map(|value|value>>plan_level));
             required.intersects(region) && region.intersect(covered).is_empty()
-                && self.pages.lock().unwrap().get(&key,region,pages::Accuracy::Display,plan.level,class).is_none()
+                && self.pages.lock().unwrap().get(&key,region,pages::Accuracy::Display,plan_level,class).is_none()
         });
         let mut ready=Vec::new();let mut handles=Vec::new();let mut prepared=Prepared::default();
         for coordinate in candidates {
             if budget.source_pages(class)==0 {break;}
             budget.begin_source(class);
             let source=&scene.scale_sources.entries[&id];
-            let region=page_rect(coordinate).intersect(PixelRect::full(source.valid_extent(plan.level)));
+            let region=page_rect(coordinate).intersect(PixelRect::full(source.valid_extent(plan_level)));
             if region.is_empty() {continue;}
             let interest=source.interest(r,id,plan,region,self.evaluation);
             let mut write=match self.declare_write(scene,r,packet,encoder,id,plan,coordinate,class) {
@@ -638,7 +645,7 @@ impl Cache {
             };
             let image=self.pages.lock().unwrap().allocated(&write.key,class).expect("accepted source page");
             let mut unit=Unit::default();
-            unit.pages.push(self.pages.lock().unwrap().prepare_write(write.key.clone(),region,pages::Accuracy::Display,plan.level)?);
+            unit.pages.push(self.pages.lock().unwrap().prepare_write(write.key.clone(),region,pages::Accuracy::Display,plan_level)?);
             let mut sources=self.pages.lock().unwrap().take_inputs(&handle)?;
             let start=scene.jobs.len();let reads=r.metrics.display_reduction_reads;
             let result=(|| {
@@ -718,15 +725,17 @@ impl Scene {
             if matches!(id,SourceTarget::Paint(_)) {unit.updates.push((id,1));}
             return Ok(());
         };
-        let valid=self.scale_sources.entries[&id].valid_extent(plan.level);
+        let plan_level = plan.level as u32;
+        let input_level = input.plan.level as u32;
+        let valid=self.scale_sources.entries[&id].valid_extent(plan_level);
         let bounds=input.plan.bounds;
-        let [x,y,width,height]=paint_transform::texel_rect(region.window_local(image.plan.bounds),1<<plan.level);
+        let [x,y,width,height]=paint_transform::texel_rect(region.window_local(image.plan.bounds),1<<plan_level);
         let sources=[input.view.clone(),r.empty_view.clone(),r.empty_view.clone(),r.empty_view.clone()];
         let mut values=[0;20];
         values[..8].copy_from_slice(&[x,y,width,height,valid[0].min(bounds.max_x()).saturating_sub(bounds.min_x()),
-            valid[1].min(bounds.max_y()).saturating_sub(bounds.min_y()),1<<(plan.level-input.plan.level),(input.plan.level<<8)|8]);
-        values[14]=((bounds.min_x() as f32-image.plan.bounds.min_x() as f32)/(1<<input.plan.level) as f32).to_bits();
-        values[15]=((bounds.min_y() as f32-image.plan.bounds.min_y() as f32)/(1<<input.plan.level) as f32).to_bits();
+            valid[1].min(bounds.max_y()).saturating_sub(bounds.min_y()),1<<(plan_level-input_level),(input_level<<8)|8]);
+        values[14]=((bounds.min_x() as f32-image.plan.bounds.min_x() as f32)/(1<<input_level) as f32).to_bits();
+        values[15]=((bounds.min_y() as f32-image.plan.bounds.min_y() as f32)/(1<<input_level) as f32).to_bits();
         self.jobs.push(Job::Reduce {output:image.view.clone(),sources,values,size:[width,height],kernel:Reduction::Pages,format:image.texture.format()});
         unit.reads.push(input.clone());
         Ok(())
@@ -754,7 +763,7 @@ impl Scene {
             || !match (&source.source,paint.base.as_ref().map(|base|base.image.storage())) {(Some(a),Some(b))=>Arc::ptr_eq(a,b),(None,None)=>true,_=>false} {return false;}
         let Some(cache)=r.scale_display.as_ref() else {return false;};
         let mut store=cache.pages.lock().unwrap();
-        let inputs=pages::coordinates(region,level).map(|coordinate| {
+        let inputs=pages::coordinates(region,level as i32).map(|coordinate| {
             let key=source.key(r,id,level,coordinate);let area=key.plan().bounds.intersect(region);
             if area!=region {return None;}
             store.get(&key,area,pages::Accuracy::Display,level,Class::Visible).map(|image|(key,image,area))
@@ -778,7 +787,7 @@ impl Scene {
         output: &wgpu::TextureView, missing: &[[u32; 2]], placement: Option<&super::super::placement::Placement>, shift: [i64; 2],
         stale: &BTreeMap<[u32; 2], PixelRect>, slot_masks: Option<&BTreeMap<[u32; 2], u16>>,
      accepted:&mut crate::scene::sources::AcceptedInputs) -> Result<PixelRect, GpuRasterError> {
-        let level = plan.level;
+        let level = plan.level as u32;
         let id = packet.scene.source_target(handle).unwrap();
         let held=if placement.is_none() {Some(accepted.placement(id)?)}else {None};
         let geometry=placement.or(held.as_deref()).unwrap();
@@ -1012,7 +1021,7 @@ impl Scene {
         &mut self, r: &mut WgpuRasterizer, mask: &MaskUse, coverage: &CoverageSource,
         plan: display_mips::Plan, output: &wgpu::TextureView, missing: &[[u32; 2]], shift: [i64; 2],
      accepted:&mut crate::scene::sources::AcceptedInputs) -> Result<PixelRect, GpuRasterError> {
-        let level = plan.level;
+        let level = plan.level as u32;
         let id = SourceTarget::Coverage(mask.source);
         let entry = &self.scale_sources.entries[&id];
         let extent=entry.valid_extent(level);
@@ -1414,8 +1423,8 @@ mod replacement_tests {
         let image=cache.pages.lock().unwrap().claim(&renderer,key.clone(),u64::MAX,crate::scene::scale::pages::WindowId::default(),crate::residency::Class::Visible).unwrap();
         let parent=cache.page_key(cache.graph.root.clone().unwrap(),before.bounds);
         drop(cache.pages.lock().unwrap().claim(&renderer,parent.clone(),u64::MAX,crate::scene::scale::pages::WindowId::default(),crate::residency::Class::Visible).unwrap());
-        pages::accept_fixture_inputs(&mut cache.pages.lock().unwrap(),&parent,parent.plan().bounds,Evaluation::Display,vec![(key.clone(),parent.plan().bounds,image)],parent.level);
-        pages::hold_fixture_inputs(&mut cache.pages.lock().unwrap(),&key,page_rect([1,0]),Evaluation::Display,vec![lease].into(),key.level);
+        pages::accept_fixture_inputs(&mut cache.pages.lock().unwrap(),&parent,parent.plan().bounds,Evaluation::Display,vec![(key.clone(),parent.plan().bounds,image)],parent.level as u32);
+        pages::hold_fixture_inputs(&mut cache.pages.lock().unwrap(),&key,page_rect([1,0]),Evaluation::Display,vec![lease].into(),key.level as u32);
         assert!(held.upgrade().is_some());
         assert_eq!(renderer.source_tiles.borrow().leased_bytes(),leased_bytes);
         let after=display_mips::Plan::window(extent,1,PixelRect::new(256,0,768,256));
@@ -1425,8 +1434,8 @@ mod replacement_tests {
         cache.prepare_graph(&renderer,frame,&scene).unwrap();
         assert!(held.upgrade().is_some(),"overlapping accepted input must remain pinned while its page is incomplete");
         assert_eq!(renderer.source_tiles.borrow().leased_bytes(),leased_bytes);
-        assert!(cache.pages.lock().unwrap().get(&key,page_rect([1,0]),pages::Accuracy::Display,key.level,crate::residency::Class::Visible).is_none());
-        let inputs=cache.pages.lock().unwrap().take_fixture_inputs(&key,page_rect([1,0]),key.level);
+        assert!(cache.pages.lock().unwrap().get(&key,page_rect([1,0]),pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_none());
+        let inputs=cache.pages.lock().unwrap().take_fixture_inputs(&key,page_rect([1,0]),key.level as u32);
         assert_eq!(inputs.len(),1);
         assert!(held.upgrade().is_some());
         drop(inputs);
@@ -1456,17 +1465,17 @@ mod replacement_tests {
         let level=source_plan(overview.plan,source_frame(Some(&scene.scale_sources),document.scene(),id),extent,false,0).level;
         assert!(level>0);
         scene.scale_sources.prepare(&renderer,FramePacket {composite_all:false,..frame},&[]);
-        let key=scene.scale_sources.entries[&id].key(&renderer,id,level,[0;2]);
+        let key=scene.scale_sources.entries[&id].key(&renderer,id,level as u32,[0;2]);
         let held=Arc::new(());
         let parent=overview.page_key(overview.graph.root.clone().unwrap(),page_rect([0;2]));
         let image=cache.pages.lock().unwrap().claim(&renderer,key.clone(),u64::MAX,crate::scene::scale::pages::WindowId::default(),crate::residency::Class::Visible).unwrap();
         drop(cache.pages.lock().unwrap().claim(&renderer,parent.clone(),u64::MAX,crate::scene::scale::pages::WindowId::default(),crate::residency::Class::Visible).unwrap());
-        pages::accept_fixture_inputs(&mut cache.pages.lock().unwrap(),&parent,parent.plan().bounds,Evaluation::Display,vec![(key.clone(),page_rect([0;2]),image)],parent.level);
-        pages::hold_fixture_inputs(&mut cache.pages.lock().unwrap(),&key,page_rect([0;2]),Evaluation::Display,vec![held.clone().into()].into(),key.level);
+        pages::accept_fixture_inputs(&mut cache.pages.lock().unwrap(),&parent,parent.plan().bounds,Evaluation::Display,vec![(key.clone(),page_rect([0;2]),image)],parent.level as u32);
+        pages::hold_fixture_inputs(&mut cache.pages.lock().unwrap(),&key,page_rect([0;2]),Evaluation::Display,vec![held.clone().into()].into(),key.level as u32);
         crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);
         cache.prepare_graph(&renderer,frame,&scene).unwrap();
         assert_eq!(Arc::strong_count(&held),2,"tiled main inputs cannot cancel the display overview's accepted source unit");
-        assert_eq!(cache.pages.lock().unwrap().take_fixture_inputs(&key,page_rect([0;2]),key.level).len(),1);
+        assert_eq!(cache.pages.lock().unwrap().take_fixture_inputs(&key,page_rect([0;2]),key.level as u32).len(),1);
     }
 
     fn partial_source()->(layer_core::Document,Arc<layer_core::color::source::SourceImage>,WgpuRasterizer,pages::Key,wgpu::Texture) {
@@ -1488,11 +1497,11 @@ mod replacement_tests {
             plan:display_mips::Plan::at(extent,1),required:page_rect([0;2]).into(),covered:PixelRect::EMPTY,
         },Class::Prefetch,crate::frame_demand::Allowance::Fresh,&mut work).unwrap();drop(work);
         let key=scene.scale_sources.entries[&id].key(&previous,id,1,[0;2]);
-        let texture=cache.pages.lock().unwrap().get(&key,page_rect([0;2]),pages::Accuracy::Display,key.level,crate::residency::Class::Visible).unwrap().texture.clone();
+        let texture=cache.pages.lock().unwrap().get(&key,page_rect([0;2]),pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).unwrap().texture.clone();
         let composite=pages::Key {source:None,..key.clone()};
-        assert!(cache.pages.lock().unwrap().get(&composite,page_rect([0;2]),pages::Accuracy::Display,composite.level,crate::residency::Class::Visible).is_none(),"raw source pixels cannot satisfy a composite page with the same expression");
-        assert!(cache.pages.lock().unwrap().coverage(&composite,page_rect([0;2]),composite.level).written.is_empty());
-        assert!(cache.pages.lock().unwrap().get(&key,page_rect([1,0]),pages::Accuracy::Display,key.level,crate::residency::Class::Visible).is_none(),"an unwritten chunk sharing the source allocation cannot be sampled");
+        assert!(cache.pages.lock().unwrap().get(&composite,page_rect([0;2]),pages::Accuracy::Display,composite.level as u32,crate::residency::Class::Visible).is_none(),"raw source pixels cannot satisfy a composite page with the same expression");
+        assert!(cache.pages.lock().unwrap().coverage(&composite,page_rect([0;2]),composite.level as u32).written.is_empty());
+        assert!(cache.pages.lock().unwrap().get(&key,page_rect([1,0]),pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_none(),"an unwritten chunk sharing the source allocation cannot be sampled");
         previous.uploads.finish(&encoder);encoder.submit(&previous.queue);previous.wait_idle().unwrap();
         previous.scene=Some(scene);previous.scale_display=Some(cache);
         (document,source,previous,key,texture)
@@ -1502,7 +1511,7 @@ mod replacement_tests {
     fn dropping_display_keeps_committed_raw_source_pages_with_the_scene() {
         let (document,_,mut renderer,key,_)=partial_source();
         let source={
-            let image=renderer.scale_display.as_ref().unwrap().pages.lock().unwrap().get(&key,page_rect([0;2]),pages::Accuracy::Display,key.level,crate::residency::Class::Visible).unwrap();
+            let image=renderer.scale_display.as_ref().unwrap().pages.lock().unwrap().get(&key,page_rect([0;2]),pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).unwrap();
             Arc::downgrade(image.image())
         };
         renderer.scale_display=None;
@@ -1514,9 +1523,9 @@ mod replacement_tests {
         let mut cache=Cache::new(&renderer,Request {plan:display_mips::Plan::at(document.composition().size,1),evaluation:Evaluation::Display},document.scene().order().len());
         crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);
         cache.prepare_graph(&renderer,frame,&scene).unwrap();
-        let restored=cache.pages.lock().unwrap().get(&key,page_rect([0;2]),pages::Accuracy::Display,key.level,crate::residency::Class::Visible).unwrap();
+        let restored=cache.pages.lock().unwrap().get(&key,page_rect([0;2]),pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).unwrap();
         assert!(Arc::ptr_eq(&retained,restored.image()),"a new display reuses the committed source allocation without reduction");
-        assert!(cache.pages.lock().unwrap().get(&key,page_rect([1,0]),pages::Accuracy::Display,key.level,crate::residency::Class::Visible).is_none());
+        assert!(cache.pages.lock().unwrap().get(&key,page_rect([1,0]),pages::Accuracy::Display,key.level as u32,crate::residency::Class::Visible).is_none());
     }
 
     #[test]
@@ -1533,9 +1542,9 @@ mod replacement_tests {
         let cache=next.scale_display.as_ref().unwrap();
         let next_key=scene.scale_sources.entries[&id].key(&next,id,1,[0;2]);
         assert!(next_key==key);
-        let kept=cache.pages.lock().unwrap().get(&next_key,page_rect([0;2]),pages::Accuracy::Display,next_key.level,crate::residency::Class::Visible);
+        let kept=cache.pages.lock().unwrap().get(&next_key,page_rect([0;2]),pages::Accuracy::Display,next_key.level as u32,crate::residency::Class::Visible);
         assert_eq!(kept.expect("physical raster reset cannot discard unchanged source preparation").texture,texture);
-        assert!(cache.pages.lock().unwrap().get(&next_key,page_rect([1,0]),pages::Accuracy::Display,next_key.level,crate::residency::Class::Visible).is_none());
+        assert!(cache.pages.lock().unwrap().get(&next_key,page_rect([1,0]),pages::Accuracy::Display,next_key.level as u32,crate::residency::Class::Visible).is_none());
         assert!(next.source_tiles.borrow().prepared_view(&source,[0;2]).is_some());
     }
 
@@ -1578,7 +1587,7 @@ mod replacement_tests {
         assert_eq!(full_ids,ready_ids);
         assert_eq!(full_ids,vec![pivot_target],"empty open region skips every layer inside the halves");
 
-        let source_key=scene.scale_sources.entries[&pivot_target].key(&r,pivot_target,full[0].1.plan.level,[0,0]);
+        let source_key=scene.scale_sources.entries[&pivot_target].key(&r,pivot_target,full[0].1.plan.level as u32,[0,0]);
         let dummy=pages::Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),..source_key.clone()};
         let used_before={
             let mut store=cache.pages.lock().unwrap();

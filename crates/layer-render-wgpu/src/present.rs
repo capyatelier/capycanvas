@@ -3,7 +3,7 @@
 use crate::{BackdropBlurStyle, BackdropRegion, GpuRasterError, SdrSurfaceColor, Uploads, WgpuRasterizer};
 use layer_render::{CanvasRenderer, CursorSegment, ViewState};
 
-pub(super) const CAMERA_SIZE: u64 = 640;
+pub(super) const CAMERA_SIZE: u64 = 656;
 const SOURCE_CAMERA: u32 = 768;
 
 /// The viewport shader for `format` and `color`. `paper` keeps the paper
@@ -192,7 +192,7 @@ pub struct ViewportPresenter {
     cursor_buffer: wgpu::Buffer,
     cursor_vertices: Vec<CursorSegment>,
     uploads: Uploads,
-    camera_data: Option<[f32; 160]>,
+    camera_data: Option<[f32; 164]>,
     quarter_turns: u32,
     retention: TargetRetention,
     overlay: Option<(wgpu::RenderPipeline, wgpu::BindGroup, Vec<crate::pixel_rect::PixelRect>)>,
@@ -214,7 +214,7 @@ pub struct ViewportPresenter {
     backdrop: Option<crate::backdrop_blur::BackdropBlur>,
     panels: Option<crate::panel_surface::PanelSurfaces>,
     panel_surfaces_changed: bool,
-    source_camera: Option<[f32; 160]>,
+    source_camera: Option<[f32; 164]>,
     presented_area: u64,
     shaded_area: u64,
     shader: wgpu::ShaderModule,
@@ -738,7 +738,7 @@ impl ViewportPresenter {
         })
     }
 
-    fn frame_pipeline(&self, renderer: &WgpuRasterizer, (source, lit): (usize, bool), camera: &[f32; 160]) -> Option<crate::Deferred<wgpu::RenderPipeline>> {
+    fn frame_pipeline(&self, renderer: &WgpuRasterizer, (source, lit): (usize, bool), camera: &[f32; 164]) -> Option<crate::Deferred<wgpu::RenderPipeline>> {
         let showing = renderer.presentation.showing && !self.standalone_overview;
         if !showing || source != 0 || !plain_frame(camera, self.proof_options, &self.screen_options) { return None; }
         let plain = self.plain_pipeline(renderer, lit);
@@ -1561,7 +1561,7 @@ impl ViewportPresenter {
         let overlay_color = overlay.map_or([0.;4],|o| o.color);
         let crop = renderer.crop_overlay.filter(|c| showing && c.to_crop.inverse().is_some());
         let [ca, cb, cc, cd, cx, cy] = crop.map_or([0.; 6], |c| c.to_crop.0);
-        let mut data = [0.; 160];
+        let mut data = [0.; 164];
         data[..40].copy_from_slice(&[
             d / det,
             -b / det,
@@ -1603,6 +1603,8 @@ impl ViewportPresenter {
         if let Some(reveal)=renderer.fill_reveal.filter(|reveal|reveal.radius>=0. && self.fill_before.as_ref().is_some_and(|(id,_)|*id==reveal.transaction)) {
             data[156..160].copy_from_slice(&[reveal.center[0],reveal.center[1],reveal.radius,1.]);
         }
+        let stand_in_origin = page.as_ref().map_or([0.; 2], |page| page.stand_in_origin());
+        data[160..162].copy_from_slice(&stand_in_origin);
         let pipeline = self.frame_pipeline(renderer, (source, lit), &data).unwrap_or(pipeline);
         // A fixed f32 array has no padding or uninitialized bytes.
         let bytes = unsafe {
@@ -2017,7 +2019,7 @@ fn lit_paper(renderer: &WgpuRasterizer) -> bool {
     renderer.paper_lighting.is_some() || renderer.paper_overlay.is_some()
 }
 
-fn plain_frame(camera: &[f32; 160], proof: [u32; 4], screen: &[f32; 16]) -> bool {
+fn plain_frame(camera: &[f32; 164], proof: [u32; 4], screen: &[f32; 16]) -> bool {
     let [selection, saved_selection, crop] = [camera[18], camera[26], camera[39]];
     let [shadows, highlights, split, fill_reveal] = [camera[62], camera[63], camera[139], camera[159]];
     let proofing = proof[0] >= 2 && (proof[2] != 0 || proof[3] != 0);

@@ -400,7 +400,7 @@ fn every_job_stages_the_record_an_unused_slot_would_hold() {
         ("compose", Job::Compose { format: wgpu::TextureFormat::Rgba32Float, values, output: view(), sources: sources(), _leases: Vec::new() }),
         ("resample", resample(0x11)),
         ("fold", Job::Fold(Box::new(fold::Fold::constant(view(), transfer, Convert::None, wgpu::Color::GREEN)))),
-        ("vector resample", Job::VectorResample { source: view(), origin: [0; 2], target: view(), target_origin: [0; 2], side: PAGE_SIZE, size: [8; 2], inverse: Default::default() }),
+        ("vector resample", Job::VectorResample { source: view(), origin: [0; 2], target: view(), target_origin: [0; 2], side: PAGE_SIZE as f32, size: [8; 2], inverse: Default::default() }),
         ("watercolor", Job::Watercolor { coordinates: (reused.material_coordinates.clone(), 0), target: view(), views: vec![view()], record: 0 }),
         ("copy", Job::Copy { source: image.texture.clone(), source_origin: [0; 2], destination: image.texture.clone(), origin: [0; 2], width: 8, height: 8 }),
     ];
@@ -442,9 +442,9 @@ fn effect_grids_preserve_document_coordinates_and_partial_edge_centers() {
     let stack = artwork.compositions.get(artwork.root).unwrap().result;
     artwork.stacks.get_mut(stack).unwrap().entries.push(handle);
     let document = layer_core::Document::from_artwork(artwork).unwrap();
-    let center = |index: u32, origin: u32, end: u32, level: u32| {
-        let start = origin + (index << level);
-        (start as f32 + (start + (1 << level)).min(end) as f32) * 0.5
+    let center = |index: u32, origin: u32, end: u32, level: i32| {
+        let start = origin + (index << level as u32);
+        (start as f32 + (start + (1 << level as u32)).min(end) as f32) * 0.5
     };
     let grids = [(0, 0, 0), (2, 1, 3), (3, 3, 1), (1, 3, 2)];
     let cases = [(1., 0.), (131072., -65536.)].into_iter().flat_map(|(scale, offset)|
@@ -493,7 +493,7 @@ fn effect_grids_preserve_document_coordinates_and_partial_edge_centers() {
                         center(original.size[1] - 1, 0, extent[1], original.level)) / extent[1] as f32 * scale + offset,
                     (px / extent[0] as f32 + py / extent[1] as f32) * 0.25, 1.,
                 ];
-                let sampling_error = |level: u32, extent: u32| if level == 0 { 0. } else { (1 << level) as f32 / (16. * extent as f32) };
+                let sampling_error = |level: i32, extent: u32| if level == 0 { 0. } else { (1 << level as u32) as f32 / (16. * extent as f32) };
                 let tolerance = [(2e-6 + sampling_error(front_level, extent[0])) * scale,
                     (2e-6 + sampling_error(original_level, extent[1])) * scale, 2e-6, 2e-6];
                 for channel in 0..4 {

@@ -18,6 +18,7 @@ pub(crate) struct Request<'a> {
     pub keep_source: bool,
     pub identity: bool,
     pub mesh_offset: [f32; 2],
+    pub clamp_edges: u32,
 }
 
 #[derive(Clone)]
@@ -107,8 +108,10 @@ impl Resample {
     pub fn mesh(&self, format: wgpu::TextureFormat) -> &[Deferred<wgpu::RenderPipeline>; 6] { &self.meshes[variant(format)] }
     pub fn area(&self, format: wgpu::TextureFormat) -> &Deferred<wgpu::ComputePipeline> { &self.areas[variant(format)] }
     pub fn values(request: Request<'_>) -> Result<[u8; UNIFORM_BYTES as usize], GpuRasterError> {
-        let Request { moved, kept, clip, extent, texels, display, target, source, origins, max_lod, outside, keep_source, identity, mesh_offset } = request;
-        let origin = target.doc_bounds.min.map(|n| n as f32 / display.side as f32);
+        let Request { moved, kept, clip, extent, texels, display, target, source, origins, max_lod, outside, keep_source, identity, mesh_offset, clamp_edges } = request;
+        let target_side = display_mips::doc_per_texel(target.level);
+        let source_side = display_mips::doc_per_texel(source.level);
+        let origin = target.doc_bounds.min.map(|n| n as f32 / target_side);
         let local = |[x, y, z]: [f32; 3]| [x, y, z + x * origin[0] + y * origin[1]];
         let rows = |transform: &layer_core::ImageTransform| pixel_transform::inverse_rows(transform)
             .map(|rows| if transform.placement.mesh.is_some() { rows } else { rows.map(local) }).map_err(GpuRasterError::InvalidTransform);
@@ -131,8 +134,8 @@ impl Resample {
         for (dst, value) in values[160..192].as_chunks_mut::<4>().0.iter_mut().zip(options) {
             dst.copy_from_slice(&value.to_le_bytes());
         }
-        let sizes = [[source.bounds.width(), source.bounds.height()].map(|n| n as f32 / (1 << source.level) as f32),
-            [target.bounds.width(), target.bounds.height()].map(|n| n as f32 / display.side as f32)];
+        let sizes = [[source.bounds.width(), source.bounds.height()].map(|n| n as f32 / source_side),
+            [target.bounds.width(), target.bounds.height()].map(|n| n as f32 / target_side)];
         for (row, (size, origin)) in values[192..].as_chunks_mut::<16>().0.iter_mut().zip(sizes.into_iter().zip(origins)) {
             for (dst, value) in row.as_chunks_mut::<4>().0.iter_mut().zip(size.into_iter().chain(origin.map(|v| v as f32))) {
                 dst.copy_from_slice(&value.to_le_bytes());
@@ -142,6 +145,7 @@ impl Resample {
         values[240..244].copy_from_slice(&f32::from(display.encode).to_le_bytes());
         values[244..248].copy_from_slice(&mesh_offset[0].to_le_bytes());
         values[248..252].copy_from_slice(&mesh_offset[1].to_le_bytes());
+        values[252..256].copy_from_slice(&(clamp_edges as f32).to_le_bytes());
         Ok(values)
     }
     pub fn binding(&self, device: &wgpu::Device, uniforms: &wgpu::Buffer, offset: u64,

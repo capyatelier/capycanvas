@@ -616,7 +616,7 @@ impl PaintTransforms {
         }
         let mut projected = 0u64;
         for &(i, (id, selection)) in &eligible {
-            let local = sampling::selection_level(display.plan.level, Some(selection), r.target_extent(*id));
+            let local = sampling::selection_level(display.plan.level.max(0) as u32, Some(selection), r.target_extent(*id));
             let standby = Standby::of(scene, *id, selection);
             if self.0.get(i).and_then(|state| state.standby.as_ref()) != Some(&standby) {
                 projected = display_plans(scene, *id, local, scene_windows(scene, *id, Some(selection)))
@@ -632,7 +632,7 @@ impl PaintTransforms {
         self.ensure_slots(pixels.len());
         let mut pending = None;
         for &(i, (id, selection)) in &eligible {
-            let local = sampling::selection_level(display.plan.level, Some(selection), r.target_extent(*id));
+            let local = sampling::selection_level(display.plan.level.max(0) as u32, Some(selection), r.target_extent(*id));
             let standby = Standby::of(scene, *id, selection);
             let state = &mut self.0[i];
             let result = (|| {
@@ -2293,10 +2293,10 @@ impl ImageTransformState {
         let clip = layer_core::Affine([side, 0., 0., side, 0., 0.])
             .then(placement.inverse().ok_or(GpuRasterError::InvalidTransform("Invalid layer placement"))?);
         resample::Resample::values(resample::Request { moved: &moved, kept: &kept, clip, extent, texels, display, target,
-            source: display_mips::Plan::at([extent[0]+inputs.phase[0],extent[1]+inputs.phase[1]],inputs.level),
+            source: display_mips::Plan::at([extent[0]+inputs.phase[0],extent[1]+inputs.phase[1]],inputs.level as i32),
             origins: [&inputs.image,inputs.kept.as_ref().unwrap_or(&inputs.image)].map(display_mips::Image::origin),
             max_lod: inputs.image.last_level()-inputs.level, outside: 0.,
-            keep_source: next.transform.keep_source, identity: next.transform.is_identity(), mesh_offset })
+            keep_source: next.transform.keep_source, identity: next.transform.is_identity(), mesh_offset, clamp_edges: 0 })
     }
     /// Draw `part` of `drawn`, whose corners lie on texel corners, by
     /// evaluating every layer pixel of every texel from the captured originals,

@@ -362,6 +362,32 @@ fn gpu_kernel_matches_its_emulation() {
 }
 
 #[test]
+fn clipped_fill_and_stroke_stay_inside_clip_and_bound_geometry_to_visible_chunk() {
+    let corners = |points: &[[f64; 2]], closed| Subpath::new(&points.iter().map(|p| Anchor::corner(*p)).collect::<Vec<_>>(), closed);
+    let fill_item = path(
+        vec![corners(&[[0., 0.], [2000., 0.], [2000., 2000.], [0., 2000.]], true)],
+        vec![PaintEntry::Fill(Fill { paint: paint([0.2, 0.5, 0.8, 1.]), unknown: None })],
+        FillRule::NonZero,
+    );
+    let clip = [64, 64, 128, 128];
+    let fill_geom = tiles::derive(&fill_item, &Frame { scale: 16., origin: [0.; 2], clip });
+    assert_eq!(fill_geom.tiles.len(), 64 * 64);
+    assert!(fill_geom.tiles.iter().all(|t| {
+        (clip[0]..clip[2]).contains(&t.tile[0])
+            && (clip[1]..clip[3]).contains(&t.tile[1])
+            && t.kind == tiles::SOLID
+    }));
+
+    let curve = smooth(&[[0., 0.], [1000., 2500.], [2500., 400.], [4000., 3000.]], false);
+    let stroke_item = path(vec![curve], vec![round_stroke(4., None)], FillRule::NonZero);
+    let full = tiles::derive(&stroke_item, &Frame { scale: 16., origin: [0.; 2], clip: [0, 0, 4096, 3072] });
+    let chunk = tiles::derive(&stroke_item, &Frame { scale: 16., origin: [0.; 2], clip: [0, 0, 64, 64] });
+    assert!(!chunk.tiles.is_empty());
+    assert!(chunk.tiles.iter().all(|t| (0..64).contains(&t.tile[0]) && (0..64).contains(&t.tile[1])));
+    assert!(chunk.words.len() * 10 < full.words.len(), "chunk words {} must stay bounded vs full {}", chunk.words.len(), full.words.len());
+}
+
+#[test]
 #[ignore = "writes SPIR-V of the vector coverage kernel for the Mali Offline Compiler"]
 fn coverage_kernel_spirv() {
     let out = std::env::var("CAPY_KERNEL_SPIRV").expect("CAPY_KERNEL_SPIRV names the output file");

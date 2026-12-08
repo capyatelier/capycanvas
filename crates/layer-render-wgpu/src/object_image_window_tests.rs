@@ -234,7 +234,7 @@ fn panning_keeps_allocations_inside_the_view_margin() {
         let plan=images.plan(r,std::slice::from_ref(&request),budget,encoder).unwrap();
         assert_eq!(plan.targets.len(),1);
         let allocation=plan.targets[0].plan;
-        assert_eq!(allocation.level,request.level);
+        assert_eq!(allocation.level,request.level as i32);
         assert!(allocation.bounds.width()<=request.bounds.width()*2+2*PAGE_SIZE);
         assert!(allocation.bounds.height()<=request.bounds.height()*2+2*PAGE_SIZE);
         images.allocate(r,plan,encoder);drain(r,&mut images,encoder);
@@ -549,7 +549,7 @@ fn overlapping_photos_keep_the_top_or_dragged_window_at_the_requested_level() {
             let mut images=MovingImages::within(&r.scene_tiers);
         let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
             let plan=images.plan(&r,&requests,bound,&mut encoder).unwrap();
-            assert!(plan.targets.iter().any(|target|!target.root && target.request.id==selected && target.plan.level==selected_request.level),"{device}: top image must keep its requested level");
+            assert!(plan.targets.iter().any(|target|!target.root && target.request.id==selected && target.plan.level==selected_request.level as i32),"{device}: top image must keep its requested level");
             images.allocate(&r,plan,&mut encoder);drain(&mut r,&mut images,&mut encoder);
             encoder.submit(&r.queue);complete(&r);
             assert!(images.storage_bytes()<=bound);

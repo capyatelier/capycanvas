@@ -125,7 +125,7 @@ fn root_deferred_flushes_before_placed_root_fallback() {
         e.draw(value(&images[0]),value(&images[1]),layer_core::LayerBlend::Normal,0,Some(output.clone())).unwrap();
         assert_eq!(e.encoder.pass_count(),1);assert_eq!(e.scene.jobs.len(),1);
         if !deferred {e.scene.encode_jobs(e.r,e.encoder).unwrap();}
-        let mut placed=Placed {slot:None,view:images[0].view.clone(),transform:Default::default(),shift:[0;2],plan,outside:0.,opacity:1.,backdrop:[0.;4],encode:false};
+        let mut placed=Placed {slot:None,view:images[0].view.clone(),transform:Default::default(),shift:[0;2],plan,outside:0.,opacity:1.,backdrop:[0.;4],encode:false,clamp_edges:0};
         if direct {placed.backdrop=[0.11,0.22,0.33,1.];e.materialize(Value::Placed(placed),Some(output)).unwrap();}
         else {e.draw(Value::Placed(placed),Value::Color([0.11,0.22,0.33,1.]),layer_core::LayerBlend::Normal,0,Some(output)).unwrap();}
         assert!(!e.scene.jobs.is_empty());

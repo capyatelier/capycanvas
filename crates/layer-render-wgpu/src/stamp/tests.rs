@@ -2348,7 +2348,7 @@ fn large_photo_ellipse_stamp_stroke_presents_live_and_never_truncates() {
             })
             .unwrap();
         settle(&mut engine);
-        assert_eq!(engine.backend().scale_display.as_ref().unwrap().plan.level, expected_level);
+        assert_eq!(engine.backend().scale_display.as_ref().unwrap().plan.level, expected_level as i32);
 
         let mut seq = 1u64;
         let mut ts = 10_000_000u64;

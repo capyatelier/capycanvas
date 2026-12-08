@@ -7,8 +7,32 @@ mod window;
 pub(crate) use window::{Window, WindowPipelines};
 
 pub(super) const MAX_LEVEL: u32 = PAGE_SIZE.ilog2();
+pub(super) const MAX_FINE_LEVEL: i32 = 4;
 const MIP_COUNT: u32 = MAX_LEVEL + 1;
 pub(super) const MAX_SIDE: u32 = 512;
+
+pub(crate) fn doc_per_texel(level: i32) -> f32 { 2f32.powi(level) }
+pub(crate) fn texels_per_doc(level: i32) -> f64 { 2f64.powi(-level) }
+pub(crate) fn doc_align(level: i32) -> u32 { if level >= 0 { 1u32 << level } else { 1 } }
+pub(crate) fn cell_span(level: i32) -> u32 { if level >= 0 { PAGE_SIZE << level } else { PAGE_SIZE >> (-level) } }
+pub(crate) fn doc_to_texel_floor(value: u32, level: i32) -> u32 { if level >= 0 { value >> level } else { value << (-level) } }
+pub(crate) fn doc_to_texel_ceil(value: u32, level: i32) -> u32 { if level >= 0 { value.div_ceil(1u32 << level) } else { value << (-level) } }
+pub(crate) fn doc_to_texel_i64(value: i64, level: i32) -> i64 { if level >= 0 { value.div_euclid(1i64 << level) } else { value << (-level) } }
+pub(crate) fn texel_size(size: [u32; 2], level: i32) -> [u32; 2] { size.map(|v| doc_to_texel_ceil(v, level)) }
+pub(crate) fn texel_rect(local: PixelRect, level: i32) -> [u32; 4] {
+    if local.is_empty() { return [0; 4]; }
+    let x0 = doc_to_texel_floor(local.min_x(), level);
+    let y0 = doc_to_texel_floor(local.min_y(), level);
+    let x1 = doc_to_texel_ceil(local.max_x(), level);
+    let y1 = doc_to_texel_ceil(local.max_y(), level);
+    [x0, y0, x1 - x0, y1 - y0]
+}
+pub(crate) fn texel_to_doc(rect: PixelRect, origin: [u32; 2], level: i32, clip: PixelRect) -> PixelRect {
+    if rect.is_empty() { return PixelRect::EMPTY; }
+    let lo = |v: u32, o: u32| if level >= 0 { o + (v << level) } else { o + (v >> (-level)) };
+    let hi = |v: u32, o: u32| if level >= 0 { o + (v << level) } else { o + v.div_ceil(1u32 << (-level)) };
+    PixelRect::new(lo(rect.min_x(), origin[0]), lo(rect.min_y(), origin[1]), hi(rect.max_x(), origin[0]), hi(rect.max_y(), origin[1])).intersect(clip)
+}
 
 pub(super) fn view_scale(transform: [f32; 6]) -> Option<f64> {
     let [a, b, c, d, tx, ty] = transform.map(f64::from);
@@ -20,9 +44,13 @@ pub(super) fn view_scale(transform: [f32; 6]) -> Option<f64> {
 /// Choose a texel footprint no wider than a surface pixel in any direction.
 /// The singular value also handles rotated, reflected and nonuniform views.
 pub(super) fn view_level(transform: [f32; 6], max: u32) -> Option<u32> {
+    view_level_signed(transform, 0, max as i32).map(|level| level as u32)
+}
+
+pub(super) fn view_level_signed(transform: [f32; 6], min: i32, max: i32) -> Option<i32> {
     let scale = view_scale(transform)?;
     let unit = 1. + 4. * f64::from(f32::EPSILON);
-    Some((0..=max).rev().find(|level| scale * f64::from(1u32 << level) <= unit).unwrap_or(0))
+    Some((min..=max).rev().find(|&level| scale * f64::from(doc_per_texel(level)) <= unit).unwrap_or(min))
 }
 
 pub(super) fn view_bounds(view: layer_render::ViewState, extent: [u32; 2], padding: u32) -> Result<PixelRect, GpuRasterError> {
@@ -53,7 +81,7 @@ pub(super) struct Plan {
     pub doc_bounds: DocRect,
     pub support: DocRect,
     pub size: [u32; 2],
-    pub level: u32,
+    pub level: i32,
 }
 impl Plan {
     pub fn new(extent: [u32; 2]) -> Result<Self, GpuRasterError> {
@@ -67,25 +95,26 @@ impl Plan {
                     .all(|v| v.div_ceil(1 << level) <= MAX_SIDE)
             })
             .ok_or(GpuRasterError::ExtentUnsupported)?;
-        Ok(Self::at(extent, level))
+        Ok(Self::at(extent, level as i32))
     }
-    pub fn at(extent: [u32; 2], level: u32) -> Self {
+    pub fn at(extent: [u32; 2], level: i32) -> Self {
         Self::window(extent, level, PixelRect::full(extent))
     }
-    pub fn window(extent: [u32; 2], level: u32, bounds: PixelRect) -> Self {
-        let size = [bounds.width(), bounds.height()].map(|v| v.div_ceil(1 << level));
+    pub fn window(extent: [u32; 2], level: i32, bounds: PixelRect) -> Self {
+        let size = texel_size([bounds.width(), bounds.height()], level);
         Self { extent, bounds, doc_bounds: bounds.into(), support: PixelRect::full(extent).into(), size, level }
     }
     pub fn pixel_bytes_through(self, last: u32) -> u64 {
-        let scratch = (0..=self.level)
+        let level = self.level as u32;
+        let scratch = (0..=level)
             .map(|level| u64::from(PAGE_SIZE >> level).pow(2) * 16)
             .sum::<u64>();
         let size = self.pyramid_size(last);
-        scratch + (0..=last-self.level).map(|level| size.map(|n| u64::from((n >> level).max(1))).into_iter().product::<u64>() * 16).sum::<u64>()
+        scratch + (0..=last - level).map(|level| size.map(|n| u64::from((n >> level).max(1))).into_iter().product::<u64>() * 16).sum::<u64>()
     }
     fn pyramid_size(self, last: u32) -> [u32; 2] {
-        let alignment = 1 << (last-self.level);
-        self.size.map(|n| (n.div_ceil(alignment)*alignment).min(n.next_power_of_two()))
+        let alignment = 1 << (last - self.level as u32);
+        self.size.map(|n| (n.div_ceil(alignment) * alignment).min(n.next_power_of_two()))
     }
 }
 
@@ -173,10 +202,11 @@ impl CompleteUpdates {
     pub(super) const BATCH: usize = 128;
     pub(crate) fn from_level(device: &PipelineDevice, pipelines: &Pipelines, plan: Plan, first: u32,
         views: &[&wgpu::TextureView]) -> Self {
-        assert_eq!(views.len(), (plan.level-first) as usize + 1);
+        let plan_level = plan.level as u32;
+        assert_eq!(views.len(), (plan_level - first) as usize + 1);
         let stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
         let columns = plan.extent[0].div_ceil(PAGE_SIZE);
-        let count = plan.level-first;
+        let count = plan_level - first;
         let fused = count / 4;
         let slots = count - 3 * fused;
         let mut bytes = vec![0; (u64::from(columns) * u64::from(plan.extent[1].div_ceil(PAGE_SIZE)) * u64::from(slots) * u64::from(stride)) as usize];
@@ -286,12 +316,13 @@ impl Image {
     /// Allocate a sampled pyramid; generate_mips derives its coarser levels.
     pub fn with_mips(r: &WgpuRasterizer, plan: Plan, last: u32) -> Self { Self::with_device(&r.device, plan, last) }
     pub(crate) fn with_device(device: &PipelineDevice, plan: Plan, last: u32) -> Self {
-        assert!(last >= plan.level && last < MIP_COUNT);
-        let last = last.min(plan.level + plan.size.into_iter().max().unwrap().next_power_of_two().ilog2());
+        let plan_level = plan.level as u32;
+        assert!(plan.level >= 0 && last >= plan_level && last < MIP_COUNT);
+        let last = last.min(plan_level + plan.size.into_iter().max().unwrap().next_power_of_two().ilog2());
         let size = plan.pyramid_size(last);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("derived image pyramid"), size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-            mip_level_count: last-plan.level+1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            mip_level_count: last - plan_level + 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
@@ -308,7 +339,7 @@ impl Image {
                 height: PAGE_SIZE,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: plan.level + 1,
+            mip_level_count: plan_level + 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba32Float,
@@ -319,7 +350,7 @@ impl Image {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let views = (0..=plan.level)
+        let views = (0..=plan_level)
             .map(|level| {
                 scratch.create_view(&wgpu::TextureViewDescriptor {
                     label: Some("single display mip"),
@@ -329,7 +360,7 @@ impl Image {
                 })
             })
             .collect();
-        let reduced = (1..=last-plan.level).map(single).collect();
+        let reduced = (1..=last - plan_level).map(single).collect();
         Self {
             plan,
             texture,
@@ -354,14 +385,14 @@ impl Image {
             + self.records.values().map(|records| records.capacity() as u64 * std::mem::size_of::<Record>() as u64).sum::<u64>()
             + self.records.len() as u64 * std::mem::size_of::<([u32; 2], Vec<Record>)>() as u64
     }
-    pub fn last_level(&self) -> u32 { self.plan.level + self.texture.mip_level_count() - 1 }
-    pub fn origin(&self) -> [u32; 2] { [self.plan.bounds.min_x() >> self.plan.level, self.plan.bounds.min_y() >> self.plan.level] }
+    pub fn last_level(&self) -> u32 { self.plan.level as u32 + self.texture.mip_level_count() - 1 }
+    pub fn origin(&self) -> [u32; 2] { [doc_to_texel_floor(self.plan.bounds.min_x(), self.plan.level), doc_to_texel_floor(self.plan.bounds.min_y(), self.plan.level)] }
     pub fn sampling_view(&self) -> wgpu::TextureView { self.texture.create_view(&Default::default()) }
     pub fn generate_mips(&self, device: &PipelineDevice, pipelines: &Pipelines, encoder: &mut crate::submission::CommandEncoder) {
         if self.reduced.is_empty() { return; }
         let views: Vec<_> = std::iter::once(&self.view).chain(&self.reduced).collect();
-        let plan = Plan::at([self.plan.bounds.width(), self.plan.bounds.height()], self.last_level());
-        let mut updates = CompleteUpdates::from_level(device, pipelines, plan, self.plan.level, &views);
+        let plan = Plan::at([self.plan.bounds.width(), self.plan.bounds.height()], self.last_level() as i32);
+        let mut updates = CompleteUpdates::from_level(device, pipelines, plan, self.plan.level as u32, &views);
         for coordinate in page_coordinates(PixelRect::full(plan.extent)) { updates.tile(encoder, coordinate); }
         updates.flush(encoder);
     }
@@ -420,11 +451,12 @@ impl Image {
     ) -> Result<(), GpuRasterError> {
         let valid = self.tile_extent(coordinate)?;
         let origin = [coordinate[0] * PAGE_SIZE - self.plan.bounds.min_x(), coordinate[1] * PAGE_SIZE - self.plan.bounds.min_y()];
-        Self::reduce_to_level(device, pipelines, encoder, &self.views, &mut self.records, valid, self.plan.level);
-        let scale = 1 << self.plan.level;
+        let plan_level = self.plan.level as u32;
+        Self::reduce_to_level(device, pipelines, encoder, &self.views, &mut self.records, valid, plan_level);
+        let scale = 1 << plan_level;
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
-                mip_level: self.plan.level,
+                mip_level: plan_level,
                 ..self.scratch.as_image_copy()
             },
             wgpu::TexelCopyTextureInfo {

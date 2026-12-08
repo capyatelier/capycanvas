@@ -862,7 +862,7 @@ impl WgpuRasterizer {
         let Some(request)=reduced else {self.transforms.as_mut().unwrap().cancel_preparation();return true;};
         if !self.compilation.require(self.transform_preview_pipelines(packet,preview,request),startup::BRUSH) {return false;}
         let mut transforms=self.transforms.take().unwrap();
-        let result=self.record_restore_uploads(|r,encoder|transforms.prepare_preview(r,encoder,preview,packet.scene,request.plan.level,request.evaluation.fine_capacity().is_some()));
+        let result=self.record_restore_uploads(|r,encoder|transforms.prepare_preview(r,encoder,preview,packet.scene,request.plan.level as u32,request.evaluation.fine_capacity().is_some()));
         self.transforms=Some(transforms);
         match result {
             Ok(())=>true,
@@ -872,7 +872,7 @@ impl WgpuRasterizer {
     }
     pub(crate) fn reduced_transform_request(&self,packet:FramePacket<'_>)->Result<Option<scene::scale::Request>,GpuRasterError> {
         let request=scene::scale::request(self,packet)?;
-        Ok((request.plan.level!=0 && request.evaluation!=scene::scale::Evaluation::Native).then_some(request))
+        Ok((request.plan.level>0 && request.evaluation!=scene::scale::Evaluation::Native).then_some(request))
     }
     pub(crate) fn transform_preview_pipelines(&self,packet:FramePacket<'_>,preview:&layer_render::TransformPreview,request:scene::scale::Request)
         ->impl Iterator<Item=&Deferred<wgpu::RenderPipeline>> {

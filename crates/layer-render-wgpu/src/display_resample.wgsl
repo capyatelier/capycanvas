@@ -70,9 +70,15 @@ fn resample_affine_area(@builtin(global_invocation_id) id:vec3<u32>) {
     if all(taps==vec2(2u)) {
         color=area_sample(moved,linear_sampler,resample.source_extent.xy,resample.options.w,center,dx*.25,dy*.25);
     } else {
+        let clamp_mask=u32(resample.encoding.w);
         for (var y=0u;y<taps.y;y++) {for (var x=0u;x<taps.x;x++) {
             let delta=(vec2<f32>(f32(x),f32(y))+.5)/vec2<f32>(taps)-.5;
-            color+=border_sample(moved,linear_sampler,resample.source_extent.xy,resample.options.w,center+dx*delta.x+dy*delta.y);
+            var sample_q=center+dx*delta.x+dy*delta.y;
+            if (clamp_mask&1u)!=0u {sample_q.x=max(sample_q.x,.5);}
+            if (clamp_mask&2u)!=0u {sample_q.y=max(sample_q.y,.5);}
+            if (clamp_mask&4u)!=0u {sample_q.x=min(sample_q.x,resample.source_extent.x-.5);}
+            if (clamp_mask&8u)!=0u {sample_q.y=min(sample_q.y,resample.source_extent.y-.5);}
+            color+=border_sample(moved,linear_sampler,resample.source_extent.xy,resample.options.w,sample_q);
         }}
         color/=f32(taps.x*taps.y);
     }

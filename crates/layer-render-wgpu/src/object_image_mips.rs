@@ -98,7 +98,7 @@ fn source_order(wanted:PixelRect,plan:display_mips::Plan)->impl Fn(&[u32;2])->(b
         coordinate.iter().zip(centre).map(|(value,centre)|i64::from(value*PAGE_SIZE+PAGE_SIZE/2).abs_diff(i64::from(centre)).pow(2)).sum::<u64>())
 }
 fn working_bytes() -> u64 {
-    display_mips::Plan::at([PAGE_SIZE;2],display_mips::MAX_LEVEL).pixel_bytes_through(display_mips::MAX_LEVEL)
+    display_mips::Plan::at([PAGE_SIZE;2],display_mips::MAX_LEVEL as i32).pixel_bytes_through(display_mips::MAX_LEVEL)
         +u64::from(display_mips::MAX_LEVEL)*16
 }
 impl MovingRequest {
@@ -113,7 +113,7 @@ impl MovingRequest {
         if [bounds.width(),bounds.height()].iter().any(|side|side.div_ceil(1<<level)>device.limits().max_texture_dimension_2d) {
             return if self.nearest {Ok(None)}else{Err(GpuRasterError::ExtentUnsupported)};
         }
-        let plan=display_mips::Plan::window(extent,level,bounds);
+        let plan=display_mips::Plan::window(extent,level as i32,bounds);
         Ok(Some(Planned {request:self.clone(),plan,bytes:display_mips::Window::byte_bound(device,plan,self.format),root}))
     }
     fn root(&self, device:&PipelineDevice)->Result<Option<Planned>,GpuRasterError> {
@@ -203,7 +203,7 @@ impl MovingImages {
         if request.nearest {return Ok(tight);}
         let entries=||self.entries.iter().filter(|entry|!entry.root && entry.matches(request.id,&request.source)
             && entry.image.texture.format()==request.format);
-        if let Some(entry)=entries().filter(|entry|entry.image.plan.level==level && entry.storage_bytes()<=limit
+        if let Some(entry)=entries().filter(|entry|entry.image.plan.level==level as i32 && entry.storage_bytes()<=limit
             && entry.image.plan.bounds.intersect(tight.plan.bounds)==tight.plan.bounds)
             .min_by_key(|entry|(!entry.requested,entry.storage_bytes())) {
             return Ok(Planned {plan:entry.image.plan,bytes:entry.storage_bytes(),..tight});
@@ -262,8 +262,8 @@ impl MovingImages {
             let Some(index)=targets.iter().enumerate().filter(|(_,target)|target.root)
                 .min_by_key(|(_,target)|(target.request.rank,std::cmp::Reverse(target.bytes))).map(|(index,_)|index) else {break;};
             let target=&targets[index];let previous=target.bytes;
-            if target.plan.level==display_mips::MAX_LEVEL {targets.swap_remove(index);root_bytes-=previous;continue;}
-            let next=target.request.allocation(&r.device,target.plan.level+1,true)?.unwrap();
+            if target.plan.level==display_mips::MAX_LEVEL as i32 {targets.swap_remove(index);root_bytes-=previous;continue;}
+            let next=target.request.allocation(&r.device,target.plan.level as u32 + 1,true)?.unwrap();
             root_bytes=root_bytes-previous+next.bytes;targets[index]=next;
         }
         let available=budget.saturating_sub(working_bytes()).saturating_sub(root_bytes);
@@ -275,15 +275,15 @@ impl MovingImages {
         }
         let target_budget=available.saturating_sub(level_zero)/2;
         for target in targets.iter_mut().filter(|target|!target.root && !target.request.nearest) {
-            *target=self.window(&r.device,&target.request,target.plan.level,target_budget)?;
+            *target=self.window(&r.device,&target.request,target.plan.level as u32,target_budget)?;
         }
         let mut target_bytes=targets.iter().filter(|target|!target.root && !target.request.nearest).map(|target|target.bytes).sum::<u64>();
         while target_bytes>target_budget {
             let Some(index)=targets.iter().enumerate().filter(|(_,target)|!target.root && !target.request.nearest)
                 .min_by_key(|(_,target)|(target.request.rank,std::cmp::Reverse(target.bytes))).map(|(index,_)|index) else {break;};
             let target=&targets[index];let previous=target.bytes;
-            if target.request.nearest || target.plan.level==display_mips::MAX_LEVEL {targets.swap_remove(index);target_bytes-=previous;continue;}
-            let next=self.window(&r.device,&target.request,target.plan.level+1,target_budget)?;
+            if target.request.nearest || target.plan.level==display_mips::MAX_LEVEL as i32 {targets.swap_remove(index);target_bytes-=previous;continue;}
+            let next=self.window(&r.device,&target.request,target.plan.level as u32 + 1,target_budget)?;
             target_bytes=target_bytes-previous+next.bytes;targets[index]=next;
         }
         targets.sort_by_key(|target|(target.request.id,Arc::as_ptr(&target.request.source) as usize,target.root,target.plan.level,
@@ -328,7 +328,7 @@ impl MovingImages {
             Some(work)=>work,
             None=>{
                 let Ok(reserved)=r.admit_tier(None,&self.scratch,Class::Visible,working_bytes(),crate::frame_demand::Allowance::Fresh) else {self.allocation_waiting=true;return;};
-                let work=display_mips::Image::with_device(&r.device,display_mips::Plan::at([PAGE_SIZE;2],display_mips::MAX_LEVEL),display_mips::MAX_LEVEL);
+                let work=display_mips::Image::with_device(&r.device,display_mips::Plan::at([PAGE_SIZE;2],display_mips::MAX_LEVEL as i32),display_mips::MAX_LEVEL);
                 let charge=reserved.charge();
                 (work,charge)
             },
@@ -393,16 +393,16 @@ impl MovingImages {
             && entry.image.texture.format()==format
             && entry.ready_for(bounds.expand(1<<entry.image.plan.level,source.extent))
             && bounds.expand(1<<entry.image.plan.level,source.extent).intersect(entry.image.plan.bounds)==bounds.expand(1<<entry.image.plan.level,source.extent));
-        let entry=candidates().filter(|entry|entry.image.plan.level<=requested && entry.image.plan.level+1>=requested)
+        let entry=candidates().filter(|entry|entry.image.plan.level<=requested as i32 && entry.image.plan.level+1>=requested as i32)
             .max_by_key(|entry|entry.image.plan.level)
-            .or_else(||candidates().filter(|entry|!entry.root && entry.image.plan.level>requested).min_by_key(|entry|entry.image.plan.level))
+            .or_else(||candidates().filter(|entry|!entry.root && entry.image.plan.level>requested as i32).min_by_key(|entry|entry.image.plan.level))
             .or_else(||candidates().filter(|entry|entry.root).max_by_key(|entry|entry.image.plan.level))?;
         let samples=entry.encoded().then(||crate::scene::sources::Samples::for_source(source,[0;2],context)).flatten();
         let view=entry.image.view.clone();
         let origin=[entry.image.plan.bounds.min_x(),entry.image.plan.bounds.min_y()];
         let scale=1<<entry.image.plan.level;
         let extent=std::array::from_fn(|axis|entry.image.plan.size[axis].min(source.extent[axis].saturating_sub(origin[axis]).div_ceil(scale)));
-        Some(MovingSource {view,level:entry.image.plan.level,extent,origin,samples})
+        Some(MovingSource {view,level:entry.image.plan.level as u32,extent,origin,samples})
     }
     fn order(&self)->impl Iterator<Item=&Entry> {
         let mut entries=self.entries.iter().filter(|entry|entry.valid.load(Ordering::Acquire) && !entry.pending.is_empty() && entry.source.strong_count()!=0).collect::<Vec<_>>();
@@ -462,7 +462,7 @@ impl MovingImages {
             }
         }
         if let Some(level)=level {
-            self.pipelines.as_ref().unwrap().prepare_tile(r,encoder,&mut self.work.as_mut().unwrap().0,texture,source,coordinate,level)?;
+            self.pipelines.as_ref().unwrap().prepare_tile(r,encoder,&mut self.work.as_mut().unwrap().0,texture,source,coordinate,level as u32)?;
             display_mips::Window::copy_tiles(self.pipelines.as_ref().unwrap(),encoder,&self.work.as_ref().unwrap().0,coordinate,
                 windows().filter(|entry|!entry.encoded()).map(|entry|&entry.image))?;
         }

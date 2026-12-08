@@ -101,8 +101,8 @@ impl Window {
             if window.plan.bounds.intersect(page_rect(coordinate)).is_empty() { return Err(GpuRasterError::InvalidExtent); }
             if window.records.is_some() { continue; }
             let valid:[u32;2] = std::array::from_fn(|axis| (window.plan.extent[axis] - origin[axis]).min(PAGE_SIZE));
-            let scale = 1 << window.plan.level;
-            encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo { mip_level: window.plan.level, ..work.scratch.as_image_copy() },
+            let scale = 1 << window.plan.level as u32;
+            encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo { mip_level: window.plan.level as u32, ..work.scratch.as_image_copy() },
                 wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d {
                     x: (origin[0]-window.plan.bounds.min_x())/scale, y: (origin[1]-window.plan.bounds.min_y())/scale, z: 0,
                 }, ..window.texture.as_image_copy() }, wgpu::Extent3d {

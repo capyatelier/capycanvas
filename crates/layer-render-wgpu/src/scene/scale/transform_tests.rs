@@ -436,18 +436,18 @@ fn whole_image_selections_reserve_one_transform_input_pyramid() {
         let mut transforms = crate::paint_transform::PaintTransforms::new(&r.device);
         let mut preview = preview.clone();
         preview.targets[0].selection = selection;
-        let level = crate::paint_transform::input_level(plan.level, &preview.targets[0], extent);
+        let level = crate::paint_transform::input_level(plan.level as u32, &preview.targets[0], extent);
         let full = PixelRect::full(extent);
         assert_eq!(transforms.input_requirements(preview.transaction, &preview.targets[0], level, doc.scene()), (level, [full, if kept { full } else { PixelRect::EMPTY }]),
             "{label}: transform input requirements");
-        let pyramid = display_mips::Plan::at(extent, level).pixel_bytes_through(display_mips::MAX_LEVEL);
+        let pyramid = display_mips::Plan::at(extent, level as i32).pixel_bytes_through(display_mips::MAX_LEVEL);
         let _budget = crate::memory::memory_tests::display_frame_with_budget(&mut r, frame, pyramid);
         assert_eq!(r.projected_restore_bytes(), 0, "{label}: no pending raster restores");
         let available = r.memory.display_grant() + r.memory.raster_grant();
         assert!(pyramid <= available && available < pyramid + pyramid,
             "{label}: preparation must have headroom for exactly one input pyramid: {pyramid} <= {available} < {}", pyramid + pyramid);
         let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
-        let result = transforms.prepare_preview(&mut r, &mut encoder, &preview, doc.scene(), plan.level, false);
+        let result = transforms.prepare_preview(&mut r, &mut encoder, &preview, doc.scene(), plan.level as u32, false);
         if kept {
             assert!(matches!(result, Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_) | GpuRasterError::SourceWorkingSetExceeded)) && r.test.source_captures.get() == 0,
                 "{label}: a partial selection needs a second input pyramid: {result:?}");

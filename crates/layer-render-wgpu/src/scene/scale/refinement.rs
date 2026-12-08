@@ -5,11 +5,11 @@ pub(super) fn objects_or_vectors(scene: SceneView<'_>) -> bool {
     scene.order().iter().any(|&owner| scene.object_layer(owner).is_some() || scene.vector_layer(owner).is_some())
 }
 
-pub(super) fn exact_at_view_level(scene: SceneView<'_>, level: u32) -> bool {
+pub(super) fn exact_at_view_level(scene: SceneView<'_>, level: i32) -> bool {
     level > 0 || objects_or_vectors(scene)
 }
 
-pub(super) fn presented_accuracy(r: &WgpuRasterizer, scene: SceneView<'_>, level: u32, preview: bool, approximate: bool) -> pages::Accuracy {
+pub(super) fn presented_accuracy(r: &WgpuRasterizer, scene: SceneView<'_>, level: i32, preview: bool, approximate: bool) -> pages::Accuracy {
     if !preview && r.moving_layer.is_none() && exact_at_view_level(scene, level) && !approximate {pages::Accuracy::Exact} else {pages::Accuracy::Display}
 }
 

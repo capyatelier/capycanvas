@@ -557,7 +557,7 @@ pub(crate) struct DisplayInputs {
 impl DisplayInputs {
     pub fn plans(extent: [u32; 2], phase: [u32; 2], level: u32, windows: [PixelRect; 2]) -> [Option<display_mips::Plan>; 2] {
         windows.map(|window| (!window.is_empty())
-            .then(|| display_mips::Plan::window([extent[0] + phase[0], extent[1] + phase[1]], level, window)))
+            .then(|| display_mips::Plan::window([extent[0] + phase[0], extent[1] + phase[1]], level as i32, window)))
     }
     pub fn new(
         r: &WgpuRasterizer,

@@ -55,10 +55,36 @@ pub(crate) fn derive_into(path: &PathItem, frame: &Frame, out: &mut LevelGeometr
     out.tiles.sort_by_key(|t| (t.tile[1], t.tile[0], t.entry));
 }
 
+fn segment_bounds(segment: &layer_core::authored::vector::Segment) -> [f64; 4] {
+    let pts = [segment.from, segment.control[0], segment.control[1], segment.to];
+    [
+        pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+        pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+        pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+        pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
+    ]
+}
+
+fn clip_rect(clip: [i32; 4]) -> ([f64; 2], [f64; 2]) {
+    ([f64::from(clip[0] * TILE), f64::from(clip[1] * TILE)], [f64::from(clip[2] * TILE), f64::from(clip[3] * TILE)])
+}
+
 fn polylines(path: &PathItem, frame: &Frame) -> Vec<Vec<[f64; 2]>> {
+    let cull = frame.scale > 1.;
+    let (clip_lo, clip_hi) = clip_rect(frame.clip);
     path.geometry.subpaths().iter().map(|subpath| {
         let mut points = vec![frame.map(subpath.anchor(0).point())];
-        for segment in subpath.segments() { segment.map(|p| frame.map(p)).flatten(TOLERANCE, |p, _| points.push(p)); }
+        for segment in subpath.segments() {
+            let mapped = segment.map(|p| frame.map(p));
+            if cull {
+                let b = segment_bounds(&mapped);
+                if b[3] <= clip_lo[1] || b[1] >= clip_hi[1] || b[2] < clip_lo[0] - 1. || b[0] >= clip_hi[0] {
+                    points.push(mapped.to);
+                    continue;
+                }
+            }
+            mapped.flatten(TOLERANCE, |p, _| points.push(p));
+        }
         points
     }).collect()
 }
@@ -68,6 +94,7 @@ fn quantize(p: [f64; 2]) -> [i64; 2] { p.map(|v| odd(v.clamp(-1e12, 1e12) * UNIT
 
 struct FillBins { pieces: Vec<([i32; 2], [u32; 2])>, crossings: Vec<(i32, i64, i32)> }
 fn clip_edge(bins: &mut FillBins, a: [i64; 2], b: [i64; 2], clip: [i32; 4]) {
+    if clip[0] >= clip[2] || clip[1] >= clip[3] { return; }
     let [x0, y0] = a.map(|v| v as f64);
     let [dx, dy] = [(b[0] - a[0]) as f64, (b[1] - a[1]) as f64];
     let (lo_y, hi_y) = (a[1].min(b[1]), a[1].max(b[1]));
@@ -81,7 +108,9 @@ fn clip_edge(bins: &mut FillBins, a: [i64; 2], b: [i64; 2], clip: [i32; 4]) {
         let y = row * SPAN;
         let t = (y as f64 - y0) / dy;
         let x = odd(x0 + t * dx);
-        bins.crossings.push((row as i32, x, if dy < 0. { 1 } else { -1 }));
+        if row < clip[3] as i64 {
+            bins.crossings.push((row as i32, x, if dy < 0. { 1 } else { -1 }));
+        }
         events.push((t, [x, y]));
     }
     if hi_x > cx0 && lo_x < cx1 {
@@ -153,6 +182,7 @@ fn fill(out: &mut LevelGeometry, entry: u16, path: &PathItem, frame: &Frame) {
 }
 
 fn stroke(out: &mut LevelGeometry, entry: u16, path: &PathItem, stroke: &Stroke, frame: &Frame, scratch: &mut Scratch) {
+    if frame.clip[0] >= frame.clip[2] || frame.clip[1] >= frame.clip[3] { return; }
     if stroke.join != Join::Round || stroke.cap != Cap::Round {
         let outline = super::outline::outline(path, stroke, frame);
         let mut bins = FillBins { pieces: Vec::new(), crossings: Vec::new() };
@@ -171,6 +201,8 @@ fn stroke(out: &mut LevelGeometry, entry: u16, path: &PathItem, stroke: &Stroke,
         return;
     }
     let half = stroke.width * 0.5 * frame.scale;
+    let max_reach = (half * stroke.profile.as_ref().map_or(1., |p| p.max_factor())).max(0.5) + 1.;
+    let (clip_lo, clip_hi) = clip_rect(frame.clip);
     let Scratch { touches, solids, runs, centerline: line } = scratch;
     touches.clear();
     solids.clear();
@@ -178,26 +210,8 @@ fn stroke(out: &mut LevelGeometry, entry: u16, path: &PathItem, stroke: &Stroke,
     let mut point = 0u32;
     let mut segment_base = 0u32;
     for subpath in path.geometry.subpaths() {
-        centerline(subpath, segment_base, stroke, half, frame, line);
-        let centerline = &*line;
+        emit_subpath_stroke(subpath, segment_base, stroke, half, max_reach, frame, clip_lo, clip_hi, line, base, &mut point, out, touches, solids);
         segment_base += subpath.segment_count() as u32;
-        let first = point;
-        for (i, (p, [left, right])) in centerline.iter().enumerate() {
-            let before = centerline[i.saturating_sub(1)].0;
-            let after = centerline[(i + 1).min(centerline.len() - 1)].0;
-            let d = [after[0] - before[0], after[1] - before[1]];
-            let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
-            let normal = if length > 0. { [d[1] / length, -d[0] / length] } else { [0.; 2] };
-            let shift = (left - right) * 0.5;
-            let center = [p[0] + normal[0] * shift, p[1] + normal[1] * shift];
-            out.words.extend_from_slice(&[(center[0] as f32).to_bits(), (center[1] as f32).to_bits(), (((left + right) * 0.5) as f32).to_bits()]);
-            point += 1;
-        }
-        if centerline.len() == 1 {
-            out.words.extend_from_within(out.words.len() - 3..);
-            point += 1;
-        }
-        for capsule in first..point - 1 { capsule_tiles(&out.words[(base + capsule * 3) as usize..], capsule, frame.clip, touches, solids); }
     }
     solids.sort_unstable_by_key(|t| (t[1], t[0]));
     solids.dedup();
@@ -222,14 +236,114 @@ fn stroke(out: &mut LevelGeometry, entry: u16, path: &PathItem, stroke: &Stroke,
     }
 }
 
-fn centerline(subpath: &Subpath, segment_base: u32, stroke: &Stroke, half: f64, frame: &Frame, points: &mut Vec<([f64; 2], [f64; 2])>) {
+#[expect(clippy::too_many_arguments, reason = "Subpath stroke emission reuses caller scratch buffers and clip bounds")]
+fn emit_subpath_stroke(
+    subpath: &Subpath, segment_base: u32, stroke: &Stroke, half: f64, max_reach: f64, frame: &Frame,
+    clip_lo: [f64; 2], clip_hi: [f64; 2], line: &mut Vec<([f64; 2], [f64; 2])>,
+    base: u32, point: &mut u32, out: &mut LevelGeometry, touches: &mut Vec<([i32; 2], u32)>, solids: &mut Vec<[i32; 2]>,
+) {
+    let cull = frame.scale > 1.;
     let width = |segment: u32, t: f64| stroke.profile.as_ref().map_or([half; 2], |p| p.at(segment, t).map(|f| f * half));
-    points.clear();
-    points.push((frame.map(subpath.anchor(0).point()), width(segment_base, 0.)));
+    let flush = |line: &mut Vec<([f64; 2], [f64; 2])>, point: &mut u32, out: &mut LevelGeometry, touches: &mut Vec<([i32; 2], u32)>, solids: &mut Vec<[i32; 2]>| {
+        if line.is_empty() { return; }
+        let vertex = |i: usize| -> ([f64; 2], f64) {
+            let (p, [left, right]) = line[i];
+            let shift = (left - right) * 0.5;
+            let center = if shift == 0. { p } else {
+                let before = line[i.saturating_sub(1)].0;
+                let after = line[(i + 1).min(line.len() - 1)].0;
+                let d = [after[0] - before[0], after[1] - before[1]];
+                let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
+                let normal = if length > 0. { [d[1] / length, -d[0] / length] } else { [0.; 2] };
+                [p[0] + normal[0] * shift, p[1] + normal[1] * shift]
+            };
+            (center, (left + right) * 0.5)
+        };
+        if !cull {
+            let first = *point;
+            for i in 0..line.len() {
+                let (center, radius) = vertex(i);
+                out.words.extend_from_slice(&[(center[0] as f32).to_bits(), (center[1] as f32).to_bits(), (radius as f32).to_bits()]);
+            }
+            if line.len() == 1 {
+                let word = [out.words[out.words.len() - 3], out.words[out.words.len() - 2], out.words[out.words.len() - 1]];
+                out.words.extend_from_slice(&word);
+                *point += 2;
+                capsule_tiles(&out.words[(base + first * 3) as usize..], first, frame.clip, touches, solids);
+            } else {
+                *point += line.len() as u32;
+                for i in 0..line.len() - 1 {
+                    let capsule = first + i as u32;
+                    capsule_tiles(&out.words[(base + capsule * 3) as usize..], capsule, frame.clip, touches, solids);
+                }
+            }
+            line.clear();
+            return;
+        }
+        if line.len() == 1 {
+            let (center, radius) = vertex(0);
+            let reach = radius.max(0.5) + 1.;
+            if center[0] + reach >= clip_lo[0] && center[0] - reach <= clip_hi[0]
+                && center[1] + reach >= clip_lo[1] && center[1] - reach <= clip_hi[1]
+            {
+                let capsule = *point;
+                let word = [(center[0] as f32).to_bits(), (center[1] as f32).to_bits(), (radius as f32).to_bits()];
+                out.words.extend_from_slice(&word);
+                out.words.extend_from_slice(&word);
+                *point += 2;
+                capsule_tiles(&out.words[(base + capsule * 3) as usize..], capsule, frame.clip, touches, solids);
+            }
+            line.clear();
+            return;
+        }
+        let mut last_emitted: Option<usize> = None;
+        let mut prev = vertex(0);
+        for i in 0..line.len() - 1 {
+            let next = vertex(i + 1);
+            let ((c0, r0), (c1, r1)) = (prev, next);
+            prev = next;
+            let reach = r0.max(r1).max(0.5) + 1.;
+            if c0[0].max(c1[0]) + reach < clip_lo[0] || c0[0].min(c1[0]) - reach > clip_hi[0]
+                || c0[1].max(c1[1]) + reach < clip_lo[1] || c0[1].min(c1[1]) - reach > clip_hi[1]
+            {
+                continue;
+            }
+            if last_emitted != Some(i) {
+                out.words.extend_from_slice(&[(c0[0] as f32).to_bits(), (c0[1] as f32).to_bits(), (r0 as f32).to_bits()]);
+                *point += 1;
+            }
+            let capsule = *point - 1;
+            out.words.extend_from_slice(&[(c1[0] as f32).to_bits(), (c1[1] as f32).to_bits(), (r1 as f32).to_bits()]);
+            *point += 1;
+            last_emitted = Some(i + 1);
+            capsule_tiles(&out.words[(base + capsule * 3) as usize..], capsule, frame.clip, touches, solids);
+        }
+        line.clear();
+    };
+    line.clear();
+    if subpath.segment_count() == 0 {
+        line.push((frame.map(subpath.anchor(0).point()), width(segment_base, 0.)));
+        flush(line, point, out, touches, solids);
+        return;
+    }
     for (index, segment) in subpath.segments().enumerate() {
         let global = segment_base + index as u32;
-        stroke.flatten_segment(&segment.map(|p| frame.map(p)), global, TOLERANCE, frame.scale, |p, t| points.push((p, width(global, t))));
+        let mapped = segment.map(|p| frame.map(p));
+        if cull {
+            let b = segment_bounds(&mapped);
+            if b[2] + max_reach < clip_lo[0] || b[0] - max_reach > clip_hi[0]
+                || b[3] + max_reach < clip_lo[1] || b[1] - max_reach > clip_hi[1]
+            {
+                flush(line, point, out, touches, solids);
+                continue;
+            }
+        }
+        if line.is_empty() {
+            line.push((mapped.from, width(global, 0.)));
+        }
+        stroke.flatten_segment(&mapped, global, TOLERANCE, frame.scale, |p, t| line.push((p, width(global, t))));
     }
+    flush(line, point, out, touches, solids);
 }
 
 pub(crate) fn capsule(words: &[u32]) -> [f64; 8] {
