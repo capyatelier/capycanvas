@@ -657,12 +657,13 @@ fn native_previews_waiting_for_photo_tiles_draw_and_recompose_once_they_decode()
 
 #[test]
 fn moving_pixels_invalidate_the_cut_only_when_its_coverage_changes() {
-    let doc = document_at([769,257]);
-    let extent = doc.composition().size;
     let selection = Selection::polygon([[64.,64.],[192.,64.],[192.,192.],[64.,192.]]
         .map(|[x,y]| Point {x,y}).to_vec()).unwrap();
     let cut = PixelRect::new(64,64,192,192);
-    for scale in [1.,0.25] {
+    for (scale, span) in [(1., 256u32), (0.25, 1024u32)] {
+        let doc = document_at([3 * span + 1, 257]);
+        let extent = doc.composition().size;
+        let base = (span + span / 2) as f32;
         let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let mut exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         exact.test.reference = true;
@@ -670,8 +671,8 @@ fn moving_pixels_invalidate_the_cut_only_when_its_coverage_changes() {
         frame.composite_all = false;
         frame.view.document_to_surface = [scale,0.,0.,scale,0.,0.];
         submit_published(&mut r, frame); submit_published(&mut exact, frame);
-        for (step,(offset,keep_source)) in [(384.,false),(416.,false),(416.,true),
-            (448.,true),(448.,false),(0.,false)].into_iter().enumerate() {
+        for (step,(offset,keep_source)) in [(base,false),(base+32.,false),(base+32.,true),
+            (base+64.,true),(base+64.,false),(0.,false)].into_iter().enumerate() {
             let preview = layer_render::TransformPreview::single(1,true,source_at(&doc,0),
                 Some(selection.clone()),ImageTransform { placement: LayerPlacement::from_affine(Affine::translation(Point {x:offset,y:0.})),
                     keep_source,..Default::default()});

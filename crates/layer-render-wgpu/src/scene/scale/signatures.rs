@@ -105,22 +105,27 @@ impl Capture {
         let plane=source_plane(self.preview.target);
         let mut inputs=vec![self.region_version(plane,region,global)?];
         if !pigment_only && plane==RasterPlane::Color {inputs.push(self.region_version(RasterPlane::WatercolorWetness,region,global)?);}
-        Ok(ContentVersion::derive(recipe(&self.taps),&inputs))
+        Ok(ContentVersion::derive(0x6361_7074_7572_6502,&inputs))
     }
     fn region_version(&self,plane:RasterPlane,region:DocRect,global:bool)->Result<ContentVersion,GpuRasterError> {
         let target=self.preview.target;let scene=self.source.view();let extent=scene.target_extent(target);
-        let mut inputs=vec![self.definition.clone()];
         if global {
-            inputs.push(self.versions.root(plane));
-        } else {
-            let region=region.translated(scene.target_offset(target).map(|value|-value)).to_rect();
-            let needed=paint_transform::snapshot::source_region(&self.preview.drawn(self.moving),region,extent,self.mesh.clone())?;
-            inputs.push(self.versions.region(plane,needed));
-            if self.preview.selection.is_some() || self.preview.transform.keep_source {
-                inputs.push(self.versions.region(plane,pixel_rect(region,extent)));
-            }
+            return Ok(ContentVersion::derive(recipe(&self.taps),&[self.definition.clone(),self.versions.root(plane)]));
         }
-        Ok(ContentVersion::derive(0x63617074757265,&inputs))
+        let region=region.translated(scene.target_offset(target).map(|value|-value)).to_rect();
+        let mut needed=paint_transform::snapshot::source_region(&self.preview.drawn(self.moving),region,extent,self.mesh.clone())?;
+        if let Some(selection)=self.preview.selection.as_ref().filter(|selection|!selection.inverted) {
+            needed=needed.intersect(pixel_rect(selection.bounds(),extent));
+        }
+        let (tag,mut inputs)=if needed.is_empty() {
+            (0x6361_7074_7572_6501,vec![self.cut.clone()])
+        } else {
+            (recipe(&self.taps),vec![self.definition.clone(),self.versions.region(plane,needed)])
+        };
+        if self.preview.selection.is_some() || self.preview.transform.keep_source {
+            inputs.push(self.versions.region(plane,pixel_rect(region,extent)));
+        }
+        Ok(ContentVersion::derive(tag,&inputs))
     }
 }
 #[derive(Clone)]
@@ -1769,6 +1774,34 @@ pub(super) mod tests {
         batch.kind=DabBatchKind::Preview;batch.stroke_end=false;batch.dab_count=2;
         let declared=PreviewDeclaration::from_scene(FramePacket {dab_batches:&[batch],dabs:&dabs,..packet(document.scene(),document.composition().size)},IdMap::default(),IdMap::default(),PreviewQuality::default(),None,None).unwrap();
         assert!(declared.is_none());
+    }
+
+    #[test]
+    fn capture_region_version_keeps_unchanged_cut_outside_moved_destination() {
+        let (document,target)=document();
+        let selection=layer_core::Selection::polygon([[64.,64.],[192.,64.],[192.,192.],[64.,192.]]
+            .map(|[x,y]|layer_core::Point {x,y}).to_vec()).unwrap();
+        let versions=prepared(&document).versions(target).unwrap().clone();
+        let make=|offset,keep_source| {
+            let preview=layer_render::TransformTarget {
+                target,selection:Some(selection.clone()),
+                transform:layer_core::ImageTransform {
+                    placement:layer_core::LayerPlacement::from_affine(layer_core::Affine::translation(layer_core::Point {x:offset,y:0.})),
+                    keep_source,..Default::default()
+                },
+            };
+            Capture::new(document.scene().snapshot(),versions.clone(),preview,true,None)
+        };
+        let cut_cell=DocRect::from(PixelRect::new(0,0,256,256));
+        let dest_cell=DocRect::from(PixelRect::new(256,0,512,256));
+        let first=make(384.,false);
+        let shifted=make(416.,false);
+        let kept=make(416.,true);
+        let returned=make(0.,false);
+        assert_eq!(first.content(cut_cell,false,false).unwrap().matches(&shifted.content(cut_cell,false,false).unwrap()),Some(true));
+        assert_eq!(first.content(dest_cell,false,false).unwrap().matches(&shifted.content(dest_cell,false,false).unwrap()),Some(false));
+        assert_eq!(shifted.content(cut_cell,false,false).unwrap().matches(&kept.content(cut_cell,false,false).unwrap()),Some(false));
+        assert_eq!(first.content(cut_cell,false,false).unwrap().matches(&returned.content(cut_cell,false,false).unwrap()),Some(false));
     }
 
 }
