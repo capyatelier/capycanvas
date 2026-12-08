@@ -30,12 +30,12 @@ fn press(definition: &ShortcutDefinition) -> Result<(), String> {
     settings.shortcuts.insert(definition.id.clone(), vec![KeyChord { key: "f12".into(), command: false, shift: false, alt: false }]);
     owner.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) });
     owner.turn();
-    let before = owner.action_seq();
+    let before = owner.keys_handled();
     owner.key(F12, "", true);
     owner.key(F12, "", false);
     owner.finish_host_requests(|_| ());
     owner.turn();
-    if owner.action_seq() == before { return Err(format!("{}: the owner did not take the key", definition.id)); }
+    if owner.keys_handled() == before { return Err(format!("{}: the owner did not take the key", definition.id)); }
     let unserviced: Vec<_> = owner.session().state().requests.iter().filter(|request| !presented(&owner, &request.kind)).map(|request| &request.kind).collect();
     if unserviced.is_empty() { Ok(()) } else { Err(format!("{}: the owner left {unserviced:?} unserviced", definition.id)) }
 }

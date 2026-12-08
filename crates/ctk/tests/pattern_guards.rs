@@ -405,3 +405,26 @@ fn g10_no_browser_turn_blocks_on_work_a_later_turn_does() {
     assert!(found == allowed, "G10 blocking waits compiled for the browser: register the wait's producer and return instead.\nfound:   {found:?}\nallowed: {allowed:?}");
 }
 
+const OPTIMISTIC_FIELD_ALLOW: [(&str, usize, &str); 2] = [
+    ("layer-ui-app/src/host.rs", 1, "per-frame layout projection resolved from OptimisticDrag"),
+    ("layer-ui-app/src/panel_ctx.rs", 1, "per-frame proof projection resolved from OptimisticValue"),
+];
+
+fn unsequenced_optimistic_field(line: &str) -> usize {
+    let Some((name, ty)) = line.trim_start_matches("pub(crate) ").trim_start_matches("pub(super) ").trim_start_matches("pub ").split_once(": ") else { return 0 };
+    let field = !name.contains([' ', '(', '.', '=']) && ty.ends_with(',')
+        && (ty.starts_with(|c: char| c.is_ascii_uppercase() || c == '(' || c == '[' || c == '&')
+            || ty.starts_with("ctk::"))
+        && !["None", "Some(", "Default::", "Vec::new", "HashMap::new", "Self"].iter().any(|value| ty.starts_with(value));
+    let uses_ctk = ty.starts_with("Optimistic") || ty.starts_with("ctk::Optimistic");
+    usize::from(field && name.starts_with("optimistic_") && !uses_ctk)
+}
+
+#[test]
+fn g13_optimistic_state_is_sequence_gated_through_ctk() {
+    let found = scan_in(&APP_AND_KIT, unsequenced_optimistic_field);
+    assert_allowed("G13 unsequenced optimistic fields; use ctk::OptimisticValue or ctk::OptimisticDrag", found, &OPTIMISTIC_FIELD_ALLOW);
+    assert_eq!(unsequenced_optimistic_field("optimistic_rename_layer: Option<u64>,"), 1);
+    assert_eq!(unsequenced_optimistic_field("optimistic_sdr: ctk::OptimisticValue<SdrRendition>,"), 0);
+    assert_eq!(unsequenced_optimistic_field("optimistic_drag: OptimisticDrag<Kind>,"), 0);
+}

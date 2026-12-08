@@ -430,6 +430,102 @@ impl<K> OptimisticDrag<K> {
 
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingOptimistic<T> {
+    value: T,
+    ack_floor: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimisticValue<T> {
+    pending: Option<PendingOptimistic<T>>,
+}
+
+impl<T> Default for OptimisticValue<T> {
+    fn default() -> Self { Self { pending: None } }
+}
+
+impl<T> OptimisticValue<T> {
+    pub const fn new() -> Self { Self { pending: None } }
+
+    pub fn set(&mut self, value: T, ack_floor: Option<u64>) {
+        self.pending = Some(PendingOptimistic { value, ack_floor });
+    }
+
+    pub fn arm_ack(&mut self, ack_floor: u64) -> bool {
+        let Some(pending) = self.pending.as_mut().filter(|p| p.ack_floor.is_none()) else { return false };
+        pending.ack_floor = Some(ack_floor);
+        true
+    }
+
+    pub fn get(&self) -> Option<&T> {
+        self.pending.as_ref().map(|p| &p.value)
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn has_ack_floor(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.ack_floor.is_some())
+    }
+
+    pub fn clear(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
+    pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
+        if self.pending.as_ref().is_some_and(|p| p.ack_floor.is_some_and(|seq| acked_action_seq >= seq)) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn resolve<'a>(&'a self, authoritative: &'a T) -> &'a T {
+        self.get().unwrap_or(authoritative)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AckedSeq {
+    acked: u64,
+    pending: Vec<u64>,
+}
+
+impl AckedSeq {
+    pub const fn new() -> Self { Self { acked: 0, pending: Vec::new() } }
+
+    pub fn acknowledge(&mut self, seq: u64, earliest_pending: Option<u64>) {
+        if seq > 0 {
+            if earliest_pending.is_none_or(|pending| seq < pending) {
+                self.acked = self.acked.max(seq);
+            } else {
+                self.pending.push(seq);
+            }
+        }
+        self.reconcile(earliest_pending);
+    }
+
+    pub fn reconcile(&mut self, earliest_pending: Option<u64>) {
+        let mut next = self.acked;
+        self.pending.retain(|&seq| {
+            if earliest_pending.is_none_or(|pending| seq < pending) {
+                next = next.max(seq);
+                false
+            } else {
+                true
+            }
+        });
+        self.acked = next;
+    }
+
+    pub fn get(&self) -> u64 {
+        self.acked
+    }
+}
+
 pub fn click_button_pointer<I>(event: &PointerEvent, on_click: impl FnOnce() -> I) -> Update<I> {
     button_pointer_update(event, || Update::intent(on_click()))
 }

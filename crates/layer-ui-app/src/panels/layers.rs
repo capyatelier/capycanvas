@@ -122,16 +122,132 @@ impl LayerRowDrag {
     }
 }
 
+struct RenameTransition {
+    target: Option<u64>,
+    committed: Option<(u64, String)>,
+}
+
+struct InlineRename {
+    node: NodeId,
+    active: Option<u64>,
+    field: TextField,
+    pending: ctk::OptimisticValue<RenameTransition>,
+}
+
+impl InlineRename {
+    fn new(node: NodeId) -> Self {
+        Self { node, active: None, field: TextField::default(), pending: ctk::OptimisticValue::new() }
+    }
+    fn node(&self) -> NodeId { self.node }
+    fn is_active(&self) -> bool { self.active.is_some() }
+    fn is_pending(&self) -> bool { self.pending.is_pending() }
+    fn is_selecting(&self) -> bool { self.field.is_selecting() }
+    fn revision(&self) -> u64 { self.field.revision() }
+    fn editor(&self) -> Option<(u64, &TextField)> {
+        Some((self.active?, &self.field)).filter(|(_, field)| field.is_open())
+    }
+    fn committed(&self) -> Option<(u64, &str)> {
+        self.pending.get()?.committed.as_ref().map(|(id, name)| (*id, name.as_str()))
+    }
+    fn active_editor(&self, node: NodeId) -> Option<&TextField> {
+        Some(&self.field).filter(|field| field.focused_by(Some(node)))
+    }
+    fn ime_state(&mut self) -> Option<ImeCursorState> { self.field.ime_state() }
+    fn set_scale(&mut self, scale: f32) { self.field.set_scale(scale); }
+    fn place(&self, rect: Option<Rect>) { self.field.place(rect); }
+    fn set_text(&mut self, text: &str) { let _ = self.field.set_text(text); }
+    fn sync_box(&mut self) { self.field.sync(); }
+    fn pointer(&mut self, event: &PointerEvent, inside: bool) -> Update<AppIntent> {
+        self.field.pointer(event, inside).flat_map(|_| Update::ignored())
+    }
+    fn ime(&mut self, ime: &ImeEvent) -> Update<AppIntent> {
+        self.field.ime(ime).flat_map(|_| Update::ignored())
+    }
+    fn arm_ack(&mut self, target: Option<u64>, ack_floor: u64) -> bool {
+        if self.pending.get().is_none_or(|p| p.target != target) { return false; }
+        self.pending.arm_ack(ack_floor)
+    }
+    fn start(&mut self, id: u64, snapshot: Option<&UiSnapshot>, scale: f32, optimistic: bool) {
+        let init = self.committed().filter(|(cid, _)| *cid == id).map(|(_, name)| name.to_owned())
+            .or_else(|| snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == id)).map(|l| l.label.clone()))
+            .unwrap_or_default();
+        self.active = Some(id);
+        self.field.set_node(self.node);
+        self.field.open(&init, RENAME_FONT_SIZE, scale);
+        if optimistic {
+            self.pending.set(RenameTransition { target: Some(id), committed: None }, None);
+        }
+    }
+    fn finish(&mut self, id: u64, name: Option<&str>) -> Update<AppIntent> {
+        self.active = None;
+        self.field.close();
+        let trimmed = name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let (committed, action) = match trimmed {
+            Some(label) => (Some((id, label.clone())), LayerAction::Rename { id, name: label }),
+            None => (None, LayerAction::CancelRename),
+        };
+        self.pending.set(RenameTransition { target: None, committed }, None);
+        Update::intent(layer_msg(action)).with_rebuild().with_ime_changed()
+    }
+    fn commit_on_focus_lost(&mut self) -> Update<AppIntent> {
+        let Some(id) = self.active else { return Update::ignored() };
+        let Some(TextFieldEvent::Blurred(text)) = self.field.blur(self.node).into_intents().next() else { return Update::ignored() };
+        let mut upd = self.finish(id, Some(&text));
+        upd.consumed = false;
+        upd
+    }
+    fn key(&mut self, key: &KeyPress, focused: Option<NodeId>) -> Update<AppIntent> {
+        let Some(id) = self.active else { return Update::ignored() };
+        if !self.field.focused_by(focused.or(Some(self.node))) { return Update::ignored(); }
+        self.field.key(key).flat_map(|edited| match edited {
+            TextFieldEvent::Submitted(text) => self.finish(id, Some(&text)),
+            TextFieldEvent::Cancelled => self.finish(id, None),
+            _ => Update::ignored(),
+        })
+    }
+    fn clear(&mut self) -> bool {
+        let had = self.active.is_some() | self.pending.clear();
+        self.active = None;
+        self.field.close();
+        had
+    }
+    fn reconcile(&mut self, snapshot: &UiSnapshot, scale: f32, allow_rename: bool) -> bool {
+        self.field.set_scale(scale);
+        if !allow_rename {
+            return self.clear();
+        }
+        let had_committed = self.committed().is_some();
+        let cleared = self.pending.reconcile(snapshot.acked_action_seq);
+        if self.pending.is_pending() {
+            self.field.sync();
+            return false;
+        }
+        let mut changed = cleared && had_committed;
+        match snapshot.document.layer_tools.rename_layer {
+            Some(id) => {
+                if self.active != Some(id) {
+                    self.start(id, Some(snapshot), scale, false);
+                    changed = true;
+                }
+            }
+            None if self.active.is_some() => {
+                self.clear();
+                changed = true;
+            }
+            None => {}
+        }
+        self.field.sync();
+        changed
+    }
+}
+
 pub struct LayersPanel {
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
     pub(super) numbers: NumericPanelControls,
     row_drag: Option<LayerRowDrag>,
     swipe: SwipeReveal<(u64, u64)>,
-    rename_node: NodeId,
-    inline_rename: Option<u64>,
-    rename: TextField,
-    optimistic_rename_layer: Option<u64>,
+    rename: InlineRename,
     last_layer_click: DoubleClickTracker<u64>,
     revision: u64,
     pub(super) revealed: Option<(u64, Option<u64>)>,
@@ -146,8 +262,8 @@ impl LayersPanel {
             scroll: ScrollView::new(scroll_key),
             row_drag: None, swipe: SwipeReveal::default(),
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),
-            rename_node: crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID), inline_rename: None, rename: TextField::default(),
-            optimistic_rename_layer: None, last_layer_click: DoubleClickTracker::new(),
+            rename: InlineRename::new(crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID)),
+            last_layer_click: DoubleClickTracker::new(),
             revision: 0, revealed: None,
         }
     }
@@ -183,7 +299,7 @@ impl LayersPanel {
     }
 
     fn open_row_context(&self, part: Option<&PanelPart>, anchor: Rect, opener: Option<NodeId>, ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
-        if self.inline_rename.is_some() { return Update::ignored(); }
+        if self.rename.is_active() { return Update::ignored(); }
         let Some(snapshot) = ctx.snapshot else { return Update::ignored() };
         let Some(part) = part.filter(|part| row_control_is_live(part, snapshot)) else { return Update::ignored() };
         let document = snapshot.document.document_file.epoch;
@@ -203,38 +319,12 @@ impl LayersPanel {
 
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
-    pub(crate) fn inline_rename_editor(&self) -> Option<(u64, &TextField)> {
-        Some((self.inline_rename?, &self.rename)).filter(|(_, field)| field.is_open())
-    }
-    pub(crate) fn rename_focus_node(&self) -> NodeId { self.rename_node }
-    pub(crate) fn set_inline_rename_text(&mut self, text: &str) {
-        let _ = self.rename.set_text(text);
-    }
-    pub(crate) fn sync_rename_box(&mut self) {
-        self.rename.sync();
-    }
-    fn start_rename(&mut self, id: u64, snapshot: Option<&UiSnapshot>, scale: f32) {
-        let init = snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == id)).map_or("", |l| l.label.as_str());
-        self.inline_rename = Some(id);
-        self.rename.set_node(self.rename_node);
-        self.rename.open(init, RENAME_FONT_SIZE, scale);
-    }
-    fn finish_rename(&mut self, id: u64, name: Option<&str>) -> Update<AppIntent> {
-        (self.inline_rename, self.optimistic_rename_layer) = (None, None);
-        self.rename.close();
-        let action = match name.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(trimmed) => LayerAction::Rename { id, name: trimmed.to_owned() },
-            None => LayerAction::CancelRename,
-        };
-        Update::intent(layer_msg(action)).with_ime_changed()
-    }
-    fn commit_rename_on_focus_lost(&mut self) -> Update<AppIntent> {
-        let Some(id) = self.inline_rename else { return Update::ignored() };
-        let Some(TextFieldEvent::Blurred(text)) = self.rename.blur(self.rename_node).into_intents().next() else { return Update::ignored() };
-        let mut upd = self.finish_rename(id, Some(&text));
-        upd.consumed = false;
-        upd
-    }
+    pub(crate) fn inline_rename_editor(&self) -> Option<(u64, &TextField)> { self.rename.editor() }
+    pub(crate) fn has_pending_rename(&self) -> bool { self.rename.is_pending() }
+    pub(crate) fn arm_rename_ack(&mut self, target: Option<u64>, ack_floor: u64) -> bool { self.rename.arm_ack(target, ack_floor) }
+    pub(crate) fn rename_focus_node(&self) -> NodeId { self.rename.node() }
+    pub(crate) fn set_inline_rename_text(&mut self, text: &str) { self.rename.set_text(text); }
+    pub(crate) fn sync_rename_box(&mut self) { self.rename.sync_box(); }
     fn active_drag_id(&self) -> Option<u64> {
         self.row_drag.as_ref().filter(|d| d.can_reorder && d.motion == RowMotion::Reorder).map(|d| d.id)
     }
@@ -244,7 +334,7 @@ impl LayersPanel {
 
     fn handle_pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, hit_r: Rect, ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
         self.rename.set_scale(ctx.scale);
-        if self.rename.is_selecting() { return self.rename.pointer(event, false).flat_map(|_| Update::ignored()); }
+        if self.rename.is_selecting() { return self.rename.pointer(event, false); }
         let document = ctx.snapshot.map_or(0, |s| s.document.document_file.epoch);
         if self.row_drag.as_ref().is_some_and(|drag| drag.document != document
             || drag.workspace.as_deref() != ctx.snapshot.and_then(|s| s.layout.workspace_id.as_deref())) { return self.cancel_interaction(); }
@@ -271,7 +361,7 @@ impl LayersPanel {
                 }
                 Some(PanelPart::LayerRenameInput { .. }) => {
                     self.rename.place(Some(hit_r));
-                    self.rename.pointer(event, true).flat_map(|_| Update::ignored())
+                    self.rename.pointer(event, true)
                 },
                 Some(part @ (PanelPart::LayerRow { .. } | PanelPart::LayerSwipeAction { .. })) => {
                     let (id, geometry, swipe, right_swipe, tap_action) = match part {
@@ -285,10 +375,9 @@ impl LayersPanel {
                     if geometry.is_some_and(|g| g.title.contains(event.pos)) && self.last_layer_click.record(id, event.pos, event.now_ns)
                         && layer.is_some_and(|l| l.can_rename)
                     {
-                        self.start_rename(id, ctx.snapshot, ctx.scale);
-                        self.optimistic_rename_layer = Some(id);
+                        self.rename.start(id, ctx.snapshot, ctx.scale, true);
                         return Update::intent(layer_msg(LayerAction::BeginRename { id }))
-                            .with_focus(self.rename_node).with_ime_changed();
+                            .with_focus(self.rename.node()).with_ime_changed();
                     }
                     let (cleared, swipe_rest) = (self.swipe.open_key().is_some_and(|open| *open != (document, id)), self.swipe.offset(&(document, id)));
                     let grabbed = self.swipe.grab((document, id));
@@ -310,7 +399,7 @@ impl LayersPanel {
                         motion: RowMotion::Tap, preview: None, hint: None,
                     });
                     let mut upd = Update::consumed().with_scroll_capture(skey);
-                    if self.inline_rename.is_none() && geometry.is_some() {
+                    if !self.rename.is_active() && geometry.is_some() {
                         upd = upd.with_long_press();
                     }
                     upd.rebuild = held;
@@ -420,16 +509,10 @@ impl LayersPanel {
     }
 
     fn handle_key(&mut self, key: &KeyPress, focused: Option<NodeId>) -> Update<AppIntent> {
-        let Some(id) = self.inline_rename else { return Update::ignored(); };
-        if !self.rename.focused_by(focused.or(Some(self.rename_node))) { return Update::ignored(); }
-        self.rename.key(key).flat_map(|edited| match edited {
-            TextFieldEvent::Submitted(text) => self.finish_rename(id, Some(&text)),
-            TextFieldEvent::Cancelled => self.finish_rename(id, None),
-            _ => Update::ignored(),
-        })
+        self.rename.key(key, focused)
     }
     fn handle_ime(&mut self, ime: &ImeEvent) -> Update<AppIntent> {
-        self.rename.ime(ime).flat_map(|_| Update::ignored())
+        self.rename.ime(ime)
     }
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         let mut resp = cancel_slider_group(&mut self.sliders);
@@ -442,15 +525,11 @@ impl LayersPanel {
         resp
     }
     pub(crate) fn clear_rename_state(&mut self) -> bool {
-        let had = self.inline_rename.is_some() || self.optimistic_rename_layer.is_some();
-        self.inline_rename = None;
-        self.optimistic_rename_layer = None;
-        self.rename.close();
+        let had = self.rename.clear();
         if had { self.bump(); }
         had
     }
     pub(crate) fn reconcile_layers(&mut self, snapshot: &UiSnapshot, scale: f32, allow_rename: bool) -> bool {
-        self.rename.set_scale(scale);
         let mut changed = self.sliders.reconcile(snapshot.acked_action_seq);
         if let Some(drag) = &mut self.row_drag {
             let hint = drag.owner_hint(snapshot);
@@ -467,21 +546,10 @@ impl LayersPanel {
             self.bump();
             changed = true;
         }
-        if !allow_rename {
-            return changed | self.clear_rename_state();
+        if self.rename.reconcile(snapshot, scale, allow_rename) {
+            self.bump();
+            changed = true;
         }
-        match snapshot.document.layer_tools.rename_layer {
-            Some(id) => {
-                if self.optimistic_rename_layer == Some(id) { self.optimistic_rename_layer = None; }
-                if self.inline_rename != Some(id) { self.start_rename(id, Some(snapshot), scale); changed = true; }
-            }
-            None if self.optimistic_rename_layer.is_none() && self.inline_rename.is_some() => {
-                self.clear_rename_state();
-                changed = true;
-            }
-            None => {}
-        }
-        self.sync_rename_box();
         changed
     }
 }
@@ -490,7 +558,7 @@ impl PanelModule for LayersPanel {
     fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.rename.revision()).wrapping_add(self.numbers.revision) }
     fn has_extra_interaction(&self) -> bool { self.row_drag.is_some() || self.numbers.state.has_active_drag() }
     fn active_editor(&self, node: NodeId) -> Option<&TextField> {
-        Some(&self.rename).filter(|field| field.focused_by(Some(node))).or_else(|| self.numbers.active_editor(node))
+        self.rename.active_editor(node).or_else(|| self.numbers.active_editor(node))
     }
     fn ime_state(&mut self) -> Option<ImeCursorState> {
         self.rename.ime_state().or_else(|| self.numbers.state.ime_state())
@@ -503,6 +571,7 @@ impl PanelModule for LayersPanel {
             thumbnails: &ctx.shared.layer_thumbnails, swipe: &self.swipe,
             dragging_id: self.active_drag_id(), drop_hint: self.drop_hint(ctx.snapshot).or(ctx.file_drop),
             numbers: &self.numbers, inline_rename: self.inline_rename_editor(),
+            committed_rename: self.rename.committed(),
         };
         let rename_box = (body.width >= MIN_BODY_WIDTH && body.height >= MIN_BODY_HEIGHT)
             .then(|| paint_layers_content(ctx, body, &state)).flatten();
@@ -534,7 +603,7 @@ impl PanelModule for LayersPanel {
             PanelEvent::Activate { part, hit_rect, ctx } => Self::open_footer_more(part, hit_rect, ctx),
             PanelEvent::Key { key, focused, .. } => self.handle_key(key, focused),
             PanelEvent::Ime(i) => self.handle_ime(i),
-            PanelEvent::FocusLost(node) if node == self.rename_node => self.commit_rename_on_focus_lost(),
+            PanelEvent::FocusLost(node) if node == self.rename.node() => self.rename.commit_on_focus_lost(),
 
             PanelEvent::Reconcile { snapshot: s, scale } => { self.reconcile_layers(s, scale, false); Update::ignored() }
             _ => Update::ignored(),
@@ -548,6 +617,7 @@ struct LayersPaintState<'a> {
     dragging_id: Option<u64>,
     drop_hint: Option<LayerDropHint>,
     inline_rename: Option<(u64, &'a TextField)>,
+    committed_rename: Option<(u64, &'a str)>,
     numbers: &'a NumericPanelControls,
 }
 
@@ -715,6 +785,15 @@ fn row_control_key(document: u64, id: u64, control: LayerRowControl) -> u64 {
 fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'_>, layer: &LayerState, layout: LayerRowLayout) -> (Option<Rect>, Rect) {
     let LayerRowLayout { idx, row_r, list_node, compact, swipe, progress } = layout;
     let active_rename = state.inline_rename.and_then(|(id, g)| (id == layer.id).then_some(g));
+    let committed_layer;
+    let layer = if active_rename.is_none()
+        && let Some(label) = state.committed_rename.and_then(|(id, name)| (id == layer.id).then_some(name))
+    {
+        committed_layer = LayerState { label: label.to_owned(), ..layer.clone() };
+        &committed_layer
+    } else {
+        layer
+    };
     let view = LayerRowView::with_mode(row_r, layer, &ctx.theme.metrics, active_rename, ctx.slider_override(&SliderId::LayerOpacity(layer.id)), compact);
     let document = ctx.snapshot.document.document_file.epoch;
     let row_node = layer_row_node_id(ctx.panel_mount, document, layer.id);
@@ -1134,5 +1213,92 @@ mod tests {
             swipe: LayerSwipePolicy::default(), right_swipe: None };
         let stale = panel.handle_pointer(&ev, Some(&stale_row), Rect::new(0., 0., 80., 40.), &mut pctx);
         assert!(stale.consumed && stale.ops.is_empty() && panel.row_drag.is_none());
+    }
+
+    #[test]
+    fn inline_rename_never_flickers_on_unacked_snapshots_after_outside_click() {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        let mut snap = apply_host_measurements(&mut session, VIEWPORT, 1., 1);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(VIEWPORT, 1., Some(true), 1);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let layer_id = snap.document.layers[0].id;
+        let row = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
+        let title_pt = [row.x + row.width * 0.6, row.y + row.height * 0.5];
+
+        let apply_actions = |out: crate::UiEventOutcome, host: &mut WorkspaceHost, session: &mut layer_ui::UiSession<_>, snap: &mut Arc<UiSnapshot>, now: u64| {
+            let mut next_snap = None;
+            for action in out.into_ui_actions() {
+                session.dispatch(action).unwrap();
+                let seq = host.next_action_seq();
+                next_snap = Some(crate::tests::snap_from(session, Some(snap), seq));
+            }
+            if let Some(s) = next_snap {
+                *snap = s;
+                host.update_snapshot(snap.clone(), now);
+            }
+        };
+
+        let out = host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, title_pt, VIEWPORT, 10_000_000);
+        apply_actions(out, &mut host, &mut session, &mut snap, 10_000_001);
+        let out = host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, title_pt, VIEWPORT, 12_000_000);
+        apply_actions(out, &mut host, &mut session, &mut snap, 12_000_001);
+        let out = host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, title_pt, VIEWPORT, 20_000_000);
+        apply_actions(out, &mut host, &mut session, &mut snap, 20_000_001);
+        let _ = host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, title_pt, VIEWPORT, 22_000_000);
+        let _ = host.ime_event(&ctk::ImeEvent { commit: Some("Renamed".into()), ..Default::default() }, 25_000_000);
+        let frame_editing = host.build_scene(VIEWPORT, 1., Some(true), 26_000_000);
+        host.record_submitted_scene(2);
+        host.ack_scene_presented(2);
+        let stale_open_snap = snap.clone();
+        assert_eq!(stale_open_snap.document.layer_tools.rename_layer, Some(layer_id));
+
+        let row_state = |host: &WorkspaceHost, scene: &ctk_scene::SceneTransaction| -> (bool, String) {
+            let editing = host.target_rect(TargetQuery::LayerRenameInput).is_some();
+            let text = scene.text_runs_in_view()
+                .filter(|(_, r)| row.contains(midway(*r)))
+                .map(|(run, _)| run.text.as_ref())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (editing, text)
+        };
+
+        let mut timeline = vec![row_state(&host, &frame_editing.scene)];
+        assert!(timeline[0].0);
+
+        let blur_out = host.focus_canvas(30_000_000);
+        assert!(blur_out.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Renamed")));
+        let f_commit = host.build_scene(VIEWPORT, 1., Some(true), 31_000_000);
+        host.record_submitted_scene(3);
+        host.ack_scene_presented(3);
+        timeline.push(row_state(&host, &f_commit.scene));
+
+        for step in 0..3u64 {
+            let mut stale = (*stale_open_snap).clone();
+            stale.revision = stale_open_snap.revision + step + 1;
+            host.update_snapshot(Arc::new(stale), 32_000_000 + step * 1_000_000);
+            let f_stale = host.build_scene(VIEWPORT, 1., Some(true), 32_500_000 + step * 1_000_000);
+            host.record_submitted_scene(4 + step);
+            host.ack_scene_presented(4 + step);
+            timeline.push(row_state(&host, &f_stale.scene));
+        }
+
+        apply_actions(blur_out, &mut host, &mut session, &mut snap, 40_000_000);
+        let f_acked = host.build_scene(VIEWPORT, 1., Some(true), 41_000_000);
+        host.record_submitted_scene(7);
+        host.ack_scene_presented(7);
+        timeline.push(row_state(&host, &f_acked.scene));
+
+        assert_eq!(
+            timeline.iter().map(|(editing, _)| *editing).collect::<Vec<_>>(),
+            vec![true, false, false, false, false, false],
+            "rename must transition monotonically from editor to label without echoing back: {timeline:?}",
+        );
+        for (editing, text) in &timeline[1..] {
+            assert!(!editing && text.contains("Renamed"), "every post-commit frame must paint the committed label: {timeline:?}");
+        }
     }
 }

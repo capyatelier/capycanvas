@@ -633,6 +633,7 @@ impl WorkspaceHost {
     pub fn has_unbound_glass(&self) -> bool { self.state.glass.has_unbound_settling() }
     pub fn bind_glass_receipt(&mut self, revision: u64) { self.state.glass.bind_settling_receipt(revision); }
     pub fn has_pointer_capture(&self) -> bool { self.components.has_capture() }
+    pub fn peek_action_seq(&self) -> u64 { self.state.peek_action_seq() }
     pub fn next_action_seq(&mut self) -> u64 { self.state.next_action_seq() }
     pub fn set_stamp_preview(&mut self, id: u32, tex: Option<(u64, f32)>) -> bool {
         self.state.bubbles.set_stamp_preview(id, tex)
@@ -1384,7 +1385,8 @@ impl WorkspaceHost {
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                     }
                     AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::PaletteCommand { request, command: layer_ui::PaletteCommand::RenameColor { id } })) => {
-                        let ack_floor = self.next_action_seq();
+                        let prior = out.ops.iter().filter(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_) | SessionCommand::Proof(_)))).count() as u64;
+                        let ack_floor = self.peek_action_seq() + prior;
                         if self.state.panels.arm_palette_name(request, id, ack_floor) {
                             out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                         }
@@ -1401,6 +1403,13 @@ impl WorkspaceHost {
                             out.needs_rebuild = true;
                             out.a11y_changed = true;
                         }
+                    }
+                    AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::Layer { action: LayerAction::BeginRename { .. } | LayerAction::Rename { .. } | LayerAction::CancelRename })) => {
+                        let target = if let UiAction::Layer { action: LayerAction::BeginRename { id } } = &a { Some(*id) } else { None };
+                        let prior = out.ops.iter().filter(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_) | SessionCommand::Proof(_)))).count() as u64;
+                        let ack_floor = self.peek_action_seq() + prior;
+                        self.state.panels.arm_layer_rename(target, ack_floor);
+                        out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                     }
                     AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
                     AppIntent::Copy { text, target } => {

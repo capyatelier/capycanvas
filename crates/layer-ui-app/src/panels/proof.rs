@@ -46,7 +46,7 @@ pub struct ProofPanel {
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
     dial_drag: Option<ProofDialDrag>,
-    optimistic_sdr: Option<(SdrRendition, Option<u64>)>,
+    optimistic_sdr: ctk::OptimisticValue<SdrRendition>,
     last_part_click: DoubleClickTracker<u8>,
     revision: u64,
 }
@@ -55,13 +55,13 @@ impl Default for ProofPanel { fn default() -> Self { Self::new(crate::panel_ctx:
 impl ProofPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
         let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber(_)));
-        Self { sliders, scroll: ScrollView::new(scroll_key), dial_drag: None, optimistic_sdr: None, last_part_click: DoubleClickTracker::new(), revision: 0 }
+        Self { sliders, scroll: ScrollView::new(scroll_key), dial_drag: None, optimistic_sdr: ctk::OptimisticValue::new(), last_part_click: DoubleClickTracker::new(), revision: 0 }
     }
-    pub(crate) fn optimistic_sdr(&self) -> Option<SdrRendition> { self.optimistic_sdr.map(|(r, _)| r) }
+    pub(crate) fn optimistic_sdr(&self) -> Option<SdrRendition> { self.optimistic_sdr.get().copied() }
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
     fn commit_dial(&mut self, next: SdrRendition, seq: Option<u64>, msg: AppIntent) -> Update<AppIntent> {
-        self.optimistic_sdr = Some((next, seq));
+        self.optimistic_sdr.set(next, seq);
         self.bump();
         Update::intent(msg)
     }
@@ -70,7 +70,7 @@ impl ProofPanel {
         let mut upd = cancel_slider_group(&mut self.sliders);
         upd.merge(self.scroll.cancel_drag());
         if let Some(drag) = self.dial_drag.take() {
-            self.optimistic_sdr = None;
+            self.optimistic_sdr.clear();
             self.bump();
             upd.merge(Update::intent(drag.dial_msg(ContactPhase::Cancel, drag.local(drag.origin))).with_release());
         }
@@ -80,7 +80,7 @@ impl ProofPanel {
 
 impl PanelModule for ProofPanel {
     fn extra_revision(&self) -> u64 { self.revision }
-    fn has_extra_interaction(&self) -> bool { self.dial_drag.is_some() || self.optimistic_sdr.is_some_and(|(_, s)| s.is_some()) }
+    fn has_extra_interaction(&self) -> bool { self.dial_drag.is_some() || self.optimistic_sdr.has_ack_floor() }
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
@@ -168,8 +168,7 @@ impl PanelModule for ProofPanel {
 
             PanelEvent::Reconcile { snapshot, .. } => {
                 let _ = self.sliders.reconcile(snapshot.acked_action_seq);
-                if let Some((_, Some(seq))) = self.optimistic_sdr && snapshot.acked_action_seq >= seq {
-                    self.optimistic_sdr = None;
+                if self.optimistic_sdr.reconcile(snapshot.acked_action_seq) {
                     self.bump();
                 }
                 Update::ignored()

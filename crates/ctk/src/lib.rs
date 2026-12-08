@@ -44,7 +44,7 @@ pub use coords::{
 };
 pub use dispatch::{
     CaptureCursorPolicy, CaptureTransition, ContactDevice, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS,
-    DoubleClickPolicy, DoubleClickTracker, Effect, MouseButton, OptimisticDrag, ActivateOn, Activation, ContainerDrag, ContainerHandle,
+    DoubleClickPolicy, DoubleClickTracker, Effect, MouseButton, AckedSeq, OptimisticDrag, OptimisticValue, ActivateOn, Activation, ContainerDrag, ContainerHandle,
     PointerEvent, PointerPhase, PointerSource, ScrollInput, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{

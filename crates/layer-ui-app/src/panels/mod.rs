@@ -678,9 +678,21 @@ impl PanelRegistry {
     }
 
     pub(crate) fn release_rename_owner(&mut self, mount: MountId) {
-        if self.rename_owner == Some(mount) {
+        if self.rename_owner == Some(mount) && !self.layers(mount).is_some_and(LayersPanel::has_pending_rename) {
             self.rename_owner = None;
         }
+    }
+
+    pub(crate) fn arm_layer_rename(&mut self, target: Option<u64>, ack_floor: u64) -> bool {
+        if let Some(mount) = self.rename_owner && let Some(layers) = self.layers_mut(mount)
+            && layers.arm_rename_ack(target, ack_floor)
+        {
+            return true;
+        }
+        self.instances.values_mut().any(|i| match &mut i.body {
+            PanelBody::Layers(layers) => layers.arm_rename_ack(target, ack_floor),
+            _ => false,
+        })
     }
 
     fn select_rename_owner(&mut self, preferred: Option<MountId>) -> Option<MountId> {
@@ -898,7 +910,10 @@ impl PanelRegistry {
             inst.body.reconcile(snapshot, scale, Some(mount) == owner);
             changed |= inst.body.revision() != before;
         }
-        if snapshot.document.layer_tools.rename_layer.is_none() && self.rename_owner_layers().is_none() {
+        if snapshot.document.layer_tools.rename_layer.is_none()
+            && self.rename_owner_layers().is_none()
+            && !self.rename_owner.is_some_and(|m| self.layers(m).is_some_and(LayersPanel::has_pending_rename))
+        {
             self.rename_owner = None;
         }
         changed

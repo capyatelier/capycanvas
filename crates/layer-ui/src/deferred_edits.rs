@@ -21,6 +21,7 @@ pub(super) struct DeferredEdit {
     drawing: (u64, u64),
     pub(super) input: EditInput,
     capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>,
+    pub(super) action_seq: Option<u64>,
 }
 
 #[derive(Default)]
@@ -248,10 +249,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.defer_captured(input, None);
     }
     fn defer_captured(&mut self, input: EditInput, capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>) {
+        let action_seq = matches!(input, EditInput::Action(_)).then(|| self.active_dispatch_seq.take()).flatten();
         self.deferred_edits.push_back(DeferredEdit {
             drawing: (self.engine.document().owner, self.state.document_file.epoch),
             input,
             capture,
+            action_seq,
         });
     }
     fn pen_edit(&self, event: PenEvent) -> EditInput {
@@ -681,10 +684,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                         },
                     };
                     let applying = mode_command(&action) == Some(CommandId::ApplyTransform);
+                    let previous_seq = self.active_dispatch_seq;
+                    self.active_dispatch_seq = edit.action_seq;
                     let result = match capture {
                         Some(capture) => self.with_wet_capture(capture, |session| session.dispatch(action)),
                         None => self.dispatch(action),
                     };
+                    self.active_dispatch_seq = previous_seq;
                     match result {
                         Ok(change) => changed |= change.regions,
                         Err(error) => { if applying { self.deferred_edits.append(&mut deferred); self.discard_mode_actions(); } self.notify(error); changed |= regions::COMMANDS; }

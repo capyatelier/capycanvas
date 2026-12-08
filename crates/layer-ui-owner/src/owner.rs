@@ -699,7 +699,7 @@ struct OwnerRuntime {
     dismissing_contacts: Vec<(ToolKind, u64)>,
     touch_seq: u64,
     pinch_anchor: Option<([f32; 2], f32)>,
-    action_seq: u64,
+    action_seq: ctk::AckedSeq,
     last_camera_moving: bool,
     last_canvas_cursor: ctk_scene::CursorIcon,
     env_dark_override: Option<bool>,
@@ -1433,7 +1433,6 @@ impl OwnerRuntime {
     fn poll_color_adoption(&mut self) {
         match self.requests.poll_colors(&mut self.drawing_tabs, &mut self.session) {
             Ok(Some(change)) => {
-                self.action_seq += 1;
                 self.publish_snapshot(change, SnapshotSource::Action);
             }
             Ok(None) => self.publish_progress(),
@@ -1558,7 +1557,6 @@ impl OwnerRuntime {
             regions: layer_ui::regions::ALL | std::mem::take(&mut self.pending_regions),
             ..Default::default()
         };
-        self.action_seq += 1;
         self.publish_snapshot(full_change, SnapshotSource::Action);
     }
 
@@ -1579,13 +1577,36 @@ impl OwnerRuntime {
         }
     }
 
+    fn sync_acked_seq(&mut self) -> u64 {
+        self.action_seq.reconcile(self.session.earliest_deferred_action_seq());
+        self.action_seq.get()
+    }
+
+    fn publish_acked_session(&mut self, mut change: UiChange, include_proof: bool) -> UiSnapshot {
+        change.regions |= std::mem::take(&mut self.batch_regions);
+        let ack = self.sync_acked_seq();
+        if include_proof {
+            let proof = self.proof.revision(self.session.engine().backend().proof_owner);
+            self.snapshot.publish_session_with_proof(
+                &mut self.session, change, ack, Some(proof), |session| self.proof.sync(session),
+            )
+        } else {
+            self.snapshot.publish_session(&mut self.session, change, ack)
+        }
+    }
+
     fn publish_snapshot(&mut self, mut change: UiChange, source: SnapshotSource) {
-        let force_notify_ui = matches!(source, SnapshotSource::Action);
+        let batched = std::mem::take(&mut self.batch_force_notify);
+        let ack_advanced = self.sync_acked_seq() != self.snapshot.acked_action_seq;
+        let force_notify_ui = matches!(source, SnapshotSource::Action) || batched || ack_advanced;
+        let effective_source = if force_notify_ui { SnapshotSource::Action } else { source };
+        change.regions |= std::mem::take(&mut self.batch_regions);
         if force_notify_ui { self.update_cursor(); }
         if change.regions & layer_ui::regions::SETTINGS != 0 { self.request_language(); }
         self.dispatch_host_requests(&mut change);
         if self.awaiting_document_frame.is_some() {
             self.pending_regions |= change.regions;
+            self.batch_force_notify |= batched;
             return;
         }
         let headroom = self.session.renderer_mut().display_headroom;
@@ -1601,9 +1622,7 @@ impl OwnerRuntime {
             self.brush_preview.pending = self.brush_preview.enabled();
             self.brush_pad.pending = self.brush_pad.enabled();
         }
-        let proof = self.proof.revision(self.session.engine().backend().proof_owner);
-        let mut next = self.snapshot.publish_session_with_proof(&mut self.session, change, self.action_seq,
-            Some(proof), |session| self.proof.sync(session));
+        let mut next = self.publish_acked_session(change, true);
         next.display_headroom = headroom;
         next.launch.progress = if next.launch.finished { 1.0 } else { self.launch_progress };
         self.sync_tabs_snapshot(&mut next);
@@ -1623,7 +1642,7 @@ impl OwnerRuntime {
             self.view_ui_deferred = true;
             SnapshotDelivery::Defer
         } else {
-            classify_snapshot_delivery(change.regions, source, headroom_changed, active_stroke, same_slot_continuous)
+            classify_snapshot_delivery(change.regions, effective_source, headroom_changed, active_stroke, same_slot_continuous)
         };
         match delivery {
             SnapshotDelivery::SendNow => {
@@ -1831,7 +1850,6 @@ impl OwnerRuntime {
         if switched {
             self.finish_active_session_swap()?;
         }
-        self.action_seq += 1;
         self.publish_snapshot(change, SnapshotSource::Action);
         self.service_document_close();
         Ok(())
@@ -1882,7 +1900,7 @@ impl OwnerRuntime {
         seq: u64,
         accepted_ns: u64,
     ) {
-        self.action_seq = self.action_seq.max(seq);
+        self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
         match layer_ui::proof_panel::apply(&mut self.session, action) {
             Ok(change) => {
                 self.pending_regions |= change.regions;
@@ -1928,7 +1946,7 @@ impl OwnerRuntime {
             })
         {
             regions |= change.regions;
-            self.snapshot = self.snapshot.publish_session(&mut self.session, change, self.action_seq);
+            self.snapshot = self.publish_acked_session(change, false);
         }
         let batch = layer_ui_app::measure_panel_batch(
             &self.snapshot,
@@ -1953,7 +1971,7 @@ impl OwnerRuntime {
     fn publish_measurement(&mut self, change: UiChange) -> u32 {
         let regions = change.regions;
         if regions != 0 {
-            self.snapshot = self.snapshot.publish_session(&mut self.session, change, self.action_seq);
+            self.snapshot = self.publish_acked_session(change, false);
         }
         regions
     }
@@ -1964,19 +1982,20 @@ impl OwnerRuntime {
         seq: u64,
         accepted_ns: u64,
     ) {
-        self.action_seq = self.action_seq.max(seq);
         if let UiAction::PrintProof { document_epoch, drawing, edit } = action {
             let owner = self.session.engine().backend().proof_owner;
             let active = self.drawing_tabs.selected().to_string();
             if document_epoch == self.session.state().document_file.epoch && drawing.as_deref() == Some(active.as_str()) {
                 self.proof.edit(&self.session, owner, edit);
             }
+            self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
             self.batch_regions |= layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS;
             self.batch_force_notify = true;
             self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
             return;
         }
         if !self.workspace_admits(&action) {
+            self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
             self.batch_force_notify = true;
             self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
             return;
@@ -1996,7 +2015,9 @@ impl OwnerRuntime {
                 ..
             }
         );
-        match self.session.dispatch_user_action(action) {
+        let result = self.session.dispatch_user_action_with_seq(action, seq);
+        self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
+        match result {
             Ok(mut change) => {
                 self.dispatch_host_requests(&mut change);
                 self.pending_regions |= change.regions;
@@ -2008,9 +2029,7 @@ impl OwnerRuntime {
                         & (layer_ui::regions::LAYOUT | layer_ui::regions::CUSTOMIZATION))
                         != 0
                 {
-                    self.snapshot = self
-                        .snapshot
-                        .publish_session(&mut self.session, change, self.action_seq);
+                    self.snapshot = self.publish_acked_session(change, false);
                     let measured = self.sync_host_measurements();
                     change.regions |= measured;
                     self.pending_regions |= measured;
@@ -2048,16 +2067,13 @@ impl OwnerRuntime {
         if change.regions == 0 && !change.needs_present() {
             return false;
         }
-        self.action_seq += 1;
         self.pending_regions |= change.regions;
         if change.needs_present() {
             self.needs_present = true;
         }
         if (change.regions & (layer_ui::regions::LAYOUT | layer_ui::regions::CUSTOMIZATION)) != 0 {
             self.last_panel_batch = None;
-            self.snapshot = self
-                .snapshot
-                .publish_session(&mut self.session, change, self.action_seq);
+            self.snapshot = self.publish_acked_session(change, false);
             let measured = self.sync_host_measurements();
             change.regions |= measured;
             self.pending_regions |= measured;
@@ -2087,7 +2103,6 @@ impl OwnerRuntime {
 
     fn surface_host_error(&mut self, error: String) {
         self.session.set_host_error(Some(error));
-        self.action_seq += 1;
         let change = UiChange {
             revision: self.session.state().revision,
             regions: layer_ui::regions::HOST
@@ -2111,7 +2126,6 @@ impl OwnerRuntime {
         self.needs_present = false;
         self.waiting_for_worker = false;
         self.awaiting_document_frame = None;
-        self.action_seq += 1;
         let change = UiChange {
             revision: self.session.state().revision,
             regions: layer_ui::regions::HOST | layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS | layer_ui::regions::BRUSH,
@@ -2130,7 +2144,6 @@ impl OwnerRuntime {
         }
         match self.session.request_session_close() {
             Ok(change) => {
-                self.action_seq += 1;
                 self.publish_snapshot(change, SnapshotSource::Action);
                 self.close_state = WindowCloseState::AwaitingSessionCapture;
                 self.advance_window_close();
@@ -2153,7 +2166,6 @@ impl OwnerRuntime {
             match self.session.request_file_drop(layer_ui::ImportIntent::Open) {
                 Ok((request, change)) => {
                     self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, (files, None, None));
-                    self.action_seq += 1;
                     self.publish_snapshot(change, SnapshotSource::Action);
                 }
                 Err(error) => self.surface_host_error(error),
@@ -2165,7 +2177,6 @@ impl OwnerRuntime {
 
     fn publish_document_close_reset(&mut self) {
         let reset = self.session.reset_document_close();
-        self.action_seq += 1;
         self.publish_snapshot(reset, SnapshotSource::Action);
     }
 
@@ -2209,7 +2220,6 @@ impl OwnerRuntime {
         decision: layer_ui::CloseDecision,
     ) -> Result<(), String> {
         let change = self.session.respond_document_close(id, decision)?;
-        self.action_seq += 1;
         self.publish_snapshot(change, SnapshotSource::Action);
         self.service_document_close();
         self.drain_queued_requests();
@@ -2262,7 +2272,6 @@ impl OwnerRuntime {
             let reset = self.session.reset_document_close();
             self.close_state = WindowCloseState::Open;
             self.workspace_input(WorkspaceInput::Resume, now);
-            self.action_seq += 1;
             self.publish_snapshot(reset, SnapshotSource::Action);
         }
     }
@@ -2555,7 +2564,6 @@ impl OwnerRuntime {
 
     fn apply_input(&mut self, input: layer_ui::UiInput) {
         if let Ok(reply) = self.session.input(input) && (reply.change.regions != 0 || reply.change.needs_present()) {
-            self.action_seq += 1;
             self.publish_snapshot(reply.change, SnapshotSource::Action);
         }
     }
@@ -2579,15 +2587,12 @@ impl OwnerRuntime {
         if pressed && (handled || change.regions != 0 || change.needs_present()) {
             self.shell.note_key_handled();
         }
-        self.action_seq += 1;
         self.pending_regions |= change.regions;
         if change.needs_present() || (change.regions & layer_ui::regions::CAMERA) != 0 {
             self.needs_present = true;
         }
         if (change.regions & (layer_ui::regions::LAYOUT | layer_ui::regions::CUSTOMIZATION)) != 0 {
-            self.snapshot = self
-                .snapshot
-                .publish_session(&mut self.session, change, self.action_seq);
+            self.snapshot = self.publish_acked_session(change, false);
             let measured = self.sync_host_measurements();
             change.regions |= measured;
             self.pending_regions |= measured;
@@ -2649,16 +2654,16 @@ impl OwnerRuntime {
         self.needs_present = true;
         self.waiting_for_worker = false;
         self.prepare_startup()?;
-        self.action_seq += 1;
         let full_change = UiChange {
             revision: self.session.state().revision,
             regions: layer_ui::regions::ALL,
             ..Default::default()
         };
+        let ack = self.sync_acked_seq();
         let mut snap = UiSnapshot::from_state(self.session.state(), full_change, 0).publish_session(
             &mut self.session,
             full_change,
-            self.action_seq,
+            ack,
         );
         snap.display_headroom = self.session.renderer_mut().display_headroom;
         snap.recording_button = self.snapshot.recording_button;
@@ -3162,7 +3167,7 @@ impl OwnerRuntime {
             dismissing_contacts: Default::default(),
             touch_seq: 0,
             pinch_anchor: None,
-            action_seq: 0,
+            action_seq: ctk::AckedSeq::new(),
             last_camera_moving: false,
             last_canvas_cursor: ctk_scene::CursorIcon::Default,
             env_dark_override: dark_theme_override_from_env(),
@@ -3486,7 +3491,6 @@ impl OwnerLoopState {
                 self.rt.note_action_continuity(&action, now_ns);
                 let res = match self.rt.session.dispatch_user_action(action) {
                     Ok(mut change) => {
-                        self.rt.action_seq += 1;
                         self.rt.pending_regions |= change.regions;
                         if change.needs_present() {
                             self.rt.needs_present = true;
@@ -3495,9 +3499,7 @@ impl OwnerLoopState {
                             & (layer_ui::regions::LAYOUT | layer_ui::regions::CUSTOMIZATION))
                             != 0
                         {
-                            self.rt.snapshot = self.rt.snapshot.publish_session(
-                                &mut self.rt.session, change, self.rt.action_seq,
-                            );
+                            self.rt.snapshot = self.rt.publish_acked_session(change, false);
                             let measured = self.rt.sync_host_measurements();
                             change.regions |= measured;
                             self.rt.pending_regions |= measured;
@@ -3530,7 +3532,6 @@ impl OwnerLoopState {
             OwnerMsg::HostCompleted(completion) => {
                 match self.rt.requests.complete(&mut self.rt.drawing_tabs, &mut self.rt.session, completion) {
                     Ok(Some(change)) => {
-                        self.rt.action_seq += 1;
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
                         self.rt.service_document_close();
                     }
@@ -3548,7 +3549,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
             OwnerMsg::SystemSettings(settings) => {
-                let (seq, now_ns) = (self.rt.action_seq, self.rt.now_ns());
+                let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
                 for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
                 let _ = self.rt.ui_tx.send(UiMsg::App(gesture_policy(&settings), Delivery::BeforeRender));
                 self.rt.system = settings;
@@ -3670,7 +3671,6 @@ impl OwnerLoopState {
                 let scale = self.rt.scale.factor();
                 match self.rt.drop_files(files, target, layer_core::Point { x: x * scale, y: y * scale }) {
                     Ok(Some(change)) => {
-                        self.rt.action_seq += 1;
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
                     }
                     Ok(None) => {}
@@ -3687,7 +3687,6 @@ impl OwnerLoopState {
                     Ok(prompt) if !cancelled => {
                         match self.rt.requests.prompt(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, prompt) {
                             Ok(Some(change)) => {
-                                self.rt.action_seq += 1;
                                 self.rt.publish_snapshot(change, SnapshotSource::Action);
                             }
                             Ok(None) => self.rt.publish_progress(),
@@ -3714,7 +3713,6 @@ impl OwnerLoopState {
                 });
                 match self.rt.requests.opened(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, result) {
                     Ok(Some(change)) => {
-                        self.rt.action_seq += 1;
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
                     }
                     Ok(None) => self.rt.publish_progress(),
@@ -3732,7 +3730,7 @@ impl OwnerLoopState {
             OwnerMsg::WindowCloseRequested => {
                 match self.rt.session.phone_layout().and_then(|_| layer_ui_app::page_dialog_dismissal(&self.rt.snapshot)) {
                     Some(dismiss) => {
-                        let (seq, now_ns) = (self.rt.action_seq, self.rt.now_ns());
+                        let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
                         self.rt.handle_dispatch_async(dismiss, seq, now_ns);
                     }
                     None => self.rt.request_window_close(),
@@ -3993,7 +3991,9 @@ impl ModelApp for OwnerLoopState {
         {
             ctk_runtime::platform::report_error(format_args!("capy-owner canvas stop failed: {stop}"));
         }
-        if (self.rt.session.renderer_mut().display_headroom - self.rt.snapshot.display_headroom).abs() > 1e-4 {
+        if (self.rt.session.renderer_mut().display_headroom - self.rt.snapshot.display_headroom).abs() > 1e-4
+            || self.rt.sync_acked_seq() != self.rt.snapshot.acked_action_seq
+        {
             let change = UiChange { revision: self.rt.session.state().revision, ..Default::default() };
             self.rt.publish_snapshot(change, SnapshotSource::Action);
         }
@@ -4602,6 +4602,90 @@ mod tests {
         let stopped = Localizer::shared(UiLanguage::English).text(layer_ui::MessageId::COMMON_CANVAS_STOPPED).to_string();
         assert_eq!(owner.notice(), Some(stopped), "the failure wake alone tells the painter the canvas stopped");
         assert_eq!(owner_spawns(&owner), before + 1, "the failure wake alone respawns the canvas once");
+    }
+
+    #[test]
+    fn owner_local_events_never_advance_acked_ui_action_seq() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        assert_eq!(owner.action_seq(), 0);
+        assert_eq!(owner.runtime().snapshot.acked_action_seq, 0);
+
+        owner.send(OwnerMsg::Pointer {
+            id: 1,
+            phase: layer_ui::ContactPhase::Down,
+            button: layer_ui::PointerButton::Primary,
+            position_physical: [600.0, 400.0],
+            time_ns: 1_000_000,
+        });
+        owner.send(OwnerMsg::Pointer {
+            id: 1,
+            phase: layer_ui::ContactPhase::Up,
+            button: layer_ui::PointerButton::Primary,
+            position_physical: [600.0, 400.0],
+            time_ns: 2_000_000,
+        });
+        owner.settle(64);
+        assert_eq!(owner.action_seq(), 0);
+        assert_eq!(owner.runtime().snapshot.acked_action_seq, 0);
+
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::Invoke { command: layer_ui::CommandId::AddLayer },
+            seq: 5,
+            accepted_ns: 3_000_000,
+        });
+        owner.settle(64);
+        assert_eq!(owner.action_seq(), 5);
+        assert_eq!(owner.runtime().snapshot.acked_action_seq, 5);
+
+        let layer_id = owner.runtime().snapshot.document.layers[0].id;
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::Layer { action: layer_ui::LayerAction::BeginRename { id: layer_id } },
+            seq: 6,
+            accepted_ns: 4_000_000,
+        });
+        owner.settle(64);
+        assert_eq!(owner.runtime().snapshot.document.layer_tools.rename_layer, Some(layer_id));
+        while owner.ui.try_recv().is_ok() {}
+
+        owner.send(OwnerMsg::Pointer {
+            id: 2,
+            phase: layer_ui::ContactPhase::Down,
+            button: layer_ui::PointerButton::Primary,
+            position_physical: [600.0, 400.0],
+            time_ns: 6_000_000,
+        });
+        owner.turn();
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::Layer { action: layer_ui::LayerAction::Rename { id: layer_id, name: "Renamed".into() } },
+            seq: 7,
+            accepted_ns: 6_500_000,
+        });
+        owner.turn();
+        assert_eq!(owner.action_seq(), 6);
+        assert_eq!(owner.runtime().snapshot.acked_action_seq, 6);
+        owner.send(OwnerMsg::Pointer {
+            id: 2,
+            phase: layer_ui::ContactPhase::Up,
+            button: layer_ui::PointerButton::Primary,
+            position_physical: [600.0, 400.0],
+            time_ns: 7_000_000,
+        });
+        owner.settle(64);
+        assert_eq!(owner.action_seq(), 7);
+
+        let mut saw_acked = false;
+        for msg in owner.ui.try_iter() {
+            if let UiMsg::Snapshot(snap) = msg && snap.acked_action_seq >= 7 {
+                saw_acked = true;
+                assert_eq!(snap.document.layer_tools.rename_layer, None, "acked snapshot must never carry stale rename_layer");
+                assert_eq!(snap.document.layers[0].label, "Renamed", "acked snapshot must carry updated layer label");
+            }
+        }
+        assert!(saw_acked);
     }
 
     #[test]

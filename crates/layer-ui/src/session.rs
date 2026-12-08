@@ -349,6 +349,7 @@ pub struct UiSession<R: CanvasRenderer> {
     brush_settings: Option<crate::brush_settings::BrushSettingsSession>,
     brush_pad: Option<crate::toolbar_preview::PadGeometry>,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
+    active_dispatch_seq: Option<u64>,
     wet_waits: deferred_edits::WetWaits,
     switch_contacts: deferred_edits::SwitchContacts,
     selection_masks: selection_masks::SelectionMasks,
@@ -649,6 +650,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             brush_settings: None,
             brush_pad: None,
             deferred_edits: Default::default(),
+            active_dispatch_seq: None,
             wet_waits: Default::default(),
             switch_contacts: Default::default(),
             selection_masks: Default::default(),
@@ -3167,6 +3169,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             Err(error) if !host_report=>{self.notify(error);Ok(self.changed(0,false))},
             result=>result,
         }
+    }
+
+    pub fn dispatch_user_action_with_seq(&mut self, action: UiAction, seq: u64) -> Result<UiChange, String> {
+        let previous = std::mem::replace(&mut self.active_dispatch_seq, (seq > 0).then_some(seq));
+        let result = self.dispatch_user_action(action);
+        self.active_dispatch_seq = previous;
+        result
+    }
+
+    pub fn earliest_deferred_action_seq(&self) -> Option<u64> {
+        self.deferred_edits.iter().filter_map(|edit| edit.action_seq).min()
     }
 
     fn dispatch_inner(&mut self, action: UiAction) -> Result<UiChange, String> {

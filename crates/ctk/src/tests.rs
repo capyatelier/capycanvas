@@ -3973,3 +3973,50 @@ fn a_horizontal_scroll_offsets_hits_sideways_and_scrolls_by_wheel_and_drag_along
     assert_eq!(moved.effects_vec(), vec![Effect::ScrollTo(ScrollAreaKey(5), 70.0)], "a finger moving left 40 px pans 40 px, ignoring the vertical wobble");
 }
 
+#[test]
+fn optimistic_value_suppresses_stale_snapshots_until_acknowledged() {
+    let mut state: crate::OptimisticValue<Option<u64>> = crate::OptimisticValue::new();
+    let authoritative_closed = None;
+    let authoritative_open = Some(7);
+
+    state.set(Some(7), None);
+    assert!(state.arm_ack(10));
+    assert!(!state.arm_ack(11));
+    assert_eq!(*state.resolve(&authoritative_closed), Some(7));
+    assert!(!state.reconcile(9));
+    assert_eq!(*state.resolve(&authoritative_closed), Some(7));
+
+    state.set(None, Some(15));
+    for stale_seq in [9, 10, 14] {
+        assert!(!state.reconcile(stale_seq));
+        assert_eq!(*state.resolve(&authoritative_open), None);
+    }
+
+    assert!(state.reconcile(15));
+    assert!(!state.is_pending());
+    assert_eq!(*state.resolve(&authoritative_closed), None);
+}
+
+#[test]
+fn acked_seq_holds_watermark_below_deferred_actions_until_they_settle() {
+    let mut ack = crate::AckedSeq::new();
+    assert_eq!(ack.get(), 0);
+
+    ack.acknowledge(10, None);
+    assert_eq!(ack.get(), 10);
+
+    ack.acknowledge(12, Some(12));
+    assert_eq!(ack.get(), 10);
+
+    ack.acknowledge(13, Some(12));
+    assert_eq!(ack.get(), 10);
+
+    ack.acknowledge(14, Some(12));
+    assert_eq!(ack.get(), 10);
+
+    ack.reconcile(Some(14));
+    assert_eq!(ack.get(), 13);
+
+    ack.reconcile(None);
+    assert_eq!(ack.get(), 14);
+}

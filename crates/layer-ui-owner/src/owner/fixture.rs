@@ -13,11 +13,14 @@ impl LoopWaker for ManualWaker {
     fn wait_until(&self, _: Option<u64>) {}
 }
 
-struct DetachedShell;
+struct DetachedShell(Arc<std::sync::atomic::AtomicU64>);
 
 impl ShellHandle for DetachedShell {
     fn send(&self, _: ShellCmd) {}
     fn stop(&self) {}
+    fn note_key_handled(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 struct DetachedParent;
@@ -142,6 +145,7 @@ pub(super) struct OwnerFixture {
     pub(super) ui: mpsc::Receiver<UiMsg>,
     comp: mpsc::Receiver<CompMsg>,
     tasks: Vec<BrowserTask>,
+    keys_handled: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl OwnerFixture {
@@ -201,13 +205,14 @@ impl OwnerFixture {
         let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), browser });
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
         let (renderer, worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
+        let keys_handled = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let init = OwnerInit {
             loop_host: lanes.clone(),
             parent: Arc::new(DetachedParent),
             surface_lease: Arc::new(()),
             services: Arc::new(services),
             platform: platform.clone(),
-            shell: Arc::new(DetachedShell),
+            shell: Arc::new(DetachedShell(Arc::clone(&keys_handled))),
             initial_logical,
             initial_scale: 1.0,
             form_factor: ctk_runtime::platform::FormFactor::Desktop,
@@ -226,7 +231,7 @@ impl OwnerFixture {
             closing_until: None,
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, clock, ui, comp, tasks: Vec::new() }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, clock, ui, comp, tasks: Vec::new(), keys_handled }
     }
 
     pub(super) fn deliver(&mut self) {
@@ -341,7 +346,11 @@ impl OwnerFixture {
     }
 
     pub(super) fn action_seq(&self) -> u64 {
-        self.body.app().rt.action_seq
+        self.body.app().rt.action_seq.get()
+    }
+
+    pub(super) fn keys_handled(&self) -> u64 {
+        self.keys_handled.load(Ordering::Acquire)
     }
 
     pub(super) fn asked_to_show_drawings(&self) -> bool {

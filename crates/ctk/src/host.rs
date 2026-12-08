@@ -284,6 +284,10 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         self.hover_sample.map(|sample| (sample.pos, sample.source, sample.modifiers))
     }
 
+    pub fn peek_action_seq(&self) -> u64 {
+        self.next_action_seq
+    }
+
     pub fn next_action_seq(&mut self) -> u64 {
         let seq = self.next_action_seq;
         self.next_action_seq += 1;
