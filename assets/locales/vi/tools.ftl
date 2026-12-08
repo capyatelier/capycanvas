@@ -582,3 +582,26 @@ brush-library-a11y-set = { $name }, { $tool }, { $position } trên { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } trên { $total }
 brush-library-import-skipped-one = Đã bỏ qua 1 tham chiếu cọ hoặc bộ không khả dụng
 brush-library-import-skipped-many = Đã bỏ qua { $count } tham chiếu cọ hoặc bộ không khả dụng
+brush-library-move-to-tool = Chuyển sang công cụ
+brush-library-delete-set-title = Xóa “{ $name }”?
+brush-library-delete-set-own-body = Các cọ của bạn trong bộ này sẽ bị xóa. Cọ có sẵn sẽ quay về bộ gốc của chúng.
+brush-library-delete-set-and-brushes = Xóa bộ và các cọ trong bộ
+brush-library-move-brushes-and-delete = Chuyển cọ rồi xóa
+brush-library-delete-set-destination = Chuyển cọ đến
+brush-library-delete-set-no-destination = Không có bộ tương thích nào khác
+brush-library-copy-selected = { $count ->
+    [0] Sao chép cọ
+   *[other] Sao chép { $count } cọ
+}
+brush-library-selected-count = Đã chọn { $count }
+brush-library-restore-layout-body = Các bộ và cọ có sẵn trở về thứ tự và trạng thái hiển thị mặc định. Bộ, cọ và thiết lập của riêng bạn vẫn giữ nguyên.
+brush-library-restore-layout-confirm = Khôi phục bố cục
+brush-library-no-matches = Không có cọ nào khớp
+brush-library-recent-empty = Cọ bạn dùng để vẽ sẽ hiện tại đây
+brush-library-add-brushes-title = Thêm cọ vào { $set }
+brush-library-preview-size = Cỡ xem trước
+brush-library-step-delete-many = Xóa { $count } cọ
+brush-library-active-hidden = Cọ đang dùng đang bị ẩn
+brush-library-new-or-manage = Bộ mới hoặc quản lý cọ
+brush-library-edit-brush-chevron = Chỉnh sửa { $name }
+brush-library-hidden-badge = Đã ẩn

@@ -38,6 +38,11 @@ impl BubblePull {
     }
     pub(crate) fn contact(&self) -> ctk::PointerSource { self.pull.contact() }
     pub(crate) fn is_pulled(&self) -> bool { self.pull.is_pulled() }
+    pub(crate) fn cancel(&self, position: [f32; 2], viewport: [f32; 2]) -> Option<AppIntent> {
+        self.is_pulled().then(|| AppIntent::from(UiAction::Bubble {
+            action: BubbleAction::Drag { grab: self.grab, phase: ContactPhase::Cancel, position, viewport, velocity: None },
+        }))
+    }
     pub(crate) fn track(&mut self, event: &PointerEvent) -> (ctk::PullStep, Update<AppIntent>) {
         use ctk::PullStep as S;
         let pulled = self.pull.is_pulled();

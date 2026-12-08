@@ -91,7 +91,8 @@ const RECT_LOOKUP_ALLOW: [(&str, usize, &str); 8] = [
     ("layer-ui-app/src/workspace.rs", 2, "audit 7: rect lookups use the scroll-aware rect_of"),
 ];
 
-const APP_DEADLINE_ALLOW: [(&str, usize, &str); 1] = [
+const APP_DEADLINE_ALLOW: [(&str, usize, &str); 2] = [
+    ("layer-ui-app/src/drawers.rs", 2, "audit 6: drawer slide progress moves onto ctk Transition"),
     ("layer-ui-app/src/host.rs", 6, "audit 5: held-key repeat moves onto ctk deadlines"),
 ];
 
@@ -208,7 +209,7 @@ fn g6_rect_lookups_use_rect_of() {
 
 #[test]
 fn g7_deadlines_are_scheduled_through_ctk() {
-    let found = scan_in(&APP_AND_KIT[..1], |line| count(line, &["now_ns >=", "deadline", "next_timer_ns"])
+    let found = scan_in(&APP_AND_KIT[..1], |line| count(line, &["now_ns >=", "now_ns.saturating_sub(", "deadline", "next_timer_ns"])
         + usize::from(line.contains("saturating_add(") && line.contains("_000_000")));
     assert_allowed("G7 app deadlines", found, &APP_DEADLINE_ALLOW);
 }

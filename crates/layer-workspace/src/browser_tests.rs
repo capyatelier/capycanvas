@@ -630,6 +630,7 @@ fn browser_transactions_match_sqlite_contract() {
                 op: Box::new(layer_ui::BrushLibraryOp::DeleteSet {
                     set: own_set,
                     mode: layer_ui::DeleteSetMode::DeleteOwnReturnBuiltins,
+                    expected_generation: None,
                 }),
                 language: layer_ui::UiLanguage::English,
             },

@@ -582,3 +582,27 @@ brush-library-a11y-set = { $name }, { $tool }, { $position } di { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } di { $total }
 brush-library-import-skipped-one = Ignorato 1 riferimento a pennello o set non disponibile
 brush-library-import-skipped-many = Ignorati { $count } riferimenti a pennelli o set non disponibili
+brush-library-move-to-tool = Sposta nello strumento
+brush-library-delete-set-title = Eliminare «{ $name }»?
+brush-library-delete-set-own-body = I tuoi pennelli in questo set saranno eliminati. I pennelli predefiniti torneranno ai rispettivi set originali.
+brush-library-delete-set-and-brushes = Elimina set e i suoi pennelli
+brush-library-move-brushes-and-delete = Sposta i pennelli ed elimina
+brush-library-delete-set-destination = Sposta i pennelli in
+brush-library-delete-set-no-destination = Nessun altro set compatibile disponibile
+brush-library-copy-selected = { $count ->
+    [0] Copia pennelli
+    [one] Copia 1 pennello
+   *[other] Copia { $count } pennelli
+}
+brush-library-selected-count = { $count } selezionati
+brush-library-restore-layout-body = I set e i pennelli predefiniti tornano all’ordine e alla visibilità originali. I tuoi set, pennelli e impostazioni restano invariati.
+brush-library-restore-layout-confirm = Ripristina disposizione
+brush-library-no-matches = Nessun pennello corrispondente
+brush-library-recent-empty = I pennelli con cui dipingi compaiono qui
+brush-library-add-brushes-title = Aggiungi pennelli a { $set }
+brush-library-preview-size = Dimensione anteprima
+brush-library-step-delete-many = Elimina { $count } pennelli
+brush-library-active-hidden = Il pennello attivo è nascosto
+brush-library-new-or-manage = Nuovo set o gestisci pennelli
+brush-library-edit-brush-chevron = Modifica { $name }
+brush-library-hidden-badge = Nascosto

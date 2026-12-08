@@ -188,6 +188,13 @@ impl<P, K> PartTable<P, K> {
             .get(&key)
             .map(|&idx| LocalHit::new(mount, LocalHitId(idx as u32), key))
     }
+
+    pub fn find_hit(&self, mount: MountId, pred: impl Fn(&P) -> bool) -> Option<(LocalHit, &P)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .find_map(|(idx, (_, token, part))| pred(part).then_some((LocalHit::new(mount, LocalHitId(idx as u32), *token), part)))
+    }
 }
 
 impl<P, K: Eq + Hash + Clone> PartTable<P, K> {

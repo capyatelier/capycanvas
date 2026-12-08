@@ -17,6 +17,7 @@ pub enum AppPopupKey {
     PanelContext(PanelMenuKey),
     LayerContext { request: u64, target: layer_ui::LayerContextTarget },
     BrushSettings { item: crate::brush_settings::BrushItem, preset: u32 },
+    BrushLibrary { item: crate::brush_library::LibraryItem },
     Dialog(crate::dialogs::DialogItem),
     GalleryItem { index: usize },
     TextEdit,
@@ -46,7 +47,7 @@ impl AppPopupKey {
             Self::CanvasBarMenu { .. } => MenuTarget::CanvasBar,
             Self::ColorContext { target, .. } | Self::Context { target, .. } => MenuTarget::Customization { target: *target },
             Self::LayerContext { .. } => MenuTarget::LayerRow,
-            Self::PanelContext(_) | Self::BrushSettings { .. } | Self::Dialog(_) | Self::GalleryItem { .. } | Self::TextEdit => return None,
+            Self::PanelContext(_) | Self::BrushSettings { .. } | Self::BrushLibrary { .. } | Self::Dialog(_) | Self::GalleryItem { .. } | Self::TextEdit => return None,
         })
     }
 

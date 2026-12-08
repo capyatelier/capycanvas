@@ -583,3 +583,27 @@ brush-library-a11y-set = { $name }, { $tool }, { $position } de { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } de { $total }
 brush-library-import-skipped-one = 1 referência de pincel ou conjunto indisponível ignorada
 brush-library-import-skipped-many = { $count } referências de pincel ou conjunto indisponíveis ignoradas
+brush-library-move-to-tool = Mover para ferramenta
+brush-library-delete-set-title = Excluir “{ $name }”?
+brush-library-delete-set-own-body = Seus pincéis deste conjunto serão excluídos. Os pincéis integrados voltarão aos seus conjuntos originais.
+brush-library-delete-set-and-brushes = Excluir conjunto e seus pincéis
+brush-library-move-brushes-and-delete = Mover pincéis e excluir
+brush-library-delete-set-destination = Mover pincéis para
+brush-library-delete-set-no-destination = Nenhum outro conjunto compatível está disponível
+brush-library-copy-selected = { $count ->
+    [0] Copiar pincéis
+    [one] Copiar 1 pincel
+   *[other] Copiar { $count } pincéis
+}
+brush-library-selected-count = { $count } selecionados
+brush-library-restore-layout-body = Os conjuntos e pincéis integrados voltam à ordem e visibilidade padrão. Seus conjuntos, pincéis e ajustes permanecem intactos.
+brush-library-restore-layout-confirm = Restaurar layout
+brush-library-no-matches = Nenhum pincel encontrado
+brush-library-recent-empty = Os pincéis usados para pintar aparecem aqui
+brush-library-add-brushes-title = Adicionar pincéis a { $set }
+brush-library-preview-size = Tamanho da prévia
+brush-library-step-delete-many = Excluir { $count } pincéis
+brush-library-active-hidden = O pincel ativo está oculto
+brush-library-new-or-manage = Novo conjunto ou gerenciar pincéis
+brush-library-edit-brush-chevron = Editar { $name }
+brush-library-hidden-badge = Oculto

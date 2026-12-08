@@ -582,3 +582,26 @@ brush-library-a11y-set = { $name }，{ $tool }，第 { $position } 项，共 { $
 brush-library-a11y-brush = { $name }，{ $tool } › { $set }，第 { $position } 项，共 { $total } 项
 brush-library-import-skipped-one = 已跳过 1 个不可用的画笔或画笔组引用
 brush-library-import-skipped-many = 已跳过 { $count } 个不可用的画笔或画笔组引用
+brush-library-move-to-tool = 移至工具
+brush-library-delete-set-title = 要删除“{ $name }”吗？
+brush-library-delete-set-own-body = 此组中的自建画笔将被删除，内置画笔会回到原来的画笔组。
+brush-library-delete-set-and-brushes = 删除画笔组及其中画笔
+brush-library-move-brushes-and-delete = 移动画笔并删除
+brush-library-delete-set-destination = 将画笔移至
+brush-library-delete-set-no-destination = 没有其他兼容的画笔组
+brush-library-copy-selected = { $count ->
+    [0] 复制画笔
+   *[other] 复制 { $count } 支画笔
+}
+brush-library-selected-count = 已选择 { $count } 项
+brush-library-restore-layout-body = 内置画笔组和画笔将恢复默认顺序与显示状态，自建画笔组、画笔和设置保持不变。
+brush-library-restore-layout-confirm = 恢复布局
+brush-library-no-matches = 没有匹配的画笔
+brush-library-recent-empty = 绘制时使用过的画笔会显示在这里
+brush-library-add-brushes-title = 向 { $set } 添加画笔
+brush-library-preview-size = 预览大小
+brush-library-step-delete-many = 删除 { $count } 个画笔
+brush-library-active-hidden = 当前画笔已隐藏
+brush-library-new-or-manage = 新建组或管理画笔
+brush-library-edit-brush-chevron = 编辑 { $name }
+brush-library-hidden-badge = 已隐藏

@@ -582,3 +582,27 @@ brush-library-a11y-set = { $name }, { $tool }, { $position } von { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } von { $total }
 brush-library-import-skipped-one = 1 nicht verfügbarer Pinsel- oder Set-Verweis übersprungen
 brush-library-import-skipped-many = { $count } nicht verfügbare Pinsel- oder Set-Verweise übersprungen
+brush-library-move-to-tool = In Werkzeug verschieben
+brush-library-delete-set-title = „{ $name }“ löschen?
+brush-library-delete-set-own-body = Deine Pinsel in diesem Set werden gelöscht. Mitgelieferte Pinsel kehren in ihre ursprünglichen Sets zurück.
+brush-library-delete-set-and-brushes = Set und Pinsel löschen
+brush-library-move-brushes-and-delete = Pinsel verschieben und löschen
+brush-library-delete-set-destination = Pinsel verschieben nach
+brush-library-delete-set-no-destination = Kein anderes kompatibles Set verfügbar
+brush-library-copy-selected = { $count ->
+    [0] Pinsel kopieren
+    [one] 1 Pinsel kopieren
+   *[other] { $count } Pinsel kopieren
+}
+brush-library-selected-count = { $count } ausgewählt
+brush-library-restore-layout-body = Mitgelieferte Sets und Pinsel kehren zu ihrer Standardreihenfolge und -sichtbarkeit zurück. Eigene Sets, Pinsel und Einstellungen bleiben erhalten.
+brush-library-restore-layout-confirm = Anordnung wiederherstellen
+brush-library-no-matches = Keine passenden Pinsel
+brush-library-recent-empty = Pinsel, mit denen du malst, erscheinen hier
+brush-library-add-brushes-title = Pinsel zu { $set } hinzufügen
+brush-library-preview-size = Vorschaugröße
+brush-library-step-delete-many = { $count } Pinsel löschen
+brush-library-active-hidden = Aktiver Pinsel ist ausgeblendet
+brush-library-new-or-manage = Neues Set oder Pinsel verwalten
+brush-library-edit-brush-chevron = { $name } bearbeiten
+brush-library-hidden-badge = Ausgeblendet

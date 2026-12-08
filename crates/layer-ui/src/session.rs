@@ -798,7 +798,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.files.saved_rasters = document_files::SavedRasters::of(&session.engine.document().artwork);
         session.refresh_feedback_config();
         let preset = session.state.brush.preset;
-        session.mutate_session(|m| { m.tools.remember(preset); }).map_err(GateError::into_message)?;
+        match session.mutate_session(|m| { m.tools.remember(preset); }) {
+            Ok(()) => {}
+            Err(GateError::Failed(error)) => return Err(error),
+            Err(GateError::Deferred) => unreachable!("new session has no pending brush op"),
+        }
         session.apply_brush()?;
         session.refresh_document();
         session.histogram_copy();
@@ -930,6 +934,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     command(CommandId::NewToolbar),
                     command(CommandId::ManageToolbars),
                 ],
+                vec![command(CommandId::BrushLibrary)],
                 [CommandId::Drawings, CommandId::NextDrawing, CommandId::PreviousDrawing].into_iter().filter(|id| id.available_on(self.state.platform)).map(command).collect(),
             ],
         };
@@ -938,6 +943,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let panels = menu.sections.remove(0);
             let toolbars = menu.sections.remove(0);
             let toolbar_actions = menu.sections.remove(0);
+            let mut brush_library = menu.sections.remove(0);
             let drawings = menu.sections.remove(0);
             let workspaces = workspace.menu(
                 self.published_idle_gates().workspace,
@@ -946,7 +952,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             );
             let toolbars =
                 ContextMenuItem::submenu(&self.localization().text(MessageId::WORKSPACE_QUICK_ACCESS_TOOLBARS), vec![toolbars, toolbar_actions]);
-            menu.sections = vec![undo, vec![workspaces, toolbars], panels, drawings];
+            let mut manage = vec![workspaces, toolbars];
+            manage.append(&mut brush_library);
+            menu.sections = vec![undo, manage, panels, drawings];
         }
         // Keep the editor entry reachable above the long panel list, also
         // in the recovery menu on a short tablet-sized window.
@@ -3336,11 +3344,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64) -> GateResult<UiChange> {
         if let UiAction::ScopedColorContact { scope, phase, action } = action {
-            return Ok(self.scoped_color_contact(scope, phase, action, |session, action| {
-                session
-                    .dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision)
-                    .map_err(GateError::into_message)
-            })?);
+            return self.scoped_color_contact(scope, phase, action, |session, action| {
+                session.dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision)
+            });
         }
         self.end_holds_for_tool_choice(&action);
         if let UiAction::CommandSearch { action } = action {
@@ -9564,7 +9570,8 @@ mod tests {
                 .tooltip
                 .contains("Restore Starting Layout")
         );
-        assert_eq!(menu.sections[2].len(), 2);
+        assert_eq!(menu.sections[2].len(), 3);
+        assert_eq!(menu.sections[2][2].action, Some(UiAction::Invoke { command: CommandId::BrushLibrary }));
         let toolbars = &menu.sections[2][1];
         assert_eq!(toolbars.label, "Quick Access Toolbars");
         assert!(

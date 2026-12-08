@@ -214,7 +214,7 @@ pub(super) fn sheet<'a>(
         kind: PageButtonKind::Close, class: CapyButton::Standard, enabled: true };
     let layer = page_dialog_node(1);
     Some(PageDialog {
-        class: CapyDialog::Modal, name: title, title, intent, natural: layer_ui::SHORTCUT_SHEET_SIZE, presentation,
+        class: CapyDialog::Modal, name: title, title, subtitle: None, intent, natural: layer_ui::SHORTCUT_SHEET_SIZE, presentation,
         start: None, end: Some(close), footer: Default::default(), height, side,
         form, style: FormStyle::Preferences,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::ShortcutSheet.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
@@ -295,7 +295,7 @@ pub(super) fn import_prompt<'a>(
     };
     let layer = page_dialog_node(1);
     Some(PageDialog {
-        class: CapyDialog::Modal, name: &preview.heading, title: &preview.heading, intent, natural: [0.0; 2], presentation,
+        class: CapyDialog::Modal, name: &preview.heading, title: &preview.heading, subtitle: None, intent, natural: [0.0; 2], presentation,
         start: header.start.map(button), end: header.end.map(button), footer: Default::default(), height: Default::default(), side: None,
         form: Form { blocks: vec![FormBlock::Note(&preview.body)] }, style: FormStyle::Compact,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::KeymapImport.key()), slider_key: PropertyTarget::FormSlider, scrollbars,

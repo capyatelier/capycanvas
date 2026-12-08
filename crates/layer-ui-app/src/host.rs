@@ -141,6 +141,7 @@ impl LayoutTree {
 }
 fn notice_timer(id: Option<u64>) -> u64 { ctk::hash_key(("notice", id)) }
 fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
+fn spring_load_timer() -> u64 { ctk::hash_key("brush-library-spring-load") }
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, CapyTheme);
 
 pub(crate) struct HostState {
@@ -177,6 +178,7 @@ pub(crate) struct HostState {
     pub(crate) configuration_scroll: ScrollView,
     pub(crate) configuration_sliders: crate::panels::AppSliderGroup,
     pub(crate) requested_tile_images: RefCell<Vec<crate::TileImageRequest>>,
+    pub(crate) requested_brush_swatches: RefCell<Vec<u32>>,
     pub(crate) screen_switch: ctk::ScreenSwitch,
     pub(crate) gallery_screen_last: Option<layer_ui::gallery::ScreenMode>,
     pub(crate) gallery_scroll: ScrollView,
@@ -241,6 +243,7 @@ impl HostState {
             configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
             configuration_sliders: ctk::SliderGroup::with_filter(|id| matches!(id, crate::SliderId::Configuration(_))),
             requested_tile_images: RefCell::new(Vec::new()),
+            requested_brush_swatches: RefCell::new(Vec::new()),
             screen_switch: ctk::ScreenSwitch::new(ctk::ScreenTarget::Primary),
             gallery_screen_last: None,
             gallery_scroll: ScrollView::new(layer_ui_kit::components::gallery::gallery_scroll_key()),
@@ -297,20 +300,30 @@ impl HostState {
     }
     fn form_field(&self, node: NodeId) -> Option<(ComponentKey, &TextField)> {
         self.form_hosts().into_iter().find_map(|(owner, form)| form.focused(Some(node)).map(|field| (owner, field)))
+            .or_else(|| self.brush_settings.library.active_field(node).map(|field| (ComponentKey::BrushSettings, field)))
             .or_else(|| self.brush_settings.numeric_editor(node).map(|field| (ComponentKey::BrushSettings, field)))
     }
     fn form_field_mut(&mut self, node: NodeId) -> Option<&mut TextField> {
+        if let Some(field) = self.brush_settings.library.active_field_mut(node) {
+            return Some(field);
+        }
         [&mut self.dialogs, &mut self.brush_settings.form, &mut self.calibration.form]
             .into_iter()
             .find_map(|form| form.focused_field(Some(node)))
     }
     fn scroll_views(&self) -> impl Iterator<Item = &ScrollView> {
-        self.panels.scroll_views().chain(self.dialogs.scroll_views()).chain(self.brush_settings.form.scroll_views()).chain(self.calibration.form.scroll_views())
+        self.panels.scroll_views().chain(self.dialogs.scroll_views())
+            .chain(self.brush_settings.form.scroll_views())
+            .chain(self.brush_settings.library.scroll_views())
+            .chain(self.calibration.form.scroll_views())
             .chain([&self.configuration_scroll, &self.gallery_scroll])
     }
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
-        self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut()).chain(self.brush_settings.form.scroll_views_mut())
-            .chain(self.calibration.form.scroll_views_mut()).chain([&mut self.configuration_scroll, &mut self.gallery_scroll]).find(|view| view.key() == key)
+        self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut())
+            .chain(self.brush_settings.form.scroll_views_mut())
+            .chain(self.brush_settings.library.scroll_views_mut())
+            .chain(self.calibration.form.scroll_views_mut())
+            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
     pub(crate) fn with_panel<R>(
@@ -826,8 +839,10 @@ impl WorkspaceHost {
     }
     pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) -> bool {
         let snapshot = self.state.snapshot.as_deref();
+        let library = &self.state.brush_settings.library;
         self.state.panels.set_brush_swatch(id, rev, tex, width, height, |brush| {
-            snapshot.is_some_and(|snap| snap.bubbles.iter().flat_map(|b| b.view.brush_previews()).any(|id| id == brush))
+            library.is_swatch_visible(brush)
+                || snapshot.is_some_and(|snap| snap.bubbles.iter().flat_map(|b| b.view.brush_previews()).any(|id| id == brush))
         })
     }
     pub fn set_tile_image(&mut self, key: u64, tex: u64) -> bool {
@@ -1104,6 +1119,7 @@ impl WorkspaceHost {
     pub fn has_active_drag(&self) -> bool {
         self.components.has_capture() || self.state.workspace.has_active_interaction()
             || self.state.bubbles.interaction.has_active_interaction() || self.state.panels.has_any_active_interaction()
+            || self.state.brush_settings.library.has_active_drag()
     }
     fn fill_scroll_offsets(&mut self, layout: &LayoutTree, presented: bool) {
         layout.scroll_hit_offsets((!presented).then_some(&self.state), None, &mut self.scroll_offsets);
@@ -1863,6 +1879,23 @@ impl WorkspaceHost {
                     AppIntent::RequestLayerContextMenu { request, target, anchor, mount, opener, overflow } => {
                         self.pending_layer_context = Some(PendingLayerContext { request, target, anchor, mount, opener, overflow });
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::LayerContextMenu { request, target })));
+                    }
+                    AppIntent::ScheduleLibrarySpringLoad(anchor) => {
+                        self.components.schedule(
+                            spring_load_timer(),
+                            anchor.map(|rect| (
+                                now_ns.saturating_add(ctk::SPRING_LOAD_NS),
+                                ctk::Update::intent(AppIntent::FireLibrarySpringLoad(rect)).with_release().with_rebuild(),
+                            )),
+                        );
+                    }
+                    AppIntent::FireLibrarySpringLoad(anchor) => {
+                        if let Some((source, opener)) = crate::brush_library::fire_spring_load(&mut self.state) {
+                            let mut nested = WindowOutcome::default();
+                            if open_menu(&mut self.components, &mut self.state, source, anchor, now_ns, opener, &mut nested) {
+                                self.merge_outcome(nested, now_ns, out);
+                            }
+                        }
                     }
                 },
             }

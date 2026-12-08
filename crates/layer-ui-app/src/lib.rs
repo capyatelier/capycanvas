@@ -3,6 +3,7 @@
 
 mod a11y;
 mod bubbles;
+mod brush_library;
 mod brush_settings;
 mod calibration;
 mod dialogs;

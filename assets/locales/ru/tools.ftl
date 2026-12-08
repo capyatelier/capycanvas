@@ -585,3 +585,29 @@ brush-library-a11y-set = { $name }, { $tool }, { $position } из { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } из { $total }
 brush-library-import-skipped-one = Пропущена 1 недоступная ссылка на кисть или набор
 brush-library-import-skipped-many = Пропущено недоступных ссылок на кисти или наборы: { $count }
+brush-library-move-to-tool = Переместить в инструмент
+brush-library-delete-set-title = Удалить «{ $name }»?
+brush-library-delete-set-own-body = Ваши кисти в этом наборе будут удалены. Встроенные кисти вернутся в исходные наборы.
+brush-library-delete-set-and-brushes = Удалить набор и его кисти
+brush-library-move-brushes-and-delete = Переместить кисти и удалить
+brush-library-delete-set-destination = Переместить кисти в
+brush-library-delete-set-no-destination = Нет другого совместимого набора
+brush-library-copy-selected = { $count ->
+    [0] Скопировать кисти
+    [one] Скопировать { $count } кисть
+    [few] Скопировать { $count } кисти
+    [many] Скопировать { $count } кистей
+   *[other] Скопировать { $count } кисти
+}
+brush-library-selected-count = Выбрано: { $count }
+brush-library-restore-layout-body = Встроенные наборы и кисти вернутся к исходному порядку и видимости. Ваши наборы, кисти и настройки не изменятся.
+brush-library-restore-layout-confirm = Восстановить раскладку
+brush-library-no-matches = Подходящих кистей нет
+brush-library-recent-empty = Кисти, которыми вы рисуете, появятся здесь
+brush-library-add-brushes-title = Добавить кисти в «{ $set }»
+brush-library-preview-size = Размер предпросмотра
+brush-library-step-delete-many = Удалить кисти ({ $count })
+brush-library-active-hidden = Текущая кисть скрыта
+brush-library-new-or-manage = Новый набор или управление кистями
+brush-library-edit-brush-chevron = Настроить «{ $name }»
+brush-library-hidden-badge = Скрыто

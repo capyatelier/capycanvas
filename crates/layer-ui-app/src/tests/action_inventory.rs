@@ -637,8 +637,9 @@ fn bs_hdr_the_brush_settings_header_keeps_every_slot_fixed_across_brush_type_and
             let tree = rig.host.build_accessibility_tree();
             let find = |role: accesskit::Role, label: &str| tree.nodes.iter().find(|(_, n)| n.role() == role && n.label() == Some(label))
                 .and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("no {role:?} {label}"));
-            let buttons = [layer_ui::MessageId::BRUSH_SETTINGS_UNDO, layer_ui::MessageId::BRUSH_SETTINGS_REDO, layer_ui::MessageId::COMMON_MORE]
-                .map(|id| find(accesskit::Role::Button, &loc.text(id)));
+            let more = loc.text(layer_ui::MessageId::COMMON_MORE);
+            let buttons = [view.undo_tooltip.as_str(), view.redo_tooltip.as_str(), more.as_ref()]
+                .map(|label| find(accesskit::Role::Button, label));
             let kind = view.brush_type.as_ref().expect("the brush has a Type");
             (view.title.clone(), view.changes_text.clone(), kind.current, [find(accesskit::Role::ComboBox, &kind.label), buttons[0], buttons[1], buttons[2],
                 find(accesskit::Role::Button, &view.close_tooltip)])

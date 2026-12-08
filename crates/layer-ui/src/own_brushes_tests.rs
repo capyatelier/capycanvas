@@ -419,16 +419,16 @@ fn the_tool_set_brush_menu_offers_what_each_brush_allows_and_acts_on_that_brush(
     let menu = |s: &UiSession<Recorder>, id: u32| s.brush_menu(id).unwrap().sections.iter()
         .map(|items| items.iter().map(|item| item.label.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
     let open = |s: &mut UiSession<Recorder>, id: u32, action: M| s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Menu { id, action } });
-    assert_eq!(menu(&s, spray), [vec!["Edit Brush…"], vec!["Duplicate"]]);
+    assert_eq!(menu(&s, spray), [vec!["Edit Brush…", "Show in Library"], vec!["Duplicate"]]);
     assert_eq!(s.brush_menu(spray).unwrap().title, "Spray");
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: spacing(&s) * 2. }).unwrap();
-    assert_eq!(menu(&s, spray), [vec!["Edit Brush…"], vec!["Duplicate", "Save Changes as New Brush"], vec!["Reset"]]);
+    assert_eq!(menu(&s, spray), [vec!["Edit Brush…", "Show in Library"], vec!["Duplicate", "Save Changes as New Brush"], vec!["Reset"]]);
 
     open(&mut s, spray, M::Duplicate).unwrap();
     let copy = s.state.brush.preset;
     let view = s.state.brush_settings.clone().expect("Duplicate opens the editor on the copy");
     assert!(view.preset == copy && view.naming);
-    assert_eq!(menu(&s, copy), [vec!["Edit Brush…"], vec!["Duplicate", "Rename…"], vec!["Delete"]]);
+    assert_eq!(menu(&s, copy), [vec!["Edit Brush…", "Show in Library"], vec!["Duplicate", "Rename…"], vec!["Delete"]]);
     brush_settings(&mut s, crate::BrushSettingsAction::Close).unwrap();
 
     s.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();

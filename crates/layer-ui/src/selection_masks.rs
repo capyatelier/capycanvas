@@ -624,14 +624,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     SelectionTarget::Current => 0,
                     SelectionTarget::Saved(id) => occurrence_token(id),
                 };
-                self.effect_action(EffectAction::Set {
+                self.effect_action_ungated(EffectAction::Set {
                     layer,
                     key: "mask_mode".into(),
                     value: layer_core::EffectValue::Choice(u32::from(
                         !self.grayscale_masks(),
                     )),
-                })
-                .map_err(GateError::into_message)?;
+                })?;
             }
             CommandId::ResetMaskColors => {
                 self.selection_masks.colors.apply(ColorAction::SetSlot {

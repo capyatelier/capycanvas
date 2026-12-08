@@ -165,8 +165,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn scoped_color_contact(
         &mut self, scope: ColorContactScope, phase: ContactPhase, action: Option<ColorAction>,
-        apply: impl FnOnce(&mut Self, ColorAction) -> Result<UiChange, String>,
-    ) -> Result<UiChange, String> {
+        apply: impl FnOnce(&mut Self, ColorAction) -> crate::session_gate::GateResult<UiChange>,
+    ) -> crate::session_gate::GateResult<UiChange> {
         let active = self.color_history.contact.as_ref().is_some_and(|contact| contact.scope == Some(scope));
         if !scope.matches(self.color_edit_context()) {
             let regions = if active { self.commit_color_contact(Some(scope)) } else { 0 };

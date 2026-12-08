@@ -39,6 +39,7 @@ pub struct BrushSnapshot {
     pub tool_set: ToolSetView,
     pub tool_panels: ToolPanels,
     pub tool_options: Vec<ToolOption>,
+    pub library_destinations: Vec<crate::LibraryToolDestination>,
 }
 
 impl BrushSnapshot {
@@ -292,6 +293,39 @@ impl UiSnapshot {
         self.canvas_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu))
     }
 
+    pub fn brush_set_menu(&self, set: crate::SetKey) -> Option<crate::ContextMenu> {
+        let loc = &self.settings.localization;
+        let tool_dest = self.brush.library_destinations.iter().find(|t| t.sets.iter().any(|s| s.key == set))?;
+        let index = tool_dest.sets.iter().position(|s| s.key == set)?;
+        let set_dest = &tool_dest.sets[index];
+        let empty = crate::DockLayout::default();
+        let mut entries: Vec<(String, String, bool, &crate::DockLayout)> = Vec::new();
+        if let Some(current_id) = &self.layout.workspace_id {
+            let current_name = self.layout.workspace_switcher.iter()
+                .find(|c| &c.id == current_id)
+                .map_or_else(|| loc.text(crate::MessageId::WORKSPACE_MENU).to_string(), |c| c.name.clone());
+            entries.push((current_id.clone(), current_name, true, &self.layout.workspace.layout));
+            for choice in &self.layout.workspace_switcher {
+                if &choice.id != current_id {
+                    entries.push((choice.id.clone(), choice.name.clone(), false, &empty));
+                }
+            }
+        } else {
+            entries.push(("current".into(), loc.text(crate::MessageId::WORKSPACE_MENU).to_string(), true, &self.layout.workspace.layout));
+        }
+        let workspace_options = crate::brush_library::build_workspace_tile_options(set, tool_dest.tool, None, &entries, loc);
+        let row = crate::LibrarySetRow {
+            key: set, tool: tool_dest.tool, label: set_dest.label.clone(), icon: tool_dest.icon,
+            count: 0, own: set_dest.own, hidden: set_dest.hidden, selected: false, highlighted: false,
+            has_tile: self.layout.workspace.layout.panels.iter().flat_map(|p| p.tiles())
+                .any(|t| t.control == crate::ToolbarControl::BrushSet { set } && t.library_added),
+            accessible_name: set_dest.label.to_string(),
+            swipe_actions: Vec::new(),
+            workspace_options,
+        };
+        crate::brush_library::build_set_context_menu(&row, index, tool_dest.sets.len(), &self.brush.library_destinations, loc)
+    }
+
     pub fn context_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {
         use crate::ContextTarget as T;
         let settings = &self.settings;
@@ -405,6 +439,7 @@ impl UiSnapshot {
                 tool_set: state.tool_set.clone(),
                 tool_panels: state.tool_panels.clone(),
                 tool_options: state.tool_options(),
+                library_destinations: state.library_faces.destinations.clone(),
             }),
             document: Arc::new(DocumentSnapshot {
                 layers: Arc::from(state.layers.clone()),
@@ -568,6 +603,7 @@ impl UiSnapshot {
                     tool_set: state.tool_set.clone(),
                     tool_panels: state.tool_panels.clone(),
                     tool_options: state.tool_options(),
+                    library_destinations: state.library_faces.destinations.clone(),
                 })
             } else {
                 Arc::clone(&self.brush)

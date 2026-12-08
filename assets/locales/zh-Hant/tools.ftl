@@ -582,3 +582,26 @@ brush-library-a11y-set = { $name }，{ $tool }，第 { $position } 項，共 { $
 brush-library-a11y-brush = { $name }，{ $tool } › { $set }，第 { $position } 項，共 { $total } 項
 brush-library-import-skipped-one = 已略過 1 個無法使用的筆刷或筆刷組參照
 brush-library-import-skipped-many = 已略過 { $count } 個無法使用的筆刷或筆刷組參照
+brush-library-move-to-tool = 移至工具
+brush-library-delete-set-title = 要刪除「{ $name }」嗎？
+brush-library-delete-set-own-body = 此群組中的自建筆刷將會刪除，內建筆刷會回到原本的筆刷組。
+brush-library-delete-set-and-brushes = 刪除筆刷組與其中筆刷
+brush-library-move-brushes-and-delete = 移動筆刷並刪除
+brush-library-delete-set-destination = 將筆刷移至
+brush-library-delete-set-no-destination = 沒有其他相容的筆刷組
+brush-library-copy-selected = { $count ->
+    [0] 複製筆刷
+   *[other] 複製 { $count } 支筆刷
+}
+brush-library-selected-count = 已選取 { $count } 項
+brush-library-restore-layout-body = 內建筆刷組和筆刷將恢復預設順序與顯示狀態，自建筆刷組、筆刷和設定保持不變。
+brush-library-restore-layout-confirm = 還原版面配置
+brush-library-no-matches = 沒有符合的筆刷
+brush-library-recent-empty = 繪圖時使用過的筆刷會顯示在這裡
+brush-library-add-brushes-title = 新增筆刷至 { $set }
+brush-library-preview-size = 預覽大小
+brush-library-step-delete-many = 刪除 { $count } 個筆刷
+brush-library-active-hidden = 目前筆刷已隱藏
+brush-library-new-or-manage = 新增筆刷組或管理筆刷
+brush-library-edit-brush-chevron = 編輯 { $name }
+brush-library-hidden-badge = 已隱藏

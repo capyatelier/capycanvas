@@ -1011,7 +1011,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let DocumentRequest::ImportLookup {target} = self.document_request(request)?.clone() else {return Err("Invalid lookup request".into());};
         if self.engine.document().artwork.id != target.document || self.state.document_file.epoch != target.activation || !self.property_editor.accepts(target.layer,target.epoch)
             || self.state.layer_properties.layer != Some(target.layer) {return Ok(false);}
-        self.effect_action(EffectAction::Set {layer:target.layer,key:target.key,value:layer_core::EffectValue::Lut3d(Some(resource))}).map_err(crate::session_gate::GateError::into_message)?;
+        self.effect_action_ungated(EffectAction::Set {layer:target.layer,key:target.key,value:layer_core::EffectValue::Lut3d(Some(resource))})?;
         Ok(true)
     }
 

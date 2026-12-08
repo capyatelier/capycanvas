@@ -11,6 +11,43 @@ const EDGE_SCROLL_OUTSIDE: f32 = 12.0;
 const EDGE_SCROLL_SPEED: f32 = 240.0;
 const EDGE_SCROLL_MAX_STEP_NS: u64 = 50_000_000;
 const INDICATOR_LINE_MAX_THICKNESS: f32 = 4.0;
+pub const SPRING_LOAD_NS: u64 = 600_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropSlot {
+    pub item: usize,
+    pub after: bool,
+    pub gap: usize,
+    pub rect: Rect,
+}
+
+impl DropSlot {
+    pub fn reorder_index(self, from: usize, len: usize) -> usize {
+        reorder_index(from, self.gap, len)
+    }
+}
+
+pub fn drop_slot(
+    items: impl IntoIterator<Item = (usize, Rect)>,
+    pos: [f32; 2],
+    horizontal: bool,
+) -> Option<DropSlot> {
+    let (item, rect) = items.into_iter().find(|(_, r)| r.contains(pos))?;
+    let after = if horizontal {
+        pos[0] >= rect.x + rect.width * 0.5
+    } else {
+        pos[1] >= rect.y + rect.height * 0.5
+    };
+    Some(DropSlot { item, after, gap: item + usize::from(after), rect })
+}
+
+pub fn reorder_index(from: usize, gap: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let adjusted = if gap > from { gap - 1 } else { gap };
+    adjusted.min(len - 1)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pickup { Immediate, Hold }
@@ -215,5 +252,34 @@ mod tests {
         assert!(zone.contains([200.0, 275.0]));
         assert!(!zone.contains([110.0, 275.0]));
         assert!(!zone.contains([200.0, 205.0]));
+    }
+
+    #[test]
+    fn drop_slot_and_reorder_index_match_remove_then_insert_semantics() {
+        let rows = [
+            (0, Rect::new(0.0, 0.0, 100.0, 40.0)),
+            (1, Rect::new(0.0, 40.0, 100.0, 40.0)),
+            (2, Rect::new(0.0, 80.0, 100.0, 40.0)),
+        ];
+        let above_b = drop_slot(rows, [50.0, 45.0], false).unwrap();
+        assert_eq!((above_b.item, above_b.after, above_b.gap), (1, false, 1));
+        assert_eq!(above_b.reorder_index(0, 3), 0);
+        assert_eq!(above_b.reorder_index(2, 3), 1);
+
+        let below_c = drop_slot(rows, [50.0, 115.0], false).unwrap();
+        assert_eq!((below_c.item, below_c.after, below_c.gap), (2, true, 3));
+        assert_eq!(below_c.reorder_index(0, 3), 2);
+        assert_eq!(below_c.reorder_index(2, 3), 2);
+
+        let chips = [
+            (0, Rect::new(0.0, 0.0, 60.0, 28.0)),
+            (1, Rect::new(60.0, 0.0, 60.0, 28.0)),
+            (2, Rect::new(120.0, 0.0, 60.0, 28.0)),
+        ];
+        let before_c1 = drop_slot(chips, [65.0, 14.0], true).unwrap();
+        assert_eq!((before_c1.item, before_c1.after, before_c1.gap), (1, false, 1));
+        assert_eq!(before_c1.reorder_index(0, 3), 0);
+        assert_eq!(before_c1.reorder_index(2, 3), 1);
+        assert_eq!(reorder_index(0, 0, 0), 0);
     }
 }

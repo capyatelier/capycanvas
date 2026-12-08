@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 use crate::brush_settings::{self, BrushSettingsAction, BrushSettingsInput, BrushSettingsSession};
 
@@ -1239,7 +1241,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             view.undo_tooltip = library.undo_tooltip.clone();
             view.redo_tooltip = library.redo_tooltip.clone();
             view.highlighted_brush = session_ref.highlight_brush;
-            view.library = Some(library);
+            view.library = Some(Arc::new(library));
             self.state.brush_settings = Some(view);
             return;
         }

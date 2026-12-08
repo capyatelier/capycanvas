@@ -9,8 +9,8 @@ use ctk_scene::{Rect, ScrollId, TransformId};
 
 use crate::a11y::{NodeOwners, TreeBuilder};
 use crate::dispatch::{
-    CaptureTransition, Effect, InputDispatcher, PointerEvent, PointerPhase, PointerSource,
-    ScrollInput,
+    CaptureTransition, DoubleClickPolicy, DoubleClickTracker, Effect, InputDispatcher,
+    PointerEvent, PointerPhase, PointerSource, ScrollInput,
 };
 use crate::focus::{FocusManager, FocusModality, FocusScopeKind};
 use crate::hit::{OwnedHits, RoutedHit};
@@ -162,12 +162,13 @@ struct InteractionState<K, T> {
     hovered: Option<(K, T)>,
     pressed: Option<(K, T)>,
     press_travel: Option<([f32; 2], bool, crate::ActivateOn)>,
+    clicks: DoubleClickTracker<(K, T)>,
     owner_revs: HashMap<K, u64>,
 }
 
 impl<K, T> Default for InteractionState<K, T> {
     fn default() -> Self {
-        Self { hovered: None, pressed: None, press_travel: None, owner_revs: HashMap::new() }
+        Self { hovered: None, pressed: None, press_travel: None, clicks: DoubleClickTracker::new(), owner_revs: HashMap::new() }
     }
 }
 
@@ -997,7 +998,7 @@ impl<C: Component> Components<C> {
                         let declared = hit_ref.map(|(r, _)| (C::activate_on(ctx, &r.target), C::container_handle(ctx, &r.target)));
                         let activate_on = declared.map_or_default(|(on, _)| on);
                         interaction.press_travel = Some((ev.pos, false, activate_on));
-                        let ev = &ev.delivered(activate_on == crate::ActivateOn::Press, declared.and_then(|(_, handle)| handle));
+                        let ev = &ev.delivered(activate_on == crate::ActivateOn::Press, declared.and_then(|(_, handle)| handle), 0);
                         let (routed, rect) =
                             hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
                         if let Some(r) = routed && let Some(b) = C::scroll_area(ctx, &r.target)
@@ -1012,6 +1013,7 @@ impl<C: Component> Components<C> {
                     }
                     PointerPhase::Move | PointerPhase::Up => {
                         let stayed = interaction.stays_within_press_slop(ev);
+                        if !stayed { interaction.clicks.clear(); }
                         let over = interaction.pressed.as_ref().is_some_and(|(pk, pt)| {
                             hit_ref.is_some_and(|(r, _)| r.owner == *pk && r.target == *pt)
                         });
@@ -1031,13 +1033,21 @@ impl<C: Component> Components<C> {
                             return view.handle_pointer(ev, None);
                         }
                         let hovered = if is_up { over && stayed } else { over && !is_touch };
-                        let ev = &ev.delivered(is_up && hovered && release_activates, None);
+                        let activated = is_up && hovered && release_activates;
+                        let click_count = if activated && let Some(r) = routed.as_ref() {
+                            let policy = DoubleClickPolicy::default().for_source(ev.source);
+                            if interaction.clicks.record_with((r.owner.clone(), r.target.clone()), ev.pos, ev.now_ns, policy) { 2 } else { 1 }
+                        } else {
+                            0
+                        };
+                        let ev = &ev.delivered(activated, None, click_count);
                         let state = Interaction::PRESSED.with(Interaction::HOVER, hovered);
                         entries[idx].handle(
                             ctx, routed.as_ref(), Rect::ZERO, ComponentInput::Pointer(ev, state),
                         )
                     }
                     PointerPhase::Cancel | PointerPhase::Leave => {
+                        interaction.clicks.clear();
                         let routed = interaction.take_pressed_routed();
                         if let Some(r) = routed.as_ref() && let Some(view) = entries[idx].scroll_view(ctx, &r.target).filter(|v| v.has_active_drag()) {
                             return view.handle_pointer(ev, None);

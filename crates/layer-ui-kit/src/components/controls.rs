@@ -507,6 +507,19 @@ impl BrushSwatchTexture {
     }
 }
 
+pub struct BrushLibraryRowSpec<'a> {
+    pub subtitle: &'a str,
+    pub pinned: bool,
+    pub hidden: bool,
+    pub accent_ring: bool,
+    pub select_mode: Option<bool>,
+    pub grip: bool,
+    pub chevron: Option<Interaction>,
+    pub show_again: Option<(&'a str, Interaction)>,
+    pub swipe_offset: f32,
+    pub lifted: bool,
+}
+
 pub struct BrushPreviewRowSpec<'a> {
     pub key: u64,
     pub rect: Rect,
@@ -516,6 +529,7 @@ pub struct BrushPreviewRowSpec<'a> {
     pub changed: bool,
     pub unavailable: bool,
     pub state: Interaction,
+    pub library: Option<BrushLibraryRowSpec<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -524,6 +538,10 @@ pub struct BrushPreviewRowLayout {
     pub icon_rect: Rect,
     pub label_rect: Rect,
     pub dot_rect: Option<Rect>,
+    pub grip_rect: Option<Rect>,
+    pub check_rect: Option<Rect>,
+    pub chevron_rect: Option<Rect>,
+    pub show_again_rect: Option<Rect>,
 }
 
 pub fn paint_brush_preview_row<T, O>(
@@ -532,72 +550,194 @@ pub fn paint_brush_preview_row<T, O>(
     spec: BrushPreviewRowSpec<'_>,
 ) -> BrushPreviewRowLayout {
     let (m, c) = (&theme.metrics, &theme.palette);
-    let selected = spec.state.contains(Interaction::SELECTED);
-    let disabled = spec.state.contains(Interaction::DISABLED);
-    let base_fill = if selected { c.selection } else { Color::TRANSPARENT };
-    let tint = ctx.transition_value(("tool-preview", spec.key), CapyTheme::state_amount(spec.state, 0.08, 0.16), Some(m.motion.tint()));
-    let row_fill = theme.tinted(base_fill, tint);
-    if row_fill.0[3] > 0.0 || theme.high_contrast {
-        ctx.declare(spec.rect)
-            .radius(m.radius.control)
-            .fill(row_fill)
-            .border(theme.high_contrast_border())
-            .finish();
-    }
-    let content_alpha = if disabled {
-        0.45
-    } else if spec.unavailable {
-        UNAVAILABLE_TOOL_ALPHA
-    } else {
-        1.0
+    let swipe = spec.library.as_ref().map_or(0.0, |l| l.swipe_offset);
+    let paint_inner = |ctx: &mut PaintCtx<'_, T, O>| {
+        let row_rect = if swipe > 0.0 { spec.rect.translate(-swipe, 0.0) } else { spec.rect };
+        let selected = spec.state.contains(Interaction::SELECTED);
+        let disabled = spec.state.contains(Interaction::DISABLED);
+        let base_fill = if selected { c.selection } else { Color::TRANSPARENT };
+        let tint = ctx.transition_value(("tool-preview", spec.key), CapyTheme::state_amount(spec.state, 0.08, 0.16), Some(m.motion.tint()));
+        let row_fill = theme.tinted(base_fill, tint);
+        let accent_ring = spec.library.as_ref().is_some_and(|l| l.accent_ring);
+        let border = if accent_ring {
+            ctk::Border::new(c.accent, m.border.selected)
+        } else {
+            theme.high_contrast_border()
+        };
+        if row_fill.0[3] > 0.0 || accent_ring || theme.high_contrast {
+            ctx.declare(row_rect)
+                .radius(m.radius.control)
+                .fill(row_fill)
+                .border(border)
+                .finish();
+        }
+        let lib = spec.library.as_ref();
+        let dimmed = lib.is_some_and(|l| l.hidden || l.lifted);
+        let content_alpha = if disabled {
+            0.45
+        } else if spec.unavailable || dimmed {
+            UNAVAILABLE_TOOL_ALPHA
+        } else {
+            1.0
+        };
+        let fg = c.text.with_alpha(content_alpha);
+        let pad_x = m.spacing.md;
+        let mut lead_x = row_rect.x + pad_x;
+        let mut trail_max_x = row_rect.max_x() - pad_x;
+        let mut grip_rect = None;
+        let mut check_rect = None;
+        let mut chevron_rect = None;
+        let mut show_again_rect = None;
+
+        if let Some(lib) = lib {
+            if let Some(checked) = lib.select_mode {
+                let sz = crate::metrics::brush_library::CHECK_WIDTH;
+                let r = Rect::new(lead_x, row_rect.y + (row_rect.height - sz) * 0.5, sz, sz);
+                let cb_state = spec.state.with(Interaction::SELECTED, checked);
+                Checkbox { class: CapyCheckbox::Compact, rect: r, checked, label: None, state: cb_state }.paint(ctx, theme);
+                check_rect = Some(r);
+                lead_x = r.max_x() + m.spacing.sm;
+            } else if lib.grip {
+                let gw = crate::metrics::brush_library::GRIP_WIDTH;
+                let r = Rect::new(lead_x, row_rect.y, gw, row_rect.height);
+                ctk::GripDots::new(r, false, c.secondary_text.with_alpha(content_alpha), 1.5, 4.5).paint(ctx);
+                grip_rect = Some(r);
+                lead_x = r.max_x() + m.spacing.xs;
+            }
+            if let Some((text, btn_state)) = lib.show_again {
+                let w = (ctx.measure_text(text, m.typography.caption, None).width.ceil()
+                    + crate::metrics::brush_library::SHOW_AGAIN_PAD_X * 2.0)
+                    .min((trail_max_x - lead_x) * 0.45)
+                    .max(m.control_height);
+                let h = m.control_height.min(row_rect.height - m.spacing.sm);
+                let r = Rect::new(trail_max_x - w, row_rect.y + (row_rect.height - h) * 0.5, w, h);
+                Button::new(CapyButton::Standard, r).label(text).state(btn_state).paint(ctx, theme);
+                show_again_rect = Some(r);
+                trail_max_x = r.x - m.spacing.sm;
+            } else if let Some(chev_state) = lib.chevron {
+                let cw = crate::metrics::brush_library::CHEVRON_WIDTH;
+                let ch = cw.min(row_rect.height - m.spacing.sm);
+                let r = Rect::new(trail_max_x - cw, row_rect.y + (row_rect.height - ch) * 0.5, cw, ch);
+                Button::new(CapyButton::Ghost, r).icon(m.icons.submenu_arrow).state(chev_state).paint(ctx, theme);
+                chevron_rect = Some(r);
+                trail_max_x = r.x - m.spacing.xs;
+            }
+        }
+
+        let inner_w = (trail_max_x - lead_x).max(16.0);
+        let [preview_b, caption_b] =
+            TOOL_PREVIEW_METRICS.layout(inner_w, row_rect.height, PANEL_CONTROL_METRICS.control_height);
+        let preview_rect = bounds_to_rect(preview_b).translate(lead_x, row_rect.y);
+        let caption_rect = bounds_to_rect(caption_b).translate(lead_x, row_rect.y);
+
+        if let Some(swatch) = spec.swatch {
+            swatch.paint(ctx, theme, preview_rect, content_alpha);
+        }
+
+        let row_base = theme.tinted(if selected { c.selection_solid } else { c.panel_opaque }, tint);
+        let caption_bg = row_base.with_alpha(TOOL_PREVIEW_METRICS.caption_opacity);
+        let cap_h = caption_rect.height;
+        let icon_pill = Rect::new(caption_rect.x, caption_rect.y, cap_h.min(caption_rect.width), cap_h);
+        ctx.declare(icon_pill).radius(m.radius.control).fill(caption_bg).finish();
+        let icon_sz = m.icon.md.min(icon_pill.width - 4.0).max(10.0);
+        let icon_rect = centered_square(icon_pill, icon_sz);
+        ctx.declare(icon_rect).icon(spec.icon, fg, None).finish();
+
+        let mut left_used = icon_pill.max_x();
+        if lib.is_some_and(|l| l.pinned) {
+            let pin_pill = Rect::new(left_used + m.spacing.xs, caption_rect.y, cap_h.min(m.icon.sm + m.spacing.sm * 2.0), cap_h);
+            ctx.declare(pin_pill).radius(m.radius.control).fill(caption_bg).finish();
+            let pin_rect = centered_square(pin_pill, m.icon.sm);
+            ctx.declare(pin_rect).icon("layer-pin-symbolic", c.standalone_accent.with_alpha(content_alpha), None).finish();
+            left_used = pin_pill.max_x();
+        }
+
+        let subtitle = lib.map_or("", |l| l.subtitle);
+        let dot_reserve = if spec.changed { BRUSH_SETTING_DOT_SIZE + m.spacing.sm } else { 0.0 };
+        let max_name_w = (caption_rect.max_x() - left_used - m.spacing.sm - dot_reserve).max(20.0);
+        let sub_w = if subtitle.is_empty() {
+            0.0
+        } else {
+            ctx.measure_text(subtitle, m.typography.caption, None).width.ceil() + m.spacing.sm
+        };
+        let measured_w = ctx.measure_text(spec.label, m.typography.header, None).width.ceil() + sub_w;
+        let name_pill_w = (measured_w + pad_x * 2.0).min(max_name_w).max(20.0_f32.min(max_name_w));
+        let name_pill = Rect::new(
+            caption_rect.max_x() - name_pill_w,
+            caption_rect.y,
+            name_pill_w,
+            cap_h,
+        );
+        ctx.declare(name_pill).radius(m.radius.control).fill(caption_bg).finish();
+        let lh = m.typography.header.line_height.min(cap_h);
+        let inner_name_w = (name_pill.width - pad_x * 2.0).max(8.0);
+        let label_rect = if subtitle.is_empty() {
+            let r = Rect::new(name_pill.x + pad_x, name_pill.y + (cap_h - lh) * 0.5, inner_name_w, lh);
+            paint_text_styled(ctx, r, spec.label, m.typography.header, fg, TextAlign::Start, Some(1));
+            r
+        } else {
+            let sub_draw_w = (sub_w - m.spacing.sm).min(inner_name_w * 0.45).max(0.0);
+            let main_w = (inner_name_w - sub_draw_w - m.spacing.sm).max(8.0);
+            let r = Rect::new(name_pill.x + pad_x, name_pill.y + (cap_h - lh) * 0.5, main_w, lh);
+            paint_text_styled(ctx, r, spec.label, m.typography.header, fg, TextAlign::Start, Some(1));
+            if sub_draw_w > 0.0 {
+                let sub_lh = m.typography.caption.line_height.min(cap_h);
+                let sr = Rect::new(name_pill.max_x() - pad_x - sub_draw_w, name_pill.y + (cap_h - sub_lh) * 0.5, sub_draw_w, sub_lh);
+                paint_text_styled(ctx, sr, subtitle, m.typography.caption, c.secondary_text.with_alpha(content_alpha), TextAlign::End, Some(1));
+            }
+            r
+        };
+
+        let dot_rect = spec.changed.then(|| paint_changed_dot(ctx, theme, [
+            (name_pill.x - m.spacing.sm - BRUSH_SETTING_DOT_SIZE).max(left_used + 2.0),
+            caption_rect.y + (cap_h - BRUSH_SETTING_DOT_SIZE) * 0.5,
+        ]));
+
+        BrushPreviewRowLayout { preview_rect, icon_rect, label_rect, dot_rect, grip_rect, check_rect, chevron_rect, show_again_rect }
     };
-    let fg = c.text.with_alpha(content_alpha);
-    let pad_x = m.spacing.md;
-    let inner_w = (spec.rect.width - pad_x * 2.0).max(16.0);
-    let [preview_b, caption_b] =
-        TOOL_PREVIEW_METRICS.layout(inner_w, spec.rect.height, PANEL_CONTROL_METRICS.control_height);
-    let preview_rect = bounds_to_rect(preview_b).translate(spec.rect.x + pad_x, spec.rect.y);
-    let caption_rect = bounds_to_rect(caption_b).translate(spec.rect.x + pad_x, spec.rect.y);
-
-    if let Some(swatch) = spec.swatch {
-        swatch.paint(ctx, theme, preview_rect, content_alpha);
+    if swipe > 0.0 {
+        ctx.with_clip(spec.rect, Radii::ZERO, paint_inner)
+    } else {
+        paint_inner(ctx)
     }
+}
 
-    let row_base = theme.tinted(if selected { c.selection_solid } else { c.panel_opaque }, tint);
-    let caption_bg = row_base.with_alpha(TOOL_PREVIEW_METRICS.caption_opacity);
-    let cap_h = caption_rect.height;
-    let icon_pill = Rect::new(caption_rect.x, caption_rect.y, cap_h.min(caption_rect.width), cap_h);
-    ctx.declare(icon_pill).radius(m.radius.control).fill(caption_bg).finish();
-    let icon_sz = m.icon.md.min(icon_pill.width - 4.0).max(10.0);
-    let icon_rect = centered_square(icon_pill, icon_sz);
-    ctx.declare(icon_rect).icon(spec.icon, fg, None).finish();
+pub fn paint_tool_set_plus_chip<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    state: Interaction,
+) -> Rect {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    Button::new(CapyButton::ListRow, rect).state(state).paint(ctx, theme);
+    let fg = if state.contains(Interaction::DISABLED) { c.text.with_alpha(0.45) } else { c.text };
+    let icon_r = centered_square(rect, m.icon.md.min(rect.width - 4.0).max(10.0));
+    ctx.declare(icon_r).icon("layer-plus-symbolic", fg, None).finish();
+    icon_r
+}
 
-    let dot_reserve = if spec.changed { BRUSH_SETTING_DOT_SIZE + m.spacing.sm } else { 0.0 };
-    let max_name_w = (caption_rect.width - icon_pill.width - m.spacing.sm - dot_reserve).max(20.0);
-    let measured_w = ctx.measure_text(spec.label, m.typography.header, None).width.ceil();
-    let name_pill_w = (measured_w + pad_x * 2.0).min(max_name_w).max(20.0_f32.min(max_name_w));
-    let name_pill = Rect::new(
-        caption_rect.max_x() - name_pill_w,
-        caption_rect.y,
-        name_pill_w,
-        cap_h,
-    );
-    ctx.declare(name_pill).radius(m.radius.control).fill(caption_bg).finish();
-    let lh = m.typography.header.line_height.min(cap_h);
-    let label_rect = Rect::new(
-        name_pill.x + pad_x,
-        name_pill.y + (cap_h - lh) * 0.5,
-        (name_pill.width - pad_x * 2.0).max(8.0),
-        lh,
-    );
-    paint_text_styled(ctx, label_rect, spec.label, m.typography.header, fg, TextAlign::Start, Some(1));
+pub fn paint_tool_set_chip_drop_hint<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    after: bool,
+) {
+    let w = theme.metrics.border.emphasis;
+    let line_x = if after { rect.max_x() - w } else { rect.x };
+    ctx.declare(Rect::new(line_x, rect.y, w, rect.height))
+        .fill(theme.palette.accent)
+        .radius(theme.metrics.radius.hairline)
+        .finish();
+}
 
-    let dot_rect = spec.changed.then(|| paint_changed_dot(ctx, theme, [
-        (name_pill.x - m.spacing.sm - BRUSH_SETTING_DOT_SIZE).max(icon_pill.max_x() + 2.0),
-        caption_rect.y + (cap_h - BRUSH_SETTING_DOT_SIZE) * 0.5,
-    ]));
-
-    BrushPreviewRowLayout { preview_rect, icon_rect, label_rect, dot_rect }
+pub fn paint_tool_set_drag_ghost<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    pos: [f32; 2],
+    label: &str,
+) {
+    let ghost = Rect::new(pos[0] + 8.0, pos[1] - 14.0, 160.0, 28.0);
+    crate::components::layer_row::paint_layer_drag_ghost(ctx, theme, ghost, label);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -944,6 +1084,7 @@ pub struct ToolSetLayout {
     pub group_row_h: f32,
     pub group_gap: f32,
     pub groups_block_h: f32,
+    pub has_plus: bool,
     pub has_divider: bool,
     pub divider_gap: f32,
     pub groups_h: f32,
@@ -962,21 +1103,26 @@ impl ToolSetLayout {
         mut measure: impl FnMut(&str, TypeStyle) -> f32,
     ) -> Self {
         let extra = m.icon.md + m.spacing.md * 2.0 + m.spacing.sm * 2.0;
-        let natural: Vec<f32> = pres
+        let has_plus = !pres.groups_are_rows && pres.groups.iter().any(|g| g.set_key().is_some());
+        let mut natural: Vec<f32> = pres
             .groups
             .iter()
             .map(|g| (measure(g.label.as_ref(), m.typography.body) + extra).max(m.control_height))
             .collect();
+        if has_plus {
+            natural.push(crate::metrics::brush_library::PLUS_CHIP_WIDTH);
+        }
         let col_widths = tool_set_columns(width, &natural, pres.groups_are_rows);
         let col_count = col_widths.len().max(1);
-        let group_rows = pres.groups.len().div_ceil(col_count);
-        let groups_block_h = if pres.groups.is_empty() {
+        let total_chips = pres.groups.len() + usize::from(has_plus);
+        let group_rows = total_chips.div_ceil(col_count);
+        let groups_block_h = if total_chips == 0 {
             0.0
         } else {
             group_rows as f32 * pres.group_height
                 + group_rows.saturating_sub(1) as f32 * pres.spacing
         };
-        let has_divider = !pres.groups.is_empty() && !pres.subtools.is_empty();
+        let has_divider = total_chips > 0 && !pres.subtools.is_empty();
         let groups_h = if has_divider {
             groups_block_h + pres.gap * 2.0 + m.spacing.separator
         } else {
@@ -1001,6 +1147,7 @@ impl ToolSetLayout {
             group_row_h: pres.group_height,
             group_gap: pres.spacing,
             groups_block_h,
+            has_plus,
             has_divider,
             divider_gap: pres.gap,
             groups_h,
@@ -1050,7 +1197,7 @@ pub struct ToolSetMounted<'a> {
     layout: Option<ToolSetLayout>,
     pub exposes: bool,
 }
-pub enum ToolSetPart<'a> { Choice(ToolSetChoice<'a>), Divider(Rect) }
+pub enum ToolSetPart<'a> { Choice(ToolSetChoice<'a>), Plus(Rect), Divider(Rect) }
 #[derive(Clone, Copy)]
 pub struct ToolSetChoice<'a> {
     pub item: &'a ToolSetItem,
@@ -1071,6 +1218,9 @@ impl ToolSetChoice<'_> {
         let mut node = ctk::a11y::labeled_node(accesskit::Role::Button, format!("{prefix}-{}", self.index), item.label.as_ref(), bounds);
         if item.selected { node.set_state_description(loc.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
         if let Some(reason) = item.disabled_reason.as_deref() { node.set_description(reason); }
+        if item.enabled && (item.set_key().is_some() || item.preview.is_some()) {
+            node.add_action(accesskit::Action::ShowContextMenu);
+        }
         ctk::a11y::set_click_enabled(&mut node, item.enabled);
         node
     }
@@ -1085,7 +1235,7 @@ impl ToolSetChoice<'_> {
             Some(true) => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 2, unavailable, item.changed)),
             Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state, unavailable)),
             None if item.preview.is_some() => {
-                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: self.key(), rect, icon, label, swatch, changed: item.changed, unavailable, state });
+                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: self.key(), rect, icon, label, swatch, changed: item.changed, unavailable, state, library: None });
                 (E::ListRow, (row.icon_rect, row.label_rect))
             }
             None => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, if rect.height >= 40.0 { 2 } else { 1 }, unavailable, item.changed)),
@@ -1136,6 +1286,13 @@ impl<'a> ToolSetMounted<'a> {
                 if !paint && index >= count { continue; }
                 visit(ToolSetPart::Choice(ToolSetChoice { item: &items[index], index, group_rows: group.then_some(self.pres.groups_are_rows),
                     rect, visible: paint, has_node: self.exposes && index < limit, declares: index < count }));
+            }
+            if group && let Some((l, vp)) = geometry && l.has_plus && !l.col_widths.is_empty() {
+                let mut rect = l.group_cell_rect(self.content, items.len());
+                rect.width = crate::metrics::brush_library::PLUS_CHIP_WIDTH.min(rect.width);
+                if declares || ctk::in_scroll_hit_range(rect.translate(0.0, -scroll_y), vp) {
+                    visit(ToolSetPart::Plus(rect));
+                }
             }
         }
     }
@@ -1799,6 +1956,7 @@ mod tests {
                     changed: true,
                     unavailable: false,
                     state: Interaction::SELECTED,
+                    library: None,
                 },
             )
         });
@@ -1825,7 +1983,7 @@ mod tests {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let paint = |swatch| capture([300., 100.], |ctx| paint_brush_preview_row(ctx, &theme, BrushPreviewRowSpec {
                 key: 0, rect: Rect::new(0., 0., 226., 54.), icon: "brush", label: "Monoline",
-                swatch, changed: false, unavailable: false, state: Interaction::DISABLED,
+                swatch, changed: false, unavailable: false, state: Interaction::DISABLED, library: None,
             }));
             let (unloaded, pending) = paint(None);
             for swatch in [BrushSwatchTexture::Bundled(9), BrushSwatchTexture::Mask(9)] {

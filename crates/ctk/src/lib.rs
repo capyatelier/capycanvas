@@ -93,7 +93,7 @@ pub use pointer::{
     CURSOR_DEVICES, CursorDecision, CursorDevice, CursorRole, HoverCursors, LONG_PRESS_NS, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
-pub use reorder::{DropIndicator, GhostScope, Pickup, PickupGhost, PullOut, PullStep, ReorderDrag, ReorderStep, StackDropZone};
+pub use reorder::{DropIndicator, DropSlot, GhostScope, Pickup, PickupGhost, PullOut, PullStep, ReorderDrag, ReorderStep, SPRING_LOAD_NS, StackDropZone, drop_slot, reorder_index};
 pub use retained::{
     RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder,
     SubtreeSpliceTarget, SubtreeTransform, rect_bits,

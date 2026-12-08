@@ -204,6 +204,7 @@ pub(crate) struct BrushSettingsSession {
     pub renaming_set: Option<crate::brush_library::SetKey>,
     pub highlight_brush: Option<u32>,
     pub highlight_set: Option<crate::brush_library::SetKey>,
+    pub library_sheet: Option<crate::brush_library::BrushLibrarySheet>,
     pub section: BrushSettingsSection,
     pub query: String,
     pub more: Vec<BrushSettingsSection>,
@@ -1074,9 +1075,10 @@ pub struct BrushSettingsView {
     pub redo_tooltip: String,
     pub page: crate::brush_library::LibraryPage,
     pub can_back: bool,
+    pub back_tooltip: Arc<str>,
     pub set_label: Arc<str>,
     pub highlighted_brush: Option<u32>,
-    pub library: Option<crate::brush_library::BrushLibraryView>,
+    pub library: Option<Arc<crate::brush_library::BrushLibraryView>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1299,6 +1301,7 @@ pub(crate) fn unavailable_view(
         redo_tooltip: localizer.text(MessageId::BRUSH_SETTINGS_REDO).to_string(),
         page: crate::brush_library::LibraryPage::Brush,
         can_back: true,
+        back_tooltip: localizer.text(MessageId::BRUSH_LIBRARY_BACK),
         set_label: Arc::from(""),
         highlighted_brush: None,
         library: None,
@@ -1932,6 +1935,7 @@ pub(crate) fn view(
         redo_tooltip: undo_step_tooltip(history, true, localizer),
         page: session.page,
         can_back: true,
+        back_tooltip: localizer.text(MessageId::BRUSH_LIBRARY_BACK),
         set_label: input.set_label,
         highlighted_brush: session.highlight_brush,
         library: None,

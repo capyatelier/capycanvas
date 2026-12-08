@@ -95,6 +95,7 @@ pub struct Update<I = ()> {
     pub consumed: bool,
     pub rebuild: bool,
     pub ime_changed: bool,
+    pub a11y_changed: bool,
     pub(crate) capture: CaptureAction,
     pub(crate) long_press: bool,
     pub(crate) dismiss_menu: bool,
@@ -113,6 +114,7 @@ impl<I> Update<I> {
             consumed: false,
             rebuild: false,
             ime_changed: false,
+            a11y_changed: false,
             capture: CaptureAction::None,
             long_press: false,
             dismiss_menu: false,
@@ -125,6 +127,7 @@ impl<I> Update<I> {
             consumed: true,
             rebuild: false,
             ime_changed: false,
+            a11y_changed: false,
             capture: CaptureAction::None,
             long_press: false,
             dismiss_menu: false,
@@ -176,6 +179,12 @@ impl<I> Update<I> {
 
     pub fn with_ime_changed(mut self) -> Self {
         self.ime_changed = true;
+        self.rebuild = true;
+        self
+    }
+
+    pub fn with_a11y_changed(mut self) -> Self {
+        self.a11y_changed = true;
         self.rebuild = true;
         self
     }
@@ -319,6 +328,7 @@ impl<I> Update<I> {
             consumed: self.consumed,
             rebuild: self.rebuild,
             ime_changed: self.ime_changed,
+            a11y_changed: self.a11y_changed,
             capture: self.capture,
             long_press: self.long_press,
             dismiss_menu: self.dismiss_menu,
@@ -328,7 +338,7 @@ impl<I> Update<I> {
     pub fn flat_map<J>(self, mut f: impl FnMut(I) -> Update<J>) -> Update<J> {
         let mut out = Update {
             ops: Vec::with_capacity(self.ops.len()), consumed: self.consumed, rebuild: self.rebuild,
-            ime_changed: self.ime_changed, capture: self.capture, long_press: self.long_press, dismiss_menu: self.dismiss_menu,
+            ime_changed: self.ime_changed, a11y_changed: self.a11y_changed, capture: self.capture, long_press: self.long_press, dismiss_menu: self.dismiss_menu,
         };
         for op in self.ops {
             match op {
@@ -347,6 +357,7 @@ impl<I> Update<I> {
         self.consumed |= other.consumed;
         self.rebuild |= other.rebuild;
         self.ime_changed |= other.ime_changed;
+        self.a11y_changed |= other.a11y_changed;
         self.long_press |= other.long_press;
         self.dismiss_menu |= other.dismiss_menu;
         if other.capture != CaptureAction::None {

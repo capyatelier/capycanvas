@@ -3,8 +3,8 @@ use ctk::{PointerPhase, StableTransformPool, TextFieldEvent};
 use ctk_scene::Rect;
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
-    CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
-    ColorLibraryAction, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, SimplifyPathsView, NumericControl, NumericKind, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
+    BrushLibraryAction, BrushLibrarySheetView, CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
+    ColorLibraryAction, DeleteSetMode, DialogIntent, DialogPrimary, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, SimplifyPathsView, NumericControl, NumericKind, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
     DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ImportPromptAction, ImportPromptView, PackageAction, SourceDialogAction, SourceDialogView, ColorChangeChoices, ColorChangeDialogAction, ColorChangeDialogView, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
@@ -45,6 +45,7 @@ pub enum DialogItem {
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorPick, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
+    LibraryDeleteDestination, LibraryDeleteMove, LibraryAddSearch, LibraryAddGroup(usize),
     PaletteName,
     PaperChoices, PaperAction(usize), PaperImport, PaperName,
     Calibration(crate::calibration::CalibrationItem),
@@ -100,6 +101,7 @@ pub(crate) enum OpenDialog<'a> {
     PalettePrompt(&'a PalettePromptView),
     ToolbarPrompt(&'a layer_ui::ToolbarPromptView),
     PaperPicker(&'a PaperPickerDialogView),
+    BrushLibrarySheet(&'a BrushLibrarySheetView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -129,6 +131,7 @@ fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::Frequen
 fn simplify(action: SimplifyPathsAction) -> UiAction { UiAction::SimplifyPaths { action } }
 fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { action } }
 fn paper(action: PaperPickerAction) -> UiAction { UiAction::PaperPicker { action } }
+fn brush_library(action: BrushLibraryAction) -> UiAction { UiAction::BrushLibrary { action } }
 
 pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false } }
 
@@ -142,7 +145,8 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn beneath(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).nth(1) }
 
     fn stack(snap: &'a UiSnapshot) -> impl Iterator<Item = Self> {
-        let open: [fn(&'a UiSnapshot) -> Option<Self>; 20] = [
+        let open: [fn(&'a UiSnapshot) -> Option<Self>; 21] = [
+            |snap| snap.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()).map(Self::BrushLibrarySheet),
             |snap| snap.toolbar_prompt.as_deref().map(Self::ToolbarPrompt),
             |snap| snap.profile_manager.as_deref().map(Self::ProfileManager),
             |snap| snap.color_editor.as_deref().filter(|view| !view.picking).map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))),
@@ -187,7 +191,8 @@ impl<'a> OpenDialog<'a> {
             },
             Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage),
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_)
-                | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) => 0,
+                | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_)
+                | Self::BrushLibrarySheet(_) => 0,
             Self::Export(export) => u8::from(export.view.page != ExportDialogPage::Root),
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
             Self::ColorEditor(view, _) => u8::from(view.form.editor.route == ColorEditorRoute::Swatches),
@@ -219,6 +224,7 @@ impl<'a> OpenDialog<'a> {
             Self::PalettePrompt(view) => ctk::hash_key(("palette-prompt", view.name.is_some())),
             Self::ToolbarPrompt(view) => ctk::hash_key(("toolbar-prompt", view.name.is_some())),
             Self::PaperPicker(view) => ctk::hash_key(("paper-picker", view.rename.is_some())),
+            Self::BrushLibrarySheet(sheet) => ctk::hash_key(("brush-library-sheet", std::mem::discriminant(*sheet))),
         }
     }
 
@@ -279,6 +285,8 @@ impl<'a> OpenDialog<'a> {
             Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.form.editor.search))],
             Self::ColorEditor(..) => self.color_form().map(|form| form.field_values().collect()).unwrap_or_default(),
             Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) => Vec::new(),
+            Self::BrushLibrarySheet(BrushLibrarySheetView::AddBrushes { query, .. }) => vec![(DialogItem::LibraryAddSearch, FormValue::Search(query))],
+            Self::BrushLibrarySheet(_) => Vec::new(),
         }
     }
 
@@ -313,6 +321,8 @@ impl<'a> OpenDialog<'a> {
             Self::ProfileManager(_) => Some(DialogItem::ProfileSearch),
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
             Self::ColorEditor(..) => Some(DialogItem::ColorSearch),
+            Self::BrushLibrarySheet(BrushLibrarySheetView::AddBrushes { .. }) => Some(DialogItem::LibraryAddSearch),
+            Self::BrushLibrarySheet(_) => None,
         };
         let search = focused.filter(|(item, _)| Some(*item) == search_item).map(|(_, text)| text);
         let sheet = matches!(self, Self::Preferences(view) if shortcuts::back(view).is_some());
@@ -342,6 +352,9 @@ impl<'a> OpenDialog<'a> {
             (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
             (Self::ToolbarPrompt(_), _) => Some(customize(CustomizationAction::CancelToolbar)),
             (Self::PaperPicker(_), _) => Some(paper(PaperPickerAction::Cancel)),
+            (Self::BrushLibrarySheet(BrushLibrarySheetView::AddBrushes { .. }), DialogEscape::ClearSearch) =>
+                Some(brush_library(BrushLibraryAction::UpdateAddBrushesQuery { query: String::new() })),
+            (Self::BrushLibrarySheet(_), _) => Some(brush_library(BrushLibraryAction::CloseSheet)),
         }
     }
 
@@ -409,6 +422,21 @@ impl<'a> OpenDialog<'a> {
             (Self::PaperPicker(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) =>
                 view.rename.as_ref().is_none_or(|rename| rename.can_confirm).then(|| paper(PaperPickerAction::Apply)),
             (Self::PaperPicker(_), _) => Some(paper(PaperPickerAction::Cancel)),
+            (Self::BrushLibrarySheet(sheet), DialogHeaderAction::Primary | DialogHeaderAction::Close) => match sheet {
+                BrushLibrarySheetView::DeleteSet { set, expected_generation, .. } => Some(brush_library(BrushLibraryAction::DeleteSet {
+                    set: *set,
+                    mode: DeleteSetMode::DeleteOwnReturnBuiltins,
+                    expected_generation: Some(*expected_generation),
+                })),
+                BrushLibrarySheetView::AddBrushes { destination, selected_ids, .. } => {
+                    (!selected_ids.is_empty()).then(|| brush_library(BrushLibraryAction::ConfirmAddBrushes {
+                        destination: *destination,
+                        ids: std::sync::Arc::from(selected_ids.as_slice()),
+                    }))
+                }
+                BrushLibrarySheetView::RestoreLayout { .. } => Some(brush_library(BrushLibraryAction::RestoreBuiltinLayout)),
+            },
+            (Self::BrushLibrarySheet(_), _) => Some(brush_library(BrushLibraryAction::CloseSheet)),
         }
     }
 
@@ -572,6 +600,27 @@ impl<'a> OpenDialog<'a> {
             (Self::ImportPrompt(prompt @ ImportPromptView::Package { .. }), D::PackageCopy | D::PackageExport, _) => Some(Activation::Action(UiAction::ImportPrompt {
                 id: prompt.id(), action: ImportPromptAction::Package { action: if part.item == D::PackageCopy { PackageAction::CopyOriginal } else { PackageAction::ExportPreview } },
             })),
+            (Self::BrushLibrarySheet(sheet), item, target) => match (sheet, item, target) {
+                (BrushLibrarySheetView::DeleteSet { destination_label, destination, destinations, .. }, D::LibraryDeleteDestination, _) => {
+                    let current = destination.and_then(|key| destinations.iter().position(|d| d.key == key)).unwrap_or(usize::MAX);
+                    let loc = library.1;
+                    Some(menu(destination_label, destinations.iter().enumerate().map(|(i, d)| {
+                        (i, format!("{} › {}", layer_ui::brush_library::library_tool_label(d.tool, loc), d.label), true)
+                    }), current, |i| brush_library(BrushLibraryAction::SetDeleteSetDestination { destination: Some(destinations[i].key) })))
+                }
+                (BrushLibrarySheetView::DeleteSet { set, destination: Some(dest), expected_generation, .. }, D::LibraryDeleteMove, _) => {
+                    Some(Activation::Action(brush_library(BrushLibraryAction::DeleteSet {
+                        set: *set,
+                        mode: DeleteSetMode::MoveTo { destination: *dest },
+                        expected_generation: Some(*expected_generation),
+                    })))
+                }
+                (BrushLibrarySheetView::AddBrushes { groups, .. }, D::LibraryAddGroup(gi), T::Option(index)) => {
+                    let id = groups.get(gi)?.brushes.get(index)?.id;
+                    Some(Activation::Action(brush_library(BrushLibraryAction::ToggleAddBrushesCandidate { id })))
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -660,6 +709,8 @@ impl<'a> OpenDialog<'a> {
             (Self::ToolPicker(_), DialogItem::ToolSearch) => Some(customize(CustomizationAction::PickerSearch { query: text })),
             (Self::ToolPicker(_), DialogItem::ToolName) => Some(customize(CustomizationAction::PickerName { name: text })),
             (Self::Export(export), DialogItem::ExportPresetName) => Some(export_action(export, ExportDialogAction::Name { value: text })),
+            (Self::BrushLibrarySheet(BrushLibrarySheetView::AddBrushes { .. }), DialogItem::LibraryAddSearch) =>
+                Some(brush_library(BrushLibraryAction::UpdateAddBrushesQuery { query: text })),
             _ => None,
         }
     }
@@ -770,6 +821,44 @@ impl<'a> OpenDialog<'a> {
                 blocks.extend(view.error.as_deref().map(FormBlock::Error));
                 (view.dialog, &*view.title, [0.0; 2], None, Form { blocks })
             }
+            Self::BrushLibrarySheet(sheet) => match sheet {
+                BrushLibrarySheetView::DeleteSet { has_brushes, title, body, destination_label, destination_name, no_destination_reason, .. } => {
+                    let mut blocks = Vec::new();
+                    if *has_brushes {
+                        blocks.push(FormBlock::Note(body));
+                        if let Some(reason) = no_destination_reason {
+                            blocks.push(FormBlock::Note(reason));
+                        } else {
+                            blocks.push(row(DialogItem::LibraryDeleteDestination, destination_label, FormControl::Menu(destination_name)));
+                        }
+                    }
+                    (DialogIntent::alert_editor(Some(DialogPrimary::Action), true), title.as_str(), [0.0; 2], None, Form { blocks })
+                }
+                BrushLibrarySheetView::AddBrushes { title, search_placeholder, groups, .. } => {
+                    let mut blocks = vec![row(DialogItem::LibraryAddSearch, "", FormControl::Field {
+                        field: fields.field(DialogItem::LibraryAddSearch),
+                        placeholder: search_placeholder,
+                        unit: "",
+                        steps: false,
+                    })];
+                    blocks.push(FormBlock::Break);
+                    for (gi, group) in groups.iter().enumerate() {
+                        blocks.push(FormBlock::Heading(&group.heading));
+                        blocks.push(FormBlock::Checks {
+                            id: DialogItem::LibraryAddGroup(gi),
+                            entries: group.brushes.iter().map(|b| FormEntry {
+                                icon: Some(b.icon),
+                                selected: b.selected,
+                                ..entry(&b.label)
+                            }).collect(),
+                        });
+                    }
+                    (DialogIntent::editor(Some(DialogPrimary::Action)), title.as_ref(), layer_ui::TOOL_PICKER_DIALOG_SIZE, None, Form { blocks })
+                }
+                BrushLibrarySheetView::RestoreLayout { title, body, .. } => {
+                    (DialogIntent::alert(), title.as_ref(), [0.0; 2], None, Form { blocks: vec![FormBlock::Note(body)] })
+                }
+            },
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && export.view.page != ExportDialogPage::Root { header.end = Some(DialogHeaderAction::Close); }
@@ -791,7 +880,8 @@ impl<'a> OpenDialog<'a> {
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
             Self::ColorEditor(..) => FormStyle::Picker,
-            Self::NewDrawing(..) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) => FormStyle::Compact,
+            Self::NewDrawing(..) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_)
+                | Self::BrushLibrarySheet(BrushLibrarySheetView::DeleteSet { .. } | BrushLibrarySheetView::RestoreLayout { .. }) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
         let proof = |properties: &'a DocumentPropertiesPublished| PageButton {
@@ -818,12 +908,32 @@ impl<'a> OpenDialog<'a> {
             }
             Self::PaperPicker(view) if view.rename.is_none() => (start, end, PageFooter { buttons: Vec::new(), lead: Form { blocks: view.picker.import.as_ref()
                 .map(|import| cells(vec![cell(DialogItem::PaperImport, &import.label, FormControl::Action(&import.label), Caption::Hidden, 0.0)])).into_iter().collect() } }),
+            Self::BrushLibrarySheet(BrushLibrarySheetView::DeleteSet { has_brushes: true, move_label, destination, .. }) => (
+                start,
+                end,
+                PageFooter {
+                    lead: Form { blocks: Vec::new() },
+                    buttons: vec![PageButton {
+                        item: FormPart { item: DialogItem::LibraryDeleteMove, target: FormTarget::Activate },
+                        label: move_label,
+                        icon: None,
+                        kind: PageButtonKind::Text,
+                        class: CapyButton::Standard,
+                        enabled: destination.is_some(),
+                    }],
+                },
+            ),
             _ => (start, end, PageFooter::default()),
+        };
+        let subtitle: Option<&str> = match self {
+            Self::BrushLibrarySheet(BrushLibrarySheetView::AddBrushes { set_label, .. }) => Some(set_label.as_ref()),
+            _ => None,
         };
         let name: &str = match self {
             Self::Preferences(view) => &view.title,
             Self::Export(export) => &export.view.copy.title,
             Self::NewDrawing(view, _) => &view.copy.title,
+            Self::BrushLibrarySheet(BrushLibrarySheetView::AddBrushes { accessible_title, .. }) => accessible_title.as_str(),
             _ => title,
         };
         let height = match self {
@@ -832,7 +942,7 @@ impl<'a> OpenDialog<'a> {
             _ => PageHeight::Natural,
         };
         Some(PageDialog {
-            class: if matches!(self, Self::Workspace(_)) { CapyDialog::Manager } else { CapyDialog::Modal }, name, title, intent, natural, height, presentation, start, end, footer, side, form, style,
+            class: if matches!(self, Self::Workspace(_)) { CapyDialog::Manager } else { CapyDialog::Modal }, name, title, subtitle, intent, natural, height, presentation, start, end, footer, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::Dialog.key()), slider_key: PropertyTarget::FormSlider,
             scrollbars,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
@@ -923,6 +1033,12 @@ impl<'a> OpenDialog<'a> {
                 None => (&view.apply_label, view.selected.is_some(), CapyButton::Accent),
             },
             (Self::PalettePrompt(view), _) => (&view.confirm_label, view.can_confirm, if view.destructive { CapyButton::Destructive } else { CapyButton::Accent }),
+            (Self::BrushLibrarySheet(_), DialogHeaderAction::Cancel) => (cancel, true, CapyButton::Standard),
+            (Self::BrushLibrarySheet(sheet), _) => match sheet {
+                BrushLibrarySheetView::DeleteSet { delete_label, .. } => (delete_label, true, CapyButton::Destructive),
+                BrushLibrarySheetView::AddBrushes { confirm_label, selected_count, .. } => (confirm_label, *selected_count > 0, CapyButton::Accent),
+                BrushLibrarySheetView::RestoreLayout { confirm_label, .. } => (confirm_label, true, CapyButton::Accent),
+            },
         }
     }
 }
@@ -1173,7 +1289,7 @@ fn export_preset_prompt<'a>(
         view.preset_status.as_deref().filter(|status| !status.is_empty()).map(FormBlock::Error)].into_iter().flatten().collect() };
     let layer = layer_ui_kit::components::header::ids::page_dialog_node(1);
     Some(PageDialog {
-        class: CapyDialog::Modal, name: &copy.save_preset_title, title: &copy.save_preset_title, intent: copy.preset_dialog, natural: [0.0; 2], height: PageHeight::Natural, presentation,
+        class: CapyDialog::Modal, name: &copy.save_preset_title, title: &copy.save_preset_title, subtitle: None, intent: copy.preset_dialog, natural: [0.0; 2], height: PageHeight::Natural, presentation,
         start: Some(button(DialogHeaderAction::Cancel, &copy.common.cancel, true, CapyButton::Standard)),
         end: Some(button(DialogHeaderAction::Primary, &copy.common.save, view.name_valid, CapyButton::Accent)),
         footer: PageFooter::default(), side: None, form, style: FormStyle::Compact,

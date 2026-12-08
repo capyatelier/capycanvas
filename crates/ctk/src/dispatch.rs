@@ -83,6 +83,7 @@ pub struct PointerEvent {
     slop: f32,
     activation: Option<Activation>,
     container: Option<ContainerDrag>,
+    click_count: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,7 +152,7 @@ impl PointerEvent {
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false, primary_modifier: crate::text_edit::PrimaryModifier::Control },
             press_grant: Cell::new(None),
             device_ns: now_ns, gesture: None,
-            now_ns, slop: contact_gestures::Policy::logical(1.).slop, activation: None, container: None,
+            now_ns, slop: contact_gestures::Policy::logical(1.).slop, activation: None, container: None, click_count: 0,
         }
     }
 
@@ -227,11 +228,16 @@ impl PointerEvent {
 
     pub const fn container_drag(&self) -> Option<ContainerDrag> { self.container }
 
-    pub(crate) fn delivered(&self, activated: bool, container: Option<ContainerHandle>) -> Self {
+    pub const fn click_count(&self) -> u8 { self.click_count }
+
+    pub const fn is_double_click(&self) -> bool { self.click_count >= 2 }
+
+    pub(crate) fn delivered(&self, activated: bool, container: Option<ContainerHandle>, click_count: u8) -> Self {
         Self {
             press_grant: Cell::new(self.press_grant.take()),
             activation: activated.then_some(Activation(())),
             container: container.map(ContainerDrag),
+            click_count,
             ..self.with_phase(self.phase)
         }
     }
@@ -245,7 +251,7 @@ impl PointerEvent {
             modifiers: self.modifiers,
             press_grant: Cell::new(None),
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
-            slop: self.slop, activation: None, container: None,
+            slop: self.slop, activation: None, container: None, click_count: 0,
         }
     }
 }

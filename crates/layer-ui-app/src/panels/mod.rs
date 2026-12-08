@@ -61,6 +61,8 @@ pub(crate) enum AppIntent {
     OpenMenu { source: crate::popup::MenuSource, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     ShowTooltip { content: ctk::TooltipContent, anchor: Rect },
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem> },
+    ScheduleLibrarySpringLoad(Option<Rect>),
+    FireLibrarySpringLoad(Rect),
 }
 
 impl From<UiAction> for AppIntent {

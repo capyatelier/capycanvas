@@ -583,3 +583,27 @@ brush-library-a11y-set = { $name }, { $tool }, { $position } of { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } of { $total }
 brush-library-import-skipped-one = Skipped 1 unavailable brush or set reference
 brush-library-import-skipped-many = Skipped { $count } unavailable brush or set references
+brush-library-move-to-tool = Move to Tool
+brush-library-delete-set-title = Delete “{ $name }”?
+brush-library-delete-set-own-body = Your brushes in this set will be deleted. Built-in brushes return to their home sets.
+brush-library-delete-set-and-brushes = Delete Set and Its Brushes
+brush-library-move-brushes-and-delete = Move Brushes and Delete
+brush-library-delete-set-destination = Move brushes to
+brush-library-delete-set-no-destination = No other compatible set is available
+brush-library-copy-selected = { $count ->
+    [0] Copy Brushes
+    [one] Copy 1 Brush
+   *[other] Copy { $count } Brushes
+}
+brush-library-selected-count = { $count } selected
+brush-library-restore-layout-body = Built-in sets and brushes return to their default order and visibility. Your own sets, brushes and settings stay as they are.
+brush-library-restore-layout-confirm = Restore Layout
+brush-library-no-matches = No brushes match
+brush-library-recent-empty = Brushes you paint with appear here
+brush-library-add-brushes-title = Add Brushes to { $set }
+brush-library-preview-size = Preview Size
+brush-library-step-delete-many = Delete { $count } brushes
+brush-library-active-hidden = Active brush is hidden
+brush-library-new-or-manage = New set or manage brushes
+brush-library-edit-brush-chevron = Edit { $name }
+brush-library-hidden-badge = Hidden

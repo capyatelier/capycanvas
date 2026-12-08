@@ -1,9 +1,14 @@
 use super::*;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use crate::brush_library::{
-    apply_library_set_tile, BrushLibraryAction, BrushLibraryOp, BrushLibraryReceipt,
-    BrushLibraryView, BrushOpEffect, BrushSwipePolicy, LibraryBrushRow, LibraryPage, LibrarySetRow,
-    LibrarySource, LibraryToolOption, PendingBrushOpKind, QueuedBrushInput, SetKey,
-    WorkspaceTileOption, LIBRARY_TOOLS, library_tool, library_tool_icon, library_tool_label,
+    apply_library_set_tile, build_destinations, build_set_context_menu,
+    build_workspace_tile_options, layout_has_library_tool, library_tool, library_tool_icon,
+    library_tool_label, AddBrushesCandidate, AddBrushesGroup, BrushKind, BrushLibraryAction,
+    BrushLibraryOp, BrushLibraryReceipt, BrushLibrarySheet, BrushLibrarySheetView,
+    BrushLibraryView, BrushOpEffect, BrushSwipePolicy, LibraryBrushRow, LibraryPage,
+    LibrarySetDestination, LibrarySetRow, LibrarySource, LibraryToolOption, PendingBrushOpKind,
+    QueuedBrushInput, ResolvedLibrary, SetKey, WorkspaceTileOption, LIBRARY_TOOLS,
 };
 use crate::brush_settings::{self, BrushSettingsSession};
 
@@ -23,10 +28,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn drain_queued_brush_actions(&mut self) -> UiChange {
         let mut combined = UiChange::default();
         while let Some(input) = self.pop_queued_brush_input() {
-            let res = match input {
+            let res: GateResult<UiChange> = match input {
                 QueuedBrushInput::Action(action) => {
                     let was_read_only = std::mem::replace(&mut self.workspace_read_only, false);
-                    let result = self.dispatch(action);
+                    let result = self.dispatch(action).map_err(GateError::Failed);
                     self.workspace_read_only = was_read_only;
                     result
                 }
@@ -35,28 +40,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .map(|()| {
                         self.refresh_brush_settings();
                         self.changed(crate::regions::BRUSH | crate::regions::SETTINGS | crate::regions::HOST, true)
-                    })
-                    .map_err(GateError::into_message),
+                    }),
                 QueuedBrushInput::TextureImported { preset, asset } => self
                     .apply_imported_texture_to_brush(preset, asset)
                     .map(|()| {
                         self.refresh_brush_settings();
                         self.changed(crate::regions::BRUSH | crate::regions::SETTINGS | crate::regions::HOST, true)
-                    })
-                    .map_err(GateError::into_message),
-                QueuedBrushInput::CommitSpring => self.commit_spring_memory().map_err(GateError::into_message),
-                QueuedBrushInput::ResetBrushes => self.reset_brushes(),
+                    }),
+                QueuedBrushInput::CommitSpring => self.commit_spring_memory(),
+                QueuedBrushInput::ResetBrushes => self.reset_brushes().map_err(GateError::Failed),
                 QueuedBrushInput::RememberToolSlots => self
                     .remember_tool_slots()
-                    .map(|()| self.changed(crate::regions::BRUSH | crate::regions::COMMANDS, false))
-                    .map_err(GateError::into_message),
-                QueuedBrushInput::CancelWorkspaceGesture => self
-                    .cancel_workspace_gesture_on_blur()
-                    .map_err(GateError::into_message),
+                    .map(|()| self.changed(crate::regions::BRUSH | crate::regions::COMMANDS, false)),
+                QueuedBrushInput::CancelWorkspaceGesture => self.cancel_workspace_gesture_on_blur(),
             };
             match res {
                 Ok(change) => combined = combined.merged(change),
-                Err(error) => { self.notify(error); combined = combined.merged(self.changed(crate::regions::BRUSH, false)); }
+                Err(GateError::Deferred) => {}
+                Err(GateError::Failed(error)) => { self.notify(error); combined = combined.merged(self.changed(crate::regions::BRUSH, false)); }
             }
         }
         combined
@@ -74,7 +75,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             let fallback = self.tools.deleted.get(&active_after).copied()
                 .filter(|&id| self.tools.exists(id))
                 .unwrap_or_else(|| self.tools.tool(active_tool_before));
-            self.select_brush_preserving_recent(fallback).map_err(GateError::into_message)?;
+            match self.select_brush_preserving_recent(fallback) {
+                Ok(()) => {}
+                Err(GateError::Deferred) => {
+                    self.queue_brush_input_if_pending(QueuedBrushInput::Action(UiAction::SelectBrush { id: fallback }));
+                }
+                Err(GateError::Failed(error)) => return Err(error),
+            }
         } else if active_after == active_before {
             let brush_after = self.tools.brush_in(active_after, self.engine.document().composition().color.space).ok();
             let tool_after = self.tools.tool_of(active_after);
@@ -245,7 +252,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.sync_active_brush_tool_after_library_change()?;
             }
             BrushOpEffect::ClearedSelection => {
-                if let Some(s) = self.brush_settings.as_mut() { s.selected_brushes.clear(); }
+                if let Some(s) = self.brush_settings.as_mut() {
+                    s.selected_brushes.clear();
+                    s.library_sheet = None;
+                    if receipt.target_brush.is_some() { s.highlight_brush = receipt.target_brush; }
+                    if receipt.target_set.is_some() { s.highlight_set = receipt.target_set; }
+                }
                 self.sync_active_brush_tool_after_library_change()?;
             }
             BrushOpEffect::Unselected(ids) => {
@@ -291,10 +303,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     self.sync_active_brush_tool_after_library_change()?;
                 }
+                if let Some(s) = self.brush_settings.as_mut() { s.library_sheet = None; }
                 self.reconcile_library_session_after_mutation(source_tool);
                 delete_notice = Some(notice);
             }
             BrushOpEffect::None | BrushOpEffect::History { .. } => {
+                if let Some(s) = self.brush_settings.as_mut() { s.library_sheet = None; }
                 self.sync_active_brush_tool_after_library_change()?;
             }
         }
@@ -447,6 +461,81 @@ impl<R: CanvasRenderer> UiSession<R> {
                 BrushLibraryAction::CancelRenameSet => if let Some(s) = self.brush_settings.as_mut() { s.renaming_set = None; },
                 BrushLibraryAction::AddSetTile { set } => { extra_regions |= self.set_library_tile(set, true)?; }
                 BrushLibraryAction::RemoveSetTile { set } => { extra_regions |= self.set_library_tile(set, false)?; }
+                BrushLibraryAction::ShowInLibrary { id } => {
+                    if !self.tools.exists(id) { return Err("Unknown brush".into()); }
+                    let (tool, set) = self.brush_location(id);
+                    let hidden = self.state.library_faces.resolved.is_set_hidden(set)
+                        || self.state.library_faces.resolved.is_brush_hidden(id);
+                    let s = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
+                    (s.page, s.browsing_tool, s.source) = (LibraryPage::Library, tool, LibrarySource::Set { tool, set });
+                    if hidden { s.show_hidden = true; }
+                    s.selected_brushes.clear();
+                    (s.renaming_set, s.library_sheet, s.highlight_brush, s.highlight_set) = (None, None, Some(id), Some(set));
+                    if self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
+                        extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
+                    }
+                    self.refresh_commands();
+                    extra_regions |= crate::regions::COMMANDS;
+                }
+                BrushLibraryAction::PromptDeleteSet { set } => {
+                    if !set.is_own() { return Err("Built-in brush sets can't be deleted".into()); }
+                    let resolved = &self.state.library_faces.resolved;
+                    let tool = resolved.tool_of_set(set).ok_or("Unknown brush set")?;
+                    let kind = BrushKind::of_tool(tool);
+                    let tools_same_first = std::iter::once(tool)
+                        .chain(LIBRARY_TOOLS.into_iter().filter(|&t| t != tool && BrushKind::of_tool(t) == kind));
+                    let default_dest = tools_same_first.clone()
+                        .flat_map(|t| resolved.visible_sets_of(t, false))
+                        .find(|&c| c != set)
+                        .or_else(|| tools_same_first
+                            .flat_map(|t| resolved.sets_of(t).iter().copied()).find(|&c| c != set));
+                    let expected_generation = self.tools.set_generation(set);
+                    let s = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
+                    s.page = LibraryPage::Library;
+                    s.library_sheet = Some(BrushLibrarySheet::DeleteSet { set, destination: default_dest, expected_generation });
+                }
+                BrushLibraryAction::SetDeleteSetDestination { destination } => {
+                    if let Some(s) = self.brush_settings.as_mut()
+                        && let Some(BrushLibrarySheet::DeleteSet { set, destination: current, .. }) = &mut s.library_sheet
+                    {
+                        if let Some(dest) = destination {
+                            let resolved = &self.state.library_faces.resolved;
+                            let src_tool = resolved.tool_of_set(*set).ok_or("Unknown brush set")?;
+                            let dst_tool = resolved.tool_of_set(dest).ok_or("Unknown brush set")?;
+                            if dest == *set || BrushKind::of_tool(src_tool) != BrushKind::of_tool(dst_tool) {
+                                return Err("Destination set is incompatible".into());
+                            }
+                        }
+                        *current = destination;
+                    }
+                }
+                BrushLibraryAction::OpenAddBrushes { set } => {
+                    if self.state.library_faces.resolved.tool_of_set(set).is_none() { return Err("Unknown brush set".into()); }
+                    let s = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
+                    s.page = LibraryPage::Library;
+                    s.library_sheet = Some(BrushLibrarySheet::AddBrushes { destination: set, query: String::new(), selected: BTreeSet::new() });
+                }
+                BrushLibraryAction::UpdateAddBrushesQuery { query } => {
+                    if let Some(BrushLibrarySheet::AddBrushes { query: current, .. }) = self.brush_settings.as_mut().and_then(|s| s.library_sheet.as_mut()) {
+                        *current = query;
+                    }
+                }
+                BrushLibraryAction::ToggleAddBrushesCandidate { id } => {
+                    if !self.tools.exists(id) { return Err("Unknown brush".into()); }
+                    if let Some(BrushLibrarySheet::AddBrushes { selected, .. }) = self.brush_settings.as_mut().and_then(|s| s.library_sheet.as_mut())
+                        && !selected.remove(&id)
+                    {
+                        selected.insert(id);
+                    }
+                }
+                BrushLibraryAction::PromptRestoreLayout => {
+                    let s = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
+                    s.page = LibraryPage::Library;
+                    s.library_sheet = Some(BrushLibrarySheet::RestoreLayout);
+                }
+                BrushLibraryAction::CloseSheet => {
+                    if let Some(s) = self.brush_settings.as_mut() { s.library_sheet = None; }
+                }
                 _ => {}
             }
         }
@@ -476,6 +565,25 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (s.browsing_tool, s.source) = (tool, LibrarySource::Set { tool, set: next_set });
             }
             if s.renaming_set.is_some_and(|set| resolved.tool_of_set(set).is_none()) { s.renaming_set = None; }
+            if let Some(sheet) = &mut s.library_sheet {
+                match sheet {
+                    BrushLibrarySheet::DeleteSet { set, destination, expected_generation } => {
+                        if resolved.tool_of_set(*set).is_none() || self.tools.set_generation(*set) != *expected_generation {
+                            s.library_sheet = None;
+                        } else if destination.is_some_and(|d| resolved.tool_of_set(d).is_none()) {
+                            *destination = None;
+                        }
+                    }
+                    BrushLibrarySheet::AddBrushes { destination, selected, .. } => {
+                        if resolved.tool_of_set(*destination).is_none() {
+                            s.library_sheet = None;
+                        } else {
+                            selected.retain(|id| self.tools.exists(*id));
+                        }
+                    }
+                    BrushLibrarySheet::RestoreLayout => {}
+                }
+            }
             s.selected_brushes.retain(|id| self.tools.exists(*id));
             if s.page == LibraryPage::Brush && !self.tools.exists(self.state.brush.preset) { s.page = LibraryPage::Library; }
         }
@@ -540,40 +648,171 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn workspace_tile_options(&self, set: SetKey, workspaces: &[(String, String, bool, &DockLayout)]) -> Vec<WorkspaceTileOption> {
-        let Some(tool) = self.state.library_faces.resolved.tool_of_set(set) else { return Vec::new(); };
+        let resolved = &self.state.library_faces.resolved;
+        let Some(tool) = resolved.tool_of_set(set) else { return Vec::new(); };
+        build_workspace_tile_options(set, tool, Some(resolved), workspaces, &self.state.localization)
+    }
+
+    fn current_workspace_tile_options(&self, set: SetKey) -> Vec<WorkspaceTileOption> {
+        let empty = DockLayout::default();
+        let mut entries: Vec<(String, String, bool, &DockLayout)> = Vec::new();
+        if let Some(managed) = &self.managed_workspace {
+            entries.push((managed.id.clone(), managed.name.clone(), true, &self.state.workspace.layout));
+            for choice in &managed.switcher {
+                if choice.id != managed.id {
+                    entries.push((choice.id.clone(), choice.name.clone(), false, &empty));
+                }
+            }
+        } else {
+            entries.push(("current".into(), self.state.localization.text(MessageId::WORKSPACE_MENU).to_string(), true, &self.state.workspace.layout));
+        }
+        self.workspace_tile_options(set, &entries)
+    }
+
+    fn build_library_sheet_view(&self, resolved: &ResolvedLibrary, sheet: &BrushLibrarySheet) -> Option<BrushLibrarySheetView> {
         let l = &self.state.localization;
-        let tool_name = library_tool_label(tool, l);
-        let control = ToolbarControl::BrushSet { set };
-        workspaces.iter().map(|(id, ws_name, current, layout)| {
-            let has_tool = layout.panels.iter().flat_map(|p| p.tiles()).any(|t| match t.control {
-                ToolbarControl::Command { command } => command.paint_tool().map(library_tool) == Some(tool),
-                ToolbarControl::ToolSlot { slot } => slot.variants().iter().any(|v| v.command().paint_tool().map(library_tool) == Some(tool)),
-                _ => false,
-            });
-            let has_tile = layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == control && t.library_added);
-            let mut args = fluent_bundle::FluentArgs::new();
-            args.set("workspace", ws_name.as_str());
-            args.set("tool", tool_name.as_ref());
-            let (msg, enabled, added, action) = if has_tile && *current {
-                (MessageId::BRUSH_LIBRARY_REMOVE_FROM_WORKSPACE, true, true, Some(UiAction::BrushLibrary { action: BrushLibraryAction::RemoveSetTile { set } }))
-            } else if has_tool {
-                (MessageId::BRUSH_LIBRARY_ALREADY_IN_WORKSPACE, false, has_tile, None)
-            } else if *current {
-                (MessageId::BRUSH_LIBRARY_ADD_TO_WORKSPACE, true, false, Some(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set } }))
-            } else {
-                (MessageId::BRUSH_LIBRARY_OPEN_WORKSPACE_TO_ADD, false, has_tile, None)
-            };
-            WorkspaceTileOption { workspace_id: id.clone(), label: l.format(msg, &args), enabled, added, current: *current, action }
-        }).collect()
+        match sheet {
+            BrushLibrarySheet::DeleteSet { set, destination, expected_generation } => {
+                let source_tool = resolved.tool_of_set(*set)?;
+                let kind = BrushKind::of_tool(source_tool);
+                let set_label = resolved.set_label(&self.tools, *set, l);
+                let has_brushes = !resolved.brushes_of(*set).is_empty();
+                let destinations: Vec<LibrarySetDestination> = LIBRARY_TOOLS.into_iter()
+                    .filter(|&t| BrushKind::of_tool(t) == kind)
+                    .flat_map(|t| resolved.visible_sets_of(t, false).into_iter().filter(|&k| k != *set).map(move |key| LibrarySetDestination {
+                        key, tool: t, label: resolved.set_label(&self.tools, key, l), own: key.is_own(), hidden: resolved.is_set_hidden(key),
+                    }))
+                    .collect();
+                let chosen = destination.filter(|d| destinations.iter().any(|cand| cand.key == *d))
+                    .or_else(|| destinations.iter().find(|d| d.tool == source_tool).map(|d| d.key))
+                    .or_else(|| destinations.first().map(|d| d.key));
+                let destination_name = chosen.and_then(|key| destinations.iter().find(|d| d.key == key))
+                    .map(|d| format!("{} › {}", library_tool_label(d.tool, l), d.label))
+                    .unwrap_or_default();
+                let mut args = fluent_bundle::FluentArgs::new();
+                args.set("name", set_label.as_ref());
+                let title = l.format(MessageId::BRUSH_LIBRARY_DELETE_SET_TITLE, &args);
+                let (body, delete_label) = if has_brushes {
+                    (
+                        l.text(MessageId::BRUSH_LIBRARY_DELETE_SET_OWN_BODY),
+                        l.text(MessageId::BRUSH_LIBRARY_DELETE_SET_AND_BRUSHES),
+                    )
+                } else {
+                    (
+                        Arc::from(""),
+                        Arc::from(l.text(MessageId::BRUSH_LIBRARY_DELETE_SET).trim_end_matches(['…', '.'])),
+                    )
+                };
+                Some(BrushLibrarySheetView::DeleteSet {
+                    set: *set, set_label, has_brushes, expected_generation: *expected_generation, title,
+                    body,
+                    delete_label,
+                    move_label: l.text(MessageId::BRUSH_LIBRARY_MOVE_BRUSHES_AND_DELETE),
+                    destination_label: l.text(MessageId::BRUSH_LIBRARY_DELETE_SET_DESTINATION),
+                    destination: chosen, destination_name,
+                    no_destination_reason: destinations.is_empty().then(|| l.text(MessageId::BRUSH_LIBRARY_DELETE_SET_NO_DESTINATION)),
+                    destinations,
+                })
+            }
+            BrushLibrarySheet::AddBrushes { destination, query, selected } => {
+                let dest_tool = resolved.tool_of_set(*destination)?;
+                let kind = BrushKind::of_tool(dest_tool);
+                let set_name = resolved.set_label(&self.tools, *destination, l);
+                let needle = query.trim().to_lowercase();
+                let mut groups = Vec::new();
+                for tool in LIBRARY_TOOLS {
+                    if BrushKind::of_tool(tool) != kind { continue; }
+                    let tool_label = library_tool_label(tool, l);
+                    for set in resolved.visible_sets_of(tool, false) {
+                        if set == *destination { continue; }
+                        let s_label = resolved.set_label(&self.tools, set, l);
+                        let mut brushes = Vec::new();
+                        for id in resolved.visible_brushes_of(set, false) {
+                            let Some(label) = self.tools.label(id, l) else { continue };
+                            if !needle.is_empty()
+                                && !label.to_lowercase().contains(&needle)
+                                && !s_label.to_lowercase().contains(&needle)
+                                && !tool_label.to_lowercase().contains(&needle)
+                            {
+                                continue;
+                            }
+                            brushes.push(AddBrushesCandidate { id, label, icon: tools::icon(self.tools.base_id(id)), selected: selected.contains(&id) });
+                        }
+                        if !brushes.is_empty() {
+                            let heading = format!("{tool_label} · {s_label}");
+                            groups.push(AddBrushesGroup { tool_label: tool_label.clone(), set_label: s_label, heading, brushes });
+                        }
+                    }
+                }
+                let selected_ids: Vec<u32> = selected.iter().copied().collect();
+                let selected_count = selected_ids.len();
+                let mut title_args = fluent_bundle::FluentArgs::new();
+                title_args.set("set", set_name.as_ref());
+                let mut count_args = fluent_bundle::FluentArgs::new();
+                count_args.set("count", selected_count as i64);
+                let accessible_title = l.format(MessageId::BRUSH_LIBRARY_ADD_BRUSHES_TITLE, &title_args);
+                Some(BrushLibrarySheetView::AddBrushes {
+                    destination: *destination,
+                    title: Arc::from(l.text(MessageId::BRUSH_LIBRARY_ADD_BRUSHES).trim_end_matches(['…', '.'])),
+                    set_label: set_name,
+                    accessible_title,
+                    query: query.clone(),
+                    search_placeholder: l.text(MessageId::BRUSH_LIBRARY_SEARCH),
+                    groups, selected_ids, selected_count,
+                    confirm_label: l.format(MessageId::BRUSH_LIBRARY_COPY_SELECTED, &count_args),
+                })
+            }
+            BrushLibrarySheet::RestoreLayout => Some(BrushLibrarySheetView::RestoreLayout {
+                title: Arc::from(l.text(MessageId::BRUSH_LIBRARY_RESTORE_BUILTIN_LAYOUT).trim_end_matches('…')),
+                body: l.text(MessageId::BRUSH_LIBRARY_RESTORE_LAYOUT_BODY),
+                confirm_label: l.text(MessageId::BRUSH_LIBRARY_RESTORE_LAYOUT_CONFIRM),
+            }),
+        }
+    }
+
+    pub fn brush_library_set_menu(&self, set: SetKey) -> Result<ContextMenu, String> {
+        let resolved = &self.state.library_faces.resolved;
+        let tool = resolved.tool_of_set(set).ok_or("Unknown brush set")?;
+        let l = &self.state.localization;
+        let show_hidden = self.brush_settings.as_ref().is_some_and(|s| s.show_hidden);
+        let keys = resolved.visible_sets_of(tool, show_hidden);
+        let index = keys.iter().position(|&k| k == set).unwrap_or(0);
+        let label = resolved.set_label(&self.tools, set, l);
+        let hidden = resolved.is_set_hidden(set);
+        let row = LibrarySetRow {
+            key: set, tool, label: label.clone(), icon: resolved.set_icon(&self.tools, set),
+            count: resolved.visible_brushes_of(set, show_hidden).len(), own: set.is_own(), hidden,
+            selected: false, highlighted: false,
+            has_tile: self.state.workspace.layout.panels.iter().flat_map(|p| p.tiles())
+                .any(|t| t.control == ToolbarControl::BrushSet { set } && t.library_added),
+            accessible_name: label.to_string(),
+            swipe_actions: BrushSwipePolicy::set_actions(set, hidden, l),
+            workspace_options: self.current_workspace_tile_options(set),
+        };
+        let destinations = if show_hidden {
+            build_destinations(&self.tools, resolved, true, l)
+        } else {
+            self.state.library_faces.destinations.clone()
+        };
+        build_set_context_menu(&row, index, keys.len(), &destinations, l).ok_or_else(|| "Unknown brush set".into())
     }
 
     pub(super) fn build_brush_library_view(&self, session: &BrushSettingsSession) -> BrushLibraryView {
         let l = &self.state.localization;
         let resolved = &self.state.library_faces.resolved;
         let browsing_tool = library_tool(session.browsing_tool);
-        let tools_list = LIBRARY_TOOLS.into_iter().map(|tool| LibraryToolOption {
-            tool, label: library_tool_label(tool, l), icon: library_tool_icon(tool),
-            kind: crate::brush_library::BrushKind::of_tool(tool), selected: tool == browsing_tool, workspaces: Vec::new(),
+        let current_ws_name = self.managed_workspace.as_ref().map(|w| w.name.clone());
+        let tools_list = LIBRARY_TOOLS.into_iter().map(|tool| {
+            let mut workspaces = Vec::new();
+            if let Some(name) = &current_ws_name
+                && layout_has_library_tool(&self.state.workspace.layout, Some(resolved), tool)
+            {
+                workspaces.push(name.clone());
+            }
+            LibraryToolOption {
+                tool, label: library_tool_label(tool, l), icon: library_tool_icon(tool),
+                kind: BrushKind::of_tool(tool), selected: tool == browsing_tool, workspaces,
+            }
         }).collect();
         let set_keys = resolved.visible_sets_of(browsing_tool, session.show_hidden);
         let tool_name = library_tool_label(browsing_tool, l);
@@ -595,6 +834,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 highlighted: session.highlight_set == Some(key), has_tile,
                 accessible_name,
                 swipe_actions: BrushSwipePolicy::set_actions(key, hidden, l),
+                workspace_options: self.current_workspace_tile_options(key),
             }
         }).collect();
 
@@ -626,6 +866,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 swipe_actions: BrushSwipePolicy::brush_actions(id, own, hidden, l),
             })
         }).collect();
+        let destinations = if session.show_hidden {
+            build_destinations(&self.tools, resolved, true, l)
+        } else {
+            self.state.library_faces.destinations.clone()
+        };
+        let sheet = session.library_sheet.as_ref().and_then(|s| self.build_library_sheet_view(resolved, s));
+
+        let selected_ids: Vec<u32> = session.selected_brushes.iter().copied().collect();
+        let has_own_selected = brushes.iter().any(|r| r.selected && r.own);
+        let mut sel_args = fluent_bundle::FluentArgs::new();
+        sel_args.set("count", selected_ids.len() as i64);
+        let selected_count_label = l.format(MessageId::BRUSH_LIBRARY_SELECTED_COUNT, &sel_args);
 
         BrushLibraryView {
             eyebrow: l.text(MessageId::BRUSH_LIBRARY_TITLE), tool: browsing_tool,
@@ -634,11 +886,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             renaming_set: session.renaming_set,
             set_name_check: session.renaming_set.and_then(|s| Some(resolved.set_name_check(&self.tools, Some(s), resolved.tool_of_set(s)?, l))),
             brushes, search_query, preview_size: self.tools.preview_size, show_hidden: session.show_hidden,
-            select_mode: session.select_mode, selected_ids: session.selected_brushes.iter().copied().collect(),
+            select_mode: session.select_mode, selected_ids, has_own_selected, selected_count_label,
             can_undo: self.brush_history.can(false), can_redo: self.brush_history.can(true),
             undo_tooltip: brush_settings::undo_step_tooltip(&self.brush_history, false, l),
             redo_tooltip: brush_settings::undo_step_tooltip(&self.brush_history, true, l),
             active_brush_hidden: resolved.is_brush_hidden(self.state.brush.preset),
+            destinations, sheet,
         }
     }
 }

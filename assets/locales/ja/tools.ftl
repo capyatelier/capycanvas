@@ -582,3 +582,26 @@ brush-library-a11y-set = { $name }、{ $tool }、{ $total } 件中 { $position }
 brush-library-a11y-brush = { $name }、{ $tool } › { $set }、{ $total } 件中 { $position } 番目
 brush-library-import-skipped-one = 利用できないブラシまたはセットの参照 1 件をスキップしました
 brush-library-import-skipped-many = 利用できないブラシまたはセットの参照 { $count } 件をスキップしました
+brush-library-move-to-tool = ツールへ移動
+brush-library-delete-set-title = 「{ $name }」を削除しますか？
+brush-library-delete-set-own-body = このセット内の自作ブラシは削除されます。内蔵ブラシは元のセットに戻ります。
+brush-library-delete-set-and-brushes = セットとブラシを削除
+brush-library-move-brushes-and-delete = ブラシを移動して削除
+brush-library-delete-set-destination = ブラシの移動先
+brush-library-delete-set-no-destination = ほかに互換性のあるセットがありません
+brush-library-copy-selected = { $count ->
+    [0] ブラシを複製
+   *[other] { $count } 個のブラシを複製
+}
+brush-library-selected-count = { $count } 件を選択中
+brush-library-restore-layout-body = 内蔵セットとブラシの並び順と表示状態が初期状態に戻ります。自作のセット・ブラシ・設定はそのまま残ります。
+brush-library-restore-layout-confirm = レイアウトを復元
+brush-library-no-matches = 一致するブラシがありません
+brush-library-recent-empty = 描画に使ったブラシがここに表示されます
+brush-library-add-brushes-title = { $set } にブラシを追加
+brush-library-preview-size = プレビューサイズ
+brush-library-step-delete-many = { $count }本のブラシを削除
+brush-library-active-hidden = 使用中のブラシは非表示です
+brush-library-new-or-manage = 新しいセットまたはブラシ管理
+brush-library-edit-brush-chevron = { $name }を編集
+brush-library-hidden-badge = 非表示

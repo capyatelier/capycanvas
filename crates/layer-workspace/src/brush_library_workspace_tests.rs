@@ -696,6 +696,7 @@ fn run_tile_atomic_and_delete_suite<S: RawStoreInspect>(store: S, platform: Plat
         action: BrushLibraryAction::DeleteSet {
             set: set_deleted,
             mode: DeleteSetMode::DeleteOwnReturnBuiltins,
+            expected_generation: None,
         },
     });
     let gen_before = a.host.session.workspace_layout_generation();
@@ -712,6 +713,7 @@ fn run_tile_atomic_and_delete_suite<S: RawStoreInspect>(store: S, platform: Plat
         action: BrushLibraryAction::DeleteSet {
             set: set_kept,
             mode: DeleteSetMode::DeleteOwnReturnBuiltins,
+            expected_generation: None,
         },
     });
     a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RemoveSetTile { set: set_kept } });
@@ -1328,7 +1330,7 @@ fn mixed_save_repairs_deleted_selection_on_window_and_recovery_while_store_enfor
     b.pump();
     b.dispatch(UiAction::BrushLibrary {
         action: BrushLibraryAction::MoveBrushes {
-            ids: vec![moved_p],
+            ids: [moved_p].into(),
             destination: SetKey::Builtin(layer_ui::ToolGroup::Paint),
             index: None,
         },
@@ -1765,7 +1767,7 @@ fn exported_toolbar_uids_survive_undo_and_redo_for_brush_and_set() {
         .unwrap();
     let patch_json = serde_json::to_value(&receipt.patch).unwrap();
     assert!(patch_json["brushes"][copy.to_string()][0].get("uid").is_none(), "{patch_json}");
-    let set_receipt = BrushLibraryOp::DeleteSet { set: own_set, mode: DeleteSetMode::DeleteOwnReturnBuiltins }
+    let set_receipt = BrushLibraryOp::DeleteSet { set: own_set, mode: DeleteSetMode::DeleteOwnReturnBuiltins, expected_generation: None }
         .apply_editing(&mut check_editing, &Localizer::shared(UiLanguage::English))
         .unwrap();
     let set_patch_json = serde_json::to_value(&set_receipt.patch).unwrap();
@@ -1905,5 +1907,158 @@ fn non_dispatch_spring_release_and_reset_brushes_apply_after_reload_without_swal
     assert_eq!(
         win.editing().tool_slots.choices.get(&ToolSlotId::Paint),
         Some(&ToolVariant::BrushPreset { id: blur_copy })
+    );
+}
+
+#[test]
+fn lookup_completion_succeeds_while_brush_op_is_pending() {
+    let spray = DefaultBrushPreset::Spray as u32;
+    let store = FaultyStore::new(BrowserTestStore::new());
+    let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
+    win.dispatch(UiAction::SelectBrush { id: spray });
+    win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
+    win.dispatch(UiAction::Effect {
+        action: layer_ui::EffectAction::Insert { effect: "color_lookup".into() },
+    });
+    let layer = win.host.session.state().layer_properties.layer.unwrap();
+    let epoch = win.host.session.state().layer_properties.epoch;
+    win.dispatch(UiAction::Effect {
+        action: layer_ui::EffectAction::ImportLookup { layer, epoch },
+    });
+    let request = win
+        .host
+        .session
+        .state()
+        .requests
+        .iter()
+        .find_map(|r| {
+            matches!(
+                &r.kind,
+                layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::ImportLookup { .. } }
+            )
+            .then_some(r.id)
+        })
+        .unwrap();
+
+    let (op_tx, op_rx) = async_channel::bounded(1);
+    store.faults.borrow_mut().apply_op_gate = Some(op_rx);
+    win.dispatch_without_pump(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
+    win.controller.tick(&mut win.host.session, win.now + 10);
+    assert!(win.host.session.has_queued_brush_input());
+
+    let lut = std::sync::Arc::new(
+        layer_core::Lut3d::from_samples(
+            2,
+            [[0.0; 3], [1.0; 3]],
+            "Pending Op LUT".into(),
+            vec![[0.35; 3]; 8].into(),
+        )
+        .unwrap(),
+    );
+    assert!(win.host.session.apply_lookup(request, lut.clone()).unwrap());
+    win.host.session.complete_document_request(request, Ok(true)).unwrap();
+    assert_eq!(
+        win.host.session.state().layer_properties.resource_name.as_deref(),
+        Some("Pending Op LUT")
+    );
+
+    op_tx.try_send(()).unwrap();
+    win.pump();
+    assert!(win.editing().tools.has_own_brush(win.editing().preset));
+    assert_eq!(
+        win.host.session.state().layer_properties.resource_name.as_deref(),
+        Some("Pending Op LUT")
+    );
+}
+
+#[test]
+fn sheets_confirm_captured_add_payload_and_refuse_stale_delete_set_generation() {
+    let store = FaultyStore::new(BrowserTestStore::new());
+    let mut a = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
+
+    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenLibrary });
+    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
+    let own_set = ResolvedLibrary::of(&a.editing().tools)
+        .sets_of(Tool::Pen)
+        .iter()
+        .copied()
+        .find(|s| s.is_own())
+        .unwrap();
+    let mut b = ControllerWindow::open(store.clone(), Platform::Gtk, 1_100);
+
+    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PromptDeleteSet { set: own_set } });
+    let delete_sheet = a
+        .host
+        .session
+        .state()
+        .brush_settings
+        .as_ref()
+        .and_then(|v| v.library.as_ref()?.sheet.as_ref())
+        .cloned()
+        .expect("DeleteSet sheet open on A");
+    let layer_ui::BrushLibrarySheetView::DeleteSet { has_brushes: false, expected_generation, .. } = delete_sheet else {
+        panic!("expected empty DeleteSet sheet on A, got {delete_sheet:?}");
+    };
+
+    b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
+    let b_brush = b.editing().preset;
+    b.dispatch(UiAction::BrushLibrary {
+        action: BrushLibraryAction::MoveBrushes { ids: [b_brush].into(), destination: own_set, index: None },
+    });
+    assert!(ResolvedLibrary::of(&b.editing().tools).brushes_of(own_set).contains(&b_brush));
+
+    a.dispatch(UiAction::BrushLibrary {
+        action: BrushLibraryAction::DeleteSet {
+            set: own_set,
+            mode: layer_ui::DeleteSetMode::DeleteOwnReturnBuiltins,
+            expected_generation: Some(expected_generation),
+        },
+    });
+    assert!(
+        a.editing().tools.has_own_brush(b_brush),
+        "stale empty-set DeleteSet confirmation must not delete another window's brush"
+    );
+    assert!(
+        a.host.session.state().notice.is_some(),
+        "refused stale DeleteSet must raise the usual change notice"
+    );
+
+    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: own_set } });
+    let (tile_tx, tile_rx) = async_channel::bounded(1);
+    store.faults.borrow_mut().apply_op_gate = Some(tile_rx);
+    a.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::RemoveSetTile { set: own_set } });
+    a.controller.tick(&mut a.host.session, a.now + 20);
+    assert!(a.host.session.has_queued_brush_input());
+
+    let brush_a = DefaultBrushPreset::GPen as u32;
+    let brush_b = DefaultBrushPreset::Monoline as u32;
+    a.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::OpenAddBrushes { set: own_set } });
+    a.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::ToggleAddBrushesCandidate { id: brush_a } });
+    let add_sheet = a
+        .host
+        .session
+        .state()
+        .brush_settings
+        .as_ref()
+        .and_then(|v| v.library.as_ref()?.sheet.as_ref())
+        .cloned()
+        .expect("AddBrushes sheet open on A");
+    let layer_ui::BrushLibrarySheetView::AddBrushes { destination, selected_ids, .. } = add_sheet else {
+        panic!("expected AddBrushes sheet, got {add_sheet:?}");
+    };
+    assert_eq!(selected_ids, vec![brush_a]);
+    let before_count = ResolvedLibrary::of(&a.editing().tools).brushes_of(own_set).len();
+    a.dispatch_without_pump(UiAction::BrushLibrary {
+        action: BrushLibraryAction::ConfirmAddBrushes { destination, ids: selected_ids.into() },
+    });
+    a.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::ToggleAddBrushesCandidate { id: brush_b } });
+
+    tile_tx.try_send(()).unwrap();
+    a.pump();
+    let after_count = ResolvedLibrary::of(&a.editing().tools).brushes_of(own_set).len();
+    assert_eq!(
+        after_count,
+        before_count + 1,
+        "queued AddBrushes confirm must copy only the brush selected at confirmation, not a later toggle"
     );
 }

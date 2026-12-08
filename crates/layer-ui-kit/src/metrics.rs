@@ -32,8 +32,34 @@ pub mod brush_settings_header {
     pub const TYPE_MENU_WIDTH: f32 = 140.0;
     pub const TYPE_GAP: f32 = 6.0;
     pub const GAP: f32 = 4.0;
+    pub const BACK_GAP: f32 = 6.0;
     pub const RULE_HEIGHT: f32 = 18.0;
     pub const RULE_MARGIN: f32 = 6.0;
+}
+
+pub mod brush_library {
+    pub const SET_ROW_HEIGHT: f32 = 34.0;
+    pub const SET_ROW_GAP: f32 = 2.0;
+    pub const HEADER_ROW_HEIGHT: f32 = 36.0;
+    pub const BRUSH_ROW_COMPACT: f32 = 54.0;
+    pub const BRUSH_ROW_LARGE: f32 = 76.0;
+    pub const BRUSH_ROW_GAP: f32 = 4.0;
+    pub const SELECTION_BAR_HEIGHT: f32 = 42.0;
+    pub const CHIP_STRIP_HEIGHT: f32 = 34.0;
+    pub const CHIP_GAP: f32 = 6.0;
+    pub const CHIP_PAD_X: f32 = 10.0;
+    pub const GRIP_WIDTH: f32 = 18.0;
+    pub const CHECK_WIDTH: f32 = 24.0;
+    pub const CHEVRON_WIDTH: f32 = 28.0;
+    pub const SHOW_AGAIN_PAD_X: f32 = 10.0;
+    pub const COUNT_WIDTH: f32 = 28.0;
+    pub const EMPTY_BUTTON_HEIGHT: f32 = 34.0;
+    pub const TITLE_PICKER_MIN_WIDTH: f32 = 120.0;
+    pub const TITLE_PICKER_MAX_WIDTH: f32 = 210.0;
+    pub const PLUS_CHIP_WIDTH: f32 = 36.0;
+    pub const SEARCH_HEIGHT: f32 = 32.0;
+    pub const DROP_PILL_MAX_WIDTH: f32 = 260.0;
+    pub const DRAG_GHOST_WIDTH: f32 = 220.0;
 }
 
 pub mod brushes {

@@ -582,3 +582,26 @@ brush-library-a11y-set = { $name }, { $tool }, { $total }개 중 { $position }�
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $total }개 중 { $position }번째
 brush-library-import-skipped-one = 사용할 수 없는 브러시 또는 세트 참조 1개를 건너뛰었습니다
 brush-library-import-skipped-many = 사용할 수 없는 브러시 또는 세트 참조 { $count }개를 건너뛰었습니다
+brush-library-move-to-tool = 도구로 이동
+brush-library-delete-set-title = “{ $name }” 세트를 삭제할까요?
+brush-library-delete-set-own-body = 이 세트의 사용자 브러시는 삭제됩니다. 기본 브러시는 원래 세트로 돌아갑니다.
+brush-library-delete-set-and-brushes = 세트와 브러시 삭제
+brush-library-move-brushes-and-delete = 브러시 이동 후 삭제
+brush-library-delete-set-destination = 브러시 이동 대상
+brush-library-delete-set-no-destination = 호환되는 다른 세트가 없습니다
+brush-library-copy-selected = { $count ->
+    [0] 브러시 복사
+   *[other] 브러시 { $count }개 복사
+}
+brush-library-selected-count = { $count }개 선택됨
+brush-library-restore-layout-body = 기본 세트와 브러시의 순서와 표시 상태가 기본값으로 돌아갑니다. 사용자 세트, 브러시, 설정은 그대로 유지됩니다.
+brush-library-restore-layout-confirm = 배치 복원
+brush-library-no-matches = 일치하는 브러시가 없습니다
+brush-library-recent-empty = 그리기에 사용한 브러시가 여기에 표시됩니다
+brush-library-add-brushes-title = { $set }에 브러시 추가
+brush-library-preview-size = 미리보기 크기
+brush-library-step-delete-many = 브러시 { $count }개 삭제
+brush-library-active-hidden = 사용 중인 브러시가 숨겨져 있습니다
+brush-library-new-or-manage = 새 세트 또는 브러시 관리
+brush-library-edit-brush-chevron = { $name } 편집
+brush-library-hidden-badge = 숨김

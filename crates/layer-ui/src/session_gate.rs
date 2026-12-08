@@ -77,15 +77,6 @@ pub(crate) enum GateError {
     Failed(String),
 }
 
-impl GateError {
-    pub(crate) fn into_message(self) -> String {
-        match self {
-            Self::Deferred => String::new(),
-            Self::Failed(message) => message,
-        }
-    }
-}
-
 impl From<String> for GateError {
     fn from(message: String) -> Self {
         Self::Failed(message)

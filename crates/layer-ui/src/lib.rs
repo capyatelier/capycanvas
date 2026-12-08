@@ -107,11 +107,14 @@ mod color;
 mod tool_settings;
 pub mod brush_library;
 pub use brush_library::{
-    apply_library_set_tile, BrushHistoryPatch, BrushKind, BrushLibraryAction, BrushLibraryOp,
-    BrushLibraryReceipt, BrushLibraryView, BrushMeta, BrushPreviewSize, BrushSwipeAction,
-    BrushSwipePolicy, BrushSwipeTone, DeleteSetMode, LibraryBrushRow, LibraryPage, LibrarySetRow,
-    LibrarySource, LibraryToolOption, OwnSet, ResolvedLibrary, SetKey, WorkspaceTileOption,
-    LIBRARY_TOOLS, MAX_RECENT_BRUSHES, OWN_SET_FIRST, SET_NAME_LIMIT,
+    apply_library_set_tile, AddBrushesCandidate, AddBrushesGroup, BrushHistoryPatch, BrushKind,
+    BrushKindCounts,
+    BrushLibraryAction, BrushLibraryOp, BrushLibraryReceipt, BrushLibrarySheetView,
+    BrushLibraryView, BrushMeta, BrushPreviewSize, BrushSwipeAction, BrushSwipePolicy,
+    BrushSwipeTone, DeleteSetMode, LibraryBrushRow, LibraryPage, LibrarySetDestination,
+    LibrarySetRow, LibrarySource, LibraryToolDestination, LibraryToolOption, OwnSet,
+    ResolvedLibrary, SetKey, WorkspaceTileOption, kind_mismatch_reason, LIBRARY_TOOLS,
+    MAX_RECENT_BRUSHES, OWN_SET_FIRST, SET_NAME_LIMIT,
 };
 mod brush_settings;
 mod brush_previews;
@@ -154,7 +157,7 @@ pub use tool_settings::{
 };
 pub use tools::{
     OwnBrush, Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog,
-    brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST, brush_menu,
+    brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST, brush_menu, tool_set_plus_menu,
 };
 mod cursor;
 mod customization;

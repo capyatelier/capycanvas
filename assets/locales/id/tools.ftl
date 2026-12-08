@@ -744,3 +744,26 @@ brush-library-a11y-set = { $name }, { $tool }, { $position } dari { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } dari { $total }
 brush-library-import-skipped-one = 1 referensi kuas atau set yang tidak tersedia dilewati
 brush-library-import-skipped-many = { $count } referensi kuas atau set yang tidak tersedia dilewati
+brush-library-move-to-tool = Pindahkan ke Alat
+brush-library-delete-set-title = Hapus “{ $name }”?
+brush-library-delete-set-own-body = Kuas buatan Anda di set ini akan dihapus. Kuas bawaan akan kembali ke set asalnya.
+brush-library-delete-set-and-brushes = Hapus Set dan Kuasnya
+brush-library-move-brushes-and-delete = Pindahkan Kuas dan Hapus
+brush-library-delete-set-destination = Pindahkan kuas ke
+brush-library-delete-set-no-destination = Tidak ada set kompatibel lain yang tersedia
+brush-library-copy-selected = { $count ->
+    [0] Salin Kuas
+   *[other] Salin { $count } Kuas
+}
+brush-library-selected-count = { $count } dipilih
+brush-library-restore-layout-body = Set dan kuas bawaan kembali ke urutan dan visibilitas bawaan. Set, kuas, dan pengaturan Anda tetap tidak berubah.
+brush-library-restore-layout-confirm = Pulihkan Tata Letak
+brush-library-no-matches = Tidak ada kuas yang cocok
+brush-library-recent-empty = Kuas yang Anda pakai menggambar tampil di sini
+brush-library-add-brushes-title = Tambahkan Kuas ke { $set }
+brush-library-preview-size = Ukuran Pratinjau
+brush-library-step-delete-many = Hapus { $count } kuas
+brush-library-active-hidden = Kuas aktif disembunyikan
+brush-library-new-or-manage = Set baru atau kelola kuas
+brush-library-edit-brush-chevron = Edit { $name }
+brush-library-hidden-badge = Tersembunyi

@@ -6,16 +6,19 @@ use ctk::{
 };
 use ctk_scene::Rect;
 use layer_ui::{
-    BrushRowMenuItem, BrushSettingRow, BrushSettingsAction, BrushSettingsChoice, BrushSettingsSection, BrushSettingsView, ContactPhase, CurveEditorAction,
-    ContextMenu, ContextMenuItem, PenInput, ToolOption, ToolbarContext, UiAction, UiSnapshot,
+    BrushLibraryAction, BrushRowMenuItem, BrushSettingRow, BrushSettingsAction, BrushSettingsChoice,
+    BrushSettingsSection, BrushSettingsView, ContactPhase, ContextMenu, ContextMenuItem,
+    CurveEditorAction, LibraryPage, PenInput, ToolOption, ToolbarContext, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
     Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, ToggleInk,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, PageButton, PageButtonKind, PanelFooter, PanelRail, mount_floating_panel}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, FloatingTitlePicker, PageButton, PageButtonKind, PanelFooter, PanelRail, mount_floating_panel, mount_floating_panel_with_body}};
 use layer_ui_kit::components::number_row::{MountedNumericControl, NumericControlPolicy, band_fills};
 use layer_ui_kit::CapyButton;
+
+use crate::brush_library::{BrushLibraryHost, LibraryItem};
 
 use crate::dialogs::{Activation, DialogItem};
 use crate::host::{CapyCtx, CapyEventCtx, HostState};
@@ -32,6 +35,7 @@ pub enum BrushItem {
     Section(BrushSettingsSection), PenHeading(PenInput),
     Setting(&'static str), Choice(&'static str), TipShape, TipImages, Textures,
     PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
+    Library(LibraryItem),
 }
 
 const PEN_POPOVER: &str = "brush-settings-pen-popover";
@@ -39,11 +43,14 @@ const PEN_POPOVER: &str = "brush-settings-pen-popover";
 #[derive(Default)]
 pub(crate) struct BrushSettingsHost {
     pub(crate) form: FormHost<DialogItem>,
+    pub(crate) library: BrushLibraryHost,
     pub(crate) numeric: NumericControlsState<BrushItem, NumericControlPolicy>,
     pub(crate) pad: Option<u64>,
     dynamics: ctk::Popover<&'static str>,
     dynamics_anchor: Rect,
     last_preset: Option<u32>,
+    last_page: Option<LibraryPage>,
+    page_direction: Option<std::cmp::Ordering>,
     dragging: bool,
     curve_points: usize,
 }
@@ -91,11 +98,20 @@ fn field_values(view: &BrushSettingsView) -> Vec<(DialogItem, FormValue<'_>)> {
 }
 
 pub(crate) fn naming_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId> {
-    view(snap).filter(|view| view.naming).and_then(|_| OverlayPart::Form(part(BrushItem::Name, FormTarget::Field)).node())
+    let view = view(snap)?;
+    if view.page == LibraryPage::Library {
+        return crate::brush_library::item_node(LibraryItem::SetRename, FormTarget::Field)
+            .filter(|_| view.library.as_ref().is_some_and(|lib| lib.renaming_set.is_some()));
+    }
+    view.naming.then(|| OverlayPart::Form(part(BrushItem::Name, FormTarget::Field)).node()).flatten()
 }
 
 pub(crate) fn initial_focus_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId> {
     let view = view(snap)?;
+    if view.page == LibraryPage::Library {
+        return BrushLibraryHost::initial_focus_node(view)
+            .or_else(|| OverlayPart::Form(part(BrushItem::Close, FormTarget::Activate)).node());
+    }
     let section = view.sections.iter().position(|group| group.section == view.section);
     section
         .and_then(|index| OverlayPart::Form(part(BrushItem::Sections, FormTarget::Option(index))).node())
@@ -119,7 +135,7 @@ pub(crate) fn open_pen_dynamics(state: &mut HostState, setting: &str) -> bool {
 
 pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Option<accesskit::NodeId>, font_size: f32) {
     let current = view(snap);
-    let next_preset = current.filter(|view| view.available).map(|view| view.preset);
+    let next_preset = current.filter(|view| view.page == LibraryPage::Brush && view.available).map(|view| view.preset);
     if next_preset != state.brush_settings.last_preset {
         state.brush_settings.last_preset = next_preset;
         state.brush_settings.pad = None;
@@ -127,9 +143,21 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
         let _ = state.brush_settings.numeric.cancel();
         state.brush_settings.form.cancel_brush_contact();
     }
-    let values = current.map(field_values).unwrap_or_default();
-    let page = current.map_or(0, |view| ctk::hash_key(("brush-settings", view.preset, std::mem::discriminant(&view.section), view.query.is_empty())));
-    let rail_page = current.map_or(0, |view| ctk::hash_key(("brush-settings-rail", view.preset)));
+    let next_page = current.map(|v| v.page);
+    if next_page != state.brush_settings.last_page {
+        state.brush_settings.page_direction = match (state.brush_settings.last_page, next_page) {
+            (Some(prev), Some(next)) => Some((next == LibraryPage::Brush).cmp(&(prev == LibraryPage::Brush))),
+            _ => None,
+        };
+        state.brush_settings.last_page = next_page;
+    }
+    let scale = state.last_scale.max(0.5);
+    state.brush_settings.library.sync(current, focused, font_size, scale);
+    let values = current.filter(|v| v.page == LibraryPage::Brush).map(field_values).unwrap_or_default();
+    let page = current.filter(|v| v.page == LibraryPage::Brush).map_or(0, |v| {
+        ctk::hash_key(("brush-settings", v.preset, std::mem::discriminant(&v.section), v.query.is_empty()))
+    });
+    let rail_page = current.filter(|v| v.page == LibraryPage::Brush).map_or(0, |view| ctk::hash_key(("brush-settings-rail", view.preset)));
     let form = &mut state.brush_settings.form;
     form.sync_with_rail((page, 0), rail_page, values, focused, font_size);
     form.acknowledge(snap.map_or(0, |snap| snap.acked_action_seq));
@@ -346,34 +374,131 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     let Some(snap) = frame.snapshot else { return };
     let Some(view) = snap.brush_settings.as_deref() else { return };
     let loc = &snap.settings.localization;
-    let (eyebrow, search, undo, redo, more) = (
-        loc.text(layer_ui::MessageId::BRUSH_SETTINGS_TITLE), loc.text(layer_ui::MessageId::BRUSH_SETTINGS_SEARCH),
-        loc.text(layer_ui::MessageId::BRUSH_SETTINGS_UNDO), loc.text(layer_ui::MessageId::BRUSH_SETTINGS_REDO),
+    let (default_eyebrow, search, more, browse_tip) = (
+        loc.text(layer_ui::MessageId::BRUSH_SETTINGS_TITLE),
+        loc.text(layer_ui::MessageId::BRUSH_SETTINGS_SEARCH),
         loc.text(layer_ui::MessageId::COMMON_MORE),
+        loc.text(layer_ui::MessageId::BRUSH_LIBRARY_BROWSE_TOOLS),
     );
-    let eyebrow = if view.changes_text.is_empty() { eyebrow.to_string() } else { format!("{eyebrow} · {}", view.changes_text) };
     let form = &state.brush_settings.form;
     let tool = |brush: BrushItem, label, icon, enabled| PageButton {
         item: part(brush, FormTarget::Activate), label, icon: Some(icon), kind: PageButtonKind::Text, class: CapyButton::Standard, enabled,
     };
     let close = tool(BrushItem::Close, &*view.close_tooltip, "layer-window-close-symbolic", true);
+    let section_node = ctk::a11y::keyed_node(FloatingPanelId::BrushSettings.node().0, "section");
+    let page_motion = form.page(state.allocator.id_for(PropertyTarget::DialogPage(section_node)));
+    let stack_page = ctk::DialogPage {
+        key: ctk::hash_key(("brush-window-page", view.page == LibraryPage::Brush)),
+        direction: state.brush_settings.page_direction.unwrap_or(std::cmp::Ordering::Equal),
+        transform: state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::BrushSettings.node())),
+    };
+    let stack = Some((stack_page, ctk::StackTransition::Over, ctk::PageSwipe::Rest));
+    let motion = ctk::DialogMotion {
+        transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::BrushSettings.node())),
+        present: if view.narrow || view.phone { ctk::Presented::Slide } else { ctk::Presented::Panel },
+        pull: None,
+    };
+
+    if view.page == LibraryPage::Library && let Some(lib) = view.library.as_ref() {
+        let compact = view.narrow || view.phone;
+        let tools = vec![
+            tool(BrushItem::Undo, &view.undo_tooltip, "layer-undo-symbolic", view.can_undo),
+            tool(BrushItem::Redo, &view.redo_tooltip, "layer-redo-symbolic", view.can_redo),
+            tool(BrushItem::Menu, &*more, "layer-more-symbolic", true),
+            close,
+        ];
+        let panel = FloatingPanel {
+            bounds: layer_ui_kit::bounds_to_rect(view.bounds),
+            narrow: compact,
+            modal: view.dialog.modal,
+            start: None,
+            eyebrow: &lib.eyebrow,
+            title: &lib.tool_label,
+            title_tooltip: &browse_tip,
+            title_part: None,
+            title_picker: Some(FloatingTitlePicker {
+                item: part(BrushItem::Library(LibraryItem::ToolPicker), FormTarget::Activate),
+                icon: lib.tool_icon,
+                label: &lib.tool_label,
+                tooltip: &browse_tip,
+            }),
+            name: None,
+            name_error: None,
+            rename: None,
+            grip: part(BrushItem::Grip, FormTarget::Activate),
+            tools,
+            tool_rule_before: Some(2),
+            kind: None,
+            side: None,
+            form: Form { blocks: Vec::new() },
+            form_style: FormStyle::BrushColumn,
+            scroll: form.scroll(),
+            rail_scroll: None,
+            strip: None,
+            pool: &state.allocator,
+            scroll_key: PropertyTarget::Scroll(OverlayScroll::BrushSettings.key()),
+            slider_key: PropertyTarget::FormSlider,
+            scrollbars: frame.scrollbars,
+            pad: None,
+            id: FloatingPanelId::BrushSettings,
+            motion,
+            page: page_motion,
+            stack,
+            footer: PanelFooter { buttons: Vec::new(), lead: 0 },
+        };
+        let parts = mount_floating_panel_with_body::<_, UiAction, _, _, _>(
+            out,
+            ComponentKey::BrushSettings,
+            mount,
+            &frame.theme,
+            frame.viewport,
+            &panel,
+            |out, body_mount, content, style| {
+                state.brush_settings.library.paint(ctx, out, body_mount, content, view, loc, &frame.theme, style);
+            },
+        );
+        inputs.publish((mount, parts), |ctx, (mount, parts)| {
+            ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
+        });
+        return;
+    }
+
+    let base_eyebrow = if view.set_label.is_empty() { default_eyebrow.as_ref() } else { view.set_label.as_ref() };
+    let eyebrow = if view.changes_text.is_empty() { base_eyebrow.to_string() } else { format!("{base_eyebrow} · {}", view.changes_text) };
     let tools = if view.available {
-        vec![tool(BrushItem::Undo, &*undo, "layer-undo-symbolic", view.can_undo), tool(BrushItem::Redo, &*redo, "layer-redo-symbolic", view.can_redo),
-            tool(BrushItem::Menu, &*more, "layer-more-symbolic", true), close]
+        vec![
+            tool(BrushItem::Undo, &view.undo_tooltip, "layer-undo-symbolic", view.can_undo),
+            tool(BrushItem::Redo, &view.redo_tooltip, "layer-redo-symbolic", view.can_redo),
+            tool(BrushItem::Menu, &*more, "layer-more-symbolic", true),
+            close,
+        ]
     } else {
         vec![close]
     };
     let name_field = form.field(item(BrushItem::Name)).filter(|_| view.naming);
     let name_text = name_field.map(|field| field.value());
     let name_error = name_text.as_deref().and_then(|text| view.name_check.as_ref()?.error(text));
+    let start = view.can_back.then(|| PageButton {
+        item: part(BrushItem::Library(LibraryItem::Back), FormTarget::Activate),
+        label: &view.back_tooltip,
+        icon: None,
+        kind: PageButtonKind::Back,
+        class: CapyButton::Standard,
+        enabled: true,
+    });
     let panel = FloatingPanel {
-        bounds: layer_ui_kit::bounds_to_rect(view.bounds), narrow: view.narrow || view.phone, modal: view.dialog.modal, eyebrow: &eyebrow, title: &view.title,
+        bounds: layer_ui_kit::bounds_to_rect(view.bounds), narrow: view.narrow || view.phone, modal: view.dialog.modal,
+        start,
+        eyebrow: &eyebrow, title: &view.title,
         title_tooltip: &view.name_tooltip,
         title_part: view.available.then(|| part(BrushItem::Grip, FormTarget::Label)),
+        title_picker: None,
         name: name_field.map(|field| (part(BrushItem::Name, FormTarget::Field), field)),
         name_error,
         rename: (view.own && !view.naming).then(|| part(BrushItem::Name, FormTarget::Activate)),
-        grip: part(BrushItem::Grip, FormTarget::Activate), tools, kind: view.available.then(|| header_kind(view)).flatten(),
+        grip: part(BrushItem::Grip, FormTarget::Activate), tools,
+        tool_rule_before: view.available.then_some(2),
+        kind: view.available.then(|| header_kind(view)).flatten(),
         side: view.available.then(|| PanelRail { width: layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH, form: rail(view, form.field(item(BrushItem::Search)), &search) }),
         form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
         form_style: FormStyle::BrushColumn,
@@ -384,8 +509,9 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         scrollbars: frame.scrollbars,
         pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
         id: FloatingPanelId::BrushSettings,
-        motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::BrushSettings.node())), present: if view.narrow || view.phone { ctk::Presented::Slide } else { ctk::Presented::Panel }, pull: None },
-        page: form.page(state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::BrushSettings.node()))),
+        motion,
+        page: page_motion,
+        stack,
         footer: PanelFooter { buttons: Vec::new(), lead: 0 },
     };
     let mut missing = Vec::new();
@@ -416,7 +542,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
 
 pub(crate) fn measure(snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &layer_ui_kit::CapyTheme) -> Option<UiAction> {
     let view = view(snap)?;
-    let extent = if view.available {
+    let extent = if view.page == LibraryPage::Library || view.available {
         [layer_ui::BRUSH_SETTINGS_WIDTH, layer_ui::BRUSH_SETTINGS_HEIGHT]
     } else {
         FloatingPanel::<DialogItem, PropertyTarget>::collapsed_extent(theme, view.bounds.width)
@@ -425,7 +551,7 @@ pub(crate) fn measure(snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &lay
 }
 
 pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_kit::CapyTheme) -> Option<UiAction> {
-    let view = view(snap).filter(|view| view.available)?;
+    let view = view(snap).filter(|view| view.page == LibraryPage::Brush && view.available)?;
     let rect = FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(theme, layer_ui_kit::bounds_to_rect(view.bounds));
     let size = [rect.width, rect.height];
     size.iter().all(|v| *v > 0.0).then(|| brush(BrushSettingsAction::PadSize { size, scale }))
@@ -442,10 +568,17 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
     let edit = |action: &UiAction| ui(UiAction::ToolbarEdit { context: context(snap), action: Box::new(action.clone()) });
     let scoped = |action| edit(&brush(action));
     match (brush_item, part.target) {
+        (B::Undo, _) if view.page == LibraryPage::Library => action(BrushSettingsAction::Undo),
+        (B::Redo, _) if view.page == LibraryPage::Library => action(BrushSettingsAction::Redo),
         (B::Undo, _) => scoped(BrushSettingsAction::Undo),
         (B::Redo, _) => scoped(BrushSettingsAction::Redo),
         (B::Close, _) => action(BrushSettingsAction::Close),
+        (B::Menu, _) if view.page == LibraryPage::Library => {
+            let lib = view.library.as_ref()?;
+            Some(Activation::Menu(lib.library_menu(&snap.settings.localization)))
+        }
         (B::Menu, _) => Some(Activation::Menu(view.menu.clone())),
+        (B::Library(LibraryItem::Back), _) => ui(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }),
         (B::Name, T::Activate) => scoped(BrushSettingsAction::BeginRename),
         (B::Type, T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: "brush_type".into() }),
         (B::Type, _) => {
@@ -510,8 +643,9 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
     use layer_ui::MessageId as M;
     let DialogItem::Brush(brush_item) = part.item else { return None };
     let text: &str = match (brush_item, part.target) {
-        (B::Undo, _) => return Some(loc.text(M::BRUSH_SETTINGS_UNDO).to_string()),
-        (B::Redo, _) => return Some(loc.text(M::BRUSH_SETTINGS_REDO).to_string()),
+        (B::Undo, _) => return Some(if view.undo_tooltip.is_empty() { loc.text(M::BRUSH_SETTINGS_UNDO).to_string() } else { view.undo_tooltip.clone() }),
+        (B::Redo, _) => return Some(if view.redo_tooltip.is_empty() { loc.text(M::BRUSH_SETTINGS_REDO).to_string() } else { view.redo_tooltip.clone() }),
+        (B::Library(lib_item), _) => return crate::brush_library::tooltip(view, lib_item, loc),
         (B::Menu, _) => return Some(loc.text(M::COMMON_MORE).to_string()),
         (B::Search, _) => return Some(loc.text(M::BRUSH_SETTINGS_SEARCH).to_string()),
         (B::Close, _) => &view.close_tooltip,
@@ -560,6 +694,9 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
 
 pub(crate) fn holds_row_menu(snap: &UiSnapshot, part: FormPart<DialogItem>) -> bool {
     let DialogItem::Brush(brush_item) = part.item else { return false };
+    if let BrushItem::Library(lib_item) = brush_item {
+        return crate::brush_library::holds_row_menu(snap, lib_item);
+    }
     view(Some(snap)).is_some_and(|view| row_menu(view, brush_item).is_some())
 }
 
@@ -769,6 +906,14 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         let update = Update::intent(AppIntent::from(brush(BrushSettingsAction::Drag { phase, position: ev.pos, viewport })));
         return match phase { ContactPhase::Down => update.with_capture(), ContactPhase::Move => update, _ => update.with_release() };
     }
+    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+        if down && let Some((part, hit)) = pressed.zip(hit)
+            && matches!(part.item, DialogItem::Brush(BrushItem::Undo | BrushItem::Redo | BrushItem::Menu | BrushItem::Close))
+        {
+            return part_update(ctx, part, hit);
+        }
+        return crate::brush_library::pointer(ctx, hit, ev);
+    }
     let font_size = layer_ui_kit::CAPY_METRICS.typography.body.size;
     let numeric_press = pressed.zip(hit).filter(|(part, _)| matches!(part.target, FormTarget::Readout | FormTarget::Label))
         .and_then(|(part, hit)| {
@@ -810,7 +955,10 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     blur_update
 }
 
-pub(crate) fn secondary(ctx: &CapyEventCtx<'_>, hit: Option<LocalHit>, rect: Rect, pos: Option<[f32; 2]>) -> Update<AppIntent> {
+pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect: Rect, pos: Option<[f32; 2]>) -> Update<AppIntent> {
+    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+        return crate::brush_library::secondary(ctx, hit, rect, pos);
+    }
     let part = hit.and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
     let (Some(snap), Some(hit), Some(part)) = (presented_snap(ctx), hit, part) else { return Update::consumed() };
     let Some(view) = snap.brush_settings.as_deref() else { return Update::consumed() };
@@ -869,6 +1017,9 @@ fn can_type_to_search(view: &BrushSettingsView, focused: Option<accesskit::NodeI
 }
 
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<AppIntent> {
+    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+        return crate::brush_library::key(ctx, key);
+    }
     if key.keysym == ctk::text_edit::KEYSYM_ESCAPE
         && (ctx.state().brush_settings.form.has_contact() || ctx.state().brush_settings.dragging)
     {
@@ -878,6 +1029,11 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
     let text_field = ctx.state().brush_settings.form.focused(focused);
     let composing = text_field.is_some_and(|field| field.is_composing())
         || ctx.state().brush_settings.numeric.editor().is_some_and(|field| field.is_composing());
+    if !composing && crate::brush_library::is_back_shortcut(key)
+        && view(presented_snap(ctx)).is_some_and(|v| v.can_back)
+    {
+        return Update::intent(AppIntent::from(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }));
+    }
     let editing_text = text_field.is_some() || ctx.state().brush_settings.numeric.is_editing();
     let plain_text_key = editing_text && !key.modifiers.chorded() && !key.utf8.is_empty();
     if !composing && !plain_text_key && presented_snap(ctx).is_some_and(|snap| is_edit_brush_shortcut(snap, key)) {
@@ -937,6 +1093,9 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
 }
 
 pub(crate) fn ime(ctx: &mut CapyEventCtx<'_>, ime: &ctk::ImeEvent) -> Update<AppIntent> {
+    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+        return crate::brush_library::ime(ctx, ime);
+    }
     if let Some(upd) = ctx.state_mut().brush_settings.numeric.handle_ime(ime) {
         return apply_numeric(ctx, upd);
     }
@@ -948,6 +1107,9 @@ pub(crate) fn ime(ctx: &mut CapyEventCtx<'_>, ime: &ctk::ImeEvent) -> Update<App
 }
 
 pub(crate) fn focus_lost(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) -> Update<AppIntent> {
+    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+        return crate::brush_library::focus_lost(ctx, node);
+    }
     if let Some(upd) = ctx.state_mut().brush_settings.numeric.blur_control(|id| OverlayPart::Form(part(*id, FormTarget::Readout)).node() == Some(node)) {
         return apply_numeric(ctx, upd);
     }
@@ -1046,6 +1208,15 @@ fn numeric_part<'a>(
 }
 
 pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
+    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+        if let Some(upd) = crate::brush_library::accessibility_action(ctx, req) {
+            return Some(upd);
+        }
+        if req.action == Action::Click {
+            return click(ctx, req.target_node);
+        }
+        return None;
+    }
     match req.action {
         Action::Increment | Action::Decrement => {
             let (snap, setting, numeric, current) = numeric_part(ctx, req.target_node)?;

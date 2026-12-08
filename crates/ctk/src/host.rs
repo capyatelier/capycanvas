@@ -502,7 +502,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         if had_effects {
             self.epochs.bump_motion();
         }
-        if had_focus {
+        if had_focus || upd.a11y_changed {
             self.epochs.bump_a11y();
             out.a11y_changed = true;
         }

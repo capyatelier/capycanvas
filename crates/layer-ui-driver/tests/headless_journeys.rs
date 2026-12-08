@@ -3677,3 +3677,397 @@ fn multi_layer_liquify_push_export_matches_individual_layers() {
     app.close();
     let _ = std::fs::remove_dir_all(out);
 }
+
+#[test]
+fn brush_library_journey_light_and_dark() {
+    use ctk_headless::MouseButton;
+    use layer_ui::{
+        ApplicationMenu, BrushLibrarySheetView, LibraryPage, MessageId,
+    };
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let dir = unique_workspaces_dir(&format!("brush-library-{theme:?}"));
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_workspaces_dir(dir.clone()),
+        )
+        .expect("launch headless app");
+        headless.wait_ready(Duration::from_secs(30)).expect("ready");
+        let app = headless.app();
+        assert!(headless.wait_until(Duration::from_secs(15), || {
+            headless.advance_frame();
+            app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)
+        }));
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        fn sheet_of(s: &layer_ui::UiSnapshot) -> Option<&BrushLibrarySheetView> {
+            s.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref())
+        }
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().settings.theme == theme
+        }));
+
+        let wait_rect = |tag: &str, pred: &dyn Fn(&accesskit::Node) -> bool| -> [f32; 4] {
+            let mut found = None;
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    headless.advance_frame();
+                    headless.sync_shell();
+                    found = headless.accessibility().latest_tree().and_then(|tree| {
+                        tree.nodes.iter().find_map(|(_, n)| {
+                            pred(n)
+                                .then(|| n.bounds())
+                                .flatten()
+                                .map(|b| [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32])
+                        })
+                    });
+                    found.is_some()
+                }),
+                "{theme:?}: missing node for {tag}"
+            );
+            found.unwrap()
+        };
+        let in_panel = |n: &accesskit::Node, panel: layer_ui::Bounds| -> bool {
+            n.bounds().is_some_and(|b| {
+                let cx = ((b.x0 + b.x1) * 0.5) as f32;
+                let cy = ((b.y0 + b.y1) * 0.5) as f32;
+                cx >= panel.x && cx <= panel.x + panel.width && cy >= panel.y && cy <= panel.y + panel.height
+            })
+        };
+        let click_point = |pt: [f32; 2]| {
+            headless.pointer_click(pt);
+            headless.advance_frame();
+            headless.sync_shell();
+        };
+        let click_popup_row = |label: &'static str| {
+            let mut node = None;
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    headless.advance_frame();
+                    headless.sync_shell();
+                    if !app.menu_popup_mapped() || app.target_rect(TargetQuery::PopupRow(label)).is_none() {
+                        return false;
+                    }
+                    node = headless.accessibility().latest_tree().and_then(|tree| {
+                        tree.nodes.iter().find_map(|(id, n)| {
+                            (n.role() == Role::MenuItem && n.label() == Some(label)).then_some(*id)
+                        })
+                    });
+                    node.is_some()
+                }),
+                "{theme:?}: popup menu did not map and expose {label:?}"
+            );
+            assert!(headless.accessibility().send_action(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: node.unwrap(),
+                data: None,
+            }));
+            headless.advance_frame();
+            headless.sync_shell();
+        };
+        let wait_panel = |tag: &str, pred: &dyn Fn(Option<&layer_ui::BrushSettingsView>) -> bool| {
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    headless.advance_frame();
+                    headless.sync_shell();
+                    pred(snap().brush_settings.as_deref())
+                }),
+                "{theme:?}: {tag}"
+            );
+        };
+
+        let edit_brush_label = CommandId::EditBrush.localized_label(&snap().settings.localization).to_string();
+        let edit_btn = wait_rect("Edit Brush button", &|n| {
+            n.role() == Role::Button && n.label() == Some(edit_brush_label.as_str())
+        });
+        click_point(rect_center(edit_btn));
+        wait_panel("Edit Brush opens brush page", &|v| {
+            v.is_some_and(|v| v.page == LibraryPage::Brush && v.can_back)
+        });
+
+        let (panel_bounds, back_tip, close_tip) = {
+            let s = snap();
+            let v = s.brush_settings.as_deref().unwrap();
+            (v.bounds, v.back_tooltip.to_string(), v.close_tooltip.to_string())
+        };
+        let back_rect = wait_rect("Back to Library from Edit Brush", &|n| {
+            n.role() == Role::Button && n.label() == Some(back_tip.as_str()) && in_panel(n, panel_bounds)
+        });
+        click_point(rect_center(back_rect));
+        wait_panel("Back reaches Library page", &|v| {
+            v.is_some_and(|v| v.page == LibraryPage::Library && v.library.is_some())
+        });
+
+        let panel_bounds = snap().brush_settings.as_deref().unwrap().bounds;
+        let close_rect = wait_rect("Close Library after Edit Brush path", &|n| {
+            n.role() == Role::Button && n.label() == Some(close_tip.as_str()) && in_panel(n, panel_bounds)
+        });
+        click_point(rect_center(close_rect));
+        wait_panel("Library closes before Window menu reopen", &|v| v.is_none());
+
+        let window_menu = app.target_rect(TargetQuery::Menu(ApplicationMenu::Window)).expect("Window menu");
+        click_point(rect_center(window_menu));
+        click_popup_row("Brush Library…");
+        wait_panel("Window menu opens Library page", &|v| {
+            v.is_some_and(|v| v.page == LibraryPage::Library && v.library.as_ref().is_some_and(|l| !l.brushes.is_empty()))
+        });
+
+        let (panel_bounds, first_brush) = {
+            let s = snap();
+            let v = s.brush_settings.as_deref().unwrap();
+            (v.bounds, v.library.as_ref().unwrap().brushes[0].id)
+        };
+        let chev_rect = wait_rect("first brush chevron", &|n| {
+            n.role() == Role::Button && n.label() == Some(edit_brush_label.as_str()) && in_panel(n, panel_bounds)
+        });
+        click_point(rect_center(chev_rect));
+        wait_panel("chevron drills into brush page", &|v| {
+            v.is_some_and(|v| v.page == LibraryPage::Brush && v.can_back && v.preset == first_brush)
+        });
+
+        let (panel_bounds, back_tip) = {
+            let s = snap();
+            let v = s.brush_settings.as_deref().unwrap();
+            (v.bounds, v.back_tooltip.to_string())
+        };
+        let back_rect = wait_rect("Back from drilled-in brush", &|n| {
+            n.role() == Role::Button && n.label() == Some(back_tip.as_str()) && in_panel(n, panel_bounds)
+        });
+        click_point(rect_center(back_rect));
+        wait_panel("Back returns to Library page", &|v| {
+            v.is_some_and(|v| v.page == LibraryPage::Library && v.library.is_some())
+        });
+
+        let loc = snap().settings.localization.clone();
+        let new_set_label = loc.text(MessageId::BRUSH_LIBRARY_NEW_SET).to_string();
+        let panel_bounds = snap().brush_settings.as_deref().unwrap().bounds;
+        let new_set_rect = wait_rect("New Set button", &|n| {
+            n.role() == Role::Button && n.label() == Some(new_set_label.as_str()) && in_panel(n, panel_bounds)
+        });
+        click_point(rect_center(new_set_rect));
+        wait_panel("New Set starts inline rename", &|v| {
+            v.is_some_and(|v| v.library.as_ref().is_some_and(|l| l.renaming_set.is_some()))
+                && headless.ime_state().enabled
+        });
+        let new_set = snap().brush_settings.as_deref().unwrap().library.as_ref().unwrap().renaming_set.unwrap();
+
+        headless.ime_event(ImeEvent { commit: Some("Studio Inks".into()), ..Default::default() });
+        headless.press_enter();
+        headless.sync_shell();
+        wait_panel("in-place set rename commits", &|v| {
+            v.is_some_and(|v| {
+                v.library.as_ref().is_some_and(|l| {
+                    l.renaming_set.is_none()
+                        && l.active_set() == Some(new_set)
+                        && l.set_title.as_ref() == "Studio Inks"
+                        && l.brushes.is_empty()
+                })
+            })
+        });
+
+        let add_brushes_label = loc.text(MessageId::BRUSH_LIBRARY_ADD_BRUSHES).to_string();
+        let panel_bounds = snap().brush_settings.as_deref().unwrap().bounds;
+        let add_rect = wait_rect("Add Brushes empty-state button", &|n| {
+            n.role() == Role::Button && n.label() == Some(add_brushes_label.as_str()) && in_panel(n, panel_bounds)
+        });
+        click_point(rect_center(add_rect));
+        assert!(
+            headless.wait_until(Duration::from_secs(10), || {
+                headless.advance_frame();
+                headless.sync_shell();
+                let s = snap();
+                matches!(sheet_of(&s), Some(BrushLibrarySheetView::AddBrushes { groups, .. }) if !groups.is_empty())
+            }),
+            "{theme:?}: Add Brushes sheet did not open"
+        );
+
+        let candidates: Vec<String> = {
+            let s = snap();
+            let Some(BrushLibrarySheetView::AddBrushes { groups, .. }) = sheet_of(&s) else {
+                unreachable!()
+            };
+            let picked: Vec<String> = groups.iter().flat_map(|g| g.brushes.iter()).take(2).map(|b| b.label.to_string()).collect();
+            assert_eq!(picked.len(), 2, "{theme:?}: expected at least 2 brushes to copy");
+            picked
+        };
+        for (idx, label) in candidates.iter().enumerate() {
+            let check_rect = wait_rect(&format!("Add Brushes candidate {label}"), &|n| {
+                n.role() == Role::CheckBox && n.label() == Some(label.as_str())
+            });
+            click_point(rect_center(check_rect));
+            let expected = idx + 1;
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    headless.advance_frame();
+                    headless.sync_shell();
+                    let s = snap();
+                    matches!(
+                        sheet_of(&s),
+                        Some(BrushLibrarySheetView::AddBrushes { selected_count, .. }) if *selected_count == expected
+                    )
+                }),
+                "{theme:?}: selecting {label} did not reach count {expected}"
+            );
+        }
+        let confirm_label = {
+            let s = snap();
+            let Some(BrushLibrarySheetView::AddBrushes { confirm_label, selected_count: 2, .. }) = sheet_of(&s) else {
+                unreachable!()
+            };
+            confirm_label.clone()
+        };
+        let confirm_rect = wait_rect("Add Brushes confirm", &|n| {
+            n.role() == Role::Button && n.label() == Some(confirm_label.as_str())
+        });
+        click_point(rect_center(confirm_rect));
+        wait_panel("Add Brushes copies 2 brushes into new set", &|v| {
+            v.is_some_and(|v| {
+                v.library.as_ref().is_some_and(|l| {
+                    l.sheet.is_none() && l.active_set() == Some(new_set) && l.brushes.len() == 2 && l.set_count == 2
+                })
+            })
+        });
+
+        let [b0, b1] = {
+            let s = snap();
+            let l = s.brush_settings.as_deref().unwrap().library.as_ref().unwrap();
+            [l.brushes[0].id, l.brushes[1].id]
+        };
+        let r0_author = format!("brush-library-row-{b0}");
+        let r1_author = format!("brush-library-row-{b1}");
+        let r0 = wait_rect("row 0 for drag reorder", &|n| n.author_id() == Some(r0_author.as_str()));
+        let r1 = wait_rect("row 1 for drag reorder", &|n| n.author_id() == Some(r1_author.as_str()));
+        let drag_start = rect_center(r0);
+        let drag_end = [r1[0] + r1[2] * 0.5, r1[1] + r1[3] - 4.0];
+        headless.pointer_press(MouseButton::Primary, drag_start);
+        headless.sync_shell();
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            headless.advance_ms(16);
+            headless.pointer_move([
+                drag_start[0] + (drag_end[0] - drag_start[0]) * t,
+                drag_start[1] + (drag_end[1] - drag_start[1]) * t,
+            ]);
+            headless.sync_shell();
+        }
+        headless.pointer_release(MouseButton::Primary, drag_end);
+        headless.advance_frame();
+        headless.sync_shell();
+        wait_panel("drag reorder swaps rows to [b1, b0]", &|v| {
+            v.is_some_and(|v| {
+                v.library.as_ref().is_some_and(|l| {
+                    l.brushes.iter().map(|r| r.id).collect::<Vec<_>>() == vec![b1, b0]
+                })
+            })
+        });
+
+        let top_swipe_label = {
+            let s = snap();
+            s.brush_settings.as_deref().unwrap().library.as_ref().unwrap().brushes[0].swipe_actions[0].label.to_string()
+        };
+        let top_row = wait_rect("top row at row 0 after reorder", &|n| {
+            n.author_id() == Some(r1_author.as_str())
+                && n.bounds().is_some_and(|b| (b.y0 as f32 - r0[1]).abs() < 4.0)
+        });
+        let swipe_y = top_row[1] + top_row[3] * 0.5;
+        let swipe_x0 = top_row[0] + top_row[2] - 24.0;
+        touch(&headless, 1, ctk_headless::InputPhase::Down, [swipe_x0, swipe_y]);
+        for dx in [24.0, 56.0, 96.0, 140.0] {
+            touch(&headless, 1, ctk_headless::InputPhase::Move, [swipe_x0 - dx, swipe_y]);
+        }
+        touch(&headless, 1, ctk_headless::InputPhase::Up, [swipe_x0 - 140.0, swipe_y]);
+        let _swipe_btn = wait_rect("swipe tray action button", &|n| {
+            n.role() == Role::Button
+                && n.label() == Some(top_swipe_label.as_str())
+                && n.bounds().is_some_and(|b| {
+                    let cy = ((b.y0 + b.y1) * 0.5) as f32;
+                    cy >= top_row[1] && cy <= top_row[1] + top_row[3]
+                })
+        });
+
+        let more_label = loc.text(MessageId::COMMON_MORE).to_string();
+        let panel_bounds = snap().brush_settings.as_deref().unwrap().bounds;
+        let mut set_menu_rect = None;
+        assert!(
+            headless.wait_until(Duration::from_secs(10), || {
+                headless.advance_frame();
+                headless.sync_shell();
+                set_menu_rect = headless.accessibility().latest_tree().and_then(|tree| {
+                    tree.nodes
+                        .iter()
+                        .filter_map(|(_, n)| {
+                            (n.role() == Role::Button && n.label() == Some(more_label.as_str()) && in_panel(n, panel_bounds))
+                                .then(|| n.bounds())
+                                .flatten()
+                        })
+                        .max_by(|a, b| a.y0.total_cmp(&b.y0))
+                        .map(|b| [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32])
+                });
+                set_menu_rect.is_some()
+            }),
+            "{theme:?}: Set header More button not found"
+        );
+        click_point(rect_center(set_menu_rect.unwrap()));
+        click_popup_row("Delete Set…");
+        assert!(
+            headless.wait_until(Duration::from_secs(10), || {
+                headless.advance_frame();
+                headless.sync_shell();
+                let s = snap();
+                matches!(
+                    sheet_of(&s),
+                    Some(BrushLibrarySheetView::DeleteSet { set, has_brushes: true, .. }) if *set == new_set
+                )
+            }),
+            "{theme:?}: Delete Set sheet did not open for non-empty set"
+        );
+
+        let delete_confirm_label = {
+            let s = snap();
+            let Some(BrushLibrarySheetView::DeleteSet { delete_label, .. }) = sheet_of(&s) else {
+                unreachable!()
+            };
+            delete_label.to_string()
+        };
+        let delete_confirm_rect = wait_rect("Delete Set confirm button", &|n| {
+            n.role() == Role::Button && n.label() == Some(delete_confirm_label.as_str())
+        });
+        click_point(rect_center(delete_confirm_rect));
+        wait_panel("Delete Set removes set and brushes", &|v| {
+            v.is_some_and(|v| {
+                v.can_undo
+                    && v.library.as_ref().is_some_and(|l| l.sheet.is_none() && !l.sets.iter().any(|s| s.key == new_set))
+            })
+        });
+
+        let (panel_bounds, undo_tip, close_tip) = {
+            let s = snap();
+            let v = s.brush_settings.as_deref().unwrap();
+            (v.bounds, v.undo_tooltip.clone(), v.close_tooltip.to_string())
+        };
+        let undo_rect = wait_rect("Library Undo button", &|n| {
+            n.role() == Role::Button && n.label() == Some(undo_tip.as_str()) && in_panel(n, panel_bounds)
+        });
+        click_point(rect_center(undo_rect));
+        wait_panel("Undo restores deleted set and both brushes", &|v| {
+            v.is_some_and(|v| {
+                v.library.as_ref().is_some_and(|l| {
+                    l.sets.iter().any(|s| s.key == new_set && s.label.as_ref() == "Studio Inks" && s.count == 2)
+                })
+            })
+        });
+
+        let close_rect = wait_rect("Close Library at end", &|n| {
+            n.role() == Role::Button && n.label() == Some(close_tip.as_str()) && in_panel(n, panel_bounds)
+        });
+        click_point(rect_center(close_rect));
+        wait_panel("Library closes cleanly", &|v| v.is_none());
+
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

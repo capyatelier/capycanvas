@@ -297,3 +297,148 @@ fn native_multilayer_transform_and_merge_smoke() {
     input.finish();
     app.close();
 }
+
+fn find_hit_center(app: &GpuApp, area: layer_ui::Bounds, needle: &str, step_x: f32, step_y: f32) -> Option<[f32; 2]> {
+    let mut points = Vec::new();
+    let mut y = area.y + step_y * 0.5;
+    while y < area.y + area.height {
+        let mut x = area.x + step_x * 0.5;
+        while x < area.x + area.width {
+            points.push([x, y]);
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let hits = app.query_hits(points.clone());
+    hits.into_iter().zip(points).find_map(|(desc, pt)| {
+        let text = desc?;
+        if !text.contains(needle) {
+            return None;
+        }
+        let open = text.rfind('[')?;
+        let close = text.rfind(']')?;
+        let vals: Vec<f32> = text[open + 1..close]
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok())
+            .collect();
+        if vals.len() == 4 {
+            Some([vals[0] + vals[2] * 0.5, vals[1] + vals[3] * 0.5])
+        } else {
+            Some(pt)
+        }
+    })
+}
+
+fn click_desktop(input: &mut RemoteInput, origin: [f32; 2], local: [f32; 2]) {
+    let pt = [origin[0] + local[0], origin[1] + local[1]];
+    input.perform(json!([
+        {"point": pt},
+        {"wait_ms": 50},
+        {"down": true},
+        {"wait_ms": 40},
+        {"down": false}
+    ]));
+}
+
+fn wait_snapshot<T>(app: &GpuApp, label: &str, mut pred: impl FnMut(&layer_ui::UiSnapshot) -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        app.sync_ui();
+        if let Some(snap) = app.shared.model.snapshot.load().as_ref().as_ref()
+            && let Some(val) = pred(snap)
+        {
+            return val;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+#[test]
+#[ignore = "private Mutter; workspace-motion.sh gpu-wayland --native-test=native_brush_library_and_stroke"]
+fn native_brush_library_and_stroke() {
+    use layer_ui::{ApplicationMenu, LibraryPage};
+    use layer_ui_app::TargetQuery;
+
+    let app = crate::launch_app("art.capycanvas.BrushLibrarySmoke", [1400, 900]).unwrap();
+    app.wait_configured(Duration::from_secs(30)).unwrap();
+    app.maximize();
+    wait_ready(&app);
+    wait_settled(&app);
+
+    let mut input = RemoteInput::new().settle_ms(80).timeout_secs(30);
+    input.ready();
+    std::thread::sleep(Duration::from_millis(250));
+
+    app.clear_observed_pointer();
+    input.perform(json!([{"point": [799.0, 499.0]}, {"point": [800.0, 500.0]}]));
+    std::thread::sleep(Duration::from_millis(120));
+    let local = app.observed_pointer().expect("pointer inside private window");
+    let origin = [800.0 - local[0], 500.0 - local[1]];
+
+    app.clear_popup_frames();
+    let win_menu = app.target_rect(TargetQuery::Menu(ApplicationMenu::Window)).expect("Window menu");
+    click_desktop(&mut input, origin, [win_menu[0] + win_menu[2] * 0.5, win_menu[1] + win_menu[3] * 0.5]);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let menu_row = loop {
+        app.sync_ui();
+        if app.menu_popup_mapped()
+            && app.popup_frames().iter().any(|f| f.is_menu)
+            && let Some(r) = app.target_rect(TargetQuery::PopupRow("Brush Library…"))
+        {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "Window menu did not map Brush Library…");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    wait_settled(&app);
+    click_desktop(&mut input, origin, [menu_row[0] + menu_row[2] * 0.5, menu_row[1] + menu_row[3] * 0.5]);
+
+    let (panel_bounds, first_brush) = wait_snapshot(&app, "Library page open", |s| {
+        let v = s.brush_settings.as_deref()?;
+        let lib = v.library.as_deref()?;
+        (v.page == LibraryPage::Library && !lib.brushes.is_empty()).then(|| (v.bounds, lib.brushes[0].id))
+    });
+    wait_settled(&app);
+
+    let chev_needle = format!("BrushChevron({first_brush})");
+    let chev_pt = find_hit_center(&app, panel_bounds, &chev_needle, 12.0, 12.0)
+        .expect("BrushChevron hit in Library window");
+    click_desktop(&mut input, origin, chev_pt);
+
+    let brush_bounds = wait_snapshot(&app, "Brush page drilled in", |s| {
+        let v = s.brush_settings.as_deref()?;
+        (v.page == LibraryPage::Brush && v.can_back && v.preset == first_brush).then_some(v.bounds)
+    });
+    wait_settled(&app);
+
+    let header_strip = layer_ui::Bounds { height: 72.0, ..brush_bounds };
+    let back_pt = find_hit_center(&app, header_strip, "Library(Back)", 8.0, 8.0)
+        .expect("Back button hit in Brush Settings header");
+    click_desktop(&mut input, origin, back_pt);
+
+    wait_snapshot(&app, "Back to Library page", |s| {
+        let v = s.brush_settings.as_deref()?;
+        (v.page == LibraryPage::Library && v.library.is_some()).then_some(())
+    });
+    wait_settled(&app);
+
+    const ESCAPE: u32 = 0xff1b;
+    chord(&mut input, &[], ESCAPE);
+    wait_snapshot(&app, "Library closed via Escape", |s| s.brush_settings.is_none().then_some(()));
+    wait_settled(&app);
+
+    let before_rev = app.query_owner().unwrap().document_revision;
+    let before_img = app.readback_canvas().expect("canvas readback before stroke");
+    let area = app.query_owner().unwrap().work_area_logical;
+    let start = [origin[0] + (area[0] + area[2] * 0.35) as f32, origin[1] + (area[1] + area[3] * 0.5) as f32];
+    let end = [origin[0] + (area[0] + area[2] * 0.65) as f32, origin[1] + (area[1] + area[3] * 0.5) as f32];
+    input.perform(drag_events(start, end, 12));
+    let _after_rev = wait_revision_change(&app, before_rev);
+    let after_img = app.readback_canvas().expect("canvas readback after stroke");
+    assert_ne!(before_img.bytes, after_img.bytes, "real Wayland stroke must change canvas pixels");
+
+    input.finish();
+    app.close();
+}

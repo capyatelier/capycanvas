@@ -582,3 +582,26 @@ brush-library-a11y-set = { $name }, { $tool }, { $position } / { $total }
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } / { $total }
 brush-library-import-skipped-one = Kullanılamayan 1 fırça veya set başvurusu atlandı
 brush-library-import-skipped-many = Kullanılamayan { $count } fırça veya set başvurusu atlandı
+brush-library-move-to-tool = Araca Taşı
+brush-library-delete-set-title = “{ $name }” silinsin mi?
+brush-library-delete-set-own-body = Bu setteki kendi fırçalarınız silinir. Yerleşik fırçalar kendi setlerine döner.
+brush-library-delete-set-and-brushes = Seti ve Fırçalarını Sil
+brush-library-move-brushes-and-delete = Fırçaları Taşı ve Sil
+brush-library-delete-set-destination = Fırçaların taşınacağı set
+brush-library-delete-set-no-destination = Uyumlu başka set yok
+brush-library-copy-selected = { $count ->
+    [0] Fırçaları Kopyala
+   *[other] { $count } Fırçayı Kopyala
+}
+brush-library-selected-count = { $count } seçili
+brush-library-restore-layout-body = Yerleşik setler ve fırçalar varsayılan sırasına ve görünürlüğüne döner. Kendi setleriniz, fırçalarınız ve ayarlarınız korunur.
+brush-library-restore-layout-confirm = Düzeni Geri Yükle
+brush-library-no-matches = Eşleşen fırça yok
+brush-library-recent-empty = Boyarken kullandığınız fırçalar burada görünür
+brush-library-add-brushes-title = { $set } Setine Fırça Ekle
+brush-library-preview-size = Önizleme Boyutu
+brush-library-step-delete-many = { $count } fırçayı sil
+brush-library-active-hidden = Etkin fırça gizli
+brush-library-new-or-manage = Yeni set veya fırçaları yönet
+brush-library-edit-brush-chevron = { $name } fırçasını düzenle
+brush-library-hidden-badge = Gizli

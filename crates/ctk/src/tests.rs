@@ -2408,14 +2408,14 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     }
     assert_eq!(out.hits.iter().count(), 7);
     let event = |phase| PointerEvent::mouse(MouseButton::Primary, phase, [4.0, 4.0], [100.0, 100.0], 0);
-    let down = crate::click_button_pointer(&event(PointerPhase::Down).delivered(false, None), || 7u32);
+    let down = crate::click_button_pointer(&event(PointerPhase::Down).delivered(false, None, 0), || 7u32);
     assert_eq!(down.capture, crate::dispatch::CaptureAction::Request);
     assert!(down.intents_vec().is_empty());
-    let up_in = crate::click_button_pointer(&event(PointerPhase::Up).delivered(true, None), || 7u32);
+    let up_in = crate::click_button_pointer(&event(PointerPhase::Up).delivered(true, None, 1), || 7u32);
     assert_eq!(up_in.intents_vec(), vec![7]);
     let up_out = crate::click_button_pointer(&event(PointerPhase::Up), || 7u32);
     assert!(up_out.intents_vec().is_empty());
-    let pressed = crate::click_button_pointer(&event(PointerPhase::Down).delivered(true, None), || 7u32);
+    let pressed = crate::click_button_pointer(&event(PointerPhase::Down).delivered(true, None, 0), || 7u32);
     assert_eq!((pressed.intents_vec(), pressed.capture), (vec![7], crate::dispatch::CaptureAction::Request));
 
     let mut drag = Some(crate::OptimisticDrag::start(1u32, [10.0, 20.0]));

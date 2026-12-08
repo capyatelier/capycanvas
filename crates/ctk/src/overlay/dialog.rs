@@ -523,6 +523,7 @@ pub struct DialogHeaderButton<'a, B> {
 
 pub struct DialogHeaderBar<'a, B, O> {
     pub title: &'a str,
+    pub subtitle: Option<&'a str>,
     pub start: Option<DialogHeaderButton<'a, B>>,
     pub end: Option<DialogHeaderButton<'a, B>>,
     pub dialog: NodeId,
@@ -546,9 +547,27 @@ impl<B: Copy, O: Copy + Eq + Hash> DialogHeaderBar<'_, B, O> {
             (button, Rect::new(rect.max_x() - w, y, w, height))
         });
         let side = start.map_or(0.0, |(_, r)| r.width).max(end.map_or(0.0, |(_, r)| r.width)) + style.gap;
-        let title = Rect::new(rect.x + side, rect.y + (rect.height - style.heading.line_height) * 0.5,
-            (rect.width - side * 2.0).max(0.0), style.heading.line_height);
-        ctx.declare(title).text(self.title, style.heading, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
+        let title_w = (rect.width - side * 2.0).max(0.0);
+        if let Some(subtitle) = self.subtitle.filter(|s| !s.is_empty()) {
+            let sub_style = crate::TypeStyle {
+                size: (style.body.size - 1.0).max(10.0),
+                line_height: (style.body.line_height - 2.0).max(12.0),
+                ..style.body
+            };
+            let total_h = style.heading.line_height + sub_style.line_height;
+            let top = rect.y + (rect.height - total_h) * 0.5;
+            let title = Rect::new(rect.x + side, top, title_w, style.heading.line_height);
+            let sub = Rect::new(rect.x + side, title.max_y(), title_w, sub_style.line_height);
+            ctx.declare(title).text(self.title, style.heading, style.heading_color, TextAlign::Center)
+                .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+            ctx.declare(sub).text(subtitle, sub_style, style.body_color, TextAlign::Center)
+                .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+        } else {
+            let title = Rect::new(rect.x + side, rect.y + (rect.height - style.heading.line_height) * 0.5,
+                title_w, style.heading.line_height);
+            ctx.declare(title).text(self.title, style.heading, style.heading_color, TextAlign::Center)
+                .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+        }
         for (button, r) in start.into_iter().chain(end) {
             let state = MountedButton { hit: button.hit, node: button.node, enabled: button.enabled }
                 .bind(ctx, self.owner, r, ButtonParent::Node(self.dialog), || action_button(button.label, r));

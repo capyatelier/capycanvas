@@ -490,9 +490,42 @@ impl ToolSetItem {
     pub fn tap_action(&self) -> &UiAction {
         self.tap_action.as_ref().unwrap_or(&self.action)
     }
+    pub fn set_key(&self) -> Option<crate::SetKey> {
+        match self.action {
+            UiAction::SelectLibrarySet { set }
+            | UiAction::ChooseToolVariant { variant: crate::ToolVariant::BrushSet { set }, .. } => Some(set),
+            UiAction::SelectToolGroup { group }
+            | UiAction::SelectBrushSet { group }
+            | UiAction::ChooseToolVariant { variant: crate::ToolVariant::BrushGroup { group }, .. } => {
+                Some(crate::SetKey::Builtin(group))
+            }
+            _ => None,
+        }
+    }
     pub fn brush_menu(&self, localization: &Localizer) -> Option<crate::ContextMenu> {
-        let UiAction::SelectBrush { id } = self.action else { return None };
+        let id = match self.action {
+            UiAction::SelectBrush { id }
+            | UiAction::ChooseToolVariant { variant: crate::ToolVariant::BrushPreset { id }, .. } => id,
+            _ => return None,
+        };
         Some(brush_menu(id, &self.label, id >= OWN_BRUSH_FIRST, self.changed, localization))
+    }
+}
+
+pub fn tool_set_plus_menu(tool: Tool, localization: &Localizer) -> crate::ContextMenu {
+    let tool = crate::brush_library::library_tool(tool);
+    crate::ContextMenu {
+        title: localization.text(MessageId::BRUSH_LIBRARY_TITLE).to_string(),
+        sections: vec![vec![
+            crate::ContextMenuItem::command(
+                localization.text(MessageId::BRUSH_LIBRARY_NEW_SET).to_string(),
+                UiAction::BrushLibrary { action: crate::BrushLibraryAction::NewSet { tool } },
+            ),
+            crate::ContextMenuItem::command(
+                CommandId::BrushLibrary.localized_label(localization).to_string(),
+                UiAction::Invoke { command: CommandId::BrushLibrary },
+            ),
+        ]],
     }
 }
 
@@ -500,8 +533,12 @@ pub fn brush_menu(id: u32, title: &str, own: bool, changed: bool, localization: 
     use crate::brush_settings::BrushMenuAction as A;
     let item = |label: Arc<str>, action| crate::ContextMenuItem::command(label.to_string(), UiAction::BrushSettings { action: crate::BrushSettingsAction::Menu { id, action } });
     let text = |message| localization.text(message);
+    let show_in_library = crate::ContextMenuItem::command(
+        text(MessageId::BRUSH_LIBRARY_SHOW_IN_LIBRARY).to_string(),
+        UiAction::BrushLibrary { action: crate::BrushLibraryAction::ShowInLibrary { id } },
+    );
     let sections = [
-        vec![Some(item(CommandId::EditBrush.localized_label(localization), A::Edit))],
+        vec![Some(item(CommandId::EditBrush.localized_label(localization), A::Edit)), Some(show_in_library)],
         vec![Some(item(text(MessageId::BRUSH_MENU_DUPLICATE), A::Duplicate)),
             changed.then(|| item(text(MessageId::BRUSH_SETTINGS_SAVE_AS_NEW), A::SaveAsNew)),
             own.then(|| item(text(MessageId::BRUSH_MENU_RENAME), A::Rename))],
@@ -874,6 +911,12 @@ impl ToolMemory {
     pub(crate) fn bump_brush_generation(&mut self, id: u32) {
         if let Some(own) = self.brushes.get_mut(&id) {
             own.generation = own.generation.wrapping_add(1);
+        }
+    }
+    pub(crate) fn set_generation(&self, set: crate::brush_library::SetKey) -> u64 {
+        match set {
+            crate::brush_library::SetKey::Own(id) => self.sets.get(&id).map_or(0, |own| own.generation),
+            crate::brush_library::SetKey::Builtin(_) => 0,
         }
     }
     pub(crate) fn bump_set_generation(&mut self, set: crate::brush_library::SetKey) {

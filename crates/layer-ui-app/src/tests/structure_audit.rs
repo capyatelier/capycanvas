@@ -515,6 +515,7 @@ fn dialog_name(dialog: &OpenDialog<'_>) -> &'static str {
         OpenDialog::ImportPrompt(_) => "ImportPrompt", OpenDialog::Source(_) => "Source", OpenDialog::ColorChange(_) => "ColorChange",
         OpenDialog::ProfileManager(_) => "ProfileManager", OpenDialog::PalettePrompt(_) => "PalettePrompt", OpenDialog::ToolbarPrompt(_) => "ToolbarPrompt",
         OpenDialog::PaperPicker(_) => "PaperPicker",
+        OpenDialog::BrushLibrarySheet(_) => "BrushLibrarySheet",
     }
 }
 
@@ -527,6 +528,9 @@ fn dialog_intent(dialog: &OpenDialog<'_>) -> layer_ui::DialogIntent {
         OpenDialog::ImportPrompt(layer_ui::ImportPromptView::Interpret { dialog, .. }) => *dialog, OpenDialog::ImportPrompt(layer_ui::ImportPromptView::Package { summary, .. }) => summary.dialog, OpenDialog::Source(view) => view.dialog, OpenDialog::ColorChange(view) => view.dialog,
         OpenDialog::ProfileManager(view) => view.dialog, OpenDialog::PalettePrompt(view) => view.dialog, OpenDialog::ToolbarPrompt(view) => view.dialog,
         OpenDialog::PaperPicker(view) => view.picker.dialog,
+        OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::DeleteSet { .. }) => layer_ui::DialogIntent::alert_editor(Some(layer_ui::DialogPrimary::Action), true),
+        OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::AddBrushes { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Action)),
+        OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::RestoreLayout { .. }) => layer_ui::DialogIntent::alert(),
     }
 }
 

@@ -13,7 +13,7 @@ fn library_view(s: &UiSession<Recorder>) -> crate::BrushLibraryView {
     s.state
         .brush_settings
         .as_ref()
-        .and_then(|v| v.library.clone())
+        .and_then(|v| v.library.as_deref().cloned())
         .expect("Brush Library view should be open")
 }
 
@@ -86,7 +86,7 @@ fn moving_brushes_across_tools_keeps_identity_settings_and_updates_entry_points(
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: edited_spacing }).unwrap();
 
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![paintbrush],
+        ids: [paintbrush].into(),
         destination: SetKey::Builtin(ToolGroup::Pen),
         index: None,
     }).unwrap();
@@ -97,12 +97,12 @@ fn moving_brushes_across_tools_keeps_identity_settings_and_updates_entry_points(
     assert!(s.state.tool_set.subtools.iter().any(|item| item.action == UiAction::SelectBrush { id: paintbrush } && item.selected));
 
     assert!(brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![paintbrush],
+        ids: [paintbrush].into(),
         destination: SetKey::Builtin(ToolGroup::Eraser),
         index: None,
     }).is_err());
     assert!(brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![eraser],
+        ids: [eraser].into(),
         destination: SetKey::Builtin(ToolGroup::Pen),
         index: None,
     }).is_err());
@@ -121,7 +121,7 @@ fn moving_brushes_across_tools_keeps_identity_settings_and_updates_entry_points(
     brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Clone }).unwrap();
     let retouch_own = library_view(&s).sets.iter().find(|r| r.own).unwrap().key;
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![clone, heal, spot],
+        ids: [clone, heal, spot].into(),
         destination: retouch_own,
         index: None,
     }).unwrap();
@@ -146,7 +146,7 @@ fn restore_builtin_layout_keeps_own_items_and_settings_with_one_undo() {
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
     let own_brush = s.state.brush.preset;
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![paintbrush, own_brush],
+        ids: [paintbrush, own_brush].into(),
         destination: own_set,
         index: None,
     }).unwrap();
@@ -179,7 +179,7 @@ fn delete_set_both_modes_and_batch_ops_undo_in_exact_order() {
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
     let own_a = s.state.brush.preset;
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![gpen, own_a],
+        ids: [gpen, own_a].into(),
         destination: set_one,
         index: None,
     }).unwrap();
@@ -188,6 +188,7 @@ fn delete_set_both_modes_and_batch_ops_undo_in_exact_order() {
     brush_library(&mut s, BrushLibraryAction::DeleteSet {
         set: set_one,
         mode: DeleteSetMode::DeleteOwnReturnBuiltins,
+        expected_generation: None,
     }).unwrap();
     assert!(!s.tools.brushes.contains_key(&own_a));
     assert_eq!(ResolvedLibrary::of(&s.tools).set_of(gpen), Some(SetKey::Builtin(ToolGroup::Pen)));
@@ -206,6 +207,7 @@ fn delete_set_both_modes_and_batch_ops_undo_in_exact_order() {
     brush_library(&mut s, BrushLibraryAction::DeleteSet {
         set: set_one,
         mode: DeleteSetMode::MoveTo { destination: SetKey::Builtin(ToolGroup::Paint) },
+        expected_generation: None,
     }).unwrap();
     assert!(s.tools.brushes.contains_key(&own_a));
     assert_eq!(ResolvedLibrary::of(&s.tools).set_of(gpen), Some(SetKey::Builtin(ToolGroup::Paint)));
@@ -216,7 +218,7 @@ fn delete_set_both_modes_and_batch_ops_undo_in_exact_order() {
 
     let before_copy = s.tools.clone();
     brush_library(&mut s, BrushLibraryAction::CopyBrushes {
-        ids: vec![gpen, monoline],
+        ids: [gpen, monoline].into(),
         destination: set_one,
         index: None,
     }).unwrap();
@@ -484,15 +486,15 @@ fn resolved_library_appends_new_builtins_places_unlisted_own_checks_moves_and_an
     brush_settings(&mut s, crate::BrushSettingsAction::Duplicate).unwrap();
     let dup_a = s.state.brush.preset;
     brush_settings(&mut s, crate::BrushSettingsAction::Rename { id: dup_a, name: "Twin".into() }).unwrap();
-    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: vec![dup_a], destination: pen_own, index: None }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [dup_a].into(), destination: pen_own, index: None }).unwrap();
     s.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
     brush_settings(&mut s, crate::BrushSettingsAction::Duplicate).unwrap();
     let dup_b = s.state.brush.preset;
     brush_settings(&mut s, crate::BrushSettingsAction::Rename { id: dup_b, name: "Twin".into() }).unwrap();
-    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: vec![dup_b], destination: brush_own, index: None }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [dup_b].into(), destination: brush_own, index: None }).unwrap();
     let before_conflict = s.tools.clone();
     assert!(brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![dup_a, dup_b],
+        ids: [dup_a, dup_b].into(),
         destination: SetKey::Builtin(ToolGroup::Pen),
         index: None,
     }).is_err());
@@ -887,7 +889,7 @@ fn own_paint_set_first_orders_slot_drawer_slot_bubble_recalls_exact_brush_and_pa
     brush_library(&mut s, BrushLibraryAction::BackToLibrary).unwrap();
     brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
     let own_set = ResolvedLibrary::of(&s.tools).sets_of(Tool::Brush).iter().copied().find(|k| k.is_own()).unwrap();
-    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: vec![own], destination: own_set, index: None }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [own].into(), destination: own_set, index: None }).unwrap();
     brush_library(&mut s, BrushLibraryAction::ReorderSet { set: own_set, to_index: 0 }).unwrap();
 
     s.try_mutate_session(|m| m.workspace.layout.insert_tools(
@@ -927,7 +929,7 @@ fn own_paint_set_first_orders_slot_drawer_slot_bubble_recalls_exact_brush_and_pa
     let hardness_after = s.engine.brush().hardness;
     assert!((hardness_after - hardness_before).abs() > 0.1);
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![paintbrush],
+        ids: [paintbrush].into(),
         destination: SetKey::Builtin(ToolGroup::Pen),
         index: None,
     }).unwrap();
@@ -1052,7 +1054,7 @@ fn inverse_validation_refuses_taken_rename_and_changed_set_membership() {
         .find(|k| k.is_own() && *k != own_set)
         .unwrap();
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![b],
+        ids: [b].into(),
         destination: local_set,
         index: None,
     }).unwrap();
@@ -1083,14 +1085,14 @@ fn group_move_undo_restores_adjacent_order_and_ten_thousand_brush_move_uses_line
         ids.push(id);
     }
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: ids.clone(),
+        ids: ids.as_slice().into(),
         destination: set,
         index: None,
     }).unwrap();
     assert_eq!(ResolvedLibrary::of(&s.tools).brushes_of(set), ids.as_slice());
 
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: vec![ids[0], ids[1]],
+        ids: [ids[0], ids[1]].into(),
         destination: set,
         index: Some(4),
     }).unwrap();
@@ -1151,4 +1153,133 @@ fn group_move_undo_restores_adjacent_order_and_ten_thousand_brush_move_uses_line
     assert_eq!(ResolvedLibrary::of(&big).brushes_of(big_set).first(), Some(&moved));
     assert_eq!(ResolvedLibrary::of(&big).brushes_of(big_set).len(), count);
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "elapsed {:?}", started.elapsed());
+}
+
+#[test]
+fn batch_delete_undo_restores_custom_set_placement_and_pins() {
+    use crate::{BrushLibraryAction, BrushSettingsAction, ResolvedLibrary};
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
+    let own_set = library_view(&s).sets.iter().find(|r| r.own).unwrap().key;
+    let gpen = DefaultBrushPreset::GPen as u32;
+    let monoline = DefaultBrushPreset::Monoline as u32;
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [monoline].into(), destination: own_set, index: None }).unwrap();
+
+    s.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let own_a = s.state.brush.preset;
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: own_a, name: "Alpha".into() }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let own_b = s.state.brush.preset;
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: own_b, name: "Beta".into() }).unwrap();
+
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [own_a].into(), destination: own_set, index: Some(0) }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [own_b].into(), destination: own_set, index: Some(2) }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::PinBrush { id: own_a }).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).brushes_of(own_set), &[own_a, monoline, own_b]);
+    assert!(s.tools.pins.contains(&own_a));
+
+    brush_library(&mut s, BrushLibraryAction::DeleteBrushes { ids: vec![own_a, own_b] }).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).brushes_of(own_set), &[monoline]);
+    assert!(!s.tools.pins.contains(&own_a));
+
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).brushes_of(own_set), &[own_a, monoline, own_b]);
+    assert!(s.tools.pins.contains(&own_a));
+}
+
+#[test]
+fn large_selection_drop_refusal_and_destination_submenu_stay_linear() {
+    use crate::{BrushLibraryAction, SetKey};
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut s = open_brush_library(DefaultBrushPreset::Paintbrush);
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
+    let own_set = library_view(&s).sets.iter().find(|r| r.own).unwrap().key;
+    let count = 6_000usize;
+    let mut ids = Vec::with_capacity(count);
+    s.mutate_session(|m| {
+        for i in 0..count {
+            let id = tools::OWN_BRUSH_FIRST + i as u32;
+            m.tools.brushes.insert(id, crate::OwnBrush {
+                base: DefaultBrushPreset::Paintbrush as u32,
+                name: format!("Brush {i}"),
+                settings: std::collections::BTreeMap::new(),
+                colors: std::collections::BTreeMap::new(),
+                curves: std::collections::BTreeMap::new(),
+                tip: None,
+                texture: None,
+                brush_type: None,
+                original: None,
+                uid: None,
+                meta: None,
+                generation: 0,
+            });
+            ids.push(id);
+        }
+        m.tools.members.insert(own_set, ids.clone());
+    }).unwrap();
+    s.refresh_tools();
+    brush_library(&mut s, BrushLibraryAction::SelectSet { set: own_set }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::SelectRows { ids: ids.clone() }).unwrap();
+
+    let view = library_view(&s).clone();
+    assert_eq!(view.brushes.len(), count);
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        assert!(view.drop_refusal_reason(&ids, SetKey::Builtin(ToolGroup::Paint), &loc).is_none());
+        assert!(view.drop_refusal_reason(&ids, SetKey::Builtin(ToolGroup::Blend), &loc).is_some());
+    }
+    let menu = view.destination_submenu(&ids, false, &loc);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(250),
+        "drop_refusal_reason + destination_submenu took {:?}",
+        started.elapsed()
+    );
+    let ptrs: Vec<*const u32> = menu
+        .sections
+        .iter()
+        .flatten()
+        .flat_map(|tool_sub| tool_sub.sections.iter().flatten())
+        .filter_map(|item| match item.action.as_ref() {
+            Some(UiAction::BrushLibrary { action: BrushLibraryAction::MoveBrushes { ids, .. } }) => Some(ids.as_ptr()),
+            _ => None,
+        })
+        .collect();
+    assert!(ptrs.len() >= 2);
+    assert!(ptrs.windows(2).all(|w| w[0] == w[1]), "destination menu items must share one id allocation");
+}
+
+#[test]
+fn moving_library_window_reuses_shared_view_without_deep_cloning() {
+    use crate::{BrushSettingsAction, UiSnapshot};
+    let mut s = open_brush_library(DefaultBrushPreset::Paintbrush);
+    s.dispatch(UiAction::BrushSettings {
+        action: BrushSettingsAction::Measure { extent: [560.0, 620.0], viewport: [1400.0, 900.0] },
+    }).unwrap();
+    let initial_change = UiChange { revision: s.state().revision, regions: crate::regions::ALL, ..Default::default() };
+    let snap_before = UiSnapshot::from_state(s.state(), initial_change, 0).publish_session(&mut s, initial_change, 0);
+    let bounds_before = snap_before.brush_settings.as_ref().unwrap().bounds;
+    let ptr_before = snap_before.brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes.as_ptr();
+    let start = [bounds_before.x + 24.0, bounds_before.y + 24.0];
+    let target = [start[0] + 120.0, start[1] + 60.0];
+    let down = s.dispatch(UiAction::BrushSettings {
+        action: BrushSettingsAction::Drag {
+            phase: ContactPhase::Down,
+            position: start,
+            viewport: [1400.0, 900.0],
+        },
+    }).unwrap();
+    let snap_down = snap_before.publish_session(&mut s, down, 1);
+    let moved = s.dispatch(UiAction::BrushSettings {
+        action: BrushSettingsAction::Drag {
+            phase: ContactPhase::Move,
+            position: target,
+            viewport: [1400.0, 900.0],
+        },
+    }).unwrap();
+    let snap_after = snap_down.publish_session(&mut s, moved, 2);
+    assert_ne!(snap_after.brush_settings.as_ref().unwrap().bounds, bounds_before);
+    let ptr_after = snap_after.brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes.as_ptr();
+    assert_eq!(ptr_before, ptr_after, "dragging the library window must reuse shared library view without deep-cloning brushes");
 }

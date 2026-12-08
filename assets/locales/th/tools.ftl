@@ -581,3 +581,26 @@ brush-library-a11y-set = { $name }, { $tool }, { $position } จาก { $total 
 brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } จาก { $total }
 brush-library-import-skipped-one = ข้ามการอ้างอิงแปรงหรือชุดที่ใช้ไม่ได้ 1 รายการ
 brush-library-import-skipped-many = ข้ามการอ้างอิงแปรงหรือชุดที่ใช้ไม่ได้ { $count } รายการ
+brush-library-move-to-tool = ย้ายไปยังเครื่องมือ
+brush-library-delete-set-title = ลบ “{ $name }” หรือไม่
+brush-library-delete-set-own-body = แปรงที่คุณสร้างในชุดนี้จะถูกลบ แปรงที่มาพร้อมแอปจะกลับไปยังชุดเดิม
+brush-library-delete-set-and-brushes = ลบชุดและแปรงในชุด
+brush-library-move-brushes-and-delete = ย้ายแปรงแล้วลบ
+brush-library-delete-set-destination = ย้ายแปรงไปที่
+brush-library-delete-set-no-destination = ไม่มีชุดอื่นที่เข้ากันได้
+brush-library-copy-selected = { $count ->
+    [0] คัดลอกแปรง
+   *[other] คัดลอก { $count } แปรง
+}
+brush-library-selected-count = เลือกอยู่ { $count } รายการ
+brush-library-restore-layout-body = ชุดและแปรงที่มาพร้อมแอปจะกลับสู่ลำดับและการแสดงผลเริ่มต้น ชุด แปรง และการตั้งค่าของคุณจะยังคงเดิม
+brush-library-restore-layout-confirm = คืนค่าการจัดวาง
+brush-library-no-matches = ไม่พบแปรงที่ตรงกัน
+brush-library-recent-empty = แปรงที่คุณใช้วาดจะปรากฏที่นี่
+brush-library-add-brushes-title = เพิ่มแปรงไปยัง { $set }
+brush-library-preview-size = ขนาดตัวอย่าง
+brush-library-step-delete-many = ลบแปรง { $count } รายการ
+brush-library-active-hidden = แปรงที่ใช้งานอยู่ถูกซ่อนไว้
+brush-library-new-or-manage = ชุดใหม่หรือจัดการแปรง
+brush-library-edit-brush-chevron = แก้ไข { $name }
+brush-library-hidden-badge = ซ่อนอยู่
