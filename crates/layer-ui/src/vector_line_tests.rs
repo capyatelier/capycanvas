@@ -4239,3 +4239,38 @@ fn pen_drawer_on_paint_layer_ends_with_new_vector_layer_and_numbers_from_vector_
     let second_name = s.state.layer_tools.editing_layer.as_ref().expect("second vector layer").label.clone();
     assert_eq!(second_name, "Vector 2");
 }
+
+#[test]
+fn erase_to_intersection_follows_pen_tip_even_with_a_180px_eraser() {
+    use layer_core::authored::vector::{Anchor, ItemId, Record, VectorObject};
+    let (mut s, handle) = vector_session();
+    let horizontal = make_stroke_path(1, &[Anchor::corner([200., 300.]), Anchor::corner([500., 300.])], 8.);
+    let vertical = make_stroke_path(2, &[Anchor::corner([350., 180.]), Anchor::corner([350., 420.])], 8.);
+    let object = VectorObject::from_records(vec![Record::Path(horizontal), Record::Path(vertical)]);
+    let edit = s.engine.document().vector_object_edit(handle, object).unwrap();
+    s.engine.apply_edit(edit).unwrap();
+    s.refresh_document();
+
+    invoke(&mut s, CommandId::Eraser);
+    s.dispatch(UiAction::SetBrushSize { value: 180. }).unwrap();
+    invoke(&mut s, CommandId::EraseToIntersection);
+    assert!(s.state.tool_settings.iter().all(|setting| setting.id != "size"));
+    let hover = surface_at(&s, [350., 265.]);
+    let mut cursor_event = event(&s, 5, PenPhase::Hover, 0.);
+    cursor_event.surface_position = hover;
+    s.cursor_input(Some(cursor_event));
+    assert!(s.canvas_cursor().is_some_and(|cursor| cursor.segments.iter().all(|seg| seg.marker != 0.)));
+
+    let swipe_from = surface_at(&s, [335., 265.]);
+    let swipe_to = surface_at(&s, [365., 265.]);
+    press(&mut s, 10, &[swipe_from, swipe_to]);
+
+    let after = s.engine.document().scene().vector_layer(handle).unwrap();
+    let h_path = after.paths().find(|(_, p)| p.id == ItemId(1)).expect("horizontal path intact").1;
+    let v_path = after.paths().find(|(_, p)| p.id == ItemId(2)).expect("bottom vertical branch survives").1;
+    let h_sub = &h_path.geometry.subpaths()[0];
+    let v_sub = &v_path.geometry.subpaths()[0];
+    assert!((h_sub.anchor(0).point()[0] - 200.).abs() < 2. && (h_sub.anchor(h_sub.len() - 1).point()[0] - 500.).abs() < 2.);
+    let v_ys = [v_sub.anchor(0).point()[1], v_sub.anchor(v_sub.len() - 1).point()[1]];
+    assert!((v_ys[0].min(v_ys[1]) - 300.).abs() < 2. && (v_ys[0].max(v_ys[1]) - 420.).abs() < 2., "only top overshoot removed: {v_ys:?}");
+}

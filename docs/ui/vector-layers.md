@@ -39,7 +39,7 @@ draw paths switches to the last pen that drew paths, G-Pen at first; going back
 to a paint layer while still painting brings that brush back, unless a brush or
 tool was chosen meanwhile.
 On a vector layer, the Tool Set lists brushes that draw paths first and folds the rest behind one expandable row (**Other brushes**, with a tooltip explaining that other brushes paint on a paint layer). Expanding that row reveals dimmed brushes whose tooltips explain why they cannot draw paths (including a pen whose settings stop it: size jitter, grain, or hardness or flow below the pen's own), and they stay choosable; unavailable brush group chips stay dimmed and folded until expanded. Pens leave out Spacing, Tip angle and Rotation
-variation there, and the eraser shows only its size, because nothing else
+variation there, and the eraser shows only its size (and hides size in **Erase up to intersection**), because nothing else
 shapes paths.
 
 Holding the pen still for about 0.5 s at the end of a vector stroke snaps it to the closest matching line, arc, circle, ellipse, rectangle, square, triangle, polygon or polyline. The snapped fit previews live and commits at pen-up in one undo step as a live shape (rectangle, ellipse or polygon) or plain path (line, arc or polyline). The **Edit shape ▾** canvas bar then lets you swap between close fits (such as circle and ellipse, or square and rectangle) in one undo step.
@@ -194,7 +194,8 @@ the eraser brushes:
   outline; the rest keeps its exact curve and widths, and a cut closed path
   becomes open.
 - **Erase whole paths** removes every path the eraser touches.
-- **Erase up to intersection** removes the touched part of a path out to the
+- **Erase up to intersection** trims only what the pen tip's path crosses,
+  using picking's 6 screen pixel reach regardless of eraser size, out to the
   nearest crossings with other paths, or with itself, on either side; a path
   that crosses nothing goes entirely. Crossing positions do not depend on
   eraser size, and new caps end at the crossing.

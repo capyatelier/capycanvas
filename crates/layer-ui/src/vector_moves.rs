@@ -4,7 +4,7 @@ use layer_render::CursorSegment;
 use std::{cell::RefCell, collections::BTreeSet, sync::Arc};
 use super::{transform_frame::{Frame, FrameHandle, about, translation}, vector_properties::{PathStyles, VectorRestyleScrub}};
 
-const HIT_SLOP: f64 = 6.;
+pub(super) const HIT_SLOP: f64 = 6.;
 const CLICK: f64 = 3.;
 const DOUBLE_CLICK_NS: u64 = 400_000_000;
 

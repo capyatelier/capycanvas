@@ -1122,7 +1122,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             shape => shape,
         };
         let contact = self.interaction.pointer.is_some_and(|p| p.paint);
-        let outline = painting && match self.state.settings.brush_outline {
+        let trim_eraser = self.vector_erasing_layer(self.erasing_event(&event)).is_some()
+            && self.state.settings.vector_eraser == VectorEraser::ToIntersection;
+        let outline = painting && !trim_eraser && match self.state.settings.brush_outline {
             BrushOutline::Always => true,
             BrushOutline::HideWhilePainting => !contact || erasing
                 || matches!(self.state.brush.tool, Tool::Blend | Tool::Liquify | Tool::Clone | Tool::Heal | Tool::SpotHeal),
@@ -5989,6 +5991,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::EraseTouchedPart | CommandId::EraseWholePaths | CommandId::EraseToIntersection => {
                 self.state.settings.vector_eraser = vector_eraser(command).unwrap_or_default();
+                self.refresh_tools();
                 Ok((SETTINGS | BRUSH | COMMANDS, false))
             }
             CommandId::WarpSplitVertical | CommandId::WarpSplitHorizontal | CommandId::WarpSplitCross | CommandId::WarpSelectPoints | CommandId::WarpResetGrid => {

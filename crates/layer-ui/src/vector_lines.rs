@@ -224,7 +224,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn applies_to_paths(&self, setting: &str) -> bool {
         if self.editing_vector_layer().is_none() || self.layer_interaction.tool != LayerCanvasTool::Paint { return true; }
-        if self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() { return setting == "size"; }
+        if self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() {
+            return setting == "size" && self.state.settings.vector_eraser != VectorEraser::ToIntersection;
+        }
         !self.engine.configured_brush().draws_vector_lines() || !matches!(setting, "spacing" | "angle" | "rotation_jitter")
     }
     pub(super) fn remember_vector_pen(&mut self, id: u32) {
@@ -280,8 +282,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let object = document.scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
                 let offset = document.scene().occurrence_offset64(layer);
                 let local = [point[0] - offset[0], point[1] - offset[1]];
-                let radius = f64::from(self.engine.configured_brush().diameter).max(1.) * 0.5;
-                self.vector_lines.erasing = Some(Erasing { layer, original: object.clone(), current: object.clone(), shown: object, last: local, pending: vec![local], radius, mode: self.state.settings.vector_eraser.mode() });
+                let mode = self.state.settings.vector_eraser.mode();
+                let radius = if self.state.settings.vector_eraser == VectorEraser::ToIntersection {
+                    super::vector_moves::HIT_SLOP * self.document_per_surface_pixel()
+                } else {
+                    f64::from(self.engine.configured_brush().diameter).max(1.) * 0.5
+                };
+                self.vector_lines.erasing = Some(Erasing { layer, original: object.clone(), current: object.clone(), shown: object, last: local, pending: vec![local], radius, mode });
                 Ok(())
             }
             PenPhase::Move => { self.queue_vector_erase(point); Ok(()) }
