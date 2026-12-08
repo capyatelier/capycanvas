@@ -173,7 +173,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     },
     KeymapPreset {
         id: "clip-studio",
-        revision: 4,
+        revision: 5,
         title: "Clip Studio Paint Style",
         app: "Clip Studio Paint",
         source: "Clip Studio Paint manual shortcut lists, Studio Mode defaults; checked 2026-09-25",
@@ -183,7 +183,9 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://help.clip-studio.com/en-us/manual_en/780_shortcuts/Optional_Shortcuts.htm",
         ],
         keys: &[
-            ("command.Move", &["k"]),
+            ("hold.move", &["control"]),
+            ("command.Move", &["o", "k"]),
+            ("command.CropCycleOverlay", &["o"]),
             ("command.Fill", &["g"]),
             ("command.Gradient", &[]),
             ("command.Settings", &["primary+k"]),
@@ -230,7 +232,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     },
     KeymapPreset {
         id: "gimp",
-        revision: 9,
+        revision: 10,
         title: "GIMP Style",
         app: "GIMP",
         source: "GIMP 3.2 default shortcuts, US layout; checked 2026-09-26",
@@ -253,6 +255,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             ("command.Figure", &[]),
             ("command.ColorSelect", &["shift+o"]),
             ("command.Move", &["m"]),
+            ("command.EditPoints", &["b"]),
             ("command.ScaleRotate", &["shift+t", "shift+s", "shift+r"]),
             ("command.Crop", &["shift+c"]),
             ("command.SelectionOutline", &["primary+t"]),
@@ -260,6 +263,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             ("command.Fill", &["shift+b"]),
             ("command.Brush", &["p"]),
             ("tools.ink", &[]),
+            ("tools.paint", &[]),
             ("command.Pencil", &["n"]),
             ("command.Airbrush", &["a"]),
             ("command.Pen", &["k"]),
@@ -296,7 +300,6 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             ("+ and -", "Capy zooms with Ctrl+= and Ctrl+-."),
             ("Ctrl+E", "Capy has no quick re-export. Export with Ctrl+Shift+E; Merge Down has no key in this keymap."),
             ("{ and }", "Capy has no large brush size steps."),
-            ("B", "Capy has no Paths tool. B keeps Capy's paint tools."),
         ],
     },
     KeymapPreset {

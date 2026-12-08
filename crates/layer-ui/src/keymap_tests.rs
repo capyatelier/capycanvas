@@ -217,7 +217,7 @@ fn keymap_files_round_trip_with_a_preview() {
     assert_eq!(preview.unavailable, ["command.FutureThing"]);
     assert!(preview.changed.iter().any(|c| c.starts_with("Undo:")), "{preview:?}");
     assert!(preview.changed.iter().any(|c| c.starts_with("Lower side button: Nothing →")), "{preview:?}");
-    assert!(preview.changed.iter().any(|c| c.starts_with(&format!("{}: O → K", CommandId::Move.label()))), "{preview:?}");
+    assert!(preview.changed.iter().any(|c| c.starts_with(&format!("{}: O → O / K", CommandId::Move.label()))), "{preview:?}");
     assert!(preview.added.iter().any(|c| c == "Swap colors: X"), "{preview:?}");
     assert!(preview.removed.iter().any(|c| c == "Redo: Volume Down"), "{preview:?}");
     assert_eq!(s.state.settings.keymap, None, "nothing changes before confirmation");
@@ -584,9 +584,38 @@ fn vector_layer_shortcuts_hold_in_every_keymap_preset() {
         assert_eq!(bound(&settings, &chord("n", true, true, true)), Some(CommandId::NewVectorLayer.shortcut_id()), "{}", preset.id);
         assert_eq!(bound(&settings, &chord("insert", false, true, false)), Some(CommandId::PasteImage.shortcut_id()), "{} keeps Shift+Insert for Paste", preset.id);
         for command in [CommandId::EditPoints, CommandId::Move, CommandId::ClearSelected, CommandId::SelectAll, CommandId::Deselect, CommandId::ScaleRotate] {
-            for key in settings.command_keys(command) {
+            let keys = settings.command_keys(command);
+            assert!(!keys.is_empty(), "{} leaves {command:?} unbound", preset.id);
+            for key in keys {
                 assert_eq!(bound(&settings, &key), Some(command.shortcut_id()), "{} {command:?} {key:?}", preset.id);
             }
         }
     }
+}
+
+#[test]
+fn clip_studio_and_gimp_keymaps_reach_vector_selection_and_points() {
+    let mut csp = Settings::default();
+    crate::keymaps::select(&mut csp, "clip-studio").unwrap();
+    assert_eq!(bound(&csp, &chord("o", false, false, false)).as_deref(), Some("command.Move"));
+    assert_eq!(bound(&csp, &chord("k", false, false, false)).as_deref(), Some("command.Move"));
+    assert_eq!(csp.keys("hold.move"), [chord("control", false, false, false)]);
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
+    preference(&mut s, PreferenceAction::SelectKeymap { id: "clip-studio".into() });
+    s.dispatch(UiAction::CloseSettings).unwrap();
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let before = s.layer_interaction.tool;
+    held_key(&mut s, "Control_L", true, Modifiers::default());
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move, "held Ctrl temporarily selects paths in Clip Studio keymap");
+    held_key(&mut s, "z", true, Modifiers { command: true, ..Modifiers::default() });
+    assert!(s.command(CommandId::Redo).enabled, "Ctrl+Z still undoes");
+    held_key(&mut s, "z", false, Modifiers { command: true, ..Modifiers::default() });
+    held_key(&mut s, "Control_L", false, Modifiers { command: true, ..Modifiers::default() });
+    assert_eq!(s.layer_interaction.tool, before);
+
+    let mut gimp = Settings::default();
+    crate::keymaps::select(&mut gimp, "gimp").unwrap();
+    assert_eq!(bound(&gimp, &chord("b", false, false, false)).as_deref(), Some("command.EditPoints"));
+    assert_eq!(bound(&gimp, &chord("a", false, false, false)).as_deref(), Some("command.Airbrush"));
 }
