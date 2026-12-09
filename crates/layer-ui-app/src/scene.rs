@@ -672,6 +672,9 @@ pub(crate) fn update_snapshot(
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false);
                 state.transition_hero_canvas_bounds = Some(bounds);
                 state.screen_switch.begin_close(hero_key, bounds.clip_rect, tile_rect, reduced_motion, now_ns, motion);
+                if state.transition_hero_pending {
+                    state.screen_switch.await_close_hero();
+                }
             }
             _ => {}
         }

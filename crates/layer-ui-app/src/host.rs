@@ -194,6 +194,7 @@ pub(crate) struct HostState {
     pub(crate) gallery_live_textures: HashMap<u64, u64>,
     pub(crate) transition_hero_presented: Option<(u64, [f32; 4])>,
     pub(crate) transition_hero_whole: Option<u64>,
+    pub(crate) transition_hero_pending: bool,
     pub(crate) transition_hero_canvas_bounds: Option<layer_ui_kit::components::gallery::CanvasHeroBounds>,
     pub(crate) last_gallery_hero_key: u64,
     pub(crate) gallery_item_rects: RefCell<HashMap<u64, Rect>>,
@@ -266,6 +267,7 @@ impl HostState {
             gallery_live_textures: HashMap::new(),
             transition_hero_presented: None,
             transition_hero_whole: None,
+            transition_hero_pending: false,
             transition_hero_canvas_bounds: None,
             last_gallery_hero_key: 0,
             gallery_item_rects: RefCell::new(HashMap::new()),
@@ -930,6 +932,14 @@ impl WorkspaceHost {
             self.state.pending_full_redraw = true;
         }
         changed
+    }
+
+    pub fn set_transition_hero_pending(&mut self, pending: bool, now_ns: u64) -> bool {
+        self.state.transition_hero_pending = pending;
+        if !pending {
+            self.state.screen_switch.note_close_hero_ready(now_ns);
+        }
+        self.state.screen_switch.is_animating()
     }
 
     pub fn note_canvas_ready(&mut self, now_ns: u64) -> bool {

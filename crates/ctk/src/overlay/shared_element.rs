@@ -100,6 +100,7 @@ enum SwitchState {
         start_p: f32,
         start_v: f32,
         start_ns: u64,
+        awaiting_hero: bool,
         reduced_motion: bool,
         offscreen: bool,
     },
@@ -228,9 +229,28 @@ impl ScreenSwitch {
             start_p: start_p.clamp(0.0, 1.0),
             start_v: if reduced_motion { 0.0 } else { start_v },
             start_ns: now_ns,
+            awaiting_hero: false,
             reduced_motion,
             offscreen,
         };
+    }
+
+    pub fn await_close_hero(&mut self) {
+        if let SwitchState::Closing { start_p, start_v, awaiting_hero, .. } = &mut self.state
+            && *start_p >= 1.0
+            && *start_v == 0.0
+        {
+            *awaiting_hero = true;
+        }
+    }
+
+    pub fn note_close_hero_ready(&mut self, now_ns: u64) {
+        if let SwitchState::Closing { start_ns, awaiting_hero, .. } = &mut self.state
+            && *awaiting_hero
+        {
+            *awaiting_hero = false;
+            *start_ns = now_ns;
+        }
     }
 
     pub fn scrub_close(
@@ -295,6 +315,7 @@ impl ScreenSwitch {
                 start_p: p.clamp(0.0, 1.0),
                 start_v: if reduced_motion { 0.0 } else { velocity },
                 start_ns: now_ns,
+                awaiting_hero: false,
                 reduced_motion,
                 offscreen,
             };
@@ -451,6 +472,11 @@ impl ScreenSwitch {
                 sample.hide_live_canvas = hide_live_canvas;
                 sample
             }
+            SwitchState::Closing { awaiting_hero: true, .. } => ScreenSwitchSample {
+                active: true,
+                target: ScreenTarget::Secondary,
+                ..ScreenSwitchSample::settled(ScreenTarget::Primary)
+            },
             SwitchState::Closing {
                 key,
                 tile,
@@ -460,6 +486,7 @@ impl ScreenSwitch {
                 start_ns,
                 reduced_motion,
                 offscreen,
+                ..
             } => {
                 let (p, travel_done, _) = travel(start_p, start_v, 0.0, start_ns, now_ns, reduced_motion, motion);
                 if travel_done {
@@ -489,6 +516,7 @@ impl ScreenSwitch {
             SwitchState::Opening { start_p, start_v, start_ns, reduced_motion, .. } => {
                 travel_state(start_p, start_v, 1.0, now_ns.saturating_sub(start_ns), reduced_motion, motion)
             }
+            SwitchState::Closing { start_p, start_v, awaiting_hero: true, .. } => (start_p, start_v),
             SwitchState::Closing { start_p, start_v, start_ns, reduced_motion, .. } => {
                 travel_state(start_p, start_v, 0.0, now_ns.saturating_sub(start_ns), reduced_motion, motion)
             }
@@ -702,6 +730,35 @@ mod tests {
         assert!(sw.snap_for_input());
         assert!(!sw.is_animating());
         assert_eq!(sw.target(), ScreenTarget::Secondary);
+    }
+
+    #[test]
+    fn close_awaiting_its_hero_keeps_the_primary_at_rest_then_flies_from_the_ready_frame() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
+        let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
+        let mut sw = ScreenSwitch::new(ScreenTarget::Primary);
+        sw.begin_close(11, canvas, Some(tile), false, 0, motion);
+        sw.await_close_hero();
+        let at_rest = ScreenSwitchSample { active: true, target: ScreenTarget::Secondary, ..ScreenSwitchSample::settled(ScreenTarget::Primary) };
+        for step in 0..40 {
+            assert_eq!(sw.advance(step * 10_000_000, motion), at_rest, "step {step}");
+        }
+        let ready_ns = 400_000_000;
+        sw.note_close_hero_ready(ready_ns);
+        let mut flying = ScreenSwitch::new(ScreenTarget::Primary);
+        flying.begin_close(11, canvas, Some(tile), false, ready_ns, motion);
+        for step in 0..60 {
+            let now = ready_ns + step * 8_000_000;
+            assert_eq!(sw.sample(now, motion), flying.sample(now, motion), "step {step}");
+        }
+        assert!(!sw.advance(ready_ns + dur_ns(motion.close), motion).active);
+
+        let mut reversing = ScreenSwitch::new(ScreenTarget::Secondary);
+        reversing.begin_open(11, Some(tile), canvas, false, 0, motion);
+        reversing.begin_close(11, canvas, Some(tile), false, 50_000_000, motion);
+        reversing.await_close_hero();
+        assert!(reversing.sample(50_000_000, motion).hero_rect.is_some(), "a reversal mid-flight keeps flying");
     }
 
     #[test]

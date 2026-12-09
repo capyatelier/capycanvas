@@ -1886,7 +1886,12 @@ impl OwnerRuntime {
 
     fn install_presented_gallery_hero(&mut self, tab_id: u64) {
         let document = self.session.engine().document().scene().artwork().id;
-        let Some(copy) = self.session.engine().backend().copy_presented_paper(document) else {
+        let copy = self.session.engine().backend().copy_presented_paper(document);
+        let _ = self.ui_tx.send(UiMsg::App(
+            CapyUiEvent::TransitionHeroPending(copy.is_none()),
+            Delivery::Inline,
+        ));
+        let Some(copy) = copy else {
             self.clear_gallery_hero_textures();
             return;
         };
@@ -1954,7 +1959,6 @@ impl OwnerRuntime {
                     let leaving_ms = self.next_leaving_modified_ms(wall_ms);
                     let leaving_tile = self.prepare_leaving_gallery_tile(tab_id, leaving_ms);
                     self.install_presented_gallery_hero(tab_id);
-                    self.clear_gallery_hero_textures();
                     self.show_screen(ScreenMode::Gallery);
                     self.publish_gallery_transition_now();
                     self.capture_gallery_live_artwork(tab_id);
@@ -1971,7 +1975,6 @@ impl OwnerRuntime {
                         in_flight.leaving_tile = leaving_tile;
                     }
                     self.install_presented_gallery_hero(tab_id);
-                    self.clear_gallery_hero_textures();
                     self.show_screen(ScreenMode::Gallery);
                     self.publish_gallery_transition_now();
                     self.capture_gallery_live_artwork(tab_id);
@@ -1979,7 +1982,6 @@ impl OwnerRuntime {
                 GalleryLeaveAction::KeepTabClean => {
                     self.ensure_pending_gallery_tile(tab_id, wall_ms);
                     self.install_presented_gallery_hero(tab_id);
-                    self.clear_gallery_hero_textures();
                     self.show_screen(ScreenMode::Gallery);
                     self.publish_gallery_transition_now();
                     self.capture_gallery_live_artwork(tab_id);
@@ -2082,10 +2084,13 @@ impl OwnerRuntime {
         entry_key: u64,
         texture: Option<wgpu::Texture>,
     ) {
-        let Some(texture) = texture else {
-            return;
-        };
-        self.apply_gallery_whole_texture(tab_id, document_id, entry_key, texture);
+        if let Some(texture) = texture {
+            self.apply_gallery_whole_texture(tab_id, document_id, entry_key, texture);
+        }
+        let _ = self.ui_tx.send(UiMsg::App(
+            CapyUiEvent::TransitionHeroPending(false),
+            Delivery::Inline,
+        ));
     }
 
     fn apply_gallery_whole_texture(
@@ -8904,6 +8909,39 @@ mod tests {
             assert_eq!(capy_layer_count(&primary.join("Alpha.capy")), 2 * round + 1);
         }
 
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaving_without_a_presented_copy_holds_the_close_until_the_capture_answers() {
+        let (dir, roots) = temp_roots("leave-hero-pending");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        create_named_drawing(&mut owner, "Inked", None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| owner.session().engine().document().artwork.paint.iter().count() == 2));
+        while owner.ui.try_recv().is_ok() {}
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        let mut sequence = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !sequence.contains(&"released") && std::time::Instant::now() < deadline {
+            owner.turn();
+            while let Ok(msg) = owner.ui.try_recv() {
+                sequence.push(match msg {
+                    UiMsg::App(CapyUiEvent::TransitionHeroPending(true), Delivery::Inline) => "pending",
+                    UiMsg::App(CapyUiEvent::TransitionHeroPending(false), Delivery::Inline) => "released",
+                    UiMsg::Snapshot(snap) if snap.gallery.screen == ScreenMode::Gallery && !sequence.contains(&"gallery") => "gallery",
+                    _ => continue,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(sequence, ["pending", "gallery", "released"]);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

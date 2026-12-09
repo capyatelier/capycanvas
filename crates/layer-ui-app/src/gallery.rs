@@ -1714,6 +1714,65 @@ mod tests {
     }
 
     #[test]
+    fn close_waits_for_the_drawings_picture_and_never_flies_its_stale_thumbnail() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let mut view = GalleryView {
+            screen: ScreenMode::Canvas,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", true, false)],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1920, 1080]),
+            active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let stale_thumb = crate::textures::TextureNamespace::GalleryThumb.texture(1);
+        let whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_gallery_thumb(super::gallery_thumb_key(&alpha), 1, stale_thumb);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        let hero_images = |built: &crate::BuiltScene, hero: ctk_scene::Rect| built.scene.display_list.commands.iter()
+            .filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if !rect.intersect(hero).is_empty() => Some(*texture_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        let close_start = 2_000_000_000u64;
+        host.set_transition_hero_pending(true, close_start);
+        view.screen = ScreenMode::Gallery;
+        host.update_snapshot(gallery_snapshot(&base, view), close_start);
+        host.set_transition_hero_presented(None);
+        host.set_transition_hero_whole(None);
+        for ms in [0u64, 16, 33] {
+            let t = close_start + ms * 1_000_000;
+            let _ = host.build_scene(viewport, 1.0, Some(true), t);
+            let s = switch_sample(&host, t);
+            assert!(s.active && s.hero_rect.is_none() && !s.hide_live_canvas && !s.show_secondary, "{ms}ms: the canvas stays put until its picture is ready: {s:?}");
+        }
+
+        let ready = close_start + 40_000_000;
+        host.set_transition_hero_whole(Some(whole_slot));
+        assert!(host.set_transition_hero_pending(false, ready));
+        for ms in [0u64, 16, 100, 200] {
+            let t = ready + ms * 1_000_000;
+            let built = host.build_scene(viewport, 1.0, Some(true), t);
+            let s = switch_sample(&host, t);
+            let hero = s.hero_rect.expect("the drawing flies home");
+            assert!(s.hide_live_canvas, "{ms}ms: {s:?}");
+            assert_eq!(hero_images(&built, hero), [whole_slot], "{ms}ms: the hero shows the drawing's current picture");
+            if ms == 0 {
+                assert_eq!(s.hero_progress, 0.0, "the flight starts from the canvas once the picture is ready");
+            }
+        }
+    }
+
+    #[test]
     fn cold_open_flight_glides_from_the_stand_in_to_the_loaded_canvas() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];

@@ -170,6 +170,7 @@ pub enum CapyUiEvent {
     GalleryLiveTexture { key: u64, texture: Option<u64> },
     TransitionHeroPresented(Option<(u64, [f32; 4])>),
     TransitionHeroWhole(Option<u64>),
+    TransitionHeroPending(bool),
     CanvasReady,
     SnapScreenSwitch,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
@@ -1474,6 +1475,10 @@ impl CtkApp for CapyCtkApp {
                     },
                     CapyUiEvent::TransitionHeroWhole(whole) => AppDirty {
                         rebuild: self.host.set_transition_hero_whole(whole),
+                        ..Default::default()
+                    },
+                    CapyUiEvent::TransitionHeroPending(pending) => AppDirty {
+                        rebuild: self.host.set_transition_hero_pending(pending, now_ns),
                         ..Default::default()
                     },
                     CapyUiEvent::CanvasReady => AppDirty {
