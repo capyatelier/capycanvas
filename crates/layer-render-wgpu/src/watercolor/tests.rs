@@ -996,10 +996,9 @@ fn paint_oracle(scene: &Scene, pixel: [i32; 2], base: [f32; 4]) -> [f32; 4] {
         let alpha = smoothstep(0.42, 0.58, cover + 0.35 * (pixel_h - 0.5)) * level;
         if alpha > 0. {
             let norm = wt_sum.max(1e-3);
-            let gran_rgb = [0.3f32, 1.6, 1.0];
+            let gran_g = 0.5 * 1.28f32;
+            let gran = (1. + gran_g * (0.5 - pixel_h)) / (1. + gran_g * (0.5 - p_up)).max(1e-3);
             t = std::array::from_fn(|i| {
-                let g = 0.5 * gran_rgb[i];
-                let gran = (1. + g * (0.5 - pixel_h)) / (1. + g * (0.5 - p_up)).max(1e-3);
                 let density = (dep[i] / norm) * gran + sus[i] / norm;
                 1. + alpha * ((-density).exp() - 1.)
             });
@@ -1769,7 +1768,7 @@ fn a_six_pixel_diagonal_leaves_ink_between_cell_centres() {
 }
 
 #[test]
-fn thin_keep_preserves_single_cell_line_and_gran_rgb_weights() {
+fn thin_keep_preserves_single_cell_line_and_achromatic_granulation() {
     let flat = Harness::with_paper([64, 64], |_, _| 192);
     let mut line = flat.layer(&[[0, 0]]);
     flat.set_tile(&line, [0, 0], |[x, _]| {
@@ -1802,7 +1801,8 @@ fn thin_keep_preserves_single_cell_line_and_gran_rgb_weights() {
     assert!(high_px[3] > 0.5 && low_px[3] > 0.5, "3-cell stripe covers both peaks and valleys: {high_px:?} {low_px:?}");
     let t = |p: [f32; 4], c: usize| p[c] + (1. - p[3]);
     let delta: [f32; 3] = std::array::from_fn(|c| (t(high_px, c) - t(low_px, c)).abs());
-    assert!(delta[1] > delta[2] && delta[2] > delta[0] && delta[0] > 0.01, "gran_rgb=(0.3,1.6,1.0) modulates G > B > R: {delta:?}");
+    assert!(delta[0] > 0.01 && (delta[0] - delta[1]).abs() < 1e-6 && (delta[1] - delta[2]).abs() < 1e-6,
+        "scalar granulation modulates R, G, and B equally: {delta:?}");
 }
 
 #[test]
@@ -2023,7 +2023,7 @@ fn paper_height_interpolates_by_geometry_alone_in_granulation() {
     let p1 = 1. - (codes[32 * 64 + 32] & 255) as f32 / 255.;
     let p_px = f32::from(paper[(32 * 256 + 31 * 4) * 4 + 3]) / 255.;
     let p_up = 0.625 * p0 + 0.375 * p1;
-    let g = 0.5 * 1.6f32;
+    let g = 0.5 * 1.28f32;
     let gran_geom = (1. + g * (0.5 - p_px)) / (1. + g * (0.5 - p_up));
     let gran_extent = (1. + g * (0.5 - p_px)) / (1. + g * (0.5 - p0));
     let expected = 1. - (-gran_geom).exp();
@@ -9791,5 +9791,146 @@ fn compact_carry_is_bit_exact_across_seams_absent_tiles_and_selection() {
         let (cmp_sel_fields, cmp_sel_baked) = run_selected(compact);
         assert_eq!(std_sel_fields, cmp_sel_fields, "{pitch:?}: compact carry selected fields diverged");
         assert_eq!(std_sel_baked, cmp_sel_baked, "{pitch:?}: compact carry selected baked output diverged");
+    }
+}
+
+#[test]
+fn dried_neutral_grey_wash_bakes_achromatic_at_both_pitches() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::paper::{DEFAULT_PAPER, PaperBinding, PaperSurface, built_in_paper, paper_ppi, reference};
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+
+    let extent = [512, 256];
+    let tiles = [[0, 0], [1, 0]];
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let binding = PaperBinding {
+        surface: Arc::new(PaperSurface {
+            texture: built_in_paper(DEFAULT_PAPER).unwrap().texture.clone().unwrap(),
+            mapping: reference(extent, paper_ppi(None)).mapping,
+        }),
+        target_offset: [0, 0],
+    };
+    r.prepare_paper_binding(&binding, crate::startup::BRUSH).unwrap();
+    let tile_spec = crate::paper::PaperTile::new(&binding.surface).unwrap();
+    let paper_view = crate::paper::PaperTile::id_for(&binding).and_then(|id| r.papers.view(&id)).unwrap().clone();
+    let grain = tile_spec.grain(&binding);
+    let grey_linear = RgbColor::new(RgbSpace::Srgb, [46.0 / 255.0, 46.0 / 255.0, 46.0 / 255.0, 1.0])
+        .unwrap()
+        .linear_in(RgbSpace::Srgb)
+        .unwrap();
+
+    let dummy_paper = page_texture(&r, wgpu::TextureFormat::R8Unorm);
+    let h = Harness { r, paper: dummy_paper };
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let p = pipelines_for(&h.r.device, &h.r.queue, pitch).clone();
+        crate::compile::execute(|| for kernel in p.kernels() { let _ = kernel.compile(); });
+        let mut layer = WetLayer::new(&h.r.device, p, paper_view.clone(), grain, extent).unwrap();
+        h.add(&mut layer, &tiles);
+
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+        brush.diameter = 64.0;
+        if let Some(transport) = brush.transport.as_mut() {
+            transport.water_load = 1.0;
+        }
+        let style = layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let dt = 1.0f32 / 120.0;
+        let step_px = 300.0 * dt;
+        let length_px = 160.0f32;
+        let steps = (length_px / step_px).round() as usize;
+        let x0 = 256.0 - 0.5 * length_px;
+        let mut first = crate::tests::test_dab([x0, 128.0], grey_linear, brush.flow);
+        first.radii = [32.0; 2];
+        first.contact = [1.0, 0.0, 1.0, 0.0];
+        first.previous_contact = [0.0, 1.0, 0.0, 0.0];
+        let (mut record, init, tip) = wet::StrokeRecord::open(0, &first, &style, pitch);
+        let mut dabs = Vec::new();
+        let mut coarse = Vec::new();
+        for step in 0..=steps {
+            let mut dab = first;
+            if step > 0 {
+                dab.center.x = x0 + step as f32 * step_px;
+                dab.motion = [step_px, 0.0];
+                dab.previous_contact = [dt, 1.0, 0.0, 0.0];
+            }
+            if let Some((gpu, force)) = record.advance(&dab, &style) {
+                dabs.push(gpu);
+                if let Some(force) = force { coarse.push(force); }
+            }
+        }
+        h.run_with_uploads(|encoder, uploads| {
+            layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
+            layer.inject_stroke(encoder, uploads, 0, &dabs, true, true).unwrap();
+            layer.settle_brushes(encoder, 1).unwrap();
+        });
+        if !coarse.is_empty() { layer.push_coarse_forces(&coarse); }
+
+        let mut serial = 0u64;
+        loop {
+            let max_w = tiles.iter().flat_map(|&t| h.tile_rgba(&layer, 0, t)).map(|c| c[0]).fold(0.0f32, f32::max);
+            if max_w < 0.03 { break; }
+            assert!(serial < 4_000, "{pitch:?}: wash did not dry within {serial} ticks (max_w={max_w})");
+            let stride = if max_w > 0.15 { 60 } else { 10 };
+            h.run_with_uploads(|encoder, uploads| {
+                for s in serial..(serial + stride) {
+                    layer.step(encoder, uploads, tick(s)).unwrap();
+                }
+            });
+            serial += stride;
+        }
+
+        let check_baked = |label: &str, pages: &[Vec<[f32; 4]>]| {
+            let mut worst = 0.0f32;
+            let mut worst_px = [0.0f32; 3];
+            let mut painted = 0usize;
+            let mut min_luma = 1.0f32;
+            let mut interior_luma = Vec::new();
+            for page in pages {
+                for &p in page {
+                    let rgb = [p[0] + (1.0 - p[3]), p[1] + (1.0 - p[3]), p[2] + (1.0 - p[3])];
+                    let spread = (rgb[0] - rgb[1]).abs().max((rgb[1] - rgb[2]).abs());
+                    if spread > worst {
+                        worst = spread;
+                        worst_px = rgb;
+                    }
+                    if p[3] > 0.01 {
+                        painted += 1;
+                        let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                        min_luma = min_luma.min(luma);
+                        if p[3] > 0.4 {
+                            interior_luma.push(luma);
+                        }
+                    }
+                }
+            }
+            let mean = interior_luma.iter().copied().sum::<f32>() / interior_luma.len().max(1) as f32;
+            let std = (interior_luma.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / interior_luma.len().max(1) as f32).sqrt();
+            assert!(painted > 2_000 && min_luma < 0.65 && std > 0.01,
+                "{label}: expected textured dark neutral wash, got painted={painted}, min_luma={min_luma:.4}, std={std:.4}");
+            assert!(worst <= 1e-5, "{label}: dried neutral grey wash must bake achromatic, got max(|r-g|,|g-b|)={worst:.6} at {worst_px:?}");
+        };
+
+        let bake_clean = |layer: &mut WetLayer, tile: [u32; 2]| {
+            let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+            h.run_with_uploads(|encoder, uploads| {
+                layer.bake(encoder, uploads, tile, None, &out.create_view(&Default::default()), Finish::default()).unwrap();
+            });
+            float_pixels(&h.r, &out)
+        };
+        let baked: Vec<_> = tiles.iter().map(|&tile| bake_clean(&mut layer, tile)).collect();
+        check_baked(&format!("{pitch:?} default bake"), &baked);
+
+        if pitch == CellPitch::Coarse {
+            let full = crate::PixelRect::full([PAGE_SIZE; 2]);
+            let direct: Vec<_> = tiles.iter().map(|&tile| {
+                let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+                h.run_with_uploads(|encoder, uploads| {
+                    layer.prepare_bake(encoder, uploads, &[tile], Finish::default(), |_| full).unwrap();
+                    layer.bake_region_direct(encoder, tile, None, &out.create_view(&Default::default()), Finish::default(), full).unwrap();
+                });
+                float_pixels(&h.r, &out)
+            }).collect();
+            check_baked("Coarse direct bake", &direct);
+        }
     }
 }

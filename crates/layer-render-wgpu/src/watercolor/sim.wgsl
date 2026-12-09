@@ -23,7 +23,7 @@ const KAPPA_DRY: f32 = 0.5;
 const DM: f32 = 0.005 / (SCALE * SCALE);
 const PUDDLE_MIX: f32 = 0.02 / (SCALE * SCALE);
 const GRANULATION: f32 = 1.0;
-const GRAN_RGB: vec3<f32> = vec3<f32>(0.3, 1.6, 1.0);
+const GRAN_WEIGHT: f32 = 1.28;
 const DRY_TOOTH_FEATHER: f32 = 0.03;
 const DRY_EDGE: vec2<f32> = vec2<f32>(0.35, 0.5);
 const PAPER_CONTRAST: f32 = 0.12 / 0.17;
@@ -3587,8 +3587,8 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
                 let a = textureSampleLevel(prep_a_in, linear_clamp, uv, 0.0);
                 let b = textureSampleLevel(prep_b_in, linear_clamp, uv, 0.0);
                 let norm = max(a.w, 1e-3);
-                let gran_g = (GRANULATION * 0.5) * GRAN_RGB;
-                let gran = (vec3<f32>(1.0) + gran_g * (0.5 - pixel_h)) / max(vec3<f32>(1.0) + gran_g * (0.5 - b.w), vec3<f32>(1e-3));
+                let gran_g = (GRANULATION * 0.5) * GRAN_WEIGHT;
+                let gran = (1.0 + gran_g * (0.5 - pixel_h)) / max(1.0 + gran_g * (0.5 - b.w), 1e-3);
                 let density = (a.xyz / norm) * gran + (b.xyz / norm);
                 if bulk_alpha > 0.0 { t += bulk_alpha * (exp(-density) - vec3<f32>(1.0)); }
                 if native_alpha > bulk_alpha {
@@ -3651,8 +3651,8 @@ fn bake_sample_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num
                 let a = textureSampleLevel(prep_a_in, linear_clamp, uv, 0.0);
                 let b = textureSampleLevel(prep_b_in, linear_clamp, uv, 0.0);
                 let norm = max(a.w, 1e-3);
-                let gran_g = (GRANULATION * 0.5) * GRAN_RGB;
-                let gran = (vec3<f32>(1.0) + gran_g * (0.5 - pixel_h)) / max(vec3<f32>(1.0) + gran_g * (0.5 - b.w), vec3<f32>(1e-3));
+                let gran_g = (GRANULATION * 0.5) * GRAN_WEIGHT;
+                let gran = (1.0 + gran_g * (0.5 - pixel_h)) / max(1.0 + gran_g * (0.5 - b.w), 1e-3);
                 let density = (a.xyz / norm) * gran + (b.xyz / norm);
                 if bulk_alpha > 0.0 { t += bulk_alpha * (exp(-density) - vec3<f32>(1.0)); }
                 if native_alpha > bulk_alpha {
