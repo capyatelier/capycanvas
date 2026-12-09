@@ -274,7 +274,9 @@ can never capture, drop, or cancel a Pen or Mouse contact.
 Cross-modality arbitration lives in one framework policy (`PalmPolicy` /
 `ContactArbiter`) rather than in components or apps, so future automatic palm
 rejection (for example by contact geometry or timing) plugs into that single
-policy without changing app code.
+policy without changing app code. Pen proximity is tracked only by the
+`ctk-runtime` input router, which sees every pen event; `ctk` components learn
+only the contacts routed to them, never pen hover.
 
 Default policy rules (`PalmPolicy::PenAware`):
 
@@ -330,6 +332,8 @@ Default policy rules (`PalmPolicy::PenAware`):
 | 24 | Pen/Mouse/Touch (no pen active) Down outside open popup | Outside popup (not trigger) | Popup open | None | Any | Popup dismissed; press consumed (`PopupDismissal`) | Press does not leak to canvas or underlying button | `PopupDismissal` until Up | No |
 | 25 | Active scroll glide/fling -> Pen tap on unrelated header button vs on scrolling list | Header button vs scroll area | Glide in progress | None or palm | <= slop tap | Header button activates; tap on scrolling list stops glide without activating row | Scroll glide stops on list contact | Pen lane | No |
 | 26 | Touch resting on backdrop or control -> Pen taps modal dialog button | Modal dialog | Modal dialog open | Before/during/mid-tap | Pen <= slop | Modal dialog button activates on Pen Up | Resting touch suppressed; backdrop blocks canvas/chrome behind modal | Pen (modal dialog) | No |
+| 27 | Pen stroke on canvas -> Pen Up with no hover reported -> Touch Down -> Up | Pen: canvas; Touch: button/tab or canvas | Committing or Idle | None | Touch <= slop | Touch button/tab activates; a canvas touch follows finger drawing | None | Touch until Up | No |
+| 28 | Pen hover -> Pen leaves range -> Touch Down -> Up | Touch: button/tab, canvas or outside popup | Idle or popup open | After pen leaves | Touch <= slop | Touch target activates; outside an open popup, the popup is dismissed | None (touches during the hover were suppressed) | Touch until Up | No |
 
 ## Required validation when implementing
 

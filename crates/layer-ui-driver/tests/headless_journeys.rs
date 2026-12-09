@@ -3225,6 +3225,44 @@ fn header_drawers_follow_the_shared_outside_contact_rule_and_a_pulled_bubble_clo
 }
 
 #[test]
+fn a_finger_tap_on_header_chrome_works_after_a_pen_stroke_with_or_without_the_pen_leaving_range() {
+    use ctk_headless::{InputPhase, PenPhase, PenTool};
+    let timeout = Duration::from_secs(10);
+    for leaves_range in [false, true] {
+        let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        let app = headless.app();
+        let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
+        app.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(layer_ui::WorkspaceState { layout, ..Default::default() }) }).unwrap();
+        let ready = headless.wait_settled(timeout).unwrap();
+        let (area, revision) = (ready.work_area_logical, ready.document_revision);
+        let brush = rect_center(app.target_rect(TargetQuery::HeaderTool(layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush }))
+            .expect("the brush tool in the Painter header"));
+        let pen = |phase, position_logical| headless.inject(HeadlessEvent::Pen { phase, position_logical,
+            pressure: if phase == PenPhase::Hover { 0. } else { 0.7 }, tilt_radians: [0.; 2], twist_radians: 0., distance: 0., tool: PenTool::Pen });
+        let at = |t: f64| [(area[0] + area[2] * (0.3 + 0.4 * t)) as f32, (area[1] + area[3] * (0.3 + 0.4 * t)) as f32];
+        pen(PenPhase::Down, at(0.));
+        for step in 1..=10 { headless.advance_ms(8); pen(PenPhase::Move, at(f64::from(step) / 10.)); }
+        pen(PenPhase::Up, at(1.));
+        assert!(headless.wait_until(timeout, || app.query_owner().is_ok_and(|q| q.document_revision != revision && !q.pending_document_edits)),
+            "leaves_range={leaves_range}: the pen stroke paints");
+        headless.wait_settled(timeout).unwrap();
+        if leaves_range {
+            pen(PenPhase::Hover, at(1.));
+            headless.inject(HeadlessEvent::PenLeave);
+            headless.wait_settled(timeout).unwrap();
+        }
+        assert!(snapshot(&headless).customization.drawer.is_none());
+        touch(&headless, 0, InputPhase::Down, brush);
+        touch(&headless, 0, InputPhase::Up, brush);
+        headless.wait_settled(timeout).unwrap();
+        assert!(snapshot(&headless).customization.drawer.is_some(),
+            "leaves_range={leaves_range}: a finger tap on the brush tool after a pen stroke opens its drawer");
+        headless.close();
+    }
+}
+
+#[test]
 fn crashed_drawings_are_offered_after_relaunch_and_discard_or_later_them() {
     use layer_ui::{SessionDrawing, SessionManifest};
     use layer_ui_kit::components::header::ids::{SESSION_RECOVERY_DIALOG_NODE_ID, SESSION_RECOVERY_DISCARD_NODE_ID, SESSION_RECOVERY_LATER_NODE_ID};

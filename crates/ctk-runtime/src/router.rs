@@ -3696,4 +3696,90 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn contact_matrix_rows_route_a_finger_by_pen_contact_and_proximity() {
+        use ctk::ContactLane::{Pen, Touch};
+        use PointerPhase::{Cancel, Down, Up};
+        #[derive(Clone, Copy)]
+        enum Step {
+            Pen(PenPhase, [f32; 2]),
+            PenLeave,
+            Finger(i32, PointerPhase, [f32; 2]),
+        }
+        struct Row {
+            name: &'static str,
+            menu: bool,
+            steps: Vec<Step>,
+            ui: Vec<(ctk::ContactLane, PointerPhase)>,
+            content: Vec<PointerPhase>,
+            menu_after: bool,
+        }
+        let (chrome, canvas, in_menu) = ([120.0, 400.0], [600.0, 400.0], [140.0, 70.0]);
+        let stroke = |at: [f32; 2]| vec![
+            Step::Pen(PenPhase::Down, at),
+            Step::Pen(PenPhase::Move, [at[0] + 40.0, at[1] + 30.0]),
+            Step::Pen(PenPhase::Up, [at[0] + 80.0, at[1] + 60.0]),
+        ];
+        let tap = |slot, at| vec![Step::Finger(slot, Down, at), Step::Finger(slot, Up, at)];
+        let pen_tap = |at| vec![Step::Pen(PenPhase::Down, at), Step::Pen(PenPhase::Up, at)];
+        let rows = vec![
+            Row { name: "pen stroke on the canvas, then a finger tap on chrome", menu: false,
+                steps: [stroke(canvas), tap(1, chrome)].concat(),
+                ui: vec![(Touch, Down), (Touch, Up)], content: vec![], menu_after: false },
+            Row { name: "pen stroke on the canvas, then a finger tap on the canvas", menu: false,
+                steps: [stroke(canvas), tap(1, canvas)].concat(),
+                ui: vec![], content: vec![Down, Up], menu_after: false },
+            Row { name: "pen hovering over the canvas, then a finger tap on chrome", menu: false,
+                steps: [vec![Step::Pen(PenPhase::Hover, canvas)], tap(1, chrome)].concat(),
+                ui: vec![], content: vec![], menu_after: false },
+            Row { name: "pen hovering over chrome, then a finger tap on the canvas", menu: false,
+                steps: [vec![Step::Pen(PenPhase::Hover, chrome)], tap(1, canvas)].concat(),
+                ui: vec![], content: vec![], menu_after: false },
+            Row { name: "pen leaves range over the canvas, then a finger tap on chrome", menu: false,
+                steps: [vec![Step::Pen(PenPhase::Hover, canvas), Step::PenLeave], tap(1, chrome)].concat(),
+                ui: vec![(Touch, Down), (Touch, Up)], content: vec![], menu_after: false },
+            Row { name: "pen stroke, hover and exit over the canvas, then a finger tap on chrome", menu: false,
+                steps: [stroke(canvas), vec![Step::Pen(PenPhase::Hover, canvas), Step::PenLeave], tap(1, chrome)].concat(),
+                ui: vec![(Touch, Down), (Touch, Up)], content: vec![], menu_after: false },
+            Row { name: "palm resting on the canvas before the pen, then a pen tap on chrome", menu: false,
+                steps: [vec![Step::Finger(1, Down, canvas)], pen_tap(chrome), vec![Step::Finger(1, Up, canvas)]].concat(),
+                ui: vec![(Pen, Down), (Pen, Up)], content: vec![Down, Cancel], menu_after: false },
+            Row { name: "palm resting on chrome before the pen, then a pen tap on chrome", menu: false,
+                steps: [vec![Step::Finger(1, Down, [40.0, 40.0])], pen_tap(chrome), vec![Step::Finger(1, Up, [40.0, 40.0])]].concat(),
+                ui: vec![(Touch, Down), (Touch, Cancel), (Pen, Down), (Pen, Up)], content: vec![], menu_after: false },
+            Row { name: "pen hovering over an open menu, then a palm outside it", menu: true,
+                steps: [vec![Step::Pen(PenPhase::Hover, in_menu)], tap(1, canvas)].concat(),
+                ui: vec![], content: vec![], menu_after: true },
+            Row { name: "pen leaves range over an open menu, then a finger tap outside it", menu: true,
+                steps: [vec![Step::Pen(PenPhase::Hover, in_menu), Step::PenLeave], tap(1, canvas)].concat(),
+                ui: vec![], content: vec![], menu_after: false },
+        ];
+        for row in rows {
+            let mut f = RouterFixture::new();
+            if row.menu {
+                f.router.set_popup_generation(PopupSlot::Menu, Some(9));
+                f.router.place_in_window_menu(Some(InWindowMenu { generation: 9, rect: Rect::new(100.0, 40.0, 120.0, 100.0), input_region: None }));
+            }
+            let mut content_phases = Vec::new();
+            for (index, step) in row.steps.into_iter().enumerate() {
+                let ns = (index as u64 + 1) * 10_000_000;
+                let actions = match step {
+                    Step::Pen(phase, at) => f.pen(7, phase, at, ns).1,
+                    Step::PenLeave => f.send(RouterInput::ContactLeave { contact: 7, time_ns: ns }),
+                    Step::Finger(slot, phase, at) => f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput {
+                        slot, surface: None, phase, position_logical: Some(at), press_grant: None, time: InputTimestamp::same(ns),
+                    }] }),
+                };
+                content_phases.extend(content(&actions).into_iter().map(|touch| touch.phase));
+            }
+            let ui: Vec<_> = f.ui_rx.try_iter().filter_map(|message| match message {
+                ShellUiMsg::Pointer { source, phase, .. } => Some((ctk::ContactLane::of(source), phase)),
+                _ => None,
+            }).collect();
+            assert_eq!(ui, row.ui, "{}", row.name);
+            assert_eq!(content_phases, row.content, "{}", row.name);
+            assert_eq!(f.router.popup_generation(PopupSlot::Menu).is_some(), row.menu_after, "{}", row.name);
+        }
+    }
 }

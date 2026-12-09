@@ -2,8 +2,7 @@ use ctk_scene::{Rect, ScrollNode, ScrollTree, Size, SyncedScrollOffset, Transfor
 
 use crate::component::{Component, ComponentInput, Components, GestureOffers};
 use crate::dispatch::{
-    ContactLane, MouseButton, PalmPolicy, PointerEvent, PointerPhase, PointerSource,
-    button_pointer_update,
+    MouseButton, PalmPolicy, PointerEvent, PointerPhase, PointerSource, button_pointer_update,
 };
 use crate::hit::{OwnedHits, RoutedHit};
 use crate::host::{
@@ -654,15 +653,13 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
             expect_capture_after: false,
         },
         MatrixRow {
-            name: "row 16: pen hovering over open menu keeps menu open when palm touches outside",
+            name: "row 16: pen hovering over open menu taps an item",
             modal: false,
             policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::OpenMenu(ms(5)),
                 Step::Hover(pen, Some(tab), ms(10)),
-                Step::Ptr(touch1, Down, EMPTY_POS, ms(20)),
                 Step::MenuClick(pen, 1, ms(30)),
-                Step::Ptr(touch1, Up, EMPTY_POS, ms(50)),
             ],
             expected_events: &[],
             expected_menu_clicks: &[2],
@@ -762,6 +759,35 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
             expect_capture_after: false,
         },
         MatrixRow {
+            name: "row 27: pen hover presented over the canvas after a stroke leaves a finger tap on tab working",
+            modal: false,
+            policy: PalmPolicy::PenAware,
+            steps: vec![
+                Step::Hover(pen, Some(EMPTY_POS), ms(10)),
+                Step::Ptr(touch1, Down, tab, ms(20)),
+                Step::Ptr(touch1, Up, tab, ms(30)),
+            ],
+            expected_events: &[TabClicked],
+            expected_menu_clicks: &[],
+            expect_menu_open: false,
+            expect_capture_after: false,
+        },
+        MatrixRow {
+            name: "row 28: pen hover over tab then out of range leaves a finger tap on tab working",
+            modal: false,
+            policy: PalmPolicy::PenAware,
+            steps: vec![
+                Step::Hover(pen, Some(tab), ms(10)),
+                Step::Hover(pen, None, ms(20)),
+                Step::Ptr(touch1, Down, tab, ms(30)),
+                Step::Ptr(touch1, Up, tab, ms(40)),
+            ],
+            expected_events: &[TabClicked],
+            expected_menu_clicks: &[],
+            expect_menu_open: false,
+            expect_capture_after: false,
+        },
+        MatrixRow {
             name: "policy disabled: touch and pen lanes remain independent without cancelling touch",
             modal: false,
             policy: PalmPolicy::Disabled,
@@ -799,17 +825,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         assert_eq!(rig.shell.popups.top_menu().is_some(), row.expect_menu_open, "{}", row.name);
         assert_eq!(rig.components.has_capture(), row.expect_capture_after, "{}", row.name);
     }
-
-    let mut rig = MatrixRig::new(false);
-    rig.open_menu(ms(5));
-    rig.hover(pen, Some(tab), ms(10));
-    let suppressed = rig.pointer(touch1, Down, EMPTY_POS, ms(20));
-    assert!(suppressed.suppressed && rig.shell.popups.top_menu().is_some());
-    assert!(!rig.components.has_lane_capture(ContactLane::Touch));
-    let _ = rig.pointer(touch1, Up, EMPTY_POS, ms(30));
-    rig.hover(pen, None, ms(40));
-    let _ = rig.pointer(touch2, Down, EMPTY_POS, ms(50));
-    assert!(rig.shell.popups.top_menu().is_none());
 }
 
 #[test]

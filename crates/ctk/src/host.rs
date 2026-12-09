@@ -577,7 +577,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     {
         let mut out = WindowOutcome::default();
         let prev_cursor = self.cursor_decision();
-        components.observe_hover_source(source, pos.is_some());
         if let Some(device) = source.and_then(CursorDevice::of).filter(|device| pos.is_none() && self.cursor_device != Some(*device)) {
             self.resting_cursors.retain(|(known, _)| *known != device);
             out.cursor_changed = self.cursor_decision() != prev_cursor;

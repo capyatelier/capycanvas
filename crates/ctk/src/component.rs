@@ -378,10 +378,6 @@ impl<C: Component> Components<C> {
 
     pub fn set_pen_seen(&mut self, seen: bool) { self.arbiter.set_pen_seen(seen); }
 
-    pub fn observe_hover_source(&mut self, source: Option<PointerSource>, present: bool) {
-        self.arbiter.observe_hover(source, present);
-    }
-
     pub fn will_suppress_pointer(&self, event: &PointerEvent) -> bool {
         match event.source {
             PointerSource::Touch { id } => self.arbiter.will_suppress_touch(id, event.phase),
