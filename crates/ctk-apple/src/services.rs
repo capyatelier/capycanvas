@@ -1,4 +1,6 @@
-use ctk_runtime::services::{DataKinds, FileChoice, FileFilter, FileHandle, SystemSettings};
+use ctk_runtime::services::{
+    DataKinds, FileChoice, FileFilter, FileHandle, PersistedFolder, ServiceError, SystemSettings,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -44,6 +46,22 @@ pub(crate) fn pasteboard_kinds<S: AsRef<str>>(types: &[S], app: Option<&str>) ->
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) fn with_languages(settings: &SystemSettings, languages: Vec<String>) -> SystemSettings {
     SystemSettings { languages, ..settings.clone() }
+}
+
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn persist_apple_folder<F>(
+    file: &FileHandle,
+    create_bookmark: F,
+) -> Result<PersistedFolder, ServiceError>
+where
+    F: FnOnce(&Path) -> Result<String, String>,
+{
+    let path = file
+        .local_path()
+        .ok_or_else(|| ServiceError::Failed("Folder path is unavailable".into()))?;
+    let mut persisted = ctk_runtime::services::default_persisted_folder(file);
+    persisted.token = create_bookmark(path).map_err(ServiceError::Failed)?;
+    Ok(persisted)
 }
 
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -98,8 +116,8 @@ pub(crate) use apple::{accessed_url, folder_content_types};
 mod apple {
     use ctk_runtime::services::{
         ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest,
-        FileHandle, Pending, PlatformServices, ServiceCapabilities, ServiceError, SystemSettings,
-        SystemSettingsSource, complete_on_worker,
+        FileHandle, Pending, PersistedFolder, PlatformServices, ServiceCapabilities, ServiceError,
+        SystemSettings, SystemSettingsSource, complete_on_worker,
     };
     use block2::RcBlock;
     use objc2::rc::Retained;
@@ -228,6 +246,12 @@ mod apple {
                 }
             });
         }
+        fn persist_folder_access(&self, file: &FileHandle, done: Completion<PersistedFolder>) {
+            let file = file.clone();
+            complete_on_worker(done, move || {
+                super::persist_apple_folder(&file, crate::gallery_fs::create_folder_bookmark)
+            });
+        }
         fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
     }
 
@@ -351,5 +375,40 @@ mod tests {
             vec![PathBuf::from("/Users/painter/a.capy"), PathBuf::from("/Users/painter/b.png")],
             vec![PathBuf::from("/Users/painter/c.capy")],
         ]);
+    }
+
+    #[test]
+    fn persist_apple_folder_surfaces_bookmark_failure_instead_of_saving_raw_path() {
+        let folder = FileHandle::local("/Users/painter/Projects/Comics");
+        let err = persist_apple_folder(&folder, |_| Err("Could not save folder access".into()))
+            .unwrap_err();
+        assert_eq!(err, ServiceError::Failed("Could not save folder access".into()));
+
+        let persisted = persist_apple_folder(&folder, |path| {
+            assert_eq!(path, Path::new("/Users/painter/Projects/Comics"));
+            Ok("bookmark:deadbeef".into())
+        })
+        .unwrap();
+        assert_eq!(persisted.label, "Comics");
+        assert_eq!(persisted.place.as_deref(), Some("Projects"));
+        assert_eq!(persisted.token, "bookmark:deadbeef");
+
+        struct VirtualFolder;
+        impl ctk_runtime::services::PlatformFile for VirtualFolder {
+            fn name(&self) -> &str { "Comics" }
+            fn uri(&self) -> &str { "virtual://Comics" }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ctk_runtime::services::ReadSeek>> {
+                Err(std::io::Error::other("virtual"))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+                Err(std::io::Error::other("virtual"))
+            }
+        }
+        let non_local = FileHandle::new(VirtualFolder);
+        assert!(matches!(
+            persist_apple_folder(&non_local, |_| unreachable!()),
+            Err(ServiceError::Failed(_))
+        ));
     }
 }

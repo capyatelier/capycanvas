@@ -60,6 +60,92 @@ pub struct ServiceCapabilities {
     pub folder_picker: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedFolder {
+    pub label: String,
+    pub place: Option<String>,
+    pub token: String,
+}
+
+fn non_empty_trimmed(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn windows_root_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2..].iter().all(|&b| b == b'\\' || b == b'/')
+    {
+        return Some(stripped[..2].to_owned());
+    }
+    if let Some(unc) = stripped.strip_prefix(r"\\") {
+        let rest = unc.trim_end_matches(['\\', '/']);
+        if !rest.is_empty() && rest.matches('\\').count() == 1 {
+            return Some(format!(r"\\{rest}"));
+        }
+    }
+    None
+}
+
+pub fn folder_label_for_path(path: &Path) -> Option<String> {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if let Some(drive) = windows_root_label(name) {
+            return Some(drive);
+        }
+        if let Some(trimmed) = non_empty_trimmed(name) {
+            return Some(trimmed);
+        }
+    }
+    for component in path.components() {
+        if let std::path::Component::Prefix(prefix) = component {
+            let raw = prefix.as_os_str().to_string_lossy();
+            let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            let trimmed = stripped.trim().trim_end_matches(['\\', '/']);
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    let raw = path.to_string_lossy();
+    if let Some(drive) = windows_root_label(&raw) {
+        return Some(drive);
+    }
+    non_empty_trimmed(&raw)
+}
+
+pub fn default_persisted_folder(file: &FileHandle) -> PersistedFolder {
+    if let Some(path) = file.local_path() {
+        let label = folder_label_for_path(path)
+            .or_else(|| non_empty_trimmed(file.name()))
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let place = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        PersistedFolder {
+            label,
+            place,
+            token: path.to_string_lossy().into_owned(),
+        }
+    } else {
+        let label = non_empty_trimmed(file.name())
+            .or_else(|| file.uri().rsplit(['/', ':']).find_map(non_empty_trimmed))
+            .unwrap_or_else(|| file.uri().to_owned());
+        PersistedFolder {
+            label,
+            place: None,
+            token: file.uri().to_owned(),
+        }
+    }
+}
+
 pub trait PlatformServices: MaybeSend + MaybeSync + 'static {
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending;
     fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds;
@@ -69,6 +155,13 @@ pub trait PlatformServices: MaybeSend + MaybeSync + 'static {
     fn capabilities(&self) -> ServiceCapabilities { ServiceCapabilities::default() }
     fn reveal_file(&self, _file: &FileHandle, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
     fn share_files(&self, _files: Vec<FileHandle>, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
+    fn persist_folder_access(&self, file: &FileHandle, done: Completion<PersistedFolder>) {
+        done(Ok(default_persisted_folder(file)));
+    }
+    fn reconnect_folder_token(&self, _token: &str, done: Completion<bool>) {
+        done(Ok(false));
+    }
+    fn release_folder_access(&self, _token: &str) {}
     fn system_settings(&self) -> &SystemSettingsSource;
 }
 
@@ -535,5 +628,44 @@ mod tests {
             std::future::Future::poll(std::pin::Pin::new(&mut fut), &mut cx),
             std::task::Poll::Ready(Ok(()))
         );
+    }
+
+    #[test]
+    fn default_persisted_folder_labels_drive_and_filesystem_roots() {
+        struct RawLocalFile {
+            path: PathBuf,
+            uri: String,
+        }
+        impl PlatformFile for RawLocalFile {
+            fn name(&self) -> &str { "" }
+            fn uri(&self) -> &str { &self.uri }
+            fn local_path(&self) -> Option<&Path> { Some(&self.path) }
+            fn read(&self) -> io::Result<Box<dyn ReadSeek>> { Err(io::Error::other("unused")) }
+            fn write(&self) -> io::Result<Box<dyn Write + Send>> { Err(io::Error::other("unused")) }
+        }
+        let drive = FileHandle::new(RawLocalFile { path: PathBuf::from(r"E:\"), uri: r"E:\".into() });
+        let persisted_drive = default_persisted_folder(&drive);
+        assert_eq!(persisted_drive.label, "E:");
+        assert_eq!(persisted_drive.place, None);
+        assert_eq!(persisted_drive.token, r"E:\");
+
+        let unc = FileHandle::new(RawLocalFile {
+            path: PathBuf::from(r"\\server\share\"),
+            uri: r"\\server\share\".into(),
+        });
+        assert_eq!(default_persisted_folder(&unc).label, r"\\server\share");
+
+        let root = FileHandle::new(RawLocalFile { path: PathBuf::from("/"), uri: "file:///".into() });
+        let persisted_root = default_persisted_folder(&root);
+        assert_eq!(persisted_root.label, "/");
+        assert_eq!(persisted_root.place, None);
+
+        let folder = FileHandle::new(RawLocalFile {
+            path: PathBuf::from("/home/painter/Projects/Comics"),
+            uri: "file:///home/painter/Projects/Comics".into(),
+        });
+        let persisted_folder = default_persisted_folder(&folder);
+        assert_eq!(persisted_folder.label, "Comics");
+        assert_eq!(persisted_folder.place.as_deref(), Some("Projects"));
     }
 }

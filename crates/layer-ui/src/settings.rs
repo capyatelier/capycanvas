@@ -164,6 +164,8 @@ pub struct Settings {
     pub slider_bookmarks: BTreeMap<String, SliderBookmarks>,
 }
 
+pub const SAVED_ADDED_FOLDER_MAX_TOKEN_LEN: usize = 32_768;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawSavedAddedFolder")]
 pub struct SavedAddedFolder {
@@ -172,6 +174,31 @@ pub struct SavedAddedFolder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
     pub token: String,
+}
+
+impl SavedAddedFolder {
+    pub fn new(
+        id: crate::gallery::FolderId,
+        label: String,
+        place: Option<String>,
+        token: String,
+    ) -> Result<Self, String> {
+        id.validate()?;
+        let label = label.trim().to_owned();
+        if label.is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
+            return Err("Invalid added folder label".into());
+        }
+        if token.is_empty()
+            || token.len() > SAVED_ADDED_FOLDER_MAX_TOKEN_LEN
+            || token.chars().any(char::is_control)
+        {
+            return Err("Invalid added folder token".into());
+        }
+        let place = place
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty() && p.len() <= 256 && !p.chars().any(char::is_control));
+        Ok(Self { id, label, place, token })
+    }
 }
 
 #[derive(Deserialize)]
@@ -186,19 +213,7 @@ struct RawSavedAddedFolder {
 impl TryFrom<RawSavedAddedFolder> for SavedAddedFolder {
     type Error = String;
     fn try_from(raw: RawSavedAddedFolder) -> Result<Self, Self::Error> {
-        raw.id.validate()?;
-        let label = raw.label.trim().to_owned();
-        if label.is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
-            return Err("Invalid added folder label".into());
-        }
-        if raw.token.is_empty() || raw.token.len() > 4096 || raw.token.chars().any(char::is_control) {
-            return Err("Invalid added folder token".into());
-        }
-        let place = raw
-            .place
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty() && p.len() <= 256 && !p.chars().any(char::is_control));
-        Ok(Self { id: raw.id, label, place, token: raw.token })
+        Self::new(raw.id, raw.label, raw.place, raw.token)
     }
 }
 
@@ -3527,5 +3542,51 @@ mod watercolor_drying_saved_state_tests {
             assert_eq!(salvaged.watercolor_drying, WatercolorDrying::default(), "{invalid}");
             assert!(salvaged.wheel_zoom, "{invalid}");
         }
+    }
+
+    #[test]
+    fn saved_added_folder_constructor_matches_reader_and_accepts_apple_bookmarks_and_drive_roots() {
+        let apple_bookmark = format!("bookmark:{}", "ab".repeat(3072));
+        assert!(apple_bookmark.len() > 4096);
+        let folder = SavedAddedFolder::new(
+            crate::gallery::FolderId("added-apple".into()),
+            "Comics".into(),
+            Some("iCloud".into()),
+            apple_bookmark.clone(),
+        )
+        .unwrap();
+        let drive = SavedAddedFolder::new(
+            crate::gallery::FolderId("added-drive".into()),
+            "E:".into(),
+            None,
+            r"E:\".into(),
+        )
+        .unwrap();
+        let settings = Settings {
+            gallery_added_folders: vec![folder.clone(), drive.clone()],
+            ..Settings::default()
+        };
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored = Settings::restore(&saved);
+        assert_eq!(restored.gallery_added_folders, vec![folder, drive]);
+
+        assert!(
+            SavedAddedFolder::new(
+                crate::gallery::FolderId("added-empty".into()),
+                "   ".into(),
+                None,
+                r"E:\".into(),
+            )
+            .is_err()
+        );
+        assert!(
+            SavedAddedFolder::new(
+                crate::gallery::FolderId("added-huge".into()),
+                "Huge".into(),
+                None,
+                "a".repeat(SAVED_ADDED_FOLDER_MAX_TOKEN_LEN + 1),
+            )
+            .is_err()
+        );
     }
 }

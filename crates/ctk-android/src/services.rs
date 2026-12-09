@@ -236,6 +236,12 @@ mod platform {
             });
         }
 
+        fn release_folder_access(&self, token: &str) {
+            if token.starts_with("content://") {
+                self.host.release_folder_permission(token);
+            }
+        }
+
         fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
     }
 }

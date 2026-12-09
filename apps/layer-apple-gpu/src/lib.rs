@@ -166,6 +166,15 @@ mod host {
             let folders = apple_gallery_roots(roots);
             let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
             let backend = layer_ui_owner::NativeGalleryBackend::new(folders, cache)
+                .with_added_resolver(Arc::new(|token| {
+                    let (path, guard, refreshed_token) = ctk_apple::resolve_folder_bookmark(token)
+                        .map_err(GalleryBackendError::Unreachable)?;
+                    Ok(layer_host::gallery::ResolvedAddedFolder {
+                        path,
+                        guard,
+                        refreshed_token,
+                    })
+                }))
                 .with_cloud_probe(Arc::new(apple_cloud_state))
                 .with_download_starter(Arc::new(apple_start_download));
             Some(Arc::new(backend))

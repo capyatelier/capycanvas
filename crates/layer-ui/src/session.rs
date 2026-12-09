@@ -3539,6 +3539,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 save_settings = true;
                 (SETTINGS, false)
             }
+            UiAction::SetGalleryAddedFolders { folders } => {
+                if self.state.settings.gallery_added_folders == folders {
+                    return Ok(UiChange::default());
+                }
+                self.state.settings.gallery_added_folders = folders;
+                save_settings = true;
+                (SETTINGS, false)
+            }
             UiAction::Phone { action } => {
                 let mut cancelled = 0;
                 match action {

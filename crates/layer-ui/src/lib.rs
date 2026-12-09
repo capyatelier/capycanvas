@@ -280,7 +280,7 @@ pub use settings::{
     ChoicePresentation, DeviceClass, FingerDrawing, HostRequest, HostRequestKind, Platform,
     PreferenceAction,
     PreferenceGroup, PreferenceId, PreferenceKind, PreferencePage, PreferenceReset, PreferenceRow,
-    PreferenceSearchResult, PreferenceValue, PreferencesState, PreferencesView, PreferencesNavigation, PreferencesRoute, PreferencesLayout, Settings,
+    PreferenceSearchResult, PreferenceValue, PreferencesState, PreferencesView, PreferencesNavigation, PreferencesRoute, PreferencesLayout, SavedAddedFolder, Settings,
     SettingsPage, ShortcutEditor, Swatch, ZenIcon, MissingProfilePolicy, PhotoOpenPolicy,
     EraserEnd, ModifierKeyAction, ModifierKeyEditor, VectorEraser,
 };
@@ -1851,6 +1851,7 @@ pub enum UiAction {
     Phone { action: PhoneAction },
     Gallery { action: GalleryAction },
     GallerySidebar { open: bool },
+    SetGalleryAddedFolders { folders: Vec<SavedAddedFolder> },
     TextEdit { action: TextEditAction },
     DrawingTabOrder { redo: bool },
     FileDrop { id: u32, intent: ImportIntent },

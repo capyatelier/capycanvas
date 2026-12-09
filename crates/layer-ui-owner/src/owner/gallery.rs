@@ -107,7 +107,7 @@ pub(crate) enum GalleryDone {
     Mutated {
         result: Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>,
         close_tabs: Vec<GalleryRef>,
-        renamed_stack: Option<(String, String)>,
+        renamed_stack: Option<(Option<FolderId>, String, String)>,
         clear_selection: bool,
     },
     ImportChosen(Result<FileChoice, ServiceError>),
@@ -134,12 +134,29 @@ pub(crate) enum GalleryDone {
     },
     SharePrepared(Vec<FileHandle>),
     ReconnectChosen(Result<FileChoice, ServiceError>),
+    AddFolderChosen {
+        reconnect: Option<FolderId>,
+        result: Result<FileChoice, ServiceError>,
+    },
+    AddedFolderPersisted {
+        reconnect: Option<FolderId>,
+        result: Result<ctk_runtime::services::PersistedFolder, ServiceError>,
+    },
+    AddedFolderTokenReconnected {
+        folder: FolderId,
+        granted: bool,
+    },
+    AddedFoldersApplied {
+        generation: u64,
+        refreshed_tokens: Vec<(FolderId, String)>,
+        watch_roots: Vec<std::path::PathBuf>,
+    },
     PlatformOp(Result<(), String>),
 }
 
 enum GalleryMutation {
     RenameDrawing { id: GalleryRef, new_name: String },
-    RenameStack { old_name: String, new_name: String },
+    RenameStack { location: Option<FolderId>, old_name: String, new_name: String },
     Duplicate { targets: Vec<GalleryRef>, dest_folder: FolderId },
     MoveToStack { targets: Vec<GalleryRef>, stack_name: String },
     Unstack { targets: Vec<GalleryRef> },
@@ -148,6 +165,8 @@ enum GalleryMutation {
     DeletePermanently { targets: Vec<GalleryRef> },
     EmptyTrash,
     MoveToPrimary { targets: Vec<GalleryRef> },
+    CreateFolder { folder: FolderId, name: String },
+    MoveToLocation { targets: Vec<GalleryRef>, dest_folder: FolderId, dest_stack: Option<String> },
     ReconnectFolder { uri: String, name: String },
 }
 
@@ -497,6 +516,7 @@ pub(super) struct OwnerGallery {
     uploaded_thumbs: HashMap<u64, u64>,
     listing_in_flight: bool,
     listing_queued: bool,
+    added_folders_generation: u64,
     stamp_check_in_flight: bool,
     last_dir_stamp: u64,
     next_poll_ns: u64,
@@ -551,6 +571,7 @@ impl OwnerGallery {
             uploaded_thumbs: HashMap::new(),
             listing_in_flight: false,
             listing_queued: false,
+            added_folders_generation: 0,
             stamp_check_in_flight: false,
             last_dir_stamp: 0,
             next_poll_ns: 0,
@@ -878,12 +899,17 @@ impl OwnerRuntime {
             .job_lane("capy-gallery-import")
             .ok()
             .or_else(|| Some(lane.clone()));
-        let watch_roots = backend.local_watch_roots();
-        let watch_owner = owner_tx.clone();
-        let watcher = self.services.watch_gallery(
-            &watch_roots,
-            Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched)),
-        );
+        let saved_added = self.session.state().settings.gallery_added_folders.clone();
+        let watcher = if saved_added.is_empty() {
+            let watch_roots = backend.local_watch_roots();
+            let watch_owner = owner_tx.clone();
+            self.services.watch_gallery(
+                &watch_roots,
+                Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched)),
+            )
+        } else {
+            None
+        };
         let platform = self.requests.platform();
         let seen_reports_path = roots.as_ref().map(|roots| roots.import_reports_seen());
         self.gallery = OwnerGallery::new(
@@ -936,7 +962,11 @@ impl OwnerRuntime {
             ),
         );
         self.gallery.canvas_idle = false;
-        self.gallery.refresh_list();
+        if saved_added.is_empty() {
+            self.gallery.refresh_list();
+        } else {
+            self.spawn_apply_added_folders(saved_added);
+        }
     }
 
     pub(super) fn on_gallery_recovery_finished(&mut self, recovered_unsaved: bool) {
@@ -1437,6 +1467,9 @@ impl OwnerRuntime {
                 self.publish_gallery_snapshot();
             }
             GalleryAction::CreateFolder { folder, name } => {
+                let target_folder = folder
+                    .clone()
+                    .unwrap_or_else(|| self.gallery.state.save_folder_id());
                 if folder.is_some() {
                     self.gallery.state.active_location = folder;
                 }
@@ -1451,13 +1484,35 @@ impl OwnerRuntime {
                 let stack_name = name.unwrap_or_else(|| {
                     layer_ui::gallery::default_stack_name(&refs, &self.localization)
                 });
-                self.gallery.state.route = GalleryRoute::Stack { name: stack_name };
+                self.gallery.state.route = GalleryRoute::Stack { name: stack_name.clone() };
                 self.gallery.state.rename = None;
                 self.gallery.state.select_mode = false;
                 self.gallery.state.selected.clear();
                 self.publish_gallery_snapshot();
+                self.run_gallery_mutation(
+                    Vec::new(),
+                    None,
+                    false,
+                    GalleryMutation::CreateFolder { folder: target_folder, name: stack_name },
+                );
             }
             GalleryAction::RemoveAddedFolder { folder } => {
+                let mut saved = self.session.state().settings.gallery_added_folders.clone();
+                if let Some(removed) = saved.iter().find(|entry| entry.id == folder) {
+                    let token = removed.token.clone();
+                    let used_by_primary = self
+                        .gallery
+                        .backend
+                        .as_ref()
+                        .is_some_and(|backend| backend.is_primary_folder_token(&token));
+                    if !used_by_primary
+                        && !saved.iter().any(|entry| entry.id != folder && entry.token == token)
+                    {
+                        self.gallery.platform.release_folder_access(&token);
+                    }
+                }
+                saved.retain(|entry| entry.id != folder);
+                self.apply_saved_added_folders(saved);
                 self.gallery.state.folders.retain(|f| f.id != folder);
                 if self.gallery.state.active_location.as_ref() == Some(&folder) {
                     self.gallery.state.active_location = None;
@@ -1468,11 +1523,50 @@ impl OwnerRuntime {
                 self.gallery.state.selected.clear();
                 self.publish_gallery_snapshot();
             }
-            GalleryAction::AddFolder | GalleryAction::ReconnectAddedFolder { .. } => {
-                self.handle_gallery_action(GalleryAction::ReconnectFolder);
+            GalleryAction::AddFolder => {
+                self.open_add_folder_picker(None);
+            }
+            GalleryAction::ReconnectAddedFolder { folder } => {
+                let token = self
+                    .session
+                    .state()
+                    .settings
+                    .gallery_added_folders
+                    .iter()
+                    .find(|entry| entry.id == folder)
+                    .map(|entry| entry.token.clone());
+                if let Some(token) = token {
+                    let owner = self.gallery.owner.clone();
+                    let folder_id = folder.clone();
+                    self.gallery.platform.reconnect_folder_token(
+                        &token,
+                        Box::new(move |result| {
+                            owner.send(OwnerMsg::Gallery(GalleryReply(
+                                GalleryDone::AddedFolderTokenReconnected {
+                                    folder: folder_id,
+                                    granted: result.unwrap_or(false),
+                                },
+                            )));
+                        }),
+                    );
+                } else {
+                    self.open_add_folder_picker(Some(folder));
+                }
             }
             GalleryAction::RevealCurrentFolder => {
-                if let Some(first) = self
+                let active_id = self.gallery.state.save_folder_id();
+                let stack = match &self.gallery.state.route {
+                    GalleryRoute::Stack { name } => Some(name.as_str()),
+                    _ => None,
+                };
+                if let Some(path) = self
+                    .gallery
+                    .backend
+                    .as_ref()
+                    .and_then(|backend| backend.folder_path(&active_id, stack))
+                {
+                    self.reveal_gallery_path(path);
+                } else if let Some(first) = self
                     .gallery
                     .state
                     .visible_items(&self.localization)
@@ -1486,12 +1580,31 @@ impl OwnerRuntime {
                 }
             }
             GalleryAction::RevealStack { name } => {
-                if let Some(first) = self.gallery.state.drawings_in_stack(&name).first().map(|d| d.id.clone()) {
+                let active_id = self.gallery.state.save_folder_id();
+                if let Some(path) = self
+                    .gallery
+                    .backend
+                    .as_ref()
+                    .and_then(|backend| backend.folder_path(&active_id, Some(&name)))
+                {
+                    self.reveal_gallery_path(path);
+                } else if let Some(first) = self.gallery.state.drawings_in_stack(&name).first().map(|d| d.id.clone()) {
                     self.reveal_gallery_target(first);
                 }
             }
-            GalleryAction::MoveToLocation { targets, .. } => {
-                self.move_gallery_targets_to_primary(targets);
+            GalleryAction::MoveToLocation { targets, folder } => {
+                if !targets.is_empty() {
+                    self.run_gallery_mutation(
+                        Vec::new(),
+                        None,
+                        true,
+                        GalleryMutation::MoveToLocation {
+                            targets,
+                            dest_folder: folder,
+                            dest_stack: Some(String::new()),
+                        },
+                    );
+                }
             }
             GalleryAction::CreateNew => {
                 let stack = match &self.gallery.state.route {
@@ -3184,7 +3297,7 @@ impl OwnerRuntime {
     fn run_gallery_mutation(
         &mut self,
         close_tabs: Vec<GalleryRef>,
-        renamed_stack: Option<(String, String)>,
+        renamed_stack: Option<(Option<FolderId>, String, String)>,
         clear_selection: bool,
         mutation: GalleryMutation,
     ) {
@@ -3200,8 +3313,8 @@ impl OwnerRuntime {
                     GalleryMutation::RenameDrawing { id, new_name } => {
                         backend.rename_drawing(&id, &new_name).await.map(|next| vec![(id, next)])
                     }
-                    GalleryMutation::RenameStack { old_name, new_name } => {
-                        backend.rename_stack(&old_name, &new_name).await
+                    GalleryMutation::RenameStack { location, old_name, new_name } => {
+                        backend.rename_stack(location.as_ref(), &old_name, &new_name).await
                     }
                     GalleryMutation::Duplicate { targets, dest_folder } => {
                         for target in &targets {
@@ -3225,6 +3338,14 @@ impl OwnerRuntime {
                     GalleryMutation::EmptyTrash => backend.empty_trash().await.map(|()| Vec::new()),
                     GalleryMutation::MoveToPrimary { targets } => {
                         backend.move_to_primary(&targets).await
+                    }
+                    GalleryMutation::CreateFolder { folder, name } => {
+                        backend.create_folder(&folder, &name).await.map(|_| Vec::new())
+                    }
+                    GalleryMutation::MoveToLocation { targets, dest_folder, dest_stack } => {
+                        backend
+                            .move_to_location(&targets, &dest_folder, dest_stack.as_deref())
+                            .await
                     }
                     GalleryMutation::ReconnectFolder { uri, name } => {
                         backend.reconnect_folder(&uri, &name).await.map(|()| Vec::new())
@@ -3277,12 +3398,13 @@ impl OwnerRuntime {
                 );
             }
             RenameTarget::Stack { name: old_name } => {
-                let renamed_stack = Some((old_name.clone(), valid.clone()));
+                let location = self.gallery.state.active_location.clone();
+                let renamed_stack = Some((location.clone(), old_name.clone(), valid.clone()));
                 self.run_gallery_mutation(
                     Vec::new(),
                     renamed_stack,
                     false,
-                    GalleryMutation::RenameStack { old_name, new_name: valid },
+                    GalleryMutation::RenameStack { location, old_name, new_name: valid },
                 );
             }
         }
@@ -3419,13 +3541,7 @@ impl OwnerRuntime {
         );
     }
 
-    fn reveal_gallery_target(&mut self, target: GalleryRef) {
-        let Some(backend) = &self.gallery.backend else {
-            return;
-        };
-        let Some(path) = backend.open_path(&target) else {
-            return;
-        };
+    fn reveal_gallery_path(&mut self, path: std::path::PathBuf) {
         let owner = self.gallery.owner.clone();
         self.gallery.platform.reveal_file(
             &FileHandle::local(path),
@@ -3433,6 +3549,81 @@ impl OwnerRuntime {
                 owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::PlatformOp(
                     result.map_err(String::from),
                 ))));
+            }),
+        );
+    }
+
+    fn reveal_gallery_target(&mut self, target: GalleryRef) {
+        let Some(backend) = &self.gallery.backend else {
+            return;
+        };
+        let Some(path) = backend.open_path(&target) else {
+            return;
+        };
+        self.reveal_gallery_path(path);
+    }
+
+    fn spawn_apply_added_folders(&mut self, folders: Vec<layer_ui::SavedAddedFolder>) {
+        let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
+            return;
+        };
+        self.gallery.added_folders_generation = self.gallery.added_folders_generation.wrapping_add(1);
+        let generation = self.gallery.added_folders_generation;
+        let backend = Arc::clone(backend);
+        let owner = self.gallery.owner.clone();
+        lane.request_async(
+            || false,
+            move || async move {
+                let refreshed_tokens = backend.set_added_folders(&folders);
+                let watch_roots = backend.local_watch_roots();
+                (refreshed_tokens, watch_roots)
+            },
+            move |outcome| {
+                if let Outcome::Done((refreshed_tokens, watch_roots)) = outcome {
+                    owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::AddedFoldersApplied {
+                        generation,
+                        refreshed_tokens,
+                        watch_roots,
+                    })));
+                }
+            },
+        );
+    }
+
+    fn apply_saved_added_folders(&mut self, folders: Vec<layer_ui::SavedAddedFolder>) {
+        let (seq, now_ns) = (self.action_seq.get(), self.now_ns());
+        self.handle_dispatch_async(
+            UiAction::SetGalleryAddedFolders { folders: folders.clone() },
+            seq,
+            now_ns,
+        );
+        self.spawn_apply_added_folders(folders);
+    }
+
+    fn open_add_folder_picker(&mut self, reconnect: Option<FolderId>) {
+        if !self.gallery.capabilities.folder_picker {
+            return;
+        }
+        let title_id = if reconnect.is_some() {
+            MessageId::GALLERY_SIDEBAR_RECONNECT
+        } else {
+            MessageId::GALLERY_SIDEBAR_ADD_FOLDER
+        };
+        let request = FileChooserRequest {
+            mode: FileChooserMode::OpenFolder,
+            title: self.localization.text(title_id),
+            accept_label: self.localization.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER),
+            filters: Vec::new(),
+            folder: None,
+        };
+        let owner = self.gallery.owner.clone();
+        let _ = self.gallery.platform.choose_files(
+            request,
+            Box::new(move |result| {
+                owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::AddFolderChosen {
+                    reconnect,
+                    result,
+                })));
             }),
         );
     }
@@ -3552,6 +3743,7 @@ impl OwnerRuntime {
                 self.gallery.state.listed = true;
                 self.gallery.last_dir_stamp = listing.dir_stamp;
                 self.gallery.state.folders = listing.folders;
+                self.gallery.state.subdirectories = listing.subfolders;
                 self.gallery.state.drawings = listing
                     .entries
                     .into_iter()
@@ -4024,7 +4216,9 @@ impl OwnerRuntime {
                     Ok(remaps) => {
                         self.close_tabs_for_deleted_refs(&close_tabs);
                         self.apply_gallery_remaps(&remaps);
-                        if let Some((old_name, new_name)) = renamed_stack {
+                        if let Some((location, old_name, new_name)) = renamed_stack
+                            && self.gallery.state.active_location == location
+                        {
                             if matches!(&self.gallery.state.route, GalleryRoute::Stack { name } if *name == old_name) {
                                 self.gallery.state.route = GalleryRoute::Stack { name: new_name.clone() };
                             }
@@ -4320,6 +4514,148 @@ impl OwnerRuntime {
                     }
                 }
                 Ok(FileChoice::Cancelled) => {}
+                Err(error) => {
+                    self.session.notify_window(String::from(error));
+                    self.publish_gallery_snapshot();
+                }
+            },
+            GalleryDone::AddedFolderTokenReconnected { folder, granted } => {
+                if granted {
+                    let saved = self.session.state().settings.gallery_added_folders.clone();
+                    self.spawn_apply_added_folders(saved);
+                    self.gallery.state.active_location = Some(folder);
+                    self.gallery.state.route = GalleryRoute::Root;
+                    self.publish_gallery_snapshot();
+                } else {
+                    self.open_add_folder_picker(Some(folder));
+                }
+            }
+            GalleryDone::AddedFoldersApplied {
+                generation,
+                refreshed_tokens,
+                watch_roots,
+            } => {
+                if generation != self.gallery.added_folders_generation {
+                    return;
+                }
+                let watch_owner = self.gallery.owner.clone();
+                self.gallery._watcher = self.services.watch_gallery(
+                    &watch_roots,
+                    Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched)),
+                );
+                if !refreshed_tokens.is_empty() {
+                    let mut saved = self.session.state().settings.gallery_added_folders.clone();
+                    let mut changed = false;
+                    for (folder_id, next_token) in refreshed_tokens {
+                        if let Some(entry) = saved.iter_mut().find(|entry| entry.id == folder_id)
+                            && entry.token != next_token
+                            && let Ok(updated) = layer_ui::SavedAddedFolder::new(
+                                entry.id.clone(),
+                                entry.label.clone(),
+                                entry.place.clone(),
+                                next_token,
+                            )
+                        {
+                            *entry = updated;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let (seq, now_ns) = (self.action_seq.get(), self.now_ns());
+                        self.handle_dispatch_async(
+                            UiAction::SetGalleryAddedFolders { folders: saved },
+                            seq,
+                            now_ns,
+                        );
+                    }
+                }
+                self.gallery.refresh_list();
+            }
+            GalleryDone::AddFolderChosen { reconnect, result } => match result {
+                Ok(FileChoice::Selected(files)) => {
+                    if let Some(handle) = files.into_iter().next() {
+                        let owner = self.gallery.owner.clone();
+                        self.gallery.platform.persist_folder_access(
+                            &handle,
+                            Box::new(move |persisted| {
+                                owner.send(OwnerMsg::Gallery(GalleryReply(
+                                    GalleryDone::AddedFolderPersisted { reconnect, result: persisted },
+                                )));
+                            }),
+                        );
+                    }
+                }
+                Ok(FileChoice::Cancelled) => {}
+                Err(error) => {
+                    self.session.notify_window(String::from(error));
+                    self.publish_gallery_snapshot();
+                }
+            },
+            GalleryDone::AddedFolderPersisted { reconnect, result } => match result {
+                Ok(persisted) => {
+                    if self
+                        .gallery
+                        .backend
+                        .as_ref()
+                        .is_some_and(|backend| backend.is_primary_folder_token(&persisted.token))
+                    {
+                        let mut args = FluentArgs::new();
+                        args.set("name", persisted.label.as_str());
+                        self.session.notify_window(
+                            self.localization.format(MessageId::GALLERY_ERROR_STACK_EXISTS, &args),
+                        );
+                        self.publish_gallery_snapshot();
+                        return;
+                    }
+                    let mut saved = self.session.state().settings.gallery_added_folders.clone();
+                    let active_id = if let Some(target_id) = reconnect {
+                        let validated = match layer_ui::SavedAddedFolder::new(
+                            target_id.clone(),
+                            persisted.label,
+                            persisted.place,
+                            persisted.token,
+                        ) {
+                            Ok(entry) => entry,
+                            Err(error) => {
+                                self.session.notify_window(error);
+                                self.publish_gallery_snapshot();
+                                return;
+                            }
+                        };
+                        if let Some(existing) = saved.iter_mut().find(|entry| entry.id == target_id) {
+                            *existing = validated;
+                        } else {
+                            saved.push(validated);
+                        }
+                        target_id
+                    } else if let Some(existing) = saved.iter().find(|entry| entry.token == persisted.token) {
+                        existing.id.clone()
+                    } else {
+                        let id = FolderId(format!("added-{}", PortableId::random()));
+                        let validated = match layer_ui::SavedAddedFolder::new(
+                            id.clone(),
+                            persisted.label,
+                            persisted.place,
+                            persisted.token,
+                        ) {
+                            Ok(entry) => entry,
+                            Err(error) => {
+                                self.session.notify_window(error);
+                                self.publish_gallery_snapshot();
+                                return;
+                            }
+                        };
+                        saved.push(validated);
+                        id
+                    };
+                    self.apply_saved_added_folders(saved);
+                    self.gallery.state.active_location = Some(active_id);
+                    self.gallery.state.route = GalleryRoute::Root;
+                    self.gallery.state.rename = None;
+                    self.gallery.state.select_mode = false;
+                    self.gallery.state.selected.clear();
+                    self.publish_gallery_snapshot();
+                }
                 Err(error) => {
                     self.session.notify_window(String::from(error));
                     self.publish_gallery_snapshot();
@@ -7714,10 +8050,11 @@ mod tests {
 
         fn rename_stack<'a>(
             &'a self,
+            location: Option<&'a FolderId>,
             old_name: &'a str,
             new_name: &'a str,
         ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
-            self.inner.rename_stack(old_name, new_name)
+            self.inner.rename_stack(location, old_name, new_name)
         }
 
         fn duplicate_drawing<'a>(
@@ -11029,7 +11366,7 @@ mod tests {
         fn write_package<'a>(&'a self, _: &'a GalleryRef, _: Option<&'a DestinationFingerprint>, _: &'a str, _: layer_host::gallery::PackageWriter) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn create_unique_entry<'a>(&'a self, _: &'a FolderId, _: Option<&'a str>, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn rename_drawing<'a>(&'a self, _: &'a GalleryRef, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
-        fn rename_stack<'a>(&'a self, _: &'a str, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn rename_stack<'a>(&'a self, _: Option<&'a FolderId>, _: &'a str, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn duplicate_drawing<'a>(&'a self, _: &'a GalleryRef, _: &'a FolderId) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn move_to_stack<'a>(&'a self, _: &'a [GalleryRef], _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn unstack<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
@@ -11674,5 +12011,443 @@ mod tests {
 
         assert!(added.join("ClientPoster.capy").is_file());
         assert!(!primary.join("ClientPoster.capy").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_add_create_move_remove_folder_persists_settings_and_keeps_files_on_disk() {
+        use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+        use std::sync::Mutex;
+        struct FolderPickerServices {
+            settings: ctk_runtime::services::SystemSettingsSource,
+            chosen: Mutex<Vec<std::path::PathBuf>>,
+            released: Arc<Mutex<Vec<String>>>,
+        }
+        impl PlatformServices for FolderPickerServices {
+            fn choose_files(
+                &self,
+                request: FileChooserRequest,
+                done: ctk_runtime::services::Completion<FileChoice>,
+            ) -> ctk_runtime::services::Pending {
+                assert_eq!(request.mode, FileChooserMode::OpenFolder);
+                let choice = match self.chosen.lock().unwrap().pop() {
+                    Some(path) => FileChoice::Selected(vec![FileHandle::local(path)]),
+                    None => FileChoice::Cancelled,
+                };
+                done(Ok(choice));
+                ctk_runtime::services::Pending::done()
+            }
+            fn clipboard_kinds(&self, _: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds {
+                ctk_runtime::services::DataKinds::empty()
+            }
+            fn read_clipboard(
+                &self,
+                _: ctk_runtime::services::ClipboardSource,
+                _: ctk_runtime::services::DataKinds,
+                done: ctk_runtime::services::Completion<Option<ctk_runtime::services::DataPayload>>,
+            ) -> ctk_runtime::services::Pending {
+                done(Ok(None));
+                ctk_runtime::services::Pending::done()
+            }
+            fn write_clipboard(
+                &self,
+                _: ctk_runtime::services::ClipboardSource,
+                _: ctk_runtime::services::DataPayload,
+                done: ctk_runtime::services::Completion<()>,
+            ) {
+                done(Ok(()));
+            }
+            fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
+                ctk_runtime::services::ServiceCapabilities {
+                    show_in_files: true,
+                    share_files: false,
+                    folder_picker: true,
+                }
+            }
+            fn release_folder_access(&self, token: &str) {
+                self.released.lock().unwrap().push(token.to_owned());
+            }
+            fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource {
+                &self.settings
+            }
+        }
+
+        let (dir, roots) = temp_roots("owner-add-folder");
+        let extra = dir.join("Projects").join("Comics");
+        std::fs::create_dir_all(&extra).unwrap();
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let platform: Arc<dyn PlatformServices> = Arc::new(FolderPickerServices {
+            settings: ctk_runtime::services::SystemSettingsSource::new(Default::default()),
+            chosen: Mutex::new(vec![extra.clone()]),
+            released: Arc::clone(&released),
+        });
+        let mut owner = OwnerFixture::with_platform([1200, 800], Some(roots), platform);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.listed
+                && owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::AddFolder });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().state().settings.gallery_added_folders.len() == 1
+                && owner.runtime().gallery.state.active_location.is_some()
+                && owner
+                    .runtime()
+                    .gallery
+                    .state
+                    .folders
+                    .iter()
+                    .any(|f| f.role == layer_ui::gallery::FolderRole::Custom)
+        }));
+        let added_id = owner.runtime().gallery.state.active_location.clone().unwrap();
+        assert_eq!(owner.session().state().settings.gallery_added_folders[0].label, "Comics");
+        assert_eq!(owner.session().state().settings.gallery_added_folders[0].place.as_deref(), Some("Projects"));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::CreateFolder { folder: Some(added_id.clone()), name: Some("Chapter 1".into()) },
+        });
+        assert!(settle_until(&mut owner, |_| extra.join("Chapter 1").is_dir()));
+
+        let seed_doc = layer_core::Document::new(
+            PortableId::random(),
+            160,
+            120,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(seed_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let mut raw = Vec::new();
+        prepared.write(&mut raw, &AtomicBool::new(false)).unwrap();
+        std::fs::write(extra.join("Chapter 1").join("External.capy"), &raw).unwrap();
+
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Active)));
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.drawings.iter().any(|d| {
+                d.id.folder == added_id && d.name == "External" && d.stack.as_deref() == Some("Chapter 1")
+            })
+        }));
+
+        let external_ref = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.id.folder == added_id && d.name == "External")
+            .unwrap()
+            .id
+            .clone();
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::MoveToLocation {
+                targets: vec![external_ref],
+                folder: FolderId::primary(),
+            },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.drawings.iter().any(|d| {
+                d.id.folder == FolderId::primary() && d.name == "External"
+            })
+        }));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::RemoveAddedFolder { folder: added_id.clone() },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().state().settings.gallery_added_folders.is_empty()
+                && owner.runtime().gallery.state.active_location.is_none()
+        }));
+        assert!(extra.exists(), "Remove from sidebar must never delete files on disk");
+        assert_eq!(released.lock().unwrap().as_slice(), &[extra.to_string_lossy().into_owned()]);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn added_folder_resolution_runs_off_owner_thread_and_persists_refreshed_tokens() {
+        let (dir, roots) = temp_roots("owner-bookmark-off-thread");
+        let primary = dir.join("primary");
+        let extra = dir.join("Projects").join("Comics");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
+        let added_id = FolderId("added-apple-comics".into());
+        let initial_settings = layer_ui::Settings {
+            gallery_added_folders: vec![
+                layer_ui::SavedAddedFolder::new(
+                    added_id.clone(),
+                    "Comics".into(),
+                    Some("Projects".into()),
+                    "bookmark:stale".into(),
+                )
+                .unwrap(),
+            ],
+            ..layer_ui::Settings::default()
+        };
+        let settings_path = roots.settings();
+        if let Some(parent) = settings_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&settings_path, serde_json::to_string(&initial_settings).unwrap()).unwrap();
+
+        let owner_thread = std::thread::current().id();
+        let resolve_threads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let threads_probe = Arc::clone(&resolve_threads);
+        let extra_path = extra.clone();
+        let backend = Arc::new(
+            layer_host::gallery::NativeGalleryBackend::new(
+                vec![layer_host::gallery::GalleryFolderRoot {
+                    id: FolderId::primary(),
+                    role: layer_ui::gallery::FolderRole::Primary,
+                    kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+                    path: primary,
+                    access_override: None,
+                }],
+                layer_host::gallery::ThumbnailCache::new(roots.thumbnails()),
+            )
+            .with_added_resolver(Arc::new(move |token| {
+                threads_probe.lock().unwrap().push(std::thread::current().id());
+                let refreshed_token = (token == "bookmark:stale").then(|| "bookmark:fresh".to_owned());
+                Ok(layer_host::gallery::ResolvedAddedFolder {
+                    path: extra_path.clone(),
+                    guard: None,
+                    refreshed_token,
+                })
+            })),
+        );
+
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.listed
+                && owner
+                    .runtime()
+                    .gallery
+                    .state
+                    .folders
+                    .iter()
+                    .any(|f| f.id == added_id && f.access == layer_ui::gallery::GalleryAccessState::Ready)
+                && owner
+                    .session()
+                    .state()
+                    .settings
+                    .gallery_added_folders
+                    .first()
+                    .is_some_and(|entry| entry.token == "bookmark:fresh")
+        }));
+
+        let threads = resolve_threads.lock().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_ne!(threads[0], owner_thread);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primary_saf_tree_cannot_be_added_and_removing_matching_added_folder_preserves_grant() {
+        use ctk_runtime::services::{FileChoice, FileChooserRequest, FileHandle, PersistedFolder};
+        use layer_host::gallery::{
+            AndroidGalleryBackend, AndroidGalleryBridge, AndroidRawEntry, AndroidWriteReply,
+            GalleryBackendError,
+        };
+        use std::sync::Mutex;
+
+        struct PrimarySafBridge {
+            dir: PathBuf,
+            released: Arc<Mutex<Vec<String>>>,
+        }
+        impl AndroidGalleryBridge for PrimarySafBridge {
+            fn list(&self, _: &str, _: Option<&str>) -> Result<Vec<AndroidRawEntry>, GalleryBackendError> {
+                Ok(Vec::new())
+            }
+            fn has_saf_tree(&self, uri: &str) -> bool {
+                !self.released.lock().unwrap().iter().any(|r| r == uri)
+                    && (uri == "content://saf/main" || uri == "content://saf/other")
+            }
+            fn initial_tree_uri(&self, _: &str) -> Option<String> { None }
+            fn open_read(&self, uri: &str) -> Result<std::fs::File, GalleryBackendError> {
+                std::fs::File::open(self.dir.join(uri)).map_err(|e| GalleryBackendError::NotFound(e.to_string()))
+            }
+            fn write_from_file(&self, _: &str, _: Option<&str>, _: &str, _: &std::path::Path, _: bool) -> Result<AndroidWriteReply, GalleryBackendError> {
+                Err(GalleryBackendError::Io("unused".into()))
+            }
+            fn rename(&self, _: &str, _: Option<&str>, _: &str, _: &str, _: bool) -> Result<(), GalleryBackendError> {
+                Ok(())
+            }
+            fn remove(&self, _: &str, _: Option<&str>, _: &str, _: bool) -> Result<(), GalleryBackendError> {
+                Ok(())
+            }
+            fn mkdir(&self, _: &str, _: Option<&str>, _: &str) -> Result<(), GalleryBackendError> {
+                Ok(())
+            }
+        }
+
+        struct SafFolderPlatform {
+            settings: ctk_runtime::services::SystemSettingsSource,
+            persisted: PersistedFolder,
+            persist_calls: Arc<std::sync::atomic::AtomicUsize>,
+            released: Arc<Mutex<Vec<String>>>,
+        }
+        impl PlatformServices for SafFolderPlatform {
+            fn choose_files(
+                &self,
+                _: FileChooserRequest,
+                done: ctk_runtime::services::Completion<FileChoice>,
+            ) -> ctk_runtime::services::Pending {
+                done(Ok(FileChoice::Selected(vec![FileHandle::local("/virtual/main")])));
+                ctk_runtime::services::Pending::done()
+            }
+            fn clipboard_kinds(&self, _: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds {
+                ctk_runtime::services::DataKinds::empty()
+            }
+            fn read_clipboard(
+                &self,
+                _: ctk_runtime::services::ClipboardSource,
+                _: ctk_runtime::services::DataKinds,
+                done: ctk_runtime::services::Completion<Option<ctk_runtime::services::DataPayload>>,
+            ) -> ctk_runtime::services::Pending {
+                done(Ok(None));
+                ctk_runtime::services::Pending::done()
+            }
+            fn write_clipboard(
+                &self,
+                _: ctk_runtime::services::ClipboardSource,
+                _: ctk_runtime::services::DataPayload,
+                done: ctk_runtime::services::Completion<()>,
+            ) {
+                done(Ok(()));
+            }
+            fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
+                ctk_runtime::services::ServiceCapabilities {
+                    show_in_files: false,
+                    share_files: false,
+                    folder_picker: true,
+                }
+            }
+            fn persist_folder_access(
+                &self,
+                _: &FileHandle,
+                done: ctk_runtime::services::Completion<PersistedFolder>,
+            ) {
+                self.persist_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                done(Ok(self.persisted.clone()));
+            }
+            fn release_folder_access(&self, token: &str) {
+                self.released.lock().unwrap().push(token.to_owned());
+            }
+            fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource {
+                &self.settings
+            }
+        }
+
+        let (dir, roots) = temp_roots("owner-saf-shared-grant");
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let bridge = Arc::new(PrimarySafBridge {
+            dir: dir.clone(),
+            released: Arc::clone(&released),
+        });
+        let backend = Arc::new(AndroidGalleryBackend::new(
+            Arc::clone(&bridge),
+            "Capy Canvas Test".into(),
+            &roots,
+        ));
+        pollster::block_on(backend.reconnect_folder("content://saf/main", "Capy Canvas")).unwrap();
+        assert!(backend.is_primary_folder_token("content://saf/main"));
+        assert!(!backend.is_primary_folder_token("content://saf/other"));
+
+        let pre_existing_primary = FolderId("added-same-as-main".into());
+        let pre_existing_other = FolderId("added-other".into());
+        let initial_settings = layer_ui::Settings {
+            gallery_added_folders: vec![
+                layer_ui::SavedAddedFolder::new(
+                    pre_existing_primary.clone(),
+                    "Capy Canvas".into(),
+                    None,
+                    "content://saf/main".into(),
+                )
+                .unwrap(),
+                layer_ui::SavedAddedFolder::new(
+                    pre_existing_other.clone(),
+                    "Comics".into(),
+                    None,
+                    "content://saf/other".into(),
+                )
+                .unwrap(),
+            ],
+            ..layer_ui::Settings::default()
+        };
+        let settings_path = roots.settings();
+        if let Some(parent) = settings_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&settings_path, serde_json::to_string(&initial_settings).unwrap()).unwrap();
+
+        let persist_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let platform: Arc<dyn PlatformServices> = Arc::new(SafFolderPlatform {
+            settings: ctk_runtime::services::SystemSettingsSource::new(Default::default()),
+            persisted: PersistedFolder {
+                label: "Capy Canvas".into(),
+                place: None,
+                token: "content://saf/main".into(),
+            },
+            persist_calls: Arc::clone(&persist_calls),
+            released: Arc::clone(&released),
+        });
+        let mut owner = OwnerFixture::with_gallery_and_platform(
+            [1200, 800],
+            roots,
+            Arc::clone(&backend) as Arc<dyn GalleryBackend>,
+            platform,
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.listed
+                && owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::RemoveAddedFolder { folder: pre_existing_primary.clone() },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            !owner
+                .session()
+                .state()
+                .settings
+                .gallery_added_folders
+                .iter()
+                .any(|entry| entry.id == pre_existing_primary)
+        }));
+        assert!(
+            released.lock().unwrap().is_empty(),
+            "removing an added folder that shares the main SAF tree must not release its grant"
+        );
+        assert!(backend.is_primary_folder_token("content://saf/main"));
+
+        let before_add = owner.session().state().settings.gallery_added_folders.len();
+        let before_notice = owner.session().last_notice_id();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::AddFolder });
+        assert!(
+            settle_until(&mut owner, |owner| {
+                persist_calls.load(std::sync::atomic::Ordering::SeqCst) == 1
+                    && owner.session().last_notice_id() > before_notice
+            }),
+            "refusing the main SAF tree must notify the painter"
+        );
+        assert_eq!(
+            owner.session().state().settings.gallery_added_folders.len(),
+            before_add,
+            "adding the main SAF tree as an added folder must be refused"
+        );
+        assert!(released.lock().unwrap().is_empty());
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::RemoveAddedFolder { folder: pre_existing_other.clone() },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().state().settings.gallery_added_folders.is_empty()
+        }));
+        assert_eq!(released.lock().unwrap().as_slice(), &["content://saf/other"]);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

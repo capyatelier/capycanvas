@@ -36,14 +36,26 @@ async function parent(name,create=false) {
   const names=parts(name),leaf=names.pop();
   return [await directory(names.join('/'),create),leaf];
 }
-async function galleryDir(name='',create=false) {
-  let current=await (galleryRoot??=navigator.storage.getDirectory().then(base=>base.getDirectoryHandle('capy-gallery',{create:true})).catch(error=>{galleryRoot=undefined;throw error;}));
+async function galleryRootHandle(dirKey=null) {
+  if(!dirKey) {
+    return galleryRoot??=navigator.storage.getDirectory().then(base=>base.getDirectoryHandle('capy-gallery',{create:true})).catch(error=>{galleryRoot=undefined;throw error;});
+  }
+  const handle=await destinations.read(dirKey);
+  if(!handle||handle.kind!=='directory')throw Object.assign(Error('Added folder is unavailable'),{name:'NotFoundError'});
+  if(typeof handle.queryPermission==='function') {
+    const perm=await handle.queryPermission({mode:'readwrite'});
+    if(perm!=='granted')throw Object.assign(Error('Added folder permission required'),{name:'NotAllowedError'});
+  }
+  return handle;
+}
+async function galleryDir(name='',create=false,dirKey=null) {
+  let current=await galleryRootHandle(dirKey);
   for(const part of parts(name,true))current=await current.getDirectoryHandle(part,{create});
   return current;
 }
-async function galleryParent(name,create=false) {
+async function galleryParent(name,create=false,dirKey=null) {
   const names=parts(name),leaf=names.pop();
-  return [await galleryDir(names.join('/'),create),leaf];
+  return [await galleryDir(names.join('/'),create,dirKey),leaf];
 }
 async function galleryExists(dir,leaf) {
   try {await dir.getFileHandle(leaf);return 'file';}
@@ -52,8 +64,8 @@ async function galleryExists(dir,leaf) {
   catch(error){if(error.name!=='NotFoundError'&&error.name!=='TypeMismatchError')throw error;}
   return null;
 }
-async function writeSyncOrWritable(handle,bytes) {
-  if(typeof handle.createSyncAccessHandle==='function') {
+async function writeSyncOrWritable(handle,bytes,allowSync=true) {
+  if(allowSync&&typeof handle.createSyncAccessHandle==='function') {
     const sync=await handle.createSyncAccessHandle();
     try {
       sync.truncate(0);
@@ -72,8 +84,8 @@ async function sha256Hex(bytes) {
   for(const byte of digest)hex+=byte.toString(16).padStart(2,'0');
   return hex;
 }
-async function galleryWriteAtomic(name,bytes,noReplace=false,expected=null) {
-  const [dir,leaf]=await galleryParent(name,true);
+async function galleryWriteAtomic(name,bytes,noReplace=false,expected=null,dirKey=null) {
+  const [dir,leaf]=await galleryParent(name,true,dirKey);
   if(noReplace&&await galleryExists(dir,leaf))throw Object.assign(Error('Gallery entry already exists'),{name:'AlreadyExistsError'});
   if(expected!=null) {
     if(typeof expected.bytes!=='number'||!Number.isSafeInteger(expected.bytes)||expected.bytes<0||typeof expected.sha256!=='string') {
@@ -89,20 +101,33 @@ async function galleryWriteAtomic(name,bytes,noReplace=false,expected=null) {
       if(await sha256Hex(existingBytes)!==expected.sha256.toLowerCase())throw Object.assign(Error('Gallery entry changed'),{name:'ConflictError'});
     }
   }
-  const tempName=`.tmp-${Date.now().toString(36)}-${(++galleryNonce).toString(36)}`;
-  const tempHandle=await dir.getFileHandle(tempName,{create:true});
-  try {
-    await writeSyncOrWritable(tempHandle,bytes);
-    if(typeof tempHandle.move==='function') {
-      await tempHandle.move(dir,leaf);
-    } else {
-      const targetHandle=await dir.getFileHandle(leaf,{create:true});
-      await writeSyncOrWritable(targetHandle,bytes);
-      await dir.removeEntry(tempName).catch(()=>{});
+  if(dirKey) {
+    const existed=Boolean(await galleryExists(dir,leaf));
+    const targetHandle=await dir.getFileHandle(leaf,{create:true});
+    try {
+      await writeSyncOrWritable(targetHandle,bytes,false);
+    } catch(error) {
+      if(!existed)await dir.removeEntry(leaf).catch(()=>{});
+      throw error;
     }
-  } catch(error) {
-    await dir.removeEntry(tempName).catch(()=>{});
-    throw error;
+  } else {
+    const tempName=`.tmp-${Date.now().toString(36)}-${(++galleryNonce).toString(36)}`;
+    const tempHandle=await dir.getFileHandle(tempName,{create:true});
+    try {
+      await writeSyncOrWritable(tempHandle,bytes,true);
+      if(typeof tempHandle.move==='function') {
+        await tempHandle.move(dir,leaf);
+      } else {
+        const existed=Boolean(await galleryExists(dir,leaf));
+        const targetHandle=await dir.getFileHandle(leaf,{create:true});
+        try {await writeSyncOrWritable(targetHandle,bytes,true);}
+        catch(error){if(!existed)await dir.removeEntry(leaf).catch(()=>{});throw error;}
+        await dir.removeEntry(tempName).catch(()=>{});
+      }
+    } catch(error) {
+      await dir.removeEntry(tempName).catch(()=>{});
+      throw error;
+    }
   }
   const finalHandle=await dir.getFileHandle(leaf);
   const info=await finalHandle.getFile();
@@ -121,16 +146,58 @@ async function galleryListTree(dir,prefix,depth,out) {
     }
   }
 }
-async function galleryMoveFile(fromDir,fromLeaf,toDir,toLeaf) {
+function isCapyFile(name) {
+  return !name.startsWith('.tmp-')&&name.length>5&&name.toLowerCase().endsWith('.capy');
+}
+async function galleryMoveFile(fromDir,fromLeaf,toDir,toLeaf,allowSync=true) {
   const handle=await fromDir.getFileHandle(fromLeaf);
   if(typeof handle.move==='function') {
-    await handle.move(toDir,toLeaf);
-    return;
+    try {
+      await handle.move(toDir,toLeaf);
+      return;
+    } catch(error) {
+      if(error.name!=='InvalidStateError'&&error.name!=='NotSupportedError'&&error.name!=='TypeError')throw error;
+    }
   }
-  const bytes=new Uint8Array(await (await handle.getFile()).arrayBuffer());
+  const file=await handle.getFile();
+  const existed=Boolean(await galleryExists(toDir,toLeaf));
   const target=await toDir.getFileHandle(toLeaf,{create:true});
-  await writeSyncOrWritable(target,bytes);
+  try {
+    if(typeof target.createWritable==='function') {
+      const writable=await target.createWritable();
+      try {await writable.write(file);await writable.close();}
+      catch(error){try{await writable.abort();}catch{}throw error;}
+    } else if(allowSync&&typeof target.createSyncAccessHandle==='function') {
+      const sync=await target.createSyncAccessHandle();
+      try {
+        sync.truncate(0);
+        let offset=0;
+        const chunkSize=1024*1024;
+        while(offset<file.size) {
+          const chunk=new Uint8Array(await file.slice(offset,Math.min(file.size,offset+chunkSize)).arrayBuffer());
+          if(chunk.byteLength>0&&sync.write(chunk,{at:offset})!==chunk.byteLength)throw Error('Incomplete gallery file write');
+          offset+=chunk.byteLength;
+        }
+        sync.flush();
+      } finally {sync.close();}
+    } else {
+      throw Error('Gallery file destination is not writable');
+    }
+  } catch(error) {
+    if(!existed)await toDir.removeEntry(toLeaf).catch(()=>{});
+    throw error;
+  }
   await fromDir.removeEntry(fromLeaf);
+}
+async function galleryMoveStackDrawings(srcSub,dstSub,allowSync) {
+  const drawingsToMove=[];
+  let hasOtherEntries=false;
+  for await(const [childName,childEntry] of srcSub.entries()) {
+    if(childEntry.kind==='file'&&isCapyFile(childName))drawingsToMove.push(childName);
+    else hasOtherEntries=true;
+  }
+  for(const childName of drawingsToMove)await galleryMoveFile(srcSub,childName,dstSub,childName,allowSync);
+  return !hasOtherEntries;
 }
 async function file(name) {
   parts(name);let handle=files.get(name);
@@ -155,6 +222,8 @@ async function execute(request,owner,accepted) {
     case 'legacy-snapshot': return legacy.snapshot(meta.key);
     case 'legacy-range': return {buffers:[await legacy.range(meta.key,meta.resource,meta.offset,meta.length)]};
     case 'remember-handles': return destinations.remember(handles);
+    case 'read-handle': return destinations.read(meta.uri);
+    case 'forget-handle': return destinations.forget(meta.uri);
     case 'open': {
       const {name,access}=meta;parts(name);
       if(!['read','write','create'].includes(access))throw Error('Invalid drawing store access');
@@ -200,14 +269,23 @@ async function execute(request,owner,accepted) {
         await dir.removeEntry(leaf);return {scope:self.location.origin,bytes};
       } catch(error){if(error.name!=='NotFoundError')throw error;return {scope:self.location.origin,bytes:0};}
     }
+    case 'gallery-probe-dir': {
+      const handle=await destinations.read(meta.dir_key);
+      if(!handle||handle.kind!=='directory')return {access:'unreachable'};
+      if(typeof handle.queryPermission!=='function')return {access:'ready'};
+      const rw=await handle.queryPermission({mode:'readwrite'});
+      if(rw==='granted')return {access:'ready'};
+      const ro=await handle.queryPermission({mode:'read'});
+      return {access:ro==='granted'?'readonly':'unreachable'};
+    }
     case 'gallery-list': {
-      const base=await galleryDir('',true),entries=[];
+      const base=await galleryDir('',!meta.dir_key,meta.dir_key??null),entries=[];
       await galleryListTree(base,'',0,entries);
       entries.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
       return {entries};
     }
     case 'gallery-read': {
-      const [dir,leaf]=await galleryParent(meta.path,false);
+      const [dir,leaf]=await galleryParent(meta.path,false,meta.dir_key??null);
       const handle=await dir.getFileHandle(leaf);
       const info=await handle.getFile();
       const bytes=new Uint8Array(await info.arrayBuffer());
@@ -215,36 +293,35 @@ async function execute(request,owner,accepted) {
     }
     case 'gallery-write': {
       const bytes=buffers[0]??new Uint8Array(0);
-      return galleryWriteAtomic(meta.path,bytes,Boolean(meta.no_replace),meta.expected??null);
+      return galleryWriteAtomic(meta.path,bytes,Boolean(meta.no_replace),meta.expected??null,meta.dir_key??null);
     }
     case 'gallery-rename': {
-      const [fromDir,fromLeaf]=await galleryParent(meta.from,false);
-      const [toDir,toLeaf]=await galleryParent(meta.to,true);
+      const dirKey=meta.dir_key??null;
+      const [fromDir,fromLeaf]=await galleryParent(meta.from,false,dirKey);
+      const [toDir,toLeaf]=await galleryParent(meta.to,true,dirKey);
       const noReplace=meta.no_replace!==false;
       if(noReplace&&await galleryExists(toDir,toLeaf))throw Object.assign(Error('Gallery entry already exists'),{name:'AlreadyExistsError'});
       const kind=await galleryExists(fromDir,fromLeaf);
       if(!kind)throw Object.assign(Error('Gallery entry not found'),{name:'NotFoundError'});
       if(kind==='file') {
-        await galleryMoveFile(fromDir,fromLeaf,toDir,toLeaf);
+        await galleryMoveFile(fromDir,fromLeaf,toDir,toLeaf,!dirKey);
       } else {
         const srcSub=await fromDir.getDirectoryHandle(fromLeaf);
         const dstSub=await toDir.getDirectoryHandle(toLeaf,{create:true});
-        const children=[];
-        for await(const [childName,childEntry] of srcSub.entries())if(childEntry.kind==='file')children.push(childName);
-        for(const childName of children)await galleryMoveFile(srcSub,childName,dstSub,childName);
-        await fromDir.removeEntry(fromLeaf,{recursive:true});
+        const drained=await galleryMoveStackDrawings(srcSub,dstSub,!dirKey);
+        if(drained)await fromDir.removeEntry(fromLeaf,{recursive:false});
       }
       return {ok:true};
     }
     case 'gallery-remove': {
       try {
-        const [dir,leaf]=await galleryParent(meta.path,false);
+        const [dir,leaf]=await galleryParent(meta.path,false,meta.dir_key??null);
         await dir.removeEntry(leaf,{recursive:Boolean(meta.recursive)});
       } catch(error){if(error.name!=='NotFoundError')throw error;}
       return {ok:true};
     }
     case 'gallery-mkdir': {
-      await galleryDir(meta.path,true);
+      await galleryDir(meta.path,true,meta.dir_key??null);
       return {ok:true};
     }
     default: throw Error('Unknown drawing store operation');

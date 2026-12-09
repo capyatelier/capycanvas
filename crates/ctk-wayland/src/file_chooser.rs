@@ -1,10 +1,12 @@
-use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileHandle};
+use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileHandle, PersistedFolder, default_persisted_folder, folder_label_for_path};
 use futures_lite::{StreamExt, future};
-use std::{collections::HashMap, os::unix::ffi::{OsStrExt, OsStringExt}, path::PathBuf};
+use std::{collections::HashMap, os::unix::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}};
 use zbus::{Connection, MatchRule, MessageStream, Proxy, message::Type, zvariant::{OwnedObjectPath, OwnedValue, Value}};
 
 pub(crate) const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 pub(crate) const PATH: &str = "/org/freedesktop/portal/desktop";
+const DOCUMENTS_BUS: &str = "org.freedesktop.portal.Documents";
+const DOCUMENTS_PATH: &str = "/org/freedesktop/portal/documents";
 
 pub(crate) fn choose(parent: &str, request: &FileChooserRequest) -> Result<FileChoice, String> {
     future::block_on(async {
@@ -28,8 +30,10 @@ fn options(request: &FileChooserRequest) -> HashMap<&'static str, Value<'_>> {
     let mut options = HashMap::from([
         ("modal", Value::from(true)),
         ("accept_label", Value::from(&*request.accept_label)),
-        ("filters", Value::from(filters)),
     ]);
+    if !filters.is_empty() {
+        options.insert("filters", Value::from(filters));
+    }
     if let Some(current) = current {
         options.insert("current_filter", Value::from(current));
     }
@@ -85,6 +89,77 @@ pub(crate) fn file_path(uri: &str) -> Result<PathBuf, String> {
     Ok(std::ffi::OsString::from_vec(bytes).into())
 }
 
+pub(crate) fn portal_doc_id(path: &Path) -> Option<(&str, PathBuf)> {
+    let mut components = path.components();
+    if components.next()?.as_os_str() != "/"
+        || components.next()?.as_os_str() != "run"
+        || components.next()?.as_os_str() != "user"
+    {
+        return None;
+    }
+    let uid = components.next()?.as_os_str().to_str()?;
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if components.next()?.as_os_str() != "doc" {
+        return None;
+    }
+    let doc_id = components.next()?.as_os_str().to_str()?;
+    if doc_id.is_empty() {
+        return None;
+    }
+    let mut rest = PathBuf::new();
+    for part in components {
+        rest.push(part.as_os_str());
+    }
+    Some((doc_id, rest))
+}
+
+async fn portal_host_path(doc_id: &str) -> Option<PathBuf> {
+    let connection = Connection::session().await.ok()?;
+    let proxy = Proxy::new(&connection, DOCUMENTS_BUS, DOCUMENTS_PATH, DOCUMENTS_BUS).await.ok()?;
+    let mut paths: HashMap<String, Vec<u8>> = proxy.call("GetHostPaths", &(vec![doc_id],)).await.ok()?;
+    let mut host_bytes = paths.remove(doc_id)?;
+    while host_bytes.last() == Some(&0) {
+        host_bytes.pop();
+    }
+    if host_bytes.is_empty() {
+        return None;
+    }
+    Some(std::ffi::OsString::from_vec(host_bytes).into())
+}
+
+pub(crate) fn persist_folder_with_lookup(
+    file: &FileHandle,
+    lookup: impl FnOnce(&str) -> Option<PathBuf>,
+) -> PersistedFolder {
+    let Some(path) = file.local_path() else {
+        return default_persisted_folder(file);
+    };
+    let token = path.to_string_lossy().into_owned();
+    let fallback_label = folder_label_for_path(path)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| file.name().to_owned());
+    if let Some((doc_id, _)) = portal_doc_id(path) {
+        if let Some(host_path) = lookup(doc_id) {
+            let label = folder_label_for_path(&host_path).unwrap_or(fallback_label);
+            let place = host_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return PersistedFolder { label, place, token };
+        }
+        return PersistedFolder { label: fallback_label, place: None, token };
+    }
+    default_persisted_folder(file)
+}
+
+pub(crate) fn persist_folder(file: &FileHandle) -> PersistedFolder {
+    persist_folder_with_lookup(file, |doc_id| future::block_on(portal_host_path(doc_id)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,15 +206,41 @@ mod tests {
         }
     }
 
+    fn run_in_private_dbus(private_env: &str, test_name: &str) -> bool {
+        if std::env::var_os(private_env).is_some() {
+            return false;
+        }
+        let result = match std::process::Command::new("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(private_env, "1")
+            .output()
+        {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping {test_name}: dbus-run-session is not available");
+                return true;
+            }
+            Err(err) => panic!("failed to start dbus-run-session for {test_name}: {err}"),
+        };
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        true
+    }
+
     #[test]
     fn portal_chooser_sends_the_request_and_preserves_early_responses() {
         const PRIVATE_BUS: &str = "CAPY_TEST_FILE_CHOOSER_PORTAL";
-        if std::env::var_os(PRIVATE_BUS).is_none() {
-            let result = std::process::Command::new("dbus-run-session").arg("--").arg(std::env::current_exe().unwrap())
-                .args(["--exact", "file_chooser::tests::portal_chooser_sends_the_request_and_preserves_early_responses"])
-                .env(PRIVATE_BUS, "1").output().unwrap();
-            assert!(result.status.success(), "{} {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
-            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        if run_in_private_dbus(
+            PRIVATE_BUS,
+            "file_chooser::tests::portal_chooser_sends_the_request_and_preserves_early_responses",
+        ) {
             return;
         }
         let _service = future::block_on(zbus::connection::Builder::session().unwrap().name(DESKTOP).unwrap()
@@ -166,5 +267,68 @@ mod tests {
         for uri in ["file://remote/tmp/f", "https://example.org/f", "file:relative", "file:///tmp/%00", "file:///tmp/f#fragment"] {
             assert!(file_path(uri).is_err(), "{uri}");
         }
+    }
+
+    #[test]
+    fn portal_doc_id_and_persist_folder_use_host_path_or_fallback_to_folder_name() {
+        let portal = Path::new("/run/user/1000/doc/abc12345/Comics");
+        assert_eq!(portal_doc_id(portal), Some(("abc12345", PathBuf::from("Comics"))));
+        assert_eq!(portal_doc_id(Path::new("/home/alice/Projects/Comics")), None);
+
+        let handle = FileHandle::local(portal);
+        let resolved = persist_folder_with_lookup(&handle, |id| {
+            assert_eq!(id, "abc12345");
+            Some(PathBuf::from("/home/alice/Projects/Comics"))
+        });
+        assert_eq!(resolved.label, "Comics");
+        assert_eq!(resolved.place.as_deref(), Some("Projects"));
+        assert_eq!(resolved.token, "/run/user/1000/doc/abc12345/Comics");
+
+        let fallback = persist_folder_with_lookup(&handle, |_| None);
+        assert_eq!(fallback.label, "Comics");
+        assert_eq!(fallback.place, None);
+        assert_eq!(fallback.token, "/run/user/1000/doc/abc12345/Comics");
+
+        let plain = persist_folder_with_lookup(&FileHandle::local("/home/alice/Projects/Comics"), |_| unreachable!());
+        assert_eq!(plain.label, "Comics");
+        assert_eq!(plain.place.as_deref(), Some("Projects"));
+    }
+
+    struct DocumentsPortal;
+
+    #[zbus::interface(name = "org.freedesktop.portal.Documents")]
+    impl DocumentsPortal {
+        async fn get_host_paths(&self, doc_ids: Vec<String>) -> zbus::fdo::Result<HashMap<String, Vec<u8>>> {
+            let mut out = HashMap::new();
+            for id in doc_ids {
+                if id == "abc12345" {
+                    out.insert(id, b"/home/alice/Projects/Comics\0".to_vec());
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn portal_persist_folder_queries_get_host_paths_without_requiring_info() {
+        const PRIVATE_BUS: &str = "CAPY_TEST_DOCUMENTS_PORTAL";
+        if run_in_private_dbus(
+            PRIVATE_BUS,
+            "file_chooser::tests::portal_persist_folder_queries_get_host_paths_without_requiring_info",
+        ) {
+            return;
+        }
+        let _service = future::block_on(zbus::connection::Builder::session().unwrap().name(DOCUMENTS_BUS).unwrap()
+            .serve_at(DOCUMENTS_PATH, DocumentsPortal).unwrap().build()).unwrap();
+
+        let resolved = persist_folder(&FileHandle::local("/run/user/1000/doc/abc12345/Comics"));
+        assert_eq!(resolved.label, "Comics");
+        assert_eq!(resolved.place.as_deref(), Some("Projects"));
+        assert_eq!(resolved.token, "/run/user/1000/doc/abc12345/Comics");
+
+        let fallback = persist_folder(&FileHandle::local("/run/user/1000/doc/missing99/Comics"));
+        assert_eq!(fallback.label, "Comics");
+        assert_eq!(fallback.place, None);
+        assert_eq!(fallback.token, "/run/user/1000/doc/missing99/Comics");
     }
 }

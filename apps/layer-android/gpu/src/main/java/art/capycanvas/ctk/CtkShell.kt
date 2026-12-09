@@ -469,6 +469,16 @@ object CtkShell {
     fun stopped(presence: Int) = nativeLifecycle(presence, 4)
 
     @JvmStatic
+    fun releaseFolderPermission(uriString: String) {
+        val activity = activity ?: return
+        background("ctk-folder-release") {
+            runCatching {
+                activity.contentResolver.releasePersistableUriPermission(Uri.parse(uriString), URI_GRANTS)
+            }
+        }
+    }
+
+    @JvmStatic
     fun chooseFiles(id: Int, save: Boolean, folder: Boolean, multiple: Boolean, name: String, mimeTypes: Array<String>, initialUri: String?) {
         val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null) }
         val intent = if (folder) {
@@ -613,9 +623,24 @@ object CtkShell {
 
     private fun displayNames(context: Context, uris: List<Uri>) = Array(uris.size) { displayName(context, uris[it]) }
 
-    private fun displayName(context: Context, uri: Uri): String = runCatching {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
-    }.getOrNull() ?: uri.lastPathSegment.orEmpty()
+    private fun displayName(context: Context, uri: Uri): String {
+        val tree = runCatching { DocumentsContract.isTreeUri(uri) }.getOrDefault(false)
+        val queryUri = if (tree) {
+            runCatching {
+                DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+            }.getOrDefault(uri)
+        } else {
+            uri
+        }
+        val column = if (tree) DocumentsContract.Document.COLUMN_DISPLAY_NAME else OpenableColumns.DISPLAY_NAME
+        return runCatching {
+            context.contentResolver.query(queryUri, arrayOf(column), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0)?.takeIf { name -> name.isNotBlank() } else null
+            }
+        }.getOrNull()
+            ?: uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment.orEmpty()
+    }
 
     @JvmStatic
     fun raiseAccessibilityEvents() {

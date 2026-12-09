@@ -38,6 +38,7 @@ pub fn configure_store_transport(transport:js_sys::Function,wake:js_sys::Functio
     configure_reads();
 }
 pub fn configured()->bool {TRANSPORT.with_borrow(Option::is_some)}
+pub fn raw_transport()->Option<js_sys::Function> {TRANSPORT.with_borrow(Clone::clone)}
 fn js(value:&str)->JsValue {JsValue::from_str(value)}
 fn configure_reads() {ReadCache::process().set_scheduler(Arc::new(|cache|spawn_local(async move {cache.drive();})));}
 #[derive(Clone, Debug, PartialEq, Eq)]

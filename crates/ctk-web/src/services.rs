@@ -155,11 +155,23 @@ impl PlatformServices for WebServices {
             js_sys::Reflect::get(&nav, &"share".into()).ok().is_some_and(|v| v.is_function())
                 && js_sys::Reflect::get(&nav, &"canShare".into()).ok().is_some_and(|v| v.is_function())
         });
-        ctk_runtime::services::ServiceCapabilities { share_files, ..Default::default() }
+        let folder_picker = web_sys::window().is_some_and(|w| {
+            let win: JsValue = w.into();
+            js_sys::Reflect::get(&win, &"showDirectoryPicker".into()).ok().is_some_and(|v| v.is_function())
+        });
+        ctk_runtime::services::ServiceCapabilities { share_files, folder_picker, ..Default::default() }
     }
 
     fn share_files(&self, files: Vec<ctk_runtime::services::FileHandle>, done: Completion<()>) {
         crate::files::share(files, done);
+    }
+
+    fn reconnect_folder_token(&self, token: &str, done: Completion<bool>) {
+        crate::files::reconnect_directory(token.to_owned(), done);
+    }
+
+    fn release_folder_access(&self, token: &str) {
+        crate::files::forget_directory(token.to_owned());
     }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }

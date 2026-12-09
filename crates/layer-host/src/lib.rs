@@ -48,6 +48,8 @@ pub use saved_settings::SettingsStore;
 pub mod recovery;
 #[cfg(target_arch="wasm32")]
 pub mod browser_recovery;
+#[cfg(target_arch="wasm32")]
+pub use layer_web_store::raw_transport as browser_store_transport;
 #[cfg(not(target_arch="wasm32"))]
 pub mod session_recovery;
 pub mod session_stores;

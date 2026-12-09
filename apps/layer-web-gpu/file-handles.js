@@ -22,12 +22,15 @@ export function createFileHandleStore({indexedDB=globalThis.indexedDB,name='capy
       if(!handles.length)return;
       await transaction('readwrite',store=>{
         for(const {uri,handle} of handles) {
-          if(typeof uri!=='string'||!uri.startsWith('browser:')||handle?.kind!=='file')throw Error('Invalid file destination');
+          const validFile=typeof uri==='string'&&uri.startsWith('browser:')&&handle?.kind==='file';
+          const validDir=typeof uri==='string'&&uri.startsWith('dir:')&&handle?.kind==='directory';
+          if(!validFile&&!validDir)throw Error('Invalid file destination');
           store.put(handle,uri);
         }
       });
     },
     read:uri=>transaction('readonly',(store,done)=>{store.get(uri).onsuccess=event=>done(event.target.result);}),
+    forget:uri=>transaction('readwrite',store=>{store.delete(uri);}),
   };
 }
 

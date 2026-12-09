@@ -294,7 +294,7 @@ test('a worker port binds replies, wakes failed reads and rejects everything on 
   assert.deepEqual(events,['wake','close','wake']);assert.equal(messages.length,2);
 });
 
-function memoryOpfsRoot() {
+function memoryOpfsRoot({external=false}={}) {
   function makeDir(name='') {
     const dirs=new Map(),files=new Map();
     const dir={
@@ -312,11 +312,29 @@ function memoryOpfsRoot() {
         if(dirs.has(child))throw Object.assign(Error('Type mismatch'),{name:'TypeMismatchError'});
         if(!files.has(child)){
           if(!create)throw Object.assign(Error('Not found'),{name:'NotFoundError'});
-          const entry={bytes:new Uint8Array(0),modified:Date.now(),openSync:0,maxOpenSync:0};
+          const entry={bytes:new Uint8Array(0),modified:Date.now(),openSync:0,maxOpenSync:0,writableCloses:0,writableBlobWrites:0,fileArrayBufferCalls:0};
           const handle={
             kind:'file',name:child,_entry:entry,
-            async getFile(){return {size:entry.bytes.byteLength,lastModified:entry.modified,async arrayBuffer(){return entry.bytes.slice().buffer;}};},
+            async getFile(){
+              const snapshot=entry.bytes.slice();
+              const fileObj={
+                size:snapshot.byteLength,
+                lastModified:entry.modified,
+                _isMockFile:true,
+                _bytes:snapshot,
+                slice(start=0,end=snapshot.byteLength){
+                  const part=snapshot.slice(start,end);
+                  return {size:part.byteLength,async arrayBuffer(){return part.slice().buffer;}};
+                },
+                async arrayBuffer(){
+                  entry.fileArrayBufferCalls++;
+                  return snapshot.slice().buffer;
+                },
+              };
+              return fileObj;
+            },
             async createSyncAccessHandle(){
+              if(external)throw Object.assign(Error('SyncAccessHandle is only available in OPFS'),{name:'InvalidStateError'});
               entry.openSync++;entry.maxOpenSync=Math.max(entry.maxOpenSync,entry.openSync);
               return {
                 truncate(size){entry.bytes=entry.bytes.slice(0,size);},
@@ -325,7 +343,25 @@ function memoryOpfsRoot() {
                 close(){entry.openSync--;},
               };
             },
+            async createWritable(){
+              if(dir._failWritableFor?.has(child))throw Object.assign(Error('Disk full'),{name:'QuotaExceededError'});
+              let staged=new Uint8Array(0),closed=false;
+              return {
+                async write(buf){
+                  if(dir._failWriteFor?.has(child))throw Object.assign(Error('Write interrupted'),{name:'QuotaExceededError'});
+                  if(buf&&buf._isMockFile){
+                    entry.writableBlobWrites++;
+                    staged=buf._bytes.slice();
+                  } else {
+                    staged=new Uint8Array(buf);
+                  }
+                },
+                async close(){if(closed)return;closed=true;entry.bytes=staged;entry.modified=Date.now();entry.writableCloses++;},
+                async abort(){closed=true;},
+              };
+            },
             async move(targetDir,newName){
+              if(external)throw Object.assign(Error('move is only available in OPFS'),{name:'InvalidStateError'});
               files.delete(handle.name);
               handle.name=newName;
               targetDir._files.set(newName,handle);
@@ -337,7 +373,7 @@ function memoryOpfsRoot() {
       },
       async removeEntry(child,{recursive=false}={}){
         if(files.delete(child))return;
-        if(dirs.has(child)){if(!recursive&&dirs.get(child)._files.size>0)throw Error('Not empty');dirs.delete(child);return;}
+        if(dirs.has(child)){if(!recursive&&(dirs.get(child)._files.size>0||dirs.get(child)._dirs.size>0))throw Error('Not empty');dirs.delete(child);return;}
         throw Object.assign(Error('Not found'),{name:'NotFoundError'});
       },
       _files:files,_dirs:dirs,
@@ -505,4 +541,185 @@ test('two tabs racing gallery-write with the same expected fingerprint preserve 
     if(originalNavigator)Object.defineProperty(globalThis,'navigator',originalNavigator);else delete globalThis.navigator;
     if(originalBc)globalThis.BroadcastChannel=originalBc;else delete globalThis.BroadcastChannel;
   }
+});
+
+test('added directory handle supports probe permission states, write, rename, mkdir and list via createWritable',async()=>{
+  const tasks=[],replies=[],opfs=memoryOpfsRoot(),extraDir=memoryOpfsRoot({external:true}),storedHandles=new Map();
+  let permRw='granted',permRo='granted';
+  extraDir.queryPermission=async({mode})=>mode==='readwrite'?permRw:permRo;
+  const fakeIdb={
+    open(){
+      const req={};
+      queueMicrotask(()=>{
+        req.result={
+          createObjectStore(){},
+          transaction(_name,_mode){
+            const tx={
+              objectStore(){
+                return {
+                  put(val,key){storedHandles.set(key,val);},
+                  get(key){const getReq={};queueMicrotask(()=>{getReq.result=storedHandles.get(key);getReq.onsuccess?.({target:getReq});});return getReq;},
+                  delete(key){storedHandles.delete(key);},
+                };
+              },
+            };
+            queueMicrotask(()=>queueMicrotask(()=>tx.oncomplete?.()));
+            return tx;
+          },
+          close(){},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
+    self:{location:{origin:'https://gallery.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Number,Date,Math,Error,Object,Set,Map,
+    createLegacyRestartReader,
+    createFileHandleStore:()=>createFileHandleStore({indexedDB:fakeIdb}),
+    createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  async function run(operation,metadata={},buffers=[],handles=[]){
+    scope.self.onmessage({data:{id:replies.length+1,request:{...request(operation,metadata,buffers),handles}}});
+    await tasks.shift()();
+    return replies.at(-1);
+  }
+
+  const remembered=await run('remember-handles',{},[], [{uri:'dir:comics',handle:extraDir}]);
+  assert.equal(remembered.error,undefined);
+  assert.equal((await run('read-handle',{uri:'dir:comics'})).result,extraDir);
+  assert.equal((await run('gallery-probe-dir',{dir_key:'dir:comics'})).result.access,'ready');
+
+  const bytes=new TextEncoder().encode('comic-page-1');
+  const updatedBytes=new TextEncoder().encode('comic-page-1-v2');
+  assert.equal((await run('gallery-mkdir',{dir_key:'dir:comics',path:'Issue 1'})).error,undefined);
+  assert.equal((await run('gallery-write',{dir_key:'dir:comics',path:'Issue 1/Page.capy',no_replace:true},[bytes])).error,undefined);
+  assert.equal((await run('gallery-write',{dir_key:'dir:comics',path:'Issue 1/Page.capy',no_replace:false},[updatedBytes])).error,undefined);
+  assert.equal((await run('gallery-rename',{dir_key:'dir:comics',from:'Issue 1/Page.capy',to:'Issue 1/Cover.capy',no_replace:true})).error,undefined);
+  assert.equal((await run('gallery-rename',{dir_key:'dir:comics',from:'Issue 1',to:'Chapter 1',no_replace:true})).error,undefined);
+  const listed=await run('gallery-list',{dir_key:'dir:comics'});
+  assert.deepEqual(Array.from(listed.result.entries,e=>[e.path,e.directory]),[
+    ['Chapter 1',true],
+    ['Chapter 1/Cover.capy',false],
+  ]);
+  const readBack=await run('gallery-read',{dir_key:'dir:comics',path:'Chapter 1/Cover.capy'});
+  assert.equal(new TextDecoder().decode(readBack.result.buffers[0]),'comic-page-1-v2');
+  const chapterDir=await extraDir.getDirectoryHandle('Chapter 1');
+  const coverHandle=await chapterDir.getFileHandle('Cover.capy');
+  assert.ok(coverHandle._entry.writableCloses>=1);
+
+  permRw='prompt';permRo='granted';
+  assert.equal((await run('gallery-probe-dir',{dir_key:'dir:comics'})).result.access,'readonly');
+  permRw='prompt';permRo='prompt';
+  assert.equal((await run('gallery-probe-dir',{dir_key:'dir:comics'})).result.access,'unreachable');
+  const blockedWrite=await run('gallery-write',{dir_key:'dir:comics',path:'Blocked.capy',no_replace:true},[bytes]);
+  assert.equal(blockedWrite.errorName,'NotAllowedError');
+  assert.equal((await run('gallery-probe-dir',{dir_key:'dir:missing'})).result.access,'unreachable');
+
+  assert.equal((await run('forget-handle',{uri:'dir:comics'})).error,undefined);
+  assert.equal((await run('read-handle',{uri:'dir:comics'})).result,undefined);
+  assert.equal((await run('gallery-probe-dir',{dir_key:'dir:comics'})).result.access,'unreachable');
+});
+
+test('added folder failed write cleans up new empty entry, preserves existing file, streams moves and leaves user files untouched',async()=>{
+  const tasks=[],replies=[],opfs=memoryOpfsRoot(),extraDir=memoryOpfsRoot({external:true}),storedHandles=new Map();
+  extraDir.queryPermission=async()=>'granted';
+  const fakeIdb={
+    open(){
+      const req={};
+      queueMicrotask(()=>{
+        req.result={
+          createObjectStore(){},
+          transaction(){
+            const tx={
+              objectStore(){
+                return {
+                  put(val,key){storedHandles.set(key,val);},
+                  get(key){const getReq={};queueMicrotask(()=>{getReq.result=storedHandles.get(key);getReq.onsuccess?.({target:getReq});});return getReq;},
+                  delete(key){storedHandles.delete(key);},
+                };
+              },
+            };
+            queueMicrotask(()=>queueMicrotask(()=>tx.oncomplete?.()));
+            return tx;
+          },
+          close(){},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
+    self:{location:{origin:'https://gallery.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Number,Date,Math,Error,Object,Set,Map,Boolean,
+    createLegacyRestartReader,
+    createFileHandleStore:()=>createFileHandleStore({indexedDB:fakeIdb}),
+    createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  async function run(operation,metadata={},buffers=[],handles=[]){
+    scope.self.onmessage({data:{id:replies.length+1,request:{...request(operation,metadata,buffers),handles}}});
+    await tasks.shift()();
+    return replies.at(-1);
+  }
+
+  assert.equal((await run('remember-handles',{},[], [{uri:'dir:work',handle:extraDir}])).error,undefined);
+
+  extraDir._failWriteFor=new Set(['FailedNew.capy']);
+  const failedNew=await run('gallery-write',{dir_key:'dir:work',path:'FailedNew.capy',no_replace:true},[new TextEncoder().encode('partial')]);
+  assert.equal(failedNew.errorName,'QuotaExceededError');
+  assert.equal(extraDir._files.has('FailedNew.capy'),false,'failed new write must not leave an empty file behind');
+
+  const originalBytes=new TextEncoder().encode('original-drawing');
+  assert.equal((await run('gallery-write',{dir_key:'dir:work',path:'Keep.capy',no_replace:true},[originalBytes])).error,undefined);
+  extraDir._failWriteFor=new Set(['Keep.capy']);
+  const failedOverwrite=await run('gallery-write',{dir_key:'dir:work',path:'Keep.capy',no_replace:false},[new TextEncoder().encode('broken')]);
+  assert.equal(failedOverwrite.errorName,'QuotaExceededError');
+  assert.equal(extraDir._files.has('Keep.capy'),true,'failed overwrite must preserve existing file');
+  const readKept=await run('gallery-read',{dir_key:'dir:work',path:'Keep.capy'});
+  assert.equal(new TextDecoder().decode(readKept.result.buffers[0]),'original-drawing');
+  extraDir._failWriteFor.clear();
+
+  const keepBeforeMove=await extraDir.getFileHandle('Keep.capy');
+  const keepEntryBeforeMove=keepBeforeMove._entry;
+  keepEntryBeforeMove.fileArrayBufferCalls=0;
+  assert.equal((await run('gallery-rename',{dir_key:'dir:work',from:'Keep.capy',to:'Streamed.capy',no_replace:true})).error,undefined);
+  assert.equal(keepEntryBeforeMove.fileArrayBufferCalls,0,'galleryMoveFile must stream the File/Blob instead of reading arrayBuffer into RAM');
+  const movedHandle=await extraDir.getFileHandle('Streamed.capy');
+  assert.equal(movedHandle._entry.writableBlobWrites,1);
+
+  assert.equal((await run('gallery-mkdir',{dir_key:'dir:work',path:'Chapter 1'})).error,undefined);
+  assert.equal((await run('gallery-write',{dir_key:'dir:work',path:'Chapter 1/Page.capy',no_replace:true},[new TextEncoder().encode('page-one')])).error,undefined);
+  const chapterDir=await extraDir.getDirectoryHandle('Chapter 1');
+  const notesHandle=await chapterDir.getFileHandle('notes.txt',{create:true});
+  const notesWritable=await notesHandle.createWritable();
+  await notesWritable.write(new TextEncoder().encode('user-notes'));
+  await notesWritable.close();
+  const refsDir=await chapterDir.getDirectoryHandle('refs',{create:true});
+  const refHandle=await refsDir.getFileHandle('hero.jpg',{create:true});
+  const refWritable=await refHandle.createWritable();
+  await refWritable.write(new TextEncoder().encode('user-photo'));
+  await refWritable.close();
+  notesHandle._entry.fileArrayBufferCalls=0;
+  refHandle._entry.fileArrayBufferCalls=0;
+
+  assert.equal((await run('gallery-rename',{dir_key:'dir:work',from:'Chapter 1',to:'Chapter 2',no_replace:true})).error,undefined);
+  const chapter2Dir=await extraDir.getDirectoryHandle('Chapter 2');
+  assert.equal(chapter2Dir._files.has('Page.capy'),true);
+  assert.equal(chapter2Dir._files.has('notes.txt'),false,'stack rename must not copy non-drawing user files');
+  assert.equal(chapter2Dir._dirs.has('refs'),false,'stack rename must not recurse into user subdirectories');
+  assert.equal(extraDir._dirs.has('Chapter 1'),true,'old folder stays when non-drawing user files remain');
+  assert.equal(chapterDir._files.has('notes.txt'),true);
+  assert.equal(chapterDir._dirs.has('refs'),true);
+  assert.equal(refsDir._files.has('hero.jpg'),true);
+  assert.equal(notesHandle._entry.fileArrayBufferCalls,0);
+  assert.equal(refHandle._entry.fileArrayBufferCalls,0);
+
+  const opfsFile=await run('gallery-write',{path:'PreserveTime.capy',no_replace:true},[new TextEncoder().encode('opfs-bytes')]);
+  assert.equal(opfsFile.error,undefined);
+  const galleryDir=await opfs.getDirectoryHandle('capy-gallery');
+  const opfsHandle=await galleryDir.getFileHandle('PreserveTime.capy');
+  opfsHandle._entry.modified=1_700_000_000_000;
+  assert.equal((await run('gallery-rename',{from:'PreserveTime.capy',to:'PreservedTime.capy',no_replace:true})).error,undefined);
+  const renamedOpfs=await galleryDir.getFileHandle('PreservedTime.capy');
+  assert.equal(renamedOpfs._entry.modified,1_700_000_000_000,'OPFS move must preserve modified timestamp');
 });

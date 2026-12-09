@@ -40,19 +40,58 @@ pub fn classify_cloud_status(
     AppleCloudStatus::Local
 }
 
+pub const BOOKMARK_TOKEN_PREFIX: &str = "bookmark:";
+
+pub fn encode_bookmark_token(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(BOOKMARK_TOKEN_PREFIX.len() + bytes.len() * 2);
+    out.push_str(BOOKMARK_TOKEN_PREFIX);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn decode_bookmark_token(token: &str) -> Option<Vec<u8>> {
+    let hex = token.strip_prefix(BOOKMARK_TOKEN_PREFIX)?;
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 pub use apple::{
-    bundle_identifier, icloud_documents_dir, probe_cloud_status, start_cloud_download,
-    watch_gallery_dirs,
+    bundle_identifier, create_folder_bookmark, icloud_documents_dir, probe_cloud_status,
+    resolve_folder_bookmark, start_cloud_download, watch_gallery_dirs,
 };
 
 #[cfg(target_vendor = "apple")]
 mod apple {
-    use super::{AppleCloudStatus, classify_cloud_status, should_use_icloud_container};
+    use super::{
+        AppleCloudStatus, classify_cloud_status, decode_bookmark_token, encode_bookmark_token,
+        should_use_icloud_container,
+    };
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::{msg_send, sel};
-    use objc2_foundation::{NSArray, NSDictionary, NSString, NSURL};
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{ClassType, msg_send, sel};
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
     use std::ffi::{CStr, CString};
     use std::os::fd::RawFd;
     use std::path::{Path, PathBuf};
@@ -158,6 +197,101 @@ mod apple {
         } else {
             Err("Could not download file from iCloud".to_owned())
         }
+    }
+
+    struct SecurityScope(Retained<NSURL>);
+
+    unsafe impl Send for SecurityScope {}
+    unsafe impl Sync for SecurityScope {}
+
+    impl Drop for SecurityScope {
+        fn drop(&mut self) {
+            unsafe {
+                self.0.stopAccessingSecurityScopedResource();
+            }
+        }
+    }
+
+    fn create_bookmark_for_url(url: &NSURL) -> Result<String, String> {
+        let options: usize = if cfg!(target_os = "macos") { 1 << 11 } else { 0 };
+        let mut err: *mut AnyObject = std::ptr::null_mut();
+        let data: Option<Retained<NSData>> = unsafe {
+            msg_send![
+                url,
+                bookmarkDataWithOptions: options,
+                includingResourceValuesForKeys: Option::<&NSArray<NSString>>::None,
+                relativeToURL: Option::<&NSURL>::None,
+                error: &mut err
+            ]
+        };
+        let Some(data) = data else {
+            let message = if !err.is_null() {
+                let desc: Option<Retained<NSString>> = unsafe { msg_send![err, localizedDescription] };
+                desc.map(|s| s.to_string()).unwrap_or_else(|| "Could not save folder access".to_owned())
+            } else {
+                "Could not save folder access".to_owned()
+            };
+            return Err(message);
+        };
+        Ok(encode_bookmark_token(unsafe { data.as_bytes_unchecked() }))
+    }
+
+    pub fn create_folder_bookmark(path: &Path) -> Result<String, String> {
+        let url = crate::services::file_url(path);
+        let started: bool = unsafe { url.startAccessingSecurityScopedResource() };
+        let result = create_bookmark_for_url(&url);
+        if started {
+            unsafe {
+                url.stopAccessingSecurityScopedResource();
+            }
+        }
+        result
+    }
+
+    pub type FolderScope = Box<dyn Send + Sync>;
+
+    pub fn resolve_folder_bookmark(
+        token: &str,
+    ) -> Result<(PathBuf, Option<FolderScope>, Option<String>), String> {
+        if !token.starts_with(super::BOOKMARK_TOKEN_PREFIX) {
+            if token.is_empty() {
+                return Err("Folder bookmark is empty".to_owned());
+            }
+            return Ok((PathBuf::from(token), None, None));
+        }
+        let bytes = decode_bookmark_token(token).ok_or_else(|| "Invalid folder bookmark".to_owned())?;
+        let data = NSData::with_bytes(&bytes);
+        let options: usize = if cfg!(target_os = "macos") { 1 << 10 } else { 0 };
+        let mut stale = Bool::NO;
+        let mut err: *mut AnyObject = std::ptr::null_mut();
+        let url: Option<Retained<NSURL>> = unsafe {
+            msg_send![
+                NSURL::class(),
+                URLByResolvingBookmarkData: &*data,
+                options: options,
+                relativeToURL: Option::<&NSURL>::None,
+                bookmarkDataIsStale: &mut stale,
+                error: &mut err
+            ]
+        };
+        let Some(url) = url else {
+            return Err("Folder access expired".to_owned());
+        };
+        let started: bool = unsafe { url.startAccessingSecurityScopedResource() };
+        let path: Option<Retained<NSString>> = unsafe { msg_send![&*url, path] };
+        let Some(path) = path.map(|s| PathBuf::from(s.to_string())) else {
+            if started {
+                unsafe { url.stopAccessingSecurityScopedResource(); }
+            }
+            return Err("Folder path unavailable".to_owned());
+        };
+        let refreshed = if stale.as_bool() {
+            create_bookmark_for_url(&url).ok()
+        } else {
+            None
+        };
+        let guard: Option<FolderScope> = started.then(|| Box::new(SecurityScope(url)) as FolderScope);
+        Ok((path, guard, refreshed))
     }
 
     struct KqueueWatcher {
@@ -390,5 +524,16 @@ mod tests {
             classify_cloud_status(true, false, false, false, Some("NSURLUbiquitousItemDownloadingStatusCurrent")),
             AppleCloudStatus::Local
         );
+    }
+
+    #[test]
+    fn bookmark_token_round_trips_bytes_and_rejects_corrupt_input() {
+        let sample = [0x00, 0x1a, 0xfe, 0x7b, 0xff];
+        let token = encode_bookmark_token(&sample);
+        assert_eq!(token, "bookmark:001afe7bff");
+        assert_eq!(decode_bookmark_token(&token).as_deref(), Some(sample.as_slice()));
+        for invalid in ["", "bookmark:", "bookmark:abc", "bookmark:zz", "/Users/painter/Comics"] {
+            assert_eq!(decode_bookmark_token(invalid), None, "{invalid}");
+        }
     }
 }

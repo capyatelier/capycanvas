@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use ctk_runtime::services::{
     ClipboardSource, Completion, DataKinds, DataPayload, DropInput, FileChoice, FileChooserRequest, FileHandle, Pending,
-    PlatformServices, ServiceCapabilities, ServiceError, SystemSettingsSource, complete_on_worker,
+    PersistedFolder, PlatformServices, ServiceCapabilities, ServiceError, SystemSettingsSource, complete_on_worker,
 };
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 
@@ -104,6 +104,11 @@ impl PlatformServices for WaylandServices {
             return;
         };
         complete_on_worker(done, move || crate::open_uri::open_directory(&parent, &path).map_err(ServiceError::Failed));
+    }
+
+    fn persist_folder_access(&self, file: &FileHandle, done: Completion<PersistedFolder>) {
+        let file = file.clone();
+        complete_on_worker(done, move || Ok(crate::file_chooser::persist_folder(&file)));
     }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }

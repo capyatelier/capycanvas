@@ -293,6 +293,15 @@ impl OwnerFixture {
         Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), detached_spawns: true, ..Default::default() })
     }
 
+    pub(super) fn with_gallery_and_platform(
+        initial_logical: [u32; 2],
+        storage: layer_host::StorageRoots,
+        gallery: Arc<dyn layer_host::gallery::GalleryBackend>,
+        platform: Arc<dyn PlatformServices>,
+    ) -> Self {
+        Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), ..Default::default() })
+    }
+
     pub(super) fn with_storage_detached(
         initial_logical: [u32; 2],
         storage: Option<layer_host::StorageRoots>,

@@ -494,6 +494,13 @@ impl Host {
         }).filter(|&opened| opened).map(drop).ok_or_else(|| ServiceError::Failed("Android could not open the link".into()))
     }
 
+    pub(crate) fn release_folder_permission(&self, uri: &str) {
+        let _ = self.with_env(|env| {
+            let uri = env.new_string(uri)?;
+            self.call(env, "releaseFolderPermission", "(Ljava/lang/String;)V", &[JValue::Object(&uri)]).map(drop)
+        });
+    }
+
     fn chosen(&self, id: i32, choice: Result<FileChoice, ServiceError>) {
         let done = self.choices.lock().unwrap().pending.remove(&id);
         if let Some(done) = done {

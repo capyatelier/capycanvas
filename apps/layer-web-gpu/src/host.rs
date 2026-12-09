@@ -135,6 +135,9 @@ fn window_size() -> [u32; 2] {
 pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
     ctk_web::report_panics();
     ctk_web::set_glue_url(&glue);
+    if let Some(transport) = layer_host::browser_store_transport() {
+        ctk_web::configure_dir_handle_transport(transport);
+    }
     layer_host::browser_memory::seed_process_budget();
     let ui_platform = match ctk_web::browser_keyboard_platform() {
         KeyboardPlatform::Apple => layer_ui::Platform::WebApple,

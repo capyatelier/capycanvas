@@ -17,7 +17,10 @@ pub use android::{
 };
 pub use folder::FolderGallery;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{CloudStateProbe, DownloadStarter, FsStore, GalleryFolderRoot, NativeGalleryBackend};
+pub use native::{
+    AddedFolderGuard, AddedFolderResolver, CloudStateProbe, DownloadStarter, FsStore,
+    GalleryFolderRoot, NativeGalleryBackend, ResolvedAddedFolder,
+};
 #[cfg(target_arch = "wasm32")]
 pub use opfs::{OpfsGalleryBackend, OpfsStore};
 #[cfg(not(target_arch = "wasm32"))]
@@ -131,6 +134,7 @@ pub struct GalleryListingEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GalleryListing {
     pub folders: Vec<GalleryFolder>,
+    pub subfolders: Vec<(FolderId, String)>,
     pub entries: Vec<GalleryListingEntry>,
     pub dir_stamp: u64,
 }
@@ -488,6 +492,8 @@ pub trait GalleryStore: GalleryThread {
     fn reconnect_folder<'a>(&'a self, _uri: &'a str, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
     fn reconnect_initial_uri(&self) -> Option<String> { None }
     fn local_watch_roots(&self) -> Vec<PathBuf> { Vec::new() }
+    fn set_added_folders(&self, _folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> { Vec::new() }
+    fn is_primary_folder_token(&self, _token: &str) -> bool { false }
 
     fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, _expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation> {
         Box::pin(async move {
@@ -531,12 +537,13 @@ pub trait GalleryBackend: GalleryThread {
     fn read_summary<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<PackageSummary, GalleryBackendError>>;
     fn read_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>>;
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf>;
+    fn folder_path(&self, _folder: &FolderId, _stack: Option<&str>) -> Option<PathBuf> { None }
     fn open_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;
     fn observe_file<'a>(&'a self, id: &'a GalleryRef, expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation>;
     fn write_package<'a>(&'a self, target: &'a GalleryRef, expected: Option<&'a DestinationFingerprint>, device_name: &'a str, write: PackageWriter) -> GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>>;
     fn create_unique_entry<'a>(&'a self, folder: &'a FolderId, stack: Option<&'a str>, desired_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn rename_drawing<'a>(&'a self, id: &'a GalleryRef, new_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
-    fn rename_stack<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
+    fn rename_stack<'a>(&'a self, location: Option<&'a FolderId>, old_name: &'a str, new_name: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
     fn duplicate_drawing<'a>(&'a self, id: &'a GalleryRef, dest_folder: &'a FolderId) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn move_to_stack<'a>(&'a self, ids: &'a [GalleryRef], stack_name: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
     fn unstack<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
@@ -545,11 +552,19 @@ pub trait GalleryBackend: GalleryThread {
     fn delete_permanently<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
     fn empty_trash(&self) -> GalleryFuture<'_, Result<(), GalleryBackendError>>;
     fn move_to_primary<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
+    fn create_folder<'a>(&'a self, _folder: &'a FolderId, _name: &'a str) -> GalleryFuture<'a, Result<String, GalleryBackendError>> {
+        ready(Err(GalleryBackendError::Invalid("Folder creation is unavailable".into())))
+    }
+    fn move_to_location<'a>(&'a self, _ids: &'a [GalleryRef], _dest_folder: &'a FolderId, _dest_stack: Option<&'a str>) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ready(Err(GalleryBackendError::Invalid("Folder move is unavailable".into())))
+    }
     fn import_file<'a>(&'a self, folder: &'a FolderId, source_path: &'a Path, desired_name: &'a str, stack: Option<&'a str>) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;
     fn start_download<'a>(&'a self, _id: &'a GalleryRef) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
     fn reconnect_folder<'a>(&'a self, _uri: &'a str, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
     fn reconnect_initial_uri(&self) -> Option<String> { None }
     fn local_watch_roots(&self) -> Vec<PathBuf> { Vec::new() }
+    fn set_added_folders(&self, _folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> { Vec::new() }
+    fn is_primary_folder_token(&self, _token: &str) -> bool { false }
 
     fn stage_dir<'a>(
         &'a self,

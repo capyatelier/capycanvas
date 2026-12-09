@@ -5,8 +5,7 @@ use super::{
     StoreRead, StoreWriteMeta, WriteFn, ready,
 };
 use layer_core::atomic_file::{
-    AtomicPublishError, atomic_publish_no_replace, can_write_dir, move_no_replace,
-    rename_no_replace,
+    AtomicPublishError, atomic_publish_no_replace, can_write_dir, rename_no_replace,
 };
 use layer_core::package::session_store::{atomic_publish, atomic_replace};
 use layer_ui::gallery::{
@@ -21,6 +20,15 @@ use std::time::UNIX_EPOCH;
 
 pub type CloudStateProbe = Arc<dyn Fn(&Path) -> CloudState + Send + Sync>;
 pub type DownloadStarter = Arc<dyn Fn(&Path) -> Result<(), GalleryBackendError> + Send + Sync>;
+pub type AddedFolderGuard = Box<dyn Send + Sync>;
+pub struct ResolvedAddedFolder {
+    pub path: PathBuf,
+    pub guard: Option<AddedFolderGuard>,
+    pub refreshed_token: Option<String>,
+}
+
+pub type AddedFolderResolver =
+    Arc<dyn Fn(&str) -> Result<ResolvedAddedFolder, GalleryBackendError> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GalleryFolderRoot {
@@ -31,15 +39,28 @@ pub struct GalleryFolderRoot {
     pub access_override: Option<GalleryAccessState>,
 }
 
+struct MountedAddedRoot {
+    root: GalleryFolderRoot,
+    _guard: Option<AddedFolderGuard>,
+}
+
 pub struct FsStore {
     roots: RwLock<Vec<GalleryFolderRoot>>,
+    added_roots: RwLock<Vec<MountedAddedRoot>>,
+    added_resolver: Option<AddedFolderResolver>,
     cloud_probe: Option<CloudStateProbe>,
     download_starter: Option<DownloadStarter>,
 }
 
 impl FsStore {
     pub fn new(roots: Vec<GalleryFolderRoot>) -> Self {
-        Self { roots: RwLock::new(roots), cloud_probe: None, download_starter: None }
+        Self {
+            roots: RwLock::new(roots),
+            added_roots: RwLock::new(Vec::new()),
+            added_resolver: None,
+            cloud_probe: None,
+            download_starter: None,
+        }
     }
 
     pub fn set_roots(&self, roots: Vec<GalleryFolderRoot>) {
@@ -47,7 +68,25 @@ impl FsStore {
     }
 
     pub fn roots(&self) -> Vec<GalleryFolderRoot> {
-        self.roots.read().map(|guard| guard.clone()).unwrap_or_default()
+        let mut out = self.roots.read().map(|guard| guard.clone()).unwrap_or_default();
+        if let Ok(added) = self.added_roots.read() {
+            out.extend(added.iter().map(|entry| entry.root.clone()));
+        }
+        out
+    }
+
+    fn resolve_added_token(&self, token: &str) -> Result<ResolvedAddedFolder, GalleryBackendError> {
+        if let Some(resolver) = &self.added_resolver {
+            return resolver(token);
+        }
+        if token.is_empty() {
+            return Err(GalleryBackendError::Unreachable("Added folder is unavailable".into()));
+        }
+        Ok(ResolvedAddedFolder {
+            path: PathBuf::from(token),
+            guard: None,
+            refreshed_token: None,
+        })
     }
 
     fn root_for(&self, folder: &FolderId) -> Result<GalleryFolderRoot, GalleryBackendError> {
@@ -79,7 +118,7 @@ impl FsStore {
         match fs::metadata(&root.path) {
             Ok(meta) => meta.is_dir(),
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                nearest_existing_ancestor_dir(&root.path).is_some()
+                root.role != FolderRole::Custom && nearest_existing_ancestor_dir(&root.path).is_some()
             }
             Err(_) => false,
         }
@@ -96,6 +135,9 @@ impl FsStore {
             Ok(_) if forced_ro || !can_write_dir(&root.path) => GalleryAccessState::ReadOnly,
             Ok(_) => GalleryAccessState::Ready,
             Err(err) if err.kind() == ErrorKind::NotFound => {
+                if root.role == FolderRole::Custom {
+                    return GalleryAccessState::Unreachable;
+                }
                 let Some(ancestor) = nearest_existing_ancestor_dir(&root.path) else {
                     return GalleryAccessState::Unreachable;
                 };
@@ -189,6 +231,9 @@ impl FsStore {
     }
 
     fn copy_path_no_replace(source: &Path, dest: &Path, name: &str) -> Result<(), GalleryBackendError> {
+        if fs::symlink_metadata(dest).is_ok() {
+            return Err(GalleryBackendError::AlreadyExists(name.to_owned()));
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| map_io_error(e, name))?;
         }
@@ -196,8 +241,20 @@ impl FsStore {
         atomic_publish_no_replace(
             dest,
             |buf| std::io::copy(&mut src, buf).map(drop).map_err(|e| e.to_string()),
-            || Ok(()),
-        ).map_err(|e| map_publish_error(e, name))
+            || {
+                if fs::symlink_metadata(dest).is_ok() {
+                    Err("ALREADY_EXISTS".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .map_err(|e| match e {
+            AtomicPublishError::Other(ref msg) if msg == "ALREADY_EXISTS" => {
+                GalleryBackendError::AlreadyExists(name.to_owned())
+            }
+            other => map_publish_error(other, name),
+        })
     }
 }
 
@@ -248,7 +305,7 @@ impl GalleryStore for FsStore {
             if src == dst { return Ok(()); }
             if let Some(parent) = dst.parent() { fs::create_dir_all(parent).map_err(|e| map_io_error(e, to_rel))?; }
             if src.is_dir() { return rename_no_replace(&src, &dst).map_err(|e| map_io_error(e, to_rel)); }
-            match move_no_replace(&src, &dst) {
+            match rename_no_replace(&src, &dst) {
                 Ok(()) => Ok(()),
                 Err(err) if is_cross_device(&err) => {
                     Self::copy_path_no_replace(&src, &dst, to_rel)?;
@@ -297,7 +354,7 @@ impl GalleryStore for FsStore {
 
     fn local_watch_roots(&self) -> Vec<PathBuf> {
         self.roots().into_iter()
-            .filter(|r| !matches!(r.access_override, Some(GalleryAccessState::Unreachable)))
+            .filter(|r| !matches!(r.access_override, Some(GalleryAccessState::Unreachable)) && !r.path.as_os_str().is_empty())
             .map(|r| r.path)
             .collect()
     }
@@ -322,7 +379,7 @@ impl GalleryStore for FsStore {
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| map_io_error(e, rel_path))?;
             }
-            match move_no_replace(staged_path, &dst) {
+            match rename_no_replace(staged_path, &dst) {
                 Ok(()) => {
                     if let Some(parent) = dst.parent() {
                         let _ = layer_core::atomic_file::sync_dir(parent);
@@ -346,6 +403,65 @@ impl GalleryStore for FsStore {
             ))
         })())
     }
+
+    fn set_added_folders(&self, folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> {
+        let mut mounted = Vec::with_capacity(folders.len());
+        let mut refreshed = Vec::new();
+        for saved in folders {
+            let kind = GalleryFolderKind::Added {
+                label: saved.label.clone(),
+                place: saved.place.clone(),
+            };
+            let entry = match self.resolve_added_token(&saved.token) {
+                Ok(resolved) => {
+                    if let Some(next_token) = resolved.refreshed_token
+                        && !next_token.is_empty()
+                        && next_token != saved.token
+                    {
+                        refreshed.push((saved.id.clone(), next_token));
+                    }
+                    MountedAddedRoot {
+                        root: GalleryFolderRoot {
+                            id: saved.id.clone(),
+                            role: FolderRole::Custom,
+                            kind,
+                            path: resolved.path,
+                            access_override: None,
+                        },
+                        _guard: resolved.guard,
+                    }
+                }
+                Err(_) => MountedAddedRoot {
+                    root: GalleryFolderRoot {
+                        id: saved.id.clone(),
+                        role: FolderRole::Custom,
+                        kind,
+                        path: PathBuf::new(),
+                        access_override: Some(GalleryAccessState::Unreachable),
+                    },
+                    _guard: None,
+                },
+            };
+            mounted.push(entry);
+        }
+        if let Ok(mut guard) = self.added_roots.write() {
+            *guard = mounted;
+        }
+        refreshed
+    }
+
+    fn is_primary_folder_token(&self, token: &str) -> bool {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let candidate = Path::new(trimmed);
+        self.roots.read().ok().is_some_and(|roots| {
+            roots
+                .iter()
+                .any(|root| root.role != FolderRole::Custom && !root.path.as_os_str().is_empty() && root.path == candidate)
+        })
+    }
 }
 
 pub type NativeGalleryBackend = FolderGallery<FsStore>;
@@ -353,6 +469,10 @@ pub type NativeGalleryBackend = FolderGallery<FsStore>;
 impl NativeGalleryBackend {
     pub fn new(roots: Vec<GalleryFolderRoot>, thumbnails: ThumbnailCache) -> Self {
         FolderGallery::with_disk_cache(FsStore::new(roots), thumbnails)
+    }
+    pub fn with_added_resolver(mut self, resolver: AddedFolderResolver) -> Self {
+        self.store_mut().added_resolver = Some(resolver);
+        self
     }
     pub fn with_cloud_probe(mut self, probe: CloudStateProbe) -> Self { self.store_mut().cloud_probe = Some(probe); self }
     pub fn with_download_starter(mut self, starter: DownloadStarter) -> Self { self.store_mut().download_starter = Some(starter); self }
@@ -415,8 +535,26 @@ fn map_string_error(message: String, name: &str) -> GalleryBackendError {
     }
 }
 
-fn is_cross_device(error: &std::io::Error) -> bool {
-    error.kind() == ErrorKind::CrossesDevices || matches!(error.raw_os_error(), Some(17 | 18))
+pub(crate) fn is_cross_device(error: &std::io::Error) -> bool {
+    if error.kind() == ErrorKind::AlreadyExists {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        const UNIX_EXDEV: i32 = 18;
+        error.kind() == ErrorKind::CrossesDevices
+            || error.raw_os_error() == Some(UNIX_EXDEV)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_NOT_SAME_DEVICE: i32 = 17;
+        error.kind() == ErrorKind::CrossesDevices
+            || error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        error.kind() == ErrorKind::CrossesDevices
+    }
 }
 
 fn nearest_existing_ancestor_dir(path: &Path) -> Option<&Path> {

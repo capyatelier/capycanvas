@@ -84,7 +84,8 @@ pub fn atomic_publish_no_replace(
     Ok(())
 }
 
-pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+#[cfg(unix)]
+fn try_rename_no_replace_syscall(from: &Path, to: &Path) -> std::io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::ffi::CString;
@@ -105,16 +106,14 @@ pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
             )
         };
         if rc == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
             Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
         ) {
-            fs::hard_link(from, to)?;
-            fs::remove_file(from)?;
-            return Ok(());
+            return Ok(false);
         }
         Err(err)
     }
@@ -136,37 +135,127 @@ pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
             .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "NUL byte in path"))?;
         let rc = unsafe { renamex_np(c_from.as_ptr(), c_to.as_ptr(), RENAME_EXCL) };
         if rc == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
             Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
         ) {
-            fs::hard_link(from, to)?;
-            fs::remove_file(from)?;
-            return Ok(());
+            return Ok(false);
         }
         Err(err)
     }
-    #[cfg(all(
-        unix,
-        not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios"
-        ))
-    ))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     {
-        fs::hard_link(from, to)?;
-        fs::remove_file(from)?;
-        Ok(())
+        let _ = (from, to);
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
+fn is_unsupported_link_errno(raw: Option<i32>) -> bool {
+    matches!(
+        raw,
+        Some(code)
+            if code == libc::ENOSYS
+                || code == libc::EOPNOTSUPP
+                || code == libc::ENOTSUP
+                || code == libc::EPERM
+                || code == libc::EINVAL
+    )
+}
+
+pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if try_rename_no_replace_syscall(from, to)? {
+            return Ok(());
+        }
+        move_no_replace_fallback(from, to)
     }
     #[cfg(windows)]
     {
         move_file_ex_w(from, to, 8)
     }
+}
+
+#[cfg(unix)]
+pub fn move_no_replace_fallback(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => {
+            fs::remove_file(from)?;
+            return Ok(());
+        }
+        Err(link_err) if link_err.kind() == ErrorKind::AlreadyExists => return Err(link_err),
+        Err(link_err) if is_unsupported_link_errno(link_err.raw_os_error()) => {}
+        Err(link_err) => return Err(link_err),
+    }
+    if from.is_dir() {
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(std::io::Error::new(ErrorKind::AlreadyExists, "Destination already exists"));
+        }
+        return fs::rename(from, to);
+    }
+    copy_create_new_and_remove(from, to)
+}
+
+#[cfg(unix)]
+fn copy_staged_no_replace_and_remove(
+    from: &Path,
+    to: &Path,
+    copy: impl FnOnce(&mut File, &mut File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::Error::new(ErrorKind::AlreadyExists, "Destination already exists"));
+    }
+    let parent = to
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut src = File::open(from)?;
+    let (temp_path, mut tmp) = create_temp_file(parent, ".capy-copy").map_err(|err| match err {
+        AtomicPublishError::Io(io) => io,
+        AtomicPublishError::AlreadyExists => {
+            std::io::Error::new(ErrorKind::AlreadyExists, "Temporary file already exists")
+        }
+        AtomicPublishError::Other(msg) => std::io::Error::other(msg),
+    })?;
+    let cleanup = TempCleanup(temp_path);
+    copy(&mut src, &mut tmp)?;
+    crate::package::session_store::sync_file(&tmp)?;
+    drop(tmp);
+    if !try_rename_no_replace_syscall(&cleanup.0, to)? {
+        match fs::hard_link(&cleanup.0, to) {
+            Ok(()) => {}
+            Err(link_err) if link_err.kind() == ErrorKind::AlreadyExists => return Err(link_err),
+            Err(link_err) if is_unsupported_link_errno(link_err.raw_os_error()) => {
+                if fs::symlink_metadata(to).is_ok() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "Destination already exists",
+                    ));
+                }
+                fs::rename(&cleanup.0, to)?;
+            }
+            Err(link_err) => return Err(link_err),
+        }
+    }
+    let _ = sync_parent_dir(parent);
+    fs::remove_file(from)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn copy_create_new_and_remove(from: &Path, to: &Path) -> std::io::Result<()> {
+    copy_staged_no_replace_and_remove(from, to, |src, tmp| {
+        std::io::copy(src, tmp).map(drop)
+    })
 }
 
 pub fn can_write_dir(path: &Path) -> bool {
@@ -583,6 +672,60 @@ mod tests {
             assert!(fs::read_dir(&ro_attr).unwrap().next().is_none());
             assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), before & !FILE_ATTRIBUTE_READONLY) }, 0);
         }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_create_new_and_remove_never_overwrites_existing_destination_and_moves_cleanly() {
+        let dir = std::env::temp_dir().join(format!("capy-atomic-fallback-{}", crate::PortableId::random()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("src.capy");
+        let existing = dir.join("existing.capy");
+        let fresh = dir.join("fresh.capy");
+        fs::write(&src, b"new-artwork").unwrap();
+        fs::write(&existing, b"original-artwork").unwrap();
+
+        let err = copy_create_new_and_remove(&src, &existing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).unwrap(), b"original-artwork");
+        assert_eq!(fs::read(&src).unwrap(), b"new-artwork");
+
+        copy_create_new_and_remove(&src, &fresh).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"new-artwork");
+        assert!(!src.exists());
+
+        assert!(is_unsupported_link_errno(Some(libc::ENOTSUP)));
+        assert!(is_unsupported_link_errno(Some(libc::EOPNOTSUPP)));
+        assert!(!is_unsupported_link_errno(Some(libc::EEXIST)));
+
+        let staged_src = dir.join("staged-src.capy");
+        let staged_dst = dir.join("staged-dst.capy");
+        fs::write(&staged_src, b"staged-bytes").unwrap();
+        let failed = copy_staged_no_replace_and_remove(&staged_src, &staged_dst, |_, tmp| {
+            assert!(!staged_dst.exists());
+            tmp.write_all(b"partial")?;
+            Err(std::io::Error::other("simulated crash"))
+        })
+        .unwrap_err();
+        assert_eq!(failed.kind(), ErrorKind::Other);
+        assert!(!staged_dst.exists());
+        assert_eq!(fs::read(&staged_src).unwrap(), b"staged-bytes");
+        assert!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with(".capy-copy"))
+        );
+
+        copy_staged_no_replace_and_remove(&staged_src, &staged_dst, |src_file, tmp| {
+            assert!(!staged_dst.exists());
+            std::io::copy(src_file, tmp).map(drop)
+        })
+        .unwrap();
+        assert_eq!(fs::read(&staged_dst).unwrap(), b"staged-bytes");
+        assert!(!staged_src.exists());
 
         fs::remove_dir_all(dir).unwrap();
     }

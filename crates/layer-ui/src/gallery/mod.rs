@@ -495,6 +495,8 @@ pub struct GalleryState {
     #[serde(default)]
     pub active_location: Option<FolderId>,
     pub folders: Vec<GalleryFolder>,
+    #[serde(default)]
+    pub subdirectories: Vec<(FolderId, String)>,
     pub drawings: Vec<GalleryDrawing>,
     #[serde(default)]
     pub pending_drawings: Vec<GalleryDrawing>,
@@ -934,14 +936,18 @@ impl GalleryState {
         path
     }
 
-    fn drawing_in_location(&self, drawing: &GalleryDrawing, location: Option<&FolderId>) -> bool {
+    fn folder_in_location(&self, folder_id: &FolderId, location: Option<&FolderId>) -> bool {
         match location {
             None => !self
                 .folders
                 .iter()
-                .any(|folder| folder.role == FolderRole::Custom && folder.id == drawing.id.folder),
-            Some(target) => &drawing.id.folder == target,
+                .any(|folder| folder.role == FolderRole::Custom && &folder.id == folder_id),
+            Some(target) => folder_id == target,
         }
+    }
+
+    fn drawing_in_location(&self, drawing: &GalleryDrawing, location: Option<&FolderId>) -> bool {
+        self.folder_in_location(&drawing.id.folder, location)
     }
 
     pub fn sidebar(&self, capabilities: GalleryCapabilities, localization: &Localizer) -> Vec<GallerySidebarEntry> {
@@ -1046,6 +1052,11 @@ impl GalleryState {
 
     fn stack_counts_for(&self, location: Option<&FolderId>) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (folder_id, name) in &self.subdirectories {
+            if self.folder_in_location(folder_id, location) {
+                counts.entry(name.clone()).or_insert(0);
+            }
+        }
         for drawing in self
             .effective_drawings()
             .filter(|d| d.deleted_ms.is_none() && self.drawing_in_location(d, location))
@@ -1107,6 +1118,11 @@ impl GalleryState {
 
     pub fn existing_stack_names(&self) -> Vec<&str> {
         let mut names: BTreeSet<&str> = BTreeSet::new();
+        for (folder_id, name) in &self.subdirectories {
+            if self.folder_in_location(folder_id, self.active_location.as_ref()) {
+                names.insert(name.as_str());
+            }
+        }
         for drawing in self
             .effective_drawings()
             .filter(|d| d.deleted_ms.is_none() && self.drawing_in_location(d, self.active_location.as_ref()))
@@ -1124,6 +1140,11 @@ impl GalleryState {
                 let mut items = Vec::new();
                 let mut stacks: BTreeMap<String, Vec<&GalleryDrawing>> = BTreeMap::new();
                 let mut trashed: Vec<&GalleryDrawing> = Vec::new();
+                for (folder_id, name) in &self.subdirectories {
+                    if self.folder_in_location(folder_id, self.active_location.as_ref()) {
+                        stacks.entry(name.clone()).or_default();
+                    }
+                }
                 for drawing in self.effective_drawings() {
                     if drawing.deleted_ms.is_some() {
                         trashed.push(drawing);

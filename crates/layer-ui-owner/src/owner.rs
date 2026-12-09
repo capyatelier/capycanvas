@@ -2445,6 +2445,9 @@ impl OwnerRuntime {
     fn lifecycle(&mut self, state: Lifecycle) {
         self.session.renderer_mut().set_hidden(!state.presents());
         self.needs_present |= state.presents();
+        if matches!(state, Lifecycle::Active) && self.close_state == WindowCloseState::Open {
+            self.on_gallery_watched();
+        }
         if let Some(background) = background_change(self.backgrounded, state) {
             self.backgrounded = background;
             if self.close_state == WindowCloseState::Open {

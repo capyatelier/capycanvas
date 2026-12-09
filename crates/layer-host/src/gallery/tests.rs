@@ -265,7 +265,7 @@ fn policy_crud_stacks_trash_restore_and_move_to_primary() {
 
     let stacked = block(b.move_to_stack(&[saved_a.id.clone(), renamed], "Seascapes")).unwrap();
     assert_eq!((stacked[0].1.entry.0.as_str(), stacked[1].1.entry.0.as_str()), ("Seascapes/Harbour.capy", "Seascapes/Harbour Dawn.capy"));
-    assert_eq!(block(b.rename_stack("Seascapes", "Ocean")).unwrap().len(), 2);
+    assert_eq!(block(b.rename_stack(None, "Seascapes", "Ocean")).unwrap().len(), 2);
     assert!(b.store().has_dir(&FolderId::primary(), "Ocean") && !b.store().has_dir(&FolderId::primary(), "Seascapes"));
 
     let ocean_a = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Ocean/Harbour.capy").unwrap() };
@@ -763,7 +763,7 @@ fn policy_unicode_case_collisions_never_overwrite_across_save_duplicate_import_m
 
         b.store().put_file(&FolderId::primary(), "studies/One.capy", bytes_a.clone(), 1_000);
         b.store().put_file(&FolderId::primary(), "portraits/Two.capy", bytes_b.clone(), 1_000);
-        assert!(matches!(block(b.rename_stack("portraits", "Studies")), Err(GalleryBackendError::AlreadyExists(_))));
+        assert!(matches!(block(b.rename_stack(None, "portraits", "Studies")), Err(GalleryBackendError::AlreadyExists(_))));
         let one_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("studies/One.capy").unwrap() };
         let same_dir = block(b.move_to_stack(std::slice::from_ref(&one_ref), "Studies")).unwrap();
         if case_insensitive {
@@ -1006,6 +1006,184 @@ fn staged_publish_requires_sync_and_never_reopens_staged_file() {
     }
     assert_eq!(saved.name, "SyncedNoReopen");
     assert_eq!(fs::read(dest).unwrap(), payload);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn is_cross_device_rejects_eexist_and_rename_collision_picks_next_name_without_copy() {
+    #[cfg(unix)]
+    {
+        const UNIX_EEXIST: i32 = 17;
+        const UNIX_EXDEV: i32 = 18;
+        assert!(!super::native::is_cross_device(&std::io::Error::from_raw_os_error(UNIX_EEXIST)));
+        assert!(super::native::is_cross_device(&std::io::Error::from_raw_os_error(UNIX_EXDEV)));
+    }
+    assert!(!super::native::is_cross_device(&std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exists",
+    )));
+
+    let dir = temp_dir("rename-eexist");
+    let primary = dir.join("primary");
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&primary).unwrap();
+    let backend = NativeGalleryBackend::new(
+        vec![GalleryFolderRoot {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::OnDevice,
+            path: primary.clone(),
+            access_override: None,
+        }],
+        ThumbnailCache::new(cache_dir),
+    );
+    let bytes_a = sample_package_bytes([128, 128], [200, 40, 40, 255]);
+    let bytes_b = sample_package_bytes([128, 128], [40, 200, 40, 255]);
+    let src_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Src.capy").unwrap() };
+    let dst_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Dst.capy").unwrap() };
+    write_pkg(&backend, &src_ref, None, "Desktop", bytes_a.clone()).unwrap();
+    write_pkg(&backend, &dst_ref, None, "Desktop", bytes_b.clone()).unwrap();
+
+    let err = block(backend.store().rename_no_replace(&FolderId::primary(), "Src.capy", "Dst.capy")).unwrap_err();
+    assert!(matches!(err, GalleryBackendError::AlreadyExists(_)));
+    assert_eq!(fs::read(primary.join("Dst.capy")).unwrap(), bytes_b);
+    assert_eq!(fs::read(primary.join("Src.capy")).unwrap(), bytes_a);
+    assert!(
+        fs::read_dir(&primary).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".capy-save")),
+        "EEXIST collision must never create a copy-fallback temp file"
+    );
+
+    fs::create_dir_all(primary.join("Comics")).unwrap();
+    fs::write(primary.join("Comics/Src.capy"), &bytes_b).unwrap();
+    let moved = block(backend.move_to_stack(std::slice::from_ref(&src_ref), "Comics")).unwrap();
+    assert_eq!(moved[0].1.entry.0, "Comics/Src 2.capy");
+    assert_eq!(fs::read(primary.join("Comics/Src.capy")).unwrap(), bytes_b);
+    assert_eq!(fs::read(primary.join("Comics/Src 2.capy")).unwrap(), bytes_a);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn added_folders_support_create_folder_cross_location_move_trash_restore_and_unavailable_state() {
+    let dir = temp_dir("added-folders");
+    let primary = dir.join("primary");
+    let added_dir = dir.join("external").join("Comics");
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&primary).unwrap();
+    fs::create_dir_all(&added_dir).unwrap();
+
+    let backend = NativeGalleryBackend::new(
+        vec![GalleryFolderRoot {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::OnDevice,
+            path: primary.clone(),
+            access_override: None,
+        }],
+        ThumbnailCache::new(cache_dir),
+    );
+    let added_id = FolderId("added-comics".into());
+    backend.set_added_folders(&[layer_ui::SavedAddedFolder {
+        id: added_id.clone(),
+        label: "Comics".into(),
+        place: Some("external".into()),
+        token: added_dir.to_string_lossy().into_owned(),
+    }]);
+    assert!(backend.local_watch_roots().contains(&added_dir));
+
+    let created_name = block(backend.create_folder(&added_id, "Issue 1")).unwrap();
+    assert_eq!(created_name, "Issue 1");
+    assert!(added_dir.join("Issue 1").is_dir());
+    let listing = block(backend.list(1_000)).unwrap();
+    assert!(listing.subfolders.contains(&(added_id.clone(), "Issue 1".into())));
+
+    let bytes = sample_package_bytes([200, 150], [30, 90, 210, 255]);
+    let src = block(backend.create_unique_entry(&FolderId::primary(), None, "Page")).unwrap();
+    write_pkg(&backend, &src, None, "Desktop", bytes.clone()).unwrap();
+
+    let moved = block(backend.move_to_location(std::slice::from_ref(&src), &added_id, Some("Issue 1"))).unwrap();
+    assert_eq!(moved[0].1.folder, added_id);
+    assert_eq!(moved[0].1.entry.0, "Issue 1/Page.capy");
+    assert!(!primary.join("Page.capy").exists());
+    assert_eq!(fs::read(added_dir.join("Issue 1/Page.capy")).unwrap(), bytes);
+
+    let trashed = block(backend.move_to_trash(std::slice::from_ref(&moved[0].1), 2_000)).unwrap();
+    assert_eq!(trashed[0].1.folder, added_id);
+    let restored = block(backend.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap();
+    assert_eq!(restored[0].1.folder, added_id);
+    assert_eq!(restored[0].1.entry.0, "Issue 1/Page.capy");
+
+    fs::remove_dir_all(&added_dir).unwrap();
+    let missing_listing = block(backend.list(3_000)).unwrap();
+    let folder = missing_listing.folders.iter().find(|f| f.id == added_id).expect("unavailable added folder remains listed");
+    assert_eq!(folder.access, GalleryAccessState::Unreachable);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rename_stack_scopes_to_location_and_leaves_added_folders_untouched() {
+    let dir = temp_dir("rename-stack-scope");
+    let primary = dir.join("primary");
+    let added_a = dir.join("added-a");
+    let added_b = dir.join("added-b");
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&primary).unwrap();
+    fs::create_dir_all(&added_a).unwrap();
+    fs::create_dir_all(&added_b).unwrap();
+    let backend = NativeGalleryBackend::new(
+        vec![GalleryFolderRoot {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::OnDevice,
+            path: primary.clone(),
+            access_override: None,
+        }],
+        ThumbnailCache::new(cache_dir),
+    );
+    let added_a_id = FolderId("added-a".into());
+    let added_b_id = FolderId("added-b".into());
+    backend.set_added_folders(&[
+        layer_ui::SavedAddedFolder {
+            id: added_a_id.clone(),
+            label: "Client A".into(),
+            place: None,
+            token: added_a.to_string_lossy().into_owned(),
+        },
+        layer_ui::SavedAddedFolder {
+            id: added_b_id.clone(),
+            label: "Client B".into(),
+            place: None,
+            token: added_b.to_string_lossy().into_owned(),
+        },
+    ]);
+
+    let bytes = sample_package_bytes([128, 128], [40, 120, 200, 255]);
+    let p_ref = block(backend.create_unique_entry(&FolderId::primary(), Some("Studies"), "One")).unwrap();
+    write_pkg(&backend, &p_ref, None, "Desktop", bytes.clone()).unwrap();
+    let a_ref = block(backend.create_unique_entry(&added_a_id, Some("Studies"), "Two")).unwrap();
+    write_pkg(&backend, &a_ref, None, "Desktop", bytes.clone()).unwrap();
+    let a_other = block(backend.create_unique_entry(&added_a_id, Some("Drafts"), "Three")).unwrap();
+    write_pkg(&backend, &a_other, None, "Desktop", bytes.clone()).unwrap();
+    let b_ref = block(backend.create_unique_entry(&added_b_id, Some("Drafts"), "Four")).unwrap();
+    write_pkg(&backend, &b_ref, None, "Desktop", bytes).unwrap();
+
+    let renamed_primary = block(backend.rename_stack(None, "Studies", "Finished")).unwrap();
+    assert_eq!(renamed_primary.len(), 1);
+    assert_eq!(renamed_primary[0].1.folder, FolderId::primary());
+    assert!(primary.join("Finished/One.capy").is_file());
+    assert!(!primary.join("Studies").exists());
+    assert!(added_a.join("Studies/Two.capy").is_file());
+
+    let err = block(backend.rename_stack(Some(&added_a_id), "Drafts", "Studies")).unwrap_err();
+    assert!(matches!(err, GalleryBackendError::AlreadyExists(_)));
+
+    let renamed_b = block(backend.rename_stack(Some(&added_b_id), "Drafts", "Studies")).unwrap();
+    assert_eq!(renamed_b.len(), 1);
+    assert_eq!(renamed_b[0].1.folder, added_b_id);
+    assert!(added_b.join("Studies/Four.capy").is_file());
+    assert!(added_a.join("Drafts/Three.capy").is_file());
 
     let _ = fs::remove_dir_all(&dir);
 }

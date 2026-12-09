@@ -58,11 +58,14 @@ pub use clock::{thread_cpu_ms, uptime_ns};
 #[cfg(target_vendor = "apple")]
 pub use presented::{PresentationFeedback, PresentedSink};
 pub use display::{DisplayColor, DisplaySample};
-pub use gallery_fs::{AppleCloudStatus, classify_cloud_status, should_use_icloud_container};
+pub use gallery_fs::{
+    AppleCloudStatus, BOOKMARK_TOKEN_PREFIX, classify_cloud_status, decode_bookmark_token,
+    encode_bookmark_token, should_use_icloud_container,
+};
 #[cfg(target_vendor = "apple")]
 pub use gallery_fs::{
-    bundle_identifier, icloud_documents_dir, probe_cloud_status, start_cloud_download,
-    watch_gallery_dirs,
+    bundle_identifier, create_folder_bookmark, icloud_documents_dir, probe_cloud_status,
+    resolve_folder_bookmark, start_cloud_download, watch_gallery_dirs,
 };
 pub use services::on_opened_files;
 #[cfg(target_vendor = "apple")]

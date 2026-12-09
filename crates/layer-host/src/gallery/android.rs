@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 const DEFAULT_FOLDER_NAME: &str = "Capy Canvas";
 const RELEASE_PACKAGE_NAMES: [&str; 2] = ["art.capycanvas", "art.capycanvas.editor"];
@@ -78,15 +78,26 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
 
+#[derive(Clone, Debug)]
+struct AddedSafFolder {
+    id: FolderId,
+    label: String,
+    place: Option<String>,
+    tree_uri: String,
+}
+
 pub struct SafStore<B: AndroidGalleryBridge + 'static> {
     bridge: Arc<B>,
     folder_name: String,
+    state_dir: PathBuf,
     saf_tree_file: PathBuf,
+    saved_tree_uri: RwLock<Option<String>>,
     trash_meta_file: PathBuf,
     temp_dir: PathBuf,
     fallback: FsStore,
-    index: Mutex<HashMap<String, IndexedEntry>>,
-    scan_cache: Mutex<Option<Vec<AndroidRawEntry>>>,
+    added: RwLock<Vec<AddedSafFolder>>,
+    index: Mutex<HashMap<FolderId, HashMap<String, IndexedEntry>>>,
+    scan_cache: Mutex<HashMap<FolderId, Vec<AndroidRawEntry>>>,
     write_lock: Mutex<()>,
     stamp: AtomicU64,
     temp_seq: AtomicU64,
@@ -98,14 +109,22 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
             id: FolderId::fallback(), role: FolderRole::Fallback,
             kind: GalleryFolderKind::OnDevice, path: roots.fallback_gallery(), access_override: None,
         };
+        let saf_tree_file = roots.state.join(SAF_TREE_FILE);
+        let initial_saved_tree = fs::read_to_string(&saf_tree_file)
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|uri| !uri.is_empty());
         Self {
             bridge, folder_name,
-            saf_tree_file: roots.state.join(SAF_TREE_FILE),
+            state_dir: roots.state.clone(),
+            saf_tree_file,
+            saved_tree_uri: RwLock::new(initial_saved_tree),
             trash_meta_file: roots.state.join(LOCAL_TRASH_META_FILE),
             temp_dir: roots.temp.join("gallery-stage"),
             fallback: FsStore::new(vec![fallback_root]),
+            added: RwLock::new(Vec::new()),
             index: Mutex::new(HashMap::new()),
-            scan_cache: Mutex::new(None),
+            scan_cache: Mutex::new(HashMap::new()),
             write_lock: Mutex::new(()),
             stamp: AtomicU64::new(1),
             temp_seq: AtomicU64::new(1),
@@ -114,19 +133,51 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
 
     pub fn notify_external_change(&self) { self.stamp.fetch_add(1, Ordering::Relaxed); }
     fn is_fallback(folder: &FolderId) -> bool { folder == &FolderId::fallback() }
-    fn ensure_primary(folder: &FolderId) -> Result<(), GalleryBackendError> {
-        if folder == &FolderId::primary() { Ok(()) } else { Err(GalleryBackendError::Unreachable("Drawings folder is unavailable".into())) }
-    }
     fn is_trash_meta(rel_path: &str) -> bool {
         let (dir, name) = split_rel(rel_path);
         dir == GALLERY_TRASH_DIR && name == GALLERY_TRASH_META_FILE
     }
 
+    fn trash_meta_path(&self, folder: &FolderId) -> PathBuf {
+        if folder == &FolderId::primary() {
+            self.trash_meta_file.clone()
+        } else {
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for byte in folder.0.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            self.state_dir.join(format!("gallery-trash-meta-{hash:016x}.json"))
+        }
+    }
+
+    fn resolve_target(&self, folder: &FolderId) -> Result<(String, Option<String>), GalleryBackendError> {
+        if folder == &FolderId::primary() {
+            return Ok((self.folder_name.clone(), self.active_tree_uri()));
+        }
+        let added = self.added.read().unwrap().iter().find(|f| &f.id == folder).cloned()
+            .ok_or_else(|| GalleryBackendError::Unreachable("Drawings folder is unavailable".into()))?;
+        if added.tree_uri.is_empty() || !self.bridge.has_saf_tree(&added.tree_uri) {
+            return Err(GalleryBackendError::Unreachable("Drawings folder is unavailable".into()));
+        }
+        Ok((added.label, Some(added.tree_uri)))
+    }
+
     fn active_tree_uri(&self) -> Option<String> {
         let raw = fs::read_to_string(&self.saf_tree_file).ok()?;
         let uri = raw.trim();
-        if uri.is_empty() { return None; }
-        if self.bridge.has_saf_tree(uri) { Some(uri.to_owned()) } else { let _ = fs::remove_file(&self.saf_tree_file); None }
+        if uri.is_empty() {
+            *self.saved_tree_uri.write().unwrap() = None;
+            return None;
+        }
+        if self.bridge.has_saf_tree(uri) {
+            *self.saved_tree_uri.write().unwrap() = Some(uri.to_owned());
+            Some(uri.to_owned())
+        } else {
+            let _ = fs::remove_file(&self.saf_tree_file);
+            *self.saved_tree_uri.write().unwrap() = None;
+            None
+        }
     }
 
     fn next_temp_path(&self, ext: &str) -> Result<PathBuf, GalleryBackendError> {
@@ -135,56 +186,62 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
         Ok(self.temp_dir.join(format!("stage-{}-{seq}.{ext}", std::process::id())))
     }
 
-    fn refresh_index(&self, entries: &[AndroidRawEntry]) {
+    fn refresh_index(&self, folder: &FolderId, entries: &[AndroidRawEntry]) {
         let mut guard = self.index.lock().unwrap();
-        guard.clear();
+        let map = guard.entry(folder.clone()).or_default();
+        map.clear();
         for e in entries.iter().filter(|e| !e.directory) {
-            guard.insert(e.rel_path.clone(), IndexedEntry { uri: e.uri.clone(), modified_ms: e.modified_ms, size: e.size });
+            map.insert(e.rel_path.clone(), IndexedEntry { uri: e.uri.clone(), modified_ms: e.modified_ms, size: e.size });
         }
     }
 
-    fn lookup_entry(&self, rel_path: &str, tree_uri: Option<&str>) -> Result<IndexedEntry, GalleryBackendError> {
-        if let Some(found) = self.index.lock().unwrap().get(rel_path).cloned() { return Ok(found); }
-        let listed = self.bridge.list(&self.folder_name, tree_uri)?;
-        self.refresh_index(&listed);
-        self.index.lock().unwrap().get(rel_path).cloned().ok_or_else(|| GalleryBackendError::NotFound(rel_path.to_owned()))
+    fn lookup_entry(&self, folder: &FolderId, folder_name: &str, tree_uri: Option<&str>, rel_path: &str) -> Result<IndexedEntry, GalleryBackendError> {
+        if let Some(found) = self.index.lock().unwrap().get(folder).and_then(|m| m.get(rel_path)).cloned() {
+            return Ok(found);
+        }
+        let listed = self.bridge.list(folder_name, tree_uri)?;
+        self.refresh_index(folder, &listed);
+        self.index.lock().unwrap().get(folder).and_then(|m| m.get(rel_path)).cloned()
+            .ok_or_else(|| GalleryBackendError::NotFound(rel_path.to_owned()))
     }
 
-    fn open_read_primary(&self, rel_path: &str) -> Result<StoreRead, GalleryBackendError> {
-        let tree_uri = self.active_tree_uri();
+    fn open_read_target(&self, folder: &FolderId, rel_path: &str) -> Result<StoreRead, GalleryBackendError> {
+        let (folder_name, tree_uri) = self.resolve_target(folder)?;
         if Self::is_trash_meta(rel_path) {
             if tree_uri.is_some()
-                && let Ok(entry) = self.lookup_entry(rel_path, tree_uri.as_deref())
+                && let Ok(entry) = self.lookup_entry(folder, &folder_name, tree_uri.as_deref(), rel_path)
                 && let Ok(file) = self.bridge.open_read(&entry.uri)
             {
                 let len = file.metadata().map_or(entry.size, |m| m.len());
                 return Ok(StoreRead::File { file, len });
             }
-            let meta = fs::metadata(&self.trash_meta_file).map_err(|e| {
+            let meta_path = self.trash_meta_path(folder);
+            let meta = fs::metadata(&meta_path).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound { GalleryBackendError::NotFound(e.to_string()) } else { GalleryBackendError::Io(e.to_string()) }
             })?;
-            return Ok(StoreRead::File { file: File::open(&self.trash_meta_file).map_err(|e| GalleryBackendError::Io(e.to_string()))?, len: meta.len() });
+            return Ok(StoreRead::File { file: File::open(&meta_path).map_err(|e| GalleryBackendError::Io(e.to_string()))?, len: meta.len() });
         }
-        let entry = self.lookup_entry(rel_path, tree_uri.as_deref())?;
+        let entry = self.lookup_entry(folder, &folder_name, tree_uri.as_deref(), rel_path)?;
         let file = self.bridge.open_read(&entry.uri)?;
         let len = file.metadata().map_err(|e| GalleryBackendError::Io(e.to_string()))?.len();
         Ok(StoreRead::File { file, len })
     }
 
-    fn write_primary(&self, rel_path: &str, no_replace: bool, expected: Option<&DestinationFingerprint>, write: WriteFn<'_>) -> Result<StoreWriteMeta, GalleryBackendError> {
-        let tree_uri = self.active_tree_uri();
+    fn write_target(&self, folder: &FolderId, rel_path: &str, no_replace: bool, expected: Option<&DestinationFingerprint>, write: WriteFn<'_>) -> Result<StoreWriteMeta, GalleryBackendError> {
+        let (folder_name, tree_uri) = self.resolve_target(folder)?;
         if Self::is_trash_meta(rel_path) && expected.is_none() {
             let mut bytes = Vec::new();
             let mut fp = FingerprintWriter::new(&mut bytes);
             write(&mut fp).map_err(GalleryBackendError::Io)?;
             let fingerprint = fp.finish();
-            if let Some(p) = self.trash_meta_file.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
-            atomic_replace(&self.trash_meta_file, &bytes).map_err(GalleryBackendError::Io)?;
+            let meta_path = self.trash_meta_path(folder);
+            if let Some(p) = meta_path.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
+            atomic_replace(&meta_path, &bytes).map_err(GalleryBackendError::Io)?;
             if tree_uri.is_some() {
                 let temp = self.next_temp_path("json")?;
                 let _g = TempFileGuard(temp.clone());
                 fs::write(&temp, &bytes).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
-                let _ = self.bridge.write_from_file(&self.folder_name, tree_uri.as_deref(), rel_path, &temp, false);
+                let _ = self.bridge.write_from_file(&folder_name, tree_uri.as_deref(), rel_path, &temp, false);
             }
             self.notify_external_change();
             return Ok(StoreWriteMeta { fingerprint, modified_ms: 0, bytes: bytes.len() as u64, local_path: None });
@@ -201,22 +258,22 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
         drop(buf);
         let _guard = self.write_lock.lock().unwrap();
         if let Some(expected_fp) = expected {
-            match self.observe_primary(rel_path, tree_uri.as_deref()) {
+            match self.observe_target(folder, &folder_name, rel_path, tree_uri.as_deref()) {
                 FileObservation::Present(actual) if actual == *expected_fp => {}
                 FileObservation::Missing => {}
                 FileObservation::Present(_) => return Err(GalleryBackendError::AlreadyExists("Conflict".into())),
                 FileObservation::Unreadable => return Err(GalleryBackendError::Unreachable("Drawings folder can't be reached".into())),
             }
         }
-        let reply = self.bridge.write_from_file(&self.folder_name, tree_uri.as_deref(), rel_path, &temp, no_replace)?;
-        self.index.lock().unwrap().insert(rel_path.to_owned(), IndexedEntry { uri: reply.uri, modified_ms: reply.modified_ms, size: reply.size });
+        let reply = self.bridge.write_from_file(&folder_name, tree_uri.as_deref(), rel_path, &temp, no_replace)?;
+        self.index.lock().unwrap().entry(folder.clone()).or_default().insert(rel_path.to_owned(), IndexedEntry { uri: reply.uri, modified_ms: reply.modified_ms, size: reply.size });
         self.notify_external_change();
         Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None })
     }
 
-    fn observe_primary(&self, rel_path: &str, tree_uri: Option<&str>) -> FileObservation {
-        let Ok(listed) = self.bridge.list(&self.folder_name, tree_uri) else { return FileObservation::Unreadable };
-        self.refresh_index(&listed);
+    fn observe_target(&self, folder: &FolderId, folder_name: &str, rel_path: &str, tree_uri: Option<&str>) -> FileObservation {
+        let Ok(listed) = self.bridge.list(folder_name, tree_uri) else { return FileObservation::Unreadable };
+        self.refresh_index(folder, &listed);
         let Some(entry) = listed.iter().find(|e| !e.directory && e.rel_path == rel_path) else { return FileObservation::Missing };
         let Ok(mut file) = self.bridge.open_read(&entry.uri) else { return FileObservation::Unreadable };
         let mut w = FingerprintWriter::new(std::io::sink());
@@ -233,6 +290,19 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
             kind: GalleryFolderKind::Documents { folder_name: name }, initial_access: GalleryAccessState::Ready,
         }];
         out.extend(self.fallback.folders());
+        for added in self.added.read().unwrap().iter() {
+            let access = if !added.tree_uri.is_empty() && self.bridge.has_saf_tree(&added.tree_uri) {
+                GalleryAccessState::Ready
+            } else {
+                GalleryAccessState::Unreachable
+            };
+            out.push(StoreFolder {
+                id: added.id.clone(),
+                role: FolderRole::Custom,
+                kind: GalleryFolderKind::Added { label: added.label.clone(), place: added.place.clone() },
+                initial_access: access,
+            });
+        }
         out
     }
 
@@ -244,28 +314,49 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         Self::is_fallback(folder).then(|| self.fallback.local_path(folder, rel_path)).flatten()
     }
 
+    fn set_added_folders(&self, folders: &[layer_ui::SavedAddedFolder]) -> Vec<(FolderId, String)> {
+        let next = folders
+            .iter()
+            .map(|saved| AddedSafFolder {
+                id: saved.id.clone(),
+                label: saved.label.clone(),
+                place: saved.place.clone(),
+                tree_uri: saved.token.trim().to_owned(),
+            })
+            .collect();
+        *self.added.write().unwrap() = next;
+        self.index.lock().unwrap().clear();
+        self.scan_cache.lock().unwrap().clear();
+        self.notify_external_change();
+        Vec::new()
+    }
+
+    fn is_primary_folder_token(&self, token: &str) -> bool {
+        let trimmed = token.trim();
+        !trimmed.is_empty() && self.saved_tree_uri.read().unwrap().as_deref() == Some(trimmed)
+    }
+
     fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
         if Self::is_fallback(folder) { return self.fallback.probe_access(folder); }
-        ready(if Self::ensure_primary(folder).is_ok() { GalleryAccessState::Ready } else { GalleryAccessState::Unreachable })
+        ready(if self.resolve_target(folder).is_ok() { GalleryAccessState::Ready } else { GalleryAccessState::Unreachable })
     }
 
     fn begin_list<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
         if Self::is_fallback(folder) { return ready(Ok(())); }
-        ready(Self::ensure_primary(folder).and_then(|()| {
-            let tree_uri = self.active_tree_uri();
-            let listed = self.bridge.list(&self.folder_name, tree_uri.as_deref())?;
-            self.refresh_index(&listed);
-            *self.scan_cache.lock().unwrap() = Some(listed);
+        ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
+            let listed = self.bridge.list(&folder_name, tree_uri.as_deref())?;
+            self.refresh_index(folder, &listed);
+            self.scan_cache.lock().unwrap().insert(folder.clone(), listed);
             Ok(())
         }))
     }
 
     fn end_list(&self, folder: &FolderId) {
-        if !Self::is_fallback(folder) { *self.scan_cache.lock().unwrap() = None; }
+        if !Self::is_fallback(folder) { self.scan_cache.lock().unwrap().remove(folder); }
     }
 
     fn access_after_list(&self, folder: &FolderId, base: GalleryAccessState, drawing_count: usize) -> GalleryAccessState {
-        if !Self::is_fallback(folder) && base == GalleryAccessState::Ready && self.active_tree_uri().is_none() && drawing_count == 0 {
+        if folder == &FolderId::primary() && base == GalleryAccessState::Ready && self.active_tree_uri().is_none() && drawing_count == 0 {
             GalleryAccessState::ReconnectAvailable
         } else {
             base
@@ -274,13 +365,12 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
 
     fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
         if Self::is_fallback(folder) { return self.fallback.list(folder, rel_dir); }
-        ready(Self::ensure_primary(folder).and_then(|()| {
-            let raw = match self.scan_cache.lock().unwrap().clone() {
+        ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
+            let raw = match self.scan_cache.lock().unwrap().get(folder).cloned() {
                 Some(list) => list,
                 None => {
-                    let tree_uri = self.active_tree_uri();
-                    let listed = self.bridge.list(&self.folder_name, tree_uri.as_deref())?;
-                    self.refresh_index(&listed);
+                    let listed = self.bridge.list(&folder_name, tree_uri.as_deref())?;
+                    self.refresh_index(folder, &listed);
                     listed
                 }
             };
@@ -291,14 +381,13 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
 
     fn open_read<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
         if Self::is_fallback(folder) { return self.fallback.open_read(folder, rel_path); }
-        ready(Self::ensure_primary(folder).and_then(|()| self.open_read_primary(rel_path)))
+        ready(self.open_read_target(folder, rel_path))
     }
 
     fn open_gallery_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
         if Self::is_fallback(folder) { return self.fallback.open_gallery_file(folder, rel_path); }
-        ready(Self::ensure_primary(folder).and_then(|()| {
-            let tree_uri = self.active_tree_uri();
-            let entry = self.lookup_entry(rel_path, tree_uri.as_deref())?;
+        ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
+            let entry = self.lookup_entry(folder, &folder_name, tree_uri.as_deref(), rel_path)?;
             let (bridge, uri) = (Arc::clone(&self.bridge), entry.uri.clone());
             Ok(OpenedGalleryFile {
                 name: split_rel(rel_path).1.to_owned(), uri: entry.uri, local_path: None, bytes_data: None,
@@ -310,20 +399,19 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
 
     fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
         if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.write_new(folder, rel_path, write); }
-        ready(Self::ensure_primary(folder).and_then(|()| self.write_primary(rel_path, true, None, write)))
+        ready(self.write_target(folder, rel_path, true, None, write))
     }
 
     fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
         if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.replace_checked(folder, rel_path, expected, write); }
-        ready(Self::ensure_primary(folder).and_then(|()| self.write_primary(rel_path, false, expected, write)))
+        ready(self.write_target(folder, rel_path, false, expected, write))
     }
 
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
         if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.rename_no_replace(folder, from_rel, to_rel); }
-        ready(Self::ensure_primary(folder).and_then(|()| {
-            let tree_uri = self.active_tree_uri();
-            self.bridge.rename(&self.folder_name, tree_uri.as_deref(), from_rel, to_rel, true)?;
-            self.index.lock().unwrap().clear();
+        ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
+            self.bridge.rename(&folder_name, tree_uri.as_deref(), from_rel, to_rel, true)?;
+            if let Some(map) = self.index.lock().unwrap().get_mut(folder) { map.clear(); }
             self.notify_external_change();
             Ok(())
         }))
@@ -331,16 +419,24 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
 
     fn remove<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, recursive: bool) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
         if Self::is_fallback(folder) { self.notify_external_change(); return self.fallback.remove(folder, rel_path, recursive); }
-        ready(Self::ensure_primary(folder).and_then(|()| {
-            let tree_uri = self.active_tree_uri();
+        ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
             if Self::is_trash_meta(rel_path) {
-                let _ = fs::remove_file(&self.trash_meta_file);
-                if tree_uri.is_some() { let _ = self.bridge.remove(&self.folder_name, tree_uri.as_deref(), rel_path, false); }
+                let _ = fs::remove_file(self.trash_meta_path(folder));
+                if tree_uri.is_some() { let _ = self.bridge.remove(&folder_name, tree_uri.as_deref(), rel_path, false); }
                 self.notify_external_change();
                 return Ok(());
             }
-            self.bridge.remove(&self.folder_name, tree_uri.as_deref(), rel_path, recursive)?;
-            self.index.lock().unwrap().remove(rel_path);
+            if !recursive && tree_uri.is_some() {
+                let prefix = format!("{rel_path}/");
+                let listed = self.bridge.list(&folder_name, tree_uri.as_deref())?;
+                if listed.iter().any(|e| e.directory && e.rel_path == rel_path)
+                    && listed.iter().any(|e| e.rel_path.starts_with(&prefix))
+                {
+                    return Err(GalleryBackendError::Io(format!("Directory is not empty: {rel_path}")));
+                }
+            }
+            self.bridge.remove(&folder_name, tree_uri.as_deref(), rel_path, recursive)?;
+            if let Some(map) = self.index.lock().unwrap().get_mut(folder) { map.remove(rel_path); }
             self.notify_external_change();
             Ok(())
         }))
@@ -348,17 +444,15 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
 
     fn mkdir<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
         if Self::is_fallback(folder) { return self.fallback.mkdir(folder, rel_dir); }
-        ready(Self::ensure_primary(folder).and_then(|()| {
-            let tree_uri = self.active_tree_uri();
-            self.bridge.mkdir(&self.folder_name, tree_uri.as_deref(), rel_dir)
+        ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
+            self.bridge.mkdir(&folder_name, tree_uri.as_deref(), rel_dir)
         }))
     }
 
     fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation> {
         if Self::is_fallback(folder) { return self.fallback.observe_file(folder, rel_path, expected); }
-        if Self::ensure_primary(folder).is_err() { return ready(FileObservation::Unreadable); }
-        let tree_uri = self.active_tree_uri();
-        ready(self.observe_primary(rel_path, tree_uri.as_deref()))
+        let Ok((folder_name, tree_uri)) = self.resolve_target(folder) else { return ready(FileObservation::Unreadable) };
+        ready(self.observe_target(folder, &folder_name, rel_path, tree_uri.as_deref()))
     }
 
     fn reconnect_folder<'a>(&'a self, uri: &'a str, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
@@ -369,6 +463,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
             }
             if let Some(p) = self.saf_tree_file.parent() { fs::create_dir_all(p).map_err(|e| GalleryBackendError::Io(e.to_string()))?; }
             atomic_replace(&self.saf_tree_file, trimmed.as_bytes()).map_err(GalleryBackendError::Io)?;
+            *self.saved_tree_uri.write().unwrap() = Some(trimmed.to_owned());
             self.index.lock().unwrap().clear();
             self.notify_external_change();
             Ok(())
@@ -379,7 +474,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         if Self::is_fallback(folder) {
             return self.fallback.stage_dir(folder, rel_dir);
         }
-        ready(Self::ensure_primary(folder).and_then(|()| {
+        ready(self.resolve_target(folder).and_then(|_| {
             fs::create_dir_all(&self.temp_dir).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
             Ok(Some(self.temp_dir.clone()))
         }))
@@ -396,17 +491,16 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
             self.notify_external_change();
             return self.fallback.publish_staged_path(folder, staged_path, rel_path, fingerprint);
         }
-        ready(Self::ensure_primary(folder).and_then(|()| {
-            let tree_uri = self.active_tree_uri();
+        ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
             let _guard = self.write_lock.lock().unwrap();
             let reply = self.bridge.write_from_file(
-                &self.folder_name,
+                &folder_name,
                 tree_uri.as_deref(),
                 rel_path,
                 staged_path,
                 true,
             )?;
-            self.index.lock().unwrap().insert(
+            self.index.lock().unwrap().entry(folder.clone()).or_default().insert(
                 rel_path.to_owned(),
                 IndexedEntry {
                     uri: reply.uri,
@@ -697,6 +791,148 @@ mod tests {
         assert!(!bridge.mediastore_dir.join("Aborted.capy").exists());
         assert!(!cancelled_path.exists());
         assert_eq!(budget.removal("android-temp").0, payload.len() as u64 * 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saf_store_added_folder_lists_writes_creates_folder_and_marks_revoked_tree_unreachable() {
+        let root = std::env::temp_dir().join(format!("capy-android-added-{}", PortableId::random()));
+        fs::create_dir_all(&root).unwrap();
+        let roots = StorageRoots::within(&root.join("app"));
+        let bridge = Arc::new(MockAndroidBridge::new(&root));
+        bridge.saf_granted.store(true, Ordering::Release);
+        let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
+
+        let added_id = FolderId("added-sd".into());
+        backend.set_added_folders(&[layer_ui::SavedAddedFolder {
+            id: added_id.clone(),
+            label: "Sketchbook".into(),
+            place: Some("SD card".into()),
+            token: "content://saf/tree".into(),
+        }]);
+
+        let folder_name = pollster::block_on(backend.create_folder(&added_id, "Portraits")).unwrap();
+        assert_eq!(folder_name, "Portraits");
+        let entry = pollster::block_on(backend.create_unique_entry(&added_id, Some("Portraits"), "Head")).unwrap();
+        pollster::block_on(backend.write_package(
+            &entry,
+            None,
+            "Tablet",
+            Box::new(|w| w.write_all(b"saf-added-bytes").map_err(|e| e.to_string())),
+        )).unwrap();
+
+        let listed = pollster::block_on(backend.list(1_000)).unwrap();
+        assert!(listed.folders.iter().any(|f| f.id == added_id && f.access == GalleryAccessState::Ready));
+        assert!(listed.subfolders.contains(&(added_id.clone(), "Portraits".into())));
+        assert!(listed.entries.iter().any(|e| e.drawing.id == entry));
+
+        bridge.saf_granted.store(false, Ordering::Release);
+        let revoked = pollster::block_on(backend.list(2_000)).unwrap();
+        assert!(revoked.folders.iter().any(|f| f.id == added_id && f.access == GalleryAccessState::Unreachable));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saf_added_folder_never_recursively_deletes_user_subfolders_when_pruning_stack() {
+        struct RecursiveDeleteBridge {
+            root: PathBuf,
+        }
+        impl AndroidGalleryBridge for RecursiveDeleteBridge {
+            fn list(&self, _: &str, tree: Option<&str>) -> Result<Vec<AndroidRawEntry>, GalleryBackendError> {
+                if tree != Some("content://saf/comics") {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::new();
+                for child in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+                    let name = child.file_name().to_string_lossy().into_owned();
+                    let path = child.path();
+                    if path.is_dir() {
+                        out.push(AndroidRawEntry { rel_path: name.clone(), directory: true, size: 0, modified_ms: 0, uri: format!("mock://{}", path.display()) });
+                        for grand in fs::read_dir(&path).into_iter().flatten().flatten() {
+                            let gname = grand.file_name().to_string_lossy().into_owned();
+                            let gpath = grand.path();
+                            let rel = format!("{name}/{gname}");
+                            if gpath.is_dir() {
+                                out.push(AndroidRawEntry { rel_path: rel, directory: true, size: 0, modified_ms: 0, uri: format!("mock://{}", gpath.display()) });
+                            } else if let Ok(meta) = grand.metadata() {
+                                out.push(AndroidRawEntry { rel_path: rel, directory: false, size: meta.len(), modified_ms: 1_000, uri: format!("mock://{}", gpath.display()) });
+                            }
+                        }
+                    } else if let Ok(meta) = child.metadata() {
+                        out.push(AndroidRawEntry { rel_path: name, directory: false, size: meta.len(), modified_ms: 1_000, uri: format!("mock://{}", path.display()) });
+                    }
+                }
+                Ok(out)
+            }
+            fn has_saf_tree(&self, uri: &str) -> bool { uri == "content://saf/comics" }
+            fn initial_tree_uri(&self, _: &str) -> Option<String> { None }
+            fn open_read(&self, uri: &str) -> Result<File, GalleryBackendError> {
+                File::open(uri.strip_prefix("mock://").unwrap_or(uri))
+                    .map_err(|e| GalleryBackendError::NotFound(e.to_string()))
+            }
+            fn write_from_file(&self, _: &str, _: Option<&str>, rel: &str, temp: &Path, no_replace: bool) -> Result<AndroidWriteReply, GalleryBackendError> {
+                let dst = self.root.join(rel);
+                if no_replace && dst.exists() { return Err(GalleryBackendError::AlreadyExists(rel.to_owned())); }
+                if let Some(p) = dst.parent() { fs::create_dir_all(p).unwrap(); }
+                fs::copy(temp, &dst).unwrap();
+                let m = fs::metadata(&dst).unwrap();
+                Ok(AndroidWriteReply { size: m.len(), modified_ms: 2_000, uri: format!("mock://{}", dst.display()) })
+            }
+            fn rename(&self, _: &str, _: Option<&str>, from: &str, to: &str, no_replace: bool) -> Result<(), GalleryBackendError> {
+                let (src, dst) = (self.root.join(from), self.root.join(to));
+                if !src.exists() { return Err(GalleryBackendError::NotFound(from.to_owned())); }
+                if no_replace && dst.exists() { return Err(GalleryBackendError::AlreadyExists(to.to_owned())); }
+                if let Some(p) = dst.parent() { fs::create_dir_all(p).unwrap(); }
+                fs::rename(&src, &dst).map_err(|e| GalleryBackendError::Io(e.to_string()))
+            }
+            fn remove(&self, _: &str, _: Option<&str>, rel: &str, _recursive: bool) -> Result<(), GalleryBackendError> {
+                let target = self.root.join(rel);
+                if !target.exists() { return Ok(()); }
+                if target.is_dir() { fs::remove_dir_all(&target) } else { fs::remove_file(&target) }
+                    .map_err(|e| GalleryBackendError::Io(e.to_string()))
+            }
+            fn mkdir(&self, _: &str, _: Option<&str>, rel: &str) -> Result<(), GalleryBackendError> {
+                fs::create_dir_all(self.root.join(rel)).map_err(|e| GalleryBackendError::Io(e.to_string()))
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("capy-android-saf-nodelete-{}", PortableId::random()));
+        let comics = root.join("comics");
+        let refs_dir = comics.join("Chapter 1").join("refs");
+        fs::create_dir_all(&refs_dir).unwrap();
+        let ref_jpg = refs_dir.join("ref.jpg");
+        fs::write(&ref_jpg, b"precious-user-reference-image").unwrap();
+        let roots = StorageRoots::within(&root.join("app"));
+        let bridge = Arc::new(RecursiveDeleteBridge { root: comics.clone() });
+        let backend = AndroidGalleryBackend::new(bridge, "Capy Canvas Test".into(), &roots);
+        let added = FolderId("added-comics".into());
+        backend.set_added_folders(&[layer_ui::SavedAddedFolder {
+            id: added.clone(),
+            label: "Comics".into(),
+            place: None,
+            token: "content://saf/comics".into(),
+        }]);
+
+        let page = pollster::block_on(backend.create_unique_entry(&added, Some("Chapter 1"), "Page")).unwrap();
+        pollster::block_on(backend.write_package(
+            &page,
+            None,
+            "Tablet",
+            Box::new(|w| w.write_all(b"page-bytes").map_err(|e| e.to_string())),
+        )).unwrap();
+
+        let err = pollster::block_on(backend.store().remove(&added, "Chapter 1", false)).unwrap_err();
+        assert!(matches!(err, GalleryBackendError::Io(_)));
+        assert_eq!(fs::read(&ref_jpg).unwrap(), b"precious-user-reference-image");
+
+        let moved = pollster::block_on(backend.unstack(std::slice::from_ref(&page))).unwrap();
+        assert_eq!(moved[0].1.entry.0, "Page.capy");
+        assert_eq!(fs::read(&ref_jpg).unwrap(), b"precious-user-reference-image");
+
+        let restacked = pollster::block_on(backend.move_to_stack(&[moved[0].1.clone()], "Chapter 1")).unwrap();
+        let _ = pollster::block_on(backend.move_to_trash(&[restacked[0].1.clone()], 5_000)).unwrap();
+        assert_eq!(fs::read(&ref_jpg).unwrap(), b"precious-user-reference-image");
 
         let _ = fs::remove_dir_all(&root);
     }

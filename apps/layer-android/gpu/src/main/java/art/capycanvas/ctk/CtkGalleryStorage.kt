@@ -135,7 +135,7 @@ object CtkGalleryStorage {
     ): String {
         return try {
             if (!treeUriString.isNullOrBlank()) {
-                removeSaf(context, Uri.parse(treeUriString), relPath)
+                removeSaf(context, Uri.parse(treeUriString), relPath, recursive)
             } else {
                 removeMediaStore(context, folderName, relPath, recursive)
             }
@@ -387,9 +387,13 @@ object CtkGalleryStorage {
             if (isDir) {
                 out += "D\t${child.name}\t0\t0\t$docUri"
                 for (grand in querySafChildren(context, treeUri, child.docId)) {
-                    if (grand.name.startsWith(".tmp-") || grand.mime == MIME_DIR) continue
+                    if (grand.name.startsWith(".tmp-")) continue
                     val grandUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, grand.docId).toString()
-                    out += "F\t${child.name}/${grand.name}\t${grand.size}\t${grand.modifiedMs}\t$grandUri"
+                    if (grand.mime == MIME_DIR) {
+                        out += "D\t${child.name}/${grand.name}\t0\t0\t$grandUri"
+                    } else {
+                        out += "F\t${child.name}/${grand.name}\t${grand.size}\t${grand.modifiedMs}\t$grandUri"
+                    }
                 }
             } else {
                 out += "F\t${child.name}\t${child.size}\t${child.modifiedMs}\t$docUri"
@@ -499,9 +503,12 @@ object CtkGalleryStorage {
         }
     }
 
-    private fun removeSaf(context: Context, treeUri: Uri, relPath: String) {
+    private fun removeSaf(context: Context, treeUri: Uri, relPath: String, recursive: Boolean) {
         val (parentId, leaf) = resolveSafParentAndLeaf(context, treeUri, relPath, false) ?: return
         val found = findSafChild(context, treeUri, parentId, leaf) ?: return
+        if (found.mime == MIME_DIR && !recursive && querySafChildren(context, treeUri, found.docId).isNotEmpty()) {
+            throw IOException("Directory is not empty: $relPath")
+        }
         val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, found.docId)
         DocumentsContract.deleteDocument(context.contentResolver, uri)
     }
