@@ -24,13 +24,13 @@ mod host {
         ROOTS.get_or_init(|| StorageRoots::resolve(|| {
             let library = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library")).ok_or("HOME is not set")?;
             let support = library.join("Application Support").join(APP_ID);
-            Ok(StorageRoots {
-                config: support.clone(),
-                data: support.clone(),
-                state: support.join("State"),
-                cache: library.join("Caches").join(APP_ID),
-                temp: std::env::temp_dir().join(APP_ID),
-            })
+            Ok(StorageRoots::new(
+                support.clone(),
+                support.clone(),
+                support.join("State"),
+                library.join("Caches").join(APP_ID),
+                std::env::temp_dir().join(APP_ID),
+            ))
         })).as_ref().map_err(Clone::clone)
     }
 

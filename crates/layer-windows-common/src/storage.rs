@@ -62,13 +62,13 @@ fn platform(folder: &str) -> Result<StorageRoots, String> {
         Ok(package) => {
             let folder = |folder: windows::core::Result<StorageFolder>| folder.and_then(|f| f.Path()).map(path).map_err(unavailable);
             let local = folder(package.LocalFolder())?;
-            Ok(StorageRoots {
-                config: local.clone(),
-                data: local.clone(),
-                state: local,
-                cache: folder(package.LocalCacheFolder())?,
-                temp: folder(package.TemporaryFolder())?,
-            })
+            Ok(StorageRoots::new(
+                local.clone(),
+                local.clone(),
+                local,
+                folder(package.LocalCacheFolder())?,
+                folder(package.TemporaryFolder())?,
+            ))
         }
         Err(error) if error.code() == APPMODEL_ERROR_NO_PACKAGE.to_hresult() => {
             let user = UserDataPaths::GetDefault().map_err(unavailable)?;
@@ -79,13 +79,13 @@ fn platform(folder: &str) -> Result<StorageRoots, String> {
             if length == 0 || length >= temp.len() {
                 return Err("App storage is unavailable (no temporary folder)".into());
             }
-            Ok(StorageRoots {
-                config: named(path(user.RoamingAppData().map_err(unavailable)?)),
-                data: local.clone(),
-                state: local.clone(),
-                cache: local.join("Cache"),
-                temp: PathBuf::from(OsString::from_wide(&temp[..length])).join(folder),
-            })
+            Ok(StorageRoots::new(
+                named(path(user.RoamingAppData().map_err(unavailable)?)),
+                local.clone(),
+                local.clone(),
+                local.join("Cache"),
+                PathBuf::from(OsString::from_wide(&temp[..length])).join(folder),
+            ))
         }
         Err(error) => Err(unavailable(error)),
     }

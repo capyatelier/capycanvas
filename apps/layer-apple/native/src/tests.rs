@@ -395,8 +395,8 @@ fn storage_names_every_store_within_the_folders_it_is_given() {
     let directory = std::env::var_os("CAPY_STORAGE_DIR").map(std::path::PathBuf::from);
     let roots = match &directory {
         Some(directory) => layer_host::StorageRoots::within(&temp.join(directory)),
-        None => layer_host::StorageRoots { config: support.clone(), data: support.clone(),
-            state: support.join("State"), cache: temp.join("capy-apple-storage/caches"), temp: temp.clone() },
+        None => layer_host::StorageRoots::new(support.clone(), support.clone(),
+            support.join("State"), temp.join("capy-apple-storage/caches"), temp.clone()),
     };
     let installation = stateless(capy_apple_storage, json!({"platform": {"config": support, "data": support,
         "state": support.join("State"), "cache": temp.join("capy-apple-storage/caches"), "temp": temp}}).to_string());

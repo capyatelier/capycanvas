@@ -343,7 +343,7 @@ fn storage_roots(
     let mut path = |value: &JString| env.get_string(value).map(|text| PathBuf::from(String::from(text))).map_err(|error| error.to_string());
     let (files, no_backup, cache) = (path(files)?, path(no_backup)?, path(cache)?);
     let roots = StorageRoots::resolve(|| {
-        Ok(StorageRoots { config: files.clone(), data: files, state: no_backup, temp: cache.join("temp"), cache })
+        Ok(StorageRoots::new(files.clone(), files, no_backup, cache.clone(), cache.join("temp")))
     })?;
     Ok((roots, None))
 }

@@ -11,17 +11,27 @@ pub struct StorageRoots {
     pub state: PathBuf,
     pub cache: PathBuf,
     pub temp: PathBuf,
+    gallery_override: Option<PathBuf>,
 }
 
 impl StorageRoots {
+    pub fn new(config: PathBuf, data: PathBuf, state: PathBuf, cache: PathBuf, temp: PathBuf) -> Self {
+        Self { config, data, state, cache, temp, gallery_override: None }
+    }
+
     pub fn within(directory: &Path) -> Self {
-        Self {
-            config: directory.join("config"),
-            data: directory.join("data"),
-            state: directory.join("state"),
-            cache: directory.join("cache"),
-            temp: directory.join("temp"),
-        }
+        Self::new(
+            directory.join("config"),
+            directory.join("data"),
+            directory.join("state"),
+            directory.join("cache"),
+            directory.join("temp"),
+        )
+    }
+
+    pub fn with_gallery_override(mut self, directory: PathBuf) -> Self {
+        self.gallery_override = Some(directory);
+        self
     }
 
     /// `CAPY_STORAGE_DIR` replaces the platform folders with one private folder;
@@ -38,8 +48,13 @@ impl StorageRoots {
 
     fn chosen(directory: Option<PathBuf>, platform: impl FnOnce() -> Result<Self, String>) -> Result<Self, String> {
         let roots = match directory {
-            Some(directory) if directory.is_absolute() => Self::within(&directory),
-            Some(name) => Self::within(&platform()?.temp.join(name)),
+            Some(directory) if directory.is_absolute() => {
+                Self::within(&directory).with_gallery_override(directory.join("gallery"))
+            }
+            Some(name) => {
+                let target = platform()?.temp.join(name);
+                Self::within(&target).with_gallery_override(target.join("gallery"))
+            }
             None => platform()?,
         };
         if [&roots.config, &roots.data, &roots.state, &roots.cache, &roots.temp]
@@ -95,8 +110,7 @@ impl StorageRoots {
         self.data.join("gallery")
     }
     pub fn test_gallery_override(&self) -> Option<PathBuf> {
-        std::env::var_os(STORAGE_OVERRIDE)?;
-        Some(self.data.parent().unwrap_or(&self.data).join("gallery"))
+        self.gallery_override.clone()
     }
 }
 
@@ -232,19 +246,50 @@ mod tests {
     fn a_relative_override_is_a_folder_in_the_platform_temporary_folder() {
         let app = std::env::temp_dir().join("app"); let private = std::env::temp_dir().join("private");
         let platform = || Ok(StorageRoots::within(&app));
-        assert_eq!(
-            StorageRoots::chosen(Some("capy-test".into()), platform).unwrap(),
-            StorageRoots::within(&app.join("temp/capy-test"))
-        );
-        assert_eq!(
-            StorageRoots::chosen(Some(private.clone()), || Err("unused".into())).unwrap(),
-            StorageRoots::within(&private)
-        );
+        let relative = StorageRoots::chosen(Some("capy-test".into()), platform).unwrap();
+        let relative_target = app.join("temp/capy-test");
+        assert_eq!(relative, StorageRoots::within(&relative_target).with_gallery_override(relative_target.join("gallery")));
+        assert_eq!(relative.test_gallery_override(), Some(relative_target.join("gallery")));
+        let absolute = StorageRoots::chosen(Some(private.clone()), || Err("unused".into())).unwrap();
+        assert_eq!(absolute, StorageRoots::within(&private).with_gallery_override(private.join("gallery")));
+        assert_eq!(absolute.test_gallery_override(), Some(private.join("gallery")));
+        assert_eq!(StorageRoots::within(&private).test_gallery_override(), None);
+        assert_eq!(StorageRoots::chosen(None, platform).unwrap().test_gallery_override(), None);
     }
 
     #[test]
     fn relative_platform_folders_are_refused() {
         let relative = StorageRoots { state: PathBuf::from("state"), ..StorageRoots::within(&std::env::temp_dir().join("capy")) };
         assert!(StorageRoots::chosen(None, || Ok(relative)).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn within_ignores_ambient_storage_override_env() {
+        let sentinel = "CAPY_STORAGE_OVERRIDE_SUBPROCESS_TEST";
+        if std::env::var_os(sentinel).is_none() {
+            let env_dir = std::env::temp_dir().join(format!("capy-ambient-env-{}", std::process::id()));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "storage::tests::within_ignores_ambient_storage_override_env"])
+                .env(sentinel, "1")
+                .env(STORAGE_OVERRIDE, &env_dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let env_dir = PathBuf::from(std::env::var_os(STORAGE_OVERRIDE).unwrap());
+        let other = std::env::temp_dir().join(format!("capy-explicit-within-{}", std::process::id()));
+        assert_eq!(StorageRoots::within(&other).test_gallery_override(), None);
+        let resolved = StorageRoots::chosen(std::env::var_os(STORAGE_OVERRIDE).map(PathBuf::from), || {
+            Err("unused".into())
+        })
+        .unwrap();
+        assert_eq!(resolved.test_gallery_override(), Some(env_dir.join("gallery")));
     }
 }

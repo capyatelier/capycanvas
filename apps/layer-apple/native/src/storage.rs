@@ -27,8 +27,8 @@ fn resolve(request: &Value) -> Result<Value, String> {
         request["platform"][kind].as_str().map(PathBuf::from).ok_or("App storage folders are unavailable")
     };
     locations(StorageRoots::resolve(|| {
-        Ok(StorageRoots { config: folder("config")?, data: folder("data")?, state: folder("state")?,
-            cache: folder("cache")?, temp: folder("temp")? })
+        Ok(StorageRoots::new(folder("config")?, folder("data")?, folder("state")?,
+            folder("cache")?, folder("temp")?))
     })?)
 }
 

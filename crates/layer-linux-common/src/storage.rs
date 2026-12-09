@@ -18,13 +18,13 @@ fn xdg_dir(env: impl Fn(&str) -> Option<OsString>, key: &str, fallback: &str) ->
 }
 fn xdg_roots(env: impl Fn(&str) -> Option<OsString>) -> Result<StorageRoots, String> {
     let cache = xdg_dir(&env, "XDG_CACHE_HOME", ".cache")?.join(FOLDER);
-    Ok(StorageRoots {
-        config: xdg_dir(&env, "XDG_CONFIG_HOME", ".config")?.join(FOLDER),
-        data: xdg_dir(&env, "XDG_DATA_HOME", ".local/share")?.join(FOLDER),
-        state: xdg_dir(&env, "XDG_STATE_HOME", ".local/state")?.join(FOLDER),
-        temp: cache.join("temp"),
-        cache,
-    })
+    Ok(StorageRoots::new(
+        xdg_dir(&env, "XDG_CONFIG_HOME", ".config")?.join(FOLDER),
+        xdg_dir(&env, "XDG_DATA_HOME", ".local/share")?.join(FOLDER),
+        xdg_dir(&env, "XDG_STATE_HOME", ".local/state")?.join(FOLDER),
+        cache.clone(),
+        cache.join("temp"),
+    ))
 }
 
 pub fn roots() -> Option<&'static StorageRoots> { installation_roots().ok().flatten() }
@@ -346,6 +346,15 @@ mod tests {
             Some(layer_ui::gallery::GalleryAccessState::Unreachable)
         );
         assert_eq!(fp_none[1].access_override, None);
+
+        let override_dir = PathBuf::from("/home/painter/.local/share/capycanvas-test/gallery");
+        let overridden = gallery_roots_with(
+            &roots.clone().with_gallery_override(override_dir.clone()),
+            Some(PathBuf::from("/home/painter/Documents/Capy Canvas")),
+            None,
+        );
+        assert_eq!(overridden.len(), 1);
+        assert_eq!(overridden[0].path, override_dir);
     }
 
     #[test]
