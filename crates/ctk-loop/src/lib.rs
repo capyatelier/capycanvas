@@ -502,6 +502,23 @@ pub fn notify_when_drained(lane: JobLane, drained: impl FnOnce() + MaybeSend + '
     Arc::new(DrainingLane { lane, notice: Mutex::new(DrainNotice(Some(Box::new(drained)))) })
 }
 
+struct StoppedLane;
+
+impl JobRunner for StoppedLane {
+    fn submit(&self, _job: Job) -> bool {
+        false
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn spawn(&self, _job: AsyncJob) -> bool {
+        false
+    }
+}
+
+pub fn stopped_lane() -> JobLane {
+    Arc::new(StoppedLane)
+}
+
 pub trait LoopHost: Send + Sync + 'static {
     fn clock(&self) -> Arc<dyn RuntimeClock>;
     fn register(&self, stage: LoopStage, name: &'static str) -> Result<LoopSlot, String>;
@@ -915,6 +932,15 @@ mod tests {
         release.send(()).unwrap();
         let order: Vec<_> = (0..3).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
         assert_eq!(order, ["capture dropped", "follow-up", "drained"]);
+    }
+
+    #[test]
+    fn a_stopped_lane_refuses_jobs_and_fails_requests_at_once() {
+        let lane = stopped_lane();
+        assert!(!lane.submit(Box::new(|| unreachable!())));
+        let (tx, rx) = mpsc::channel();
+        lane.request(|| false, || unreachable!(), move |outcome: Outcome<()>| tx.send(outcome).unwrap());
+        assert_eq!(rx.try_recv().unwrap(), Outcome::Failed("The job lane stopped before the job ran".into()));
     }
 
     #[test]

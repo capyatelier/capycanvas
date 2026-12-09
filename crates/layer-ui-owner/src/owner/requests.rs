@@ -442,6 +442,7 @@ fn requester<'a>(tabs: &'a mut Tabs, active: &'a mut Session, id: RequestId) -> 
 pub(super) struct HostRequests {
     worker: JobLane,
     previews: JobLane,
+    lane_work: std::sync::Weak<()>,
     psd_worker: Option<WorkerLane>,
     psd_worker_job: std::cell::Cell<Option<RequestId>>,
     owner: OwnerSender,
@@ -536,7 +537,9 @@ async fn stage_brush_handles(
 impl HostRequests {
     pub(super) fn new(host: &dyn LoopHost, files: JobLane, owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>,
         platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
-        Ok(Self { worker: files, previews: host.job_lane("capy-export-previews")?, psd_worker: host.worker_lane("capy-psd").ok(), psd_worker_job: std::cell::Cell::new(None), owner, comp, services, platform,
+        let lane_work = Arc::new(());
+        let (worker, previews) = (super::drained_lane(files, &lane_work, &owner), super::drained_lane(host.job_lane("capy-export-previews")?, &lane_work, &owner));
+        Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(), psd_worker_job: std::cell::Cell::new(None), owner, comp, services, platform,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_brushes: None })
     }
@@ -643,6 +646,12 @@ impl HostRequests {
     }
 
     pub(super) fn busy(&self) -> bool { self.opening > 0 || !self.running.is_empty() }
+
+    pub(super) fn retire_lanes(&mut self) {
+        (self.worker, self.previews) = (ctk_runtime::platform::stopped_lane(), ctk_runtime::platform::stopped_lane());
+    }
+
+    pub(super) fn lanes_drained(&self) -> bool { self.lane_work.strong_count() == 0 }
 
     pub(super) fn platform(&self) -> Arc<dyn PlatformServices> { Arc::clone(&self.platform) }
 

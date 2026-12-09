@@ -411,6 +411,11 @@ impl OwnerSender {
     }
 }
 
+fn drained_lane(lane: JobLane, work: &Arc<()>, owner: &OwnerSender) -> JobLane {
+    let (work, owner) = (Arc::clone(work), owner.clone());
+    ctk_runtime::platform::notify_when_drained(lane, move || owner.send(OwnerMsg::LocalWork(Box::new(move || drop(work)))))
+}
+
 fn device_class(form_factor: ctk_runtime::platform::FormFactor) -> layer_ui::DeviceClass {
     use ctk_runtime::platform::FormFactor;
     match form_factor {
@@ -4446,6 +4451,7 @@ impl ModelApp for OwnerLoopState {
                 ws.stop();
             }
             self.rt.gallery.retire_lanes();
+            self.rt.requests.retire_lanes();
             now_ns.saturating_add(CANVAS_RETIREMENT_LIMIT_NS)
         });
         for msg in self.rt.signals.take().into_iter().chain(std::iter::from_fn(|| inbox.next_pending())) {
@@ -4456,7 +4462,7 @@ impl ModelApp for OwnerLoopState {
         if !self.rt.session.renderer_mut().stop().is_complete() && now_ns < deadline_ns {
             return ControlFlow::Continue(Some(deadline_ns));
         }
-        if !self.rt.gallery.lanes_drained() {
+        if !(self.rt.gallery.lanes_drained() && self.rt.requests.lanes_drained()) {
             return ControlFlow::Continue(None);
         }
         if let Some(trace) = self.rt.latency_trace.as_ref() {
@@ -8549,6 +8555,29 @@ mod tests {
         assert!(layer_ui::pending_close_confirm(&state.requests).is_none(), "quitting keeps the drawing without asking");
         drop(owner);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    fn settle_answering_contexts(owner: &mut super::fixture::OwnerFixture, done: impl Fn(&super::fixture::OwnerFixture) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done(owner) && Instant::now() < deadline {
+            owner.worker.release_contexts(layer_core::EvaluationContext::default());
+            owner.worker.hold_contexts();
+            owner.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        done(owner)
+    }
+
+    #[test]
+    fn the_owner_stops_only_after_its_export_lanes_drain() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.worker.hold_contexts();
+        owner.hold_lane("capy-export-previews", true);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ExportDocument });
+        assert!(settle_answering_contexts(&mut owner, |owner| owner.session().export_dialog().is_some_and(|dialog| dialog.view.show_comparison && !dialog.view.preview_ready)),
+            "the export comparison waits on its held lane");
+        owner.hold_lane("capy-file-requests", true);
+        owner.shut_down_releasing(&["capy-export-previews", "capy-file-requests"]);
     }
 
     #[test]

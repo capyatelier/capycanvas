@@ -499,6 +499,18 @@ impl OwnerFixture {
         self.lanes.gate(name).set(held);
     }
 
+    pub(super) fn shut_down_releasing(&mut self, held: &[&str]) {
+        use ctk_runtime::platform::Handled;
+        self.send(OwnerMsg::Shutdown);
+        for lane in held {
+            for _ in 0..10 {
+                assert_eq!(self.deliver(), Handled::Changed, "the owner stays up while {lane} holds its work");
+            }
+            self.hold_lane(lane, false);
+        }
+        self.wait_until("the owner stops once its lanes drain", |owner| owner.deliver() == Handled::Stop);
+    }
+
     pub(super) fn hold_storage(&self, held: bool) {
         self.storage.set(held);
     }
@@ -513,12 +525,17 @@ impl OwnerFixture {
     }
 
     pub(super) fn finish_host_requests(&mut self, check: impl Fn(&Self)) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            self.turn();
-            check(self);
-            if !self.host_requests_busy() { return; }
-            assert!(std::time::Instant::now() < deadline, "host requests never finished");
+        self.wait_until("host requests never finished", |owner| {
+            owner.turn();
+            check(owner);
+            !owner.host_requests_busy()
+        });
+    }
+
+    fn wait_until(&mut self, failure: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !done(self) {
+            assert!(std::time::Instant::now() < deadline, "{failure}");
             std::thread::sleep(Duration::from_millis(1));
         }
     }

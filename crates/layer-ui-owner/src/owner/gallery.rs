@@ -1,8 +1,8 @@
 use super::requests::psd_worker;
-use super::{OwnerRuntime, OwnerSender, SnapshotSource, wall_now_ms};
+use super::{OwnerRuntime, OwnerSender, SnapshotSource, drained_lane, wall_now_ms};
 use crate::capy_app::{CapyUiEvent, GalleryWatchGuard, gallery_thumb_key, gallery_thumb_pool};
 use crate::owner_state::OwnerMsg;
-use ctk_runtime::platform::{JobLane, Outcome, TurnYielder, WorkerLane, notify_when_drained};
+use ctk_runtime::platform::{JobLane, Outcome, TurnYielder, WorkerLane};
 use ctk_runtime::services::{
     FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformFile,
     PlatformServices, ReadSeek, ServiceError,
@@ -956,16 +956,12 @@ impl OwnerRuntime {
             return;
         };
         let lane_work = Arc::new(());
-        let drained = |lane| {
-            let (work, owner) = (Arc::clone(&lane_work), owner_tx.clone());
-            notify_when_drained(lane, move || owner.send(OwnerMsg::LocalWork(Box::new(move || drop(work)))))
-        };
-        let lane = drained(lane);
+        let lane = drained_lane(lane, &lane_work, &owner_tx);
         let import_lane = self
             .loop_host
             .job_lane("capy-gallery-import")
             .ok()
-            .map(drained)
+            .map(|import| drained_lane(import, &lane_work, &owner_tx))
             .or_else(|| Some(lane.clone()));
         let saved_added = self.session.state().settings.gallery_added_folders.clone();
         let watcher = if saved_added.is_empty() {
@@ -6766,7 +6762,6 @@ mod tests {
 
     #[test]
     fn the_owner_stops_only_after_its_gallery_lanes_finish_an_in_flight_write() {
-        use ctk_runtime::platform::Handled;
         let (dir, roots) = temp_roots("shutdown-drains-lanes");
         let gallery_dir = roots.fallback_gallery();
         let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
@@ -6776,17 +6771,7 @@ mod tests {
         assert!(settle_until(&mut owner, |owner| owner.session().engine().document().artwork.paint.iter().count() >= 2));
         owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
         assert!(settle_until(&mut owner, |owner| !owner.runtime().gallery.in_flight_writes.is_empty()));
-
-        owner.send(OwnerMsg::Shutdown);
-        for _ in 0..10 {
-            assert_eq!(owner.deliver(), Handled::Changed, "the owner stays up while a gallery lane holds a write");
-        }
-        owner.hold_lane("capy-gallery", false);
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while owner.deliver() != Handled::Stop {
-            assert!(std::time::Instant::now() < deadline, "the owner stops once its gallery lanes drain");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        owner.shut_down_releasing(&["capy-gallery"]);
         assert_eq!(capy_files_in(&gallery_dir).len(), 1, "the held write finished before the owner stopped");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
