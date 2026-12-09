@@ -5596,8 +5596,8 @@ impl WgpuRasterizer {
             let mut transforms = self.transforms.take().expect("retained transform renderer");
             let result = transforms.update_preview(self, &mut encoder, &preview, packet.scene, level);
             self.transforms = Some(transforms);
-            self.transform_sources = matches!(&result, Err(error) if error.is_preparation_pending())
-                .then(|| frame_demand::UnitWait::input(frame_demand::Producer::Class(frame_demand::Input::Decode)));
+            self.transform_sources = result.as_ref().err().filter(|error| error.is_preparation_pending())
+                .map(|error| frame_demand::UnitWait::pending(error, frame_demand::Producer::Class(frame_demand::Input::Decode)));
             match result {
                 Err(GpuRasterError::TransformReach) => {
                     self.metrics.transform_reach_refusals += 1;

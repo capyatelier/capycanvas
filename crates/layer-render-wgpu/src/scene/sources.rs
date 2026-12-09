@@ -1055,7 +1055,7 @@ fn plan_paint_base(r: &WgpuRasterizer, base: &layer_core::authored::PaintBase, c
 }
 
 #[derive(Default)]
-pub(crate) struct ViewTiles {bounds:PixelRect,centre:[i64;2],screen:usize,composed:Vec<ViewLayer>,working:Option<ViewLayer>}
+pub(crate) struct ViewTiles {bounds:PixelRect,centre:[i64;2],screen:usize,composed:Vec<ViewLayer>,working:Option<ViewLayer>,tiled:Vec<ViewLayer>}
 type ViewLayer=(SourceTarget,Option<layer_core::authored::PaintBase>);
 impl ViewTiles {
     fn place(&self)->(PixelRect,Option<SourceTarget>) {(self.bounds,self.working.as_ref().map(|(target,_)|*target))}
@@ -1066,7 +1066,7 @@ impl ViewTiles {
         near.sort_by_key(|coordinate|coordinate.map(|value|i64::from(value*PAGE_SIZE*2+PAGE_SIZE)).iter().zip(self.centre).map(|(at,centre)|(at-centre).pow(2)).sum::<i64>());
         near.into_iter().take(self.screen)
     }
-    pub(crate) fn of(packet:crate::FramePacket<'_>,working:Option<layer_core::OccurrenceHandle>,pointer:Option<[f32;2]>)->Self {
+    pub(crate) fn of(packet:crate::FramePacket<'_>,working:Option<layer_core::OccurrenceHandle>,pointer:Option<[f32;2]>,tiled:&[layer_render::TransformTarget])->Self {
         let scene=packet.scene;
         let layer=|handle|scene.source_target(handle).filter(|target|matches!(target,SourceTarget::Paint(_))).map(|target|(target,scene.paint_base(target).cloned()));
         let native=crate::display_mips::view_level(packet.view.document_to_surface,crate::display_mips::MAX_LEVEL)==Some(0);
@@ -1077,11 +1077,12 @@ impl ViewTiles {
             centre:pointer.map_or([bounds.min_x()+bounds.max_x(),bounds.min_y()+bounds.max_y()].map(i64::from),|pointer|pointer.map(|value|(value*2.) as i64)),
             composed:if native {scene.order().iter().copied().filter(|handle|scene.visible(*handle)).filter_map(layer).collect()}else {Vec::new()},
             working:working.and_then(layer),
+            tiled:tiled.iter().filter(|entry|matches!(entry.target,SourceTarget::Paint(_))).map(|entry|(entry.target,scene.paint_base(entry.target).cloned())).collect(),
         }
     }
 }
 #[derive(Default)]
-pub(crate) struct ViewKeys {visible:Vec<Key>,working:Vec<Key>}
+pub(crate) struct ViewKeys {visible:Vec<Key>,working:Vec<Key>,tiled:Vec<Key>}
 impl WgpuRasterizer {
     fn view_input(&self,(target,base):&ViewLayer,coordinate:[u32;2])->Option<(Key,Inputs)> {
         let space=self.document_color().space;let mut input=Inputs::default();
@@ -1096,6 +1097,7 @@ impl WgpuRasterizer {
         ViewKeys {
             visible:view.composed.iter().flat_map(|layer|keys(layer,page_coordinates(view.bounds).collect())).collect(),
             working:view.working.iter().flat_map(|layer|keys(layer,view.pen_down().collect())).collect(),
+            tiled:view.tiled.iter().flat_map(|layer|keys(layer,page_coordinates(PixelRect::full(self.target_extent(layer.0))).collect())).collect(),
         }
     }
     pub(crate) fn pen_down_warm_due(&self)->bool {
@@ -1533,8 +1535,9 @@ impl DecodedTiles {
         let cost = begin();
         let held = self.slots.iter().filter(unused).map(&cost).sum::<u64>();
         if held <= keep { return held; }
-        let ViewKeys { visible, working } = view(&self.view);
+        let ViewKeys { visible, working, tiled } = view(&self.view);
         let mut ranks = std::collections::HashMap::new();
+        for key in &tiled { ranks.insert(key, (1u8, usize::MAX)); }
         for (index, key) in working.iter().enumerate().rev() { ranks.insert(key, (1u8, index)); }
         for key in &visible { ranks.insert(key, (0, 0)); }
         let rank = |slot: &Slot| slot.key.as_ref().and_then(|key| ranks.get(key)).copied();

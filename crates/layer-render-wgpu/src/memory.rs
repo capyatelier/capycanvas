@@ -639,7 +639,9 @@ impl WgpuRasterizer {
     fn set_display_room(&mut self, packet: FramePacket<'_>) {
         #[cfg(test)] crate::test_support::PassCounts {display_rooms:1,..Default::default()}.record();
         self.memory_demand(packet);
-        let view=scene::sources::ViewTiles::of(packet,self.pivot,self.scale_display.as_ref().and_then(scene::scale::Cache::pointer));
+        let tiled=self.scale_display.as_ref().is_some_and(|cache|cache.evaluation.fine_capacity().is_some())
+            .then(||self.transform_preview.as_ref().map(|preview|preview.targets.as_slice())).flatten().unwrap_or(&[]);
+        let view=scene::sources::ViewTiles::of(packet,self.pivot,self.scale_display.as_ref().and_then(scene::scale::Cache::pointer),tiled);
         self.source_tiles.get_mut().show(view);
         self.memory.refused.set(self.scale_display.as_ref().map_or(0,scene::scale::Cache::refused_bytes));
         let presented=self.composition_memory(self.scene.as_deref())[1];

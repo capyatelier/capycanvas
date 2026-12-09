@@ -2715,6 +2715,8 @@ fn first_tiled_transform_draw_waits_for_its_fine_resample_entries() {
     crate::layer_tests::placement::set_source(&mut doc, rgba8_source(extent, |_, _| [127, 63, 191, 255]));
     let reference = crate::memory::memory_tests::legacy_scene_renderer(Default::default());
     let mut r = *reference.factory.rasterizer(Default::default()).unwrap();
+    drop(reference);
+    r.wait_idle().unwrap();
     r.finish_startup_catalog();
     let brush = layer_core::default_brush(DefaultBrushPreset::GPen);
     r.prepare_startup(&doc, &brush, true).unwrap();
@@ -2730,7 +2732,7 @@ fn first_tiled_transform_draw_waits_for_its_fine_resample_entries() {
             layer_core::Projective::rect_to_quad(layer_core::Rect::from_extent(extent),
                 [[900., 150.], [5140., 100.], [5900., 3920.], [150., 3940.]]
                     .map(|[x, y]| layer_core::Point { x, y })).unwrap()), ..Default::default() });
-    crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);
+    let _budget = crate::memory::memory_tests::display_frame_with_budget(&mut r, frame, 448 << 20);
     assert!(r.scene_pipelines.fine_resample.mesh(wgpu::TextureFormat::Rgba32Float).iter().all(|p| !p.ready()));
     assert!(!r.raster_dependencies_ready(frame, Some(&preview)), "the first fine draw must wait for its cold pipelines");
     while !r.raster_dependencies_ready(frame, Some(&preview)) {
@@ -2760,7 +2762,9 @@ fn fitted_projective_preview_reuses_coarse_pixels_and_bounds_fine_source_ownersh
     let mut frame=packet(doc.scene(),extent);
     frame.view.width_px=1920;frame.view.height_px=1080;
     frame.view.document_to_surface=[0.27,0.,0.,0.27,0.,0.];
-    crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();r.wait_idle().unwrap();
+    let grant = 560 << 20;
+    let _budget = crate::memory::memory_tests::display_frame_with_budget(&mut r, frame, grant);
+    crate::test_support::submit_ready(&mut r, frame).unwrap();r.wait_idle().unwrap();
     frame.composite_all=false;
     let mut preview=layer_render::TransformPreview::single(1,true,id,None,
         layer_core::ImageTransform::affine(layer_core::Affine([0.9,0.,0.,0.9,0.,0.])));
@@ -2777,7 +2781,7 @@ fn fitted_projective_preview_reuses_coarse_pixels_and_bounds_fine_source_ownersh
     let mut preparation_trace=Vec::new();
     for _ in 0..65 {
         r.set_transform_preview(Some(&preview)).unwrap();frame.time_seconds+=1./60.;crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();
-        assert!(bounded_owned(&r)<=crate::memory::CACHE_BYTES,"pending composition/fine owners stay within608MiB: {}",bounded_owned(&r));
+        assert!(bounded_owned(&r)<=grant,"pending composition/fine owners stay within grant: {}",bounded_owned(&r));
         r.wait_idle().unwrap();
         preparation_trace.push((r.scale_display.as_ref().and_then(|cache|cache.evaluation.fine_capacity()),crate::scene::scale::tests::publication_pending(&r),
             r.transforms.as_ref().unwrap().fine_progress_bytes(),r.navigator.pending()));
@@ -2788,7 +2792,7 @@ fn fitted_projective_preview_reuses_coarse_pixels_and_bounds_fine_source_ownersh
         preview.targets[0].transform.placement=preview.targets[0].transform.placement.post(layer_core::Projective::from_affine(layer_core::Affine([1.,0.,0.,1.,1.25,0.5]))).unwrap();
         let previous=r.composite_revision;
         r.set_transform_preview(Some(&preview)).unwrap();frame.time_seconds+=1./60.;crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();
-        assert!(bounded_owned(&r)<=crate::memory::CACHE_BYTES,"pending composition/fine owners stay within608MiB: {}",bounded_owned(&r));
+        assert!(bounded_owned(&r)<=grant,"pending composition/fine owners stay within grant: {}",bounded_owned(&r));
         r.wait_idle().unwrap();
         assert!(!crate::scene::scale::tests::publication_pending(&r) && r.composite_revision!=previous,"each moving pose must publish fresh pixels instead of submitting its old display backup");
         assert!(matches!(r.scale_display.as_ref().unwrap().evaluation,Evaluation::Tiled(_)));
@@ -2799,7 +2803,7 @@ fn fitted_projective_preview_reuses_coarse_pixels_and_bounds_fine_source_ownersh
     let scene=r.scene.as_ref().unwrap();
     let owned=resident_bytes(cache,scene).saturating_sub(cache.resident_bytes())+r.navigator.storage_bytes()+r.transforms.as_ref().unwrap().storage_bytes()
         +r.retired_display_bytes.used();
-    assert!(owned<=crate::memory::CACHE_BYTES,"bounded composition/fine-source owners stay within608MiB: {owned}");
+    assert!(owned<=grant,"bounded composition/fine-source owners stay within grant: {owned}");
     let accepted=r.composite_revision;
     preview.targets[0].transform.placement=layer_core::LayerPlacement::from_projective(layer_core::Projective::rect_to_quad(
         layer_core::Rect {min:Default::default(),max:layer_core::Point {x:6000.,y:4000.}},
@@ -2807,7 +2811,7 @@ fn fitted_projective_preview_reuses_coarse_pixels_and_bounds_fine_source_ownersh
     r.set_transform_preview(Some(&preview)).unwrap();frame.time_seconds+=1./60.;crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();
     assert!(crate::scene::scale::tests::publication_pending(&r) && r.transforms.as_ref().unwrap().fine_progress_bytes()>0,"deep projective planning retains a partial private output");
     assert_eq!(r.composite_revision,accepted,"partial output must not replace the accepted display");
-    assert!(bounded_owned(&r)<=crate::memory::CACHE_BYTES);
+    assert!(bounded_owned(&r)<=grant);
     r.set_transform_preview(None).unwrap();frame.time_seconds+=1./60.;crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();r.wait_idle().unwrap();
     assert!(!r.transforms.as_ref().unwrap().has_preview());
     assert_eq!(r.transforms.as_ref().unwrap().fine_progress_bytes(),0);
@@ -2815,7 +2819,7 @@ fn fitted_projective_preview_reuses_coarse_pixels_and_bounds_fine_source_ownersh
     preview.transaction+=1;
     for _ in 0..65 {
         r.set_transform_preview(Some(&preview)).unwrap();frame.time_seconds+=1./60.;crate::memory::memory_tests::legacy_scene_frame(&mut r, frame);crate::test_support::submit_ready(&mut r, frame).unwrap();
-        assert!(bounded_owned(&r)<=crate::memory::CACHE_BYTES);r.wait_idle().unwrap();
+        assert!(bounded_owned(&r)<=grant);r.wait_idle().unwrap();
         if r.next_frame()!=layer_render::FrameDemand::Work {break;}
     }
     assert!(r.next_frame()!=layer_render::FrameDemand::Work,"a canceled partial output cannot prevent the next transaction from finishing");
@@ -3410,4 +3414,38 @@ fn removing_a_mask_while_changing_scale_does_not_fail_stand_in_overview_hand_ove
     doc.artwork.coverage.remove(mask_id);
     submit_published(&mut r, frame_at(&doc, extent, 0.5));
     assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 1);
+}
+
+#[test]
+fn transform_pyramid_allocation_refuses_before_allocating_and_charges_display_immediately() {
+    let extent = [2048, 2048];
+    let doc = document_at(extent);
+    let target = source_at(&doc, 0);
+    let mut r = crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
+    let mut frame = packet(doc.scene(), extent);
+    frame.view.width_px = 512;
+    frame.view.height_px = 512;
+    frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
+    crate::test_support::submit_ready(&mut r, frame).unwrap();
+    r.wait_idle().unwrap();
+    let pyramid = display_mips::Plan::at(extent, 0).pixel_bytes_through(display_mips::MAX_LEVEL);
+    let tight = crate::memory::memory_tests::display_frame_with_budget(&mut r, frame, pyramid / 2);
+    let preview = layer_render::TransformPreview::single(1, true, target, None,
+        layer_core::ImageTransform::affine(layer_core::Affine([1.1, 0., 0., 1.1, 0., 0.])));
+    r.set_transform_preview(Some(&preview)).unwrap();
+    let used_before = r.scene_tiers.display.used();
+    let mut transforms = r.transforms.take().unwrap();
+    let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+    let refused = transforms.update_preview(&mut r, &mut encoder, &preview, doc.scene(), Some(0));
+    assert!(matches!(refused, Err(GpuRasterError::Waiting(_))), "pyramid above display grant must be refused before allocation: {refused:?}");
+    assert!(transforms.storage_bytes() < pyramid, "refused pyramid must not be allocated: {}", transforms.storage_bytes());
+    assert!(r.scene_tiers.display.used() < used_before + pyramid);
+    drop(tight);
+    let _roomy = crate::memory::memory_tests::display_frame_with_budget(&mut r, frame, pyramid * 2);
+    let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+    let admitted = transforms.update_preview(&mut r, &mut encoder, &preview, doc.scene(), Some(0));
+    assert!(matches!(admitted, Ok(_) | Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_))), "{admitted:?}");
+    assert!(transforms.charged_bytes() >= pyramid, "allocated pyramid must be charged immediately without waiting for begin_frame");
+    assert!(r.scene_tiers.display.used() >= used_before + pyramid);
+    r.transforms = Some(transforms);
 }

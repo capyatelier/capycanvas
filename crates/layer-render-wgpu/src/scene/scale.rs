@@ -341,12 +341,13 @@ fn fine_request_capacity(r:&WgpuRasterizer,packet:FramePacket<'_>,plan:display_m
     let owner=packet.scene.source_owner(entry.target)?;
     if !packet.scene.visible(owner) || packet.scene.effect(owner).is_some() {return None;}
     let extent=packet.scene.target_extent(entry.target);
-    if paint_transform::display_plans(packet.scene,entry.target,1,r.transforms.as_ref()?.input_requirements(preview.transaction,entry,1,packet.scene).1)
-        .any(|plan|plan.size.into_iter().any(|n|n>r.device.limits().max_texture_dimension_2d)) {return None;}
+    let coarse_plans:Vec<_>=paint_transform::display_plans(packet.scene,entry.target,1,r.transforms.as_ref()?.input_requirements(preview.transaction,entry,1,packet.scene).1).collect();
+    if coarse_plans.iter().any(|plan|plan.size.into_iter().any(|n|n>r.device.limits().max_texture_dimension_2d)) {return None;}
     if let Some(capacity)=r.transforms.as_ref()?.fine_capacity(preview.transaction,entry) {return (capacity<=48).then_some(capacity);}
     let kept=paint_transform::keeps_pixels(entry.selection.as_ref(),PixelRect::full(extent));
-    let available=r.memory.display_grant()
-        .saturating_sub(r.composition_storage_bytes()+r.navigator.storage_bytes());
+    let coarse_bytes=coarse_plans.into_iter().try_fold(0u64,|bytes,plan|bytes.checked_add(plan.pixel_bytes_through(display_mips::MAX_LEVEL)))?;
+    let available=r.memory.retention_grant().min(r.memory.display_limit())
+        .saturating_sub(r.composition_storage_bytes()+r.navigator.storage_bytes()+r.retired_display_bytes.used()+r.memory.working_limit()+coarse_bytes);
     (1..=page_coordinates(PixelRect::full(extent)).count().clamp(1,48)).rev()
         .find(|capacity|paint_transform::fine_bytes(*capacity,kept)<=available)
 }
@@ -389,8 +390,17 @@ fn window_bytes(r: &WgpuRasterizer, packet: FramePacket<'_>, plan: display_mips:
 fn request_at(r: &WgpuRasterizer, packet: FramePacket<'_>, level: i32) -> Result<Request, GpuRasterError> {
     let plan = view_plan(packet, level).ok_or(GpuRasterError::InvalidExtent)?;
     let input = input_plan(plan, packet.scene,r.scene.as_ref().map(|s|&s.object_spatial));
-    let fits = transform_plans(r, plan, packet.scene).all(|source| source.size.iter()
-        .all(|size| *size <= r.device.limits().max_texture_dimension_2d)) && targets(r, packet).all(|(_, id)| {
+    let mut transform_bytes=0u64;
+    let mut transform_fits=true;
+    for source in transform_plans(r, plan, packet.scene) {
+        if source.size.iter().any(|size| *size > r.device.limits().max_texture_dimension_2d) {
+            transform_fits = false;
+        }
+        transform_bytes = transform_bytes.saturating_add(source.pixel_bytes_through(display_mips::MAX_LEVEL));
+    }
+    let transform_room = r.memory.retention_grant().min(r.memory.display_limit())
+        .saturating_sub(r.composition_storage_bytes() + r.navigator.storage_bytes() + r.retired_display_bytes.used() + r.memory.working_limit());
+    let fits = transform_fits && (transform_bytes == 0 || transform_bytes <= transform_room) && targets(r, packet).all(|(_, id)| {
         let source = source_plan(input, source_frame(r.scene.as_ref().map(|s| &s.scale_sources), packet.scene, id), packet.scene.target_extent(id), r.moving_layer == packet.scene.source_owner(id), 0);
         (plan.level == 0 && source.level == 0) || source.size.iter().all(|size| *size <= r.device.limits().max_texture_dimension_2d)
     });
@@ -841,7 +851,7 @@ impl Cache {
         source_level(self.plan.level, frame, false, 0).min(crate::preview_block(packet.view.document_to_surface).ilog2())
     }
     fn fine_output_budget(&self,r:&WgpuRasterizer,scene:&Scene,retained:u64)->u64 {
-        r.memory.display_grant().saturating_sub(self.frame_memory(r,retained)[0]
+        r.memory.retention_grant().min(r.memory.display_limit()).saturating_sub(self.frame_memory(r,retained)[0]
             +scene.working_bytes())
     }
 

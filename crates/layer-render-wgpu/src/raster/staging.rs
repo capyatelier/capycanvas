@@ -829,6 +829,7 @@ impl WgpuRasterizer {
         self.transforms=Some(transforms);
         match result {
             Ok(())=>true,
+            Err(GpuRasterError::Waiting(_))=>{self.scene_tiers.display.heap().begin_frame();false},
             Err(error) if error.is_preparation_pending()=>false,
             Err(error)=>{if let Some(restore)=&mut self.restore_preflight {restore.failure=Some(error);}true},
         }
@@ -875,6 +876,7 @@ impl WgpuRasterizer {
         self.transforms=Some(transforms);
         match result {
             Ok(())=>true,
+            Err(GpuRasterError::Waiting(_))=>{self.scene_tiers.display.heap().begin_frame();false},
             Err(error) if error.is_preparation_pending()=>false,
             Err(error)=>{if let Some(restore)=&mut self.restore_preflight {restore.failure=Some(error);}true},
         }

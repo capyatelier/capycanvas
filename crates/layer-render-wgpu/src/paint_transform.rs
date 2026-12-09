@@ -211,7 +211,7 @@ impl PreparedRegion {
     ) -> Result<(), GpuRasterError> {
         match &self.0 {
             Region::Copy { source, destination, origin, size, allocation, valid } => {
-                encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo { origin: *origin, ..source.texture().as_image_copy() },
+                encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d::ZERO, ..source.texture().as_image_copy() },
                     wgpu::TexelCopyTextureInfo { origin: *origin, ..destination.texture().as_image_copy() }, *size);
                 submission::CacheWrite::shared(valid.clone()).track(encoder);
                 let lease = allocation.clone(); encoder.hold(lease);
@@ -518,7 +518,7 @@ impl PaintTransforms {
                     state.preparing.as_deref().filter(|candidate|candidate.prepared_preview.as_ref().is_some_and(|(tx,old,owner,revision)|
                         *owner==scene.owner() && *revision==scene.revision() && *tx==next.transaction && old.target==entry.target && old.selection==entry.selection))
                 };
-                holder.is_some_and(|holder|!holder.reducible() || holder.reduced.as_ref().is_some_and(|input|input.fine.is_none() && input.level<=level))
+                holder.is_some_and(|holder|!holder.reducible() || holder.reduced.as_ref().is_some_and(|input|(fine || input.fine.is_none()) && input.level<=level))
             });
             if allocated {return Ok(bytes);}
             display_plans(scene,entry.target,level,self.input_requirements(next.transaction,entry,level,scene).1)
@@ -543,7 +543,9 @@ impl PaintTransforms {
                 }
                 state.preparing.as_mut().unwrap()
             };
-            source.prepare_reduced(r,encoder,entry.selection.as_ref(),Some((scene,entry.target)),extent,local(entry,extent))?;
+            let result=source.prepare_reduced(r,encoder,entry.selection.as_ref(),Some((scene,entry.target)),extent,local(entry,extent));
+            state.account();
+            result?;
         }
         self.trim_idle();
         Ok(())
@@ -558,8 +560,12 @@ impl PaintTransforms {
         self.ensure_slots(next.targets.len());
         let mut updates = Vec::with_capacity(self.0.len());
         let meshes = &mut self.2.cache;
+        let cells=r.scale_display.as_ref().map_or(0,|cache| {
+            let span=display_mips::cell_span(cache.plan.level);
+            cache.plan.bounds.width().div_ceil(span) as usize*cache.plan.bounds.height().div_ceil(span) as usize
+        });
         for (i, state) in self.0.iter_mut().enumerate() {
-            state.fine_steps=BATCH_ORIGINAL_TILES;
+            state.fine_steps=cells+BATCH_ORIGINAL_TILES;
             state.fine_progress.retain(|progress|progress.valid.load(std::sync::atomic::Ordering::Acquire));
             updates.push(next.targets.get(i).map(|entry| {
                 state.plan_preview(r, encoder, next.transaction, next.moving, entry, Some((scene, entry.target)), r.target_extent(entry.target), native(r, entry.target), meshes)
@@ -573,10 +579,14 @@ impl PaintTransforms {
                 if !native && capacity.is_some() && state.native_retirement_pending() {continue;}
                 if let Some(level) = level.filter(|_| !native) {
                     if let Some(capacity)=capacity {
-                        state.prepare_fine_input(r,extent,crate::scene::page_phase(scene.target_offset(entry.target)),entry.selection.as_ref(),capacity)?;
+                        let result=state.prepare_fine_input(r,extent,crate::scene::page_phase(scene.target_offset(entry.target)),entry.selection.as_ref(),capacity);
+                        state.account();
+                        result?;
                     } else {
                         let local = input_level(level, entry, extent);
-                        state.prepare_reduced(r, encoder, entry.selection.as_ref(), Some((scene, entry.target)), extent, local)?;
+                        let result=state.prepare_reduced(r, encoder, entry.selection.as_ref(), Some((scene, entry.target)), extent, local);
+                        state.account();
+                        result?;
                     }
                 } else if state.reduced.as_ref().is_some_and(|input|input.fine.is_some()) {state.reduced=None;}
             } else { damage.extend(state.cancel_preview(r, encoder, meshes)?); }
@@ -641,7 +651,9 @@ impl PaintTransforms {
                     state.capture_source(r, encoder, *id, None, Some(selection), (extent, None), None)?;
                     state.standby = Some(standby);
                 }
-                state.prepare_reduced(r, encoder, Some(selection), Some((scene, *id)), extent, local)
+                let result=state.prepare_reduced(r, encoder, Some(selection), Some((scene, *id)), extent, local);
+                state.account();
+                result
             })();
             match result {
                 Ok(()) => {}
@@ -2228,23 +2240,29 @@ impl ImageTransformState {
             Some(shared.cache.get(&next.transform.placement, Some(tolerance)))
         } else { None };
         let mesh_offset = placed.as_ref().map_or([0.; 2], |m| m.offset);
+        let needs_fine = r.scale_display.as_ref().is_some_and(|cache| cache.evaluation.fine_capacity().is_some());
+        if self.reduced.is_none() || (needs_fine && self.reduced.as_ref().is_none_or(|input| input.fine.is_none())) {
+            return Err(GpuRasterError::NotReady);
+        }
         if self.reduced.as_ref().is_some_and(|input|input.fine.is_some()) {
             if self.native_retirement_pending() {return Err(GpuRasterError::NotReady);}
             self.prepare_fine_reduced(r,encoder,next.selection.as_ref(),extent)?;
-            let values=self.display_record(next,extent,placement,display,target,texels,mesh_offset)?;
+            let local_target=display_mips::Plan {bounds:region.in_frame(target.extent),doc_bounds:region,size:[texels[2],texels[3]],..target};
+            let local_texels=[0,0,texels[2],texels[3]];
+            let values=self.display_record(next,extent,placement,display,local_target,local_texels,mesh_offset)?;
             let capacity=self.reduced.as_ref().unwrap().fine.as_ref().unwrap().capacity;
             let index=if let Some(index)=self.fine_progress.iter().position(|p|p.transaction==transaction && p.moving==moving && p.preview==*next && p.destination==*level
                 && p.target==target && p.region==region && p.values==values && p.valid.load(std::sync::atomic::Ordering::Acquire)) {index}
             else {
-                let bytes=texture_bytes(level.texture());
+                let bytes=u64::from(texels[2])*u64::from(texels[3])*u64::from(level.texture().format().block_copy_size(None).unwrap());
                 if bytes>fine_budget {return Err(GpuRasterError::SourceWorkingSetExceeded);}
-                let bounds=PixelRect::new(texels[0],texels[1],texels[0]+texels[2],texels[1]+texels[3]);
+                let bounds=PixelRect::new(0,0,texels[2],texels[3]);
                 let phase=self.reduced.as_ref().unwrap().phase;
                 let keeps=self.reduced.as_ref().unwrap().kept.is_some();
                 let triangles=placed.as_ref().map(|m|m.sampling_triangles().collect());
                 let demand=fine_demand::Demand::new(values,keeps,phase,triangles);
                 let texture=r.device.create_texture(&wgpu::TextureDescriptor {label:Some("pending transform region"),
-                    size:level.texture().size(),mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,
+                    size:wgpu::Extent3d {width:texels[2],height:texels[3],depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,
                     format:level.texture().format(),usage:level.texture().usage()|wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST,
                     view_formats:&[]});
                 let output=texture.create_view(&Default::default());
@@ -2253,11 +2271,14 @@ impl ImageTransformState {
                     regions:region_batches::Regions::new(bounds),valid:Arc::new(std::sync::atomic::AtomicBool::new(true))});
                 self.fine_progress.len()-1
             };
+            let coarse=placed.is_none() && fine_demand::coarse_only(&values,local_texels,self.reduced.as_ref().unwrap().kept.is_some(),false);
             let output=self.fine_progress[index].output.clone();
             let pass=r.scene_pipelines.fine_resample.clone();
             loop {
                 let progress=&mut self.fine_progress[index];
-                let batch=progress.regions.prepare(capacity,&mut self.fine_steps,|output|progress.demand.pages(output,capacity))?.cloned();
+                let mut one=1;
+                let steps=if coarse {&mut one}else {&mut self.fine_steps};
+                let batch=progress.regions.prepare(capacity,steps,|output|progress.demand.pages(output,capacity))?.cloned();
                 let Some(batch)=batch else {break;};
                 let texels=[batch.output.min_x(),batch.output.min_y(),batch.output.width(),batch.output.height()];
                 self.reduced.as_mut().unwrap().fine.as_mut().unwrap().require(batch.pages.clone())?;
@@ -2399,9 +2420,18 @@ impl ImageTransformState {
         if self.reduced.as_ref().is_none_or(|input|input.level>level) {
             let phase=layer.map_or([0;2],|(scene,target)|crate::scene::page_phase(scene.target_offset(target)));
             let (pages,windows)=self.display_windows(selection,extent,phase);
+            let needed=snapshot::DisplayInputs::plans(extent,phase,level,windows).into_iter().flatten()
+                .try_fold(crate::scene::resample::UNIFORM_BYTES,|bytes,plan|bytes.checked_add(plan.pixel_bytes_through(display_mips::MAX_LEVEL)))
+                .ok_or(GpuRasterError::SizeOverflow)?;
+            let extra=needed.saturating_sub(self.reduced.as_ref().map_or(0,snapshot::DisplayInputs::storage_bytes));
+            let reservation=r.admit_display(None,crate::residency::Class::Visible,extra,crate::frame_demand::Allowance::Fresh)
+                .map_err(crate::frame_demand::Waiting::error)?;
+            self.reduced=None;
             let mut input=snapshot::DisplayInputs::new(r,level,extent,phase,windows);
             input.pending=Some(pages);
             self.reduced=Some(input);
+            drop(reservation);
+            self.account();
         }
         if self.reduced.as_ref().unwrap().pending.is_none() {return Ok(());}
         r.drain_image_decodes(encoder)?;
@@ -2476,11 +2506,24 @@ impl ImageTransformState {
             return Err(GpuRasterError::NotReady);
         }
         let (pages,windows)=self.display_windows(selection,extent,phase);
-        if self.reduced.as_ref().is_some_and(|input|input.level==1 && input.pending.is_none() && input.phase==phase && input.kept.is_some()==kept) {
+        let reuse=self.reduced.as_ref().is_some_and(|input|input.level==1 && input.pending.is_none() && input.phase==phase && input.kept.is_some()==kept);
+        let fine_needed=fine::FineInputs::bytes(capacity,kept);
+        let needed=if reuse {fine_needed} else {
+            snapshot::DisplayInputs::plans(extent,phase,1,windows).into_iter().flatten()
+                .try_fold(crate::scene::resample::UNIFORM_BYTES.saturating_add(fine_needed),
+                    |bytes,plan|bytes.checked_add(plan.pixel_bytes_through(display_mips::MAX_LEVEL)))
+                .ok_or(GpuRasterError::SizeOverflow)?
+                .saturating_sub(self.reduced.as_ref().map_or(0,snapshot::DisplayInputs::storage_bytes))
+        };
+        let reservation=r.admit_display(None,crate::residency::Class::Visible,needed,crate::frame_demand::Allowance::Fresh)
+            .map_err(crate::frame_demand::Waiting::error)?;
+        if reuse {
             let input=self.reduced.as_mut().unwrap();
             let mut fine=fine::FineInputs::new(r,capacity,kept,input.storage_bytes(),Default::default())?;
             fine.complete=true;input.level=0;input.fine=Some(fine);
         } else {self.reduced=Some(snapshot::DisplayInputs::new_fine(r,extent,phase,windows,capacity,pages)?);}
+        drop(reservation);
+        self.account();
         Ok(())
     }
     fn prepare_fine_reduced(&mut self,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,
