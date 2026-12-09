@@ -157,10 +157,10 @@ impl WorkspaceDrag {
             D::Cancelled => unreachable!("cancelled gesture has already emitted its terminal action"),
         }
     }
-    fn update_layout(&mut self, pos: [f32; 2], delta: [f32; 2], viewport: [f32; 2], resolver: &LayoutResolveInput<'_>) {
+    fn update_layout(&mut self, pos: [f32; 2], delta: [f32; 2], viewport: [f32; 2]) {
         let Some(layout) = self.preview.as_mut() else { return; };
         match &mut self.contact {
-            WorkspaceDragKind::Divider { id, drag } => { let _ = layout.drag_divider(*id, pos, viewport, drag, &self.original, resolver); }
+            WorkspaceDragKind::Divider { id, drag } => { let _ = layout.drag_divider(*id, pos, viewport, drag, &self.original, &self.original); }
             WorkspaceDragKind::FloatingResize { group, edge, start_bounds } => { let _ = layout.resize_floating(*group, *edge, *start_bounds, delta, viewport); }
             _ => {}
         }
@@ -196,13 +196,13 @@ impl WorkspaceController {
     pub(crate) fn has_size_transition(&self) -> bool {
         self.size_transitions.is_active() || self.edge_drag.as_ref().and_then(|e| e.motion.as_ref()).is_some_and(EdgeMotion::moving)
     }
-    pub(crate) fn advance_edge(&mut self, now_ns: u64, viewport: [f32;2], resolver: &LayoutResolveInput<'_>, tabs: &DockTabSnapshot) -> Option<UiAction> {
+    pub(crate) fn advance_edge(&mut self, now_ns: u64, viewport: [f32;2], tabs: &DockTabSnapshot) -> Option<UiAction> {
         let motion = self.edge_drag.as_mut()?.motion.as_mut().filter(|m| m.moving())?;
         let point = motion.sample(now_ns);
         let drag = self.drag.as_mut().filter(|d| d.is_held() && d.current() != point)?;
         drag.move_free(point, now_ns, now_ns);
         let delta = drag.delta();
-        drag.payload.update_layout(point, delta, viewport, resolver);
+        drag.payload.update_layout(point, delta, viewport);
         Some(drag.payload.action(ContactPhase::Move, point, viewport, tabs))
     }
     pub(crate) fn animating_surfaces(&self) -> impl Iterator<Item = GlassSurfaceId> + '_ {
@@ -240,6 +240,11 @@ impl WorkspaceController {
     }
     pub fn optimistic_layout(&self) -> Option<&DockLayout> {
         self.drag.as_ref().and_then(|d| d.payload.optimistic_layout())
+    }
+    pub(crate) fn divider_resolver(&self) -> Option<&LayoutResolveInput<'static>> {
+        self.drag.as_ref()
+            .filter(|d| matches!(d.payload.contact, WorkspaceDragKind::Divider { .. }))
+            .map(|d| d.payload.original.as_ref())
     }
     pub(crate) fn drag_presentation<'a>(&self, snap: &'a UiSnapshot) -> Option<&'a WorkspaceDragPresentation> {
         let presentation = snap.workspace_update.drag.as_ref()?;
@@ -411,6 +416,7 @@ impl WorkspaceController {
             PointerPhase::Down => match target {
                 Some(P::Divider { id, .. }) => {
                     let Some(original) = presented_resolver() else { return Update::consumed() };
+                    let original = Arc::new(original.for_divider_drag(vp));
                     let Ok(drag) = original.begin_divider_drag(id, pos, vp) else { return Update::consumed() };
                     if let Some(res) = layout.resolved.as_ref() {
                         for g in &res.groups { state.shell.glass.mark_moving(GlassSurfaceId::Group(g.id)); }
@@ -524,7 +530,7 @@ impl WorkspaceController {
                     let selected = ev.activation().map(|_| AppIntent::from(UiAction::SelectPanelTab { group, panel }));
                     return selected.map_or_else(Update::consumed, Update::intent).with_release().with_rebuild();
                 }
-                if let Some(snap) = state.snapshot.as_ref() { drag.payload.update_layout(pos, delta, vp, &snap.layout_input); }
+                drag.payload.update_layout(pos, delta, vp);
                 update.push_intent(drag.payload.action(phase, pos, vp, &layout.tabs).into());
                 if up {
                     update = update.with_release();
@@ -2656,5 +2662,72 @@ mod tests {
         let _ = form.swipe_pointer(&up, false);
         let ctk::PageSwipe::Active { settle, .. } = form.page_swipe() else { panic!("settling sheet swipe") };
         assert!((settle.sample(release_t + 2 * FRAME) - settle.sample(release_t)).abs() > 1.0, "sheet swipe must settle on release without owner acks");
+    }
+
+    #[test]
+    fn widening_paint_left_column_in_fractional_steps_never_triggers_give_spring_or_mid_drag_glass_settle() {
+        let vp = [1440., 1000.];
+        for active_tab in [Panel::Color, Panel::Palettes] {
+            let mut session = make_session();
+            adopt_preset(&mut session, WorkspacePreset::Illustrator, "builtin:workspace:illustrator");
+            session.set_viewport(vp, [1440, 1000]).unwrap();
+            let initial = snap(&mut session, None, 1);
+            let measurements = crate::measure_panel_batch(&initial, vp, 1., false, 1);
+            let context = measurements.context.clone();
+            session.dispatch(UiAction::MeasurePanels { measurements }).unwrap();
+            let color_group = session.layout(vp).groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap().id;
+            session.dispatch(UiAction::SelectPanelTab { group: color_group, panel: active_tab }).unwrap();
+            for (w, h) in [(242., 430.), (300., 310.), (340., 250.), (280., 360.)] {
+                let mut req = session.layout_resolve_input().panel_measurement_requests(vp, &context).unwrap()
+                    .into_iter().find(|r| r.identity.panel == Panel::Palettes).unwrap();
+                req.width = w;
+                let report = layer_ui::PanelMeasurementReport {
+                    request: req, context: context.clone(), tab_widths: Some([96., 36.]),
+                    body: Some(layer_ui::PanelBodyMeasurement { actual_width: w, content_height: h, scroll: None }),
+                };
+                session.dispatch(UiAction::MeasurePanels {
+                    measurements: layer_ui::PanelMeasurementBatch { context: context.clone(), reports: vec![report] },
+                }).unwrap();
+            }
+            let snapshot = snap(&mut session, Some(&initial), 2);
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(snapshot, 0);
+            host.build_scene(vp, 1., Some(false), 0);
+            let group = host.resolved_layout().unwrap().groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap().clone();
+            let divider = host.resolved_layout().unwrap().dividers.iter()
+                .find(|d| d.band && (d.bounds.x - (group.bounds.x + group.bounds.width)).abs() <= 1.0).unwrap().clone();
+            let start = [divider.bounds.x + divider.bounds.width * 0.5, group.bounds.y + group.bounds.height * 0.5];
+            let mut t = 16_000_000u64;
+            let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, t);
+            for action in down.into_ui_actions() { session.dispatch(action).unwrap(); }
+            host.build_scene(vp, 1., Some(false), t + 1);
+            let mut prev_w = group.bounds.width;
+            let mut prev_h = group.bounds.height;
+            let mut prev_wheel = host.target_rect(TargetQuery::ColorWheel).map(|r| r.width);
+            for step in 1..=140 {
+                t += 16_000_000;
+                let x = start[0] + step as f32 * 0.37;
+                let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [x, start[1]], vp, t);
+                for action in mv.into_ui_actions() { session.dispatch(action).unwrap(); }
+                host.build_scene(vp, 1., Some(false), t + 1);
+                assert!(!host.workspace().has_size_transition(), "{active_tab:?} step {step}: widening must never trigger GiveMotion or COLUMN_SPRING");
+                assert!(!host.has_unbound_glass(), "{active_tab:?} step {step}: widening must never trigger mid-drag glass settling");
+                let shown = host.resolved_layout().unwrap().groups.iter().find(|g| g.id == group.id).unwrap().bounds;
+                let owner = session.layout(vp).groups.iter().find(|g| g.id == group.id).unwrap().bounds;
+                assert_eq!(shown, owner, "{active_tab:?} step {step}: host and owner bounds must match");
+                assert!(shown.width >= prev_w, "{active_tab:?} step {step}: width regressed {prev_w} -> {}", shown.width);
+                assert!(shown.height >= prev_h, "{active_tab:?} step {step}: height flashed {prev_h} -> {}", shown.height);
+                if let (Some(prev), Some(now)) = (prev_wheel, host.target_rect(TargetQuery::ColorWheel).map(|r| r.width)) {
+                    assert!(now >= prev, "{active_tab:?} step {step}: wheel width regressed {prev} -> {now}");
+                    prev_wheel = Some(now);
+                }
+                prev_w = shown.width;
+                prev_h = shown.height;
+            }
+            assert!(prev_w > group.bounds.width + 45.0);
+            t += 16_000_000;
+            let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [start[0] + 140.0 * 0.37, start[1]], vp, t);
+            for action in up.into_ui_actions() { session.dispatch(action).unwrap(); }
+        }
     }
 }

@@ -1260,6 +1260,14 @@ impl<'a> LayoutResolveInput<'a> {
         LayoutResolveInput { layout: std::borrow::Cow::Borrowed(layout), phone_state: self.phone_state.clone(),
             zen_peek_edge: self.zen_peek_edge, cache: self.cache.clone() }
     }
+    pub fn for_divider_drag(&self, viewport: [f32; 2]) -> Self {
+        let Some(cache) = self.cache.as_ref().filter(|cache| cache.context.is_some()) else { return self.clone(); };
+        let requests = self.resolve(viewport).measurement_requests;
+        self.clone().with_cache(cache.freeze_non_analytical(&requests))
+    }
+    pub(crate) fn take_cache(self) -> Option<crate::panel_measurements::PanelMeasurementCache> {
+        self.cache
+    }
     pub fn begin_divider_drag(&self, id: u32, position: [f32; 2], viewport: [f32; 2]) -> Result<DividerDrag, String> {
         validate_divider_input(position, viewport)?;
         let geometry = self.resolve(viewport);
@@ -2933,9 +2941,17 @@ impl DockLayout {
             } else {
                 owner.caught |= owner.catches(point[0]);
                 if owner.caught {
-                    self.resize_workspace(id, point, viewport)?;
-                    drag.give = self.resize_owner_width(owner.owner, viewport, &resolve).map(|shown| shown - owner.width(point[0]))
-                        .filter(|under| *under > 0.).map(|under| DividerGive { column: owner.owner.root(), moving_edge: owner.moving_edge(), under });
+                    let target = owner.width(point[0]);
+                    if owner.moved || (target - owner.reopen_width).abs() >= 0.001 {
+                        owner.moved = true;
+                        self.set_resize_owner_width(owner, target, viewport)?;
+                    }
+                    let under = owner.min_width - target;
+                    drag.give = (under > 0.).then_some(DividerGive {
+                        column: owner.owner.root(),
+                        moving_edge: owner.moving_edge(),
+                        under,
+                    });
                 }
             }
             break;
@@ -2944,10 +2960,44 @@ impl DockLayout {
         Ok(())
     }
 
-    fn resize_owner_width(&self, owner: EdgeOwner, viewport: [f32; 2], resolve: &impl Fn(&DockLayout) -> ResolvedLayout) -> Option<f32> {
+    fn set_resize_owner_width(&mut self, owner: OwnerResize, target: f32, viewport: [f32; 2]) -> Result<(), String> {
+        let width = target.clamp(owner.min_width, owner.max_width);
+        match owner.owner {
+            EdgeOwner::Member(member) => {
+                self.collapsed.iter_mut().find(|c| c.root == member)
+                    .ok_or("Unknown collapsed column")?.expanded_width = width;
+            }
+            EdgeOwner::Column(column) | EdgeOwner::Stack(column) => {
+                let affected = self.column_groups(column);
+                self.fit_tab_groups.retain(|g| !affected.contains(g));
+                let needs_siblings = self.bands.iter().find(|b| b.root.find(column).is_some())
+                    .is_some_and(|b| b.root.id() != column);
+                let geometry = needs_siblings.then(|| {
+                    let top = if self.header_presentation.height > 0. { self.header_presentation.height } else { crate::HEADER_HEIGHT };
+                    let mut unsnapped = self.clone();
+                    unsnapped.layout_grid = 0.;
+                    unsnapped.resolve_bands(
+                        (viewport[0] - WORKSPACE_SPACING * 2.0).max(1.),
+                        (self.workspace_height(viewport[1]) - top - WORKSPACE_SPACING).max(1.),
+                        &unsnapped.bands, false, viewport[0],
+                    )
+                });
+                let band = self.bands.iter_mut().find(|b| b.root.find(column).is_some()).ok_or("Unknown column")?;
+                let extent = match geometry.as_ref() {
+                    Some(geometry) => columns::column_width(&mut band.root, column, width, geometry).ok_or("Unknown column")? + WORKSPACE_SPACING,
+                    None => width + WORKSPACE_SPACING,
+                };
+                band.extent = extent.clamp(TILE_SIZE + WORKSPACE_SPACING, COLUMN_MAX_WIDTH);
+            }
+        }
+        Ok(())
+    }
+
+    fn resize_owner_width(&self, owner: EdgeOwner, resolve: &impl Fn(&DockLayout) -> ResolvedLayout) -> Option<f32> {
+        let geometry = resolve(self);
         match owner {
-            EdgeOwner::Member(member) => resolve(self).collapsed.iter().find_map(|c| c.open.as_ref().filter(|o| o.column == member)).map(|o| o.bounds.width),
-            EdgeOwner::Column(column) | EdgeOwner::Stack(column) => self.column_width_before_resize(column, viewport),
+            EdgeOwner::Member(member) => geometry.collapsed.iter().find_map(|c| c.open.as_ref().filter(|o| o.column == member)).map(|o| o.bounds.width),
+            EdgeOwner::Column(column) | EdgeOwner::Stack(column) => self.node(column).and_then(|node| columns::subtree_bounds(node, &geometry)).map(|b| b.width),
         }
     }
 
@@ -2972,7 +3022,7 @@ impl DockLayout {
         let geometry = resolve(self);
         let divider = geometry.dividers.iter().find(|d| d.id == id).ok_or("Unknown divider")?;
         owner = self.owner_resize(divider, &geometry, owner.cross).ok_or("The opened column has no edge")?.opened_from(owner);
-        if !owner.caught { owner.hold = self.resize_owner_width(owner.owner, viewport, resolve).ok_or("The opened column is not visible")?; }
+        if !owner.caught { owner.hold = self.resize_owner_width(owner.owner, resolve).ok_or("The opened column is not visible")?; }
         Ok(owner)
     }
 
@@ -2985,7 +3035,7 @@ impl DockLayout {
             return Ok(owner);
         }
         let root = owner.owner.root();
-        owner.reopen_width = self.resize_owner_width(owner.owner, viewport, resolve).unwrap_or(owner.reopen_width);
+        owner.reopen_width = self.resize_owner_width(owner.owner, resolve).unwrap_or(owner.reopen_width);
         owner.close_at += COLUMN_REOPEN_HYSTERESIS;
         let original = original.collapsed.iter().find(|c| c.root == root).map(|c| c.expanded_width)
             .or_else(|| original.column_width_before_resize(root, viewport));
@@ -3103,7 +3153,12 @@ impl DockLayout {
     }
     pub(crate) fn column_min_width(&self, node: &DockNode, height: f32) -> f32 {
         node_width(node, self, DockLayout::group_min_width)
-            .max(ribbon_cross_width(node, Axis::Vertical, height, self, false, false))
+            .max(ribbon_cross_width(node, Axis::Vertical, height, self, false, RibbonWidthMode::Min))
+            .max(TILE_SIZE)
+    }
+    pub(crate) fn column_resize_min_width(&self, node: &DockNode, height: f32) -> f32 {
+        node_width(node, self, DockLayout::group_min_width)
+            .max(ribbon_cross_width(node, Axis::Vertical, height, self, false, RibbonWidthMode::ResizeFloor))
             .max(TILE_SIZE)
     }
     pub(crate) fn panel_scrolls(&self, panel: Panel, body_height: f32) -> bool {
@@ -3931,6 +3986,28 @@ impl DockLayout {
         let bands = self.projected_column_bands(&base, viewport_width);
         self.resolve_bands(width, height, &bands, true, viewport_width)
     }
+    pub(super) fn band_limit(
+        &self, trailing: &[DockBand], available: f32, height: f32, axis: Axis, minimum: f32, open_columns: bool,
+    ) -> f32 {
+        let reserved_width = if axis == Axis::Vertical {
+            trailing
+                .iter()
+                .filter(|b| matches!(b.edge, Edge::Left | Edge::Right))
+                .map(|b| {
+                    ribbon_cross_width(&b.root, Axis::Vertical, height, self, open_columns, RibbonWidthMode::Min)
+                        + WORKSPACE_SPACING
+                })
+                .sum::<f32>()
+        } else {
+            0.
+        };
+        let canvas_min = if axis == Axis::Vertical { 128.0 } else { 64.0 };
+        (available - reserved_width - canvas_min)
+            .max(minimum)
+            .min(available)
+            .max(0.0)
+    }
+
     fn resolve_bands(
         &self,
         width: f32,
@@ -3979,7 +4056,7 @@ impl DockLayout {
             } else {
                 remaining.height
             };
-            let ribbon_min = ribbon_cross_width(&band.root, axis, length, self, open_columns, false);
+            let ribbon_min = ribbon_cross_width(&band.root, axis, length, self, open_columns, RibbonWidthMode::Min);
             let available = if band.edge.axis() == Axis::Horizontal {
                 remaining.width
             } else {
@@ -3990,25 +4067,9 @@ impl DockLayout {
             } else {
                 0.0
             };
-            let reserved_width = if axis == Axis::Vertical {
-                bands[band_index + 1..]
-                    .iter()
-                    .filter(|b| matches!(b.edge, Edge::Left | Edge::Right))
-                    .map(|b| {
-                        ribbon_cross_width(&b.root, Axis::Vertical, remaining.height, self, open_columns, false)
-                            + WORKSPACE_SPACING
-                    })
-                    .sum::<f32>()
-            } else {
-                0.
-            };
-            let canvas_min = if axis == Axis::Vertical { 128.0 } else { 64.0 };
-            let limit = (available - reserved_width - canvas_min)
-                .max(minimum)
-                .min(available)
-                .max(0.0);
+            let limit = self.band_limit(&bands[band_index + 1..], available, remaining.height, axis, minimum, open_columns);
             let preferred = if axis == Axis::Vertical {
-                ribbon_cross_width(&band.root, axis, length, self, open_columns, true) + WORKSPACE_SPACING
+                ribbon_cross_width(&band.root, axis, length, self, open_columns, RibbonWidthMode::Preferred) + WORKSPACE_SPACING
             } else {
                 minimum
             };
@@ -4993,37 +5054,46 @@ fn expanded_node_width(node: &DockNode, layout: &DockLayout, group_width: impl F
     }
 }
 
-fn ribbon_preferred_width(node: &DockNode, ribbon_axis: Axis, length: f32, layout: &DockLayout) -> f32 {
-    ribbon_cross_width(node, ribbon_axis, length, layout, false, true)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RibbonWidthMode {
+    Min,
+    ResizeFloor,
+    Preferred,
 }
 
-fn ribbon_cross_width(node: &DockNode, ribbon_axis: Axis, length: f32, layout: &DockLayout, open_columns: bool, preferred: bool) -> f32 {
+fn ribbon_preferred_width(node: &DockNode, ribbon_axis: Axis, length: f32, layout: &DockLayout) -> f32 {
+    ribbon_cross_width(node, ribbon_axis, length, layout, false, RibbonWidthMode::Preferred)
+}
+
+fn ribbon_cross_width(node: &DockNode, ribbon_axis: Axis, length: f32, layout: &DockLayout, open_columns: bool, mode: RibbonWidthMode) -> f32 {
     if layout.is_collapsed(node.id()) {
         return TILE_SIZE + if open_columns {
             layout.open_stack_column(node.id()).map_or(0., |member| {
-                expanded_ribbon_cross_width(node.find(member).unwrap(), ribbon_axis, length, layout, false, preferred) + WORKSPACE_SPACING
+                expanded_ribbon_cross_width(node.find(member).unwrap(), ribbon_axis, length, layout, false, mode) + WORKSPACE_SPACING
             })
         } else { 0. };
     }
-    expanded_ribbon_cross_width(node, ribbon_axis, length, layout, open_columns, preferred)
+    expanded_ribbon_cross_width(node, ribbon_axis, length, layout, open_columns, mode)
 }
 
-fn expanded_ribbon_cross_width(node: &DockNode, ribbon_axis: Axis, length: f32, layout: &DockLayout, open_columns: bool, preferred: bool) -> f32 {
-    let group_width: fn(&DockLayout, u32) -> f32 = if preferred { DockLayout::group_preferred_width } else { DockLayout::group_min_width };
+fn expanded_ribbon_cross_width(node: &DockNode, ribbon_axis: Axis, length: f32, layout: &DockLayout, open_columns: bool, mode: RibbonWidthMode) -> f32 {
+    let group_width: fn(&DockLayout, u32) -> f32 = if mode == RibbonWidthMode::Preferred {
+        DockLayout::group_preferred_width
+    } else {
+        DockLayout::group_min_width
+    };
     let minimum = match node {
         DockNode::Tabs { id, panels, active, .. }
             if panels.len() == 1 && active.kind() == PanelKind::Tiles =>
         {
             let config = layout.panel(*active).unwrap();
-            if ribbon_axis == Axis::Vertical && (!preferred || layout.fit_height_groups.contains(id)) {
+            if ribbon_axis == Axis::Vertical && (mode == RibbonWidthMode::Min || layout.fit_height_groups.contains(id)) {
                 config.tile_style.size()[0]
             } else {
                 toolbar_cross_extent(length, config.tiles(), config.tile_style, ribbon_axis)
             }
         }
         DockNode::Tabs { panels, .. } if panels.iter().any(|p| p.kind() == PanelKind::Tiles) => {
-            // A tab bar must not consume the ribbon's entire old one-row
-            // allocation. Reserve one padded lane; additional tiles may clip.
             panels
                 .iter()
                 .filter_map(|p| layout.panel(*p).ok())
@@ -5057,17 +5127,17 @@ fn expanded_ribbon_cross_width(node: &DockNode, ribbon_axis: Axis, length: f32, 
                 } else {
                     usable * fraction
                 };
-                ribbon_cross_width(first, ribbon_axis, first_length, layout, open_columns, preferred).max(ribbon_cross_width(
+                ribbon_cross_width(first, ribbon_axis, first_length, layout, open_columns, mode).max(ribbon_cross_width(
                     second,
                     ribbon_axis,
                     usable - first_length,
                     layout,
                     open_columns,
-                    preferred,
+                    mode,
                 ))
             } else {
-                let a = ribbon_cross_width(first, ribbon_axis, length, layout, open_columns, preferred);
-                let b = ribbon_cross_width(second, ribbon_axis, length, layout, open_columns, preferred);
+                let a = ribbon_cross_width(first, ribbon_axis, length, layout, open_columns, mode);
+                let b = ribbon_cross_width(second, ribbon_axis, length, layout, open_columns, mode);
                 if a == 0.0 && b == 0.0 {
                     0.0
                 } else {
@@ -5307,7 +5377,7 @@ fn resolve_node(
                             },
                             layout,
                             open_columns,
-                            preferred,
+                            if preferred { RibbonWidthMode::Preferred } else { RibbonWidthMode::Min },
                         )
                     } else {
                         0.0

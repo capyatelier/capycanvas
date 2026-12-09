@@ -5676,3 +5676,44 @@ fn sketch_mouse_pullout_bubble_follows_every_frame_and_glides_on_release() {
     assert!(glide_frames >= 2 && glide_pos[0] > last_ptr[0] + 5.0, "bubble must glide past release: last_ptr={last_ptr:?} glide_pos={glide_pos:?} frames={glide_frames}");
 }
 
+#[test]
+fn paint_left_column_widen_is_monotonic_without_oscillation() {
+    use ctk_headless::InputPhase;
+    for scale in [1.0, 1.25] {
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default().with_initial_size([1280, 800]).with_scale(scale),
+        ).unwrap();
+        let timeout = Duration::from_secs(10);
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        let app = headless.app();
+        headless.wait_settled(timeout).unwrap();
+        let snap = snapshot(&headless);
+        let resolved = snap.layout_input.resolve([1280., 800.]);
+        let color_group = resolved.groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap();
+        let divider = resolved.dividers.iter().find(|d| d.band && (d.bounds.x - (color_group.bounds.x + color_group.bounds.width)).abs() <= 2.0).unwrap();
+        let start = [divider.bounds.x + divider.bounds.width * 0.5, color_group.bounds.y + color_group.bounds.height * 0.5];
+        contact(&headless, true, InputPhase::Down, start);
+        let mut prev_brushes = app.target_rect(TargetQuery::BrushesList).unwrap()[2];
+        let mut prev_wheel = app.target_rect(TargetQuery::ColorWheel).unwrap()[2];
+        let initial_brushes = prev_brushes;
+        for step in 1..=45 {
+            let x = start[0] + step as f32 * 1.37;
+            let before = app.ui_presents();
+            headless.advance_frame();
+            headless.pointer_move([x, start[1]]);
+            headless.sync_shell();
+            headless.wait_ui_present(before, timeout).unwrap();
+            app.sync_ui();
+            let brushes = app.target_rect(TargetQuery::BrushesList).unwrap()[2];
+            let wheel = app.target_rect(TargetQuery::ColorWheel).unwrap()[2];
+            assert!(brushes + 0.001 >= prev_brushes, "scale={scale} step={step}: brushes width oscillated {prev_brushes} -> {brushes}");
+            assert!(wheel + 0.001 >= prev_wheel, "scale={scale} step={step}: wheel width oscillated {prev_wheel} -> {wheel}");
+            prev_brushes = brushes;
+            prev_wheel = wheel;
+        }
+        contact(&headless, true, InputPhase::Up, [start[0] + 45.0 * 1.37, start[1]]);
+        headless.close();
+        assert!(prev_brushes > initial_brushes + 50.0, "scale={scale}: column must actually widen ({initial_brushes} -> {prev_brushes})");
+    }
+}
+

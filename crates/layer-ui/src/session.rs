@@ -1,5 +1,11 @@
 use crate::interaction::{Interaction, PointerContact};
 use crate::layout::DividerDrag;
+
+struct ActiveDividerDrag {
+    id: u32,
+    drag: DividerDrag,
+    frozen_cache: Option<crate::panel_measurements::PanelMeasurementCache>,
+}
 use crate::session_gate::{GateError, GateResult};
 use crate::*;
 use layer_core::{DefaultBrushPreset, Document, LayerKind, StrokeTool};
@@ -388,7 +394,7 @@ pub struct UiSession<R: CanvasRenderer> {
     toolbar_brushes: Vec<layer_core::BrushSnapshot>,
     automatic_camera_revision: u64,
     workspace_view_revision: Option<u64>,
-    divider_drag: Option<(u32, DividerDrag)>,
+    divider_drag: Option<ActiveDividerDrag>,
     edge_contacts: edge_contacts::EdgeContacts,
     floating_resize: Option<FloatingResize>,
     floating_auto_fit: Vec<(u32, Vec<Panel>)>,
@@ -4076,6 +4082,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::MeasurePanels { measurements } => {
                 self.panel_measurements=self.panel_measurement_cache().accept(measurements)?;
+                if let Some(active) = self.divider_drag.as_mut() {
+                    let live = self.panel_measurements.clone().for_publication();
+                    active.frozen_cache = Some(match active.frozen_cache.as_ref() {
+                        Some(frozen) => frozen.accept_missing(&live),
+                        None => live,
+                    });
+                }
                 let viewport=self.workspace_viewport();
                 let measured=crate::LayoutResolveInput::new(&self.state.workspace.layout,None)
                     .with_cache(self.panel_measurements.clone()).measured_layout(viewport);
@@ -4759,7 +4772,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 viewport,
             } => {
                 if phase == ContactPhase::Cancel {
-                    if self.divider_drag.is_some_and(|(active, _)| active == id) {
+                    if self.divider_drag.as_ref().is_some_and(|active| active.id == id) {
                         self.divider_drag = None;
                         self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
                     }
@@ -4770,21 +4783,26 @@ impl<R: CanvasRenderer> UiSession<R> {
                         return Err("Invalid divider position".into());
                     }
                     if phase == ContactPhase::Down {
-                        let Ok(drag) = self.layout_resolve_input().begin_divider_drag(id, position, viewport) else {
+                        let resolver = self.layout_resolve_input().for_divider_drag(viewport);
+                        let Ok(drag) = resolver.begin_divider_drag(id, position, viewport) else {
                             return Ok(UiChange::default());
                         };
+                        let frozen_cache = resolver.take_cache();
                         self.mutate_session(|m| m.workspace_history.begin(m.workspace))?;
-                        self.divider_drag = Some((id, drag));
+                        self.divider_drag = Some(ActiveDividerDrag { id, drag, frozen_cache });
                         (0, false)
                     } else {
-                        let Some((_, mut drag)) = self
-                            .divider_drag
-                            .filter(|(active, _)| *active == id)
-                            else {return Ok(UiChange::default());};
+                        if !self.divider_drag.as_ref().is_some_and(|active| active.id == id) {
+                            return Ok(UiChange::default());
+                        }
+                        let mut active = self.divider_drag.take().unwrap();
                         let original = self.workspace_history.gesture_start().ok_or("Divider drag is not active")?.layout.clone();
-                        let resolver = self.layout_resolve_input().with_layout(&original);
+                        let resolver = match active.frozen_cache.clone() {
+                            Some(cache) => self.layout_presentation_input().with_cache(cache).with_layout(&original),
+                            None => self.layout_resolve_input().with_layout(&original),
+                        };
                         let res = self.try_mutate_session(|m| {
-                            let out = m.workspace.layout.drag_divider(id, position, viewport, &mut drag, &original, &resolver);
+                            let out = m.workspace.layout.drag_divider(id, position, viewport, &mut active.drag, &original, &resolver);
                             if out.is_err() || phase == ContactPhase::Up {
                                 m.workspace_history.finish(m.workspace);
                             }
@@ -4794,9 +4812,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                             self.divider_drag = None;
                             return Err(error);
                         }
-                        self.divider_drag = Some((id, drag));
-                        if phase == ContactPhase::Up {
-                            self.divider_drag = None;
+                        if phase != ContactPhase::Up {
+                            self.divider_drag = Some(active);
                         }
                         (LAYOUT, false)
                     }

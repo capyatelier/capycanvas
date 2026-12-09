@@ -124,6 +124,34 @@ pub(crate) fn panel_measurement_width(width:f32)->f32 {(width*64.).round()/64.}
 
 impl PanelMeasurementCache {
     pub fn for_publication(mut self)->Self {for body in &mut self.bodies {body.verified=false;}self}
+    pub fn freeze_non_analytical(&self, requests: &[PanelMeasurementRequest]) -> Self {
+        let mut frozen = self.clone();
+        frozen.bodies = requests.iter()
+            .filter(|request| request.identity.height_for_width.is_none())
+            .filter_map(|request| self.body_entry(request, Some(request.width)).or_else(|| self.body_entry(request, None)).cloned())
+            .collect();
+        frozen
+    }
+    pub fn accept_missing(&self, live: &Self) -> Self {
+        let mut next = self.clone();
+        if next.context.is_none() {
+            next.context = live.context.clone();
+        }
+        next.identities = live.identities.clone();
+        for tab in &live.tabs {
+            if !next.tabs.iter().any(|existing| existing.panel == tab.panel && existing.key == tab.key) {
+                next.tabs.push(tab.clone());
+            }
+        }
+        for body in &live.bodies {
+            let analytical = live.identities.iter().find(|id| id.panel == body.panel)
+                .is_some_and(|id| id.height_for_width.is_some());
+            if !analytical && !next.bodies.iter().any(|existing| existing.panel == body.panel && existing.key == body.key) {
+                next.bodies.push(body.clone());
+            }
+        }
+        next
+    }
     pub fn with_context(&self,context:PanelMetricContext)->Result<Self,String> {
         context.validate()?;
         if let Some(current)=&self.context {

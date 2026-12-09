@@ -2322,7 +2322,7 @@ fn an_open_column_holds_its_minimum_while_the_finger_gives_below_it_and_reopens_
     let at = |distance: f32| [start[0] + inward * distance, start[1]];
     let minimum = s.state.workspace.layout.open_column_minimum(column);
     let shown = |s: &UiSession<Recorder>| s.layout(STACK_VIEW).collapsed.iter().find_map(|c| c.open.clone()).map(|o| o.bounds.width);
-    let give = |s: &UiSession<Recorder>| s.divider_drag.and_then(|(_, drag)| drag.give());
+    let give = |s: &UiSession<Recorder>| s.divider_drag.as_ref().and_then(|active| active.drag.give());
     let floor = open.bounds.width - minimum;
     let closing = open.bounds.width - (minimum - 3. * TILE_SIZE).max(TILE_SIZE);
     drag_divider(&mut s, divider.id, ContactPhase::Down, start);
@@ -2344,4 +2344,96 @@ fn an_open_column_holds_its_minimum_while_the_finger_gives_below_it_and_reopens_
     drag_divider(&mut s, divider.id, ContactPhase::Move, at(closing - 60.));
     assert_eq!(s.state.workspace.layout.open_stack_column(column), Some(column), "past the hysteresis it reopens");
     drag_divider(&mut s, divider.id, ContactPhase::Up, at(closing - 60.));
+}
+
+#[test]
+fn paint_left_column_widen_is_pure_monotonic_with_fixed_minimum_and_frozen_non_analytical_measurements() {
+    let setup_paint = |viewport: [f32; 2]| {
+        let mut s = session(Platform::Gtk);
+        let capture = WorkspaceCapture::from_template(&WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
+        let prepared = PreparedWorkspace::new(capture).unwrap();
+        s.adopt_workspace(prepared).unwrap();
+        let _ = s.finish_workspace_startup();
+        s.dispatch(UiAction::MeasureHeader { height: HEADER_HEIGHT, items: Vec::new() }).unwrap();
+        let context = PanelMetricContext { generation: 1, scale: 1., layout_grid: 1., text_scale: 1., style: "gtk:test".into() };
+        let requests = s.layout_resolve_input().panel_measurement_requests(viewport, &context).unwrap();
+        let batch = PanelMeasurementBatch::measure(context.clone(), requests, |panel, width| {
+            let content_height = match panel {
+                Panel::Palettes => if width < 280. { 420. } else if width < 340. { 300. } else { 220. },
+                Panel::Brushes => 360.,
+                Panel::ToolSettings => 320.,
+                _ => 200.,
+            };
+            Some(PanelBodyMeasurement { actual_width: width, content_height, scroll: None })
+        }, |_| Some([96., 36.]));
+        s.dispatch(UiAction::MeasurePanels { measurements: batch }).unwrap();
+        (s, context)
+    };
+
+    let vp = [1600., 1000.];
+    let (mut s, context) = setup_paint(vp);
+    for (w, h) in [(242., 420.), (300., 300.), (360., 220.), (280., 360.)] {
+        let mut req = s.layout_resolve_input().panel_measurement_requests(vp, &context).unwrap()
+            .into_iter().find(|r| r.identity.panel == Panel::Palettes).unwrap();
+        req.width = w;
+        let report = PanelMeasurementReport {
+            request: req, context: context.clone(), tab_widths: Some([96., 36.]),
+            body: Some(PanelBodyMeasurement { actual_width: w, content_height: h, scroll: None }),
+        };
+        s.dispatch(UiAction::MeasurePanels { measurements: PanelMeasurementBatch { context: context.clone(), reports: vec![report] } }).unwrap();
+    }
+    let initial = s.layout(vp);
+    let color = initial.groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap().clone();
+    let divider = initial.dividers.iter().find(|d| d.band && (d.bounds.x - (color.bounds.x + color.bounds.width)).abs() <= 1.0).unwrap().clone();
+    let start = [divider.bounds.x + divider.bounds.width * 0.5, color.bounds.y + color.bounds.height * 0.5];
+    let mut prev_w = color.bounds.width;
+    let mut prev_h = color.bounds.height;
+    s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Down, position: start, viewport: vp }).unwrap();
+    for step in 1..=160 {
+        let x = start[0] + step as f32 * 0.37;
+        s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Move, position: [x, start[1]], viewport: vp }).unwrap();
+        if step == 40 {
+            let req = s.layout_resolve_input().panel_measurement_requests(vp, &context).unwrap()
+                .into_iter().find(|r| r.identity.panel == Panel::Palettes).unwrap();
+            let report = PanelMeasurementReport {
+                request: req.clone(), context: context.clone(), tab_widths: Some([96., 36.]),
+                body: Some(PanelBodyMeasurement { actual_width: req.width, content_height: 520., scroll: None }),
+            };
+            s.dispatch(UiAction::MeasurePanels { measurements: PanelMeasurementBatch { context: context.clone(), reports: vec![report] } }).unwrap();
+        }
+        assert_eq!(s.divider_drag.as_ref().and_then(|active| active.drag.give()), None, "step {step} x={x:.2}: widening must never trigger DividerGive");
+        let resolved = s.layout(vp);
+        let next = resolved.groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap();
+        assert!(next.bounds.width >= prev_w, "step {step}: width regressed {prev_w} -> {}", next.bounds.width);
+        assert!(next.bounds.height >= prev_h, "step {step}: height flashed {prev_h} -> {}", next.bounds.height);
+        prev_w = next.bounds.width;
+        prev_h = next.bounds.height;
+    }
+    assert!(prev_w > color.bounds.width + 50.0);
+    s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Move, position: [start[0] - (color.bounds.width - PANEL_MIN_WIDTH) - 10.0, start[1]], viewport: vp }).unwrap();
+    assert!(s.divider_drag.as_ref().and_then(|active| active.drag.give()).is_some_and(|g| g.under > 9.0), "narrowing below minimum still reports give");
+    s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Up, position: [start[0] + 40.0, start[1]], viewport: vp }).unwrap();
+
+    let narrow = [1024., 768.];
+    let (mut s2, _) = setup_paint(narrow);
+    let r2 = s2.layout(narrow);
+    let col2 = r2.groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap().clone();
+    let div2 = r2.dividers.iter().find(|d| d.band && (d.bounds.x - (col2.bounds.x + col2.bounds.width)).abs() <= 1.0).unwrap().clone();
+    let start2 = [div2.bounds.x + div2.bounds.width * 0.5, col2.bounds.y + col2.bounds.height * 0.5];
+    s2.dispatch(UiAction::DragDivider { id: div2.id, phase: ContactPhase::Down, position: start2, viewport: narrow }).unwrap();
+    let mut max_shown = col2.bounds.width;
+    for step in 1..=80 {
+        let x = start2[0] + step as f32 * 5.0;
+        s2.dispatch(UiAction::DragDivider { id: div2.id, phase: ContactPhase::Move, position: [x, start2[1]], viewport: narrow }).unwrap();
+        let w = s2.layout(narrow).groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap().bounds.width;
+        assert!(w >= max_shown, "narrow viewport step {step}: width regressed {max_shown} -> {w}");
+        max_shown = w;
+    }
+    let band_extent = s2.state.workspace.layout.bands.iter().find(|b| b.id == div2.id).unwrap().extent;
+    assert!(band_extent <= max_shown + WORKSPACE_SPACING + 1.0, "band.extent {band_extent} must not ratchet past visible limit {max_shown}");
+    let back_x = col2.bounds.x + max_shown - 24.0 + WORKSPACE_SPACING * 0.5;
+    s2.dispatch(UiAction::DragDivider { id: div2.id, phase: ContactPhase::Move, position: [back_x, start2[1]], viewport: narrow }).unwrap();
+    let reversed = s2.layout(narrow).groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap().bounds.width;
+    assert!(reversed < max_shown - 18.0, "reversing left from limit must shrink immediately: max={max_shown} reversed={reversed}");
+    s2.dispatch(UiAction::DragDivider { id: div2.id, phase: ContactPhase::Up, position: [back_x, start2[1]], viewport: narrow }).unwrap();
 }

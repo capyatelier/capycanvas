@@ -14,8 +14,9 @@ impl ZenPeek {
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub fn layout_resolve_input(&self)->crate::LayoutResolveInput<'_> {
-        self.layout_presentation_input()
-            .with_cache(self.panel_measurement_cache().for_publication())
+        let cache = self.divider_drag.as_ref().and_then(|drag| drag.frozen_cache.clone())
+            .unwrap_or_else(|| self.panel_measurement_cache().for_publication());
+        self.layout_presentation_input().with_cache(cache)
     }
     pub fn layout_presentation_input(&self)->crate::LayoutResolveInput<'_> {
         crate::LayoutResolveInput::new(&self.state.workspace.layout,self.zen_peek.edge).with_phone(self.state.phone.clone())

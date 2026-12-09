@@ -827,7 +827,7 @@ pub(crate) fn build_scene_inner(
     }
     let (dark, colors_fp) = (theme.palette.dark, theme.colors_fingerprint());
     components.sync_transition_theme(colors_fp);
-    let edge_move = snapshot.as_deref().and_then(|s| state.workspace.advance_edge(now_ns, viewport, &s.layout_input, &state.layout.tabs));
+    let edge_move = snapshot.as_deref().and_then(|_| state.workspace.advance_edge(now_ns, viewport, &state.layout.tabs));
     let opt_layout = state.workspace.optimistic_layout().cloned();
     let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
     let was_phone = state.layout.resolved.as_ref().map(|r| r.phone.is_some());
@@ -844,7 +844,8 @@ pub(crate) fn build_scene_inner(
             snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status), state.window_control_order,
         )));
         let effective = opt_layout.as_ref().unwrap_or(&**snap.layout_input);
-        let mut resolved = snap.layout_input.with_layout(effective).resolve(viewport);
+        let resolver = state.workspace.divider_resolver().unwrap_or(&snap.layout_input);
+        let mut resolved = resolver.with_layout(effective).resolve(viewport);
         let previous_motion: Vec<_> = state.workspace.animating_surfaces().collect();
         let previous = state.layout.snapshot.as_ref().filter(|s| s.layout.workspace_id == snap.layout.workspace_id)
             .and(state.layout.resolved.as_deref());

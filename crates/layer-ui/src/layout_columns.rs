@@ -62,9 +62,12 @@ pub(crate) struct OwnerResize {
     sign: f32,
     closed_edge: f32,
     outer: f32,
+    pub(super) min_width: f32,
+    pub(super) max_width: f32,
     pub(super) close_at: f32,
     pub hold: f32,
     pub caught: bool,
+    pub moved: bool,
     pub reopen_width: f32,
     pub cross: f32,
 }
@@ -982,6 +985,32 @@ impl DockLayout {
         self.node(column).map_or(128., |node| expanded_node_width(node, self, DockLayout::group_preferred_width).clamp(128., COLUMN_MAX_WIDTH))
     }
 
+    fn owner_max_width(&self, column: u32, current_width: f32, min_width: f32, cap_extent: bool, geometry: &ResolvedLayout) -> f32 {
+        let Some(band_index) = self.bands.iter().position(|b| b.root.find(column).is_some()) else {
+            return COLUMN_MAX_WIDTH.max(min_width);
+        };
+        let band = &self.bands[band_index];
+        let Some(band_divider) = geometry.dividers.iter().find(|d| d.band && d.id == band.id) else {
+            return COLUMN_MAX_WIDTH.max(min_width);
+        };
+        let parent = band_divider.parent;
+        let open_columns = self.column_stacks.iter().any(|s| self.open_stack_column(s.column).is_some());
+        let ribbon_min = ribbon_cross_width(&band.root, Axis::Vertical, parent.height, self, open_columns, RibbonWidthMode::Min);
+        let minimum = if ribbon_min > 0. { ribbon_min + WORKSPACE_SPACING } else { 0. };
+        let limit = self.band_limit(&self.bands[band_index + 1..], parent.width, parent.height, Axis::Vertical, minimum, open_columns);
+        let current_extent = if band.edge == Edge::Left {
+            band_divider.bounds.x + band_divider.bounds.width - parent.x
+        } else {
+            parent.x + parent.width - band_divider.bounds.x
+        };
+        let other_extent = (current_extent - current_width).max(WORKSPACE_SPACING);
+        if cap_extent {
+            (limit.min(COLUMN_MAX_WIDTH) - other_extent).max(min_width)
+        } else {
+            (limit - other_extent).min(COLUMN_MAX_WIDTH).max(min_width)
+        }
+    }
+
     pub(crate) fn owner_resize(&self, divider: &Divider, geometry: &ResolvedLayout, cross: f32) -> Option<OwnerResize> {
         if divider.axis != Axis::Horizontal {
             return None;
@@ -990,14 +1019,19 @@ impl DockLayout {
             let open = geometry.collapsed.iter().find_map(|c| c.open.as_ref().filter(|o| o.column == member))?;
             let sign = if open.direction == Edge::Left { -1. } else { 1. };
             let outer = if sign > 0. { open.bounds.x } else { open.bounds.x + open.bounds.width };
+            let min_width = self.open_column_minimum(member);
+            let max_width = self.owner_max_width(member, open.bounds.width, min_width, false, geometry);
             return Some(OwnerResize {
                 owner: EdgeOwner::Member(member),
                 sign,
                 closed_edge: outer - sign * WORKSPACE_SPACING * 0.5,
                 outer,
-                close_at: (self.open_column_minimum(member) - COLUMN_COLLAPSE_DISTANCE).max(TILE_SIZE),
+                min_width,
+                max_width,
+                close_at: (min_width - COLUMN_COLLAPSE_DISTANCE).max(TILE_SIZE),
                 hold: 0.,
                 caught: true,
+                moved: false,
                 reopen_width: open.bounds.width,
                 cross,
             });
@@ -1007,11 +1041,15 @@ impl DockLayout {
         let bounds = subtree_bounds(node, geometry)?;
         let sign = if edge == Edge::Left { 1. } else { -1. };
         let collapsed = self.is_collapsed(column);
+        let min_width = self.column_resize_min_width(node, bounds.height);
+        let max_width = self.owner_max_width(column, bounds.width, min_width, true, geometry);
         Some(OwnerResize {
             owner: if collapsed && self.column_stack(column).members.len() > 1 { EdgeOwner::Stack(column) } else { EdgeOwner::Column(column) },
             sign,
             closed_edge: divider.bounds.x + divider.bounds.width * 0.5,
             outer: if sign > 0. { bounds.x } else { bounds.x + bounds.width },
+            min_width,
+            max_width,
             close_at: if node.has_content() {
                 (tab_preferred_width(node, self).max(ribbon_preferred_width(node, Axis::Vertical, divider.parent.height, self))
                     - COLUMN_COLLAPSE_DISTANCE).max(TILE_SIZE)
@@ -1020,6 +1058,7 @@ impl DockLayout {
             },
             hold: 0.,
             caught: !collapsed,
+            moved: false,
             reopen_width: bounds.width,
             cross,
         })
@@ -1163,7 +1202,7 @@ fn default_column_width(node: &mut DockNode, height: f32, viewport_width: f32, l
     }
 }
 
-fn subtree_bounds(node: &DockNode, geometry: &ResolvedLayout) -> Option<Bounds> {
+pub(super) fn subtree_bounds(node: &DockNode, geometry: &ResolvedLayout) -> Option<Bounds> {
     if let Some(column) = geometry.collapsed.iter().find(|c| c.id == node.id()) {
         return Some(column.bounds);
     }
@@ -1187,7 +1226,7 @@ fn subtree_bounds(node: &DockNode, geometry: &ResolvedLayout) -> Option<Bounds> 
 }
 // Size the changed branch from actual child allocations, not saved fractions.
 // Full-width rows follow it; independently split rows retain their own widths.
-fn column_width(
+pub(super) fn column_width(
     node: &mut DockNode,
     root: u32,
     width: f32,
