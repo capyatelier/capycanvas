@@ -47,6 +47,7 @@ a listed drawing whose published checkpoint is gone reopens without a notice;
 `node apps/layer-web-gpu/smoke/recovery-smoke.mjs` seeds two closed windows of
 released 1.0.15 recovery copies and checks that one tab adopts and restores both, a
 second tab adopts none, and both restore again after a relaunch;
+`node apps/layer-web-gpu/smoke/gallery-save-smoke.mjs` checks that leaving a new drawing for the gallery publishes it to browser storage after its stroke has moved into the recovery copy;
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
 Chromium and checks that a worker encoded its tiles and that Transform opens on it and applies a flip;
 `node apps/layer-web-gpu/smoke/watercolor-shader-smoke.mjs` validates the composed Watercolor WGSL module at 4 px and 8 px in WebGPU/Tint;

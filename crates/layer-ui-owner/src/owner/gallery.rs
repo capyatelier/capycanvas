@@ -8,11 +8,11 @@ use ctk_runtime::services::{
 };
 use ctk_runtime::state::{CompMsg, Delivery, UiMsg};
 use layer_core::PortableId;
-use layer_core::package::codec::PreparedPackage;
+use layer_core::package::codec::{CapturedPreview, PreparedPackage};
 use layer_core::package::preview::Preview;
 use layer_host::gallery::{
     GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryListing, GallerySaveResult,
-    OpenedGalleryFile, premultiply_rgba,
+    OpenedGalleryFile, PackageWriter, premultiply_rgba,
 };
 use layer_ui::gallery::{
     CloudState, DocumentOrigin, FolderId, GalleryAction, GalleryCapabilities, GalleryDrawing,
@@ -204,6 +204,32 @@ fn opened_gallery_handle(file: OpenedGalleryFile) -> Option<FileHandle> {
             bytes: Arc::from(bytes),
         })
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn gallery_package_writer(
+    capture: &layer_core::ArtworkCapture,
+    preview: Option<CapturedPreview>,
+    cancelled: AtomicBool,
+) -> Result<PackageWriter, String> {
+    let prepared = PreparedPackage::prepare(capture, preview, &cancelled)?;
+    Ok(Box::new(move |mut writer| {
+        prepared.write(&mut writer, &cancelled)
+    }))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn gallery_package_writer(
+    capture: &layer_core::ArtworkCapture,
+    preview: Option<CapturedPreview>,
+    cancelled: AtomicBool,
+) -> Result<PackageWriter, String> {
+    let prepared = PreparedPackage::prepare_async(capture, preview, &cancelled).await?;
+    let mut bytes = Vec::new();
+    prepared.write_async(&mut bytes, &cancelled).await?;
+    Ok(Box::new(move |writer| {
+        std::io::Write::write_all(writer, &bytes).map_err(|error| error.to_string())
+    }))
 }
 
 pub struct GalleryReply(pub(crate) GalleryDone);
@@ -1949,8 +1975,8 @@ impl OwnerRuntime {
                 let preview_png = preview
                     .as_ref()
                     .map(|preview| preview.preview.encoded().to_vec());
-                let prepared = match PreparedPackage::prepare(&capture, preview, &cancelled) {
-                    Ok(prepared) => prepared,
+                let write = match gallery_package_writer(&capture, preview, cancelled).await {
+                    Ok(write) => write,
                     Err(error) => {
                         return (
                             token,
@@ -1972,12 +1998,7 @@ impl OwnerRuntime {
                     },
                 };
                 let result = backend
-                    .write_package(
-                        &target,
-                        expected_fp.as_ref(),
-                        &device_name,
-                        Box::new(move |mut writer| prepared.write(&mut writer, &cancelled)),
-                    )
+                    .write_package(&target, expected_fp.as_ref(), &device_name, write)
                     .await;
                 (token, result, preview_png)
             },
