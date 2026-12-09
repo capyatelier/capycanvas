@@ -1245,8 +1245,13 @@ impl GalleryScreenComponent {
             }
         }
         let crumbs = (0..gallery.path.len()).map(GalleryPart::Crumb);
-        let disclosures = (0..gallery.sidebar.len()).map(GalleryPart::SidebarDisclosure);
-        for part in crumbs.chain(disclosures).chain([
+        let sidebar = (0..gallery.sidebar.len()).flat_map(|index| {
+            [GalleryPart::SidebarEntry(index), GalleryPart::SidebarReconnect(index), GalleryPart::SidebarDisclosure(index)]
+        });
+        for part in crumbs.chain(sidebar).chain([
+            GalleryPart::Capy,
+            GalleryPart::SidebarAddFolder,
+            GalleryPart::SidebarTrash,
             GalleryPart::More,
             GalleryPart::Back,
             GalleryPart::NewDrawing,
@@ -2808,5 +2813,94 @@ mod tests {
         let tree = rebuild(&mut host);
         assert_eq!(find(&tree, "Expand Capy Canvas").map(|(_, e)| e), Some(Some(false)));
         assert!(find(&tree, "Studies").is_none() && find(&tree, "Issue 1").is_some());
+    }
+
+    #[test]
+    fn a_screen_reader_click_on_the_capy_and_every_sidebar_button_does_what_a_pointer_click_does() {
+        use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let entry = |label: &str, nested, unavailable, kind| GallerySidebarEntry {
+            label: label.into(),
+            subtitle: None,
+            count: None,
+            active: false,
+            unavailable,
+            nested,
+            kind,
+        };
+        let comics = Some(FolderId("added-comics".into()));
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false)],
+            sidebar: vec![
+                GallerySidebarEntry {
+                    active: true,
+                    ..entry("Capy Canvas", false, false, GallerySidebarKind::Location { folder: None, removable: false })
+                },
+                entry("Studies", true, false, GallerySidebarKind::Folder { folder: None, name: "Studies".into() }),
+                entry("Inks", false, false, GallerySidebarKind::Location { folder: comics, removable: true }),
+                entry(
+                    "Old sketches",
+                    false,
+                    true,
+                    GallerySidebarKind::Location { folder: Some(FolderId("added-old".into())), removable: true },
+                ),
+                entry("Add folder…", false, false, GallerySidebarKind::AddFolder),
+                entry("Recently deleted", false, false, GallerySidebarKind::Trash),
+            ],
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(gallery_snapshot(&base, view), 0);
+        let mut now = 1_000_000_000;
+        let mut seq = 0;
+        let mut settle = |host: &mut WorkspaceHost| {
+            for _ in 0..2 {
+                now += 1_000_000_000;
+                seq += 1;
+                let _ = host.build_scene(viewport, 1.0, Some(false), now);
+                host.record_submitted_scene(seq);
+                host.ack_scene_presented(seq);
+            }
+            (host.build_accessibility_tree(), seq, now)
+        };
+        let actions = |ops: &[AppOutputOp]| -> Vec<String> {
+            ops.iter().filter(|op| matches!(op, AppOutputOp::Action(_))).map(|op| format!("{op:?}")).collect()
+        };
+
+        for label in [
+            "gallery-capy",
+            "gallery-sidebar-entry-0",
+            "gallery-sidebar-entry-1",
+            "gallery-sidebar-entry-2",
+            "gallery-sidebar-reconnect-3",
+            "gallery-sidebar-add-folder",
+            "gallery-sidebar-trash-5",
+        ] {
+            let (tree, _, _) = settle(&mut host);
+            let (id, node) = tree.nodes.iter().find(|(_, node)| node.author_id() == Some(label)).expect(label);
+            let bounds = node.bounds().expect(label);
+            let request = accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: *id,
+                data: None,
+            };
+            let spoken = actions(&host.apply_accessibility_action(request, 3).ops);
+
+            let (_, seq, now) = settle(&mut host);
+            let at = [((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32];
+            let press = |phase, time| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, at, viewport, time);
+            host.dispatch_pointer_for_scene(press(ctk::PointerPhase::Down, now + 1), seq, None);
+            let pointed = actions(&host.dispatch_pointer_for_scene(press(ctk::PointerPhase::Up, now + 2), seq, None).ops);
+
+            assert!(!pointed.is_empty(), "{label}: a pointer click does something");
+            assert_eq!(spoken, pointed, "{label}");
+        }
     }
 }
