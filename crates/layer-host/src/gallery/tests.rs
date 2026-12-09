@@ -275,7 +275,7 @@ fn policy_crud_stacks_trash_restore_and_move_to_primary() {
     assert_eq!(listed.entries.iter().find(|e| e.drawing.name == "Harbour").unwrap().drawing.canvas_size, Some([1200, 800]));
 
     let trashed = block(b.move_to_trash(std::slice::from_ref(&ocean_b), 5_000)).unwrap();
-    assert!(!b.store().has_dir(&FolderId::primary(), "Ocean"));
+    assert!(b.store().has_dir(&FolderId::primary(), "Ocean"));
     let t_item = block(b.list(6_000)).unwrap().entries.into_iter().find(|e| e.drawing.deleted_ms.is_some()).unwrap();
     assert_eq!((t_item.drawing.deleted_ms, t_item.drawing.original_stack.as_deref(), t_item.drawing.stack), (Some(5_000), Some("Ocean"), None));
     assert_eq!(block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap()[0].1.entry.0, "Ocean/Harbour Dawn.capy");
@@ -291,6 +291,30 @@ fn policy_crud_stacks_trash_restore_and_move_to_primary() {
     let me = after.entries.iter().find(|e| e.drawing.id == moved[0].1).unwrap();
     let thumb = block(b.read_thumbnail(&moved[0].1, me.drawing.modified_ms, me.drawing.bytes)).unwrap().unwrap();
     assert_eq!((thumb.width, thumb.height, &thumb.rgba[..4]), (4, 4, &[10, 60, 110, 128][..]));
+}
+
+#[test]
+fn a_folder_stays_listed_after_its_last_drawing_leaves_and_restore_recreates_a_deleted_folder() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let primary = FolderId::primary();
+    let pkg = sample_package_bytes([320, 240], [200, 40, 20, 255]);
+    let target = block(b.create_unique_entry(&primary, None, "Study")).unwrap();
+    let saved = write_pkg(&b, &target, None, "Desktop", pkg).unwrap();
+    let stacked = block(b.move_to_stack(&[saved.id], "Studies")).unwrap();
+
+    let unstacked = block(b.unstack(std::slice::from_ref(&stacked[0].1))).unwrap();
+    assert!(b.store().has_dir(&primary, "Studies"));
+    assert_eq!(block(b.list(1_000)).unwrap().subfolders, vec![(primary.clone(), "Studies".to_owned())]);
+
+    let restacked = block(b.move_to_stack(&unstacked.iter().map(|(_, to)| to.clone()).collect::<Vec<_>>(), "Studies")).unwrap();
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&restacked[0].1), 5_000)).unwrap();
+    assert_eq!(block(b.list(2_000)).unwrap().subfolders, vec![(primary.clone(), "Studies".to_owned())]);
+
+    block(b.delete_empty_folder(&primary, "Studies")).unwrap();
+    assert!(!b.store().has_dir(&primary, "Studies"));
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap();
+    assert_eq!(restored[0].1.entry.0, "Studies/Study.capy");
+    assert!(b.store().has_dir(&primary, "Studies"));
 }
 
 #[test]

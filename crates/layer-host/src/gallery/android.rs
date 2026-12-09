@@ -607,6 +607,8 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
             self.bridge.rename(&folder_name, tree_uri.as_deref(), &bridge_from, &bridge_to, true)?;
             if mediastore_folder_rename {
                 self.rename_mediastore_folder(from_rel, to_rel)?;
+            } else if folder == &FolderId::primary() && tree_uri.is_none() && split_rel(from_rel).0 != split_rel(to_rel).0 {
+                self.record_mediastore_folder(split_rel(from_rel).0)?;
             }
             if let Some(map) = self.index.lock().unwrap().get_mut(folder) { map.clear(); }
             self.scan_cache.lock().unwrap().remove(folder);
@@ -643,8 +645,12 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
                 }
                 let bridge_rel = self.resolve_existing_bridge_rel(folder, &folder_name, tree_uri.as_deref(), rel_path);
                 self.bridge.remove(&folder_name, tree_uri.as_deref(), &bridge_rel, recursive)?;
-                if folder == &FolderId::primary() && tree_uri.is_none() && is_valid_mediastore_folder_name(rel_path) {
-                    self.forget_mediastore_folder(rel_path)?;
+                if folder == &FolderId::primary() && tree_uri.is_none() {
+                    if is_valid_mediastore_folder_name(rel_path) {
+                        self.forget_mediastore_folder(rel_path)?;
+                    } else {
+                        self.record_mediastore_folder(split_rel(rel_path).0)?;
+                    }
                 }
             }
             if let Some(map) = self.index.lock().unwrap().get_mut(folder) { map.remove(rel_path); }
@@ -1538,8 +1544,25 @@ mod tests {
         assert_eq!(populated.entries.len(), 1);
 
         pollster::block_on(restarted.move_to_trash(std::slice::from_ref(&drawing), 5_000)).unwrap();
-        let after_prune = pollster::block_on(restarted.list(5_500)).unwrap();
-        assert!(after_prune.subfolders.is_empty());
+        let after_trash = pollster::block_on(restarted.list(5_500)).unwrap();
+        assert_eq!(after_trash.subfolders, vec![(FolderId::primary(), "Studies".to_owned())]);
+        let restarted_after_trash = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
+        let persisted = pollster::block_on(restarted_after_trash.list(5_600)).unwrap();
+        assert_eq!(persisted.subfolders, vec![(FolderId::primary(), "Studies".to_owned())]);
+
+        pollster::block_on(restarted_after_trash.delete_empty_folder(&FolderId::primary(), "Studies")).unwrap();
+        let after_delete = pollster::block_on(restarted_after_trash.list(5_700)).unwrap();
+        assert!(after_delete.subfolders.is_empty());
+        assert!(!roots.state.join(MEDIASTORE_FOLDERS_FILE).exists());
+
+        fs::create_dir_all(mediastore_dir.join("Legacy")).unwrap();
+        fs::write(mediastore_dir.join("Legacy").join("Old.capy"), b"old").unwrap();
+        let legacy = layer_ui::gallery::GalleryRef { folder: FolderId::primary(), entry: layer_ui::gallery::GalleryEntryId::new("Legacy/Old.capy").unwrap() };
+        let before_trash = pollster::block_on(restarted_after_trash.list(5_800)).unwrap();
+        assert_eq!(before_trash.subfolders, vec![(FolderId::primary(), "Legacy".to_owned())]);
+        pollster::block_on(restarted_after_trash.move_to_trash(std::slice::from_ref(&legacy), 5_900)).unwrap();
+        let after_legacy = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
+        assert_eq!(pollster::block_on(after_legacy.list(5_950)).unwrap().subfolders, vec![(FolderId::primary(), "Legacy".to_owned())]);
 
         let state_file = roots.state.join(MEDIASTORE_FOLDERS_FILE);
         let raw_fixture = br#"{"extra_future_key":true,"folders":["Ideas",42,"../escape",".hidden","_.recently-deleted","ideas"]}"#;

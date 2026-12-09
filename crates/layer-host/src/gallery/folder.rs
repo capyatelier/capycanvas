@@ -301,14 +301,6 @@ impl<S: GalleryStore> FolderGallery<S> {
         self.store.replace_checked(folder, &meta_rel, None, &mut writer).await.map(|_| ())
     }
 
-    async fn prune_empty_stack_dir(&self, folder: &FolderId, stack: &str) {
-        if !stack.is_empty() && stack != GALLERY_TRASH_DIR
-            && self.store.list(folder, stack).await.is_ok_and(|c| c.is_empty())
-        {
-            let _ = self.store.remove(folder, stack, false).await;
-        }
-    }
-
     async fn build_listing_entry(
         &self,
         folder: &StoreFolder,
@@ -494,7 +486,6 @@ impl<S: GalleryStore> FolderGallery<S> {
                 |existing| unique_name(stem, existing),
                 |_, rel| async move { self.store.rename_no_replace(&id.folder, &id.entry.0, &rel).await },
             ).await?;
-            self.prune_empty_stack_dir(&id.folder, old_dir).await;
             self.thumbs.invalidate(id);
             moved.push((id.clone(), GalleryRef { folder: id.folder.clone(), entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? }));
         }
@@ -932,8 +923,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 ).await;
                 indices.insert(id.folder.clone(), index.into_inner());
                 let (_, dst_rel, ()) = res?;
-                self.prune_empty_stack_dir(&id.folder, old_dir).await;
-                self.thumbs.invalidate(id);
+                    self.thumbs.invalidate(id);
                 moved.push((id.clone(), GalleryRef { folder: id.folder.clone(), entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? }));
             }
             Ok(moved)
@@ -981,8 +971,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                     Ok(()) | Err(GalleryBackendError::NotFound(_)) => {}
                     Err(err) => return Err(err),
                 }
-                self.prune_empty_stack_dir(&id.folder, old_dir).await;
-                self.thumbs.invalidate(id);
+                    self.thumbs.invalidate(id);
                 if old_dir == GALLERY_TRASH_DIR {
                     let (index, readable) = self.get_trash_index(&mut indices, &id.folder).await;
                     if *readable { index.entries.remove(file_name); }
@@ -1098,8 +1087,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                     &mut writer,
                 ).await?;
                 self.store.remove(&id.folder, &id.entry.0, false).await?;
-                self.prune_empty_stack_dir(&id.folder, old_dir).await;
-                self.thumbs.invalidate(id);
+                    self.thumbs.invalidate(id);
                 moved.push((id.clone(), GalleryRef { folder: dest_folder.clone(), entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? }));
             }
             Ok(moved)

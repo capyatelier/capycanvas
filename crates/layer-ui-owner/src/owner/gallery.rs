@@ -12399,6 +12399,27 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_stays_listed_after_its_last_drawing_is_trashed() {
+        let (dir, roots) = temp_roots("owner-emptied-folder");
+        let gallery_dir = roots.fallback_gallery();
+        std::fs::create_dir_all(gallery_dir.join("Studies")).unwrap();
+        write_blank_capy(&gallery_dir.join("Studies").join("Page.capy"));
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.drawings.len() == 1));
+
+        let target = owner.runtime().gallery.state.drawings[0].id.clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![target] } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.trash_count() == 1));
+        owner.settle(64);
+
+        assert_eq!(folder_names(&owner), ["Studies"]);
+        assert!(gallery_dir.join("Studies").is_dir());
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rename_saves_when_focus_leaves_and_reverts_with_a_notice_when_the_name_is_taken() {
         let (dir, roots) = temp_roots("owner-rename-blur");
         let gallery_dir = roots.fallback_gallery();
