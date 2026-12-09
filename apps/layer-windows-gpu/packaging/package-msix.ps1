@@ -50,6 +50,10 @@ $xml=@"
    <uap:DisplayName>Capy Canvas drawing</uap:DisplayName><uap:SupportedFileTypes><uap:FileType ContentType="application/vnd.capycanvas">.capy</uap:FileType></uap:SupportedFileTypes>
   </uap:FileTypeAssociation></uap:Extension><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="capybrushes">
    <uap:DisplayName>Capy Canvas brushes</uap:DisplayName><uap:SupportedFileTypes><uap:FileType ContentType="application/vnd.capycanvas.brushes">.capybrushes</uap:FileType></uap:SupportedFileTypes>
+  </uap:FileTypeAssociation></uap:Extension><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="photoshopbrushes">
+   <uap:DisplayName>Photoshop brushes</uap:DisplayName><uap:SupportedFileTypes><uap:FileType ContentType="application/x-photoshop-brush">.abr</uap:FileType></uap:SupportedFileTypes>
+  </uap:FileTypeAssociation></uap:Extension><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="clipstudiosubtool">
+   <uap:DisplayName>Clip Studio brushes</uap:DisplayName><uap:SupportedFileTypes><uap:FileType ContentType="application/x-clip-studio-subtool">.sut</uap:FileType><uap:FileType ContentType="application/x-clip-studio-subtool">.sutg</uap:FileType></uap:SupportedFileTypes>
   </uap:FileTypeAssociation></uap:Extension></Extensions>
  </Application></Applications>
  <Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>

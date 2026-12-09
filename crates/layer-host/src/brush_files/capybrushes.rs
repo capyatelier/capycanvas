@@ -10,7 +10,11 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Debug)]
-pub struct ReadBrushArchive { pub manifest: BrushArchiveManifest, pub assets: BTreeMap<(BrushAssetKind, String), Vec<u8>> }
+pub struct ReadBrushArchive {
+    pub manifest: BrushArchiveManifest,
+    pub assets: BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    pub notes: Vec<String>,
+}
 
 pub(super) fn read_archive_manifest<R: Read + Seek>(
     input: &mut R, budget: Option<&mut BrushJobBudget>,
@@ -83,7 +87,7 @@ pub fn read_capybrushes<R: Read + Seek>(input: &mut R, budget: &mut BrushJobBudg
         if decoded_bytes > budget.max_bytes { return Err("Brush asset exceeds the memory budget".into()); }
         assets.insert((asset.kind, asset.id.clone()), png);
     }
-    Ok(ReadBrushArchive { manifest, assets })
+    Ok(ReadBrushArchive { manifest, assets, notes: Vec::new() })
 }
 
 #[cfg(test)]

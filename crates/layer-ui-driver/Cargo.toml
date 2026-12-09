@@ -33,5 +33,8 @@ zbus = { version = "5", default-features = false, features = ["async-io"] }
 async-io = "2"
 futures-lite = "2"
 
+[dev-dependencies]
+layer-host = { path = "../layer-host" }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 libc = "0.2"

@@ -3836,13 +3836,14 @@ impl OwnerLoopState {
                         PrefixClass::Drawing | PrefixClass::Other => others.push(file),
                     }
                 }
+                let ppi = self.rt.session.engine().document().composition().resolution.map(|r| r.pixels_per_inch()[0]);
                 if let Some((layer_ui::FileDropTarget::BrushLibrary { set }, _)) = drop {
                     if brushes.is_empty() {
                         self.rt.surface_host_error(self.rt.localization.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE).to_string());
                     } else {
                         self.rt.requests.stage_dropped_brush_files(
                             self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner,
-                            brushes, set, !workspaces_in.is_empty() || !others.is_empty(),
+                            brushes, set, !workspaces_in.is_empty() || !others.is_empty(), ppi,
                         );
                     }
                     *immediate_expedite = true;
@@ -3851,7 +3852,7 @@ impl OwnerLoopState {
                 if !brushes.is_empty() {
                     self.rt.requests.stage_dropped_brush_files(
                         self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner,
-                        brushes, None, !workspaces_in.is_empty() || !others.is_empty(),
+                        brushes, None, !workspaces_in.is_empty() || !others.is_empty(), ppi,
                     );
                 }
                 for (file, kind) in workspaces_in {

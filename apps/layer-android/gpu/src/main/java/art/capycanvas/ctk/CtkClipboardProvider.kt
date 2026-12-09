@@ -52,6 +52,8 @@ class CtkClipboardProvider : ContentProvider() {
 
     override fun getType(uri: Uri): String = when (uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase()) {
         "capybrushes" -> "application/vnd.capycanvas.brushes"
+        "abr" -> "application/x-photoshop-brush"
+        "sut", "sutg" -> "application/x-clip-studio-subtool"
         "capy" -> "application/vnd.capycanvas"
         "capyworkspace", "capytoolbar", "json" -> "application/json"
         "png" -> "image/png"

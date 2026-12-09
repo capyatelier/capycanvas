@@ -876,3 +876,65 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+
+### Photoshop `.abr` and `.pat` readers, writer and brush mapping (`crates/psd-format/src/abr.rs`, `crates/psd-format/src/patterns.rs`, `crates/layer-host/src/brush_files/abr.rs`) — MIT OR Apache-2.0
+
+`crates/psd-format/src/abr.rs` and `crates/psd-format/src/patterns.rs` adapt
+PhotoCraft's `crates/psd/src/abr.rs` and `crates/psd/src/patterns.rs` at
+revision `21bb9fda63960af78e44af66857a6069c96a61af`.
+`crates/layer-host/src/brush_files/abr.rs` adapts PhotoCraft's
+`crates/io/src/abr_map.rs` at revision
+`4a67487a6500f5cdf0c1b50b2ebbbf555277d9b0`. Their MIT license option follows.
+
+```text
+Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Pure-Rust SQLite reader and Clip Studio `.sut`/`.sutg` brush import (`crates/layer-host/src/brush_files/sqlite.rs`, `crates/layer-host/src/brush_files/sut.rs`) — MIT OR Apache-2.0
+
+`crates/layer-host/src/brush_files/sqlite.rs` and
+`crates/layer-host/src/brush_files/sut.rs` adapt ProCraft's
+`crates/engine/src/sqlite.rs`, `crates/engine/src/csp.rs`, and
+`crates/engine/src/brush_files.rs` at revision
+`bb301494a92532fb7f6aed46c752ffb844a42d4a`. Their MIT license option follows.
+
+```text
+Copyright (c) 2026 ArtCraft Team and the ProCraft contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

@@ -360,7 +360,14 @@ impl ToolMemory {
         base: u32, settings: &BTreeMap<String, f32>, colors: &BTreeMap<String, RgbColor>,
         curves: &BTreeMap<PenInput, Vec<[f32; 2]>>, tip: Option<&SavedBrushTip>, texture: Option<&SavedBrushTexture>, brush_type: Option<BrushType>,
     ) -> Result<(), String> {
-        Self::configured(base, tools::defaults(tools::preset(base)?), settings, colors, curves, tip, texture, brush_type, layer_core::color::RgbSpace::Srgb).map(|_| ())
+        Self::configured_for_export(base, settings, colors, curves, tip, texture, brush_type).map(|_| ())
+    }
+
+    pub fn configured_for_export(
+        base: u32, settings: &BTreeMap<String, f32>, colors: &BTreeMap<String, RgbColor>,
+        curves: &BTreeMap<PenInput, Vec<[f32; 2]>>, tip: Option<&SavedBrushTip>, texture: Option<&SavedBrushTexture>, brush_type: Option<BrushType>,
+    ) -> Result<layer_core::BrushSnapshot, String> {
+        Self::configured(base, tools::defaults(tools::preset(base)?), settings, colors, curves, tip, texture, brush_type, layer_core::color::RgbSpace::Srgb)
     }
 
     pub fn collect_referenced_brush_assets(&self) -> BTreeSet<(BrushAssetKind, String)> {
@@ -421,6 +428,17 @@ impl ToolMemory {
     }
 
     pub fn capture_brush_pack(&self, target: &BrushExportTarget, workspaces: &[PackWorkspaceTiles], l: &Localizer) -> Result<BrushArchiveManifest, String> {
+        self.capture_pack_inner(target, workspaces, l, true)
+    }
+
+    pub fn capture_abr_pack(&self, target: &BrushExportTarget, l: &Localizer) -> Result<BrushArchiveManifest, String> {
+        if matches!(target, BrushExportTarget::LibraryBackup) { return Err("Choose a brush or set to export".into()); }
+        let manifest = self.capture_pack_inner(target, &[], l, false)?;
+        if manifest.brushes.is_empty() { return Err("Choose at least one brush to export".into()); }
+        Ok(manifest)
+    }
+
+    fn capture_pack_inner(&self, target: &BrushExportTarget, workspaces: &[PackWorkspaceTiles], l: &Localizer, require_set_uid: bool) -> Result<BrushArchiveManifest, String> {
         let resolved = ResolvedLibrary::of(self);
         if matches!(target, BrushExportTarget::LibraryBackup) {
             let mut out = BrushArchiveManifest::empty(BrushArchiveKind::Backup);
@@ -463,7 +481,7 @@ impl ToolMemory {
             }
             BrushExportTarget::Set { set } => {
                 let _ = resolved.tool_of_set(*set).ok_or("Unknown brush set")?;
-                (vec![(Some(*set), resolved.brushes_of(*set).to_vec())], Some(resolved.set_label(self, *set, l).to_string()), true, true)
+                (vec![(Some(*set), resolved.brushes_of(*set).to_vec())], Some(resolved.set_label(self, *set, l).to_string()), true, require_set_uid)
             }
             BrushExportTarget::LibraryBackup => unreachable!(),
         };
@@ -509,7 +527,7 @@ pub struct ImportBrushEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportFileSummary {
     pub file_index: usize, pub source_name: String, pub pack_name: Option<String>, pub unreadable_reason: Option<String>,
-    pub sets: Vec<PackSet>, pub brushes: Vec<ImportBrushEntry>,
+    pub sets: Vec<PackSet>, pub brushes: Vec<ImportBrushEntry>, pub notes: Vec<String>,
     pub destination: ImportFileDestination, pub dropped_refusal: Option<(String, String)>,
 }
 
@@ -517,10 +535,34 @@ impl ImportFileSummary {
     pub fn unreadable(source_name: String, reason: String) -> Self {
         Self {
             file_index: usize::MAX, source_name, pack_name: None, unreadable_reason: Some(reason),
-            sets: Vec::new(), brushes: Vec::new(),
+            sets: Vec::new(), brushes: Vec::new(), notes: Vec::new(),
             destination: ImportFileDestination::KeepPackSets, dropped_refusal: None,
         }
     }
+    pub fn with_notes(mut self, notes: Vec<String>) -> Self { self.notes = notes; self }
+}
+
+pub fn abr_export_loss_notes(manifest: &BrushArchiveManifest, l: &Localizer) -> Vec<String> {
+    let mut notes = Vec::new();
+    let mut add = |id: MessageId| {
+        let text = l.text(id).to_string();
+        if !notes.contains(&text) { notes.push(text); }
+    };
+    for b in &manifest.brushes {
+        let Ok(base) = b.base_preset() else { continue };
+        let Ok(snap) = ToolMemory::configured_for_export(base as u32, &b.settings, &b.colors, &b.curves, b.tip.as_ref(), b.texture.as_ref(), b.brush_type) else { continue };
+        if !snap.is_stamp() || snap.contact.is_some() { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_ENGINE); }
+        if matches!(snap.tip, layer_core::BrushTip::Masks { ref assets, .. } if assets.len() > 1) { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_MULTI_TIP); }
+        if !b.curves.is_empty() { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_CURVES); }
+        if snap.taper.mode != layer_core::TaperMode::Off { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_TAPER); }
+        if !b.colors.is_empty() { add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_SECONDARY_COLOR); }
+        if let Some(grain) = &snap.grain && grain.depth > 0.0
+            && grain.texture.as_ref().is_none_or(|a| layer_core::paper::paper_id_from_asset(&a.0).is_none_or(|id| layer_core::paper::built_in_paper(id).is_some()))
+        {
+            add(MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSS_BUILTIN_PAPER);
+        }
+    }
+    notes
 }
 
 pub fn selected_import_assets(files: &[ImportFileSummary]) -> (usize, u64) {
@@ -554,6 +596,7 @@ pub enum BrushLibraryHostRequest {
     CommitImport { token: u64, files: Vec<ImportFileChoice> },
     CommitRestoreBackup { token: u64, mode: RestoreBackupMode },
     Export { target: BrushExportTarget },
+    ExportAbr { target: BrushExportTarget },
 }
 
 pub fn default_tool_for_kind(kind: BrushKind) -> Tool {
@@ -602,7 +645,7 @@ pub fn build_import_file_summary(
         }
     } else { (fallback, None) };
     (ImportFileSummary {
-        file_index, source_name, pack_name: manifest.name.clone(), unreadable_reason: None, sets: manifest.sets.clone(), brushes, destination, dropped_refusal,
+        file_index, source_name, pack_name: manifest.name.clone(), unreadable_reason: None, sets: manifest.sets.clone(), brushes, notes: Vec::new(), destination, dropped_refusal,
     }, previews)
 }
 

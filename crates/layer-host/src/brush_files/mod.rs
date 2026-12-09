@@ -1,14 +1,35 @@
+pub mod abr;
 pub mod capybrushes;
 pub mod classify;
+pub mod sqlite;
+pub mod sut;
+#[cfg(test)]
+mod tests;
 
-use layer_core::MemoryBudget;
-use layer_ui::brush_pack::{BrushArchiveManifest, MAX_BRUSH_JOB_BRUSHES};
-use layer_ui::paper_library::{BrushAssetKind, BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES};
-use std::collections::BTreeMap;
+use layer_core::authored::PortableId;
+use layer_core::color::SampleDepth;
+use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
+use layer_core::paper::{encode_png as encode_paper_png, paper_asset_id};
+use layer_core::tip_masks::{MAX_TIP_SIDE, encode_tip_png, tip_asset_id, tip_identity};
+use layer_core::{BrushAccumulation, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
+use layer_ui::brush_library::SET_NAME_LIMIT;
+use layer_ui::brush_pack::{
+    BrushArchiveManifest, MAX_BRUSH_JOB_BRUSHES, PackAsset, PackSet, PortableSetRef,
+    canonical_asset_path,
+};
+use layer_ui::paper_library::{
+    BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetKind, paper_identity, sha256_hex,
+};
+use layer_ui::Tool;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use capybrushes::{read_capybrushes, write_capybrushes, ReadBrushArchive};
-pub use classify::{classify_prefix, PrefixClass, WorkspaceFileKind};
+pub use abr::{export_abr, read_abr};
+pub use layer_ui::brush_pack::abr_export_loss_notes;
+pub use capybrushes::{ReadBrushArchive, read_capybrushes, write_capybrushes};
+pub use classify::{BrushFileFormat, PrefixClass, WorkspaceFileKind, classify_prefix, detect_brush_format};
+pub use sut::read_sut;
 
 pub const MAX_BRUSH_JOB_FILES: usize = 64;
 
@@ -55,5 +76,185 @@ pub fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
 
 #[derive(Clone, Debug)]
 pub struct StagedBrushFile {
-    pub source_name: String, pub manifest: BrushArchiveManifest, pub assets: BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    pub source_name: String,
+    pub manifest: BrushArchiveManifest,
+    pub assets: BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    pub notes: Vec<String>,
+}
+
+pub fn read_brush_file<R: Read + Seek>(
+    input: &mut R,
+    source_name: &str,
+    document_ppi: Option<f64>,
+    budget: &mut BrushJobBudget,
+    cancelled: &AtomicBool,
+) -> Result<ReadBrushArchive, String> {
+    check_cancelled(cancelled)?;
+    let size = input.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if size > budget.max_bytes { return Err("Brush file exceeds the memory budget".into()); }
+    input.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let mut prefix = vec![0u8; (size as usize).min(8192)];
+    input.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+    input.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    match detect_brush_format(&prefix, source_name) {
+        Some(BrushFileFormat::Abr) => {
+            let mut bytes = Vec::with_capacity(size as usize);
+            input.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            read_abr(&bytes, source_name, budget, cancelled)
+        }
+        Some(BrushFileFormat::Sut) => {
+            let mut bytes = Vec::with_capacity(size as usize);
+            input.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            read_sut(&bytes, source_name, document_ppi, budget, cancelled)
+        }
+        _ => read_capybrushes(input, budget, cancelled),
+    }
+}
+
+pub(super) fn stamp_brush_base() -> BTreeMap<String, f32> {
+    BTreeMap::from([
+        ("roundness".into(), 1.0),
+        ("squash_direction".into(), 0.0),
+        ("angle".into(), 0.0),
+        ("angle_follow".into(), 0.0),
+        ("grain_depth".into(), 0.0),
+        ("size@pressure".into(), 0.0),
+        ("flow@pressure".into(), 0.0),
+        ("overlap".into(), BrushAccumulation::Uniform as u8 as f32),
+    ])
+}
+
+pub(super) fn normalize_angle_radians(mut rad: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let pi = std::f32::consts::PI;
+    rad = (rad + pi).rem_euclid(tau) - pi;
+    rad.clamp(-pi, pi)
+}
+
+pub(super) fn push_note(notes: &mut Vec<String>, note: impl Into<String>) {
+    let note = note.into();
+    if !note.is_empty() && !notes.contains(&note) { notes.push(note); }
+}
+
+pub(super) fn ensure_folder_set(
+    folder_path: &[String],
+    sets: &mut Vec<PackSet>,
+    by_path: &mut HashMap<String, PortableId>,
+) -> Option<PortableSetRef> {
+    if folder_path.is_empty() { return None; }
+    let key = folder_path.join(" / ");
+    if let Some(&uid) = by_path.get(&key) { return Some(PortableSetRef::Own(uid)); }
+    let name: String = key.trim().chars().take(SET_NAME_LIMIT).collect();
+    if name.is_empty() { return None; }
+    let uid = PortableId::random();
+    sets.push(PackSet { uid, tool: Tool::Brush, name, origin: None });
+    by_path.insert(key, uid);
+    Some(PortableSetRef::Own(uid))
+}
+
+fn box_resize_gray(w: u32, h: u32, pixels: &[u8], nw: u32, nh: u32) -> Vec<u8> {
+    if w == nw && h == nh { return pixels.to_vec(); }
+    let span = |i: u32, n: u32, m: u32| {
+        let at = |k: u32| usize::try_from(u64::from(k) * u64::from(n) / u64::from(m)).unwrap_or(usize::MAX);
+        (at(i), at(i + 1).max(at(i).saturating_add(1)).min(n as usize))
+    };
+    let mut out = vec![0u8; (nw as usize) * (nh as usize)];
+    for y in 0..nh {
+        let (y0, y1) = span(y, h, nh);
+        for x in 0..nw {
+            let (x0, x1) = span(x, w, nw);
+            let (mut sum, mut cnt) = (0u64, 0u64);
+            for yy in y0..y1 {
+                let row = yy * w as usize;
+                for xx in x0..x1 {
+                    sum += u64::from(pixels.get(row + xx).copied().unwrap_or(0));
+                    cnt += 1;
+                }
+            }
+            out[(y * nw + x) as usize] = ((sum + cnt / 2) / cnt.max(1)).min(255) as u8;
+        }
+    }
+    out
+}
+
+pub(super) fn store_tip_asset(
+    w: u32, h: u32, pixels: &[u8],
+    assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    budget: &mut BrushJobBudget,
+) -> Result<(String, bool), String> {
+    if w == 0 || h == 0 || pixels.len() < (w as usize).saturating_mul(h as usize) {
+        return Err("Invalid brush tip bitmap".into());
+    }
+    let max_dim = w.max(h);
+    let downsampled = max_dim > MAX_TIP_SIDE;
+    let side = max_dim.clamp(1, MAX_TIP_SIDE);
+    let scale = f64::from(side) / f64::from(max_dim);
+    let sw = (f64::from(w) * scale).round().clamp(1.0, f64::from(side)) as u32;
+    let sh = (f64::from(h) * scale).round().clamp(1.0, f64::from(side)) as u32;
+    let scaled = box_resize_gray(w, h, pixels, sw, sh);
+    let square = if sw == side && sh == side {
+        scaled
+    } else {
+        let (ox, oy) = ((side - sw) as usize / 2, (side - sh) as usize / 2);
+        let mut buf = vec![0u8; (side as usize) * (side as usize)];
+        for y in 0..sh as usize {
+            let dst = (oy + y) * side as usize + ox;
+            buf[dst..dst + sw as usize].copy_from_slice(&scaled[y * sw as usize..(y + 1) * sw as usize]);
+        }
+        buf
+    };
+    let id = tip_identity(side, side, &square);
+    let key = (BrushAssetKind::Tip, id.clone());
+    if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(key) {
+        let png = encode_tip_png(side, side, &square)?;
+        budget.charge_assets(1, png.len() as u64)?;
+        e.insert(png);
+    }
+    Ok((tip_asset_id(&id), downsampled))
+}
+
+pub(super) fn store_texture_asset(
+    w: u32, h: u32, pixels: &[u8],
+    assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    budget: &mut BrushJobBudget,
+) -> Result<String, String> {
+    if w == 0 || h == 0 || pixels.len() < (w as usize).saturating_mul(h as usize) {
+        return Err("Invalid brush texture bitmap".into());
+    }
+    let max_dim = w.max(h);
+    let (tw, th, gray) = if max_dim > MAX_PAPER_IMAGE_EXTENT {
+        let scale = f64::from(MAX_PAPER_IMAGE_EXTENT) / f64::from(max_dim);
+        let nw = (f64::from(w) * scale).round().clamp(1.0, f64::from(MAX_PAPER_IMAGE_EXTENT)) as u32;
+        let nh = (f64::from(h) * scale).round().clamp(1.0, f64::from(MAX_PAPER_IMAGE_EXTENT)) as u32;
+        (nw, nh, box_resize_gray(w, h, pixels, nw, nh))
+    } else {
+        (w, h, pixels[..(w as usize) * (h as usize)].to_vec())
+    };
+    let interp = SourceInterpretation {
+        channels: SourceChannels::Gray, depth: SampleDepth::U8, profile: Default::default(), profile_assumed: false,
+    };
+    let mut builder = SourceBuilder::new([tw, th], interp, 1 << 26)?;
+    for row in gray.chunks_exact(tw as usize) { builder.push_row(row)?; }
+    let mut source = builder.finish()?;
+    source.resolution = Some(ImageResolution::ppi(300));
+    let id = paper_identity(&source)?;
+    let key = (BrushAssetKind::Texture, id.clone());
+    if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(key) {
+        let png = encode_paper_png(&source)?;
+        budget.charge_assets(1, png.len() as u64)?;
+        e.insert(png);
+    }
+    Ok(paper_asset_id(&id))
+}
+
+pub(super) fn finalize_pack_assets(manifest: &mut BrushArchiveManifest, assets: &BTreeMap<(BrushAssetKind, String), Vec<u8>>) {
+    manifest.assets.clear();
+    for (kind, id) in manifest.required_assets() {
+        if let Some(png) = assets.get(&(kind, id.clone())) {
+            manifest.assets.push(PackAsset {
+                kind, id: id.clone(), path: canonical_asset_path(kind, &id),
+                sha256: sha256_hex(png), bytes: png.len() as u64,
+            });
+        }
+    }
 }

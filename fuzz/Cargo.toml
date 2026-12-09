@@ -13,6 +13,8 @@ layer-core = { path = "../crates/layer-core" }
 layer-color = { path = "../crates/layer-color" }
 layer-ui = { path = "../crates/layer-ui" }
 layer-workspace = { path = "../crates/layer-workspace" }
+layer-host = { path = "../crates/layer-host" }
+psd-format = { path = "../crates/psd-format" }
 
 [patch.crates-io]
 wgpu-core = { path = "../vendor/wgpu-core" }
@@ -53,5 +55,23 @@ doc = false
 [[bin]]
 name = "palette"
 path = "fuzz_targets/palette.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "capybrushes"
+path = "fuzz_targets/capybrushes.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "abr"
+path = "fuzz_targets/abr.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "sut"
+path = "fuzz_targets/sut.rs"
 test = false
 doc = false

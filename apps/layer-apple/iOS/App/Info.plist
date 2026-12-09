@@ -151,6 +151,48 @@
 			</dict>
 		</dict>
 	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.adobe.photoshop-brush</string>
+			<key>UTTypeDescription</key>
+			<string>Photoshop Brushes</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>abr</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/x-photoshop-brush</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>jp.co.celsys.clipstudio-subtool</string>
+			<key>UTTypeDescription</key>
+			<string>Clip Studio Brushes</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>sut</string>
+					<string>sutg</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/x-clip-studio-subtool</string>
+			</dict>
+		</dict>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -220,6 +262,30 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>art.capycanvas.capybrushes</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Photoshop Brushes</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.adobe.photoshop-brush</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Clip Studio Brushes</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>jp.co.celsys.clipstudio-subtool</string>
 			</array>
 		</dict>
 	</array>

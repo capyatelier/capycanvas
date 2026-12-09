@@ -535,6 +535,7 @@ fn dialog_intent(dialog: &OpenDialog<'_>) -> layer_ui::DialogIntent {
         OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::RestoreBackup { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Action)),
         OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::RestoreTiles { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Action)),
         OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::AboutBrush { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Close)),
+        OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::ExportAbr { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Action)),
     }
 }
 

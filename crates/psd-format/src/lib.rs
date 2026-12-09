@@ -50,6 +50,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
+pub mod abr;
 pub mod adjust;
 pub mod annotations;
 pub mod blend;
@@ -80,6 +81,7 @@ mod lazy;
 pub mod merged;
 pub mod metadata;
 pub mod path;
+pub mod patterns;
 pub mod pixels;
 pub mod preview;
 pub mod resources;

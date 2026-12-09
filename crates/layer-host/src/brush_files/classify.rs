@@ -1,7 +1,11 @@
+use super::sqlite;
 use layer_core::package::archive::{BRUSHES_MIMETYPE, MIMETYPE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceFileKind { WorkspaceBackup, Toolbar }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrushFileFormat { CapyBrushes, Abr, Sut }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefixClass { BrushArchive, Drawing, WorkspacePackage(WorkspaceFileKind), Other }
@@ -29,6 +33,55 @@ fn detect_workspace_header(bytes: &[u8]) -> Option<WorkspaceFileKind> {
     else { None }
 }
 
+pub fn looks_like_abr(prefix: &[u8]) -> bool {
+    if prefix.len() < 10 { return false; }
+    let version = u16::from_be_bytes([prefix[0], prefix[1]]);
+    match version {
+        1 | 2 => {
+            let count = u16::from_be_bytes([prefix[2], prefix[3]]);
+            if count == 0 { return false; }
+            let mut at = 4usize;
+            for _ in 0..count.min(4) {
+                let Some(rest) = prefix.get(at..) else { break };
+                if rest.len() < 6 { break; }
+                let ty = u16::from_be_bytes([rest[0], rest[1]]);
+                let len = u32::from_be_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
+                if matches!(ty, 1 | 2) && (12..=(128 << 20)).contains(&len) { return true; }
+                let Some(next) = at.checked_add(6).and_then(|p| p.checked_add(len)) else { break };
+                at = next;
+            }
+            false
+        }
+        6..=10 => {
+            let subver = u16::from_be_bytes([prefix[2], prefix[3]]);
+            if !matches!(subver, 1 | 2) || prefix.get(4..8) != Some(b"8BIM".as_slice()) { return false; }
+            matches!(prefix.get(8..12), Some(b"samp" | b"patt" | b"desc" | b"phry" | b"lPdc"))
+        }
+        _ => false,
+    }
+}
+
+pub fn detect_brush_format(bytes: &[u8], file_name: &str) -> Option<BrushFileFormat> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        if let Some(mime) = first_zip_stored_mimetype(bytes) {
+            if mime == BRUSHES_MIMETYPE { return Some(BrushFileFormat::CapyBrushes); }
+            if mime == MIMETYPE { return None; }
+        }
+        return is_ext(file_name, &["capybrushes"]).then_some(BrushFileFormat::CapyBrushes);
+    }
+    if bytes.starts_with(b"SQLite format 3\0") {
+        if sqlite::has_csp_schema(bytes) || is_ext(file_name, &["sut", "sutg"]) {
+            return Some(BrushFileFormat::Sut);
+        }
+        return is_ext(file_name, &["capybrushes"]).then_some(BrushFileFormat::CapyBrushes);
+    }
+    if looks_like_abr(bytes) { return Some(BrushFileFormat::Abr); }
+    if is_ext(file_name, &["capybrushes"]) { Some(BrushFileFormat::CapyBrushes) }
+    else if is_ext(file_name, &["abr"]) { Some(BrushFileFormat::Abr) }
+    else if is_ext(file_name, &["sut", "sutg"]) { Some(BrushFileFormat::Sut) }
+    else { None }
+}
+
 pub fn classify_prefix(prefix: &[u8], file_name: &str) -> PrefixClass {
     if prefix.starts_with(b"PK\x03\x04") {
         if let Some(mime) = first_zip_stored_mimetype(prefix) {
@@ -37,9 +90,6 @@ pub fn classify_prefix(prefix: &[u8], file_name: &str) -> PrefixClass {
         }
         return if is_ext(file_name, &["capybrushes"]) { PrefixClass::BrushArchive } else { PrefixClass::Other };
     }
-    if prefix.starts_with(b"SQLite format 3\0") {
-        return if is_ext(file_name, &["capybrushes"]) { PrefixClass::BrushArchive } else { PrefixClass::Other };
-    }
     if let Some(kind) = detect_workspace_header(prefix) { return PrefixClass::WorkspacePackage(kind); }
-    if is_ext(file_name, &["capybrushes"]) { PrefixClass::BrushArchive } else { PrefixClass::Other }
+    if detect_brush_format(prefix, file_name).is_some() { PrefixClass::BrushArchive } else { PrefixClass::Other }
 }

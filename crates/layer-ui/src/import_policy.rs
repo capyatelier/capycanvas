@@ -123,7 +123,9 @@ impl ImportIntent {
         path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("capy"))
     }
     pub fn is_brush_path(path: &std::path::Path) -> bool {
-        path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("capybrushes"))
+        path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {
+            ["capybrushes", "abr", "sut", "sutg"].iter().any(|ext| extension.eq_ignore_ascii_case(ext))
+        })
     }
     pub fn is_workspace_package_path(path: &std::path::Path) -> bool {
         path.extension().is_some_and(|extension| {
@@ -830,10 +832,16 @@ mod tests {
         let set = crate::SetKey::Builtin(crate::ToolGroup::Pen);
         let lib = FileDropTarget::BrushLibrary { set: Some(set) };
         assert_eq!(lib.intent(Some(&["inks.capybrushes"])), Ok(ImportIntent::Brushes { destination: Some(set) }));
+        assert_eq!(lib.intent(Some(&["legacy.abr"])), Ok(ImportIntent::Brushes { destination: Some(set) }));
+        assert_eq!(lib.intent(Some(&["pen.sut"])), Ok(ImportIntent::Brushes { destination: Some(set) }));
+        assert_eq!(lib.intent(Some(&["pack.sutg"])), Ok(ImportIntent::Brushes { destination: Some(set) }));
         assert_eq!(lib.intent(None::<&[&str]>), Ok(ImportIntent::Brushes { destination: Some(set) }));
         assert_eq!(lib.intent(Some(&["photo.png"])), Err(FileDropRefusal::Empty));
         assert!(lib.hint(Some(&["inks.capybrushes"]), enabled, &localization).accepted);
+        assert!(lib.hint(Some(&["legacy.abr"]), enabled, &localization).accepted);
         assert_eq!(canvas.intent(Some(&["inks.capybrushes"])), Ok(ImportIntent::Brushes { destination: None }));
+        assert_eq!(canvas.intent(Some(&["legacy.abr"])), Ok(ImportIntent::Brushes { destination: None }));
+        assert_eq!(canvas.intent(Some(&["pack.sutg"])), Ok(ImportIntent::Brushes { destination: None }));
         assert_eq!(canvas.intent(Some(&["Sketch.capy", "inks.capybrushes"])), Ok(ImportIntent::Open));
         assert!(canvas.hint(Some(&["Sketch.capy", "inks.capybrushes"]), enabled, &localization).accepted);
     }

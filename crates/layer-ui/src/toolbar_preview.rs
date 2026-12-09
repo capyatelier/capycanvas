@@ -269,6 +269,13 @@ const PAD_FIT_ATTEMPTS: u32 = 4;
 const PAD_SYNTHETIC_STEP_MICROS: u32 = 5_000;
 pub const SWATCH_FRAME: [u32; 2] = [400, 80];
 pub const SWATCH_DIAMETER: f32 = 42.;
+const SWATCH_STROKE_X: [f32; 2] = [26., 374.];
+const SWATCH_STROKE_Y: [f32; 2] = [24., 50.];
+const SWATCH_STROKE_LENGTH: f32 = 360.;
+const SWATCH_MARGIN_X: f32 = 2.;
+const SWATCH_MARGIN_TOP: f32 = 2.;
+const SWATCH_MARGIN_BOTTOM: f32 = 6.;
+const SWATCH_FIT_ATTEMPTS: u32 = 4;
 
 pub fn swatch_stroke() -> impl Iterator<Item = [f32; 3]> {
     (0..=120).map(|i| {
@@ -421,16 +428,55 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             StampPurpose::Swatch(_) => {
-                brush.diameter = SWATCH_DIAMETER;
                 let swatch_tilt = if brush.contact.is_some_and(|c| c.dry.is_some()) { std::f32::consts::FRAC_PI_4 } else { 0. };
                 let events = swatch_events(swatch_tilt);
-                let (resolved, points, mut dabs) = self
-                    .engine()
-                    .resolve_preview_stroke(&brush, &events, [1., 0., 0., 1., 0., 0.], 1., false)
-                    .map_err(|e| e.to_string())?;
-                brush = resolved;
-                dabs.truncate(MAX_BRUSH_PAD_DABS);
-                (points, dabs)
+                let initial_scatter = brush.path.jitter_across.max(brush.path.jitter_along).max(0.);
+                brush.diameter = (SWATCH_DIAMETER / (1. + 2. * initial_scatter)).clamp(0.05, SWATCH_DIAMETER);
+                brush.bounds.minimum_size = brush.bounds.minimum_size.min(brush.diameter).max(0.01);
+                brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.bounds.minimum_size);
+                let target_dabs = (MAX_BRUSH_PAD_DABS * 7 / 8) as f32;
+                let min_spacing = SWATCH_STROKE_LENGTH * f32::from(brush.shape.count.max(1))
+                    / (target_dabs * brush.diameter.max(0.05));
+                if brush.spacing < min_spacing {
+                    brush.spacing = min_spacing.clamp(0.005, 10.0);
+                }
+                let allow_left = SWATCH_STROKE_X[0] - SWATCH_MARGIN_X;
+                let allow_right = SWATCH_FRAME[0] as f32 - SWATCH_MARGIN_X - SWATCH_STROKE_X[1];
+                let allow_top = SWATCH_STROKE_Y[0] - SWATCH_MARGIN_TOP;
+                let allow_bottom = SWATCH_FRAME[1] as f32 - SWATCH_MARGIN_BOTTOM - SWATCH_STROKE_Y[1];
+                let mut attempts = 1;
+                loop {
+                    let (resolved, points, mut dabs) = self
+                        .engine()
+                        .resolve_preview_stroke(&brush, &events, [1., 0., 0., 1., 0., 0.], 1., false)
+                        .map_err(|e| e.to_string())?;
+                    let swept = dabs.iter().fold(Rect::EMPTY, |bounds, dab| bounds.union(dab.bounds()));
+                    let over = if swept.is_empty() {
+                        1.0
+                    } else {
+                        ((SWATCH_STROKE_X[0] - swept.min.x) / allow_left)
+                            .max((swept.max.x - SWATCH_STROKE_X[1]) / allow_right)
+                            .max((SWATCH_STROKE_Y[0] - swept.min.y) / allow_top)
+                            .max((swept.max.y - SWATCH_STROKE_Y[1]) / allow_bottom)
+                            .max(1.0)
+                    };
+                    let shrink = if over > 1.01 { over * 1.02 } else { 1.0 };
+                    let projected = dabs.len() as f32 * shrink;
+                    if (shrink <= 1.0 && dabs.len() <= MAX_BRUSH_PAD_DABS) || attempts == SWATCH_FIT_ATTEMPTS {
+                        brush = resolved;
+                        dabs.truncate(MAX_BRUSH_PAD_DABS);
+                        break (points, dabs);
+                    }
+                    if shrink > 1.0 {
+                        brush.diameter = (brush.diameter / shrink).clamp(0.05, SWATCH_DIAMETER);
+                        brush.bounds.minimum_size = brush.bounds.minimum_size.min(brush.diameter).max(0.01);
+                        brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.bounds.minimum_size);
+                    }
+                    if projected > MAX_BRUSH_PAD_DABS as f32 {
+                        brush.spacing = (brush.spacing * (projected / target_dabs)).clamp(0.005, 10.0);
+                    }
+                    attempts += 1;
+                }
             }
             StampPurpose::Pad => {
                 let pad = pad.ok_or("The pad has no size")?;

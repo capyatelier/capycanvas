@@ -65,6 +65,9 @@ foreach($tag in $languages){
 $fileTypes=@($application.Extensions.Extension|ForEach-Object {$_.FileTypeAssociation.SupportedFileTypes.FileType})
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.capy' -and $_.ContentType -eq 'application/vnd.capycanvas'})){throw 'MSIX does not associate the Capy drawing identity.'}
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.capybrushes' -and $_.ContentType -eq 'application/vnd.capycanvas.brushes'})){throw 'MSIX does not associate the Capy brushes identity.'}
+if(!($fileTypes|Where-Object {$_.InnerText -eq '.abr' -and $_.ContentType -eq 'application/x-photoshop-brush'})){throw 'MSIX does not associate the Photoshop brush identity.'}
+if(!($fileTypes|Where-Object {$_.InnerText -eq '.sut' -and $_.ContentType -eq 'application/x-clip-studio-subtool'})){throw 'MSIX does not associate the Clip Studio brush identity.'}
+if(!($fileTypes|Where-Object {$_.InnerText -eq '.sutg' -and $_.ContentType -eq 'application/x-clip-studio-subtool'})){throw 'MSIX does not associate the Clip Studio brush group identity.'}
 $oid='OID.2.25.311729368913984317654407730594956997722=1'
 if($identity.Publisher.Contains($oid) -ne [bool]$result.unsigned_test_identity){throw 'Unsigned test publisher isolation is incorrect.'}
 $logos=Join-Path $run 'repeat logos'

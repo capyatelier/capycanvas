@@ -12,4 +12,14 @@
     <sub-class-of type="application/zip"/>
     <glob pattern="*.capybrushes"/>
   </mime-type>
+  <mime-type type="application/x-photoshop-brush">
+    <comment>Photoshop brushes</comment>
+    <glob pattern="*.abr"/>
+  </mime-type>
+  <mime-type type="application/x-clip-studio-subtool">
+    <comment>Clip Studio brushes</comment>
+    <sub-class-of type="application/vnd.sqlite3"/>
+    <glob pattern="*.sut"/>
+    <glob pattern="*.sutg"/>
+  </mime-type>
 </mime-info>

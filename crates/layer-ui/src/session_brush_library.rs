@@ -688,6 +688,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                         extra_regions |= crate::regions::HOST;
                     }
                 }
+                BrushLibraryAction::PromptExportAbr { target } => {
+                    let manifest = self.tools.capture_abr_pack(&target, &self.state.localization)?;
+                    let name = manifest.name.clone().unwrap_or_else(|| library_tool_label(Tool::Brush, &self.state.localization).to_string());
+                    let notes = crate::brush_pack::abr_export_loss_notes(&manifest, &self.state.localization);
+                    let _ = self.open_library_sheet(BrushLibrarySheet::ExportAbr { target, name, notes }, false);
+                }
+                BrushLibraryAction::ConfirmExportAbr { target } => {
+                    let _ = self.tools.capture_abr_pack(&target, &self.state.localization)?;
+                    if let Some(s) = self.brush_settings.as_mut() { s.library_sheet = None; }
+                    self.request(HostRequestKind::BrushLibrary { request: BrushLibraryHostRequest::ExportAbr { target } })?;
+                    extra_regions |= crate::regions::HOST;
+                }
                 BrushLibraryAction::OpenAboutBrush { id } => {
                     if !self.tools.exists(id) { return Err("Unknown brush".into()); }
                     let _ = self.open_library_sheet(BrushLibrarySheet::AboutBrush { id }, false);
@@ -798,6 +810,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     BrushLibrarySheet::AboutBrush { id } if !self.tools.exists(*id) => { s.library_sheet = None; }
                     BrushLibrarySheet::AboutBrush { .. } => {}
+                    BrushLibrarySheet::ExportAbr { target, .. } => {
+                        let valid = match target {
+                            BrushExportTarget::Brush { id } => self.tools.exists(*id),
+                            BrushExportTarget::Brushes { ids, .. } => ids.iter().any(|&id| self.tools.exists(id)),
+                            BrushExportTarget::Set { set } => resolved.tool_of_set(*set).is_some() && !resolved.brushes_of(*set).is_empty(),
+                            BrushExportTarget::LibraryBackup => false,
+                        };
+                        if !valid { s.library_sheet = None; }
+                    }
                 }
             }
             s.selected_brushes.retain(|id| self.tools.exists(*id));
@@ -1021,7 +1042,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let mut a = fluent_bundle::FluentArgs::new(); a.set("set", s.as_str()); a.set("reason", r.as_str());
                         l.format(MessageId::BRUSH_LIBRARY_IMPORT_DROP_UNAVAILABLE, &a)
                     });
-                    file_views.push(ImportSheetFileView { file_index: file.file_index, source_name: file.source_name.clone(), unreadable_reason: file.unreadable_reason.clone(), dropped_refusal, destination_label, destination_options: opts, brushes, all_selected });
+                    file_views.push(ImportSheetFileView { file_index: file.file_index, source_name: file.source_name.clone(), unreadable_reason: file.unreadable_reason.clone(), dropped_refusal, notes: file.notes.clone(), destination_label, destination_options: opts, brushes, all_selected });
                 }
                 let (needed_entries, needed_bytes) = selected_import_assets(files);
                 let capacity_error = import_capacity_error(*capacity, needed_entries, needed_bytes, l);
@@ -1074,6 +1095,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 ]).filter_map(|(msg, v)| v.filter(|s| !s.trim().is_empty()).map(|s| AboutBrushField { label: l.text(msg), value: s.to_string() })).collect();
                 let empty_note = fields.is_empty().then(|| l.text(MessageId::BRUSH_LIBRARY_ABOUT_NONE));
                 Some(BrushLibrarySheetView::AboutBrush { title: l.format(MessageId::BRUSH_LIBRARY_ABOUT_TITLE, &args), fields, empty_note })
+            }
+            BrushLibrarySheet::ExportAbr { target, name, notes } => {
+                let mut args = fluent_bundle::FluentArgs::new();
+                args.set("name", name.as_str());
+                let body = l.format(
+                    if notes.is_empty() { MessageId::BRUSH_LIBRARY_EXPORT_ABR_LOSSLESS } else { MessageId::BRUSH_LIBRARY_EXPORT_ABR_BODY },
+                    &args,
+                );
+                let bullet_notes = notes.iter().map(|n| format!("• {n}")).collect();
+                Some(BrushLibrarySheetView::ExportAbr {
+                    target: target.clone(),
+                    title: l.text(MessageId::BRUSH_LIBRARY_EXPORT_ABR_TITLE),
+                    body,
+                    notes: bullet_notes,
+                    confirm_label: l.text(MessageId::BRUSH_LIBRARY_EXPORT_ABR_CONFIRM),
+                })
             }
         }
     }

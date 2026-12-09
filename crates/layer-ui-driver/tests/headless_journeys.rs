@@ -4242,6 +4242,46 @@ fn brush_library_pack_backup_and_sheets_journey() {
             sheet_of(&snap()).is_none()
         }), "{theme:?}: AboutBrush sheet did not close");
 
+        let abr_bytes = layer_host::brush_files::export_abr(&pack, |kind, id| match (kind, id) {
+            (BrushAssetKind::Tip, i) if i == tip_id => Ok(tip_png.clone()),
+            _ => Err("missing".into()),
+        }).expect("export abr");
+        let abr_file = dir.join("imported-ink.abr");
+        std::fs::write(&abr_file, abr_bytes).unwrap();
+        drop_files_on_canvas(&headless, vec![abr_file]);
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::Import { can_confirm: true, files, .. }) if files.len() == 1 && files[0].source_name == "imported-ink.abr")
+        }), "{theme:?}: ABR drop did not open Import sheet");
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmImportSheet }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            let s = snap();
+            sheet_of(&s).is_none()
+                && app.query_owner().is_ok_and(|q| !q.workspace_busy)
+                && s.brush_settings.as_deref()
+                    .and_then(|v| v.library.as_ref())
+                    .is_some_and(|l| l.sets.iter().any(|set| set.label.as_ref() == "imported-ink"))
+        }), "{theme:?}: ABR import did not commit");
+
+        app.dispatch(UiAction::BrushLibrary {
+            action: BrushLibraryAction::PromptExportAbr {
+                target: layer_ui::brush_pack::BrushExportTarget::Brush { id: DefaultBrushPreset::Pencil as u32 },
+            },
+        }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::ExportAbr { notes, .. }) if !notes.is_empty())
+        }), "{theme:?}: ExportAbr sheet did not open with loss notes");
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            sheet_of(&snap()).is_none()
+        }), "{theme:?}: ExportAbr sheet did not close");
+
         let ws_id = app.query_owner().unwrap().workspace_id.unwrap();
         let backup_set_uid = PortableId::random();
         let backup_brush_uid = PortableId::random();
@@ -4302,3 +4342,4 @@ fn brush_library_pack_backup_and_sheets_journey() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+

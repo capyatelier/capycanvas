@@ -285,6 +285,8 @@ pub enum BrushLibraryAction {
     CloseSheet,
     RequestImport { destination: Option<SetKey> },
     RequestExport { target: crate::brush_pack::BrushExportTarget },
+    PromptExportAbr { target: crate::brush_pack::BrushExportTarget },
+    ConfirmExportAbr { target: crate::brush_pack::BrushExportTarget },
     OpenAboutBrush { id: u32 },
     ToggleImportBrush { file_index: usize, uid: PortableId },
     SetImportFileAll { file_index: usize, selected: bool },
@@ -2195,6 +2197,7 @@ pub(crate) enum BrushLibrarySheet {
     RestoreBackup { token: u64, source_name: String, asset_count: usize, asset_bytes: u64, capacity: crate::paper_library::BrushAssetCapacity, mixed_other_files: bool, mode: crate::brush_pack::RestoreBackupMode },
     RestoreTiles { workspace_name: String, entries: Vec<crate::brush_pack::TileDiffEntry>, skipped_other_workspaces: bool },
     AboutBrush { id: u32 },
+    ExportAbr { target: crate::brush_pack::BrushExportTarget, name: String, notes: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2206,6 +2209,7 @@ pub struct ImportSheetDestinationOption { pub label: String, pub destination: cr
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportSheetFileView {
     pub file_index: usize, pub source_name: String, pub unreadable_reason: Option<String>, pub dropped_refusal: Option<String>,
+    pub notes: Vec<String>,
     pub destination_label: String, pub destination_options: Vec<ImportSheetDestinationOption>, pub brushes: Vec<ImportSheetBrushView>, pub all_selected: bool,
 }
 
@@ -2299,6 +2303,7 @@ pub enum BrushLibrarySheetView {
         confirm_label: Arc<str>, can_confirm: bool,
     },
     AboutBrush { title: String, fields: Vec<AboutBrushField>, empty_note: Option<Arc<str>> },
+    ExportAbr { target: crate::brush_pack::BrushExportTarget, title: Arc<str>, body: String, notes: Vec<String>, confirm_label: Arc<str> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2610,13 +2615,17 @@ impl BrushLibraryView {
 
         let transfer = if multi {
             let msg = if self.share_preferred { MessageId::BRUSH_LIBRARY_SHARE_SELECTED } else { MessageId::BRUSH_LIBRARY_EXPORT_SELECTED };
-            vec![crate::ContextMenuItem::command(loc.text(msg).to_string(), lib_action(BrushLibraryAction::RequestExport {
-                target: crate::brush_pack::BrushExportTarget::Brushes { ids: target_ids.clone(), name: self.set_title.to_string() },
-            }))]
+            let target = crate::brush_pack::BrushExportTarget::Brushes { ids: target_ids.clone(), name: self.set_title.to_string() };
+            vec![
+                crate::ContextMenuItem::command(loc.text(msg).to_string(), lib_action(BrushLibraryAction::RequestExport { target: target.clone() })),
+                export_other_apps_menu(target, true, loc, std::convert::identity),
+            ]
         } else {
             let msg = if self.share_preferred { MessageId::BRUSH_LIBRARY_SHARE_BRUSH } else { MessageId::BRUSH_LIBRARY_EXPORT_BRUSH };
+            let target = crate::brush_pack::BrushExportTarget::Brush { id };
             vec![
-                crate::ContextMenuItem::command(loc.text(msg).to_string(), lib_action(BrushLibraryAction::RequestExport { target: crate::brush_pack::BrushExportTarget::Brush { id } })),
+                crate::ContextMenuItem::command(loc.text(msg).to_string(), lib_action(BrushLibraryAction::RequestExport { target: target.clone() })),
+                export_other_apps_menu(target, true, loc, std::convert::identity),
                 crate::ContextMenuItem::command(loc.text(MessageId::BRUSH_LIBRARY_ABOUT).to_string(), lib_action(BrushLibraryAction::OpenAboutBrush { id })),
             ]
         };
@@ -2652,6 +2661,20 @@ impl BrushLibraryView {
         if !vis.is_empty() { sections.push(vis); }
         Some(crate::ContextMenu { title: row.label.to_string(), sections })
     }
+}
+
+pub(crate) fn export_other_apps_menu(
+    target: crate::brush_pack::BrushExportTarget,
+    enabled: bool,
+    loc: &Localizer,
+    wrap: impl FnOnce(UiAction) -> UiAction,
+) -> crate::ContextMenuItem {
+    let mut abr = crate::ContextMenuItem::command(
+        loc.text(MessageId::BRUSH_LIBRARY_EXPORT_PHOTOSHOP_ABR).to_string(),
+        wrap(lib_action(BrushLibraryAction::PromptExportAbr { target })),
+    );
+    abr.enabled = enabled;
+    crate::ContextMenuItem::submenu(&loc.text(MessageId::BRUSH_LIBRARY_EXPORT_OTHER_APPS), vec![vec![abr]])
 }
 
 pub(crate) fn build_set_context_menu(
@@ -2704,9 +2727,11 @@ pub(crate) fn build_set_context_menu(
     sections.push(org);
 
     let export_msg = if share_preferred { MessageId::BRUSH_LIBRARY_SHARE_SET } else { MessageId::BRUSH_LIBRARY_EXPORT_SET };
+    let export_target = crate::brush_pack::BrushExportTarget::Set { set };
     sections.push(vec![
         crate::ContextMenuItem::command(loc.text(MessageId::BRUSH_LIBRARY_IMPORT_INTO_SET).to_string(), lib_action(BrushLibraryAction::RequestImport { destination: Some(set) })),
-        crate::ContextMenuItem::command(loc.text(export_msg).to_string(), lib_action(BrushLibraryAction::RequestExport { target: crate::brush_pack::BrushExportTarget::Set { set } })),
+        crate::ContextMenuItem::command(loc.text(export_msg).to_string(), lib_action(BrushLibraryAction::RequestExport { target: export_target.clone() })),
+        export_other_apps_menu(export_target, row.count > 0, loc, std::convert::identity),
     ]);
 
     let mut vis = Vec::new();

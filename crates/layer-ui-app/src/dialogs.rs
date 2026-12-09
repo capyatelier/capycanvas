@@ -448,6 +448,7 @@ impl<'a> OpenDialog<'a> {
                     brush_library(BrushLibraryAction::ConfirmRestoreTiles { changes })
                 }),
                 BrushLibrarySheetView::AboutBrush { .. } => Some(brush_library(BrushLibraryAction::CloseSheet)),
+                BrushLibrarySheetView::ExportAbr { target, .. } => Some(brush_library(BrushLibraryAction::ConfirmExportAbr { target: target.clone() })),
             },
             (Self::BrushLibrarySheet(_), _) => Some(brush_library(BrushLibraryAction::CloseSheet)),
         }
@@ -902,6 +903,7 @@ impl<'a> OpenDialog<'a> {
                         blocks.push(FormBlock::Heading(&file.source_name));
                         if let Some(reason) = &file.unreadable_reason { blocks.push(FormBlock::Error(reason)); continue; }
                         if let Some(reason) = &file.dropped_refusal { blocks.push(FormBlock::Error(reason)); }
+                        for note in &file.notes { blocks.push(FormBlock::Note(note)); }
                         blocks.push(row(DialogItem::LibraryImportDestination(fi), destination_field_label, FormControl::Menu(&file.destination_label)));
                         blocks.push(row(DialogItem::LibraryImportSelectAll(fi), "", FormControl::Action(if file.all_selected { select_none_label } else { select_all_label })));
                         blocks.push(FormBlock::Checks {
@@ -950,6 +952,12 @@ impl<'a> OpenDialog<'a> {
                     };
                     (DialogIntent::editor(Some(DialogPrimary::Close)), title.as_str(), layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, Form { blocks })
                 }
+                BrushLibrarySheetView::ExportAbr { title, body, notes, .. } => {
+                    let mut blocks = Vec::with_capacity(1 + notes.len());
+                    blocks.push(FormBlock::Note(body));
+                    for note in notes { blocks.push(FormBlock::Note(note)); }
+                    (DialogIntent::editor(Some(DialogPrimary::Action)), title.as_ref(), layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, Form { blocks })
+                }
             },
         };
         let mut header = intent.header(self.subpage(single_pane));
@@ -978,7 +986,8 @@ impl<'a> OpenDialog<'a> {
                         | BrushLibrarySheetView::RestoreLayout { .. }
                         | BrushLibrarySheetView::RestoreBackup { .. }
                         | BrushLibrarySheetView::RestoreTiles { .. }
-                        | BrushLibrarySheetView::AboutBrush { .. },
+                        | BrushLibrarySheetView::AboutBrush { .. }
+                        | BrushLibrarySheetView::ExportAbr { .. },
                 ) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
@@ -1040,7 +1049,8 @@ impl<'a> OpenDialog<'a> {
             Self::BrushLibrarySheet(
                 BrushLibrarySheetView::RestoreBackup { .. }
                     | BrushLibrarySheetView::RestoreTiles { .. }
-                    | BrushLibrarySheetView::AboutBrush { .. },
+                    | BrushLibrarySheetView::AboutBrush { .. }
+                    | BrushLibrarySheetView::ExportAbr { .. },
             ) => PageHeight::Content,
             _ => PageHeight::Natural,
         };
@@ -1147,6 +1157,7 @@ impl<'a> OpenDialog<'a> {
                 BrushLibrarySheetView::RestoreBackup { confirm_label, can_confirm, .. } => (confirm_label, *can_confirm, CapyButton::Accent),
                 BrushLibrarySheetView::RestoreTiles { confirm_label, can_confirm, .. } => (confirm_label, *can_confirm, CapyButton::Accent),
                 BrushLibrarySheetView::AboutBrush { .. } => (close, true, CapyButton::Standard),
+                BrushLibrarySheetView::ExportAbr { confirm_label, .. } => (confirm_label, true, CapyButton::Accent),
             },
         }
     }

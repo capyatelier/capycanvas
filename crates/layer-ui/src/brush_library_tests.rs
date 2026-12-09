@@ -1634,3 +1634,130 @@ fn import_sheet_not_fitting_disables_import_until_unchecked_and_restore_button_m
     let Some(BrushLibrarySheetView::RestoreBackup { confirm_label, .. }) = library_view(&s).sheet else { panic!("expected RestoreBackup") };
     assert_eq!(confirm_label.as_ref(), "Replace");
 }
+
+#[test]
+fn import_notes_and_abr_export_sheet_surface_loss_notes_and_emit_request() {
+    use crate::brush_pack::{
+        BrushArchiveKind, BrushArchiveManifest, BrushExportTarget, BrushLibraryHostRequest,
+        PackBrush, PortableBrushRef, StagedBrushImport, build_import_file_summary,
+    };
+    use crate::paper_library::BrushAssetCapacity;
+    use layer_core::authored::PortableId;
+
+    let mut s = session(Platform::Gtk);
+    let loc = Localizer::shared(UiLanguage::English);
+    brush_library(&mut s, BrushLibraryAction::OpenLibrary).unwrap();
+
+    let view = library_view(&s);
+    let pencil_id = DefaultBrushPreset::Pencil as u32;
+    let brush_id = view.brushes[0].id;
+    let brush_menu = view.brush_menu(brush_id, &loc).expect("brush menu");
+    let other_apps = brush_menu.sections.iter().flatten().find(|i| i.label == "Export for Other Apps").expect("Export for Other Apps submenu");
+    let submenu_items: Vec<&str> = other_apps.sections.iter().flatten().map(|i| i.label.as_str()).collect();
+    assert_eq!(submenu_items, vec!["Photoshop (.abr)…"]);
+
+    let set_menu = view.set_menu(SetKey::Builtin(ToolGroup::Pen), &loc).expect("set menu");
+    assert!(set_menu.sections.iter().flatten().any(|i| i.label == "Export for Other Apps"));
+
+    let pack = BrushArchiveManifest {
+        kind: BrushArchiveKind::Pack,
+        brushes: vec![PackBrush {
+            uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name: "Imported Ink".into(),
+            set: None, settings: Default::default(), colors: Default::default(), curves: Default::default(),
+            tip: None, texture: None, brush_type: None, meta: None,
+        }],
+        ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
+    };
+    let resolved = ResolvedLibrary::of(&s.tools);
+    let mut next_swatch = 0;
+    let (summary, previews) = build_import_file_summary((11, &mut next_swatch), 0, "ink.abr".into(), &pack, None, (&s.tools, &resolved, &loc));
+    let note = "Dual brushes aren't supported; their primary tip was imported.".to_string();
+    s.open_brush_import_sheet(StagedBrushImport {
+        token: 11, files: vec![summary.with_notes(vec![note.clone()])],
+        capacity: BrushAssetCapacity { used_entries: 0, max_entries: 1024, used_bytes: 0, max_bytes: 256 << 20 },
+        mixed_other_files: false, preview_brushes: previews, preview_assets: Vec::new(),
+    });
+    let Some(BrushLibrarySheetView::Import { files, .. }) = library_view(&s).sheet else { panic!("expected Import") };
+    assert_eq!(files[0].notes, vec![note]);
+
+    let target = BrushExportTarget::Brush { id: pencil_id };
+    brush_library(&mut s, BrushLibraryAction::PromptExportAbr { target: target.clone() }).unwrap();
+    let Some(BrushLibrarySheetView::ExportAbr { title, body, notes, confirm_label, .. }) = library_view(&s).sheet else { panic!("expected ExportAbr") };
+    assert_eq!(title.as_ref(), "Export for Photoshop");
+    assert_eq!(confirm_label.as_ref(), "Export");
+    assert!(body.contains("aren't supported"));
+    assert!(notes.iter().any(|n| n.contains("Dry media")));
+
+    let before_requests = s.state().requests.len();
+    brush_library(&mut s, BrushLibraryAction::ConfirmExportAbr { target: target.clone() }).unwrap();
+    assert!(library_view(&s).sheet.is_none());
+    assert_eq!(s.state().requests.len(), before_requests + 1);
+    assert!(matches!(
+        s.state().requests.last().map(|r| &r.kind),
+        Some(HostRequestKind::BrushLibrary { request: BrushLibraryHostRequest::ExportAbr { target: t } }) if *t == target
+    ));
+}
+
+#[test]
+fn swatch_preview_fits_scattered_imported_brush_inside_preview_lane() {
+    use crate::brush_pack::{BrushArchiveKind, BrushArchiveManifest, PackBrush, PortableBrushRef, StagedBrushImport, build_import_file_summary};
+    use crate::paper_library::BrushAssetCapacity;
+    use layer_core::authored::PortableId;
+
+    let mut s = session_with(StampRecorder::default(), Platform::Gtk);
+    let loc = Localizer::shared(UiLanguage::English);
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenLibrary }).unwrap();
+
+    let wash_settings = std::collections::BTreeMap::from([
+        ("size".into(), 71.0),
+        ("hardness".into(), 1.0),
+        ("spacing".into(), 0.01),
+        ("roundness".into(), 1.0),
+        ("scatter_across".into(), 5.0),
+        ("scatter_along".into(), 5.0),
+        ("count".into(), 1.0),
+        ("flow@pressure".into(), 1.0),
+        ("overlap".into(), layer_core::BrushAccumulation::Flow as u8 as f32),
+    ]);
+    let pack = BrushArchiveManifest {
+        kind: BrushArchiveKind::Pack,
+        brushes: vec![PackBrush {
+            uid: PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name: "Watercolor Wash".into(),
+            set: None,
+            settings: wash_settings,
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: Some(crate::SavedBrushTip::Round),
+            texture: None,
+            brush_type: None,
+            meta: None,
+        }],
+        ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
+    };
+    let resolved = ResolvedLibrary::of(&s.tools);
+    let mut next_swatch = 0;
+    let (summary, previews) = build_import_file_summary((21, &mut next_swatch), 0, "photoshop-brushes.abr".into(), &pack, None, (&s.tools, &resolved, &loc));
+    let swatch_id = summary.brushes[0].swatch_id;
+    s.open_brush_import_sheet(StagedBrushImport {
+        token: 21,
+        files: vec![summary],
+        capacity: BrushAssetCapacity { used_entries: 0, max_entries: 1024, used_bytes: 0, max_bytes: 256 << 20 },
+        mixed_other_files: false,
+        preview_brushes: previews,
+        preview_assets: Vec::new(),
+    });
+    assert!(s.brush_swatch(swatch_id, None).unwrap().is_none());
+    let (_, req) = s.renderer_mut().requests.last().cloned().expect("swatch request");
+    assert_eq!(req.size, crate::SWATCH_FRAME);
+    assert!(!req.dabs.is_empty() && req.dabs.len() <= layer_render::MAX_BRUSH_PAD_DABS);
+    let swept = req.dabs.iter().fold(layer_core::Rect::EMPTY, |r, d| r.union(d.bounds()));
+    assert!(swept.min.x >= 0.0 && swept.max.x <= crate::SWATCH_FRAME[0] as f32, "horizontal overflow: {swept:?}");
+    assert!(swept.min.y >= 0.0 && swept.max.y <= 76.0, "vertical overflow: {swept:?}");
+    assert!(swept.max.x >= 340.0, "stroke truncated early: {swept:?}");
+    let caption_zone_max_y = req.dabs.iter()
+        .filter(|d| (240.0..=340.0).contains(&d.center.x))
+        .fold(0.0_f32, |m, d| m.max(d.bounds().max.y));
+    assert!(caption_zone_max_y <= 56.0, "caption zone obscured: max_y={caption_zone_max_y}");
+}

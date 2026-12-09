@@ -6,7 +6,7 @@ use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
 use layer_host::ExportPresetStore;
-use layer_host::brush_files::{BrushJobBudget, StagedBrushFile, classify_prefix, read_capybrushes, write_capybrushes};
+use layer_host::brush_files::{BrushJobBudget, StagedBrushFile, classify_prefix, export_abr, read_brush_file, write_capybrushes};
 use layer_host::delivery::{Comparison, Pixels};
 use layer_host::papers::{AdmittedBrushAsset, PaperTask};
 use layer_ui::brush_library::{BrushLibraryAction, ResolvedLibrary, SetKey};
@@ -80,6 +80,16 @@ async fn admit_brush_assets(services: &dyn HostServices, assets: &[AdmittedBrush
         store.admit_brush_assets(assets).await.map_err(|e| e.message(loc))?;
     }
     Ok(())
+}
+
+async fn load_manifest_assets(services: &dyn HostServices, manifest: &layer_ui::brush_pack::BrushArchiveManifest) -> Result<std::collections::BTreeMap<(BrushAssetKind, String), Vec<u8>>, String> {
+    let mut pngs = std::collections::BTreeMap::new();
+    let required = manifest.required_assets();
+    if !required.is_empty() {
+        let store = services.paper_store().ok().flatten().ok_or("Brush assets are unavailable")?;
+        for (k, aid) in required { pngs.insert((k, aid.clone()), store.read_asset_png(k, &aid).await?); }
+    }
+    Ok(pngs)
 }
 
 struct MemoryFile { name: String, uri: String, bytes: Arc<[u8]> }
@@ -446,14 +456,14 @@ impl HostRequests {
         self.worker.request_async(|| false, move || async move {
             let mut out = Vec::with_capacity(files.len());
             for file in files {
-                let class = classify_prefix(&file.read_prefix(4096).await.unwrap_or_default(), file.name());
+                let class = classify_prefix(&file.read_prefix(8192).await.unwrap_or_default(), file.name());
                 out.push((file, class));
             }
             out
         }, move |outcome| { if let Outcome::Done(files) = outcome { owner.send(OwnerMsg::ClassifiedFiles { files, drop }); } });
     }
 
-    fn stage_brush_files(&mut self, id: RequestId, files: Vec<FileHandle>, destination: Option<SetKey>, mixed_other_files: bool) {
+    fn stage_brush_files(&mut self, id: RequestId, files: Vec<FileHandle>, destination: Option<SetKey>, mixed_other_files: bool, document_ppi: Option<f64>) {
         let (services, control) = (self.services.clone(), self.running.get(&id).cloned().unwrap_or_default());
         self.submit_async(id, move || async move {
             let default_cap = BrushAssetCapacity { used_entries: 0, max_entries: BRUSH_ASSET_ENTRIES, used_bytes: 0, max_bytes: BRUSH_ASSET_BYTES };
@@ -462,7 +472,7 @@ impl HostRequests {
             for file in files {
                 let name = file.name().to_owned();
                 let res = file.ensure_readable().await.map_err(|e| e.to_string()).and_then(|()| file.read().map_err(|e| e.to_string())).and_then(|mut r| {
-                    read_capybrushes(&mut r, &mut budget, control.cancellation_flag()).map(|a| {
+                    read_brush_file(&mut r, &name, document_ppi, &mut budget, control.cancellation_flag()).map(|a| {
                         if a.manifest.kind == BrushArchiveKind::Pack {
                             for ((kind, id), png) in &a.assets {
                                 if !seen.insert((*kind, id.clone())) { continue; }
@@ -473,7 +483,7 @@ impl HostRequests {
                                 if let Some((w, h, px)) = decoded { preview_assets.push((*kind, id.clone(), w, h, px)); }
                             }
                         }
-                        StagedBrushFile { source_name: name.clone(), manifest: a.manifest, assets: a.assets }
+                        StagedBrushFile { source_name: name.clone(), manifest: a.manifest, assets: a.assets, notes: a.notes }
                     })
                 });
                 results.push((name, res));
@@ -482,8 +492,8 @@ impl HostRequests {
         });
     }
 
-    pub(super) fn stage_dropped_brush_files(&mut self, tab: u64, drawing: u64, files: Vec<FileHandle>, destination: Option<SetKey>, mixed_other_files: bool) {
-        self.stage_brush_files(RequestId { tab, drawing, request: 0 }, files, destination, mixed_other_files);
+    pub(super) fn stage_dropped_brush_files(&mut self, tab: u64, drawing: u64, files: Vec<FileHandle>, destination: Option<SetKey>, mixed_other_files: bool, document_ppi: Option<f64>) {
+        self.stage_brush_files(RequestId { tab, drawing, request: 0 }, files, destination, mixed_other_files, document_ppi);
     }
 
     pub(super) fn deliver_exported_package(&mut self, tab: u64, drawing: u64, pkg: layer_workspace::ExportedPackage, loc: &Localizer) {
@@ -1206,7 +1216,7 @@ impl HostRequests {
                         let chooser = Chooser { folder: Some(ChooserFolder::Artwork), request: FileChooserRequest {
                             mode: FileChooserMode::Open { multiple: true }, title: title.clone(),
                             accept_label: loc.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ACCEPT),
-                            filters: vec![FileFilter { name: title, extensions: vec!["capybrushes"] }], folder: None,
+                            filters: vec![FileFilter { name: title, extensions: vec!["capybrushes", "abr", "sut", "sutg"] }], folder: None,
                         } };
                         self.choose_into(id, chooser, move |choice| ResultKind::BrushPicked { destination, choice });
                     }
@@ -1248,17 +1258,27 @@ impl HostRequests {
                             let result = async {
                                 let manifest = tools.capture_brush_pack(&target, &ws_tiles, &loc)?;
                                 name = sanitize_export_filename(manifest.name.as_deref().unwrap_or(fallback), fallback, "capybrushes");
-                                let mut pngs = std::collections::BTreeMap::new();
-                                let required = manifest.required_assets();
-                                if !required.is_empty() {
-                                    let store = services.paper_store().ok().flatten().ok_or("Brush assets are unavailable")?;
-                                    for (k, aid) in required { pngs.insert((k, aid.clone()), store.read_asset_png(k, &aid).await?); }
-                                }
+                                let pngs = load_manifest_assets(services.as_ref(), &manifest).await?;
                                 let mut bytes = Vec::new();
                                 write_capybrushes(&mut bytes, &manifest, |k, aid| pngs.get(&(k, aid.to_string())).cloned().ok_or_else(|| "Missing brush asset".into()))?;
                                 Ok(bytes)
                             }.await;
                             ResultKind::BrushExportReady { name, ext: "capybrushes", title, accept, result }
+                        });
+                    }
+                    BrushLibraryHostRequest::ExportAbr { target } => {
+                        let (tools, loc, target) = (session.editing_state().tools, session.localization().clone(), target.clone());
+                        let (title, accept) = (loc.text(layer_ui::MessageId::BRUSH_LIBRARY_EXPORT_ABR_TITLE), loc.text(layer_ui::MessageId::COMMON_SAVE));
+                        self.submit_async(id, move || async move {
+                            let fallback = "Brushes";
+                            let mut name = format!("{fallback}.abr");
+                            let result = async {
+                                let manifest = tools.capture_abr_pack(&target, &loc)?;
+                                name = sanitize_export_filename(manifest.name.as_deref().unwrap_or(fallback), fallback, "abr");
+                                let pngs = load_manifest_assets(services.as_ref(), &manifest).await?;
+                                export_abr(&manifest, |k, aid| pngs.get(&(k, aid.to_string())).cloned().ok_or_else(|| "Missing brush asset".into()))
+                            }.await;
+                            ResultKind::BrushExportReady { name, ext: "abr", title, accept, result }
                         });
                     }
                 },
@@ -1406,7 +1426,7 @@ impl HostRequests {
                     match res {
                         Ok(file) if file.manifest.kind == BrushArchiveKind::Pack => {
                             let (summary, previews) = build_import_file_summary((token, &mut next_swatch), staged_vec.len(), source_name, &file.manifest, destination, (&tools, &resolved, &loc));
-                            summaries.push(summary);
+                            summaries.push(summary.with_notes(file.notes.clone()));
                             preview_brushes.extend(previews);
                             staged_vec.push(file);
                         }
@@ -1651,8 +1671,9 @@ impl HostRequests {
             ResultKind::PaperPicked(task, Err(error), _) => task.adopt(session, Err(error.into()), false).map(Option::unwrap_or_default),
             ResultKind::BrushPicked { destination, choice } => match choice {
                 Ok(FileChoice::Selected(files)) if !files.is_empty() => {
+                    let ppi = session.engine().document().composition().resolution.map(|r| r.pixels_per_inch()[0]);
                     self.running.insert(id, job);
-                    self.stage_brush_files(id, files, destination, false);
+                    self.stage_brush_files(id, files, destination, false, ppi);
                     return Ok(None);
                 }
                 Ok(_) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }),

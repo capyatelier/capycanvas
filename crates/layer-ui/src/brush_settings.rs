@@ -1912,6 +1912,12 @@ pub(crate) fn view(
                     },
                 }),
             ),
+            crate::brush_library::export_other_apps_menu(
+                crate::brush_pack::BrushExportTarget::Brush { id: input.preset },
+                true,
+                localizer,
+                scoped,
+            ),
             crate::ContextMenuItem::command(
                 localizer.text(MessageId::BRUSH_LIBRARY_ABOUT).to_string(),
                 scoped(crate::UiAction::BrushLibrary {
