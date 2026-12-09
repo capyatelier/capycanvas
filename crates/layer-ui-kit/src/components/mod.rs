@@ -1,3 +1,4 @@
+pub mod breadcrumb;
 pub mod brush_library;
 pub mod brush_slider;
 pub mod bubble;

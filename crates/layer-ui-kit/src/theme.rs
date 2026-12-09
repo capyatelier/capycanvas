@@ -29,13 +29,10 @@ pub struct GalleryTokens {
     pub background: Color,
     pub bar_fill: Color,
     pub bar_border: Color,
-    pub card_fill: Color,
-    pub card_selected_fill: Color,
-    pub card_border: Border,
     pub card_selected_border: Border,
-    pub card_shadow: Shadow,
     pub stack_back_fill: Color,
     pub stack_mid_fill: Color,
+    pub preview_overlay: Color,
     pub preview_placeholder: Color,
     pub preview_paper: Color,
     pub open_pill_fill: Color,
@@ -1072,6 +1069,7 @@ pub enum CapyButton {
     PanelAction,
     Chip,
     Raised,
+    Secondary,
     AlertControl,
     Suggested,
     Response,
@@ -1436,22 +1434,14 @@ impl CapyTheme {
     pub fn gallery_tokens(&self) -> GalleryTokens {
         let (m, c) = (&self.metrics, &self.palette);
         let t = &m.typography;
-        let card_border = if self.high_contrast {
-            self.high_contrast_border()
-        } else {
-            self.std_border(c.border)
-        };
         GalleryTokens {
             background: c.surround,
             bar_fill: c.panel_opaque,
             bar_border: c.divider,
-            card_fill: c.card,
-            card_selected_fill: alpha_over(c.card, c.selection, c.selection.0[3]),
-            card_border,
             card_selected_border: Border::new(c.accent, m.border.thumb),
-            card_shadow: self.shadow(false),
             stack_back_fill: alpha_over(c.surround, c.card, 0.55),
             stack_mid_fill: alpha_over(c.surround, c.card, 0.78),
+            preview_overlay: Color::TRANSPARENT,
             preview_placeholder: c.view,
             preview_paper: c.paper_tile_fill,
             open_pill_fill: c.accent,
@@ -1619,6 +1609,11 @@ impl ButtonCatalog for CapyTheme {
             }
             CapyButton::CompactAction => {
                 s.pad_x = m.spacing.sm;
+            }
+            CapyButton::Secondary => {
+                s.fill = c.native_control_fill;
+                s.text = t.label;
+                s.pad_x = m.form.footer_button_pad;
             }
             CapyButton::Standard => {
                 if sel {

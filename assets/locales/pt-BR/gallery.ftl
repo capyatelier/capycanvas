@@ -10,8 +10,7 @@ gallery-selected-count = { $count ->
    *[other] { $count } selecionados
 }
 gallery-import = Importar…
-gallery-new-drawing = Novo desenho…
-gallery-back = Desenhos
+gallery-new-drawing = Novo
 gallery-stack-default-name = Pilha
 gallery-stack-count = { $count ->
     [one] { $count } desenho
@@ -20,7 +19,7 @@ gallery-stack-count = { $count ->
 gallery-recently-deleted = Excluídos recentemente
 gallery-recently-deleted-note = Os desenhos daqui são removidos após 30 dias.
 gallery-badge-open = Aberto
-gallery-badge-on-device = Neste dispositivo
+gallery-badge-on-device = Armazenamento do app
 gallery-badge-cloud = Não baixado
 gallery-badge-downloading = Baixando…
 gallery-action-open = Abrir
@@ -44,13 +43,15 @@ gallery-action-choose-folder = Escolher pasta…
 gallery-action-reconnect-folder = Reconectar pasta…
 gallery-folder-documents = Documentos
 gallery-folder-icloud = iCloud Drive
-gallery-folder-on-device = Neste dispositivo
-gallery-folder-browser = Este navegador
+gallery-folder-on-device = Armazenamento do app
+gallery-folder-browser = Armazenamento do navegador
+gallery-folder-on-my-ipad = No meu iPad
+gallery-folder-on-my-iphone = No meu iPhone
 gallery-notice-conflict = Mantivemos as duas cópias de “{ $name }”. Sua cópia foi salva como “{ $copy }”.
 gallery-notice-icloud-off = O iCloud Drive está desativado. Os novos desenhos são salvos neste dispositivo.
 gallery-notice-icloud-on = O iCloud Drive está ativado. Os novos desenhos são salvos no iCloud Drive.
 gallery-notice-safari-storage = O Safari pode apagar os desenhos guardados no navegador se você não abrir o Capy Canvas por 7 dias. Adicione à Tela de Início ou exporte cópias.
-gallery-banner-unreachable = Não é possível acessar { $folder }. Por enquanto, os novos desenhos são salvos neste dispositivo.
+gallery-banner-unreachable = Não é possível acessar { $folder }. Por enquanto, os novos desenhos são salvos em { $place }.
 gallery-banner-unreachable-no-fallback = Não é possível acessar seus desenhos. Salve uma cópia em outro lugar para manter as alterações.
 gallery-banner-read-only = Sua pasta de desenhos é somente leitura. Salve uma cópia em outro lugar para manter as alterações.
 gallery-banner-disk-full = Espaço insuficiente para salvar “{ $name }”. Libere espaço ou salve uma cópia em outro lugar.

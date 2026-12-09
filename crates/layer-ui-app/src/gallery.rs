@@ -18,6 +18,7 @@ use layer_ui::gallery::{
     GalleryRoute, GalleryView, RenameTarget, format_dimensions,
 };
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
+use layer_ui_kit::components::breadcrumb::Crumb;
 use layer_ui_kit::components::gallery::{
     GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec, GalleryEmptySpec,
     GalleryItemSpec, GalleryPart, GalleryRenameSpec, GalleryScreenContent, GalleryStackSpec,
@@ -45,7 +46,8 @@ pub(crate) struct GalleryScreenComponent {
     drop_target: Option<usize>,
     focused_index: Option<usize>,
     item_rects: Vec<(usize, Rect, Rect)>,
-    back_rect: Option<Rect>,
+    bar_parts: Vec<(GalleryPart, Rect)>,
+    mount: Option<ctk::MountId>,
     scrollbar_track: Option<ScrollbarTrack>,
     grid_cols: usize,
     viewport_rows: usize,
@@ -60,7 +62,8 @@ impl Default for GalleryScreenComponent {
             drop_target: None,
             focused_index: None,
             item_rects: Vec::new(),
-            back_rect: None,
+            bar_parts: Vec::new(),
+            mount: None,
             scrollbar_track: None,
             grid_cols: 2,
             viewport_rows: 1,
@@ -217,6 +220,10 @@ fn selected_targets(gallery: &GalleryView) -> Vec<GalleryRef> {
     gallery.selected.iter().cloned().collect()
 }
 
+fn aspect_of([width, height]: [u32; 2]) -> Option<f32> {
+    (width > 0 && height > 0).then(|| width as f32 / height as f32)
+}
+
 fn action_update(action: GalleryAction) -> Update<AppIntent> {
     Update::intent(AppIntent::from(UiAction::Gallery { action })).with_rebuild()
 }
@@ -260,26 +267,19 @@ impl GalleryScreenComponent {
                     detail,
                     a11y_label: a11y,
                     preview_texture: resolve_drawing_texture(state, &d.id),
-                    aspect_ratio: d
-                        .canvas_size
-                        .filter(|&[w, h]| w > 0 && h > 0)
-                        .map(|[w, h]| w as f32 / h as f32),
+                    aspect_ratio: d.canvas_size.and_then(aspect_of),
                     open: d.open_tab.is_some(),
                     in_fallback: d.on_this_device,
                     cloud: d.cloud,
                     selected: gallery.selected.contains(&d.id),
                 }),
                 GalleryItem::Stack(s) => {
-                    let previews = std::array::from_fn(|slot| {
-                        s.previews
-                            .get(slot)
-                            .and_then(|reference| resolve_drawing_texture(state, reference))
-                    });
                     GalleryItemSpec::Stack(GalleryStackSpec {
                         title: &s.name,
                         detail,
                         a11y_label: a11y,
-                        previews,
+                        cover: s.cover.as_ref().and_then(|reference| resolve_drawing_texture(state, reference)),
+                        cover_aspect: s.cover_size.and_then(aspect_of),
                         has_open: s.has_open_tab,
                         in_fallback: s.has_on_this_device,
                         is_trash: s.is_trash,
@@ -312,8 +312,15 @@ impl GalleryScreenComponent {
         let trash_empty_label = loc.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE);
         let reconnect_prompt = loc.text(MessageId::GALLERY_BANNER_RECONNECT_ANDROID);
         let reconnect_label = loc.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER);
-        let root_a11y = loc.text(MessageId::GALLERY_TITLE);
         let wc_labels = window_control_labels(loc);
+        let back_label = loc.text(MessageId::COMMON_BACK);
+        let more_label = loc.text(MessageId::COMMON_MORE);
+        let new_drawing_label = loc.text(MessageId::GALLERY_EMPTY_NEW);
+        let path: Vec<Crumb<'_>> = gallery
+            .path
+            .iter()
+            .map(|segment| Crumb { label: &segment.label, link: segment.link.is_some() })
+            .collect();
 
         let selection_count_label = gallery.select_mode.then(|| {
             let mut args = FluentArgs::new();
@@ -393,8 +400,12 @@ impl GalleryScreenComponent {
             chrome: f.chrome,
             window_control_order: f.window_control_order,
             window_control_labels: &wc_labels,
-            title: &gallery.title,
-            back_label: gallery.back_label.as_deref(),
+            path: &path,
+            nested: !matches!(gallery.route, GalleryRoute::Root),
+            zen_icon: snap.settings.settings.zen_icon.icon(),
+            back_label: back_label.as_ref(),
+            more_label: more_label.as_ref(),
+            new_drawing_label: new_drawing_label.as_ref(),
             is_trash,
             trash_note: gallery.trash_note.as_deref(),
             empty_trash_label: is_trash.then_some(empty_trash_label.as_ref()),
@@ -431,8 +442,8 @@ impl GalleryScreenComponent {
                 .scrollbars
                 .presentation(state.gallery_scroll.key(), state.gallery_scroll.has_active_drag()),
             scroll_transforms: &self.scroll_transforms,
-            a11y_root_label: root_a11y.as_ref(),
-            a11y_grid_label: &gallery.title,
+            a11y_root_label: gallery.title(),
+            a11y_grid_label: gallery.title(),
             open_badge: open_badge.as_ref(),
             device_badge: device_badge.as_ref(),
             cloud_badge: cloud_badge.as_ref(),
@@ -446,26 +457,16 @@ impl GalleryScreenComponent {
         });
 
         self.item_rects = mounted.item_rects.clone();
-        self.back_rect = mounted.back_rect;
+        self.bar_parts = mounted.bar_parts.clone();
+        self.mount = Some(mount);
         self.scrollbar_track = mounted.scrollbar_track;
         self.grid_cols = mounted.spec.grid.cols().max(1);
         self.viewport_rows = ((mounted.spec.scroll_viewport.height / mounted.spec.grid.row_stride().max(1.0)).floor() as usize).max(1);
 
-        let border_w = f.theme.gallery_tokens().card_border.width;
         let mut entry_preview_rects = HashMap::with_capacity(mounted.item_rects.len());
-        for &(index, _, _) in &mounted.item_rects {
+        for &(index, _, preview) in &mounted.item_rects {
             if let Some(GalleryItem::Drawing(d)) = gallery.items.get(index) {
-                let aspect = d
-                    .canvas_size
-                    .filter(|&[w, h]| w > 0 && h > 0)
-                    .map(|[w, h]| w as f32 / h as f32);
-                let paper_rect = mounted.spec.slot_paper_rect(
-                    index,
-                    mounted.scroll_scope.offset_y,
-                    border_w,
-                    aspect,
-                );
-                entry_preview_rects.insert(gallery_thumb_key(&d.id), paper_rect);
+                entry_preview_rects.insert(gallery_thumb_key(&d.id), preview);
             }
         }
 
@@ -481,10 +482,10 @@ impl GalleryScreenComponent {
                 Some(GalleryItem::Drawing(_)) => {}
                 Some(GalleryItem::Stack(s)) => {
                     let stamp = drawing_stamp(s.modified_ms, s.count as u64);
-                    for reference in s.previews.iter().take(3) {
-                        if needs_thumb_request(state, reference, stamp) {
-                            requested.push((reference.clone(), gallery_thumb_key(reference), stamp));
-                        }
+                    if let Some(reference) = s.cover.as_ref()
+                        && needs_thumb_request(state, reference, stamp)
+                    {
+                        requested.push((reference.clone(), gallery_thumb_key(reference), stamp));
                     }
                 }
                 None => {}
@@ -582,7 +583,14 @@ impl GalleryScreenComponent {
             Some(ReorderStep::Dropped(pos)) => {
                 let target = self.find_stack_drop_target(gallery, dragged_index, pos);
                 let over_back = matches!(gallery.route, GalleryRoute::Stack { .. })
-                    && self.back_rect.is_some_and(|rect| rect.contains(pos));
+                    && self.bar_parts.iter().any(|(part, rect)| {
+                        let leaves = match part {
+                            GalleryPart::Back => true,
+                            GalleryPart::Crumb(index) => gallery.path.get(*index).is_some_and(|s| s.link.is_some()),
+                            _ => false,
+                        };
+                        leaves && rect.contains(pos)
+                    });
                 self.drag = None;
                 self.drop_target = None;
                 if let Some(dragged_ref) = find_drawing_ref(gallery, dragged_index).cloned() {
@@ -653,6 +661,15 @@ impl GalleryScreenComponent {
         let gallery = &snap.gallery;
         match part {
             GalleryPart::Back => action_update(GalleryAction::LeaveStack),
+            GalleryPart::Crumb(index) => match gallery.path.get(index).and_then(|segment| segment.link.as_ref()) {
+                Some(GalleryRoute::Root) => action_update(GalleryAction::LeaveStack),
+                Some(GalleryRoute::Stack { name }) => action_update(GalleryAction::EnterStack { name: name.clone() }),
+                Some(GalleryRoute::Trash) => action_update(GalleryAction::EnterTrash),
+                None => Update::consumed(),
+            },
+            GalleryPart::More => {
+                self.open_bar_menu(part, AppPopupKey::GalleryMore, gallery.more_menu(&snap.settings.localization))
+            }
             GalleryPart::NewDrawing | GalleryPart::EmptyNew => action_update(GalleryAction::CreateNew),
             GalleryPart::Import | GalleryPart::EmptyImport => action_update(GalleryAction::Import),
             GalleryPart::EmptyReconnect => action_update(GalleryAction::ReconnectFolder),
@@ -697,6 +714,14 @@ impl GalleryScreenComponent {
             }
             _ => Update::consumed(),
         }
+    }
+
+    fn open_bar_menu(&self, part: GalleryPart, key: AppPopupKey, menu: layer_ui::ContextMenu) -> Update<AppIntent> {
+        let Some(&(_, anchor)) = self.bar_parts.iter().find(|(placed, _)| *placed == part) else {
+            return Update::consumed();
+        };
+        let opener = self.mount.map(|mount| (mount, Some(part.node())));
+        Update::intent(MenuSource::Frozen(key, Arc::new(menu)).open(anchor, opener)).with_consumed(true)
     }
 
     fn dispatch_banner_action(&self, gallery: &GalleryView, slot: usize) -> Update<AppIntent> {
@@ -902,7 +927,9 @@ impl GalleryScreenComponent {
                 return Some(self.activate_item(ctx, gallery, index));
             }
         }
-        for part in [
+        let crumbs = (0..gallery.path.len()).map(GalleryPart::Crumb);
+        for part in crumbs.chain([
+            GalleryPart::More,
             GalleryPart::Back,
             GalleryPart::NewDrawing,
             GalleryPart::EmptyNew,
@@ -920,7 +947,7 @@ impl GalleryScreenComponent {
             GalleryPart::BannerPrimary,
             GalleryPart::BannerSecondary,
             GalleryPart::BannerDismiss,
-        ] {
+        ]) {
             if part.node() == req.target_node {
                 return Some(self.activate_part(ctx, part));
             }
@@ -1045,7 +1072,8 @@ mod tests {
                 GalleryItem::Stack(GalleryStack {
                     name: "Studies".into(),
                     count: 2,
-                    previews: vec![],
+                    cover: None,
+                    cover_size: None,
                     modified_ms: 1_700_000_000_000,
                     has_open_tab: false,
                     has_on_this_device: false,
@@ -1079,7 +1107,7 @@ mod tests {
         let alpha_label = cell_nodes[0].1.label().unwrap_or_default();
         assert!(alpha_label.contains("Alpha") && alpha_label.contains("1,920") && alpha_label.contains("Open"), "{alpha_label}");
         let beta_label = cell_nodes[1].1.label().unwrap_or_default();
-        assert!(beta_label.contains("Beta") && beta_label.contains("1,920") && beta_label.contains("On this device"), "{beta_label}");
+        assert!(beta_label.contains("Beta") && beta_label.contains("1,920") && beta_label.contains("App storage"), "{beta_label}");
 
         let ltr_x0 = cell_nodes[0].1.bounds().unwrap().x0;
         let ltr_x1 = cell_nodes[1].1.bounds().unwrap().x0;
@@ -1370,6 +1398,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             2,
         );
         let tile0_rect = grid_spec.cell_rect_in_viewport(0, 0.0);
@@ -1582,7 +1611,6 @@ mod tests {
         let alpha = sample_ref("Alpha");
         let mut view = GalleryView {
             screen: ScreenMode::Canvas,
-            title: "Drawings".into(),
             items: vec![sample_drawing("Alpha", true, false)],
             active_drawing: Some(alpha.clone()),
             active_canvas_size: Some([412, 549]),
@@ -1601,6 +1629,7 @@ mod tests {
             ctk::EdgeInsets::default(),
             0.0,
             true,
+            false,
             false,
             false,
             false,
@@ -1662,7 +1691,6 @@ mod tests {
 
         let mut view = GalleryView {
             screen: ScreenMode::Gallery,
-            title: "Drawings".into(),
             items: vec![
                 sample_drawing("Gamma", false, false),
                 sample_drawing("Beta", false, false),
@@ -1685,11 +1713,11 @@ mod tests {
             false,
             false,
             false,
+            false,
             3,
         );
-        let border_w = layer_ui_kit::CapyTheme::dark_default().gallery_tokens().card_border.width;
-        let slot0_rect = spec.slot_paper_rect(0, 0.0, border_w, Some(1920.0 / 1080.0));
-        let slot2_rect = spec.slot_paper_rect(2, 0.0, border_w, Some(1920.0 / 1080.0));
+        let slot0_rect = spec.slot_paper_rect(0, 0.0, Some(1920.0 / 1080.0));
+        let slot2_rect = spec.slot_paper_rect(2, 0.0, Some(1920.0 / 1080.0));
         assert!((slot0_rect.x - slot2_rect.x).abs() > 100.0);
 
         view.screen = ScreenMode::Canvas;
@@ -1726,7 +1754,6 @@ mod tests {
         let alpha = sample_ref("Alpha");
         let mut view = GalleryView {
             screen: ScreenMode::Canvas,
-            title: "Drawings".into(),
             items: vec![sample_drawing("Alpha", true, false)],
             active_drawing: Some(alpha.clone()),
             active_canvas_size: Some([1920, 1080]),

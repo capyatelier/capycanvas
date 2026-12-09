@@ -12,18 +12,32 @@ use super::{
     GalleryScreenContent, item_cell_node, paint_pill, paint_select_check, pill_width,
 };
 
-pub fn fit_aspect_rect(container: Rect, aspect: f32) -> Rect {
-    if !aspect.is_finite() || aspect <= 0.0 || container.is_empty() {
-        return container;
+pub fn fit_drawing_rect(area: Rect, aspect: Option<f32>) -> Rect {
+    let Some(aspect) = aspect.filter(|a| a.is_finite() && *a > 0.0) else { return area };
+    if area.is_empty() {
+        return area;
     }
-    let container_aspect = container.width / container.height;
-    if aspect > container_aspect {
-        let h = (container.width / aspect).min(container.height);
-        Rect::new(container.x, container.y + (container.height - h) * 0.5, container.width, h)
-    } else {
-        let w = (container.height * aspect).min(container.width);
-        Rect::new(container.x + (container.width - w) * 0.5, container.y, w, container.height)
-    }
+    let width = (area.height * aspect).min(area.width);
+    let height = (width / aspect).min(area.height);
+    Rect::new(area.x + (area.width - width) * 0.5, area.max_y() - height, width, height)
+}
+
+pub(crate) fn paint_soft_frame<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    tokens: &GalleryTokens,
+    rect: Rect,
+    state: Interaction,
+    selected: bool,
+) {
+    let radii = Radii::uniform(tokens.card_radius);
+    ctx.declare(rect)
+        .shape(tokens.corner_shape)
+        .radii(radii)
+        .fill(theme.state_tint(tokens.preview_overlay, state, gm::TILE_HOVER_TINT, gm::TILE_PRESS_TINT))
+        .border(if selected { tokens.card_selected_border } else { ctk::Border::NONE })
+        .focus_ring(tokens.focus_ring(state))
+        .finish();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -47,61 +61,36 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
     let state = ctx
         .interaction_for_owned(&controls.owner, &hit, Some(node_id))
         .with(Interaction::SELECTED, drawing.selected);
-    let preview = spec.preview_rect_for_cell(cell);
+    let area = spec.preview_rect_for_cell(cell);
+    let preview = spec.drawing_rect_for_cell(cell, drawing.aspect_ratio);
     let caption = Rect::new(
         cell.x,
-        preview.max_y() + gm::CAPTION_GAP,
+        area.max_y() + gm::CAPTION_GAP,
         cell.width,
-        (cell.max_y() - preview.max_y() - gm::CAPTION_GAP).max(0.0),
+        (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
     );
 
-    let card_fill = if drawing.selected {
-        tokens.card_selected_fill
-    } else {
-        theme.state_tint(tokens.card_fill, state, 0.04, 0.08)
-    };
-    let card_border = if drawing.selected {
-        tokens.card_selected_border
-    } else {
-        tokens.card_border
-    };
-    let radii = Radii::uniform(tokens.card_radius);
-    ctx.declare(preview)
-        .shape(tokens.corner_shape)
-        .radii(radii)
-        .fill(card_fill)
-        .border(card_border)
-        .shadow(tokens.card_shadow)
-        .focus_ring(tokens.focus_ring(state))
-        .finish();
-
     let hidden_for_hero = content.hidden_hero_index == Some(index);
-    let inner = preview.inset(ctk_scene::Edges::all(card_border.width));
-    if !inner.is_empty() {
-        ctx.with_clip(inner, radii, |ctx| {
-            ctx.declare(inner).fill(tokens.preview_placeholder).finish();
-            if !hidden_for_hero {
-                if let Some(tex) = drawing.preview_texture {
-                    let target = drawing
-                        .aspect_ratio
-                        .map_or(inner, |aspect| fit_aspect_rect(inner, aspect));
-                    ctx.declare(target)
-                        .image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE)
-                        .finish();
-                } else {
-                    let paper = drawing
-                        .aspect_ratio
-                        .map_or(inner, |aspect| fit_aspect_rect(inner, aspect));
-                    ctx.declare(paper).fill(tokens.preview_paper).finish();
+    if !hidden_for_hero && !preview.is_empty() {
+        let radii = Radii::uniform(tokens.card_radius);
+        ctx.with_clip(preview, radii, |ctx| {
+            match drawing.preview_texture {
+                Some(tex) => {
+                    ctx.declare(preview).fill(tokens.preview_placeholder).finish();
+                    ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+                }
+                None => {
+                    ctx.declare(preview).fill(tokens.preview_paper).finish();
                 }
             }
             if matches!(drawing.cloud, CloudState::Evicted | CloudState::Downloading { .. }) {
-                ctx.declare(inner).fill(tokens.cloud_scrim).finish();
-                ctx.declare(inner)
+                ctx.declare(preview).fill(tokens.cloud_scrim).finish();
+                ctx.declare(preview)
                     .icon("layer-cloud-download-symbolic", tokens.cloud_icon, Some(gm::CLOUD_ICON_SIZE))
                     .finish();
             }
         });
+        paint_soft_frame(ctx, theme, tokens, preview, state, drawing.selected);
     }
 
     let mut badge_x = if content.rtl {
@@ -171,7 +160,6 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
         grid_children.push(node_id);
     }
 
-    let text_align = if content.rtl { TextAlign::End } else { TextAlign::Start };
     if let Some(rename) = rename {
         let field_rect = Rect::new(caption.x, caption.y, caption.width, gm::RENAME_FIELD_HEIGHT.min(caption.height));
         let field_part = GalleryPart::RenameField;
@@ -211,7 +199,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
                 gm::RENAME_ERROR_HEIGHT,
             );
             ctx.declare(err_rect)
-                .text(err, tokens.detail_style, tokens.error_text, text_align)
+                .text(err, tokens.detail_style, tokens.error_text, TextAlign::Center)
                 .max_lines(Some(1))
                 .text_truncate(TextTruncate::Ellipsis)
                 .finish();
@@ -223,7 +211,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
     let title_h = (tokens.title_style.line_height * max_title_lines as f32).min(caption.height);
     let title_rect = Rect::new(caption.x, caption.y, caption.width, title_h);
     let mut title_el = ctx.declare(title_rect)
-        .text(drawing.title, tokens.title_style, tokens.title_color, text_align)
+        .text(drawing.title, tokens.title_style, tokens.title_color, TextAlign::Center)
         .max_lines(Some(max_title_lines))
         .text_truncate(TextTruncate::Ellipsis);
     if max_title_lines > 1 {
@@ -240,7 +228,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
     if !drawing.detail.is_empty() && detail_h > 0.0 {
         let detail_rect = Rect::new(caption.x, detail_y, caption.width, detail_h);
         ctx.declare(detail_rect)
-            .text(drawing.detail, tokens.detail_style, tokens.detail_color, text_align)
+            .text(drawing.detail, tokens.detail_style, tokens.detail_color, TextAlign::Center)
             .max_lines(Some(1))
             .text_truncate(TextTruncate::Ellipsis)
             .finish();

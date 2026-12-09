@@ -1,0 +1,293 @@
+use std::sync::Arc;
+
+use ctk::{
+    Component, Components, EdgeInsets, LocalHit, PaintCtx, SceneAssembly, ScrollAreaKey,
+    StableTransformPool, TiledEdges, WindowCapabilities, WindowChromeState, WindowControlButton,
+    WindowControlLabels, WindowControlOrder,
+};
+use ctk_scene::{Rect, TransformTree};
+use layer_ui::gallery::CloudState;
+
+use super::*;
+use crate::components::breadcrumb::Crumb;
+
+struct Probe<F>(Option<F>);
+
+impl<F: FnOnce(&mut PaintCtx<'_, LocalHit, u8>)> Component for Probe<F> {
+    type Key = u8;
+    type BuildCtx<'a> = ();
+    type EventCtx<'a> = ();
+    type Target = LocalHit;
+    type Msg = ();
+    fn key(&self) -> u8 {
+        0
+    }
+    fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+        if let Some(f) = self.0.take() {
+            f(out);
+        }
+    }
+}
+
+struct Bar {
+    viewport: [f32; 2],
+    phone: bool,
+    order: WindowControlOrder,
+    path: Vec<(&'static str, bool)>,
+    select_mode: bool,
+}
+
+impl Bar {
+    fn desktop(width: f32, path: &[(&'static str, bool)]) -> Self {
+        Self { viewport: [width, 900.0], phone: false, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false }
+    }
+
+    fn phone(width: f32, path: &[(&'static str, bool)]) -> Self {
+        Self { viewport: [width, 780.0], phone: true, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false }
+    }
+
+    fn mount(&self, theme: &CapyTheme) -> GalleryMountedLayout {
+        CapyTheme::install_ui_font();
+        ctk::with_shared_measurer(|m| {
+            m.fonts().wait_until_ready();
+            m.sync_fonts();
+        });
+        let labels = WindowControlLabels::<Arc<str>> {
+            minimize: "Minimize".into(),
+            maximize: "Maximize".into(),
+            restore: "Restore".into(),
+            close: "Close".into(),
+        };
+        let crumbs: Vec<Crumb<'_>> = self.path.iter().map(|&(label, link)| Crumb { label, link }).collect();
+        let pool = StableTransformPool::new();
+        let empty = GalleryEmptySpec {
+            new_label: "New drawing",
+            import_label: "Import…",
+            reconnect_prompt: None,
+            reconnect_label: None,
+            trash_empty_label: None,
+            can_create: true,
+            can_import: true,
+        };
+        let items: Vec<GalleryItemSpec<'_>> = (0..4)
+            .map(|_| {
+                GalleryItemSpec::Drawing(GalleryDrawingSpec {
+                    title: "Harbor study",
+                    detail: "2,400 × 1,600",
+                    a11y_label: "Harbor study",
+                    preview_texture: None,
+                    aspect_ratio: Some(1.5),
+                    open: false,
+                    in_fallback: false,
+                    cloud: CloudState::Local,
+                    selected: false,
+                })
+            })
+            .collect();
+        let content = GalleryScreenContent {
+            viewport: self.viewport,
+            safe_area: EdgeInsets::default(),
+            keyboard_height: 0.0,
+            phone: self.phone,
+            rtl: false,
+            chrome: WindowChromeState::from_flags(false, false, TiledEdges::default(), WindowCapabilities::default()),
+            window_control_order: self.order,
+            window_control_labels: &labels,
+            path: &crumbs,
+            nested: self.path.iter().any(|(_, link)| *link),
+            zen_icon: "capy-looking-up",
+            back_label: "Back",
+            more_label: "More",
+            new_drawing_label: "New drawing",
+            is_trash: false,
+            trash_note: None,
+            empty_trash_label: None,
+            empty_trash_enabled: false,
+            select_mode: self.select_mode,
+            select_label: "Select",
+            done_label: "Done",
+            select_all_label: "Select All",
+            selection_count_label: self.select_mode.then_some("2 selected"),
+            has_selection: self.select_mode,
+            new_label: "New",
+            import_label: "Import…",
+            share_label: Some("Share…"),
+            duplicate_label: "Duplicate",
+            stack_label: "Stack",
+            move_to_primary_label: None,
+            delete_label: "Delete",
+            can_stack_selection: true,
+            can_move_selection: false,
+            can_import: true,
+            can_create: true,
+            can_select: true,
+            banner: None,
+            empty,
+            show_empty: false,
+            hidden_hero_index: None,
+            items: &items,
+            rename: None,
+            drop_target: None,
+            drag_ghost: None,
+            scroll_key: ScrollAreaKey(1),
+            scroll_offset_y: 0.0,
+            scrollbar_presentation: None,
+            scroll_transforms: &pool,
+            a11y_root_label: "Capy Canvas",
+            a11y_grid_label: "Capy Canvas",
+            open_badge: "Open",
+            device_badge: "App storage",
+            cloud_badge: "Not downloaded",
+            downloading_badge: "Downloading…",
+        };
+        let mut out = None;
+        let mut comps = Components::new();
+        comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+            let mount = ctx.mount_id(&0).expect("probe mount");
+            out = Some(mount_gallery_screen(ctx, 0u8, mount, theme, &content).1);
+        })));
+        let mut assembly = SceneAssembly::new(TransformTree::new(), self.viewport, 1.0, 0.0);
+        let mut target = assembly.splice_target();
+        comps.build_scene(&(), self.viewport, 1.0, &mut target);
+        out.expect("gallery mounted")
+    }
+}
+
+fn centre_y(rect: Rect) -> f32 {
+    rect.y + rect.height * 0.5
+}
+
+fn assert_disjoint(parts: &[(GalleryPart, Rect)]) {
+    for (i, (a, ra)) in parts.iter().enumerate() {
+        for (b, rb) in &parts[i + 1..] {
+            let overlap = ra.intersect(*rb);
+            assert!(overlap.width <= 0.01 || overlap.height <= 0.01, "{a:?} {ra:?} overlaps {b:?} {rb:?}");
+        }
+    }
+}
+
+const ROOT: &[(&str, bool)] = &[("Documents", false), ("Capy Canvas", false)];
+const STACK: &[(&str, bool)] = &[("Documents", false), ("Capy Canvas", true), ("Sketchbook", false)];
+const LONG: &[(&str, bool)] = &[
+    ("Documents", false),
+    ("Capy Canvas", true),
+    ("Watercolour studies from the summer residency in the mountains", false),
+];
+
+#[test]
+fn every_gallery_bar_control_shares_the_bar_centre_with_the_window_controls() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for order in [WindowControlOrder::RIGHT, WindowControlOrder::from_decoration_layout("close,minimize,maximize:").unwrap()] {
+            for select_mode in [false, true] {
+                let bar = Bar { order, select_mode, ..Bar::desktop(1440.0, STACK) };
+                let mounted = bar.mount(&theme);
+                let centre = centre_y(mounted.spec.top_bar);
+                let parts = &mounted.bar_parts;
+                let windows = parts.iter().filter(|(p, _)| matches!(p, GalleryPart::WindowControl(_))).count();
+                assert_eq!(windows, 3, "{parts:?}");
+                assert!(parts.iter().any(|(p, _)| *p == GalleryPart::Capy));
+                assert!(parts.iter().any(|(p, _)| *p == GalleryPart::NewDrawing) != select_mode);
+                for (part, rect) in parts {
+                    assert!((centre_y(*rect) - centre).abs() < 0.01, "{part:?} {rect:?} is off the bar centre {centre}");
+                }
+                assert_disjoint(parts);
+            }
+        }
+    }
+}
+
+#[test]
+fn gallery_window_controls_sit_behind_a_divider_after_even_action_gaps() {
+    let theme = CapyTheme::dark_default();
+    let mounted = Bar::desktop(1440.0, ROOT).mount(&theme);
+    let rect = |part| mounted.bar_parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r).unwrap();
+    let (select, import, new) = (rect(GalleryPart::SelectToggle), rect(GalleryPart::Import), rect(GalleryPart::NewDrawing));
+    assert_eq!(import.x - select.max_x(), gm::BAR_GAP);
+    assert_eq!(new.x - import.max_x(), gm::BAR_GAP);
+    for button in [select, import, new] {
+        assert_eq!(button.height, gm::BAR_BUTTON_HEIGHT);
+    }
+    let minimize = rect(GalleryPart::WindowControl(WindowControlButton::Minimize));
+    let disc = bar::window_control_disc(&theme, ctk::SurfaceTone::Opaque, minimize.width);
+    let visible_gap = minimize.x + (minimize.width - disc) * 0.5 - new.max_x();
+    assert_eq!(visible_gap, gm::WINDOW_DIVIDER_GAP * 2.0 + 1.0, "{new:?} {minimize:?}");
+}
+
+#[test]
+fn long_gallery_path_collapses_without_overlapping_the_actions_at_800() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for path in [ROOT, STACK, LONG] {
+            let mounted = Bar::desktop(800.0, path).mount(&theme);
+            let parts = &mounted.bar_parts;
+            assert_disjoint(parts);
+            let crumbs: Vec<_> = parts.iter().filter(|(p, _)| matches!(p, GalleryPart::Crumb(_))).collect();
+            assert!(!crumbs.is_empty(), "{path:?}");
+            let capy = parts.iter().find(|(p, _)| *p == GalleryPart::Capy).unwrap().1;
+            let select = parts.iter().find(|(p, _)| *p == GalleryPart::SelectToggle).unwrap().1;
+            for (_, crumb) in &crumbs {
+                assert!(crumb.x >= capy.max_x() && crumb.max_x() <= select.x, "{crumb:?} between {capy:?} and {select:?}");
+            }
+            if path == LONG {
+                assert!(crumbs.iter().any(|(p, _)| *p == GalleryPart::Crumb(1)), "the root stays reachable: {crumbs:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn phone_gallery_bar_fits_360_with_large_targets() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for path in [ROOT, STACK, LONG] {
+            let mounted = Bar::phone(360.0, path).mount(&theme);
+            let parts = &mounted.bar_parts;
+            assert_disjoint(parts);
+            let centre = centre_y(mounted.spec.top_bar);
+            for (part, rect) in parts {
+                assert!(rect.x >= 0.0 && rect.max_x() <= 360.0, "{part:?} {rect:?}");
+                assert!((centre_y(*rect) - centre).abs() < 0.01, "{part:?} {rect:?}");
+                assert_eq!(rect.height, gm::PHONE_TOUCH_TARGET, "{part:?}");
+            }
+            let expected = [GalleryPart::Folder, GalleryPart::SelectToggle, GalleryPart::More, GalleryPart::NewDrawing];
+            for part in expected {
+                assert!(parts.iter().any(|(p, _)| *p == part), "{part:?} missing from {parts:?}");
+            }
+            let leading = if path == ROOT { GalleryPart::Capy } else { GalleryPart::Back };
+            assert!(parts.iter().any(|(p, _)| *p == leading), "{path:?}");
+            assert!(mounted.spec.bottom_bar.is_none());
+        }
+    }
+    let selecting = Bar { select_mode: true, ..Bar::phone(360.0, ROOT) }.mount(&CapyTheme::dark_default());
+    assert!(selecting.spec.bottom_bar.is_some());
+    assert!(!selecting.bar_parts.iter().any(|(p, _)| *p == GalleryPart::More));
+}
+
+#[test]
+fn drawing_previews_keep_their_aspect_and_sit_centred_on_the_caption_line() {
+    for rtl in [false, true] {
+        let spec = GalleryLayoutSpec::compute_from([1440.0, 900.0], EdgeInsets::default(), 0.0, false, rtl, false, false, false, 3);
+        let cell = spec.cell_rect_in_viewport(0, 0.0);
+        let area = spec.preview_rect_for_cell(cell);
+        for (name, aspect) in [("portrait", 1800.0 / 2400.0), ("landscape", 4000.0 / 3000.0), ("wide", 3.0), ("square", 1.0)] {
+            let rect = spec.drawing_rect_for_cell(cell, Some(aspect));
+            assert!((rect.width / rect.height - aspect).abs() < 1e-3, "{name}: {rect:?}");
+            assert!((rect.max_y() - area.max_y()).abs() < 1e-3, "{name} sits on the caption line");
+            assert!((rect.x + rect.width * 0.5 - (area.x + area.width * 0.5)).abs() < 1e-3, "{name} is centred in its cell");
+            assert!(rect.y >= area.y - 1e-3 && rect.width <= area.width + 1e-3, "{name} fits whole");
+            assert!((rect.width - area.width).abs() < 1e-3 || (rect.height - area.height).abs() < 1e-3, "{name} fills one side");
+            assert_eq!(spec.slot_paper_rect(0, 0.0, Some(aspect)), rect, "{name}: the hero lands on the preview");
+        }
+        assert_eq!(spec.drawing_rect_for_cell(cell, None), area);
+    }
+}
+
+#[test]
+fn secondary_bar_buttons_stand_out_from_the_gallery_bar_in_both_themes() {
+    use ctk::ButtonCatalog;
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let bar = theme.gallery_tokens().bar_fill;
+        let fill = theme.button_style(crate::CapyButton::Secondary, ctk::SurfaceTone::Opaque, ctk::Interaction::NONE).fill;
+        let alpha = fill.0[3];
+        let lift = (0..3).map(|i| (fill.0[i] - bar.0[i]).abs() * alpha * 255.0).fold(0.0, f32::max);
+        assert!(lift >= 10.0, "Select and Import… show their fill on the bar (dark: {}, lift {lift:.1})", theme.palette.dark);
+    }
+}

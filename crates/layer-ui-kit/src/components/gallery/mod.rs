@@ -1,12 +1,14 @@
 mod bar;
 mod empty;
 mod stack_tile;
+#[cfg(test)]
+mod tests;
 mod tile;
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use accesskit::{Action, Node, NodeId, Role};
+use accesskit::{Action, HasPopup, Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, keyed_node, labeled_button};
 use ctk::paint::{ButtonParent, MountedButton};
 use ctk::widget::{ScrollbarPresentation, ScrollbarTrack};
@@ -17,13 +19,13 @@ use ctk::{
 };
 use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
 use layer_ui::gallery::CloudState;
-use layer_ui::HeaderSize;
 
-use crate::components::header::{window_control_metrics, mounted::part_node, mounted::HeaderPart};
+use crate::components::breadcrumb::Crumb;
+use crate::components::header::{mounted::part_node, mounted::HeaderPart};
 use crate::metrics::gallery as gm;
 use crate::{CapyClass, CapyTheme, GalleryTokens};
 
-pub use tile::fit_aspect_rect;
+pub use tile::fit_drawing_rect;
 
 const GALLERY_NODE_BASE: u64 = 92_000;
 
@@ -43,6 +45,10 @@ pub fn gallery_scroll_key() -> ScrollAreaKey {
 pub enum GalleryPart {
     DragRegion,
     WindowControl(WindowControlButton),
+    Capy,
+    Crumb(usize),
+    Folder,
+    More,
     Back,
     NewDrawing,
     Import,
@@ -122,7 +128,8 @@ pub struct GalleryStackSpec<'a> {
     pub title: &'a str,
     pub detail: &'a str,
     pub a11y_label: &'a str,
-    pub previews: [Option<u64>; 3],
+    pub cover: Option<u64>,
+    pub cover_aspect: Option<f32>,
     pub has_open: bool,
     pub in_fallback: bool,
     pub is_trash: bool,
@@ -149,8 +156,12 @@ pub struct GalleryScreenContent<'a> {
     pub chrome: WindowChromeState,
     pub window_control_order: WindowControlOrder,
     pub window_control_labels: &'a WindowControlLabels<Arc<str>>,
-    pub title: &'a str,
-    pub back_label: Option<&'a str>,
+    pub path: &'a [Crumb<'a>],
+    pub nested: bool,
+    pub zen_icon: &'static str,
+    pub back_label: &'a str,
+    pub more_label: &'a str,
+    pub new_drawing_label: &'a str,
     pub is_trash: bool,
     pub trash_note: Option<&'a str>,
     pub empty_trash_label: Option<&'a str>,
@@ -220,6 +231,7 @@ impl GalleryLayoutSpec {
             content.keyboard_height,
             content.phone,
             content.rtl,
+            content.select_mode || content.is_trash,
             content.banner.is_some(),
             content.trash_note.is_some(),
             content.items.len(),
@@ -233,6 +245,7 @@ impl GalleryLayoutSpec {
         keyboard_height: f32,
         phone: bool,
         rtl: bool,
+        bottom_actions: bool,
         has_banner: bool,
         has_trash_note: bool,
         item_count: usize,
@@ -252,7 +265,7 @@ impl GalleryLayoutSpec {
             cursor_y = rect.max_y();
             rect
         });
-        let bottom_bar = (phone_portrait && keyboard_height <= 0.0).then(|| {
+        let bottom_bar = (phone_portrait && bottom_actions && keyboard_height <= 0.0).then(|| {
             let height = gm::PHONE_BOTTOM_BAR_HEIGHT + safe_area.bottom;
             Rect::new(0.0, (viewport[1] - height).max(cursor_y), viewport[0], height)
         });
@@ -331,17 +344,12 @@ impl GalleryLayoutSpec {
         Rect::new(cell.x, cell.y, cell.width, self.preview_height.min(cell.height))
     }
 
-    pub fn slot_paper_rect(
-        &self,
-        index: usize,
-        scroll_offset_y: f32,
-        border_width: f32,
-        aspect: Option<f32>,
-    ) -> Rect {
-        let cell = self.cell_rect_in_viewport(index, scroll_offset_y);
-        let preview = self.preview_rect_for_cell(cell);
-        let inner = preview.inset(ctk_scene::Edges::all(border_width));
-        aspect.map_or(inner, |a| fit_aspect_rect(inner, a))
+    pub fn drawing_rect_for_cell(&self, cell: Rect, aspect: Option<f32>) -> Rect {
+        fit_drawing_rect(self.preview_rect_for_cell(cell), aspect)
+    }
+
+    pub fn slot_paper_rect(&self, index: usize, scroll_offset_y: f32, aspect: Option<f32>) -> Rect {
+        self.drawing_rect_for_cell(self.cell_rect_in_viewport(index, scroll_offset_y), aspect)
     }
 }
 
@@ -352,7 +360,7 @@ pub struct GalleryMountedLayout {
     pub visible_range: Range<usize>,
     pub prefetch_range: Range<usize>,
     pub item_rects: Vec<(usize, Rect, Rect)>,
-    pub back_rect: Option<Rect>,
+    pub bar_parts: Vec<(GalleryPart, Rect)>,
     pub rename_rect: Option<Rect>,
 }
 
@@ -405,7 +413,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         ctx.hit_unconditional_cursor(spec.viewport, CursorIcon::Default, controls.hit(GalleryPart::Background));
     }
 
-    let back_rect = bar::paint_top_bar(
+    let bar_parts = bar::paint_top_bar(
         ctx,
         &mut controls,
         theme,
@@ -464,7 +472,10 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         for index in visible_range.clone() {
             let cell = spec.cell_rect_in_content(index);
             let viewport_cell = cell.translate(0.0, -scroll_scope.offset_y);
-            let viewport_preview = spec.preview_rect_for_cell(viewport_cell);
+            let viewport_preview = match &content.items[index] {
+                GalleryItemSpec::Drawing(drawing) => spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio),
+                GalleryItemSpec::Stack(stack) => stack_tile::stack_front_rect(&spec, viewport_cell, stack.cover_aspect),
+            };
             item_rects.push((index, viewport_cell, viewport_preview));
             if content.drag_ghost.as_ref().is_some_and(|ghost| ghost.index == index) {
                 continue;
@@ -624,7 +635,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         visible_range,
         prefetch_range,
         item_rects,
-        back_rect,
+        bar_parts,
         rename_rect,
     };
     (controls.parts, mounted)
@@ -648,13 +659,6 @@ pub(crate) fn item_cell_node(
         node.set_toggled(if selected { accesskit::Toggled::True } else { accesskit::Toggled::False });
     }
     node
-}
-
-pub(crate) fn gallery_window_control_insets(
-    chrome: WindowChromeState,
-    order: WindowControlOrder,
-) -> [f32; 2] {
-    window_control_metrics(HeaderSize::Medium).insets_for(chrome, order)
 }
 
 pub(crate) fn pill_width<T, O>(ctx: &mut PaintCtx<'_, T, O>, tokens: &GalleryTokens, text: &str) -> f32 {
@@ -711,6 +715,12 @@ pub(crate) fn paint_select_check<T, O>(
 
 pub(crate) fn button_node(author_id: impl Into<String>, label: &str, rect: Rect) -> Node {
     labeled_button(author_id, label, rect)
+}
+
+pub(crate) fn menu_button_node(author_id: impl Into<String>, label: &str, rect: Rect) -> Node {
+    let mut node = labeled_button(author_id, label, rect);
+    node.set_has_popup(HasPopup::Menu);
+    node
 }
 
 pub fn paint_transition_backdrop<T, O>(
@@ -913,7 +923,6 @@ pub fn paint_transition_hero<T, O>(
         .shape(tokens.corner_shape)
         .radii(radii)
         .fill(paper)
-        .shadow(tokens.card_shadow)
         .finish();
     let progress = images.progress.clamp(0.0, 1.0);
     if let Some(bounds) = images.canvas_bounds

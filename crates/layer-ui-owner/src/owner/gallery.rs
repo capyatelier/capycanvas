@@ -3779,7 +3779,7 @@ mod tests {
         assert!(owner.runtime().gallery.state.drawings[0].on_this_device);
         assert_eq!(
             owner.runtime().snapshot.gallery.banner.as_ref().map(|b| b.text.as_str()),
-            Some("Can’t reach Documents. New drawings are saved on this device for now.")
+            Some("Can’t reach Documents. New drawings are saved in App storage for now.")
         );
         assert_eq!(owner.runtime().snapshot.gallery.move_to_primary_label, None);
 

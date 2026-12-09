@@ -1,7 +1,7 @@
 use accesskit::NodeId;
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::{Interaction, LocalHit, PaintCtx, StackDropZone, TextFieldView};
-use ctk_scene::{Color, CursorIcon, Edges, Radii, Rect, TextAlign, TextTruncate, TextWrap};
+use ctk_scene::{Color, CursorIcon, Radii, Rect, TextAlign, TextTruncate, TextWrap};
 
 use crate::metrics::gallery as gm;
 use crate::{CapyTextInput, CapyTheme, GalleryTokens};
@@ -10,6 +10,14 @@ use super::{
     GalleryLayoutSpec, GalleryMount, GalleryPart, GalleryRenameSpec, GalleryScreenContent,
     GalleryStackSpec, item_cell_node, paint_pill, paint_select_check, pill_width,
 };
+use super::tile::paint_soft_frame;
+
+pub fn stack_front_rect(spec: &GalleryLayoutSpec, cell: Rect, cover_aspect: Option<f32>) -> Rect {
+    let area = spec.preview_rect_for_cell(cell);
+    let lift = gm::STACK_OFFSET_STEP * 2.0;
+    let room = Rect::new(area.x, area.y + lift, area.width, (area.height - lift).max(1.0));
+    super::fit_drawing_rect(room, cover_aspect)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
@@ -32,88 +40,35 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
     let state = ctx
         .interaction_for_owned(&controls.owner, &hit, Some(node_id))
         .with(Interaction::SELECTED, stack.selected);
-    let preview = spec.preview_rect_for_cell(cell);
+    let area = spec.preview_rect_for_cell(cell);
+    let front = stack_front_rect(spec, cell, stack.cover_aspect);
     let caption = Rect::new(
         cell.x,
-        preview.max_y() + gm::CAPTION_GAP,
+        area.max_y() + gm::CAPTION_GAP,
         cell.width,
-        (cell.max_y() - preview.max_y() - gm::CAPTION_GAP).max(0.0),
+        (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
     );
     let radii = Radii::uniform(tokens.card_radius);
     let step = gm::STACK_OFFSET_STEP;
-    let back = Rect::new(
-        preview.x + step * 2.0,
-        preview.y,
-        (preview.width - step * 4.0).max(1.0),
-        (preview.height - step * 2.0).max(1.0),
-    );
-    let mid = Rect::new(
-        preview.x + step,
-        preview.y + step,
-        (preview.width - step * 2.0).max(1.0),
-        (preview.height - step * 2.0).max(1.0),
-    );
-    let front = Rect::new(
-        preview.x,
-        preview.y + step * 2.0,
-        preview.width,
-        (preview.height - step * 2.0).max(1.0),
-    );
-
-    for (card_rect, fallback_fill, texture) in [
-        (back, tokens.stack_back_fill, stack.previews[2]),
-        (mid, tokens.stack_mid_fill, stack.previews[1]),
-    ] {
-        ctx.declare(card_rect)
-            .shape(tokens.corner_shape)
-            .radii(radii)
-            .fill(fallback_fill)
-            .border(tokens.card_border)
-            .finish();
-        if let Some(tex) = texture {
-            let inner = card_rect.inset(Edges::all(tokens.card_border.width));
-            if !inner.is_empty() {
-                ctx.with_clip(inner, radii, |ctx| {
-                    ctx.declare(inner).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
-                });
-            }
+    for (depth, fill) in [(2.0, tokens.stack_back_fill), (1.0, tokens.stack_mid_fill)] {
+        let inset = step * depth;
+        let card = Rect::new(front.x + inset, front.y - inset, (front.width - inset * 2.0).max(1.0), front.height);
+        ctx.declare(card).shape(tokens.corner_shape).radii(radii).fill(fill).finish();
+    }
+    ctx.with_clip(front, radii, |ctx| {
+        if let Some(tex) = stack.cover {
+            ctx.declare(front).fill(tokens.preview_placeholder).finish();
+            ctx.declare(front).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+        } else if stack.is_trash {
+            ctx.declare(front).fill(tokens.stack_mid_fill).finish();
+            ctx.declare(front)
+                .icon("user-trash-symbolic", tokens.detail_color, Some(gm::CLOUD_ICON_SIZE * 2.0))
+                .finish();
+        } else {
+            ctx.declare(front).fill(tokens.preview_paper).finish();
         }
-    }
-
-    let front_fill = if stack.selected {
-        tokens.card_selected_fill
-    } else {
-        theme.state_tint(tokens.card_fill, state, 0.04, 0.08)
-    };
-    let front_border = if stack.selected {
-        tokens.card_selected_border
-    } else {
-        tokens.card_border
-    };
-    ctx.declare(front)
-        .shape(tokens.corner_shape)
-        .radii(radii)
-        .fill(front_fill)
-        .border(front_border)
-        .shadow(tokens.card_shadow)
-        .focus_ring(tokens.focus_ring(state))
-        .finish();
-
-    let inner = front.inset(Edges::all(front_border.width));
-    if !inner.is_empty() {
-        ctx.with_clip(inner, radii, |ctx| {
-            ctx.declare(inner).fill(tokens.preview_placeholder).finish();
-            if let Some(tex) = stack.previews[0] {
-                ctx.declare(inner).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
-            } else if stack.is_trash {
-                ctx.declare(inner)
-                    .icon("user-trash-symbolic", tokens.detail_color, Some(gm::CLOUD_ICON_SIZE * 2.0))
-                    .finish();
-            } else {
-                ctx.declare(inner).fill(tokens.preview_paper).finish();
-            }
-        });
-    }
+    });
+    paint_soft_frame(ctx, theme, tokens, front, state, stack.selected);
 
     let mut badge_x = if content.rtl {
         front.max_x() - gm::PILL_INSET
@@ -152,7 +107,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
     }
 
     if drop_active {
-        StackDropZone::new(preview).paint(ctx, theme);
+        StackDropZone::new(front).paint(ctx, theme);
     }
 
     let bound = MountedControl {
@@ -172,7 +127,6 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         grid_children.push(node_id);
     }
 
-    let text_align = if content.rtl { TextAlign::End } else { TextAlign::Start };
     if let Some(rename) = rename {
         let field_rect = Rect::new(caption.x, caption.y, caption.width, gm::RENAME_FIELD_HEIGHT.min(caption.height));
         let field_part = GalleryPart::RenameField;
@@ -212,7 +166,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
                 gm::RENAME_ERROR_HEIGHT,
             );
             ctx.declare(err_rect)
-                .text(err, tokens.detail_style, tokens.error_text, text_align)
+                .text(err, tokens.detail_style, tokens.error_text, TextAlign::Center)
                 .max_lines(Some(1))
                 .text_truncate(TextTruncate::Ellipsis)
                 .finish();
@@ -224,7 +178,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
     let title_h = (tokens.title_style.line_height * max_title_lines as f32).min(caption.height);
     let title_rect = Rect::new(caption.x, caption.y, caption.width, title_h);
     let mut title_el = ctx.declare(title_rect)
-        .text(stack.title, tokens.title_style, tokens.title_color, text_align)
+        .text(stack.title, tokens.title_style, tokens.title_color, TextAlign::Center)
         .max_lines(Some(max_title_lines))
         .text_truncate(TextTruncate::Ellipsis);
     if max_title_lines > 1 {
@@ -237,7 +191,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
     if !stack.detail.is_empty() && detail_h > 0.0 {
         let detail_rect = Rect::new(caption.x, detail_y, caption.width, detail_h);
         ctx.declare(detail_rect)
-            .text(stack.detail, tokens.detail_style, tokens.detail_color, text_align)
+            .text(stack.detail, tokens.detail_style, tokens.detail_color, TextAlign::Center)
             .max_lines(Some(1))
             .text_truncate(TextTruncate::Ellipsis)
             .finish();

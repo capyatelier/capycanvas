@@ -1,15 +1,23 @@
 use accesskit::NodeId;
-use ctk::{Button, ButtonCatalog, EdgeInsets, Interaction, LocalHit, PaintCtx, WindowControls};
-use ctk_scene::{Rect, TextAlign, TextTruncate};
+use ctk::{
+    Button, ButtonCatalog, EdgeInsets, Interaction, LocalHit, PaintCtx, WINDOW_CONTROL_SPACING,
+    WindowControlMetrics, WindowControls, WindowControlsCatalog,
+};
+use ctk_scene::{Rect, ShapeKind, TextAlign, TextTruncate};
 use layer_ui::HeaderSize;
 
-use crate::components::header::window_control_metrics;
+use crate::components::breadcrumb::{
+    BREADCRUMB_ELLIPSIS, BreadcrumbTokens, CrumbPlace, crumb_target, layout_breadcrumb, measure_crumbs,
+    measure_ellipsis, paint_crumb, paint_separator,
+};
+use crate::components::header::paint_zen_button;
+use crate::components::surface::GlassState;
 use crate::metrics::gallery as gm;
 use crate::{CapyButton, CapyTheme, CapyWindowControl, GalleryTokens};
 
 use super::{
     GalleryBannerSpec, GalleryLayoutSpec, GalleryMount, GalleryPart, GalleryScreenContent,
-    button_node, gallery_window_control_insets,
+    button_node, menu_button_node,
 };
 
 struct ActionChip<'a> {
@@ -222,7 +230,7 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             author_id: "gallery-select",
             label: content.select_label,
             icon: None,
-            class: CapyButton::Standard,
+            class: CapyButton::Secondary,
             enabled: true,
         });
     }
@@ -232,7 +240,7 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             author_id: "gallery-import",
             label: content.import_label,
             icon: None,
-            class: CapyButton::Standard,
+            class: CapyButton::Secondary,
             enabled: true,
         });
     }
@@ -249,6 +257,57 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
     actions
 }
 
+fn gallery_window_control_metrics() -> WindowControlMetrics {
+    WindowControlMetrics {
+        tile: gm::BAR_BUTTON_HEIGHT,
+        margin: (gm::TOP_BAR_HEIGHT - gm::BAR_BUTTON_HEIGHT) * 0.5,
+        spacing: WINDOW_CONTROL_SPACING,
+    }
+}
+
+pub(super) fn window_control_disc(theme: &CapyTheme, tone: ctk::SurfaceTone, tile: f32) -> f32 {
+    let style = theme.window_controls_style(CapyWindowControl::Standard, tone, Interaction::NONE);
+    (style.icon_size + 2.0 * style.disc_padding).min(tile)
+}
+
+struct BarRow {
+    center_y: f32,
+    lead: f32,
+    trail: f32,
+    rtl: bool,
+}
+
+impl BarRow {
+    fn at(&self, height: f32) -> f32 {
+        self.center_y - height * 0.5
+    }
+
+    fn take_lead(&mut self, width: f32, height: f32, gap: f32) -> Rect {
+        let rect = if self.rtl {
+            Rect::new(self.lead - width, self.at(height), width, height)
+        } else {
+            Rect::new(self.lead, self.at(height), width, height)
+        };
+        self.lead += if self.rtl { -(width + gap) } else { width + gap };
+        rect
+    }
+
+    fn take_trail(&mut self, width: f32, height: f32, gap: f32) -> Rect {
+        let rect = if self.rtl {
+            Rect::new(self.trail, self.at(height), width, height)
+        } else {
+            Rect::new(self.trail - width, self.at(height), width, height)
+        };
+        self.trail += if self.rtl { width + gap } else { -(width + gap) };
+        rect
+    }
+
+    fn free(&self, gap: f32) -> (f32, f32) {
+        let width = if self.rtl { self.lead - self.trail } else { self.trail - self.lead };
+        (self.lead, (width + gap).max(0.0))
+    }
+}
+
 pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
     controls: &mut GalleryMount<O>,
@@ -257,115 +316,242 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     spec: &GalleryLayoutSpec,
     content: &GalleryScreenContent<'_>,
     children: &mut Vec<NodeId>,
-) -> Option<Rect> {
+) -> Vec<(GalleryPart, Rect)> {
     let bar = spec.top_bar;
     ctx.declare(bar).fill(tokens.bar_fill).finish();
     ctx.declare(Rect::new(bar.x, bar.max_y() - 1.0, bar.width, 1.0))
         .fill(tokens.bar_border)
         .finish();
-
-    if !spec.phone && ctx.interactive {
+    let inner_top = content.safe_area.top;
+    let center_y = inner_top + (bar.height - inner_top).max(0.0) * 0.5;
+    if spec.phone {
+        return paint_phone_bar(ctx, controls, theme, tokens, spec, content, center_y, children);
+    }
+    if ctx.interactive {
         ctx.window_drag_hit(bar, controls.hit(GalleryPart::DragRegion));
     }
 
-    let wc_insets = if spec.phone {
-        [0.0, 0.0]
-    } else {
-        gallery_window_control_insets(content.chrome, content.window_control_order)
+    let metrics = gallery_window_control_metrics();
+    let insets = metrics.insets_for(content.chrome, content.window_control_order);
+    let slack = (metrics.tile - window_control_disc(theme, ctx.tone, metrics.tile)) * 0.5;
+    let divider_reach = |inset: f32| inset - slack + gm::WINDOW_DIVIDER_GAP;
+    let content_reach = |inset: f32, safe: f32| {
+        if inset > 0.0 { safe.max(divider_reach(inset) + 1.0 + gm::WINDOW_DIVIDER_GAP) } else { safe + gm::BAR_PAD_X }
     };
-    let pad_x = if spec.phone { gm::PHONE_BAR_PAD_X } else { gm::BAR_PAD_X };
-    let left_edge = content.safe_area.left.max(wc_insets[0]) + pad_x;
-    let right_edge = bar.max_x() - content.safe_area.right.max(wc_insets[1]) - pad_x;
-    let inner_top = content.safe_area.top;
-    let inner_height = (bar.height - inner_top).max(0.0);
-    let btn_h = if spec.phone { gm::PHONE_TOUCH_TARGET.min(inner_height) } else { gm::BAR_BUTTON_HEIGHT };
-    let btn_y = inner_top + (inner_height - btn_h) * 0.5;
+    for (side, inset) in insets.into_iter().enumerate() {
+        if inset <= 0.0 {
+            continue;
+        }
+        let x = if side == 0 { divider_reach(inset) } else { bar.max_x() - divider_reach(inset) - 1.0 };
+        ctx.declare(Rect::new(x, center_y - gm::WINDOW_DIVIDER_HEIGHT * 0.5, 1.0, gm::WINDOW_DIVIDER_HEIGHT))
+            .fill(tokens.bar_border)
+            .finish();
+    }
+    let left = content_reach(insets[0], content.safe_area.left);
+    let right = bar.max_x() - content_reach(insets[1], content.safe_area.right);
+    let mut row = BarRow {
+        center_y,
+        lead: if content.rtl { right } else { left },
+        trail: if content.rtl { left } else { right },
+        rtl: content.rtl,
+    };
+    let mut parts = Vec::new();
 
-    let mut lead_cursor = if content.rtl { right_edge } else { left_edge };
-    let mut trail_cursor = if content.rtl { left_edge } else { right_edge };
+    let capy_size = HeaderSize::Small.tile();
+    let capy = row.take_lead(capy_size, capy_size, gm::BAR_GAP);
+    paint_capy(ctx, theme, capy, content.zen_icon);
+    parts.push((GalleryPart::Capy, capy));
 
-    let mut back_rect = None;
-    if let Some(back_label) = content.back_label {
-        let chip = ActionChip {
-            part: GalleryPart::Back,
-            author_id: "gallery-back",
-            label: back_label,
-            icon: Some(if content.rtl { crate::CAPY_ICONS.submenu_arrow } else { crate::CAPY_ICONS.submenu_back }),
-            class: CapyButton::Ghost,
-            enabled: true,
-        };
-        let min_w = if spec.phone { gm::PHONE_TOUCH_TARGET } else { gm::BAR_BUTTON_MIN_WIDTH };
-        let w = measure_chip_width(ctx, theme, &chip, min_w);
-        let rect = if content.rtl {
-            let x = lead_cursor - w;
-            lead_cursor = x - gm::BAR_GAP;
-            Rect::new(x, btn_y, w, btn_h)
-        } else {
-            let x = lead_cursor;
-            lead_cursor = x + w + gm::BAR_GAP;
-            Rect::new(x, btn_y, w, btn_h)
-        };
-        paint_chip(ctx, controls, theme, rect, &chip, children);
-        back_rect = Some(rect);
+    for chip in bar_actions(content).iter().rev() {
+        let w = measure_chip_width(ctx, theme, chip, gm::BAR_BUTTON_MIN_WIDTH);
+        let rect = row.take_trail(w, gm::BAR_BUTTON_HEIGHT, gm::BAR_GAP);
+        paint_chip(ctx, controls, theme, rect, chip, children);
+        parts.push((chip.part, rect));
     }
 
-    if !spec.phone_portrait {
-        let actions = bar_actions(content);
-        let min_w = if spec.phone { gm::PHONE_TOUCH_TARGET } else { gm::BAR_BUTTON_MIN_WIDTH };
-        for chip in actions.iter().rev() {
-            let w = measure_chip_width(ctx, theme, chip, min_w);
-            let rect = if content.rtl {
-                let x = trail_cursor;
-                trail_cursor = x + w + gm::BAR_GAP;
-                Rect::new(x, btn_y, w, btn_h)
+    let (start, available) = row.free(gm::BAR_GAP);
+    let available = (available - gm::BAR_GAP).max(0.0);
+    if let Some(heading) = content.selection_count_label {
+        paint_heading(ctx, tokens, &row, start, available, heading);
+    } else {
+        parts.extend(paint_breadcrumb(ctx, controls, theme, content, &row, start, available, children));
+    }
+
+    let wc = WindowControls {
+        class_standard: CapyWindowControl::Standard,
+        class_close: CapyWindowControl::Close,
+        metrics,
+        viewport_width: bar.width,
+        chrome: content.chrome,
+    };
+    let labels = content.window_control_labels;
+    wc.paint_ordered(ctx, theme, content.window_control_order, |ctx, button, rect| {
+        let label = labels.label_for(button, content.chrome.maximized).to_owned();
+        parts.push((GalleryPart::WindowControl(button), rect));
+        controls.bind_button(ctx, GalleryPart::WindowControl(button), rect, true, children, || {
+            ctk::a11y::action_button(label, rect)
+        })
+    });
+    parts
+}
+
+fn paint_capy<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, visual: Rect, icon: &'static str) {
+    paint_zen_button(ctx, theme, visual, icon, HeaderSize::Small.capy_icon() as f32, Interaction::NONE, GlassState::STILL);
+}
+
+fn paint_heading<T, O>(ctx: &mut PaintCtx<'_, T, O>, tokens: &GalleryTokens, row: &BarRow, start: f32, width: f32, heading: &str) {
+    if width <= 0.0 {
+        return;
+    }
+    let x = if row.rtl { start - width } else { start };
+    let rect = Rect::new(x, row.at(tokens.heading_style.line_height), width, tokens.heading_style.line_height);
+    let align = if row.rtl { TextAlign::End } else { TextAlign::Start };
+    ctx.declare(rect)
+        .text(heading, tokens.heading_style, tokens.title_color, align)
+        .max_lines(Some(1))
+        .text_truncate(TextTruncate::Ellipsis)
+        .finish();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_breadcrumb<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    theme: &CapyTheme,
+    content: &GalleryScreenContent<'_>,
+    row: &BarRow,
+    start: f32,
+    available: f32,
+    children: &mut Vec<NodeId>,
+) -> Vec<(GalleryPart, Rect)> {
+    let tokens = theme.breadcrumb_tokens();
+    let widths = measure_crumbs(ctx, &tokens, content.path);
+    let ellipsis = measure_ellipsis(ctx, &tokens);
+    let places = layout_breadcrumb(&widths, ellipsis, start, available, row.at(gm::BAR_BUTTON_HEIGHT), gm::BAR_BUTTON_HEIGHT, row.rtl);
+    let last = content.path.len().saturating_sub(1);
+    let mut parts = Vec::new();
+    for place in &places {
+        let rect = place.rect();
+        let target = crumb_target(content.path, place);
+        let (shown, label) = match place {
+            CrumbPlace::Separator { .. } => {
+                paint_separator(ctx, &tokens, rect, row.rtl);
+                continue;
+            }
+            CrumbPlace::Segment { index, .. } => (*index, content.path[*index].label),
+            CrumbPlace::Collapsed { covers, .. } => (target.unwrap_or(covers.start), BREADCRUMB_ELLIPSIS),
+        };
+        let current = matches!(place, CrumbPlace::Segment { index, .. } if *index == last);
+        parts.push((GalleryPart::Crumb(shown), rect));
+        let state = target.map(|index| {
+            let part = GalleryPart::Crumb(index);
+            let name = content.path[index].label;
+            controls.bind_button(ctx, part, rect, true, children, || button_node(format!("gallery-crumb-{index}"), name, rect))
+        });
+        paint_crumb(ctx, theme, rect, label, current, state, row.rtl);
+    }
+    parts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    theme: &CapyTheme,
+    tokens: &GalleryTokens,
+    spec: &GalleryLayoutSpec,
+    content: &GalleryScreenContent<'_>,
+    center_y: f32,
+    children: &mut Vec<NodeId>,
+) -> Vec<(GalleryPart, Rect)> {
+    let bar = spec.top_bar;
+    let target = gm::PHONE_TOUCH_TARGET.min(bar.height - content.safe_area.top);
+    let left = content.safe_area.left + gm::PHONE_TOP_PAD_X;
+    let right = bar.max_x() - content.safe_area.right - gm::PHONE_TOP_PAD_X;
+    let mut row = BarRow {
+        center_y,
+        lead: if content.rtl { right } else { left },
+        trail: if content.rtl { left } else { right },
+        rtl: content.rtl,
+    };
+    let mut parts = Vec::new();
+
+    let lead = row.take_lead(target, target, gm::PHONE_BAR_GAP);
+    if content.nested {
+        let back = if content.rtl { crate::CAPY_ICONS.submenu_arrow } else { crate::CAPY_ICONS.submenu_back };
+        let state = controls.bind_button(ctx, GalleryPart::Back, lead, true, children, || {
+            button_node("gallery-back", content.back_label, lead)
+        });
+        Button::new(CapyButton::Ghost, lead).icon(back).shape(ShapeKind::Circle).state(state).paint(ctx, theme);
+        parts.push((GalleryPart::Back, lead));
+    } else {
+        let size = HeaderSize::Small.tile();
+        let visual = Rect::new(lead.x + (lead.width - size) * 0.5, row.at(size), size, size);
+        paint_capy(ctx, theme, visual, content.zen_icon);
+        parts.push((GalleryPart::Capy, lead));
+    }
+
+    let icons: [(bool, GalleryPart, &str, &'static str, &str); 3] = [
+        (content.can_create, GalleryPart::NewDrawing, "gallery-new", "list-add-symbolic", content.new_drawing_label),
+        (content.can_import, GalleryPart::More, "gallery-more", "more-symbolic", content.more_label),
+        (content.can_select, GalleryPart::SelectToggle, "gallery-select", "selection-checked-symbolic", content.select_label),
+    ];
+    if !content.select_mode {
+        for (shown, part, author_id, icon, label) in icons {
+            if !shown {
+                continue;
+            }
+            let rect = row.take_trail(target, target, gm::PHONE_BAR_GAP);
+            let state = controls.bind_button(ctx, part, rect, true, children, || {
+                if part == GalleryPart::More { menu_button_node(author_id, label, rect) } else { button_node(author_id, label, rect) }
+            });
+            if part == GalleryPart::NewDrawing {
+                let d = gm::PHONE_NEW_DISC.min(target);
+                let disc = Rect::new(rect.x + (rect.width - d) * 0.5, row.at(d), d, d);
+                Button::new(CapyButton::Suggested, disc).icon(icon).shape(ShapeKind::Circle).radius(d * 0.5).state(state).paint(ctx, theme);
             } else {
-                let x = trail_cursor - w;
-                trail_cursor = x - gm::BAR_GAP;
-                Rect::new(x, btn_y, w, btn_h)
-            };
+                Button::new(CapyButton::Ghost, rect).icon(icon).shape(ShapeKind::Circle).state(state).paint(ctx, theme);
+            }
+            parts.push((part, rect));
+        }
+    }
+    if !spec.phone_portrait && (content.select_mode || content.is_trash) {
+        for chip in bar_actions(content).iter().rev() {
+            let w = measure_chip_width(ctx, theme, chip, gm::PHONE_TOUCH_TARGET);
+            let rect = row.take_trail(w, target, gm::BAR_GAP);
             paint_chip(ctx, controls, theme, rect, chip, children);
+            parts.push((chip.part, rect));
         }
     }
 
-    let (title_x, title_w) = if content.rtl {
-        (trail_cursor, (lead_cursor - trail_cursor).max(0.0))
-    } else {
-        (lead_cursor, (trail_cursor - lead_cursor).max(0.0))
-    };
-    let heading = content.selection_count_label.unwrap_or(content.title);
-    if title_w > 0.0 {
-        let title_rect = Rect::new(
-            title_x,
-            inner_top + (inner_height - tokens.heading_style.line_height) * 0.5,
-            title_w,
-            tokens.heading_style.line_height,
-        );
-        let align = if content.rtl { TextAlign::End } else { TextAlign::Start };
-        ctx.declare(title_rect)
-            .text(heading, tokens.heading_style, tokens.title_color, align)
-            .max_lines(Some(1))
-            .text_truncate(TextTruncate::Ellipsis)
-            .finish();
+    let (start, available) = row.free(gm::PHONE_BAR_GAP);
+    let available = (available - gm::PHONE_BAR_GAP).max(0.0);
+    if let Some(heading) = content.selection_count_label {
+        paint_heading(ctx, tokens, &row, start + if row.rtl { -gm::PHONE_TITLE_PAD_X } else { gm::PHONE_TITLE_PAD_X }, available - gm::PHONE_TITLE_PAD_X, heading);
+        return parts;
     }
-
-    if !spec.phone {
-        let wc = WindowControls {
-            class_standard: CapyWindowControl::Standard,
-            class_close: CapyWindowControl::Close,
-            metrics: window_control_metrics(HeaderSize::Medium),
-            viewport_width: bar.width,
-            chrome: content.chrome,
-        };
-        let labels = content.window_control_labels;
-        wc.paint_ordered(ctx, theme, content.window_control_order, |ctx, button, rect| {
-            let label = labels.label_for(button, content.chrome.maximized).to_owned();
-            controls.bind_button(ctx, GalleryPart::WindowControl(button), rect, true, children, || {
-                ctk::a11y::action_button(label, rect)
-            })
-        });
+    let crumbs = theme.breadcrumb_tokens();
+    let title = content.path.last().map_or("", |crumb| crumb.label);
+    let text_w = ctx.measure_text(title, crumbs.current, None).width.ceil();
+    let width = (gm::PHONE_TITLE_PAD_X * 2.0 + text_w).min(available);
+    if width <= 0.0 {
+        return parts;
     }
+    let x = if row.rtl { start - width } else { start };
+    let rect = Rect::new(x, row.at(target), width, target);
+    paint_folder_title(ctx, &crumbs, rect, title, row.rtl);
+    parts.push((GalleryPart::Folder, rect));
+    parts
+}
 
-    back_rect
+fn paint_folder_title<T, O>(ctx: &mut PaintCtx<'_, T, O>, tokens: &BreadcrumbTokens, rect: Rect, title: &str, rtl: bool) {
+    let style = tokens.current;
+    let text = Rect::new(rect.x + gm::PHONE_TITLE_PAD_X, rect.y + (rect.height - style.line_height) * 0.5, (rect.width - gm::PHONE_TITLE_PAD_X * 2.0).max(0.0), style.line_height);
+    ctx.declare(text)
+        .text(title, style, tokens.current_color, if rtl { TextAlign::End } else { TextAlign::Start })
+        .max_lines(Some(1))
+        .text_truncate(TextTruncate::Ellipsis)
+        .finish();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -589,7 +775,7 @@ mod tests {
                 let chip = ActionChip {
                     part: GalleryPart::NewDrawing,
                     author_id: "gallery-new",
-                    label: "New drawing…",
+                    label: "New",
                     icon: Some("list-add-symbolic"),
                     class: CapyButton::Suggested,
                     enabled: true,
@@ -610,11 +796,11 @@ mod tests {
     fn phone_bar_allocates_primary_width_first_at_412_and_narrow_widths() {
         let theme = CapyTheme::dark_default();
         with_ctx([412.0, 891.0], |ctx| {
-            let labels = ["Select", "Import…", "New drawing…"];
+            let labels = ["Duplicate", "Delete", "Done"];
             let chips = [
-                ActionChip { part: GalleryPart::SelectToggle, author_id: "s", label: labels[0], icon: None, class: CapyButton::Standard, enabled: true },
-                ActionChip { part: GalleryPart::Import, author_id: "i", label: labels[1], icon: None, class: CapyButton::Standard, enabled: true },
-                ActionChip { part: GalleryPart::NewDrawing, author_id: "n", label: labels[2], icon: Some("list-add-symbolic"), class: CapyButton::Suggested, enabled: true },
+                ActionChip { part: GalleryPart::BulkDuplicate, author_id: "d", label: labels[0], icon: None, class: CapyButton::Standard, enabled: true },
+                ActionChip { part: GalleryPart::BulkDelete, author_id: "x", label: labels[1], icon: None, class: CapyButton::Destructive, enabled: true },
+                ActionChip { part: GalleryPart::SelectToggle, author_id: "s", label: labels[2], icon: None, class: CapyButton::Suggested, enabled: true },
             ];
             let measured: Vec<f32> = chips
                 .iter()

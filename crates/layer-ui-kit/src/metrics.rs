@@ -281,11 +281,24 @@ pub mod header_editor {
     pub const CHIP_HEIGHT: f32 = 24.0;
 }
 
+pub mod breadcrumb {
+    pub const PAD_X: f32 = 8.0;
+    pub const SEPARATOR_WIDTH: f32 = 14.0;
+    pub const SEPARATOR_ICON: f32 = 14.0;
+    pub const CURRENT_WEIGHT: f32 = 600.0;
+}
+
 pub mod gallery {
     pub const TOP_BAR_HEIGHT: f32 = 52.0;
     pub const PHONE_TOP_BAR_HEIGHT: f32 = 48.0;
     pub const PHONE_BOTTOM_BAR_HEIGHT: f32 = 56.0;
-    pub const BAR_PAD_X: f32 = 20.0;
+    pub const BAR_PAD_X: f32 = 12.0;
+    pub const WINDOW_DIVIDER_HEIGHT: f32 = 20.0;
+    pub const WINDOW_DIVIDER_GAP: f32 = 16.0;
+    pub const PHONE_BAR_GAP: f32 = 2.0;
+    pub const PHONE_NEW_DISC: f32 = 34.0;
+    pub const PHONE_TITLE_PAD_X: f32 = 6.0;
+    pub const PHONE_TOP_PAD_X: f32 = 4.0;
     pub const PHONE_BAR_PAD_X: f32 = 12.0;
     pub const BAR_GAP: f32 = 8.0;
     pub const BAR_BUTTON_HEIGHT: f32 = 34.0;
@@ -308,6 +321,8 @@ pub mod gallery {
     pub const CAPTION_HEIGHT_PHONE: f32 = 58.0;
     pub const CAPTION_GAP: f32 = 8.0;
     pub const CARD_RADIUS: f32 = 8.0;
+    pub const TILE_HOVER_TINT: f32 = 0.06;
+    pub const TILE_PRESS_TINT: f32 = 0.12;
     pub const PILL_RADIUS: f32 = 999.0;
     pub const PILL_HEIGHT: f32 = 22.0;
     pub const PILL_PAD_X: f32 = 8.0;

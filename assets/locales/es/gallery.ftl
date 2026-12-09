@@ -10,8 +10,7 @@ gallery-selected-count = { $count ->
    *[other] { $count } seleccionados
 }
 gallery-import = Importar…
-gallery-new-drawing = Nuevo dibujo…
-gallery-back = Dibujos
+gallery-new-drawing = Nuevo
 gallery-stack-default-name = Pila
 gallery-stack-count = { $count ->
     [one] { $count } dibujo
@@ -20,7 +19,7 @@ gallery-stack-count = { $count ->
 gallery-recently-deleted = Eliminados recientemente
 gallery-recently-deleted-note = Los dibujos aquí se borran después de 30 días.
 gallery-badge-open = Abierto
-gallery-badge-on-device = En este dispositivo
+gallery-badge-on-device = Almacenamiento de la app
 gallery-badge-cloud = Sin descargar
 gallery-badge-downloading = Descargando…
 gallery-action-open = Abrir
@@ -44,13 +43,15 @@ gallery-action-choose-folder = Elegir carpeta…
 gallery-action-reconnect-folder = Reconectar carpeta…
 gallery-folder-documents = Documentos
 gallery-folder-icloud = iCloud Drive
-gallery-folder-on-device = En este dispositivo
-gallery-folder-browser = Este navegador
+gallery-folder-on-device = Almacenamiento de la app
+gallery-folder-browser = Almacenamiento del navegador
+gallery-folder-on-my-ipad = En mi iPad
+gallery-folder-on-my-iphone = En mi iPhone
 gallery-notice-conflict = Se conservaron ambas copias de «{ $name }». Tu copia se guardó como «{ $copy }».
 gallery-notice-icloud-off = iCloud Drive está desactivado. Los nuevos dibujos se guardan en este dispositivo.
 gallery-notice-icloud-on = iCloud Drive está activado. Los nuevos dibujos se guardan en iCloud Drive.
 gallery-notice-safari-storage = Safari puede eliminar los dibujos guardados en el navegador si no abres Capy Canvas durante 7 días. Añádelo a la pantalla de inicio o exporta copias.
-gallery-banner-unreachable = No se puede acceder a { $folder }. Por ahora, los nuevos dibujos se guardan en este dispositivo.
+gallery-banner-unreachable = No se puede acceder a { $folder }. Por ahora, los nuevos dibujos se guardan en { $place }.
 gallery-banner-unreachable-no-fallback = No se puede acceder a tus dibujos. Guarda una copia en otro lugar para conservar los cambios.
 gallery-banner-read-only = Tu carpeta de dibujos es de solo lectura. Guarda una copia en otro lugar para conservar los cambios.
 gallery-banner-disk-full = No hay espacio suficiente para guardar «{ $name }». Libera espacio o guarda una copia en otro lugar.

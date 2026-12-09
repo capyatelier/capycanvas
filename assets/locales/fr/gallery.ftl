@@ -10,8 +10,7 @@ gallery-selected-count = { $count ->
    *[other] { $count } sélectionnés
 }
 gallery-import = Importer…
-gallery-new-drawing = Nouveau dessin…
-gallery-back = Dessins
+gallery-new-drawing = Nouveau
 gallery-stack-default-name = Pile
 gallery-stack-count = { $count ->
     [one] { $count } dessin
@@ -20,7 +19,7 @@ gallery-stack-count = { $count ->
 gallery-recently-deleted = Supprimés récemment
 gallery-recently-deleted-note = Les dessins ici sont supprimés au bout de 30 jours.
 gallery-badge-open = Ouvert
-gallery-badge-on-device = Sur cet appareil
+gallery-badge-on-device = Stockage de l’app
 gallery-badge-cloud = Non téléchargé
 gallery-badge-downloading = Téléchargement…
 gallery-action-open = Ouvrir
@@ -44,13 +43,15 @@ gallery-action-choose-folder = Choisir un dossier…
 gallery-action-reconnect-folder = Reconnecter le dossier…
 gallery-folder-documents = Documents
 gallery-folder-icloud = iCloud Drive
-gallery-folder-on-device = Sur cet appareil
-gallery-folder-browser = Ce navigateur
+gallery-folder-on-device = Stockage de l’app
+gallery-folder-browser = Stockage du navigateur
+gallery-folder-on-my-ipad = Sur mon iPad
+gallery-folder-on-my-iphone = Sur mon iPhone
 gallery-notice-conflict = Les deux copies de « { $name } » ont été conservées. Votre copie a été enregistrée sous « { $copy } ».
 gallery-notice-icloud-off = iCloud Drive est désactivé. Les nouveaux dessins sont enregistrés sur cet appareil.
 gallery-notice-icloud-on = iCloud Drive est activé. Les nouveaux dessins sont enregistrés dans iCloud Drive.
 gallery-notice-safari-storage = Safari peut supprimer les dessins conservés dans le navigateur si vous n’ouvrez pas Capy Canvas pendant 7 jours. Ajoutez-le à l’écran d’accueil ou exportez des copies.
-gallery-banner-unreachable = Impossible d’accéder à { $folder }. Pour l’instant, les nouveaux dessins sont enregistrés sur cet appareil.
+gallery-banner-unreachable = Impossible d’accéder à { $folder }. Pour l’instant, les nouveaux dessins sont enregistrés dans { $place }.
 gallery-banner-unreachable-no-fallback = Impossible d’accéder à vos dessins. Enregistrez une copie ailleurs pour conserver vos modifications.
 gallery-banner-read-only = Votre dossier de dessins est en lecture seule. Enregistrez une copie ailleurs pour conserver vos modifications.
 gallery-banner-disk-full = Espace insuffisant pour enregistrer « { $name } ». Libérez de l’espace ou enregistrez une copie ailleurs.

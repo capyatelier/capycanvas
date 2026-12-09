@@ -406,9 +406,9 @@ fn save_folder_policy_and_localized_folder_labels() {
         GalleryFolderKind::Documents { folder_name: Some("Dokumente".into()) }.label(&en),
         "Dokumente"
     );
-    assert_eq!(GalleryFolderKind::OnDevice.label(&en), "On this device");
+    assert_eq!(GalleryFolderKind::OnDevice.label(&en), "App storage");
     assert_eq!(GalleryFolderKind::ICloudDrive.label(&en), "iCloud Drive");
-    assert_eq!(GalleryFolderKind::Browser.label(&en), "This browser");
+    assert_eq!(GalleryFolderKind::Browser.label(&en), "Browser storage");
 
     let mut state = GalleryState {
         folders: vec![
@@ -433,7 +433,7 @@ fn save_folder_policy_and_localized_folder_labels() {
     let banner = state.banner_view(&en).expect("unreachable notice");
     assert_eq!(
         banner.text,
-        "Can’t reach Dokumente. New drawings are saved on this device for now."
+        "Can’t reach Dokumente. New drawings are saved in App storage for now."
     );
 
     state.folders[0].access = GalleryAccessState::ReadOnly;
@@ -616,4 +616,84 @@ fn gallery_command_and_bar_tiles_hide_when_host_has_no_gallery_backend() {
     assert_eq!(phone.gallery.width, 0.0, "phone bar must hide Gallery when unavailable");
     assert_eq!(phone.gallery_hit.width, 0.0);
     assert!(phone.size.width > 0.0 && phone.strength.width > 0.0);
+}
+
+fn located(kinds: &[(GalleryFolderKind, GalleryAccessState)], route: GalleryRoute) -> GalleryState {
+    let folders = kinds
+        .iter()
+        .enumerate()
+        .map(|(index, (kind, access))| GalleryFolder {
+            id: if index == 0 { FolderId::primary() } else { FolderId::fallback() },
+            role: if index == 0 { FolderRole::Primary } else { FolderRole::Fallback },
+            kind: kind.clone(),
+            access: access.clone(),
+        })
+        .collect();
+    GalleryState { screen: ScreenMode::Gallery, route, folders, ..Default::default() }
+}
+
+fn path_labels(view: &GalleryView) -> Vec<&str> {
+    view.path.iter().map(|segment| segment.label.as_str()).collect()
+}
+
+#[test]
+fn gallery_path_names_where_saves_go_in_the_system_file_manager_words() {
+    use GalleryAccessState::{Ready, ReadOnly, Unreachable};
+    use GalleryFolderKind as K;
+    let en = Localizer::shared(UiLanguage::English);
+    let de = Localizer::shared(UiLanguage::German);
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let documents = |name: Option<&str>| K::Documents { folder_name: name.map(str::to_owned) };
+    type Row<'a> = (&'a str, Vec<(K, GalleryAccessState)>, &'a Localizer, &'a str);
+    let rows: [Row<'_>; 11] = [
+        ("Linux Documents", vec![(documents(Some("Dokumente")), Ready), (K::OnDevice, Ready)], &en, "Dokumente"),
+        ("unreachable Documents", vec![(documents(None), Unreachable), (K::OnDevice, Ready)], &en, "App storage"),
+        ("read-only Documents", vec![(documents(None), ReadOnly), (K::OnDevice, Ready)], &en, "App storage"),
+        ("app-private home", vec![(K::OnDevice, Ready)], &en, "App storage"),
+        ("Windows", vec![(documents(None), Ready), (K::OnDevice, Ready)], &de, "Dokumente"),
+        ("macOS iCloud", vec![(K::ICloudDrive, Ready), (K::OnDevice, Ready)], &en, "iCloud Drive"),
+        ("iPad local", vec![(K::OnMyIPad, Ready)], &en, "On My iPad"),
+        ("iPhone local", vec![(K::OnMyIPhone, Ready)], &de, "Auf meinem iPhone"),
+        ("Android Documents", vec![(documents(None), Ready)], &en, "Documents"),
+        ("Web", vec![(K::Browser, Ready)], &en, "Browser storage"),
+        ("no folders", vec![], &de, "App-Speicher"),
+    ];
+    for (row, kinds, loc, place) in rows {
+        let view = located(&kinds, GalleryRoute::Root).view(caps, false, loc);
+        assert_eq!(path_labels(&view), [place, "Capy Canvas"], "{row}");
+        assert_eq!(view.title(), "Capy Canvas", "{row}");
+        assert!(view.path.iter().all(|segment| segment.link.is_none()), "{row}: nothing at the root navigates");
+    }
+}
+
+#[test]
+fn gallery_path_appends_stacks_and_recently_deleted_and_links_only_the_root() {
+    let en = Localizer::shared(UiLanguage::English);
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let documents = vec![(GalleryFolderKind::Documents { folder_name: None }, GalleryAccessState::Ready)];
+    let segment = |label: &str, link: Option<GalleryRoute>| GalleryPathSegment { label: label.into(), link };
+
+    let mut stack = located(&documents, GalleryRoute::Stack { name: "Sketchbook".into() });
+    stack.drawings.push(drawing(FolderId::primary(), "Sketchbook/A.capy", "A", Some("Sketchbook"), 10));
+    let view = stack.view(caps, false, &en);
+    assert_eq!(
+        view.path,
+        [segment("Documents", None), segment("Capy Canvas", Some(GalleryRoute::Root)), segment("Sketchbook", None)]
+    );
+    assert_eq!(view.title(), "Sketchbook");
+
+    let mut trash = located(&documents, GalleryRoute::Trash);
+    let mut old = drawing(FolderId::primary(), ".recently-deleted/Old.capy", "Old", None, 10);
+    old.deleted_ms = Some(20);
+    trash.drawings.push(old);
+    assert_eq!(
+        trash.view(caps, false, &en).path,
+        [segment("Documents", None), segment("Capy Canvas", Some(GalleryRoute::Root)), segment("Recently deleted", None)]
+    );
+
+    let web = located(&[(GalleryFolderKind::Browser, GalleryAccessState::Ready)], GalleryRoute::Stack { name: "Ideas".into() });
+    assert_eq!(
+        web.view(caps, false, &en).path,
+        [segment("Browser storage", None), segment("Capy Canvas", Some(GalleryRoute::Root)), segment("Ideas", None)]
+    );
 }

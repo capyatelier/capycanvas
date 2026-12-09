@@ -28,7 +28,7 @@ use crate::{ContextMenu, ContextMenuItem, FluentArgs, Localizer, MessageId, Plat
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const GALLERY_STACK_PREVIEW_LIMIT: usize = 3;
+pub const GALLERY_FOLDER_NAME: &str = "Capy Canvas";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FolderId(pub String);
@@ -157,6 +157,8 @@ pub enum GalleryFolderKind {
     OnDevice,
     ICloudDrive,
     Browser,
+    OnMyIPad,
+    OnMyIPhone,
 }
 
 impl GalleryFolderKind {
@@ -167,17 +169,23 @@ impl GalleryFolderKind {
             Self::OnDevice => localization.text(MessageId::GALLERY_FOLDER_ON_DEVICE).to_string(),
             Self::ICloudDrive => localization.text(MessageId::GALLERY_FOLDER_ICLOUD).to_string(),
             Self::Browser => localization.text(MessageId::GALLERY_FOLDER_BROWSER).to_string(),
+            Self::OnMyIPad => localization.text(MessageId::GALLERY_FOLDER_ON_MY_IPAD).to_string(),
+            Self::OnMyIPhone => localization.text(MessageId::GALLERY_FOLDER_ON_MY_IPHONE).to_string(),
         }
     }
 
-    pub fn subtitle(&self, localization: &Localizer) -> String {
-        match self {
-            Self::Documents { .. } | Self::ICloudDrive => {
-                format!("{} / Capy Canvas", self.label(localization))
-            }
-            Self::OnDevice | Self::Browser => self.label(localization),
-        }
+    pub fn root_path(&self, localization: &Localizer) -> Vec<GalleryPathSegment> {
+        vec![
+            GalleryPathSegment { label: self.label(localization), link: None },
+            GalleryPathSegment { label: GALLERY_FOLDER_NAME.to_owned(), link: Some(GalleryRoute::Root) },
+        ]
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GalleryPathSegment {
+    pub label: String,
+    pub link: Option<GalleryRoute>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,10 +199,6 @@ pub struct GalleryFolder {
 impl GalleryFolder {
     pub fn label(&self, localization: &Localizer) -> String {
         self.kind.label(localization)
-    }
-
-    pub fn subtitle(&self, localization: &Localizer) -> String {
-        self.kind.subtitle(localization)
     }
 }
 
@@ -269,7 +273,8 @@ pub struct GalleryDrawing {
 pub struct GalleryStack {
     pub name: String,
     pub count: usize,
-    pub previews: Vec<GalleryRef>,
+    pub cover: Option<GalleryRef>,
+    pub cover_size: Option<[u32; 2]>,
     pub modified_ms: u64,
     pub is_trash: bool,
     pub has_open_tab: bool,
@@ -423,9 +428,7 @@ pub struct GalleryState {
 pub struct GalleryView {
     pub screen: ScreenMode,
     pub route: GalleryRoute,
-    pub title: String,
-    pub subtitle: String,
-    pub back_label: Option<String>,
+    pub path: Vec<GalleryPathSegment>,
     pub items: Vec<GalleryItem>,
     pub empty: bool,
     pub select_mode: bool,
@@ -444,6 +447,20 @@ pub struct GalleryView {
 }
 
 impl GalleryView {
+    pub fn title(&self) -> &str {
+        self.path.last().map_or("", |segment| segment.label.as_str())
+    }
+
+    pub fn more_menu(&self, localization: &Localizer) -> ContextMenu {
+        ContextMenu {
+            title: localization.text(MessageId::COMMON_MORE).to_string(),
+            sections: vec![vec![ContextMenuItem::command(
+                localization.text(MessageId::GALLERY_IMPORT).to_string(),
+                UiAction::Gallery { action: GalleryAction::Import },
+            )]],
+        }
+    }
+
     pub fn item_context_menu(
         &self,
         index: usize,
@@ -537,15 +554,32 @@ impl GalleryState {
     }
 
     pub fn save_folder_id(&self) -> FolderId {
-        if let Some(primary) = self.primary_folder()
-            && primary.access.is_writable()
-        {
-            return primary.id.clone();
+        self.save_folder().map_or_else(FolderId::primary, |folder| folder.id.clone())
+    }
+
+    fn save_folder(&self) -> Option<&GalleryFolder> {
+        self.primary_folder()
+            .filter(|primary| primary.access.is_writable())
+            .or_else(|| self.fallback_folder())
+            .or_else(|| self.primary_folder())
+    }
+
+    fn root_path(&self, localization: &Localizer) -> Vec<GalleryPathSegment> {
+        self.save_folder().map(|folder| folder.kind.clone()).unwrap_or_default().root_path(localization)
+    }
+
+    pub fn path(&self, localization: &Localizer) -> Vec<GalleryPathSegment> {
+        let mut path = self.root_path(localization);
+        let leaf = match &self.route {
+            GalleryRoute::Root => None,
+            GalleryRoute::Stack { name } => Some(name.clone()),
+            GalleryRoute::Trash => Some(localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string()),
+        };
+        path.extend(leaf.map(|label| GalleryPathSegment { label, link: None }));
+        if let Some(last) = path.last_mut() {
+            last.link = None;
         }
-        if let Some(fallback) = self.fallback_folder() {
-            return fallback.id.clone();
-        }
-        self.primary_folder_id()
+        path
     }
 
     fn effective_drawings(&self) -> impl Iterator<Item = &GalleryDrawing> {
@@ -623,15 +657,11 @@ impl GalleryState {
                     let modified_ms = members.first().map_or(0, |d| d.modified_ms);
                     let has_open_tab = members.iter().any(|d| d.open_tab.is_some());
                     let has_on_this_device = members.iter().any(|d| d.on_this_device);
-                    let previews = members
-                        .iter()
-                        .take(GALLERY_STACK_PREVIEW_LIMIT)
-                        .map(|d| d.id.clone())
-                        .collect();
                     items.push(GalleryItem::Stack(GalleryStack {
                         name,
                         count: members.len(),
-                        previews,
+                        cover: members.first().map(|d| d.id.clone()),
+                        cover_size: members.first().and_then(|d| d.canvas_size),
                         modified_ms,
                         is_trash: false,
                         has_open_tab,
@@ -653,15 +683,11 @@ impl GalleryState {
                     let modified_ms = trashed
                         .first()
                         .map_or(0, |d| d.deleted_ms.unwrap_or(d.modified_ms));
-                    let previews = trashed
-                        .iter()
-                        .take(GALLERY_STACK_PREVIEW_LIMIT)
-                        .map(|d| d.id.clone())
-                        .collect();
                     items.push(GalleryItem::Stack(GalleryStack {
                         name: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
                         count: trashed.len(),
-                        previews,
+                        cover: trashed.first().map(|d| d.id.clone()),
+                        cover_size: trashed.first().and_then(|d| d.canvas_size),
                         modified_ms,
                         is_trash: true,
                         has_open_tab: false,
@@ -893,17 +919,18 @@ impl GalleryState {
             GalleryAccessState::Ready => None,
             GalleryAccessState::Unreachable => {
                 let primary = self.primary_folder();
-                let has_fallback = self.fallback_folder().is_some()
-                    && !matches!(
-                        primary.map(|folder| &folder.kind),
-                        Some(GalleryFolderKind::OnDevice | GalleryFolderKind::Browser)
-                    );
-                let text = if has_fallback {
+                let private = matches!(
+                    primary.map(|folder| &folder.kind),
+                    Some(GalleryFolderKind::OnDevice | GalleryFolderKind::Browser)
+                );
+                let text = if let Some(fallback) = self.fallback_folder().filter(|_| !private) {
                     let folder = primary
                         .map(|folder| folder.label(localization))
                         .unwrap_or_else(|| localization.text(MessageId::GALLERY_FOLDER_DOCUMENTS).to_string());
+                    let place = fallback.label(localization);
                     let mut args = FluentArgs::new();
                     args.set("folder", folder.as_str());
+                    args.set("place", place.as_str());
                     localization.format(MessageId::GALLERY_BANNER_UNREACHABLE, &args)
                 } else {
                     localization.text(MessageId::GALLERY_BANNER_UNREACHABLE_NO_FALLBACK).to_string()
@@ -959,34 +986,8 @@ impl GalleryState {
         localization: &Localizer,
     ) -> GalleryView {
         let items = self.visible_items(localization);
-        let (title, subtitle, back_label, trash_note) = match &self.route {
-            GalleryRoute::Root => (
-                localization.text(MessageId::GALLERY_TITLE).to_string(),
-                self.primary_folder().map(|f| f.subtitle(localization)).unwrap_or_default(),
-                None,
-                None,
-            ),
-            GalleryRoute::Stack { name } => (
-                name.clone(),
-                {
-                    let mut args = FluentArgs::new();
-                    args.set("count", items.len());
-                    localization.format(MessageId::GALLERY_STACK_COUNT, &args)
-                },
-                Some(localization.text(MessageId::GALLERY_BACK).to_string()),
-                None,
-            ),
-            GalleryRoute::Trash => (
-                localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
-                {
-                    let mut args = FluentArgs::new();
-                    args.set("count", items.len());
-                    localization.format(MessageId::GALLERY_STACK_COUNT, &args)
-                },
-                Some(localization.text(MessageId::GALLERY_BACK).to_string()),
-                Some(localization.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE).to_string()),
-            ),
-        };
+        let trash_note = matches!(self.route, GalleryRoute::Trash)
+            .then(|| localization.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE).to_string());
         let has_open_tab = self
             .effective_drawings()
             .any(|d| d.deleted_ms.is_none() && d.open_tab.is_some());
@@ -998,9 +999,7 @@ impl GalleryState {
         GalleryView {
             screen: self.screen,
             route: self.route.clone(),
-            title,
-            subtitle,
-            back_label,
+            path: self.path(localization),
             items,
             empty,
             select_mode: self.select_mode,

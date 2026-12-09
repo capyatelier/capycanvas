@@ -1129,13 +1129,13 @@ pub(crate) fn gallery_tile_paper_rect(
         chrome.insets.keyboard.bottom,
         phone,
         chrome.rtl,
+        snap.gallery.select_mode || matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Trash),
         snap.gallery.banner.is_some(),
         snap.gallery.trash_note.is_some(),
         snap.gallery.items.len().max(slot_index + 1),
     );
     let aspect = active_document_size(Some(snap)).map(|[w, h]| w as f32 / h as f32);
-    let border_w = state.resolved_theme(None).gallery_tokens().card_border.width;
-    Some(spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), border_w, aspect))
+    Some(spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), aspect))
 }
 
 pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
