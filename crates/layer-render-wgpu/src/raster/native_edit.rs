@@ -13,8 +13,10 @@ use layer_core::color::DocumentColor;
 pub(crate) fn native_capture_candidates(
     contents:&super::contents::Contents, planned:impl IntoIterator<Item=TileKey>,
     mut descriptor:impl FnMut(TileKey)->layer_core::color::PixelDescriptor,
+    reencode_color:bool,
 )->BTreeSet<TileKey> {
-    let mut keys:BTreeSet<_>=planned.into_iter().collect();
+    let planned:BTreeSet<_>=planned.into_iter().collect();
+    let mut keys=planned.clone();
     for coordinate in contents.modified_coordinates() {
         keys.extend([RasterPlane::Color,RasterPlane::Mask,RasterPlane::WatercolorWetness]
             .map(|plane|TileKey {plane,coordinate}));
@@ -22,6 +24,7 @@ pub(crate) fn native_capture_candidates(
     keys.retain(|key| {
         let expected=descriptor(*key);
         contents.version(*key).matches(&contents.selected_version(*key))!=Some(true)
+            || (reencode_color && key.plane==RasterPlane::Color && planned.contains(key))
             || contents.data().tiles.get(key).is_some_and(|tile|tile.descriptor()!=expected)
     });keys
 }
@@ -381,9 +384,11 @@ impl WgpuRasterizer {
 
     fn native_capture_keys(&self,scene:SceneView<'_>,target:SourceTarget,planned:impl IntoIterator<Item=TileKey>)->BTreeSet<TileKey> {
         let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)) else {return BTreeSet::new();};
+        let mode=scene.color_mode(target);
+        let reencode_color=self.restore_preflight.as_ref().is_some_and(|restore|restore.reencodes_color(target));
         native_capture_candidates(&current.contents,planned,|key| {
-            key.plane.descriptor_for(self.document_color(),scene.color_mode(target))
-        })
+            key.plane.descriptor_for(self.document_color(),mode)
+        },reencode_color)
     }
 
     pub(crate) fn native_output_keys(&self,targets:&BTreeMap<SourceTarget,SceneView<'_>>,planned:impl IntoIterator<Item=(SourceTarget,TileKey)>)

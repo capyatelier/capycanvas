@@ -32,12 +32,46 @@ fn native_capture_visits_only_changed_tree_coordinates_and_declared_outputs() {
         assert!(visited.insert(key));
         if key==planned {DocumentColor {depth:layer_core::color::SampleDepth::U16,..Default::default()}.paint_descriptor()}
         else {key.plane.descriptor(DocumentColor::default())}
-    });
+    },false);
     assert_eq!(keys,BTreeSet::from([changed,planned]));
     assert_eq!(visited,BTreeSet::from([changed,planned,
         TileKey {plane:RasterPlane::Mask,coordinate:changed.coordinate},
         TileKey {plane:RasterPlane::WatercolorWetness,coordinate:changed.coordinate}]));
     assert_eq!(owner.data().tiles.len(),15_000);
+}
+
+#[test]
+fn native_capture_retains_planned_color_tiles_for_color_mode_conversion() {
+    use layer_core::{color::{DocumentColor, LayerColorMode}, raster::{RasterTile, TileBlob}};
+    use std::collections::BTreeSet;
+    let planned=TileKey {plane:RasterPlane::Color,coordinate:[0,0]};
+    let mask=TileKey {plane:RasterPlane::Mask,coordinate:[0,0]};
+    let base_only=contents();
+    let keys=crate::raster::native_edit::native_capture_candidates(
+        &base_only,
+        [planned,mask],
+        |key|key.plane.descriptor_for(DocumentColor::default(),LayerColorMode::Grayscale),
+        true,
+    );
+    assert_eq!(keys,BTreeSet::from([planned]));
+
+    let gray_descriptor=RasterPlane::Color.descriptor_for(DocumentColor::default(),LayerColorMode::Grayscale);
+    let gray_tile=RasterTile::backed(TileBlob::encode(gray_descriptor,&vec![0;gray_descriptor.byte_len([256;2]).unwrap()]).unwrap());
+    let mut data=RasterData::default();
+    data.tiles.insert(planned,gray_tile);
+    let gray_owner=Contents::new(Arc::new(data));
+    assert!(crate::raster::native_edit::native_capture_candidates(
+        &gray_owner,
+        [planned],
+        |key|key.plane.descriptor_for(DocumentColor::default(),LayerColorMode::TwoTone),
+        false,
+    ).is_empty());
+    assert_eq!(crate::raster::native_edit::native_capture_candidates(
+        &gray_owner,
+        [planned],
+        |key|key.plane.descriptor_for(DocumentColor::default(),LayerColorMode::TwoTone),
+        true,
+    ),BTreeSet::from([planned]));
 }
 
 #[test]
