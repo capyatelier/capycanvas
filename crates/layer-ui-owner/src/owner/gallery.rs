@@ -2144,7 +2144,6 @@ impl OwnerRuntime {
                     self.surface_host_error(error);
                     return;
                 }
-                drop(self.session.renderer_mut().stop());
                 self.drawing_tabs.startup_replaceable = true;
                 self.gallery.canvas_idle = true;
                 self.decide_launch_screen(Some(ScreenMode::Gallery));
@@ -3842,6 +3841,56 @@ mod tests {
                 && owner.runtime().gallery.state.drawings.len() == 2
         }));
 
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn only_saved_drawing_on_screen(label: &str) -> (PathBuf, OwnerFixture) {
+        let (dir, roots) = temp_roots(label);
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        create_named_drawing(&mut owner, "Only", None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().state().document_file.modified
+        }));
+        assert!(!owner.session().engine().backend().is_retired());
+        (dir, owner)
+    }
+
+    fn gallery_presents_through_a_running_canvas_worker(owner: &OwnerFixture) -> bool {
+        owner.runtime().gallery.is_canvas_idle()
+            && owner.runtime().gallery.state.screen == ScreenMode::Gallery
+            && !owner.session().engine().backend().is_retired()
+    }
+
+    #[test]
+    fn closing_the_last_drawing_keeps_the_canvas_worker_running_to_present_the_gallery() {
+        let (dir, mut owner) = only_saved_drawing_on_screen("close-last-presenter");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.is_canvas_idle()));
+        assert!(gallery_presents_through_a_running_canvas_worker(&owner));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_the_open_drawing_keeps_the_canvas_worker_running_to_present_the_gallery() {
+        let (dir, mut owner) = only_saved_drawing_on_screen("delete-open-presenter");
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                && !owner.runtime().gallery.state.drawings.is_empty()
+                && owner.runtime().gallery.in_flight_writes.is_empty()
+        }));
+        let open = owner.runtime().gallery.state.drawings[0].id.clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![open] } });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.trash_count() == 1 && owner.runtime().gallery.is_canvas_idle()
+        }));
+        assert!(gallery_presents_through_a_running_canvas_worker(&owner));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
