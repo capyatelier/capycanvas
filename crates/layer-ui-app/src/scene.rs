@@ -710,7 +710,7 @@ pub(crate) fn build_scene_inner(
         let fallback_slot_zero = snapshot.as_deref().is_some_and(|s| s.gallery.active_drawing.is_none());
         let tile_rect = gallery_tile_paper_rect(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, hero_key, fallback_slot_zero, false);
         state.transition_hero_canvas_bounds = Some(bounds);
-        state.screen_switch.retarget(tile_rect, bounds.clip_rect, motion_tokens);
+        state.screen_switch.retarget(tile_rect, bounds.clip_rect, now_ns, motion_tokens);
     }
     let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
     let captured_owner = components.pointer_owner();

@@ -1523,10 +1523,65 @@ mod tests {
         }
         let ready_t = open_start + 600_000_000;
         assert!(host.note_canvas_ready(ready_t));
-        let _ = host.build_scene(viewport, 1.0, Some(true), ready_t + 20_000_000);
-        let fade = switch_sample(&host, ready_t + 20_000_000);
+        let glide_ns = layer_ui_kit::CAPY_METRICS.motion.shared_element().retarget_glide.as_nanos() as u64;
+        let fade_t = ready_t + glide_ns + 20_000_000;
+        let _ = host.build_scene(viewport, 1.0, Some(true), fade_t);
+        let fade = switch_sample(&host, fade_t);
         assert!(!fade.hide_live_canvas, "late CanvasReady uncovers live canvas during cross-fade");
         assert!(fade.hero_opacity > 0.0 && fade.hero_opacity < 1.0);
+    }
+
+    #[test]
+    fn cold_open_flight_glides_from_the_stand_in_to_the_loaded_canvas() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+
+        let mut closed_item = sample_drawing("Alpha", false, false);
+        if let GalleryItem::Drawing(d) = &mut closed_item {
+            d.open_tab = None;
+        }
+        let mut view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![closed_item],
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+
+        let open_start = 3_000_000_000u64;
+        view.screen = ScreenMode::Canvas;
+        view.active_drawing = Some(sample_ref("Alpha"));
+        view.active_canvas_size = Some([1920, 1080]);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), open_start);
+        let hold_t = open_start + 700_000_000;
+        let _ = host.build_scene(viewport, 1.0, Some(true), hold_t);
+        let stand_in = switch_sample(&host, hold_t).hero_rect.expect("stand-in holds until the document loads");
+
+        let mut loaded = (*gallery_snapshot(&base, view)).clone();
+        loaded.camera = layer_ui::Camera::new([1920, 1080], [1440, 900]).into();
+        host.update_snapshot(Arc::new(loaded), hold_t);
+        assert!(host.note_canvas_ready(hold_t));
+
+        let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
+        let landed = switch_sample(&host, hold_t + motion.retarget_glide.as_nanos() as u64).hero_rect.expect("flight lands on the loaded canvas");
+        let travel = (landed.width - stand_in.width).abs();
+        assert!(travel > 50.0, "the loaded canvas must differ from the stand-in for this test: {stand_in:?} vs {landed:?}");
+
+        let at_ready = switch_sample(&host, hold_t);
+        assert!((at_ready.hero_rect.unwrap().width - stand_in.width).abs() < 0.5, "retargeting starts from the displayed rect");
+        let mut previous = stand_in.width;
+        for ms in [8u64, 16, 32, 64, 96, 128, 160] {
+            let t = hold_t + ms * 1_000_000;
+            let sample = switch_sample(&host, t);
+            let width = sample.hero_rect.expect("hero stays up while it glides").width;
+            assert!((width - previous).abs() <= travel * 0.5, "hero jumped {previous} to {width} at +{ms}ms toward {landed:?}");
+            assert!(sample.hide_live_canvas || ms == 160, "live canvas stays hidden until the hero arrives: +{ms}ms {sample:?}");
+            previous = width;
+        }
     }
 
     #[test]

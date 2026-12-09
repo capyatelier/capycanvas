@@ -115,8 +115,15 @@ enum SwitchState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+struct Glide {
+    from: Rect,
+    start_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenSwitch {
     state: SwitchState,
+    glide: Option<Glide>,
 }
 
 impl Default for ScreenSwitch {
@@ -127,7 +134,7 @@ impl Default for ScreenSwitch {
 
 impl ScreenSwitch {
     pub const fn new(initial: ScreenTarget) -> Self {
-        Self { state: SwitchState::Settled(initial) }
+        Self { state: SwitchState::Settled(initial), glide: None }
     }
 
     pub fn target(&self) -> ScreenTarget {
@@ -157,6 +164,7 @@ impl ScreenSwitch {
 
     pub fn settle(&mut self, target: ScreenTarget) {
         self.state = SwitchState::Settled(target);
+        self.glide = None;
     }
 
     pub fn begin_open(
@@ -179,6 +187,7 @@ impl ScreenSwitch {
             }
             _ => (0.0, 0.0),
         };
+        self.glide = None;
         self.state = SwitchState::Opening {
             key,
             tile,
@@ -210,6 +219,7 @@ impl ScreenSwitch {
             SwitchState::Scrubbing { .. } => self.live_motion_state(now_ns, motion),
             _ => (1.0, 0.0),
         };
+        self.glide = None;
         self.state = SwitchState::Closing {
             key,
             tile,
@@ -320,13 +330,16 @@ impl ScreenSwitch {
         &mut self,
         tile_rect: Option<Rect>,
         canvas_rect: Rect,
+        now_ns: u64,
         motion: SharedElementMotion,
     ) {
-        match &mut self.state {
-            SwitchState::Settled(_) => {}
+        let from = self.sample(now_ns, motion).hero_rect;
+        let moved = match &mut self.state {
+            SwitchState::Settled(_) => false,
             SwitchState::Opening { tile, canvas, offscreen, .. }
             | SwitchState::Closing { tile, canvas, offscreen, .. }
             | SwitchState::Scrubbing { tile, canvas, offscreen, .. } => {
+                let (previous_tile, previous_canvas) = (*tile, *canvas);
                 *canvas = canvas_rect;
                 match tile_rect {
                     Some(rect) => {
@@ -338,7 +351,23 @@ impl ScreenSwitch {
                         *offscreen = true;
                     }
                 }
+                previous_tile != *tile || previous_canvas != *canvas
             }
+        };
+        if moved && let Some(from) = from {
+            self.glide = Some(Glide { from, start_ns: now_ns });
+        }
+    }
+
+    pub fn retarget_open_canvas(&mut self, canvas_rect: Rect, now_ns: u64, motion: SharedElementMotion) {
+        let from = self.sample(now_ns, motion).hero_rect;
+        let SwitchState::Opening { canvas, .. } = &mut self.state else { return };
+        if *canvas == canvas_rect {
+            return;
+        }
+        *canvas = canvas_rect;
+        if let Some(from) = from {
+            self.glide = Some(Glide { from, start_ns: now_ns });
         }
     }
 
@@ -351,6 +380,7 @@ impl ScreenSwitch {
     }
 
     pub fn snap_for_input(&mut self) -> bool {
+        self.glide = None;
         match self.state {
             SwitchState::Opening { .. } => {
                 self.state = SwitchState::Settled(ScreenTarget::Primary);
@@ -368,11 +398,22 @@ impl ScreenSwitch {
         let sample = self.sample(now_ns, motion);
         if !sample.active && !matches!(self.state, SwitchState::Settled(_)) {
             self.state = SwitchState::Settled(sample.target);
+            self.glide = None;
         }
         sample
     }
 
     pub fn sample(&self, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
+        let mut sample = self.sample_at_target(now_ns, motion);
+        if let (Some(glide), Some(rect)) = (self.glide, sample.hero_rect) {
+            let elapsed_ns = now_ns.saturating_sub(glide.start_ns);
+            let t = motion.curve.sample(fraction(elapsed_ns, dur_ns(motion.retarget_glide)));
+            sample.hero_rect = Some(lerp_rect(glide.from, rect, t));
+        }
+        sample
+    }
+
+    fn sample_at_target(&self, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
         match self.state {
             SwitchState::Settled(target) => ScreenSwitchSample::settled(target),
             SwitchState::Opening {
@@ -417,6 +458,8 @@ impl ScreenSwitch {
                 let (p, travel_done, travel_end_ns) =
                     evaluate_spring(start_p, start_v, 1.0, start_ns, elapsed_ns, motion);
 
+                let glide_end_ns = self.glide.map(|glide| glide.start_ns.saturating_add(dur_ns(motion.retarget_glide)));
+                let stand_in_ready_ns = stand_in_ready_ns.map(|ready_ns| ready_ns.max(glide_end_ns.unwrap_or(0)));
                 let (hero_opacity, hide_live_canvas, finished) = if !travel_done {
                     (if offscreen { p } else { 1.0 }, true, false)
                 } else if let Some(ready_ns) = stand_in_ready_ns {
@@ -425,7 +468,7 @@ impl ScreenSwitch {
                     } else {
                         let fade_ns = dur_ns(motion.stand_in_fade);
                         let fade_t = fraction(now_ns.saturating_sub(ready_ns), fade_ns);
-                        ((1.0 - fade_t).clamp(0.0, 1.0), false, fade_t >= 1.0)
+                        ((1.0 - fade_t).clamp(0.0, 1.0), now_ns < ready_ns, fade_t >= 1.0)
                     }
                 } else {
                     (1.0, true, false)
@@ -812,13 +855,41 @@ mod tests {
 
         let rotated_canvas = Rect::new(0.0, 0.0, 900.0, 1200.0);
         let rotated_tile = Rect::new(20.0, 120.0, 160.0, 120.0);
-        sw.retarget(Some(rotated_tile), rotated_canvas, motion);
+        sw.retarget(Some(rotated_tile), rotated_canvas, rev_t + 90_000_000, motion);
         let after_rotate = sw.sample(rev_t + 100_000_000, motion);
         assert!(after_rotate.active);
 
         let settled = sw.advance(rev_t + 700_000_000, motion);
         assert!(!settled.active);
         assert_eq!(settled.target, ScreenTarget::Secondary);
+    }
+
+    #[test]
+    fn retargeting_the_open_canvas_glides_from_the_displayed_rect_and_holds_the_stand_in_until_it_lands() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
+        let stand_in = Rect::new(100.0, 60.0, 600.0, 450.0);
+        let loaded = Rect::new(20.0, 10.0, 1100.0, 825.0);
+        let ready_ns = 1_000_000_000u64;
+        let glide_ns = motion.retarget_glide.as_nanos() as u64;
+        let mut sw = ScreenSwitch::new(ScreenTarget::Secondary);
+        sw.begin_open(3, Some(tile), stand_in, false, 0, motion);
+        assert_eq!(sw.sample(ready_ns, motion).hero_rect, Some(stand_in));
+
+        sw.retarget_open_canvas(loaded, ready_ns, motion);
+        sw.note_primary_ready(ready_ns);
+        assert_eq!(sw.sample(ready_ns, motion).hero_rect, Some(stand_in), "the glide starts where the hero is");
+        let mut previous = stand_in.width;
+        for step in 1..(glide_ns / 8_000_000) {
+            let sample = sw.sample(ready_ns + step * 8_000_000, motion);
+            let width = sample.hero_rect.expect("hero stays up while it glides").width;
+            assert!(width >= previous && width - previous <= (loaded.width - stand_in.width) * 0.5, "{previous} to {width}");
+            assert!(sample.hide_live_canvas && sample.hero_opacity == 1.0, "{sample:?}");
+            previous = width;
+        }
+        let landed = sw.sample(ready_ns + glide_ns, motion);
+        assert_eq!(landed.hero_rect, Some(loaded));
+        assert!(!sw.advance(ready_ns + glide_ns + dur_ns(motion.stand_in_fade), motion).active);
     }
 
     #[test]

@@ -922,6 +922,18 @@ impl WorkspaceHost {
 
     pub fn note_canvas_ready(&mut self, now_ns: u64) -> bool {
         let was_animating = self.state.screen_switch.is_animating();
+        if was_animating {
+            let bounds = scene::gallery_canvas_bounds(
+                self.state.snapshot.as_deref(),
+                self.state.layout.resolved.as_deref(),
+                self.state.last_viewport,
+                self.state.last_scale,
+                true,
+            );
+            let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
+            self.state.screen_switch.retarget_open_canvas(bounds.clip_rect, now_ns, motion);
+            self.state.transition_hero_canvas_bounds = Some(bounds);
+        }
         self.state.screen_switch.note_primary_ready(now_ns);
         was_animating
     }
