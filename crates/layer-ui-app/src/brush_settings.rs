@@ -51,7 +51,7 @@ pub(crate) struct BrushSettingsHost {
     last_preset: Option<u32>,
     last_page: Option<LibraryPage>,
     page_direction: Option<std::cmp::Ordering>,
-    dragging: bool,
+    drag: Option<ctk::DirectDrag<()>>,
     curve_points: usize,
 }
 
@@ -160,7 +160,9 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
     let rail_page = current.filter(|v| v.page == LibraryPage::Brush).map_or(0, |view| ctk::hash_key(("brush-settings-rail", view.preset)));
     let form = &mut state.brush_settings.form;
     form.sync_with_rail((page, 0), rail_page, values, focused, font_size);
-    form.acknowledge(snap.map_or(0, |snap| snap.acked_action_seq));
+    let acked = snap.map_or(0, |snap| snap.acked_action_seq);
+    form.acknowledge(acked);
+    ctk::DirectDrag::reconcile_slot(&mut state.brush_settings.drag, 0, acked);
 }
 
 fn setting_row<'a>(host: &'a BrushSettingsHost, row: &'a BrushSettingRow) -> FormBlock<'a, DialogItem> {
@@ -397,6 +399,8 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         pull: None,
     };
 
+    let rect = layer_ui_kit::bounds_to_rect(view.bounds);
+    let bounds = state.brush_settings.drag.as_ref().map_or(rect, |d| d.clamped_rect([rect.width, rect.height], frame.viewport, frame.now_ns));
     if view.page == LibraryPage::Library && let Some(lib) = view.library.as_ref() {
         let compact = view.narrow || view.phone;
         let import_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT);
@@ -408,7 +412,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             close,
         ];
         let panel = FloatingPanel {
-            bounds: layer_ui_kit::bounds_to_rect(view.bounds),
+            bounds,
             narrow: compact,
             modal: view.dialog.modal,
             start: None,
@@ -487,7 +491,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         enabled: true,
     });
     let panel = FloatingPanel {
-        bounds: layer_ui_kit::bounds_to_rect(view.bounds), narrow: view.narrow || view.phone, modal: view.dialog.modal,
+        bounds, narrow: view.narrow || view.phone, modal: view.dialog.modal,
         start,
         eyebrow: &eyebrow, title: &view.title,
         title_tooltip: &view.name_tooltip,
@@ -895,17 +899,13 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         .and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
     let viewport = ctx.layout().viewport;
     let scale = ctx.layout().scale;
-    if pressed.is_some_and(|part| part.item == item(BrushItem::Grip)) || ctx.state().brush_settings.dragging {
-        let phase = match ev.phase {
-            PointerPhase::Down => ContactPhase::Down,
-            PointerPhase::Move => ContactPhase::Move,
-            PointerPhase::Up => ContactPhase::Up,
-            PointerPhase::Cancel | PointerPhase::Leave => ContactPhase::Cancel,
-        };
-        let host = &mut ctx.state_mut().brush_settings;
-        host.dragging = matches!(phase, ContactPhase::Down | ContactPhase::Move);
-        let update = Update::intent(AppIntent::from(brush(BrushSettingsAction::Drag { phase, position: ev.pos, viewport })));
-        return match phase { ContactPhase::Down => update.with_capture(), ContactPhase::Move => update, _ => update.with_release() };
+    let grip = pressed.filter(|part| part.item == item(BrushItem::Grip))
+        .map(|_| view(presented_snap(ctx)).map_or(ev.pos, |v| [v.bounds.x, v.bounds.y]));
+    let state = ctx.state_mut();
+    if let Some(step) = ctk::DirectDrag::track_slot(&mut state.brush_settings.drag, || grip.map(|a| ((), a)), ev, || state.shell.next_action_seq()) {
+        let phase = match step { ctk::DirectStep::Down => ContactPhase::Down, ctk::DirectStep::Move => ContactPhase::Move, ctk::DirectStep::Up => ContactPhase::Up, ctk::DirectStep::Cancel => ContactPhase::Cancel };
+        let update = Update::intent(AppIntent::from(brush(BrushSettingsAction::Drag { phase, position: ev.pos, viewport }))).with_rebuild();
+        return match step { ctk::DirectStep::Down => update.with_capture(), ctk::DirectStep::Move => update, _ => update.with_release() };
     }
     if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
         if down && let Some((part, hit)) = pressed.zip(hit)
@@ -1022,7 +1022,7 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
         return crate::brush_library::key(ctx, key);
     }
     if key.keysym == ctk::text_edit::KEYSYM_ESCAPE
-        && (ctx.state().brush_settings.form.has_contact() || ctx.state().brush_settings.dragging)
+        && (ctx.state().brush_settings.form.has_contact() || ctx.state().brush_settings.drag.as_ref().is_some_and(ctk::DirectDrag::is_held))
     {
         return Update::ignored();
     }

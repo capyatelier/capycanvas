@@ -515,7 +515,7 @@ pub(crate) fn update_snapshot(
         }
         for (id, _) in state.drawer_transitions.drain() { state.shell.glass.remove(GlassSurfaceId::Drawer(id)); }
     }
-    let ws_rec = state.workspace.reconcile(next.acked_action_seq);
+    let ws_rec = state.workspace.reconcile(now_ns, next.acked_action_seq);
     let bubble_reconciled = state.bubbles.interaction.reconcile(next.acked_action_seq);
     state.bubbles.retain_stamp_previews(&next);
     let prev_rename = state.panels.inline_rename_focus_node();

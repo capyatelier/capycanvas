@@ -417,7 +417,7 @@ pub enum DocumentTabDropOutcome {
 pub struct DocumentTabDragState {
     pub id: String,
     pub source_index: usize,
-    origin: [f32; 2],
+    motion: ctk::DirectDrag<usize>,
     strip_rect: Rect,
     order: Vec<String>,
     drag: Option<DocumentTabDrag>,
@@ -427,29 +427,17 @@ pub struct DocumentTabDragState {
     before_id: Option<String>,
     attached: bool,
     in_place: bool,
-    dragging: bool,
 }
 
 impl DocumentTabDragState {
     pub fn begin(id: String, order: Vec<String>, origin: [f32; 2], strip_rect: Rect) -> Option<Self> {
-        let source_index = order.iter().position(|t| t == &id)?;
-        let len = order.len();
-        let slot_w = if len == 0 { 0.0 } else { strip_rect.width / len as f32 };
-        let initial_before = order.get(source_index + 1).cloned();
+        let (source_index, len) = (order.iter().position(|t| t == &id)?, order.len());
+        let initial_x = strip_rect.x + source_index as f32 * if len == 0 { 0.0 } else { strip_rect.width / len as f32 };
+        let before_id = order.get(source_index + 1).cloned();
         Some(Self {
-            id,
-            source_index,
-            origin,
-            strip_rect,
-            order,
-            drag: None,
-            dragged_x: strip_rect.x + source_index as f32 * slot_w,
-            target_offsets: vec![0.0; len],
-            slides: Default::default(),
-            before_id: initial_before,
-            attached: true,
-            in_place: true,
-            dragging: false,
+            id, source_index, motion: ctk::DirectDrag::press(source_index, origin, [initial_x, strip_rect.y], None, 0, 0),
+            strip_rect, order, drag: None, dragged_x: initial_x, target_offsets: vec![0.0; len],
+            slides: Default::default(), before_id, attached: true, in_place: true,
         })
     }
 
@@ -457,31 +445,18 @@ impl DocumentTabDragState {
         Self::begin(id.to_owned(), tabs.iter().map(|tab| tab.id.clone()).collect(), origin, strip_rect)
     }
 
-    fn same_order(&self, current_tabs: &[layer_ui::DocumentTab]) -> bool {
-        self.order.iter().map(String::as_str).eq(current_tabs.iter().map(|tab| tab.id.as_str()))
-    }
-
-    pub fn visual_for(&self, current_tabs: &[layer_ui::DocumentTab], now_ns: u64) -> Option<(usize, f32, Vec<f32>)> {
-        (self.dragging && self.same_order(current_tabs)).then(|| self.visual_snapshot_at(now_ns))
-    }
-
-    pub fn interpolated_offsets(&self, now_ns: u64) -> Vec<f32> {
-        (0..self.target_offsets.len()).map(|index| self.slides.sample(&index, 0.0, now_ns)).collect()
-    }
-
-    pub fn visual_snapshot_at(&self, now_ns: u64) -> (usize, f32, Vec<f32>) {
-        (self.source_index, self.dragged_x, self.interpolated_offsets(now_ns))
-    }
-
-    pub fn slide_active_at(&self, now_ns: u64) -> bool {
-        self.dragging && self.slides.is_active(now_ns)
-    }
+    fn same_order(&self, current_tabs: &[layer_ui::DocumentTab]) -> bool { self.order.iter().map(String::as_str).eq(current_tabs.iter().map(|t| t.id.as_str())) }
+    pub fn visual_for(&self, current_tabs: &[layer_ui::DocumentTab], now_ns: u64) -> Option<(usize, f32, Vec<f32>)> { (self.motion.is_dragging() && self.same_order(current_tabs)).then(|| self.visual_snapshot_at(now_ns)) }
+    pub fn interpolated_offsets(&self, now_ns: u64) -> Vec<f32> { (0..self.target_offsets.len()).map(|index| self.slides.sample(&index, 0.0, now_ns)).collect() }
+    pub fn visual_snapshot_at(&self, now_ns: u64) -> (usize, f32, Vec<f32>) { (self.source_index, self.dragged_x, self.interpolated_offsets(now_ns)) }
+    pub fn slide_active_at(&self, now_ns: u64) -> bool { self.motion.is_dragging() && self.slides.is_active(now_ns) }
 
     pub fn pointer_move(&mut self, event: &ctk::PointerEvent) -> DocumentTabDragStep {
         let (pos, now_ns) = (event.pos, event.now_ns);
-        let delta = [pos[0] - self.origin[0], pos[1] - self.origin[1]];
-        if !self.dragging {
-            if !event.moved_past(self.origin) {
+        let origin = self.motion.origin();
+        let delta = [pos[0] - origin[0], pos[1] - origin[1]];
+        if !self.motion.is_dragging() {
+            if !event.moved_past(origin) {
                 return DocumentTabDragStep::Pending;
             }
             if tab_drag_moves_window(delta) {
@@ -505,16 +480,10 @@ impl DocumentTabDragState {
                     })
                     .collect();
                 let source_uid = (self.source_index + 1) as u64;
-                self.drag = DocumentTabDrag::new(
-                    &ids,
-                    source_uid,
-                    self.origin,
-                    &hits,
-                    rect_to_bounds(self.strip_rect),
-                );
-                self.dragging = self.drag.is_some();
+                self.drag = DocumentTabDrag::new(&ids, source_uid, origin, &hits, rect_to_bounds(self.strip_rect));
             }
         }
+        if self.drag.is_some() { self.motion.move_free(pos, event.device_ns, now_ns); }
         if let Some(drag) = &self.drag && let Some(slide) = drag.preview(pos) {
             self.dragged_x = slide.bounds.x;
             self.attached = slide.attached;
@@ -531,7 +500,7 @@ impl DocumentTabDragState {
     }
 
     pub fn finish(self, hovered: bool, current_tabs: &[layer_ui::DocumentTab]) -> DocumentTabDropOutcome {
-        if self.dragging {
+        if self.motion.is_dragging() {
             if self.attached && !self.in_place && self.same_order(current_tabs) {
                 DocumentTabDropOutcome::Reorder { id: self.id, before_id: self.before_id }
             } else {

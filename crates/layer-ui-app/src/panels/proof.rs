@@ -261,10 +261,10 @@ mod tests {
     #[test]
     fn double_click_arc_resets_the_proof_control() {
         let mut panel = ProofPanel::default();
-        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
+        let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
         let mut pctx = crate::panels::PanelEventCtx {
             panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, scale: 1.0, next_action_seq: &mut seq,
+            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,
         };
         let geom = ParameterDialGeometry::new(200.0).unwrap();
         let (arc_pt, dial_r, part) = (geom.arcs[0].point(0.5), Rect::new(0.0, 0.0, 200.0, 200.0), PanelPart::ProofDial { size: 200.0 });

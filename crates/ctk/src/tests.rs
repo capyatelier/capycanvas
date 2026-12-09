@@ -2418,11 +2418,12 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     let pressed = crate::click_button_pointer(&event(PointerPhase::Down).delivered(true, None, 0), || 7u32);
     assert_eq!((pressed.intents_vec(), pressed.capture), (vec![7], crate::dispatch::CaptureAction::Request));
 
-    let mut drag = Some(crate::OptimisticDrag::start(1u32, [10.0, 20.0]));
-    assert_eq!(drag.as_mut().unwrap().move_to([25.0, 40.0]), [15.0, 20.0]);
-    drag.as_mut().unwrap().release([25.0, 40.0], 5);
-    assert!(!crate::OptimisticDrag::reconcile(&mut drag, 4));
-    assert!(crate::OptimisticDrag::reconcile(&mut drag, 5));
+    let mut drag = Some(crate::DirectDrag::start(1u32, [10.0, 20.0], [10.0, 20.0], None, 0, 0));
+    assert_eq!(drag.as_mut().unwrap().move_free([25.0, 40.0], 8_000_000, 8_000_000), [25.0, 40.0]);
+    assert_eq!(drag.as_ref().unwrap().delta(), [15.0, 20.0]);
+    drag.as_mut().unwrap().release_free_at([25.0, 40.0], 16_000_000, 16_000_000, 5);
+    assert!(!crate::DirectDrag::reconcile_slot(&mut drag, 16_000_000, 4));
+    assert!(crate::DirectDrag::reconcile_slot(&mut drag, 16_000_000, 5));
     assert_eq!(
         crate::resize_rect_by_edges(Rect::new(100.0, 100.0, 200.0, 150.0), [30.0, -20.0], [120.0, 80.0], [true, false, true, false]),
         Rect::new(130.0, 80.0, 170.0, 170.0)
@@ -3581,7 +3582,7 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
         assert_eq!(steps, [ReorderStep::Moved([120., 20.]), end]);
         assert_eq!(ghost, Some(if cancel { tile } else { tile.translate(130., 0.) }));
         assert!(!components.has_capture());
-        assert!(components.iter().next().unwrap().drag.is_some_and(|d| d.drag.is_acknowledged(if cancel { 0 } else { 7 })));
+        assert!(components.iter().next().unwrap().drag.is_some_and(|d| d.is_confirmed(if cancel { 0 } else { 7 })));
     }
 
     let list = Rect::new(0., 100., 200., 300.);

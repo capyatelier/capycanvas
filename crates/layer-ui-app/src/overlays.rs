@@ -252,7 +252,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
 
 pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent)
     -> Option<ctk::DirectionalClaim<crate::scene::CapyComponent>> {
-    if !ctk::SwipeTrack::accepts(ev.source) || leaf.owner != ComponentKey::Popups { return None; }
+    if !ctk::DirectSwipe::<()>::accepts_source(ev.source) || leaf.owner != ComponentKey::Popups { return None; }
     let state = ctx.state();
     let (sheet, _) = state.snapshot.as_deref().filter(|snap| snap.progress.is_none()).and_then(OpenDialog::of)?.swipe(single_pane(state))?;
     let travel = if sheet {

@@ -341,8 +341,10 @@ impl HostState {
         f: impl FnOnce(&mut dyn PanelModule, &mut PanelEventCtx<'_>) -> R,
     ) -> Option<R> {
         let had_rename = self.panels.mount_has_inline_rename(mount);
+        let area = crate::bubbles::bubble_work_area(self.snapshot.as_deref(), layout.resolved.as_deref(), layout.viewport);
+        self.bubbles.interaction.set_work_area(area);
         let result = {
-            let mut ctx = panel_event_ctx(self.panels.is_primary(mount), self.snapshot.as_deref(), layout, mount, scroll_offsets, &mut self.shell.next_action_seq);
+            let mut ctx = panel_event_ctx(self.panels.is_primary(mount), self.snapshot.as_deref(), layout, mount, scroll_offsets, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
             f(self.panels.get_mut_by_mount(mount)?, &mut ctx)
         };
         let has_rename = self.panels.mount_has_inline_rename(mount);
@@ -516,7 +518,9 @@ impl<'a> CapyEventCtx<'a> {
         f: impl FnOnce(&mut crate::panels::AppSliderGroup, &mut PanelEventCtx<'_>) -> ctk::Update<AppIntent>,
     ) -> ctk::Update<AppIntent> {
         let state = &mut *self.state;
-        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), state.snapshot.as_deref(), &self.layout, mount, self.scroll_offsets, &mut state.shell.next_action_seq);
+        let area = crate::bubbles::bubble_work_area(state.snapshot.as_deref(), self.layout.resolved.as_deref(), self.layout.viewport);
+        state.bubbles.interaction.set_work_area(area);
+        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), state.snapshot.as_deref(), &self.layout, mount, self.scroll_offsets, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
         f(&mut state.configuration_sliders, &mut ctx)
     }
     pub(crate) fn with_panel(
@@ -527,11 +531,12 @@ impl<'a> CapyEventCtx<'a> {
     }
 }
 fn panel_event_ctx<'a>(
-    is_primary: bool, snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset], next_action_seq: &'a mut u64,
+    is_primary: bool, snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset],
+    next_action_seq: &'a mut u64, bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 ) -> PanelEventCtx<'a> {
     PanelEventCtx {
         panel_mount: mount, is_primary, snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
-        scroll_bindings: &layout.scroll_bindings, scale: layout.scale, next_action_seq,
+        scroll_bindings: &layout.scroll_bindings, scale: layout.scale, next_action_seq, bubbles,
     }
 }
 pub(crate) fn empty_event_ctx(state: &mut HostState) -> CapyEventCtx<'_> {

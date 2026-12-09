@@ -1,7 +1,8 @@
 use ctk_scene::{Radii, Rect, ShapeKind};
 
 use crate::component::GestureOffers;
-use crate::dispatch::{OptimisticDrag, PointerEvent, PointerPhase, PointerSource};
+use crate::dispatch::{PointerEvent, PointerPhase, PointerSource};
+use crate::drag::DirectDrag;
 use crate::paint::{OverlayScope, PaintCtx};
 use crate::style::{Border, ReorderCatalog};
 use crate::update::Update;
@@ -110,7 +111,7 @@ pub enum ReorderStep { Moved([f32; 2]), Dropped([f32; 2]), Cancelled }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ReorderDrag<S> {
-    pub drag: OptimisticDrag<S>,
+    pub drag: DirectDrag<S>,
     pub grab: Rect,
     contact: PointerSource,
     moved_ns: u64,
@@ -118,13 +119,14 @@ pub struct ReorderDrag<S> {
 
 impl<S> ReorderDrag<S> {
     pub fn pickup(source: S, event: &PointerEvent, grab: Rect) -> Self {
-        Self { drag: OptimisticDrag::start(source, event.pos), grab, contact: event.source, moved_ns: event.now_ns }
+        Self { drag: DirectDrag::pointer(source, event, [grab.x, grab.y]), grab, contact: event.source, moved_ns: event.now_ns }
     }
 
-    pub fn source(&self) -> &S { &self.drag.kind }
-    pub fn press(&self) -> [f32; 2] { self.drag.origin }
-    pub fn point(&self) -> [f32; 2] { self.drag.current }
+    pub fn source(&self) -> &S { &self.drag.payload }
+    pub fn press(&self) -> [f32; 2] { self.drag.origin() }
+    pub fn point(&self) -> [f32; 2] { self.drag.current() }
     pub fn is_released(&self) -> bool { self.drag.is_released() }
+    pub fn is_confirmed(&self, acked_seq: u64) -> bool { self.drag.is_confirmed(acked_seq) }
 
     pub fn ghost(&self) -> Rect {
         let [dx, dy] = self.drag.delta();
@@ -137,15 +139,15 @@ impl<S> ReorderDrag<S> {
         match event.phase {
             PointerPhase::Down => Update::consumed(),
             PointerPhase::Move => {
-                self.drag.move_to(event.pos);
+                self.drag.move_free(event.pos, event.device_ns, event.now_ns);
                 Update::intent(ReorderStep::Moved(event.pos)).with_rebuild()
             }
             PointerPhase::Up => {
-                self.drag.release(event.pos, seq());
+                self.drag.release_free_at(event.pos, event.device_ns, event.now_ns, seq());
                 Update::intent(ReorderStep::Dropped(event.pos)).with_release().with_rebuild()
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                self.drag.release(self.drag.origin, 0);
+                self.drag.cancel(0);
                 Update::intent(ReorderStep::Cancelled).with_release().with_rebuild()
             }
         }
@@ -153,7 +155,7 @@ impl<S> ReorderDrag<S> {
 
     pub fn edge_scroll(&mut self, viewport: Rect, now_ns: u64) -> f32 {
         let elapsed = now_ns.saturating_sub(std::mem::replace(&mut self.moved_ns, now_ns)).min(EDGE_SCROLL_MAX_STEP_NS);
-        let [x, y] = self.drag.current;
+        let [x, y] = self.drag.current();
         if self.drag.is_released() || x < viewport.x || x > viewport.max_x() { return 0.0; }
         let direction = if (viewport.y - EDGE_SCROLL_OUTSIDE..viewport.y + EDGE_SCROLL_BAND).contains(&y) { -1.0 }
             else if (viewport.max_y() - EDGE_SCROLL_BAND..=viewport.max_y() + EDGE_SCROLL_OUTSIDE).contains(&y) { 1.0 }

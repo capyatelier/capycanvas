@@ -19,7 +19,6 @@ use layer_ui_kit::components::controls::{
 use layer_ui_kit::components::layer_row::paint_layer_drop_hint;
 
 use crate::a11y::{BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, TOOL_GROUP_BASE};
-use crate::bubbles::BubblePull;
 use crate::hit::{ComponentKey, PanelSlot};
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
@@ -64,7 +63,7 @@ impl ToolSetPanel {
             chip_rects: RefCell::new(Vec::new()),
         }
     }
-    pub(crate) fn is_tearing(&self) -> bool { self.press.as_ref().is_some_and(|press| press.pull.is_pulled()) }
+    pub(crate) fn is_tearing(&self) -> bool { self.press.as_ref().is_some_and(|press| press.pulled) }
     pub(super) fn view(panel: Panel, snapshot: &UiSnapshot) -> &ToolSetView {
         snapshot.brush.tool_panels.view(panel, &snapshot.brush.tool_set)
     }
@@ -76,19 +75,20 @@ impl ToolSetPanel {
 }
 
 struct ChoicePress {
-    pull: BubblePull,
+    grab: BubbleGrab,
     reorder: ctk::ReorderDrag<ChoiceDragKind>,
     choice_key: u64,
     source: ComponentKey,
     label: String,
     panel_bounds: Rect,
+    pulled: bool,
     internal_drag: bool,
     drop: Option<ToolSetDrop>,
 }
 
 impl ChoicePress {
     fn same_choice(&self, part: &PanelPart) -> bool {
-        matches!(part, PanelPart::ToolChoice { key, grab, source, .. } if *grab == self.pull.grab && *source == self.source && *key == self.choice_key)
+        matches!(part, PanelPart::ToolChoice { key, grab, source, .. } if *grab == self.grab && *source == self.source && *key == self.choice_key)
     }
 }
 
@@ -120,7 +120,7 @@ impl PanelModule for ToolSetPanel {
                 }
                 ToolSetPart::Plus(rect) => paint_plus_chip(ctx, rect),
             });
-            if let Some(press) = self.press.as_ref().filter(|p| p.internal_drag && !p.pull.is_pulled()) {
+            if let Some(press) = self.press.as_ref().filter(|p| p.internal_drag) {
                 match press.drop {
                     Some(ToolSetDrop::MoveBrush { rect, .. }) => {
                         let local = rect.translate(0.0, offset);
@@ -152,7 +152,7 @@ impl PanelModule for ToolSetPanel {
             }
             ctx.with_scroll_at(viewport, content_height, offset_override, |ctx, scope| draw(ctx, scope.offset_y));
         } else { draw(ctx, 0.); }
-        if let Some(press) = self.press.as_ref().filter(|p| p.internal_drag && !p.pull.is_pulled()) {
+        if let Some(press) = self.press.as_ref().filter(|p| p.internal_drag) {
             paint_tool_set_drag_ghost(&mut ctx.paint, ctx.theme, press.reorder.point(), &press.label);
         }
     }
@@ -166,15 +166,10 @@ impl PanelModule for ToolSetPanel {
                     if let Some(PanelPart::ToolChoice { key, action, grab, source }) = part &&
                         let Some((_, bounds)) = ctx.hits.hit_path(event.pos, ctx.scroll_offsets).find(|(r, _)| r.owner == *source) {
                         let (kind, label) = choice_drag_info(self.panel, ctx.snapshot, action, *grab);
+                        ctx.bubbles.press_pull(*grab, event, bounds);
                         self.press = Some(ChoicePress {
-                            pull: BubblePull::press(*grab, event, bounds),
-                            reorder: ctk::ReorderDrag::pickup(kind, event, hit_rect),
-                            choice_key: *key,
-                            source: *source,
-                            label,
-                            panel_bounds: bounds,
-                            internal_drag: false,
-                            drop: None,
+                            grab: *grab, reorder: ctk::ReorderDrag::pickup(kind, event, hit_rect), choice_key: *key,
+                            source: *source, label, panel_bounds: bounds, pulled: false, internal_drag: false, drop: None,
                         });
                         return Update::consumed().with_capture();
                     }
@@ -182,17 +177,19 @@ impl PanelModule for ToolSetPanel {
                 let Some(press) = self.press.as_mut() else {
                     return dispatch_standard_panel_event(Some(scroll), None, PanelEvent::Pointer { event, part, hit_rect, ctx });
                 };
-                if press.pull.contact() != event.source { return Update::consumed(); }
-                if event.phase == PointerPhase::Move && !press.pull.is_pulled() {
+                if !press.reorder.drag.accepts(event.source) { return Update::consumed(); }
+                let pulling = ctx.bubbles.is_pulling();
+                if event.phase == PointerPhase::Move && !pulling {
                     let hit = ctx.parts.panel_hit(ctx.panel_mount, &PanelPartKey::Action(press.choice_key));
                     if !hit.and_then(|h| ctx.parts.with_panel(h, |_, part| press.same_choice(part))).unwrap_or(false) {
                         self.press = None;
+                        ctx.bubbles.cancel_pull();
                         return scroll.cancel_drag().with_release();
                     }
                 }
                 let inside = press.panel_bounds.contains(event.pos);
                 let kind = *press.reorder.source();
-                if inside && !press.pull.is_pulled() && !matches!(kind, ChoiceDragKind::Other)
+                if inside && !pulling && !matches!(kind, ChoiceDragKind::Other)
                     && (press.internal_drag || event.moved_past(press.reorder.press()))
                 {
                     let chips = self.chip_rects.borrow();
@@ -213,6 +210,7 @@ impl PanelModule for ToolSetPanel {
                             Some(ctk::ReorderStep::Moved(_)) => Update::consumed().with_rebuild(),
                             Some(ctk::ReorderStep::Dropped(_)) => {
                                 let finished = self.press.take().unwrap();
+                                ctx.bubbles.cancel_pull();
                                 let mut upd = Update::consumed().with_release().with_rebuild();
                                 match (*finished.reorder.source(), finished.drop) {
                                     (ChoiceDragKind::Brush(id), Some(ToolSetDrop::MoveBrush { set, .. })) => {
@@ -237,6 +235,7 @@ impl PanelModule for ToolSetPanel {
                             }
                             Some(ctk::ReorderStep::Cancelled) => {
                                 self.press = None;
+                                ctx.bubbles.cancel_pull();
                                 Update::consumed().with_release().with_rebuild()
                             }
                             None => Update::consumed(),
@@ -247,10 +246,11 @@ impl PanelModule for ToolSetPanel {
                     press.internal_drag = false;
                     press.drop = None;
                 }
-                let (step, mut update) = press.pull.track(event);
+                let (live, placements) = ctx.snapshot.map_or((&[][..], &[][..]), |s| (&s.bubbles[..], &s.bubble_placements[..]));
+                let (step, mut update) = ctx.bubbles.track_pull(event, live, placements, || { *ctx.next_action_seq += 1; *ctx.next_action_seq - 1 });
                 let click = (step == ctk::PullStep::Clicked).then(|| part.filter(|part| press.same_choice(part))).flatten();
                 match step {
-                    ctk::PullStep::Pulled => { let mut pulled = scroll.cancel_drag(); pulled.merge(update); return pulled; }
+                    ctk::PullStep::Pulled => { press.pulled = true; let mut pulled = scroll.cancel_drag(); pulled.merge(update); return pulled; }
                     ctk::PullStep::Pending | ctk::PullStep::Following => return update,
                     ctk::PullStep::Cancelled => update.merge(scroll.cancel_drag()),
                     ctk::PullStep::Clicked | ctk::PullStep::Released => {}
@@ -266,6 +266,7 @@ impl PanelModule for ToolSetPanel {
             PanelEvent::LongPress { event, part, hit_rect, ctx } => match choice_menu(choice_at(ctx, event.pos), ctx, Some(event.pos)) {
                 Some(update) => {
                     self.press = None;
+                    ctx.bubbles.cancel_pull();
                     update.with_release()
                 }
                 None => dispatch_standard_panel_event(Some(scroll), None, PanelEvent::LongPress { event, part, hit_rect, ctx }),

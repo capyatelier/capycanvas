@@ -220,7 +220,7 @@ impl HeaderEditDrag {
         })
     }
 
-    pub fn is_acknowledged(&self, acked_seq: u64) -> bool { self.reorder.drag.is_acknowledged(acked_seq) }
+    pub fn is_confirmed(&self, acked_seq: u64) -> bool { self.reorder.is_confirmed(acked_seq) }
 
     pub fn is_dropped(&self) -> bool { self.reorder.is_released() }
 }

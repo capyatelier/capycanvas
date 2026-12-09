@@ -26,7 +26,7 @@ pub enum CalibrationItem { Grip, Close, Curve, Sensitivity, Spacer, Axes, Reset,
 #[derive(Default)]
 pub(crate) struct CalibrationHost {
     pub(crate) form: FormHost<DialogItem>,
-    dragging: bool,
+    drag: Option<ctk::DirectDrag<()>>,
     points: usize,
 }
 
@@ -74,6 +74,7 @@ pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool { Calibration::of(ctx.frame().s
 pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Option<accesskit::NodeId>, font_size: f32) {
     let page = Calibration::of(snap).map_or(0, |calibration| ctk::hash_key(("calibration", calibration.tilt().is_some())));
     state.calibration.form.sync((page, 0), std::iter::empty(), focused, font_size);
+    ctk::DirectDrag::reconcile_slot(&mut state.calibration.drag, 0, snap.map_or(0, |s| s.acked_action_seq));
 }
 
 fn form<'a>(calibration: Calibration<'a>) -> Form<'a, DialogItem> {
@@ -104,11 +105,12 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     let (frame, state) = (ctx.frame(), ctx.state());
     let Some(calibration) = Calibration::of(frame.snapshot) else { return };
     let panel = calibration.panel();
+    let rect = layer_ui_kit::bounds_to_rect(panel.bounds);
     let floating = FloatingPanel {
         id: FloatingPanelId::Calibration,
         motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::Calibration.node())), present: ctk::Presented::Panel, pull: None },
         page: state.calibration.form.page(state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::Calibration.node()))),
-        bounds: layer_ui_kit::bounds_to_rect(panel.bounds), narrow: false, modal: panel.dialog.modal,
+        bounds: state.calibration.drag.as_ref().map_or(rect, |d| d.clamped_rect([rect.width, rect.height], frame.viewport, frame.now_ns)), narrow: false, modal: panel.dialog.modal,
         start: None,
         eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, title_tooltip: "", title_part: None, title_picker: None, name: None, name_error: None, rename: None,
         grip: part(CalibrationItem::Grip, FormTarget::Activate),
@@ -166,15 +168,6 @@ fn activate(calibration: Calibration<'_>, part: FormPart<DialogItem>) -> Option<
     })
 }
 
-fn contact_phase(phase: PointerPhase) -> ContactPhase {
-    match phase {
-        PointerPhase::Down => ContactPhase::Down,
-        PointerPhase::Move => ContactPhase::Move,
-        PointerPhase::Up => ContactPhase::Up,
-        PointerPhase::Cancel | PointerPhase::Leave => ContactPhase::Cancel,
-    }
-}
-
 fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
     let snap = ctx.state().snapshot.clone();
     let Some(calibration) = Calibration::of(snap.as_deref()) else { return update.flat_map(|_| Update::consumed()) };
@@ -213,11 +206,12 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
     let viewport = ctx.layout().viewport;
     let snap = ctx.state().snapshot.clone();
     let Some(calibration) = Calibration::of(snap.as_deref()) else { return Update::ignored() };
-    if pressed.is_some_and(|(part, _)| part.item == item(CalibrationItem::Grip)) || ctx.state().calibration.dragging {
-        let phase = contact_phase(ev.phase);
-        ctx.state_mut().calibration.dragging = matches!(phase, ContactPhase::Down | ContactPhase::Move);
-        let update = Update::intent(AppIntent::from(calibration.action(PressureCalibrationAction::Drag { phase, position: ev.pos, viewport })));
-        return match phase { ContactPhase::Down => update.with_capture(), ContactPhase::Move => update, _ => update.with_release() };
+    let grip = pressed.filter(|(part, _)| part.item == item(CalibrationItem::Grip)).map(|_| [calibration.panel().bounds.x, calibration.panel().bounds.y]);
+    let state = ctx.state_mut();
+    if let Some(step) = ctk::DirectDrag::track_slot(&mut state.calibration.drag, || grip.map(|a| ((), a)), ev, || state.shell.next_action_seq()) {
+        let phase = match step { ctk::DirectStep::Down => ContactPhase::Down, ctk::DirectStep::Move => ContactPhase::Move, ctk::DirectStep::Up => ContactPhase::Up, ctk::DirectStep::Cancel => ContactPhase::Cancel };
+        let update = Update::intent(AppIntent::from(calibration.action(PressureCalibrationAction::Drag { phase, position: ev.pos, viewport }))).with_rebuild();
+        return match step { ctk::DirectStep::Down => update.with_capture(), ctk::DirectStep::Move => update, _ => update.with_release() };
     }
     let focused = ctx.focused();
     let state = ctx.state_mut();

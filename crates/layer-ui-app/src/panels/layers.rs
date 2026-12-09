@@ -100,7 +100,7 @@ struct LayerRowDrag {
     workspace: Option<String>,
     id: u64,
     thumbnail_rect: Rect,
-    origin: [f32; 2],
+    drag: ctk::DirectDrag<u64>,
     swipe: LayerSwipePolicy,
     swipe_origin: f32,
     swipe_rest: f32,
@@ -325,8 +325,8 @@ impl LayersPanel {
     pub(crate) fn rename_focus_node(&self) -> NodeId { self.rename.node() }
     pub(crate) fn set_inline_rename_text(&mut self, text: &str) { self.rename.set_text(text); }
     pub(crate) fn sync_rename_box(&mut self) { self.rename.sync_box(); }
-    fn active_drag_id(&self) -> Option<u64> {
-        self.row_drag.as_ref().filter(|d| d.can_reorder && d.motion == RowMotion::Reorder).map(|d| d.id)
+    fn active_drag_row(&self) -> Option<(u64, [f32; 2])> {
+        self.row_drag.as_ref().filter(|d| d.can_reorder && d.motion == RowMotion::Reorder).map(|d| (d.id, d.drag.delta()))
     }
     fn drop_hint(&self, snapshot: &UiSnapshot) -> Option<LayerDropHint> {
         self.row_drag.as_ref()?.owner_hint(snapshot)
@@ -394,7 +394,9 @@ impl LayersPanel {
                     let at_rest = swipe_origin == 0.;
                     let can_reorder = geometry.is_some() && layer.is_some_and(|l| l.can_drag(source, handle, at_rest));
                     self.row_drag = Some(LayerRowDrag {
-                        document, id, contact: ctx.alloc_action_seq(), workspace: ctx.snapshot.and_then(|s| s.layout.workspace_id.clone()), thumbnail_rect: geometry.as_ref().map_or(Rect::ZERO, |g| g.thumb), origin: event.pos,
+                        document, id, contact: ctx.alloc_action_seq(), workspace: ctx.snapshot.and_then(|s| s.layout.workspace_id.clone()),
+                        thumbnail_rect: geometry.as_ref().map_or(Rect::ZERO, |g| g.thumb),
+                        drag: ctk::DirectDrag::press(id, event.pos, [hit_r.x, hit_r.y], Some(event.source), event.device_ns, event.now_ns),
                         swipe, swipe_origin, swipe_rest, can_reorder, prefer_drag: handle && can_reorder, right_swipe, tap_action,
                         motion: RowMotion::Tap, preview: None, hint: None,
                     });
@@ -410,10 +412,11 @@ impl LayersPanel {
             PointerPhase::Move => {
                 let Some(drag) = self.row_drag.as_mut() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
                 let mut resp = Update::consumed();
-                let dx = event.pos[0] - drag.origin[0];
+                let origin = drag.drag.origin();
+                let dx = event.pos[0] - origin[0];
                 let starting = drag.motion == RowMotion::Tap;
                 if starting {
-                    let Some(axis) = event.drag_axis(drag.origin) else { return resp };
+                    let Some(axis) = event.drag_axis(origin) else { return resp };
                     let can_swipe = if dx < 0. { drag.swipe.can_reveal() } else { drag.swipe.can_swipe_right(drag.swipe_origin) };
                     drag.motion = if axis == GestureAxis::Horizontal && allows_drag_scroll(event.source) && !drag.prefer_drag && can_swipe {
                         RowMotion::Swipe
@@ -428,6 +431,7 @@ impl LayersPanel {
                         resp.rebuild = true;
                     }
                     RowMotion::Reorder => {
+                        drag.drag.move_free(event.pos, event.device_ns, event.now_ns);
                         let candidate = drag.can_reorder.then(|| drop_target_at(ctx, drag.id, event.pos)).flatten()
                             .zip(ctx.snapshot);
                         let same = match (&drag.preview, candidate) {
@@ -569,7 +573,7 @@ impl PanelModule for LayersPanel {
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let state = LayersPaintState {
             thumbnails: &ctx.shared.layer_thumbnails, swipe: &self.swipe,
-            dragging_id: self.active_drag_id(), drop_hint: self.drop_hint(ctx.snapshot).or(ctx.file_drop),
+            drag_row: self.active_drag_row(), drop_hint: self.drop_hint(ctx.snapshot).or(ctx.file_drop),
             numbers: &self.numbers, inline_rename: self.inline_rename_editor(),
             committed_rename: self.rename.committed(),
         };
@@ -614,7 +618,7 @@ impl PanelModule for LayersPanel {
 struct LayersPaintState<'a> {
     thumbnails: &'a HashMap<(u64, bool), (u64, u64)>,
     swipe: &'a SwipeReveal<(u64, u64)>,
-    dragging_id: Option<u64>,
+    drag_row: Option<(u64, [f32; 2])>,
     drop_hint: Option<LayerDropHint>,
     inline_rename: Option<(u64, &'a TextField)>,
     committed_rename: Option<(u64, &'a str)>,
@@ -700,7 +704,7 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
             let layout = LayerRowLayout { idx, row_r, list_node, compact, swipe, progress: swipe_progress(offset, swipe.reveal_width(), SWIPE_ACTION_WIDTH) };
             let (row_rename, thumb_r) = paint_layer_row(ctx, state, layer, layout);
             if row_rename.is_some() { rename_box = row_rename; }
-            if state.dragging_id == Some(layer.id) { paint_layer_drag_ghost(&mut ctx.paint, ctx.theme, row_r, &layer.label); }
+            if state.drag_row.is_some_and(|(id, _)| id == layer.id) { paint_layer_drag_ghost(&mut ctx.paint, ctx.theme, row_r, &layer.label); }
             if let Some(hint) = state.drop_hint && hint.target == layer.id {
                 paint_layer_drop_hint(&mut ctx.paint, ctx.theme, row_r, thumb_r, hint.position);
             }
@@ -841,7 +845,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     let mask_tex = view.slots.mask.and_then(|_| layer.mask_id.and_then(|id| resolve_thumbnail(ctx, state.thumbnails, id, layer.mask_revision, true)));
     let loc = (!ctx.output.inventory.is_empty()).then_some(ctx.snapshot.settings.localization.as_ref());
     ctx.with_inventory(|paint, theme, record|
-        view.paint(paint, theme, loc, &interaction, thumb_tex, mask_tex, state.dragging_id == Some(layer.id), record));
+        view.paint(paint, theme, loc, &interaction, thumb_tex, mask_tex, state.drag_row.is_some_and(|(id, _)| id == layer.id), record));
 
     if idx < 512 && ctx.declares_a11y() && body_hit.is_some() {
         let ids = LayerRowSemantics { platform: ctx.snapshot.settings.platform, list: list_node, row: row_node, rename: rn };
@@ -1191,10 +1195,10 @@ mod tests {
     #[test]
     fn footer_more_mask_ctrl_click_and_sel_shift_click_wire_actions() {
         let mut panel = LayersPanel::new(ScrollAreaKey(1), None);
-        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
+        let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
         let mut pctx = PanelEventCtx {
             panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, scale: 1.0, next_action_seq: &mut seq,
+            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,
         };
         let mut ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [400.0, 400.0], 0);
         ev.modifiers = KeyModifiers { ctrl: true, shift: true, ..KeyModifiers::default() };

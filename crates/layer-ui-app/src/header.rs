@@ -117,7 +117,7 @@ enum HeaderPress {
     Tab(Box<DocumentTabDragState>, Option<PressGrant>),
     MiddleClose(String),
     Zen([f32; 2], Option<PressGrant>),
-    Pull(crate::bubbles::BubblePull),
+    Pull,
 }
 
 #[derive(Default)]
@@ -143,7 +143,7 @@ impl HeaderComponent {
     pub(crate) fn has_tab_drag(&self) -> bool { self.tab_drag().is_some() || self.edit_drag().is_some() }
 
     pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
-        if self.edit_drag().is_some_and(|drag| drag.is_acknowledged(inputs.read(|ctx| ctx.frame().snapshot.map_or(0, |s| s.acked_action_seq)))) {
+        if self.edit_drag().is_some_and(|drag| drag.is_confirmed(inputs.read(|ctx| ctx.frame().snapshot.map_or(0, |s| s.acked_action_seq)))) {
             self.press = None;
         }
         (self.painted, self.slide_active) = self.paint(inputs, out);
@@ -230,21 +230,24 @@ impl HeaderComponent {
             .unwrap_or_else(|| if down { Update::ignored() } else { Update::ignored().with_release() })
     }
 
-    fn pull_tool(&mut self, ctx: &CapyEventCtx<'_>, part: Option<&HeaderPart>, event: &PointerEvent) -> Option<Update<AppIntent>> {
+    fn pull_tool(&mut self, ctx: &mut CapyEventCtx<'_>, part: Option<&HeaderPart>, event: &PointerEvent) -> Option<Update<AppIntent>> {
         use ctk::PullStep as S;
         if event.phase == PointerPhase::Down {
             let editing = ctx.state().snapshot.as_deref().is_none_or(|snap| snap.customization.header_editing);
             let header = ctx.layout().resolved.as_ref().map(|resolved| Rect::new(0., 0., event.viewport[0], resolved.work_area.y));
             self.press = match (part, header, editing) {
                 (Some(HeaderPart::Item { id, item: HeaderItem::Tool { control } }), Some(header), false)
-                    if layer_ui::BubbleSource::for_control(*control).is_some() =>
-                    Some(HeaderPress::Pull(crate::bubbles::BubblePull::press(layer_ui::BubbleGrab::Header { id: *id }, event, header))),
+                    if layer_ui::BubbleSource::for_control(*control).is_some() => {
+                    ctx.state_mut().bubbles.interaction.press_pull(layer_ui::BubbleGrab::Header { id: *id }, event, header);
+                    Some(HeaderPress::Pull)
+                }
                 _ => None,
             };
             return None;
         }
-        let Some(HeaderPress::Pull(pull)) = self.press.as_mut() else { return None };
-        let (step, update) = pull.track(event);
+        let Some(HeaderPress::Pull) = self.press else { return None };
+        let layout = ctx.layout_arc();
+        let (step, update) = crate::bubbles::BubblesController::track_pull_in(ctx.state_mut(), &layout, event);
         if matches!(step, S::Clicked | S::Released | S::Cancelled) { self.press = None; }
         (step != S::Clicked).then_some(update)
     }
@@ -314,7 +317,7 @@ impl HeaderComponent {
                         grant.take()
                     }
                     HeaderPress::MiddleClose(_) => return Some(Update::consumed()),
-                    HeaderPress::Edit(_) | HeaderPress::Pull(_) => return None,
+                    HeaderPress::Edit(_) | HeaderPress::Pull => return None,
                 };
                 self.press = None;
                 Some(grant.map_or_else(|| Update::consumed().with_release(),
@@ -323,7 +326,7 @@ impl HeaderComponent {
             PointerPhase::Up => {
                 let press = self.press.take()?;
                 let intent = match press {
-                    press @ (HeaderPress::Edit(_) | HeaderPress::Pull(_)) => { self.press = Some(press); return None }
+                    press @ (HeaderPress::Edit(_) | HeaderPress::Pull) => { self.press = Some(press); return None }
                     HeaderPress::MiddleClose(id) => hovered.then_some(AppIntent::Session(SessionCommand::CloseDrawingTab(id))),
                     HeaderPress::Zen(..) => hovered.then_some(AppIntent::from(UiAction::Invoke { command: CommandId::ZenMode })),
                     HeaderPress::Tab(drag, _) => {
@@ -337,7 +340,7 @@ impl HeaderComponent {
                 };
                 Some(intent.map_or_else(|| Update::consumed().with_release(), |intent| Update::intent(intent).with_release()))
             }
-            PointerPhase::Cancel | PointerPhase::Leave if matches!(self.press, Some(HeaderPress::Pull(_))) => None,
+            PointerPhase::Cancel | PointerPhase::Leave if matches!(self.press, Some(HeaderPress::Pull)) => None,
             PointerPhase::Cancel | PointerPhase::Leave => self.press.take().map(|_| Update::consumed().with_release()),
         }
     }

@@ -387,55 +387,6 @@ pub enum Effect {
     OpenUri(String),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct OptimisticDrag<K> {
-    pub kind: K,
-    pub origin: [f32; 2],
-    pub current: [f32; 2],
-    pub release_pending_seq: Option<u64>,
-}
-
-impl<K> OptimisticDrag<K> {
-    pub fn start(kind: K, origin: [f32; 2]) -> Self {
-        Self { kind, origin, current: origin, release_pending_seq: None }
-    }
-
-    pub fn is_released(&self) -> bool {
-        self.release_pending_seq.is_some()
-    }
-
-    pub fn delta(&self) -> [f32; 2] {
-        [self.current[0] - self.origin[0], self.current[1] - self.origin[1]]
-    }
-
-    pub fn distance(&self) -> f32 {
-        let d = self.delta();
-        d[0].hypot(d[1])
-    }
-
-    pub fn move_to(&mut self, pos: [f32; 2]) -> [f32; 2] {
-        self.current = pos;
-        self.delta()
-    }
-
-    pub fn release(&mut self, pos: [f32; 2], seq: u64) {
-        self.current = pos;
-        self.release_pending_seq = Some(seq);
-    }
-
-    pub fn is_acknowledged(&self, acked_seq: u64) -> bool {
-        self.release_pending_seq.is_some_and(|seq| seq <= acked_seq)
-    }
-
-    pub fn reconcile(slot: &mut Option<Self>, acked_seq: u64) -> bool {
-        if slot.as_ref().is_some_and(|d| d.is_acknowledged(acked_seq)) {
-            *slot = None;
-            true
-        } else { false }
-    }
-
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingOptimistic<T> {
     value: T,

@@ -45,35 +45,23 @@ pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) 
     UiAction::MeasureColumnDrawers { measurements }
 }
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DrawerSwipe { pub(crate) id: DrawerId, pub(crate) panel: Panel, origin: f32, inward: f32, travel: f32, settle: ctk::DragSettle }
-
+pub(crate) struct DrawerSwipe { swipe: ctk::DirectSwipe<(DrawerId, Panel)>, travel: f32 }
 impl DrawerSwipe {
     pub(crate) fn press(id: DrawerId, panel: Panel, origin: f32, inward: f32, device_ns: u64, now_ns: u64) -> Self {
-        let mut settle = ctk::DragSettle::at(0.0);
-        settle.press_at(device_ns, now_ns);
-        Self { id, panel, origin, inward, travel: f32::MAX, settle }
+        Self { swipe: ctk::DirectSwipe::press((id, panel), origin, inward, 0.0, device_ns, now_ns), travel: f32::MAX }
     }
-
+    pub(crate) fn id(&self) -> DrawerId { self.swipe.payload.0 }
+    pub(crate) fn panel(&self) -> Panel { self.swipe.payload.1 }
     fn spec(&self) -> ctk::SettleSpec {
         ctk::SettleSpec { free: [0.0, self.travel], below: ctk::settle::Zone::Locked, above: ctk::settle::Zone::Locked, detents: Vec::new(),
             snaps: ctk::SnapPoints::Points(vec![0.0, self.travel]), spring: CAPY_METRICS.motion.navigation, fling_velocity: self.travel * 0.5, deceleration: 0.0 }
     }
-
-    pub(crate) fn drag(&mut self, x: f32, device_ns: u64, now_ns: u64, reduced: bool) {
-        let spec = self.spec();
-        self.settle.drag_at(&spec, (x - self.origin) * self.inward, device_ns, now_ns, reduced);
-    }
-
-    pub(crate) fn release(&mut self, x: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> bool {
-        let spec = self.spec();
-        let raw = x.map(|pos| (pos - self.origin) * self.inward);
-        self.settle.release_at(&spec, raw, device_ns, now_ns, reduced) > 0.0
-    }
-
-    pub(crate) fn held(&self) -> bool { self.settle.is_held() }
+    pub(crate) fn drag(&mut self, x: f32, device_ns: u64, now_ns: u64, reduced: bool) { let s = self.spec(); self.swipe.drag(&s, x, device_ns, now_ns, reduced); }
+    pub(crate) fn release(&mut self, x: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> bool { let s = self.spec(); self.swipe.release(&s, x, device_ns, now_ns, reduced).unwrap_or(0.0) > 0.0 }
+    pub(crate) fn held(&self) -> bool { self.swipe.is_held() }
     pub(crate) fn placed(&self) -> bool { self.travel < f32::MAX }
-
-    fn progress(&self, now_ns: u64) -> f32 { (self.settle.sample(now_ns) / self.travel.max(1.0)).clamp(0.0, 1.0) }
+    pub(crate) fn settling(&self, now_ns: u64) -> bool { self.swipe.settling(now_ns) }
+    fn progress(&self, now_ns: u64) -> f32 { (self.swipe.position(now_ns) / self.travel.max(1.0)).clamp(0.0, 1.0) }
 }
 
 fn drawer_travel(target: &DrawerPlacement) -> f32 {
@@ -106,7 +94,7 @@ impl DrawerTransition {
     fn settled(&self, swipe: Option<&DrawerSwipe>, now_ns: u64, reduced: bool) -> bool {
         match self.slide {
             DrawerSlide::Timed(start_ns) => drawer_slide_progress(now_ns.saturating_sub(start_ns), reduced) >= 1.0,
-            DrawerSlide::Swipe => swipe.is_none_or(|swipe| !swipe.held() && !swipe.settle.settling(now_ns)),
+            DrawerSlide::Swipe => swipe.is_none_or(|swipe| !swipe.held() && !swipe.settling(now_ns)),
         }
     }
 }
@@ -119,7 +107,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
     let place = |snap: &UiSnapshot, drawer: &ContentDrawer|
         resolve_drawer_placement(drawer, &snap.layout_input, viewport, snap.is_float_document, &CAPY_METRICS);
     let current_swipe = state.drawer_swipe;
-    let swiped = |id: DrawerId| current_swipe.filter(|swipe| swipe.id == id);
+    let swiped = |id: DrawerId| current_swipe.filter(|swipe| swipe.id() == id);
     if let Some(snap) = previous.as_ref() {
         for drawer in all_drawers(snap) {
             let id = DrawerId::from_anchor(drawer.anchor);
@@ -150,7 +138,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
                 })
                 .unwrap_or_else(|| target.closed_bounds());
             let slide = if swipe.is_some() { DrawerSlide::Swipe } else { DrawerSlide::Timed(now_ns) };
-            if let Some(swipe) = state.drawer_swipe.as_mut().filter(|swipe| swipe.id == id) { swipe.travel = drawer_travel(&target); }
+            if let Some(swipe) = state.drawer_swipe.as_mut().filter(|swipe| swipe.id() == id) { swipe.travel = drawer_travel(&target); }
             state.drawer_transitions.insert(id, DrawerTransition { from, slide, retiring: None });
             state.shell.glass.mark_moving(GlassSurfaceId::Drawer(id));
         }
@@ -160,9 +148,9 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
 pub(crate) fn settle_drawer_transitions(state: &mut HostState, now_ns: u64) -> bool {
     let reduced = state.motion.reduced_motion();
     let swipe = state.drawer_swipe;
-    let done: Vec<_> = state.drawer_transitions.iter().filter(|(id, t)| t.settled(swipe.filter(|swipe| swipe.id == **id).as_ref(), now_ns, reduced))
+    let done: Vec<_> = state.drawer_transitions.iter().filter(|(id, t)| t.settled(swipe.filter(|swipe| swipe.id() == **id).as_ref(), now_ns, reduced))
         .map(|(&id, t)| (id, t.retiring.is_some())).collect();
-    if swipe.is_some_and(|swipe| !swipe.held() && !swipe.settle.settling(now_ns)) { state.drawer_swipe = None; }
+    if swipe.is_some_and(|swipe| !swipe.held() && !swipe.settling(now_ns)) { state.drawer_swipe = None; }
     for &(id, retiring) in &done {
         state.drawer_transitions.remove(&id);
         if retiring { state.shell.glass.remove(GlassSurfaceId::Drawer(id)); }
@@ -201,7 +189,7 @@ pub(crate) fn presented_drawers(state: &HostState, next: Option<&UiSnapshot>, la
             let mut placement = resolve_drawer_placement(drawer, &input, viewport, hdr, &CAPY_METRICS)?;
             let full = placement.bounds;
             if let Some(transition) = state.drawer_transitions.get(&DrawerId::from_anchor(drawer.anchor)) {
-                let swipe = state.drawer_swipe.filter(|swipe| swipe.id == DrawerId::from_anchor(drawer.anchor));
+                let swipe = state.drawer_swipe.filter(|swipe| swipe.id() == DrawerId::from_anchor(drawer.anchor));
                 placement.bounds = transition.sample(&placement, swipe.as_ref(), now_ns, state.motion.reduced_motion());
             }
             let placement = placement.snapped(scale);
@@ -249,7 +237,8 @@ impl MountedDockSurface {
             out.with_hit_parent(Some(body_region), |out| out.with_clip_id(Some(clip), |out| out.with_interactive(!animating, |out| {
                 if let Some(tabs) = &drawer.tabs {
                     let tab_group = tabs.group;
-                    let tab_drag = snapshot.workspace_update.drag.as_ref().and_then(|d| d.tab.as_ref()).filter(|t| t.group == tab_group);
+                    let drag_pres = s.workspace.drag_presentation(snapshot);
+                    let tab_drag = drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == tab_group);
                     let fallback_grip = grip_hit.unwrap_or(body_hit);
                     let drag = column_group.map_or(body_hit, |group| surface.tab_strip_drag(group));
                     paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
@@ -258,7 +247,7 @@ impl MountedDockSurface {
                         colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
                         rect: content, radii, glass: glass.mode, layout: &snapshot.layout.workspace.layout, localizer: loc,
                         panels: &tabs.panels, active: tabs.active, presentations: &placement.tab_presentations,
-                        drag: tab_drag, translation: [0.0, 0.0],
+                        drag: tab_drag, dragged_tab: s.workspace.dragged_tab(tab_group, drag_pres), translation: [0.0, 0.0],
                         dragging: tab_drag.is_some() || s.workspace.is_dragging_tab_in(tab_group),
                         now_ns: f.now_ns, reduced_motion: s.motion.reduced_motion(),
                     });

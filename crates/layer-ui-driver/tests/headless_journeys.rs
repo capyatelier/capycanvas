@@ -5593,3 +5593,86 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn sketch_mouse_pullout_bubble_follows_every_frame_and_glides_on_release() {
+    use ctk_headless::InputPhase;
+    use layer_ui::{CommandId as C, ToolbarControl as T};
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1600, 1000])).unwrap();
+    let timeout = Duration::from_secs(10);
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
+    app.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(layer_ui::WorkspaceState { layout, ..Default::default() }) }).unwrap();
+    headless.wait_settled(timeout).unwrap();
+    let brush = rect_center(app.target_rect(TargetQuery::HeaderTool(T::Command { command: C::DrawingBrush })).unwrap());
+    let area = headless.wait_settled(timeout).unwrap().work_area_logical;
+    let spawn = [(area[0] + area[2] * 0.35) as f32, (area[1] + area[3] * 0.35) as f32];
+
+    contact(&headless, true, InputPhase::Down, brush);
+    contact(&headless, true, InputPhase::Move, [brush[0], brush[1] + 20.]);
+    contact(&headless, true, InputPhase::Move, spawn);
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_frame();
+        headless.sync_shell();
+        !snapshot(&headless).bubbles.is_empty()
+    }), "bubble should appear");
+    let id = snapshot(&headless).bubbles[0].view.id;
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_frame();
+        headless.sync_shell();
+        app.target_rect(TargetQuery::Bubble(id)).is_some()
+    }), "bubble should be presented");
+
+    headless.presentation().set_mode(PresentationMode::Manual);
+    headless.sync_shell();
+    app.sync_ui();
+    let wait_step = |before: u64| {
+        let tick = || {
+            if headless.presentation().main_frame_callback_pending() {
+                headless.tick_vblank_at(headless.controller().clock().now_ns());
+            }
+        };
+        assert!(layer_ui_driver::wait::wait_until(timeout, &tick, || app.ui_presents() > before), "Timed out waiting for UI present > {before}");
+        app.sync_ui();
+    };
+    let mut centers = Vec::new();
+    for step in 1..=8 {
+        let p = [spawn[0] + step as f32 * 25., spawn[1] + step as f32 * 12.];
+        let before = app.ui_presents();
+        headless.advance_frame();
+        headless.pointer_move(p);
+        headless.sync_shell();
+        app.sync_ui();
+        wait_step(before);
+        let c = rect_center(app.target_rect(TargetQuery::Bubble(id)).unwrap());
+        assert!((c[0] - p[0]).hypot(c[1] - p[1]) < 1.0, "step {step} bubble={c:?} must follow ptr={p:?}");
+        centers.push((p, c));
+    }
+    let last_ptr = centers.last().unwrap().0;
+    let before = app.ui_presents();
+    headless.advance_frame();
+    headless.inject(HeadlessEvent::PointerButton { button: ctk_headless::MouseButton::Primary, pressed: false });
+    headless.sync_shell();
+    app.sync_ui();
+    wait_step(before);
+    let mut glide_pos = rect_center(app.target_rect(TargetQuery::Bubble(id)).unwrap());
+    let mut glide_frames = 0usize;
+    for _ in 0..8 {
+        let before = app.ui_presents();
+        headless.advance_frame();
+        wait_step(before);
+        let next = rect_center(app.target_rect(TargetQuery::Bubble(id)).unwrap());
+        if (next[0] - glide_pos[0]).hypot(next[1] - glide_pos[1]) > 0.5 {
+            glide_frames += 1;
+        }
+        glide_pos = next;
+    }
+    headless.close();
+    assert!(
+        centers.windows(2).all(|w| (w[1].1[0] - w[0].1[0]).hypot(w[1].1[1] - w[0].1[1]) > 1.0),
+        "bubble froze after appearing: {centers:?}"
+    );
+    assert!(glide_frames >= 2 && glide_pos[0] > last_ptr[0] + 5.0, "bubble must glide past release: last_ptr={last_ptr:?} glide_pos={glide_pos:?} frames={glide_frames}");
+}
+

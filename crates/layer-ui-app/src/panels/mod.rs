@@ -216,6 +216,7 @@ pub(crate) struct PanelEventCtx<'a> {
     pub snapshot: Option<&'a UiSnapshot>, pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
     pub scroll_offsets: &'a [ScrollHitOffset], pub scroll_bindings: &'a ScrollBindings,
     pub scale: f32, pub next_action_seq: &'a mut u64,
+    pub bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 }
 impl PanelEventCtx<'_> {
     pub(crate) fn scoped_node(&self, base: NodeId) -> NodeId {

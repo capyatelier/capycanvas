@@ -19,7 +19,7 @@ const CURSOR_WRITER_ALLOW: [(&str, usize, &str); 6] = [
 
 const STORED_INTERACTION: [&str; 10] = ["hover", "hovered", "pressed", "armed", "inside", "entered", "over", "dragging", "highlight", "highlighted"];
 
-const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 17] = [
+const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 14] = [
     ("ctk-apple/src/shell.rs", 1, "P2-7: pointer_inside, use the capture-lost input"),
     ("ctk-runtime/src/router.rs", 5, "INP-2 next: pointer_over_chrome, content_hover, pen_over_chrome and pinch_over_ui from the sample and presented hits; RouterInput::PointerButton.pressed is input"),
     ("ctk-runtime/src/state.rs", 2, "P7-4: the one pointer sample; ctk's copy goes"),
@@ -30,19 +30,16 @@ const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 17] = [
     ("ctk/src/overlay/stack.rs", 1, "rule (b): single menu highlight owner on PopupModel"),
     ("ctk/src/pointer.rs", 1, "INP-3 resolver input"),
     ("ctk/src/widget/tab_bar.rs", 2, "presentation inputs: hover edge and drag flag passed into paint"),
-    ("layer-ui-app/src/brush_settings.rs", 1, "P1-3: grip drag from the capture"),
-    ("layer-ui-app/src/calibration.rs", 1, "P1-3: grip drag from the capture"),
     ("layer-ui-app/src/panels/color.rs", 1, "P1-2: press tracker onto ctk button press"),
-    ("layer-ui-app/src/panels/layers.rs", 1, "drag session id, owned by the drag"),
     ("layer-ui-kit/src/components/layer_row.rs", 1, "presentation input: drag flag passed into paint"),
     ("layer-ui-kit/src/components/surface.rs", 1, "presentation input: drag flag passed into paint"),
     ("layer-ui-owner/src/owner_state.rs", 1, "input, not state: OwnerMsg::Key carries whether the key is pressed"),
 ];
 
 const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 25] = [
-    ("layer-ui-app/src/brush_settings.rs", 6, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/brush_settings.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/bubbles.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
-    ("layer-ui-app/src/calibration.rs", 7, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/calibration.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/dialogs.rs", 4, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/header.rs", 11, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/host.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
@@ -97,7 +94,7 @@ const APP_DEADLINE_ALLOW: [(&str, usize, &str); 2] = [
 ];
 
 const APP_TWEEN_ALLOW: [(&str, usize, &str); 3] = [
-    ("layer-ui-app/src/drawers.rs", 8, "audit 6: drawer and progress tweens move onto ctk Transition"),
+    ("layer-ui-app/src/drawers.rs", 7, "audit 6: drawer and progress tweens move onto ctk Transition"),
     ("layer-ui-app/src/scene.rs", 2, "audit 6: drawer and progress tweens move onto ctk Transition"),
     ("layer-ui-app/src/workspace.rs", 2, "audit 6: drawer and progress tweens move onto ctk Transition"),
 ];
@@ -407,7 +404,7 @@ fn g10_no_browser_turn_blocks_on_work_a_later_turn_does() {
 }
 
 const OPTIMISTIC_FIELD_ALLOW: [(&str, usize, &str); 2] = [
-    ("layer-ui-app/src/host.rs", 1, "per-frame layout projection resolved from OptimisticDrag"),
+    ("layer-ui-app/src/host.rs", 1, "per-frame layout projection resolved from DirectDrag"),
     ("layer-ui-app/src/panel_ctx.rs", 1, "per-frame proof projection resolved from OptimisticValue"),
 ];
 
@@ -417,17 +414,18 @@ fn unsequenced_optimistic_field(line: &str) -> usize {
         && (ty.starts_with(|c: char| c.is_ascii_uppercase() || c == '(' || c == '[' || c == '&')
             || ty.starts_with("ctk::"))
         && !["None", "Some(", "Default::", "Vec::new", "HashMap::new", "Self"].iter().any(|value| ty.starts_with(value));
-    let uses_ctk = ty.starts_with("Optimistic") || ty.starts_with("ctk::Optimistic");
+    let uses_ctk = ty.starts_with("Optimistic") || ty.starts_with("ctk::Optimistic")
+        || ty.starts_with("DirectDrag") || ty.starts_with("ctk::DirectDrag");
     usize::from(field && name.starts_with("optimistic_") && !uses_ctk)
 }
 
 #[test]
 fn g13_optimistic_state_is_sequence_gated_through_ctk() {
     let found = scan_in(&APP_AND_KIT, unsequenced_optimistic_field);
-    assert_allowed("G13 unsequenced optimistic fields; use ctk::OptimisticValue or ctk::OptimisticDrag", found, &OPTIMISTIC_FIELD_ALLOW);
+    assert_allowed("G13 unsequenced optimistic fields; use ctk::OptimisticValue or ctk::DirectDrag", found, &OPTIMISTIC_FIELD_ALLOW);
     assert_eq!(unsequenced_optimistic_field("optimistic_rename_layer: Option<u64>,"), 1);
     assert_eq!(unsequenced_optimistic_field("optimistic_sdr: ctk::OptimisticValue<SdrRendition>,"), 0);
-    assert_eq!(unsequenced_optimistic_field("optimistic_drag: OptimisticDrag<Kind>,"), 0);
+    assert_eq!(unsequenced_optimistic_field("optimistic_drag: DirectDrag<Kind>,"), 0);
 }
 
 #[test]
@@ -601,4 +599,51 @@ fn g20_baked_panel_content_uses_ctk_motion_stand_in() {
     }
     assert_eq!(direct_nav_texture_line("ctx.declare(bounds).image(NAVIGATOR_TEXTURE_ID, [0., 0., 1., 1.], Color::WHITE)"), 1);
     assert_eq!(direct_nav_texture_line("ctx.paint_stand_in(bounds, MotionStandIn::Texture { id: NAVIGATOR_STAND_IN_TEXTURE_ID, uv, tint })"), 0);
+}
+
+fn drag_ack_or_raw_primitive(line: &str) -> usize {
+    count(line, &["DragGlide", "SwipeTrack", "OptimisticDrag"])
+        + usize::from(
+            line.contains("acked_action_seq")
+                && (line.contains("placement_for(") || line.contains("visual_state(") || line.contains("started_seq")),
+        )
+        + usize::from(line.contains("is_acknowledged(") && !line.contains("reconcile"))
+}
+
+fn app_raw_pull_out(line: &str) -> usize {
+    count(line, &["PullOut::press("])
+}
+
+#[test]
+fn g21_drag_visuals_use_ctk_direct_manipulation_and_never_gate_on_owner_acks() {
+    let found = scan_in(&APP_AND_KIT, drag_ack_or_raw_primitive);
+    assert_allowed(
+        "G21 raw DragGlide/SwipeTrack/OptimisticDrag or ack-gated drag visuals; use ctk::DirectDrag / DirectSwipe / DirectGlides",
+        found,
+        &[],
+    );
+    let raw_pull = scan_in(&APP_AND_KIT[..1], app_raw_pull_out);
+    assert_allowed(
+        "G21 app-layer PullOut::press outside kit/ctk direct-manipulation ownership",
+        raw_pull,
+        &[],
+    );
+    for planted in [
+        "let glide = ctk::DragGlide::at(event.pos);",
+        "let mut track = ctk::SwipeTrack::default();",
+        "drag: Option<OptimisticDrag<WorkspaceDrag>>,",
+        "s.bubbles.interaction.placement_for(id, &snap.bubble_placements, snap.acked_action_seq)",
+        "if *item == presentation.item && snap.acked_action_seq >= *started_seq",
+        "if !drag.is_acknowledged(acked) { return Some(drag); }",
+    ] {
+        assert_eq!(drag_ack_or_raw_primitive(planted), 1, "{planted}");
+    }
+    assert_eq!(app_raw_pull_out("pull: ctk::PullOut::press(event, source),"), 1);
+    for allowed in [
+        "DirectDrag::reconcile_slot(&mut self.drag, now_ns, next.acked_action_seq)",
+        "s.bubbles.interaction.placement_for(id, &snap.bubble_placements).center",
+        "DirectSwipe::press((id, panel), origin, inward, 0.0, device_ns, now_ns)",
+    ] {
+        assert_eq!(drag_ack_or_raw_primitive(allowed), 0, "{allowed}");
+    }
 }

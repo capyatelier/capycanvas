@@ -39,7 +39,6 @@ use layer_ui_kit::metrics::brush_library as bl;
 use layer_ui_kit::{CapyButton, CapyClass, CapyTextInput, CapyTheme};
 
 use crate::brush_settings::BrushItem;
-use crate::bubbles::BubblePull;
 use crate::dialogs::DialogItem;
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx, HostState};
@@ -92,7 +91,7 @@ enum LibraryDrag {
     BrushReorder {
         reorder: ReorderDrag<u32>, ids: Arc<[u32]>, id_set: HashSet<u32>, kinds: BrushKindCounts,
         from_index: Option<usize>, label: String, source_set: Option<SetKey>, copy: bool,
-        pull: Option<Box<BubblePull>>, drop: Option<LibraryDrop>, refusal: Option<String>,
+        can_pull: bool, pulled: bool, drop: Option<LibraryDrop>, refusal: Option<String>,
     },
     SetReorder {
         reorder: ReorderDrag<SetKey>, from_index: usize, label: String, horizontal: bool,
@@ -646,7 +645,7 @@ impl BrushLibraryHost {
 
     fn paint_drag_overlay(&self, out: &mut CapyPaintCtx<'_>, theme: &CapyTheme) {
         let (pos, label, refusal) = match &self.drag {
-            Some(LibraryDrag::BrushReorder { reorder, label, ids, pull, refusal, .. }) if pull.as_ref().is_none_or(|p| !p.is_pulled()) => {
+            Some(LibraryDrag::BrushReorder { reorder, label, ids, pulled, refusal, .. }) if !*pulled => {
                 (reorder.point(), if ids.len() > 1 { format!("{label} (+{})", ids.len() - 1) } else { label.clone() }, refusal.as_deref())
             }
             Some(LibraryDrag::SetReorder { reorder, label, refusal, .. }) => (reorder.point(), label.clone(), refusal.as_deref()),
@@ -1089,11 +1088,15 @@ fn begin_brush_drag(ctx: &mut CapyEventCtx<'_>, id: u32, ev: &PointerEvent) -> U
     let ids: Arc<[u32]> = if row.selected && lib.selected_ids.len() > 1 { Arc::from(lib.selected_ids.as_slice()) } else { Arc::from([id]) };
     let id_set: HashSet<u32> = ids.iter().copied().collect();
     let kinds = lib.selected_kind_counts(&ids);
-    let pull = (ids.len() == 1).then(|| Box::new(BubblePull::press(BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } }, ev, host.panel_bounds.get())));
+    let can_pull = ids.len() == 1;
+    let panel_bounds = host.panel_bounds.get();
     host.drag = Some(LibraryDrag::BrushReorder {
         reorder: ReorderDrag::pickup(id, ev, row_rect), ids, id_set, kinds, from_index: Some(from_index),
-        label: row.label.to_string(), source_set: lib.active_set(), copy: ev.modifiers.alt, pull, drop: None, refusal: None,
+        label: row.label.to_string(), source_set: lib.active_set(), copy: ev.modifiers.alt, can_pull, pulled: false, drop: None, refusal: None,
     });
+    if can_pull {
+        ctx.state_mut().bubbles.interaction.press_pull(BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } }, ev, panel_bounds);
+    }
     with_item_focus(Update::consumed().with_capture().with_pointer_cursor_capture().with_rebuild(), LibraryItem::Brush(id), FormTarget::Activate)
 }
 
@@ -1170,12 +1173,14 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
             if keep { host.drag = Some(drag); }
             upd
         }
-        LibraryDrag::BrushReorder { reorder, ids, kinds, from_index, source_set, copy, pull, drop, refusal, .. } => {
+        LibraryDrag::BrushReorder { reorder, ids, kinds, from_index, source_set, copy, can_pull, pulled, drop, refusal, .. } => {
             let was_over_picker = matches!(*drop, Some(LibraryDrop::ToolPicker));
-            if let Some(p) = pull.as_mut() && (p.is_pulled() || (!panel_bounds.contains(ev.pos) && external_chip.is_none())) {
-                let (step, mut upd) = p.track(ev);
+            if *can_pull && (*pulled || (!panel_bounds.contains(ev.pos) && external_chip.is_none())) {
+                let layout = ctx.layout_arc();
+                let (step, mut upd) = crate::bubbles::BubblesController::track_pull_in(ctx.state_mut(), &layout, ev);
                 match step {
                     ctk::PullStep::Pulled => {
+                        *pulled = true;
                         sync_spring_load(&mut upd, was_over_picker, None);
                         (*drop, *refusal) = (None, None);
                         ctx.state_mut().brush_settings.library.drag = Some(drag);
@@ -1223,6 +1228,7 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
                     upd
                 }
                 ReorderStep::Dropped(_) => {
+                    if *can_pull { ctx.state_mut().bubbles.interaction.cancel_pull(); }
                     let mut upd = Update::consumed().with_release().with_rebuild();
                     sync_spring_load(&mut upd, was_over_picker, None);
                     if refusal.is_none() {
@@ -1252,6 +1258,7 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
                     upd
                 }
                 ReorderStep::Cancelled => {
+                    if *can_pull { ctx.state_mut().bubbles.interaction.cancel_pull(); }
                     let mut upd = Update::consumed().with_release().with_rebuild();
                     sync_spring_load(&mut upd, was_over_picker, None);
                     upd
@@ -1349,10 +1356,11 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppInten
     if key.keysym == KEYSYM_ESCAPE {
         if let Some(drag) = ctx.state_mut().brush_settings.library.drag.take() {
             let mut upd = Update::intent(AppIntent::ScheduleLibrarySpringLoad(None)).with_release().with_rebuild();
-            if let LibraryDrag::BrushReorder { reorder, pull: Some(pull), .. } = drag
-                && let Some(cancel) = pull.cancel(reorder.point(), ctx.layout().viewport)
-            {
-                upd.push_intent(cancel);
+            if let LibraryDrag::BrushReorder { reorder, can_pull: true, .. } = drag {
+                let viewport = ctx.layout().viewport;
+                if let Some(cancel) = ctx.state_mut().bubbles.interaction.cancel_pull_intent(reorder.point(), viewport) {
+                    upd.push_intent(cancel);
+                }
             }
             return upd;
         }

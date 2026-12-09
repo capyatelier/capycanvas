@@ -6,7 +6,7 @@ use layer_ui::{
 };
 use layer_ui_kit::{
     components::bubble::{
-        BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, BubbleTextures, bubble_glide_spec, paint_bubble,
+        BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, BubbleTextures, paint_bubble,
     },
     components::surface::GlassState,
 };
@@ -22,55 +22,6 @@ use crate::{
 };
 
 const BUBBLE_NODE_BASE: u64 = 85_000;
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct BubblePull {
-    pub(crate) grab: BubbleGrab,
-    pull: ctk::PullOut,
-    glide: ctk::DragGlide,
-}
-
-impl BubblePull {
-    pub(crate) fn press(grab: BubbleGrab, event: &PointerEvent, source: ctk_scene::Rect) -> Self {
-        let mut glide = ctk::DragGlide::at(event.pos);
-        glide.press_at(event.device_ns, event.now_ns);
-        Self { grab, pull: ctk::PullOut::press(event, source), glide }
-    }
-    pub(crate) fn contact(&self) -> ctk::PointerSource { self.pull.contact() }
-    pub(crate) fn is_pulled(&self) -> bool { self.pull.is_pulled() }
-    pub(crate) fn cancel(&self, position: [f32; 2], viewport: [f32; 2]) -> Option<AppIntent> {
-        self.is_pulled().then(|| AppIntent::from(UiAction::Bubble {
-            action: BubbleAction::Drag { grab: self.grab, phase: ContactPhase::Cancel, position, viewport, velocity: None },
-        }))
-    }
-    pub(crate) fn track(&mut self, event: &PointerEvent) -> (ctk::PullStep, Update<AppIntent>) {
-        use ctk::PullStep as S;
-        let pulled = self.pull.is_pulled();
-        let spec = bubble_glide_spec(None, None);
-        let drag = |phase, velocity| AppIntent::from(UiAction::Bubble {
-            action: BubbleAction::Drag { grab: self.grab, phase, position: event.pos, viewport: event.viewport, velocity },
-        });
-        let step = self.pull.track(event);
-        let update = match step {
-            S::Pulled => {
-                self.glide.drag_at(&spec, event.pos, event.device_ns, event.now_ns);
-                Update::intent(drag(ContactPhase::Down, None)).with_intent(drag(ContactPhase::Move, None)).with_capture()
-            }
-            S::Following => {
-                self.glide.drag_at(&spec, event.pos, event.device_ns, event.now_ns);
-                Update::intent(drag(ContactPhase::Move, None))
-            }
-            S::Released => {
-                let handoff = self.glide.release_at(&spec, Some(event.pos), event.device_ns, event.now_ns, false);
-                Update::intent(drag(ContactPhase::Up, Some(handoff.velocity))).with_release()
-            }
-            S::Cancelled if pulled => Update::intent(drag(ContactPhase::Cancel, None)).with_release(),
-            S::Cancelled | S::Clicked => Update::consumed().with_release(),
-            S::Pending => Update::consumed(),
-        };
-        (step, update)
-    }
-}
 
 pub use layer_ui_kit::components::bubble::BubblePart;
 
@@ -147,6 +98,15 @@ impl BubblesController {
         let history = |fingers| settings?.color_history_tap(fingers).map(|action| AppIntent::from(UiAction::Color { action }));
         state.bubbles.interaction.contact_gesture(gesture, down, placements, viewport, history, || state.shell.next_action_seq())
     }
+    pub(crate) fn track_pull_in(
+        state: &mut HostState, layout: &crate::host::LayoutTree, event: &PointerEvent,
+    ) -> (ctk::PullStep, Update<AppIntent>) {
+        let area = bubble_work_area(state.snapshot.as_deref(), layout.resolved.as_deref(), event.viewport);
+        state.bubbles.interaction.set_work_area(area);
+        let live: &[BubblePresentation] = state.snapshot.as_deref().map_or(&[], |s| &s.bubbles[..]);
+        let placements = state.snapshot.as_deref().map_or(&[][..], |s| &s.bubble_placements[..]);
+        state.bubbles.interaction.track_pull(event, live, placements, || state.shell.next_action_seq())
+    }
 }
 
 pub(crate) fn bubble_work_area(
@@ -214,7 +174,7 @@ pub(crate) fn bubble_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn bubble_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
     let Some(snap) = ctx.frame().snapshot else { return [0.0, 0.0] };
     let s = ctx.state();
-    s.bubbles.interaction.placement_for(id, &snap.bubble_placements, snap.acked_action_seq).center
+    s.bubbles.interaction.placement_for(id, &snap.bubble_placements).center
 }
 
 fn layer_thumbnail(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_>, output: Option<&mut PanelRenderOutput>) -> Option<u64> {
@@ -233,7 +193,7 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
     let Some(mount) = out.mount_id(&owner) else { return; };
     let ids = BubbleA11y::new(a11y::WORKSPACE_CONTAINER_NODE_ID, id, BUBBLE_NODE_BASE);
     let interaction = &s.bubbles.interaction;
-    let visual = interaction.visual_state(id, &snap.bubble_placements, snap.acked_action_seq, ids, |part, node| {
+    let visual = interaction.visual_state(id, &snap.bubble_placements, ids, |part, node| {
         out.interaction_for_owned(&owner, &LocalHit::probe(mount, part.part_key()), Some(node))
     });
     let bubble_moving = visual.lifted || visual.homing || interaction.motion_ids().any(|active| active == id);
@@ -834,7 +794,7 @@ mod tests {
         let input = |part: Option<BubblePart>| part.map(|part| BubbleDown { part, face: face_rect, presented: &bubbles[0] });
         let down = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Down, [100., 100.], [240., 240.], 0), input(Some(face)), bubbles, &snapshot.bubble_placements, || 1, &mut effect);
         assert!(down.consumed && down.ops.is_empty());
-        let visual = |interaction: &BubbleInteraction| interaction.visual_state(id, &snapshot.bubble_placements, 0, ids, |_, _| Interaction::HOVER);
+        let visual = |interaction: &BubbleInteraction| interaction.visual_state(id, &snapshot.bubble_placements, ids, |_, _| Interaction::HOVER);
         assert_eq!(visual(&interaction).face, Interaction::PRESSED);
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 0, false);
         let moved = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 1., 100.], [240., 240.], 1), input(None), bubbles, &snapshot.bubble_placements, || 1, &mut effect);
@@ -854,7 +814,7 @@ mod tests {
         let session_center = snapshot.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
         for (acked, center) in [(7, release_pos), (9, session_center), (6, session_center)] {
             interaction.reconcile(acked);
-            assert_eq!(interaction.placement_for(id, &snapshot.bubble_placements, acked).center, center, "drawn with ack {acked}");
+            assert_eq!(interaction.placement_for(id, &snapshot.bubble_placements).center, center, "drawn with ack {acked}");
         }
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 9, &[], 62_000_000, true);
         assert_eq!(visual(&interaction).lift_scale, 1.);
@@ -1725,5 +1685,183 @@ mod tests {
             t += FRAME;
         }
         assert_strictly_decreasing("two-finger pair", last_pair_x, &pair_xs, -1.0);
+    }
+
+    #[test]
+    fn every_bubble_pullout_face_and_rim_drag_follows_every_frame_and_glides_without_owner_acks() {
+        use layer_ui::CommandId;
+        const FRAME: u64 = 16_666_667;
+        let vp = [1600., 1000.];
+        let send = |host: &mut WorkspaceHost, device: u8, phase: ContactPhase, pos: [f32; 2], at: u64| match device {
+            0 => host.pointer_event(phase, PointerButton::Primary, pos, vp, at),
+            1 => {
+                let p = match phase { ContactPhase::Down => ctk::PointerPhase::Down, ContactPhase::Move => ctk::PointerPhase::Move, ContactPhase::Up => ctk::PointerPhase::Up, ContactPhase::Cancel => ctk::PointerPhase::Cancel };
+                host.dispatch_pointer(ctk::PointerEvent::pen(31, p, pos, vp, at))
+            }
+            _ => host.touch_event(32, phase, pos, vp, at),
+        };
+        let center_of = |host: &WorkspaceHost, id: u32| {
+            let r = host.target_rect(TargetQuery::Bubble(id)).expect("presented bubble");
+            [r.x + r.width * 0.5, r.y + r.height * 0.5]
+        };
+        let assert_moves_and_glides_unacked = |label: &str, host: &mut WorkspaceHost, device: u8, id: u32, start: [f32; 2], step_delta: [f32; 2], t: &mut u64| {
+            let mut prev = center_of(host, id);
+            let mut pos = start;
+            for step in 1..=6 {
+                *t += FRAME;
+                pos = [pos[0] + step_delta[0], pos[1] + step_delta[1]];
+                let out = send(host, device, ContactPhase::Move, pos, *t);
+                assert!(out.needs_rebuild, "{label} step {step} must request rebuild");
+                let _ = host.build_scene(vp, 1., Some(true), *t);
+                let next = center_of(host, id);
+                let moved = (next[0] - prev[0]).hypot(next[1] - prev[1]);
+                assert!(moved > 1.0, "{label} froze at step {step}: prev={prev:?} next={next:?}");
+                prev = next;
+            }
+            *t += FRAME;
+            let _ = send(host, device, ContactPhase::Up, pos, *t);
+            let mut glide_prev = prev;
+            let mut moved_frames = 0usize;
+            for _ in 0..8 {
+                *t += FRAME;
+                let _ = host.build_scene(vp, 1., Some(true), *t);
+                let next = center_of(host, id);
+                if (next[0] - glide_prev[0]).hypot(next[1] - glide_prev[1]) > 0.5 {
+                    moved_frames += 1;
+                }
+                glide_prev = next;
+            }
+            assert!(moved_frames >= 3, "{label}: release glide must advance without owner acks, moved_frames={moved_frames}");
+        };
+
+        for (name, device) in [("mouse", 0u8), ("pen", 1), ("touch", 2)] {
+            let mut session = make_session();
+            let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+            session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+            let _ = session.finish_workspace_startup();
+            session.set_viewport(vp, [1600, 1000]).unwrap();
+            let s0 = snap(&mut session, None, 1);
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(s0.clone(), 0);
+            let _ = host.build_scene(vp, 1., Some(true), 0);
+            let header_tool = host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Command { command: CommandId::DrawingBrush })).expect("sketch header brush");
+            let start = [header_tool.x + header_tool.width * 0.5, header_tool.y + header_tool.height * 0.5];
+            let area = s0.layout_input.resolve(vp).work_area;
+            let spawn = [area.x + area.width * 0.35, area.y + area.height * 0.35];
+            let mut t = 1_000_000_000u64;
+            let _ = send(&mut host, device, ContactPhase::Down, start, t);
+            t += FRAME;
+            let pulled = send(&mut host, device, ContactPhase::Move, spawn, t);
+            for a in pulled.into_ui_actions() { session.dispatch(a).unwrap(); }
+            let s1 = snap(&mut session, Some(&s0), 2);
+            let id = s1.bubbles[0].view.id;
+            host.update_snapshot(s1, t);
+            let _ = host.build_scene(vp, 1., Some(true), t);
+            assert_moves_and_glides_unacked(&format!("sketch-header-pull-{name}"), &mut host, device, id, spawn, [24., 10.], &mut t);
+
+            let mut session = make_session();
+            let _ = color_tile(&mut session);
+            session.set_viewport(vp, [1600, 1000]).unwrap();
+            let s0 = snap(&mut session, None, 1);
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(s0.clone(), 0);
+            let _ = host.build_scene(vp, 1., Some(true), 0);
+            let tile = host.latest_layout().hits.iter_entries().find_map(|(rect, _, _, hit)| {
+                let (_, part) = host.latest_layout().parts.panel(*hit)?;
+                matches!(part, crate::panels::PanelPart::ToolbarTile { control, .. } if layer_ui::BubbleSource::tears_without_hold(control)).then_some(*rect)
+            }).expect("tearable toolbar tile");
+            let start = [tile.x + tile.width * 0.5, tile.y + tile.height * 0.5];
+            let spawn = [area.x + area.width * 0.4, area.y + area.height * 0.4];
+            let mut t = 2_000_000_000u64;
+            let _ = send(&mut host, device, ContactPhase::Down, start, t);
+            t += FRAME;
+            let pulled = send(&mut host, device, ContactPhase::Move, spawn, t);
+            for a in pulled.into_ui_actions() { session.dispatch(a).unwrap(); }
+            let s1 = snap(&mut session, Some(&s0), 2);
+            let id = s1.bubbles[0].view.id;
+            host.update_snapshot(s1, t);
+            let _ = host.build_scene(vp, 1., Some(true), t);
+            assert_moves_and_glides_unacked(&format!("toolbar-tile-pull-{name}"), &mut host, device, id, spawn, [22., 12.], &mut t);
+
+            let mut session = make_session();
+            session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+            session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetPanelVisible { panel: layer_ui::Panel::Brushes, visible: true } }).unwrap();
+            session.set_viewport(vp, [1600, 1000]).unwrap();
+            let s0 = snap(&mut session, None, 1);
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(s0.clone(), 0);
+            let _ = host.build_scene(vp, 1., Some(true), 0);
+            let row = host.latest_layout().hits.iter_entries().find_map(|(rect, _, _, hit)| {
+                let (_, part) = host.latest_layout().parts.panel(*hit)?;
+                matches!(part, crate::panels::PanelPart::ToolChoice { grab: BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } }, .. }).then_some(*rect)
+            }).expect("G-Pen choice");
+            let start = [row.x + row.width * 0.5, row.y + row.height * 0.5];
+            let area = s0.layout_input.resolve(vp).work_area;
+            let spawn = [area.x + area.width * 0.4, area.y + area.height * 0.45];
+            let mut t = 3_000_000_000u64;
+            let _ = send(&mut host, device, ContactPhase::Down, start, t);
+            t += FRAME;
+            let pulled = send(&mut host, device, ContactPhase::Move, spawn, t);
+            for a in pulled.into_ui_actions() { session.dispatch(a).unwrap(); }
+            let s1 = snap(&mut session, Some(&s0), 2);
+            let id = s1.bubbles[0].view.id;
+            host.update_snapshot(s1, t);
+            let _ = host.build_scene(vp, 1., Some(true), t);
+            assert_moves_and_glides_unacked(&format!("tool-set-pull-{name}"), &mut host, device, id, spawn, [22., 8.], &mut t);
+
+            let mut session = make_session();
+            let grab = color_tile(&mut session);
+            session.set_viewport(vp, [1600, 1000]).unwrap();
+            let id = spawn_bubble(&mut session, grab, [700., 450.]);
+            let s0 = snap(&mut session, None, 1);
+            let view = &s0.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
+            let diameter = view.diameter;
+            let center = s0.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(s0, 0);
+            let mut t = 4_000_000_000u64;
+            let _ = host.build_scene(vp, 1., Some(true), t);
+            let wheel_pt = [center[0] + diameter * 0.12, center[1]];
+            let lift_pt = [center[0] + diameter * 1.15, center[1]];
+            let _ = send(&mut host, device, ContactPhase::Down, wheel_pt, t);
+            t += FRAME;
+            let _ = send(&mut host, device, ContactPhase::Move, lift_pt, t);
+            let _ = host.build_scene(vp, 1., Some(true), t);
+            assert_moves_and_glides_unacked(&format!("rim-lift-{name}"), &mut host, device, id, lift_pt, [24., 6.], &mut t);
+        }
+
+        let mut session = make_session();
+        let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.set_viewport(vp, [1600, 1000]).unwrap();
+        let s0 = snap(&mut session, None, 1);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(s0.clone(), 0);
+        let _ = host.build_scene(vp, 1., Some(true), 0);
+        let header_tool = host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Command { command: CommandId::DrawingBrush })).unwrap();
+        let start = [header_tool.x + header_tool.width * 0.5, header_tool.y + header_tool.height * 0.5];
+        let area = s0.layout_input.resolve(vp).work_area;
+        let mut t = 5_000_000_000u64;
+        let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, t);
+        let mut actions = Vec::new();
+        for step in 1..=4 {
+            t += FRAME;
+            let pt = [area.x + 120. + step as f32 * 30., area.y + 180. + step as f32 * 10.];
+            actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, pt, vp, t).into_ui_actions());
+        }
+        t += FRAME;
+        let release_pt = [area.x + 240., area.y + 220.];
+        actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, release_pt, vp, t).into_ui_actions());
+        for a in actions { session.dispatch(a).unwrap(); }
+        let s1 = snap(&mut session, Some(&s0), 2);
+        let id = s1.bubbles[0].view.id;
+        host.update_snapshot(s1, t);
+        let _ = host.build_scene(vp, 1., Some(true), t);
+        let p0 = center_of(&host, id);
+        t += FRAME;
+        let _ = host.build_scene(vp, 1., Some(true), t);
+        let p1 = center_of(&host, id);
+        assert!((p1[0] - p0[0]).hypot(p1[1] - p0[1]) > 1.0, "fast pull-out released before spawn binds and glides: p0={p0:?} p1={p1:?}");
     }
 }

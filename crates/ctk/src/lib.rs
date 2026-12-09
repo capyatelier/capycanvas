@@ -5,6 +5,7 @@ pub mod anim;
 pub mod component;
 pub mod coords;
 pub mod dispatch;
+pub mod drag;
 pub mod drop;
 pub mod epoch;
 pub mod focus;
@@ -35,6 +36,7 @@ pub use a11y::{FocusPriority, TreeBuilder};
 pub use contact_gestures::{Axis as GestureAxis, Intent as GestureIntent, Policy as GesturePolicy};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragGlide, DragSettle, EdgeBackStep, EdgeBackTrack, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeSpec, SwipeStep, SwipeTrack};
+pub use drag::{DirectDrag, DirectGlides, DirectStep, DirectSwipe, PullDragStep};
 pub use component::{
     BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SliderController, wheel_delta,
     SliderGroup, SliderHit, controls_revision,
@@ -44,7 +46,7 @@ pub use coords::{
 };
 pub use dispatch::{
     CaptureCursorPolicy, CaptureTransition, ContactDevice, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS,
-    DoubleClickPolicy, DoubleClickTracker, Effect, MouseButton, AckedSeq, OptimisticDrag, OptimisticValue, ActivateOn, Activation, ContainerDrag, ContainerHandle,
+    DoubleClickPolicy, DoubleClickTracker, Effect, MouseButton, AckedSeq, OptimisticValue, ActivateOn, Activation, ContainerDrag, ContainerHandle,
     PointerEvent, PointerPhase, PointerSource, ScrollInput, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{

@@ -58,7 +58,7 @@ fn dock_tab_items<T, O>(
         };
         let mut item = DockTabItem {
             natural_w: dock_tab_width(theme, ctx.tone, width, icon_size, show_icon, show_name),
-            label, icon, icon_size, active: panel == active, show_icon, show_name,
+            label, icon, icon_size, active: panel == frame.dragged_tab.map_or(active, |(p, _, _)| p), show_icon, show_name,
             hover_bottom: presentation.map_or([0, 0], |p| p.hover_bottom),
             preview_dx: 0.0, dragged_x_w: None,
         };
@@ -69,6 +69,9 @@ fn dock_tab_items<T, O>(
             if panel == drag.panel {
                 item.dragged_x_w = Some((drag.preview.bounds.x - translation[0], drag.preview.bounds.width));
             }
+        }
+        if let Some((dragged, x, width)) = frame.dragged_tab && panel == dragged {
+            item.dragged_x_w = Some((x - translation[0], width));
         }
         item
     }).collect()
@@ -99,6 +102,7 @@ pub struct DockTabFrame<'a> {
     pub active: Panel,
     pub presentations: &'a [TabPresentation],
     pub drag: Option<&'a WorkspaceTabPresentation>,
+    pub dragged_tab: Option<(Panel, f32, f32)>,
     pub translation: [f32; 2],
     pub dragging: bool,
     pub now_ns: u64,

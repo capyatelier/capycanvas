@@ -928,10 +928,10 @@ mod tests {
         at(&mut motion, &moved, 1600);
         at(&mut motion, &moved, 1650);
         let ids = BubbleA11y::new(NodeId(1), 1, 100);
-        let face = motion.visual_state(1, &placements, 0, ids, |_, _| Interaction::default());
+        let face = motion.visual_state(1, &placements, ids, |_, _| Interaction::default());
         assert!(face.lift_scale < 1. && face.opacity < 1. && face.targetable, "the face grows back in after the card: {face:?}");
         at(&mut motion, &moved, 1900);
-        assert_eq!(motion.visual_state(1, &placements, 0, ids, |_, _| Interaction::default()).opacity, 1.);
+        assert_eq!(motion.visual_state(1, &placements, ids, |_, _| Interaction::default()).opacity, 1.);
         assert!(!motion.has_layout_motion());
     }
 

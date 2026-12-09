@@ -2696,7 +2696,7 @@ pub struct FormHost<I: Eq + Hash> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PageSwipeBack { track: ctk::SwipeTrack, spec: ctk::SwipeSpec, vertical: bool, page: u64, back: Option<bool> }
+struct PageSwipeBack { swipe: ctk::DirectSwipe<u64>, spec: ctk::SwipeSpec, vertical: bool, back: Option<bool> }
 
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
@@ -2731,7 +2731,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         if self.page.0 != page {
             self.direction = depth.cmp(&self.page.1);
             self.scroll = page_scroll("form", page);
-            self.swipe = self.swipe.filter(|swipe| swipe.back == Some(true) && swipe.page == self.page.0);
+            self.swipe = self.swipe.filter(|swipe| swipe.back == Some(true) && swipe.swipe.payload == self.page.0);
         }
         if self.rail_page != rail_page {
             self.layer_scroll = page_scroll("form-layer", rail_page);
@@ -2808,31 +2808,30 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn press_swipe(&mut self, origin: [f32; 2], travel: f32, sheet: bool, device_ns: u64, now_ns: u64) {
         let motion = crate::theme::CAPY_METRICS.motion;
         let spec = if sheet { ctk::SwipeSpec::new(travel, motion.bottom_sheet).overshooting() } else { ctk::SwipeSpec::new(travel, motion.navigation) };
-        let mut track = ctk::SwipeTrack::default();
-        track.press_at(origin[usize::from(sheet)], device_ns, now_ns);
-        self.swipe = Some(PageSwipeBack { track, spec, vertical: sheet, page: self.page.0, back: None });
+        let swipe = ctk::DirectSwipe::press(self.page.0, origin[usize::from(sheet)], 1.0, 0.0, device_ns, now_ns);
+        self.swipe = Some(PageSwipeBack { swipe, spec, vertical: sheet, back: None });
     }
 
     pub fn drag_swipe(&mut self, at: [f32; 2], device_ns: u64, now_ns: u64, reduced: bool) -> bool {
-        self.swipe.as_mut().is_some_and(|swipe| swipe.track.drag_at(&swipe.spec, at[usize::from(swipe.vertical)], device_ns, now_ns, reduced))
+        self.swipe.as_mut().is_some_and(|s| s.swipe.drag_swipe(&s.spec, at[usize::from(s.vertical)], device_ns, now_ns, reduced))
     }
 
     pub fn swipe_pointer(&mut self, event: &ctk::PointerEvent, reduced: bool) -> ctk::SwipeStep {
         let Some(swipe) = self.swipe.as_mut() else { return ctk::SwipeStep::Ignored };
-        let step = swipe.track.pointer(&swipe.spec, event, event.pos[usize::from(swipe.vertical)], reduced);
+        let step = swipe.swipe.pointer(&swipe.spec, event, event.pos[usize::from(swipe.vertical)], reduced);
         if let ctk::SwipeStep::Released(back) = step { swipe.back = Some(back); }
         step
     }
 
-    pub fn swiping(&self) -> bool { self.swipe.is_some_and(|swipe| swipe.track.tracking()) }
+    pub fn swiping(&self) -> bool { self.swipe.is_some_and(|swipe| swipe.swipe.is_held()) }
 
     pub fn page_swipe(&self) -> ctk::PageSwipe {
         match self.swipe {
             None => ctk::PageSwipe::Rest,
             Some(swipe) => ctk::PageSwipe::Active {
-                settle: swipe.track.settle(),
+                settle: swipe.swipe.settle(),
                 back: swipe.back,
-                left: swipe.page != self.page.0,
+                left: swipe.swipe.payload != self.page.0,
             },
         }
     }

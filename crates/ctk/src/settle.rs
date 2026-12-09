@@ -342,6 +342,8 @@ pub struct GlideSpec {
 }
 
 impl GlideSpec {
+    pub const FREE: Self = Self { bounds: None, deceleration: 0.0, max_speed: 0.0, stop_speed: 0.0, rebound: 0.0 };
+
     pub fn clamp(&self, point: [f32; 2]) -> [f32; 2] {
         let Some([lo, hi]) = self.bounds else { return point };
         [0, 1].map(|axis| if lo[axis] > hi[axis] { (lo[axis] + hi[axis]) * 0.5 } else { point[axis].clamp(lo[axis], hi[axis]) })
@@ -550,7 +552,7 @@ impl SwipeSpec {
         Self { before: Zone::Resist { max_travel: self.travel * SWIPE_OVERSHOOT, stiffness: RUBBER_BAND }, ..self }
     }
 
-    fn settle(&self) -> SettleSpec {
+    pub(crate) fn settle(&self) -> SettleSpec {
         SettleSpec { free: [0.0, self.travel], below: self.before, above: Zone::Locked, detents: Vec::new(),
             snaps: SnapPoints::Points(vec![0.0, self.travel]), spring: self.spring, fling_velocity: self.fling_velocity, deceleration: 0.0 }
     }
