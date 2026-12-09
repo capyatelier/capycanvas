@@ -657,6 +657,22 @@ fn text_shaper_measures_lines_and_wraps_with_the_render_shaping() {
 }
 
 #[test]
+fn text_measured_at_one_scale_stays_on_one_line_when_laid_out_at_its_exact_width_at_any_scale() {
+    use ctk_scene::TextMeasurer;
+    let mut shaper = crate::TextShaper::default();
+    for size in [13.0_f32, 14.0, 14.666667, 15.0, 16.0] {
+        for text in ["New folder…", "Move to folder…", "Recently deleted", "Add folder…", "Show in Finder", "Select All", "Duplicate this one"] {
+            let width = shaper.measure(text, size, 400.0, None).width;
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+                let style = ctk_scene::TextStyle::new(size).with_weight(400.0);
+                let layout = shaper.layout_fitting(text, style, scale, ctk_scene::TextAlign::Start, Some(width * scale));
+                assert_eq!(layout.len(), 1, "{text:?} at {size}px wraps at {scale}x in its measured width {width}");
+            }
+        }
+    }
+}
+
+#[test]
 fn shaped_and_positioned_glyphs_share_four_nearest_pixel_phases_at_both_scales() {
     let (device, queue) = headless_device();
     let origins = [-0.13, -0.12, 0., 0.25, 0.5, 0.75, 0.87, 0.88, 1.];

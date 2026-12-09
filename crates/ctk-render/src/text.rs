@@ -26,6 +26,7 @@ const GLYPH_ATLAS_SIZE: u32 = 1024;
 const GLYPH_PADDING: u32 = 1;
 const TURN_STEPS_PER_DEGREE: f32 = 16.;
 const TURN_STEPS: u16 = 360 * TURN_STEPS_PER_DEGREE as u16;
+const OVERFLOW_TOLERANCE_PX: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CachedGlyph {
@@ -232,6 +233,20 @@ impl TextShaper {
         layout.break_all_lines(max_width);
         layout
     }
+
+    pub(crate) fn layout_fitting(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        scale: f32,
+        align: TextAlign,
+        max_width: Option<f32>,
+    ) -> Layout<()> {
+        let layout = self.layout(text, style, scale, align, max_width);
+        let Some(limit_w) = max_width.filter(|_| layout.len() > 1) else { return layout };
+        let relaxed = self.layout(text, style, scale, align, Some(limit_w + OVERFLOW_TOLERANCE_PX));
+        if relaxed.len() < layout.len() { relaxed } else { layout }
+    }
 }
 
 impl TextMeasurer for TextShaper {
@@ -354,7 +369,7 @@ impl GlyphAtlas {
 
     fn compute_layout(&mut self, run: &TextRun, scale: f32, max_width: Option<f32>) -> ShapedText {
         let style = run.style();
-        let mut layout = self.shaper.layout(run.text.as_ref(), style, scale, run.align, max_width);
+        let mut layout = self.shaper.layout_fitting(run.text.as_ref(), style, scale, run.align, max_width);
         let max_lines = run.max_lines.unwrap_or(u32::MAX) as usize;
         let max_y = (run.rect.height > 0.0 && run.rect.height.is_finite())
             .then_some(run.rect.height * scale + run.font_size * scale * 0.5);
@@ -371,7 +386,7 @@ impl GlyphAtlas {
                 layout.len().max(1)
             };
             let overflows = layout.len() > allowed
-                || layout.lines().nth(allowed - 1).is_some_and(|line| line.metrics().advance > limit_w + 0.5);
+                || layout.lines().nth(allowed - 1).is_some_and(|line| line.metrics().advance > limit_w + OVERFLOW_TOLERANCE_PX);
             if overflows {
                 let truncated = truncate_with_ellipsis(&mut self.shaper, run.text.as_ref(), &layout, style, scale, limit_w, allowed);
                 layout = self.shaper.layout(&truncated, style, scale, run.align, max_width);
@@ -751,7 +766,7 @@ fn truncate_with_ellipsis(
         scratch.push('…');
         let probe = shaper.layout(&scratch, style, scale, TextAlign::Start, Some(limit_w));
         let fits = probe.len() == 1
-            && probe.lines().next().is_some_and(|l| l.metrics().advance <= limit_w + 0.5);
+            && probe.lines().next().is_some_and(|l| l.metrics().advance <= limit_w + OVERFLOW_TOLERANCE_PX);
         if fits {
             best = end;
             lo = mid + 1;
