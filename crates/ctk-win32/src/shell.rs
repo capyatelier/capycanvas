@@ -1115,6 +1115,7 @@ impl ShellState {
             minimize: true,
             maximize: true,
             window_menu: true,
+            close: true,
         };
         let refresh_hz = query_dwm_timing()
             .map(|(_, period_ns)| 1_000_000_000.0 / period_ns.max(1) as f64)

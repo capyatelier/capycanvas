@@ -264,7 +264,7 @@ impl ShellState {
             maximized: true,
             fullscreen: true,
             tiled: TiledEdges::default(),
-            capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
+            capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
             activated: self.view.visible,
             configured: true,
             buffer_transform: DisplayRotation::from_quarter_turns(self.view.buffer_quarter_turns),

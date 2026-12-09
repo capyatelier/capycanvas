@@ -33,6 +33,7 @@ struct Bar {
     viewport: [f32; 2],
     phone: bool,
     order: WindowControlOrder,
+    capabilities: WindowCapabilities,
     path: Vec<(&'static str, bool)>,
     select_mode: bool,
     sidebar_progress: f32,
@@ -40,11 +41,11 @@ struct Bar {
 
 impl Bar {
     fn desktop(width: f32, path: &[(&'static str, bool)]) -> Self {
-        Self { viewport: [width, 900.0], phone: false, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false, sidebar_progress: 0.0 }
+        Self { viewport: [width, 900.0], phone: false, order: WindowControlOrder::RIGHT, capabilities: WindowCapabilities::default(), path: path.to_vec(), select_mode: false, sidebar_progress: 0.0 }
     }
 
     fn phone(width: f32, path: &[(&'static str, bool)]) -> Self {
-        Self { viewport: [width, 780.0], phone: true, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false, sidebar_progress: 0.0 }
+        Self { viewport: [width, 780.0], phone: true, order: WindowControlOrder::RIGHT, capabilities: WindowCapabilities::default(), path: path.to_vec(), select_mode: false, sidebar_progress: 0.0 }
     }
 
     fn mount(&self, theme: &CapyTheme) -> GalleryMountedLayout {
@@ -97,7 +98,7 @@ impl Bar {
             keyboard_height: 0.0,
             phone: self.phone,
             rtl: false,
-            chrome: WindowChromeState::from_flags(false, false, TiledEdges::default(), WindowCapabilities::default()),
+            chrome: WindowChromeState::from_flags(false, false, TiledEdges::default(), self.capabilities),
             window_control_order: self.order,
             window_control_labels: &labels,
             path: &crumbs,
@@ -645,5 +646,20 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                 assert_eq!(field_node.error_message(), Some(err_id));
             }
         }
+    }
+}
+
+fn part_rect(parts: &[(GalleryPart, Rect)], part: GalleryPart) -> Option<Rect> {
+    parts.iter().find_map(|&(p, rect)| (p == part).then_some(rect))
+}
+
+#[test]
+fn gallery_bar_draws_no_window_controls_where_the_host_cannot_close_the_window() {
+    let browser = WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let mounted = Bar { capabilities: browser, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
+        assert!(!mounted.bar_parts.iter().any(|(p, _)| matches!(p, GalleryPart::WindowControl(_))), "{:?}", mounted.bar_parts);
+        let new = part_rect(&mounted.bar_parts, GalleryPart::NewDrawing).expect("New button");
+        assert_eq!(new.max_x(), mounted.spec.top_bar.max_x() - gm::BAR_PAD_X);
     }
 }

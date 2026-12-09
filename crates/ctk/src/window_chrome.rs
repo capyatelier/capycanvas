@@ -19,10 +19,10 @@ impl TiledEdges {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WindowCapabilities { pub window_menu: bool, pub maximize: bool, pub minimize: bool }
+pub struct WindowCapabilities { pub window_menu: bool, pub maximize: bool, pub minimize: bool, pub close: bool }
 
 impl Default for WindowCapabilities {
-    fn default() -> Self { Self { window_menu: true, maximize: true, minimize: true } }
+    fn default() -> Self { Self { window_menu: true, maximize: true, minimize: true, close: true } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,7 +170,7 @@ impl WindowChromeState {
         match button {
             WindowControlButton::Minimize => self.capabilities.minimize,
             WindowControlButton::Maximize => self.capabilities.maximize,
-            WindowControlButton::Close => true,
+            WindowControlButton::Close => self.capabilities.close,
         }
     }
 }
@@ -608,6 +608,7 @@ mod tests {
                 minimize: false,
                 maximize: true,
                 window_menu: true,
+                close: true,
             },
         );
         let two_btns = SMALL_METRICS.buttons(1200.0, no_min);
@@ -772,6 +773,7 @@ mod tests {
                 window_menu: false,
                 maximize: false,
                 minimize: false,
+                close: true,
             },
         ));
         assert_eq!(chrome.drag_region_secondary_click([420.0, 18.0]), None);
@@ -847,6 +849,16 @@ mod tests {
     }
 
     #[test]
+    fn a_window_its_host_cannot_close_lays_out_no_window_controls() {
+        let browser_tab = WindowChromeState::from_flags(true, false, TiledEdges::default(),
+            WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false });
+        for order in [WindowControlOrder::RIGHT, WindowControlOrder::LEFT] {
+            assert!(SMALL_METRICS.layout_ordered(1200.0, browser_tab, order).as_slice().is_empty());
+            assert_eq!(SMALL_METRICS.insets_for(browser_tab, order), [0.0, 0.0]);
+        }
+    }
+
+    #[test]
     fn desktop_decoration_order_supports_split_subsets_empty_and_capabilities() {
         use WindowControlButton as B;
         let chrome = WindowChromeState::default();
@@ -861,7 +873,7 @@ mod tests {
         assert_eq!(SMALL_METRICS.insets_for(chrome, order(":")), [0.0, 0.0]);
         assert!(buttons("").is_empty());
         let restricted = WindowChromeState::from_flags(false, false, TiledEdges::default(),
-            WindowCapabilities { window_menu: true, maximize: false, minimize: false });
+            WindowCapabilities { window_menu: true, maximize: false, minimize: false, close: true });
         assert_eq!(SMALL_METRICS.layout_ordered(1200.0, restricted, order("close:minimize,maximize")).as_slice().len(), 1);
         assert!(WindowControlOrder::from_decoration_layout("bad:split:layout").is_none());
     }

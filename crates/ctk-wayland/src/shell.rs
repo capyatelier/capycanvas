@@ -146,6 +146,7 @@ pub(crate) fn parse_wm_capabilities(raw: &[u8]) -> WindowCapabilities {
         window_menu: false,
         maximize: false,
         minimize: false,
+        close: true,
     };
     for chunk in raw.as_chunks::<4>().0 {
         let value = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -4256,6 +4257,7 @@ mod tests {
                 window_menu: false,
                 maximize: false,
                 minimize: false,
+                close: true,
             }
         );
 
@@ -4270,6 +4272,7 @@ mod tests {
                 window_menu: true,
                 maximize: true,
                 minimize: false,
+                close: true,
             }
         );
     }

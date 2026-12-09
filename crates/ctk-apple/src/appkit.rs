@@ -705,7 +705,7 @@ impl NativeWindow for AppKitWindow {
             maximized: self.window.isZoomed(),
             fullscreen: self.fullscreen(),
             tiled: NATIVE_FRAME,
-            capabilities: WindowCapabilities { window_menu: false, maximize: true, minimize: true },
+            capabilities: WindowCapabilities { window_menu: false, maximize: true, minimize: true, close: true },
         }
     }
 

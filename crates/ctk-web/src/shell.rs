@@ -475,7 +475,7 @@ impl WebShell {
             fullscreen: document.as_ref().is_some_and(|document| document.fullscreen_element().is_some()),
             insets: WindowInsets { safe_area: self.safe_area(), ..WindowInsets::default() },
             tiled: TiledEdges::default(),
-            capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
+            capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
             activated: document.as_ref().is_some_and(|document| document.has_focus().unwrap_or(true)),
             configured: true,
             screen: crate::browser::screen_metrics(self.scale),

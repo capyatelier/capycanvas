@@ -1174,7 +1174,7 @@ impl NativeWindow for UIKitWindow {
             maximized: false,
             fullscreen: true,
             tiled: NATIVE_FRAME,
-            capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
+            capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
         }
     }
 

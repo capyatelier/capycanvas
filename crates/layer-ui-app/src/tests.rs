@@ -5051,6 +5051,7 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
                 minimize: false,
                 maximize: true,
                 window_menu: true,
+                close: true,
             },
         ));
         let _ = host.build_scene(viewport, 1.0, Some(dark), 35_000_000);
