@@ -26,9 +26,7 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     assert!(s.state.tool_settings.iter().all(|setting| listed.contains(&setting.id)));
     let size = view.row("size").unwrap();
     assert_eq!((size.setting.details.inputs.as_slice(), size.setting.details.pen_tooltip.as_ref(), size.default_tooltip.as_ref()), ([crate::PenInput::Pressure].as_slice(), "Pressure", "Default: 34 px. Click to reset."));
-    let [low, high] = size.setting.details.pen_range.expect("pressure sweeps size");
-    assert!(low < size.setting.value && (high - size.setting.value).abs() < 1e-3, "{low} {high}");
-    assert!(view.row("hardness").unwrap().setting.details.pen_range.is_none());
+    assert!(view.row("hardness").unwrap().setting.details.inputs.is_empty());
     let stroke = view.group(BrushSettingsSection::Stroke).expect("stroke");
     let spacing = stroke.rows.iter().find(|row| row.setting.id == "spacing").expect("spacing");
     assert!(!spacing.changed);
@@ -128,7 +126,6 @@ fn pen_dynamics_amounts_edit_the_brush_mappings_and_reset_with_their_setting() {
     s.dispatch(UiAction::SetToolSetting { id: "spacing@tilt".into(), value: 0.4 }).unwrap();
     let spacing = row(&s, "spacing");
     assert_eq!(spacing.setting.details.inputs, [PenInput::Tilt]);
-    assert!(spacing.setting.details.pen_range.is_some());
     assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, 2);
     s.dispatch(UiAction::SetToolSetting { id: "spacing@tilt".into(), value: 0. }).unwrap();
     assert!(row(&s, "spacing").setting.details.inputs.is_empty() && !row(&s, "spacing").changed);
@@ -694,7 +691,6 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
     let size_panel = s.state.tool_panel_settings().find(|t| t.id == "size").unwrap();
     assert_eq!(size_panel.details.inputs, [PenInput::Pressure]);
     assert_eq!(size_panel.details.pen_tooltip.as_ref(), "Pressure");
-    assert!(size_panel.details.pen_range.is_some());
 
     let subtool_changed = |s: &UiSession<Recorder>| s.state.tool_set.subtools.iter().find(|i| i.selected).unwrap().changed;
     assert!(!subtool_changed(&s));

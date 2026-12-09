@@ -287,8 +287,7 @@ impl NumericPanelControls {
             field_state = Interaction::NONE;
             ctx.paint.alloc_transform(ctx.allocator, crate::property_nodes::PropertyTarget::SliderMirror(ctx.panel_mount, id.clone()), offset, [1., 1.])
         };
-        let band = layer_ui_kit::components::number_row::band_fills(numeric, dynamics.and_then(|d| d.pen_range));
-        let row = NumberRow { layout, label, readout: &text, slider: layer_ui_kit::CapySlider::Labeled, mode: NumberRowMode::for_control(style, numeric, fill, value, thumb), band,
+        let row = NumberRow { layout, label, readout: &text, slider: layer_ui_kit::CapySlider::Labeled, mode: NumberRowMode::for_control(style, numeric, fill, value, thumb),
             row_state: state.with(Interaction::DISABLED, !enabled), readout_state: field_state.with(Interaction::DISABLED, !enabled), editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad) };
         row.paint(&mut ctx.paint, ctx.theme);
         row.inventory(rect, |kind, bounds, text| ctx.record(kind, bounds, text));

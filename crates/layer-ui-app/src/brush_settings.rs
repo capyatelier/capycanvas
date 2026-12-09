@@ -15,7 +15,7 @@ use layer_ui_kit::components::form::{
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
 use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, FloatingTitlePicker, PageButton, PageButtonKind, PanelFooter, PanelRail, mount_floating_panel, mount_floating_panel_with_body}};
-use layer_ui_kit::components::number_row::{MountedNumericControl, NumericControlPolicy, band_fills};
+use layer_ui_kit::components::number_row::{MountedNumericControl, NumericControlPolicy};
 use layer_ui_kit::CapyButton;
 
 use crate::brush_library::{BrushLibraryHost, LibraryItem};
@@ -174,7 +174,6 @@ fn setting_row<'a>(host: &'a BrushSettingsHost, row: &'a BrushSettingRow) -> For
         description: &details.description,
         numeric: &row.setting.numeric,
         value,
-        band: band_fills(&row.setting.numeric, details.pen_range),
         eye: Some(FormNumberEye {
             shown: row.in_tool_panel.unwrap_or(true),
             enabled: row.in_tool_panel.is_some(),
@@ -336,7 +335,6 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                         description: &binding.amount.details.description,
                         numeric: &binding.amount.numeric,
                         value: form.slider_value(id, binding.amount.value),
-                        band: None,
                         eye: None,
                         indent: true,
                         dynamics: None,
@@ -1166,7 +1164,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
         NumberRow {
             layout, label: "", readout: &readout,
             mode: NumberRowMode::Slider { fill, thumb_transform },
-            band: None, slider: layer_ui_kit::CapySlider::Labeled,
+            slider: layer_ui_kit::CapySlider::Labeled,
             row_state: slider_state, readout_state,
             editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad),
         }.paint(out, theme);

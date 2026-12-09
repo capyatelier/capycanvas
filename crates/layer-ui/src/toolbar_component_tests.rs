@@ -1826,7 +1826,7 @@ fn normalized_component_schema(component: &ToolbarComponentView) -> serde_json::
                 if map.contains_key("group_id") && map.contains_key("group") {
                     map.remove("group");
                 }
-                for key in ["label", "title", "tooltip", "description", "disabled_reason", "hint", "pen_range"] {
+                for key in ["label", "title", "tooltip", "description", "disabled_reason", "hint"] {
                     map.remove(key);
                 }
                 for value in map.values_mut() {
@@ -1965,7 +1965,6 @@ fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
     let size = gtk.state().tool_settings.iter().find(|setting| setting.id == "size").unwrap();
     assert_eq!(size.details.inputs, [crate::PenInput::Pressure]);
     assert_eq!(size.details.pen_tooltip.as_ref(), "Pressure");
-    assert!(size.details.pen_range.is_some());
     assert_eq!(size.details.description.as_ref(), "How wide each stroke is, in pixels.");
     let hardness = gtk.state().tool_settings.iter().find(|setting| setting.id == "hardness").unwrap();
     assert!(hardness.details.inputs.is_empty() && !hardness.details.dynamics.is_empty() && hardness.details.pen_tooltip.as_ref() == "Pen dynamics",
@@ -1989,5 +1988,5 @@ fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
     })
     .unwrap();
     let width = gtk.state().tool_settings.iter().find(|setting| setting.id == "size").unwrap();
-    assert!(width.details.inputs.is_empty() && width.details.pen_range.is_none());
+    assert!(width.details.inputs.is_empty());
 }

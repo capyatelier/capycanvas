@@ -928,25 +928,21 @@ pub(crate) fn target_setting(target: BrushTarget) -> Option<&'static str> {
     })
 }
 
-fn pen_dynamics(brush: &BrushSnapshot, id: &str, numeric: &crate::NumericControl) -> (Vec<PenInput>, Option<[f32; 2]>) {
-    let mappings = brush.mappings.iter().filter(|mapping| target_setting(mapping.target) == Some(id)).collect::<Vec<_>>();
-    let mut inputs = mappings.iter().map(|mapping| PenInput::of(mapping.sensor)).collect::<Vec<_>>();
+fn pen_inputs(brush: &BrushSnapshot, id: &str) -> Vec<PenInput> {
+    let mut inputs = brush.mappings.iter().filter(|mapping| target_setting(mapping.target) == Some(id))
+        .map(|mapping| PenInput::of(mapping.sensor)).collect::<Vec<_>>();
     inputs.sort_unstable();
     inputs.dedup();
-    let range = mappings.first().map(|mapping| brush.target_range(mapping.target))
-        .filter(|(low, high)| low.is_finite() && high.is_finite())
-        .map(|(low, high)| [low.max(numeric.min as f32), high.min(numeric.max as f32)]);
-    (inputs, range)
+    inputs
 }
 
 pub(crate) fn setting_details(
     brush: &BrushSnapshot,
     defaults: &BrushSnapshot,
     id: &str,
-    numeric: &crate::NumericControl,
     localizer: &Localizer,
 ) -> crate::ToolSettingDetails {
-    let (inputs, pen_range) = pen_dynamics(brush, id, numeric);
+    let inputs = pen_inputs(brush, id);
     let dynamics = if tool_settings::supports_dynamic(brush, id) {
         tool_settings::dynamics_of(id).filter_map(|(dynamic, sensor)| {
             let value = tool_settings::value(brush, dynamic)?;
@@ -972,7 +968,6 @@ pub(crate) fn setting_details(
         description: tool_settings::about(id).map_or_else(|| Arc::from(""), |about| localizer.text(about)),
         inputs,
         pen_tooltip,
-        pen_range,
         dynamics,
     }
 }
@@ -1351,7 +1346,7 @@ pub(crate) fn view(
         let default = default.unwrap_or(setting.value);
         let mut args = FluentArgs::new();
         args.set("value", setting.numeric.resolve(f64::from(default), NumericOperation::Format).map_or_else(|_| String::new(), |value| value.text));
-        let details = setting_details(input.brush, input.defaults, setting.id, &setting.numeric, localizer);
+        let details = setting_details(input.brush, input.defaults, setting.id, localizer);
         let changed = changed || details.dynamics.iter().any(|dynamic| dynamic.changed);
         let in_tool_panel = (!tool_settings::always_in_panel(setting.id)).then(|| input.panel.contains(&setting.id));
         let panel_label = match in_tool_panel {

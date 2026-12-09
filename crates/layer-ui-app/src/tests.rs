@@ -1912,6 +1912,48 @@ fn mounted_pen_dynamics_distinguish_active_inputs_from_the_add_affordance() {
 }
 
 #[test]
+fn pen_dynamics_sliders_paint_a_single_fill_segment_in_tool_panel_and_brush_settings() {
+    let (mut session, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    session.dispatch(layer_ui::UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    let snap = snap_from(&mut session, None, 2);
+    host.update_snapshot(snap.clone(), 1);
+    let fills_in = |scene: &ctk_scene::SceneTransaction, r: ctk_scene::Rect| -> Vec<[f32; 4]> {
+        scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { fill, clip: Some(clip), .. } => scene.clips.resolved(*clip, &scene.transforms)
+                .filter(|(c, _)| c.height <= 8. && c.x >= r.x - 1. && c.y >= r.y - 1. && c.max_x() <= r.max_x() + 1. && c.max_y() <= r.max_y() + 1.)
+                .map(|_| *fill),
+            _ => None,
+        }).collect()
+    };
+    let themes = [("light", layer_ui_kit::CapyTheme::light_default()), ("dark", layer_ui_kit::CapyTheme::dark_default())];
+    for (name, theme) in themes {
+        let frame = host.build_scene_with_theme([1440., 900.], 1., theme, 2);
+        let (layout, tree) = (host.latest_layout(), host.build_accessibility_tree());
+        let expected = ctk::SliderCatalog::slider_style(&theme, layer_ui_kit::CapySlider::Labeled, ctk::SurfaceTone::Glass, ctk::Interaction::NONE).track_filled.0;
+        for id in ["size", "flow"] {
+            assert!(!snap.brush.tool_settings.iter().find(|s| s.id == id).unwrap().details.inputs.is_empty());
+            assert!(tree.nodes.iter().any(|(_, n)| n.author_id() == Some(format!("tool-setting-inputs-{id}").as_str())));
+            let track = layout.hits.iter().find_map(|(r, h)| matches!(layout.parts.panel(*h),
+                Some((Panel::ToolSettings, PanelPart::Slider { id: crate::SliderId::ToolSetting(s), .. })) if *s == *id).then_some(*r)).unwrap();
+            assert_eq!(fills_in(&frame.scene, track), vec![expected], "{name} tool panel {id}");
+        }
+    }
+    session.dispatch(layer_ui::UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open }).unwrap();
+    host.update_snapshot(snap_from(&mut session, Some(&snap), 3), 3);
+    let _ = host.build_scene_with_theme([1440., 900.], 1., themes[0].1, 3);
+    for (name, theme) in themes {
+        let frame = host.build_scene_with_theme([1440., 900.], 1., theme, 10_000_000_000);
+        let tree = host.build_accessibility_tree();
+        let fills = |label| {
+            let b = tree.nodes.iter().rfind(|(_, n)| n.role() == accesskit::Role::Slider && n.label() == Some(label)).unwrap().1.bounds().unwrap();
+            fills_in(&frame.scene, ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, b.width() as f32, b.height() as f32))
+        };
+        let (size, hardness) = (fills("Brush size"), fills("Hardness"));
+        assert!(hardness.len() == 1 && size == hardness, "{name} brush settings size={size:?} hardness={hardness:?}");
+    }
+}
+
+#[test]
 fn mounted_tool_setting_drag_uses_original_leaf_axis_and_panel_ancestors() {
     let viewport = [1440., 900.];
     for (start_role, delta) in [("caption", [44., 0.]), ("trough margin", [44., 0.]), ("trough", [44., 0.])] {

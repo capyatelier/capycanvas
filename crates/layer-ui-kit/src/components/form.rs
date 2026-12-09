@@ -100,7 +100,6 @@ pub struct FormNumberRow<'a, I> {
     pub description: &'a str,
     pub numeric: &'a NumericControl,
     pub value: f32,
-    pub band: Option<[f32; 2]>,
     pub eye: Option<FormNumberEye<'a>>,
     pub indent: bool,
     pub dynamics: Option<&'a layer_ui::ToolSettingDetails>,
@@ -1709,7 +1708,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     });
                 }
                 let thumb_transform = (binding.thumb)(ctx, part(FormTarget::Slider), layout.track_rect.unwrap_or(layout.hit_rect), fill);
-                NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, thumb_transform }, band: None, slider: m.slider,
+                NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, thumb_transform }, slider: m.slider,
                     row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme);
             }
             FormControl::Number { numeric, value, field } => {
@@ -1746,7 +1745,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let track = Rect::new(slider.x + pad, slider.y + (slider.height - 4.0) * 0.5, (slider.width - pad * 2.0).max(0.0), 4.0);
                 let layout = NumberRowLayout { hit_rect: slider, track_rect: Some(track), label_rect: Rect::ZERO, readout_rect: Rect::ZERO, dial_rect: None };
                 let thumb_transform = (binding.thumb)(ctx, part(FormTarget::Slider), layout.scale_travel(theme).unwrap_or(track), fill);
-                NumberRow { layout, label: "", readout: "", mode: NumberRowMode::Scale { fill, thumb_transform }, band: None, slider: m.slider,
+                NumberRow { layout, label: "", readout: "", mode: NumberRowMode::Scale { fill, thumb_transform }, slider: m.slider,
                     row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme);
             }
             FormControl::Affixed { field, prefix, unit, menu, .. } => {
@@ -2025,7 +2024,7 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     NumberRow {
         layout, label: num.label, readout: &readout,
         mode: NumberRowMode::Slider { fill, thumb_transform },
-        band: num.band, slider: m.slider,
+        slider: m.slider,
         row_state: slider_state, readout_state,
         editor: num.editor.map(|(field, _)| field), invalid: num.editor.is_some_and(|(_, bad)| bad),
     }.paint(ctx, theme);

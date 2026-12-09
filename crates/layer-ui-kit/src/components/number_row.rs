@@ -25,15 +25,7 @@ const READOUT_MIN_WIDTH: f32 = 36.0;
 const READOUT_GAP: f32 = 4.0;
 const LABEL_GAP: f32 = 6.0;
 const MIN_FILL_PX: f32 = 1.5;
-const PEN_BAND_ALPHA: f32 = 0.38;
 const PEN_PLUS_GAP: f32 = 1.0;
-
-pub fn band_fills(numeric: &NumericControl, range: Option<[f32; 2]>) -> Option<[f32; 2]> {
-    let [low, high] = range?;
-    let low = numeric.resolve(f64::from(low), NumericOperation::Format).ok()?.fill as f32;
-    let high = numeric.resolve(f64::from(high), NumericOperation::Format).ok()?.fill as f32;
-    ((high - low).abs() > 0.002).then_some([low.min(high).clamp(0.0, 1.0), low.max(high).clamp(0.0, 1.0)])
-}
 
 pub fn resolve_slider_fill_and_text(numeric: &NumericControl, value: f32) -> (f32, String) {
     match numeric.resolve(f64::from(value), NumericOperation::Format) {
@@ -258,7 +250,7 @@ pub fn paint_inline_slider<T, O>(
     let travel = if scale { layout.scale_travel(theme) } else { layout.track_rect };
     let thumb_transform = thumb(ctx, travel.unwrap_or(layout.hit_rect), fill);
     let mode = if scale { NumberRowMode::Scale { fill, thumb_transform } } else { NumberRowMode::Slider { fill, thumb_transform } };
-    NumberRow { layout, label: "", readout: &readout, mode, band: None, slider: CapySlider::Labeled, row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
+    NumberRow { layout, label: "", readout: &readout, mode, slider: CapySlider::Labeled, row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
 }
 
 #[derive(Clone, Copy)]
@@ -267,7 +259,6 @@ pub struct NumberRow<'a> {
     pub label: &'a str,
     pub readout: &'a str,
     pub mode: NumberRowMode,
-    pub band: Option<[f32; 2]>,
     pub slider: CapySlider,
     pub row_state: Interaction,
     pub readout_state: Interaction,
@@ -610,28 +601,10 @@ impl NumberRow<'_> {
                         .finish();
                     let clamped = fill.clamp(0.0, 1.0);
                     ctx.with_clip(track, radii, |ctx| {
-                        if let Some([low, high]) = self.band {
-                            let span = |ctx: &mut PaintCtx<'_, T, O>, from: f32, to: f32, color: Color| {
-                                if to > from {
-                                    ctx.declare(Rect::new(track.x + from * track.width, track.y, (to - from) * track.width, track.height))
-                                        .fill(color)
-                                        .finish();
-                                }
-                            };
-                            span(ctx, 0.0, low.min(clamped), style.track_filled);
-                            span(ctx, high, clamped, style.track_filled);
-                            span(ctx, low, high, style.track_filled.with_alpha(style.track_filled.0[3] * PEN_BAND_ALPHA));
-                        } else if track.width * clamped >= MIN_FILL_PX || !disabled {
+                        if track.width * clamped >= MIN_FILL_PX || !disabled {
                             ctx.with_transform(thumb_transform, |ctx| {
-                                ctx.declare(Rect::new(
-                                    track.x - track.width,
-                                    track.y,
-                                    track.width,
-                                    track.height,
-                                ))
-                                .radii(radii)
-                                .fill(style.track_filled)
-                                .finish();
+                                ctx.declare(Rect::new(track.x - track.width, track.y, track.width, track.height))
+                                    .radii(radii).fill(style.track_filled).finish();
                             });
                         }
                     });
@@ -900,7 +873,6 @@ mod tests {
                 label: "Size",
                 readout: "24 px",
                 mode: NumberRowMode::Slider { fill: 0.5, thumb_transform: TransformId::ROOT },
-                band: None,
                 row_state: Interaction::default(),
                 readout_state: Interaction::default(),
                 editor: None,
@@ -938,7 +910,7 @@ mod tests {
             let state = Interaction::default();
             let layout = NumberRowLayout::for_control(ctx, &theme, style, rect, &numeric, ("Hardness", None), state);
             NumberRow { slider: CapySlider::Labeled, layout, label: "Hardness", readout: "100 %", mode: NumberRowMode::for_control(
-                style, &numeric, 1., 1., TransformId::ROOT), band: None,
+                style, &numeric, 1., 1., TransformId::ROOT),
                 row_state: state, readout_state: Interaction::FOCUSED, editor: Some(&editor), invalid: false,
             }.paint(ctx, &theme)
         });
@@ -978,7 +950,6 @@ mod tests {
                 label: "Angle",
                 readout: "90°",
                 mode: NumberRowMode::Dial { degrees: 90.0 },
-                band: None,
                 row_state: Interaction::default(),
                 readout_state: Interaction::default(),
                 editor: None,
