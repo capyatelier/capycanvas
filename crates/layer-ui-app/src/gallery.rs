@@ -21,7 +21,7 @@ use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
 use layer_ui_kit::components::gallery::{
     GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec, GalleryEmptySpec,
     GalleryItemSpec, GalleryPart, GalleryRenameSpec, GalleryScreenContent, GalleryStackSpec,
-    mount_gallery_screen, paint_transition_hero,
+    mount_gallery_screen, paint_transition_hero, TransitionHeroImages,
 };
 use layer_ui_kit::components::header::window_control_labels;
 use layer_ui_kit::CAPY_METRICS;
@@ -113,10 +113,15 @@ pub(crate) fn build_transition_hero(inputs: &mut BuildInputs<'_, '_>, out: &mut 
     let ctx = inputs.current_frame();
     let f = ctx.frame();
     let Some((rect, radius)) = f.hero_frame else { return };
-    let texture = ctx.state().transition_hero_texture;
-    let placement = ctx.state().transition_hero_placement;
+    let images = TransitionHeroImages {
+        presented: ctx.state().transition_hero_presented,
+        whole: ctx.state().transition_hero_whole,
+        canvas_bounds: ctx.state().transition_hero_canvas_bounds,
+        progress: f.hero_progress,
+        doc_aspect: f.hero_doc_aspect,
+    };
     out.with_effect(f.hero_effect, |out| {
-        paint_transition_hero(out, &f.theme, rect, radius, texture, placement, f.hero_paper_color);
+        paint_transition_hero(out, &f.theme, rect, radius, images, f.hero_paper_color);
     });
 }
 
@@ -727,16 +732,19 @@ impl GalleryScreenComponent {
                     action_update(GalleryAction::ToggleSelect { target: d.id.clone() })
                 } else {
                     let key = gallery_thumb_key(&d.id);
-                    let live_hero_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
+                    let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
+                    let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
                     let keep_live_hero = ctx.state().screen_switch.is_animating()
                         && ctx.state().screen_switch.hero_key() == Some(key)
-                        && ctx.state().transition_hero_texture == Some(live_hero_slot);
+                        && (ctx.state().transition_hero_whole == Some(live_whole_slot)
+                            || ctx.state().transition_hero_presented.map(|(tex, _)| tex)
+                                == Some(live_presented_slot));
                     ctx.state_mut().last_gallery_hero_key = key;
                     if !keep_live_hero {
+                        ctx.state_mut().transition_hero_presented = None;
                         let tex = resolve_drawing_texture(ctx.state(), &d.id);
                         if tex.is_some() {
-                            ctx.state_mut().transition_hero_texture = tex;
-                            ctx.state_mut().transition_hero_placement = [0.0, 0.0, 1.0, 1.0];
+                            ctx.state_mut().transition_hero_whole = tex;
                         }
                     }
                     action_update(GalleryAction::OpenDrawing { target: d.id.clone() })
@@ -1257,7 +1265,7 @@ mod tests {
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-        host.set_transition_hero_texture(Some(999));
+        host.set_transition_hero_whole(Some(999));
 
         let create_start = 2_000_000_000u64;
         view.screen = ScreenMode::Canvas;
@@ -1265,7 +1273,8 @@ mod tests {
         view.active_canvas_size = Some([800, 1200]);
         view.active_paper_color = Some([0.96, 0.92, 0.84, 1.0]);
         host.update_snapshot(gallery_snapshot(&base, view), create_start);
-        assert_eq!(host.transition_hero_texture(), None, "create must not reuse a stale texture");
+        assert_eq!(host.transition_hero_whole(), None, "create must not reuse a stale texture");
+        assert_eq!(host.transition_hero_presented(), None, "create must not reuse a stale presented texture");
 
         let _ = host.build_scene(viewport, 1.0, Some(true), create_start);
         let start = switch_sample(&host, create_start);
@@ -1573,7 +1582,11 @@ mod tests {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
-        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut cam = (*base.camera).clone();
+        cam.zoom = 0.35;
+        cam.center_on([960.0, 540.0]);
+        Arc::make_mut(&mut base).camera = Arc::new(cam);
         let alpha = sample_ref("Alpha");
 
         let mut view = GalleryView {
@@ -1634,7 +1647,11 @@ mod tests {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
-        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut cam = (*base.camera).clone();
+        cam.zoom = 0.35;
+        cam.center_on([960.0, 540.0]);
+        Arc::make_mut(&mut base).camera = Arc::new(cam);
         let alpha = sample_ref("Alpha");
         let mut view = GalleryView {
             screen: ScreenMode::Canvas,
@@ -1650,7 +1667,7 @@ mod tests {
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
 
         let hero_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
-        host.set_transition_hero_image(Some(hero_slot), [0.25, 0.0, 1.0, 0.8]);
+        host.set_transition_hero_presented(Some((hero_slot, [0.25, 0.0, 1.0, 0.8])));
 
         let close_start = 2_000_000_000u64;
         view.screen = ScreenMode::Gallery;
@@ -1672,5 +1689,215 @@ mod tests {
         assert!((image_rect.x - (hero_rect.x + 0.25 * hero_rect.width)).abs() < 1.0);
         assert!((image_rect.width - 0.75 * hero_rect.width).abs() < 1.0);
         assert!((image_rect.height - 0.8 * hero_rect.height).abs() < 1.0);
+    }
+
+    #[test]
+    fn zoomed_400_percent_leave_matches_viewport_on_frame_zero_and_zooms_whole_drawing_into_tile() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let mut base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut zoomed_cam = (*base.camera).clone();
+        zoomed_cam.viewport = [1440, 900];
+        zoomed_cam.zoom = 4.0;
+        zoomed_cam.rotation = 0.0;
+        zoomed_cam.flipped = [false, false];
+        zoomed_cam.translation = [720.0 - 4.0 * 960.0, 450.0 - 4.0 * 540.0];
+        Arc::make_mut(&mut base).camera = Arc::new(zoomed_cam);
+
+        let alpha = sample_ref("Alpha");
+        let alpha_key = crate::textures::gallery_thumb_key(&alpha);
+        let mut drawing = sample_drawing("Alpha", true, false);
+        if let GalleryItem::Drawing(ref mut d) = drawing {
+            d.canvas_size = Some([1920, 1080]);
+        }
+        let mut view = GalleryView {
+            screen: ScreenMode::Canvas,
+            title: "Drawings".into(),
+            items: vec![drawing],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1920, 1080]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+
+        let presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
+        let whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
+        let live_tile_slot = crate::textures::TextureNamespace::GalleryLive.texture(1);
+        let stale_thumb_slot = crate::textures::TextureNamespace::GalleryThumb.texture(7);
+        host.set_gallery_thumb(alpha_key, 1, stale_thumb_slot);
+        let placement = [780.0 / 1920.0, 427.5 / 1080.0, 1140.0 / 1920.0, 652.5 / 1080.0];
+        host.set_transition_hero_presented(Some((presented_slot, placement)));
+        host.set_transition_hero_whole(None);
+
+        let close_start = 2_000_000_000u64;
+        view.screen = ScreenMode::Gallery;
+        host.update_snapshot(gallery_snapshot(&base, view), close_start);
+
+        let resolved = host.resolved_layout().expect("resolved canvas layout");
+        let work = layer_ui_kit::bounds_to_rect(resolved.work_area);
+        let status = layer_ui_kit::bounds_to_rect(resolved.status);
+        let expected_opening = if !status.is_empty() { work.union(status) } else { work };
+
+        let frame0 = host.build_scene(viewport, 1.0, Some(true), close_start);
+        let sample0 = switch_sample(&host, close_start);
+        let rect0 = sample0.hero_rect.expect("frame 0 hero rect");
+        assert!(
+            (rect0.x - expected_opening.x).abs() < 0.5
+                && (rect0.y - expected_opening.y).abs() < 0.5
+                && (rect0.width - expected_opening.width).abs() < 0.5
+                && (rect0.height - expected_opening.height).abs() < 0.5,
+            "frame 0 hero clip must match the visible canvas opening {expected_opening:?} without covering docks, got {rect0:?}"
+        );
+        let frame0_img = frame0
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == presented_slot => Some(*rect),
+                _ => None,
+            })
+            .expect("frame 0 must draw presented viewport frame");
+        assert!(
+            (frame0_img.x - 0.0).abs() < 1.0
+                && (frame0_img.y - 0.0).abs() < 1.0
+                && (frame0_img.width - viewport[0]).abs() < 1.0
+                && (frame0_img.height - viewport[1]).abs() < 1.0,
+            "frame 0 presented frame must stay aligned to surface pixels underneath the canvas clip: img={frame0_img:?}"
+        );
+        assert_eq!(host.transition_hero_whole(), None, "must not substitute stale thumb while whole capture is pending");
+
+        host.set_transition_hero_whole(Some(whole_slot));
+        host.set_gallery_live_texture(alpha_key, Some(live_tile_slot));
+        let mid_ns = close_start + 120_000_000;
+        let mid = host.build_scene(viewport, 1.0, Some(true), mid_ns);
+        let mid_clip = switch_sample(&host, mid_ns).hero_rect.expect("mid-flight clip");
+        let mid_whole = mid
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == whole_slot => Some(*rect),
+                _ => None,
+            })
+            .expect("mid-flight hero must switch to whole-drawing capture");
+        let doc_aspect = 1920.0_f32 / 1080.0_f32;
+        assert!(
+            ((mid_whole.width / mid_whole.height) - doc_aspect).abs() < 0.02,
+            "mid-flight whole rect must preserve drawing aspect ratio: {mid_whole:?}"
+        );
+        assert!(
+            mid_whole.x <= mid_clip.x + 1.0
+                && mid_whole.y <= mid_clip.y + 1.0
+                && mid_whole.x + mid_whole.width >= mid_clip.x + mid_clip.width - 1.0
+                && mid_whole.y + mid_whole.height >= mid_clip.y + mid_clip.height - 1.0,
+            "mid-flight whole rect {mid_whole:?} must enclose opening clip {mid_clip:?}"
+        );
+        assert!(
+            mid_whole.width / mid_clip.width < 2.2,
+            "mid-flight zoom-out must optically pull back well before the end of the flight: whole={mid_whole:?}, clip={mid_clip:?}"
+        );
+
+        let settled_ns = close_start + 500_000_000;
+        let settled = host.build_scene(viewport, 1.0, Some(true), settled_ns);
+        assert!(!switch_sample(&host, settled_ns).active);
+        let tile_rect = settled
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == live_tile_slot => Some(*rect),
+                _ => None,
+            })
+            .expect("settled gallery tile must render whole live texture");
+        assert!(
+            ((tile_rect.width / tile_rect.height) - doc_aspect).abs() < 0.02,
+            "landed gallery tile must have drawing aspect ratio: {tile_rect:?}"
+        );
+    }
+
+    #[test]
+    fn rotated_and_flipped_leave_cross_fade_from_presented_frame_to_whole_drawing() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        for (rotation, flipped) in [(0.7_f32, [false, false]), (0.0_f32, [true, false])] {
+            let mut base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+            let mut cam = (*base.camera).clone();
+            cam.viewport = [1440, 900];
+            cam.zoom = 1.5;
+            cam.rotation = rotation;
+            cam.flipped = flipped;
+            cam.center_on([960.0, 540.0]);
+            Arc::make_mut(&mut base).camera = Arc::new(cam);
+
+            let alpha = sample_ref("Alpha");
+            let mut drawing = sample_drawing("Alpha", true, false);
+            if let GalleryItem::Drawing(ref mut d) = drawing {
+                d.canvas_size = Some([1920, 1080]);
+            }
+            let mut view = GalleryView {
+                screen: ScreenMode::Canvas,
+                title: "Drawings".into(),
+                items: vec![drawing],
+                active_drawing: Some(alpha.clone()),
+                active_canvas_size: Some([1920, 1080]),
+                can_return_to_canvas: true,
+                ..GalleryView::default()
+            };
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+
+            let presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
+            let whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
+            host.set_transition_hero_presented(Some((presented_slot, [0.0, 0.0, 1.0, 1.0])));
+            host.set_transition_hero_whole(None);
+
+            let close_start = 2_000_000_000u64;
+            view.screen = ScreenMode::Gallery;
+            host.update_snapshot(gallery_snapshot(&base, view), close_start);
+
+            let frame0 = host.build_scene(viewport, 1.0, Some(true), close_start);
+            let pres0_tint = frame0.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { texture_id, tint, .. } if *texture_id == presented_slot => Some(tint[3]),
+                _ => None,
+            });
+            assert_eq!(pres0_tint, Some(1.0), "frame 0 must show rotated/flipped presented frame at full opacity");
+
+            host.set_transition_hero_whole(Some(whole_slot));
+            let mid = host.build_scene(viewport, 1.0, Some(true), close_start + 50_000_000);
+            let mid_whole = mid.scene.display_list.commands.iter().any(|cmd| matches!(
+                cmd,
+                ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == whole_slot
+            ));
+            let mid_pres_alpha = mid.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { texture_id, tint, .. } if *texture_id == presented_slot => Some(tint[3]),
+                _ => None,
+            });
+            assert!(mid_whole, "mid-flight cross-fade must draw whole drawing");
+            assert!(
+                mid_pres_alpha.is_some_and(|a| a > 0.0 && a < 1.0),
+                "mid-flight presented frame must fade out smoothly, got {mid_pres_alpha:?}"
+            );
+
+            let late = host.build_scene(viewport, 1.0, Some(true), close_start + 170_000_000);
+            let late_pres = late.scene.display_list.commands.iter().any(|cmd| matches!(
+                cmd,
+                ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == presented_slot
+            ));
+            let late_whole = late.scene.display_list.commands.iter().any(|cmd| matches!(
+                cmd,
+                ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == whole_slot
+            ));
+            assert!(!late_pres, "presented rotated/flipped frame must finish fading out before landing");
+            assert!(late_whole, "whole drawing must land cleanly into the tile");
+        }
     }
 }

@@ -17,6 +17,7 @@ pub struct ScreenSwitchSample {
     pub hero_rect: Option<Rect>,
     pub hero_radius: f32,
     pub hero_opacity: f32,
+    pub hero_progress: f32,
     pub secondary_opacity: f32,
     pub secondary_scale: f32,
     pub primary_chrome_opacity: f32,
@@ -36,6 +37,7 @@ impl ScreenSwitchSample {
                 hero_rect: None,
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
+                hero_progress: 0.0,
                 secondary_opacity: 0.0,
                 secondary_scale: 1.0,
                 primary_chrome_opacity: 1.0,
@@ -51,6 +53,7 @@ impl ScreenSwitchSample {
                 hero_rect: None,
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
+                hero_progress: 1.0,
                 secondary_opacity: 1.0,
                 secondary_scale: 1.0,
                 primary_chrome_opacity: 0.0,
@@ -71,6 +74,7 @@ enum SwitchState {
         from: Rect,
         to: Rect,
         from_radius: f32,
+        from_progress: f32,
         start_ns: u64,
         start_progress: f32,
         stand_in_ready_ns: Option<u64>,
@@ -82,6 +86,7 @@ enum SwitchState {
         from: Rect,
         to: Rect,
         from_radius: f32,
+        from_progress: f32,
         start_ns: u64,
         start_progress: f32,
         reduced_motion: bool,
@@ -154,23 +159,34 @@ impl ScreenSwitch {
         let offscreen = tile_rect.is_none();
         let fallback_from = scaled_rect(canvas_rect, motion.grid_scale);
         let desired_from = tile_rect.unwrap_or(fallback_from);
-        let (from, from_radius, start_progress) = match self.state {
+        let (from, from_radius, from_progress, start_progress) = match self.state {
             SwitchState::Closing { key: prev_key, .. } if prev_key == key => {
                 let live = self.sample(now_ns, motion);
                 let live_t = self.close_linear_progress(now_ns, motion);
-                (live.hero_rect.unwrap_or(desired_from), live.hero_radius, (1.0 - live_t).clamp(0.0, 1.0))
+                (
+                    live.hero_rect.unwrap_or(desired_from),
+                    live.hero_radius,
+                    live.hero_progress,
+                    (1.0 - live_t).clamp(0.0, 1.0),
+                )
             }
             SwitchState::Scrubbing { key: prev_key, progress, .. } if prev_key == key => {
                 let live = self.sample(now_ns, motion);
-                (live.hero_rect.unwrap_or(desired_from), live.hero_radius, (1.0 - progress).clamp(0.0, 1.0))
+                (
+                    live.hero_rect.unwrap_or(desired_from),
+                    live.hero_radius,
+                    live.hero_progress,
+                    (1.0 - progress).clamp(0.0, 1.0),
+                )
             }
-            _ => (desired_from, motion.corner_radius, 0.0),
+            _ => (desired_from, motion.corner_radius, 1.0, 0.0),
         };
         self.state = SwitchState::Opening {
             key,
             from,
             to: canvas_rect,
             from_radius,
+            from_progress,
             start_ns: now_ns,
             start_progress,
             stand_in_ready_ns: None,
@@ -190,23 +206,34 @@ impl ScreenSwitch {
     ) {
         let offscreen = tile_rect.is_none();
         let desired_to = tile_rect.unwrap_or_else(|| scaled_rect(canvas_rect, motion.grid_scale));
-        let (from, from_radius, start_progress) = match self.state {
+        let (from, from_radius, from_progress, start_progress) = match self.state {
             SwitchState::Opening { key: prev_key, .. } if prev_key == key => {
                 let live = self.sample(now_ns, motion);
                 let live_t = self.open_linear_progress(now_ns, motion);
-                (live.hero_rect.unwrap_or(canvas_rect), live.hero_radius, (1.0 - live_t).clamp(0.0, 1.0))
+                (
+                    live.hero_rect.unwrap_or(canvas_rect),
+                    live.hero_radius,
+                    live.hero_progress,
+                    (1.0 - live_t).clamp(0.0, 1.0),
+                )
             }
             SwitchState::Scrubbing { progress, .. } => {
                 let live = self.sample(now_ns, motion);
-                (live.hero_rect.unwrap_or(canvas_rect), live.hero_radius, progress.clamp(0.0, 1.0))
+                (
+                    live.hero_rect.unwrap_or(canvas_rect),
+                    live.hero_radius,
+                    live.hero_progress,
+                    progress.clamp(0.0, 1.0),
+                )
             }
-            _ => (canvas_rect, 0.0, 0.0),
+            _ => (canvas_rect, 0.0, 0.0, 0.0),
         };
         self.state = SwitchState::Closing {
             key,
             from,
             to: desired_to,
             from_radius,
+            from_progress,
             start_ns: now_ns,
             start_progress,
             reduced_motion,
@@ -243,6 +270,7 @@ impl ScreenSwitch {
                 from: live.hero_rect.unwrap_or(to),
                 to,
                 from_radius: live.hero_radius,
+                from_progress: live.hero_progress,
                 start_ns: now_ns,
                 start_progress: progress.clamp(0.0, 1.0),
                 reduced_motion,
@@ -259,6 +287,7 @@ impl ScreenSwitch {
                 from: live.hero_rect.unwrap_or(canvas_rect),
                 to: canvas_rect,
                 from_radius: live.hero_radius,
+                from_progress: live.hero_progress,
                 start_ns: now_ns,
                 start_progress: (1.0 - progress).clamp(0.0, 1.0),
                 stand_in_ready_ns: Some(now_ns),
@@ -344,6 +373,7 @@ impl ScreenSwitch {
                 from,
                 to,
                 from_radius,
+                from_progress,
                 start_ns,
                 start_progress,
                 stand_in_ready_ns,
@@ -368,6 +398,7 @@ impl ScreenSwitch {
                         hero_rect: None,
                         hero_radius: 0.0,
                         hero_opacity: 0.0,
+                        hero_progress: 0.0,
                         secondary_opacity,
                         secondary_scale: 1.0,
                         primary_chrome_opacity,
@@ -431,6 +462,8 @@ impl ScreenSwitch {
                     lerp(from_radius, 0.0, hero_eased)
                 };
 
+                let hero_progress = lerp(from_progress, 0.0, hero_eased).clamp(0.0, 1.0);
+
                 ScreenSwitchSample {
                     active: true,
                     target: ScreenTarget::Primary,
@@ -438,6 +471,7 @@ impl ScreenSwitch {
                     hero_rect: Some(hero_rect),
                     hero_radius,
                     hero_opacity,
+                    hero_progress,
                     secondary_opacity,
                     secondary_scale: lerp(1.0, motion.grid_scale, grid_t),
                     primary_chrome_opacity: chrome_t,
@@ -452,6 +486,7 @@ impl ScreenSwitch {
                 from,
                 to,
                 from_radius,
+                from_progress,
                 start_ns,
                 start_progress,
                 reduced_motion,
@@ -470,6 +505,7 @@ impl ScreenSwitch {
                     from,
                     to,
                     from_radius,
+                    from_progress,
                     linear,
                     hero_linear,
                     reduced_motion,
@@ -484,6 +520,7 @@ impl ScreenSwitch {
                     from,
                     to,
                     from_radius: 0.0,
+                    from_progress: 0.0,
                     linear: p,
                     hero_linear: p,
                     reduced_motion,
@@ -500,6 +537,7 @@ impl ScreenSwitch {
             from,
             to,
             from_radius,
+            from_progress,
             linear,
             hero_linear,
             reduced_motion,
@@ -519,6 +557,7 @@ impl ScreenSwitch {
                 hero_rect: None,
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
+                hero_progress: 1.0,
                 secondary_opacity,
                 secondary_scale: 1.0,
                 primary_chrome_opacity,
@@ -559,6 +598,7 @@ impl ScreenSwitch {
             hero_rect: Some(hero_rect),
             hero_radius,
             hero_opacity,
+            hero_progress: lerp(from_progress, 1.0, hero_eased).clamp(0.0, 1.0),
             secondary_opacity: grid_t,
             secondary_scale: lerp(motion.grid_scale, 1.0, grid_t),
             primary_chrome_opacity,
@@ -596,6 +636,7 @@ struct ClosePose {
     from: Rect,
     to: Rect,
     from_radius: f32,
+    from_progress: f32,
     linear: f32,
     hero_linear: f32,
     reduced_motion: bool,
@@ -743,6 +784,10 @@ mod tests {
         sw.begin_close(9, canvas, Some(tile), false, 110_000_000, motion);
         let at_reverse = sw.sample(110_000_000, motion);
         assert!((at_reverse.hero_rect.unwrap().width - live_rect.width).abs() < 2.0);
+        assert!(
+            (at_reverse.hero_progress - mid_open.hero_progress).abs() < 1e-4,
+            "reversing mid-flight must keep hero_progress continuous"
+        );
 
         let rotated_canvas = Rect::new(0.0, 0.0, 900.0, 1200.0);
         let rotated_tile = Rect::new(20.0, 120.0, 160.0, 120.0);

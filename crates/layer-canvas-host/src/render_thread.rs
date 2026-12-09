@@ -1162,7 +1162,10 @@ pub struct RenderWorker {
 }
 impl RenderWorker {
     pub fn latest_backdrop(&self) -> Option<PublishedBackdrop> { self.backdrop.lock().ok()?.clone() }
-    pub fn copy_presented_paper(&self, expected_document: layer_core::PortableId) -> Option<(wgpu::Texture, [f32; 4])> {
+    pub fn copy_presented_paper(
+        &self,
+        expected_document: layer_core::PortableId,
+    ) -> Option<layer_render_wgpu::PresentedPaperCopy> {
         let presented = self.presented.lock().ok()?.as_ref().and_then(|p| {
             (p.frame.document == expected_document)
                 .then(|| (p.device.clone(), p.queue.clone(), p.frame.clone()))
@@ -3400,7 +3403,7 @@ impl Worker {
         let presenter = self.document_capture.as_mut()?;
         presenter.inherit_proof(&self.renderer, &self.presenter);
         presenter
-            .capture_document_async(&self.renderer, GALLERY_CAPTURE_MAX_SIDE)
+            .capture_document_async(&mut self.renderer, GALLERY_CAPTURE_MAX_SIDE)
             .await
             .ok()
             .flatten()

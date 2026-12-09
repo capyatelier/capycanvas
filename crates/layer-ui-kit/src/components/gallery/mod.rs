@@ -721,51 +721,99 @@ pub fn paint_transition_backdrop<T, O>(
         .finish();
 }
 
-pub fn canvas_paper_rect(
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasHeroBounds {
+    pub clip_rect: Rect,
+    pub paper_rect: Option<Rect>,
+    pub presented_uv: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionHeroImages {
+    pub presented: Option<(u64, [f32; 4])>,
+    pub whole: Option<u64>,
+    pub canvas_bounds: Option<CanvasHeroBounds>,
+    pub progress: f32,
+    pub doc_aspect: Option<f32>,
+}
+
+pub fn canvas_hero_bounds(
     area: Rect,
+    visible_area: Rect,
     viewport: [f32; 2],
     scale: f32,
     doc: Option<[u32; 2]>,
     live_camera: Option<&layer_ui::Camera>,
-) -> Rect {
+) -> CanvasHeroBounds {
     let Some([w, h]) = doc else {
-        return Rect::new(
+        let fallback = Rect::new(
             area.x + area.width * 0.05,
             area.y + area.height * 0.05,
             area.width * 0.9,
             area.height * 0.9,
         );
+        return CanvasHeroBounds {
+            clip_rect: fallback,
+            paper_rect: Some(fallback),
+            presented_uv: [0.0, 0.0, 1.0, 1.0],
+        };
     };
     if let Some(camera) = live_camera
-        && let Some(live) = camera_paper_rect(camera, [w, h], viewport, scale)
+        && let Some(live) = camera_hero_bounds(camera, [w, h], visible_area, viewport, scale)
     {
         return live;
     }
     let zoom = (area.width / w as f32).min(area.height / h as f32) * 0.9;
     let fitted_w = w as f32 * zoom;
     let fitted_h = h as f32 * zoom;
-    Rect::new(
+    let fitted = Rect::new(
         area.x + (area.width - fitted_w) * 0.5,
         area.y + (area.height - fitted_h) * 0.5,
         fitted_w,
         fitted_h,
-    )
+    );
+    CanvasHeroBounds {
+        clip_rect: fitted,
+        paper_rect: Some(fitted),
+        presented_uv: [0.0, 0.0, 1.0, 1.0],
+    }
 }
 
-fn camera_paper_rect(
+fn camera_hero_bounds(
     camera: &layer_ui::Camera,
     doc: [u32; 2],
+    visible_area: Rect,
     viewport: [f32; 2],
     scale: f32,
-) -> Option<Rect> {
+) -> Option<CanvasHeroBounds> {
     if camera.viewport[0] == 0 || camera.viewport[1] == 0 || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    if camera.rotation.abs() > 1.0e-3 {
+    let [a, b, c, d, tx, ty] = camera.document_to_surface();
+    if ![a, b, c, d, tx, ty].into_iter().all(f32::is_finite) {
         return None;
     }
-    let [a, b, c, d, tx, ty] = camera.document_to_surface();
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1.0e-8 {
+        return None;
+    }
+    let vp = Rect::from_size(viewport);
+    let visible = visible_area.intersect(vp);
+    let visible = if visible.is_empty() { vp } else { visible };
     let (w, h) = (doc[0] as f32, doc[1] as f32);
+    let upright_unflipped = a > 1.0e-4 && d > 1.0e-4 && b.abs() <= 1.0e-3 && c.abs() <= 1.0e-3;
+    if upright_unflipped {
+        let paper = Rect::new(tx / scale, ty / scale, a * w / scale, d * h / scale);
+        let clip_rect = paper.intersect(visible);
+        if paper.is_empty() || clip_rect.is_empty() {
+            return None;
+        }
+        return Some(CanvasHeroBounds {
+            clip_rect,
+            paper_rect: Some(paper),
+            presented_uv: [0.0, 0.0, 1.0, 1.0],
+        });
+    }
     let corners = [
         [tx / scale, ty / scale],
         [(a * w + tx) / scale, (b * w + ty) / scale],
@@ -776,16 +824,73 @@ fn camera_paper_rect(
     let max_x = corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
     let min_y = corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
     let max_y = corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
-    let rect = Rect::new(min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0));
-    let vp = Rect::from_size(viewport);
-    if rect.is_empty()
-        || rect.intersect(vp).is_empty()
-        || rect.width > viewport[0] * 1.5
-        || rect.height > viewport[1] * 1.5
-    {
+    let bbox = Rect::new(min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0));
+    let bbox_in_vp = bbox.intersect(vp);
+    let clip_rect = bbox.intersect(visible);
+    if bbox.is_empty() || bbox_in_vp.is_empty() || clip_rect.is_empty() {
         return None;
     }
-    Some(rect)
+    let u0 = ((clip_rect.x - bbox_in_vp.x) / bbox_in_vp.width).clamp(0.0, 1.0);
+    let v0 = ((clip_rect.y - bbox_in_vp.y) / bbox_in_vp.height).clamp(0.0, 1.0);
+    let u1 = ((clip_rect.max_x() - bbox_in_vp.x) / bbox_in_vp.width).clamp(u0, 1.0);
+    let v1 = ((clip_rect.max_y() - bbox_in_vp.y) / bbox_in_vp.height).clamp(v0, 1.0);
+    Some(CanvasHeroBounds {
+        clip_rect,
+        paper_rect: None,
+        presented_uv: [u0, v0, u1, v1],
+    })
+}
+
+fn zoom_out_whole_rect(paper_start: Rect, clip_start: Rect, current: Rect, progress: f32) -> Rect {
+    if paper_start.is_empty() || clip_start.is_empty() || current.is_empty() {
+        return current;
+    }
+    let doc_aspect = paper_start.width / paper_start.height;
+    let start_cover = aspect_cover_rect(clip_start, Some(doc_aspect));
+    let current_cover = aspect_cover_rect(current, Some(doc_aspect));
+    if start_cover.is_empty() || current_cover.is_empty() {
+        return current;
+    }
+    let start_zoom = (paper_start.width / start_cover.width).max(1.0);
+    let zoom = start_zoom.powf(1.0 - progress);
+    let width = current_cover.width * zoom;
+    let height = current_cover.height * zoom;
+    let start_slack_x = (paper_start.width - clip_start.width).max(0.0);
+    let start_slack_y = (paper_start.height - clip_start.height).max(0.0);
+    let anchor_x = if start_slack_x > 1.0e-3 {
+        ((clip_start.x - paper_start.x) / start_slack_x).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let anchor_y = if start_slack_y > 1.0e-3 {
+        ((clip_start.y - paper_start.y) / start_slack_y).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let slack_x = (width - current.width).max(0.0);
+    let slack_y = (height - current.height).max(0.0);
+    Rect::new(
+        current.x - anchor_x * slack_x,
+        current.y - anchor_y * slack_y,
+        width,
+        height,
+    )
+}
+
+fn aspect_cover_rect(bounds: Rect, aspect: Option<f32>) -> Rect {
+    let Some(aspect) = aspect.filter(|a| a.is_finite() && *a > 0.0) else {
+        return bounds;
+    };
+    if bounds.is_empty() {
+        return bounds;
+    }
+    let bounds_aspect = bounds.width / bounds.height;
+    let (w, h) = if bounds_aspect > aspect {
+        (bounds.width, bounds.width / aspect)
+    } else {
+        (bounds.height * aspect, bounds.height)
+    };
+    Rect::new(bounds.x + (bounds.width - w) * 0.5, bounds.y + (bounds.height - h) * 0.5, w, h)
 }
 
 pub fn paint_transition_hero<T, O>(
@@ -793,8 +898,7 @@ pub fn paint_transition_hero<T, O>(
     theme: &CapyTheme,
     rect: Rect,
     radius: f32,
-    texture: Option<u64>,
-    placement: [f32; 4],
+    images: TransitionHeroImages,
     paper_color: Option<ctk_scene::Color>,
 ) {
     if rect.is_empty() {
@@ -809,20 +913,63 @@ pub fn paint_transition_hero<T, O>(
         .fill(paper)
         .shadow(tokens.card_shadow)
         .finish();
-    if let Some(tex) = texture {
-        let [x0, y0, x1, y1] = placement;
-        let image_rect = Rect::new(
-            rect.x + x0 * rect.width,
-            rect.y + y0 * rect.height,
-            (x1 - x0).max(0.0) * rect.width,
-            (y1 - y0).max(0.0) * rect.height,
-        );
-        if !image_rect.is_empty() {
-            ctx.with_clip(rect, radii, |ctx| {
-                ctx.declare(image_rect)
-                    .image(tex, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE)
-                    .finish();
-            });
+    let progress = images.progress.clamp(0.0, 1.0);
+    if let Some(bounds) = images.canvas_bounds
+        && let Some(paper_start) = bounds.paper_rect
+    {
+        let whole_rect = zoom_out_whole_rect(paper_start, bounds.clip_rect, rect, progress);
+        if let Some(whole_tex) = images.whole {
+            if !whole_rect.is_empty() {
+                ctx.with_clip(rect, radii, |ctx| {
+                    ctx.declare(whole_rect)
+                        .image(whole_tex, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE)
+                        .finish();
+                });
+            }
+        } else if let Some((presented_tex, [x0, y0, x1, y1])) = images.presented {
+            let image_rect = Rect::new(
+                whole_rect.x + x0 * whole_rect.width,
+                whole_rect.y + y0 * whole_rect.height,
+                (x1 - x0).max(0.0) * whole_rect.width,
+                (y1 - y0).max(0.0) * whole_rect.height,
+            );
+            if !image_rect.is_empty() {
+                ctx.with_clip(rect, radii, |ctx| {
+                    ctx.declare(image_rect)
+                        .image(presented_tex, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE)
+                        .finish();
+                });
+            }
         }
+        return;
+    }
+    let presented_alpha = if images.whole.is_some() {
+        (1.0 - progress / 0.65).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let presented_uv = images
+        .canvas_bounds
+        .map_or([0.0, 0.0, 1.0, 1.0], |bounds| bounds.presented_uv);
+    if images.whole.is_some() || images.presented.is_some() {
+        ctx.with_clip(rect, radii, |ctx| {
+            if let Some(whole_tex) = images.whole {
+                let whole_rect = aspect_cover_rect(rect, images.doc_aspect);
+                ctx.declare(whole_rect)
+                    .image(whole_tex, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE)
+                    .finish();
+            }
+            if let Some((presented_tex, _)) = images.presented
+                && presented_alpha > 0.0
+            {
+                ctx.declare(rect)
+                    .image(
+                        presented_tex,
+                        presented_uv,
+                        ctk_scene::Color::WHITE.with_alpha(presented_alpha),
+                    )
+                    .finish();
+            }
+        });
     }
 }

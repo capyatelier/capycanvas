@@ -927,6 +927,9 @@ impl Cache {
         Some((frame.scene().owner(),frame.scene().revision()))
     }
     pub(crate) fn expected_frame(&self)->Option<Arc<SignatureFrame>> {self.pages.lock().unwrap().expected().cloned()}
+    pub(crate) fn current_authored_stamp(&self) -> Option<layer_core::raster::ContentStamp> {
+        self.current_authored().map(|(_, authored)| authored)
+    }
     fn current_authored(&self)->Option<(Arc<SignatureFrame>,layer_core::raster::ContentStamp)> {
         let frame=self.expected_frame()?;
         let expression=self.graph.content.as_ref().or(self.graph.root.as_ref())?;
@@ -2285,6 +2288,218 @@ impl Evaluator<'_> {
         if width != 0 && height != 0 { self.scene.jobs.push(Job::Compose { values, output: view.clone(), sources, _leases: leases, format:view.texture().format() }); }
         for slot in [front.slot(), back.slot()] { self.release(slot); }
         Ok(Value::Image { view, slot, opacity: 1., plan, preview: None, encode: false })
+    }
+}
+
+impl WgpuRasterizer {
+    pub(crate) fn current_whole_floor_page(
+        &self,
+        min_size: [u32; 2],
+    ) -> Option<PresentedPage<'_>> {
+        let floor = self
+            .floor
+            .as_ref()
+            .filter(|floor| Some(floor.document()) == self.presentation.document)?;
+        let authored = self.scale_display.as_ref()?.current_authored_stamp()?;
+        floor.current_whole_page(self.document_extent, authored, min_size)
+    }
+
+    pub(crate) fn fallback_whole_floor_page(&self) -> Option<PresentedPage<'_>> {
+        let floor = self
+            .floor
+            .as_ref()
+            .filter(|floor| Some(floor.document()) == self.presentation.document)?;
+        floor.whole_page(self.document_extent)
+    }
+
+    pub(crate) async fn render_whole_document_capture(
+        &mut self,
+        view: layer_render::ViewState,
+    ) -> Result<Option<Cache>, GpuRasterError> {
+        let Some(frame) = self.artwork_frame.clone() else {
+            return Ok(None);
+        };
+        let extent = self.document_extent;
+        if extent.contains(&0) {
+            return Ok(None);
+        }
+        let level = display_mips::view_level(view.document_to_surface, display_mips::MAX_LEVEL)
+            .unwrap_or(0) as i32;
+        let plan = display_mips::Plan::at(extent, level);
+        let packet = frame.display_only(extent, view);
+        self.compilation
+            .prepare_all(self.scene_scale_recipes(packet.scene))
+            .await
+            .map_err(GpuRasterError::Effect)?;
+        if self.scene.is_none() {
+            self.scene = Some(Scene::new(self)?);
+        }
+        let mut cache = Cache::new(
+            self,
+            Request {
+                plan,
+                evaluation: Evaluation::Display,
+            },
+            packet.scene.order().len(),
+        );
+        {
+            let mut scene = self.scene.take().unwrap();
+            let prepared = (|| {
+                scene.prepare_scale_sources(self, packet, &[]);
+                if scene.scale_pages.lock().unwrap().expected().is_none() {
+                    scene.prepare_signatures(self, packet)?;
+                }
+                cache.prepare_graph(self, packet, &scene)
+            })();
+            self.scene = Some(scene);
+            prepared?;
+        }
+
+        let mut waited_gpu = false;
+        for _ in 0..64 {
+            let mut encoder = submission::CommandEncoder::new(
+                &self.device,
+                &wgpu::CommandEncoderDescriptor {
+                    label: Some("whole document capture"),
+                },
+            );
+            self.drain_image_decodes(&mut encoder)?;
+            let mut scene = self.scene.take().unwrap();
+            let scene_write = scene.begin_write(self, &mut encoder)?;
+            let mut commands = scene
+                .scale_commands
+                .take()
+                .unwrap_or_else(|| RegionRecords::charged(self, &scene.tiers.gpu));
+            commands.begin();
+            scene.object_live = true;
+            scene.object_display = true;
+            scene.placement_display = true;
+            let result = (|| {
+                cache.prepare_graph(self, packet, &scene)?;
+                let mut budget = Scene::begin_paced(false, u64::MAX);
+                cache.render_graph(
+                    &mut scene,
+                    self,
+                    packet,
+                    &mut Encoding {
+                        encoder: &mut encoder,
+                        commands: &mut commands,
+                        retained: 0,
+                        budget: &mut budget,
+                    },
+                    Destination::Navigator,
+                )
+            })();
+            let advanced = if result.is_ok()
+                || matches!(&result, Err(error) if error.is_preparation_pending())
+            {
+                let mut objects = std::mem::replace(
+                    &mut scene.object_results,
+                    object_cache::ObjectCache::new(&scene.tiers, Default::default(), false),
+                );
+                let out = objects.advance_with_memory(
+                    self,
+                    &mut scene,
+                    &mut encoder,
+                    |_| crate::frame_pace::IDLE_TAPS,
+                );
+                scene.object_results = objects;
+                out
+            } else {
+                Ok(0)
+            };
+            scene.object_live = false;
+            scene.object_display = false;
+            scene.scale_commands = Some(commands);
+            if matches!(&result, Err(error) if error.is_preparation_pending()) {
+                scene.clear_unencoded_jobs();
+            }
+            scene.object_results.flush_retired(&encoder);
+            let pending_pipelines = std::mem::take(&mut scene.pending_pipelines);
+            let effects = scene.effects.needs();
+            let objects_pending = scene.object_results.pending();
+            self.scene = Some(scene);
+            let render_ok = match result {
+                Ok(_) => true,
+                Err(
+                    GpuRasterError::NotReady
+                    | GpuRasterError::Waiting(_)
+                    | GpuRasterError::NotPublished
+                    | GpuRasterError::SourceWorkingSetExceeded,
+                ) => false,
+                Err(error) => return Err(error),
+            };
+            let _ = advanced?;
+            scene_write.track(&encoder);
+            self.uploads.finish(&encoder);
+            let had_work = encoder.has_work();
+            if had_work {
+                encoder.submit(&self.queue);
+            }
+            if render_ok && cache.pixels.committed_root().is_some_and(|root| root.complete()) {
+                return Ok(Some(cache));
+            }
+            let materialization = self
+                .transforms
+                .as_ref()
+                .map(|t| t.materialization_needs())
+                .unwrap_or_default();
+            let compiled = !materialization.ready()
+                || !pending_pipelines.ready()
+                || !effects.ready()
+                || objects_pending;
+            materialization
+                .prepare(&self.compilation)
+                .await
+                .map_err(GpuRasterError::Effect)?;
+            pending_pipelines
+                .prepare(&self.compilation)
+                .await
+                .map_err(GpuRasterError::Effect)?;
+            effects
+                .prepare(&self.compilation)
+                .await
+                .map_err(GpuRasterError::Effect)?;
+            if objects_pending {
+                let sampler = self.scene_pipelines.objects.clone();
+                self.compilation
+                    .prepare_all(
+                        sampler
+                            .pipelines()
+                            .into_iter()
+                            .chain([&self.scene_pipelines.constant.2]),
+                    )
+                    .await
+                    .map_err(GpuRasterError::Effect)?;
+            }
+            let waited_decode = if self.image_decode_waiting() {
+                self.await_image_decode().await?;
+                true
+            } else {
+                false
+            };
+            if had_work || compiled || waited_decode {
+                waited_gpu = false;
+                continue;
+            }
+            if waited_gpu {
+                break;
+            }
+            crate::local_tone::wait_async(&self.device, &self.queue)
+                .await
+                .map_err(GpuRasterError::Color)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.device
+                .retirement_handle()
+                .flush()
+                .map_err(GpuRasterError::WaitFailed)?;
+            waited_gpu = true;
+        }
+        Ok(cache
+            .pixels
+            .committed_root()
+            .is_some_and(|root| root.complete())
+            .then_some(cache))
     }
 }
 

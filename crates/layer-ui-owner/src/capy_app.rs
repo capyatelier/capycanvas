@@ -168,7 +168,8 @@ pub enum CapyUiEvent {
     SessionRecovery(Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>),
     ShowDrawings,
     GalleryLiveTexture { key: u64, texture: Option<u64> },
-    TransitionHeroTexture { texture: Option<u64>, placement: [f32; 4] },
+    TransitionHeroPresented(Option<(u64, [f32; 4])>),
+    TransitionHeroWhole(Option<u64>),
     CanvasReady,
     SnapScreenSwitch,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
@@ -1427,8 +1428,12 @@ impl CtkApp for CapyCtkApp {
                         rebuild: self.host.set_gallery_live_texture(key, texture),
                         ..Default::default()
                     },
-                    CapyUiEvent::TransitionHeroTexture { texture, placement } => AppDirty {
-                        rebuild: self.host.set_transition_hero_image(texture, placement),
+                    CapyUiEvent::TransitionHeroPresented(presented) => AppDirty {
+                        rebuild: self.host.set_transition_hero_presented(presented),
+                        ..Default::default()
+                    },
+                    CapyUiEvent::TransitionHeroWhole(whole) => AppDirty {
+                        rebuild: self.host.set_transition_hero_whole(whole),
                         ..Default::default()
                     },
                     CapyUiEvent::CanvasReady => AppDirty {

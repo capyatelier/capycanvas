@@ -31,6 +31,31 @@ impl Floor {
             (None, Some(image)) => Some(PresentedPage::floor(image, &self.geometry)),
         }
     }
+    pub(crate) fn current_whole_page(
+        &self,
+        extent: [u32; 2],
+        authored: layer_core::raster::ContentStamp,
+        min_size: [u32; 2],
+    ) -> Option<PresentedPage<'_>> {
+        let image = self.image()?;
+        let plan = image.image().plan;
+        if image.whole().is_none()
+            || plan.bounds != PixelRect::full(extent)
+            || image.authored() != Some(authored)
+            || plan.size[0] < min_size[0]
+            || plan.size[1] < min_size[1]
+        {
+            return None;
+        }
+        Some(PresentedPage::floor(image, &self.geometry))
+    }
+    pub(crate) fn whole_page(&self, extent: [u32; 2]) -> Option<PresentedPage<'_>> {
+        let image = self.image()?;
+        if image.whole().is_none() || image.image().plan.bounds != PixelRect::full(extent) {
+            return None;
+        }
+        Some(PresentedPage::floor(image, &self.geometry))
+    }
 
     fn level(extent: [u32; 2], source: i32) -> i32 {
         display_mips::Plan::new(extent).map_or(source.max(0), |plan| plan.level.max(source))

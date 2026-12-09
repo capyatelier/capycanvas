@@ -186,8 +186,9 @@ pub(crate) struct HostState {
     pub(crate) gallery_rename_target: Option<layer_ui::gallery::RenameTarget>,
     pub(crate) gallery_thumbs: HashMap<u64, (u64, u64)>,
     pub(crate) gallery_live_textures: HashMap<u64, u64>,
-    pub(crate) transition_hero_texture: Option<u64>,
-    pub(crate) transition_hero_placement: [f32; 4],
+    pub(crate) transition_hero_presented: Option<(u64, [f32; 4])>,
+    pub(crate) transition_hero_whole: Option<u64>,
+    pub(crate) transition_hero_canvas_bounds: Option<layer_ui_kit::components::gallery::CanvasHeroBounds>,
     pub(crate) last_gallery_hero_key: u64,
     pub(crate) gallery_item_rects: RefCell<HashMap<u64, Rect>>,
 }
@@ -251,8 +252,9 @@ impl HostState {
             gallery_rename_target: None,
             gallery_thumbs: HashMap::new(),
             gallery_live_textures: HashMap::new(),
-            transition_hero_texture: None,
-            transition_hero_placement: [0.0, 0.0, 1.0, 1.0],
+            transition_hero_presented: None,
+            transition_hero_whole: None,
+            transition_hero_canvas_bounds: None,
             last_gallery_hero_key: 0,
             gallery_item_rects: RefCell::new(HashMap::new()),
         }
@@ -370,6 +372,8 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) transition_backdrop_interactive: bool,
     pub(crate) gallery_hidden_hero_index: Option<usize>,
     pub(crate) hero_frame: Option<(Rect, f32)>,
+    pub(crate) hero_progress: f32,
+    pub(crate) hero_doc_aspect: Option<f32>,
     pub(crate) hero_effect: EffectId,
     pub(crate) hero_paper_color: Option<ctk_scene::Color>,
 }
@@ -890,15 +894,16 @@ impl WorkspaceHost {
         changed
     }
 
-    pub fn set_transition_hero_texture(&mut self, tex: Option<u64>) -> bool {
-        self.set_transition_hero_image(tex, [0.0, 0.0, 1.0, 1.0])
+    pub fn set_transition_hero_presented(&mut self, presented: Option<(u64, [f32; 4])>) -> bool {
+        let changed = std::mem::replace(&mut self.state.transition_hero_presented, presented) != presented;
+        if changed {
+            self.state.pending_full_redraw = true;
+        }
+        changed
     }
 
-    pub fn set_transition_hero_image(&mut self, tex: Option<u64>, placement: [f32; 4]) -> bool {
-        let tex_changed = std::mem::replace(&mut self.state.transition_hero_texture, tex) != tex;
-        let place_changed =
-            std::mem::replace(&mut self.state.transition_hero_placement, placement) != placement;
-        let changed = tex_changed || place_changed;
+    pub fn set_transition_hero_whole(&mut self, whole: Option<u64>) -> bool {
+        let changed = std::mem::replace(&mut self.state.transition_hero_whole, whole) != whole;
         if changed {
             self.state.pending_full_redraw = true;
         }
@@ -966,7 +971,7 @@ impl WorkspaceHost {
     pub fn handle_back_gesture(&mut self, gesture: BackGesture, now_ns: u64) -> UiEventOutcome {
         let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
         let reduced = self.state.motion.reduced_motion();
-        let canvas_rect = scene::gallery_canvas_rect(
+        let bounds = scene::gallery_canvas_bounds(
             self.state.snapshot.as_deref(),
             self.state.layout.resolved.as_deref(),
             self.state.last_viewport,
@@ -994,7 +999,8 @@ impl WorkspaceHost {
                 if self.is_gallery_settled() || self.popup_takes_keys() || self.text_input_active() {
                     return UiEventOutcome::default();
                 }
-                self.state.screen_switch.scrub_close(hero_key, canvas_rect, tile_rect, 0.0, reduced, motion);
+                self.state.transition_hero_canvas_bounds = Some(bounds);
+                self.state.screen_switch.scrub_close(hero_key, bounds.clip_rect, tile_rect, 0.0, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
@@ -1002,7 +1008,8 @@ impl WorkspaceHost {
                 if self.is_gallery_settled() || self.popup_takes_keys() || self.text_input_active() {
                     return UiEventOutcome::default();
                 }
-                self.state.screen_switch.scrub_close(hero_key, canvas_rect, tile_rect, progress, reduced, motion);
+                self.state.transition_hero_canvas_bounds = Some(bounds);
+                self.state.screen_switch.scrub_close(hero_key, bounds.clip_rect, tile_rect, progress, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
@@ -1986,8 +1993,13 @@ impl WorkspaceHost {
         &self.state.screen_switch
     }
     #[cfg(test)]
-    pub(crate) fn transition_hero_texture(&self) -> Option<u64> {
-        self.state.transition_hero_texture
+    pub(crate) fn transition_hero_whole(&self) -> Option<u64> {
+        self.state.transition_hero_whole
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transition_hero_presented(&self) -> Option<(u64, [f32; 4])> {
+        self.state.transition_hero_presented
     }
 }
 

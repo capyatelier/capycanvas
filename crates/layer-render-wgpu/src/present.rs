@@ -145,6 +145,14 @@ pub struct PaperCopyRegion {
     pub origin: [u32; 2],
     pub extent: [u32; 2],
     pub placement: [f32; 4],
+    pub matches_document: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PresentedPaperCopy {
+    pub texture: wgpu::Texture,
+    pub placement: [f32; 4],
+    pub matches_document: bool,
 }
 
 pub fn presented_paper_copy_region(
@@ -159,55 +167,82 @@ pub fn presented_paper_copy_region(
         return None;
     }
     let [a, b, c, d, tx, ty] = view.document_to_surface;
-    if !a.is_finite()
-        || !b.is_finite()
-        || !c.is_finite()
-        || !d.is_finite()
-        || !tx.is_finite()
-        || !ty.is_finite()
-        || b.abs() > 1.0e-3
-        || c.abs() > 1.0e-3
-        || a <= 1.0e-4
-        || d <= 1.0e-4
-    {
+    if ![a, b, c, d, tx, ty].into_iter().all(f32::is_finite) {
         return None;
     }
-    let paper_x0 = tx;
-    let paper_y0 = ty;
-    let paper_x1 = tx + a * doc_w as f32;
-    let paper_y1 = ty + d * doc_h as f32;
-    let paper_w = paper_x1 - paper_x0;
-    let paper_h = paper_y1 - paper_y0;
-    if paper_w < 1.0 || paper_h < 1.0 {
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1.0e-8 {
         return None;
     }
-    let vis_x0 = (paper_x0.ceil() as i64).clamp(0, tex_w as i64) as u32;
-    let vis_y0 = (paper_y0.ceil() as i64).clamp(0, tex_h as i64) as u32;
-    let vis_x1 = (paper_x1.floor() as i64).clamp(0, tex_w as i64) as u32;
-    let vis_y1 = (paper_y1.floor() as i64).clamp(0, tex_h as i64) as u32;
+    let upright_unflipped = a > 1.0e-4 && d > 1.0e-4 && b.abs() <= 1.0e-3 && c.abs() <= 1.0e-3;
+    if upright_unflipped {
+        let paper_x0 = tx;
+        let paper_y0 = ty;
+        let paper_x1 = tx + a * doc_w as f32;
+        let paper_y1 = ty + d * doc_h as f32;
+        let paper_w = paper_x1 - paper_x0;
+        let paper_h = paper_y1 - paper_y0;
+        if paper_w < 1.0 || paper_h < 1.0 {
+            return None;
+        }
+        let vis_x0 = (paper_x0.ceil() as i64).clamp(0, tex_w as i64) as u32;
+        let vis_y0 = (paper_y0.ceil() as i64).clamp(0, tex_h as i64) as u32;
+        let vis_x1 = (paper_x1.floor() as i64).clamp(0, tex_w as i64) as u32;
+        let vis_y1 = (paper_y1.floor() as i64).clamp(0, tex_h as i64) as u32;
+        if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
+            return None;
+        }
+        let fully_visible = paper_x0 >= -0.5
+            && paper_y0 >= -0.5
+            && paper_x1 <= tex_w as f32 + 0.5
+            && paper_y1 <= tex_h as f32 + 0.5;
+        let placement = if fully_visible {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            let u0 = ((vis_x0 as f32 - paper_x0) / paper_w).clamp(0.0, 1.0);
+            let v0 = ((vis_y0 as f32 - paper_y0) / paper_h).clamp(0.0, 1.0);
+            let u1 = ((vis_x1 as f32 - paper_x0) / paper_w).clamp(0.0, 1.0);
+            let v1 = ((vis_y1 as f32 - paper_y0) / paper_h).clamp(0.0, 1.0);
+            if u1 <= u0 || v1 <= v0 {
+                return None;
+            }
+            [u0, v0, u1, v1]
+        };
+        return Some(PaperCopyRegion {
+            origin: [vis_x0, vis_y0],
+            extent: [vis_x1 - vis_x0, vis_y1 - vis_y0],
+            placement,
+            matches_document: fully_visible,
+        });
+    }
+
+    let w = doc_w as f32;
+    let h = doc_h as f32;
+    let corners = [
+        [tx, ty],
+        [tx + a * w, ty + b * w],
+        [tx + c * h, ty + d * h],
+        [tx + a * w + c * h, ty + b * w + d * h],
+    ];
+    let min_x = corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+    let min_y = corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let max_x = corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    if max_x - min_x < 1.0 || max_y - min_y < 1.0 {
+        return None;
+    }
+    let vis_x0 = (min_x.floor() as i64).clamp(0, tex_w as i64) as u32;
+    let vis_y0 = (min_y.floor() as i64).clamp(0, tex_h as i64) as u32;
+    let vis_x1 = (max_x.ceil() as i64).clamp(0, tex_w as i64) as u32;
+    let vis_y1 = (max_y.ceil() as i64).clamp(0, tex_h as i64) as u32;
     if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
         return None;
     }
-    let fully_visible = paper_x0 >= -0.5
-        && paper_y0 >= -0.5
-        && paper_x1 <= tex_w as f32 + 0.5
-        && paper_y1 <= tex_h as f32 + 0.5;
-    let placement = if fully_visible {
-        [0.0, 0.0, 1.0, 1.0]
-    } else {
-        let u0 = ((vis_x0 as f32 - paper_x0) / paper_w).clamp(0.0, 1.0);
-        let v0 = ((vis_y0 as f32 - paper_y0) / paper_h).clamp(0.0, 1.0);
-        let u1 = ((vis_x1 as f32 - paper_x0) / paper_w).clamp(0.0, 1.0);
-        let v1 = ((vis_y1 as f32 - paper_y0) / paper_h).clamp(0.0, 1.0);
-        if u1 <= u0 || v1 <= v0 {
-            return None;
-        }
-        [u0, v0, u1, v1]
-    };
     Some(PaperCopyRegion {
         origin: [vis_x0, vis_y0],
         extent: [vis_x1 - vis_x0, vis_y1 - vis_y0],
-        placement,
+        placement: [0.0, 0.0, 1.0, 1.0],
+        matches_document: false,
     })
 }
 
@@ -215,7 +250,7 @@ pub fn copy_presented_paper(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     frame: &PresentedCanvasFrame,
-) -> Option<(wgpu::Texture, [f32; 4])> {
+) -> Option<PresentedPaperCopy> {
     let size = frame.texture.size();
     let region = presented_paper_copy_region(
         [size.width, size.height],
@@ -266,7 +301,11 @@ pub fn copy_presented_paper(
         },
     );
     queue.submit([encoder.finish()]);
-    Some((copy, region.placement))
+    Some(PresentedPaperCopy {
+        texture: copy,
+        placement: region.placement,
+        matches_document: region.matches_document,
+    })
 }
 
 pub(super) struct Recipes {
@@ -321,6 +360,7 @@ pub struct ViewportPresenter {
     coarse_view: Option<wgpu::TextureView>,
     next_view: Option<wgpu::TextureView>,
     display_geometry: Option<wgpu::Buffer>,
+    full_document_bound: bool,
     document_extent: [u32; 2],
     encode_srgb: bool,
     corner_radius: f32,
@@ -897,9 +937,14 @@ impl ViewportPresenter {
     }
 
     pub(crate) fn bound_viewport(&self, renderer: &WgpuRasterizer, view: ViewState) -> (usize, bool, &crate::Deferred<wgpu::RenderPipeline>) {
+        let page = renderer.presentation_page(Some(view));
+        self.bound_viewport_for_page(renderer, page.as_ref())
+    }
+
+    fn bound_viewport_for_page(&self, renderer: &WgpuRasterizer, page: Option<&crate::scene::scale::PresentedPage<'_>>) -> (usize, bool, &crate::Deferred<wgpu::RenderPipeline>) {
         let (lit, pipelines) = self.viewport_pipelines(renderer);
         let Some(pipelines) = pipelines else { return (0, lit, &self.surround_pipeline) };
-        let source = usize::from(pipelines[1].ready() && renderer.presentation_page(Some(view)).is_some_and(|page| page.stand_in_scale() != 0.));
+        let source = usize::from(pipelines[1].ready() && page.is_some_and(|page| page.stand_in_scale() != 0.));
         (source, lit, &pipelines[source])
     }
 
@@ -1056,6 +1101,7 @@ impl ViewportPresenter {
             coarse_view: None,
             next_view: None,
             display_geometry: None,
+            full_document_bound: false,
 
             document_extent: [0; 2],
             encode_srgb: color
@@ -1537,7 +1583,12 @@ impl ViewportPresenter {
         if !matches!(
             self.format,
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-        ) || !self.presented_drawing.is_some_and(|d| d.showing)
+        ) || !self.full_document_bound
+            || !self.presented_drawing.is_some_and(|d| {
+                d.showing && d.document == renderer.presentation.document
+            })
+            || self.document_extent != renderer.document_extent
+            || self.history.artwork_revision != renderer.artwork_revision
         {
             return None;
         }
@@ -1630,9 +1681,42 @@ impl ViewportPresenter {
         Some(texture)
     }
 
-    pub async fn capture_document_async(
+    fn clear_transient_bindings(&mut self) {
+        self.bind_group = None;
+        self.composite_view = None;
+        self.coarse_view = None;
+        self.next_view = None;
+        self.display_geometry = None;
+        self.full_document_bound = false;
+    }
+
+    fn present_with_page(
         &mut self,
         renderer: &WgpuRasterizer,
+        target: &wgpu::TextureView,
+        view: ViewState,
+        surround_linear: [f32; 4],
+        override_page: Option<crate::scene::scale::PresentedPage<'_>>,
+    ) -> Result<wgpu::SubmissionIndex, GpuRasterError> {
+        let mut encoder = renderer
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("viewport presentation"),
+            });
+        self.encode_content_with_page(renderer, &mut encoder, target, view, surround_linear, false, override_page)?;
+        let submitted = renderer
+            .device
+            .submit(&renderer.queue, [encoder.finish()])
+            .ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?;
+        if let Some(timer) = &mut self.timing {
+            timer.submitted(renderer.queue());
+        }
+        Ok(submitted)
+    }
+
+    pub async fn capture_document_async(
+        &mut self,
+        renderer: &mut WgpuRasterizer,
         max_side: u32,
     ) -> Result<Option<wgpu::Texture>, GpuRasterError> {
         if !renderer.has_presentable_frame() || !renderer.presentation.showing {
@@ -1641,25 +1725,52 @@ impl ViewportPresenter {
         let Some(extent) = Self::document_capture_extent(renderer.document_extent, max_side) else {
             return Ok(None);
         };
+        self.prepare_paper_lighting(renderer);
+        let (_, pipelines) = self.viewport_pipelines(renderer);
+        renderer
+            .compilation
+            .prepare_all(
+                pipelines
+                    .into_iter()
+                    .flat_map(|pair| pair.iter())
+                    .chain([
+                        &self.surround_pipeline,
+                        &self.cursor_pipeline,
+                        &self.recipes.transition.pipeline,
+                    ]),
+            )
+            .await
+            .map_err(GpuRasterError::Effect)?;
         if !self.pipelines_ready(renderer) {
-            self.prepare_paper_lighting(renderer);
-            let (_, pipelines) = self.viewport_pipelines(renderer);
-            let drawn = drawn_entries(renderer);
-            renderer
-                .compilation
-                .prepare_all(
-                    pipelines
-                        .into_iter()
-                        .flat_map(|pair| &pair[..drawn])
-                        .chain([
-                            &self.surround_pipeline,
-                            &self.cursor_pipeline,
-                            &self.recipes.transition.pipeline,
-                        ]),
-                )
-                .await
-                .map_err(GpuRasterError::Effect)?;
-            self.pipelines_ready(renderer);
+            return Ok(None);
+        }
+        let view = ViewState {
+            width_px: extent[0],
+            height_px: extent[1],
+            document_to_surface: [
+                extent[0] as f32 / renderer.document_extent[0] as f32,
+                0.0,
+                0.0,
+                extent[1] as f32 / renderer.document_extent[1] as f32,
+                0.0,
+                0.0,
+            ],
+        };
+        let live_covers = renderer
+            .presentation_page(Some(view))
+            .is_some_and(|page| page.covers_document(renderer.document_extent));
+        let floor_ready = !live_covers && renderer.current_whole_floor_page(extent).is_some();
+        let rendered_cache = if live_covers || floor_ready {
+            None
+        } else {
+            renderer.render_whole_document_capture(view).await?
+        };
+        let has_whole = live_covers
+            || floor_ready
+            || rendered_cache.as_ref().and_then(|cache| cache.presentation()).is_some()
+            || renderer.fallback_whole_floor_page().is_some();
+        if !has_whole {
+            return Ok(None);
         }
         let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("document hero capture"),
@@ -1677,21 +1788,23 @@ impl ViewportPresenter {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = ViewState {
-            width_px: extent[0],
-            height_px: extent[1],
-            document_to_surface: [
-                extent[0] as f32 / renderer.document_extent[0] as f32,
-                0.0,
-                0.0,
-                extent[1] as f32 / renderer.document_extent[1] as f32,
-                0.0,
-                0.0,
-            ],
-        };
         let target = texture.create_view(&Default::default());
         self.set_target_retention(TargetRetention::Discarded);
-        self.present(renderer, &target, view, [0.0; 4])?;
+        if live_covers {
+            self.present(renderer, &target, view, [0.0; 4])?;
+        } else if let Some(cache) = &rendered_cache {
+            let page = cache.presentation();
+            self.present_with_page(renderer, &target, view, [0.0; 4], page)?;
+            self.clear_transient_bindings();
+        } else if let Some(page) = renderer
+            .current_whole_floor_page(extent)
+            .or_else(|| renderer.fallback_whole_floor_page())
+        {
+            self.present_with_page(renderer, &target, view, [0.0; 4], Some(page))?;
+            self.clear_transient_bindings();
+        } else {
+            return Ok(None);
+        }
         Ok(Some(texture))
     }
     pub fn adopt_held(&mut self, held:Option<crate::HeldCanvas>) {
@@ -1776,7 +1889,21 @@ impl ViewportPresenter {
         surround_linear: [f32; 4],
         overview_only: bool,
     ) -> Result<(), GpuRasterError> {
-        let result=self.encode_content_frame(renderer,encoder,target,view,surround_linear,overview_only);
+        self.encode_content_with_page(renderer, encoder, target, view, surround_linear, overview_only, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_content_with_page(
+        &mut self,
+        renderer: &WgpuRasterizer,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        view: ViewState,
+        surround_linear: [f32; 4],
+        overview_only: bool,
+        override_page: Option<crate::scene::scale::PresentedPage<'_>>,
+    ) -> Result<(), GpuRasterError> {
+        let result=self.encode_content_frame(renderer,encoder,target,view,surround_linear,overview_only,override_page);
         self.uploads.finish_raw(encoder);
         if result.is_err() {self.history.invalidate();}
         if let Some((memory, charged)) = &mut self.surface_memory {
@@ -1801,9 +1928,11 @@ impl ViewportPresenter {
         view: ViewState,
         surround_linear: [f32; 4],
         overview_only: bool,
+        override_page: Option<crate::scene::scale::PresentedPage<'_>>,
     ) -> Result<(), GpuRasterError> {
         if !self.pipelines_ready(renderer) { return Ok(()); }
-        let (source, lit, pipeline) = self.bound_viewport(renderer, view);
+        let page = override_page.or_else(|| renderer.presentation_page(Some(view)));
+        let (source, lit, pipeline) = self.bound_viewport_for_page(renderer, page.as_ref());
         let pipeline = pipeline.clone();
         let size = [target.texture().width(),target.texture().height()];
         if self.presented_drawing.is_some_and(|old|old.showing && old.document!=renderer.presentation.document) {
@@ -1841,7 +1970,6 @@ impl ViewportPresenter {
             self.fill_before=None;self.bind_group=None;
         }
         let showing = renderer.presentation.showing;
-        let page=renderer.presentation_page(Some(view));
         let [composite,coarse,next] = match &page {
             Some(page) => page.views(&renderer.empty_view),
             None => [&renderer.empty_view; 3],
@@ -1908,6 +2036,11 @@ impl ViewportPresenter {
             self.next_view = Some(next.clone());
             self.display_geometry = Some(geometry.clone());
         }
+        self.full_document_bound = !overview_only
+            && showing
+            && page
+                .as_ref()
+                .is_some_and(|page| page.covers_document(renderer.document_extent));
         let [a, b, c, d, tx, ty] = view.document_to_surface;
         let det = a * d - b * c;
         if !det.is_finite() || det.abs() < 1.0e-12 {
@@ -3128,12 +3261,12 @@ mod tests {
             .presented_canvas_frame()
             .expect("retained frame available after partial present");
         assert_eq!(presented.document, document.scene().artwork().id);
-        let (copied, placement) =
-            copy_presented_paper(renderer.device(), renderer.queue(), &presented)
-                .expect("presented paper copy");
-        assert_eq!([copied.width(), copied.height()], [120, 80]);
-        assert_eq!(placement, [0.0, 0.0, 1.0, 1.0]);
-        let copied_pixels = crate::layer_tests::page_bytes(&renderer, &copied);
+        let copied = copy_presented_paper(renderer.device(), renderer.queue(), &presented)
+            .expect("presented paper copy");
+        assert!(copied.matches_document);
+        assert_eq!([copied.texture.width(), copied.texture.height()], [120, 80]);
+        assert_eq!(copied.placement, [0.0, 0.0, 1.0, 1.0]);
+        let copied_pixels = crate::layer_tests::page_bytes(&renderer, &copied.texture);
         for [x, y] in [[0, 0], [119, 0], [0, 79], [119, 79], [60, 40]] {
             let offset = ((y * 120 + x) * 4) as usize;
             let px = &copied_pixels[offset..offset + 4];
@@ -3165,7 +3298,7 @@ mod tests {
                 || capture.surround_pipeline.ready(),
             "document capture warming must queue pipelines at OTHER priority"
         );
-        let texture = pollster::block_on(capture.capture_document_async(&renderer, 90))
+        let texture = pollster::block_on(capture.capture_document_async(&mut renderer, 90))
             .unwrap()
             .expect("document capture texture");
         assert_eq!([texture.width(), texture.height()], [90, 60]);
@@ -3197,6 +3330,7 @@ mod tests {
         assert_eq!(centered.origin, [320, 150]);
         assert_eq!(centered.extent, [800, 600]);
         assert_eq!(centered.placement, [0.0, 0.0, 1.0, 1.0]);
+        assert!(centered.matches_document);
 
         let panned = presented_paper_copy_region(
             [1000, 800],
@@ -3211,6 +3345,7 @@ mod tests {
         .expect("partly off-screen paper");
         assert_eq!(panned.origin, [0, 100]);
         assert_eq!(panned.extent, [750, 700]);
+        assert!(!panned.matches_document);
         assert!((panned.placement[0] - 0.25).abs() < 1e-4);
         assert!((panned.placement[1] - 0.0).abs() < 1e-4);
         assert!((panned.placement[2] - 1.0).abs() < 1e-4);
@@ -3225,8 +3360,120 @@ mod tests {
             },
             [400, 300],
             0,
+        )
+        .expect("rotated paper copy");
+        assert_eq!(rotated.origin, [200, 100]);
+        assert_eq!(rotated.extent, [300, 400]);
+        assert_eq!(rotated.placement, [0.0, 0.0, 1.0, 1.0]);
+        assert!(!rotated.matches_document);
+
+        let flipped = presented_paper_copy_region(
+            [1000, 800],
+            ViewState {
+                width_px: 1000,
+                height_px: 800,
+                document_to_surface: [-1.0, 0.0, 0.0, 1.0, 700.0, 100.0],
+            },
+            [400, 300],
+            0,
+        )
+        .expect("flipped paper copy");
+        assert_eq!(flipped.origin, [300, 100]);
+        assert_eq!(flipped.extent, [400, 300]);
+        assert_eq!(flipped.placement, [0.0, 0.0, 1.0, 1.0]);
+        assert!(!flipped.matches_document);
+    }
+
+    #[test]
+    fn zoomed_in_document_capture_renders_whole_document_without_crop() {
+        use crate::layer_tests::placement::set_source;
+        let extent = [2048, 1536];
+        let mut document = layer_core::Document::new(
+            layer_core::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
         );
-        assert!(rotated.is_none());
+        set_source(
+            &mut document,
+            layer_core::color::source::rgba8_source(extent, |x, y| {
+                if x < 256 && y < 256 {
+                    [240, 20, 20, 255]
+                } else if x >= 1792 && y >= 1280 {
+                    [20, 40, 240, 255]
+                } else if (972..1076).contains(&x) && (716..820).contains(&y) {
+                    [20, 220, 40, 255]
+                } else {
+                    [0, 0, 0, 0]
+                }
+            }),
+        );
+        let mut renderer = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let zoomed_view = ViewState {
+            width_px: 320,
+            height_px: 240,
+            document_to_surface: [4.0, 0.0, 0.0, 4.0, 160.0 - 4.0 * 1024.0, 120.0 - 4.0 * 768.0],
+        };
+        let mut packet = crate::test_support::packet(document.scene(), extent);
+        packet.view = zoomed_view;
+        crate::test_support::submit_settled(&mut renderer, packet);
+
+        let mut live = ViewportPresenter::for_surface(
+            &renderer,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SdrSurfaceColor::Srgb,
+        )
+        .unwrap();
+        live.set_target_retention(TargetRetention::Copied);
+        pollster::block_on(live.prepare(&renderer)).unwrap();
+        let (_viewport_tex, viewport_view) = crate::create_target(
+            renderer.device(),
+            [320, 240],
+            wgpu::TextureFormat::Rgba8Unorm,
+            "zoomed viewport",
+        );
+        live.present(&renderer, &viewport_view, zoomed_view, [0.1, 0.1, 0.1, 1.0]).unwrap();
+        live.present(&renderer, &viewport_view, zoomed_view, [0.1, 0.1, 0.1, 1.0]).unwrap();
+
+        let presented = live.presented_canvas_frame().expect("retained zoomed frame");
+        let copy = copy_presented_paper(renderer.device(), renderer.queue(), &presented)
+            .expect("presented zoomed copy");
+        assert!(!copy.matches_document);
+        assert_eq!([copy.texture.width(), copy.texture.height()], [320, 240]);
+        assert!((copy.placement[0] - 984.0 / 2048.0).abs() < 2e-3);
+        assert!((copy.placement[1] - 738.0 / 1536.0).abs() < 2e-3);
+        assert!((copy.placement[2] - 1064.0 / 2048.0).abs() < 2e-3);
+        assert!((copy.placement[3] - 798.0 / 1536.0).abs() < 2e-3);
+
+        assert!(
+            live.capture_document_immediate(&renderer, 512).is_none(),
+            "zoomed partial display cache must not produce an immediate whole-document capture"
+        );
+
+        let mut capture = ViewportPresenter::for_surface(
+            &renderer,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SdrSurfaceColor::Srgb,
+        )
+        .unwrap();
+        let texture = pollster::block_on(capture.capture_document_async(&mut renderer, 512))
+            .unwrap()
+            .expect("whole-document async capture");
+        assert_eq!([texture.width(), texture.height()], [512, 384]);
+
+        let pixels = crate::layer_tests::page_bytes(&renderer, &texture);
+        let sample = |x: u32, y: u32| -> [u8; 4] {
+            let offset = ((y * 512 + x) * 4) as usize;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3]]
+        };
+        let top_left = sample(32, 32);
+        let center = sample(256, 192);
+        let bottom_right = sample(480, 352);
+        let top_right = sample(480, 32);
+        assert!(top_left[0] > 200 && top_left[1] < 50 && top_left[2] < 50 && top_left[3] == 255, "off-screen top-left must be red: {top_left:?}");
+        assert!(center[1] > 180 && center[0] < 50 && center[2] < 60 && center[3] == 255, "center must be green: {center:?}");
+        assert!(bottom_right[2] > 200 && bottom_right[0] < 50 && bottom_right[1] < 70 && bottom_right[3] == 255, "off-screen bottom-right must be blue: {bottom_right:?}");
+        assert!(top_right[0] > 240 && top_right[1] > 240 && top_right[2] > 240 && top_right[3] == 255, "off-screen top-right must be paper: {top_right:?}");
     }
 
     #[test]

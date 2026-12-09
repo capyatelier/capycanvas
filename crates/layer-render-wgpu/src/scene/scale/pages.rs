@@ -103,6 +103,11 @@ impl<'a> PresentedPage<'a> {
     pub fn stand_in_perceptual(&self)->bool {self.stand_in.and_then(CommittedImage::whole)==Some(layer_core::BlendSpace::Perceptual)}
     pub fn next_scale(&self)->f32 {self.detail.map_or(0.,|[_,next]|display_mips::doc_per_texel(next.image.plan.level))}
     pub fn geometry(&self)->&'a wgpu::Buffer {self.geometry}
+    pub(crate) fn covers_document(&self, extent: [u32; 2]) -> bool {
+        self.detail.is_some_and(|[root, _]| {
+            root.complete() && root.image().plan.bounds == PixelRect::full(extent)
+        })
+    }
     #[cfg(test)]
     pub(crate) fn storm_coverage(&self,view:layer_render::ViewState,stand_in_drawn:bool)->crate::test_support::StormCoverage {
         let extent=self.images().next().map_or([0;2],|image|image.image.plan.extent);

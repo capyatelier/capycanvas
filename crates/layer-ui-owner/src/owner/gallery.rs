@@ -280,7 +280,6 @@ pub(super) struct OwnerGallery {
     launch: Launch,
     canvas_idle: bool,
     pub(super) pending_new_stack: Option<Option<String>>,
-    hero_texture_active: bool,
     device_name: String,
 }
 
@@ -325,7 +324,6 @@ impl OwnerGallery {
             launch: Launch::Waiting { recovery: None, listed: false },
             canvas_idle: false,
             pending_new_stack: None,
-            hero_texture_active: false,
             device_name: resolve_device_name(),
         }
     }
@@ -1197,23 +1195,53 @@ impl OwnerRuntime {
         })
     }
 
+    fn clear_gallery_hero_textures(&mut self) {
+        let presented_id = TextureNamespace::TransitionHero.texture(0);
+        let whole_id = TextureNamespace::TransitionHero.texture(1);
+        self.host_textures.remove_extra(presented_id);
+        self.host_textures.remove_extra(whole_id);
+        let _ = self.ui_tx.send(UiMsg::App(
+            CapyUiEvent::TransitionHeroPresented(None),
+            Delivery::BeforeRender,
+        ));
+        let _ = self.ui_tx.send(UiMsg::App(
+            CapyUiEvent::TransitionHeroWhole(None),
+            Delivery::BeforeRender,
+        ));
+        let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+    }
+
     fn install_presented_gallery_hero(&mut self, tab_id: u64) {
         let document = self.session.engine().document().scene().artwork().id;
-        let Some((texture, placement)) = self.session.engine().backend().copy_presented_paper(document) else {
+        let Some(copy) = self.session.engine().backend().copy_presented_paper(document) else {
+            self.clear_gallery_hero_textures();
             return;
         };
-        let save_folder = self.gallery.state.save_folder_id();
-        let entry_key = if placement == [0.0, 0.0, 1.0, 1.0] {
-            self.gallery
+        let presented_id = TextureNamespace::TransitionHero.texture(0);
+        let whole_id = TextureNamespace::TransitionHero.texture(1);
+        self.host_textures.set_extra(presented_id, copy.texture.clone());
+        let _ = self.ui_tx.send(UiMsg::App(
+            CapyUiEvent::TransitionHeroPresented(Some((presented_id, copy.placement))),
+            Delivery::BeforeRender,
+        ));
+        if copy.matches_document {
+            let save_folder = self.gallery.state.save_folder_id();
+            let entry_key = self
+                .gallery
                 .tabs
                 .get(&tab_id)
                 .filter(|tab| tab.document_id() == document)
                 .map(|tab| layer_ui_app::gallery_thumb_key(&tab.tile_ref(tab_id, &save_folder)))
-                .unwrap_or(0)
+                .unwrap_or(0);
+            self.apply_gallery_whole_texture(tab_id, document, entry_key, copy.texture);
         } else {
-            0
-        };
-        self.apply_gallery_hero_texture(tab_id, document, entry_key, texture, placement);
+            self.host_textures.remove_extra(whole_id);
+            let _ = self.ui_tx.send(UiMsg::App(
+                CapyUiEvent::TransitionHeroWhole(None),
+                Delivery::BeforeRender,
+            ));
+            let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+        }
     }
 
     fn open_gallery_screen(&mut self) {
@@ -1242,6 +1270,7 @@ impl OwnerRuntime {
                         self.clear_gallery_tab_state(tab_id);
                         self.drawing_tabs.startup_replaceable = true;
                     }
+                    self.clear_gallery_hero_textures();
                     self.decide_launch_screen(Some(ScreenMode::Gallery));
                     self.publish_gallery_transition_now();
                     self.gallery.refresh_list();
@@ -1252,6 +1281,7 @@ impl OwnerRuntime {
                     let leaving_ms = self.next_leaving_modified_ms(wall_ms);
                     let leaving_tile = self.prepare_leaving_gallery_tile(tab_id, leaving_ms);
                     self.install_presented_gallery_hero(tab_id);
+                    self.clear_gallery_hero_textures();
                     self.decide_launch_screen(Some(ScreenMode::Gallery));
                     self.publish_gallery_transition_now();
                     self.capture_gallery_live_artwork(tab_id);
@@ -1268,6 +1298,7 @@ impl OwnerRuntime {
                         in_flight.leaving_tile = leaving_tile;
                     }
                     self.install_presented_gallery_hero(tab_id);
+                    self.clear_gallery_hero_textures();
                     self.decide_launch_screen(Some(ScreenMode::Gallery));
                     self.publish_gallery_transition_now();
                     self.capture_gallery_live_artwork(tab_id);
@@ -1275,12 +1306,14 @@ impl OwnerRuntime {
                 GalleryLeaveAction::KeepTabClean => {
                     self.ensure_pending_gallery_tile(tab_id, wall_ms);
                     self.install_presented_gallery_hero(tab_id);
+                    self.clear_gallery_hero_textures();
                     self.decide_launch_screen(Some(ScreenMode::Gallery));
                     self.publish_gallery_transition_now();
                     self.capture_gallery_live_artwork(tab_id);
                 }
             }
         } else {
+            self.clear_gallery_hero_textures();
             self.decide_launch_screen(Some(ScreenMode::Gallery));
             self.publish_gallery_transition_now();
         }
@@ -1369,35 +1402,24 @@ impl OwnerRuntime {
         let Some(texture) = texture else {
             return;
         };
-        self.apply_gallery_hero_texture(
-            tab_id,
-            document_id,
-            entry_key,
-            texture,
-            [0.0, 0.0, 1.0, 1.0],
-        );
+        self.apply_gallery_whole_texture(tab_id, document_id, entry_key, texture);
     }
 
-    fn apply_gallery_hero_texture(
+    fn apply_gallery_whole_texture(
         &mut self,
         tab_id: u64,
         document_id: PortableId,
         entry_key: u64,
         texture: wgpu::Texture,
-        placement: [f32; 4],
     ) {
         let mut updated = false;
         if self.drawing_tabs.selected() == tab_id
             && self.session.engine().document().scene().artwork().id == document_id
         {
-            let hero_id = TextureNamespace::TransitionHero.texture(0);
-            self.host_textures.set_extra(hero_id, texture.clone());
-            self.gallery.hero_texture_active = true;
+            let whole_id = TextureNamespace::TransitionHero.texture(1);
+            self.host_textures.set_extra(whole_id, texture.clone());
             let _ = self.ui_tx.send(UiMsg::App(
-                CapyUiEvent::TransitionHeroTexture {
-                    texture: Some(hero_id),
-                    placement,
-                },
+                CapyUiEvent::TransitionHeroWhole(Some(whole_id)),
                 Delivery::BeforeRender,
             ));
             updated = true;
@@ -5261,5 +5283,117 @@ mod tests {
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zoomed_400_percent_leave_clears_stale_hero_and_keeps_viewport_frame_zero_bounds() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let (dir, roots) = temp_roots("zoomed-leave-owner");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &cache, true);
+
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+
+        create_named_drawing(&mut owner, "Zoomed", None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().engine().document().artwork.paint.iter().count() == 2
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::ActualPixels });
+        for _ in 0..4 {
+            owner.dispatch(UiAction::Invoke { command: CommandId::ZoomIn });
+        }
+        assert!(settle_until(&mut owner, |owner| {
+            (owner.session().state().camera.zoom - 4.0).abs() < 1e-2
+        }));
+
+        let mut last_snapshot = None;
+        while let Ok(msg) = owner.ui.try_recv() {
+            if let UiMsg::Snapshot(snap) = msg {
+                last_snapshot = Some(snap);
+            }
+        }
+        let canvas_snap = last_snapshot.expect("canvas snapshot before leaving");
+        assert!((canvas_snap.camera.zoom - 4.0).abs() < 1e-2);
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        let mut cleared_presented = false;
+        let mut cleared_whole = false;
+        let mut emitted_live_crop = false;
+        let mut gallery_snap = None;
+        while let Ok(msg) = owner.ui.try_recv() {
+            match msg {
+                UiMsg::App(CapyUiEvent::TransitionHeroPresented(None), _) => {
+                    cleared_presented = true;
+                }
+                UiMsg::App(CapyUiEvent::TransitionHeroWhole(None), _) => {
+                    cleared_whole = true;
+                }
+                UiMsg::App(CapyUiEvent::GalleryLiveTexture { texture: Some(_), .. }, _) => {
+                    emitted_live_crop = true;
+                }
+                UiMsg::Snapshot(snap) => {
+                    gallery_snap = Some(snap);
+                }
+                _ => {}
+            }
+        }
+        assert!(cleared_presented, "leaving without retained presented copy must clear stale presented hero");
+        assert!(cleared_whole, "leaving without whole capture must clear stale whole hero");
+        assert!(!emitted_live_crop, "leaving while zoomed must never assign a cropped texture to GalleryLiveTexture");
+
+        let gallery_snap = gallery_snap.expect("gallery snapshot after leaving");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        #[inline(never)]
+        fn assert_frame_zero_bounds(
+            canvas_snap: Arc<layer_ui::UiSnapshot>,
+            gallery_snap: Arc<layer_ui::UiSnapshot>,
+        ) {
+            let mut host = Box::new(layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk));
+            host.update_snapshot(canvas_snap, 0);
+            let _ = host.build_scene([1280.0, 800.0], 1.0, Some(true), 1_000_000_000);
+            host.set_transition_hero_presented(None);
+            host.set_transition_hero_whole(None);
+
+            let resolved = host.resolved_layout().expect("resolved canvas layout");
+            let work = layer_ui_kit::bounds_to_rect(resolved.work_area);
+            let status = layer_ui_kit::bounds_to_rect(resolved.status);
+            let expected_opening = if !status.is_empty() { work.union(status) } else { work };
+
+            let close_start = 2_000_000_000u64;
+            host.update_snapshot(gallery_snap, close_start);
+            let frame0 = host.build_scene([1280.0, 800.0], 1.0, Some(true), close_start);
+            let hero_bg = frame0
+                .scene
+                .display_list
+                .commands
+                .iter()
+                .rev()
+                .find_map(|cmd| match cmd {
+                    ctk_scene::DrawCmd::ShadowSdf { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .expect("frame 0 hero card rect");
+            assert!(
+                (hero_bg.x - expected_opening.x).abs() < 1.0
+                    && (hero_bg.y - expected_opening.y).abs() < 1.0
+                    && (hero_bg.width - expected_opening.width).abs() < 1.0
+                    && (hero_bg.height - expected_opening.height).abs() < 1.0,
+                "frame 0 hero at 400% zoom must match visible canvas opening {expected_opening:?}, got {hero_bg:?}"
+            );
+        }
+        assert_frame_zero_bounds(canvas_snap, gallery_snap);
     }
 }
