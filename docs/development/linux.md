@@ -189,9 +189,9 @@ system's files.
 
 The app uses the default portals for file dialogs, selected-file access and opening
 links; the clock observes GNOME's time format through the Settings portal.
-Settings, workspace libraries, recovery files and caches use Flatpak's private
-application directories. The exported desktop entry forwards files through the
-document portal when launched from a file manager.
+Settings, gallery drawings (App storage), workspace libraries, recovery files and
+caches use Flatpak's private application directories. The exported desktop entry
+forwards files through the document portal when launched from a file manager.
 
 If opening a selected file fails with `Transport endpoint is not connected`,
 check the document portal's FUSE mount with

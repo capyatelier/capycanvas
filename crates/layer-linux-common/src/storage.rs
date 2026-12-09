@@ -54,62 +54,13 @@ pub fn gallery_documents() -> Option<PathBuf> {
 }
 
 pub fn gallery_roots(roots: &StorageRoots) -> Vec<layer_host::gallery::GalleryFolderRoot> {
-    let flatpak_info = std::fs::read_to_string("/.flatpak-info").ok();
-    gallery_roots_with(roots, gallery_documents(), flatpak_info.as_deref())
-}
-
-fn flatpak_documents_access(
-    info: &str,
-    documents_gallery: &std::path::Path,
-) -> Option<layer_ui::gallery::GalleryAccessState> {
-    use layer_ui::gallery::GalleryAccessState;
-    let mut in_context = false;
-    let mut filesystems = None;
-    for line in info.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_context = trimmed == "[Context]";
-            continue;
-        }
-        if in_context && let Some(rest) = trimmed.strip_prefix("filesystems=") {
-            filesystems = Some(rest);
-            break;
-        }
-    }
-    let Some(list) = filesystems else {
-        return Some(GalleryAccessState::Unreachable);
-    };
-    let mut granted: Option<bool> = None;
-    for raw in list.split(';').map(str::trim).filter(|entry| !entry.is_empty()) {
-        let (negated, entry) = match raw.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, raw),
-        };
-        let (path_spec, readonly) = match entry.rsplit_once(':') {
-            Some((head, "ro")) => (head, true),
-            Some((head, "rw" | "create")) => (head, false),
-            _ => (entry, false),
-        };
-        let spec = path_spec.trim_end_matches('/');
-        let covers = matches!(
-            spec,
-            "host" | "home" | "xdg-documents" | "xdg-documents/Capy Canvas"
-        ) || (spec.starts_with('/') && documents_gallery.starts_with(std::path::Path::new(spec)));
-        if covers {
-            granted = if negated { None } else { Some(!readonly) };
-        }
-    }
-    match granted {
-        Some(true) => None,
-        Some(false) => Some(GalleryAccessState::ReadOnly),
-        None => Some(GalleryAccessState::Unreachable),
-    }
+    gallery_roots_with(roots, gallery_documents(), std::path::Path::new("/.flatpak-info").exists())
 }
 
 fn gallery_roots_with(
     roots: &StorageRoots,
     documents_gallery: Option<PathBuf>,
-    flatpak_info: Option<&str>,
+    flatpak: bool,
 ) -> Vec<layer_host::gallery::GalleryFolderRoot> {
     use layer_host::gallery::GalleryFolderRoot;
     use layer_ui::gallery::{FolderId, FolderRole, GalleryFolderKind};
@@ -124,7 +75,7 @@ fn gallery_roots_with(
         }];
     }
     let fallback_path = roots.fallback_gallery();
-    let Some(primary_path) = documents_gallery else {
+    let Some(primary_path) = documents_gallery.filter(|_| !flatpak) else {
         return vec![GalleryFolderRoot {
             id: FolderId::primary(),
             role: FolderRole::Primary,
@@ -139,13 +90,12 @@ fn gallery_roots_with(
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty() && *name != "Documents")
         .map(str::to_owned);
-    let access_override = flatpak_info.and_then(|info| flatpak_documents_access(info, &primary_path));
     let mut out = vec![GalleryFolderRoot {
         id: FolderId::primary(),
         role: FolderRole::Primary,
         kind: GalleryFolderKind::Documents { folder_name },
         path: primary_path.clone(),
-        access_override,
+        access_override: None,
     }];
     if fallback_path != primary_path {
         out.push(GalleryFolderRoot {
@@ -292,7 +242,7 @@ mod tests {
         let resolved = gallery_roots_with(
             &roots,
             Some(PathBuf::from("/home/painter/Documents/Capy Canvas")),
-            None,
+            false,
         );
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0].path, PathBuf::from("/home/painter/Documents/Capy Canvas"));
@@ -307,7 +257,7 @@ mod tests {
         let localized = gallery_roots_with(
             &roots,
             Some(PathBuf::from("/home/painter/Dokumente/Capy Canvas")),
-            None,
+            false,
         );
         assert_eq!(
             localized[0].kind,
@@ -316,45 +266,32 @@ mod tests {
             }
         );
 
-        let flatpak_granted = "[Context]\nfilesystems=xdg-documents/Capy Canvas:create;\n";
-        let fp_ok = gallery_roots_with(
-            &roots,
-            Some(PathBuf::from("/home/painter/Documents/Capy Canvas")),
-            Some(flatpak_granted),
-        );
-        assert_eq!(fp_ok[0].access_override, None);
-
-        let flatpak_ro = "[Context]\nfilesystems=xdg-documents/Capy Canvas:ro;\n";
-        let fp_ro = gallery_roots_with(
-            &roots,
-            Some(PathBuf::from("/home/painter/Documents/Capy Canvas")),
-            Some(flatpak_ro),
-        );
-        assert_eq!(
-            fp_ro[0].access_override,
-            Some(layer_ui::gallery::GalleryAccessState::ReadOnly)
-        );
-
-        let flatpak_revoked = "[Context]\nsockets=wayland;\n";
-        let fp_none = gallery_roots_with(
-            &roots,
-            Some(PathBuf::from("/home/painter/Documents/Capy Canvas")),
-            Some(flatpak_revoked),
-        );
-        assert_eq!(
-            fp_none[0].access_override,
-            Some(layer_ui::gallery::GalleryAccessState::Unreachable)
-        );
-        assert_eq!(fp_none[1].access_override, None);
-
         let override_dir = PathBuf::from("/home/painter/.local/share/capycanvas-test/gallery");
         let overridden = gallery_roots_with(
             &roots.clone().with_gallery_override(override_dir.clone()),
             Some(PathBuf::from("/home/painter/Documents/Capy Canvas")),
-            None,
+            false,
         );
         assert_eq!(overridden.len(), 1);
         assert_eq!(overridden[0].path, override_dir);
+    }
+
+    #[test]
+    fn flatpak_keeps_the_gallery_in_app_storage_as_its_home_without_a_warning() {
+        use layer_ui::gallery::{FolderRole, GalleryAccessState, GalleryFolder, GalleryFolderKind, GalleryState};
+        let roots = StorageRoots::within(std::path::Path::new("/home/painter/.var/app/art.capycanvas.CapyCanvas/data/capycanvas"));
+        let resolved = gallery_roots_with(&roots, Some(PathBuf::from("/home/painter/Documents/Capy Canvas")), true);
+        assert_eq!(resolved.len(), 1);
+        let home = &resolved[0];
+        assert_eq!((home.role, &home.kind, &home.path), (FolderRole::Primary, &GalleryFolderKind::OnDevice, &roots.fallback_gallery()));
+        assert_eq!(home.access_override, None);
+        let state = GalleryState {
+            folders: vec![GalleryFolder { id: home.id.clone(), role: home.role, kind: home.kind.clone(), access: GalleryAccessState::Ready }],
+            ..Default::default()
+        };
+        let en = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        assert_eq!(state.banner_view(&en), None);
+        assert_eq!(state.path(&en).iter().map(|segment| segment.label.as_str()).collect::<Vec<_>>(), ["App storage", "Capy Canvas"]);
     }
 
     #[test]
