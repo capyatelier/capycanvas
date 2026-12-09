@@ -7,7 +7,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, OnceLock, Weak};
 
 const SETTLE: f32 = 0.05;
 const SETTLED_PAPER: u64 = 180;
-const FORCED_PAPER: u64 = 20 * 360;
+pub(crate) const FORCED_PAPER: u64 = 20 * 360;
 const LOOKAHEAD_NS: u64 = 4_000_000;
 pub(crate) const QUIET_REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
 const BORDERS: [[i64; 2]; 8] = [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [-1, -1], [1, -1]];
@@ -1566,6 +1566,17 @@ impl Wet {
     }
     #[cfg(test)]
     pub(crate) fn timeline_mut(&mut self) -> &mut Timeline { &mut self.state.timeline }
+    #[cfg(test)]
+    pub(crate) fn step_origin(&self, now: web_time::Instant) -> web_time::Instant {
+        self.state.timeline.seal().map_or(now, |seal| (self.origin + std::time::Duration::from_nanos(seal)).max(now))
+    }
+    #[cfg(test)]
+    pub(crate) fn reanchor(&mut self, now: web_time::Instant) {
+        if self.state.timeline.seal().is_some() {
+            self.state.timeline.stop();
+            self.state.timeline.start(now.saturating_duration_since(self.origin).as_nanos() as u64);
+        }
+    }
     #[cfg(test)]
     pub(crate) fn request(&mut self, target: SourceTarget, tile: [u32; 2]) {
         if let Some(wet) = self.state.targets.get_mut(&target) { wet.state.requests.insert(tile); }

@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 const EXTENT: [u32; 2] = [512, 512];
 const WIDE: [u32; 2] = [2048, 2048];
 const DEADLINE: Duration = Duration::from_secs(30);
+const STEP_PERIOD: Duration = Duration::from_nanos(16_666_667);
+const MAX_STALLED_TURNS: usize = 256;
 const STORED: f32 = 0.006;
 
 fn wash() -> DabStyle {
@@ -69,13 +71,65 @@ fn idle_in(r: &mut WgpuRasterizer, layer: &Document, extent: [u32; 2]) {
 
 fn idle(r: &mut WgpuRasterizer, layer: &Document) { idle_in(r, layer, EXTENT); }
 
-fn until_in(r: &mut WgpuRasterizer, layer: &Document, extent: [u32; 2], what: &str, mut done: impl FnMut(&mut WgpuRasterizer) -> bool) {
-    let started = Instant::now();
-    while !done(r) {
-        assert!(started.elapsed() < DEADLINE, "{what}");
-        std::thread::sleep(Duration::from_millis(5));
-        idle_in(r, layer, extent);
+fn idle_at(r: &mut WgpuRasterizer, layer: &Document, extent: [u32; 2], now: Instant) {
+    let frame = FramePacket { composite_all: false, ..packet(layer.scene(), extent) };
+    let preview = r.transform_preview.clone();
+    let mut held = 0usize;
+    loop {
+        r.poll_pending(frame.view).unwrap();
+        crate::test_support::pace(r);
+        if r.can_submit() {
+            match r.submission_turn(frame, preview.as_ref()) {
+                layer_render::SubmissionTurn::Ready(ready) => {
+                    r.submit_ready_at(ready, frame, now).unwrap();
+                    return;
+                }
+                layer_render::SubmissionTurn::Held => {}
+                layer_render::SubmissionTurn::Refused(_, error) => panic!("idle frame refused: {error}"),
+            }
+        }
+        if crate::compile::tests::queued_recipes(&r.compilation) != 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        } else {
+            assert!(held < MAX_STALLED_TURNS, "idle frame stayed held after {held} turns");
+            crate::test_support::complete(r);
+            std::thread::yield_now();
+            held += 1;
+        }
     }
+}
+
+fn until_in(r: &mut WgpuRasterizer, layer: &Document, extent: [u32; 2], what: &str, mut done: impl FnMut(&mut WgpuRasterizer) -> bool) {
+    let view = packet(layer.scene(), extent).view;
+    let mut now = r.wet.step_origin(Instant::now());
+    let start_paper = r.wet.timeline_mut().paper();
+    let max_paper = super::wet::FORCED_PAPER * 2;
+    let mut progress = (start_paper, r.wet.writes(), r.wet.writing(), r.wet.targets().len());
+    let mut stepped = false;
+    let mut stalled = 0usize;
+    while !done(r) {
+        if crate::compile::tests::queued_recipes(&r.compilation) != 0 {
+            r.poll_pending(view).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        assert!(stalled < MAX_STALLED_TURNS, "{what} stalled after {stalled} frames");
+        assert!(r.wet.timeline_mut().paper().saturating_sub(start_paper) <= max_paper, "{what} after {max_paper} paper units");
+        now += STEP_PERIOD;
+        idle_at(r, layer, extent, now);
+        crate::test_support::complete(r);
+        r.poll_pending(view).unwrap();
+        stepped = true;
+        let next = (r.wet.timeline_mut().paper(), r.wet.writes(), r.wet.writing(), r.wet.targets().len());
+        if next != progress {
+            progress = next;
+            stalled = 0;
+        } else {
+            stalled += 1;
+            if stalled > 8 { std::thread::sleep(Duration::from_millis(1)); }
+        }
+    }
+    if stepped { r.wet.reanchor(Instant::now()); }
 }
 
 fn until(r: &mut WgpuRasterizer, layer: &Document, what: &str, done: impl FnMut(&mut WgpuRasterizer) -> bool) { until_in(r, layer, EXTENT, what, done); }

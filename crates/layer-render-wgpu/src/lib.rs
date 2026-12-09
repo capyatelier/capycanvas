@@ -3959,17 +3959,7 @@ impl CanvasRenderer for WgpuRasterizer {
         layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(self.memory.lane_generation(), packet))
     }
     fn submit_ready(&mut self, ready: layer_render::ReadySubmission, packet: FramePacket<'_>) -> Result<(), Self::Error> {
-        if !ready.admits(self.memory.lane_generation(), packet) { return Err(GpuRasterError::Invariant("a submission permit does not name this turn's packet")); }
-        let operation = packet.operation();
-        let claimant = self.memory.claim(Some(operation));
-        let result = self.submit(packet);
-        self.memory.claim(claimant);
-        debug_assert!(!result.as_ref().is_err_and(Self::is_preparation_pending), "a ready frame must not defer preparation during submission");
-        let ended = self.take_lane_failure(operation).is_some();
-        if let Err(error) = &result && (ended || Self::is_memory_refusal(error)) {
-            self.refusals.push_back(self.drawn.refusal(operation));
-        }
-        result
+        self.submit_ready_at(ready, packet, web_time::Instant::now())
     }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refusals.pop_front() }
     fn has_pending_submission(&self) -> bool { self.settling.is_some() || self.wash_work.is_some() }
@@ -4324,12 +4314,28 @@ impl CanvasRenderer for WgpuRasterizer {
     fn evaluation_context(&self) -> EvaluationContext { self.submitted_context.clone().unwrap_or_default() }
     fn seed_evaluation_context(&mut self, context: EvaluationContext) { self.submitted_context = Some(context); self.effect_clocks.clear(); }
     fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
-        if self.wash_work.is_some() { return Err(GpuRasterError::NotReady); }
-        let begun = self.ready_since.take().unwrap_or_else(web_time::Instant::now);
-        self.submit_frame(packet, None, false, begun)
+        self.submit_at(packet, web_time::Instant::now())
     }
 }
 impl WgpuRasterizer {
+    fn submit_at(&mut self, packet: FramePacket<'_>, now: web_time::Instant) -> Result<(), GpuRasterError> {
+        if self.wash_work.is_some() { return Err(GpuRasterError::NotReady); }
+        let begun = self.ready_since.take().unwrap_or_else(web_time::Instant::now);
+        self.submit_frame_at(packet, None, false, begun, now)
+    }
+    pub(crate) fn submit_ready_at(&mut self, ready: layer_render::ReadySubmission, packet: FramePacket<'_>, now: web_time::Instant) -> Result<(), GpuRasterError> {
+        if !ready.admits(self.memory.lane_generation(), packet) { return Err(GpuRasterError::Invariant("a submission permit does not name this turn's packet")); }
+        let operation = packet.operation();
+        let claimant = self.memory.claim(Some(operation));
+        let result = self.submit_at(packet, now);
+        self.memory.claim(claimant);
+        debug_assert!(!result.as_ref().is_err_and(Self::is_preparation_pending), "a ready frame must not defer preparation during submission");
+        let ended = self.take_lane_failure(operation).is_some();
+        if let Err(error) = &result && (ended || Self::is_memory_refusal(error)) {
+            self.refusals.push_back(self.drawn.refusal(operation));
+        }
+        result
+    }
     fn step_native_capture_window(
         &mut self,
         capture: &mut raster::native_edit::NativeJob,
@@ -4584,6 +4590,10 @@ impl WgpuRasterizer {
     }
     fn submit_frame(&mut self, packet: FramePacket<'_>, native_commit: Option<raster::native_edit::NativeFrame>, settling: bool, begun: web_time::Instant)
         -> Result<(), GpuRasterError> {
+        self.submit_frame_at(packet, native_commit, settling, begun, web_time::Instant::now())
+    }
+    fn submit_frame_at(&mut self, packet: FramePacket<'_>, native_commit: Option<raster::native_edit::NativeFrame>, settling: bool, begun: web_time::Instant, now: web_time::Instant)
+        -> Result<(), GpuRasterError> {
         let resident = self.resident_roots(packet);
         let packet = resident.packet(packet);
         self.frame_pace.start(&self.device, &self.queue);
@@ -4593,7 +4603,7 @@ impl WgpuRasterizer {
         let submitted = self.metrics.submissions;
         let navigator_revision = self.navigator.revision;
         let had_settling = self.settling.is_some();
-        let result = self.submit_frame_inner(packet, native_commit, false, settling, begun);
+        let result = self.submit_frame_inner(packet, native_commit, false, settling, begun, now);
         if self.wash_work.is_none() { self.abandon_wet(); }
         self.wet_plan = Default::default();
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
@@ -4704,8 +4714,7 @@ impl WgpuRasterizer {
         self.wet.submitted_frame(begun, timing);
         Ok(submission)
     }
-    fn submit_frame_inner(&mut self, packet: FramePacket<'_>, settled_commit: Option<raster::native_edit::NativeFrame>, bypassed: bool, settling: bool, begun: web_time::Instant) -> Result<(), GpuRasterError> {
-        let frame_start = web_time::Instant::now();
+    fn submit_frame_inner(&mut self, packet: FramePacket<'_>, settled_commit: Option<raster::native_edit::NativeFrame>, bypassed: bool, settling: bool, begun: web_time::Instant, frame_start: web_time::Instant) -> Result<(), GpuRasterError> {
         self.begin_wet(packet, settling);
         self.background_frame = false;
         #[cfg(test)]
@@ -4746,7 +4755,7 @@ impl WgpuRasterizer {
                 let mut bypass = packet.scene.snapshot();
                 for handle in &skipped.1 { bypass.artwork.occurrences.get_mut(*handle).ok_or(GpuRasterError::Invariant("a skipped filter has no occurrence"))?.visible = false; }
                 if self.skipped_filters != skipped { self.skipped_filters = skipped; self.filter_skips += 1; }
-                return self.submit_frame_inner(FramePacket { scene: bypass.view(), ..packet }, settled_commit, true, settling, begun);
+                return self.submit_frame_inner(FramePacket { scene: bypass.view(), ..packet }, settled_commit, true, settling, begun, frame_start);
             }
             admitted?;
             if !bypassed { self.skipped_filters.1.clear(); }
