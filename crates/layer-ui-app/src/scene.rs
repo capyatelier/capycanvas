@@ -637,6 +637,10 @@ pub(crate) fn update_snapshot(
                 }
             }
             (Some(layer_ui::gallery::ScreenMode::Canvas), layer_ui::gallery::ScreenMode::Gallery) => {
+                let departing = state.snapshot.clone().filter(|prev| active.is_none() && prev.gallery.active_drawing.is_some());
+                let source = departing.as_deref().unwrap_or(&next);
+                let active = source.gallery.active_drawing.as_ref();
+                let hero_key = active.map(crate::textures::gallery_thumb_key).unwrap_or(0);
                 state.last_gallery_hero_key = hero_key;
                 let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
                 let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
@@ -662,7 +666,7 @@ pub(crate) fn update_snapshot(
                 if at_slot_zero && state.gallery_scroll.offset_y() > 0.0 {
                     state.gallery_scroll.sync_offset(0.0, None);
                 }
-                let bounds = gallery_canvas_bounds(Some(&next), resolved, state.last_viewport, state.last_scale, true);
+                let bounds = gallery_canvas_bounds(Some(source), resolved, state.last_viewport, state.last_scale, true);
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false);
                 state.transition_hero_canvas_bounds = Some(bounds);
                 state.screen_switch.begin_close(hero_key, bounds.clip_rect, tile_rect, reduced_motion, now_ns, motion);
@@ -1145,16 +1149,10 @@ pub(crate) fn gallery_tile_paper_rect(
         return Some(rect);
     }
     let snap = snap?;
-    let slot_index = if let Some(active) = snap.gallery.active_drawing.as_ref() {
-        snap.gallery.items.iter().position(|item| match item {
-            layer_ui::gallery::GalleryItem::Drawing(d) => &d.id == active,
-            _ => false,
-        })
-    } else if fallback_slot_zero {
-        Some(0)
-    } else {
-        None
-    }?;
+    let slot_index = (hero_key != 0)
+        .then(|| snap.gallery.items.iter().position(|item| matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if crate::textures::gallery_thumb_key(&d.id) == hero_key)))
+        .flatten()
+        .or(fallback_slot_zero.then_some(0))?;
     let chrome = state.window_chrome.chrome();
     let phone = resolved.is_some_and(|r| r.phone.is_some());
     let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_sidebar(
@@ -1169,7 +1167,11 @@ pub(crate) fn gallery_tile_paper_rect(
         snap.gallery.items.len().max(slot_index + 1),
         state.gallery_sidebar_progress,
     );
-    let aspect = active_document_size(Some(snap)).map(|[w, h]| w as f32 / h as f32);
+    let slot_size = match snap.gallery.items.get(slot_index) {
+        Some(layer_ui::gallery::GalleryItem::Drawing(d)) => d.canvas_size.filter(|&[w, h]| w > 0 && h > 0),
+        _ => None,
+    };
+    let aspect = active_document_size(Some(snap)).or(slot_size).map(|[w, h]| w as f32 / h as f32);
     Some(spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), aspect))
 }
 

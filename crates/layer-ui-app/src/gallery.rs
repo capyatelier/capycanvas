@@ -2535,4 +2535,79 @@ mod tests {
             "pointer click arriving with a stale closing scene seq after settle must open the tile"
         );
     }
+
+    #[test]
+    fn closing_the_last_drawing_flies_it_home_like_returning_to_the_gallery() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let startup = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut zoomed = (*startup.camera).clone();
+        zoomed.zoom = 0.35;
+        zoomed.center_on([960.0, 540.0]);
+        let mut open = startup.clone();
+        Arc::make_mut(&mut open).camera = Arc::new(zoomed);
+
+        let alpha = sample_ref("Alpha");
+        let alpha_key = crate::textures::gallery_thumb_key(&alpha);
+        let on_canvas = GalleryView {
+            screen: ScreenMode::Canvas,
+            items: vec![sample_drawing("Alpha", true, false), sample_drawing("Beta", false, false)],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1920, 1080]),
+            active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let returned = GalleryView { screen: ScreenMode::Gallery, ..on_canvas.clone() };
+        let closed = GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        };
+
+        let alpha_thumb = crate::textures::TextureNamespace::GalleryThumb.texture(1);
+        let leave = |next: Arc<UiSnapshot>| {
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(gallery_snapshot(&open, on_canvas.clone()), 0);
+            host.set_gallery_thumb(alpha_key, 1, alpha_thumb);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+            host.update_snapshot(next, 2_000_000_000);
+            host
+        };
+        let mut returning = leave(gallery_snapshot(&open, returned));
+        let mut closing = leave(gallery_snapshot(&startup, closed));
+
+        assert_eq!(closing.screen_switch().hero_key(), Some(alpha_key), "the flight belongs to the closed drawing");
+        assert_eq!(closing.transition_hero_whole(), Some(alpha_thumb), "the flight carries the closed drawing's picture");
+        for ms in [0u64, 50, 100, 160, 240, 320, 400, 480] {
+            let t = 2_000_000_000 + ms * 1_000_000;
+            let _ = returning.build_scene(viewport, 1.0, Some(true), t);
+            let _ = closing.build_scene(viewport, 1.0, Some(true), t);
+            let (home, gone) = (switch_sample(&returning, t), switch_sample(&closing, t));
+            assert!(gone.hide_live_canvas, "close at {ms}ms must keep the startup canvas hidden: {gone:?}");
+            let (home_rect, gone_rect) = (home.hero_rect.expect("returning flight"), gone.hero_rect.expect("closing flight"));
+            for (a, b) in home_rect.to_array().into_iter().zip(gone_rect.to_array()) {
+                assert!((a - b).abs() < 0.5, "close at {ms}ms must fly like returning to the gallery: {home_rect:?} vs {gone_rect:?}");
+            }
+            assert_eq!(gone.hero_opacity, home.hero_opacity, "close at {ms}ms");
+        }
+
+        let landing = switch_sample(&closing, 2_480_000_000).hero_rect.expect("closing hero near landing");
+        let _ = closing.build_scene(viewport, 1.0, Some(true), 2_900_000_000);
+        assert!(closing.is_gallery_settled());
+        let painted = closing
+            .latest_layout()
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| {
+                matches!(closing.latest_layout().parts.gallery(*hit), Some(layer_ui_kit::components::gallery::GalleryPart::Item(0))).then_some(*rect)
+            })
+            .expect("painted tile of the closed drawing");
+        assert!(
+            (landing.x + landing.width * 0.5 - (painted.x + painted.width * 0.5)).abs() < 8.0
+                && (landing.y + landing.height * 0.5 - (painted.y + painted.height * 0.5)).abs() < 8.0,
+            "the closed drawing must land on its tile {painted:?}; got {landing:?}"
+        );
+    }
 }
