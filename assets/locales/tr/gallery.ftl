@@ -45,6 +45,7 @@ gallery-notice-icloud-off = iCloud Drive kapalı. Yeni çizimler bu cihaza kayde
 gallery-notice-icloud-on = iCloud Drive açık. Yeni çizimler iCloud Drive’a kaydedilir.
 gallery-notice-safari-storage = Capy Canvas’ı 7 gün boyunca açmazsanız Safari tarayıcıda saklanan çizimleri silebilir. Ana Ekrana ekleyin veya kopyalarını dışa aktarın.
 gallery-banner-unreachable = { $folder } klasörüne ulaşılamıyor. Yeni çizimler şimdilik bu cihaza kaydedilir.
+gallery-banner-unreachable-no-fallback = Çizimlerinize ulaşılamıyor. Değişiklikleri korumak için başka bir yere kopya kaydedin.
 gallery-banner-read-only = Çizim klasörünüz salt okunur. Değişiklikleri korumak için başka bir yere kopya kaydedin.
 gallery-banner-disk-full = “{ $name }” kaydedilemiyor, yeterli depolama alanı yok. Yer açın veya başka bir yere kopya kaydedin.
 gallery-banner-reconnect-android = Documents/Capy Canvas içinde zaten çizimleriniz var mı? Burada göstermek için o klasörü seçin.

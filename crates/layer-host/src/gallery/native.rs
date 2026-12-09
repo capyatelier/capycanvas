@@ -159,11 +159,7 @@ impl NativeGalleryBackend {
                 let access = if forced_ro {
                     GalleryAccessState::ReadOnly
                 } else {
-                    match root.path.parent() {
-                        Some(parent) if can_write_dir(parent) => GalleryAccessState::Ready,
-                        Some(parent) if parent.is_dir() => GalleryAccessState::ReadOnly,
-                        _ => GalleryAccessState::Unreachable,
-                    }
+                    nearest_ancestor_access(&root.path)
                 };
                 return (access, entries);
             }
@@ -184,6 +180,9 @@ impl NativeGalleryBackend {
 
         let read_dir = match fs::read_dir(&root.path) {
             Ok(dir) => dir,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return (access, entries);
+            }
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
                 return (GalleryAccessState::Unreachable, entries);
             }
@@ -1484,6 +1483,38 @@ fn is_disk_full(error: &std::io::Error) -> bool {
 
 fn is_cross_device(error: &std::io::Error) -> bool {
     error.kind() == ErrorKind::CrossesDevices || matches!(error.raw_os_error(), Some(17 | 18))
+}
+
+fn nearest_ancestor_access(path: &Path) -> GalleryAccessState {
+    let mut cursor = path.parent();
+    while let Some(ancestor) = cursor {
+        let candidate = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match fs::metadata(candidate) {
+            Ok(meta) if meta.is_dir() => {
+                return if can_write_dir(candidate) {
+                    GalleryAccessState::Ready
+                } else {
+                    GalleryAccessState::ReadOnly
+                };
+            }
+            Ok(_) => return GalleryAccessState::Unreachable,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if fs::symlink_metadata(candidate).is_ok() {
+                    return GalleryAccessState::Unreachable;
+                }
+            }
+            Err(_) => return GalleryAccessState::Unreachable,
+        }
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        cursor = ancestor.parent();
+    }
+    GalleryAccessState::Unreachable
 }
 
 fn mix_u64(hash: &mut u64, value: u64) {

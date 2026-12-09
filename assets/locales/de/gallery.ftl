@@ -48,6 +48,7 @@ gallery-notice-icloud-off = iCloud Drive ist aus. Neue Zeichnungen werden auf di
 gallery-notice-icloud-on = iCloud Drive ist an. Neue Zeichnungen werden in iCloud Drive gespeichert.
 gallery-notice-safari-storage = Safari löscht möglicherweise im Browser gespeicherte Zeichnungen, wenn du Capy Canvas 7 Tage lang nicht öffnest. Zum Home-Bildschirm hinzufügen oder Kopien exportieren.
 gallery-banner-unreachable = { $folder } ist nicht erreichbar. Neue Zeichnungen werden vorerst auf diesem Gerät gespeichert.
+gallery-banner-unreachable-no-fallback = Deine Zeichnungen sind nicht erreichbar. Speichere eine Kopie an einem anderen Ort, um Änderungen zu behalten.
 gallery-banner-read-only = Dein Zeichnungsordner ist schreibgeschützt. Speichere eine Kopie an einem anderen Ort, um Änderungen zu behalten.
 gallery-banner-disk-full = Nicht genug Speicherplatz zum Speichern von „{ $name }“. Gib Speicherplatz frei oder speichere eine Kopie anderswo.
 gallery-banner-reconnect-android = Hast du bereits Zeichnungen in Documents/Capy Canvas? Wähle diesen Ordner, um sie hier anzuzeigen.

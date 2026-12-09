@@ -45,6 +45,7 @@ gallery-notice-icloud-off = iCloud Drive đang tắt. Bản vẽ mới được 
 gallery-notice-icloud-on = iCloud Drive đang bật. Bản vẽ mới được lưu trong iCloud Drive.
 gallery-notice-safari-storage = Safari có thể xóa bản vẽ lưu trong trình duyệt nếu bạn không mở Capy Canvas trong 7 ngày. Hãy thêm vào Màn hình chính hoặc xuất bản sao.
 gallery-banner-unreachable = Không thể truy cập { $folder }. Tạm thời bản vẽ mới được lưu trên thiết bị này.
+gallery-banner-unreachable-no-fallback = Không thể truy cập bản vẽ của bạn. Hãy lưu bản sao ở nơi khác để giữ thay đổi.
 gallery-banner-read-only = Thư mục bản vẽ của bạn chỉ có thể đọc. Hãy lưu bản sao ở nơi khác để giữ thay đổi.
 gallery-banner-disk-full = Không đủ dung lượng để lưu “{ $name }”. Hãy giải phóng dung lượng hoặc lưu bản sao ở nơi khác.
 gallery-banner-reconnect-android = Đã có bản vẽ trong Documents/Capy Canvas? Chọn thư mục đó để hiện chúng ở đây.

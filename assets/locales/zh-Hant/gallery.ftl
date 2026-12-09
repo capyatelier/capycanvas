@@ -45,6 +45,7 @@ gallery-notice-icloud-off = iCloud 雲碟已關閉。新作品將儲存在此裝
 gallery-notice-icloud-on = iCloud 雲碟已開啟。新作品將儲存在 iCloud 雲碟中。
 gallery-notice-safari-storage = 如果 7 天未開啟 Capy Canvas，Safari 可能會刪除儲存在瀏覽器中的作品。請加入主畫面，或匯出複本。
 gallery-banner-unreachable = 無法存取「{ $folder }」。新作品將暫時儲存在此裝置上。
+gallery-banner-unreachable-no-fallback = 無法存取你的作品，請另存複本到其他位置以保留變更。
 gallery-banner-read-only = 你的作品資料夾為唯讀，請另存複本到其他位置以保留變更。
 gallery-banner-disk-full = 儲存空間不足，無法儲存「{ $name }」。請釋放空間或另存複本到其他位置。
 gallery-banner-reconnect-android = Documents/Capy Canvas 中已有作品？選擇該資料夾即可在此顯示。

@@ -657,3 +657,68 @@ fn blocked_or_unwritable_primary_never_writes_and_routes_duplicate_and_import_to
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nested_uncreated_root_is_ready_before_first_import_and_after_creation() {
+    let dir = temp_dir("nested-first-import");
+    let profile_root = dir.join("fresh-profile");
+    let gallery_root = profile_root.join("gallery");
+    let external = dir.join("external");
+    let cache = dir.join("cache");
+    fs::create_dir_all(&external).unwrap();
+    assert!(!profile_root.exists());
+    assert!(!gallery_root.exists());
+
+    let backend = NativeGalleryBackend::new(
+        vec![GalleryFolderRoot {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+            path: gallery_root.clone(),
+            access_override: None,
+        }],
+        ThumbnailCache::new(cache.clone()),
+    );
+
+    let initial = backend.list(1_000).unwrap();
+    assert_eq!(initial.folders[0].access, GalleryAccessState::Ready);
+    assert!(initial.entries.is_empty());
+
+    let pkg_a = sample_package_bytes([96, 96], [220, 40, 40, 255]);
+    let pkg_b = sample_package_bytes([96, 96], [40, 90, 220, 255]);
+    let src_a = external.join("HeroPoster.capy");
+    fs::write(&src_a, &pkg_a).unwrap();
+    backend.import_file(&FolderId::primary(), &src_a, "HeroPoster", None).unwrap();
+
+    let mid = backend.list(2_000).unwrap();
+    assert_eq!(mid.folders[0].access, GalleryAccessState::Ready);
+    assert_eq!(mid.entries.len(), 1);
+    assert_eq!(mid.entries[0].drawing.name, "HeroPoster");
+
+    let target_b = backend.create_unique_entry(&FolderId::primary(), None, "CleanStudy").unwrap();
+    backend
+        .write_package(&target_b, None, "Desktop", &mut |w| {
+            w.write_all(&pkg_b).map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+    let after = backend.list(3_000).unwrap();
+    assert_eq!(after.folders[0].access, GalleryAccessState::Ready);
+    assert_eq!(after.entries.len(), 2);
+
+    let file_blocker = dir.join("not-a-dir");
+    fs::write(&file_blocker, b"file").unwrap();
+    let blocked = NativeGalleryBackend::new(
+        vec![GalleryFolderRoot {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+            path: file_blocker.join("nested").join("gallery"),
+            access_override: None,
+        }],
+        ThumbnailCache::new(cache),
+    );
+    assert_eq!(blocked.list(4_000).unwrap().folders[0].access, GalleryAccessState::Unreachable);
+
+    let _ = fs::remove_dir_all(&dir);
+}

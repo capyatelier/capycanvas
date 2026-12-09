@@ -45,6 +45,7 @@ gallery-notice-icloud-off = iCloud Drive가 꺼져 있습니다. 새 작품은 �
 gallery-notice-icloud-on = iCloud Drive가 켜져 있습니다. 새 작품은 iCloud Drive에 저장됩니다.
 gallery-notice-safari-storage = 7일 동안 Capy Canvas를 열지 않으면 Safari가 브라우저에 저장된 작품을 삭제할 수 있습니다. 홈 화면에 추가하거나 사본을 내보내세요.
 gallery-banner-unreachable = { $folder }에 접근할 수 없습니다. 당분간 새 작품은 이 기기에 저장됩니다.
+gallery-banner-unreachable-no-fallback = 작품에 접근할 수 없습니다. 변경 사항을 지키려면 다른 곳에 사본을 저장하세요.
 gallery-banner-read-only = 작품 폴더가 읽기 전용입니다. 변경 사항을 지키려면 다른 곳에 사본을 저장하세요.
 gallery-banner-disk-full = “{ $name }”을(를) 저장할 공간이 부족합니다. 공간을 확보하거나 다른 곳에 사본을 저장하세요.
 gallery-banner-reconnect-android = Documents/Capy Canvas에 기존 작품이 있나요? 해당 폴더를 선택하면 여기에 표시됩니다.

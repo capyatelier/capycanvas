@@ -48,6 +48,7 @@ gallery-notice-icloud-off = iCloud Drive is off. New drawings are saved on this 
 gallery-notice-icloud-on = iCloud Drive is on. New drawings are saved in iCloud Drive.
 gallery-notice-safari-storage = Safari may delete drawings kept in the browser if you don’t open Capy Canvas for 7 days. Add it to your Home Screen, or export copies.
 gallery-banner-unreachable = Can’t reach { $folder }. New drawings are saved on this device for now.
+gallery-banner-unreachable-no-fallback = Can’t reach your drawings. Save a copy elsewhere to keep changes.
 gallery-banner-read-only = Your drawings folder is read-only. Save a copy elsewhere to keep changes.
 gallery-banner-disk-full = Not enough storage space to save “{ $name }”. Free space or save a copy elsewhere.
 gallery-banner-reconnect-android = Already have drawings in Documents/Capy Canvas? Choose that folder to show them here.

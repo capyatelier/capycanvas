@@ -45,6 +45,7 @@ gallery-notice-icloud-off = iCloud Drive ปิดอยู่ ภาพวา�
 gallery-notice-icloud-on = iCloud Drive เปิดอยู่ ภาพวาดใหม่จะถูกบันทึกไว้ใน iCloud Drive
 gallery-notice-safari-storage = Safari อาจลบภาพวาดที่เก็บไว้ในเบราว์เซอร์หากคุณไม่เปิด Capy Canvas เป็นเวลา 7 วัน เพิ่มไปยังหน้าจอโฮม หรือส่งออกสำเนาไว้
 gallery-banner-unreachable = ไม่สามารถเข้าถึง { $folder } ได้ ภาพวาดใหม่จะถูกบันทึกไว้บนอุปกรณ์นี้ไปก่อน
+gallery-banner-unreachable-no-fallback = ไม่สามารถเข้าถึงภาพวาดของคุณได้ บันทึกสำเนาไว้ที่อื่นเพื่อเก็บการแก้ไข
 gallery-banner-read-only = โฟลเดอร์ภาพวาดของคุณอ่านได้เท่านั้น บันทึกสำเนาไว้ที่อื่นเพื่อเก็บการแก้ไข
 gallery-banner-disk-full = พื้นที่เก็บข้อมูลไม่พอสำหรับบันทึก “{ $name }” เพิ่มพื้นที่ว่างหรือบันทึกสำเนาไว้ที่อื่น
 gallery-banner-reconnect-android = มีภาพวาดเดิมใน Documents/Capy Canvas แล้วใช่ไหม เลือกโฟลเดอร์นั้นเพื่อแสดงที่นี่

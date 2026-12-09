@@ -51,6 +51,7 @@ gallery-notice-icloud-off = iCloud Drive está desactivado. Los nuevos dibujos s
 gallery-notice-icloud-on = iCloud Drive está activado. Los nuevos dibujos se guardan en iCloud Drive.
 gallery-notice-safari-storage = Safari puede eliminar los dibujos guardados en el navegador si no abres Capy Canvas durante 7 días. Añádelo a la pantalla de inicio o exporta copias.
 gallery-banner-unreachable = No se puede acceder a { $folder }. Por ahora, los nuevos dibujos se guardan en este dispositivo.
+gallery-banner-unreachable-no-fallback = No se puede acceder a tus dibujos. Guarda una copia en otro lugar para conservar los cambios.
 gallery-banner-read-only = Tu carpeta de dibujos es de solo lectura. Guarda una copia en otro lugar para conservar los cambios.
 gallery-banner-disk-full = No hay espacio suficiente para guardar «{ $name }». Libera espacio o guarda una copia en otro lugar.
 gallery-banner-reconnect-android = ¿Ya tienes dibujos en Documents/Capy Canvas? Elige esa carpeta para mostrarlos aquí.

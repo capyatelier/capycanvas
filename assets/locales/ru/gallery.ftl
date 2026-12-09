@@ -49,6 +49,7 @@ gallery-notice-icloud-off = iCloud Drive выключен. Новые рисун
 gallery-notice-icloud-on = iCloud Drive включён. Новые рисунки сохраняются в iCloud Drive.
 gallery-notice-safari-storage = Safari может удалить рисунки, хранящиеся в браузере, если не открывать Capy Canvas 7 дней. Добавьте приложение на экран «Домой» или экспортируйте копии.
 gallery-banner-unreachable = Не удаётся открыть { $folder }. Пока новые рисунки сохраняются на этом устройстве.
+gallery-banner-unreachable-no-fallback = Не удаётся открыть ваши рисунки. Сохраните копию в другое место, чтобы не потерять изменения.
 gallery-banner-read-only = Папка с рисунками доступна только для чтения. Сохраните копию в другое место, чтобы не потерять изменения.
 gallery-banner-disk-full = Недостаточно места для сохранения «{ $name }». Освободите место или сохраните копию в другое место.
 gallery-banner-reconnect-android = В Documents/Capy Canvas уже есть рисунки? Выберите эту папку, чтобы показать их здесь.

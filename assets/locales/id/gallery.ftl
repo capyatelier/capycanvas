@@ -45,6 +45,7 @@ gallery-notice-icloud-off = iCloud Drive mati. Gambar baru disimpan di perangkat
 gallery-notice-icloud-on = iCloud Drive aktif. Gambar baru disimpan di iCloud Drive.
 gallery-notice-safari-storage = Safari dapat menghapus gambar yang disimpan di browser jika Anda tidak membuka Capy Canvas selama 7 hari. Tambahkan ke Layar Utama, atau ekspor salinan.
 gallery-banner-unreachable = Tidak dapat menjangkau { $folder }. Gambar baru disimpan di perangkat ini untuk sementara.
+gallery-banner-unreachable-no-fallback = Tidak dapat menjangkau gambar Anda. Simpan salinan di tempat lain untuk menyimpan perubahan.
 gallery-banner-read-only = Folder gambar Anda hanya baca. Simpan salinan di tempat lain untuk menyimpan perubahan.
 gallery-banner-disk-full = Ruang penyimpanan tidak cukup untuk menyimpan “{ $name }”. Kosongkan ruang atau simpan salinan di tempat lain.
 gallery-banner-reconnect-android = Sudah punya gambar di Documents/Capy Canvas? Pilih folder itu untuk menampilkannya di sini.

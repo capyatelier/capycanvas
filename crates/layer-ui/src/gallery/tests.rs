@@ -424,6 +424,25 @@ fn save_folder_policy_and_localized_folder_labels() {
     assert_eq!(state.save_folder_id(), FolderId::primary());
     assert_eq!(state.move_to_primary_label(&en).as_deref(), Some("Move to Dokumente"));
     assert!(state.banner_view(&en).is_none());
+
+    for kind in [GalleryFolderKind::OnDevice, GalleryFolderKind::Browser] {
+        let no_fallback = GalleryState {
+            folders: vec![GalleryFolder {
+                id: FolderId::primary(),
+                role: FolderRole::Primary,
+                kind,
+                access: GalleryAccessState::Unreachable,
+            }],
+            ..Default::default()
+        };
+        let banner = no_fallback.banner_view(&en).expect("unreachable banner without fallback");
+        assert_eq!(
+            banner.text,
+            "Can’t reach your drawings. Save a copy elsewhere to keep changes."
+        );
+        assert_eq!(banner.actions.len(), 1);
+        assert_eq!(banner.actions[0].kind, GalleryBannerActionKind::Retry);
+    }
 }
 
 #[test]

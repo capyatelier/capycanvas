@@ -45,6 +45,7 @@ gallery-notice-icloud-off = iCloud Drive はオフです。新しい作品はこ
 gallery-notice-icloud-on = iCloud Drive はオンです。新しい作品は iCloud Drive に保存されます。
 gallery-notice-safari-storage = Capy Canvas を 7 日間開かないと、Safari によってブラウザー内の作品が削除されることがあります。ホーム画面に追加するか、コピーを書き出してください。
 gallery-banner-unreachable = { $folder } にアクセスできません。今のところ、新しい作品はこのデバイスに保存されます。
+gallery-banner-unreachable-no-fallback = 作品にアクセスできません。変更を保つには別の場所にコピーを保存してください。
 gallery-banner-read-only = 作品フォルダーは読み取り専用です。変更を保つには別の場所にコピーを保存してください。
 gallery-banner-disk-full = 「{ $name }」を保存するための空き容量が足りません。空き容量を増やすか別の場所にコピーを保存してください。
 gallery-banner-reconnect-android = Documents/Capy Canvas に以前の作品がありますか？そのフォルダーを選ぶとここに表示されます。

@@ -890,14 +890,24 @@ impl GalleryState {
         match state {
             GalleryAccessState::Ready => None,
             GalleryAccessState::Unreachable => {
-                let folder = self
-                    .primary_folder()
-                    .map(|folder| folder.label(localization))
-                    .unwrap_or_else(|| localization.text(MessageId::GALLERY_FOLDER_DOCUMENTS).to_string());
-                let mut args = FluentArgs::new();
-                args.set("folder", folder.as_str());
+                let primary = self.primary_folder();
+                let has_fallback = self.fallback_folder().is_some()
+                    && !matches!(
+                        primary.map(|folder| &folder.kind),
+                        Some(GalleryFolderKind::OnDevice | GalleryFolderKind::Browser)
+                    );
+                let text = if has_fallback {
+                    let folder = primary
+                        .map(|folder| folder.label(localization))
+                        .unwrap_or_else(|| localization.text(MessageId::GALLERY_FOLDER_DOCUMENTS).to_string());
+                    let mut args = FluentArgs::new();
+                    args.set("folder", folder.as_str());
+                    localization.format(MessageId::GALLERY_BANNER_UNREACHABLE, &args)
+                } else {
+                    localization.text(MessageId::GALLERY_BANNER_UNREACHABLE_NO_FALLBACK).to_string()
+                };
                 Some(GalleryBannerView {
-                    text: localization.format(MessageId::GALLERY_BANNER_UNREACHABLE, &args),
+                    text,
                     actions: vec![GalleryBannerAction {
                         kind: GalleryBannerActionKind::Retry,
                         label: localization.text(MessageId::GALLERY_ACTION_RETRY).to_string(),
