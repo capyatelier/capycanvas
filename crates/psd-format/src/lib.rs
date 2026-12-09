@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
 //! # psd-format
 //!
 //! Faithful, lossless reader and writer for Adobe Photoshop PSD (version 1)
