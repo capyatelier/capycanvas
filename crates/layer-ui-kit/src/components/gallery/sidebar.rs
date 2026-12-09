@@ -1,6 +1,6 @@
 use accesskit::NodeId;
 use ctk::{Button, Interaction, LocalHit, PaintCtx};
-use ctk_scene::{CursorIcon, Rect, ShapeKind, TextAlign, TextTruncate};
+use ctk_scene::{CursorIcon, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
 
 use crate::{CapyButton, CapyTheme, GalleryTokens};
 
@@ -62,89 +62,91 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         ctx.hit_unconditional_cursor(panel, CursorIcon::Default, controls.hit(GalleryPart::SidebarPanel));
     }
 
-    let trash_entry = content.sidebar_items.iter().enumerate().find(|(_, item)| item.is_trash);
-    let bottom_h = if trash_entry.is_some() { ACTION_ROW_H + SIDEBAR_PAD_Y * 2.0 + 1.0 } else { 0.0 };
-    let mut y = panel.y + SIDEBAR_PAD_Y;
-    let max_y = (panel.max_y() - bottom_h).max(y);
-    let inner_x = panel.x + SIDEBAR_PAD_X;
-    let inner_w = (panel.width - SIDEBAR_PAD_X * 2.0).max(0.0);
+    ctx.with_clip(panel, Radii::ZERO, |ctx| {
+        let trash_entry = content.sidebar_items.iter().enumerate().find(|(_, item)| item.is_trash);
+        let bottom_h = if trash_entry.is_some() { ACTION_ROW_H + SIDEBAR_PAD_Y * 2.0 + 1.0 } else { 0.0 };
+        let mut y = panel.y + SIDEBAR_PAD_Y;
+        let max_y = (panel.max_y() - bottom_h).max(y);
+        let inner_x = panel.x + SIDEBAR_PAD_X;
+        let inner_w = (panel.width - SIDEBAR_PAD_X * 2.0).max(0.0);
 
-    for (index, item) in content.sidebar_items.iter().enumerate() {
-        if item.is_trash {
-            continue;
-        }
-        let row_h = if item.is_add {
-            ACTION_ROW_H
-        } else if item.nested {
-            NESTED_ROW_H
-        } else {
-            LOCATION_ROW_H
-        };
-        if y + row_h > max_y {
-            break;
-        }
-        let indent = if item.nested { NESTED_INDENT } else { 0.0 };
-        let row_x = if content.rtl { inner_x } else { inner_x + indent };
-        let row_w = (inner_w - indent).max(0.0);
-        let row = Rect::new(row_x, y, row_w, row_h);
-        if item.is_add {
-            let part = GalleryPart::SidebarAddFolder;
-            let state = controls.bind_button(ctx, part, row, true, children, || {
-                button_node("gallery-sidebar-add-folder", item.label, row)
-            });
-            paint_add_row(ctx, theme, tokens, row, item.label, state, content.rtl);
-            parts.push((part, row));
-        } else {
-            let part = GalleryPart::SidebarEntry(index);
-            let drop_hi = content.sidebar_drop_target == Some(index);
-            let mut reconnect_rect = None;
-            if item.unavailable {
-                let rw = super::bar::measure_button_width(
-                    ctx,
-                    theme,
-                    CapyButton::Ghost,
-                    item.reconnect_label,
-                    false,
-                    64.0,
-                )
-                .min((row.width * 0.45).max(48.0));
-                let rx = if content.rtl { row.x + 4.0 } else { row.max_x() - rw - 4.0 };
-                let rh = 28.0_f32.min(row.height - 6.0).max(20.0);
-                reconnect_rect = Some(Rect::new(rx, row.y + (row.height - rh) * 0.5, rw, rh));
+        for (index, item) in content.sidebar_items.iter().enumerate() {
+            if item.is_trash {
+                continue;
             }
-            let state = controls.bind_button(ctx, part, row, true, children, || {
-                button_node(format!("gallery-sidebar-entry-{index}"), item.label, row)
-            });
-            paint_entry_row(ctx, theme, tokens, row, item, state, drop_hi, reconnect_rect, content.rtl);
-            parts.push((part, row));
-            if let Some(rr) = reconnect_rect {
-                let rpart = GalleryPart::SidebarReconnect(index);
-                let rstate = controls.bind_button(ctx, rpart, rr, true, children, || {
-                    button_node(format!("gallery-sidebar-reconnect-{index}"), item.reconnect_label, rr)
+            let row_h = if item.is_add {
+                ACTION_ROW_H
+            } else if item.nested {
+                NESTED_ROW_H
+            } else {
+                LOCATION_ROW_H
+            };
+            if y + row_h > max_y {
+                break;
+            }
+            let indent = if item.nested { NESTED_INDENT } else { 0.0 };
+            let row_x = if content.rtl { inner_x } else { inner_x + indent };
+            let row_w = (inner_w - indent).max(0.0);
+            let row = Rect::new(row_x, y, row_w, row_h);
+            if item.is_add {
+                let part = GalleryPart::SidebarAddFolder;
+                let state = controls.bind_button(ctx, part, row, true, children, || {
+                    button_node("gallery-sidebar-add-folder", item.label, row)
                 });
-                Button::new(CapyButton::Ghost, rr)
-                    .label(item.reconnect_label)
-                    .state(rstate)
-                    .paint(ctx, theme);
-                parts.push((rpart, rr));
+                paint_add_row(ctx, theme, tokens, row, item.label, state, content.rtl);
+                parts.push((part, row));
+            } else {
+                let part = GalleryPart::SidebarEntry(index);
+                let drop_hi = content.sidebar_drop_target == Some(index);
+                let mut reconnect_rect = None;
+                if item.unavailable {
+                    let rw = super::bar::measure_button_width(
+                        ctx,
+                        theme,
+                        CapyButton::Ghost,
+                        item.reconnect_label,
+                        false,
+                        64.0,
+                    )
+                    .min((row.width * 0.45).max(48.0));
+                    let rx = if content.rtl { row.x + 4.0 } else { row.max_x() - rw - 4.0 };
+                    let rh = 28.0_f32.min(row.height - 6.0).max(20.0);
+                    reconnect_rect = Some(Rect::new(rx, row.y + (row.height - rh) * 0.5, rw, rh));
+                }
+                let state = controls.bind_button(ctx, part, row, true, children, || {
+                    button_node(format!("gallery-sidebar-entry-{index}"), item.label, row)
+                });
+                paint_entry_row(ctx, theme, tokens, row, item, state, drop_hi, reconnect_rect, content.rtl);
+                parts.push((part, row));
+                if let Some(rr) = reconnect_rect {
+                    let rpart = GalleryPart::SidebarReconnect(index);
+                    let rstate = controls.bind_button(ctx, rpart, rr, true, children, || {
+                        button_node(format!("gallery-sidebar-reconnect-{index}"), item.reconnect_label, rr)
+                    });
+                    Button::new(CapyButton::Ghost, rr)
+                        .label(item.reconnect_label)
+                        .state(rstate)
+                        .paint(ctx, theme);
+                    parts.push((rpart, rr));
+                }
             }
+            y += row_h + ROW_GAP;
         }
-        y += row_h + ROW_GAP;
-    }
 
-    if let Some((index, trash)) = trash_entry {
-        let sep_y = panel.max_y() - bottom_h;
-        ctx.declare(Rect::new(panel.x + SIDEBAR_PAD_X, sep_y, inner_w, 1.0))
-            .fill(tokens.bar_border)
-            .finish();
-        let row = Rect::new(inner_x, sep_y + 1.0 + SIDEBAR_PAD_Y, inner_w, ACTION_ROW_H);
-        let part = GalleryPart::SidebarTrash;
-        let state = controls.bind_button(ctx, part, row, true, children, || {
-            button_node(format!("gallery-sidebar-trash-{index}"), trash.label, row)
-        });
-        paint_entry_row(ctx, theme, tokens, row, trash, state, false, None, content.rtl);
-        parts.push((part, row));
-    }
+        if let Some((index, trash)) = trash_entry {
+            let sep_y = panel.max_y() - bottom_h;
+            ctx.declare(Rect::new(panel.x + SIDEBAR_PAD_X, sep_y, inner_w, 1.0))
+                .fill(tokens.bar_border)
+                .finish();
+            let row = Rect::new(inner_x, sep_y + 1.0 + SIDEBAR_PAD_Y, inner_w, ACTION_ROW_H);
+            let part = GalleryPart::SidebarTrash;
+            let state = controls.bind_button(ctx, part, row, true, children, || {
+                button_node(format!("gallery-sidebar-trash-{index}"), trash.label, row)
+            });
+            paint_entry_row(ctx, theme, tokens, row, trash, state, false, None, content.rtl);
+            parts.push((part, row));
+        }
+    });
 
     parts
 }

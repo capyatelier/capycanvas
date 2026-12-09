@@ -5,7 +5,7 @@ use ctk::{
     StableTransformPool, TiledEdges, WindowCapabilities, WindowChromeState, WindowControlButton,
     WindowControlLabels, WindowControlOrder,
 };
-use ctk_scene::{Rect, TransformTree};
+use ctk_scene::{DrawCmd, Rect, TransformTree};
 use layer_ui::gallery::CloudState;
 
 use super::*;
@@ -35,19 +35,23 @@ struct Bar {
     order: WindowControlOrder,
     path: Vec<(&'static str, bool)>,
     select_mode: bool,
-    sidebar_open: bool,
+    sidebar_progress: f32,
 }
 
 impl Bar {
     fn desktop(width: f32, path: &[(&'static str, bool)]) -> Self {
-        Self { viewport: [width, 900.0], phone: false, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false, sidebar_open: false }
+        Self { viewport: [width, 900.0], phone: false, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false, sidebar_progress: 0.0 }
     }
 
     fn phone(width: f32, path: &[(&'static str, bool)]) -> Self {
-        Self { viewport: [width, 780.0], phone: true, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false, sidebar_open: false }
+        Self { viewport: [width, 780.0], phone: true, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false, sidebar_progress: 0.0 }
     }
 
     fn mount(&self, theme: &CapyTheme) -> GalleryMountedLayout {
+        self.mount_scene(theme).0
+    }
+
+    fn mount_scene(&self, theme: &CapyTheme) -> (GalleryMountedLayout, SceneAssembly<LocalHit, u8>) {
         CapyTheme::install_ui_font();
         ctk::with_shared_measurer(|m| {
             m.fonts().wait_until_ready();
@@ -126,8 +130,8 @@ impl Bar {
             empty,
             show_empty: false,
             hidden_hero_index: None,
-            sidebar_open: self.sidebar_open,
-            sidebar_progress: if self.sidebar_open { 1.0 } else { 0.0 },
+            sidebar_open: self.sidebar_progress > 0.0,
+            sidebar_progress: self.sidebar_progress,
             sidebar_items: &[
                 GallerySidebarItemSpec {
                     label: "Capy Canvas",
@@ -210,7 +214,7 @@ impl Bar {
         let mut assembly = SceneAssembly::new(TransformTree::new(), self.viewport, 1.0, 0.0);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), self.viewport, 1.0, &mut target);
-        out.expect("gallery mounted")
+        (out.expect("gallery mounted"), assembly)
     }
 }
 
@@ -290,6 +294,34 @@ fn long_gallery_path_collapses_without_overlapping_the_actions_at_800() {
             }
             if path == LONG {
                 assert!(crumbs.iter().any(|(p, _)| *p == GalleryPart::Crumb(1)), "the root stays reachable: {crumbs:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sidebar_labels_are_clipped_to_the_panel_while_it_slides() {
+    const SIDEBAR_LABELS: [&str; 4] = ["Studies", "Old sketches", "Add folder…", "Recently deleted"];
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for progress in [0.02_f32, 0.06, 0.3, 0.7] {
+            let (mounted, assembly) = Bar { sidebar_progress: progress, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
+            let panel = mounted.spec.sidebar.expect("sliding sidebar panel");
+            let labels: Vec<_> = assembly
+                .list
+                .commands
+                .iter()
+                .filter(|cmd| matches!(cmd, DrawCmd::TextRun(run) if SIDEBAR_LABELS.contains(&&*run.text)))
+                .collect();
+            assert_eq!(labels.len(), SIDEBAR_LABELS.len(), "sidebar labels at {progress}");
+            for cmd in labels {
+                let visible = cmd
+                    .clip()
+                    .and_then(|id| assembly.clips.resolved(id, &assembly.transforms))
+                    .map_or(mounted.spec.viewport, |(rect, _)| rect);
+                assert!(
+                    visible.x >= panel.x - 0.01 && visible.max_x() <= panel.max_x() + 0.01,
+                    "{cmd:?} shows through {visible:?} outside the sidebar panel {panel:?} at {progress}"
+                );
             }
         }
     }
@@ -396,8 +428,8 @@ fn phone_selection_bar_fits_all_actions_at_360px_without_truncating_labels() {
 fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         for width in [800.0_f32, 1440.0_f32] {
-            let closed = Bar { sidebar_open: false, ..Bar::desktop(width, ROOT) }.mount(&theme);
-            let open = Bar { sidebar_open: true, ..Bar::desktop(width, ROOT) }.mount(&theme);
+            let closed = Bar { sidebar_progress: 0.0, ..Bar::desktop(width, ROOT) }.mount(&theme);
+            let open = Bar { sidebar_progress: 1.0, ..Bar::desktop(width, ROOT) }.mount(&theme);
             assert!(closed.spec.sidebar.is_none());
             let panel = open.spec.sidebar.expect("desktop sidebar panel");
             assert!((panel.width - SIDEBAR_WIDTH).abs() < 0.5);
@@ -428,9 +460,9 @@ fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
             }
         }
 
-        let phone_closed = Bar { sidebar_open: false, ..Bar::phone(360.0, ROOT) }.mount(&theme);
+        let phone_closed = Bar { sidebar_progress: 0.0, ..Bar::phone(360.0, ROOT) }.mount(&theme);
         assert!(phone_closed.spec.sidebar.is_none());
-        let phone_open = Bar { sidebar_open: true, ..Bar::phone(360.0, ROOT) }.mount(&theme);
+        let phone_open = Bar { sidebar_progress: 1.0, ..Bar::phone(360.0, ROOT) }.mount(&theme);
         let drawer = phone_open.spec.sidebar.expect("phone sidebar drawer");
         assert!(phone_open.spec.sidebar_scrim.is_some());
         assert!(drawer.x >= -0.01 && drawer.max_x() <= 360.01 && drawer.width >= SIDEBAR_WIDTH - 0.5);
