@@ -8705,6 +8705,78 @@ mod tests {
     }
 
     #[test]
+    fn reopened_published_recovery_relaunches_to_gallery_after_unclean_stop() {
+        let (dir, roots) = temp_roots("published-recovery-relaunch");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let launch = |roots: &layer_host::StorageRoots| {
+            let mut owner = OwnerFixture::with_gallery(
+                [1200, 800],
+                roots.clone(),
+                make_recovery_backend(&primary, &fallback, &cache, true),
+            );
+            assert!(settle_until(&mut owner, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+            }));
+            owner
+        };
+
+        {
+            let mut crashed = launch(&roots);
+            crashed.dispatch(UiAction::Gallery {
+                action: GalleryAction::CreateQuick { preset: None },
+            });
+            assert!(settle_until(&mut crashed, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Canvas
+            }));
+            crashed.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut crashed, |owner| {
+                owner.session().engine().document().artwork.paint.iter().count() == 2
+            }));
+            wait_recovery_current(&mut crashed, &roots, 1);
+            drop(crashed);
+        }
+
+        {
+            let mut recovered = launch(&roots);
+            assert_eq!(recovered.runtime().gallery.state.screen, ScreenMode::Canvas);
+            assert!(recovered.session().state().document_file.recovered);
+            recovered.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+            assert!(settle_until(&mut recovered, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                    && owner.runtime().gallery.in_flight_writes.is_empty()
+                    && owner.runtime().gallery.state.drawings.len() == 1
+            }));
+            assert_eq!(capy_files_in(&primary).len(), 1);
+            let target = recovered.runtime().gallery.state.drawings[0].id.clone();
+            recovered.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target } });
+            assert!(settle_until(&mut recovered, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                    && !owner.session().state().document_file.modified
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+                    && !owner.runtime().last_unsaved_work
+            }));
+            drop(recovered);
+        }
+
+        {
+            let relaunched = launch(&roots);
+            assert_eq!(
+                relaunched.runtime().gallery.state.screen,
+                ScreenMode::Gallery,
+                "a published and reopened recovered drawing leaves nothing unsaved"
+            );
+            assert_eq!(capy_files_in(&primary).len(), 1);
+            drop(relaunched);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn quick_new_creates_without_dialog_in_viewed_folder_and_remembers_last_size() {
         let (dir, roots) = temp_roots("quick-new-gallery");
         let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots.clone()));

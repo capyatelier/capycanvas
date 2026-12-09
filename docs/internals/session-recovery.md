@@ -302,7 +302,8 @@ path. The acknowledged drawing remains saved whether or not the sweep finishes.
 Hosts coalesce changes on a two-second schedule and skip unchanged session stamps.
 Stamps include artwork identity, editor and working-state generations, the save
 checkpoint and persisted camera/file state. Clean drawings, selection changes and
-camera-only changes are included. Unchanged resource payloads are reused. Each
+camera-only changes are included. A save or gallery publish is checkpointed at once
+instead of on that schedule. Unchanged resource payloads are reused. Each
 drawing has one accepted checkpoint operation; a completion acknowledges its
 captured state, never later edits. Slow storage or a large operation can extend
 the unprotected interval beyond the scheduling delay.
@@ -314,8 +315,8 @@ Orderly exit waits asynchronously for accepted edits to become durable before
 marking a clean exit. Storage failure keeps the window open. Backgrounding requests
 a flush but abrupt termination always depends on the last completed publication.
 Browser unload cannot guarantee an asynchronous flush: while a changed drawing's
-latest state is not yet in its recovery copy, the owner reports unsaved work and the
-web shell keeps the browser's leave warning. The web store asks the browser to keep
+latest state or latest save is not yet in its recovery copy, the owner reports unsaved
+work and the web shell keeps the browser's leave warning. The web store asks the browser to keep
 the site's storage once when it opens.
 
 [`SessionRecovery`](../../crates/layer-ui/src/session_recovery.rs) derives every

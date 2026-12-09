@@ -392,6 +392,24 @@ fn checkpoint_due_import_force_and_interval_share_the_committed_batch_clock() {
 }
 
 #[test]
+fn a_save_is_due_at_once_and_unrecorded_until_its_checkpoint_commits() {
+    let fixture = Fixture::new(); let (capture, stamp, _, _) = capture();
+    let reply = fixture.stores.checkpoint(1, capture.clone(), stamp.clone(), false).unwrap(); fixture.run();
+    assert!(matches!(reply.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
+    let (_, renamed) = named(&capture, &stamp, "Renamed");
+    assert!(!fixture.stores.save_unrecorded(1, &renamed));
+    assert!(!fixture.stores.checkpoint_due(1, renamed, false).unwrap());
+    let mut saved_capture = capture; saved_capture.state.unpublished = !saved_capture.state.unpublished;
+    let saved = SessionStamp { state: saved_capture.state.clone(), ..stamp };
+    assert!(fixture.stores.save_unrecorded(1, &saved));
+    assert!(fixture.stores.checkpoint_due(1, saved.clone(), false).unwrap());
+    let reply = fixture.stores.checkpoint(1, saved_capture, saved.clone(), false).unwrap(); fixture.run();
+    assert!(matches!(reply.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
+    assert!(!fixture.stores.save_unrecorded(1, &saved));
+    assert!(!fixture.stores.checkpoint_due(1, saved, false).unwrap());
+}
+
+#[test]
 fn a_wet_stamp_stays_due_at_the_checkpoint_interval_after_an_identical_commit() {
     let fixture = Fixture::new(); let (capture, stamp, _, _) = capture();
     let wet = SessionStamp { wet: true, ..stamp };

@@ -503,7 +503,11 @@ impl OwnerRuntime {
     fn unsaved_work(&self) -> bool {
         let stores = self.recovery.as_ref().and_then(|recovery| recovery.stores.as_ref());
         self.drawing_tabs.order().iter().any(|&id| self.drawing_tabs.session_for(&self.session, id).is_some_and(|session| {
-            session.state().document_file.modified && stores.is_none_or(|stores| !stores.is_current(id, &session.session_stamp()))
+            let modified = session.state().document_file.modified;
+            stores.map_or(modified, |stores| {
+                let stamp = session.session_stamp();
+                (modified && !stores.is_current(id, &stamp)) || stores.save_unrecorded(id, &stamp)
+            })
         }))
             || self.recovery.as_ref().is_some_and(|recovery| {
                 recovery.held.values().any(|held| {

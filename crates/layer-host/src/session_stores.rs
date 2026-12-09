@@ -281,7 +281,7 @@ impl SessionStores {
     pub const fn checkpoint_interval_ms()->u64 {layer_ui::session_recovery::CHECKPOINT_INTERVAL_MS}
     pub fn checkpoint_due(&self,id:u64,stamp:SessionStamp,force:bool)->Result<bool,String> {
         self.bind(id,None)?;
-        let (current,first)={let state=self.0.state.lock().unwrap();let drawing=&state.drawings[&state.aliases[&id]];(drawing.current(&stamp),drawing.committed.is_none())};
+        let (current,first,saved)={let state=self.0.state.lock().unwrap();let drawing=&state.drawings[&state.aliases[&id]];(drawing.current(&stamp),drawing.committed.is_none(),drawing.save_unrecorded(&stamp))};
         if current && !stamp.wet {self.observe(id,stamp,(self.0.clock)(),false)?;return Ok(false);}
         if !force {
             let mut state=self.0.state.lock().unwrap();let key=state.aliases[&id].clone();let drawing=state.drawings.get_mut(&key).unwrap();
@@ -289,7 +289,7 @@ impl SessionStores {
                 drawing.deferred_since.get_or_insert((self.0.clock)());drop(state);self.copy_package(&key);return Ok(false);
             }
         }
-        let urgent=force || first;
+        let urgent=force || first || saved;
         let ready=self.observe(id,stamp,(self.0.clock)(),urgent)?;
         let state=self.0.state.lock().unwrap();let drawing=&state.drawings[&state.aliases[&id]];
         if force && drawing.storage_error.is_some() {return Err(layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into());}
@@ -297,6 +297,9 @@ impl SessionStores {
     }
     pub fn is_current(&self,id:u64,stamp:&SessionStamp)->bool {
         let state=self.0.state.lock().unwrap();state.aliases.get(&id).and_then(|key|state.drawings.get(key)).is_some_and(|drawing|drawing.current(stamp))
+    }
+    pub fn save_unrecorded(&self,id:u64,stamp:&SessionStamp)->bool {
+        let state=self.0.state.lock().unwrap();state.aliases.get(&id).and_then(|key|state.drawings.get(key)).is_some_and(|drawing|drawing.save_unrecorded(stamp))
     }
     pub fn checkpoint(&self,id:u64,capture:SessionCapture,stamp:SessionStamp,forced:bool)->Result<StoreReply,String> {
         self.request(id,Work::Checkpoint {capture:Box::new(capture),stamp:Box::new(stamp),forced,prepare:None})
@@ -442,6 +445,11 @@ fn same_checkpoint(a:&SessionStamp,b:&SessionStamp)->bool {
     if current.camera_navigation==b.camera_navigation {current.state.camera.center=b.state.camera.center;}
     current==*b
 }
+fn same_save(a:&SessionStamp,b:&SessionStamp)->bool {
+    let (a,b)=(&a.state,&b.state);
+    (a.saved_checkpoint,a.saved_rasters,a.unpublished,a.recovered)==(b.saved_checkpoint,b.saved_rasters,b.unpublished,b.recovered)
+        && (&a.location,&a.destination,&a.gallery)==(&b.location,&b.destination,&b.gallery)
+}
 impl Drawing {
     fn new(binding:DrawingStore)->Self {Self {memory:None,package:None,package_replies:Vec::new(),binding,observed:None,committed:None,committed_at:None,due:None,deferred_since:None,storage_error:None,next_storage_sample:0,next_compaction:0,sequence:0,running:false,inflight:None,retiring:false,pending:Pending::default()}}
     fn finish_package(&mut self,result:Result<(),String>) {for reply in self.package_replies.drain(..) {reply.finish(result.clone().map(|_|StoreResult::Durable(0)));}}
@@ -450,6 +458,7 @@ impl Drawing {
         self.package=if error==layer_core::package::storage_budget::STORAGE_UNAVAILABLE {None}else {self.release_package_wait();Some((inventory.clone(),Err(error.into())))};
     }
     fn release_package_wait(&mut self) {self.deferred_since=None;if let Some(memory)=&self.memory {memory.release_package_wait();}self.finish_package(Ok(()));}
+    fn save_unrecorded(&self,stamp:&SessionStamp)->bool {self.committed.as_ref().is_some_and(|committed|!same_save(committed,stamp))}
     fn current(&self,stamp:&SessionStamp)->bool {
         self.committed.as_ref().is_some_and(|current|same_checkpoint(current,stamp)) && self.inflight.as_ref().is_none_or(|current|same_checkpoint(current,stamp))
             && self.pending.checkpoint.as_ref().is_none_or(|request|matches!(&request.work,Work::Checkpoint {stamp:current,..} if same_checkpoint(current,stamp)))
