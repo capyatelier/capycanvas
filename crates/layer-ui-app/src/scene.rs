@@ -757,7 +757,7 @@ pub(crate) fn build_scene_inner(
         .as_deref()
         .and_then(|s| s.gallery.active_paper_color)
         .map(ctk_scene::Color);
-    let gallery_hidden_hero_index = if switch_sample.active && hero_frame.is_some() {
+    let gallery_hidden_hero_index = if switch_sample.active && switch_sample.hides_tile && hero_frame.is_some() {
         snapshot.as_deref().and_then(|snap| {
             if let Some(active) = snap.gallery.active_drawing.as_ref()
                 && let Some(index) = snap.gallery.items.iter().position(|item| {

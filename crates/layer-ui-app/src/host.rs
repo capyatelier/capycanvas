@@ -1820,11 +1820,8 @@ impl WorkspaceHost {
             && !self.state.screen_switch.is_animating()
             && layout
                 .hits
-                .routed_hit_scrolled(event.pos, &self.scroll_offsets)
-                .is_some_and(|(routed, _)| {
-                    self.components.mounts().key_of(routed.target.mount)
-                        == Some(&ComponentKey::TransitionBackdrop)
-                })
+                .iter()
+                .any(|(_, target)| self.components.mounts().key_of(target.mount) == Some(&ComponentKey::TransitionBackdrop))
         {
             use_current_layout = true;
             let Some(current) = self.input_layout_at(0, None) else {

@@ -1534,7 +1534,7 @@ mod tests {
     }
 
     #[test]
-    fn transitions_sequence_chrome_hide_live_canvas_and_never_overlap_screens() {
+    fn transitions_cross_fade_screens_with_the_flight_and_hide_live_canvas() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
@@ -1559,14 +1559,16 @@ mod tests {
         let close_start = 2_000_000_000u64;
         view.screen = ScreenMode::Gallery;
         host.update_snapshot(gallery_snapshot(&base, view.clone()), close_start);
+        let mut previous = switch_sample(&host, close_start);
         for ms in [0u64, 50, 99, 100, 110, 120, 180, 240, 400, 500, 520] {
             let t = close_start + ms * 1_000_000;
             let _ = host.build_scene(viewport, 1.0, Some(true), t);
             let s = switch_sample(&host, t);
             assert!(
-                !(s.show_primary && s.show_secondary),
-                "close at {ms}ms overlapped canvas chrome and gallery: {s:?}"
+                s.secondary_opacity >= previous.secondary_opacity && s.primary_chrome_opacity <= previous.primary_chrome_opacity,
+                "close at {ms}ms must cross-fade canvas chrome into the gallery: {previous:?} to {s:?}"
             );
+            previous = s;
             assert!(s.hide_live_canvas, "close at {ms}ms must keep live canvas hidden: {s:?}");
             if ms < 500 {
                 assert!(s.hero_rect.is_some(), "close at {ms}ms must target real tile hero: {s:?}");
@@ -1581,14 +1583,16 @@ mod tests {
         view.items = vec![closed_item];
         view.screen = ScreenMode::Canvas;
         host.update_snapshot(gallery_snapshot(&base, view), open_start);
+        let mut previous = switch_sample(&host, open_start);
         for ms in [0u64, 50, 99, 100, 110, 120, 180, 240, 400, 520, 560] {
             let t = open_start + ms * 1_000_000;
             let _ = host.build_scene(viewport, 1.0, Some(true), t);
             let s = switch_sample(&host, t);
             assert!(
-                !(s.show_primary && s.show_secondary),
-                "open at {ms}ms overlapped gallery and canvas chrome: {s:?}"
+                s.secondary_opacity <= previous.secondary_opacity && s.primary_chrome_opacity >= previous.primary_chrome_opacity,
+                "open at {ms}ms must cross-fade the gallery into canvas chrome: {previous:?} to {s:?}"
             );
+            previous = s;
             assert!(
                 s.hide_live_canvas,
                 "open at {ms}ms must keep live canvas hidden until CanvasReady: {s:?}"

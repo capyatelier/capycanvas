@@ -4,8 +4,6 @@ use crate::anim::SPRING_EPSILON;
 use crate::style::SharedElementMotion;
 
 const MAX_SCRUB_VELOCITY: f32 = 20.0;
-const CHROME_FADE_LOW: f32 = 0.45;
-const CHROME_FADE_HIGH: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreenTarget {
@@ -23,6 +21,7 @@ pub struct ScreenSwitchSample {
     pub hero_radius: f32,
     pub hero_opacity: f32,
     pub hero_progress: f32,
+    pub hides_tile: bool,
     pub secondary_opacity: f32,
     pub secondary_scale: f32,
     pub primary_chrome_opacity: f32,
@@ -50,6 +49,7 @@ impl ScreenSwitchSample {
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
                 hero_progress: 0.0,
+                hides_tile: false,
                 secondary_opacity: 0.0,
                 secondary_scale: 1.0,
                 primary_chrome_opacity: 1.0,
@@ -66,6 +66,7 @@ impl ScreenSwitchSample {
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
                 hero_progress: 1.0,
+                hides_tile: false,
                 secondary_opacity: 1.0,
                 secondary_scale: 1.0,
                 primary_chrome_opacity: 0.0,
@@ -427,85 +428,28 @@ impl ScreenSwitch {
                 reduced_motion,
                 offscreen,
             } => {
-                if reduced_motion {
-                    let duration_ns = dur_ns(motion.reduced_fade);
-                    let linear = progress_from(start_p, now_ns.saturating_sub(start_ns), duration_ns);
-                    let done = linear >= 1.0 && stand_in_ready_ns.is_some();
-                    if done {
-                        return ScreenSwitchSample::settled(ScreenTarget::Primary);
-                    }
-                    let (secondary_opacity, primary_chrome_opacity) =
-                        reduced_opacities(linear, motion);
-                    return ScreenSwitchSample {
-                        active: true,
-                        target: ScreenTarget::Primary,
-                        hero_key: Some(key),
-                        hero_rect: None,
-                        hero_radius: 0.0,
-                        hero_opacity: 0.0,
-                        hero_progress: 0.0,
-                        secondary_opacity,
-                        secondary_scale: 1.0,
-                        primary_chrome_opacity,
-                        primary_chrome_scale: 1.0,
-                        show_secondary: secondary_opacity > 0.0,
-                        show_primary: primary_chrome_opacity > 0.0,
-                        hide_live_canvas: stand_in_ready_ns.is_none() || secondary_opacity > 0.0,
-                    };
-                }
-
-                let elapsed_ns = now_ns.saturating_sub(start_ns);
                 let (p, travel_done, travel_end_ns) =
-                    evaluate_spring(start_p, start_v, 1.0, start_ns, elapsed_ns, motion);
-
+                    travel(start_p, start_v, 1.0, start_ns, now_ns, reduced_motion, motion);
                 let glide_end_ns = self.glide.map(|glide| glide.start_ns.saturating_add(dur_ns(motion.retarget_glide)));
                 let stand_in_ready_ns = stand_in_ready_ns.map(|ready_ns| ready_ns.max(glide_end_ns.unwrap_or(0)));
-                let (hero_opacity, hide_live_canvas, finished) = if !travel_done {
-                    (if offscreen { p } else { 1.0 }, true, false)
-                } else if let Some(ready_ns) = stand_in_ready_ns {
-                    if ready_ns <= travel_end_ns {
-                        (0.0, false, true)
-                    } else {
-                        let fade_ns = dur_ns(motion.stand_in_fade);
-                        let fade_t = fraction(now_ns.saturating_sub(ready_ns), fade_ns);
-                        ((1.0 - fade_t).clamp(0.0, 1.0), now_ns < ready_ns, fade_t >= 1.0)
+                let (stand_in_opacity, hide_live_canvas) = match stand_in_ready_ns {
+                    Some(ready_ns) if travel_done => {
+                        if ready_ns <= travel_end_ns {
+                            return ScreenSwitchSample::settled(ScreenTarget::Primary);
+                        }
+                        let (q, faded, _) = travel(0.0, 0.0, 1.0, ready_ns, now_ns, reduced_motion, motion);
+                        if faded {
+                            return ScreenSwitchSample::settled(ScreenTarget::Primary);
+                        }
+                        (fade_weights(q, reduced_motion, motion).0, now_ns < ready_ns)
                     }
-                } else {
-                    (1.0, true, false)
+                    _ => (1.0, true),
                 };
-
-                if finished {
-                    return ScreenSwitchSample::settled(ScreenTarget::Primary);
-                }
-
-                let (secondary_opacity, primary_chrome_opacity) = chrome_opacities(p);
-                let hero_rect = if offscreen {
-                    scaled_rect(canvas, lerp(motion.grid_scale, 1.0, p))
-                } else {
-                    lerp_rect(tile, canvas, p)
-                };
-                let hero_radius = if offscreen {
-                    0.0
-                } else {
-                    lerp(motion.corner_radius, 0.0, p)
-                };
-
-                ScreenSwitchSample {
-                    active: true,
-                    target: ScreenTarget::Primary,
-                    hero_key: Some(key),
-                    hero_rect: Some(hero_rect),
-                    hero_radius,
-                    hero_opacity,
-                    hero_progress: (1.0 - p).clamp(0.0, 1.0),
-                    secondary_opacity,
-                    secondary_scale: lerp(motion.grid_scale, 1.0, secondary_opacity),
-                    primary_chrome_opacity,
-                    primary_chrome_scale: lerp(motion.chrome_scale, 1.0, primary_chrome_opacity),
-                    show_secondary: secondary_opacity > 0.0,
-                    show_primary: primary_chrome_opacity > 0.0,
-                    hide_live_canvas,
-                }
+                let mut sample = Self::pose(key, tile, canvas, p, reduced_motion, offscreen, motion);
+                sample.target = ScreenTarget::Primary;
+                sample.hero_opacity *= stand_in_opacity;
+                sample.hide_live_canvas = hide_live_canvas;
+                sample
             }
             SwitchState::Closing {
                 key,
@@ -517,24 +461,11 @@ impl ScreenSwitch {
                 reduced_motion,
                 offscreen,
             } => {
-                if reduced_motion {
-                    let duration_ns = dur_ns(motion.reduced_fade);
-                    let elapsed_ns = now_ns.saturating_sub(start_ns);
-                    let close_linear = progress_from(1.0 - start_p, elapsed_ns, duration_ns);
-                    if close_linear >= 1.0 {
-                        return ScreenSwitchSample::settled(ScreenTarget::Secondary);
-                    }
-                    let p = (1.0 - close_linear).clamp(0.0, 1.0);
-                    return Self::sample_close_pose(key, tile, canvas, p, true, offscreen, motion);
-                }
-
-                let elapsed_ns = now_ns.saturating_sub(start_ns);
-                let (p, travel_done, _) =
-                    evaluate_spring(start_p, start_v, 0.0, start_ns, elapsed_ns, motion);
+                let (p, travel_done, _) = travel(start_p, start_v, 0.0, start_ns, now_ns, reduced_motion, motion);
                 if travel_done {
                     return ScreenSwitchSample::settled(ScreenTarget::Secondary);
                 }
-                Self::sample_close_pose(key, tile, canvas, p, false, offscreen, motion)
+                Self::pose(key, tile, canvas, p, reduced_motion, offscreen, motion)
             }
             SwitchState::Scrubbing {
                 key,
@@ -544,7 +475,7 @@ impl ScreenSwitch {
                 reduced_motion,
                 offscreen,
                 ..
-            } => Self::sample_close_pose(key, tile, canvas, p.clamp(0.0, 1.0), reduced_motion, offscreen, motion),
+            } => Self::pose(key, tile, canvas, p.clamp(0.0, 1.0), reduced_motion, offscreen, motion),
         }
     }
 
@@ -556,23 +487,15 @@ impl ScreenSwitch {
                 (p.clamp(0.0, 1.0), if reduced_motion { 0.0 } else { velocity })
             }
             SwitchState::Opening { start_p, start_v, start_ns, reduced_motion, .. } => {
-                if reduced_motion {
-                    let linear = progress_from(start_p, now_ns.saturating_sub(start_ns), dur_ns(motion.reduced_fade));
-                    return (linear, 0.0);
-                }
-                spring_live_state(start_p, start_v, 1.0, now_ns.saturating_sub(start_ns), motion)
+                travel_state(start_p, start_v, 1.0, now_ns.saturating_sub(start_ns), reduced_motion, motion)
             }
             SwitchState::Closing { start_p, start_v, start_ns, reduced_motion, .. } => {
-                if reduced_motion {
-                    let close_linear = progress_from(1.0 - start_p, now_ns.saturating_sub(start_ns), dur_ns(motion.reduced_fade));
-                    return ((1.0 - close_linear).clamp(0.0, 1.0), 0.0);
-                }
-                spring_live_state(start_p, start_v, 0.0, now_ns.saturating_sub(start_ns), motion)
+                travel_state(start_p, start_v, 0.0, now_ns.saturating_sub(start_ns), reduced_motion, motion)
             }
         }
     }
 
-    fn sample_close_pose(
+    fn pose(
         key: u64,
         tile: Rect,
         canvas: Rect,
@@ -581,31 +504,18 @@ impl ScreenSwitch {
         offscreen: bool,
         motion: SharedElementMotion,
     ) -> ScreenSwitchSample {
-        if reduced_motion {
-            let (secondary_opacity, primary_chrome_opacity) = reduced_opacities(p, motion);
-            return ScreenSwitchSample {
-                active: true,
-                target: ScreenTarget::Secondary,
-                hero_key: Some(key),
-                hero_rect: None,
-                hero_radius: 0.0,
-                hero_opacity: 0.0,
-                hero_progress: 1.0,
-                secondary_opacity,
-                secondary_scale: 1.0,
-                primary_chrome_opacity,
-                primary_chrome_scale: 1.0,
-                show_secondary: secondary_opacity > 0.0,
-                show_primary: primary_chrome_opacity > 0.0,
-                hide_live_canvas: true,
-            };
-        }
-
-        let (secondary_opacity, primary_chrome_opacity) = chrome_opacities(p);
-        let (hero_rect, hero_radius, hero_opacity) = if offscreen {
-            (scaled_rect(canvas, lerp(motion.grid_scale, 1.0, p)), 0.0, p)
+        let (secondary_opacity, primary_chrome_opacity) = fade_weights(p, reduced_motion, motion);
+        let (hero_rect, hero_radius, hero_opacity, hero_progress) = if reduced_motion {
+            (canvas, 0.0, 1.0 - secondary_opacity, 0.0)
+        } else if offscreen {
+            (scaled_rect(canvas, lerp(motion.grid_scale, 1.0, p)), 0.0, 1.0 - secondary_opacity, 1.0 - p)
         } else {
-            (lerp_rect(tile, canvas, p), lerp(motion.corner_radius, 0.0, p), 1.0)
+            (lerp_rect(tile, canvas, p), lerp(motion.corner_radius, 0.0, p), 1.0, 1.0 - p)
+        };
+        let (secondary_scale, primary_chrome_scale) = if reduced_motion {
+            (1.0, 1.0)
+        } else {
+            (lerp(motion.grid_scale, 1.0, secondary_opacity), lerp(motion.chrome_scale, 1.0, primary_chrome_opacity))
         };
 
         ScreenSwitchSample {
@@ -615,11 +525,12 @@ impl ScreenSwitch {
             hero_rect: Some(hero_rect),
             hero_radius,
             hero_opacity,
-            hero_progress: (1.0 - p).clamp(0.0, 1.0),
+            hero_progress: hero_progress.clamp(0.0, 1.0),
+            hides_tile: !reduced_motion,
             secondary_opacity,
-            secondary_scale: lerp(motion.grid_scale, 1.0, secondary_opacity),
+            secondary_scale,
             primary_chrome_opacity,
-            primary_chrome_scale: 1.0,
+            primary_chrome_scale,
             show_secondary: secondary_opacity > 0.0,
             show_primary: primary_chrome_opacity > 0.0,
             hide_live_canvas: true,
@@ -627,56 +538,58 @@ impl ScreenSwitch {
     }
 }
 
-fn evaluate_spring(
+fn travel(
     start_p: f32,
     start_v: f32,
     target_p: f32,
     start_ns: u64,
-    elapsed_ns: u64,
+    now_ns: u64,
+    reduced_motion: bool,
     motion: SharedElementMotion,
 ) -> (f32, bool, u64) {
-    let curve = motion.spring.curve();
-    let d0 = start_p - target_p;
-    let settle_s = curve.spring_settle_from(d0, start_v, SPRING_EPSILON).unwrap_or(0.0);
-    let settle_ns = (settle_s.max(0.0) * 1e9).ceil() as u64;
-    let travel_end_ns = start_ns.saturating_add(settle_ns);
-    if elapsed_ns >= settle_ns {
-        return (target_p, true, travel_end_ns);
-    }
-    let seconds = elapsed_ns as f32 * 1e-9;
-    let (d, _) = curve.spring_state(d0, start_v, seconds).unwrap_or((0.0, 0.0));
-    ((target_p + d).clamp(0.0, 1.0), false, travel_end_ns)
+    let elapsed_ns = now_ns.saturating_sub(start_ns);
+    let (remaining_ns, p) = if reduced_motion {
+        let distance = (target_p - start_p).abs().clamp(0.0, 1.0);
+        let remaining_ns = (distance * dur_ns(motion.reduced_fade) as f32).ceil() as u64;
+        (remaining_ns, lerp(start_p, target_p, fraction(elapsed_ns, remaining_ns)))
+    } else {
+        let curve = motion.spring.curve();
+        let d0 = start_p - target_p;
+        let settle_s = curve.spring_settle_from(d0, start_v, SPRING_EPSILON).unwrap_or(0.0);
+        let remaining_ns = (settle_s.max(0.0) * 1e9).ceil() as u64;
+        let seconds = elapsed_ns as f32 * 1e-9;
+        let (d, _) = curve.spring_state(d0, start_v, seconds).unwrap_or((0.0, 0.0));
+        (remaining_ns, target_p + d)
+    };
+    let done = elapsed_ns >= remaining_ns;
+    (if done { target_p } else { p.clamp(0.0, 1.0) }, done, start_ns.saturating_add(remaining_ns))
 }
 
-fn spring_live_state(
+fn travel_state(
     start_p: f32,
     start_v: f32,
     target_p: f32,
     elapsed_ns: u64,
+    reduced_motion: bool,
     motion: SharedElementMotion,
 ) -> (f32, f32) {
-    let curve = motion.spring.curve();
-    let d0 = start_p - target_p;
-    let settle_s = curve.spring_settle_from(d0, start_v, SPRING_EPSILON).unwrap_or(0.0);
-    let settle_ns = (settle_s.max(0.0) * 1e9).ceil() as u64;
-    if elapsed_ns >= settle_ns {
-        return (target_p, 0.0);
+    let (p, done, _) = travel(start_p, start_v, target_p, 0, elapsed_ns, reduced_motion, motion);
+    if done || reduced_motion {
+        return (p, 0.0);
     }
-    let seconds = elapsed_ns as f32 * 1e-9;
-    let (d, v) = curve.spring_state(d0, start_v, seconds).unwrap_or((0.0, 0.0));
-    ((target_p + d).clamp(0.0, 1.0), v)
+    let d0 = start_p - target_p;
+    let (_, v) = motion.spring.curve().spring_state(d0, start_v, elapsed_ns as f32 * 1e-9).unwrap_or((0.0, 0.0));
+    (p, v)
 }
 
-fn chrome_opacities(p: f32) -> (f32, f32) {
-    let secondary = ((CHROME_FADE_LOW - p) / CHROME_FADE_LOW).clamp(0.0, 1.0);
-    let primary = ((p - CHROME_FADE_HIGH) / (1.0 - CHROME_FADE_HIGH)).clamp(0.0, 1.0);
-    (secondary, primary)
-}
-
-fn reduced_opacities(p: f32, motion: SharedElementMotion) -> (f32, f32) {
-    let secondary = 1.0 - motion.curve.sample((p / CHROME_FADE_LOW).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    let primary = motion.curve.sample(((p - CHROME_FADE_HIGH) / (1.0 - CHROME_FADE_HIGH)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    (secondary.clamp(0.0, 1.0), primary.clamp(0.0, 1.0))
+fn fade_weights(p: f32, reduced_motion: bool, motion: SharedElementMotion) -> (f32, f32) {
+    let p = p.clamp(0.0, 1.0);
+    if reduced_motion {
+        let eased = motion.reduced_curve.sample(p).clamp(0.0, 1.0);
+        return (1.0 - eased, eased);
+    }
+    let q = 1.0 - p;
+    ((q * q * q * (1.0 + 3.0 * p)).clamp(0.0, 1.0), (p * p * p * (1.0 + 3.0 * q)).clamp(0.0, 1.0))
 }
 
 fn dur_ns(dur: std::time::Duration) -> u64 {
@@ -689,14 +602,6 @@ fn fraction(elapsed_ns: u64, total_ns: u64) -> f32 {
     } else {
         (elapsed_ns as f32 / total_ns as f32).clamp(0.0, 1.0)
     }
-}
-
-fn progress_from(start_progress: f32, elapsed_ns: u64, total_ns: u64) -> f32 {
-    let start = start_progress.clamp(0.0, 1.0);
-    if total_ns == 0 {
-        return 1.0;
-    }
-    (start + elapsed_ns as f32 / total_ns as f32).clamp(0.0, 1.0)
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -734,21 +639,11 @@ mod tests {
         let mut prev_w = tile.width;
         for step in 0..=52 {
             let s = sw.advance(1_000_000 + step * 10_000_000, motion);
-            assert!(
-                !(s.show_primary && s.show_secondary),
-                "step {step}: primary and secondary chrome must never overlap"
-            );
             assert!(s.hide_live_canvas, "step {step}: live canvas stays hidden until ready");
             let rect = s.hero_rect.unwrap();
             assert!(rect.width >= prev_w - 0.001 && rect.width <= canvas.width + 0.001);
             prev_w = rect.width;
         }
-        let at_50 = sw.sample(1_000_000 + 50_000_000, motion);
-        assert!(at_50.show_secondary && !at_50.show_primary);
-        let at_95 = sw.sample(1_000_000 + 95_000_000, motion);
-        assert!(!at_95.show_secondary && !at_95.show_primary);
-        let at_180 = sw.sample(1_000_000 + 180_000_000, motion);
-        assert!(!at_180.show_secondary && at_180.show_primary);
 
         let held = sw.advance(1_000_000 + 600_000_000, motion);
         assert!(held.active, "hero stays pinned until primary canvas presents");
@@ -756,11 +651,18 @@ mod tests {
         assert_eq!(held.hero_rect, Some(canvas));
         assert_eq!(held.hero_opacity, 1.0);
 
-        sw.note_primary_ready(1_000_000 + 600_000_000);
-        let mid_fade = sw.advance(1_000_000 + 640_000_000, motion);
-        assert!(mid_fade.active && !mid_fade.hide_live_canvas && mid_fade.hero_opacity > 0.4 && mid_fade.hero_opacity < 0.6);
+        let ready_ns = 1_000_000 + 600_000_000;
+        sw.note_primary_ready(ready_ns);
+        let mut previous = held.hero_opacity;
+        for step in 1..60 {
+            let fading = sw.sample(ready_ns + step * 8_000_000, motion);
+            assert!(fading.active && !fading.hide_live_canvas && fading.hero_opacity <= previous, "{step}: {fading:?}");
+            previous = fading.hero_opacity;
+        }
+        let mid_fade = sw.sample(ready_ns + 100_000_000, motion);
+        assert!(mid_fade.hero_opacity > 0.2 && mid_fade.hero_opacity < 0.8, "the stand-in fades on the flight's clock: {mid_fade:?}");
 
-        let done = sw.advance(1_000_000 + 680_000_000, motion);
+        let done = sw.advance(ready_ns + dur_ns(motion.open), motion);
         assert!(!done.active);
         assert!(!done.hide_live_canvas);
         assert_eq!(done.target, ScreenTarget::Primary);
@@ -786,22 +688,12 @@ mod tests {
         let mut prev_w = canvas.width;
         for step in 0..51 {
             let s = sw.sample(step * 10_000_000, motion);
-            assert!(
-                !(s.show_primary && s.show_secondary),
-                "step {step}: close must never overlap canvas and gallery chrome"
-            );
             assert!(s.hide_live_canvas, "step {step}: live canvas must stay hidden once hero takes over");
             if let Some(rect) = s.hero_rect {
                 assert!(rect.width <= prev_w + 0.001 && rect.width >= tile.width - 0.001);
                 prev_w = rect.width;
             }
         }
-        let at_40 = sw.sample(40_000_000, motion);
-        assert!(at_40.show_primary && !at_40.show_secondary);
-        let at_95 = sw.sample(95_000_000, motion);
-        assert!(!at_95.show_primary && !at_95.show_secondary);
-        let at_180 = sw.sample(180_000_000, motion);
-        assert!(!at_180.show_primary && at_180.show_secondary);
 
         let settled = sw.sample(dur_ns(motion.close), motion);
         assert!(!settled.active);
@@ -844,7 +736,6 @@ mod tests {
         let mut max_w = at_rev.hero_rect.unwrap().width;
         for step in 1..=65 {
             let s = sw.sample(rev_t + step * 10_000_000, motion);
-            assert!(!(s.show_primary && s.show_secondary));
             if let Some(rect) = s.hero_rect {
                 max_w = max_w.max(rect.width);
                 assert!(rect.width >= tile.width - 0.01 && rect.width <= canvas.width + 0.01);
@@ -889,7 +780,7 @@ mod tests {
         }
         let landed = sw.sample(ready_ns + glide_ns, motion);
         assert_eq!(landed.hero_rect, Some(loaded));
-        assert!(!sw.advance(ready_ns + glide_ns + dur_ns(motion.stand_in_fade), motion).active);
+        assert!(!sw.advance(ready_ns + glide_ns + dur_ns(motion.open), motion).active);
     }
 
     #[test]
@@ -927,10 +818,119 @@ mod tests {
         let mut reduced = ScreenSwitch::new(ScreenTarget::Secondary);
         reduced.begin_open(5, Some(tile), canvas, true, 0, motion);
         let mid = reduced.sample(70_000_000, motion);
-        assert!(mid.hero_rect.is_none());
+        assert_eq!(mid.hero_rect, Some(canvas));
         assert_eq!(mid.secondary_scale, 1.0);
         assert_eq!(mid.primary_chrome_scale, 1.0);
         reduced.note_primary_ready(0);
-        assert!(!reduced.advance(140_000_000, motion).active);
+        assert!(!reduced.advance(dur_ns(motion.reduced_fade), motion).active);
+    }
+
+    const FRAME_NS: u64 = 16_666_667;
+    const SAMPLE_NS: u64 = 4_000_000;
+
+    struct Timeline {
+        hero_settle_ns: u64,
+        samples: Vec<(u64, f32, ScreenSwitchSample)>,
+    }
+
+    fn timeline(sw: ScreenSwitch, opening: bool, motion: SharedElementMotion) -> Timeline {
+        let mut samples = Vec::new();
+        let mut hero_settle_ns = None;
+        for step in 0..=250 {
+            let t = step * SAMPLE_NS;
+            let s = sw.sample(t, motion);
+            let travel = match (s.active, opening) {
+                (false, _) => 1.0,
+                (true, true) => 1.0 - s.hero_progress,
+                (true, false) => s.hero_progress,
+            };
+            if !s.active && hero_settle_ns.is_none() {
+                hero_settle_ns = Some(t);
+            }
+            samples.push((t, travel, s));
+        }
+        Timeline { hero_settle_ns: hero_settle_ns.expect("the switch settles"), samples }
+    }
+
+    fn assert_fade(name: &str, line: &Timeline, value: impl Fn(&ScreenSwitchSample) -> f32, end: f32, rising: bool, min_travel: f32) {
+        let mut previous = value(&line.samples[0].2);
+        let mut ended_ns = None;
+        for (t, travel, s) in &line.samples {
+            let v = value(s);
+            if s.active {
+                assert!(if rising { v >= previous - 1e-6 } else { v <= previous + 1e-6 }, "{name} at {t}: {previous} to {v}");
+                previous = v;
+                assert!((v - end).abs() > 1.0 / 255.0 || *travel >= min_travel, "{name} finished at {travel} of the travel: {s:?}");
+            }
+            if v == end && ended_ns.is_none() {
+                ended_ns = Some(*t);
+            }
+            if v != end {
+                ended_ns = None;
+            }
+        }
+        let ended_ns = ended_ns.expect("fade reaches its end value");
+        assert!(ended_ns.abs_diff(line.hero_settle_ns) <= FRAME_NS, "{name} settled at {ended_ns} and the hero at {}", line.hero_settle_ns);
+    }
+
+    #[test]
+    fn every_gallery_switch_fade_runs_on_the_flight_clock() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
+        let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
+        for tile_rect in [Some(tile), None] {
+            let mut open = ScreenSwitch::new(ScreenTarget::Secondary);
+            open.begin_open(1, tile_rect, canvas, false, 0, motion);
+            open.note_primary_ready(0);
+            let open = timeline(open, true, motion);
+            assert!(open.hero_settle_ns.abs_diff(dur_ns(motion.open)) <= FRAME_NS, "{}", open.hero_settle_ns);
+            assert_fade("open grid", &open, |s| s.secondary_opacity, 0.0, false, 0.6);
+            assert!(open.samples.iter().filter(|(_, _, s)| s.active).all(|(_, _, s)| s.hides_tile));
+            assert_fade("open chrome", &open, |s| s.primary_chrome_opacity, 1.0, true, 0.6);
+
+            let mut close = ScreenSwitch::new(ScreenTarget::Primary);
+            close.begin_close(1, canvas, tile_rect, false, 0, motion);
+            let close = timeline(close, false, motion);
+            assert!(close.hero_settle_ns.abs_diff(dur_ns(motion.close)) <= FRAME_NS, "{}", close.hero_settle_ns);
+            assert_fade("close grid", &close, |s| s.secondary_opacity, 1.0, true, 0.6);
+            assert_fade("close chrome", &close, |s| s.primary_chrome_opacity, 0.0, false, 0.6);
+
+            if tile_rect.is_none() {
+                let hero = |s: &ScreenSwitchSample| if s.active { s.hero_opacity } else { 0.0 };
+                assert!(open.samples.iter().filter(|(_, _, s)| s.active).is_sorted_by(|a, b| a.2.hero_opacity <= b.2.hero_opacity));
+                assert_fade("offscreen close hero", &close, hero, 0.0, false, 0.6);
+            }
+
+            let mut released = ScreenSwitch::new(ScreenTarget::Primary);
+            released.scrub_close(1, canvas, tile_rect, ScrubSample { progress: 0.3, now_ns: 0 }, false, motion);
+            released.commit_scrub(0, motion);
+            let released = timeline(released, false, motion);
+            assert!(released.samples.iter().filter(|(_, _, s)| s.active).is_sorted_by(|a, b| a.2.secondary_opacity <= b.2.secondary_opacity));
+            assert!(released.samples.iter().filter(|(_, _, s)| s.active).is_sorted_by(|a, b| a.2.primary_chrome_opacity >= b.2.primary_chrome_opacity));
+        }
+    }
+
+    #[test]
+    fn reduced_motion_switch_is_one_still_ease_in_out_cross_fade() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
+        let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
+        let mut open = ScreenSwitch::new(ScreenTarget::Secondary);
+        open.begin_open(1, Some(tile), canvas, true, 0, motion);
+        open.note_primary_ready(0);
+        let mut close = ScreenSwitch::new(ScreenTarget::Primary);
+        close.begin_close(1, canvas, Some(tile), true, 0, motion);
+        for (line, opening) in [(timeline(open, true, motion), true), (timeline(close, false, motion), false)] {
+            assert!(line.hero_settle_ns.abs_diff(250_000_000) <= FRAME_NS, "{}", line.hero_settle_ns);
+            for (t, _, s) in line.samples.iter().filter(|(_, _, s)| s.active) {
+                assert_eq!(s.hero_rect, Some(canvas), "the hero never moves at {t}");
+                assert!(!s.hides_tile, "the tile stays in the grid at {t}");
+            }
+            let quarter = line.samples.iter().find(|(t, _, _)| *t == 64_000_000).unwrap().2;
+            let early = if opening { 1.0 - quarter.secondary_opacity } else { quarter.secondary_opacity };
+            assert!(early < 0.25, "the cross-fade eases in: {quarter:?}");
+            assert_fade("reduced grid", &line, |s| s.secondary_opacity, if opening { 0.0 } else { 1.0 }, !opening, 0.0);
+            assert_fade("reduced chrome", &line, |s| s.primary_chrome_opacity, if opening { 1.0 } else { 0.0 }, opening, 0.0);
+        }
     }
 }
