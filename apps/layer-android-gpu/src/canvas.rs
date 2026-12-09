@@ -25,11 +25,7 @@ pub fn platform() -> CanvasPlatform {
                 .into_iter()
                 .find(|mode| caps.alpha_modes.contains(mode))
                 .unwrap_or(caps.alpha_modes[0]);
-            config.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                wgpu::PresentMode::Mailbox
-            } else {
-                wgpu::PresentMode::Fifo
-            };
+            config.present_mode = wgpu::PresentMode::Fifo;
         },
         swap_chain_addresses: |_| Vec::new(),
         monotonic_ns,

@@ -26,10 +26,11 @@ Device quirks that affect tests:
   `buffer_age`, so the Android UI redraws every frame in full.
 - The TCL needs about 18 s to start from a cold shader cache; waits shorter than
   that time out on the first run after an install.
-- The XP-Pen's `libgui` throttles FIFO presents on an older fence than AOSP and
-  crashes when shared and FIFO presentation alternate. The Android host adds one
-  frame of navigation latency on MediaTek Android 14 devices to avoid it; a
-  navigation crash seen only on the XP-Pen points there first.
+- On Android 14, the XP-Pen's `libgui` throttled FIFO presents on an older
+  fence than AOSP and crashed when `mMaxDequeuedBufferCount == 3` across
+  shared and FIFO swaps. Buffered navigation now keeps two frames in flight
+  (`mMaxDequeuedBufferCount == 2`), and the attached XP-Pen runs Android 15;
+  raising `frames_in_flight` back to three needs a guard for that quirk.
 - The Huion launcher force-stops an app it sees updated; wait a few seconds after
   `adb install` before starting instrumentation.
 - The Galaxy Tab S7 runs Android 13, whose Vulkan loader has no swapchain
