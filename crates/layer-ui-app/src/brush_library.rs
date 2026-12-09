@@ -744,6 +744,10 @@ fn presented_snap<'a>(ctx: &'a CapyEventCtx<'_>) -> Option<&'a UiSnapshot> {
     ctx.layout().snapshot.as_deref().or(ctx.state().snapshot.as_deref())
 }
 
+fn latest_snap<'a>(ctx: &'a CapyEventCtx<'_>) -> Option<&'a UiSnapshot> {
+    ctx.state().snapshot.as_deref().or(ctx.layout().snapshot.as_deref())
+}
+
 fn library_view(snap: Option<&UiSnapshot>) -> Option<&layer_ui::BrushLibraryView> {
     snap?.brush_settings.as_deref()?.library.as_deref()
 }
@@ -991,7 +995,7 @@ fn text_event_to_update(item: LibraryItem, event: TextFieldEvent, view: &BrushSe
 }
 
 fn route_field_update(ctx: &CapyEventCtx<'_>, item: LibraryItem, upd: Update<TextFieldEvent>) -> Update<AppIntent> {
-    let snap = presented_snap(ctx).cloned();
+    let snap = latest_snap(ctx).cloned();
     upd.flat_map(|e| snap.as_ref().and_then(|s| s.brush_settings.as_deref()).map_or_else(Update::consumed, |v| text_event_to_update(item, e, v)))
 }
 
@@ -1338,7 +1342,7 @@ fn handle_brush_row_click(ctx: &mut CapyEventCtx<'_>, lib: &layer_ui::BrushLibra
 
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppIntent> {
     let focused = ctx.focused();
-    let snap = presented_snap(ctx).cloned();
+    let snap = latest_snap(ctx).cloned();
     let Some(view) = snap.as_ref().and_then(|s| s.brush_settings.as_deref()) else { return Update::ignored() };
     let Some(lib) = view.library.as_deref() else { return Update::ignored() };
 
@@ -1439,5 +1443,61 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
             None
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ctk::text_edit::{ImeEvent, KEYSYM_RETURN, KeyModifiers, KeyPress};
+    use layer_ui::{BrushLibraryAction, CommandId, Platform, Tool, UiAction, WorkspacePreset};
+
+    use crate::tests::{apply_host_measurements, test_session_with_preset};
+    use crate::{AppOutputOp, SessionCommand, WorkspaceHost};
+
+    #[test]
+    fn inline_set_rename_commits_text_and_enter_before_build_scene() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
+        let open_snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        assert!(open_snap.brush_settings.as_deref().and_then(|v| v.library.as_deref()).is_some());
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(open_snap, 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } }).unwrap();
+        let rename_snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        let new_set = rename_snap
+            .brush_settings
+            .as_deref()
+            .and_then(|v| v.library.as_deref())
+            .and_then(|l| l.renaming_set)
+            .expect("NewSet opens inline set rename");
+
+        host.update_snapshot(rename_snap, 2_000_000_000);
+        assert!(host.ime_state().enabled);
+
+        let ime_out = host.ime_event(
+            &ImeEvent { commit: Some("Studio Inks".into()), ..ImeEvent::default() },
+            2_100_000_000,
+        );
+        assert!(ime_out.consumed);
+
+        let enter_out = host.key_event(
+            &KeyPress { keysym: KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() },
+            2_200_000_000,
+        );
+        assert!(enter_out.consumed);
+        assert!(
+            enter_out.ops.iter().any(|op| matches!(
+                op,
+                AppOutputOp::Action(SessionCommand::Ui(UiAction::BrushLibrary {
+                    action: BrushLibraryAction::RenameSet { set, name }
+                })) if *set == new_set && name == "Studio Inks"
+            )),
+            "expected RenameSet for {new_set:?}, got {:?}",
+            enter_out.ops,
+        );
     }
 }
