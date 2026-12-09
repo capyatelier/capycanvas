@@ -2527,8 +2527,8 @@ impl Worker {
                 }
                 report_startup = Some(*generation);
             }
-            let presenter_ready=self.presenter.prepare_chrome(&self.renderer);
             let mut progress = self.renderer.poll_startup().map_err(error)?;
+            let presenter_ready = self.presenter.prepare_chrome(&self.renderer);
             progress.canvas_ready &= presenter_ready;
             progress.brush_ready &= presenter_ready;
             progress.complete &= presenter_ready;

@@ -2413,6 +2413,28 @@ fn a_launch_frame_requested_just_before_a_still_frame_is_presented() {
 }
 
 #[test]
+fn a_new_paper_whose_relief_bakes_last_still_reports_the_canvas_ready() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    harness.document.set_paper_relief(150.);
+    let mut stalled = None;
+    for texture in layer_core::paper::built_in_papers().iter().filter_map(|paper| paper.texture.clone()).take(2) {
+        harness.document.set_paper_texture(Some(texture));
+        let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        harness.worker.prepare_startup(harness.document.clone(), brush, false).unwrap();
+        harness.submit_doc(&[], true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while stalled.is_none() {
+            let _ = harness.worker.ready().unwrap();
+            if harness.worker.startup.canvas_ready && harness.worker.startup.brush_ready { break; }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() || harness.woke_rx.recv_timeout(remaining).is_err() { stalled = Some(harness.worker.startup); }
+        }
+    }
+    harness.stop();
+    assert_eq!(stalled, None, "the worker fell idle without reporting the canvas it had finished preparing");
+}
+
+#[test]
 fn every_queued_canvas_frame_is_reported_submitted_once_the_worker_has_drawn_it() {
     let mut harness = QuietWorker::start([256, 256], false);
     harness.canvas_frames.lock().unwrap().clear();
