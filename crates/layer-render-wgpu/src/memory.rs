@@ -606,6 +606,9 @@ impl WgpuRasterizer {
     }
     fn trim_raster_to_grant(&mut self) {
         if self.raster_tiers.raster.used().saturating_sub(self.raster_buffers.transfer.used())<=self.memory.raster_grant() {return;}
+        self.sync_raster_report();
+        self.factory.memory_budget().flush_reports();
+        if self.raster_tiers.raster.used().saturating_sub(self.raster_buffers.transfer.used())<=self.memory.raster_grant() {return;}
         let mut encoder=submission::CommandEncoder::new(&self.device,&Default::default());
         self.evict_raster(self.raster_excess(),&[],&[],&mut encoder);
         self.sync_raster_report();
