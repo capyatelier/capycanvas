@@ -4020,3 +4020,65 @@ fn acked_seq_holds_watermark_below_deferred_actions_until_they_settle() {
     ack.reconcile(None);
     assert_eq!(ack.get(), 14);
 }
+
+#[test]
+fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
+    let theme = crate::DefaultTheme::dark();
+    let mut builder = SubtreeBuilder::<u32, u8>::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::default());
+    let mut ctx = crate::PaintCtx::from_builder(&mut builder);
+    let sq = Rect::new(10.0, 10.0, 54.0, 54.0);
+    crate::Button::new(crate::DefaultButtonClass::Standard, sq)
+        .icon("layer-plus-symbolic")
+        .icon_size(24.0)
+        .radius(27.0)
+        .state(crate::Interaction::HOVER)
+        .paint_interactive(&mut ctx, &theme, 1, None);
+    let ci = Rect::new(80.0, 10.0, 40.0, 40.0);
+    crate::Button::new(crate::DefaultButtonClass::Standard, ci)
+        .circle()
+        .state(crate::Interaction::HOVER)
+        .paint_interactive(&mut ctx, &theme, 2, None);
+    let mounted_rect = Rect::new(10.0, 80.0, 54.0, 54.0);
+    let painted = crate::Button::new(crate::DefaultButtonClass::Standard, mounted_rect)
+        .icon("layer-plus-symbolic")
+        .icon_size(24.0)
+        .radius(27.0)
+        .state(crate::Interaction::HOVER)
+        .paint_declared(&mut ctx, &theme);
+    assert_eq!(painted.shape, ShapeKind::Squircle);
+    assert_eq!(painted.radii, Radii::uniform(27.0));
+    assert_eq!(painted.hit_shape(), crate::paint::MountedHitShape::Shaped(ShapeKind::Squircle, Radii::uniform(27.0)));
+
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
+    let subtree = builder.finish_owned(1, 0u8);
+    subtree.splice_into([0.0, 0.0], false, &mut assembly.splice_target(), |_| 0u8);
+    let (scene, hits, _) = assembly.finalize([200.0, 200.0], 0.0, 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
+
+    let sq_quad = scene.display_list.commands.iter().find_map(|c| match *c {
+        DrawCmd::QuadSdf { rect, shape, radii, fill, .. } if rect == sq && fill[3] > 0.0 => Some((shape, radii)),
+        _ => None,
+    }).expect("squircle button quad");
+    assert_eq!(sq_quad, (ShapeKind::Squircle, Radii::uniform(27.0)));
+    assert_eq!(hits.hit_test([sq.x + 27.0, sq.y + 27.0]).map(|(_, t, _)| *t), Some(1));
+    assert_eq!(hits.hit_test([sq.max_x() - 1.0, sq.y + 1.0]), None);
+    let ci_quad = scene.display_list.commands.iter().find_map(|c| match *c {
+        DrawCmd::QuadSdf { rect, shape, fill, .. } if rect == ci && fill[3] > 0.0 => Some(shape),
+        _ => None,
+    }).expect("circle button quad");
+    assert_eq!(ci_quad, ShapeKind::Circle);
+    assert_eq!(hits.hit_test([ci.x + 20.0, ci.y + 20.0]).map(|(_, t, _)| *t), Some(2));
+    assert_eq!(hits.hit_test([ci.x + 1.0, ci.y + 1.0]), None);
+
+    let mut mb = SubtreeBuilder::<crate::LocalHit, u8>::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::default());
+    let mut mctx = crate::PaintCtx::from_builder(&mut mb);
+    let local_hit = crate::LocalHit::probe(crate::MountId::new(crate::WidgetId::next(), crate::MountGeneration::INITIAL), 7);
+    let spec = crate::paint::MountedFocus::Button.control(accesskit::NodeId(7), CursorIcon::Default);
+    crate::paint::MountedControl { hit: local_hit, spec, shape: painted.hit_shape() }
+        .bind(&mut mctx, 0u8, mounted_rect, Rect::new(0.0, 0.0, 200.0, 200.0))
+        .expect("mounted shaped button");
+    let mut masm = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
+    mb.finish_owned(1, 0u8).splice_into([0.0, 0.0], false, &mut masm.splice_target(), |_| 0u8);
+    let (_, mhits, _) = masm.finalize([200.0, 200.0], 0.0, 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
+    assert_eq!(mhits.hit_test([mounted_rect.x + 27.0, mounted_rect.y + 27.0]).map(|(_, t, _)| *t), Some(local_hit));
+    assert_eq!(mhits.hit_test([mounted_rect.max_x() - 1.0, mounted_rect.y + 1.0]), None);
+}

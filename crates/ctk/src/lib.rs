@@ -131,7 +131,7 @@ pub use widget::{
     AxisSlider, Button, Checkbox, CompactSlider, Dial, DialOutcome, DialState, DialStyle,
     DockTabBar, DockTabItem, DocumentTabBar, EqualTabStrip, GripDots, IconButton, LabeledSlider,
     LabeledSliderLayout, LinearNumberPolicy, MenuBar, MenuButton, MenuButtonLayout,
-    NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle, PillStrip,
+    NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle, PaintedButton, PillStrip,
     RANGE_SLIDER_INSET, READOUT_PAD_X, RangeSlider, RangeSliderLayout, RangeSliderOutcome,
     RangeSliderState, RangeSliderStyle, ScrollAreaKey, ScrollBinding, Scrollbar, ScrubDrag,
     SegmentedControl, SegmentedItem, SegmentedOptions, SelectionModel, Separator, SheetColumn, TabBar, TextField,

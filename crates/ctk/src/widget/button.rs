@@ -1,7 +1,7 @@
 use std::hash::Hash;
 
 use accesskit::{Node, NodeId};
-use ctk_scene::{Color, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
+use ctk_scene::{Color, CursorIcon, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
 
 use crate::interaction::Interaction;
 use crate::layout::fit_strip;
@@ -14,12 +14,27 @@ pub struct ButtonA11y {
     pub build: Box<dyn FnOnce() -> Node>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintedButton {
+    pub rect: Rect,
+    pub shape: ShapeKind,
+    pub radii: Radii,
+    pub label_rect: Option<Rect>,
+}
+
+impl PaintedButton {
+    pub fn hit_shape(self) -> crate::paint::MountedHitShape {
+        crate::paint::MountedHitShape::Shaped(self.shape, self.radii)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Button<'a, C> {
     pub class: C,
     pub rect: Rect,
     pub label: Option<&'a str>,
     pub icon: Option<&'static str>,
+    pub icon_size_override: Option<f32>,
     pub state: Interaction,
     pub radius_override: Option<f32>,
     pub shape_override: Option<ShapeKind>,
@@ -33,6 +48,7 @@ impl<'a, C: Copy> Button<'a, C> {
             rect,
             label: None,
             icon: None,
+            icon_size_override: None,
             state: Interaction::NONE,
             radius_override: None,
             shape_override: None,
@@ -42,6 +58,7 @@ impl<'a, C: Copy> Button<'a, C> {
 
     pub fn label(mut self, label: &'a str) -> Self { self.label = Some(label); self }
     pub fn icon(mut self, icon: &'static str) -> Self { self.icon = Some(icon); self }
+    pub fn icon_size(mut self, size: f32) -> Self { self.icon_size_override = Some(size); self }
     pub fn state(mut self, state: Interaction) -> Self { self.state = state; self }
     pub fn radius(mut self, radius: f32) -> Self { self.radius_override = Some(radius); self }
     pub fn shape(mut self, shape: ShapeKind) -> Self { self.shape_override = Some(shape); self }
@@ -52,11 +69,11 @@ impl<'a, C: Copy> Button<'a, C> {
     }
     pub fn align(mut self, align: TextAlign) -> Self { self.text_align = align; self }
 
-    pub fn paint<T, O, Th: ButtonCatalog<Class = C>>(
+    pub fn paint_declared<T, O, Th: ButtonCatalog<Class = C>>(
         self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
-    ) -> Option<Rect> {
+    ) -> PaintedButton {
         let style = theme.button_style(self.class, ctx.tone, self.state);
         let fill = ctx.transition_fill(style.fill, style.transition);
         let shape = self.shape_override.unwrap_or(style.shape);
@@ -64,16 +81,18 @@ impl<'a, C: Copy> Button<'a, C> {
             .radius_override
             .unwrap_or(style.radius)
             .min(self.rect.width.min(self.rect.height) * 0.5);
+        let radii = Radii::uniform(radius);
         ctx.declare(self.rect)
             .shape(shape)
-            .radius(radius)
+            .radii(radii)
             .fill(fill)
             .border(style.border)
             .focus_ring(style.focus_ring)
             .finish();
-        match (self.icon, self.label) {
+        let icon_size = self.icon_size_override.unwrap_or(style.icon_size);
+        let label_rect = match (self.icon, self.label) {
             (Some(icon), None) => {
-                let sz = style.icon_size.min(self.rect.width).min(self.rect.height);
+                let sz = icon_size.min(self.rect.width).min(self.rect.height);
                 ctx.declare(self.rect).icon(icon, style.icon_color, Some(sz)).finish();
                 None
             }
@@ -92,7 +111,7 @@ impl<'a, C: Copy> Button<'a, C> {
                 Some(tr)
             }
             (Some(icon), Some(label)) => {
-                let sz = style.icon_size;
+                let sz = icon_size;
                 let ir = Rect::new(
                     self.rect.x + style.pad_x,
                     self.rect.y + (self.rect.height - sz) * 0.5,
@@ -115,7 +134,16 @@ impl<'a, C: Copy> Button<'a, C> {
                 Some(tr)
             }
             (None, None) => None,
-        }
+        };
+        PaintedButton { rect: self.rect, shape, radii, label_rect }
+    }
+
+    pub fn paint<T, O, Th: ButtonCatalog<Class = C>>(
+        self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+    ) -> Option<Rect> {
+        self.paint_declared(ctx, theme).label_rect
     }
 
     pub fn paint_interactive<T: PartialEq + Hash, O, Th: ButtonCatalog<Class = C>>(
@@ -126,11 +154,11 @@ impl<'a, C: Copy> Button<'a, C> {
         a11y: Option<ButtonA11y>,
     ) -> Option<Rect> {
         self.state |= ctx.interaction_for(&target, a11y.as_ref().map(|a| a.id));
-        self.paint(ctx, theme);
+        let painted = self.paint_declared(ctx, theme);
         if let Some(a) = a11y {
             ctx.a11y(a.parent, a.id, a.build);
         }
-        ctx.hit(self.rect, target)
+        ctx.shaped_hit(painted.rect, painted.shape, painted.radii, CursorIcon::Default, target)
     }
 }
 

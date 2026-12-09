@@ -1285,6 +1285,33 @@ fn slider_bookmarks_round_trip_follow_presets_and_reject_stale_editors() {
 }
 
 #[test]
+fn save_settings_actions_publish_settings_region_through_delta_snapshots() {
+    let mut s = session(Platform::Gtk);
+    let mut snap = UiSnapshot::from_state(s.state(), UiChange { regions: regions::ALL, ..Default::default() }, 0);
+    let mut seq = 1u64;
+    for control in [ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider] {
+        let binding = control.slider().unwrap();
+        let change = s.dispatch(UiAction::ToggleSliderBookmark { control }).unwrap();
+        assert_ne!(change.regions & regions::SETTINGS, 0, "{control:?} bookmark must dirty SETTINGS");
+        snap = snap.publish_session(&mut s, change, seq);
+        seq += 1;
+        let key = snap.brush.brush.preset.to_string();
+        assert_eq!(snap.settings.settings.slider_bookmarks.get(&key).map_or(0, |b| b.values(&binding).len()), 1, "{control:?} bookmark published in delta snapshot");
+
+        let change = s.dispatch(UiAction::ToggleSliderBookmark { control }).unwrap();
+        assert_ne!(change.regions & regions::SETTINGS, 0, "{control:?} unbookmark must dirty SETTINGS");
+        snap = snap.publish_session(&mut s, change, seq);
+        seq += 1;
+        assert_eq!(snap.settings.settings.slider_bookmarks.get(&key).map_or(0, |b| b.values(&binding).len()), 0, "{control:?} unbookmark published in delta snapshot");
+    }
+    let before = snap.settings.settings.phone_swap_sides;
+    let change = s.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
+    assert_ne!(change.regions & regions::SETTINGS, 0, "SwapSides must dirty SETTINGS");
+    snap = snap.publish_session(&mut s, change, seq);
+    assert_eq!(snap.settings.settings.phone_swap_sides, !before);
+}
+
+#[test]
 fn slider_bookmark_taps_are_nearby_bounded_and_choose_the_closest_mark() {
     for (control, value, neighbor) in [
         (ToolbarControl::BrushSizeSlider, 64., 80.),

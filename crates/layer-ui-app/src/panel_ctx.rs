@@ -7,7 +7,7 @@ use ctk::{
     PartTable, ScrollScope, ScrollSpec, ScrollView,
     StableTransformPool,
 };
-use ctk_scene::{CursorIcon, Radii, Rect, ScrollId, TextAlign, TransformId};
+use ctk_scene::{CursorIcon, Radii, Rect, TextAlign, TransformId};
 use layer_core::{GradientDefinition, color::hdr::SdrRendition};
 use layer_ui::{
     DockLayout, GroupPlacement, MessageId, NumericControl,
@@ -292,22 +292,22 @@ impl<'a> PanelContentContext<'a> {
         focus.register(&mut self.paint, owner, hit, node);
     }
     pub(crate) fn mount_control(&mut self, rect: Rect, part: PanelPart, spec: MountedControlSpec,
-        mask: Option<ctk_scene::HitMask>,
+        shape: Option<ctk::paint::MountedHitShape>,
     ) -> Option<(LocalHit, Rect)> {
         self.paint.resolve_hit_rect(rect)?;
         use ctk::paint::MountedHitShape;
-        let shape = mask.map(MountedHitShape::Mask).unwrap_or_else(|| if matches!(part, PanelPart::CircleAction { .. }) { MountedHitShape::Circle } else { MountedHitShape::Rect });
+        let shape = shape.unwrap_or(if matches!(part, PanelPart::CircleAction { .. }) { MountedHitShape::Circle } else { MountedHitShape::Rect });
         let hit = self.register_part(part);
         let (owner, clip) = (self.component_key(), self.visible_clip());
         ctk::paint::MountedControl { hit, spec, shape }
             .bind(&mut self.paint, owner, rect, clip).map(|world| (hit, world))
     }
     pub(crate) fn bind_control(&mut self, rect: Rect, part: PanelPart, spec: MountedControlSpec,
-        mask: Option<ctk_scene::HitMask>,
+        shape: Option<ctk::paint::MountedHitShape>,
         semantics: impl FnOnce(LocalHit, Rect) -> (A11yBinding, Node),
     ) -> Option<Rect> {
         let node = spec.node;
-        let (hit, world) = self.mount_control(rect, part, spec, mask)?;
+        let (hit, world) = self.mount_control(rect, part, spec, shape)?;
         if self.declares_a11y() {
             let (binding, declaration) = semantics(hit, world.intersect(self.visible_clip()));
             self.bind_a11y(node, binding);
@@ -451,11 +451,11 @@ impl<'a> PanelContentContext<'a> {
         let hit = self.register_part(part);
         self.paint.hit_cursor(rect, cursor, hit)
     }
-    pub fn push_part_raw_cursor(
-        &mut self, rect: Rect, cursor: CursorIcon, scroll_id: Option<ScrollId>, part: PanelPart,
-    ) {
+    pub fn push_part_shaped_cursor(
+        &mut self, rect: Rect, shape: ctk_scene::ShapeKind, radii: Radii, cursor: CursorIcon, part: PanelPart,
+    ) -> Option<Rect> {
         let hit = self.register_part(part);
-        self.paint.hit_raw_cursor(rect, scroll_id, cursor, hit);
+        self.paint.shaped_hit(rect, shape, radii, cursor, hit)
     }
     pub fn declare(&mut self, parent: Option<NodeId>, id: NodeId, node: impl FnOnce() -> Node) {
         self.paint.a11y_owned(Some(parent.unwrap_or(self.a11y_parent)), id, self.component_key(), node);

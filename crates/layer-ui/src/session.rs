@@ -313,6 +313,7 @@ pub struct UiSession<R: CanvasRenderer> {
     finger: finger_input::FingerInput,
     input_pending: bool,
     host_requests_changed: bool,
+    settings_changed: bool,
     deferred_change: UiChange,
     pen_contact: bool,
     discarded_contacts: Vec<u64>,
@@ -622,6 +623,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             pen,
             input_pending: false,
             host_requests_changed: false,
+            settings_changed: false,
             deferred_change: UiChange::default(),
             pen_contact: false,
             pen_input: Default::default(),
@@ -5117,7 +5119,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.request(HostRequestKind::SaveSettings {
                 settings: Box::new(self.state.settings.clone()),
             })?;
-            changed |= HOST;
+            changed |= HOST | SETTINGS;
         }
         if changed & LAYOUT != 0 {
             if !host_report {self.restored_view=None;}
@@ -6790,6 +6792,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(id)
     }
     fn queue_host_request(&mut self, id: u32, kind: HostRequestKind) {
+        if matches!(kind, HostRequestKind::SaveSettings { .. }) {
+            self.settings_changed = true;
+        }
         self.state.requests.push(HostRequest { id, kind });
         self.host_requests_changed = true;
     }
@@ -7557,6 +7562,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let menu = if self.state.phone.menu { self.phone_menu() } else { None };
         if self.state.phone.menu_navigation.retain(menu.as_ref()) { regions |= regions::LAYOUT | regions::CUSTOMIZATION; }
         regions |= if std::mem::take(&mut self.host_requests_changed) { regions::HOST } else { 0 };
+        regions |= if std::mem::take(&mut self.settings_changed) { regions::SETTINGS } else { 0 };
         if regions & (regions::COMMANDS | regions::LAYOUT) != 0 && self.refresh_tool_set() {
             regions |= regions::BRUSH;
         }

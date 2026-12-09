@@ -339,7 +339,7 @@ pub(crate) struct PanelButtonOptions<'a> {
     pub author_id: Option<&'a str>,
     pub enabled: bool,
     pub circle: bool,
-    pub hit_mask: Option<ctk_scene::HitMask>,
+    pub hit_shape: Option<ctk::paint::MountedHitShape>,
     pub cursor: Option<ctk_scene::CursorIcon>,
     pub selected: Option<bool>,
     pub toggled: Option<bool>,
@@ -349,7 +349,7 @@ pub(crate) struct PanelButtonOptions<'a> {
 }
 impl Default for PanelButtonOptions<'_> {
     fn default() -> Self {
-        Self { role: accesskit::Role::Button, author_id: None, enabled: true, circle: false, hit_mask: None, cursor: None, selected: None, toggled: None, has_popup: false, context_menu: false, icon_only: false }
+        Self { role: accesskit::Role::Button, author_id: None, enabled: true, circle: false, hit_shape: None, cursor: None, selected: None, toggled: None, has_popup: false, context_menu: false, icon_only: false }
     }
 }
 
@@ -364,6 +364,14 @@ pub(crate) fn bind_panel_button(
     };
     let node = ctx.button_node(&part.key()).unwrap();
     bind_button_target(ctx, rect, part, node, label, options);
+}
+
+pub(crate) fn bind_painted_panel_button(
+    ctx: &mut PanelContentContext<'_>, painted: ctk::PaintedButton, key: u64,
+    action: impl Into<Option<UiAction>>, label: &str, mut options: PanelButtonOptions<'_>,
+) {
+    options.hit_shape = Some(painted.hit_shape());
+    bind_panel_button(ctx, painted.rect, key, action, label, options);
 }
 
 pub(crate) use layer_ui_kit::components::controls::PanelIcon;
@@ -400,7 +408,7 @@ pub(crate) fn bind_button_target(
         node
     };
     if options.enabled {
-        ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Button.control(node, options.cursor.unwrap_or_else(|| ctk::CursorRole::Widget(options.role).icon())), options.hit_mask,
+        ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Button.control(node, options.cursor.unwrap_or_else(|| ctk::CursorRole::Widget(options.role).icon())), options.hit_shape,
             |hit, world| (crate::targets::A11yBinding::PanelButton(hit), semantics(world)));
         ctx.parts.declare_tip(&key, label);
         if options.icon_only { ctx.parts.mark_icon_tip(&key); }

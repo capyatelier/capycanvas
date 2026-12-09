@@ -195,9 +195,9 @@ impl PanelModule for ColorPanel {
                 }
                 ColorPanelButton::Readout => {
                     options.author_id = Some("color-readout");
-                    options.hit_mask = Some(ctk_scene::HitMask::OutsideCircle {
+                    options.hit_shape = Some(ctk::paint::MountedHitShape::Mask(ctk_scene::HitMask::OutsideCircle {
                         center: [rect.width, rect.height], radius: ColorPanelLayout::readout_hit_radius(rect.width),
-                    });
+                    }));
                     ColorAction::ToggleReadout
                 }
             };

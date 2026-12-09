@@ -553,6 +553,10 @@ impl UiSnapshot {
             || self.settings.reduced_motion != state.reduced_motion
             || self.settings.high_contrast != state.high_contrast
             || (has(regions::HOST) && self.host.screen != state.screen);
+        debug_assert!(
+            settings_dirty || self.settings.settings == state.settings,
+            "state.settings changed without regions::SETTINGS"
+        );
         let layout_dirty = has(regions::LAYOUT | regions::BUBBLES)
             || self.workspace_ready != state.workspace_ready
             || self.fullscreen != state.fullscreen

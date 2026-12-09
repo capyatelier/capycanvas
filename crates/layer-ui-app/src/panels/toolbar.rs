@@ -23,7 +23,7 @@ use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
 use crate::panels::{
     AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelEventCtx, PanelModule, PanelPart, PanelPartKey,
-    bind_button_target, bind_panel_button, PanelButtonOptions,
+    bind_button_target, bind_painted_panel_button, PanelButtonOptions,
 };
 
 fn brush_slider_id(tile: BrushSliderTile) -> SliderId {
@@ -318,9 +318,9 @@ fn paint_preview_overlay(
     });
     ctx.output.requested_toolbar_stamp = true;
     let bm_key = hash_key((9u8, tile_id));
-    let bm_state = ctx.interaction_for_action(bm_key, None);
     let vp = Rect::from_size(ctx.viewport);
     ctx.with_overlay(None, |ctx| {
+        let bm_state = ctx.interaction_for_action(bm_key, None);
         if let Some(pl) = paint_brush_slider_preview(&mut ctx.paint, ctx.theme, &BrushSliderPreviewSpec {
             control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp,
             stamp_texture: stamp, bookmarked,
@@ -328,14 +328,17 @@ fn paint_preview_overlay(
         }) {
             ctx.paint.record_damage(strip_rect);
             ctx.paint.record_damage(pl.card_rect);
-            ctx.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: ctk_scene::PopupOutline::rectangular(pl.card_rect) });
-            ctx.push_part_raw_cursor(pl.card_rect, CursorIcon::Default, None,
-                PanelPart::Local { key: BRUSH_PREVIEW_KEY });
+            let outline = ctk_scene::PopupOutline {
+                rect: pl.card_rect, radius: pl.card_radius, shape: ctk_scene::ShapeKind::Squircle, pointer: None,
+            };
+            ctx.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline });
+            ctx.push_part_shaped_cursor(pl.card_rect, ctk_scene::ShapeKind::Squircle, ctk_scene::Radii::uniform(pl.card_radius),
+                CursorIcon::Default, PanelPart::Local { key: BRUSH_PREVIEW_KEY });
             let label = ctx.snapshot.settings.localization.text(if bookmarked {
                 MessageId::WORKSPACE_TOOLBAR_REMOVE_BOOKMARK
             } else { MessageId::WORKSPACE_TOOLBAR_BOOKMARK_VALUE });
-            bind_panel_button(ctx, pl.bookmark_rect, bm_key, UiAction::ToggleSliderBookmark { control },
-                label.as_ref(), PanelButtonOptions { author_id: Some("slider-bookmark"), ..Default::default() });
+            bind_painted_panel_button(ctx, pl.bookmark, bm_key, UiAction::ToggleSliderBookmark { control },
+                label.as_ref(), PanelButtonOptions { author_id: Some("slider-bookmark"), icon_only: true, ..Default::default() });
         }
     });
 }
@@ -851,6 +854,237 @@ mod tests {
             }
         }
 
+    }
+
+    #[test]
+    fn sketch_brush_slider_preview_bookmark_toggles_through_delta_snapshots_with_matching_squircle_highlight() {
+        use ctk_scene::{DrawCmd, Radii, ShapeKind};
+        let vp = [1440.0, 900.0];
+        let cases = [
+            (Platform::Gtk, ctk::PointerSource::Mouse { button: MouseButton::Primary }),
+            (Platform::Ios, ctk::PointerSource::Touch { id: 11 }),
+            (Platform::Ios, ctk::PointerSource::Pen { tool_id: 7 }),
+        ];
+        for (platform, source) in cases {
+            let mut session = crate::tests::test_session_with_preset(platform, [1440, 900], layer_ui::WorkspacePreset::Painter);
+            let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+            let mut snap = UiSnapshot::from_state(session.state(), all, 0).publish_session(&mut session, all, 0);
+            let mut host = WorkspaceHost::with_platform(platform);
+            host.set_reduced_motion(true);
+            host.update_snapshot(Arc::new(snap.clone()), 1);
+            let mut seq = 1u64;
+            let mut now = 10u64;
+            let publish = |host: &mut WorkspaceHost, session: &mut UiSession<crate::tests::DummyRenderer>, snap: &mut UiSnapshot, out: crate::UiEventOutcome, now: &mut u64, seq: &mut u64| -> Vec<UiAction> {
+                let actions: Vec<_> = out.into_ui_actions().collect();
+                for action in &actions {
+                    let change = session.dispatch(action.clone()).unwrap();
+                    *seq += 1;
+                    *snap = snap.publish_session(session, change, *seq);
+                    *now += 1;
+                    host.update_snapshot(Arc::new(snap.clone()), *now);
+                }
+                actions
+            };
+            let build = |host: &mut WorkspaceHost, now: &mut u64, seq: &mut u64| {
+                *now += 1;
+                *seq += 1;
+                let built = host.build_scene(vp, 1.0, Some(false), *now);
+                host.record_submitted_scene(*seq);
+                host.ack_scene_presented(*seq);
+                built
+            };
+
+            build(&mut host, &mut now, &mut seq);
+            for (open_cap, control, binding) in [
+                (true, ToolbarControl::BrushSizeSlider, ToolbarNumericBinding::BrushSize),
+                (false, ToolbarControl::BrushStrengthSlider, ToolbarNumericBinding::BrushStrength),
+            ] {
+                let opener = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_panel(*h, |_, part| {
+                    match (open_cap, part) {
+                        (true, PanelPart::ToolbarTile { control: c, .. }) if *c == control => Some(*r),
+                        (false, PanelPart::Slider { id: SliderId::ToolbarSize(_), .. }) if binding == ToolbarNumericBinding::BrushSize => Some(*r),
+                        (false, PanelPart::Slider { id: SliderId::ToolbarStrength(_), .. }) if binding == ToolbarNumericBinding::BrushStrength => Some(*r),
+                        _ => None,
+                    }
+                }).flatten()).expect("sketch brush slider opener");
+                let open_pos = [opener.x + opener.width * 0.5, opener.y + opener.height * 0.5];
+                for phase in [PointerPhase::Down, PointerPhase::Up] {
+                    now += 10_000_000;
+                    let out = host.dispatch_pointer(PointerEvent::from_source(source, phase, open_pos, vp, now));
+                    publish(&mut host, &mut session, &mut snap, out, &mut now, &mut seq);
+                    build(&mut host, &mut now, &mut seq);
+                }
+
+                let bm_rect = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_panel(*h, |_, part| {
+                    matches!(part, PanelPart::Action { action: UiAction::ToggleSliderBookmark { control: c }, .. } if *c == control).then_some(*r)
+                }).flatten()).expect("bookmark button hit rect");
+                let bm_center = [bm_rect.x + bm_rect.width * 0.5, bm_rect.y + bm_rect.height * 0.5];
+                let expected_radius = layer_ui::TileStyle::Medium.corner_radius();
+                let highlight_shape = |scene: &ctk_scene::SceneTransaction| {
+                    scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                        DrawCmd::QuadSdf { rect, radii, shape, fill, .. } if *rect == bm_rect && fill[3] > 0.0 => Some((*radii, *shape)),
+                        _ => None,
+                    })
+                };
+
+                now += 10_000_000;
+                host.pointer_hover_with(Some(bm_center), Some(ctk::PointerSource::Mouse { button: MouseButton::Primary }), Default::default(), now);
+                let hovered = build(&mut host, &mut now, &mut seq).scene;
+                assert_eq!(highlight_shape(&hovered), Some((Radii::uniform(expected_radius), ShapeKind::Squircle)), "{platform:?}/{source:?}/{control:?} unbookmarked hover shape");
+
+                let mut fired = Vec::new();
+                now += 10_000_000;
+                let down_out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, bm_center, vp, now));
+                fired.extend(publish(&mut host, &mut session, &mut snap, down_out, &mut now, &mut seq));
+                let pressed = build(&mut host, &mut now, &mut seq).scene;
+                assert_eq!(highlight_shape(&pressed), Some((Radii::uniform(expected_radius), ShapeKind::Squircle)), "{platform:?}/{source:?}/{control:?} unbookmarked active shape");
+                now += 10_000_000;
+                let up_out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, bm_center, vp, now));
+                fired.extend(publish(&mut host, &mut session, &mut snap, up_out, &mut now, &mut seq));
+                let bookmarked = build(&mut host, &mut now, &mut seq).scene;
+                assert!(fired.contains(&UiAction::ToggleSliderBookmark { control }), "{platform:?}/{source:?}/{control:?} toggle emitted");
+                assert_eq!(bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, binding).len(), 1, "{platform:?}/{source:?}/{control:?} published bookmark");
+                assert!(bookmarked.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-minus-symbolic")), "{platform:?}/{source:?}/{control:?} flips to minus");
+                assert_eq!(highlight_shape(&bookmarked), Some((Radii::uniform(expected_radius), ShapeKind::Squircle)), "{platform:?}/{source:?}/{control:?} bookmarked rest shape");
+
+                fired.clear();
+                now += 10_000_000;
+                let down_out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, bm_center, vp, now));
+                fired.extend(publish(&mut host, &mut session, &mut snap, down_out, &mut now, &mut seq));
+                let bm_pressed = build(&mut host, &mut now, &mut seq).scene;
+                assert_eq!(highlight_shape(&bm_pressed), Some((Radii::uniform(expected_radius), ShapeKind::Squircle)), "{platform:?}/{source:?}/{control:?} bookmarked active shape");
+                now += 10_000_000;
+                let up_out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, bm_center, vp, now));
+                fired.extend(publish(&mut host, &mut session, &mut snap, up_out, &mut now, &mut seq));
+                let unbookmarked = build(&mut host, &mut now, &mut seq).scene;
+                assert!(fired.contains(&UiAction::ToggleSliderBookmark { control }), "{platform:?}/{source:?}/{control:?} unbookmark emitted");
+                assert!(bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, binding).is_empty(), "{platform:?}/{source:?}/{control:?} removed from published snapshot");
+                assert!(unbookmarked.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-plus-symbolic")), "{platform:?}/{source:?}/{control:?} flips back to plus");
+
+                let outer_corner = [bm_rect.max_x() - 1.0, bm_rect.y + 1.0];
+                assert!(host.latest_layout().hits.hit_test(outer_corner).is_none_or(|(_, hit, _)| {
+                    !matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Action { action: UiAction::ToggleSliderBookmark { .. }, .. } | PanelPart::Local { key: BRUSH_PREVIEW_KEY })))
+                }), "{control:?} squircle outer corner must not hit the bookmark button or card");
+                host.dismiss_transient(None);
+                build(&mut host, &mut now, &mut seq);
+            }
+        }
+    }
+
+    #[test]
+    fn all_icon_buttons_highlight_rect_matches_hit_rect() {
+        use ctk_scene::{DrawCmd, Radii, ShapeKind};
+        let vp = [1440.0, 900.0];
+        let mut audited = 0usize;
+        let mut saw_slider_bookmark = false;
+        let approx = |a: Rect, b: Rect| {
+            (a.x - b.x).abs() <= 0.5 && (a.y - b.y).abs() <= 0.5 && (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
+        };
+
+        for preset in [layer_ui::WorkspacePreset::Painter, layer_ui::WorkspacePreset::Illustrator, layer_ui::WorkspacePreset::Photographer] {
+            let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], preset);
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_reduced_motion(true);
+            let all = UiChange { regions: regions::ALL, ..Default::default() };
+            let mut snap = UiSnapshot::from_state(session.state(), all, 0);
+            let mut now = 1_000_000_000u64;
+            let mut seq = 1u64;
+            host.update_snapshot(Arc::new(snap.clone()), now);
+            let build = |host: &mut WorkspaceHost, now: &mut u64, seq: &mut u64| {
+                *now += 1;
+                *seq += 1;
+                let built = host.build_scene(vp, 1.0, Some(false), *now);
+                host.record_submitted_scene(*seq);
+                host.ack_scene_presented(*seq);
+                built
+            };
+            let mut rest = build(&mut host, &mut now, &mut seq).scene;
+
+            if preset == layer_ui::WorkspacePreset::Painter {
+                let cap = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_panel(*h, |_, part| {
+                    matches!(part, PanelPart::ToolbarTile { control: ToolbarControl::BrushSizeSlider, .. }).then_some(*r)
+                }).flatten()).expect("sketch brush size slider cap");
+                let p = [cap.x + cap.width * 0.5, cap.y + cap.height * 0.5];
+                for phase in [PointerPhase::Down, PointerPhase::Up] {
+                    now += 10_000_000;
+                    let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, phase, p, vp, now));
+                    for action in out.into_ui_actions() {
+                        let change = session.dispatch(action).unwrap();
+                        seq += 1;
+                        snap = snap.publish_session(&mut session, change, seq);
+                        host.update_snapshot(Arc::new(snap.clone()), now);
+                    }
+                    rest = build(&mut host, &mut now, &mut seq).scene;
+                }
+            }
+
+            let layout = host.latest_layout().clone();
+            let icon_centers: Vec<([f32; 2], String)> = rest.display_list.commands.iter().filter_map(|cmd| {
+                let DrawCmd::Icon { rect, icon, transform, .. } = cmd else { return None };
+                let world = rest.transforms.transform_rect(*transform, *rect);
+                if world.is_empty() { return None; }
+                Some(([world.x + world.width * 0.5, world.y + world.height * 0.5], icon.as_str().to_owned()))
+            }).collect();
+
+            let mut seen = Vec::new();
+            for (center, icon_name) in icon_centers {
+                let Some((_, target, hit_rect)) = layout.hits.hit_test(center) else { continue };
+                if seen.iter().any(|r| approx(*r, hit_rect)) { continue; }
+                let is_bookmark = matches!(layout.parts.panel(*target), Some((_, PanelPart::Action { action: UiAction::ToggleSliderBookmark { .. }, .. })));
+                let is_icon_button = layout.parts.with_panel(*target, |_, part| {
+                    matches!(part, PanelPart::Action { .. } | PanelPart::CircleAction { .. } | PanelPart::LocalButton { .. }
+                        | PanelPart::ToolbarTile { .. } | PanelPart::LayerFooterMore { .. })
+                }) == Some(true)
+                    || matches!(layout.parts.header(*target), Some(crate::header::HeaderPart::Item { .. }))
+                    || matches!(layout.parts.workspace(*target), Some(crate::workspace::WorkspacePart::CollapsedColumnIcon { .. }));
+                if !is_icon_button { continue; }
+                seen.push(hit_rect);
+
+                let hit_region = rest.hit_regions.hit_test(center).expect("scene hit region for icon button");
+                let rest_quads: Vec<(Rect, [f32; 4], ShapeKind, Radii)> = rest.display_list.commands.iter().filter_map(|cmd| {
+                    let DrawCmd::QuadSdf { rect, fill, shape, radii, transform, .. } = *cmd else { return None };
+                    let world = rest.transforms.transform_rect(transform, rect);
+                    (fill[3] > 0.0 && world.contains(center)).then_some((world, fill, shape, radii))
+                }).collect();
+
+                now += 10_000_000;
+                host.pointer_hover_with(Some(center), Some(ctk::PointerSource::Mouse { button: MouseButton::Primary }), Default::default(), now);
+                let hovered = build(&mut host, &mut now, &mut seq).scene;
+                let hover_quads: Vec<(Rect, [f32; 4], ShapeKind, Radii)> = hovered.display_list.commands.iter().filter_map(|cmd| {
+                    let DrawCmd::QuadSdf { rect, fill, shape, radii, transform, .. } = *cmd else { return None };
+                    let world = hovered.transforms.transform_rect(transform, rect);
+                    (fill[3] > 0.0 && world.contains(center)).then_some((world, fill, shape, radii))
+                }).collect();
+
+                let changed: Vec<_> = hover_quads.iter().copied()
+                    .filter(|q| !rest_quads.iter().any(|r| approx(r.0, q.0) && r.1 == q.1))
+                    .collect();
+                let highlight = changed.iter().copied().min_by(|a, b| (a.0.width * a.0.height).total_cmp(&(b.0.width * b.0.height)))
+                    .or_else(|| hover_quads.iter().copied().find(|q| approx(q.0, hit_rect)));
+                let Some((hl_rect, _, hl_shape, hl_radii)) = highlight else { continue };
+
+                assert!(approx(hl_rect, hit_rect),
+                    "{preset:?} icon {icon_name}: highlight rect {hl_rect:?} != hit rect {hit_rect:?}");
+                if hit_region.shape == ShapeKind::Circle {
+                    assert_eq!(hl_shape, ShapeKind::Circle, "{preset:?} icon {icon_name}: circle hit shape mismatch");
+                } else {
+                    assert_eq!(hl_shape, ShapeKind::Squircle, "{preset:?} icon {icon_name}: expected squircle highlight");
+                    if hit_region.radii != Radii::ZERO {
+                        assert_eq!(
+                            hl_radii.clamped(hit_rect.width, hit_rect.height),
+                            hit_region.radii.clamped(hit_rect.width, hit_rect.height),
+                            "{preset:?} icon {icon_name}: shaped hit radii mismatch",
+                        );
+                    }
+                }
+                audited += 1;
+                saw_slider_bookmark |= is_bookmark;
+            }
+            now += 10_000_000;
+            host.pointer_hover_with(None, None, Default::default(), now);
+        }
+        assert!(saw_slider_bookmark, "audit must cover the brush slider preview bookmark icon button");
+        assert!(audited >= 30, "expected to audit >= 30 mounted icon buttons, audited {audited}");
     }
 
     #[derive(Default)]

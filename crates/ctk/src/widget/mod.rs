@@ -14,7 +14,7 @@ pub mod text_field;
 pub mod text_input;
 pub mod toggle;
 
-pub use button::{Button, GripDots, IconButton, MenuBar, PillStrip};
+pub use button::{Button, GripDots, IconButton, MenuBar, PaintedButton, PillStrip};
 pub use checkbox::Checkbox;
 pub use dial::{Dial, DialOutcome, DialState, DialStyle};
 pub use menu_button::{MenuButton, MenuButtonLayout};

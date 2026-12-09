@@ -122,3 +122,148 @@ fn recorded_surface_pro_contacts_activate_select_and_reveal_the_stored_rail_mode
         handle.join();
     }
 }
+
+#[test]
+fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
+    let viewport = [1440., 912.];
+    let scale = 1.0f32;
+    for (platform, is_touch) in [(Platform::Gtk, false), (Platform::Ios, true)] {
+        let (mut session, mut snap, mut seq) = measured_preset(viewport, platform, WorkspacePreset::Painter, scale);
+        let change = session.dispatch(UiAction::SystemMotionChanged { reduced: true }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, change, seq);
+
+        let shared = Arc::new(SharedState::<UiSnapshot>::default());
+        shared.shell.layout.store(Arc::new(ShellLayout {
+            geometry_epoch: 1, size: SurfaceSize::Logical([1440, 912]),
+            scale: f64::from(scale), configured: true, maximized: true, ..Default::default()
+        }));
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (comp_tx, comp_rx) = mpsc::channel();
+        let (action_tx, action_rx) = mpsc::channel();
+        let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.host = WorkspaceHost::with_platform(platform);
+        let handle = start_ui_loop(ui_slot, app, shared.clone(), ui_tx.clone(), ui_rx,
+            CompSender::new(comp_tx, Arc::new(TestNoopWaker)), Box::new(|_, _, _| Box::new(TestNoopA11y)),
+            Arc::new(TestActionSink(action_tx)), Arc::new(TestNoopShell),
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+        ).unwrap();
+        let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+            ShellUiSender::from_ui_tx(ui_tx.clone()));
+        let mut last_scene = None;
+        let present = |last_scene: &mut Option<ctk_scene::SceneTransaction>| loop {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let latest = comp_rx.try_iter().filter_map(|m| match m { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).last();
+            let Some(frame) = latest else { break };
+            shared.ui.present_frame(&frame);
+            ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq }).unwrap();
+            *last_scene = Some(frame.scene.clone());
+        };
+        let pump_actions = |session: &mut layer_ui::UiSession<TestDummyRenderer>, snap: &mut UiSnapshot, seq: &mut u64| {
+            let mut dispatched = Vec::new();
+            for msg in action_rx.try_iter() {
+                if let CapyAction(OwnerMsg::DispatchAsync { action, .. }) = msg {
+                    dispatched.push(action.clone());
+                    let change = session.dispatch(action).unwrap();
+                    *seq += 1;
+                    *snap = snap.publish_session(session, change, *seq);
+                    ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+                }
+            }
+            dispatched
+        };
+
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        present(&mut last_scene);
+
+        let (inv_tx, inv_rx) = mpsc::channel();
+        ui_tx.send(UiMsg::App(CapyUiEvent::QueryInventory(inv_tx), Delivery::Inline)).unwrap();
+        let inv = inv_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let slider = inv.panels.values()
+            .flat_map(|p| p.elements.iter())
+            .find(|e| e.kind == layer_ui_app::ElementKind::Slider)
+            .expect("sketch toolbar brush size slider");
+        let slider_pos = [slider.rect[0] + slider.rect[2] * 0.5, slider.rect[1] + slider.rect[3] * 0.5];
+
+        let tap = |router: &mut InputRouter, pos: [f32; 2], slot: i32| {
+            let stamp = || {
+                let ns = shared.now_ns();
+                InputTimestamp::new(ns, ns)
+            };
+            if is_touch {
+                for phase in [PointerPhase::Down, PointerPhase::Up] {
+                    router.handle(RouterInput::Touch {
+                        scale,
+                        contacts: vec![TouchInput {
+                            slot, surface: None, phase, position_logical: Some(pos),
+                            press_grant: None, time: stamp(),
+                        }],
+                    }, |a| assert!(!matches!(a, RouterAction::ContentTouch(_)), "UI touch leaked to canvas: {a:?}"));
+                }
+            } else {
+                router.handle(RouterInput::PointerMove {
+                    buttons: None, position_logical: pos, scale,
+                    modifiers: Default::default(), time: stamp(),
+                }, |_| {});
+                for pressed in [true, false] {
+                    router.handle(RouterInput::PointerButton {
+                        button: ctk::MouseButton::Primary, pressed, scale,
+                        modifiers: Default::default(), press_grant: None,
+                        time: stamp(),
+                    }, |a| assert!(!matches!(a, RouterAction::ContentPointer { .. }), "UI mouse leaked to canvas: {a:?}"));
+                }
+            }
+        };
+
+        tap(&mut router, slider_pos, 1);
+        present(&mut last_scene);
+        pump_actions(&mut session, &mut snap, &mut seq);
+        present(&mut last_scene);
+
+        let scene = last_scene.as_ref().expect("preview scene");
+        let transient = scene.hit_regions.1.expect("brush slider preview nonmodal transient");
+        assert_eq!(transient.bounds.shape, ctk_scene::ShapeKind::Squircle);
+        let expected_radius = layer_ui::TileStyle::Medium.corner_radius();
+        assert_eq!(transient.bounds.radius, expected_radius);
+        let card = transient.bounds.rect;
+        let plus_icon = scene.display_list.commands.iter().find_map(|c| match c {
+            ctk_scene::DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-plus-symbolic" => {
+                let r = scene.transforms.transform_rect(*transform, *rect);
+                card.contains([r.x + r.width * 0.5, r.y + r.height * 0.5]).then_some(r)
+            }
+            _ => None,
+        }).expect("preview bookmark plus icon");
+        let bm_center = [plus_icon.x + plus_icon.width * 0.5, plus_icon.y + plus_icon.height * 0.5];
+        let bm_hit = *scene.hit_regions.hit_test(bm_center).expect("bookmark hit region");
+        assert_eq!(bm_hit.shape, ctk_scene::ShapeKind::Squircle);
+        assert_eq!(bm_hit.radii, ctk_scene::Radii::uniform(expected_radius));
+
+        tap(&mut router, bm_center, 2);
+        present(&mut last_scene);
+        let fired = pump_actions(&mut session, &mut snap, &mut seq);
+        present(&mut last_scene);
+        assert!(fired.contains(&UiAction::ToggleSliderBookmark { control: layer_ui::ToolbarControl::BrushSizeSlider }), "{platform:?} bookmark action");
+        let preset_key = snap.brush.brush.preset.to_string();
+        assert_eq!(snap.settings.settings.slider_bookmarks.get(&preset_key).map_or(0, |b| b.values(&layer_ui::ToolbarNumericBinding::BrushSize).len()), 1, "{platform:?} published bookmark");
+        assert!(last_scene.as_ref().unwrap().display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-minus-symbolic")), "{platform:?} repainted minus icon");
+
+        tap(&mut router, bm_center, 3);
+        present(&mut last_scene);
+        let fired = pump_actions(&mut session, &mut snap, &mut seq);
+        present(&mut last_scene);
+        assert!(fired.contains(&UiAction::ToggleSliderBookmark { control: layer_ui::ToolbarControl::BrushSizeSlider }), "{platform:?} unbookmark action");
+        assert_eq!(snap.settings.settings.slider_bookmarks.get(&preset_key).map_or(0, |b| b.values(&layer_ui::ToolbarNumericBinding::BrushSize).len()), 0, "{platform:?} unbookmarked");
+        assert!(last_scene.as_ref().unwrap().display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-plus-symbolic")), "{platform:?} repainted plus icon");
+
+        let outer_corner = [card.max_x() - 1.0, card.y + 1.0];
+        assert!(!transient.bounds.contains(outer_corner), "squircle transient outline excludes outer corner");
+        assert!(last_scene.as_ref().unwrap().hit_regions.hit_test(outer_corner).is_none_or(|r| r.id != bm_hit.id), "squircle outer corner does not hit bookmark button");
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+}

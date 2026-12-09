@@ -1,4 +1,4 @@
-use ctk::{Border, FocusRing, Interaction, PaintCtx, TypeStyle};
+use ctk::{Border, Button, FocusRing, Interaction, PaintCtx, PaintedButton, TypeStyle};
 use ctk_scene::{
     Color, FillStyle, GradientStops, PolylineVertex, Radii, Rect, TextAlign,
     TransformId,
@@ -11,7 +11,7 @@ use layer_ui::{
     toolbar_slider_stretch, toolbar_slider_styled_layout,
 };
 
-use crate::theme::{CapyTheme, bounds_to_rect, rect_to_bounds};
+use crate::theme::{CapyButton, CapyTheme, bounds_to_rect, rect_to_bounds};
 
 const WEDGE_ALPHA: f32 = 0.22;
 const OPACITY_LOW_ALPHA: f32 = 0.06;
@@ -472,7 +472,8 @@ pub struct BrushSliderPreviewSpec<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushSliderPreviewLayout {
     pub card_rect: Rect,
-    pub bookmark_rect: Rect,
+    pub card_radius: f32,
+    pub bookmark: PaintedButton,
 }
 
 pub fn paint_brush_slider_preview<T, O>(
@@ -548,19 +549,15 @@ pub fn paint_brush_slider_preview<T, O>(
         .finish();
 
     let bm = bounds_to_rect(preview.bookmark).translate(card.x, card.y);
-    let bm_fill = if spec.bookmarked {
-        theme.state_tint(c.selection, spec.bookmark_state, 0.08, 0.16)
-    } else {
-        theme.state_tint(Color::TRANSPARENT, spec.bookmark_state, 0.08, 0.16)
-    };
-    if bm_fill.0[3] > 0.0 {
-        ctx.declare(bm).radii(Radii::uniform(m.radius.control)).fill(bm_fill).finish();
-    }
     let bm_icon = if spec.bookmarked { "layer-minus-symbolic" } else { "layer-plus-symbolic" };
-    let bm_tint = if spec.bookmarked { c.accent } else { c.text };
-    ctx.declare(bm).icon(bm_icon, bm_tint, Some(preview.icon)).finish();
+    let bookmark = Button::new(CapyButton::ToggleChip, bm)
+        .icon(bm_icon)
+        .icon_size(preview.icon)
+        .radius(preview.radius)
+        .state(spec.bookmark_state.with(Interaction::SELECTED, spec.bookmarked))
+        .paint_declared(ctx, theme);
 
-    Some(BrushSliderPreviewLayout { card_rect: card, bookmark_rect: bm })
+    Some(BrushSliderPreviewLayout { card_rect: card, card_radius: preview.radius, bookmark })
 }
 
 pub fn toolbar_binding_value(
@@ -803,7 +800,9 @@ mod tests {
             .expect("preview layout")
         });
         assert!(preview_layout.card_rect.x > 48.0);
-        assert!(!preview_layout.bookmark_rect.is_empty());
+        assert!(!preview_layout.bookmark.rect.is_empty());
+        assert_eq!(preview_layout.bookmark.shape, ctk_scene::ShapeKind::Squircle);
+        assert_eq!(preview_layout.bookmark.radii, Radii::uniform(preview_layout.card_radius));
         assert!(preview_cmds.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 777, .. })));
     }
 }

@@ -124,7 +124,8 @@ pub struct PaintCtx<'a, T = (), O = ()> {
 #[derive(Clone, Copy)]
 pub enum MountedFocus { Button, Numeric, NumericText, Text }
 
-pub enum MountedHitShape { Rect, Circle, Mask(ctk_scene::HitMask) }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MountedHitShape { Rect, Circle, Shaped(ShapeKind, Radii), Mask(ctk_scene::HitMask) }
 
 pub struct MountedControlSpec {
     pub node: NodeId,
@@ -141,6 +142,7 @@ impl MountedControl {
         let world = match self.shape {
             MountedHitShape::Mask(mask) => ctx.masked_hit(rect, mask, self.spec.cursor, self.hit),
             MountedHitShape::Circle => ctx.circle_hit_cursor(rect, self.spec.cursor, self.hit),
+            MountedHitShape::Shaped(shape, radii) => ctx.shaped_hit(rect, shape, radii, self.spec.cursor, self.hit),
             MountedHitShape::Rect => ctx.hit_cursor(rect, self.spec.cursor, self.hit),
         }?;
         if world.intersect(clip).is_empty() { return None; }
