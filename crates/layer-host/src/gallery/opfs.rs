@@ -921,6 +921,20 @@ mod tests {
     }
 
     #[test]
+    fn opfs_lists_an_empty_folder_on_every_listing() {
+        let backend = FolderGallery::with_memory_cache(AsyncMockOpfsStore::new());
+        let primary = FolderId::primary();
+
+        pollster::block_on(backend.create_folder(&primary, "Studies")).unwrap();
+        let listing = pollster::block_on(backend.list(1_000)).unwrap();
+        assert_eq!(listing.subfolders, vec![(primary.clone(), "Studies".to_owned())]);
+        assert!(listing.entries.is_empty());
+
+        let again = pollster::block_on(backend.list(2_000)).unwrap();
+        assert_eq!(again.subfolders, listing.subfolders);
+    }
+
+    #[test]
     fn opfs_staged_publish_reuses_staged_bytes_on_collision_and_cancels_before_write() {
         use super::super::{GalleryBackend, StagedGalleryFile};
         use layer_core::authored::{

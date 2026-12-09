@@ -1330,8 +1330,11 @@ impl GalleryState {
             self.select_mode = false;
             self.selected.clear();
         }
+    }
+
+    pub fn leave_missing_stack(&mut self) {
         if let GalleryRoute::Stack { name } = &self.route
-            && self.drawings_in_stack(name).is_empty()
+            && !self.existing_stack_names().contains(&name.as_str())
         {
             self.route = GalleryRoute::Root;
         }

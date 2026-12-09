@@ -517,6 +517,7 @@ pub(super) struct OwnerGallery {
     uploaded_thumbs: HashMap<u64, u64>,
     listing_in_flight: bool,
     listing_queued: bool,
+    mutations_in_flight: usize,
     added_folders_generation: u64,
     stamp_check_in_flight: bool,
     last_dir_stamp: u64,
@@ -572,6 +573,7 @@ impl OwnerGallery {
             uploaded_thumbs: HashMap::new(),
             listing_in_flight: false,
             listing_queued: false,
+            mutations_in_flight: 0,
             added_folders_generation: 0,
             stamp_check_in_flight: false,
             last_dir_stamp: 0,
@@ -3330,6 +3332,7 @@ impl OwnerRuntime {
         };
         let backend = Arc::clone(backend);
         let owner = self.gallery.owner.clone();
+        self.gallery.mutations_in_flight += 1;
         lane.request_async(
             || false,
             move || async move {
@@ -3787,6 +3790,9 @@ impl OwnerRuntime {
                     }
                 }
                 self.gallery.state.prune_selection();
+                if self.gallery.mutations_in_flight == 0 {
+                    self.gallery.state.leave_missing_stack();
+                }
                 if self
                     .gallery
                     .state
@@ -4236,6 +4242,7 @@ impl OwnerRuntime {
                 renamed_stack,
                 clear_selection,
             } => {
+                self.gallery.mutations_in_flight = self.gallery.mutations_in_flight.saturating_sub(1);
                 match result {
                     Ok(remaps) => {
                         self.close_tabs_for_deleted_refs(&close_tabs);
@@ -12235,6 +12242,74 @@ mod tests {
         }));
         assert!(extra.exists(), "Remove from sidebar must never delete files on disk");
         assert_eq!(released.lock().unwrap().as_slice(), &[extra.to_string_lossy().into_owned()]);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_folder_opens_to_its_empty_state_and_stays_through_list_refreshes() {
+        let (dir, roots) = temp_roots("owner-empty-folder");
+        let gallery_dir = roots.fallback_gallery();
+        std::fs::create_dir_all(gallery_dir.join("Studies")).unwrap();
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.subdirectories.iter().any(|(_, name)| name == "Studies")
+        }));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterStack { name: "Studies".into() } });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.route == GalleryRoute::Stack { name: "Studies".into() }
+        }));
+        std::fs::create_dir_all(gallery_dir.join("Sketches")).unwrap();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::RetryFolder });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.subdirectories.iter().any(|(_, name)| name == "Sketches")
+        }));
+
+        let runtime = owner.runtime();
+        assert_eq!(runtime.gallery.state.route, GalleryRoute::Stack { name: "Studies".into() });
+        assert!(runtime.gallery.state.visible_items(&runtime.localization).is_empty());
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::LeaveStack });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.route == GalleryRoute::Root));
+        let runtime = owner.runtime();
+        let listed: Vec<String> = runtime
+            .gallery
+            .state
+            .visible_items(&runtime.localization)
+            .iter()
+            .map(|item| item.name().to_owned())
+            .collect();
+        assert_eq!(listed, vec!["Sketches".to_owned(), "Studies".to_owned()]);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_folder_stays_open_when_a_listing_that_predates_it_arrives() {
+        let (dir, roots) = temp_roots("owner-new-folder-race");
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots.clone()));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.listed));
+
+        owner.hold_lane("capy-gallery", true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::RetryFolder });
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::CreateFolder { folder: None, name: Some("Studies".into()) },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.listing_in_flight && owner.runtime().gallery.mutations_in_flight == 1
+        }));
+        owner.hold_lane("capy-gallery", false);
+        assert!(settle_until(&mut owner, |owner| {
+            let gallery = &owner.runtime().gallery;
+            gallery.mutations_in_flight == 0
+                && !gallery.listing_in_flight
+                && gallery.state.subdirectories.iter().any(|(_, name)| name == "Studies")
+        }));
+
+        assert_eq!(owner.runtime().gallery.state.route, GalleryRoute::Stack { name: "Studies".into() });
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
