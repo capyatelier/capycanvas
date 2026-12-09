@@ -12662,10 +12662,10 @@ fn panel_transparency_choices_are_inline_glass_circles_that_pick_a_level() {
     let [first, second] = [circle(0), circle(1)];
     assert_eq!((first.width(), first.height()), (28.0, 28.0), "each level is a 28 px circle like GTK's transparency choice");
     assert_eq!(first.y0, second.y0, "the circles sit in one row");
-    click_dialog(&mut host, &mut session, dialog_node(D::Preference(PreferenceId::Transparency), T::Option(2)), &mut snap, 1_000_000);
+    click_dialog(&mut host, &mut session, dialog_node(D::Preference(PreferenceId::Transparency), T::Option(3)), &mut snap, 1_000_000);
     let selected = session.preferences().unwrap().pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows)
         .find(|row| row.id == PreferenceId::Transparency).and_then(|row| match row.kind { PreferenceKind::Choice { selected, .. } => Some(selected), _ => None });
-    assert_eq!(selected, Some(2));
+    assert_eq!(selected, Some(3));
 }
 
 fn click_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, node: accesskit::NodeId, snap: &mut Arc<UiSnapshot>, t: u64) {

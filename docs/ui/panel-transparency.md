@@ -2,7 +2,7 @@
 
 [Workspace and UI](README.md) · [Theme colors](theme-colors.md)
 
-**Appearance → Panel transparency** offers Off, Low (the default), Medium and
+**Appearance → Panel transparency** offers Off, Low, Medium (the default) and
 High. It is a shared setting (`Settings::transparency`) presented on every client. The
 other levels show a blurred copy of the artwork behind panels, tab strips,
 drawers, their connectors, title-bar controls and the

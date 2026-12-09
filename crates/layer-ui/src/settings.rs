@@ -2587,7 +2587,7 @@ mod copy_tests {
             let json = serde_json::to_value(&row.kind).unwrap();
             assert_eq!(json["presentation"]["type"], "circles");
             assert_eq!(json["presentation"]["alphas"].as_array().unwrap().len(), 4);
-            assert_eq!(json["selected"], 1, "Low is the default");
+            assert_eq!(json["selected"], 2, "Medium is the default");
         }
     }
 

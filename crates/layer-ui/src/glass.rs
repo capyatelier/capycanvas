@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Transparency {
     Off,
-    #[default]
     Low,
+    #[default]
     Medium,
     High,
 }
@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn off_is_opaque() {
-        assert_eq!(Settings::default().transparency, Transparency::Low);
+        assert_eq!(Settings::default().transparency, Transparency::Medium);
         let p = Settings { transparency: Transparency::Off, ..Settings::default() }
             .palette(Theme::Light, Platform::Gtk, None);
         assert!(!p.glass.transparency.enabled());

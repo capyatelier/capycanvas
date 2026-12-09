@@ -4,9 +4,9 @@ extension XCTestCase {
     @MainActor func checkPanelTransparency(in app: XCUIApplication) {
         app.launchEnvironment["CAPY_INITIAL_ACTIONS"] = #"[{"type":"set_theme","theme":"light"},{"type":"invoke","command":"settings"},{"type":"preferences","action":{"type":"reveal","id":"transparency"}}]"#
         app.launch()
-        let lowCircle = app.buttons["preference-transparency-1"]
-        XCTAssertTrue(lowCircle.waitForExistence(timeout: 20), "Apple offers Panel transparency")
-        XCTAssertTrue(lowCircle.isSelected, "Low is the shared default")
+        let mediumCircle = app.buttons["preference-transparency-2"]
+        XCTAssertTrue(mediumCircle.waitForExistence(timeout: 20), "Apple offers Panel transparency")
+        XCTAssertTrue(mediumCircle.isSelected, "Medium is the shared default")
         XCTAssertEqual((0...3).filter { app.buttons["preference-transparency-\($0)"].exists }.count, 4)
         let highCircle = app.buttons["preference-transparency-3"]
         workspaceActivate(highCircle)
@@ -21,7 +21,7 @@ extension XCTestCase {
         let reset = app.buttons["Reset to Default"]
         #endif
         XCTAssertTrue(reset.waitForExistence(timeout: 5)); workspaceActivate(reset)
-        expectation(for: NSPredicate(format: "selected == YES"), evaluatedWith: lowCircle)
+        expectation(for: NSPredicate(format: "selected == YES"), evaluatedWith: mediumCircle)
         waitForExpectations(timeout: 5)
         app.terminate()
 

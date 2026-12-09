@@ -2492,9 +2492,10 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
             for x in x0..x1 {
                 let idx = ((y * extent[0] + x) * 4) as usize;
                 if bgra[idx + 3] > 20 {
-                    let l = (0.114 * f64::from(bgra[idx])
+                    let scale = 255.0 / f64::from(bgra[idx + 3]);
+                    let l = ((0.114 * f64::from(bgra[idx])
                         + 0.587 * f64::from(bgra[idx + 1])
-                        + 0.299 * f64::from(bgra[idx + 2])) as f32;
+                        + 0.299 * f64::from(bgra[idx + 2])) * scale).min(255.0) as f32;
                     sum += f64::from(l);
                     min_l = min_l.min(l);
                     max_l = max_l.max(l);
