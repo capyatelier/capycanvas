@@ -1795,7 +1795,7 @@ fn swept_film_opens_with_the_remaining_brush_load_even_without_a_paper_tick() {
     let style = wash();
     let d = blue([80., 128.], 12.);
     let base = DabBatch { stroke_id: StrokeId(1), style, damage: d.bounds(), stroke_end: false, ..batch(target) };
-    submit_ready(&mut r, FramePacket { dabs: &[d], dab_batches: &[base.clone()], ..packet(layer.scene(), extent) }).unwrap();
+    submit_ready(&mut r, FramePacket { dabs: &[d], dab_batches: std::slice::from_ref(&base), ..packet(layer.scene(), extent) }).unwrap();
     drain_gpu(&mut r, layer.scene(), extent);
     let now = web_time::Instant::now() + Duration::from_secs(5);
     r.wet.timeline_mut().stop();
@@ -2860,7 +2860,7 @@ fn abandoned_promotion_and_retry_match_clean_submission_including_capture_and_re
     let abandoned_rev = RasterRevision::pending();
     paint_mut(&mut retry_doc).raster = abandoned_rev.clone();
     retried.test.discard_frame = true;
-    submit_ready(&mut retried, FramePacket { dabs: &[d4], dab_batches: &[s3_retry.clone()], ..packet(retry_doc.scene(), extent) }).unwrap();
+    submit_ready(&mut retried, FramePacket { dabs: &[d4], dab_batches: std::slice::from_ref(&s3_retry), ..packet(retry_doc.scene(), extent) }).unwrap();
     assert!(!retried.test.discard_frame);
     assert!(abandoned_rev.failed(), "abandoned frame fails its pending revision");
     assert!(!retried.wet.target(tr).unwrap().state.momentum, "abandoned promotion must roll back per-wash momentum");

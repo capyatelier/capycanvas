@@ -481,7 +481,7 @@ fn switching_from_a_fine_round_to_broad_wash_reports_a_lost_brush_buffer() {
 #[test]
 fn all_twelve_watercolor_presets_resolve_to_a14_gpu_brush_records() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
-    let expected: [(DefaultBrushPreset, u32, f32, f32, f32, f32, f32, f32, f32, f32, f32); 12] = [
+    let expected = [
         (DefaultBrushPreset::WatercolorWash, 0, 8.0, 0.8, 0.5, 1.8, 1.0, 4.0, 1.0, 1.0, 1.0),
         (DefaultBrushPreset::Mop, 2, 20.0, 0.55, 0.45, 3.0, 0.8, 1.5, 0.5, 0.3, 0.5),
         (DefaultBrushPreset::WatercolorDetail, 0, 2.5, 0.7, 0.85, 1.5, 1.0, 4.0, 0.5, 0.5, 0.5),
@@ -525,7 +525,7 @@ fn all_twelve_watercolor_presets_resolve_to_a14_gpu_brush_records() {
         if strength == 0.0 {
             assert_eq!(gpu_dab.absorbance, [0.0; 3], "{preset:?} carries zero absorbance");
         } else {
-            let expected_r = -0.2f32.ln() * strength.powf(1.5) * (load * cap);
+            let expected_r = -0.2f32.ln() * f32::powf(strength, 1.5) * (load * cap);
             let stock_r = init.stock[0] * gpu_dab.absorbance[0];
             assert!((stock_r - expected_r).abs() / expected_r.max(1.0) < 1e-4, "{preset:?}: {stock_r} vs {expected_r}");
         }
@@ -757,7 +757,7 @@ fn the_step_reports_its_largest_change_and_the_borders_it_reaches() {
 fn an_epsilon_change_moves_the_bake_by_at_most_half_an_8_bit_step() {
     let h = Harness::new(false);
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
-    let baked = |perturb: &dyn Fn(&mut Cell)| {
+    let baked = |perturb: fn(&mut Cell)| {
         let mut layer = h.layer(&tiles);
         for &tile in &tiles {
             h.set_tile(&layer, tile, |[x, y]| {
@@ -768,13 +768,14 @@ fn an_epsilon_change_moves_the_bake_by_at_most_half_an_8_bit_step() {
         }
         tiles.map(|tile| bake_page(&h, &mut layer, tile))
     };
-    let before = baked(&|_| {});
-    let eps = super::wet::EPSILON;
-    let cases: [(&str, &dyn Fn(&mut Cell)); 4] = [
-        ("suspended", &|cell| for v in &mut cell.state[1..] { *v += eps / 1.8; }),
-        ("deposit", &|cell| for v in &mut cell.deposit[..3] { *v += eps / 1.8; }),
-        ("extent", &|cell| cell.deposit[3] += eps / 18.),
-        ("water", &|cell| cell.state[0] += eps / 4.),
+    let before = baked(|_| {});
+    const EPS: f32 = super::wet::EPSILON;
+    type Perturb = (&'static str, fn(&mut Cell));
+    let cases: [Perturb; 4] = [
+        ("suspended", |cell| for v in &mut cell.state[1..] { *v += EPS / 1.8; }),
+        ("deposit", |cell| for v in &mut cell.deposit[..3] { *v += EPS / 1.8; }),
+        ("extent", |cell| cell.deposit[3] += EPS / 18.),
+        ("water", |cell| cell.state[0] += EPS / 4.),
     ];
     for (name, perturb) in cases {
         let after = baked(perturb);
@@ -1725,7 +1726,7 @@ fn a_round_wash_fades_at_lift_without_a_second_patch_of_ink() {
         layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap();
     });
     let pixels = float_pixels(&h.r, &out);
-    let peak = |x: usize| pixels.chunks_exact(PAGE_SIZE as usize).map(|row| row[x][3]).fold(0., f32::max);
+    let peak = |x: usize| pixels.as_chunks::<{ PAGE_SIZE as usize }>().0.iter().map(|row| row[x][3]).fold(0., f32::max);
     assert!(peak(112) > 0.1, "the stroke body must paint");
     assert!(peak(144) < 1. / 255., "opacity at lift: {}", peak(144));
 }
@@ -1829,9 +1830,9 @@ fn dispatch_list_packs_4097_sentinels_and_last_chunk_runs_only_the_final_id() {
             [PITCH.div_ceil(8), PITCH.div_ceil(8), count]);
     };
     h.run_with_uploads(|encoder, uploads| {
-        uploads.write_mapped(&mut **encoder, &list.buffers[1], 0, DISPATCH_BYTES as u64,
+        uploads.write_mapped(encoder, &list.buffers[1], 0, DISPATCH_BYTES as u64,
             |mapped| crate::vector::fill_words(mapped, 0, poison.iter().copied())).unwrap();
-        list.write(&mut **encoder, uploads, &sentinels).unwrap();
+        list.write(encoder, uploads, &sentinels).unwrap();
         assert_eq!(list.counts, [DISPATCH_SLOTS as u32, 1]);
         let (last_buf, last_count) = list.chunks().last().unwrap();
         assert_eq!(last_count, 1);
@@ -1842,7 +1843,7 @@ fn dispatch_list_packs_4097_sentinels_and_last_chunk_runs_only_the_final_id() {
 
     fill(slot_a);
     h.run_with_uploads(|encoder, uploads| {
-        list.write(&mut **encoder, uploads, &[slot_b]).unwrap();
+        list.write(encoder, uploads, &[slot_b]).unwrap();
         assert_eq!(list.counts, [1]);
         let (first_buf, first_count) = list.chunks().next().unwrap();
         clear(encoder, first_buf, first_count);
@@ -1871,7 +1872,7 @@ fn compact_contact_selector_bounds_full_tail_and_empty_descriptors() {
     h.run_with_uploads(|encoder, uploads| {
         layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
         let poison = vec![a; DISPATCH_SLOTS];
-        uploads.write_mapped(&mut **encoder, &list.buffers[1], 0, DISPATCH_BYTES as u64,
+        uploads.write_mapped(encoder, &list.buffers[1], 0, DISPATCH_BYTES as u64,
             |mapped| crate::vector::fill_words(mapped, 0, poison.iter().copied())).unwrap();
         list.write_chunks(encoder, uploads, &slots, CONTACT_TILES).unwrap();
     });
@@ -4219,7 +4220,7 @@ fn split_dispatch_lists_deliver_flux_across_seam_before_settle() {
         _ => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX },
     });
     h.set_tile(&layer, [1, 0], |[x, y]| match (x, y) {
-        (64, 32) => Cell { state: [2.0, 0.923380494, 0., 0.], pops: [0., 0., 1.1111, 0.], deposit: [0.; 4], word: u32::MAX },
+        (64, 32) => Cell { state: [2.0, 0.923_380_5, 0., 0.], pops: [0., 0., 1.1111, 0.], deposit: [0.; 4], word: u32::MAX },
         _ => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX },
     });
     let s0 = layer.slot([0, 0]).unwrap();
@@ -4231,9 +4232,9 @@ fn split_dispatch_lists_deliver_flux_across_seam_before_settle() {
     });
     let recv = h.tile_rgba(&layer, 0, [0, 0])[32 * 64 + 63];
     let donor = h.tile_rgba(&layer, 0, [1, 0])[32 * 64];
-    assert_eq!(recv[1].to_bits(), 0.60009765625f32.to_bits(), "receiver at x=63 must receive exact flux from list 2 donor: got {}", recv[1]);
-    assert!((donor[1] - 0.323282838).abs() < 1e-6, "donor at x=64 red: got {}", donor[1]);
-    assert_eq!((donor[1] + recv[1]).to_bits(), 0.923380494f32.to_bits(), "split-list seam must conserve red bit-for-bit");
+    assert_eq!(recv[1].to_bits(), 0.600_097_66_f32.to_bits(), "receiver at x=63 must receive exact flux from list 2 donor: got {}", recv[1]);
+    assert!((donor[1] - 0.323_282_84).abs() < 1e-6, "donor at x=64 red: got {}", donor[1]);
+    assert_eq!((donor[1] + recv[1]).to_bits(), 0.923_380_5_f32.to_bits(), "split-list seam must conserve red bit-for-bit");
 }
 
 #[test]
@@ -4348,7 +4349,7 @@ fn activity_packing_preserves_sub_f16_rim_change_rounds_up_and_keeps_carry_word(
     h.run(|encoder| h.step(encoder, &mut layer, Tick { grow: false }, Look { drying: 0., rewet_lift: 1., pin: 0.7 }));
     let [_, _, change_bits, borders, _] = h.activity(&layer, layer.slot([0, 0]).unwrap());
     let change = f32::from_bits(change_bits);
-    assert!(change >= 2.47e-8 && change < 1. / 16384., "sub-f16 rim change must round up cleanly: {change:e}");
+    assert!((2.47e-8..1. / 16384.).contains(&change), "sub-f16 rim change must round up cleanly: {change:e}");
     assert_ne!(borders & 1, 0, "east rim border flag must survive packing: {borders:#x}");
 
     h.set_tile(&layer, [0, 0], |[x, y]| Cell {
@@ -4405,9 +4406,9 @@ fn activity_bound_covers_baked_pixel_change_on_alternating_east_population_fixtu
         float_pixels(&h.r, &out)
     };
     let cases = [
-        (0.35790628f32, 0.35748571f32, 0.12f32),
+        (0.35790628f32, 0.357_485_7_f32, 0.12f32),
         (0.3575629f32, 0.35714272f32, 0.005f32),
-        (0.3567225337f32, 0.35714272f32, 0.005f32),
+        (0.356_722_53_f32, 0.35714272f32, 0.005f32),
     ];
     for (water, peak, east_pop) in cases {
         let mut layer = h.layer_in(&[[0, 0]], [256, 256]);
@@ -4957,8 +4958,8 @@ fn a_spent_belly_source_leaves_other_colours_available_before_settlement() {
     init.tip_stock = [0.; 4];
     h.run_with_uploads(|enc, uploads| {
         layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
-        uploads.write_at(&mut **enc, &layer.brush_record, 4, &0f32.to_le_bytes()).unwrap();
-        uploads.write_at(&mut **enc, &layer.brush_record, 45 * 4, &0f32.to_le_bytes()).unwrap();
+        uploads.write_at(enc, &layer.brush_record, 4, &0f32.to_le_bytes()).unwrap();
+        uploads.write_at(enc, &layer.brush_record, 45 * 4, &0f32.to_le_bytes()).unwrap();
         layer.inject_stroke(enc, uploads, 0, &[d], false, false).unwrap();
         layer.inject_stroke(enc, uploads, 0, &[d], false, false).unwrap();
     });
@@ -4986,7 +4987,7 @@ fn signed_brush_totals_preserve_tip_stock_and_round_once_when_committed() {
     let bytes: Vec<_> = totals.iter().flatten().flat_map(|word| word.to_le_bytes()).collect();
     h.run_with_uploads(|enc, uploads| {
         layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
-        uploads.write_at(&mut **enc, &layer.brush_delta, 0, &bytes).unwrap();
+        uploads.write_at(enc, &layer.brush_delta, 0, &bytes).unwrap();
         layer.dispatch(enc, Entry::DabCommitBrush, &[
             layer.brush_record.as_entire_binding(), layer.brush_delta.as_entire_binding(),
             layer.dab_meta([0; 4]).unwrap().as_entire_binding(),
@@ -5215,8 +5216,8 @@ fn hair_shear_follows_open_faces_across_closed_selection() {
         });
         let st = h.tile_rgba(&layer, 0, [0, 0]);
         let br = read_brush_record(&h, &layer, 0);
-        let left = st.chunks_exact(64).flat_map(|row| &row[..33]).map(|s| s[1]).fold(0., f32::max);
-        let wall = st.chunks_exact(64).map(|row| row[33][1]).fold(0., f32::max);
+        let left = st.as_chunks::<64>().0.iter().flat_map(|row| &row[..33]).map(|s| s[1]).fold(0., f32::max);
+        let wall = st.as_chunks::<64>().0.iter().map(|row| row[33][1]).fold(0., f32::max);
         let total = st.iter().map(|s| f64::from(s[1])).sum::<f64>();
         if closed {
             assert_eq!(left, 0., "hair shear must not pull red across the closed selection: {left}");
@@ -5354,7 +5355,7 @@ fn ridge_seam_conservation_and_shear_zero_after_sum() {
     let st2 = h.tile_rgba(&layer, 0, [2, 0]);
     let col62 = st1[32 * 64 + 62][1];
     let col63 = st1[32 * 64 + 63][1];
-    let col64 = st2[32 * 64 + 0][1];
+    let col64 = st2[32 * 64][1];
     assert!(
         (col63 - col62).abs() < 0.01 && (col64 - col63).abs() < 0.01,
         "stale flux_a halo must not create vertical tile-seam drop: col62={col62}, col63={col63}, col64={col64}",
@@ -5662,7 +5663,7 @@ fn dry_brush_holes_follow_the_height_of_the_paper_shoulder() {
         h.run_with_uploads(|enc, uploads| layer.open_brush(enc, uploads, 0, &init, tip).unwrap());
         let link = slot_copy(&layer.atlas.link.texture, layer.slot([0, 0]).unwrap(), CellPitch::Fine);
         let mut paper = h.read_region(link, SLOT_EXTENT);
-        for (i, cell) in paper.chunks_exact_mut(8).enumerate() {
+        for (i, cell) in paper.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             cell[3] = if i % 64 < 32 { 32 } else { crest };
         }
         h.r.queue.write_texture(link, &paper,
@@ -6089,7 +6090,7 @@ fn moving_one_puddle_leaves_water_across_dry_paper_at_rest() {
     let tiles = [[0, 0], [1, 0]];
     let mut layer = h.layer_in(&tiles, [512, 256]);
     for &tile in &tiles {
-        h.set_tile(&layer, tile, |[x, _]| prewet(if x < 45 || x >= 75 { 2.0 } else { 0.0 }, 0.0));
+        h.set_tile(&layer, tile, |[x, _]| prewet(if !(45..75).contains(&x) { 2.0 } else { 0.0 }, 0.0));
     }
     layer.push_coarse_forces(&[CoarseForce::from_velocity([37., 32.], 8., [1., 0.], 1.0)]);
     for _ in 0..8 { run_coarse_only(&h, &mut layer); }
@@ -6491,10 +6492,12 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
     h.set_tile(&live, [1, 0], |_| Cell { state: [1.5, 0., 0.7, 0.2], pops: [0.25; 4], deposit: [0.; 4], word: u32::MAX });
     let before = h.totals(&live, &tiles);
     h.steps(&mut live, 0..3, TRANSPORT);
-    for c in 0..4 { assert!((h.totals(&live, &tiles)[c] - before[c]).abs() < 1e-3); }
+    let after = h.totals(&live, &tiles);
+    for (&actual, &expected) in after.iter().zip(&before) { assert!((actual - expected).abs() < 1e-3); }
     live.push_coarse_forces(&[CoarseForce::from_velocity([32., 16.], 8., [1.5, 0.2], 1.)]);
     h.steps(&mut live, 3..8, TRANSPORT);
-    for c in 1..4 { assert!((h.totals(&live, &tiles)[c] - before[c]).abs() < 1e-2); }
+    let after = h.totals(&live, &tiles);
+    for (&actual, &expected) in after[1..].iter().zip(&before[1..]) { assert!((actual - expected).abs() < 1e-2); }
     h.assert_mobile_water_fits(&live, &tiles);
     let snap = h.run(|enc| history::Fields::capture(&live, enc));
     let mut rewound = h.run(|enc| snap.restore(&h.r.device, enc, &tiles).unwrap());
@@ -6617,7 +6620,7 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
 fn coarse_packed_bake_matches_direct_across_subcell_phases_ramps_seams_corners_selection_and_binary() {
     let pitch = CellPitch::Coarse;
     let h = Harness::new(false);
-    let compare = |l: &mut WetLayer, tile: [u32; 2], finish: Finish, rect: crate::PixelRect| -> (Vec<[f32; 4]>, Vec<[f32; 4]>, (f32, u32, u32, [f32; 4], [f32; 4])) {
+    let compare = |l: &mut WetLayer, tile: [u32; 2], finish: Finish, rect: crate::PixelRect| {
         let out_p = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
         let out_d = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
         h.run_with_uploads(|e, u| {
@@ -6928,7 +6931,8 @@ fn half_load_round_wash_preserves_inner_ring_suction_pickup() {
     }
     let slot = actual.slot([0, 0]).unwrap();
     let body_blocks: std::collections::BTreeSet<u32> = actual.contact_list_keys(&h.r.device, &h.r.queue, LIST_BODY).into_iter().collect();
-    let probe_block = (slot << 6) | ((47u32 / 8) << 3) | (7u32 / 8);
+    let (probe_x, probe_y) = (7u32, 47u32);
+    let probe_block = (slot << 6) | ((probe_y / 8) << 3) | (probe_x / 8);
     assert!(!body_blocks.contains(&probe_block), "cell (7,47) must lie outside LIST_BODY");
     for field in 0..3 {
         let a = h.tile_rgba(&actual, field, [0, 0]);
@@ -6969,7 +6973,7 @@ fn disjoint_ridges_ignore_prior_span_drive_and_bead_publishes_without_ridge() {
         let side = pitch.slot_cells();
         let origin = wgpu::Origin3d { x: (s % ATLAS_SLOTS) * side, y: (s / ATLAS_SLOTS) * side, z: 0 };
         let raw = h.read_region(wgpu::TexelCopyTextureInfo { origin, ..layer.atlas.act_r32.texture.as_image_copy() }, pitch.slot_extent());
-        raw.chunks_exact(4).map(|b| f32::from_bits(u32::from_le_bytes(b.try_into().unwrap()))).collect()
+        raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect()
     };
 
     for pitch in [CellPitch::Fine, CellPitch::Coarse] {
@@ -7403,7 +7407,7 @@ fn carry_free_water_mask_matches_contact_capacity_at_rounding_boundaries() {
         let slot = layer.slot([0, 0]).unwrap();
         let raw = h.read_region(slot_copy(&layer.atlas.link.texture, slot, CellPitch::Fine), CellPitch::Fine.slot_extent());
         let mut out = Vec::with_capacity(raw.len());
-        for (i, chunk) in raw.chunks_exact(8).enumerate() {
+        for (i, chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
             let x = i % side;
             let y = i / side;
             let w0 = (u32::from_le_bytes(chunk[..4].try_into().unwrap()) & !255u32) | (byte_at(x, y) & 255u32);
@@ -7453,7 +7457,7 @@ fn carry_free_water_mask_matches_contact_capacity_at_rounding_boundaries() {
             h.run_with_uploads(|enc, uploads| layer.prepare(enc, uploads).unwrap());
             write_paper_bytes(layer, byte_at);
             h.set_tile(layer, [0, 0], |[x, y]| {
-                let blk = (((y / 8) as u32) << 3) | ((x / 8) as u32);
+                let blk = ((y / 8) << 3) | (x / 8);
                 let w = if probe_body.contains(&blk) { 1.125 } else { halo_w };
                 Cell { state: [w, 0.4, 0.2, 0.1], pops: [w / 6.0; 4], deposit: [0.05, 0.05, 0.05, 1.5], word: u32::MAX }
             });
@@ -7646,7 +7650,7 @@ fn broad_2048px_wash_exceeding_4096_blocks_consumes_full_disp_mask_bit_exact() {
         let link_size = layer.atlas.link.texture.size();
         let link_raw = h.read_region(layer.atlas.link.texture.as_image_copy(), link_size);
         let mut link_out = Vec::with_capacity(link_raw.len());
-        for chunk in link_raw.chunks_exact(8) {
+        for chunk in link_raw.as_chunks::<8>().0 {
             let w0 = (u32::from_le_bytes(chunk[..4].try_into().unwrap()) & !255u32) | 128u32;
             link_out.extend_from_slice(&w0.to_le_bytes());
             link_out.extend_from_slice(&chunk[4..8]);
@@ -7714,7 +7718,7 @@ fn broad_2048px_wash_exceeding_4096_blocks_consumes_full_disp_mask_bit_exact() {
         ridge_mask,
         "consumed ridge key set must equal full ridge mask",
     );
-    assert!(shear_mask.len() > 0, "broad wash must exercise active shear blocks");
+    assert!(!shear_mask.is_empty(), "broad wash must exercise active shear blocks");
     assert_eq!(shear_keys.len(), shear_mask.len(), "each active shear key must appear once");
     assert_eq!(
         shear_keys.iter().copied().collect::<std::collections::BTreeSet<_>>(),
@@ -7795,7 +7799,7 @@ fn loaded_fast_wet_contact_cache_matches_uncached_at_low_tooth() {
                 let link_size = layer.atlas.link.texture.size();
                 let raw_link = h.read_region(layer.atlas.link.texture.as_image_copy(), link_size);
                 let mut patched = Vec::with_capacity(raw_link.len());
-                for chunk in raw_link.chunks_exact(8) {
+                for chunk in raw_link.as_chunks::<8>().0 {
                     let w0 = (u32::from_le_bytes(chunk[..4].try_into().unwrap()) & 0x00ff_ffff) | (tooth_byte << 24);
                     patched.extend_from_slice(&w0.to_le_bytes());
                     patched.extend_from_slice(&chunk[4..8]);
@@ -7833,7 +7837,7 @@ fn loaded_fast_wet_contact_cache_matches_uncached_at_low_tooth() {
             }
             assert_eq!(act_br, exp_br, "{pitch:?} tooth {tooth_byte} brush record differed from uncached contact");
 
-            let changed_cells = bad_fields[0].chunks_exact(16).zip(exp_fields[0].chunks_exact(16))
+            let changed_cells = bad_fields[0].as_chunks::<16>().0.iter().zip(exp_fields[0].as_chunks::<16>().0)
                 .filter(|(a, b)| a != b).count();
             let changed_br = bad_br.iter().zip(&exp_br).filter(|(a, b)| a != b).count();
             if tooth_byte == 0 {

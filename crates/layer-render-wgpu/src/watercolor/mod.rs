@@ -3102,8 +3102,8 @@ impl WetLayer {
         };
         for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
             if count == 0 { continue; }
-            for i in 0..CONTACT_LISTS as usize {
-                totals[i] += read_dim_z(list, i as u64 * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64);
+            for (i, total) in totals[..CONTACT_LISTS as usize].iter_mut().enumerate() {
+                *total += read_dim_z(list, i as u64 * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64);
             }
         }
         totals[4] = read_dim_z(&self.disp_state, DISP_RIDGE_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64);
@@ -3125,8 +3125,8 @@ impl WetLayer {
             crate::test_support::complete_device(device);
             let data = staging.slice(..).get_mapped_range().unwrap();
             let n = u32::from_le_bytes(data[DISPATCH_BYTES + 8..DISPATCH_BYTES + 12].try_into().unwrap()) as usize;
-            for chunk in data[..n * 4].chunks_exact(4) {
-                keys.push(u32::from_le_bytes(chunk.try_into().unwrap()) & 0x7fff_ffff);
+            for &chunk in data[..n * 4].as_chunks::<4>().0 {
+                keys.push(u32::from_le_bytes(chunk) & 0x7fff_ffff);
             }
             drop(data);
             staging.unmap();
@@ -3185,7 +3185,7 @@ impl WetLayer {
         let data = staging.slice(..).get_mapped_range().unwrap();
         let word_off = if is_ridge { 4 } else { 0 };
         let mut out = BTreeSet::new();
-        for (slot, chunk) in data.chunks_exact(DISP_MASK_BYTES as usize).enumerate() {
+        for (slot, chunk) in data.as_chunks::<{ DISP_MASK_BYTES as usize }>().0.iter().enumerate() {
             let lo = u32::from_le_bytes(chunk[word_off * 4..word_off * 4 + 4].try_into().unwrap());
             let hi = u32::from_le_bytes(chunk[(word_off + 1) * 4..(word_off + 1) * 4 + 4].try_into().unwrap());
             let bits = u64::from(lo) | (u64::from(hi) << 32);
