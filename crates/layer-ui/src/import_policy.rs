@@ -272,8 +272,47 @@ impl ImportedDocument {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn package_backing(input: &mut impl Read, limit: u64, cancelled: &AtomicBool) -> Result<layer_core::package::ImmutableBacking, String> {
-    layer_core::package::transport::spool(input, layer_core::temp_files::directory()?, limit, cancelled)
+fn package_backing_in<E: std::fmt::Display>(
+    input: &mut impl Read,
+    directory: &std::path::Path,
+    limit: u64,
+    chunk_bytes: u64,
+    budget: layer_core::package::storage_budget::StorageBudget,
+    sample_facts: impl FnOnce(
+        &std::path::Path,
+    ) -> Result<layer_core::package::storage_budget::StorageFacts, E>,
+    cancelled: &AtomicBool,
+) -> Result<layer_core::package::ImmutableBacking, String> {
+    layer_core::package::spool::BoundedSpool::new(
+        layer_core::package::spool::SpoolDestination::Temporary {
+            directory,
+            prefix: "package",
+        },
+        limit,
+        chunk_bytes,
+        budget,
+        sample_facts,
+    )
+    .map_err(|err| err.to_string())?
+    .copy(input, cancelled)
+    .map_err(|err| err.to_string())?
+    .into_backing()
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn package_backing(
+    input: &mut impl Read,
+    limit: u64,
+    cancelled: &AtomicBool,
+) -> Result<layer_core::package::ImmutableBacking, String> {
+    package_backing_in(
+        input,
+        layer_core::temp_files::directory()?,
+        limit,
+        layer_core::package::spool::SPOOL_CHUNK_BYTES,
+        layer_core::package::storage_budget::StorageBudget::process(),
+        layer_core::package::storage_budget::storage_facts_for_path,
+        cancelled,
+    )
 }
 #[cfg(target_arch = "wasm32")]
 fn package_backing(input: &mut impl Read, limit: u64, cancelled: &AtomicBool) -> Result<layer_core::package::ImmutableBacking, String> {
@@ -326,6 +365,7 @@ pub fn read_import_with_decoder<R:Read+Seek>(
         photo_limits,
         cancelled,
         decode,
+        package_backing,
         layer_psd::import_psd_reader,
     )
 }
@@ -349,6 +389,7 @@ pub fn read_import_backing(
         photo_limits,
         cancelled,
         read_photo_reserved,
+        package_backing,
         move |_reader, psd_name, psd_limits, cancel| {
             let source = layer_psd::Source::new(BackingPsdSource { backing: psd_backing });
             layer_psd::import_psd_source(source, psd_name, psd_limits, cancel)
@@ -401,6 +442,7 @@ fn read_import_input<R:Read+Seek>(
     photo_limits: layer_color::photo::DecodeLimits,
     cancelled:&AtomicBool,
     decode:impl FnOnce(BufReader<R>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
+    spool_master:impl FnOnce(&mut BufReader<R>,u64,&AtomicBool)->Result<layer_core::package::ImmutableBacking,String>,
     open_psd:impl FnOnce(BufReader<R>,&str,&layer_psd::PsdImportLimits,&AtomicBool)->Result<layer_psd::PsdImportOutcome,layer_psd::PsdImportError>,
 ) -> Result<ImportOutcome, String> {
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
@@ -415,7 +457,7 @@ fn read_import_input<R:Read+Seek>(
     let project = match source {
         ImportSource::Master => {
             let limit = source.input_bytes_limit(project_limits, photo_limits);
-            let backing = match input.backing {Some(backing)=>backing,None=>package_backing(&mut reader,limit,cancelled)?};
+            let backing = match input.backing {Some(backing)=>backing,None=>spool_master(&mut reader,limit,cancelled)?};
             let outcome = layer_core::package::codec::open(backing, project_limits, cancelled)?;
             match &outcome {
                 layer_core::package::codec::OpenOutcome::Preserved {reason,..}
@@ -1589,5 +1631,224 @@ mod tests {
         )
         .expect("backing Open must also stream PSD within budget");
         assert!(matches!(backing_outcome, ImportOutcome::Editable(_)));
+    }
+
+    #[test]
+    fn read_import_accepts_borrowed_non_send_reader_for_psd() {
+        use std::marker::PhantomData;
+
+        struct BorrowedReader<'a> {
+            inner: std::io::Cursor<&'a [u8]>,
+            _not_send: PhantomData<*const ()>,
+        }
+        impl Read for BorrowedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for BorrowedReader<'_> {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let mut builder = psd_format::PsdBuilder::new(8, 8);
+        builder.push_layer(psd_format::LayerSpec::new(
+            "Layer",
+            0,
+            0,
+            8,
+            8,
+            psd_format::PixelData::Rgba8([10, 20, 220, 255].repeat(64)),
+        ));
+        let psd_bytes = builder.to_bytes().unwrap();
+
+        let outcome = read_import(
+            BorrowedReader {
+                inner: std::io::Cursor::new(psd_bytes.as_slice()),
+                _not_send: PhantomData,
+            },
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("borrowed.psd"),
+            ProjectLimits::for_import(),
+            photo_limits(),
+            &AtomicBool::new(false),
+        )
+        .expect("read_import must not require Send or 'static");
+        let ImportOutcome::Editable(imported) = outcome else {
+            panic!("expected editable PSD outcome");
+        };
+        assert_eq!(imported.source, ImportSource::Psd);
+        assert_eq!(imported.project.composition().size, [8, 8]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_streamed_capy_open_over_reserved_space_refused_before_eof() {
+        use layer_core::package::storage_budget::{
+            RESERVE_HEADROOM, STORAGE_UNAVAILABLE, StorageBudget, StorageFacts,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingStream {
+            inner: std::io::Cursor<Vec<u8>>,
+            bytes_read: Arc<AtomicUsize>,
+            hit_eof: Arc<AtomicBool>,
+        }
+        impl Read for CountingStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                if n == 0 {
+                    self.hit_eof.store(true, Ordering::Relaxed);
+                } else {
+                    self.bytes_read.fetch_add(n, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for CountingStream {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let extent = [128u32, 128u32];
+        let mut builder = SourceBuilder::new(
+            extent,
+            SourceInterpretation {
+                channels: SourceChannels::Rgba,
+                depth: SampleDepth::U8,
+                profile: ColorProfile::Builtin(RgbSpace::Srgb),
+                profile_assumed: false,
+            },
+            4 * 1024 * 1024,
+        )
+        .unwrap();
+        let mut state = 0x1234_5678u32;
+        let mut row = vec![0u8; (extent[0] * 4) as usize];
+        for _ in 0..extent[1] {
+            for px in row.as_chunks_mut::<4>().0 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                px[0] = (state >> 24) as u8;
+                px[1] = (state >> 16) as u8;
+                px[2] = (state >> 8) as u8;
+                px[3] = 255;
+            }
+            builder.push_row(&row).unwrap();
+        }
+        let source = builder.finish().unwrap();
+        let doc = layer_color::photo_project(
+            source,
+            layer_core::PhotoMetadata::default(),
+            "Streamed".into(),
+            SampleDepth::U8,
+        )
+        .unwrap();
+        let capy_bytes = native_bytes(&doc);
+        assert!(capy_bytes.len() > 24 * 1024, "fixture too small: {}", capy_bytes.len());
+
+        let dir = std::env::temp_dir().join(format!(
+            "capy-open-stream-budget-{}",
+            layer_core::PortableId::random()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let chunk_bytes = 4096u64;
+        let budget = StorageBudget::default();
+        let scope = "vol-native-capy-open".to_string();
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let hit_eof = Arc::new(AtomicBool::new(false));
+        let stream = CountingStream {
+            inner: std::io::Cursor::new(capy_bytes.clone()),
+            bytes_read: Arc::clone(&bytes_read),
+            hit_eof: Arc::clone(&hit_eof),
+        };
+        let err = read_import_input(
+            ImportInput { reader: stream, backing: None },
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("streamed.capy"),
+            ProjectLimits::default(),
+            photo_limits(),
+            &AtomicBool::new(false),
+            read_photo_reserved,
+            |reader, limit, cancel| {
+                package_backing_in(
+                    reader,
+                    &dir,
+                    limit,
+                    chunk_bytes,
+                    budget.clone(),
+                    |_| -> Result<StorageFacts, String> {
+                        Ok(StorageFacts {
+                            scope: scope.clone(),
+                            available_bytes: Some(RESERVE_HEADROOM + chunk_bytes),
+                            epoch: budget.sample_epoch(),
+                        })
+                    },
+                    cancel,
+                )
+            },
+            layer_psd::import_psd_reader,
+        )
+        .err()
+        .expect("streamed .capy open exceeding reserved space must fail");
+        assert_eq!(err, STORAGE_UNAVAILABLE);
+        assert!(!hit_eof.load(Ordering::Relaxed));
+        assert!(
+            bytes_read.load(Ordering::Relaxed) < capy_bytes.len(),
+            "must refuse before EOF, read {} of {}",
+            bytes_read.load(Ordering::Relaxed),
+            capy_bytes.len()
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(budget.removal(&scope).0, chunk_bytes);
+
+        let roomy_budget = StorageBudget::default();
+        let roomy_scope = "vol-native-capy-open-ok".to_string();
+        let ok_outcome = read_import_input(
+            ImportInput {
+                reader: std::io::Cursor::new(capy_bytes.clone()),
+                backing: None,
+            },
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("streamed.capy"),
+            ProjectLimits::default(),
+            photo_limits(),
+            &AtomicBool::new(false),
+            read_photo_reserved,
+            |reader, limit, cancel| {
+                package_backing_in(
+                    reader,
+                    &dir,
+                    limit,
+                    chunk_bytes,
+                    roomy_budget.clone(),
+                    |_| -> Result<StorageFacts, String> {
+                        Ok(StorageFacts {
+                            scope: roomy_scope.clone(),
+                            available_bytes: Some(
+                                RESERVE_HEADROOM + capy_bytes.len() as u64 + chunk_bytes * 2,
+                            ),
+                            epoch: roomy_budget.sample_epoch(),
+                        })
+                    },
+                    cancel,
+                )
+            },
+            layer_psd::import_psd_reader,
+        )
+        .expect("streamed .capy within reserved space must open");
+        let ImportOutcome::Editable(imported) = ok_outcome else {
+            panic!("expected editable .capy outcome");
+        };
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        drop(imported);
+        assert_eq!(roomy_budget.removal(&roomy_scope).0, capy_bytes.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

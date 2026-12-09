@@ -4577,8 +4577,18 @@ fn psd_import_report_compare_flattened_and_layer_notes_in_light_and_dark() {
             })
         };
         let sync_present = || {
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    headless.advance_frame();
+                    app.sync_ui();
+                    app.ui_settled()
+                }),
+                "{theme:?}: UI transitions settled"
+            );
+            if snapshot(&headless).gallery.screen == layer_ui::gallery::ScreenMode::Canvas {
+                headless.wait_idle(Duration::from_secs(10)).unwrap();
+            }
             app.sync_ui();
-            headless.wait_settled(Duration::from_secs(10)).unwrap();
         };
         let wait_label = |label: &str| {
             let mut found = None;
@@ -4927,6 +4937,434 @@ fn psd_import_report_compare_flattened_and_layer_notes_in_light_and_dark() {
         phone.wait_settled(Duration::from_secs(10)).unwrap();
         save_shot(&phone, &format!("phone-{tag}-3-drawer-footer"));
         phone.close();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn psd_gallery_import_summary_tile_marks_first_open_and_first_save_in_light_and_dark() {
+    use accesskit::ActionRequest;
+    use ctk_runtime::services::FileChoice;
+    use layer_ui::gallery::{GalleryAction, GalleryImportGroupKind, ScreenMode};
+    use layer_ui::{CommandId, ExportFormat, NoticeActionId, Theme, UiAction};
+    use layer_ui_owner::FileHandle;
+    use psd_format::{LayerSpec, PixelData, PsdBuilder, TaggedBlock, Version};
+
+    let dir = std::env::temp_dir().join(format!("capy-m4-journey-{}", layer_core::PortableId::random()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let src = dir.join("source");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let hero_psd = src.join("HeroPoster.psd");
+    let mut hero_builder = PsdBuilder::new(96, 96);
+    hero_builder.push_layer(LayerSpec::new(
+        "Red Base",
+        0,
+        0,
+        96,
+        96,
+        PixelData::Rgba8([210, 30, 30, 255].repeat(96 * 96)),
+    ));
+    let mut knockout = LayerSpec::new(
+        "Knockout Layer",
+        0,
+        0,
+        96,
+        96,
+        PixelData::Rgba8([210, 30, 30, 255].repeat(96 * 96)),
+    );
+    knockout.extra_blocks.push(TaggedBlock::knockout(1));
+    hero_builder.push_layer(knockout);
+    hero_builder.composite(PixelData::Rgba8([0, 225, 235, 255].repeat(96 * 96)));
+    std::fs::write(&hero_psd, hero_builder.to_bytes().unwrap()).unwrap();
+
+    let clean_psb = src.join("CleanStudy.psb");
+    let mut clean_builder = PsdBuilder::new(96, 96).version(Version::Psb);
+    clean_builder.push_layer(LayerSpec::new(
+        "Blue Layer",
+        0,
+        0,
+        96,
+        96,
+        PixelData::Rgba8([35, 95, 220, 255].repeat(96 * 96)),
+    ));
+    clean_builder.composite(PixelData::Rgba8([35, 95, 220, 255].repeat(96 * 96)));
+    std::fs::write(&clean_psb, clean_builder.to_bytes().unwrap()).unwrap();
+
+    let broken_psd = src.join("Broken.psd");
+    std::fs::write(&broken_psd, b"8BPS\x00\x01corrupted-psd-file").unwrap();
+
+    let notes_txt = src.join("notes.txt");
+    std::fs::write(&notes_txt, b"reference notes").unwrap();
+
+    let ds_store = src.join(".DS_Store");
+    std::fs::write(&ds_store, b"finder").unwrap();
+
+    let hero_bytes = std::fs::read(&hero_psd).unwrap();
+    let opened_psd = src.join("OpenedSketch.psd");
+    std::fs::copy(&hero_psd, &opened_psd).unwrap();
+    let opened_original_bytes = std::fs::read(&opened_psd).unwrap();
+
+    struct GatedPlatformFile {
+        name: String,
+        bytes: Vec<u8>,
+        gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl ctk_runtime::services::PlatformFile for GatedPlatformFile {
+        fn name(&self) -> &str { &self.name }
+        fn uri(&self) -> &str { &self.name }
+        fn local_path(&self) -> Option<&std::path::Path> { None }
+        fn read(&self) -> std::io::Result<Box<dyn ctk_runtime::services::ReadSeek>> {
+            let (lock, cvar) = &*self.gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                let (guard, timeout) = cvar.wait_timeout(released, Duration::from_secs(15)).unwrap();
+                released = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            Ok(Box::new(std::io::Cursor::new(self.bytes.clone())))
+        }
+        fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+        }
+    }
+    struct ReleaseOnDrop(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl ReleaseOnDrop {
+        fn release(&self) {
+            let (lock, cvar) = &*self.0;
+            let mut released = lock.lock().unwrap();
+            *released = true;
+            cvar.notify_all();
+        }
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) { self.release(); }
+    }
+
+    let shots_dir = std::env::var_os("CAPY_SIDEBAR_SHOTS_DIR")
+        .or_else(|| std::env::var_os("CAPY_M4_SHOTS_DIR"))
+        .map(std::path::PathBuf::from);
+    if let Some(shots) = shots_dir.as_ref() {
+        let _ = std::fs::create_dir_all(shots);
+    }
+    let save_shot = |headless: &HeadlessApp, name: &str| {
+        let Some(shots) = shots_dir.as_ref() else { return };
+        let (ext, main_bgra) = headless.readback_main_bgra8().unwrap();
+        let canvas = headless.readback_canvas_bgra8().filter(|(cext, _)| *cext == ext);
+        let mut rgba = Vec::with_capacity(main_bgra.len());
+        if let Some((_, canvas_bgra)) = canvas {
+            for (fg, bg) in main_bgra.as_chunks::<4>().0.iter().zip(canvas_bgra.as_chunks::<4>().0) {
+                let fa = u16::from(fg[3]);
+                let inv = 255 - fa;
+                let r = (u16::from(fg[2]) + (u16::from(bg[2]) * inv + 127) / 255).min(255) as u8;
+                let g = (u16::from(fg[1]) + (u16::from(bg[1]) * inv + 127) / 255).min(255) as u8;
+                let b = (u16::from(fg[0]) + (u16::from(bg[0]) * inv + 127) / 255).min(255) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        } else {
+            for px in main_bgra.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        let file = std::fs::File::create(shots.join(format!("{name}.png"))).unwrap();
+        let mut encoder = png::Encoder::new(file, ext[0], ext[1]);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+    };
+
+    for (phone, form, size, scale) in [
+        (false, "desktop", [1440, 900], 1.0f64),
+        (true, "phone", [390, 844], 2.0f64),
+    ] {
+      for theme in [Theme::Dark, Theme::Light] {
+        let tag = match theme { Theme::Dark => "dark", Theme::Light => "light" };
+        let roots = layer_ui_owner::StorageRoots::within(&dir.join(format!("storage-{form}-{tag}")));
+        let gallery_dir = roots.fallback_gallery();
+
+        let mut config = HeadlessAppConfig::default()
+            .with_initial_size(size)
+            .with_scale(scale)
+            .with_storage_roots(roots.clone());
+        if phone {
+            config = config.with_form_factor(ctk_runtime::platform::FormFactor::Phone);
+        }
+        let headless = HeadlessApp::launch(config)
+            .expect("launch headless app with gallery");
+        let app = headless.app();
+        let chooser = headless.services();
+
+        let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| {
+            headless.wait_until(Duration::from_secs(30), || {
+                headless.advance_frame();
+                app.shared
+                    .model
+                    .snapshot
+                    .load()
+                    .as_ref()
+                    .as_ref()
+                    .is_some_and(|s| done(s))
+            })
+        };
+        let sync_present = || {
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    headless.advance_frame();
+                    app.sync_ui();
+                    app.ui_settled()
+                }),
+                "{form} {theme:?}: UI transitions settled"
+            );
+            if snapshot(&headless).gallery.screen == layer_ui::gallery::ScreenMode::Canvas {
+                headless.wait_idle(Duration::from_secs(10)).unwrap();
+            }
+            app.sync_ui();
+        };
+        let click_label = |label: &str| {
+            let mut found = None;
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    app.sync_ui();
+                    headless.advance_frame();
+                    found = headless.accessibility().latest_tree().and_then(|tree| {
+                        tree.nodes
+                            .iter()
+                            .find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some(label))
+                            .map(|(id, _)| *id)
+                    });
+                    found.is_some()
+                }),
+                "{form} {theme:?}: missing button '{label}'"
+            );
+            assert!(headless.accessibility().send_action(ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: found.unwrap(),
+                data: None,
+            }));
+        };
+
+        headless.wait_gallery_ready(Duration::from_secs(30)).unwrap();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        assert!(settled(&|s| s.settings.theme == theme), "{form} {theme:?}: applies theme");
+        sync_present();
+
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release_guard = ReleaseOnDrop(std::sync::Arc::clone(&gate));
+        chooser.answer(FileChoice::Selected(vec![
+            FileHandle::local(&ds_store),
+            FileHandle::local(&clean_psb),
+            FileHandle::new(GatedPlatformFile {
+                name: "HeroPoster.psd".into(),
+                bytes: hero_bytes.clone(),
+                gate: std::sync::Arc::clone(&gate),
+            }),
+            FileHandle::local(&broken_psd),
+            FileHandle::local(&notes_txt),
+        ]));
+        app.dispatch(UiAction::Gallery { action: GalleryAction::Import }).unwrap();
+        assert!(
+            settled(&|s| s.gallery.import_progress.as_ref().is_some_and(|p| p.current == 2 && p.total == 4)),
+            "{form} {theme:?}: Import progress row shows Importing 2 of 4"
+        );
+        sync_present();
+        let progress_tree = headless.accessibility().latest_tree().unwrap();
+        assert!(
+            progress_tree.nodes.iter().any(|(_, n)| n.author_id() == Some("gallery-import-cancel")),
+            "{form} {theme:?}: Import progress row exposes Cancel button"
+        );
+        save_shot(&headless, &format!("{form}-{tag}-1-import-progress"));
+        release_guard.release();
+
+        assert!(
+            settled(&|s| s.gallery.import_summary.is_some() && s.gallery.import_progress.is_none()),
+            "{form} {theme:?}: Import Summary opens after batch import"
+        );
+        sync_present();
+
+        let requests = chooser.chooser_requests();
+        assert!(requests[0].filters[0].extensions.contains(&"psd"));
+        assert!(requests[0].filters[0].extensions.contains(&"psb"));
+
+        let summary = snapshot(&headless).gallery.import_summary.clone().unwrap();
+        assert_eq!(summary.title, "Imported 2 drawings");
+        assert_eq!(summary.subtitle, "From 4 files");
+        assert_eq!(summary.groups.iter().map(|g| g.count).sum::<usize>(), 4);
+        assert!(summary.groups.iter().any(|g| g.kind == GalleryImportGroupKind::WithChanges && g.count == 1));
+        assert!(summary.groups.iter().any(|g| g.kind == GalleryImportGroupKind::WithAllLayers && g.count == 1));
+        assert!(summary.groups.iter().any(|g| {
+            g.kind == GalleryImportGroupKind::CouldNotImport
+                && g.count == 1
+                && g.items[0].label == "Broken.psd"
+                && g.items[0].detail == "The file is damaged"
+        }));
+        assert!(summary.groups.iter().any(|g| {
+            g.kind == GalleryImportGroupKind::NotDrawingsOrImages
+                && g.count == 1
+                && g.items[0].label == "notes.txt"
+        }));
+        save_shot(&headless, &format!("{form}-{tag}-2-summary"));
+
+        click_label("Done");
+        assert!(settled(&|s| s.gallery.import_summary.is_none()));
+        sync_present();
+
+        let snap = snapshot(&headless);
+        let hero_item = snap
+            .gallery
+            .items
+            .iter()
+            .enumerate()
+            .find_map(|(idx, item)| match item {
+                layer_ui::gallery::GalleryItem::Drawing(d) if d.name == "HeroPoster" => Some((idx, d.clone())),
+                _ => None,
+            })
+            .expect("HeroPoster tile in Drawings");
+        let clean_item = snap
+            .gallery
+            .items
+            .iter()
+            .enumerate()
+            .find_map(|(idx, item)| match item {
+                layer_ui::gallery::GalleryItem::Drawing(d) if d.name == "CleanStudy" => Some((idx, d.clone())),
+                _ => None,
+            })
+            .expect("CleanStudy tile in Drawings");
+        assert!(hero_item.1.has_import_notes);
+        assert!(!clean_item.1.has_import_notes);
+
+        let hero_mark_author = format!("gallery-item-{}-import-note", hero_item.0);
+        let clean_mark_author = format!("gallery-item-{}-import-note", clean_item.0);
+        let tree = headless.accessibility().latest_tree().unwrap();
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.author_id() == Some(hero_mark_author.as_str()) && n.label() == Some("Import notes")
+            }),
+            "{theme:?}: HeroPoster tile must expose 'Import notes' mark"
+        );
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| n.author_id() == Some(clean_mark_author.as_str())),
+            "{theme:?}: CleanStudy tile must not show an import mark"
+        );
+        save_shot(&headless, &format!("{form}-{tag}-3-tiles-with-marks"));
+
+        let hero_capy = gallery_dir.join(&hero_item.1.id.entry.0);
+        let capy_bytes_before = std::fs::read(&hero_capy).unwrap();
+        let capy_mtime_before = std::fs::metadata(&hero_capy).unwrap().modified().unwrap();
+        let backing = layer_core::package::ImmutableBacking::new(std::sync::Arc::new(std::sync::Arc::from(
+            capy_bytes_before.clone(),
+        )))
+        .unwrap();
+        let pkg_summary = layer_core::package::codec::read_summary(
+            &backing,
+            Default::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let preview = pkg_summary.preview.expect("GPU preview PNG embedded in imported .capy");
+        let decoder = png::Decoder::new(std::io::Cursor::new(preview.encoded()));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let stride = info.color_type.samples();
+        let cx = (info.width / 2) as usize;
+        let cy = (info.height / 2) as usize;
+        let off = (cy * info.width as usize + cx) * stride;
+        let (pr, pg, pb) = (buf[off], buf[off + 1], buf[off + 2]);
+        assert!(
+            pr > 150 && pg < 80 && pb < 80,
+            "{theme:?}: imported tile preview must come from Capy GPU render (red), not PSD saved image (cyan), got rgb=({pr},{pg},{pb})"
+        );
+
+        app.dispatch(UiAction::Gallery {
+            action: GalleryAction::OpenDrawing { target: hero_item.1.id.clone() },
+        })
+        .unwrap();
+        assert!(
+            settled(&|s| s.gallery.screen == ScreenMode::Canvas && s.import_report.is_some()),
+            "{theme:?}: first open shows import report once"
+        );
+        sync_present();
+        assert!(
+            !snapshot(&headless).import_report.as_ref().unwrap().has_saved_image_actions,
+            "{theme:?}: gallery drawing first open omits Compare and Use Flattened Image"
+        );
+        assert_eq!(std::fs::read(&hero_capy).unwrap(), capy_bytes_before, "{theme:?}: first open must not write .capy");
+        assert_eq!(std::fs::metadata(&hero_capy).unwrap().modified().unwrap(), capy_mtime_before);
+        save_shot(&headless, &format!("{form}-{tag}-first-open-report"));
+
+        click_label("Done");
+        assert!(settled(&|s| s.import_report.is_none()));
+        app.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen }).unwrap();
+        assert!(settled(&|s| s.gallery.screen == ScreenMode::Gallery));
+        app.dispatch(UiAction::Gallery {
+            action: GalleryAction::OpenDrawing { target: hero_item.1.id.clone() },
+        })
+        .unwrap();
+        assert!(settled(&|s| s.gallery.screen == ScreenMode::Canvas));
+        sync_present();
+        assert!(
+            snapshot(&headless).import_report.is_none(),
+            "{theme:?}: second open must not auto-show the import report again"
+        );
+
+        app.open_photo(opened_psd.clone()).unwrap();
+        assert!(settled(&|s| s.import_report.is_some()));
+        sync_present();
+        click_label("Done");
+        assert!(settled(&|s| s.import_report.is_none()));
+
+        app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+        assert!(
+            settled(&|s| {
+                s.host.notice.as_ref().is_some_and(|n| {
+                    n.actions.iter().any(|a| a.id == NoticeActionId::ExportPsd)
+                })
+            }),
+            "{theme:?}: First Save of opened PSD raises notice with Export PSD…"
+        );
+        sync_present();
+        let notice = snapshot(&headless).host.notice.clone().unwrap();
+        assert!(notice.text.contains("The PSD file is unchanged."));
+        assert_eq!(std::fs::read(&opened_psd).unwrap(), opened_original_bytes);
+        save_shot(&headless, &format!("{form}-{tag}-4-first-save-notice"));
+
+        click_label("Export PSD…");
+        assert!(
+            settled(&|s| {
+                s.export_dialog
+                    .as_ref()
+                    .is_some_and(|e| e.view.fields.format == ExportFormat::Psd && e.view.show_psd_changes)
+            }),
+            "{theme:?}: Export PSD… opens Export dialog in PSD format"
+        );
+        sync_present();
+        save_shot(&headless, &format!("{form}-{tag}-export-psd"));
+        headless.press_escape();
+        assert!(settled(&|s| s.export_dialog.is_none()));
+
+        if let Some(active_notice) = snapshot(&headless).host.notice.clone() {
+            app.dispatch(UiAction::Notice { id: active_notice.id, accept: false, action: None }).unwrap();
+        }
+        app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        assert!(settled(&|s| s.document.layers.len() >= 3));
+        app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
+        assert!(
+            snapshot(&headless)
+                .host
+                .notice
+                .as_ref()
+                .is_none_or(|n| !n.actions.iter().any(|a| a.id == NoticeActionId::ExportPsd)),
+            "{form} {theme:?}: second Save must not repeat First Save notice"
+        );
+
+        headless.close();
+      }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

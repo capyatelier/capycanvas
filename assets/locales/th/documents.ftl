@@ -452,3 +452,5 @@ documents-import-report-note-blend-dissolve = นำเข้า Dissolve เป
 documents-import-report-note-blend-darker-color = นำเข้า Darker Color เป็นทำให้มืดลงแล้ว
 documents-import-report-note-blend-lighter-color = นำเข้า Lighter Color เป็นทำให้สว่างขึ้นแล้ว
 documents-import-report-note-blend-unknown = นำเข้าโหมดการผสมสีที่ไม่รองรับเป็นปกติแล้ว
+documents-psd-first-save-notice = บันทึกไปยังภาพวาด ({ $location }) แล้ว ไฟล์ PSD เดิมไม่เปลี่ยนแปลง
+documents-export-psd-action = ส่งออก PSD…

@@ -86,6 +86,8 @@ impl Bar {
                     in_fallback: false,
                     cloud: CloudState::Local,
                     selected: false,
+                    has_import_notes: false,
+                    importing: false,
                 })
             })
             .collect();
@@ -127,6 +129,7 @@ impl Bar {
             can_create: true,
             can_select: true,
             banner: None,
+            import_progress: None,
             empty,
             show_empty: false,
             hidden_hero_index: None,
@@ -204,6 +207,7 @@ impl Bar {
             device_badge: "App storage",
             cloud_badge: "Not downloaded",
             downloading_badge: "Downloading…",
+            import_notes_badge: "Import notes",
         };
         let mut out = None;
         let mut comps = Components::new();

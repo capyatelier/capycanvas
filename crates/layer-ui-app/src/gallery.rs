@@ -21,8 +21,9 @@ use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
 use layer_ui_kit::components::gallery::{
     GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec, GalleryEmptySpec,
-    GalleryItemSpec, GalleryPart, GalleryRenameSpec, GalleryScreenContent, GallerySidebarItemSpec,
-    GalleryStackSpec, mount_gallery_screen, paint_transition_hero, TransitionHeroImages,
+    GalleryImportProgressSpec, GalleryItemSpec, GalleryPart, GalleryRenameSpec,
+    GalleryScreenContent, GallerySidebarItemSpec, GalleryStackSpec, TransitionHeroImages,
+    mount_gallery_screen, paint_transition_hero,
 };
 use layer_ui_kit::components::header::window_control_labels;
 use layer_ui_kit::CAPY_METRICS;
@@ -260,6 +261,9 @@ impl GalleryScreenComponent {
             .iter()
             .map(|item| {
                 let detail = match item {
+                    GalleryItem::Drawing(d) if d.importing => {
+                        loc.text(MessageId::GALLERY_IMPORT_TILE_PENDING).to_string()
+                    }
                     GalleryItem::Drawing(d) => d.canvas_size.map(format_dimensions).unwrap_or_default(),
                     GalleryItem::Stack(s) => {
                         let mut args = FluentArgs::new();
@@ -287,6 +291,8 @@ impl GalleryScreenComponent {
                     in_fallback: d.on_this_device,
                     cloud: d.cloud,
                     selected: gallery.selected.contains(&d.id),
+                    has_import_notes: d.has_import_notes,
+                    importing: d.importing,
                 }),
                 GalleryItem::Stack(s) => {
                     GalleryItemSpec::Stack(GalleryStackSpec {
@@ -324,6 +330,7 @@ impl GalleryScreenComponent {
         let device_badge = loc.text(MessageId::GALLERY_BADGE_ON_DEVICE);
         let cloud_badge = loc.text(MessageId::GALLERY_BADGE_CLOUD);
         let downloading_badge = loc.text(MessageId::GALLERY_BADGE_DOWNLOADING);
+        let import_notes_badge = loc.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOTES_LABEL);
         let trash_empty_label = loc.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE);
         let reconnect_prompt = loc.text(MessageId::GALLERY_BANNER_RECONNECT_ANDROID);
         let reconnect_label = loc.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER);
@@ -422,6 +429,13 @@ impl GalleryScreenComponent {
                 reconnect_label: reconnect_sidebar_label.as_ref(),
             })
             .collect();
+        let import_progress = gallery.import_progress.as_ref().map(|progress| {
+            GalleryImportProgressSpec {
+                label: &progress.label,
+                cancel_label: progress.cancel_label.as_ref(),
+                fraction: progress.fraction,
+            }
+        });
         let content = GalleryScreenContent {
             viewport: f.viewport,
             safe_area: f.chrome.insets.safe_area,
@@ -460,6 +474,7 @@ impl GalleryScreenComponent {
             can_create: !is_trash,
             can_select: !is_trash && !gallery.items.is_empty(),
             banner,
+            import_progress,
             empty,
             show_empty: gallery.empty,
             hidden_hero_index: f.gallery_hidden_hero_index,
@@ -483,6 +498,7 @@ impl GalleryScreenComponent {
             device_badge: device_badge.as_ref(),
             cloud_badge: cloud_badge.as_ref(),
             downloading_badge: downloading_badge.as_ref(),
+            import_notes_badge: import_notes_badge.as_ref(),
         };
 
         let (parts, mounted) = out.with_effect(f.gallery_effect, |out| {
@@ -882,6 +898,7 @@ impl GalleryScreenComponent {
             GalleryPart::BannerPrimary => self.dispatch_banner_action(gallery, 0),
             GalleryPart::BannerSecondary => self.dispatch_banner_action(gallery, 1),
             GalleryPart::BannerDismiss => action_update(GalleryAction::DismissNotice),
+            GalleryPart::ImportCancel => action_update(GalleryAction::CancelImport),
             GalleryPart::ItemTitle(index) => {
                 if gallery.select_mode || matches!(gallery.route, GalleryRoute::Trash) {
                     return self.activate_item(ctx, gallery, index);
@@ -1279,6 +1296,9 @@ mod tests {
             cloud: CloudState::Local,
             deleted_ms: None,
             original_stack: None,
+            has_import_report: false,
+            has_import_notes: false,
+            importing: false,
         })
     }
 
@@ -1604,6 +1624,9 @@ mod tests {
             cloud: CloudState::Local,
             deleted_ms: None,
             original_stack: None,
+            has_import_report: false,
+            has_import_notes: false,
+            importing: false,
         });
 
         let mut view = GalleryView {

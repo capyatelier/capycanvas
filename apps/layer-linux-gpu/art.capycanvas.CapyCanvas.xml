@@ -22,4 +22,7 @@
     <glob pattern="*.sut"/>
     <glob pattern="*.sutg"/>
   </mime-type>
+  <mime-type type="image/vnd.adobe.photoshop">
+    <glob pattern="*.psb"/>
+  </mime-type>
 </mime-info>

@@ -11,6 +11,10 @@ use layer_ui::{
     Orientation, PreferenceAction,
     PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, ToolPickerView, ToolbarManagerView, UiAction, UiSnapshot, WorkspaceView,
 };
+use layer_ui::gallery::{
+    GALLERY_IMPORT_SUMMARY_DIALOG_SIZE, GalleryAction, GalleryImportGroupKind,
+    GalleryImportSummaryView, ScreenMode,
+};
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::{CapyButton, CapyDialog};
 use layer_ui_kit::components::form::{
@@ -54,6 +58,8 @@ pub enum DialogItem {
     Calibration(crate::calibration::CalibrationItem),
     ImportReportSavedImage, ImportReportRow(ImportReportGroup, usize),
     ImportReportLayers(ImportReportGroup, usize), ImportReportExtras(ImportReportGroup), ImportReportClearNotes,
+    ImportSummaryGroup(GalleryImportGroupKind), ImportSummaryItems(GalleryImportGroupKind),
+    ImportSummaryShowAll(GalleryImportGroupKind), ImportSummaryMutedRow,
 }
 
 mod color_form;
@@ -108,6 +114,7 @@ pub(crate) enum OpenDialog<'a> {
     PaperPicker(&'a PaperPickerDialogView),
     BrushLibrarySheet(&'a BrushLibrarySheetView),
     ImportReport(&'a ImportReportView),
+    ImportSummary(&'a GalleryImportSummaryView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -151,7 +158,7 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn beneath(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).nth(1) }
 
     fn stack(snap: &'a UiSnapshot) -> impl Iterator<Item = Self> {
-        let open: [fn(&'a UiSnapshot) -> Option<Self>; 22] = [
+        let open: [fn(&'a UiSnapshot) -> Option<Self>; 23] = [
             |snap| snap.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()).map(Self::BrushLibrarySheet),
             |snap| snap.toolbar_prompt.as_deref().map(Self::ToolbarPrompt),
             |snap| snap.profile_manager.as_deref().map(Self::ProfileManager),
@@ -167,6 +174,7 @@ impl<'a> OpenDialog<'a> {
             |snap| snap.export_dialog.as_deref().map(Self::Export),
             |snap| snap.document_properties.as_deref().map(Self::Properties),
             |snap| snap.import_report.as_deref().map(Self::ImportReport),
+            |snap| (snap.gallery.screen == ScreenMode::Gallery).then(|| snap.gallery.import_summary.as_ref()).flatten().map(Self::ImportSummary),
             |snap| snap.workspace_manager.as_deref().filter(|view| view.dialog_open()).map(Self::Workspace),
             |snap| snap.document.layer_tools.selection_resize.as_ref().map(Self::Refine),
             |snap| snap.document.layer_tools.frequency_separation.as_ref().map(Self::Separation),
@@ -199,7 +207,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage),
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_)
                 | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_)
-                | Self::BrushLibrarySheet(_) | Self::ImportReport(_) => 0,
+                | Self::BrushLibrarySheet(_) | Self::ImportReport(_) | Self::ImportSummary(_) => 0,
             Self::Export(export) => u8::from(export.view.page != ExportDialogPage::Root),
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
             Self::ColorEditor(view, _) => u8::from(view.form.editor.route == ColorEditorRoute::Swatches),
@@ -233,6 +241,7 @@ impl<'a> OpenDialog<'a> {
             Self::PaperPicker(view) => ctk::hash_key(("paper-picker", view.rename.is_some())),
             Self::BrushLibrarySheet(sheet) => ctk::hash_key(("brush-library-sheet", std::mem::discriminant(*sheet))),
             Self::ImportReport(_) => ctk::hash_key("import-report"),
+            Self::ImportSummary(_) => ctk::hash_key("import-summary"),
         }
     }
 
@@ -284,7 +293,7 @@ impl<'a> OpenDialog<'a> {
                     ExportDialogPage::Color | ExportDialogPage::Presets => Vec::new(),
                 }
             }
-            Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) => Vec::new(),
+            Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) | Self::ImportSummary(_) => Vec::new(),
             Self::ProfileManager(view) => view.search.iter().map(|(query, _)| (DialogItem::ProfileSearch, FormValue::Search(query))).collect(),
             Self::Workspace(view) => workspace::field_values(view),
             Self::PalettePrompt(view) => view.name.as_deref().map(|name| (DialogItem::PaletteName, FormValue::Draft(name))).into_iter().collect(),
@@ -325,7 +334,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch)),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) | Self::PaperPicker(_) => None,
-            Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) => None,
+            Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) | Self::ImportSummary(_) => None,
             Self::ProfileManager(_) => Some(DialogItem::ProfileSearch),
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
             Self::ColorEditor(..) => Some(DialogItem::ColorSearch),
@@ -352,6 +361,7 @@ impl<'a> OpenDialog<'a> {
                 single_pane),
             (Self::Properties(_), _) => self.header(DialogHeaderAction::Close, single_pane),
             (Self::ImportReport(_), _) => self.header(DialogHeaderAction::Close, single_pane),
+            (Self::ImportSummary(_), _) => self.header(DialogHeaderAction::Close, single_pane),
             (Self::ColorEditor(..), DialogEscape::ClearSearch) => Some(color(ColorEditorAction::Search { text: String::new() })),
             (Self::ColorEditor(..), DialogEscape::Back) => Some(color(ColorEditorAction::Back)),
             (Self::ColorEditor(..), DialogEscape::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
@@ -459,6 +469,7 @@ impl<'a> OpenDialog<'a> {
             },
             (Self::BrushLibrarySheet(_), _) => Some(brush_library(BrushLibraryAction::CloseSheet)),
             (Self::ImportReport(_), _) => Some(UiAction::ImportReport { action: ImportReportAction::Close }),
+            (Self::ImportSummary(_), _) => Some(UiAction::Gallery { action: GalleryAction::ImportSummaryClose }),
         }
     }
 
@@ -665,6 +676,7 @@ impl<'a> OpenDialog<'a> {
                 _ => None,
             },
             (Self::ImportReport(view), item, target) => import_report_activation(view, item, target),
+            (Self::ImportSummary(view), item, target) => import_summary_activation(view, item, target),
             _ => None,
         }
     }
@@ -836,6 +848,8 @@ impl<'a> OpenDialog<'a> {
                 (properties.view.dialog, &*properties.view.title, layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, properties_form(&properties.view)),
             Self::ImportReport(view) =>
                 (view.dialog, &*view.title, layer_ui::IMPORT_REPORT_DIALOG_SIZE, None, import_report_form(view)),
+            Self::ImportSummary(view) =>
+                (view.dialog, &*view.title, GALLERY_IMPORT_SUMMARY_DIALOG_SIZE, None, import_summary_form(view)),
             Self::Workspace(view) => workspace::page(view, fields, single_pane)?,
             Self::ColorEditor(view, display) => {
                 let title = if view.sheet.is_some() && view.form.editor.route == ColorEditorRoute::Swatches { "" } else { &*view.form.copy.edit };
@@ -973,7 +987,7 @@ impl<'a> OpenDialog<'a> {
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && export.view.page != ExportDialogPage::Root { header.end = Some(DialogHeaderAction::Close); }
-        let done = |action| (single_pane || matches!(self, Self::ImportReport(_))) && action == DialogHeaderAction::Close && intent.primary == Some(layer_ui::DialogPrimary::Close);
+        let done = |action| (single_pane || matches!(self, Self::ImportReport(_) | Self::ImportSummary(_))) && action == DialogHeaderAction::Close && intent.primary == Some(layer_ui::DialogPrimary::Close);
         let button = |action: DialogHeaderAction| {
             let item = FormPart { item: DialogItem::Header(action), target: FormTarget::Activate };
             let (label, enabled, class) = match self {
@@ -1062,6 +1076,7 @@ impl<'a> OpenDialog<'a> {
         let subtitle: Option<&str> = match self {
             Self::BrushLibrarySheet(BrushLibrarySheetView::AddBrushes { set_label, .. }) => Some(set_label.as_ref()),
             Self::ImportReport(view) => Some(view.subtitle.as_str()),
+            Self::ImportSummary(view) => Some(view.subtitle.as_str()),
             _ => None,
         };
         let name: &str = match self {
@@ -1072,7 +1087,7 @@ impl<'a> OpenDialog<'a> {
             _ => title,
         };
         let height = match self {
-            Self::ColorEditor(..) | Self::ImportReport(_) => PageHeight::Content,
+            Self::ColorEditor(..) | Self::ImportReport(_) | Self::ImportSummary(_) => PageHeight::Content,
             Self::Workspace(_) if !footer.buttons.is_empty() => PageHeight::Content,
             Self::BrushLibrarySheet(
                 BrushLibrarySheetView::RestoreBackup { .. }
@@ -1188,6 +1203,7 @@ impl<'a> OpenDialog<'a> {
                 BrushLibrarySheetView::ExportAbr { confirm_label, .. } => (confirm_label, true, CapyButton::Accent),
             },
             (Self::ImportReport(view), _) => (&view.done_label, true, CapyButton::Standard),
+            (Self::ImportSummary(view), _) => (&view.done_label, true, CapyButton::Accent),
         }
     }
 }
@@ -1410,7 +1426,7 @@ fn import_report_form(view: &ImportReportView) -> Form<'_, DialogItem> {
                     id: D::ImportReportRow(section.group, row_index),
                     label: &item.title,
                     description: "",
-                    control: FormControl::ExpanderDetail { value: &item.count_label, open: item.expanded },
+                    control: FormControl::ExpanderDetail { value: &item.count_label, open: item.expanded, warning: false },
                     enabled: true,
                 }));
                 if item.expanded {
@@ -1433,6 +1449,85 @@ fn import_report_form(view: &ImportReportView) -> Form<'_, DialogItem> {
                 control: FormControl::WrappedValue(""),
                 enabled: false,
             }));
+        }
+    }
+    Form { blocks }
+}
+
+fn import_summary_activation(view: &GalleryImportSummaryView, item: DialogItem, target: FormTarget) -> Option<Activation> {
+    use DialogItem as D;
+    let act = |action| Some(Activation::Action(UiAction::Gallery { action }));
+    match (item, target) {
+        (D::ImportSummaryGroup(group), _) => act(GalleryAction::ImportSummaryToggleGroup { group }),
+        (D::ImportSummaryShowAll(group), _) => act(GalleryAction::ImportSummaryShowAll { group }),
+        (D::ImportSummaryItems(group), FormTarget::Option(index)) => {
+            let entry = view.groups.iter().find(|g| g.kind == group)?.items.get(index)?;
+            let target = entry.target.clone()?;
+            act(GalleryAction::ImportSummaryOpenDrawing {
+                target,
+                open_report: entry.open_report,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn import_summary_form(view: &GalleryImportSummaryView) -> Form<'_, DialogItem> {
+    use DialogItem as D;
+    let mut blocks = Vec::new();
+    for group in &view.groups {
+        blocks.push(FormBlock::Row(FormRow {
+            id: D::ImportSummaryGroup(group.kind),
+            label: &group.heading,
+            description: "",
+            control: FormControl::ExpanderDetail {
+                value: &group.count_label,
+                open: group.expanded,
+                warning: group.warning,
+            },
+            enabled: true,
+        }));
+        if group.expanded {
+            let has_links = group.items.iter().any(|item| item.target.is_some());
+            if has_links {
+                blocks.push(FormBlock::Links {
+                    id: D::ImportSummaryItems(group.kind),
+                    entries: group
+                        .items
+                        .iter()
+                        .map(|item| FormEntry {
+                            detail: &item.detail,
+                            enabled: item.target.is_some(),
+                            ..entry(&item.label)
+                        })
+                        .collect(),
+                });
+            } else {
+                for item in &group.items {
+                    blocks.push(FormBlock::Row(FormRow {
+                        id: D::ImportSummaryMutedRow,
+                        label: &item.label,
+                        description: &item.detail,
+                        control: FormControl::WrappedValue(""),
+                        enabled: false,
+                    }));
+                }
+            }
+            if let Some(show_all) = group.show_all_label.as_deref() {
+                blocks.push(FormBlock::Row(FormRow {
+                    id: D::ImportSummaryShowAll(group.kind),
+                    label: "",
+                    description: "",
+                    control: FormControl::Actions(vec![FormAction {
+                        label: show_all,
+                        icon: "",
+                        text: true,
+                        flat: false,
+                        enabled: true,
+                    }]),
+                    enabled: true,
+                }));
+            }
         }
     }
     Form { blocks }

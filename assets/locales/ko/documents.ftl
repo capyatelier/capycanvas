@@ -456,3 +456,5 @@ documents-import-report-note-blend-dissolve = 디졸브가 표준으로 가져�
 documents-import-report-note-blend-darker-color = 어두운 색상이 어둡게 하기로 가져와졌습니다.
 documents-import-report-note-blend-lighter-color = 밝은 색상이 밝게 하기로 가져와졌습니다.
 documents-import-report-note-blend-unknown = 지원하지 않는 혼합 모드가 표준으로 가져와졌습니다.
+documents-psd-first-save-notice = 작품({ $location })에 저장했습니다. 원본 PSD 파일은 변경되지 않았습니다.
+documents-export-psd-action = PSD 내보내기…

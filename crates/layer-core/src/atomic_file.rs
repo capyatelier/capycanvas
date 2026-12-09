@@ -46,6 +46,14 @@ pub(crate) fn atomic_write_outcome(
     publish_using(path, write, ready, sync_parent_dir)
 }
 
+pub fn sync_file(file: &File) -> std::io::Result<()> {
+    crate::package::session_store::sync_file(file)
+}
+
+pub fn sync_dir(parent: &Path) -> Result<(), String> {
+    sync_parent_dir(parent)
+}
+
 pub fn atomic_publish_no_replace(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>,

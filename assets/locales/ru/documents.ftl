@@ -463,3 +463,5 @@ documents-import-report-note-blend-dissolve = Растворение импор�
 documents-import-report-note-blend-darker-color = Темнее импортировано как Замена тёмным.
 documents-import-report-note-blend-lighter-color = Светлее импортировано как Замена светлым.
 documents-import-report-note-blend-unknown = Неподдерживаемый режим наложения импортирован как Обычный.
+documents-psd-first-save-notice = Сохранено в «Рисунки» ({ $location }). Файл PSD не изменён.
+documents-export-psd-action = Экспортировать PSD…

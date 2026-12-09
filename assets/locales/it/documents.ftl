@@ -491,3 +491,5 @@ documents-import-report-note-blend-dissolve = Dissolvi è stato importato come N
 documents-import-report-note-blend-darker-color = Colore più scuro è stato importato come Scurisci.
 documents-import-report-note-blend-lighter-color = Colore più chiaro è stato importato come Schiarisci.
 documents-import-report-note-blend-unknown = Metodo di fusione non supportato importato come Normale.
+documents-psd-first-save-notice = Salvato in Disegni ({ $location }). Il file PSD non è stato modificato.
+documents-export-psd-action = Esporta PSD…

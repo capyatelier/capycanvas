@@ -4,21 +4,28 @@ use ctk_runtime::platform::{
 };
 use ctk_runtime::services::{FileHandle, ReadSeek};
 use layer_core::{
-    BlendSpace, Document, Editor, ImageResolution, MemoryBudget, PortableId, ProjectLimits,
+    BlendSpace, Document, Editor, ImageResolution, MemoryBudget, MemoryReservation, PortableId,
+    ProjectLimits,
     color::{
         ColorProfile, DocumentColor, RgbSpace, SampleDepth,
         source::{SourceChannels, SourceImage, SourceInterpretation},
     },
     package::{
         ByteRange, ByteSource, ImmutableBacking, MAX_RANGE_BYTES, PackageLease, RangeState,
-        codec::{OpenOutcome, PreparedPackage, open_async as open_package_async},
+        codec::{
+            OpenOutcome, PreparedPackage, open as open_package, open_async as open_package_async,
+            read_summary_metadata,
+        },
+        storage_budget::{RESERVE_HEADROOM, STORAGE_UNAVAILABLE},
         store_io::FileFuture,
     },
     raster::TileBlob,
     tile_io,
 };
+use layer_host::gallery::{GalleryDecodedThumb, premultiply_rgba};
 use layer_psd::{PsdError, PsdImportLimits, ReadAt, SavedComposite, Source};
 use layer_render_wgpu::snapshot::CaptureControl;
+use layer_ui::{DestinationFingerprint, FingerprintWriter, Localizer};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -29,6 +36,7 @@ use std::{
 };
 
 const COMPOSITE_YIELD_INTERVAL: usize = 64;
+const WORKER_STAGE_STEP_BYTES: usize = 256 * 1024;
 
 type SavedCompositeWireHeader = (
     [u32; 2],
@@ -106,14 +114,14 @@ impl ReadAt for WorkerSource {
     }
 }
 
-struct ChunkedBufferWriter {
+pub(in crate::owner) struct ChunkedBufferWriter {
     chunks: Vec<WorkerBuffer>,
     current: Vec<u8>,
     total: u64,
 }
 
 impl ChunkedBufferWriter {
-    fn new() -> Self {
+    pub(in crate::owner) fn new() -> Self {
         Self {
             chunks: Vec::new(),
             current: Vec::new(),
@@ -125,7 +133,7 @@ impl ChunkedBufferWriter {
         self.total
     }
 
-    fn finish(mut self) -> Vec<WorkerBuffer> {
+    pub(in crate::owner) fn finish(mut self) -> Vec<WorkerBuffer> {
         if !self.current.is_empty() {
             self.chunks.push(WorkerBuffer::from_vec(self.current));
         }
@@ -158,16 +166,38 @@ impl Write for ChunkedBufferWriter {
     }
 }
 
-struct WorkerChunkedSource {
+#[derive(Clone)]
+enum CancelSource {
+    Control(CaptureControl),
+    Flag(Arc<AtomicBool>),
+}
+
+impl CancelSource {
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Control(control) => control.is_cancelled(),
+            Self::Flag(flag) => flag.load(Ordering::Acquire),
+        }
+    }
+
+    fn flag(&self) -> &AtomicBool {
+        match self {
+            Self::Control(control) => control.cancellation_flag(),
+            Self::Flag(flag) => flag.as_ref(),
+        }
+    }
+}
+
+pub(in crate::owner) struct WorkerChunkedSource {
     chunks: Vec<WorkerBuffer>,
     length: u64,
     step_open: AtomicBool,
-    cancel: Option<CaptureControl>,
+    cancel: Option<CancelSource>,
     yielder: Option<TurnYielder>,
 }
 
 impl WorkerChunkedSource {
-    fn new(chunks: Vec<WorkerBuffer>) -> Result<Self, String> {
+    pub(in crate::owner) fn new(chunks: Vec<WorkerBuffer>) -> Result<Self, String> {
         let mut length = 0u64;
         for (index, chunk) in chunks.iter().enumerate() {
             let len = chunk.byte_len();
@@ -192,7 +222,7 @@ impl WorkerChunkedSource {
 
     fn new_stepped(
         chunks: Vec<WorkerBuffer>,
-        cancel: CaptureControl,
+        cancel: CancelSource,
         yielder: TurnYielder,
     ) -> Result<Self, String> {
         let mut source = Self::new(chunks)?;
@@ -252,13 +282,13 @@ impl ByteSource for WorkerChunkedSource {
     fn wait(&self, offset: u64, len: usize) -> FileFuture<'_, ByteRange> {
         Box::pin(async move {
             if self.step_open.load(Ordering::Relaxed) {
-                if self.cancel.as_ref().is_some_and(CaptureControl::is_cancelled) {
+                if self.cancel.as_ref().is_some_and(CancelSource::is_cancelled) {
                     return Err("Package operation cancelled".into());
                 }
                 if let Some(yielder) = self.yielder {
                     yielder.yield_turn().await;
                 }
-                if self.cancel.as_ref().is_some_and(CaptureControl::is_cancelled) {
+                if self.cancel.as_ref().is_some_and(CancelSource::is_cancelled) {
                     return Err("Package operation cancelled".into());
                 }
             }
@@ -286,6 +316,14 @@ fn take_slice<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
     let (head, tail) = input.split_at(len);
     *input = tail;
     Ok(head)
+}
+
+fn take_u8(input: &mut &[u8]) -> Result<u8, String> {
+    let value = *input
+        .first()
+        .ok_or_else(|| "Truncated worker payload".to_owned())?;
+    *input = &input[1..];
+    Ok(value)
 }
 
 fn take_u32(input: &mut &[u8]) -> Result<u32, String> {
@@ -404,11 +442,11 @@ fn encode_saved_composite(
 async fn decode_saved_composite_async(
     meta: &mut &[u8],
     buffers: &mut std::vec::IntoIter<WorkerBuffer>,
-    cancel: &CaptureControl,
+    cancelled: &AtomicBool,
     yielder: TurnYielder,
     cancel_message: &str,
 ) -> Result<SavedComposite, String> {
-    if cancel.is_cancelled() {
+    if cancelled.load(Ordering::Acquire) {
         return Err(cancel_message.into());
     }
     let header_bytes = take_slice(meta)?;
@@ -445,11 +483,11 @@ async fn decode_saved_composite_async(
     let mut tiles = BTreeMap::new();
     for index in 0..tile_count {
         if index > 0 && index % COMPOSITE_YIELD_INTERVAL == 0 {
-            if cancel.is_cancelled() {
+            if cancelled.load(Ordering::Acquire) {
                 return Err(cancel_message.into());
             }
             yielder.yield_turn().await;
-            if cancel.is_cancelled() {
+            if cancelled.load(Ordering::Acquire) {
                 return Err(cancel_message.into());
             }
         }
@@ -496,12 +534,12 @@ async fn decode_saved_composite_async(
     })
 }
 
-pub(super) async fn is_psd_file_async(file: &FileHandle) -> Result<bool, String> {
-    let prefix = file.read_prefix(6).await.map_err(|e| e.to_string())?;
-    Ok(layer_psd::sniff_psd(&prefix))
+pub(in crate::owner) async fn is_psd_file_async(file: &FileHandle) -> Result<bool, String> {
+    let prefix = file.read_prefix(4).await.map_err(|e| e.to_string())?;
+    Ok(prefix.starts_with(b"8BPS"))
 }
 
-pub(super) fn worker_input_file(file: &FileHandle) -> WorkerInputFile {
+pub(in crate::owner) fn worker_input_file(file: &FileHandle) -> WorkerInputFile {
     if let Some(blob_id) = file.worker_blob_id() {
         return WorkerInputFile::PlatformBlob(WorkerBlob::new(blob_id, file.clone()));
     }
@@ -511,13 +549,13 @@ pub(super) fn worker_input_file(file: &FileHandle) -> WorkerInputFile {
     }))
 }
 
-pub(super) fn encode_open_request(source_name: &str) -> Result<Vec<u8>, String> {
+pub(in crate::owner) fn encode_open_request(source_name: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(4 + source_name.len());
     push_slice(&mut out, source_name.as_bytes())?;
     Ok(out)
 }
 
-pub(super) fn psd_open_file_worker_job(
+pub(in crate::owner) fn psd_open_file_worker_job(
     input: Vec<u8>,
     file: Box<dyn WorkerReadAt>,
 ) -> Result<WorkerFileOutput, String> {
@@ -536,12 +574,16 @@ pub(super) fn psd_open_file_worker_job(
     let capture = editor.capture(1, Default::default()).map_err(|e| e.to_string())?;
     let prepared = PreparedPackage::prepare(&capture, None, &cancel)?;
     let mut package_writer = ChunkedBufferWriter::new();
-    prepared.write(&mut package_writer, &cancel)?;
+    let mut fp = FingerprintWriter::new(&mut package_writer);
+    prepared.write(&mut fp, &cancel)?;
+    let fingerprint = fp.finish();
     let mut buffers = package_writer.finish();
     let package_chunk_count = u32::try_from(buffers.len())
         .map_err(|_| "Package output exceeds transfer chunk limit".to_owned())?;
-    let mut meta = Vec::with_capacity(64);
+    let mut meta = Vec::with_capacity(128);
     meta.extend_from_slice(&package_chunk_count.to_le_bytes());
+    meta.extend_from_slice(&fingerprint.bytes.to_le_bytes());
+    push_slice(&mut meta, fingerprint.sha256.as_bytes())?;
     match outcome.saved_composite.as_ref() {
         Some(composite) => {
             meta.push(1);
@@ -552,36 +594,43 @@ pub(super) fn psd_open_file_worker_job(
     Ok(WorkerFileOutput { meta, buffers })
 }
 
-pub(super) async fn decode_open_response_async(
+async fn decode_open_reply_inner(
     output: WorkerFileOutput,
-    source_name: String,
-    cancel: CaptureControl,
+    need_composite: bool,
+    cancel: CancelSource,
     yielder: TurnYielder,
-) -> Result<OpenedDrawing, String> {
-    const CANCELLED: &str = "The file was not opened";
-    if cancel.is_cancelled() {
-        return Err(CANCELLED.into());
-    }
+    cancel_message: &str,
+) -> Result<(Document, Option<SavedComposite>, Vec<WorkerBuffer>, DestinationFingerprint), String> {
+    if cancel.is_cancelled() { return Err(cancel_message.into()); }
     let mut meta = output.meta.as_slice();
     let package_chunk_count = take_u32(&mut meta)? as usize;
-    let has_composite = *meta
-        .first()
-        .ok_or_else(|| "Truncated worker payload".to_owned())?;
-    meta = &meta[1..];
+    let fingerprint = DestinationFingerprint {
+        bytes: take_u64(&mut meta)?,
+        sha256: std::str::from_utf8(take_slice(&mut meta)?).map_err(|e| e.to_string())?.to_owned(),
+    };
+    let has_composite = take_u8(&mut meta)?;
     let mut buffer_iter = output.buffers.into_iter();
     let package_chunks = take_buffers(&mut buffer_iter, package_chunk_count)?;
-    let saved_composite = if has_composite != 0 {
+    let retained_chunks = package_chunks.clone();
+    let saved_composite = if need_composite && has_composite != 0 {
         Some(
-            decode_saved_composite_async(&mut meta, &mut buffer_iter, &cancel, yielder, CANCELLED)
-                .await?,
+            decode_saved_composite_async(
+                &mut meta,
+                &mut buffer_iter,
+                cancel.flag(),
+                yielder,
+                cancel_message,
+            )
+            .await?,
         )
     } else {
+        drop(buffer_iter);
         None
     };
 
     yielder.yield_turn().await;
     if cancel.is_cancelled() {
-        return Err(CANCELLED.into());
+        return Err(cancel_message.into());
     }
 
     let package_source = Arc::new(WorkerChunkedSource::new_stepped(
@@ -590,11 +639,10 @@ pub(super) async fn decode_open_response_async(
         yielder,
     )?);
     let backing = ImmutableBacking::new(package_source.clone()).map_err(str::to_string)?;
-    let open_outcome =
-        open_package_async(backing, ProjectLimits::default(), cancel.cancellation_flag()).await;
+    let open_outcome = open_package_async(backing, ProjectLimits::for_import(), cancel.flag()).await;
     package_source.finish_open();
     if cancel.is_cancelled() {
-        return Err(CANCELLED.into());
+        return Err(cancel_message.into());
     }
     let project = match open_outcome? {
         OpenOutcome::Candidate {
@@ -611,18 +659,36 @@ pub(super) async fn decode_open_response_async(
 
     yielder.yield_turn().await;
     if cancel.is_cancelled() {
-        return Err(CANCELLED.into());
+        return Err(cancel_message.into());
     }
-    project.admit(ProjectLimits::default())?;
+    project.admit(ProjectLimits::for_import())?;
 
     yielder.yield_turn().await;
     if cancel.is_cancelled() {
-        return Err(CANCELLED.into());
+        return Err(cancel_message.into());
     }
     layer_color::validate_document_color(&project)?;
     if cancel.is_cancelled() {
-        return Err(CANCELLED.into());
+        return Err(cancel_message.into());
     }
+    Ok((project, saved_composite, retained_chunks, fingerprint))
+}
+
+pub(super) async fn decode_open_response_async(
+    output: WorkerFileOutput,
+    source_name: String,
+    cancel: CaptureControl,
+    yielder: TurnYielder,
+) -> Result<OpenedDrawing, String> {
+    const CANCELLED: &str = "The file was not opened";
+    let (project, saved_composite, _, _) = decode_open_reply_inner(
+        output,
+        true,
+        CancelSource::Control(cancel),
+        yielder,
+        CANCELLED,
+    )
+    .await?;
     Ok(OpenedDrawing {
         project,
         location: None,
@@ -658,8 +724,320 @@ pub(super) async fn decode_place_response_async(
 ) -> Result<SavedComposite, String> {
     let mut meta = output.meta.as_slice();
     let mut buffers = output.buffers.into_iter();
-    decode_saved_composite_async(&mut meta, &mut buffers, cancel, yielder, "Image import cancelled")
-        .await
+    decode_saved_composite_async(
+        &mut meta,
+        &mut buffers,
+        cancel.cancellation_flag(),
+        yielder,
+        "Image import cancelled",
+    )
+    .await
+}
+
+pub(in crate::owner) enum WorkerStageError {
+    Cancelled,
+    StorageUnavailable,
+    TooLarge,
+    Failed(String),
+}
+
+impl WorkerStageError {
+    fn into_worker_message(self) -> String {
+        match self {
+            Self::Cancelled => "Image import cancelled".into(),
+            Self::StorageUnavailable => STORAGE_UNAVAILABLE.into(),
+            Self::TooLarge => layer_ui::PSD_ERROR_TOO_LARGE.into(),
+            Self::Failed(reason) => reason,
+        }
+    }
+}
+
+pub(in crate::owner) struct ValidatedCapyMeta {
+    pub(in crate::owner) canvas_size: Option<[u32; 2]>,
+    pub(in crate::owner) preview_thumb: Option<GalleryDecodedThumb>,
+    pub(in crate::owner) has_import_report: bool,
+    pub(in crate::owner) has_import_notes: bool,
+}
+
+fn preview_to_thumb(preview: &layer_core::package::preview::Preview) -> GalleryDecodedThumb {
+    let [width, height] = preview.size();
+    GalleryDecodedThumb { width, height, rgba: premultiply_rgba(preview.pixels()) }
+}
+
+pub(in crate::owner) fn validate_capy_backing(
+    backing: ImmutableBacking,
+    project_limits: ProjectLimits,
+    cancelled: &AtomicBool,
+) -> Result<ValidatedCapyMeta, WorkerStageError> {
+    let damaged = || WorkerStageError::Failed(layer_ui::import_report::PSD_ERROR_DAMAGED.into());
+    let outcome = open_package(backing.clone(), project_limits, cancelled).map_err(|err| {
+        if cancelled.load(Ordering::Acquire) {
+            WorkerStageError::Cancelled
+        } else if err == layer_core::MEMORY_BUDGET_EXCEEDED {
+            WorkerStageError::TooLarge
+        } else {
+            damaged()
+        }
+    })?;
+    match outcome {
+        OpenOutcome::Candidate { artwork, preview, .. } => {
+            let document = Document::from_artwork(artwork).map_err(|_| damaged())?;
+            if document.validate_integrity().is_err() {
+                return Err(damaged());
+            }
+            Ok(ValidatedCapyMeta {
+                canvas_size: Some(document.composition().size),
+                preview_thumb: preview.as_ref().map(preview_to_thumb),
+                has_import_report: document.import_report().is_some(),
+                has_import_notes: document.has_import_notes(),
+            })
+        }
+        OpenOutcome::Preserved { preview, .. } => {
+            let summary = read_summary_metadata(&backing, project_limits, cancelled).ok();
+            let has_import_notes = summary
+                .as_ref()
+                .and_then(|s| s.import_report.as_ref())
+                .is_some_and(|report| report.active_note_count > 0);
+            Ok(ValidatedCapyMeta {
+                canvas_size: summary.as_ref().and_then(|s| s.canvas_size),
+                preview_thumb: preview.as_ref().map(preview_to_thumb),
+                has_import_report: summary.as_ref().is_some_and(|s| s.import_report.is_some()),
+                has_import_notes,
+            })
+        }
+        OpenOutcome::Failure { .. } | OpenOutcome::RecoveredView { .. } => Err(damaged()),
+    }
+}
+
+struct WorkerReadAtByteSource(Arc<dyn WorkerReadAt>);
+
+impl WorkerReadAtByteSource {
+    fn read_slice(&self, offset: u64, len: usize) -> Result<ByteRange, String> {
+        let end = offset.checked_add(len as u64).ok_or_else(|| "Package range overflow".to_owned())?;
+        if len > MAX_RANGE_BYTES || end > self.0.byte_len() {
+            return Err("Package range exceeds backing limit".into());
+        }
+        if len == 0 {
+            return ByteRange::new(Arc::from([]), 0..0).map_err(str::to_string);
+        }
+        let mut buf = vec![0u8; len];
+        self.0.read_exact_at(offset, &mut buf).map_err(|e| e.to_string())?;
+        ByteRange::new(Arc::from(buf), 0..len).map_err(str::to_string)
+    }
+}
+
+impl ByteSource for WorkerReadAtByteSource {
+    fn byte_len(&self) -> u64 { self.0.byte_len() }
+    fn poll(&self, offset: u64, len: usize) -> Result<RangeState, String> { self.read_slice(offset, len).map(RangeState::Ready) }
+    fn wait(&self, offset: u64, len: usize) -> FileFuture<'_, ByteRange> { Box::pin(std::future::ready(self.read_slice(offset, len))) }
+}
+
+fn total_worker_buffer_len(buffers: &[WorkerBuffer]) -> Result<u64, WorkerStageError> {
+    buffers.iter().try_fold(0u64, |acc, b| acc.checked_add(b.byte_len()).ok_or(WorkerStageError::TooLarge))
+}
+
+fn check_stage_limits(len: u64, max_bytes: u64, storage_available: Option<u64>) -> Result<(), WorkerStageError> {
+    if storage_available.is_some_and(|avail| len.checked_add(RESERVE_HEADROOM).is_none_or(|need| need > avail)) {
+        return Err(WorkerStageError::StorageUnavailable);
+    }
+    if len > max_bytes {
+        return Err(WorkerStageError::TooLarge);
+    }
+    Ok(())
+}
+
+pub(in crate::owner) fn write_worker_buffers(buffers: &[WorkerBuffer], out: &mut dyn Write) -> Result<(), String> {
+    for buffer in buffers {
+        if let Some(slice) = buffer.as_slice() {
+            out.write_all(slice).map_err(|err| err.to_string())?;
+        } else {
+            let len = buffer.byte_len();
+            let mut offset = 0u64;
+            while offset < len {
+                let step = (len - offset).min(WORKER_STAGE_STEP_BYTES as u64) as usize;
+                let chunk = buffer.read_range(offset, step)?;
+                out.write_all(&chunk).map_err(|err| err.to_string())?;
+                offset += step as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::owner) struct WorkerGalleryPsd {
+    pub(in crate::owner) document: Option<Document>,
+    pub(in crate::owner) saved_composite: Option<SavedComposite>,
+    pub(in crate::owner) package_chunks: Vec<WorkerBuffer>,
+    pub(in crate::owner) package_len: u64,
+    pub(in crate::owner) fingerprint: DestinationFingerprint,
+    pub(in crate::owner) canvas_size: [u32; 2],
+    pub(in crate::owner) has_import_report: bool,
+    pub(in crate::owner) has_import_notes: bool,
+    pub(in crate::owner) short_summary: Option<String>,
+    pub(in crate::owner) _memory_reservation: MemoryReservation,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::owner) async fn decode_gallery_psd_response_async(
+    output: WorkerFileOutput,
+    need_document: bool,
+    max_bytes: u64,
+    storage_available: Option<u64>,
+    memory_budget: &MemoryBudget,
+    localization: &Localizer,
+    cancelled: &Arc<AtomicBool>,
+    yielder: TurnYielder,
+) -> Result<WorkerGalleryPsd, WorkerStageError> {
+    let (document, saved_composite, package_chunks, fingerprint) = decode_open_reply_inner(
+        output,
+        need_document,
+        CancelSource::Flag(Arc::clone(cancelled)),
+        yielder,
+        "Image import cancelled",
+    )
+    .await
+    .map_err(|err| {
+        if cancelled.load(Ordering::Acquire) { WorkerStageError::Cancelled }
+        else if err == layer_core::MEMORY_BUDGET_EXCEEDED { WorkerStageError::TooLarge }
+        else { WorkerStageError::Failed(err) }
+    })?;
+    let canvas_size = document.composition().size;
+    let has_import_report = document.import_report().is_some();
+    let has_import_notes = document.has_import_notes();
+    let short_summary = document
+        .import_report()
+        .map(|report| layer_ui::format_import_report_short_summary(report, localization));
+    let document = need_document.then_some(document);
+    let package_len = total_worker_buffer_len(&package_chunks)?;
+    if package_len != fingerprint.bytes {
+        return Err(WorkerStageError::Failed(layer_ui::import_report::PSD_ERROR_DAMAGED.into()));
+    }
+    check_stage_limits(package_len, max_bytes, storage_available)?;
+    let _memory_reservation = memory_budget.admit_import(package_len).ok_or(WorkerStageError::TooLarge)?;
+    Ok(WorkerGalleryPsd {
+        document, saved_composite, package_chunks, package_len, fingerprint,
+        canvas_size, has_import_report, has_import_notes, short_summary, _memory_reservation,
+    })
+}
+
+pub(in crate::owner) fn encode_capy_stage_request(max_bytes: u64, storage_available: Option<u64>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(17);
+    out.extend_from_slice(&max_bytes.to_le_bytes());
+    out.push(u8::from(storage_available.is_some()));
+    if let Some(avail) = storage_available {
+        out.extend_from_slice(&avail.to_le_bytes());
+    }
+    out
+}
+
+pub(in crate::owner) fn capy_stage_file_worker_job(
+    input: Vec<u8>,
+    file: Box<dyn WorkerReadAt>,
+) -> Result<WorkerFileOutput, String> {
+    let mut slice = input.as_slice();
+    let max_bytes = take_u64(&mut slice)?;
+    let storage_available = (take_u8(&mut slice)? != 0).then(|| take_u64(&mut slice)).transpose()?;
+    let len = file.byte_len();
+    check_stage_limits(len, max_bytes, storage_available).map_err(WorkerStageError::into_worker_message)?;
+    let mut magic = [0u8; 4];
+    if len < 4 || file.read_exact_at(0, &mut magic).is_err() || &magic != b"PK\x03\x04" {
+        return Err(layer_ui::import_report::PSD_ERROR_DAMAGED.into());
+    }
+
+    let file: Arc<dyn WorkerReadAt> = Arc::from(file);
+    let backing = ImmutableBacking::new(Arc::new(WorkerReadAtByteSource(Arc::clone(&file))))
+        .map_err(|_| layer_ui::import_report::PSD_ERROR_DAMAGED.to_owned())?;
+    let validated = validate_capy_backing(backing, ProjectLimits::for_import(), &AtomicBool::new(false))
+        .map_err(WorkerStageError::into_worker_message)?;
+
+    let mut chunk_writer = ChunkedBufferWriter::new();
+    let mut fp = FingerprintWriter::new(std::io::sink());
+    let mut read_buf = vec![0u8; WORKER_STAGE_STEP_BYTES];
+    let mut offset = 0u64;
+    while offset < len {
+        let step = (len - offset).min(read_buf.len() as u64) as usize;
+        file.read_exact_at(offset, &mut read_buf[..step]).map_err(|e| e.to_string())?;
+        chunk_writer.write_all(&read_buf[..step]).map_err(|e| e.to_string())?;
+        fp.write_all(&read_buf[..step]).map_err(|e| e.to_string())?;
+        offset += step as u64;
+    }
+    let fingerprint = fp.finish();
+    let buffers = chunk_writer.finish();
+    let chunk_count = u32::try_from(buffers.len())
+        .map_err(|_| "Package output exceeds transfer chunk limit".to_owned())?;
+
+    let mut meta = Vec::with_capacity(64);
+    meta.extend_from_slice(&chunk_count.to_le_bytes());
+    meta.extend_from_slice(&fingerprint.bytes.to_le_bytes());
+    push_slice(&mut meta, fingerprint.sha256.as_bytes())?;
+    meta.push(u8::from(validated.canvas_size.is_some()));
+    if let Some([w, h]) = validated.canvas_size {
+        meta.extend_from_slice(&w.to_le_bytes());
+        meta.extend_from_slice(&h.to_le_bytes());
+    }
+    meta.push(u8::from(validated.has_import_report));
+    meta.push(u8::from(validated.has_import_notes));
+    meta.push(u8::from(validated.preview_thumb.is_some()));
+    if let Some(thumb) = validated.preview_thumb {
+        meta.extend_from_slice(&thumb.width.to_le_bytes());
+        meta.extend_from_slice(&thumb.height.to_le_bytes());
+        push_slice(&mut meta, &thumb.rgba)?;
+    }
+    Ok(WorkerFileOutput { meta, buffers })
+}
+
+pub(in crate::owner) struct WorkerStagedCapy {
+    pub(in crate::owner) chunks: Vec<WorkerBuffer>,
+    pub(in crate::owner) len: u64,
+    pub(in crate::owner) fingerprint: DestinationFingerprint,
+    pub(in crate::owner) meta: ValidatedCapyMeta,
+    pub(in crate::owner) _memory_reservation: MemoryReservation,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::owner) async fn decode_capy_stage_response_async(
+    output: WorkerFileOutput,
+    max_bytes: u64,
+    storage_available: Option<u64>,
+    memory_budget: &MemoryBudget,
+    pre_reserved: Option<MemoryReservation>,
+    cancelled: &AtomicBool,
+    yielder: TurnYielder,
+) -> Result<WorkerStagedCapy, WorkerStageError> {
+    if cancelled.load(Ordering::Acquire) { return Err(WorkerStageError::Cancelled); }
+    let (chunk_count, fingerprint, meta) = (|| -> Result<_, String> {
+        let mut s = output.meta.as_slice();
+        let chunk_count = take_u32(&mut s)? as usize;
+        let bytes = take_u64(&mut s)?;
+        let sha256 = std::str::from_utf8(take_slice(&mut s)?).map_err(|e| e.to_string())?.to_owned();
+        let canvas_size = if take_u8(&mut s)? != 0 { Some([take_u32(&mut s)?, take_u32(&mut s)?]) } else { None };
+        let has_import_report = take_u8(&mut s)? != 0;
+        let has_import_notes = take_u8(&mut s)? != 0;
+        let preview_thumb = if take_u8(&mut s)? != 0 {
+            Some(GalleryDecodedThumb { width: take_u32(&mut s)?, height: take_u32(&mut s)?, rgba: take_slice(&mut s)?.to_vec() })
+        } else {
+            None
+        };
+        Ok((chunk_count, DestinationFingerprint { bytes, sha256 }, ValidatedCapyMeta { canvas_size, preview_thumb, has_import_report, has_import_notes }))
+    })().map_err(WorkerStageError::Failed)?;
+
+    let mut buffer_iter = output.buffers.into_iter();
+    let chunks = take_buffers(&mut buffer_iter, chunk_count).map_err(WorkerStageError::Failed)?;
+    let len = total_worker_buffer_len(&chunks)?;
+    if len != fingerprint.bytes {
+        return Err(WorkerStageError::Failed(layer_ui::import_report::PSD_ERROR_DAMAGED.into()));
+    }
+    check_stage_limits(len, max_bytes, storage_available)?;
+    let _memory_reservation = match pre_reserved {
+        Some(reservation) if reservation.reserved_bytes() >= len => reservation,
+        other => {
+            drop(other);
+            memory_budget.admit_import(len).ok_or(WorkerStageError::TooLarge)?
+        }
+    };
+    yielder.yield_turn().await;
+    if cancelled.load(Ordering::Acquire) { return Err(WorkerStageError::Cancelled); }
+    Ok(WorkerStagedCapy { chunks, len, fingerprint, meta, _memory_reservation })
 }
 
 #[cfg(test)]

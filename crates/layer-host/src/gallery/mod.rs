@@ -62,6 +62,16 @@ pub type WriteFn<'a> = &'a mut (dyn FnMut(&mut dyn Write) -> Result<(), String> 
 pub type WriteFn<'a> = &'a mut dyn FnMut(&mut dyn Write) -> Result<(), String>;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub type BeforePublishFn<'a> = &'a mut (dyn FnMut() -> Result<(), GalleryBackendError> + Send);
+#[cfg(target_arch = "wasm32")]
+pub type BeforePublishFn<'a> = &'a mut dyn FnMut() -> Result<(), GalleryBackendError>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type StagedStreamWriter = Arc<dyn Fn(&mut dyn Write) -> Result<(), String> + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+pub type StagedStreamWriter = Arc<dyn Fn(&mut dyn Write) -> Result<(), String>>;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub type NativeFileOpener = Arc<dyn Fn() -> std::io::Result<std::fs::File> + Send + Sync>;
 
 #[derive(Clone)]
@@ -126,10 +136,198 @@ pub struct GalleryListing {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GalleryStageTarget {
+    pub dir: Option<PathBuf>,
+    pub stack: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GalleryDecodedThumb {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+enum StagedPayload {
+    #[cfg(not(target_arch = "wasm32"))]
+    Path {
+        path: PathBuf,
+        spool: Option<layer_core::package::spool::SpooledFile>,
+    },
+    Stream {
+        writer: StagedStreamWriter,
+        len: u64,
+    },
+}
+
+pub struct StagedGalleryFile {
+    folder: FolderId,
+    stack: Option<String>,
+    payload: StagedPayload,
+    synced: bool,
+    committed: bool,
+}
+
+impl std::fmt::Debug for StagedGalleryFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("StagedGalleryFile");
+        s.field("folder", &self.folder)
+            .field("stack", &self.stack)
+            .field("synced", &self.synced)
+            .field("committed", &self.committed);
+        match &self.payload {
+            #[cfg(not(target_arch = "wasm32"))]
+            StagedPayload::Path { path, .. } => { s.field("path", path); }
+            StagedPayload::Stream { len, .. } => { s.field("stream_len", len); }
+        }
+        s.finish()
+    }
+}
+
+impl StagedGalleryFile {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(folder: FolderId, stack: Option<String>, path: PathBuf) -> Self {
+        Self {
+            folder,
+            stack,
+            payload: StagedPayload::Path { path, spool: None },
+            synced: false,
+            committed: false,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn create_in_dir(
+        folder: FolderId,
+        stack: Option<String>,
+        dir: &Path,
+    ) -> Result<(Self, std::fs::File), GalleryBackendError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        std::fs::create_dir_all(dir).map_err(|err| GalleryBackendError::Io(err.to_string()))?;
+        let pid = std::process::id();
+        loop {
+            let candidate = dir.join(format!(
+                ".capy-import-{pid}-{}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(file) => return Ok((Self::new(folder, stack, candidate), file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::StorageFull
+                    || matches!(err.raw_os_error(), Some(28 | 112 | 122)) =>
+                {
+                    return Err(GalleryBackendError::DiskFull {
+                        name: candidate.to_string_lossy().into_owned(),
+                        detail: err.to_string(),
+                    });
+                }
+                Err(err) if matches!(err.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
+                    return Err(GalleryBackendError::ReadOnly(err.to_string()));
+                }
+                Err(err) => return Err(GalleryBackendError::Io(err.to_string())),
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_spool(
+        folder: FolderId,
+        stack: Option<String>,
+        spool: layer_core::package::spool::SpooledFile,
+    ) -> Self {
+        let path = spool
+            .path()
+            .expect("staged gallery spool must have a path")
+            .to_path_buf();
+        Self {
+            folder,
+            stack,
+            payload: StagedPayload::Path { path, spool: Some(spool) },
+            synced: true,
+            committed: false,
+        }
+    }
+
+    pub fn from_bytes(folder: FolderId, stack: Option<String>, bytes: Vec<u8>) -> Self {
+        let len = bytes.len() as u64;
+        let bytes = Arc::new(bytes);
+        Self::from_stream(
+            folder,
+            stack,
+            len,
+            Arc::new(move |out: &mut dyn Write| out.write_all(&bytes).map_err(|err| err.to_string())),
+        )
+    }
+
+    pub fn from_stream(
+        folder: FolderId,
+        stack: Option<String>,
+        len: u64,
+        writer: StagedStreamWriter,
+    ) -> Self {
+        Self {
+            folder,
+            stack,
+            payload: StagedPayload::Stream { writer, len },
+            synced: true,
+            committed: false,
+        }
+    }
+
+    pub fn folder(&self) -> &FolderId { &self.folder }
+    pub fn stack(&self) -> Option<&str> { self.stack.as_deref() }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn path(&self) -> Option<&Path> {
+        match &self.payload {
+            StagedPayload::Path { path, .. } => Some(path.as_path()),
+            StagedPayload::Stream { .. } => None,
+        }
+    }
+
+    pub fn stream_writer(&self) -> Option<StagedStreamWriter> {
+        match &self.payload {
+            StagedPayload::Stream { writer, .. } => Some(Arc::clone(writer)),
+            #[cfg(not(target_arch = "wasm32"))]
+            StagedPayload::Path { .. } => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sync(&mut self, file: &std::fs::File) -> std::io::Result<()> {
+        layer_core::atomic_file::sync_file(file)?;
+        self.synced = true;
+        Ok(())
+    }
+
+    pub fn is_synced(&self) -> bool { self.synced }
+
+    pub fn mark_committed(&mut self) {
+        self.committed = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let StagedPayload::Path { spool: Some(spool), .. } = &mut self.payload {
+            spool.mark_committed();
+        }
+    }
+}
+
+impl Drop for StagedGalleryFile {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let StagedPayload::Path { path, spool } = &self.payload
+            && spool.is_none()
+            && !self.committed
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +498,30 @@ pub trait GalleryStore: GalleryThread {
             }
         })
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_dir<'a>(&'a self, _folder: &'a FolderId, _rel_dir: &'a str) -> GalleryFuture<'a, Result<Option<PathBuf>, GalleryBackendError>> {
+        ready(Ok(None))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish_staged_path<'a>(
+        &'a self,
+        folder: &'a FolderId,
+        staged_path: &'a Path,
+        rel_path: &'a str,
+        fingerprint: DestinationFingerprint,
+    ) -> GalleryFuture<'a, Result<(StoreWriteMeta, bool), GalleryBackendError>> {
+        Box::pin(async move {
+            let mut writer = |out: &mut dyn Write| {
+                let mut file = std::fs::File::open(staged_path).map_err(|err| err.to_string())?;
+                std::io::copy(&mut file, out).map(drop).map_err(|err| err.to_string())
+            };
+            let mut meta = self.write_new(folder, rel_path, &mut writer).await?;
+            meta.fingerprint = fingerprint;
+            Ok((meta, false))
+        })
+    }
 }
 
 pub trait GalleryBackend: GalleryThread {
@@ -328,6 +550,60 @@ pub trait GalleryBackend: GalleryThread {
     fn reconnect_folder<'a>(&'a self, _uri: &'a str, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
     fn reconnect_initial_uri(&self) -> Option<String> { None }
     fn local_watch_roots(&self) -> Vec<PathBuf> { Vec::new() }
+
+    fn stage_dir<'a>(
+        &'a self,
+        _folder: &'a FolderId,
+        _stack: Option<&'a str>,
+    ) -> GalleryFuture<'a, Result<GalleryStageTarget, GalleryBackendError>> {
+        ready(Err(GalleryBackendError::Invalid(
+            "Staged import is unsupported by this backend".into(),
+        )))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn storage_facts(
+        &self,
+        dir: &Path,
+    ) -> Result<layer_core::package::storage_budget::StorageFacts, GalleryBackendError> {
+        layer_core::package::storage_budget::storage_facts_for_path(dir)
+            .map_err(|err| GalleryBackendError::Io(err.to_string()))
+    }
+
+    fn storage_estimate<'a>(
+        &'a self,
+        _folder: &'a FolderId,
+    ) -> GalleryFuture<'a, Option<layer_core::package::storage_budget::StorageFacts>> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Box::pin(async move {
+                use layer_core::package::session_store::StoreOpener;
+                if !layer_web_store::configured() {
+                    return None;
+                }
+                layer_web_store::BrowserStoreOpener
+                    .storage_facts(Path::new(""))
+                    .await
+                    .ok()
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ready(None)
+        }
+    }
+
+    fn publish_staged_file<'a>(
+        &'a self,
+        _staged: &'a mut StagedGalleryFile,
+        _desired_name: &'a str,
+        _fingerprint: DestinationFingerprint,
+        _before_publish: BeforePublishFn<'a>,
+    ) -> GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> {
+        ready(Err(GalleryBackendError::Invalid(
+            "Staged import is unsupported by this backend".into(),
+        )))
+    }
 }
 
 pub(crate) fn ready<'a, T: 'a>(value: T) -> GalleryFuture<'a, T> {

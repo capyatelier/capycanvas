@@ -61,6 +61,13 @@ impl DetachedWorkerPool {
         }
     }
 
+    pub(super) fn report_launch_presented(&self) {
+        let mut workers = self.workers.lock().unwrap();
+        for worker in workers.iter_mut() {
+            worker.complete_launch_frame();
+        }
+    }
+
     pub(super) fn artwork_captures(&self) -> usize {
         self.workers
             .lock()
@@ -496,6 +503,15 @@ impl OwnerFixture {
 
     pub(super) fn runtime(&self) -> &OwnerRuntime {
         &self.body.app().rt
+    }
+
+    pub(super) fn report_launch_presented(&mut self) {
+        self.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        self.worker.show_drawing();
+        self.worker.complete_launch_frame();
+        if let Some(pool) = &self.detached_pool {
+            pool.report_launch_presented();
+        }
     }
 
     pub(super) fn key(&mut self, keysym: u32, utf8: &str, pressed: bool) {

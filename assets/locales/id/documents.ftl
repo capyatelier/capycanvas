@@ -601,3 +601,5 @@ documents-import-report-note-blend-dissolve = Dissolve diimpor sebagai Normal.
 documents-import-report-note-blend-darker-color = Darker Color diimpor sebagai Darken.
 documents-import-report-note-blend-lighter-color = Lighter Color diimpor sebagai Lighten.
 documents-import-report-note-blend-unknown = Mode pencampuran yang tidak didukung diimpor sebagai Normal.
+documents-psd-first-save-notice = Disimpan ke Gambar ({ $location }). File PSD tidak diubah.
+documents-export-psd-action = Ekspor PSD…

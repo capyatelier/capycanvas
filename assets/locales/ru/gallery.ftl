@@ -82,3 +82,21 @@ gallery-sidebar-reconnect = Подключить снова
 gallery-sidebar-not-connected = Нет подключения
 gallery-action-new-folder = Новая папка
 gallery-action-new-folder-prompt = Новая папка…
+gallery-import-progress = Импорт { $current } из { $total }
+gallery-import-tile-pending = Импорт…
+gallery-import-summary-title = { $count ->
+    [one] Импортирован { $count } рисунок
+    [few] Импортировано { $count } рисунка
+   *[many] Импортировано { $count } рисунков
+}
+gallery-import-summary-subtitle = { $count ->
+    [one] Из { $count } файла
+   *[other] Из { $count } файлов
+}
+gallery-import-summary-with-changes = С изменениями
+gallery-import-summary-with-all-layers = Со всеми слоями
+gallery-import-summary-failed = Не удалось импортировать
+gallery-import-summary-unsupported = Не рисунки и не изображения
+gallery-import-summary-show-all = Показать все ({ $count })
+gallery-import-reason-cancelled = Отменено
+gallery-import-reason-unsupported = Не рисунок и не изображение.

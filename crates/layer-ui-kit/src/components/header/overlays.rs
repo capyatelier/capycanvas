@@ -27,6 +27,8 @@ const FORM_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 400;
 const COLOR_STRIP_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 320);
 const IMPORT_COMPARE_BACK_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 321);
 const IMPORT_COMPARE_BAR_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 322);
+const GALLERY_IMPORT_CANCEL_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 323);
+const GALLERY_IMPORT_PROGRESS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 324);
 const FLOATING_PANEL_MIN_WIDTH: f32 = 200.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +51,7 @@ pub enum OverlayPart<A, I = ()> {
     LaunchCover,
     ColorStrip,
     ImportCompareBack,
+    GalleryImportCancel,
 }
 impl<A, I: Hash> OverlayPart<A, I> {
     pub fn gesture_offers(&self, source: ctk::PointerSource) -> Option<ctk::GestureOffers> {
@@ -85,6 +88,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::ProgressCancel { .. } => Some(a11y::PROGRESS_CANCEL_NODE_ID),
             Self::ColorStrip => Some(COLOR_STRIP_NODE_ID),
             Self::ImportCompareBack => Some(IMPORT_COMPARE_BACK_NODE_ID),
+            Self::GalleryImportCancel => Some(GALLERY_IMPORT_CANCEL_NODE_ID),
             _ => None,
         }
     }
@@ -111,6 +115,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::LaunchCover => hash_key(17u8),
             Self::ColorStrip => hash_key(19u8),
             Self::ImportCompareBack => hash_key(21u8),
+            Self::GalleryImportCancel => hash_key(22u8),
         }
     }
 }
@@ -137,6 +142,7 @@ pub struct CanvasOverlayView<'a> {
     pub notice_transform: TransformId,
     pub strip: Option<ColorStrip<'a>>,
     pub import_compare: Option<&'a layer_ui::ImportCompareBarView>,
+    pub gallery_import_progress: Option<&'a layer_ui::gallery::GalleryImportProgressView>,
 }
 
 pub struct ColorStrip<'a> {
@@ -296,6 +302,45 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
             IMPORT_COMPARE_BAR_NODE_ID,
             owner,
             || ctk::a11y::label_node("import-compare-bar", compare.label.as_ref(), rect),
+        );
+        bounds = bounds.union(rect);
+        out.record_damage(rect);
+        stacked = Some(rect);
+    }
+
+    if let Some(progress) = view.gallery_import_progress {
+        let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
+        let actions = [NoticeActionSpec { label: &progress.cancel_label, accent: false, enabled: true }];
+        let mut children = Vec::new();
+        let rect = paint_status_banner(
+            out,
+            theme,
+            StatusBanner { message: &progress.label, actions: &actions, error: false },
+            placement,
+            glass,
+            |out, _, btn_rect| {
+                controls
+                    .button(OverlayPart::GalleryImportCancel, true)
+                    .bind(out, owner, btn_rect, ButtonParent::Children(&mut children), || {
+                        labeled_button("canvas-gallery-import-cancel", progress.cancel_label.as_ref(), btn_rect)
+                    })
+            },
+        );
+        out.a11y_owned(
+            Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
+            GALLERY_IMPORT_PROGRESS_NODE_ID,
+            owner,
+            || {
+                let mut node = container_node(
+                    Role::Status,
+                    "canvas-gallery-import-progress",
+                    progress.label.as_str(),
+                    ak_rect(rect),
+                    children,
+                );
+                node.set_description(progress.label.as_str());
+                node
+            },
         );
         bounds = bounds.union(rect);
         out.record_damage(rect);

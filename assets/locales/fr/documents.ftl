@@ -494,3 +494,5 @@ documents-import-report-note-blend-dissolve = Fondu a été importé en Normal.
 documents-import-report-note-blend-darker-color = Couleur plus foncée a été importé en Obscurcir.
 documents-import-report-note-blend-lighter-color = Couleur plus claire a été importé en Éclaircir.
 documents-import-report-note-blend-unknown = Un mode de fusion non pris en charge a été importé en Normal.
+documents-psd-first-save-notice = Enregistré dans Dessins ({ $location }). Le fichier PSD n’a pas été modifié.
+documents-export-psd-action = Exporter en PSD…

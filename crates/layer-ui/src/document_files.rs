@@ -198,6 +198,8 @@ pub enum DocumentRequest {
         owner: u64,
         epoch: u64,
         repeat: Option<ExportRepeat>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_format: Option<ExportFormat>,
     },
     ConfirmClose {
         title: String,
@@ -497,16 +499,21 @@ pub(super) struct DocumentFiles {
     pub(super) saved_composite: Option<layer_psd::SavedComposite>,
     pub(super) psd_source_name: Option<String>,
     pub(super) pending_import: bool,
+    pub(super) pending_import_source: Option<String>,
+    pub(super) pending_import_mark_seen: bool,
     pub(super) import_report: crate::import_report::ImportReportState,
 }
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
-        let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,saved_composite:_,psd_source_name:_,pending_import,import_report:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
+        let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,saved_composite:_,psd_source_name:_,pending_import,pending_import_source,pending_import_mark_seen,import_report:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,revision:_,location,origin,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
+        let is_pending = matches!(origin, DocumentOrigin::GalleryPending);
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
             unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
             saved_rasters:saved_rasters.persisted(),gallery:origin.is_gallery().then(||origin.clone()),
-            pending_import:*pending_import && matches!(origin, DocumentOrigin::GalleryPending)}
+            pending_import:*pending_import && is_pending,
+            pending_import_source:origin.is_gallery().then(||pending_import_source.clone()).flatten(),
+            pending_import_mark_seen:*pending_import_mark_seen && is_pending}
     }
 }
 
@@ -730,7 +737,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let pending_copy = if self.state.document_file.location.is_none() && self.state.document_file.unsaved_name.is_none() {
             match &request {
                 DocumentRequest::Save { .. } => Some(DocumentRequestCopy::Filename("capy")),
-                DocumentRequest::Export { repeat: None, .. } => Some(DocumentRequestCopy::Filename("png")),
+                DocumentRequest::Export { repeat: None, initial_format: None, .. } => Some(DocumentRequestCopy::Filename("png")),
                 _ => None,
             }
         } else { None };
@@ -866,12 +873,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.begin_export_dialog(id,ExportDialogContext::new(source,capabilities,profiles),ExportPresets::restore(presets))
     }
     pub fn begin_export_dialog(&mut self, id: u32, context: ExportDialogContext, library: ExportPresets) -> Result<ExportDialogView, String> {
-        if !matches!(self.document_request(id)?,DocumentRequest::Export {owner,epoch,..}
-            if *owner==context.source.capture.checkpoint.owner && *owner==self.engine.document().owner && *epoch==self.state.document_file.epoch) {
-            return Err(FileFailure::NotExportRequest.message(self.localization()));
-        }
-        let state=ExportDialogState::new(context,library).map_err(|error|error.message(self.localization()))?;
-        let view=state.view(self.localization());self.files.export_dialog=Some((id,state));Ok(view)
+        let initial_format = match self.document_request(id)? {
+            DocumentRequest::Export { owner, epoch, initial_format, .. }
+                if *owner == context.source.capture.checkpoint.owner
+                    && *owner == self.engine.document().owner
+                    && *epoch == self.state.document_file.epoch => *initial_format,
+            _ => return Err(FileFailure::NotExportRequest.message(self.localization())),
+        };
+        let state = ExportDialogState::new_with_format(context, library, initial_format)
+            .map_err(|error| error.message(self.localization()))?;
+        let view = state.view(self.localization());
+        self.files.export_dialog = Some((id, state));
+        Ok(view)
     }
     fn export_dialog_state(&self,id:u32)->Result<&ExportDialogState,String> {
         self.document_request(id)?;
@@ -1024,6 +1037,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.pending_import =
             pending && matches!(self.state.document_file.origin, DocumentOrigin::GalleryPending);
     }
+    pub fn set_pending_import_metadata(&mut self, source: Option<String>, mark_seen: bool) {
+        self.files.pending_import_source =
+            source.filter(|_| self.state.document_file.origin.is_gallery());
+        self.files.pending_import_mark_seen =
+            mark_seen && matches!(self.state.document_file.origin, DocumentOrigin::GalleryPending);
+    }
+    pub fn clear_pending_import_source(&mut self) {
+        self.files.pending_import_source = None;
+    }
+    pub fn pending_import_source(&self) -> Option<&str> {
+        self.files
+            .pending_import_source
+            .as_deref()
+            .filter(|_| self.state.document_file.origin.is_gallery())
+    }
+    pub fn pending_import_mark_seen(&self) -> bool {
+        self.files.pending_import_mark_seen
+            && matches!(self.state.document_file.origin, DocumentOrigin::GalleryPending)
+    }
     pub fn is_pending_import(&self) -> bool {
         self.files.pending_import
             && matches!(self.state.document_file.origin, DocumentOrigin::GalleryPending)
@@ -1148,6 +1180,23 @@ impl<R: CanvasRenderer> UiSession<R> {
             full_replace: true,
         }));
         Ok(())
+    }
+    pub(super) fn request_psd_export(&mut self, suggested_name: String) -> Result<(), String> {
+        self.request_document(DocumentRequest::Export {
+            name: suggested_name,
+            owner: self.engine.document().owner,
+            epoch: self.state.document_file.epoch,
+            repeat: None,
+            initial_format: Some(ExportFormat::Psd),
+        })
+    }
+    pub fn open_import_report(&mut self) -> UiChange {
+        if let Some(report) = self.engine.document().import_report().cloned() {
+            self.files.import_report.open_sheet(&report);
+        }
+        self.refresh_document();
+        self.refresh_commands();
+        self.changed(regions::DOCUMENT | regions::COMMANDS | regions::HOST, false)
     }
     pub fn finish_psd_open(
         &mut self,
@@ -1481,6 +1530,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         origin.validate()?;
         if !matches!(origin, DocumentOrigin::GalleryPending) {
             self.files.pending_import = false;
+            self.files.pending_import_mark_seen = false;
+        }
+        if !origin.is_gallery() {
+            self.files.pending_import_source = None;
         }
         self.state.document_file.origin = origin;
         self.refresh_commands();
@@ -1536,6 +1589,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.saved_rasters = token.rasters;
         self.files.unpublished = false;
         self.files.pending_import = false;
+        self.files.pending_import_mark_seen = false;
         self.state.document_file.recovered = false;
         self.state.document_file.origin = origin;
         if let Some(location) = location {
@@ -1564,6 +1618,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if !matches!(origin, DocumentOrigin::GalleryPending) {
             self.files.pending_import = false;
+            self.files.pending_import_mark_seen = false;
+        }
+        if !origin.is_gallery() {
+            self.files.pending_import_source = None;
         }
         self.state.document_file.origin = origin;
         if let Some(location) = location {
@@ -1811,7 +1869,7 @@ mod localization_tests {
         let mut session = UiSession::blank_localized(Recorder::default(), [256,256], Platform::Windows, Localizer::shared(UiLanguage::English)).unwrap();
         session.state.document_file.unsaved_name = Some("Untitled { $name } 🖌".into());
         layer(&mut session, LayerAction::New { group: false, clipped: false });
-        session.request_document(DocumentRequest::Export { name: "literal 🖌.png".into(), owner: session.engine.document().owner, epoch:session.state.document_file.epoch, repeat: None }).unwrap();
+        session.request_document(DocumentRequest::Export { name: "literal 🖌.png".into(), owner: session.engine.document().owner, epoch:session.state.document_file.epoch, repeat: None, initial_format: None }).unwrap();
         let id = session.files.pending.as_ref().unwrap().0;
         session.complete_document_request(id, Ok(true)).unwrap();
         assert!(session.files.pending.is_none());

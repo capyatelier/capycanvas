@@ -1,34 +1,43 @@
+use super::requests::psd_worker;
 use super::{OwnerRuntime, OwnerSender, SnapshotSource, wall_now_ms};
 use crate::capy_app::{CapyUiEvent, GalleryWatchGuard, gallery_thumb_key, gallery_thumb_pool};
 use crate::owner_state::OwnerMsg;
-use ctk_runtime::platform::{JobLane, Outcome};
+use ctk_runtime::platform::{JobLane, Outcome, TurnYielder, WorkerLane};
 use ctk_runtime::services::{
     FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformFile,
     PlatformServices, ReadSeek, ServiceError,
 };
 use ctk_runtime::state::{CompMsg, Delivery, UiMsg};
 use layer_core::PortableId;
+#[cfg(not(target_arch = "wasm32"))]
+use layer_core::package::ImmutableBacking;
 use layer_core::package::codec::{CapturedPreview, PreparedPackage};
 use layer_core::package::preview::Preview;
 use layer_host::gallery::{
     GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryListing, GallerySaveResult,
-    OpenedGalleryFile, PackageWriter, premultiply_rgba,
+    OpenedGalleryFile, PackageWriter, StagedGalleryFile, premultiply_rgba,
 };
+use layer_render_wgpu::snapshot::SnapshotGpu;
 use layer_ui::gallery::{
-    CloudState, DocumentOrigin, FolderId, GalleryAction, GalleryCapabilities, GalleryDrawing,
+    CloudState, DocumentOrigin, FolderId, GalleryAccessState, GalleryAction, GalleryCapabilities,
+    GalleryDrawing, GalleryEntryId, GalleryImportBatchResult, GalleryImportFileKind,
+    GalleryImportFileOutcome, GalleryImportProgressState, GalleryImportSummaryState,
     GalleryLeaveAction, GalleryRef, GalleryRoute, GallerySaveSchedule, GallerySaveTrigger,
-    GalleryState, GalleryView, GalleryWriteDisposition, OpenConflictAction, RenameTarget,
-    ScreenMode, default_stack_name, launch_screen, next_untitled_number, resolve_open_conflict,
+    GalleryState, GalleryView, GalleryWriteDisposition, MAX_SEEN_IMPORT_REPORTS_BYTES,
+    OpenConflictAction, RenameTarget, ScreenMode, SeenImportReports, classify_import_file_kind,
+    default_stack_name, is_system_import_file, launch_screen, next_untitled_number,
+    resolve_open_conflict, unique_name,
 };
 use layer_ui::{
-    CommandId, DestinationFingerprint, DocumentLocation, FluentArgs, GallerySaveToken, Localizer,
-    MessageId, UiAction, UiChange,
+    CommandId, DestinationFingerprint, DocumentLocation, FingerprintWriter, FluentArgs,
+    GallerySaveToken, Localizer, MessageId, UiAction, UiChange,
 };
 use layer_ui_app::TextureNamespace;
-use std::collections::{HashMap, HashSet};
-use std::io::Read;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const GALLERY_POLL_INTERVAL_NS: u64 = 2_000_000_000;
 const MS_TO_NS: u64 = 1_000_000;
@@ -41,8 +50,31 @@ pub(crate) struct OpenedGalleryDrawing {
     pub(crate) bytes: u64,
 }
 
+pub(crate) enum SingleGalleryImportResult {
+    Psd {
+        saved: GallerySaveResult,
+        document: Box<layer_core::Document>,
+        source_name: String,
+        saved_composite: Option<layer_psd::SavedComposite>,
+        preview_thumb: Option<GalleryDecodedThumb>,
+        canvas_size: [u32; 2],
+        has_import_report: bool,
+        has_import_notes: bool,
+    },
+    Drawing {
+        drawing: GalleryDrawing,
+        preview_thumb: Option<GalleryDecodedThumb>,
+    },
+    Cancelled,
+    Failed {
+        reason: String,
+        access_banner: Option<GalleryAccessState>,
+    },
+}
+
 pub(crate) enum GalleryDone {
     Listed(Result<GalleryListing, GalleryBackendError>),
+    SeenReportsLoaded(SeenImportReports),
     StampChecked(u64),
     ThumbnailDecoded {
         key: u64,
@@ -54,17 +86,22 @@ pub(crate) enum GalleryDone {
         tab_id: u64,
         token: GallerySaveToken,
         canvas_size: [u32; 2],
+        has_import_report: bool,
+        has_import_notes: bool,
+        mark_seen_doc: Option<PortableId>,
         result: Result<GallerySaveResult, GalleryBackendError>,
-        preview_png: Option<Vec<u8>>,
+        preview_thumb: Option<GalleryDecodedThumb>,
     },
     Opened {
         target: GalleryRef,
         reload_tab: Option<u64>,
+        open_report: bool,
         result: Result<Box<OpenedGalleryDrawing>, String>,
     },
     OpenChecked {
         target: GalleryRef,
         tab_id: u64,
+        open_report: bool,
         action: OpenConflictAction,
     },
     Mutated {
@@ -74,9 +111,22 @@ pub(crate) enum GalleryDone {
         clear_selection: bool,
     },
     ImportChosen(Result<FileChoice, ServiceError>),
+    ImportStep {
+        batch_id: u64,
+        completed: usize,
+        total: usize,
+        next_name: Option<String>,
+        finished_drawing: Option<GalleryDrawing>,
+        preview_thumb: Option<GalleryDecodedThumb>,
+    },
+    SingleImported {
+        batch_id: u64,
+        result: Box<SingleGalleryImportResult>,
+    },
     Imported {
-        imported: usize,
-        error: Option<String>,
+        batch_id: u64,
+        result: GalleryImportBatchResult,
+        access_banner: Option<GalleryAccessState>,
     },
     ExportCopyChosen {
         source: GalleryRef,
@@ -263,6 +313,9 @@ struct CapturedGalleryWrite {
     token: GallerySaveToken,
     revision: u64,
     canvas_size: [u32; 2],
+    has_import_report: bool,
+    has_import_notes: bool,
+    mark_seen_doc: Option<PortableId>,
     context: Option<layer_canvas_host::render_thread::ContextCapture>,
     gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
     existing_ref: Option<GalleryRef>,
@@ -304,6 +357,9 @@ struct GalleryTab {
     target: GalleryTabTarget,
     schedule: GallerySaveSchedule,
     live_key: Option<u64>,
+    psd_first_save_source: Option<String>,
+    pending_psd_first_save_notice: bool,
+    pending_psd_mark_seen: bool,
 }
 
 impl GalleryTab {
@@ -319,6 +375,9 @@ impl GalleryTab {
             target: GalleryTabTarget::Pending { stack },
             schedule,
             live_key: None,
+            psd_first_save_source: None,
+            pending_psd_first_save_notice: false,
+            pending_psd_mark_seen: false,
         }
     }
 
@@ -335,6 +394,9 @@ impl GalleryTab {
             target: GalleryTabTarget::Saved { id, saved_meta },
             schedule,
             live_key: None,
+            psd_first_save_source: None,
+            pending_psd_first_save_notice: false,
+            pending_psd_mark_seen: false,
         }
     }
 
@@ -403,8 +465,23 @@ enum Launch {
     Decided,
 }
 
+struct ActiveGalleryImport {
+    batch_id: u64,
+    cancel: Arc<AtomicBool>,
+    stack: Option<String>,
+    save_folder: FolderId,
+}
+
+struct QueuedGalleryImport {
+    files: Vec<FileHandle>,
+    stack: Option<String>,
+    save_folder: FolderId,
+}
+
 pub(super) struct OwnerGallery {
     lane: Option<JobLane>,
+    import_lane: Option<JobLane>,
+    import_worker: Option<WorkerLane>,
     backend: Option<Arc<dyn GalleryBackend>>,
     platform: Arc<dyn PlatformServices>,
     owner: OwnerSender,
@@ -427,11 +504,19 @@ pub(super) struct OwnerGallery {
     canvas_idle: bool,
     pub(super) pending_new_stack: Option<Option<String>>,
     device_name: String,
+    snapshot_gpu: Option<SnapshotGpu>,
+    seen_import_reports: SeenImportReports,
+    seen_reports_path: Option<PathBuf>,
+    active_import: Option<ActiveGalleryImport>,
+    queued_imports: VecDeque<QueuedGalleryImport>,
+    queued_import_summaries: VecDeque<GalleryImportSummaryState>,
+    next_import_batch_id: u64,
 }
 
 impl OwnerGallery {
     pub(super) fn new(
         lane: Option<JobLane>,
+        import_lane: Option<JobLane>,
         backend: Option<Arc<dyn GalleryBackend>>,
         platform: Arc<dyn PlatformServices>,
         owner: OwnerSender,
@@ -449,6 +534,8 @@ impl OwnerGallery {
         }
         Self {
             lane,
+            import_lane,
+            import_worker: None,
             backend,
             platform,
             owner,
@@ -471,6 +558,13 @@ impl OwnerGallery {
             canvas_idle: false,
             pending_new_stack: None,
             device_name: resolve_device_name(),
+            snapshot_gpu: None,
+            seen_import_reports: SeenImportReports::default(),
+            seen_reports_path: None,
+            active_import: None,
+            queued_imports: VecDeque::new(),
+            queued_import_summaries: VecDeque::new(),
+            next_import_batch_id: 1,
         }
     }
 
@@ -619,12 +713,13 @@ impl OwnerGallery {
         self.tabs.retain(|tab_id, _| live.contains(tab_id));
         let tabs = &self.tabs;
         let creating_new = self.state.creating_new;
+        let import_active = self.state.import_progress.is_some();
         self.state.pending_drawings.retain(|pending| match pending.open_tab {
             Some(tab_id) => {
                 live.contains(&tab_id)
                     && tabs.get(&tab_id).is_some_and(|tab| tab.saved_ref().is_none())
             }
-            None => creating_new,
+            None => creating_new || (pending.importing && import_active),
         });
         for drawing in &mut self.state.drawings {
             drawing.open_tab = tabs
@@ -712,7 +807,7 @@ fn gallery_file_location(path: &std::path::Path, entry: &GalleryRef) -> Document
 }
 
 fn gallery_import_chooser(localization: &Localizer) -> FileChooserRequest {
-    let mut extensions = vec!["capy"];
+    let mut extensions = vec!["capy", "psd", "psb"];
     extensions.extend(layer_color::photo::extensions());
     let title = localization.text(MessageId::GALLERY_IMPORT);
     FileChooserRequest {
@@ -778,6 +873,11 @@ impl OwnerRuntime {
         let (Some(backend), Some(lane)) = (backend, lane) else {
             return;
         };
+        let import_lane = self
+            .loop_host
+            .job_lane("capy-gallery-import")
+            .ok()
+            .or_else(|| Some(lane.clone()));
         let watch_roots = backend.local_watch_roots();
         let watch_owner = owner_tx.clone();
         let watcher = self.services.watch_gallery(
@@ -785,7 +885,35 @@ impl OwnerRuntime {
             Arc::new(move || watch_owner.send(OwnerMsg::GalleryWatched)),
         );
         let platform = self.requests.platform();
-        self.gallery = OwnerGallery::new(Some(lane), Some(backend), platform, owner_tx, watcher);
+        let seen_reports_path = roots.as_ref().map(|roots| roots.import_reports_seen());
+        self.gallery = OwnerGallery::new(
+            Some(lane),
+            import_lane,
+            Some(backend),
+            platform,
+            owner_tx,
+            watcher,
+        );
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.gallery.import_worker = self.loop_host.worker_lane("capy-gallery-import-worker").ok();
+        }
+        self.gallery.seen_reports_path = seen_reports_path.clone();
+        self.refresh_gallery_snapshot_gpu();
+        if let (Some(path), Some(lane)) = (seen_reports_path, &self.gallery.lane) {
+            let owner = self.gallery.owner.clone();
+            lane.request(
+                || false,
+                move || read_seen_import_reports(&path),
+                move |outcome| {
+                    if let Outcome::Done(seen) = outcome {
+                        owner.send(OwnerMsg::Gallery(GalleryReply(
+                            GalleryDone::SeenReportsLoaded(seen),
+                        )));
+                    }
+                },
+            );
+        }
         if self.recovery.is_none()
             && let Launch::Waiting { recovery, .. } = &mut self.gallery.launch
         {
@@ -934,6 +1062,8 @@ impl OwnerRuntime {
         let cp = session.document_checkpoint();
         let saved_cp = session.saved_checkpoint();
         let has_unsaved = session.has_unsaved_gallery_edits();
+        let pending_import_source = session.pending_import_source().map(str::to_owned);
+        let pending_import_mark_seen = session.pending_import_mark_seen();
         match origin {
             DocumentOrigin::Gallery { folder, entry } => {
                 let schedule = if has_unsaved {
@@ -941,10 +1071,10 @@ impl OwnerRuntime {
                 } else {
                     GallerySaveSchedule::for_opened(cp)
                 };
-                self.set_gallery_tab(
-                    tab_id,
-                    GalleryTab::saved(identity, rev, GalleryRef { folder, entry }, None, schedule),
-                );
+                let mut tab =
+                    GalleryTab::saved(identity, rev, GalleryRef { folder, entry }, None, schedule);
+                tab.psd_first_save_source = pending_import_source;
+                self.set_gallery_tab(tab_id, tab);
             }
             DocumentOrigin::GalleryPending => {
                 let schedule = if has_unsaved {
@@ -954,10 +1084,10 @@ impl OwnerRuntime {
                 } else {
                     GallerySaveSchedule::for_staged_blank(cp)
                 };
-                self.set_gallery_tab(
-                    tab_id,
-                    GalleryTab::pending(identity, rev, None, schedule),
-                );
+                let mut tab = GalleryTab::pending(identity, rev, None, schedule);
+                tab.psd_first_save_source = pending_import_source;
+                tab.pending_psd_mark_seen = pending_import_mark_seen;
+                self.set_gallery_tab(tab_id, tab);
             }
             DocumentOrigin::External => {}
         }
@@ -984,7 +1114,7 @@ impl OwnerRuntime {
         self.gallery
             .state
             .pending_drawings
-            .retain(|d| d.open_tab.is_some());
+            .retain(|d| d.open_tab.is_some() || d.importing);
         let name = order
             .map(|o| o.name.clone())
             .filter(|n| !n.trim().is_empty())
@@ -1004,6 +1134,9 @@ impl OwnerRuntime {
             open_tab: None,
             deleted_ms: None,
             original_stack: None,
+            has_import_report: false,
+            has_import_notes: false,
+            importing: false,
         };
         self.gallery.state.pending_drawings.push(drawing);
     }
@@ -1020,7 +1153,7 @@ impl OwnerRuntime {
         self.gallery
             .state
             .pending_drawings
-            .retain(|d| d.open_tab.is_some());
+            .retain(|d| d.open_tab.is_some() || d.importing);
         let stack = self.gallery.pending_new_stack.take().flatten();
         if self.session.state().document_file.unsaved_name.is_none() {
             let name = self.gallery_next_untitled_name(stack.as_deref(), Some(tab_id));
@@ -1050,7 +1183,7 @@ impl OwnerRuntime {
         self.publish_gallery_transition_now();
     }
 
-    pub(super) fn on_pending_import_adopted_gallery(&mut self) {
+    pub(super) fn on_pending_import_adopted_gallery(&mut self, source_name: String) {
         if !self.gallery.is_enabled() {
             return;
         }
@@ -1064,25 +1197,30 @@ impl OwnerRuntime {
         self.gallery
             .state
             .pending_drawings
-            .retain(|d| d.open_tab.is_some());
+            .retain(|d| d.open_tab.is_some() || d.importing);
         let identity = DocumentIdentity::of_session(&self.session);
-        let rev = self.session.engine().document().revision;
+        let doc = self.session.engine().document();
+        let rev = doc.revision;
+        let has_report = doc.import_report().is_some();
         let cp = self.session.document_checkpoint();
-        self.set_gallery_tab(
-            tab_id,
-            GalleryTab::pending(
-                identity,
-                rev,
-                None,
-                GallerySaveSchedule::for_pending_import(cp),
-            ),
+        self.session
+            .set_pending_import_metadata(Some(source_name.clone()), has_report);
+        let mut tab = GalleryTab::pending(
+            identity,
+            rev,
+            None,
+            GallerySaveSchedule::for_pending_import(cp),
         );
+        tab.psd_first_save_source = Some(source_name);
+        tab.pending_psd_mark_seen = has_report;
+        self.set_gallery_tab(tab_id, tab);
         self.gallery.canvas_idle = false;
         self.gallery.state.select_mode = false;
         self.gallery.state.selected.clear();
         self.gallery.state.rename = None;
         self.decide_launch_screen(Some(ScreenMode::Canvas));
         self.publish_gallery_transition_now();
+        self.checkpoint_recovery_soon();
     }
 
     pub(super) fn note_gallery_session_state(&mut self) {
@@ -1135,9 +1273,18 @@ impl OwnerRuntime {
         }
     }
 
+    fn refresh_gallery_snapshot_gpu(&mut self) {
+        if let Ok(gpu) = self.session.engine().backend().snapshot_gpu() {
+            self.gallery.snapshot_gpu = Some(gpu);
+        }
+    }
+
     pub(super) fn note_gallery_canvas_frame_ready(&mut self) {
-        if self.gallery.is_enabled() && self.gallery.state.screen == ScreenMode::Canvas {
-            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+        if self.gallery.is_enabled() {
+            self.refresh_gallery_snapshot_gpu();
+            if self.gallery.state.screen == ScreenMode::Canvas {
+                let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+            }
         }
     }
 
@@ -1193,9 +1340,73 @@ impl OwnerRuntime {
             }
             GalleryAction::SaveActive => {
                 let tab_id = self.drawing_tabs.selected();
-                self.request_gallery_save_tab(tab_id, GallerySaveTrigger::ManualSave);
+                let started =
+                    self.request_gallery_save_tab(tab_id, GallerySaveTrigger::ManualSave);
+                if started {
+                    if let Some(tab) = self.gallery.tabs.get_mut(&tab_id)
+                        && tab.psd_first_save_source.is_some()
+                    {
+                        tab.pending_psd_first_save_notice = true;
+                    }
+                } else {
+                    let saved_info = self.gallery.tabs.get_mut(&tab_id).and_then(|tab| {
+                        let target_ref = tab.saved_ref()?.clone();
+                        let source_name = tab.psd_first_save_source.take()?;
+                        tab.pending_psd_first_save_notice = false;
+                        Some((target_ref, source_name))
+                    });
+                    if let Some((target_ref, source_name)) = saved_info {
+                        let current_name = self
+                            .gallery
+                            .state
+                            .drawings
+                            .iter()
+                            .find(|d| d.id == target_ref)
+                            .map(|d| d.name.clone());
+                        self.raise_psd_first_save_notice(
+                            tab_id,
+                            &target_ref,
+                            current_name.as_deref(),
+                            &source_name,
+                        );
+                        self.checkpoint_recovery_soon();
+                        self.publish_gallery_snapshot();
+                    }
+                }
             }
-            GalleryAction::OpenDrawing { target } => self.open_gallery_drawing(target),
+            GalleryAction::OpenDrawing { target } => self.open_gallery_drawing_with_report(target, false),
+            GalleryAction::OpenImportReport { target } => {
+                self.gallery.state.import_summary = self.gallery.queued_import_summaries.pop_front();
+                self.open_gallery_drawing_with_report(target, true);
+            }
+            GalleryAction::CancelImport => {
+                if let Some(active) = &self.gallery.active_import {
+                    active.cancel.store(true, Ordering::Release);
+                }
+                if let Some(worker) = &self.gallery.import_worker {
+                    worker.cancel();
+                }
+            }
+            GalleryAction::ImportSummaryToggleGroup { group } => {
+                if let Some(summary) = self.gallery.state.import_summary.as_mut() {
+                    summary.toggle_group(group);
+                    self.publish_gallery_snapshot();
+                }
+            }
+            GalleryAction::ImportSummaryShowAll { group } => {
+                if let Some(summary) = self.gallery.state.import_summary.as_mut() {
+                    summary.show_all_group(group);
+                    self.publish_gallery_snapshot();
+                }
+            }
+            GalleryAction::ImportSummaryOpenDrawing { target, open_report } => {
+                self.gallery.state.import_summary = self.gallery.queued_import_summaries.pop_front();
+                self.open_gallery_drawing_with_report(target, open_report);
+            }
+            GalleryAction::ImportSummaryClose => {
+                self.gallery.state.import_summary = self.gallery.queued_import_summaries.pop_front();
+                self.publish_gallery_snapshot();
+            }
             GalleryAction::EnterStack { name } => {
                 self.gallery.state.route = GalleryRoute::Stack { name };
                 self.gallery.state.rename = None;
@@ -1636,10 +1847,17 @@ impl OwnerRuntime {
             }
             generated
         };
-        let canvas_size = self
+        let (canvas_size, has_import_report, has_import_notes) = self
             .drawing_tabs
             .session_for(&self.session, tab_id)
-            .map(|s| s.engine().document().composition().size);
+            .map_or((None, false, false), |s| {
+                let doc = s.engine().document();
+                (
+                    Some(doc.composition().size),
+                    doc.import_report().is_some(),
+                    doc.has_import_notes(),
+                )
+            });
         let save_folder = self.gallery.state.save_folder_id();
         let pending_ref = GalleryRef::pending(save_folder.clone(), tab_id);
         let drawing = GalleryDrawing {
@@ -1654,6 +1872,9 @@ impl OwnerRuntime {
             open_tab: Some(tab_id),
             deleted_ms: None,
             original_stack: None,
+            has_import_report,
+            has_import_notes,
+            importing: false,
         };
         self.gallery
             .state
@@ -1897,14 +2118,18 @@ impl OwnerRuntime {
         }
         let (capture, token) = session.capture_gallery_save()?;
         let identity = DocumentIdentity::of_session(session);
-        let revision = session.engine().document().revision;
-        let canvas_size = session.engine().document().composition().size;
+        let doc = session.engine().document();
+        let revision = doc.revision;
+        let canvas_size = doc.composition().size;
+        let has_import_report = doc.import_report().is_some();
+        let has_import_notes = doc.has_import_notes();
         let context = is_active
             .then(|| session.engine().backend().capture_context())
             .transpose()?;
         let gpu = is_active
             .then(|| session.engine().backend().snapshot_gpu().ok())
-            .flatten();
+            .flatten()
+            .or_else(|| self.gallery.snapshot_gpu.clone());
         let expected_fp = session.destination_fingerprint().cloned();
         let existing_ref = self
             .gallery
@@ -1921,6 +2146,12 @@ impl OwnerRuntime {
             .filter(|tab| tab.identity == identity)
             .and_then(GalleryTab::pending_stack)
             .map(str::to_owned);
+        let mark_seen_doc = self
+            .gallery
+            .tabs
+            .get(&tab_id)
+            .filter(|tab| tab.identity == identity)
+            .and_then(|tab| tab.pending_psd_mark_seen.then_some(tab.document_id()));
         let desired_name = session
             .state()
             .document_file
@@ -1934,6 +2165,9 @@ impl OwnerRuntime {
             token,
             revision,
             canvas_size,
+            has_import_report,
+            has_import_notes,
+            mark_seen_doc,
             context,
             gpu,
             existing_ref,
@@ -1966,6 +2200,9 @@ impl OwnerRuntime {
             token,
             revision,
             canvas_size,
+            has_import_report,
+            has_import_notes,
+            mark_seen_doc,
             context,
             gpu,
             existing_ref,
@@ -2009,16 +2246,16 @@ impl OwnerRuntime {
                     );
                 }
                 let preview = gpu.and_then(|gpu| gpu.package_preview(&capture, &cancelled));
-                let preview_png = preview
+                let preview_thumb = preview
                     .as_ref()
-                    .map(|preview| preview.preview.encoded().to_vec());
+                    .map(|preview| decoded_thumb_from_preview(&preview.preview));
                 let write = match gallery_package_writer(&capture, preview, cancelled).await {
                     Ok(write) => write,
                     Err(error) => {
                         return (
                             token,
                             Err(GalleryBackendError::Io(error)),
-                            preview_png,
+                            preview_thumb,
                         );
                     }
                 };
@@ -2030,24 +2267,27 @@ impl OwnerRuntime {
                     {
                         Ok(target) => target,
                         Err(error) => {
-                            return (token, Err(error), preview_png);
+                            return (token, Err(error), preview_thumb);
                         }
                     },
                 };
                 let result = backend
                     .write_package(&target, expected_fp.as_ref(), &device_name, write)
                     .await;
-                (token, result, preview_png)
+                (token, result, preview_thumb)
             },
             move |outcome| {
-                if let Outcome::Done((token, result, preview_png)) = outcome {
+                if let Outcome::Done((token, result, preview_thumb)) = outcome {
                     owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Saved {
                         write_id,
                         tab_id,
                         token,
                         canvas_size,
+                        has_import_report,
+                        has_import_notes,
+                        mark_seen_doc,
                         result,
-                        preview_png,
+                        preview_thumb,
                     })));
                 }
             },
@@ -2181,6 +2421,7 @@ impl OwnerRuntime {
                     self.surface_host_error(error);
                     return;
                 }
+                self.refresh_gallery_snapshot_gpu();
                 self.drawing_tabs.startup_replaceable = true;
                 self.gallery.canvas_idle = true;
                 self.decide_launch_screen(Some(ScreenMode::Gallery));
@@ -2298,10 +2539,164 @@ impl OwnerRuntime {
         earliest
     }
 
-    pub(super) fn import_gallery_files(&mut self, files: Vec<FileHandle>) {
-        let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
+    fn set_importing_gallery_tile(
+        &mut self,
+        batch_id: u64,
+        name: String,
+        stack: Option<String>,
+        save_folder: FolderId,
+    ) {
+        self.gallery
+            .state
+            .pending_drawings
+            .retain(|d| !d.importing);
+        let modified_ms = self.next_leaving_modified_ms(wall_now_ms());
+        let id = GalleryRef {
+            folder: save_folder.clone(),
+            entry: GalleryEntryId(format!(".pending-import-{batch_id}.capy")),
+        };
+        self.gallery.state.pending_drawings.push(GalleryDrawing {
+            id,
+            name,
+            stack,
+            canvas_size: None,
+            modified_ms,
+            bytes: 0,
+            cloud: CloudState::Local,
+            on_this_device: save_folder == FolderId::fallback(),
+            open_tab: None,
+            deleted_ms: None,
+            original_stack: None,
+            has_import_report: false,
+            has_import_notes: false,
+            importing: true,
+        });
+    }
+
+    fn upload_gallery_decoded_thumb(
+        &mut self,
+        id: &GalleryRef,
+        modified_ms: u64,
+        bytes: u64,
+        thumb: GalleryDecodedThumb,
+    ) {
+        let key = layer_ui_app::gallery_thumb_key(id);
+        let stamp = ctk::hash_key((modified_ms, bytes));
+        self.gallery.uploaded_thumbs.insert(key, stamp);
+        let _ = self.comp_tx.send(CompMsg::UploadTexture {
+            key: gallery_thumb_key(key, stamp),
+            pool: gallery_thumb_pool(),
+            width: thumb.width,
+            height: thumb.height,
+            rgba: thumb.rgba,
+        });
+    }
+
+    fn upsert_gallery_drawing(&mut self, drawing: GalleryDrawing) {
+        if let Some(existing) = self
+            .gallery
+            .state
+            .drawings
+            .iter_mut()
+            .find(|existing| existing.id == drawing.id)
+        {
+            *existing = drawing;
+        } else {
+            self.gallery.state.drawings.push(drawing);
+        }
+    }
+
+    fn persist_seen_import_reports(&self) {
+        let (Some(path), Some(lane)) = (&self.gallery.seen_reports_path, &self.gallery.lane) else {
             return;
         };
+        let Ok(bytes) = self.gallery.seen_import_reports.to_bytes() else {
+            return;
+        };
+        let path = path.clone();
+        lane.request(
+            || false,
+            move || {
+                let _ = layer_core::package::session_store::atomic_replace(&path, &bytes);
+            },
+            |_| {},
+        );
+    }
+
+    fn mark_import_report_seen(&mut self, document_id: PortableId) {
+        if !self
+            .gallery
+            .seen_import_reports
+            .mark_seen(document_id.to_string())
+        {
+            return;
+        }
+        self.persist_seen_import_reports();
+    }
+
+    fn maybe_open_gallery_import_report(&mut self, force_open: bool) {
+        let Some(report) = self.session.engine().document().import_report() else {
+            return;
+        };
+        if report.is_clean() {
+            return;
+        }
+        let document_id = self.session.engine().document().scene().artwork().id;
+        let doc_key = document_id.to_string();
+        if force_open || !self.gallery.seen_import_reports.contains(&doc_key) {
+            self.mark_import_report_seen(document_id);
+            let change = self.session.open_import_report();
+            self.batch_regions |= change.regions;
+        }
+    }
+
+    fn raise_psd_first_save_notice(
+        &mut self,
+        tab_id: u64,
+        target_ref: &GalleryRef,
+        saved_name: Option<&str>,
+        source_name: &str,
+    ) {
+        let location = self
+            .gallery
+            .state
+            .folders
+            .iter()
+            .find(|folder| folder.id == target_ref.folder)
+            .map(|folder| folder.label(&self.localization))
+            .unwrap_or_else(|| self.localization.text(MessageId::GALLERY_TITLE).to_string());
+        let orig_stem = source_name
+            .rsplit_once('.')
+            .map_or(source_name, |(stem, _)| stem);
+        let orig_ext = source_name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext)
+            .filter(|ext| ext.eq_ignore_ascii_case("psd") || ext.eq_ignore_ascii_case("psb"))
+            .unwrap_or("psd");
+        let current_stem = saved_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(orig_stem);
+        let next_stem = unique_name(current_stem, &[orig_stem]);
+        let suggested_name = format!("{next_stem}.{}", orig_ext.to_ascii_lowercase());
+        if tab_id == self.drawing_tabs.selected() {
+            self.session.clear_pending_import_source();
+            self.session.raise_psd_first_save_notice(location, suggested_name);
+        } else if let Some(entry) = self.drawing_tabs.entries.get_mut(&tab_id)
+            && let Some(parked) = entry.parked.as_deref_mut()
+        {
+            parked.clear_pending_import_source();
+            parked.raise_psd_first_save_notice(location, suggested_name);
+        }
+    }
+
+    pub(super) fn import_gallery_files(&mut self, files: Vec<FileHandle>) {
+        if !self.gallery.is_enabled() {
+            return;
+        }
+        let files: Vec<FileHandle> = files
+            .into_iter()
+            .filter(|file| !is_system_import_file(file.name()))
+            .collect();
         if files.is_empty() {
             return;
         }
@@ -2310,90 +2705,268 @@ impl OwnerRuntime {
             _ => None,
         };
         let save_folder = self.gallery.state.save_folder_id();
-        let backend = Arc::clone(backend);
+        let queued = QueuedGalleryImport { files, stack, save_folder };
+        if self.gallery.active_import.is_some() {
+            self.gallery.queued_imports.push_back(queued);
+            return;
+        }
+        self.start_queued_gallery_import(queued);
+    }
+
+    fn finish_active_gallery_import(&mut self, batch_id: u64) {
+        if self
+            .gallery
+            .active_import
+            .as_ref()
+            .is_some_and(|active| active.batch_id == batch_id)
+        {
+            self.gallery.active_import = None;
+        }
+        if self
+            .gallery
+            .state
+            .import_progress
+            .as_ref()
+            .is_some_and(|progress| progress.batch_id == batch_id)
+        {
+            self.gallery.state.import_progress = None;
+        }
+        self.gallery
+            .state
+            .pending_drawings
+            .retain(|d| !d.importing);
+    }
+
+    fn start_next_queued_gallery_import(&mut self) {
+        if self.gallery.active_import.is_some() {
+            return;
+        }
+        if let Some(next) = self.gallery.queued_imports.pop_front() {
+            self.start_queued_gallery_import(next);
+        }
+    }
+
+    fn start_queued_gallery_import(&mut self, queued: QueuedGalleryImport) {
+        self.refresh_gallery_snapshot_gpu();
+        let Some(lane) = self
+            .gallery
+            .import_lane
+            .as_ref()
+            .or(self.gallery.lane.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(backend) = self.gallery.backend.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let QueuedGalleryImport { files, stack, save_folder } = queued;
+        if files.is_empty() {
+            return;
+        }
         let owner = self.gallery.owner.clone();
         let decoder = self.services.photo_decoder();
-        let policy = self.session.state().settings.photo_open;
+        let mut policy = self.session.state().settings.photo_open;
+        policy.missing_profile = layer_ui::MissingProfilePolicy::AssumeSrgb;
         let localization = self.localization.clone();
         let device_name = self.gallery.device_name.clone();
+        let gpu = self.gallery.snapshot_gpu.clone();
+        let import_worker = self.gallery.import_worker.clone();
+        let yielder = lane.turn_yielder();
+
+        let batch_id = self.gallery.next_import_batch_id;
+        self.gallery.next_import_batch_id = self.gallery.next_import_batch_id.wrapping_add(1).max(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let total = files.len();
+        let first_name = import_desired_name(files[0].name(), &localization);
+        self.gallery.active_import = Some(ActiveGalleryImport {
+            batch_id,
+            cancel: Arc::clone(&cancel),
+            stack: stack.clone(),
+            save_folder: save_folder.clone(),
+        });
+        self.gallery.state.import_progress = Some(GalleryImportProgressState {
+            batch_id,
+            completed: 0,
+            total,
+            current_name: first_name.clone(),
+        });
+        self.set_importing_gallery_tile(batch_id, first_name, stack.clone(), save_folder.clone());
+        self.publish_gallery_snapshot();
+
+        if total == 1 {
+            let file = files.into_iter().next().unwrap();
+            lane.request_async(
+                || false,
+                move || async move {
+                    let memory_budget = layer_core::MemoryBudget::process();
+                    let runtime = GalleryImportRuntime {
+                        worker: import_worker.as_ref(),
+                        yielder,
+                        memory_budget: &memory_budget,
+                    };
+                    import_single_gallery_file(
+                        backend.as_ref(),
+                        &file,
+                        &save_folder,
+                        stack.as_deref(),
+                        &device_name,
+                        decoder,
+                        policy,
+                        gpu.as_ref(),
+                        &runtime,
+                        &localization,
+                        &cancel,
+                    )
+                    .await
+                },
+                move |outcome| {
+                    let result = match outcome {
+                        Outcome::Done(result) => result,
+                        Outcome::Cancelled => SingleGalleryImportResult::Cancelled,
+                        Outcome::Failed(reason) => SingleGalleryImportResult::Failed {
+                            reason,
+                            access_banner: None,
+                        },
+                    };
+                    owner.send(OwnerMsg::Gallery(GalleryReply(
+                        GalleryDone::SingleImported {
+                            batch_id,
+                            result: Box::new(result),
+                        },
+                    )));
+                },
+            );
+            return;
+        }
+
+        let file_names: Vec<String> = files.iter().map(|file| file.name().to_owned()).collect();
+        let recorded = Arc::new(Mutex::new(Vec::<GalleryImportFileOutcome>::with_capacity(total)));
+        let recorded_done = Arc::clone(&recorded);
+        let step_owner = owner.clone();
         lane.request_async(
             || false,
             move || async move {
-                let mut imported = 0usize;
-                let mut first_error = None;
-                let cancelled = AtomicBool::new(false);
-                for file in files {
-                    if file.local_path().is_none() { let _ = file.ensure_readable().await; }
-                    let file_name = file.name().to_owned();
-                    let stem = file_name
-                        .rsplit_once('.')
-                        .map_or(file_name.as_str(), |(s, _)| s)
-                        .to_owned();
-                    let desired = if stem.trim().is_empty() {
-                        localization.text(MessageId::DOCUMENTS_UNTITLED).to_string()
-                    } else {
-                        stem
-                    };
-                    let is_capy = file_name
-                        .rsplit_once('.')
-                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("capy"));
-                    let outcome = if is_capy {
-                        if let Some(path) = file.local_path() {
-                            backend
-                                .import_file(&save_folder, path, &desired, stack.as_deref())
-                                .await
-                                .map(|_| ())
-                                .map_err(|e| e.to_string())
-                        } else {
-                            import_stream_capy(
-                                backend.as_ref(),
-                                &file,
-                                &save_folder,
-                                stack.as_deref(),
-                                &desired,
-                                &device_name,
-                            )
-                            .await
+                let memory_budget = layer_core::MemoryBudget::process();
+                let runtime = GalleryImportRuntime {
+                    worker: import_worker.as_ref(),
+                    yielder,
+                    memory_budget: &memory_budget,
+                };
+                let mut outcomes = Vec::with_capacity(total);
+                let mut was_cancelled = false;
+                let mut access_banner = None;
+                let record = |outcome: &GalleryImportFileOutcome| {
+                    if let Ok(mut guard) = recorded.lock() {
+                        guard.push(outcome.clone());
+                    }
+                };
+                for (index, file) in files.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        was_cancelled = true;
+                        for remaining in &files[index..] {
+                            let item = GalleryImportFileOutcome::Cancelled {
+                                file_name: remaining.name().to_owned(),
+                            };
+                            record(&item);
+                            outcomes.push(item);
                         }
-                    } else {
-                        import_image_as_capy(
-                            backend.as_ref(),
-                            &file,
-                            &save_folder,
-                            stack.as_deref(),
-                            &desired,
-                            &device_name,
-                            decoder,
-                            policy,
-                            &localization,
-                            &cancelled,
-                        )
-                        .await
-                    };
+                        break;
+                    }
+                    let outcome = import_batch_gallery_file(
+                        backend.as_ref(),
+                        file,
+                        &save_folder,
+                        stack.as_deref(),
+                        &device_name,
+                        decoder,
+                        policy,
+                        gpu.as_ref(),
+                        &runtime,
+                        &localization,
+                        &cancel,
+                    )
+                    .await;
+                    let next_name = files
+                        .get(index + 1)
+                        .map(|next| import_desired_name(next.name(), &localization));
                     match outcome {
-                        Ok(()) => imported += 1,
-                        Err(error) => {
-                            first_error.get_or_insert(error);
+                        BatchFileStep::Done {
+                            outcome,
+                            drawing,
+                            preview_thumb,
+                        } => {
+                            if matches!(outcome, GalleryImportFileOutcome::Cancelled { .. }) {
+                                was_cancelled = true;
+                            }
+                            record(&outcome);
+                            outcomes.push(outcome);
+                            step_owner.send(OwnerMsg::Gallery(GalleryReply(
+                                GalleryDone::ImportStep {
+                                    batch_id,
+                                    completed: index + 1,
+                                    total,
+                                    next_name: (!was_cancelled).then_some(next_name).flatten(),
+                                    finished_drawing: drawing.map(|d| *d),
+                                    preview_thumb,
+                                },
+                            )));
+                            if was_cancelled {
+                                for remaining in &files[index + 1..] {
+                                    let item = GalleryImportFileOutcome::Cancelled {
+                                        file_name: remaining.name().to_owned(),
+                                    };
+                                    record(&item);
+                                    outcomes.push(item);
+                                }
+                                break;
+                            }
+                        }
+                        BatchFileStep::StopBatch {
+                            file_name,
+                            reason,
+                            access,
+                        } => {
+                            access_banner = access;
+                            let first = GalleryImportFileOutcome::Failed {
+                                file_name,
+                                reason: reason.clone(),
+                            };
+                            record(&first);
+                            outcomes.push(first);
+                            for remaining in &files[index + 1..] {
+                                let item = GalleryImportFileOutcome::Failed {
+                                    file_name: remaining.name().to_owned(),
+                                    reason: reason.clone(),
+                                };
+                                record(&item);
+                                outcomes.push(item);
+                            }
+                            break;
                         }
                     }
                 }
-                (imported, first_error)
+                (
+                    GalleryImportBatchResult {
+                        files: outcomes,
+                        cancelled: was_cancelled,
+                    },
+                    access_banner,
+                )
             },
             move |outcome| {
-                let (imported, error) = match outcome {
-                    Outcome::Done(pair) => pair,
-                    Outcome::Cancelled => return,
-                    Outcome::Failed(error) => (0, Some(error)),
-                };
+                let (result, access_banner) =
+                    settle_batch_import_outcome(outcome, &recorded_done, &file_names);
                 owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Imported {
-                    imported,
-                    error,
+                    batch_id,
+                    result,
+                    access_banner,
                 })));
             },
         );
     }
 
-    fn open_gallery_drawing(&mut self, target: GalleryRef) {
+    fn open_gallery_drawing_with_report(&mut self, target: GalleryRef, open_report: bool) {
         if target.is_pending() {
             let tab_id = self
                 .gallery
@@ -2407,6 +2980,7 @@ impl OwnerRuntime {
                     self.report_tab_switch_failure(error);
                     return;
                 }
+                self.maybe_open_gallery_import_report(open_report);
                 self.decide_launch_screen(Some(ScreenMode::Canvas));
                 self.publish_gallery_transition_now();
                 self.publish_gallery_snapshot();
@@ -2417,7 +2991,7 @@ impl OwnerRuntime {
             return;
         }
         if let Some(drawing) = self.gallery.state.drawings.iter().find(|d| d.id == target) {
-            if drawing.deleted_ms.is_some() {
+            if drawing.deleted_ms.is_some() || drawing.importing {
                 return;
             }
             match drawing.cloud {
@@ -2480,6 +3054,7 @@ impl OwnerRuntime {
                     self.report_tab_switch_failure(error);
                     return;
                 }
+                self.maybe_open_gallery_import_report(open_report);
                 self.decide_launch_screen(Some(ScreenMode::Canvas));
                 self.publish_gallery_transition_now();
                 self.publish_gallery_snapshot();
@@ -2503,6 +3078,7 @@ impl OwnerRuntime {
                             owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::OpenChecked {
                                 target,
                                 tab_id,
+                                open_report,
                                 action,
                             })));
                         }
@@ -2511,10 +3087,10 @@ impl OwnerRuntime {
                 return;
             }
         }
-        self.spawn_gallery_open(target, None);
+        self.spawn_gallery_open(target, None, open_report);
     }
 
-    fn spawn_gallery_open(&mut self, target: GalleryRef, reload_tab: Option<u64>) {
+    fn spawn_gallery_open(&mut self, target: GalleryRef, reload_tab: Option<u64>, open_report: bool) {
         let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
             return;
         };
@@ -2567,6 +3143,7 @@ impl OwnerRuntime {
                         owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Opened {
                             target,
                             reload_tab,
+                            open_report,
                             result: Ok(Box::new(OpenedGalleryDrawing {
                                 document,
                                 location,
@@ -2580,9 +3157,10 @@ impl OwnerRuntime {
                         owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Opened {
                             target: GalleryRef {
                                 folder: FolderId::primary(),
-                                entry: layer_ui::gallery::GalleryEntryId("unknown".into()),
+                                entry: GalleryEntryId("unknown".into()),
                             },
                             reload_tab,
+                            open_report,
                             result: Err(error),
                         })));
                     }
@@ -2590,9 +3168,10 @@ impl OwnerRuntime {
                         owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Opened {
                             target: GalleryRef {
                                 folder: FolderId::primary(),
-                                entry: layer_ui::gallery::GalleryEntryId("unknown".into()),
+                                entry: GalleryEntryId("unknown".into()),
                             },
                             reload_tab,
+                            open_report,
                             result: Err(error),
                         })));
                     }
@@ -3028,6 +3607,9 @@ impl OwnerRuntime {
                 self.decide_launch_screen(None);
                 self.publish_gallery_snapshot();
             }
+            GalleryDone::SeenReportsLoaded(loaded) => {
+                self.gallery.seen_import_reports.merge_loaded(loaded);
+            }
             GalleryDone::StampChecked(stamp) => {
                 self.gallery.stamp_check_in_flight = false;
                 if stamp != self.gallery.last_dir_stamp {
@@ -3052,8 +3634,11 @@ impl OwnerRuntime {
                 tab_id,
                 token,
                 canvas_size,
+                has_import_report,
+                has_import_notes,
+                mark_seen_doc,
                 result,
-                preview_png,
+                preview_thumb,
             } => {
                 let in_flight = self.gallery.in_flight_writes.remove(&write_id);
                 let (leaving_tile, held_recovery, mut pending_closing) = match in_flight {
@@ -3092,7 +3677,6 @@ impl OwnerRuntime {
                             }
                         }
                         let key = layer_ui_app::gallery_thumb_key(&saved.id);
-                        let stamp = ctk::hash_key((saved.modified_ms, saved.bytes));
                         let saved_stack = saved
                             .id
                             .entry
@@ -3112,6 +3696,9 @@ impl OwnerRuntime {
                             existing.modified_ms = saved.modified_ms;
                             existing.bytes = saved.bytes;
                             existing.on_this_device = saved.id.folder == FolderId::fallback();
+                            existing.has_import_report = has_import_report;
+                            existing.has_import_notes = has_import_notes;
+                            existing.importing = false;
                             if matches_live_tab {
                                 existing.open_tab = Some(tab_id);
                             }
@@ -3128,7 +3715,13 @@ impl OwnerRuntime {
                                 open_tab: matches_live_tab.then_some(tab_id),
                                 deleted_ms: None,
                                 original_stack: None,
+                                has_import_report,
+                                has_import_notes,
+                                importing: false,
                             });
+                        }
+                        if let Some(doc_id) = mark_seen_doc {
+                            self.mark_import_report_seen(doc_id);
                         }
                         let location = saved
                             .local_path
@@ -3139,19 +3732,13 @@ impl OwnerRuntime {
                                 Some((saved.id.clone(), saved.fingerprint.clone(), location.clone()));
                         }
                         if matches_live_tab {
-                            if let Some(png) = preview_png
-                                && let Ok(preview) = Preview::decode(Arc::from(png.as_slice()))
-                            {
-                                let [width, height] = preview.size();
-                                let rgba = premultiply_rgba(preview.pixels());
-                                self.gallery.uploaded_thumbs.insert(key, stamp);
-                                let _ = self.comp_tx.send(CompMsg::UploadTexture {
-                                    key: gallery_thumb_key(key, stamp),
-                                    pool: gallery_thumb_pool(),
-                                    width,
-                                    height,
-                                    rgba,
-                                });
+                            if let Some(thumb) = preview_thumb {
+                                self.upload_gallery_decoded_thumb(
+                                    &saved.id,
+                                    saved.modified_ms,
+                                    saved.bytes,
+                                    thumb,
+                                );
                             }
                             self.gallery
                                 .state
@@ -3168,7 +3755,7 @@ impl OwnerRuntime {
                                 .get_mut(&tab_id)
                                 .filter(|tab| tab.identity == token_identity)
                                 .and_then(GalleryTab::take_live_key);
-                            if let Some(tab) = self
+                            let first_save_source = if let Some(tab) = self
                                 .gallery
                                 .tabs
                                 .get_mut(&tab_id)
@@ -3178,6 +3765,13 @@ impl OwnerRuntime {
                                     id: saved.id.clone(),
                                     saved_meta: Some((saved.modified_ms, saved.bytes)),
                                 };
+                                tab.pending_psd_mark_seen = false;
+                                if tab.pending_psd_first_save_notice {
+                                    tab.pending_psd_first_save_notice = false;
+                                    tab.psd_first_save_source.take()
+                                } else {
+                                    None
+                                }
                             } else {
                                 self.set_gallery_tab(
                                     tab_id,
@@ -3189,7 +3783,8 @@ impl OwnerRuntime {
                                         GallerySaveSchedule::for_opened(saved_cp),
                                     ),
                                 );
-                            }
+                                None
+                            };
                             let origin = DocumentOrigin::Gallery {
                                 folder: saved.id.folder.clone(),
                                 entry: saved.id.entry.clone(),
@@ -3213,6 +3808,14 @@ impl OwnerRuntime {
                                 )
                             {
                                 parked.defer_publication(change);
+                            }
+                            if let Some(source_name) = first_save_source {
+                                self.raise_psd_first_save_notice(
+                                    tab_id,
+                                    &saved.id,
+                                    Some(&saved.name),
+                                    &source_name,
+                                );
                             }
                             if !self.window_close_queued
                                 && self.close_state == super::WindowCloseState::Open
@@ -3251,6 +3854,15 @@ impl OwnerRuntime {
                         self.gallery.refresh_list();
                     }
                     Err(error) => {
+                        if matches_live_tab
+                            && let Some(tab) = self
+                                .gallery
+                                .tabs
+                                .get_mut(&tab_id)
+                                .filter(|tab| tab.identity == DocumentIdentity::of_token(&token))
+                        {
+                            tab.pending_psd_first_save_notice = false;
+                        }
                         if pending_closing.is_none() {
                             if let Some(access) = error.access_state() {
                                 self.gallery.state.banner = Some(access);
@@ -3309,7 +3921,7 @@ impl OwnerRuntime {
                 self.drain_queued_requests();
                 self.settle_background();
             }
-            GalleryDone::Opened { target, reload_tab, result } => match result {
+            GalleryDone::Opened { target, reload_tab, open_report, result } => match result {
                 Ok(opened) => {
                     let OpenedGalleryDrawing {
                         document,
@@ -3352,7 +3964,7 @@ impl OwnerRuntime {
                                 GalleryTab::saved(
                                     identity,
                                     rev,
-                                    target,
+                                    target.clone(),
                                     Some((modified_ms, bytes)),
                                     GallerySaveSchedule::for_opened(cp),
                                 ),
@@ -3361,6 +3973,7 @@ impl OwnerRuntime {
                             self.gallery.state.rename = None;
                             self.gallery.state.select_mode = false;
                             self.gallery.state.selected.clear();
+                            self.maybe_open_gallery_import_report(open_report);
                             self.decide_launch_screen(Some(ScreenMode::Canvas));
                             self.publish_gallery_transition_now();
                             self.publish_gallery_snapshot();
@@ -3376,7 +3989,7 @@ impl OwnerRuntime {
                 }
                 Err(error) => self.surface_host_error(error),
             },
-            GalleryDone::OpenChecked { target, tab_id, action } => match action {
+            GalleryDone::OpenChecked { target, tab_id, open_report, action } => match action {
                 OpenConflictAction::UseOpenTab | OpenConflictAction::KeepLocalDirty => {
                     self.gallery.canvas_idle = false;
                     if tab_id != self.drawing_tabs.selected()
@@ -3385,6 +3998,7 @@ impl OwnerRuntime {
                         self.report_tab_switch_failure(error);
                         return;
                     }
+                    self.maybe_open_gallery_import_report(open_report);
                     self.decide_launch_screen(Some(ScreenMode::Canvas));
                     self.publish_gallery_transition_now();
                     self.publish_gallery_snapshot();
@@ -3393,10 +4007,10 @@ impl OwnerRuntime {
                     }
                 }
                 OpenConflictAction::ReloadRemoteDropUndo => {
-                    self.spawn_gallery_open(target, Some(tab_id));
+                    self.spawn_gallery_open(target, Some(tab_id), open_report);
                 }
                 OpenConflictAction::DeferOffline => {
-                    self.gallery.state.banner = Some(layer_ui::gallery::GalleryAccessState::Unreachable);
+                    self.gallery.state.banner = Some(GalleryAccessState::Unreachable);
                     self.publish_gallery_snapshot();
                 }
             },
@@ -3442,13 +4056,207 @@ impl OwnerRuntime {
                 Ok(FileChoice::Cancelled) => {}
                 Err(error) => self.session.notify_window(String::from(error)),
             },
-            GalleryDone::Imported { imported, error } => {
-                if let Some(error) = error {
-                    self.session.notify_window(error);
+            GalleryDone::ImportStep {
+                batch_id,
+                completed,
+                total,
+                next_name,
+                finished_drawing,
+                preview_thumb,
+            } => {
+                if let Some(drawing) = finished_drawing {
+                    if let Some(thumb) = preview_thumb {
+                        self.upload_gallery_decoded_thumb(
+                            &drawing.id,
+                            drawing.modified_ms,
+                            drawing.bytes,
+                            thumb,
+                        );
+                    }
+                    self.upsert_gallery_drawing(drawing);
                 }
-                if imported > 0 {
+                if self
+                    .gallery
+                    .state
+                    .import_progress
+                    .as_ref()
+                    .is_some_and(|progress| progress.batch_id == batch_id)
+                {
+                    if let Some(next_name) = next_name {
+                        let (stack, save_folder) = self
+                            .gallery
+                            .active_import
+                            .as_ref()
+                            .filter(|active| active.batch_id == batch_id)
+                            .map(|active| (active.stack.clone(), active.save_folder.clone()))
+                            .unwrap_or_else(|| {
+                                let stack = match &self.gallery.state.route {
+                                    GalleryRoute::Stack { name } => Some(name.clone()),
+                                    _ => None,
+                                };
+                                (stack, self.gallery.state.save_folder_id())
+                            });
+                        if let Some(progress) = self.gallery.state.import_progress.as_mut() {
+                            progress.completed = completed;
+                            progress.total = total;
+                            progress.current_name = next_name.clone();
+                        }
+                        self.set_importing_gallery_tile(batch_id, next_name, stack, save_folder);
+                    } else {
+                        if let Some(progress) = self.gallery.state.import_progress.as_mut() {
+                            progress.completed = completed;
+                            progress.total = total;
+                        }
+                        self.gallery
+                            .state
+                            .pending_drawings
+                            .retain(|d| !d.importing);
+                    }
+                }
+                self.publish_gallery_snapshot();
+            }
+            GalleryDone::SingleImported { batch_id, result } => {
+                self.finish_active_gallery_import(batch_id);
+                match *result {
+                    SingleGalleryImportResult::Psd {
+                        saved,
+                        document,
+                        source_name,
+                        saved_composite,
+                        preview_thumb,
+                        canvas_size,
+                        has_import_report,
+                        has_import_notes,
+                    } => {
+                        if let Some(thumb) = preview_thumb {
+                            self.upload_gallery_decoded_thumb(
+                                &saved.id,
+                                saved.modified_ms,
+                                saved.bytes,
+                                thumb,
+                            );
+                        }
+                        let saved_stack = saved
+                            .id
+                            .entry
+                            .0
+                            .split_once('/')
+                            .map(|(dir, _)| dir.to_owned());
+                        let location = saved
+                            .local_path
+                            .as_deref()
+                            .map(|path| gallery_file_location(path, &saved.id));
+                        match self.adopt_project(*document, location.clone(), false) {
+                            Ok(_) => {
+                                let tab_id = self.drawing_tabs.selected();
+                                let origin = DocumentOrigin::Gallery {
+                                    folder: saved.id.folder.clone(),
+                                    entry: saved.id.entry.clone(),
+                                };
+                                if let Ok(change) = self.session.sync_gallery_identity(
+                                    origin,
+                                    location,
+                                    Some(saved.fingerprint),
+                                ) {
+                                    self.batch_regions |= change.regions;
+                                }
+                                let identity = DocumentIdentity::of_session(&self.session);
+                                let rev = self.session.engine().document().revision;
+                                let cp = self.session.document_checkpoint();
+                                self.set_gallery_tab(
+                                    tab_id,
+                                    GalleryTab::saved(
+                                        identity,
+                                        rev,
+                                        saved.id.clone(),
+                                        Some((saved.modified_ms, saved.bytes)),
+                                        GallerySaveSchedule::for_opened(cp),
+                                    ),
+                                );
+                                if has_import_report {
+                                    self.mark_import_report_seen(identity.document_id);
+                                }
+                                let psd_change = self.session.finish_psd_open(source_name, saved_composite);
+                                self.batch_regions |= psd_change.regions;
+                                self.upsert_gallery_drawing(GalleryDrawing {
+                                    id: saved.id.clone(),
+                                    name: saved.name.clone(),
+                                    stack: saved_stack,
+                                    canvas_size: Some(canvas_size),
+                                    modified_ms: saved.modified_ms,
+                                    bytes: saved.bytes,
+                                    cloud: CloudState::Local,
+                                    on_this_device: saved.id.folder == FolderId::fallback(),
+                                    open_tab: Some(tab_id),
+                                    deleted_ms: None,
+                                    original_stack: None,
+                                    has_import_report,
+                                    has_import_notes,
+                                    importing: false,
+                                });
+                                self.gallery.canvas_idle = false;
+                                self.gallery.state.rename = None;
+                                self.gallery.state.select_mode = false;
+                                self.gallery.state.selected.clear();
+                                self.decide_launch_screen(Some(ScreenMode::Canvas));
+                                self.publish_gallery_transition_now();
+                                self.publish_gallery_snapshot();
+                                self.gallery.refresh_list();
+                                self.checkpoint_recovery_soon();
+                                if self.awaiting_document_frame.is_none() {
+                                    let _ = self
+                                        .ui_tx
+                                        .send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+                                }
+                            }
+                            Err(error) => {
+                                self.gallery.refresh_list();
+                                self.surface_host_error(error);
+                            }
+                        }
+                    }
+                    SingleGalleryImportResult::Drawing { drawing, preview_thumb } => {
+                        if let Some(thumb) = preview_thumb {
+                            self.upload_gallery_decoded_thumb(
+                                &drawing.id,
+                                drawing.modified_ms,
+                                drawing.bytes,
+                                thumb,
+                            );
+                        }
+                        self.upsert_gallery_drawing(drawing);
+                        self.gallery.refresh_list();
+                        self.publish_gallery_snapshot();
+                    }
+                    SingleGalleryImportResult::Cancelled => {
+                        self.publish_gallery_snapshot();
+                    }
+                    SingleGalleryImportResult::Failed { reason, access_banner } => {
+                        if let Some(access) = access_banner {
+                            self.gallery.state.banner = Some(access);
+                        }
+                        self.session.notify_window(reason);
+                        self.publish_gallery_snapshot();
+                    }
+                }
+                self.start_next_queued_gallery_import();
+            }
+            GalleryDone::Imported { batch_id, result, access_banner } => {
+                self.finish_active_gallery_import(batch_id);
+                if let Some(access) = access_banner {
+                    self.gallery.state.banner = Some(access);
+                }
+                let imported_count = result.imported_count();
+                let summary = GalleryImportSummaryState::new(result);
+                if self.gallery.state.import_summary.is_some() {
+                    self.gallery.queued_import_summaries.push_back(summary);
+                } else {
+                    self.gallery.state.import_summary = Some(summary);
+                }
+                if imported_count > 0 {
                     self.gallery.refresh_list();
                 }
+                self.start_next_queued_gallery_import();
                 self.publish_gallery_snapshot();
             }
             GalleryDone::ExportCopyChosen { source, result } => {
@@ -3526,78 +4334,1689 @@ impl OwnerRuntime {
     }
 }
 
-async fn import_stream_capy(
+fn read_seen_import_reports(path: &Path) -> SeenImportReports {
+    let Ok(file) = std::fs::File::open(path) else {
+        return SeenImportReports::default();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_SEEN_IMPORT_REPORTS_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return SeenImportReports::default();
+    }
+    SeenImportReports::parse_lenient(&bytes)
+}
+
+fn import_desired_name(file_name: &str, localization: &Localizer) -> String {
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
+    if stem.trim().is_empty() {
+        localization.text(MessageId::DOCUMENTS_UNTITLED).to_string()
+    } else {
+        stem.to_owned()
+    }
+}
+
+struct GalleryImportRuntime<'a> {
+    worker: Option<&'a WorkerLane>,
+    yielder: TurnYielder,
+    memory_budget: &'a layer_core::MemoryBudget,
+}
+
+struct WebStageBudget {
+    package_limit: u64,
+    storage_scope: Option<String>,
+    storage_available: Option<u64>,
+}
+
+impl WebStageBudget {
+    fn storage_limit(&self) -> Option<u64> {
+        self.storage_available
+            .map(|avail| avail.saturating_sub(layer_core::package::storage_budget::RESERVE_HEADROOM))
+    }
+
+    fn reserve(
+        &self,
+        bytes: u64,
+        desired_name: &str,
+    ) -> Result<Option<layer_core::package::storage_budget::StorageReservation>, ImportFileError> {
+        let (Some(scope), Some(_)) = (self.storage_scope.as_deref(), self.storage_available) else {
+            return Ok(None);
+        };
+        match layer_core::package::storage_budget::StorageBudget::process().admit(
+            scope,
+            bytes,
+            layer_core::package::storage_budget::RESERVE_HEADROOM,
+        ) {
+            layer_core::package::storage_budget::StorageAdmission::Granted(reservation) => {
+                Ok(Some(reservation))
+            }
+            layer_core::package::storage_budget::StorageAdmission::Refused => {
+                Err(stage_disk_full_error(desired_name))
+            }
+            layer_core::package::storage_budget::StorageAdmission::NeedsFacts => Ok(None),
+        }
+    }
+}
+
+async fn web_stage_budget(
+    backend: &dyn GalleryBackend,
+    folder: &FolderId,
+    project_limits: layer_core::ProjectLimits,
+    memory_budget: &layer_core::MemoryBudget,
+) -> WebStageBudget {
+    let package_limit = layer_ui::ImportSource::Master
+        .input_bytes_limit(project_limits, layer_ui::photo_decode_limits())
+        .min(layer_psd::PsdImportLimits::default().max_file_bytes)
+        .min(memory_budget.import_headroom_bytes());
+    let (storage_scope, storage_available) = match backend.storage_estimate(folder).await {
+        Some(facts) => {
+            let scope = facts.scope.clone();
+            let has_available = facts.available_bytes.is_some();
+            let budget = layer_core::package::storage_budget::StorageBudget::process();
+            budget.publish(facts);
+            let available = if has_available {
+                budget.available_bytes(&scope)
+            } else {
+                None
+            };
+            (Some(scope), available)
+        }
+        None => (None, None),
+    };
+    WebStageBudget {
+        package_limit,
+        storage_scope,
+        storage_available,
+    }
+}
+
+fn map_worker_stage_error(
+    err: psd_worker::WorkerStageError,
+    desired_name: &str,
+    localization: &Localizer,
+) -> ImportFileError {
+    match err {
+        psd_worker::WorkerStageError::Cancelled => ImportFileError::Cancelled,
+        psd_worker::WorkerStageError::StorageUnavailable => stage_disk_full_error(desired_name),
+        psd_worker::WorkerStageError::TooLarge => ImportFileError::File(
+            layer_ui::localize_psd_error(layer_ui::PSD_ERROR_TOO_LARGE.into(), localization),
+        ),
+        psd_worker::WorkerStageError::Failed(reason) => {
+            if reason == layer_core::package::storage_budget::STORAGE_UNAVAILABLE {
+                stage_disk_full_error(desired_name)
+            } else {
+                ImportFileError::File(layer_ui::localize_psd_error(reason, localization))
+            }
+        }
+    }
+}
+
+type PrefetchedReader = (Vec<u8>, Box<dyn ctk_runtime::services::ReadSeek>);
+
+const IMPORT_SNIFF_PREFIX_BYTES: usize = 256;
+
+fn classify_gallery_import_prefix(file_name: &str, prefix: &[u8]) -> GalleryImportFileKind {
+    if prefix.starts_with(b"8BPS") {
+        return GalleryImportFileKind::Psd;
+    }
+    match layer_host::brush_files::classify_prefix(prefix, file_name) {
+        layer_host::brush_files::PrefixClass::BrushArchive
+        | layer_host::brush_files::PrefixClass::WorkspacePackage(_) => {
+            GalleryImportFileKind::Unsupported
+        }
+        layer_host::brush_files::PrefixClass::Drawing => GalleryImportFileKind::Capy,
+        layer_host::brush_files::PrefixClass::Other => {
+            let kind = classify_import_file_kind(file_name, prefix);
+            if prefix.starts_with(b"PK\x03\x04") && kind == GalleryImportFileKind::Image {
+                GalleryImportFileKind::Capy
+            } else {
+                kind
+            }
+        }
+    }
+}
+
+async fn classify_gallery_import_file_async(
+    file: &FileHandle,
+    use_prefix_only: bool,
+) -> Result<(GalleryImportFileKind, Option<PrefetchedReader>), String> {
+    let file_name = file.name();
+    if use_prefix_only || file.worker_blob_id().is_some() || file.local_path().is_some() {
+        let prefix = file
+            .read_prefix(IMPORT_SNIFF_PREFIX_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok((classify_gallery_import_prefix(file_name, &prefix), None));
+    }
+    let mut reader = file.read().map_err(|e| e.to_string())?;
+    let mut buf = [0u8; IMPORT_SNIFF_PREFIX_BYTES];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let kind = classify_gallery_import_prefix(file_name, &buf[..filled]);
+    Ok((kind, Some((buf[..filled].to_vec(), reader))))
+}
+
+fn settle_batch_import_outcome(
+    outcome: Outcome<(GalleryImportBatchResult, Option<GalleryAccessState>)>,
+    recorded: &Mutex<Vec<GalleryImportFileOutcome>>,
+    file_names: &[String],
+) -> (GalleryImportBatchResult, Option<GalleryAccessState>) {
+    match outcome {
+        Outcome::Done(pair) => pair,
+        Outcome::Cancelled => {
+            let mut outcomes = recorded
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            for remaining in file_names.iter().skip(outcomes.len()) {
+                outcomes.push(GalleryImportFileOutcome::Cancelled {
+                    file_name: remaining.clone(),
+                });
+            }
+            (
+                GalleryImportBatchResult {
+                    files: outcomes,
+                    cancelled: true,
+                },
+                None,
+            )
+        }
+        Outcome::Failed(error) => {
+            let mut outcomes = recorded
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            for remaining in file_names.iter().skip(outcomes.len()) {
+                outcomes.push(GalleryImportFileOutcome::Failed {
+                    file_name: remaining.clone(),
+                    reason: error.clone(),
+                });
+            }
+            (
+                GalleryImportBatchResult {
+                    files: outcomes,
+                    cancelled: false,
+                },
+                None,
+            )
+        }
+    }
+}
+
+fn decoded_thumb_from_preview(preview: &Preview) -> GalleryDecodedThumb {
+    let [width, height] = preview.size();
+    GalleryDecodedThumb {
+        width,
+        height,
+        rgba: premultiply_rgba(preview.pixels()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn backing_from_staged_file(file: std::fs::File, length: u64) -> Result<ImmutableBacking, String> {
+    ImmutableBacking::new(Arc::new(layer_core::tile_io::ReadSource::file(
+        Arc::new(file),
+        length,
+    )))
+    .map_err(str::to_owned)
+}
+
+fn map_stage_io_error(error: std::io::Error, name: &str) -> GalleryBackendError {
+    if error.kind() == std::io::ErrorKind::StorageFull
+        || matches!(error.raw_os_error(), Some(28 | 112 | 122))
+    {
+        GalleryBackendError::DiskFull {
+            name: name.to_owned(),
+            detail: layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into(),
+        }
+    } else if matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        GalleryBackendError::ReadOnly(error.to_string())
+    } else {
+        GalleryBackendError::Io(error.to_string())
+    }
+}
+
+fn stage_disk_full_error(desired_name: &str) -> ImportFileError {
+    ImportFileError::from_backend(GalleryBackendError::DiskFull {
+        name: desired_name.to_owned(),
+        detail: layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn map_capy_spool_error<E>(
+    err: layer_core::package::spool::SpoolError<E>,
+    desired_name: &str,
+    localization: &Localizer,
+    facts_err: impl FnOnce(E) -> GalleryBackendError,
+) -> ImportFileError {
+    match err {
+        layer_core::package::spool::SpoolError::Cancelled => ImportFileError::Cancelled,
+        layer_core::package::spool::SpoolError::LimitExceeded => {
+            ImportFileError::File(layer_ui::localize_psd_error(
+                layer_ui::PSD_ERROR_TOO_LARGE.into(),
+                localization,
+            ))
+        }
+        layer_core::package::spool::SpoolError::StorageUnavailable => {
+            stage_disk_full_error(desired_name)
+        }
+        layer_core::package::spool::SpoolError::Facts(err) => {
+            ImportFileError::from_backend(facts_err(err))
+        }
+        layer_core::package::spool::SpoolError::Read(err) => {
+            ImportFileError::File(err.to_string())
+        }
+        layer_core::package::spool::SpoolError::Write(err) => {
+            ImportFileError::from_backend(map_stage_io_error(err, desired_name))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PrefixedReader {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: Box<dyn ctk_runtime::services::ReadSeek>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Read for PrefixedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let take = (self.prefix.len() - self.pos).min(buf.len());
+            buf[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
+            self.pos += take;
+            return Ok(take);
+        }
+        self.inner.read(buf)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Seek for PrefixedReader {
+    fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Illegal seek",
+        ))
+    }
+}
+
+fn map_worker_call_outcome(
+    outcome: Outcome<ctk_runtime::platform::WorkerFileOutput>,
+    desired_name: &str,
+    localization: &Localizer,
+    cancelled: &AtomicBool,
+) -> Result<ctk_runtime::platform::WorkerFileOutput, ImportFileError> {
+    match outcome {
+        Outcome::Done(output) => Ok(output),
+        Outcome::Cancelled => Err(ImportFileError::Cancelled),
+        Outcome::Failed(_) if cancelled.load(Ordering::Acquire) => Err(ImportFileError::Cancelled),
+        Outcome::Failed(err) if err == layer_core::package::storage_budget::STORAGE_UNAVAILABLE => {
+            Err(stage_disk_full_error(desired_name))
+        }
+        Outcome::Failed(err) => Err(ImportFileError::File(layer_ui::localize_psd_error(err, localization))),
+    }
+}
+
+async fn publish_staged_import(
+    backend: &dyn GalleryBackend,
+    staged: &mut StagedGalleryFile,
+    desired_name: &str,
+    fingerprint: DestinationFingerprint,
+    storage_reservation: Option<layer_core::package::storage_budget::StorageReservation>,
+    cancelled: &AtomicBool,
+) -> Result<GallerySaveResult, ImportFileError> {
+    if cancelled.load(Ordering::Acquire) { return Err(ImportFileError::Cancelled); }
+    let saved = backend
+        .publish_staged_file(staged, desired_name, fingerprint, &mut || {
+            if cancelled.load(Ordering::Acquire) { Err(GalleryBackendError::Io("Image import cancelled".into())) } else { Ok(()) }
+        })
+        .await
+        .map_err(|err| if cancelled.load(Ordering::Acquire) { ImportFileError::Cancelled } else { ImportFileError::from_backend(err) })?;
+    if let Some(mut reservation) = storage_reservation {
+        let _ = reservation.written(saved.bytes);
+    }
+    Ok(saved)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_prepared_package_staged(
+    backend: &dyn GalleryBackend,
+    folder: &FolderId,
+    stack: Option<&str>,
+    desired_name: &str,
+    prepared: &PreparedPackage,
+    memory_budget: &layer_core::MemoryBudget,
+    localization: &Localizer,
+    cancelled: &AtomicBool,
+) -> Result<GallerySaveResult, ImportFileError> {
+    use std::io::Write;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(ImportFileError::Cancelled);
+    }
+    let layer_host::gallery::GalleryStageTarget {
+        dir: stage_dir,
+        stack: validated_stack,
+    } = backend
+        .stage_dir(folder, stack)
+        .await
+        .map_err(ImportFileError::from_backend)?;
+    let (mut staged, fingerprint, storage_reservation, _memory_reservation) = match stage_dir {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(dir) => {
+            let (mut staged, staged_file) =
+                StagedGalleryFile::create_in_dir(folder.clone(), validated_stack, &dir)
+                    .map_err(ImportFileError::from_backend)?;
+            let fingerprint = {
+                let mut writer = FingerprintWriter::new(std::io::BufWriter::new(&staged_file));
+                prepared.write(&mut writer, cancelled).map_err(|err| {
+                    if cancelled.load(Ordering::Acquire) {
+                        ImportFileError::Cancelled
+                    } else {
+                        ImportFileError::from_backend(GalleryBackendError::Io(err))
+                    }
+                })?;
+                writer.flush().map_err(|err| {
+                    ImportFileError::from_backend(map_stage_io_error(err, desired_name))
+                })?;
+                writer.finish()
+            };
+            staged.sync(&staged_file).map_err(|err| {
+                ImportFileError::from_backend(map_stage_io_error(err, desired_name))
+            })?;
+            drop(staged_file);
+            (staged, fingerprint, None, None)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Some(_) => unreachable!(),
+        None => {
+            let budget = web_stage_budget(
+                backend,
+                folder,
+                layer_core::ProjectLimits::for_import(),
+                memory_budget,
+            )
+            .await;
+            let limit = budget
+                .storage_limit()
+                .map_or(budget.package_limit, |storage| budget.package_limit.min(storage));
+            struct BoundedVecWriter {
+                bytes: Vec<u8>,
+                limit: u64,
+                hit_storage_limit: bool,
+                storage_limit: Option<u64>,
+            }
+            impl Write for BoundedVecWriter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    let next = (self.bytes.len() as u64).saturating_add(buf.len() as u64);
+                    if next > self.limit {
+                        self.hit_storage_limit =
+                            self.storage_limit.is_some_and(|storage| next > storage);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::StorageFull,
+                            layer_core::package::storage_budget::STORAGE_UNAVAILABLE,
+                        ));
+                    }
+                    self.bytes.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut sink = BoundedVecWriter {
+                bytes: Vec::new(),
+                limit,
+                hit_storage_limit: false,
+                storage_limit: budget.storage_limit(),
+            };
+            let fingerprint = {
+                let mut writer = FingerprintWriter::new(&mut sink);
+                let write_res = prepared.write(&mut writer, cancelled);
+                if let Err(err) = write_res {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(ImportFileError::Cancelled);
+                    }
+                    if sink.hit_storage_limit {
+                        return Err(stage_disk_full_error(desired_name));
+                    }
+                    if err.contains(layer_core::package::storage_budget::STORAGE_UNAVAILABLE) {
+                        return Err(ImportFileError::File(layer_ui::localize_psd_error(
+                            layer_ui::PSD_ERROR_TOO_LARGE.into(),
+                            localization,
+                        )));
+                    }
+                    return Err(ImportFileError::from_backend(GalleryBackendError::Io(err)));
+                }
+                writer.flush().map_err(|err| {
+                    ImportFileError::from_backend(map_stage_io_error(err, desired_name))
+                })?;
+                writer.finish()
+            };
+            let staged_len = sink.bytes.len() as u64;
+            let memory_reservation = memory_budget.admit_import(staged_len).ok_or_else(|| {
+                ImportFileError::File(layer_ui::localize_psd_error(
+                    layer_ui::PSD_ERROR_TOO_LARGE.into(),
+                    localization,
+                ))
+            })?;
+            let storage_reservation = budget.reserve(staged_len, desired_name)?;
+            (
+                StagedGalleryFile::from_bytes(folder.clone(), validated_stack, sink.bytes),
+                fingerprint,
+                storage_reservation,
+                Some(memory_reservation),
+            )
+        }
+    };
+    publish_staged_import(
+        backend,
+        &mut staged,
+        desired_name,
+        fingerprint,
+        storage_reservation,
+        cancelled,
+    )
+    .await
+}
+
+fn batch_stop_access(error: &GalleryBackendError) -> Option<Option<GalleryAccessState>> {
+    match error {
+        GalleryBackendError::DiskFull { .. } => Some(None),
+        GalleryBackendError::ReadOnly(_) | GalleryBackendError::Unreachable(_) => {
+            Some(error.access_state())
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum ImportFileError {
+    Cancelled,
+    File(String),
+    Storage {
+        reason: String,
+        access: Option<GalleryAccessState>,
+    },
+}
+
+impl ImportFileError {
+    fn from_backend(error: GalleryBackendError) -> Self {
+        if let Some(access) = batch_stop_access(&error) {
+            Self::Storage {
+                reason: error.to_string(),
+                access,
+            }
+        } else {
+            Self::File(error.to_string())
+        }
+    }
+}
+
+struct ImportedGalleryCapy {
+    id: GalleryRef,
+    name: String,
+    modified_ms: u64,
+    bytes: u64,
+    canvas_size: Option<[u32; 2]>,
+    preview_thumb: Option<GalleryDecodedThumb>,
+    has_import_report: bool,
+    has_import_notes: bool,
+}
+
+impl ImportedGalleryCapy {
+    fn from_save(
+        saved: GallerySaveResult,
+        canvas_size: Option<[u32; 2]>,
+        preview_thumb: Option<GalleryDecodedThumb>,
+        has_import_report: bool,
+        has_import_notes: bool,
+    ) -> Self {
+        Self {
+            id: saved.id,
+            name: saved.name,
+            modified_ms: saved.modified_ms,
+            bytes: saved.bytes,
+            canvas_size,
+            preview_thumb,
+            has_import_report,
+            has_import_notes,
+        }
+    }
+
+    fn into_drawing(self) -> (GalleryDrawing, Option<GalleryDecodedThumb>) {
+        let stack = self
+            .id
+            .entry
+            .0
+            .split_once('/')
+            .map(|(dir, _)| dir.to_owned());
+        let drawing = GalleryDrawing {
+            id: self.id.clone(),
+            name: self.name,
+            stack,
+            canvas_size: self.canvas_size,
+            modified_ms: self.modified_ms,
+            bytes: self.bytes,
+            cloud: CloudState::Local,
+            on_this_device: self.id.folder == FolderId::fallback(),
+            open_tab: None,
+            deleted_ms: None,
+            original_stack: None,
+            has_import_report: self.has_import_report,
+            has_import_notes: self.has_import_notes,
+            importing: false,
+        };
+        (drawing, self.preview_thumb)
+    }
+}
+
+struct ImportedGalleryPsd {
+    saved: GallerySaveResult,
+    document: Option<Box<layer_core::Document>>,
+    source_name: String,
+    saved_composite: Option<layer_psd::SavedComposite>,
+    preview_thumb: Option<GalleryDecodedThumb>,
+    canvas_size: [u32; 2],
+    has_import_report: bool,
+    has_import_notes: bool,
+    short_summary: Option<String>,
+}
+
+enum BatchFileStep {
+    Done {
+        outcome: GalleryImportFileOutcome,
+        drawing: Option<Box<GalleryDrawing>>,
+        preview_thumb: Option<GalleryDecodedThumb>,
+    },
+    StopBatch {
+        file_name: String,
+        reason: String,
+        access: Option<GalleryAccessState>,
+    },
+}
+
+fn gallery_drawing_from_save(
+    saved: &GallerySaveResult,
+    canvas_size: Option<[u32; 2]>,
+    has_import_report: bool,
+    has_import_notes: bool,
+) -> GalleryDrawing {
+    let stack = saved
+        .id
+        .entry
+        .0
+        .split_once('/')
+        .map(|(dir, _)| dir.to_owned());
+    GalleryDrawing {
+        id: saved.id.clone(),
+        name: saved.name.clone(),
+        stack,
+        canvas_size,
+        modified_ms: saved.modified_ms,
+        bytes: saved.bytes,
+        cloud: CloudState::Local,
+        on_this_device: saved.id.folder == FolderId::fallback(),
+        open_tab: None,
+        deleted_ms: None,
+        original_stack: None,
+        has_import_report,
+        has_import_notes,
+        importing: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_single_gallery_file(
+    backend: &dyn GalleryBackend,
+    file: &FileHandle,
+    folder: &FolderId,
+    stack: Option<&str>,
+    device_name: &str,
+    decoder: Option<layer_host::photo_reader::Decoder>,
+    policy: layer_ui::PhotoOpenPolicy,
+    gpu: Option<&SnapshotGpu>,
+    runtime: &GalleryImportRuntime<'_>,
+    localization: &Localizer,
+    cancelled: &Arc<AtomicBool>,
+) -> SingleGalleryImportResult {
+    if cancelled.load(Ordering::Acquire) {
+        return SingleGalleryImportResult::Cancelled;
+    }
+    let file_name = file.name().to_owned();
+    let desired = import_desired_name(&file_name, localization);
+    let (kind, prefetched) =
+        match classify_gallery_import_file_async(file, runtime.worker.is_some()).await {
+            Ok(classified) => classified,
+            Err(reason) => {
+                return SingleGalleryImportResult::Failed {
+                    reason,
+                    access_banner: None,
+                };
+            }
+        };
+    match kind {
+        GalleryImportFileKind::Unsupported => SingleGalleryImportResult::Failed {
+            reason: localization
+                .text(MessageId::GALLERY_IMPORT_REASON_UNSUPPORTED)
+                .to_string(),
+            access_banner: None,
+        },
+        GalleryImportFileKind::Capy => match import_capy_file_with_prefetched(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            &desired,
+            runtime,
+            localization,
+            cancelled,
+        )
+        .await
+        {
+            Ok(imported) => {
+                let (drawing, preview_thumb) = imported.into_drawing();
+                SingleGalleryImportResult::Drawing { drawing, preview_thumb }
+            }
+            Err(ImportFileError::Storage { reason, access }) => SingleGalleryImportResult::Failed {
+                reason,
+                access_banner: access,
+            },
+            Err(ImportFileError::File(reason)) => SingleGalleryImportResult::Failed {
+                reason,
+                access_banner: None,
+            },
+            Err(ImportFileError::Cancelled) => SingleGalleryImportResult::Cancelled,
+        },
+        GalleryImportFileKind::Image => match import_image_as_capy(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            &desired,
+            device_name,
+            decoder,
+            policy,
+            gpu,
+            runtime,
+            localization,
+            cancelled,
+        )
+        .await
+        {
+            Ok(imported) => {
+                let (drawing, preview_thumb) = imported.into_drawing();
+                SingleGalleryImportResult::Drawing { drawing, preview_thumb }
+            }
+            Err(ImportFileError::Storage { reason, access }) => SingleGalleryImportResult::Failed {
+                reason,
+                access_banner: access,
+            },
+            Err(ImportFileError::File(reason)) => SingleGalleryImportResult::Failed {
+                reason,
+                access_banner: None,
+            },
+            Err(ImportFileError::Cancelled) => SingleGalleryImportResult::Cancelled,
+        },
+        GalleryImportFileKind::Psd => match import_psd_as_capy_with_prefetched(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            &desired,
+            gpu,
+            runtime,
+            true,
+            localization,
+            cancelled,
+        )
+        .await
+        {
+            Ok(imported) => {
+                let Some(document) = imported.document else {
+                    return SingleGalleryImportResult::Failed {
+                        reason: localization.text(MessageId::COMMON_ACTION_FAILED).to_string(),
+                        access_banner: None,
+                    };
+                };
+                SingleGalleryImportResult::Psd {
+                    saved: imported.saved,
+                    document,
+                    source_name: imported.source_name,
+                    saved_composite: imported.saved_composite,
+                    preview_thumb: imported.preview_thumb,
+                    canvas_size: imported.canvas_size,
+                    has_import_report: imported.has_import_report,
+                    has_import_notes: imported.has_import_notes,
+                }
+            }
+            Err(ImportFileError::Storage { reason, access }) => SingleGalleryImportResult::Failed {
+                reason,
+                access_banner: access,
+            },
+            Err(ImportFileError::File(reason)) => SingleGalleryImportResult::Failed {
+                reason,
+                access_banner: None,
+            },
+            Err(ImportFileError::Cancelled) => SingleGalleryImportResult::Cancelled,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_batch_gallery_file(
+    backend: &dyn GalleryBackend,
+    file: &FileHandle,
+    folder: &FolderId,
+    stack: Option<&str>,
+    device_name: &str,
+    decoder: Option<layer_host::photo_reader::Decoder>,
+    policy: layer_ui::PhotoOpenPolicy,
+    gpu: Option<&SnapshotGpu>,
+    runtime: &GalleryImportRuntime<'_>,
+    localization: &Localizer,
+    cancelled: &Arc<AtomicBool>,
+) -> BatchFileStep {
+    let file_name = file.name().to_owned();
+    let desired = import_desired_name(&file_name, localization);
+    let (kind, prefetched) =
+        match classify_gallery_import_file_async(file, runtime.worker.is_some()).await {
+            Ok(classified) => classified,
+            Err(reason) => {
+                return BatchFileStep::Done {
+                    outcome: GalleryImportFileOutcome::Failed { file_name, reason },
+                    drawing: None,
+                    preview_thumb: None,
+                };
+            }
+        };
+    match kind {
+        GalleryImportFileKind::Unsupported => BatchFileStep::Done {
+            outcome: GalleryImportFileOutcome::Unsupported { file_name },
+            drawing: None,
+            preview_thumb: None,
+        },
+        GalleryImportFileKind::Capy => match import_capy_file_with_prefetched(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            &desired,
+            runtime,
+            localization,
+            cancelled,
+        )
+        .await
+        {
+            Ok(imported) => {
+                let outcome = GalleryImportFileOutcome::ImportedClean {
+                    target: imported.id.clone(),
+                    name: imported.name.clone(),
+                };
+                let (drawing, preview_thumb) = imported.into_drawing();
+                BatchFileStep::Done {
+                    outcome,
+                    drawing: Some(Box::new(drawing)),
+                    preview_thumb,
+                }
+            }
+            Err(ImportFileError::Cancelled) => BatchFileStep::Done {
+                outcome: GalleryImportFileOutcome::Cancelled { file_name },
+                drawing: None,
+                preview_thumb: None,
+            },
+            Err(ImportFileError::File(reason)) => BatchFileStep::Done {
+                outcome: GalleryImportFileOutcome::Failed { file_name, reason },
+                drawing: None,
+                preview_thumb: None,
+            },
+            Err(ImportFileError::Storage { reason, access }) => BatchFileStep::StopBatch {
+                file_name,
+                reason,
+                access,
+            },
+        },
+        GalleryImportFileKind::Image => match import_image_as_capy(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            &desired,
+            device_name,
+            decoder,
+            policy,
+            gpu,
+            runtime,
+            localization,
+            cancelled,
+        )
+        .await
+        {
+            Ok(imported) => {
+                let outcome = GalleryImportFileOutcome::ImportedClean {
+                    target: imported.id.clone(),
+                    name: imported.name.clone(),
+                };
+                let (drawing, preview_thumb) = imported.into_drawing();
+                BatchFileStep::Done {
+                    outcome,
+                    drawing: Some(Box::new(drawing)),
+                    preview_thumb,
+                }
+            }
+            Err(ImportFileError::Cancelled) => BatchFileStep::Done {
+                outcome: GalleryImportFileOutcome::Cancelled { file_name },
+                drawing: None,
+                preview_thumb: None,
+            },
+            Err(ImportFileError::File(reason)) => BatchFileStep::Done {
+                outcome: GalleryImportFileOutcome::Failed { file_name, reason },
+                drawing: None,
+                preview_thumb: None,
+            },
+            Err(ImportFileError::Storage { reason, access }) => BatchFileStep::StopBatch {
+                file_name,
+                reason,
+                access,
+            },
+        },
+        GalleryImportFileKind::Psd => match import_psd_as_capy_with_prefetched(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            &desired,
+            gpu,
+            runtime,
+            false,
+            localization,
+            cancelled,
+        )
+        .await
+        {
+            Ok(imported) => {
+                let drawing = gallery_drawing_from_save(
+                    &imported.saved,
+                    Some(imported.canvas_size),
+                    imported.has_import_report,
+                    imported.has_import_notes,
+                );
+                let outcome = if imported.has_import_report {
+                    GalleryImportFileOutcome::ImportedWithChanges {
+                        target: imported.saved.id,
+                        name: imported.saved.name,
+                        summary: imported.short_summary.unwrap_or_default(),
+                        has_notes: imported.has_import_notes,
+                    }
+                } else {
+                    GalleryImportFileOutcome::ImportedClean {
+                        target: imported.saved.id,
+                        name: imported.saved.name,
+                    }
+                };
+                BatchFileStep::Done {
+                    outcome,
+                    drawing: Some(Box::new(drawing)),
+                    preview_thumb: imported.preview_thumb,
+                }
+            }
+            Err(ImportFileError::Cancelled) => BatchFileStep::Done {
+                outcome: GalleryImportFileOutcome::Cancelled { file_name },
+                drawing: None,
+                preview_thumb: None,
+            },
+            Err(ImportFileError::File(reason)) => BatchFileStep::Done {
+                outcome: GalleryImportFileOutcome::Failed { file_name, reason },
+                drawing: None,
+                preview_thumb: None,
+            },
+            Err(ImportFileError::Storage { reason, access }) => BatchFileStep::StopBatch {
+                file_name,
+                reason,
+                access,
+            },
+        },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn import_capy_file(
     backend: &dyn GalleryBackend,
     file: &FileHandle,
     folder: &FolderId,
     stack: Option<&str>,
     desired_name: &str,
-    device_name: &str,
-) -> Result<(), String> {
-    let mut bytes = Vec::new();
-    file.read()
-        .and_then(|mut reader| reader.read_to_end(&mut bytes))
-        .map_err(|e| e.to_string())?;
-    let target = backend
-        .create_unique_entry(folder, stack, desired_name)
-        .await
-        .map_err(|e| e.to_string())?;
-    backend
-        .write_package(
-            &target,
-            None,
-            device_name,
-            Box::new(move |writer| writer.write_all(&bytes).map_err(|e| e.to_string())),
+    _device_name: &str,
+    localization: &Localizer,
+    cancelled: &AtomicBool,
+) -> Result<ImportedGalleryCapy, ImportFileError> {
+    let memory_budget = layer_core::MemoryBudget::process();
+    let runtime = GalleryImportRuntime {
+        worker: None,
+        yielder: TurnYielder::immediate(),
+        memory_budget: &memory_budget,
+    };
+    pollster::block_on(import_capy_file_with_prefetched(
+        backend,
+        file,
+        None,
+        folder,
+        stack,
+        desired_name,
+        &runtime,
+        localization,
+        cancelled,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_zip_stream(
+    file: &FileHandle,
+    prefetched: Option<PrefetchedReader>,
+    cancelled: &AtomicBool,
+    damaged: &impl Fn() -> ImportFileError,
+    mut on_known_len: impl FnMut(u64) -> Result<(), ImportFileError>,
+) -> Result<(Vec<u8>, Box<dyn Read>), ImportFileError> {
+    if let Some((prefix, reader)) = prefetched {
+        if !prefix.starts_with(b"PK\x03\x04") { return Err(damaged()); }
+        return Ok((prefix, reader));
+    }
+    if let Some(path) = file.local_path() && let Ok(meta) = std::fs::metadata(path) {
+        on_known_len(meta.len())?;
+    }
+    let mut reader = file.read().map_err(|err| ImportFileError::File(err.to_string()))?;
+    if let Ok(len) = reader.seek(SeekFrom::End(0)) {
+        on_known_len(len)?;
+        let _ = reader.seek(SeekFrom::Start(0));
+    }
+    let mut head = [0u8; 4];
+    let mut got = 0usize;
+    while got < head.len() {
+        if cancelled.load(Ordering::Acquire) { return Err(ImportFileError::Cancelled); }
+        let n = reader.read(&mut head[got..]).map_err(|err| ImportFileError::File(err.to_string()))?;
+        if n == 0 { break; }
+        got += n;
+    }
+    if cancelled.load(Ordering::Acquire) { return Err(ImportFileError::Cancelled); }
+    if got < 4 || &head != b"PK\x03\x04" { return Err(damaged()); }
+    Ok((head.to_vec(), reader))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_capy_file_with_prefetched(
+    backend: &dyn GalleryBackend,
+    file: &FileHandle,
+    prefetched: Option<PrefetchedReader>,
+    folder: &FolderId,
+    stack: Option<&str>,
+    desired_name: &str,
+    runtime: &GalleryImportRuntime<'_>,
+    localization: &Localizer,
+    cancelled: &AtomicBool,
+) -> Result<ImportedGalleryCapy, ImportFileError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(ImportFileError::Cancelled);
+    }
+    let damaged = || {
+        ImportFileError::File(
+            localization
+                .text(MessageId::DOCUMENTS_IMPORT_ERROR_DAMAGED)
+                .to_string(),
         )
+    };
+    let project_limits = layer_core::ProjectLimits::for_import();
+
+    let layer_host::gallery::GalleryStageTarget {
+        dir: stage_dir,
+        stack: validated_stack,
+    } = backend
+        .stage_dir(folder, stack)
         .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(ImportFileError::from_backend)?;
+
+    if stage_dir.is_none() {
+        let too_large = || {
+            ImportFileError::File(layer_ui::localize_psd_error(
+                layer_ui::PSD_ERROR_TOO_LARGE.into(),
+                localization,
+            ))
+        };
+        let budget = web_stage_budget(backend, folder, project_limits, runtime.memory_budget).await;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(ImportFileError::Cancelled);
+        }
+        let mut pre_memory = None;
+        let mut pre_storage = None;
+        if let Some(known_len) = file.byte_len() {
+            if budget.storage_limit().is_some_and(|limit| known_len > limit) {
+                return Err(stage_disk_full_error(desired_name));
+            }
+            if known_len > budget.package_limit {
+                return Err(too_large());
+            }
+            if known_len < 4 {
+                return Err(damaged());
+            }
+            pre_memory = Some(
+                runtime
+                    .memory_budget
+                    .admit_import(known_len)
+                    .ok_or_else(&too_large)?,
+            );
+            pre_storage = budget
+                .reserve(known_len, desired_name)?
+                .map(|reservation| (known_len, reservation));
+        }
+        if let Some(worker) = runtime.worker {
+            let prefix = file
+                .read_prefix(4)
+                .await
+                .map_err(|err| ImportFileError::File(err.to_string()))?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(ImportFileError::Cancelled);
+            }
+            if prefix.len() < 4 || &prefix[..4] != b"PK\x03\x04" {
+                return Err(damaged());
+            }
+            let req = psd_worker::encode_capy_stage_request(budget.package_limit, budget.storage_available);
+            let output = map_worker_call_outcome(
+                worker.call_file(psd_worker::capy_stage_file_worker_job, req, psd_worker::worker_input_file(file)).await,
+                desired_name, localization, cancelled,
+            )?;
+            let decoded = psd_worker::decode_capy_stage_response_async(
+                output, budget.package_limit, budget.storage_available, runtime.memory_budget, pre_memory, cancelled, runtime.yielder,
+            ).await.map_err(|err| map_worker_stage_error(err, desired_name, localization))?;
+            let storage_reservation = match pre_storage {
+                Some((reserved, reservation)) if reserved >= decoded.len => Some(reservation),
+                other => { drop(other); budget.reserve(decoded.len, desired_name)? }
+            };
+            let chunks = decoded.chunks;
+            let mut staged = StagedGalleryFile::from_stream(
+                folder.clone(), validated_stack, decoded.len,
+                Arc::new(move |out| psd_worker::write_worker_buffers(&chunks, out)),
+            );
+            let saved = publish_staged_import(backend, &mut staged, desired_name, decoded.fingerprint, storage_reservation, cancelled).await?;
+            return Ok(ImportedGalleryCapy::from_save(
+                saved, decoded.meta.canvas_size, decoded.meta.preview_thumb, decoded.meta.has_import_report, decoded.meta.has_import_notes,
+            ));
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (prefetched, pre_memory, pre_storage);
+            return Err(ImportFileError::File(localization.text(MessageId::COMMON_ACTION_FAILED).to_string()));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            drop(pre_storage);
+            let spool_scope = budget.storage_available.and_then(|_| budget.storage_scope.clone());
+            let mut spool = layer_core::package::spool::BoundedSpool::in_memory(
+                budget.package_limit, 64 * 1024, layer_core::package::storage_budget::StorageBudget::process(), spool_scope.clone(),
+            );
+            let (prefix, mut reader) = open_zip_stream(file, prefetched, cancelled, &damaged, |len| {
+                spool.preflight_len(len).map_err(|err| map_capy_spool_error(err, desired_name, localization, GalleryBackendError::Io))?;
+                if pre_memory.is_none() {
+                    pre_memory = Some(runtime.memory_budget.admit_import(len).ok_or_else(&too_large)?);
+                }
+                spool.set_limit(len);
+                Ok(())
+            })?;
+            let mut chunk_writer = psd_worker::ChunkedBufferWriter::new();
+            let mut chained = Read::chain(prefix.as_slice(), reader.as_mut());
+            let (fp, total) = spool.copy_into(&mut chained, FingerprintWriter::new(&mut chunk_writer), cancelled)
+                .map_err(|err| map_capy_spool_error(err, desired_name, localization, GalleryBackendError::Io))?;
+            let fingerprint = fp.finish();
+            drop(reader);
+            let outcome = async {
+                let _memory_reservation = match pre_memory {
+                    Some(reservation) if reservation.reserved_bytes() >= total => reservation,
+                    other => { drop(other); runtime.memory_budget.admit_import(total).ok_or_else(&too_large)? }
+                };
+                let chunks = chunk_writer.finish();
+                let backing = ImmutableBacking::new(Arc::new(psd_worker::WorkerChunkedSource::new(chunks.clone()).map_err(|_| damaged())?))
+                    .map_err(|_| damaged())?;
+                let meta = psd_worker::validate_capy_backing(backing, project_limits, cancelled)
+                    .map_err(|err| map_worker_stage_error(err, desired_name, localization))?;
+                let mut staged = StagedGalleryFile::from_stream(
+                    folder.clone(), validated_stack, total,
+                    Arc::new(move |out| psd_worker::write_worker_buffers(&chunks, out)),
+                );
+                let saved = publish_staged_import(backend, &mut staged, desired_name, fingerprint, None, cancelled).await?;
+                Ok(ImportedGalleryCapy::from_save(saved, meta.canvas_size, meta.preview_thumb, meta.has_import_report, meta.has_import_notes))
+            }.await;
+            if outcome.is_err() && let Some(scope) = &spool_scope {
+                layer_core::package::storage_budget::StorageBudget::process().record_removed(scope, total);
+            }
+            return outcome;
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    unreachable!();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let max_package_bytes = layer_ui::ImportSource::Master
+            .input_bytes_limit(project_limits, layer_ui::photo_decode_limits());
+        let dir = stage_dir.expect("native stage directory");
+
+        let mut spool = layer_core::package::spool::BoundedSpool::new(
+            layer_core::package::spool::SpoolDestination::Staged {
+                directory: &dir,
+                prefix: ".capy-import",
+            },
+            max_package_bytes,
+            layer_core::package::spool::SPOOL_CHUNK_BYTES,
+            layer_core::package::storage_budget::StorageBudget::process(),
+            |path| backend.storage_facts(path),
+        )
+        .map_err(|err| map_capy_spool_error(err, desired_name, localization, |e| e))?;
+
+        let (prefix, mut reader) = open_zip_stream(file, prefetched, cancelled, &damaged, |len| {
+            spool.preflight_len(len).map_err(|err| {
+                map_capy_spool_error(err, desired_name, localization, GalleryBackendError::Io)
+            })?;
+            spool.set_limit(len);
+            Ok(())
+        })?;
+
+        struct TapReader<R, W> {
+            reader: R,
+            writer: W,
+        }
+        impl<R: Read, W: std::io::Write> Read for TapReader<R, W> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.reader.read(buf)?;
+                if n > 0 {
+                    let _ = self.writer.write_all(&buf[..n]);
+                }
+                Ok(n)
+            }
+        }
+
+        let mut tap = TapReader {
+            reader: Read::chain(prefix.as_slice(), reader.as_mut()),
+            writer: FingerprintWriter::new(std::io::sink()),
+        };
+        let mut spooled = spool.copy(&mut tap, cancelled).map_err(|err| {
+            map_capy_spool_error(err, desired_name, localization, GalleryBackendError::Io)
+        })?;
+        let fingerprint = tap.writer.finish();
+        drop(reader);
+
+        let staged_len = spooled.written();
+        let staged_file = spooled.take_file().ok_or_else(damaged)?;
+        let mut staged = StagedGalleryFile::from_spool(folder.clone(), validated_stack, spooled);
+        let backing = backing_from_staged_file(staged_file, staged_len).map_err(|_| damaged())?;
+
+        let meta = psd_worker::validate_capy_backing(backing, project_limits, cancelled)
+            .map_err(|err| map_worker_stage_error(err, desired_name, localization))?;
+        let saved = publish_staged_import(
+            backend,
+            &mut staged,
+            desired_name,
+            fingerprint,
+            None,
+            cancelled,
+        )
+        .await?;
+        Ok(ImportedGalleryCapy::from_save(
+            saved,
+            meta.canvas_size,
+            meta.preview_thumb,
+            meta.has_import_report,
+            meta.has_import_notes,
+        ))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn import_psd_as_capy(
+    backend: &dyn GalleryBackend,
+    file: &FileHandle,
+    folder: &FolderId,
+    stack: Option<&str>,
+    desired_name: &str,
+    _device_name: &str,
+    gpu: Option<&SnapshotGpu>,
+    localization: &Localizer,
+    cancelled: &AtomicBool,
+) -> Result<ImportedGalleryPsd, ImportFileError> {
+    let memory_budget = layer_core::MemoryBudget::process();
+    let runtime = GalleryImportRuntime {
+        worker: None,
+        yielder: TurnYielder::immediate(),
+        memory_budget: &memory_budget,
+    };
+    let cancel_arc = Arc::new(AtomicBool::new(cancelled.load(Ordering::Acquire)));
+    pollster::block_on(import_psd_as_capy_with_prefetched(
+        backend,
+        file,
+        None,
+        folder,
+        stack,
+        desired_name,
+        gpu,
+        &runtime,
+        true,
+        localization,
+        &cancel_arc,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_psd_as_capy_with_prefetched(
+    backend: &dyn GalleryBackend,
+    file: &FileHandle,
+    prefetched: Option<PrefetchedReader>,
+    folder: &FolderId,
+    stack: Option<&str>,
+    desired_name: &str,
+    gpu: Option<&SnapshotGpu>,
+    runtime: &GalleryImportRuntime<'_>,
+    need_document: bool,
+    localization: &Localizer,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<ImportedGalleryPsd, ImportFileError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(ImportFileError::Cancelled);
+    }
+    let source_name = file.name().to_owned();
+    let project_limits = layer_core::ProjectLimits::for_import();
+    let mut psd_limits = layer_psd::PsdImportLimits {
+        project: project_limits,
+        memory_budget: Some(runtime.memory_budget.clone()),
+        ..layer_psd::PsdImportLimits::default()
+    };
+    let input_limit = layer_ui::ImportSource::Psd
+        .input_bytes_limit(project_limits, layer_ui::photo_decode_limits());
+    psd_limits.max_file_bytes = psd_limits.max_file_bytes.min(input_limit);
+
+    if let Some(worker) = runtime.worker {
+        if file
+            .byte_len()
+            .is_some_and(|len| len > psd_limits.max_file_bytes)
+        {
+            return Err(ImportFileError::File(layer_ui::localize_psd_error(
+                layer_ui::PSD_ERROR_TOO_LARGE.into(),
+                localization,
+            )));
+        }
+        let layer_host::gallery::GalleryStageTarget {
+            dir: stage_dir,
+            stack: validated_stack,
+        } = backend
+            .stage_dir(folder, stack)
+            .await
+            .map_err(ImportFileError::from_backend)?;
+        let budget = web_stage_budget(backend, folder, project_limits, runtime.memory_budget).await;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(ImportFileError::Cancelled);
+        }
+        let worker_name = if source_name.is_empty() {
+            "Drawing.psd".to_owned()
+        } else {
+            source_name.clone()
+        };
+        let req = psd_worker::encode_open_request(&worker_name).map_err(ImportFileError::File)?;
+        let output = map_worker_call_outcome(
+            worker.call_file(psd_worker::psd_open_file_worker_job, req, psd_worker::worker_input_file(file)).await,
+            desired_name, localization, cancelled,
+        )?;
+        let decoded = psd_worker::decode_gallery_psd_response_async(
+            output, need_document, budget.package_limit, budget.storage_available, runtime.memory_budget, localization, cancelled, runtime.yielder,
+        ).await.map_err(|err| map_worker_stage_error(err, desired_name, localization))?;
+        let (mut staged, storage_reservation) = match stage_dir {
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(dir) => {
+                let (mut staged, mut staged_file) = StagedGalleryFile::create_in_dir(folder.clone(), validated_stack, &dir)
+                    .map_err(ImportFileError::from_backend)?;
+                psd_worker::write_worker_buffers(&decoded.package_chunks, &mut staged_file)
+                    .map_err(|err| ImportFileError::from_backend(GalleryBackendError::Io(err)))?;
+                staged.sync(&staged_file).map_err(|err| ImportFileError::from_backend(map_stage_io_error(err, desired_name)))?;
+                drop(staged_file);
+                (staged, None)
+            }
+            #[cfg(target_arch = "wasm32")]
+            Some(_) => unreachable!(),
+            None => {
+                let reservation = budget.reserve(decoded.package_len, desired_name)?;
+                let chunks = decoded.package_chunks;
+                (
+                    StagedGalleryFile::from_stream(
+                        folder.clone(), validated_stack, decoded.package_len,
+                        Arc::new(move |out| psd_worker::write_worker_buffers(&chunks, out)),
+                    ),
+                    reservation,
+                )
+            }
+        };
+        let saved = publish_staged_import(backend, &mut staged, desired_name, decoded.fingerprint, storage_reservation, cancelled).await?;
+        return Ok(ImportedGalleryPsd {
+            saved,
+            document: decoded.document.map(Box::new),
+            source_name,
+            saved_composite: decoded.saved_composite,
+            preview_thumb: None,
+            canvas_size: decoded.canvas_size,
+            has_import_report: decoded.has_import_report,
+            has_import_notes: decoded.has_import_notes,
+            short_summary: decoded.short_summary,
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (prefetched, gpu, need_document);
+        return Err(ImportFileError::File(
+            localization.text(MessageId::COMMON_ACTION_FAILED).to_string(),
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let map_psd_err = |err: layer_psd::PsdImportError| {
+            if matches!(err, layer_psd::PsdImportError::Cancelled)
+                || cancelled.load(Ordering::Acquire)
+            {
+                ImportFileError::Cancelled
+            } else if matches!(err, layer_psd::PsdImportError::StorageUnavailable) {
+                stage_disk_full_error(desired_name)
+            } else {
+                let encoded = layer_ui::encode_psd_import_error(&err, false);
+                ImportFileError::File(layer_ui::localize_psd_error(encoded, localization))
+            }
+        };
+
+        let outcome = match prefetched {
+            Some((prefix, mut reader)) => {
+                if reader.seek(SeekFrom::Start(0)).is_ok() {
+                    layer_psd::import_psd_reader(
+                        reader,
+                        &source_name,
+                        &psd_limits,
+                        cancelled.as_ref(),
+                    )
+                    .map_err(map_psd_err)?
+                } else {
+                    layer_psd::import_psd_reader(
+                        PrefixedReader {
+                            prefix,
+                            pos: 0,
+                            inner: reader,
+                        },
+                        &source_name,
+                        &psd_limits,
+                        cancelled.as_ref(),
+                    )
+                    .map_err(map_psd_err)?
+                }
+            }
+            None => {
+                if let Some(path) = file.local_path() {
+                    let source = layer_psd::FileSource::open(path)
+                        .map(layer_psd::Source::new)
+                        .map_err(|err| ImportFileError::File(err.to_string()))?;
+                    layer_psd::import_psd_source(
+                        source,
+                        &source_name,
+                        &psd_limits,
+                        cancelled.as_ref(),
+                    )
+                    .map_err(map_psd_err)?
+                } else {
+                    let reader = file
+                        .read()
+                        .map_err(|err| ImportFileError::File(err.to_string()))?;
+                    layer_psd::import_psd_reader(
+                        reader,
+                        &source_name,
+                        &psd_limits,
+                        cancelled.as_ref(),
+                    )
+                    .map_err(map_psd_err)?
+                }
+            }
+        };
+        let document = outcome.document;
+        document
+            .admit(project_limits)
+            .and_then(|()| layer_color::validate_document_color(&document))
+            .map_err(|err| {
+                if cancelled.load(Ordering::Acquire) {
+                    ImportFileError::Cancelled
+                } else {
+                    ImportFileError::File(layer_ui::localize_psd_error(err, localization))
+                }
+            })?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(ImportFileError::Cancelled);
+        }
+        let canvas_size = document.composition().size;
+        let has_import_report = document.import_report().is_some();
+        let has_import_notes = document.has_import_notes();
+        let short_summary = document
+            .import_report()
+            .map(|report| layer_ui::format_import_report_short_summary(report, localization));
+        let capture = document
+            .artwork
+            .capture(layer_core::CaptureCheckpoint {
+                document: document.artwork.id,
+                owner: document.owner,
+                session_generation: 1,
+                artwork_generation: document.revision,
+                working_generation: document.working.generation,
+                edit_checkpoint: 0,
+            })
+            .map_err(|err| ImportFileError::File(err.to_string()))?;
+        let preview = gpu.and_then(|gpu| gpu.package_preview(&capture, cancelled.as_ref()));
+        if cancelled.load(Ordering::Acquire) {
+            return Err(ImportFileError::Cancelled);
+        }
+        let preview_thumb = preview
+            .as_ref()
+            .map(|preview| decoded_thumb_from_preview(&preview.preview));
+        let prepared =
+            PreparedPackage::prepare(&capture, preview, cancelled.as_ref()).map_err(|err| {
+                if cancelled.load(Ordering::Acquire) {
+                    ImportFileError::Cancelled
+                } else {
+                    ImportFileError::File(err)
+                }
+            })?;
+        let saved = publish_prepared_package_staged(
+            backend,
+            folder,
+            stack,
+            desired_name,
+            &prepared,
+            runtime.memory_budget,
+            localization,
+            cancelled.as_ref(),
+        )
+        .await?;
+        Ok(ImportedGalleryPsd {
+            saved,
+            document: need_document.then(|| Box::new(document)),
+            source_name,
+            saved_composite: outcome.saved_composite,
+            preview_thumb,
+            canvas_size,
+            has_import_report,
+            has_import_notes,
+            short_summary,
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn import_image_as_capy(
     backend: &dyn GalleryBackend,
     file: &FileHandle,
+    prefetched: Option<PrefetchedReader>,
     folder: &FolderId,
     stack: Option<&str>,
     desired_name: &str,
-    device_name: &str,
+    _device_name: &str,
     decoder: Option<layer_host::photo_reader::Decoder>,
     policy: layer_ui::PhotoOpenPolicy,
+    gpu: Option<&SnapshotGpu>,
+    runtime: &GalleryImportRuntime<'_>,
     localization: &Localizer,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
-    let opened = super::requests::read_open(
-        file.clone(),
-        decoder,
-        policy,
-        localization,
-        cancelled,
-        false,
-    )?;
+) -> Result<ImportedGalleryCapy, ImportFileError> {
+    let photo_limits = layer_color::photo::DecodeLimits::from_memory_budget(
+        layer_color::photo::PhotoMemoryBudget::from_limit(
+            runtime.memory_budget.import_headroom_bytes(),
+        ),
+    );
+    #[cfg(target_arch = "wasm32")]
+    {
+        let photo_limit = layer_ui::ImportSource::Photo.input_bytes_limit(
+            layer_core::ProjectLimits::for_import(),
+            photo_limits,
+        );
+        if file.byte_len().is_some_and(|len| len > photo_limit) {
+            return Err(ImportFileError::File(layer_ui::localize_psd_error(
+                layer_ui::PSD_ERROR_TOO_LARGE.into(),
+                localization,
+            )));
+        }
+    }
+    let opened = match prefetched {
+        Some((prefix, mut reader)) => {
+            let seekable: Box<dyn ctk_runtime::services::ReadSeek> = if reader.seek(SeekFrom::Start(0)).is_ok() {
+                reader
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let temp_dir = layer_core::temp_files::directory()
+                        .map_err(|err| ImportFileError::File(err.to_owned()))?;
+                    let spool_limit = layer_ui::ImportSource::Master.input_bytes_limit(
+                        layer_core::ProjectLimits::for_import(),
+                        photo_limits,
+                    );
+                    let spool = layer_core::package::spool::BoundedSpool::new(
+                        layer_core::package::spool::SpoolDestination::Temporary {
+                            directory: temp_dir,
+                            prefix: ".capy-photo",
+                        },
+                        spool_limit,
+                        layer_core::package::spool::SPOOL_CHUNK_BYTES,
+                        layer_core::package::storage_budget::StorageBudget::process(),
+                        |dir| backend.storage_facts(dir),
+                    )
+                    .map_err(|err| map_capy_spool_error(err, desired_name, localization, |e| e))?;
+                    let mut chained = Read::chain(prefix.as_slice(), reader.as_mut());
+                    let spooled = spool.copy(&mut chained, cancelled).map_err(|err| {
+                        map_capy_spool_error(err, desired_name, localization, GalleryBackendError::Io)
+                    })?;
+                    Box::new(spooled)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = prefix;
+                    return Err(ImportFileError::File(localization.text(MessageId::COMMON_ACTION_FAILED).to_string()));
+                }
+            };
+            super::requests::read_open_from_reader_with_limits(
+                file.clone(),
+                seekable,
+                decoder,
+                policy,
+                photo_limits,
+                localization,
+                cancelled,
+                false,
+            )
+        }
+        None => {
+            if file.local_path().is_none() { let _ = file.ensure_readable().await; }
+            let reader = file.read().map_err(|e| ImportFileError::File(e.to_string()))?;
+            super::requests::read_open_from_reader_with_limits(
+                file.clone(),
+                reader,
+                decoder,
+                policy,
+                photo_limits,
+                localization,
+                cancelled,
+                false,
+            )
+        }
+    }
+    .map_err(|err| {
+        if cancelled.load(Ordering::Acquire) || err == "Image import cancelled" {
+            ImportFileError::Cancelled
+        } else {
+            ImportFileError::File(layer_ui::localize_psd_error(err, localization))
+        }
+    })?;
     let super::requests::Opened::Drawing(drawing) = opened else {
-        return Err(localization.text(MessageId::COMMON_ACTION_FAILED).to_string());
+        return Err(ImportFileError::File(
+            localization.text(MessageId::COMMON_ACTION_FAILED).to_string(),
+        ));
     };
     let document = drawing.project;
+    let canvas_size = document.composition().size;
     let capture = layer_core::Editor::new(document)
         .capture(1, Default::default())
-        .map_err(|e| format!("{e:?}"))?;
-    let prepared = PreparedPackage::prepare(&capture, None, cancelled)?;
-    let target = backend
-        .create_unique_entry(folder, stack, desired_name)
-        .await
-        .map_err(|e| e.to_string())?;
-    let cancel_copy = Arc::new(AtomicBool::new(cancelled.load(std::sync::atomic::Ordering::Relaxed)));
-    backend
-        .write_package(
-            &target,
-            None,
-            device_name,
-            Box::new(move |mut writer| prepared.write(&mut writer, &cancel_copy)),
-        )
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| ImportFileError::File(format!("{e:?}")))?;
+    let preview = gpu.and_then(|gpu| gpu.package_preview(&capture, cancelled));
+    if cancelled.load(Ordering::Acquire) {
+        return Err(ImportFileError::Cancelled);
+    }
+    let preview_thumb = preview
+        .as_ref()
+        .map(|preview| decoded_thumb_from_preview(&preview.preview));
+    let prepared = PreparedPackage::prepare(&capture, preview, cancelled).map_err(|err| {
+        if cancelled.load(Ordering::Acquire) {
+            ImportFileError::Cancelled
+        } else {
+            ImportFileError::File(err)
+        }
+    })?;
+    let saved = publish_prepared_package_staged(
+        backend,
+        folder,
+        stack,
+        desired_name,
+        &prepared,
+        runtime.memory_budget,
+        localization,
+        cancelled,
+    )
+    .await?;
+    Ok(ImportedGalleryCapy::from_save(
+        saved,
+        Some(canvas_size),
+        preview_thumb,
+        false,
+        false,
+    ))
 }
 
 impl OwnerRuntime {
@@ -3611,6 +6030,7 @@ mod tests {
     use super::*;
     use crate::owner::{ContactPhase, Demand, PointerButton, WindowCloseState};
     use crate::owner::fixture::OwnerFixture;
+    use layer_core::package::codec::{OpenOutcome, open as open_package};
     use layer_ui::gallery::{GalleryItem, GalleryRoute, ScreenMode};
     use std::path::PathBuf;
     use std::time::Duration;
@@ -5050,6 +7470,7 @@ mod tests {
         let mut g = OwnerGallery::new(
             None,
             None,
+            None,
             owner.runtime().gallery.platform.clone(),
             owner.runtime().gallery.owner.clone(),
             None,
@@ -5118,6 +7539,10 @@ mod tests {
         writes_started: usize,
         writes_finished: usize,
         fail_on_write: Option<(usize, String)>,
+        before_staged_rename: Option<Box<dyn FnMut() + Send>>,
+        storage_facts_override: Option<(String, Option<u64>)>,
+        storage_facts_by_dir: std::collections::BTreeMap<PathBuf, (String, Option<u64>)>,
+        sampled_storage_dirs: Vec<PathBuf>,
     }
 
     struct ControlledGalleryBackend {
@@ -5135,9 +7560,39 @@ mod tests {
                     writes_started: 0,
                     writes_finished: 0,
                     fail_on_write: None,
+                    before_staged_rename: None,
+                    storage_facts_override: None,
+                    storage_facts_by_dir: std::collections::BTreeMap::new(),
+                    sampled_storage_dirs: Vec::new(),
                 }),
                 released: std::sync::Condvar::new(),
             })
+        }
+
+        fn set_storage_facts(&self, scope: impl Into<String>, available_bytes: Option<u64>) {
+            self.state.lock().unwrap().storage_facts_override =
+                Some((scope.into(), available_bytes));
+        }
+
+        fn set_storage_facts_for_dir(
+            &self,
+            dir: impl Into<PathBuf>,
+            scope: impl Into<String>,
+            available_bytes: Option<u64>,
+        ) {
+            self.state
+                .lock()
+                .unwrap()
+                .storage_facts_by_dir
+                .insert(dir.into(), (scope.into(), available_bytes));
+        }
+
+        fn sampled_storage_dirs(&self) -> Vec<PathBuf> {
+            self.state.lock().unwrap().sampled_storage_dirs.clone()
+        }
+
+        fn set_before_staged_rename(&self, hook: impl FnMut() + Send + 'static) {
+            self.state.lock().unwrap().before_staged_rename = Some(Box::new(hook));
         }
 
         fn set_hold_writes(&self, hold: bool) {
@@ -5326,6 +7781,59 @@ mod tests {
             stack: Option<&'a str>,
         ) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> {
             self.inner.import_file(folder, source_path, desired_name, stack)
+        }
+
+        fn stage_dir<'a>(
+            &'a self,
+            folder: &'a FolderId,
+            stack: Option<&'a str>,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::GalleryStageTarget, GalleryBackendError>> {
+            self.inner.stage_dir(folder, stack)
+        }
+
+        fn storage_facts(
+            &self,
+            dir: &std::path::Path,
+        ) -> Result<layer_core::package::storage_budget::StorageFacts, GalleryBackendError> {
+            let mut state = self.state.lock().unwrap();
+            state.sampled_storage_dirs.push(dir.to_path_buf());
+            if let Some((scope, available_bytes)) = state.storage_facts_by_dir.get(dir).cloned() {
+                return Ok(layer_core::package::storage_budget::StorageFacts {
+                    scope,
+                    available_bytes,
+                    epoch: layer_core::package::storage_budget::StorageBudget::process()
+                        .sample_epoch(),
+                });
+            }
+            if let Some((scope, available_bytes)) = state.storage_facts_override.clone() {
+                return Ok(layer_core::package::storage_budget::StorageFacts {
+                    scope,
+                    available_bytes,
+                    epoch: layer_core::package::storage_budget::StorageBudget::process()
+                        .sample_epoch(),
+                });
+            }
+            drop(state);
+            self.inner.storage_facts(dir)
+        }
+
+        fn publish_staged_file<'a>(
+            &'a self,
+            staged: &'a mut StagedGalleryFile,
+            desired_name: &'a str,
+            fingerprint: DestinationFingerprint,
+            before_publish: layer_host::gallery::BeforePublishFn<'a>,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> {
+            Box::pin(async move {
+                self.inner
+                    .publish_staged_file(staged, desired_name, fingerprint, &mut || {
+                        if let Some(hook) = self.state.lock().unwrap().before_staged_rename.as_mut() {
+                            hook();
+                        }
+                        before_publish()
+                    })
+                    .await
+            })
         }
     }
 
@@ -6501,5 +9009,2598 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_psd_with_changes(path: &std::path::Path) {
+        let mut builder = psd_format::PsdBuilder::new(16, 16);
+        builder.push_layer(psd_format::LayerSpec::new(
+            "Background",
+            0,
+            0,
+            16,
+            16,
+            psd_format::PixelData::Rgba8([210, 30, 30, 255].repeat(256)),
+        ));
+        let mut fx = psd_format::LayerSpec::new(
+            "Knockout Layer",
+            0,
+            0,
+            16,
+            16,
+            psd_format::PixelData::Rgba8([210, 30, 30, 255].repeat(256)),
+        );
+        fx.extra_blocks.push(psd_format::TaggedBlock::knockout(1));
+        builder.push_layer(fx);
+        builder.composite(psd_format::PixelData::Rgba8([0, 220, 230, 255].repeat(256)));
+        std::fs::write(path, builder.to_bytes().unwrap()).unwrap();
+    }
+
+    fn write_test_clean_psb(path: &std::path::Path) {
+        let mut builder = psd_format::PsdBuilder::new(16, 16).version(psd_format::Version::Psb);
+        builder.push_layer(psd_format::LayerSpec::new(
+            "Layer 1",
+            0,
+            0,
+            16,
+            16,
+            psd_format::PixelData::Rgba8([30, 90, 220, 255].repeat(256)),
+        ));
+        builder.composite(psd_format::PixelData::Rgba8([30, 90, 220, 255].repeat(256)));
+        std::fs::write(path, builder.to_bytes().unwrap()).unwrap();
+    }
+
+    fn write_test_untagged_cmyk_psd(path: &std::path::Path) {
+        let mut builder = psd_format::PsdBuilder::new(8, 8).color_mode(psd_format::ColorMode::Cmyk);
+        builder.push_layer(psd_format::LayerSpec::new(
+            "CMYK Layer",
+            0,
+            0,
+            8,
+            8,
+            psd_format::PixelData::Cmyka8([0, 200, 200, 0, 255].repeat(64)),
+        ));
+        builder.composite(psd_format::PixelData::Cmyka8([0, 200, 200, 0, 255].repeat(64)));
+        std::fs::write(path, builder.to_bytes().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn gallery_batch_import_groups_skips_system_files_handles_cancel_and_canvas_background_progress() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("m4-batch-import");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let src = dir.join("drop");
+        std::fs::create_dir_all(&src).unwrap();
+        let changed_psd = src.join("Changed.psd");
+        let clean_psb = src.join("Clean.psb");
+        let damaged_psd = src.join("Damaged.psd");
+        let cmyk_psd = src.join("UntaggedCmyk.psd");
+        let notes_txt = src.join("notes.txt");
+        let ds_store = src.join(".DS_Store");
+        let thumbs_db = src.join("Thumbs.db");
+        let apple_double = src.join("._Changed.psd");
+
+        write_test_psd_with_changes(&changed_psd);
+        write_test_clean_psb(&clean_psb);
+        std::fs::write(&damaged_psd, b"8BPS\x00\x01corrupted-psd-payload").unwrap();
+        write_test_untagged_cmyk_psd(&cmyk_psd);
+        std::fs::write(&notes_txt, b"plain text").unwrap();
+        std::fs::write(&ds_store, b"finder").unwrap();
+        std::fs::write(&thumbs_db, b"windows").unwrap();
+        std::fs::write(&apple_double, b"macos resource").unwrap();
+
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &fallback, &cache, true),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.complete_launch_frame();
+        owner.settle(64);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        let files = [
+            &ds_store,
+            &changed_psd,
+            &thumbs_db,
+            &clean_psb,
+            &damaged_psd,
+            &cmyk_psd,
+            &notes_txt,
+            &apple_double,
+        ]
+        .into_iter()
+        .map(FileHandle::local)
+        .collect();
+        owner.send(OwnerMsg::FileDrop {
+            files,
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_summary.is_some()
+                && owner.runtime().gallery.state.import_progress.is_none()
+                && owner.runtime().gallery.state.drawings.len() == 2
+        }));
+
+        let summary_view = owner
+            .runtime()
+            .gallery
+            .state
+            .import_summary
+            .as_ref()
+            .unwrap()
+            .view(owner.session().localization());
+        assert_eq!(summary_view.title, "Imported 2 drawings");
+        assert_eq!(summary_view.subtitle, "From 5 files");
+        assert_eq!(summary_view.groups.iter().map(|g| g.count).sum::<usize>(), 5);
+        let with_changes = summary_view
+            .groups
+            .iter()
+            .find(|g| g.kind == layer_ui::gallery::GalleryImportGroupKind::WithChanges)
+            .expect("With changes group");
+        assert_eq!(with_changes.count, 1);
+        assert_eq!(with_changes.items[0].label, "Changed");
+        assert!(with_changes.items[0].open_report);
+        let with_all = summary_view
+            .groups
+            .iter()
+            .find(|g| g.kind == layer_ui::gallery::GalleryImportGroupKind::WithAllLayers)
+            .expect("With all layers group");
+        assert_eq!(with_all.count, 1);
+        assert_eq!(with_all.items[0].label, "Clean");
+        let failed = summary_view
+            .groups
+            .iter()
+            .find(|g| g.kind == layer_ui::gallery::GalleryImportGroupKind::CouldNotImport)
+            .expect("Could not import group");
+        assert_eq!(failed.count, 2);
+        assert!(failed.items.iter().any(|i| i.label == "Damaged.psd" && i.detail == "The file is damaged"));
+        assert!(failed.items.iter().any(|i| i.label == "UntaggedCmyk.psd" && i.detail == "CMYK file without a color profile"));
+        let unsupported = summary_view
+            .groups
+            .iter()
+            .find(|g| g.kind == layer_ui::gallery::GalleryImportGroupKind::NotDrawingsOrImages)
+            .expect("Not drawings or images group");
+        assert_eq!(unsupported.count, 1);
+        assert_eq!(unsupported.items[0].label, "notes.txt");
+
+        let changed_entry = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.name == "Changed")
+            .expect("Changed tile")
+            .clone();
+        let clean_entry = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.name == "Clean")
+            .expect("Clean tile")
+            .clone();
+        assert!(changed_entry.has_import_notes);
+        assert!(changed_entry.has_import_report);
+        assert!(!clean_entry.has_import_notes);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportSummaryClose });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_summary.is_none()
+        }));
+
+        let changed_capy = primary.join(&changed_entry.id.entry.0);
+        let bytes_before = std::fs::read(&changed_capy).unwrap();
+        let mtime_before = std::fs::metadata(&changed_capy).unwrap().modified().unwrap();
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::from(bytes_before.clone()))).unwrap();
+        let pkg_summary = layer_core::package::codec::read_summary(
+            &backing,
+            Default::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(pkg_summary.preview.is_none(), "without SnapshotGpu, batch import leaves preview empty for placeholder instead of using PSD saved composite");
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::OpenDrawing { target: changed_entry.id.clone() },
+        });
+        assert!(
+            settle_until(&mut owner, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                    && owner.session().import_report_view().is_some()
+            }),
+            "screen={:?} report={:?} doc_report={:?} err={:?} seen={:?}",
+            owner.runtime().gallery.state.screen,
+            owner.session().import_report_view().is_some(),
+            owner.session().engine().document().import_report().map(|r| (r.is_clean(), r.items.len())),
+            owner.session().state().host_error,
+            owner.runtime().gallery.seen_import_reports.seen,
+        );
+        let report = owner.session().import_report_view().unwrap();
+        assert!(!report.has_saved_image_actions, "gallery drawing first open omits Compare and Use Flattened Image");
+        assert_eq!(std::fs::read(&changed_capy).unwrap(), bytes_before, "first open must not write the .capy");
+        assert_eq!(std::fs::metadata(&changed_capy).unwrap().modified().unwrap(), mtime_before);
+
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::OpenDrawing { target: changed_entry.id.clone() },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+        }));
+        assert!(owner.session().import_report_view().is_none(), "second open must not auto-show the import report again");
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::OpenImportReport { target: changed_entry.id.clone() },
+        });
+        assert!(
+            settle_until(&mut owner, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                    && owner.session().import_report_view().is_some()
+            }),
+            "screen={:?} report={:?} doc_report={:?} err={:?} seen={:?}",
+            owner.runtime().gallery.state.screen,
+            owner.session().import_report_view().is_some(),
+            owner.session().engine().document().import_report().map(|r| (r.is_clean(), r.items.len())),
+            owner.session().state().host_error,
+            owner.runtime().gallery.seen_import_reports.seen,
+        );
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+        owner.hold_lane("capy-gallery-import", true);
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&changed_psd), FileHandle::local(&clean_psb)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_progress.is_some()
+        }));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CancelImport });
+        owner.hold_lane("capy-gallery-import", false);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_summary.is_some()
+                && owner.runtime().gallery.state.import_progress.is_none()
+        }));
+        assert!(owner.runtime().gallery.state.import_summary.as_ref().unwrap().result.cancelled);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportSummaryClose });
+
+        owner.hold_lane("capy-gallery-import", true);
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&changed_psd), FileHandle::local(&clean_psb)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_progress.is_some()
+        }));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ReturnToCanvas });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                && owner.runtime().gallery.state.import_progress.is_some()
+        }));
+        owner.hold_lane("capy-gallery-import", false);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_progress.is_none()
+                && owner.runtime().gallery.state.import_summary.is_some()
+        }));
+        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Canvas);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                && owner.runtime().gallery.state.import_summary.is_some()
+        }));
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_single_psd_import_opens_with_compare_and_opened_psd_first_save_offers_export_psd() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("m4-single-and-first-save");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let imported_psd = dir.join("FromDrawings.psd");
+        let opened_psd = dir.join("OpenedDirectly.psd");
+        write_test_psd_with_changes(&imported_psd);
+        write_test_psd_with_changes(&opened_psd);
+        let original_opened_bytes = std::fs::read(&opened_psd).unwrap();
+
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &fallback, &cache, true),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.complete_launch_frame();
+        owner.settle(64);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&imported_psd)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(
+            settle_until(&mut owner, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                    && owner.session().import_report_view().is_some()
+            }),
+            "screen={:?} report={:?} doc_report={:?} err={:?} seen={:?}",
+            owner.runtime().gallery.state.screen,
+            owner.session().import_report_view().is_some(),
+            owner.session().engine().document().import_report().map(|r| (r.is_clean(), r.items.len())),
+            owner.session().state().host_error,
+            owner.runtime().gallery.seen_import_reports.seen,
+        );
+        assert!(
+            owner.session().import_report_view().unwrap().has_saved_image_actions,
+            "single PSD imported via Drawings opens with Compare and Use Flattened Image"
+        );
+        assert_eq!(capy_files_in(&primary).len(), 1);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        owner.send(OwnerMsg::OpenPath(opened_psd.clone(), tx));
+        let received = std::cell::RefCell::new(None);
+        assert!(settle_until(&mut owner, |_| {
+            if received.borrow().is_none()
+                && let Ok(res) = rx.try_recv()
+            {
+                *received.borrow_mut() = Some(res);
+            }
+            received.borrow().is_some()
+        }));
+        received.into_inner().unwrap().expect("OpenPath PSD");
+        assert!(owner.session().import_report_view().is_some());
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(
+            settle_until(&mut owner, |owner| {
+                owner
+                    .session()
+                    .state()
+                    .notice
+                    .as_ref()
+                    .is_some_and(|n| n.actions.iter().any(|a| a.id == layer_ui::NoticeActionId::ExportPsd))
+            }),
+            "origin={:?} notice={:?} tab={:?} err={:?} capy_count={}",
+            owner.session().state().document_file.origin,
+            owner.session().state().notice,
+            owner.runtime().gallery.tabs.get(&owner.runtime().drawing_tabs.selected()).map(|t| (t.saved_ref(), &t.psd_first_save_source, t.pending_psd_first_save_notice)),
+            owner.session().state().host_error,
+            capy_files_in(&primary).len(),
+        );
+        assert_eq!(
+            std::fs::read(&opened_psd).unwrap(),
+            original_opened_bytes,
+            "source PSD must never be modified"
+        );
+        let notice_id = owner.session().state().notice.as_ref().unwrap().id;
+        owner.dispatch(UiAction::Notice {
+            id: notice_id,
+            accept: true,
+            action: Some(layer_ui::NoticeActionId::ExportPsd),
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().state().requests.iter().any(|r| {
+                owner.session().export_dialog_view(r.id).is_ok()
+            })
+        }));
+        let export_req_name = owner
+            .session()
+            .state()
+            .requests
+            .iter()
+            .find_map(|r| match owner.session().document_request(r.id).ok()? {
+                layer_ui::DocumentRequest::Export { name, initial_format, .. } => {
+                    Some((name.clone(), *initial_format))
+                }
+                _ => None,
+            })
+            .expect("Export PSD request");
+        assert_eq!(export_req_name.1, Some(layer_ui::ExportFormat::Psd));
+        assert_ne!(export_req_name.0, "OpenedDirectly.psd", "Export PSD must suggest a new filename");
+        assert!(export_req_name.0.ends_with(".psd"));
+
+        if let Some(notice) = owner.session().state().notice.as_ref() {
+            let id = notice.id;
+            owner.dispatch(UiAction::Notice { id, accept: false, action: None });
+        }
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().state().layers.len() >= 3
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |owner| {
+            !owner.runtime().gallery_has_pending_flush_writes()
+        }));
+        assert!(
+            owner
+                .session()
+                .state()
+                .notice
+                .as_ref()
+                .is_none_or(|n| !n.actions.iter().any(|a| a.id == layer_ui::NoticeActionId::ExportPsd)),
+            "second Save must not repeat the First Save PSD notice"
+        );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_fixes_outside_rename_does_not_reshow_seen_import_report() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("m4-outside-rename-seen-report");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let source_psd = dir.join("Original.psd");
+        let dummy_txt = dir.join("Notes.txt");
+        write_test_psd_with_changes(&source_psd);
+        std::fs::write(&dummy_txt, b"ignore").unwrap();
+
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &fallback, &cache, true),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.complete_launch_frame();
+        owner.settle(64);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&source_psd), FileHandle::local(&dummy_txt)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_summary.is_some()
+                && owner.runtime().gallery.state.import_progress.is_none()
+        }));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportSummaryClose });
+
+        let first_ref = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.name == "Original")
+            .unwrap()
+            .id
+            .clone();
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::OpenDrawing { target: first_ref },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                && owner.session().import_report_view().is_some()
+        }));
+        let doc_id = owner.session().engine().document().scene().artwork().id;
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        let original_capy = capy_files_in(&primary).into_iter().next().expect("imported capy");
+        let renamed_capy = primary.join("RenamedOutside.capy");
+        std::fs::rename(&original_capy, &renamed_capy).unwrap();
+        owner.send(OwnerMsg::GalleryWatched);
+        assert!(settle_until(&mut owner, |owner| {
+            owner
+                .runtime()
+                .gallery
+                .state
+                .drawings
+                .iter()
+                .any(|d| d.name == "RenamedOutside")
+        }));
+
+        let renamed_ref = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.name == "RenamedOutside")
+            .unwrap()
+            .id
+            .clone();
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::OpenDrawing { target: renamed_ref },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                && owner.session().engine().document().scene().artwork().id == doc_id
+        }));
+        assert!(
+            owner.session().import_report_view().is_none(),
+            "outside rename must not re-show an already-seen import report"
+        );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_fixes_damaged_capy_invalid_manifest_fails_import_and_cancelled_capy_never_publishes() {
+        use ctk_runtime::services::{PlatformFile, ReadSeek};
+        use std::io::{Cursor, Write};
+
+        let (dir, roots) = temp_roots("m4-capy-damaged-and-cancel");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &cache, true);
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+
+        let damaged_path = dir.join("BrokenManifest.capy");
+        let broken_manifest = b"{not valid json";
+        let crc32 = broken_manifest.iter().fold(0xffff_ffffu32, |mut crc, &byte| {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320u32 & 0u32.wrapping_sub(crc & 1));
+            }
+            crc
+        }) ^ 0xffff_ffffu32;
+        let mut zip_bytes = Vec::new();
+        let mut cursor = Cursor::new(broken_manifest.as_slice());
+        let mut members = [layer_core::package::archive::InputMember {
+            name: "manifest.json",
+            length: broken_manifest.len() as u64,
+            crc32,
+            input: &mut cursor,
+        }];
+        layer_core::package::archive::write_archive(&mut zip_bytes, &mut members, 64 * 1024 * 1024)
+            .unwrap();
+        std::fs::write(&damaged_path, &zip_bytes).unwrap();
+        let damaged_err = import_capy_file(
+            backend.as_ref(),
+            &FileHandle::local(&damaged_path),
+            &FolderId::primary(),
+            None,
+            "BrokenManifest",
+            "TestDevice",
+            &en,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(damaged_err, Err(ImportFileError::File(_))));
+        assert!(capy_files_in(&primary).is_empty());
+
+        let valid_doc = layer_core::Document::new(
+            PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(valid_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let mut valid_bytes = Vec::new();
+        prepared.write(&mut valid_bytes, &AtomicBool::new(false)).unwrap();
+
+        struct CancellingCopyFile {
+            bytes: Vec<u8>,
+            cancel: Arc<AtomicBool>,
+            opens: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        struct CancellingCopyReader {
+            cursor: Cursor<Vec<u8>>,
+            cancel: Arc<AtomicBool>,
+            reads: usize,
+        }
+        impl Read for CancellingCopyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.reads >= 2 {
+                    self.cancel.store(true, Ordering::Release);
+                }
+                self.cursor.read(buf)
+            }
+        }
+        impl Seek for CancellingCopyReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        impl PlatformFile for CancellingCopyFile {
+            fn name(&self) -> &str { "CancelledCopy.capy" }
+            fn uri(&self) -> &str { "mem:CancelledCopy.capy" }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(CancellingCopyReader {
+                    cursor: Cursor::new(self.bytes.clone()),
+                    cancel: Arc::clone(&self.cancel),
+                    reads: 0,
+                }))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handle = FileHandle::new(CancellingCopyFile {
+            bytes: valid_bytes,
+            cancel: Arc::clone(&cancel),
+            opens: Arc::clone(&opens),
+        });
+        let cancelled_res = import_capy_file(
+            backend.as_ref(),
+            &handle,
+            &FolderId::primary(),
+            None,
+            "CancelledCopy",
+            "TestDevice",
+            &en,
+            &cancel,
+        );
+        assert!(matches!(cancelled_res, Err(ImportFileError::Cancelled)));
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        assert!(
+            std::fs::read_dir(&primary).unwrap().next().is_none(),
+            "cancelled .capy copy must publish nothing and leave no staged file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_recheck_collision_during_publication_publishes_full_validated_drawing_under_next_name() {
+        use ctk_runtime::services::{PlatformFile, ReadSeek};
+        use std::io::{Cursor, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        let (dir, roots) = temp_roots("m4-recheck-collision");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend =
+            ControlledGalleryBackend::new(make_recovery_backend(&primary, &fallback, &cache, true));
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+
+        let valid_doc = layer_core::Document::new(
+            PortableId::random(),
+            96,
+            64,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(valid_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let mut valid_bytes = Vec::new();
+        prepared.write(&mut valid_bytes, &AtomicBool::new(false)).unwrap();
+
+        struct SingleReadFile {
+            bytes: Mutex<Option<Vec<u8>>>,
+            opens: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for SingleReadFile {
+            fn name(&self) -> &str { "Collision.capy" }
+            fn uri(&self) -> &str { "mem:Collision.capy" }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                let data = self
+                    .bytes
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("source must never be reopened"))?;
+                Ok(Box::new(Cursor::new(data)))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        let primary_for_hook = primary.clone();
+        let mut raced = false;
+        backend.set_before_staged_rename(move || {
+            if !raced {
+                raced = true;
+                std::fs::write(primary_for_hook.join("Collision.capy"), b"other-writer").unwrap();
+            }
+        });
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let handle = FileHandle::new(SingleReadFile {
+            bytes: Mutex::new(Some(valid_bytes.clone())),
+            opens: Arc::clone(&opens),
+        });
+        let imported = import_capy_file(
+            backend.as_ref(),
+            &handle,
+            &FolderId::primary(),
+            None,
+            "Collision",
+            "TestDevice",
+            &en,
+            &AtomicBool::new(false),
+        )
+        .expect("collision retry must reuse the validated staged file");
+
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        assert_eq!(imported.name, "Collision 2");
+        assert_eq!(std::fs::read(primary.join("Collision.capy")).unwrap(), b"other-writer");
+        let published_bytes = std::fs::read(primary.join("Collision 2.capy")).unwrap();
+        assert_eq!(published_bytes, valid_bytes);
+        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(published_bytes))).unwrap();
+        assert!(matches!(
+            open_package(backing, layer_core::ProjectLimits::default(), &AtomicBool::new(false))
+                .unwrap(),
+            OpenOutcome::Candidate { .. }
+        ));
+        let entries: Vec<_> = std::fs::read_dir(&primary)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().all(|name| !name.starts_with('.')),
+            "no hidden staged files may remain: {entries:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_recheck_cancel_between_sync_and_rename_publishes_nothing_and_leaves_no_staged_file() {
+        let (dir, roots) = temp_roots("m4-recheck-cancel-before-rename");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend =
+            ControlledGalleryBackend::new(make_recovery_backend(&primary, &fallback, &cache, true));
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+
+        let valid_doc = layer_core::Document::new(
+            PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(valid_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let capy_src = dir.join("SyncedThenCancelled.capy");
+        let mut out = std::fs::File::create(&capy_src).unwrap();
+        prepared.write(&mut out, &AtomicBool::new(false)).unwrap();
+        drop(out);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_hook = Arc::clone(&cancel);
+        backend.set_before_staged_rename(move || {
+            cancel_hook.store(true, Ordering::Release);
+        });
+
+        let res = import_capy_file(
+            backend.as_ref(),
+            &FileHandle::local(&capy_src),
+            &FolderId::primary(),
+            None,
+            "SyncedThenCancelled",
+            "TestDevice",
+            &en,
+            &cancel,
+        );
+        assert!(matches!(res, Err(ImportFileError::Cancelled)));
+        let remaining: Vec<_> = std::fs::read_dir(&primary)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "cancel between sync and rename must publish nothing and leave no staged file: {remaining:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_recheck_pipe_backed_non_seekable_reader_imports_capy_and_psd() {
+        use ctk_runtime::services::{PlatformFile, ReadSeek};
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        let (dir, roots) = temp_roots("m4-recheck-pipe-provider");
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &cache, true);
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+
+        struct NonSeekablePipeReader {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for NonSeekablePipeReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let avail = (self.data.len() - self.pos).min(buf.len());
+                buf[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+                self.pos += avail;
+                Ok(avail)
+            }
+        }
+        impl Seek for NonSeekablePipeReader {
+            fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "Illegal seek",
+                ))
+            }
+        }
+        struct PipePlatformFile {
+            name: String,
+            bytes: Mutex<Option<Vec<u8>>>,
+            opens: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for PipePlatformFile {
+            fn name(&self) -> &str { &self.name }
+            fn uri(&self) -> &str { &self.name }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                let data = self
+                    .bytes
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("pipe stream can only be opened once"))?;
+                Ok(Box::new(NonSeekablePipeReader { data, pos: 0 }))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        let valid_doc = layer_core::Document::new(
+            PortableId::random(),
+            80,
+            60,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(valid_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let mut capy_bytes = Vec::new();
+        prepared.write(&mut capy_bytes, &AtomicBool::new(false)).unwrap();
+
+        let capy_opens = Arc::new(AtomicUsize::new(0));
+        let capy_pipe = FileHandle::new(PipePlatformFile {
+            name: "ProviderPipe.capy".into(),
+            bytes: Mutex::new(Some(capy_bytes.clone())),
+            opens: Arc::clone(&capy_opens),
+        });
+        let memory_budget = layer_core::MemoryBudget::process();
+        let runtime = GalleryImportRuntime {
+            worker: None,
+            yielder: TurnYielder::immediate(),
+            memory_budget: &memory_budget,
+        };
+        let cancel_capy = Arc::new(AtomicBool::new(false));
+        let capy_result = pollster::block_on(import_single_gallery_file(
+            backend.as_ref(),
+            &capy_pipe,
+            &FolderId::primary(),
+            None,
+            "Android",
+            None,
+            layer_ui::PhotoOpenPolicy::default(),
+            None,
+            &runtime,
+            &en,
+            &cancel_capy,
+        ));
+        match capy_result {
+            SingleGalleryImportResult::Drawing { drawing, .. } => {
+                assert_eq!(drawing.name, "ProviderPipe");
+                assert_eq!(drawing.canvas_size, Some([80, 60]));
+            }
+            SingleGalleryImportResult::Failed { reason, .. } => {
+                panic!("expected capy pipe import to succeed, failed: {reason}")
+            }
+            SingleGalleryImportResult::Cancelled => panic!("unexpected cancel on capy pipe import"),
+            SingleGalleryImportResult::Psd { .. } => {
+                panic!("expected Drawing result for capy pipe import, got Psd")
+            }
+        }
+        assert_eq!(capy_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read(primary.join("ProviderPipe.capy")).unwrap(), capy_bytes);
+
+        let psd_path = dir.join("ProviderPipe.psd");
+        write_test_psd_with_changes(&psd_path);
+        let psd_bytes = std::fs::read(&psd_path).unwrap();
+        let psd_opens = Arc::new(AtomicUsize::new(0));
+        let psd_pipe = FileHandle::new(PipePlatformFile {
+            name: "ProviderPipe.psd".into(),
+            bytes: Mutex::new(Some(psd_bytes)),
+            opens: Arc::clone(&psd_opens),
+        });
+        let cancel_psd = Arc::new(AtomicBool::new(false));
+        let psd_result = pollster::block_on(import_single_gallery_file(
+            backend.as_ref(),
+            &psd_pipe,
+            &FolderId::primary(),
+            None,
+            "Android",
+            None,
+            layer_ui::PhotoOpenPolicy::default(),
+            None,
+            &runtime,
+            &en,
+            &cancel_psd,
+        ));
+        match psd_result {
+            SingleGalleryImportResult::Psd {
+                saved,
+                has_import_report,
+                ..
+            } => {
+                assert_eq!(saved.name, "ProviderPipe 2");
+                assert!(has_import_report);
+            }
+            SingleGalleryImportResult::Failed { reason, .. } => {
+                panic!("expected psd pipe import to succeed, failed: {reason}")
+            }
+            SingleGalleryImportResult::Cancelled => panic!("unexpected cancel on psd pipe import"),
+            SingleGalleryImportResult::Drawing { .. } => {
+                panic!("expected Psd result for psd pipe import, got Drawing")
+            }
+        }
+        assert_eq!(psd_opens.load(Ordering::Relaxed), 1);
+
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x72, 0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x84, 0x19, 0x60, 0x0c, 0x00, 0x47, 0xca,
+            0x07, 0xf9, 0x67, 0x59, 0x6e, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+            0xae, 0x42, 0x60, 0x82,
+        ];
+        let png_single_opens = Arc::new(AtomicUsize::new(0));
+        let png_single_pipe = FileHandle::new(PipePlatformFile {
+            name: "ProviderPhoto.png".into(),
+            bytes: Mutex::new(Some(TINY_PNG.to_vec())),
+            opens: Arc::clone(&png_single_opens),
+        });
+        let png_single = pollster::block_on(import_single_gallery_file(
+            backend.as_ref(),
+            &png_single_pipe,
+            &FolderId::primary(),
+            None,
+            "Android",
+            Some(layer_host::photo_reader::local),
+            layer_ui::PhotoOpenPolicy::default(),
+            None,
+            &runtime,
+            &en,
+            &Arc::new(AtomicBool::new(false)),
+        ));
+        assert!(matches!(png_single, SingleGalleryImportResult::Drawing { ref drawing, .. } if drawing.canvas_size == Some([2, 2])));
+        assert_eq!(png_single_opens.load(Ordering::Relaxed), 1);
+
+        let png_batch_opens = Arc::new(AtomicUsize::new(0));
+        let png_batch_pipe = FileHandle::new(PipePlatformFile {
+            name: "ProviderPhotoBatch.png".into(),
+            bytes: Mutex::new(Some(TINY_PNG.to_vec())),
+            opens: Arc::clone(&png_batch_opens),
+        });
+        let png_batch = pollster::block_on(import_batch_gallery_file(
+            backend.as_ref(),
+            &png_batch_pipe,
+            &FolderId::primary(),
+            None,
+            "Android",
+            Some(layer_host::photo_reader::local),
+            layer_ui::PhotoOpenPolicy::default(),
+            None,
+            &runtime,
+            &en,
+            &Arc::new(AtomicBool::new(false)),
+        ));
+        assert!(matches!(png_batch, BatchFileStep::Done { outcome: GalleryImportFileOutcome::ImportedClean { .. }, .. }));
+        assert_eq!(png_batch_opens.load(Ordering::Relaxed), 1);
+
+        let entries: Vec<_> = std::fs::read_dir(&primary)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().all(|name| !name.starts_with('.')),
+            "pipe imports must leave no staged files behind: {entries:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_fixes_non_local_capy_over_limit_and_oversized_psb_refused_before_full_read() {
+        use ctk_runtime::services::{PlatformFile, ReadSeek};
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        let (dir, roots) = temp_roots("m4-memory-before-admission");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &cache, true);
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+
+        struct HugeSeekReader {
+            reported_len: u64,
+            pos: u64,
+            reads: Arc<AtomicUsize>,
+        }
+        impl Read for HugeSeekReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let remaining = self.reported_len.saturating_sub(self.pos);
+                let n = (buf.len() as u64).min(remaining) as usize;
+                for (i, byte) in buf[..n].iter_mut().enumerate() {
+                    let at = self.pos + i as u64;
+                    *byte = match at {
+                        0 => b'P',
+                        1 => b'K',
+                        2 => 0x03,
+                        3 => 0x04,
+                        _ => 0xAA,
+                    };
+                }
+                self.pos += n as u64;
+                self.reads.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl Seek for HugeSeekReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(offset) => Some(offset),
+                    SeekFrom::End(delta) => self.reported_len.checked_add_signed(delta),
+                    SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+                }
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek"))?;
+                self.pos = next;
+                Ok(next)
+            }
+        }
+        struct HugeNonLocalCapy {
+            reads: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for HugeNonLocalCapy {
+            fn name(&self) -> &str { "Giant.capy" }
+            fn uri(&self) -> &str { "mem:Giant.capy" }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                Ok(Box::new(HugeSeekReader {
+                    reported_len: u64::MAX / 2,
+                    pos: 0,
+                    reads: Arc::clone(&self.reads),
+                }))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        let capy_reads = Arc::new(AtomicUsize::new(0));
+        let giant_capy = FileHandle::new(HugeNonLocalCapy { reads: Arc::clone(&capy_reads) });
+        let capy_res = import_capy_file(
+            backend.as_ref(),
+            &giant_capy,
+            &FolderId::primary(),
+            None,
+            "Giant",
+            "TestDevice",
+            &en,
+            &AtomicBool::new(false),
+        );
+        match capy_res {
+            Err(ImportFileError::Storage { reason, .. }) => {
+                assert_eq!(reason, layer_core::package::storage_budget::STORAGE_UNAVAILABLE);
+            }
+            Err(other) => panic!("expected storage budget refusal for oversized seekable capy, got {other:?}"),
+            Ok(_) => panic!("oversized seekable capy must not import"),
+        }
+        assert_eq!(capy_reads.load(Ordering::Relaxed), 0);
+
+        struct NonSeekableZipStream {
+            total_len: usize,
+            pos: usize,
+            bytes_read: Arc<AtomicUsize>,
+        }
+        impl Read for NonSeekableZipStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = (self.total_len - self.pos).min(buf.len());
+                for (i, byte) in buf[..n].iter_mut().enumerate() {
+                    let at = self.pos + i;
+                    *byte = match at {
+                        0 => b'P',
+                        1 => b'K',
+                        2 => 0x03,
+                        3 => 0x04,
+                        _ => 0x55,
+                    };
+                }
+                self.pos += n;
+                self.bytes_read.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl Seek for NonSeekableZipStream {
+            fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "Illegal seek",
+                ))
+            }
+        }
+        struct StreamingZipFile {
+            total_len: usize,
+            bytes_read: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for StreamingZipFile {
+            fn name(&self) -> &str { "EndlessPipe.capy" }
+            fn uri(&self) -> &str { "content://provider/endless" }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                Ok(Box::new(NonSeekableZipStream {
+                    total_len: self.total_len,
+                    pos: 0,
+                    bytes_read: Arc::clone(&self.bytes_read),
+                }))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        let tight_backend = ControlledGalleryBackend::new(Arc::clone(&backend));
+        let tight_scope = format!("test-capy-stage-{}", PortableId::random());
+        tight_backend.set_storage_facts(
+            tight_scope,
+            Some(layer_core::package::storage_budget::RESERVE_HEADROOM + 256 * 1024),
+        );
+        let pipe_reads = Arc::new(AtomicUsize::new(0));
+        let pipe_capy = FileHandle::new(StreamingZipFile {
+            total_len: 2 * 1024 * 1024,
+            bytes_read: Arc::clone(&pipe_reads),
+        });
+        let pipe_res = import_capy_file(
+            tight_backend.as_ref(),
+            &pipe_capy,
+            &FolderId::primary(),
+            None,
+            "EndlessPipe",
+            "TestDevice",
+            &en,
+            &AtomicBool::new(false),
+        );
+        match pipe_res {
+            Err(ImportFileError::Storage { reason, .. }) => {
+                assert_eq!(reason, layer_core::package::storage_budget::STORAGE_UNAVAILABLE);
+            }
+            Err(other) => panic!("expected storage budget refusal for streaming capy over reserved space, got {other:?}"),
+            Ok(_) => panic!("streaming capy over reserved space must not import"),
+        }
+        assert!(
+            pipe_reads.load(Ordering::Relaxed) <= 384 * 1024,
+            "streaming capy must stop at storage budget, read {} bytes",
+            pipe_reads.load(Ordering::Relaxed)
+        );
+        let remaining: Vec<_> = std::fs::read_dir(&primary)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "refused streaming capy must remove its staged file and publish nothing: {remaining:?}"
+        );
+
+        let mut fake_psb = vec![0u8; 4 * 1024 * 1024];
+        fake_psb[0..4].copy_from_slice(b"8BPS");
+        fake_psb[4..6].copy_from_slice(&2u16.to_be_bytes());
+        fake_psb[12..14].copy_from_slice(&4u16.to_be_bytes());
+        let oversized = layer_core::MAX_EXTENT + 1;
+        fake_psb[14..18].copy_from_slice(&oversized.to_be_bytes());
+        fake_psb[18..22].copy_from_slice(&oversized.to_be_bytes());
+        fake_psb[22..24].copy_from_slice(&8u16.to_be_bytes());
+        fake_psb[24..26].copy_from_slice(&3u16.to_be_bytes());
+
+        struct CountingPsbReader {
+            data: Vec<u8>,
+            pos: u64,
+            bytes_read: Arc<AtomicUsize>,
+        }
+        impl Read for CountingPsbReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let start = usize::try_from(self.pos).unwrap_or(self.data.len()).min(self.data.len());
+                let avail = (self.data.len() - start).min(buf.len());
+                buf[..avail].copy_from_slice(&self.data[start..start + avail]);
+                self.pos += avail as u64;
+                self.bytes_read.fetch_add(avail, Ordering::Relaxed);
+                Ok(avail)
+            }
+        }
+        impl Seek for CountingPsbReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(offset) => Some(offset),
+                    SeekFrom::End(delta) => (self.data.len() as u64).checked_add_signed(delta),
+                    SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+                }
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek"))?;
+                self.pos = next;
+                Ok(next)
+            }
+        }
+        struct CountingPsbFile {
+            data: Vec<u8>,
+            bytes_read: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for CountingPsbFile {
+            fn name(&self) -> &str { "Huge.psb" }
+            fn uri(&self) -> &str { "mem:Huge.psb" }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                Ok(Box::new(CountingPsbReader {
+                    data: self.data.clone(),
+                    pos: 0,
+                    bytes_read: Arc::clone(&self.bytes_read),
+                }))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        let psb_reads = Arc::new(AtomicUsize::new(0));
+        let giant_psb = FileHandle::new(CountingPsbFile {
+            data: fake_psb,
+            bytes_read: Arc::clone(&psb_reads),
+        });
+        let psb_res = import_psd_as_capy(
+            backend.as_ref(),
+            &giant_psb,
+            &FolderId::primary(),
+            None,
+            "Huge",
+            "TestDevice",
+            None,
+            &en,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(psb_res, Err(ImportFileError::File(_))));
+        assert!(
+            psb_reads.load(Ordering::Relaxed) < 64 * 1024,
+            "oversized PSB should be rejected before buffering 4 MiB, read {}",
+            psb_reads.load(Ordering::Relaxed)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_fixes_second_drop_queues_separate_batch_and_finished_drawing_opens_during_batch() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("m4-queue-and-open-during-batch");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let existing_doc = layer_core::Document::new(
+            PortableId::random(),
+            32,
+            32,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(existing_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let mut existing_bytes = Vec::new();
+        prepared.write(&mut existing_bytes, &AtomicBool::new(false)).unwrap();
+        std::fs::write(primary.join("Existing.capy"), &existing_bytes).unwrap();
+
+        let batch1_a = dir.join("Batch1A.psd");
+        let batch1_b = dir.join("Batch1B.psd");
+        let batch2_a = dir.join("Batch2A.psd");
+        let batch2_b = dir.join("Batch2B.psd");
+        write_test_psd_with_changes(&batch1_a);
+        write_test_psd_with_changes(&batch1_b);
+        write_test_psd_with_changes(&batch2_a);
+        write_test_psd_with_changes(&batch2_b);
+
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &fallback, &cache, true),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && owner.runtime().gallery.state.drawings.len() == 1
+        }));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.complete_launch_frame();
+        owner.settle(64);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        let existing_ref = owner.runtime().gallery.state.drawings[0].id.clone();
+
+        owner.hold_lane("capy-gallery-import", true);
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&batch1_a), FileHandle::local(&batch1_b)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_progress.is_some()
+        }));
+        let first_batch_id = owner
+            .runtime()
+            .gallery
+            .state
+            .import_progress
+            .as_ref()
+            .unwrap()
+            .batch_id;
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::OpenDrawing { target: existing_ref },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+        }));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::EnterStack { name: "Studies".into() },
+        });
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&batch2_a), FileHandle::local(&batch2_b)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.queued_imports.len() == 1
+        }));
+        assert_eq!(
+            owner.runtime().gallery.state.import_progress.as_ref().unwrap().batch_id,
+            first_batch_id,
+            "second drop must queue instead of overwriting the active batch"
+        );
+        assert_eq!(owner.runtime().gallery.queued_imports.len(), 1);
+
+        owner.hold_lane("capy-gallery-import", false);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.active_import.is_none()
+                && owner.runtime().gallery.queued_imports.is_empty()
+                && owner.runtime().gallery.state.import_progress.is_none()
+                && owner.runtime().gallery.state.import_summary.is_some()
+                && !owner.runtime().gallery.queued_import_summaries.is_empty()
+        }));
+        let first_summary = owner.runtime().gallery.state.import_summary.as_ref().unwrap();
+        assert_eq!(first_summary.result.imported_count(), 2);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportSummaryClose });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_summary.is_some()
+                && owner.runtime().gallery.queued_import_summaries.is_empty()
+        }));
+        let second_summary = owner.runtime().gallery.state.import_summary.as_ref().unwrap();
+        assert_eq!(second_summary.result.imported_count(), 2);
+        assert!(primary.join("Studies/Batch2A.capy").exists());
+        assert!(primary.join("Studies/Batch2B.capy").exists());
+        assert!(primary.join("Batch1A.capy").exists());
+        assert!(primary.join("Batch1B.capy").exists());
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_fixes_single_psd_exposes_progress_and_cancel_and_cancels_cleanly() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("m4-single-psd-cancel");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let single_psd = dir.join("LargeSingle.psd");
+        write_test_psd_with_changes(&single_psd);
+
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &fallback, &cache, true),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.complete_launch_frame();
+        owner.settle(64);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        owner.hold_lane("capy-gallery-import", true);
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&single_psd)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_progress.as_ref().is_some_and(|p| p.total == 1)
+                && owner.runtime().gallery.state.pending_drawings.iter().any(|d| d.importing)
+        }));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CancelImport });
+        owner.hold_lane("capy-gallery-import", false);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.active_import.is_none()
+                && owner.runtime().gallery.state.import_progress.is_none()
+                && owner.runtime().gallery.state.pending_drawings.iter().all(|d| !d.importing)
+        }));
+        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Gallery);
+        assert!(capy_files_in(&primary).is_empty());
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_fixes_storage_failure_carries_reason_to_remaining_rows() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("m4-storage-failure-reason");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let psd_a = dir.join("A.psd");
+        let psd_b = dir.join("B.psd");
+        let psd_c = dir.join("C.psd");
+        write_test_psd_with_changes(&psd_a);
+        write_test_psd_with_changes(&psd_b);
+        write_test_psd_with_changes(&psd_c);
+
+        let ro_backend: Arc<dyn GalleryBackend> = Arc::new(
+            layer_host::gallery::NativeGalleryBackend::new(
+                vec![
+                    layer_host::gallery::GalleryFolderRoot {
+                        id: FolderId::primary(),
+                        role: layer_ui::gallery::FolderRole::Primary,
+                        kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None },
+                        path: primary.clone(),
+                        access_override: Some(GalleryAccessState::ReadOnly),
+                    },
+                    layer_host::gallery::GalleryFolderRoot {
+                        id: FolderId::fallback(),
+                        role: layer_ui::gallery::FolderRole::Fallback,
+                        kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+                        path: fallback.clone(),
+                        access_override: Some(GalleryAccessState::ReadOnly),
+                    },
+                ],
+                layer_host::gallery::ThumbnailCache::new(cache.clone()),
+            ),
+        );
+
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), ro_backend);
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.complete_launch_frame();
+        owner.settle(64);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![
+                FileHandle::local(&psd_a),
+                FileHandle::local(&psd_b),
+                FileHandle::local(&psd_c),
+            ],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_summary.is_some()
+        }));
+        let result = &owner.runtime().gallery.state.import_summary.as_ref().unwrap().result;
+        assert!(!result.cancelled);
+        assert_eq!(result.files.len(), 3);
+        for (expected, outcome) in ["A.psd", "B.psd", "C.psd"].iter().zip(&result.files) {
+            match outcome {
+                GalleryImportFileOutcome::Failed { file_name, reason } => {
+                    assert_eq!(file_name, expected);
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("expected storage failure row for {expected}, got {other:?}"),
+            }
+        }
+
+        let completed_ref = GalleryRef {
+            folder: FolderId::primary(),
+            entry: GalleryEntryId::new("A.capy").unwrap(),
+        };
+        let recorded = Mutex::new(vec![GalleryImportFileOutcome::ImportedClean {
+            target: completed_ref.clone(),
+            name: "A".into(),
+        }]);
+        let names = vec!["A.psd".into(), "B.psd".into(), "C.psd".into()];
+        let (worker_failed, _) = settle_batch_import_outcome(
+            Outcome::Failed("Worker crashed".into()),
+            &recorded,
+            &names,
+        );
+        assert_eq!(worker_failed.files.len(), 3);
+        assert_eq!(
+            worker_failed.files[0],
+            GalleryImportFileOutcome::ImportedClean {
+                target: completed_ref,
+                name: "A".into(),
+            }
+        );
+        assert_eq!(
+            worker_failed.files[1],
+            GalleryImportFileOutcome::Failed {
+                file_name: "B.psd".into(),
+                reason: "Worker crashed".into(),
+            }
+        );
+        assert_eq!(
+            worker_failed.files[2],
+            GalleryImportFileOutcome::Failed {
+                file_name: "C.psd".into(),
+                reason: "Worker crashed".into(),
+            }
+        );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_fixes_first_save_notice_survives_restart_before_first_save() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("m4-first-save-survives-restart");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let psd_path = dir.join("RestartPoster.psd");
+        write_test_psd_with_changes(&psd_path);
+
+        {
+            let mut run1 = OwnerFixture::with_gallery(
+                [1200, 800],
+                roots.clone(),
+                make_recovery_backend(&primary, &fallback, &cache, true),
+            );
+            assert!(settle_until(&mut run1, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
+            }));
+            let (tx, rx) = std::sync::mpsc::channel();
+            run1.send(OwnerMsg::OpenPath(psd_path.clone(), tx));
+            let received = std::cell::RefCell::new(None);
+            assert!(settle_until(&mut run1, |_| {
+                if received.borrow().is_none()
+                    && let Ok(res) = rx.try_recv()
+                {
+                    *received.borrow_mut() = Some(res);
+                }
+                received.borrow().is_some()
+            }));
+            received.into_inner().unwrap().expect("PSD open must succeed");
+            run1.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+            assert_eq!(run1.session().pending_import_source(), Some("RestartPoster.psd"));
+            assert!(run1.session().pending_import_mark_seen());
+            wait_recovery_current(&mut run1, &roots, 1);
+            drop(run1);
+        }
+
+        {
+            let mut run2 = OwnerFixture::with_gallery(
+                [1200, 800],
+                roots.clone(),
+                make_recovery_backend(&primary, &fallback, &cache, true),
+            );
+            assert!(settle_until(&mut run2, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+                    && owner.session().is_pending_import()
+            }));
+            run2.report_launch_presented();
+            run2.settle(64);
+            assert_eq!(run2.session().pending_import_source(), Some("RestartPoster.psd"));
+            run2.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(
+                settle_until(&mut run2, |owner| {
+                    owner
+                        .session()
+                        .state()
+                        .notice
+                        .as_ref()
+                        .is_some_and(|n| n.actions.iter().any(|a| a.id == layer_ui::NoticeActionId::ExportPsd))
+                }),
+                "origin={:?} notice={:?} tab={:?} err={:?} capy_count={} screen={:?} pending_src={:?}",
+                run2.session().state().document_file.origin,
+                run2.session().state().notice,
+                run2.runtime().gallery.tabs.get(&run2.runtime().drawing_tabs.selected()).map(|t| (t.saved_ref(), &t.psd_first_save_source, t.pending_psd_first_save_notice)),
+                run2.session().state().host_error,
+                capy_files_in(&primary).len(),
+                run2.runtime().gallery.state.screen,
+                run2.session().pending_import_source(),
+            );
+            assert_eq!(capy_files_in(&primary).len(), 1);
+            assert!(!run2.runtime().gallery.seen_import_reports.seen.is_empty());
+            drop(run2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_psd_returning_to_tab_before_first_save_finishes_keeps_drawing_and_raises_notice() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("pending-psd-return-before-first-save");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &fallback, &cache, true));
+
+        let psd_path = dir.join("SwitchPoster.psd");
+        write_test_psd_with_changes(&psd_path);
+
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.report_launch_presented();
+        owner.settle(64);
+
+        create_named_drawing(&mut owner, "Other", None);
+        let tab_other = owner.runtime().drawing_tabs.selected();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        owner.send(OwnerMsg::OpenPath(psd_path.clone(), tx));
+        let received = std::cell::RefCell::new(None);
+        assert!(settle_until(&mut owner, |_| {
+            if received.borrow().is_none()
+                && let Ok(res) = rx.try_recv()
+            {
+                *received.borrow_mut() = Some(res);
+            }
+            received.borrow().is_some()
+        }));
+        received.into_inner().unwrap().expect("PSD open must succeed");
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        owner.settle(64);
+        owner.report_launch_presented();
+        owner.settle(64);
+
+        let tab_psd = owner.runtime().drawing_tabs.selected();
+        assert_ne!(tab_psd, tab_other);
+        let epoch_before = owner.session().state().document_file.epoch;
+
+        let started = backend.writes_started();
+        backend.set_hold_writes(true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |_| backend.writes_started() == started + 1));
+
+        for tab in [tab_other, tab_psd] {
+            owner.send(OwnerMsg::SelectDrawingTab(tab.to_string()));
+            assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == tab));
+        }
+        assert!(owner.session().state().document_file.epoch > epoch_before);
+
+        backend.set_hold_writes(false);
+        assert!(
+            settle_until(&mut owner, |owner| {
+                owner.runtime().gallery.in_flight_writes.is_empty()
+                    && backend.writes_finished() == backend.writes_started()
+                    && owner
+                        .session()
+                        .state()
+                        .notice
+                        .as_ref()
+                        .is_some_and(|n| n.actions.iter().any(|a| a.id == layer_ui::NoticeActionId::ExportPsd))
+            }),
+            "in_flight={} started={} finished={} notice={:?} origin={:?} tab={:?}",
+            owner.runtime().gallery.in_flight_writes.len(),
+            backend.writes_started(),
+            backend.writes_finished(),
+            owner.session().state().notice,
+            owner.session().state().document_file.origin,
+            owner.runtime().gallery.tabs.get(&tab_psd).map(|t| (t.saved_ref(), &t.psd_first_save_source, t.pending_psd_first_save_notice)),
+        );
+
+        let expected = GalleryRef {
+            folder: FolderId::primary(),
+            entry: layer_ui::gallery::GalleryEntryId::new("SwitchPoster.capy").unwrap(),
+        };
+        assert_eq!(
+            owner.runtime().gallery.tabs.get(&tab_psd).and_then(GalleryTab::saved_ref),
+            Some(&expected)
+        );
+        assert_eq!(
+            owner.session().state().document_file.origin,
+            DocumentOrigin::Gallery {
+                folder: expected.folder.clone(),
+                entry: expected.entry.clone(),
+            }
+        );
+        assert!(!owner.session().state().document_file.modified);
+        let switch_poster_files: Vec<_> = capy_files_in(&primary)
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("SwitchPoster"))
+            })
+            .collect();
+        assert_eq!(switch_poster_files, vec![primary.join("SwitchPoster.capy")]);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capy_staging_admission_samples_stack_directory_not_gallery_root() {
+        let (dir, roots) = temp_roots("m4-stage-dir-facts");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let inner = make_recovery_backend(&primary, &fallback, &cache, true);
+        let controlled = ControlledGalleryBackend::new(inner);
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+
+        let doc = layer_core::Document::new(
+            PortableId::random(),
+            32,
+            32,
+            layer_core::DocumentNames {
+                paint: "Layer 1".into(),
+                paper: "Paper".into(),
+            },
+        );
+        let capture = layer_core::Editor::new(doc)
+            .capture(1, Default::default())
+            .unwrap();
+        let prepared =
+            PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let mut capy_bytes = Vec::new();
+        prepared
+            .write(&mut capy_bytes, &AtomicBool::new(false))
+            .unwrap();
+        let capy_path = dir.join("Stacked.capy");
+        std::fs::write(&capy_path, &capy_bytes).unwrap();
+        let capy_handle = FileHandle::local(capy_path.clone());
+
+        let tight_stack_dir = primary.join("TightStack");
+        controlled.set_storage_facts_for_dir(
+            &primary,
+            format!("root-plenty-{}", PortableId::random()),
+            Some(layer_core::package::storage_budget::RESERVE_HEADROOM + 16 * 1024 * 1024),
+        );
+        controlled.set_storage_facts_for_dir(
+            &tight_stack_dir,
+            format!("stack-tight-{}", PortableId::random()),
+            Some(layer_core::package::storage_budget::RESERVE_HEADROOM + 16),
+        );
+
+        let refused = import_capy_file(
+            controlled.as_ref(),
+            &capy_handle,
+            &FolderId::primary(),
+            Some("TightStack"),
+            "Stacked",
+            "TestDevice",
+            &en,
+            &AtomicBool::new(false),
+        );
+        match refused {
+            Err(ImportFileError::Storage { reason, .. }) => {
+                assert_eq!(reason, layer_core::package::storage_budget::STORAGE_UNAVAILABLE);
+            }
+            Err(other) => panic!("expected storage refusal for tight stack dir, got {other:?}"),
+            Ok(_) => panic!("expected storage refusal for tight stack dir, got Ok"),
+        }
+        assert_eq!(controlled.sampled_storage_dirs(), vec![tight_stack_dir.clone()]);
+        assert_eq!(std::fs::read_dir(&tight_stack_dir).unwrap().count(), 0);
+
+        let roomy_stack_dir = primary.join("RoomyStack");
+        controlled.set_storage_facts_for_dir(
+            &primary,
+            format!("root-tight-{}", PortableId::random()),
+            Some(layer_core::package::storage_budget::RESERVE_HEADROOM + 16),
+        );
+        controlled.set_storage_facts_for_dir(
+            &roomy_stack_dir,
+            format!("stack-roomy-{}", PortableId::random()),
+            Some(layer_core::package::storage_budget::RESERVE_HEADROOM + 16 * 1024 * 1024),
+        );
+
+        let imported = match import_capy_file(
+            controlled.as_ref(),
+            &capy_handle,
+            &FolderId::primary(),
+            Some("RoomyStack"),
+            "Stacked",
+            "TestDevice",
+            &en,
+            &AtomicBool::new(false),
+        ) {
+            Ok(imported) => imported,
+            Err(err) => {
+                panic!("roomy stack dir must succeed even when gallery root volume is full: {err:?}")
+            }
+        };
+        assert_eq!(imported.name, "Stacked");
+        assert!(roomy_stack_dir.join("Stacked.capy").exists());
+        assert_eq!(
+            controlled.sampled_storage_dirs(),
+            vec![tight_stack_dir, roomy_stack_dir]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct MockWebOpfsBackend {
+        published: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        estimate: Option<layer_core::package::storage_budget::StorageFacts>,
+        on_estimate: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl MockWebOpfsBackend {
+        fn new(estimate: Option<layer_core::package::storage_budget::StorageFacts>) -> Self {
+            Self { published: Mutex::new(std::collections::BTreeMap::new()), estimate, on_estimate: None }
+        }
+
+        fn with_on_estimate(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+            self.on_estimate = Some(Arc::new(hook));
+            self
+        }
+
+        fn published_bytes(&self, name: &str) -> Option<Vec<u8>> {
+            self.published.lock().unwrap().get(name).cloned()
+        }
+
+        fn published_count(&self) -> usize {
+            self.published.lock().unwrap().len()
+        }
+    }
+
+    impl GalleryBackend for MockWebOpfsBackend {
+        fn list(&self, _: u64) -> layer_host::gallery::GalleryFuture<'_, Result<GalleryListing, GalleryBackendError>> { Box::pin(std::future::ready(Ok(GalleryListing::default()))) }
+        fn directory_stamp(&self) -> layer_host::gallery::GalleryFuture<'_, u64> { Box::pin(std::future::ready(0)) }
+        fn read_summary<'a>(&'a self, _: &'a GalleryRef) -> layer_host::gallery::GalleryFuture<'a, Result<layer_core::package::codec::PackageSummary, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::NotFound("unused".into())))) }
+        fn read_thumbnail<'a>(&'a self, _: &'a GalleryRef, _: u64, _: u64) -> layer_host::gallery::GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> { Box::pin(std::future::ready(Ok(None))) }
+        fn open_path(&self, _: &GalleryRef) -> Option<PathBuf> { None }
+        fn open_file<'a>(&'a self, _: &'a GalleryRef) -> layer_host::gallery::GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::NotFound("unused".into())))) }
+        fn observe_file<'a>(&'a self, _: &'a GalleryRef, _: Option<&'a DestinationFingerprint>) -> layer_host::gallery::GalleryFuture<'a, layer_ui::gallery::FileObservation> { Box::pin(std::future::ready(layer_ui::gallery::FileObservation::Missing)) }
+        fn write_package<'a>(&'a self, _: &'a GalleryRef, _: Option<&'a DestinationFingerprint>, _: &'a str, _: layer_host::gallery::PackageWriter) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn create_unique_entry<'a>(&'a self, _: &'a FolderId, _: Option<&'a str>, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn rename_drawing<'a>(&'a self, _: &'a GalleryRef, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn rename_stack<'a>(&'a self, _: &'a str, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn duplicate_drawing<'a>(&'a self, _: &'a GalleryRef, _: &'a FolderId) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn move_to_stack<'a>(&'a self, _: &'a [GalleryRef], _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn unstack<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn move_to_trash<'a>(&'a self, _: &'a [GalleryRef], _: u64) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn restore_from_trash<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn delete_permanently<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<(), GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn empty_trash(&self) -> layer_host::gallery::GalleryFuture<'_, Result<(), GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn move_to_primary<'a>(&'a self, _: &'a [GalleryRef]) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn import_file<'a>(&'a self, _: &'a FolderId, _: &'a Path, _: &'a str, _: Option<&'a str>) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
+        fn stage_dir<'a>(&'a self, _: &'a FolderId, stack: Option<&'a str>) -> layer_host::gallery::GalleryFuture<'a, Result<layer_host::gallery::GalleryStageTarget, GalleryBackendError>> {
+            Box::pin(std::future::ready(Ok(layer_host::gallery::GalleryStageTarget { dir: None, stack: stack.map(str::to_owned) })))
+        }
+        fn storage_estimate<'a>(&'a self, _: &'a FolderId) -> layer_host::gallery::GalleryFuture<'a, Option<layer_core::package::storage_budget::StorageFacts>> {
+            if let Some(hook) = &self.on_estimate { hook(); }
+            Box::pin(std::future::ready(self.estimate.clone()))
+        }
+        fn publish_staged_file<'a>(
+            &'a self,
+            staged: &'a mut StagedGalleryFile,
+            desired_name: &'a str,
+            fingerprint: DestinationFingerprint,
+            before_publish: layer_host::gallery::BeforePublishFn<'a>,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> {
+            let res = (|| {
+                before_publish()?;
+                let writer = staged
+                    .stream_writer()
+                    .ok_or_else(|| GalleryBackendError::Invalid("expected streamed staged file".into()))?;
+                let mut bytes = Vec::new();
+                writer(&mut bytes).map_err(GalleryBackendError::Io)?;
+                let mut map = self.published.lock().unwrap();
+                let mut suffix = 1u32;
+                let (name, entry_name) = loop {
+                    let candidate = if suffix == 1 { desired_name.to_owned() } else { format!("{desired_name} {suffix}") };
+                    let key = format!("{candidate}.capy");
+                    if !map.contains_key(&key) { break (candidate, key); }
+                    suffix += 1;
+                };
+                let len = bytes.len() as u64;
+                map.insert(entry_name.clone(), bytes);
+                staged.mark_committed();
+                Ok(GallerySaveResult {
+                    id: GalleryRef { folder: staged.folder().clone(), entry: GalleryEntryId::new(entry_name).unwrap() },
+                    name,
+                    local_path: None,
+                    fingerprint,
+                    modified_ms: 1,
+                    bytes: len,
+                    conflict_copy: None,
+                })
+            })();
+            Box::pin(std::future::ready(res))
+        }
+    }
+
+    #[derive(Clone)]
+    enum GuardedWebSource {
+        Bytes(Arc<[u8]>),
+        SyntheticZip(usize),
+    }
+
+    #[derive(Default)]
+    struct GuardedWebMetrics {
+        opens: std::sync::atomic::AtomicUsize,
+        bytes_read: std::sync::atomic::AtomicUsize,
+        ensure_calls: std::sync::atomic::AtomicUsize,
+        hit_eof: AtomicBool,
+    }
+
+    struct GuardedWebReader {
+        source: GuardedWebSource,
+        pos: usize,
+        metrics: Arc<GuardedWebMetrics>,
+    }
+
+    impl Read for GuardedWebReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let total = match &self.source {
+                GuardedWebSource::Bytes(bytes) => bytes.len(),
+                GuardedWebSource::SyntheticZip(len) => *len,
+            };
+            if self.pos >= total {
+                self.metrics.hit_eof.store(true, Ordering::Relaxed);
+                return Ok(0);
+            }
+            let take = (total - self.pos).min(buf.len());
+            match &self.source {
+                GuardedWebSource::Bytes(bytes) => buf[..take].copy_from_slice(&bytes[self.pos..self.pos + take]),
+                GuardedWebSource::SyntheticZip(_) => {
+                    buf[..take].fill(0x55);
+                    if self.pos < 4 {
+                        let n = (4 - self.pos).min(take);
+                        buf[..n].copy_from_slice(&b"PK\x03\x04"[self.pos..self.pos + n]);
+                    }
+                }
+            }
+            self.pos += take;
+            self.metrics.bytes_read.fetch_add(take, Ordering::Relaxed);
+            Ok(take)
+        }
+    }
+
+    impl Seek for GuardedWebReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let GuardedWebSource::Bytes(bytes) = &self.source else {
+                return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "streaming"));
+            };
+            let next = match pos {
+                SeekFrom::Start(offset) => Some(offset),
+                SeekFrom::End(delta) => (bytes.len() as u64).checked_add_signed(delta),
+                SeekFrom::Current(delta) => (self.pos as u64).checked_add_signed(delta),
+            }
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek"))?;
+            self.pos = usize::try_from(next).unwrap_or(bytes.len()).min(bytes.len());
+            Ok(self.pos as u64)
+        }
+    }
+
+    struct GuardedWebFile {
+        name: String,
+        source: GuardedWebSource,
+        reported_len: Option<u64>,
+        forbid_thread: Option<std::thread::ThreadId>,
+        metrics: Arc<GuardedWebMetrics>,
+        on_open: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl GuardedWebFile {
+        fn handle(
+            name: &str,
+            source: GuardedWebSource,
+            reported_len: Option<u64>,
+            forbid_thread: Option<std::thread::ThreadId>,
+            on_open: Option<Arc<dyn Fn() + Send + Sync>>,
+        ) -> (FileHandle, Arc<GuardedWebMetrics>) {
+            let metrics = Arc::new(GuardedWebMetrics::default());
+            let handle = FileHandle::new(Self {
+                name: name.into(), source, reported_len, forbid_thread,
+                metrics: Arc::clone(&metrics), on_open,
+            });
+            (handle, metrics)
+        }
+    }
+
+    impl PlatformFile for GuardedWebFile {
+        fn name(&self) -> &str { &self.name }
+        fn uri(&self) -> &str { &self.name }
+        fn local_path(&self) -> Option<&Path> { None }
+        fn byte_len(&self) -> Option<u64> { self.reported_len }
+        fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+            if let Some(forbidden) = self.forbid_thread {
+                assert_ne!(std::thread::current().id(), forbidden, "frame lane must never decode {}", self.name);
+            }
+            if let Some(hook) = &self.on_open { hook(); }
+            self.metrics.opens.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(GuardedWebReader { source: self.source.clone(), pos: 0, metrics: Arc::clone(&self.metrics) }))
+        }
+        fn read_prefix(&self, max_bytes: usize, done: ctk_runtime::services::Completion<Vec<u8>>) {
+            let prefix = match &self.source {
+                GuardedWebSource::Bytes(bytes) => bytes[..max_bytes.min(bytes.len())].to_vec(),
+                GuardedWebSource::SyntheticZip(_) => b"PK\x03\x04"[..max_bytes.min(4)].to_vec(),
+            };
+            done(Ok(prefix));
+        }
+        fn ensure_readable(&self, done: ctk_runtime::services::Completion<()>) {
+            self.metrics.ensure_calls.fetch_add(1, Ordering::Relaxed);
+            done(Ok(()));
+        }
+        fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+        }
+    }
+
+    fn web_storage_estimate(above_headroom: u64) -> layer_core::package::storage_budget::StorageFacts {
+        layer_core::package::storage_budget::StorageFacts {
+            scope: format!("opfs-test-{}", PortableId::random()),
+            available_bytes: Some(layer_core::package::storage_budget::RESERVE_HEADROOM + above_headroom),
+            epoch: layer_core::package::storage_budget::StorageBudget::process().sample_epoch(),
+        }
+    }
+
+    fn run_web_single(
+        backend: &MockWebOpfsBackend,
+        file: &FileHandle,
+        runtime: &GalleryImportRuntime<'_>,
+        en: &Localizer,
+    ) -> SingleGalleryImportResult {
+        pollster::block_on(import_single_gallery_file(
+            backend, file, &FolderId::primary(), None, "Browser", None,
+            layer_ui::PhotoOpenPolicy::default(), None, runtime, en, &Arc::new(AtomicBool::new(false)),
+        ))
+    }
+
+    #[test]
+    fn web_gallery_psd_import_uses_worker_for_psd_and_misnamed_png() {
+        use ctk_runtime::platform::{LoopHost, ThreadLoopHost};
+
+        let dir = std::env::temp_dir().join(format!("capy-web-gallery-psd-{}", PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let psd_path = dir.join("Poster.psd");
+        write_test_psd_with_changes(&psd_path);
+        let psd_bytes: Arc<[u8]> = Arc::from(std::fs::read(&psd_path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let frame = Some(std::thread::current().id());
+        let (misnamed_png, misnamed_png_m) = GuardedWebFile::handle("Poster.png", GuardedWebSource::Bytes(Arc::clone(&psd_bytes)), Some(psd_bytes.len() as u64), frame, None);
+        let (misnamed_abr, misnamed_abr_m) = GuardedWebFile::handle("Poster.abr", GuardedWebSource::Bytes(Arc::clone(&psd_bytes)), Some(psd_bytes.len() as u64), frame, None);
+        let mut unsupported_ver = psd_bytes.to_vec();
+        unsupported_ver[4..6].copy_from_slice(&9u16.to_be_bytes());
+        let (bad_ver_png, bad_ver_m) = GuardedWebFile::handle("Future.png", GuardedWebSource::Bytes(Arc::from(unsupported_ver)), Some(psd_bytes.len() as u64), frame, None);
+        let (psd, psd_m) = GuardedWebFile::handle("Poster.psd", GuardedWebSource::Bytes(Arc::clone(&psd_bytes)), Some(psd_bytes.len() as u64), frame, None);
+
+        assert_eq!(
+            layer_host::brush_files::classify_prefix(&psd_bytes[..psd_bytes.len().min(256)], "Poster.abr"),
+            layer_host::brush_files::PrefixClass::Other
+        );
+
+        let backend = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
+        let worker = ThreadLoopHost::default().worker_lane("test-web-gallery-psd").unwrap();
+        let memory_budget = layer_core::MemoryBudget::process();
+        let runtime = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+
+        assert!(matches!(run_web_single(&backend, &misnamed_png, &runtime, &en), SingleGalleryImportResult::Psd { .. }));
+        assert_eq!(misnamed_png_m.ensure_calls.load(Ordering::Relaxed), 0);
+        assert!(misnamed_png_m.opens.load(Ordering::Relaxed) >= 1);
+        assert!(backend.published_bytes("Poster.capy").is_some());
+
+        assert!(matches!(run_web_single(&backend, &misnamed_abr, &runtime, &en), SingleGalleryImportResult::Psd { .. }));
+        assert_eq!(misnamed_abr_m.ensure_calls.load(Ordering::Relaxed), 0);
+        assert!(misnamed_abr_m.opens.load(Ordering::Relaxed) >= 1);
+        assert!(backend.published_bytes("Poster 2.capy").is_some());
+
+        assert!(matches!(run_web_single(&backend, &bad_ver_png, &runtime, &en), SingleGalleryImportResult::Failed { .. }));
+        assert_eq!(bad_ver_m.ensure_calls.load(Ordering::Relaxed), 0);
+        assert!(bad_ver_m.opens.load(Ordering::Relaxed) >= 1);
+
+        let batch = pollster::block_on(import_batch_gallery_file(
+            &backend, &psd, &FolderId::primary(), None, "Browser", None,
+            layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &Arc::new(AtomicBool::new(false)),
+        ));
+        assert!(matches!(batch, BatchFileStep::Done { outcome: GalleryImportFileOutcome::ImportedWithChanges { .. }, .. }));
+        assert_eq!(psd_m.ensure_calls.load(Ordering::Relaxed), 0);
+        assert!(psd_m.opens.load(Ordering::Relaxed) >= 1);
+        assert!(backend.published_bytes("Poster 3.capy").is_some());
+
+        let cancel_on_est = Arc::new(AtomicBool::new(false));
+        let flag_hook = Arc::clone(&cancel_on_est);
+        let cancelling_backend = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)))
+            .with_on_estimate(move || flag_hook.store(true, Ordering::Release));
+        let (cancelled_psd, cancelled_m) = GuardedWebFile::handle("Cancelled.psd", GuardedWebSource::Bytes(psd_bytes), None, frame, None);
+        let cancelled_res = pollster::block_on(import_single_gallery_file(
+            &cancelling_backend, &cancelled_psd, &FolderId::primary(), None, "Browser", None,
+            layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &cancel_on_est,
+        ));
+        assert!(matches!(cancelled_res, SingleGalleryImportResult::Cancelled));
+        assert_eq!(cancelled_m.opens.load(Ordering::Relaxed), 0);
+        assert_eq!(cancelling_backend.published_count(), 0);
+    }
+
+    #[test]
+    fn web_gallery_psd_import_over_8_mib_uses_stepped_chunked_source() {
+        use layer_core::color::{ColorProfile, RgbSpace, SampleDepth, source::{SourceBuilder, SourceChannels, SourceInterpretation}};
+        let extent = [1536u32, 1536u32];
+        let mut builder = SourceBuilder::new(
+            extent,
+            SourceInterpretation { channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: false },
+            32 * 1024 * 1024,
+        ).unwrap();
+        let mut state = 0x1234_5678u32;
+        let mut row = vec![0u8; (extent[0] * 4) as usize];
+        for _ in 0..extent[1] {
+            for px in row.as_chunks_mut::<4>().0 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *px = [(state >> 24) as u8, (state >> 16) as u8, (state >> 8) as u8, 255];
+            }
+            builder.push_row(&row).unwrap();
+        }
+        let doc = layer_color::photo_project(builder.finish().unwrap(), layer_core::PhotoMetadata::default(), "Layer 1".into(), SampleDepth::U8).unwrap();
+        let capture = layer_core::Editor::new(doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let mut writer = psd_worker::ChunkedBufferWriter::new();
+        let fp = {
+            let mut fp_writer = FingerprintWriter::new(&mut writer);
+            prepared.write(&mut fp_writer, &AtomicBool::new(false)).unwrap();
+            fp_writer.finish()
+        };
+        let chunks = writer.finish();
+        let total_len: u64 = chunks.iter().map(ctk_runtime::platform::WorkerBuffer::byte_len).sum();
+        assert!(chunks.len() >= 2 && total_len > layer_core::package::MAX_RANGE_BYTES as u64);
+
+        let mut meta = (chunks.len() as u32).to_le_bytes().to_vec();
+        meta.extend_from_slice(&fp.bytes.to_le_bytes());
+        meta.extend_from_slice(&(fp.sha256.len() as u32).to_le_bytes());
+        meta.extend_from_slice(fp.sha256.as_bytes());
+        meta.push(0);
+        let output = ctk_runtime::platform::WorkerFileOutput { meta, buffers: chunks };
+        let memory_budget = layer_core::MemoryBudget::process();
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+        let decoded = pollster::block_on(psd_worker::decode_gallery_psd_response_async(
+            output, true, total_len + 1024 * 1024,
+            Some(layer_core::package::storage_budget::RESERVE_HEADROOM + total_len + 1024 * 1024),
+            &memory_budget, &en, &Arc::new(AtomicBool::new(false)), TurnYielder::immediate(),
+        )).unwrap_or_else(|_| panic!("expected >8 MiB package to open via stepped chunked source"));
+        assert_eq!(decoded.package_len, total_len);
+        assert_eq!(decoded.canvas_size, extent);
+        assert!(decoded.document.is_some());
+
+        let backend = MockWebOpfsBackend::new(Some(web_storage_estimate(total_len + 1024 * 1024)));
+        let chunks = decoded.package_chunks;
+        let mut staged = StagedGalleryFile::from_stream(
+            FolderId::primary(), None, decoded.package_len,
+            Arc::new(move |out| psd_worker::write_worker_buffers(&chunks, out)),
+        );
+        let saved = pollster::block_on(backend.publish_staged_file(&mut staged, "LargePsd", decoded.fingerprint, &mut || Ok(()))).unwrap();
+        assert_eq!(saved.bytes, total_len);
+        assert_eq!(backend.published_bytes("LargePsd.capy").unwrap().len() as u64, total_len);
+    }
+
+    #[test]
+    fn web_gallery_oversized_capy_refused_before_full_read_and_reserves_before_body() {
+        use ctk_runtime::platform::{LoopHost, ThreadLoopHost};
+
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+        let worker = ThreadLoopHost::default().worker_lane("test-web-gallery-capy").unwrap();
+        let total_len = 4 * 1024 * 1024usize;
+        let process_budget = layer_core::MemoryBudget::process();
+        let worker_rt = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &process_budget };
+
+        let (sized, sized_m) = GuardedWebFile::handle("Huge.capy", GuardedWebSource::SyntheticZip(total_len), Some(total_len as u64), None, None);
+        let tight_backend = MockWebOpfsBackend::new(Some(web_storage_estimate(128 * 1024)));
+        assert!(matches!(run_web_single(&tight_backend, &sized, &worker_rt, &en), SingleGalleryImportResult::Failed { ref reason, .. } if reason == layer_core::package::storage_budget::STORAGE_UNAVAILABLE));
+        assert_eq!((sized_m.bytes_read.load(Ordering::Relaxed), sized_m.ensure_calls.load(Ordering::Relaxed), tight_backend.published_count()), (0, 0, 0));
+
+        let (mem_file, mem_m) = GuardedWebFile::handle("HugeNoEstimate.capy", GuardedWebSource::SyntheticZip(total_len), Some(total_len as u64), None, None);
+        let no_est = MockWebOpfsBackend::new(None);
+        let tight_mem = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts::default());
+        let _hold = tight_mem.admit_import(tight_mem.import_headroom_bytes().saturating_sub(256 * 1024)).unwrap();
+        let tight_rt = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &tight_mem };
+        assert!(matches!(run_web_single(&no_est, &mem_file, &tight_rt, &en), SingleGalleryImportResult::Failed { ref reason, .. } if reason == en.text(MessageId::DOCUMENTS_IMPORT_ERROR_TOO_LARGE).as_ref()));
+        assert_eq!((mem_m.bytes_read.load(Ordering::Relaxed), mem_m.ensure_calls.load(Ordering::Relaxed)), (0, 0));
+
+        let (stream_file, stream_m) = GuardedWebFile::handle("UnsizedHuge.capy", GuardedWebSource::SyntheticZip(total_len), None, None, None);
+        let stream_rt = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &process_budget };
+        assert!(matches!(run_web_single(&tight_backend, &stream_file, &stream_rt, &en), SingleGalleryImportResult::Failed { ref reason, .. } if reason == layer_core::package::storage_budget::STORAGE_UNAVAILABLE));
+        assert!(!stream_m.hit_eof.load(Ordering::Relaxed));
+        assert!(stream_m.bytes_read.load(Ordering::Relaxed) < 512 * 1024);
+        assert_eq!(stream_m.ensure_calls.load(Ordering::Relaxed), 0);
+
+        let valid_doc = layer_core::Document::new(PortableId::random(), 64, 48, layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+        let capture = layer_core::Editor::new(valid_doc).capture(1, Default::default()).unwrap();
+        let mut valid_bytes = Vec::new();
+        PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap().write(&mut valid_bytes, &AtomicBool::new(false)).unwrap();
+
+        let local_budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts::default());
+        let headroom_before = local_budget.import_headroom_bytes();
+        let observed_reserved = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (budget_hook, observed_hook) = (local_budget.clone(), Arc::clone(&observed_reserved));
+        let (valid_handle, valid_m) = GuardedWebFile::handle(
+            "ValidWeb.capy", GuardedWebSource::Bytes(Arc::from(valid_bytes.clone())), Some(valid_bytes.len() as u64),
+            Some(std::thread::current().id()),
+            Some(Arc::new(move || { observed_hook.store(headroom_before.saturating_sub(budget_hook.import_headroom_bytes()), Ordering::Relaxed); })),
+        );
+        let roomy = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
+        let local_rt = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &local_budget };
+        assert!(matches!(run_web_single(&roomy, &valid_handle, &local_rt, &en), SingleGalleryImportResult::Drawing { ref drawing, .. } if drawing.name == "ValidWeb" && drawing.canvas_size == Some([64, 48])));
+        assert!(observed_reserved.load(Ordering::Relaxed) >= valid_bytes.len() as u64);
+        assert_eq!(valid_m.ensure_calls.load(Ordering::Relaxed), 0);
+        assert!(valid_m.opens.load(Ordering::Relaxed) >= 1);
+        assert_eq!(roomy.published_bytes("ValidWeb.capy").unwrap(), valid_bytes);
+    }
+
+    #[test]
+    fn m4_non_seekable_photo_over_free_headroom_imports_through_temp_spool() {
+        use ctk_runtime::services::{PlatformFile, ReadSeek};
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        let (dir, roots) = temp_roots("m4-non-seekable-photo-temp-spool");
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let temp_dir = layer_core::temp_files::directory().unwrap().to_path_buf();
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let inner = make_recovery_backend(&primary, &fallback, &cache, true);
+        let controlled = ControlledGalleryBackend::new(inner);
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+
+        struct NonSeekableReader {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for NonSeekableReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let avail = (self.data.len() - self.pos).min(buf.len());
+                buf[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+                self.pos += avail;
+                Ok(avail)
+            }
+        }
+        impl Seek for NonSeekableReader {
+            fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Illegal seek"))
+            }
+        }
+        struct OneShotPipeFile {
+            name: String,
+            bytes: Mutex<Option<Vec<u8>>>,
+            opens: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for OneShotPipeFile {
+            fn name(&self) -> &str { &self.name }
+            fn uri(&self) -> &str { &self.name }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                let data = self
+                    .bytes
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("pipe stream can only be opened once"))?;
+                Ok(Box::new(NonSeekableReader { data, pos: 0 }))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x72, 0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x84, 0x19, 0x60, 0x0c, 0x00, 0x47, 0xca,
+            0x07, 0xf9, 0x67, 0x59, 0x6e, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+            0xae, 0x42, 0x60, 0x82,
+        ];
+        let pad_len = 512 * 1024usize;
+        let pad_type = *b"pAdD";
+        let pad_body = vec![0u8; pad_len];
+        let mut crc = 0xffff_ffffu32;
+        for &byte in pad_type.iter().chain(pad_body.iter()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        crc ^= 0xffff_ffff;
+        let iend_offset = TINY_PNG.len() - 12;
+        let mut padded_png = Vec::with_capacity(TINY_PNG.len() + 12 + pad_len);
+        padded_png.extend_from_slice(&TINY_PNG[..iend_offset]);
+        padded_png.extend_from_slice(&(pad_len as u32).to_be_bytes());
+        padded_png.extend_from_slice(&pad_type);
+        padded_png.extend_from_slice(&pad_body);
+        padded_png.extend_from_slice(&crc.to_be_bytes());
+        padded_png.extend_from_slice(&TINY_PNG[iend_offset..]);
+
+        let tight_headroom = 256 * 1024u64;
+        assert!(padded_png.len() as u64 > tight_headroom);
+        let tight_mem = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts::default());
+        let _hold = tight_mem
+            .admit_import(tight_mem.import_headroom_bytes().saturating_sub(tight_headroom))
+            .unwrap();
+        assert_eq!(tight_mem.import_headroom_bytes(), tight_headroom);
+
+        thread_local! {
+            static PHOTO_TEST_BUDGET: std::cell::RefCell<Option<layer_core::MemoryBudget>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn decode_against_tight_budget(
+            input: &mut dyn layer_host::photo_reader::Input,
+            limits: layer_color::photo::DecodeLimits,
+            cancelled: &AtomicBool,
+        ) -> Result<layer_color::photo::DecodedPhoto, String> {
+            assert_eq!(limits.codec_bytes, 256 * 1024);
+            let budget = PHOTO_TEST_BUDGET.with(|slot| slot.borrow().clone().unwrap());
+            let mut decoded = layer_color::photo::read_photo_reserved(
+                std::io::BufReader::new(input),
+                limits,
+                cancelled,
+                &budget,
+            )?;
+            decoded.reservation = None;
+            Ok(decoded)
+        }
+
+        PHOTO_TEST_BUDGET.with(|slot| *slot.borrow_mut() = Some(tight_mem.clone()));
+        let runtime = GalleryImportRuntime {
+            worker: None,
+            yielder: TurnYielder::immediate(),
+            memory_budget: &tight_mem,
+        };
+        let opens = Arc::new(AtomicUsize::new(0));
+        let pipe = FileHandle::new(OneShotPipeFile {
+            name: "LargeMetaPhoto.png".into(),
+            bytes: Mutex::new(Some(padded_png.clone())),
+            opens: Arc::clone(&opens),
+        });
+        let result = pollster::block_on(import_single_gallery_file(
+            controlled.as_ref(),
+            &pipe,
+            &FolderId::primary(),
+            None,
+            "Android",
+            Some(decode_against_tight_budget),
+            layer_ui::PhotoOpenPolicy::default(),
+            None,
+            &runtime,
+            &en,
+            &Arc::new(AtomicBool::new(false)),
+        ));
+        PHOTO_TEST_BUDGET.with(|slot| *slot.borrow_mut() = None);
+
+        match result {
+            SingleGalleryImportResult::Drawing { drawing, .. } => {
+                assert_eq!(drawing.name, "LargeMetaPhoto");
+                assert_eq!(drawing.canvas_size, Some([2, 2]));
+            }
+            SingleGalleryImportResult::Failed { reason, .. } => {
+                panic!("expected non-seekable photo over free headroom to import via temp spool, failed: {reason}")
+            }
+            SingleGalleryImportResult::Cancelled => panic!("unexpected cancel"),
+            SingleGalleryImportResult::Psd { .. } => panic!("expected Drawing, got Psd"),
+        }
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        assert!(
+            controlled.sampled_storage_dirs().contains(&temp_dir),
+            "expected non-seekable photo import to spool in temp_dir {temp_dir:?}, sampled: {:?}",
+            controlled.sampled_storage_dirs()
+        );
+        assert_eq!(
+            std::fs::read_dir(&temp_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".capy-photo"))
+                .count(),
+            0
+        );
+
+        let full_scope = format!("test-photo-temp-full-{}", PortableId::random());
+        controlled.set_storage_facts_for_dir(&temp_dir, &full_scope, Some(0));
+        let opens_full = Arc::new(AtomicUsize::new(0));
+        let pipe_full = FileHandle::new(OneShotPipeFile {
+            name: "NoTempSpace.png".into(),
+            bytes: Mutex::new(Some(padded_png)),
+            opens: Arc::clone(&opens_full),
+        });
+        let full_result = pollster::block_on(import_single_gallery_file(
+            controlled.as_ref(),
+            &pipe_full,
+            &FolderId::primary(),
+            None,
+            "Android",
+            Some(layer_host::photo_reader::local),
+            layer_ui::PhotoOpenPolicy::default(),
+            None,
+            &runtime,
+            &en,
+            &Arc::new(AtomicBool::new(false)),
+        ));
+        assert!(matches!(
+            full_result,
+            SingleGalleryImportResult::Failed { ref reason, .. }
+                if reason == layer_core::package::storage_budget::STORAGE_UNAVAILABLE
+        ));
+        assert_eq!(opens_full.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn m4_sidebar_selected_location_receives_gallery_imports() {
+        let (dir, roots) = temp_roots("m4-sidebar-location-import");
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let primary = dir.join("documents");
+        let added = dir.join("client-work");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&added).unwrap();
+
+        let added_id = FolderId("added-client".into());
+        let backend = Arc::new(layer_host::gallery::NativeGalleryBackend::new(
+            vec![
+                layer_host::gallery::GalleryFolderRoot {
+                    id: FolderId::primary(),
+                    role: layer_ui::gallery::FolderRole::Primary,
+                    kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None },
+                    path: primary.clone(),
+                    access_override: None,
+                },
+                layer_host::gallery::GalleryFolderRoot {
+                    id: added_id.clone(),
+                    role: layer_ui::gallery::FolderRole::Custom,
+                    kind: layer_ui::gallery::GalleryFolderKind::Added {
+                        label: "Client Work".into(),
+                        place: None,
+                    },
+                    path: added.clone(),
+                    access_override: None,
+                },
+                layer_host::gallery::GalleryFolderRoot {
+                    id: FolderId::fallback(),
+                    role: layer_ui::gallery::FolderRole::Fallback,
+                    kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+                    path: fallback,
+                    access_override: None,
+                },
+            ],
+            layer_host::gallery::ThumbnailCache::new(cache),
+        ));
+
+        let psd_path = dir.join("ClientPoster.psd");
+        write_test_psd_with_changes(&psd_path);
+
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::SelectLocation { folder: Some(added_id.clone()) },
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.active_location.as_ref() == Some(&added_id)
+        }));
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&psd_path)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.import_progress.is_none()
+                && o.runtime().gallery.state.drawings.iter().any(|d| {
+                    d.name == "ClientPoster" && d.id.folder == added_id
+                })
+        }));
+
+        assert!(added.join("ClientPoster.capy").is_file());
+        assert!(!primary.join("ClientPoster.capy").exists());
     }
 }

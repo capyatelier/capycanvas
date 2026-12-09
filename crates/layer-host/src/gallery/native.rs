@@ -301,6 +301,51 @@ impl GalleryStore for FsStore {
             .map(|r| r.path)
             .collect()
     }
+
+    fn stage_dir<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Option<PathBuf>, GalleryBackendError>> {
+        ready((|| {
+            let dir = self.resolve_path(folder, rel_dir)?;
+            fs::create_dir_all(&dir).map_err(|e| map_io_error(e, rel_dir))?;
+            Ok(Some(dir))
+        })())
+    }
+
+    fn publish_staged_path<'a>(
+        &'a self,
+        folder: &'a FolderId,
+        staged_path: &'a Path,
+        rel_path: &'a str,
+        fingerprint: DestinationFingerprint,
+    ) -> GalleryFuture<'a, Result<(StoreWriteMeta, bool), GalleryBackendError>> {
+        ready((|| {
+            let dst = self.resolve_path(folder, rel_path)?;
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| map_io_error(e, rel_path))?;
+            }
+            match move_no_replace(staged_path, &dst) {
+                Ok(()) => {
+                    if let Some(parent) = dst.parent() {
+                        let _ = layer_core::atomic_file::sync_dir(parent);
+                    }
+                }
+                Err(err) if is_cross_device(&err) => {
+                    Self::copy_path_no_replace(staged_path, &dst, rel_path)?;
+                    fs::remove_file(staged_path).map_err(|e| map_io_error(e, rel_path))?;
+                }
+                Err(err) => return Err(map_io_error(err, rel_path)),
+            }
+            let meta = fs::metadata(&dst).map_err(|e| map_io_error(e, rel_path))?;
+            Ok((
+                StoreWriteMeta {
+                    fingerprint,
+                    modified_ms: metadata_modified_ms(&meta),
+                    bytes: meta.len(),
+                    local_path: Some(dst),
+                },
+                true,
+            ))
+        })())
+    }
 }
 
 pub type NativeGalleryBackend = FolderGallery<FsStore>;

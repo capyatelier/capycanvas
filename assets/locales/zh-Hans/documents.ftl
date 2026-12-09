@@ -455,3 +455,5 @@ documents-import-report-note-blend-dissolve = 溶解已作为正常导入。
 documents-import-report-note-blend-darker-color = 深色已作为变暗导入。
 documents-import-report-note-blend-lighter-color = 浅色已作为变亮导入。
 documents-import-report-note-blend-unknown = 不支持的混合模式已作为正常导入。
+documents-psd-first-save-notice = 已保存到作品（{ $location }）。原 PSD 文件未作修改。
+documents-export-psd-action = 导出 PSD…

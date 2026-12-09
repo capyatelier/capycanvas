@@ -26,7 +26,7 @@ use std::{collections::{HashMap, HashSet}, future::Future, path::{Path, PathBuf}
 mod clipboard;
 mod color;
 mod profiles;
-mod psd_worker;
+pub(super) mod psd_worker;
 
 type Session = UiSession<layer_canvas_host::render_thread::RenderWorker>;
 type Tabs = DrawingTabStore<layer_canvas_host::render_thread::RenderWorker>;
@@ -1967,10 +1967,31 @@ fn finish_export(session: &mut Session, id: u32, result: Result<Option<String>, 
 pub(super) fn read_open(file: FileHandle, decoder: Option<layer_host::photo_reader::Decoder>, policy: PhotoOpenPolicy, localization: &Localizer,
     cancelled: &AtomicBool, ask: bool,
 ) -> Result<Opened, String> {
+    let reader = file.read().map_err(|e| e.to_string())?;
+    read_open_from_reader(file, reader, decoder, policy, localization, cancelled, ask)
+}
+
+pub(super) fn read_open_from_reader(file: FileHandle, reader: Box<dyn ctk_runtime::services::ReadSeek>, decoder: Option<layer_host::photo_reader::Decoder>,
+    policy: PhotoOpenPolicy, localization: &Localizer, cancelled: &AtomicBool, ask: bool,
+) -> Result<Opened, String> {
+    read_open_from_reader_with_limits(file, reader, decoder, policy, layer_ui::photo_decode_limits(), localization, cancelled, ask)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_open_from_reader_with_limits(
+    file: FileHandle,
+    reader: Box<dyn ctk_runtime::services::ReadSeek>,
+    decoder: Option<layer_host::photo_reader::Decoder>,
+    policy: PhotoOpenPolicy,
+    photo_limits: layer_color::photo::DecodeLimits,
+    localization: &Localizer,
+    cancelled: &AtomicBool,
+    ask: bool,
+) -> Result<Opened, String> {
     let name = if file.name().is_empty() { "Drawing.capy" } else { file.name() };
     let unavailable = || layer_ui::file_open_failure(localization, file.name());
-    let outcome = layer_ui::read_import_with_decoder(file.read().map_err(|e| e.to_string())?, layer_ui::ImportIntent::Open, policy,
-        layer_ui::photo_name(name, localization), Default::default(), layer_ui::photo_decode_limits(), cancelled,
+    let outcome = layer_ui::read_import_with_decoder(reader, layer_ui::ImportIntent::Open, policy,
+        layer_ui::photo_name(name, localization), Default::default(), photo_limits, cancelled,
         |mut input, limits, cancelled| decoder.ok_or_else(unavailable)?(&mut input, limits, cancelled))?;
     match outcome {
         layer_ui::ImportOutcome::Package(outcome) => {

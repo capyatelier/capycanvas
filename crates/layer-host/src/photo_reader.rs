@@ -79,7 +79,20 @@ pub fn decode(mut input: impl Read, limits: DecodeLimits, cancelled: &AtomicBool
     if flags[0] > 3 { return Err("Invalid photo decoder response".into()); }
     let project = ProjectLimits { asset_bytes: limits.source_bytes as u64 + layer_core::color::source::MAX_PROFILE_BYTES as u64 + layer_core::PhotoMetadata::MAX_BYTES as u64,
         dimension: limits.dimension, ..ProjectLimits::for_import() };
-    let backing = layer_core::package::transport::spool(&mut output, directory, project.asset_bytes + project.metadata_bytes, cancelled)?;
+    let backing = layer_core::package::spool::BoundedSpool::new(
+        layer_core::package::spool::SpoolDestination::Temporary {
+            directory,
+            prefix: "package",
+        },
+        project.asset_bytes + project.metadata_bytes,
+        layer_core::package::spool::SPOOL_CHUNK_BYTES,
+        layer_core::package::storage_budget::StorageBudget::process(),
+        layer_core::package::storage_budget::storage_facts_for_path,
+    )
+    .map_err(|e| e.to_string())?
+    .copy(&mut output, cancelled)
+    .map_err(|e| e.to_string())?
+    .into_backing()?;
     let layer_core::package::codec::OpenOutcome::Candidate { artwork, mut memory, .. } = layer_core::package::codec::open(backing, project, cancelled)? else {
         return Err("Invalid photo decoder package".into());
     };

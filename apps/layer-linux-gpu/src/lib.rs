@@ -162,7 +162,10 @@ mod desktop_entry_tests {
     fn desktop_entry_opens_the_released_file_types_and_every_launched_file() {
         let entry = |text: &'static str, key: &str| text.lines().find_map(|line| line.strip_prefix(key)).unwrap();
         let gpu = include_str!("../art.capycanvas.CapyCanvas.Devel.desktop");
-        assert_eq!(entry(gpu, "MimeType="), entry(include_str!("../art.capycanvas.CapyCanvas.desktop"), "MimeType="));
+        let mime = entry(gpu, "MimeType=");
+        assert_eq!(mime, entry(include_str!("../art.capycanvas.CapyCanvas.desktop"), "MimeType="));
+        assert!(mime.contains("image/vnd.adobe.photoshop;"));
+        assert!(include_str!("../art.capycanvas.CapyCanvas.xml").contains("*.psb"));
         assert!(entry(gpu, "Exec=").ends_with(" %F"));
     }
 }

@@ -834,4 +834,108 @@ mod tests {
         assert_eq!(state.files.get("Seed A.capy").unwrap().0, b"tab-a-stroke");
         assert_eq!(state.files.get("Seed A (Web).capy").unwrap().0, b"tab-b-stroke");
     }
+
+    #[test]
+    fn opfs_staged_publish_reuses_staged_bytes_on_collision_and_cancels_before_write() {
+        use super::super::{GalleryBackend, StagedGalleryFile};
+        use layer_core::authored::{
+            ImportDocumentExtras, ImportNoteRecord, ImportReportItem, ImportReportKind,
+            ImportReportRecord, ImportStyleKind,
+        };
+        use layer_core::package::codec::PreparedPackage;
+        use layer_core::{Document, DocumentNames, Editor, PortableId};
+        use layer_ui::FingerprintWriter;
+        use std::sync::atomic::AtomicBool;
+
+        let backend = FolderGallery::with_memory_cache(AsyncMockOpfsStore::new());
+        let mut doc = Document::new(
+            PortableId::random(),
+            320,
+            240,
+            DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let layer_handle = doc.working.occurrence.unwrap();
+        let layer_id = doc.artwork.occurrences.id(layer_handle).unwrap();
+        doc.artwork
+            .import_reports
+            .insert(
+                PortableId::random(),
+                ImportReportRecord {
+                    composition: doc.artwork.root,
+                    source_name: "Poster.psd".into(),
+                    items: vec![ImportReportItem {
+                        kind: ImportReportKind::LayerStyle { style: ImportStyleKind::DropShadow },
+                        layer_name: Some("Layer 1".into()),
+                        occurrence_id: Some(layer_id),
+                        hidden: false,
+                        fonts: Vec::new(),
+                    }],
+                    extras: ImportDocumentExtras::default(),
+                    has_saved_composite: false,
+                },
+            )
+            .unwrap();
+        doc.artwork
+            .import_notes
+            .insert(
+                PortableId::random(),
+                ImportNoteRecord {
+                    occurrence: layer_handle,
+                    items: vec![ImportReportKind::LayerStyle { style: ImportStyleKind::DropShadow }],
+                },
+            )
+            .unwrap();
+        let capture = Editor::new(doc).capture(1, Default::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let prepared = PreparedPackage::prepare(&capture, None, &cancel).unwrap();
+        let mut payload = Vec::new();
+        prepared.write(&mut payload, &cancel).unwrap();
+
+        let super::super::GalleryStageTarget { dir: stage_dir, stack } =
+            pollster::block_on(backend.stage_dir(&FolderId::primary(), Some("WebStack"))).unwrap();
+        assert!(stage_dir.is_none());
+        let mut fp_writer = FingerprintWriter::new(std::io::sink());
+        fp_writer.write_all(&payload).unwrap();
+        let fp = fp_writer.finish();
+
+        let mut staged = StagedGalleryFile::from_bytes(FolderId::primary(), stack, payload.clone());
+        let mut raced = false;
+        let saved = pollster::block_on(backend.publish_staged_file(&mut staged, "Poster", fp.clone(), &mut || {
+            if !raced {
+                raced = true;
+                backend
+                    .store()
+                    .state
+                    .lock()
+                    .unwrap()
+                    .files
+                    .insert("WebStack/Poster.capy".into(), (b"occupant".to_vec(), 50));
+            }
+            Ok(())
+        }))
+        .unwrap();
+        assert_eq!(saved.name, "Poster 2");
+        assert_eq!(saved.id.entry.0, "WebStack/Poster 2.capy");
+
+        let listing = pollster::block_on(backend.list(1_000)).unwrap();
+        let published = listing
+            .entries
+            .iter()
+            .find(|e| e.drawing.id == saved.id)
+            .expect("published OPFS drawing listed");
+        assert_eq!(published.drawing.canvas_size, Some([320, 240]));
+        assert!(published.drawing.has_import_report);
+        assert!(published.drawing.has_import_notes);
+
+        let mut cancelled_staged = StagedGalleryFile::from_bytes(FolderId::primary(), None, payload);
+        let err = pollster::block_on(backend.publish_staged_file(
+            &mut cancelled_staged,
+            "NeverWritten",
+            fp,
+            &mut || Err(GalleryBackendError::Io("Cancelled".into())),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, GalleryBackendError::Io(_)));
+        assert!(!backend.store().state.lock().unwrap().files.contains_key("NeverWritten.capy"));
+    }
 }

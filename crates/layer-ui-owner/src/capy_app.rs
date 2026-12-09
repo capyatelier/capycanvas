@@ -4013,6 +4013,9 @@ mod tests {
             open_tab: Some(1),
             deleted_ms: None,
             original_stack: None,
+            has_import_report: false,
+            has_import_notes: false,
+            importing: false,
         });
         let mut gallery = layer_ui::gallery::GalleryView {
             screen: layer_ui::gallery::ScreenMode::Canvas,

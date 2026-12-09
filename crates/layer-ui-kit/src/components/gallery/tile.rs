@@ -129,6 +129,56 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
         }
     }
 
+    if drawing.has_import_notes {
+        let size = gm::IMPORT_NOTE_BADGE_SIZE;
+        let mark_x = if content.rtl {
+            preview.x + gm::PILL_INSET
+        } else {
+            preview.max_x() - gm::PILL_INSET - size
+        };
+        let mark_rect = Rect::new(mark_x, preview.y + gm::PILL_INSET, size, size);
+        let c = &theme.palette;
+        let ink = if c.dark { c.panel_opaque } else { c.accent_fg };
+        let style = ctk::TypeStyle {
+            size: 11.5,
+            weight: 700.0,
+            line_height: size,
+        };
+        ctx.declare(mark_rect)
+            .circle()
+            .fill(c.warning)
+            .border(ctk::Border::new(tokens.background, 1.5))
+            .finish();
+        ctx.declare(mark_rect)
+            .text("!", style, ink, TextAlign::Center)
+            .max_lines(Some(1))
+            .finish();
+        if ctx.declares_a11y() {
+            let note_node = ctk::a11y::keyed_node(
+                super::GALLERY_NODE_BASE,
+                ctk::hash_key(("gallery-import-note", index)),
+            );
+            let label = content.import_notes_badge.to_owned();
+            let author_id = format!("gallery-item-{index}-import-note");
+            ctx.a11y_owned_scrolled(
+                None,
+                note_node,
+                controls.owner,
+                mark_rect,
+                spec.scroll_viewport,
+                move || {
+                    ctk::a11y::labeled_node(
+                        accesskit::Role::Image,
+                        author_id,
+                        label,
+                        Some(mark_rect),
+                    )
+                },
+            );
+            grid_children.push(note_node);
+        }
+    }
+
     if content.select_mode {
         let check_x = if content.rtl {
             preview.x + gm::PILL_INSET

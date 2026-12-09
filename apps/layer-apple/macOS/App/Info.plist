@@ -59,6 +59,8 @@
 				<string>com.compuserve.gif</string>
 				<string>com.microsoft.bmp</string>
 				<string>com.ilm.openexr-image</string>
+				<string>com.adobe.photoshop-image</string>
+				<string>com.adobe.photoshop-large-document</string>
 			</array>
 		</dict>
 		<dict>
@@ -266,6 +268,25 @@
 				</array>
 				<key>public.mime-type</key>
 				<string>application/x-clip-studio-subtool</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.adobe.photoshop-large-document</string>
+			<key>UTTypeDescription</key>
+			<string>Adobe Photoshop Large Document</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.image</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>psb</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>image/vnd.adobe.photoshop</string>
 			</dict>
 		</dict>
 	</array>

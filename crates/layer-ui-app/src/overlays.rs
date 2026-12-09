@@ -28,6 +28,7 @@ pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().snapshot.is_some_and(|s| {
         s.canvas_bar.is_some() || s.host.host_error.is_some() || s.host.notice.is_some()
             || s.import_compare.is_some()
+            || (s.gallery.screen == layer_ui::gallery::ScreenMode::Canvas && s.gallery.import_progress.is_some())
             || s.workspace_manager.as_ref().is_some_and(|view| view.status.is_some())
             || s.color_editor.as_ref().is_some_and(|view| view.strip.is_some())
     }) || ctx.state().file_drop.current().is_some_and(|hint| hint.label.is_some())
@@ -64,6 +65,12 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let workspace = inputs.read_ref(|ctx| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref());
     let file_drop = inputs.read(|ctx| ctx.state().file_drop.current().and_then(|hint| hint.label.clone()));
     let import_compare = inputs.read_ref(|ctx| ctx.frame().snapshot?.import_compare.as_deref());
+    let gallery_import_progress = inputs.read_ref(|ctx| {
+        let snap = ctx.frame().snapshot?;
+        (snap.gallery.screen == layer_ui::gallery::ScreenMode::Canvas)
+            .then(|| snap.gallery.import_progress.as_ref())
+            .flatten()
+    });
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
     let picked = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.color_editor.as_deref())
         .and_then(|editor| Some((editor.strip.clone()?, editor.form.copy.picking_strip.clone()))));
@@ -82,7 +89,8 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         strip: strip.zip(placement.as_ref()).map(|((strip, tip), (area, avoid, corner))| ColorStrip {
             view: &strip.view, colors: strip.colors.map(|color| FormSwatch::rgb(color, None).color), tip, area: *area, avoid, corner: *corner,
         }),
-        import_compare: import_compare.as_ref(), };
+        import_compare: import_compare.as_ref(),
+        gallery_import_progress: gallery_import_progress.as_ref(), };
     let (parts, corner) = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
     if let Some(corner) = corner { inputs.publish(corner, |ctx, corner| ctx.state().strip_corner.set(corner)); }
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
@@ -138,6 +146,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
         OverlayPart::CopyError => Some(AppIntent::Copy { text: snap.host.host_error.clone()?, target: crate::panels::CopyTarget::HostError }),
         OverlayPart::ColorStrip if snap.brush.color_picker.editor => Some(AppIntent::from(UiAction::ColorPicker { action: layer_ui::ColorPickerAction::Toggle })),
         OverlayPart::ImportCompareBack if snap.import_compare.is_some() => Some(AppIntent::from(UiAction::ImportReport { action: layer_ui::ImportReportAction::StopCompare })),
+        OverlayPart::GalleryImportCancel if snap.gallery.import_progress.is_some() => Some(AppIntent::from(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelImport })),
         OverlayPart::WorkspaceStatusAction { retry } => {
             let status = snap.workspace_manager.as_ref()?.status.as_ref()?;
             let input = if *retry { status.retry.then_some(WorkspaceInput::Retry)? } else { WorkspaceInput::Form { action: status.action.as_ref()?.action.clone() } };

@@ -4749,3 +4749,230 @@ fn head_color_mode_and_retained_resources_share_one_memory_budget() {
         "{err_flat_bytes:?}"
     );
 }
+
+#[test]
+fn pipe_backed_non_seekable_reader_imports_psd_and_flattened_image() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    struct PipeReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+    impl Read for PipeReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let avail = (self.data.len() - self.pos).min(buf.len());
+            buf[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+            self.pos += avail;
+            Ok(avail)
+        }
+    }
+    impl Seek for PipeReader {
+        fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Illegal seek"))
+        }
+    }
+
+    let mut b = PsdBuilder::new(8, 8);
+    b.push_layer(LayerSpec::new(
+        "PipeLayer",
+        0,
+        0,
+        8,
+        8,
+        PixelData::Rgba8([12, 180, 90, 255].repeat(64)),
+    ));
+    b.composite(PixelData::Rgba8([12, 180, 90, 255].repeat(64)));
+    let bytes = b.to_bytes().unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let outcome = crate::import_psd_reader(
+        PipeReader { data: bytes.clone(), pos: 0 },
+        "pipe.psd",
+        &PsdImportLimits::default(),
+        &cancel,
+    )
+    .expect("pipe-backed PSD must import via bounded spooling");
+    assert_eq!(outcome.document.composition().size, [8, 8]);
+
+    let mut flat_pipe = PipeReader { data: bytes, pos: 0 };
+    let flat = crate::import_psd_flattened_image_from_reader(
+        &mut flat_pipe,
+        &PsdImportLimits::default(),
+        &cancel,
+    )
+    .expect("pipe-backed flattened PSD must import via bounded spooling");
+    assert_eq!(flat.image.extent, [8, 8]);
+}
+
+#[test]
+fn borrowed_non_send_seekable_reader_imports_psd() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::marker::PhantomData;
+
+    struct BorrowedLocalReader<'a> {
+        inner: std::io::Cursor<&'a [u8]>,
+        _not_send: PhantomData<*const ()>,
+    }
+    impl Read for BorrowedLocalReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Seek for BorrowedLocalReader<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    let mut b = PsdBuilder::new(8, 8);
+    b.push_layer(LayerSpec::new(
+        "Borrowed",
+        0,
+        0,
+        8,
+        8,
+        PixelData::Rgba8([40, 100, 220, 255].repeat(64)),
+    ));
+    b.composite(PixelData::Rgba8([40, 100, 220, 255].repeat(64)));
+    let bytes = b.to_bytes().unwrap();
+
+    let reader = BorrowedLocalReader {
+        inner: std::io::Cursor::new(bytes.as_slice()),
+        _not_send: PhantomData,
+    };
+    let outcome = crate::import_psd_reader(
+        reader,
+        "borrowed.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .expect("borrowed non-Send seekable reader must import PSD");
+    assert_eq!(outcome.document.composition().size, [8, 8]);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn pipe_psd_longer_than_reserved_space_refused_before_eof_and_leaves_no_temp_file() {
+    use layer_core::package::spool::SPOOL_CHUNK_BYTES;
+    use layer_core::package::storage_budget::{
+        RESERVE_HEADROOM, STORAGE_UNAVAILABLE, StorageBudget, StorageFacts,
+    };
+    use std::io::Read;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingPipe {
+        header: [u8; 26],
+        total_len: usize,
+        pos: usize,
+        bytes_read: Arc<AtomicUsize>,
+    }
+    impl Read for CountingPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.total_len {
+                return Ok(0);
+            }
+            let take = (self.total_len - self.pos).min(buf.len());
+            for (i, slot) in buf[..take].iter_mut().enumerate() {
+                let at = self.pos + i;
+                *slot = if at < self.header.len() {
+                    self.header[at]
+                } else {
+                    0x42
+                };
+            }
+            self.pos += take;
+            self.bytes_read.fetch_add(take, Ordering::Relaxed);
+            Ok(take)
+        }
+    }
+
+    let mut b = PsdBuilder::new(8, 8);
+    b.push_layer(LayerSpec::new(
+        "Layer",
+        0,
+        0,
+        8,
+        8,
+        PixelData::Rgba8([10, 20, 30, 255].repeat(64)),
+    ));
+    let sample = b.to_bytes().unwrap();
+    let header: [u8; 26] = sample[..26].try_into().unwrap();
+
+    let dir = std::env::temp_dir().join(format!(
+        "capy-psd-pipe-budget-{}",
+        layer_core::PortableId::random()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let chunk_bytes = 64 * 1024u64;
+    let total_len = 256 * 1024usize;
+    let budget = StorageBudget::default();
+    let scope = "vol-psd-pipe-mid".to_string();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let pipe = CountingPipe {
+        header,
+        total_len,
+        pos: 0,
+        bytes_read: Arc::clone(&reads),
+    };
+    let err = crate::import::import_psd_non_seekable_in(
+        pipe,
+        "pipe.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+        &dir,
+        chunk_bytes,
+        budget.clone(),
+        |_| -> Result<StorageFacts, String> {
+            Ok(StorageFacts {
+                scope: scope.clone(),
+                available_bytes: Some(RESERVE_HEADROOM + chunk_bytes),
+                epoch: budget.sample_epoch(),
+            })
+        },
+    )
+    .expect_err("pipe PSD exceeding reserved space must fail");
+    assert!(matches!(err, PsdImportError::StorageUnavailable), "{err:?}");
+    assert_eq!(err.to_string(), STORAGE_UNAVAILABLE);
+    assert!(
+        reads.load(Ordering::Relaxed) < total_len,
+        "pipe PSD must be refused before EOF, read {} of {total_len}",
+        reads.load(Ordering::Relaxed)
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert_eq!(budget.removal(&scope).0, chunk_bytes);
+
+    let full_chunk_budget = StorageBudget::default();
+    let reads_first = Arc::new(AtomicUsize::new(0));
+    let pipe_first = CountingPipe {
+        header,
+        total_len,
+        pos: 0,
+        bytes_read: Arc::clone(&reads_first),
+    };
+    let err_first = crate::import::import_psd_non_seekable_in(
+        pipe_first,
+        "pipe-first.psd",
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+        &dir,
+        SPOOL_CHUNK_BYTES,
+        full_chunk_budget.clone(),
+        |_| -> Result<StorageFacts, String> {
+            Ok(StorageFacts {
+                scope: "vol-psd-pipe-first".into(),
+                available_bytes: Some(RESERVE_HEADROOM + 128 * 1024),
+                epoch: full_chunk_budget.sample_epoch(),
+            })
+        },
+    )
+    .expect_err("pipe PSD must refuse when first 64 MiB chunk cannot be reserved");
+    assert!(matches!(err_first, PsdImportError::StorageUnavailable));
+    assert_eq!(reads_first.load(Ordering::Relaxed), 26);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

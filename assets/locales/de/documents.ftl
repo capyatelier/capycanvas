@@ -494,3 +494,5 @@ documents-import-report-note-blend-dissolve = Sprenkeln wurde als Normal importi
 documents-import-report-note-blend-darker-color = Dunklere Farbe wurde als Abdunkeln importiert.
 documents-import-report-note-blend-lighter-color = Hellere Farbe wurde als Aufhellen importiert.
 documents-import-report-note-blend-unknown = Nicht unterstützter Mischmodus wurde als Normal importiert.
+documents-psd-first-save-notice = In Zeichnungen ({ $location }) gespeichert. Die PSD-Datei blieb unverändert.
+documents-export-psd-action = Als PSD exportieren…

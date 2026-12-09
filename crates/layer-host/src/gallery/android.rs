@@ -374,6 +374,58 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
             Ok(())
         })())
     }
+
+    fn stage_dir<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Option<PathBuf>, GalleryBackendError>> {
+        if Self::is_fallback(folder) {
+            return self.fallback.stage_dir(folder, rel_dir);
+        }
+        ready(Self::ensure_primary(folder).and_then(|()| {
+            fs::create_dir_all(&self.temp_dir).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
+            Ok(Some(self.temp_dir.clone()))
+        }))
+    }
+
+    fn publish_staged_path<'a>(
+        &'a self,
+        folder: &'a FolderId,
+        staged_path: &'a Path,
+        rel_path: &'a str,
+        fingerprint: DestinationFingerprint,
+    ) -> GalleryFuture<'a, Result<(StoreWriteMeta, bool), GalleryBackendError>> {
+        if Self::is_fallback(folder) {
+            self.notify_external_change();
+            return self.fallback.publish_staged_path(folder, staged_path, rel_path, fingerprint);
+        }
+        ready(Self::ensure_primary(folder).and_then(|()| {
+            let tree_uri = self.active_tree_uri();
+            let _guard = self.write_lock.lock().unwrap();
+            let reply = self.bridge.write_from_file(
+                &self.folder_name,
+                tree_uri.as_deref(),
+                rel_path,
+                staged_path,
+                true,
+            )?;
+            self.index.lock().unwrap().insert(
+                rel_path.to_owned(),
+                IndexedEntry {
+                    uri: reply.uri,
+                    modified_ms: reply.modified_ms,
+                    size: reply.size,
+                },
+            );
+            self.notify_external_change();
+            Ok((
+                StoreWriteMeta {
+                    fingerprint,
+                    modified_ms: reply.modified_ms,
+                    bytes: reply.size,
+                    local_path: None,
+                },
+                false,
+            ))
+        }))
+    }
 }
 
 pub type AndroidGalleryBackend<B> = FolderGallery<SafStore<B>>;
@@ -569,6 +621,83 @@ mod tests {
         assert_eq!(result.conflict_copy.as_deref(), Some("Sketch (Tablet)"));
         assert_eq!(fs::read(bridge.mediastore_dir.join(&id.entry.0)).unwrap(), b"v2-concurrent-writer");
         assert_eq!(fs::read(bridge.mediastore_dir.join(&result.id.entry.0)).unwrap(), b"v3-this-writer");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saf_store_staged_publish_reuses_same_file_on_collision_and_cleans_up_on_success_and_cancel() {
+        use super::super::StagedGalleryFile;
+        use layer_core::package::spool::{BoundedSpool, SPOOL_CHUNK_BYTES, SpoolDestination};
+        use layer_core::package::storage_budget::{RESERVE_HEADROOM, StorageBudget, StorageFacts};
+        use std::io::Cursor;
+
+        let root = std::env::temp_dir().join(format!("capy-android-staged-{}", PortableId::random()));
+        fs::create_dir_all(&root).unwrap();
+        let roots = StorageRoots::within(&root.join("app"));
+        let bridge = Arc::new(MockAndroidBridge::new(&root));
+        let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Staged".into(), &roots);
+
+        let super::super::GalleryStageTarget { dir: stage_dir, stack } =
+            pollster::block_on(backend.stage_dir(&FolderId::primary(), Some("Imports"))).unwrap();
+        let stage_dir = stage_dir.expect("SAF primary stages into temp_dir");
+        let budget = StorageBudget::default();
+        let payload = b"staged-android-capy-payload".to_vec();
+        let spool = BoundedSpool::new(
+            SpoolDestination::Staged { directory: &stage_dir, prefix: ".capy-import" },
+            payload.len() as u64,
+            SPOOL_CHUNK_BYTES,
+            budget.clone(),
+            |_| Ok::<_, String>(StorageFacts {
+                epoch: 1,
+                scope: "android-temp".into(),
+                available_bytes: Some(RESERVE_HEADROOM + 4096),
+            }),
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let spooled = spool.copy(&mut Cursor::new(payload.as_slice()), &cancel).unwrap();
+        let mut staged = StagedGalleryFile::from_spool(FolderId::primary(), stack, spooled);
+        let staged_path = staged.path().unwrap().to_path_buf();
+        assert!(staged_path.exists());
+
+        let mut fp_writer = FingerprintWriter::new(std::io::sink());
+        fp_writer.write_all(&payload).unwrap();
+        let fp = fp_writer.finish();
+
+        let mut raced = false;
+        let saved = pollster::block_on(backend.publish_staged_file(&mut staged, "Hero", fp.clone(), &mut || {
+            if !raced {
+                raced = true;
+                let existing_dir = bridge.mediastore_dir.join("Imports");
+                fs::create_dir_all(&existing_dir).unwrap();
+                fs::write(existing_dir.join("Hero.capy"), b"occupant").unwrap();
+            }
+            Ok(())
+        }))
+        .unwrap();
+        drop(staged);
+        assert_eq!(saved.name, "Hero 2");
+        assert_eq!(saved.id.entry.0, "Imports/Hero 2.capy");
+        assert_eq!(fs::read(bridge.mediastore_dir.join("Imports/Hero.capy")).unwrap(), b"occupant");
+        assert_eq!(fs::read(bridge.mediastore_dir.join("Imports/Hero 2.capy")).unwrap(), payload);
+        assert!(!staged_path.exists());
+
+        let spooled2 = spool.copy(&mut Cursor::new(payload.as_slice()), &cancel).unwrap();
+        let mut cancelled_staged = StagedGalleryFile::from_spool(FolderId::primary(), None, spooled2);
+        let cancelled_path = cancelled_staged.path().unwrap().to_path_buf();
+        let err = pollster::block_on(backend.publish_staged_file(
+            &mut cancelled_staged,
+            "Aborted",
+            fp,
+            &mut || Err(GalleryBackendError::Io("Cancelled".into())),
+        ))
+        .unwrap_err();
+        drop(cancelled_staged);
+        assert!(matches!(err, GalleryBackendError::Io(_)));
+        assert!(!bridge.mediastore_dir.join("Aborted.capy").exists());
+        assert!(!cancelled_path.exists());
+        assert_eq!(budget.removal("android-temp").0, payload.len() as u64 * 2);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -70,7 +70,7 @@ pub enum FormControl<'a, I> {
     Color(FormSwatch),
     Next,
     Expander(bool),
-    ExpanderDetail { value: &'a str, open: bool },
+    ExpanderDetail { value: &'a str, open: bool, warning: bool },
     Detail { value: &'a str, next: bool },
     MenuBelow(&'a str),
     Check(bool),
@@ -636,7 +636,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         }
         let control_w = self.control_width(ctx, theme, m, row, inner);
         let spacing = if control_w > 0.0 { m.f.row_spacing } else { 0.0 };
-        let label = (inner - control_w - spacing).max(m.control);
+        let warning_prefix = if matches!(row.control, FormControl::ExpanderDetail { warning: true, .. }) { 14.0 + theme.metrics.spacing.xs + 2.0 } else { 0.0 };
+        let label = (inner - control_w - spacing - warning_prefix).max(m.control);
         let label_height = if Self::wraps_label(&row.control) && !row.label.is_empty() {
             ctx.measure_text(row.label, m.label, Some(label)).height.max(m.label.line_height)
         } else {
@@ -1396,9 +1397,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 bsh::TYPE_MENU_WIDTH.min(avail)
             } else { self.control_width(ctx, theme, m, row, inner.width) };
         let spacing = if control_width > 0.0 { m.f.row_spacing } else { 0.0 };
+        let warning_badge = matches!(row.control, FormControl::ExpanderDetail { warning: true, .. });
+        let warning_prefix = if warning_badge { 14.0 + theme.metrics.spacing.xs + 2.0 } else { 0.0 };
         let label_width = if stacked { inner.width }
             else if inline_menu { label_natural.min(inner.width) }
-            else { (inner.width - control_width - spacing).max(0.0) };
+            else { (inner.width - control_width - spacing - warning_prefix).max(0.0) };
         let wraps = Self::wraps_label(&row.control) && !row.label.is_empty();
         let label_height = if wraps {
             ctx.measure_text(row.label, m.label, Some(label_width)).height.max(m.label.line_height)
@@ -1418,7 +1421,15 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         } else if inline_menu { area.y + ((area.height - text_height) * 0.5).round() }
             else if m.panel { area.y + m.gap } else if stacked { area.y } else if number { header + ((text_height.max(m.f.field_height) - text_height) * 0.5).round() }
             else if beside_suffix { area.y + m.f.image_row_top } else { area.y + ((area.height - text_height) * 0.5).round() };
-        let label = Rect::new(inner.x, top, label_width, label_height);
+        let label = Rect::new(inner.x + warning_prefix, top, label_width, label_height);
+        if warning_badge {
+            let c = &theme.palette;
+            let badge_sz = 14.0_f32;
+            let badge = Rect::new(inner.x, top + ((m.label.line_height - badge_sz) * 0.5).round(), badge_sz, badge_sz);
+            let badge_ink = if c.dark { c.panel_opaque } else { c.accent_fg };
+            ctx.declare(badge).fill(c.warning).circle().finish();
+            ctx.declare(badge).text("!", TypeStyle { size: 10.0, line_height: 10.0, weight: 700.0 }, badge_ink, TextAlign::Center).finish();
+        }
         let label_ink = if inline_menu && row.enabled { m.dim } else { text_ink };
         if wraps {
             ctx.declare(label).text(row.label, m.label, label_ink, TextAlign::Start).max_lines(None).finish();
@@ -1628,7 +1639,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     .icon_id(ctk_scene::IconId::intern("layer-chevron-down-symbolic"), text_ink, Some(size))
                     .atlas_rotation(180. * turn).finish();
             }
-            FormControl::ExpanderDetail { value, open } => {
+            FormControl::ExpanderDetail { value, open, .. } => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, |r| {
                     let mut node = labeled_node(Role::Button, "", row.label, Some(r));
                     node.set_expanded(*open);

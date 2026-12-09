@@ -32,7 +32,7 @@ pub struct Notice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge, Undo, ShowBrushes }
+pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge, Undo, ShowBrushes, ExportPsd }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NoticeAction {
@@ -52,6 +52,7 @@ enum NoticeCopy {
     Rasterizing { label: MessageId, names: Vec<std::sync::Arc<str>> },
     BrushTypeDropped { brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>> },
     PsdImportedClean { name: String },
+    PsdFirstSaved { location: String },
 }
 
 #[derive(Clone)]
@@ -110,6 +111,11 @@ impl NoticeCopy {
                 args.set("name", name.as_str());
                 return localization.format(MessageId::DOCUMENTS_IMPORT_REPORT_CLEAN_NOTICE, &args);
             }
+            Self::PsdFirstSaved { location } => {
+                let mut args = FluentArgs::new();
+                args.set("location", location.as_str());
+                return localization.format(MessageId::DOCUMENTS_PSD_FIRST_SAVE_NOTICE, &args);
+            }
         }.to_string()
     }
     fn action_label(&self, id: NoticeActionId, localization: &Localizer, tools: &ToolMemory) -> String {
@@ -139,6 +145,7 @@ impl NoticeCopy {
             (_, NoticeActionId::UseVectorPen | NoticeActionId::ResetSetting) => String::new(),
             (_, NoticeActionId::Undo) => CommandId::Undo.localized_label(localization).to_string(),
             (_, NoticeActionId::ShowBrushes) => localization.text(MessageId::WORKSPACE_ACTION_SHOW).to_string(),
+            (_, NoticeActionId::ExportPsd) => localization.text(MessageId::DOCUMENTS_EXPORT_PSD_ACTION).to_string(),
         }
     }
 }
@@ -151,6 +158,7 @@ pub(super) enum NoticeRun {
     PaintLayerUnder,
     UndoBrushWindow(u64),
     UndoWorkspaceTile { workspace_id: Option<String>, revision: String },
+    ExportPsd(String),
 }
 
 #[derive(Default)]
@@ -266,6 +274,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let copy = NoticeCopy::PsdImportedClean { name };
         let text = copy.text(self.localization(), &self.tools);
         self.raise_notice(text, Vec::new());
+        self.notices.copy = Some(copy);
+    }
+
+    pub fn raise_psd_first_save_notice(&mut self, location: String, suggested_name: String) {
+        let copy = NoticeCopy::PsdFirstSaved { location };
+        let text = copy.text(self.localization(), &self.tools);
+        let export = self.notice_choice(&copy, NoticeActionId::ExportPsd, NoticeRun::ExportPsd(suggested_name), None);
+        self.raise_notice(text, vec![export]);
         self.notices.copy = Some(copy);
     }
 
@@ -599,6 +615,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).map_err(GateError::Failed)
                 }
             }
+            NoticeRun::ExportPsd(suggested_name) => self.request_psd_export(suggested_name).map(|()| self.changed(regions::DOCUMENT | regions::HOST, false)).map_err(GateError::Failed),
         };
         match result {
             Ok(change) => Ok(change),

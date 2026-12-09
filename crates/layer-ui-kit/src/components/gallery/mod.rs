@@ -66,6 +66,7 @@ pub enum GalleryPart {
     BannerPrimary,
     BannerSecondary,
     BannerDismiss,
+    ImportCancel,
     EmptyNew,
     EmptyImport,
     EmptyReconnect,
@@ -104,6 +105,12 @@ pub struct GalleryBannerSpec<'a> {
     pub dismiss_label: &'a str,
 }
 
+pub struct GalleryImportProgressSpec<'a> {
+    pub label: &'a str,
+    pub cancel_label: &'a str,
+    pub fraction: f32,
+}
+
 pub struct GalleryEmptySpec<'a> {
     pub new_label: &'a str,
     pub import_label: &'a str,
@@ -131,6 +138,8 @@ pub struct GalleryDrawingSpec<'a> {
     pub in_fallback: bool,
     pub cloud: CloudState,
     pub selected: bool,
+    pub has_import_notes: bool,
+    pub importing: bool,
 }
 
 pub struct GalleryStackSpec<'a> {
@@ -194,6 +203,7 @@ pub struct GalleryScreenContent<'a> {
     pub can_create: bool,
     pub can_select: bool,
     pub banner: Option<GalleryBannerSpec<'a>>,
+    pub import_progress: Option<GalleryImportProgressSpec<'a>>,
     pub empty: GalleryEmptySpec<'a>,
     pub show_empty: bool,
     pub hidden_hero_index: Option<usize>,
@@ -215,6 +225,7 @@ pub struct GalleryScreenContent<'a> {
     pub device_badge: &'a str,
     pub cloud_badge: &'a str,
     pub downloading_badge: &'a str,
+    pub import_notes_badge: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -228,6 +239,7 @@ pub struct GalleryLayoutSpec {
     pub sidebar_scrim: Option<Rect>,
     pub banner: Option<Rect>,
     pub trash_note: Option<Rect>,
+    pub import_progress: Option<Rect>,
     pub scroll_viewport: Rect,
     pub bottom_bar: Option<Rect>,
     pub grid_origin: [f32; 2],
@@ -240,7 +252,7 @@ pub struct GalleryLayoutSpec {
 
 impl GalleryLayoutSpec {
     pub fn compute(content: &GalleryScreenContent<'_>) -> Self {
-        Self::compute_with_sidebar(
+        Self::compute_with_progress(
             content.viewport,
             content.safe_area,
             content.keyboard_height,
@@ -249,6 +261,7 @@ impl GalleryLayoutSpec {
             content.select_mode || content.is_trash,
             content.banner.is_some(),
             content.trash_note.is_some(),
+            content.import_progress.is_some(),
             content.items.len(),
             content.sidebar_progress,
         )
@@ -264,6 +277,35 @@ impl GalleryLayoutSpec {
         bottom_actions: bool,
         has_banner: bool,
         has_trash_note: bool,
+        item_count: usize,
+        sidebar_progress: f32,
+    ) -> Self {
+        Self::compute_with_progress(
+            viewport,
+            safe_area,
+            keyboard_height,
+            phone,
+            rtl,
+            bottom_actions,
+            has_banner,
+            has_trash_note,
+            false,
+            item_count,
+            sidebar_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_progress(
+        viewport: [f32; 2],
+        safe_area: EdgeInsets,
+        keyboard_height: f32,
+        phone: bool,
+        rtl: bool,
+        bottom_actions: bool,
+        has_banner: bool,
+        has_trash_note: bool,
+        has_import_progress: bool,
         item_count: usize,
         sidebar_progress: f32,
     ) -> Self {
@@ -317,14 +359,26 @@ impl GalleryLayoutSpec {
             cursor_y = rect.max_y();
             rect
         });
+        let top_progress = (has_import_progress && !phone_portrait).then(|| {
+            let rect = Rect::new(content_x, cursor_y, content_w, gm::IMPORT_PROGRESS_HEIGHT);
+            cursor_y = rect.max_y();
+            rect
+        });
         let bottom_bar = (phone_portrait && bottom_actions && keyboard_height <= 0.0).then(|| {
             let height = gm::PHONE_BOTTOM_BAR_HEIGHT + safe_area.bottom;
             Rect::new(0.0, (viewport[1] - height).max(cursor_y), viewport[0], height)
         });
-        let bottom_limit = match bottom_bar {
+        let mut bottom_limit = match bottom_bar {
             Some(bar) => bar.y,
             None => (viewport[1] - safe_area.bottom.max(keyboard_height)).max(cursor_y),
         };
+        let bottom_progress = (has_import_progress && phone_portrait).then(|| {
+            let h = gm::IMPORT_PROGRESS_HEIGHT.min((bottom_limit - cursor_y).max(0.0));
+            let rect = Rect::new(0.0, (bottom_limit - h).max(cursor_y), viewport[0], h);
+            bottom_limit = rect.y;
+            rect
+        });
+        let import_progress = top_progress.or(bottom_progress);
         let scroll_viewport = Rect::new(content_x, cursor_y, content_w, (bottom_limit - cursor_y).max(0.0));
         let pad = if phone { gm::GRID_PAD_PHONE } else { gm::GRID_PAD_DESKTOP };
         let gap = if phone { gm::GRID_GAP_PHONE } else { gm::GRID_GAP_DESKTOP };
@@ -375,6 +429,7 @@ impl GalleryLayoutSpec {
             sidebar_scrim,
             banner,
             trash_note,
+            import_progress,
             scroll_viewport,
             bottom_bar,
             grid_origin,
@@ -485,6 +540,21 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
 
     if let (Some(note_rect), Some(note)) = (spec.trash_note, content.trash_note) {
         bar::paint_trash_note(ctx, &tokens, note_rect, content.safe_area, content.rtl, note);
+    }
+
+    if let (Some(progress_rect), Some(progress)) = (spec.import_progress, content.import_progress.as_ref()) {
+        bar::paint_import_progress(
+            ctx,
+            &mut controls,
+            theme,
+            &tokens,
+            progress_rect,
+            content.safe_area,
+            content.rtl,
+            spec.phone_portrait,
+            progress,
+            &mut root_children,
+        );
     }
 
     let scroll_target_hit = controls.hit(GalleryPart::Background);

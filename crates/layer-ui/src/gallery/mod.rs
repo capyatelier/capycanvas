@@ -1,4 +1,5 @@
 pub mod conflicts;
+pub mod import_batch;
 pub mod naming;
 pub mod schedule;
 pub mod trash;
@@ -9,6 +10,14 @@ mod tests;
 pub use conflicts::{
     FileObservation, OpenConflictAction, SaveConflictAction, resolve_open_conflict,
     resolve_save_conflict,
+};
+pub use import_batch::{
+    GALLERY_IMPORT_SUMMARY_COLLAPSED_LIMIT, GALLERY_IMPORT_SUMMARY_DIALOG_SIZE,
+    GalleryImportBatchResult, GalleryImportFileKind, GalleryImportFileOutcome,
+    GalleryImportGroupKind, GalleryImportProgressState, GalleryImportProgressView,
+    GalleryImportSummaryGroupView, GalleryImportSummaryItemView, GalleryImportSummaryState,
+    GalleryImportSummaryView, MAX_SEEN_IMPORT_REPORTS, MAX_SEEN_IMPORT_REPORTS_BYTES,
+    SeenImportReports, classify_import_file_kind, is_system_import_file,
 };
 pub use naming::{
     MAX_NAME_BYTES, NameError, conflict_copy_name, default_stack_name, is_forbidden_char,
@@ -319,6 +328,12 @@ pub struct GalleryDrawing {
     pub open_tab: Option<u64>,
     pub deleted_ms: Option<u64>,
     pub original_stack: Option<String>,
+    #[serde(default)]
+    pub has_import_report: bool,
+    #[serde(default)]
+    pub has_import_notes: bool,
+    #[serde(default)]
+    pub importing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +457,12 @@ pub enum GalleryAction {
         preset: Option<crate::PresetKey>,
     },
     Import,
+    CancelImport,
+    OpenImportReport { target: GalleryRef },
+    ImportSummaryToggleGroup { group: GalleryImportGroupKind },
+    ImportSummaryShowAll { group: GalleryImportGroupKind },
+    ImportSummaryOpenDrawing { target: GalleryRef, open_report: bool },
+    ImportSummaryClose,
     BeginRename { target: RenameTarget },
     EditRename { text: String },
     CommitRename,
@@ -488,6 +509,10 @@ pub struct GalleryState {
     pub rename: Option<GalleryRenameDraft>,
     pub safari_notice_dismissed: bool,
     pub banner: Option<GalleryAccessState>,
+    #[serde(skip)]
+    pub import_progress: Option<GalleryImportProgressState>,
+    #[serde(skip)]
+    pub import_summary: Option<GalleryImportSummaryState>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -505,6 +530,8 @@ pub struct GalleryView {
     pub bulk_actions: Vec<GalleryBulkAction>,
     pub rename: Option<GalleryRenameDraft>,
     pub banner: Option<GalleryBannerView>,
+    pub import_progress: Option<GalleryImportProgressView>,
+    pub import_summary: Option<GalleryImportSummaryView>,
     pub can_return_to_canvas: bool,
     pub trash_note: Option<String>,
     pub capabilities: GalleryCapabilities,
@@ -1457,7 +1484,16 @@ impl GalleryState {
             && items.is_empty()
             && self.saving_count == 0
             && !self.creating_new
+            && self.import_progress.is_none()
             && !has_open_tab;
+        let import_progress = self
+            .import_progress
+            .as_ref()
+            .map(|progress| progress.view(localization));
+        let import_summary = self
+            .import_summary
+            .as_ref()
+            .map(|summary| summary.view(localization));
         GalleryView {
             screen: self.screen,
             route: self.route.clone(),
@@ -1472,6 +1508,8 @@ impl GalleryState {
             bulk_actions: self.selection_actions(capabilities, localization),
             rename: self.rename.clone(),
             banner: self.banner_view(localization),
+            import_progress,
+            import_summary,
             can_return_to_canvas,
             trash_note,
             capabilities,
@@ -1577,6 +1615,12 @@ fn build_item_context_menu(
                 primary.push(cmd(
                     label.to_owned(),
                     GalleryAction::MoveToPrimary { targets: vec![drawing.id.clone()] },
+                ));
+            }
+            if drawing.has_import_report {
+                primary.push(cmd(
+                    localization.text(MessageId::COMMAND_IMPORT_REPORT).to_string(),
+                    GalleryAction::OpenImportReport { target: drawing.id.clone() },
                 ));
             }
             let mut delivery = vec![cmd(

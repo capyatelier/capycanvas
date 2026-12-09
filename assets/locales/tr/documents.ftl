@@ -455,3 +455,5 @@ documents-import-report-note-blend-dissolve = Erit, Normal olarak içe aktarıld
 documents-import-report-note-blend-darker-color = Daha Koyu Renk, Koyulaştır olarak içe aktarıldı.
 documents-import-report-note-blend-lighter-color = Daha Açık Renk, Açıklaştır olarak içe aktarıldı.
 documents-import-report-note-blend-unknown = Desteklenmeyen karışım modu Normal olarak içe aktarıldı.
+documents-psd-first-save-notice = Çizimler ({ $location }) içine kaydedildi. PSD dosyası değiştirilmedi.
+documents-export-psd-action = PSD Dışa Aktar…

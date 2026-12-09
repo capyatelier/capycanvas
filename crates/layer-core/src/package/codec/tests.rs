@@ -856,3 +856,47 @@ fn read_summary_reads_size_and_preview_without_touching_tile_packs() {
     assert_eq!(future_summary.preview.as_ref().map(Preview::size), Some([2, 1]));
     assert!(read_summary(&backing(bytes), Default::default(), &AtomicBool::new(true)).is_err());
 }
+
+#[test]
+fn read_summary_metadata_skips_preview_and_raw_preview_validates_ihdr_without_decoding() {
+    struct SpySource { bytes: Arc<[u8]>, reads: Mutex<Vec<(u64, u64)>> }
+    impl ByteSource for SpySource {
+        fn byte_len(&self) -> u64 { self.bytes.len() as u64 }
+        fn poll(&self, offset: u64, len: usize) -> Result<RangeState, String> {
+            self.reads.lock().unwrap().push((offset, offset + len as u64));
+            Ok(RangeState::Ready(super::super::ByteRange::new(self.bytes.clone(), offset as usize..offset as usize + len)?))
+        }
+    }
+    let artwork = fixture(SampleDepth::U8);
+    let bytes = serialize(&prepare(&artwork, true));
+    let directory = Directory::read(&mut Cursor::new(&bytes), 262_144, 64 * 1024 * 1024).unwrap();
+    let preview_member = directory.member("preview.png").expect("preview present");
+    let preview_range = preview_member.offset..preview_member.offset + preview_member.length;
+    let spy = Arc::new(SpySource { bytes: bytes.clone().into(), reads: Mutex::new(Vec::new()) });
+    let meta = read_summary_metadata(&ImmutableBacking::new(spy.clone()).unwrap(), Default::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(meta.document_id, Some(artwork.id));
+    assert_eq!(meta.canvas_size, Some([256, 256]));
+    assert!(meta.preview.is_none());
+    for &(start, end) in spy.reads.lock().unwrap().iter() {
+        assert!(end <= preview_range.start || start >= preview_range.end, "metadata summary touched preview.png");
+    }
+
+    let raw = read_summary_raw_preview(&backing(bytes.clone()), Default::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(raw.canvas_size, Some([256, 256]));
+    assert!(raw.preview_png.as_ref().is_some_and(|png| png.starts_with(b"\x89PNG\r\n\x1a\n")));
+
+    let without_preview = serialize(&prepare(&artwork, false));
+    let raw_none = read_summary_raw_preview(&backing(without_preview), Default::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(raw_none.canvas_size, Some([256, 256]));
+    assert!(raw_none.preview_png.is_none());
+
+    let mismatched = rewrite(&bytes, |manifest| {
+        for obj in manifest["objects"].as_array_mut().unwrap() {
+            if obj["type"] == "capy.output/2" {
+                obj["data"]["representation"]["size"] = json!([9, 9]);
+            }
+        }
+    });
+    let raw_mismatched = read_summary_raw_preview(&backing(mismatched), Default::default(), &AtomicBool::new(false)).unwrap();
+    assert!(raw_mismatched.preview_png.is_none());
+}

@@ -34,8 +34,8 @@ pub use import::{
 };
 #[cfg(any(unix, windows))]
 pub use psd_format::FileSource;
-pub use psd_format::{PsdError, ReadAt, Source};
-pub use limits::PsdImportLimits;
+pub use psd_format::{Header, PsdError, ReadAt, Source};
+pub use limits::{PsdImportLimits, preflight_header};
 pub use report::{
     DocumentExtrasCounts, ImportReport, PsdImportOutcome, ReportGroup, ReportItem, ReportKind,
     SavedComposite, StyleKind, SubstitutedBlend,

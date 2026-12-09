@@ -381,8 +381,17 @@ fn write_capture(capture: &ArtworkCapture, out: &mut impl Write) -> std::result:
 fn open_package(path: &Path) -> Result<Document> {
     let cancel = AtomicBool::new(false);
     let limits = ProjectLimits::for_import();
-    let backing = package::transport::spool(&mut BufReader::new(std::fs::File::open(path)?),
-        &std::env::temp_dir(), limits.metadata_bytes + limits.asset_bytes + limits.raster_bytes, &cancel)?;
+    let backing = package::spool::BoundedSpool::new(
+        package::spool::SpoolDestination::Temporary { directory: &std::env::temp_dir(), prefix: "package" },
+        limits.metadata_bytes + limits.asset_bytes + limits.raster_bytes,
+        package::spool::SPOOL_CHUNK_BYTES,
+        package::storage_budget::StorageBudget::process(),
+        package::storage_budget::storage_facts_for_path,
+    )
+    .map_err(|e| e.to_string())?
+    .copy(&mut BufReader::new(std::fs::File::open(path)?), &cancel)
+    .map_err(|e| e.to_string())?
+    .into_backing()?;
     let package::codec::OpenOutcome::Candidate { artwork, .. } = package::codec::open(backing, limits, &cancel)?
         else { return Err("Package is not editable".into()); };
     Ok(Document::from_artwork(artwork)?)

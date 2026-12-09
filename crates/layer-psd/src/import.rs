@@ -527,16 +527,14 @@ impl psd_format::ReadAt for ChannelReadAt {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn import_psd_reader<R: std::io::Read + std::io::Seek>(
+fn import_psd_seekable_reader<R: std::io::Read + std::io::Seek>(
     mut reader: R,
+    len: u64,
     source_name: &str,
     limits: &PsdImportLimits,
     cancelled: &AtomicBool,
 ) -> Result<PsdImportOutcome, PsdImportError> {
     check_cancelled(cancelled)?;
-    let len = reader
-        .seek(std::io::SeekFrom::End(0))
-        .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
     if len < 6 {
         return Err(PsdImportError::NotPsd);
     }
@@ -612,16 +610,14 @@ pub fn import_psd_reader<R: std::io::Read + std::io::Seek>(
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn import_psd_reader<R: std::io::Read + std::io::Seek>(
+fn import_psd_seekable_reader<R: std::io::Read + std::io::Seek>(
     mut reader: R,
+    len: u64,
     source_name: &str,
     limits: &PsdImportLimits,
     cancelled: &AtomicBool,
 ) -> Result<PsdImportOutcome, PsdImportError> {
     check_cancelled(cancelled)?;
-    let len = reader
-        .seek(std::io::SeekFrom::End(0))
-        .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
     if len < 6 {
         return Err(PsdImportError::NotPsd);
     }
@@ -635,26 +631,134 @@ pub fn import_psd_reader<R: std::io::Read + std::io::Seek>(
         .seek(std::io::SeekFrom::Start(0))
         .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
     let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        check_cancelled(cancelled)?;
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
-        if n == 0 {
-            break;
-        }
-        let next = raw.len() as u64 + n as u64;
-        if next > budget {
-            return Err(PsdImportError::MemoryLimitExceeded {
-                estimated_bytes: next,
-                budget_bytes: budget,
-            });
-        }
-        raw.extend_from_slice(&buf[..n]);
-    }
+    let raw = read_section_bounded(&mut reader, len, budget, cancelled)?;
     import_psd_bytes(&raw, source_name, limits, cancelled)
+}
+
+#[cfg(any(unix, windows))]
+fn psd_spool_directory() -> std::path::PathBuf {
+    layer_core::temp_files::directory()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
+#[cfg(any(unix, windows))]
+fn map_spool_error<E: std::fmt::Display>(
+    err: layer_core::package::spool::SpoolError<E>,
+    max_file_bytes: u64,
+) -> PsdImportError {
+    match err {
+        layer_core::package::spool::SpoolError::Cancelled => PsdImportError::Cancelled,
+        layer_core::package::spool::SpoolError::LimitExceeded => {
+            PsdImportError::MemoryLimitExceeded {
+                estimated_bytes: max_file_bytes.saturating_add(1),
+                budget_bytes: max_file_bytes,
+            }
+        }
+        layer_core::package::spool::SpoolError::StorageUnavailable => {
+            PsdImportError::StorageUnavailable
+        }
+        layer_core::package::spool::SpoolError::Facts(err) => {
+            PsdImportError::Io(err.to_string())
+        }
+        layer_core::package::spool::SpoolError::Read(err)
+        | layer_core::package::spool::SpoolError::Write(err) => {
+            PsdImportError::Io(err.to_string())
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_psd_non_seekable_in<R: std::io::Read, E: std::fmt::Display>(
+    mut reader: R,
+    source_name: &str,
+    limits: &PsdImportLimits,
+    cancelled: &AtomicBool,
+    spool_dir: &std::path::Path,
+    chunk_bytes: u64,
+    budget: layer_core::package::storage_budget::StorageBudget,
+    sample_facts: impl FnOnce(
+        &std::path::Path,
+    ) -> Result<layer_core::package::storage_budget::StorageFacts, E>,
+) -> Result<PsdImportOutcome, PsdImportError> {
+    let mut header_bytes = [0u8; 26];
+    reader.read_exact(&mut header_bytes).map_err(|err| {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            PsdImportError::Cancelled
+        } else if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            PsdImportError::NotPsd
+        } else {
+            PsdImportError::Io(err.to_string())
+        }
+    })?;
+    if !sniff_psd(&header_bytes) {
+        return Err(PsdImportError::NotPsd);
+    }
+    let header = Header::from_bytes(&header_bytes).map_err(PsdImportError::Parse)?;
+    preflight_header(&header, limits)?;
+    let spool = layer_core::package::spool::BoundedSpool::new(
+        layer_core::package::spool::SpoolDestination::Temporary {
+            directory: spool_dir,
+            prefix: "psd-pipe",
+        },
+        limits.max_file_bytes,
+        chunk_bytes,
+        budget,
+        sample_facts,
+    )
+    .map_err(|err| map_spool_error(err, limits.max_file_bytes))?;
+    let mut chained = std::io::Read::chain(header_bytes.as_slice(), &mut reader);
+    let mut spooled = spool
+        .copy(&mut chained, cancelled)
+        .map_err(|err| map_spool_error(err, limits.max_file_bytes))?;
+    let file = spooled
+        .take_file()
+        .ok_or_else(|| PsdImportError::Io("Spooled PSD file unavailable".into()))?;
+    let result = {
+        let source = Source::new(
+            psd_format::FileSource::new(file)
+                .map_err(|e| PsdImportError::Io(e.to_string()))?,
+        );
+        import_psd_source(source, source_name, limits, cancelled)
+    };
+    drop(spooled);
+    result
+}
+
+pub fn import_psd_reader<R: std::io::Read + std::io::Seek>(
+    mut reader: R,
+    source_name: &str,
+    limits: &PsdImportLimits,
+    cancelled: &AtomicBool,
+) -> Result<PsdImportOutcome, PsdImportError> {
+    check_cancelled(cancelled)?;
+    match reader.seek(std::io::SeekFrom::End(0)) {
+        Ok(len) => import_psd_seekable_reader(reader, len, source_name, limits, cancelled),
+        Err(seek_err) => {
+            #[cfg(any(unix, windows))]
+            {
+                let _ = seek_err;
+                let dir = psd_spool_directory();
+                import_psd_non_seekable_in(
+                    reader,
+                    source_name,
+                    limits,
+                    cancelled,
+                    &dir,
+                    layer_core::package::spool::SPOOL_CHUNK_BYTES,
+                    layer_core::package::storage_budget::StorageBudget::process(),
+                    layer_core::package::storage_budget::storage_facts_for_path,
+                )
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                Err(PsdImportError::Parse(psd_format::PsdError::Read(
+                    seek_err.to_string(),
+                )))
+            }
+        }
+    }
 }
 
 pub fn import_psd_flattened_image(
@@ -963,15 +1067,74 @@ pub fn import_psd_flattened_image_from_reader<R: std::io::Read + std::io::Seek>(
 ) -> Result<SavedComposite, PsdImportError> {
     use std::io::SeekFrom;
     check_cancelled(cancelled)?;
-    let start = reader
-        .stream_position()
-        .map_err(|e| PsdImportError::Io(e.to_string()))?;
-    let total_end = reader
-        .seek(SeekFrom::End(0))
-        .map_err(|e| PsdImportError::Io(e.to_string()))?;
-    reader
-        .seek(SeekFrom::Start(start))
-        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    let seek_bounds = (|| -> std::io::Result<(u64, u64)> {
+        let start = reader.stream_position()?;
+        let total_end = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(start))?;
+        Ok((start, total_end))
+    })();
+    match seek_bounds {
+        Ok((start, total_end)) => {
+            import_psd_flattened_image_from_seekable(reader, start, total_end, limits, cancelled)
+        }
+        Err(seek_err) => {
+            #[cfg(any(unix, windows))]
+            {
+                let _ = seek_err;
+                let mut header_bytes = [0u8; 26];
+                reader.read_exact(&mut header_bytes).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                        PsdImportError::NotPsd
+                    } else {
+                        PsdImportError::Io(err.to_string())
+                    }
+                })?;
+                if !sniff_psd(&header_bytes) {
+                    return Err(PsdImportError::NotPsd);
+                }
+                let header = Header::from_bytes(&header_bytes).map_err(PsdImportError::Parse)?;
+                preflight_flattened_bytes(0, &header, limits)?;
+                let dir = psd_spool_directory();
+                let spool = layer_core::package::spool::BoundedSpool::new(
+                    layer_core::package::spool::SpoolDestination::Temporary {
+                        directory: &dir,
+                        prefix: "psd-pipe",
+                    },
+                    limits.max_file_bytes,
+                    layer_core::package::spool::SPOOL_CHUNK_BYTES,
+                    layer_core::package::storage_budget::StorageBudget::process(),
+                    layer_core::package::storage_budget::storage_facts_for_path,
+                )
+                .map_err(|err| map_spool_error(err, limits.max_file_bytes))?;
+                let mut chained = std::io::Read::chain(header_bytes.as_slice(), reader);
+                let mut spooled = spool
+                    .copy(&mut chained, cancelled)
+                    .map_err(|err| map_spool_error(err, limits.max_file_bytes))?;
+                let total_end = spooled.written();
+                import_psd_flattened_image_from_seekable(
+                    &mut spooled,
+                    0,
+                    total_end,
+                    limits,
+                    cancelled,
+                )
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                Err(PsdImportError::Io(seek_err.to_string()))
+            }
+        }
+    }
+}
+
+fn import_psd_flattened_image_from_seekable<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    start: u64,
+    total_end: u64,
+    limits: &PsdImportLimits,
+    cancelled: &AtomicBool,
+) -> Result<SavedComposite, PsdImportError> {
+    check_cancelled(cancelled)?;
     let total_len = total_end.saturating_sub(start);
     if total_len < 26 {
         return Err(PsdImportError::NotPsd);

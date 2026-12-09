@@ -10,18 +10,29 @@ use std::time::UNIX_EPOCH;
 pub const MAX_THUMBNAIL_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_THUMBNAIL_CACHE_ENTRIES: usize = 2_000;
 
-const THUMB_MAGIC: &[u8; 4] = b"CTH1";
-const THUMB_HEADER_BYTES: usize = 12;
+const THUMB_MAGIC: &[u8; 4] = b"CTH2";
+const THUMB_HEADER_BYTES: usize = 13;
+const THUMB_FLAG_IMPORT_REPORT: u8 = 1 << 0;
+const THUMB_FLAG_IMPORT_NOTES: u8 = 1 << 1;
 const MAX_CACHE_FILE_BYTES: u64 = (THUMB_HEADER_BYTES + MAX_PREVIEW_BYTES) as u64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedThumbnail {
     pub canvas_size: Option<[u32; 2]>,
+    pub has_import_report: bool,
+    pub has_import_notes: bool,
     pub png: Vec<u8>,
 }
 
 impl CachedThumbnail {
+    pub fn has_png(&self) -> bool {
+        !self.png.is_empty()
+    }
+
     pub fn decode_rgba(&self) -> Result<GalleryDecodedThumb, String> {
+        if self.png.is_empty() {
+            return Err("No cached preview image".into());
+        }
         let preview = Preview::decode(Arc::from(self.png.as_slice()))?;
         let [width, height] = preview.size();
         Ok(GalleryDecodedThumb {
@@ -95,6 +106,20 @@ impl ThumbnailCache {
         canvas_size: Option<[u32; 2]>,
         png: &[u8],
     ) -> Result<(), String> {
+        self.put_with_import_flags(id, modified_ms, bytes, canvas_size, false, false, png)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_with_import_flags(
+        &self,
+        id: &GalleryRef,
+        modified_ms: u64,
+        bytes: u64,
+        canvas_size: Option<[u32; 2]>,
+        has_import_report: bool,
+        has_import_notes: bool,
+        png: &[u8],
+    ) -> Result<(), String> {
         if png.len() > MAX_PREVIEW_BYTES {
             return Ok(());
         }
@@ -105,6 +130,14 @@ impl ThumbnailCache {
         let [w, h] = canvas_size.unwrap_or([0, 0]);
         payload.extend_from_slice(&w.to_le_bytes());
         payload.extend_from_slice(&h.to_le_bytes());
+        let mut flags = 0u8;
+        if has_import_report {
+            flags |= THUMB_FLAG_IMPORT_REPORT;
+        }
+        if has_import_notes {
+            flags |= THUMB_FLAG_IMPORT_NOTES;
+        }
+        payload.push(flags);
         payload.extend_from_slice(png);
         atomic_replace(&path, &payload)?;
         self.evict_over_budget(&path);
@@ -180,9 +213,12 @@ fn read_cache_file(path: &Path) -> Option<CachedThumbnail> {
     }
     let width = u32::from_le_bytes(raw[4..8].try_into().ok()?);
     let height = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+    let flags = raw[12];
     let canvas_size = (width > 0 && height > 0).then_some([width, height]);
     Some(CachedThumbnail {
         canvas_size,
+        has_import_report: (flags & THUMB_FLAG_IMPORT_REPORT) != 0,
+        has_import_notes: (flags & THUMB_FLAG_IMPORT_NOTES) != 0,
         png: raw[THUMB_HEADER_BYTES..].to_vec(),
     })
 }

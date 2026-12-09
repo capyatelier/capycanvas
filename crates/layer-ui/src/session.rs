@@ -6013,6 +6013,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     owner: self.engine.document().owner,
                     epoch: self.state.document_file.epoch,
                     repeat,
+                    initial_format: None,
                 })?;
                 Ok((DOCUMENT | HOST, false))
             }

@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::{Arc, Mutex, OnceLock}};
 
 pub const STORAGE_UNAVAILABLE: &str = "Drawing storage does not have enough available space";
+pub const RESERVE_HEADROOM: u64 = super::session_store::PACK_BYTES + super::MAX_RANGE_BYTES as u64;
 #[cfg(not(target_arch="wasm32"))]
 pub(crate) fn storage_error(error:std::io::Error)->String {
     let full=error.kind()==std::io::ErrorKind::StorageFull;
@@ -48,6 +49,9 @@ impl StorageBudget {
     pub fn removal(&self,scope:&str)->(u64,u64) {
         self.0.lock().unwrap().volumes.get(scope).map_or((0,0),|volume|(volume.removed_bytes,volume.removal_epoch))
     }
+    pub fn record_removed(&self, scope: &str, bytes: u64) {
+        self.removed(scope, bytes);
+    }
     fn removed(&self,scope:&str,bytes:u64) {
         if bytes==0 {return;}
         let mut state=self.0.lock().unwrap();state.epoch=state.epoch.checked_add(1).expect("storage epoch exhausted");let epoch=state.epoch;
@@ -82,6 +86,15 @@ impl StorageBudget {
         let written = volume.written.iter().fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes));
         Some(volume.facts.available_bytes?.saturating_sub(written).saturating_sub(volume.reserved))
     }
+    #[cfg(test)]
+    pub(crate) fn written_entries(&self, scope: &str) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .volumes
+            .get(scope)
+            .map_or(0, |volume| volume.written.len())
+    }
 }
 impl StorageReservation {
     pub fn written(&mut self, bytes: u64) -> Result<(), String> {
@@ -97,11 +110,15 @@ pub(crate) async fn remove(io:&dyn super::store_io::FileTransport,name:&str)->Re
     StorageBudget::process().removed(&removed.scope,removed.bytes);
     Ok(())
 }
+#[cfg(not(target_arch = "wasm32"))]
+pub fn storage_facts_for_path(path: &std::path::Path) -> Result<StorageFacts, String> {
+    super::store_io::native_storage_facts(path)
+}
 pub async fn reserve(io: &dyn super::store_io::FileTransport, bytes: u64) -> Result<StorageReservation, String> {
     let facts = io.storage_facts().await?;
     let budget = StorageBudget::process();
     let scope = facts.scope.clone(); budget.publish(facts);
-    match budget.admit(&scope, bytes, super::session_store::PACK_BYTES + super::MAX_RANGE_BYTES as u64) {
+    match budget.admit(&scope, bytes, RESERVE_HEADROOM) {
         StorageAdmission::Granted(token) => Ok(token),
         StorageAdmission::NeedsFacts => Err(STORAGE_UNAVAILABLE.into()),
         StorageAdmission::Refused => Err(STORAGE_UNAVAILABLE.into()),

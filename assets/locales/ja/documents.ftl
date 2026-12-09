@@ -456,3 +456,5 @@ documents-import-report-note-blend-dissolve = ディザ合成は通常として�
 documents-import-report-note-blend-darker-color = カラー比較（暗）は比較（暗）として読み込まれました。
 documents-import-report-note-blend-lighter-color = カラー比較（明）は比較（明）として読み込まれました。
 documents-import-report-note-blend-unknown = 非対応の描画モードは通常として読み込まれました。
+documents-psd-first-save-notice = 作品（{ $location }）に保存しました。元の PSD ファイルは変更されていません。
+documents-export-psd-action = PSD を書き出す…

@@ -455,3 +455,5 @@ documents-import-report-note-blend-dissolve = Dissolve đã được nhập thà
 documents-import-report-note-blend-darker-color = Darker Color đã được nhập thành Làm tối.
 documents-import-report-note-blend-lighter-color = Lighter Color đã được nhập thành Làm sáng.
 documents-import-report-note-blend-unknown = Chế độ hòa trộn không được hỗ trợ đã được nhập thành Thường.
+documents-psd-first-save-notice = Đã lưu vào Bản vẽ ({ $location }). Tệp PSD gốc không thay đổi.
+documents-export-psd-action = Xuất PSD…

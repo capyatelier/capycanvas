@@ -772,6 +772,240 @@ fn policy_unicode_case_collisions_never_overwrite_across_save_duplicate_import_m
             assert_eq!(same_dir[0].1.entry.0, "Studies/One.capy");
         }
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn make_backend(primary: &Path, fallback: Option<&Path>, cache: &Path) -> NativeGalleryBackend {
+    let mut roots = vec![GalleryFolderRoot {
+        id: FolderId::primary(),
+        role: FolderRole::Primary,
+        kind: GalleryFolderKind::Documents { folder_name: None },
+        path: primary.to_path_buf(),
+        access_override: None,
+    }];
+    if let Some(fb) = fallback {
+        roots.push(GalleryFolderRoot {
+            id: FolderId::fallback(),
+            role: FolderRole::Fallback,
+            kind: GalleryFolderKind::OnDevice,
+            path: fb.to_path_buf(),
+            access_override: None,
+        });
+    }
+    NativeGalleryBackend::new(roots, ThumbnailCache::new(cache.to_path_buf()))
+}
+
+#[test]
+fn native_backend_caches_import_flags_without_preview_across_cloud_eviction() {
+    use layer_core::authored::{
+        ImportDocumentExtras, ImportNoteRecord, ImportReportItem, ImportReportKind,
+        ImportReportRecord, ImportStyleKind,
+    };
+
+    let dir = temp_dir("previewless-evicted-flags");
+    let primary = dir.join("primary");
+    let cache = dir.join("cache");
+    let evicted = Arc::new(AtomicBool::new(false));
+    let evicted_flag = evicted.clone();
+    let backend = make_backend(&primary, None, &cache).with_cloud_probe(Arc::new(move |_| {
+        if evicted_flag.load(Ordering::Acquire) {
+            CloudState::Evicted
+        } else {
+            CloudState::Local
+        }
+    }));
+
+    let mut document = Document::new(
+        PortableId::random(),
+        640,
+        480,
+        DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+    );
+    let layer_handle = document.working.occurrence.unwrap();
+    let layer_id = document.artwork.occurrences.id(layer_handle).unwrap();
+    document
+        .artwork
+        .import_reports
+        .insert(
+            PortableId::random(),
+            ImportReportRecord {
+                composition: document.artwork.root,
+                source_name: "Previewless.psd".into(),
+                items: vec![ImportReportItem {
+                    kind: ImportReportKind::LayerStyle {
+                        style: ImportStyleKind::DropShadow,
+                    },
+                    layer_name: Some("Layer 1".into()),
+                    occurrence_id: Some(layer_id),
+                    hidden: false,
+                    fonts: Vec::new(),
+                }],
+                extras: ImportDocumentExtras::default(),
+                has_saved_composite: false,
+            },
+        )
+        .unwrap();
+    document
+        .artwork
+        .import_notes
+        .insert(
+            PortableId::random(),
+            ImportNoteRecord {
+                occurrence: layer_handle,
+                items: vec![ImportReportKind::LayerStyle {
+                    style: ImportStyleKind::DropShadow,
+                }],
+            },
+        )
+        .unwrap();
+    let capture = Editor::new(document).capture(1, Default::default()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let prepared = PreparedPackage::prepare(&capture, None, &cancel).unwrap();
+    let mut pkg = Vec::new();
+    prepared.write(&mut pkg, &cancel).unwrap();
+
+    let id = block(backend.create_unique_entry(&FolderId::primary(), None, "Previewless")).unwrap();
+    let saved = write_pkg(&backend, &id, None, "Desktop", pkg).unwrap();
+
+    let first_list = block(backend.list(100)).unwrap();
+    assert_eq!(first_list.entries.len(), 1);
+    assert_eq!(first_list.entries[0].drawing.canvas_size, Some([640, 480]));
+    assert!(first_list.entries[0].drawing.has_import_report);
+    assert!(first_list.entries[0].drawing.has_import_notes);
+
+    fs::write(saved.local_path.as_ref().unwrap(), b"evicted-placeholder").unwrap();
+    evicted.store(true, Ordering::Release);
+
+    let second_list = block(backend.list(200)).unwrap();
+    assert_eq!(second_list.entries[0].drawing.cloud, CloudState::Evicted);
+    assert_eq!(second_list.entries[0].drawing.canvas_size, Some([640, 480]));
+    assert!(second_list.entries[0].drawing.has_import_report);
+    assert!(second_list.entries[0].drawing.has_import_notes);
+    assert!(block(backend.read_thumbnail(&id, saved.modified_ms, saved.bytes)).unwrap().is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn staged_publish_reuses_same_file_on_collision_and_cleans_up_on_pre_rename_cancel() {
+    let dir = temp_dir("staged-publish");
+    let primary = dir.join("primary");
+    let cache = dir.join("cache");
+    fs::create_dir_all(&primary).unwrap();
+    let backend = make_backend(&primary, None, &cache);
+
+    let payload = sample_package_bytes([64, 64], [10, 20, 30, 255]);
+    let GalleryStageTarget { dir: stage_dir, stack } = block(backend.stage_dir(&FolderId::primary(), None)).unwrap();
+    let stage_dir = stage_dir.expect("native backend stages in a directory");
+    let (mut staged, file) = StagedGalleryFile::create_in_dir(FolderId::primary(), stack, &stage_dir).unwrap();
+    let fp = {
+        let mut fp_writer = FingerprintWriter::new(&file);
+        fp_writer.write_all(&payload).unwrap();
+        fp_writer.flush().unwrap();
+        fp_writer.finish()
+    };
+    staged.sync(&file).unwrap();
+    drop(file);
+    let staged_path = staged.path().unwrap().to_path_buf();
+    assert!(staged_path.exists());
+    assert!(
+        staged_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+    );
+
+    let mut raced = false;
+    let saved = block(backend.publish_staged_file(&mut staged, "Collision", fp, &mut || {
+        if !raced {
+            raced = true;
+            fs::write(primary.join("Collision.capy"), b"occupant").unwrap();
+        }
+        Ok(())
+    }))
+    .unwrap();
+    assert_eq!(saved.name, "Collision 2");
+    assert_eq!(fs::read(primary.join("Collision.capy")).unwrap(), b"occupant");
+    assert_eq!(fs::read(saved.local_path.as_ref().unwrap()).unwrap(), payload);
+    assert!(!staged_path.exists());
+
+    let GalleryStageTarget { dir: stage_dir2, stack: stack2 } = block(backend.stage_dir(&FolderId::primary(), None)).unwrap();
+    let (mut cancelled_staged, file2) =
+        StagedGalleryFile::create_in_dir(FolderId::primary(), stack2, stage_dir2.as_deref().unwrap()).unwrap();
+    let fp2 = {
+        let mut fp_writer2 = FingerprintWriter::new(&file2);
+        fp_writer2.write_all(&payload).unwrap();
+        fp_writer2.flush().unwrap();
+        fp_writer2.finish()
+    };
+    cancelled_staged.sync(&file2).unwrap();
+    drop(file2);
+    let cancelled_path = cancelled_staged.path().unwrap().to_path_buf();
+    let err = block(backend.publish_staged_file(
+        &mut cancelled_staged,
+        "NeverPublished",
+        fp2,
+        &mut || Err(GalleryBackendError::Io("Cancelled".into())),
+    ))
+    .unwrap_err();
+    drop(cancelled_staged);
+    assert!(matches!(err, GalleryBackendError::Io(_)));
+    assert!(!primary.join("NeverPublished.capy").exists());
+    assert!(!cancelled_path.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn staged_publish_requires_sync_and_never_reopens_staged_file() {
+    let dir = temp_dir("staged-sync-no-reopen");
+    let primary = dir.join("primary");
+    let cache = dir.join("cache");
+    fs::create_dir_all(&primary).unwrap();
+    let backend = make_backend(&primary, None, &cache);
+    let payload = sample_package_bytes([64, 64], [15, 25, 35, 255]);
+
+    let GalleryStageTarget { dir: stage_dir, stack } = block(backend.stage_dir(&FolderId::primary(), None)).unwrap();
+    let stage_dir = stage_dir.unwrap();
+    let (mut unsynced, file) = StagedGalleryFile::create_in_dir(FolderId::primary(), stack.clone(), &stage_dir).unwrap();
+    let fp = {
+        let mut writer = FingerprintWriter::new(&file);
+        writer.write_all(&payload).unwrap();
+        writer.flush().unwrap();
+        writer.finish()
+    };
+    drop(file);
+    let unsynced_path = unsynced.path().unwrap().to_path_buf();
+    let err = block(backend.publish_staged_file(&mut unsynced, "Unsynced", fp.clone(), &mut || Ok(()))).unwrap_err();
+    drop(unsynced);
+    assert!(matches!(err, GalleryBackendError::Invalid(_)));
+    assert!(!primary.join("Unsynced.capy").exists());
+    assert!(!unsynced_path.exists());
+
+    let (mut synced, file) = StagedGalleryFile::create_in_dir(FolderId::primary(), stack, &stage_dir).unwrap();
+    let fp = {
+        let mut writer = FingerprintWriter::new(&file);
+        writer.write_all(&payload).unwrap();
+        writer.flush().unwrap();
+        writer.finish()
+    };
+    synced.sync(&file).unwrap();
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(synced.path().unwrap(), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let saved = block(backend.publish_staged_file(&mut synced, "SyncedNoReopen", fp, &mut || Ok(())))
+        .expect("synced staged file must publish without reopening the staged path");
+    let dest = saved.local_path.as_ref().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dest, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(saved.name, "SyncedNoReopen");
+    assert_eq!(fs::read(dest).unwrap(), payload);
 
     let _ = fs::remove_dir_all(&dir);
 }

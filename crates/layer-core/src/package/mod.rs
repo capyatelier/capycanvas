@@ -36,5 +36,7 @@ pub mod transfer;
 pub mod session;
 pub mod store_io;
 pub mod storage_budget;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod spool;
 
 pub mod session_store;

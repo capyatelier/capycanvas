@@ -342,4 +342,8 @@ pub mod gallery {
     pub const EMPTY_BUTTON_WIDTH: f32 = 184.0;
     pub const RENAME_FIELD_HEIGHT: f32 = 28.0;
     pub const RENAME_ERROR_HEIGHT: f32 = 16.0;
+    pub const IMPORT_PROGRESS_HEIGHT: f32 = 46.0;
+    pub const IMPORT_PROGRESS_BAR_HEIGHT: f32 = 5.0;
+    pub const IMPORT_PROGRESS_BAR_MIN_WIDTH: f32 = 80.0;
+    pub const IMPORT_NOTE_BADGE_SIZE: f32 = 18.0;
 }

@@ -22,6 +22,8 @@ pub enum PsdImportError {
     UnsupportedColorProfile(String),
     #[error("Document exceeds the available memory budget ({estimated_bytes} bytes estimated, {budget_bytes} bytes available)")]
     MemoryLimitExceeded { estimated_bytes: u64, budget_bytes: u64 },
+    #[error("{}", layer_core::package::storage_budget::STORAGE_UNAVAILABLE)]
+    StorageUnavailable,
     #[error("Open Photoshop files as a drawing, or drop them on Drawings to import them.")]
     NoMergedImage,
     #[error("Imported document failed validation: {0}")]

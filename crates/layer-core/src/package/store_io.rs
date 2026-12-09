@@ -103,7 +103,7 @@ mod native {
             String::from_utf16(&volume[..end]).map_err(|_|"Invalid drawing storage volume".into())
         }
     }
-    fn storage_facts(path:&std::path::Path)->Result<super::super::storage_budget::StorageFacts,String> {
+    pub(crate) fn storage_facts(path:&std::path::Path)->Result<super::super::storage_budget::StorageFacts,String> {
         use super::super::storage_budget::{StorageBudget,StorageFacts};
         let epoch=StorageBudget::process().sample_epoch();let path=existing_path(path)?;let scope=storage_scope(path)?;
         #[cfg(unix)]
@@ -208,6 +208,8 @@ mod native {
 }
 #[cfg(not(target_arch="wasm32"))]
 pub use native::NativeTransport;
+#[cfg(not(target_arch="wasm32"))]
+pub(crate) use native::storage_facts as native_storage_facts;
 
 #[cfg(all(test,not(target_arch="wasm32")))]
 mod tests {

@@ -75,6 +75,7 @@ pub fn detect_brush_format(bytes: &[u8], file_name: &str) -> Option<BrushFileFor
         }
         return is_ext(file_name, &["capybrushes"]).then_some(BrushFileFormat::CapyBrushes);
     }
+    if bytes.starts_with(b"8BPS") { return None; }
     if looks_like_abr(bytes) { return Some(BrushFileFormat::Abr); }
     if is_ext(file_name, &["capybrushes"]) { Some(BrushFileFormat::CapyBrushes) }
     else if is_ext(file_name, &["abr"]) { Some(BrushFileFormat::Abr) }

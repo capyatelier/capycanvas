@@ -494,3 +494,5 @@ documents-import-report-note-blend-dissolve = Disolver se importó como Normal.
 documents-import-report-note-blend-darker-color = Color más oscuro se importó como Oscurecer.
 documents-import-report-note-blend-lighter-color = Color más claro se importó como Aclarar.
 documents-import-report-note-blend-unknown = Modo de fusión no compatible se importó como Normal.
+documents-psd-first-save-notice = Guardado en Dibujos ({ $location }). El archivo PSD no se modificó.
+documents-export-psd-action = Exportar PSD…

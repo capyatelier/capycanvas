@@ -27,6 +27,9 @@ pub fn encode_psd_import_error(err: &layer_psd::PsdImportError, place: bool) -> 
         layer_psd::PsdImportError::MemoryLimitExceeded { .. }
         | layer_psd::PsdImportError::UnsupportedDimension { .. }
         | layer_psd::PsdImportError::UnsupportedLayerCount { .. } => PSD_ERROR_TOO_LARGE.into(),
+        layer_psd::PsdImportError::StorageUnavailable => {
+            layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into()
+        }
         layer_psd::PsdImportError::UntaggedCmyk => PSD_ERROR_CMYK_UNTAGGED.into(),
         layer_psd::PsdImportError::NotPsd
         | layer_psd::PsdImportError::Parse(_)
@@ -542,6 +545,28 @@ pub fn format_layer_import_note(
         dismiss_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_DISMISS),
         accessible_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOTES_LABEL),
     })
+}
+
+pub fn format_import_report_short_summary(report: &ImportReportRecord, l: &Localizer) -> String {
+    const MAX_PHRASES: usize = 3;
+    let mut phrases: Vec<String> = Vec::new();
+    for group in [ImportReportGroup::NotImported, ImportReportGroup::Converted] {
+        for item in report.items_in(group) {
+            let (_, title, _) = kind_row_key_and_title(&item.kind, l);
+            if !title.is_empty() && !phrases.contains(&title) {
+                phrases.push(title);
+                if phrases.len() >= MAX_PHRASES {
+                    return phrases.join(", ");
+                }
+            }
+        }
+    }
+    if phrases.is_empty()
+        && let Some(extras) = format_extras_line(&report.extras, l)
+    {
+        return extras;
+    }
+    phrases.join(", ")
 }
 
 pub fn format_extras_line(extras: &ImportDocumentExtras, l: &Localizer) -> Option<String> {

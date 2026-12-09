@@ -1155,7 +1155,7 @@ pub(crate) fn gallery_tile_paper_rect(
         .or(fallback_slot_zero.then_some(0))?;
     let chrome = state.window_chrome.chrome();
     let phone = resolved.is_some_and(|r| r.phone.is_some());
-    let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_sidebar(
+    let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_progress(
         viewport,
         chrome.insets.safe_area,
         chrome.insets.keyboard.bottom,
@@ -1164,6 +1164,7 @@ pub(crate) fn gallery_tile_paper_rect(
         snap.gallery.select_mode || matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Trash),
         snap.gallery.banner.is_some(),
         snap.gallery.trash_note.is_some(),
+        snap.gallery.import_progress.is_some(),
         snap.gallery.items.len().max(slot_index + 1),
         state.gallery_sidebar_progress,
     );

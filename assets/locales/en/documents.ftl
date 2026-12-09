@@ -494,3 +494,5 @@ documents-import-report-note-blend-dissolve = Dissolve was imported as Normal.
 documents-import-report-note-blend-darker-color = Darker Color was imported as Darken.
 documents-import-report-note-blend-lighter-color = Lighter Color was imported as Lighten.
 documents-import-report-note-blend-unknown = Unsupported blend mode was imported as Normal.
+documents-psd-first-save-notice = Saved to Drawings ({ $location }). The PSD file is unchanged.
+documents-export-psd-action = Export PSD…

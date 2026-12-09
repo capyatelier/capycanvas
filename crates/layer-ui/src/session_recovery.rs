@@ -97,10 +97,21 @@ pub struct SessionDocumentState {
     pub gallery: Option<crate::DocumentOrigin>,
     #[serde(default,skip_serializing_if="std::ops::Not::not",deserialize_with="deserialize_lenient_bool")]
     pub pending_import: bool,
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="deserialize_lenient_opt_string")]
+    pub pending_import_source: Option<String>,
+    #[serde(default,skip_serializing_if="std::ops::Not::not",deserialize_with="deserialize_lenient_bool")]
+    pub pending_import_mark_seen: bool,
 }
 fn deserialize_lenient_bool<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<bool,D::Error> {
     let value=serde_json::Value::deserialize(deserializer)?;
     Ok(value.as_bool().unwrap_or(false))
+}
+fn deserialize_lenient_opt_string<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<String>,D::Error> {
+    let value=serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
+        .map(str::to_owned))
 }
 fn deserialize_saved_rasters<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<u64>,D::Error> {
     let value=serde_json::Value::deserialize(deserializer)?;
@@ -269,6 +280,8 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.state.document_file.location=restore.state.location;
         self.state.document_file.origin=restore.state.gallery.unwrap_or(crate::DocumentOrigin::External);
         self.files.pending_import=restore.state.pending_import && matches!(self.state.document_file.origin, crate::DocumentOrigin::GalleryPending);
+        self.files.pending_import_source=restore.state.pending_import_source.filter(|_| self.state.document_file.origin.is_gallery());
+        self.files.pending_import_mark_seen=restore.state.pending_import_mark_seen && matches!(self.state.document_file.origin, crate::DocumentOrigin::GalleryPending);
         self.files.saved_composite=None;
         self.files.psd_source_name=None;
         self.files.import_report.reset();

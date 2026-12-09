@@ -24,6 +24,9 @@ fn drawing(folder: FolderId, path: &str, name: &str, stack: Option<&str>, modifi
         open_tab: None,
         deleted_ms: None,
         original_stack: None,
+        has_import_report: false,
+        has_import_notes: false,
+        importing: false,
     }
 }
 
@@ -547,6 +550,9 @@ fn gallery_empty_state_waits_for_listing_saves_creation_and_pending_tiles() {
         open_tab: Some(7),
         deleted_ms: None,
         original_stack: None,
+        has_import_report: false,
+        has_import_notes: false,
+        importing: false,
     });
     let view = state.view(caps, true, &en);
     assert!(!view.empty);
@@ -977,4 +983,246 @@ fn saved_added_folders_settings_ignore_unknown_fields_and_drop_unreadable_entrie
     let legacy: crate::Settings = serde_json::from_str(r#"{"version": 1}"#).expect("legacy settings");
     assert!(!legacy.gallery_sidebar_hidden);
     assert!(legacy.gallery_added_folders.is_empty());
+}
+
+#[test]
+fn gallery_import_batch_grouping_counts_show_all_and_system_file_skipping() {
+    let en = Localizer::shared(UiLanguage::English);
+    let make_ref = |name: &str| GalleryRef {
+        folder: FolderId::primary(),
+        entry: GalleryEntryId::new(name).unwrap(),
+    };
+
+    assert!(is_system_import_file(".DS_Store"));
+    assert!(is_system_import_file("/tmp/folder/.DS_Store"));
+    assert!(is_system_import_file("Thumbs.db"));
+    assert!(is_system_import_file("._Poster.psd"));
+    assert!(is_system_import_file("sub\\._Layer.psb"));
+    assert!(!is_system_import_file("Poster.psd"));
+    assert!(!is_system_import_file("Poster.psb"));
+    assert!(!is_system_import_file("notes.txt"));
+
+    assert_eq!(classify_import_file_kind("art.psd", b""), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("big.PSB", b""), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("sketch.capy", b""), GalleryImportFileKind::Capy);
+    assert_eq!(classify_import_file_kind("photo.png", b""), GalleryImportFileKind::Image);
+    assert_eq!(classify_import_file_kind("mystery", b"8BPS\x00\x01"), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("brushes.abr", b"8BPS\x00\x01"), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("future.png", b"8BPS\x00\x09"), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("brushes.abr", b"\x00\x06\x00\x018BIMsamp"), GalleryImportFileKind::Unsupported);
+    assert_eq!(classify_import_file_kind("notes.txt", b"hello"), GalleryImportFileKind::Unsupported);
+
+    let result = GalleryImportBatchResult {
+        files: vec![
+            GalleryImportFileOutcome::ImportedWithChanges {
+                target: make_ref("A.capy"),
+                name: "A".into(),
+                summary: "Knockout".into(),
+                has_notes: true,
+            },
+            GalleryImportFileOutcome::ImportedWithChanges {
+                target: make_ref("B.capy"),
+                name: "B".into(),
+                summary: "Blend If".into(),
+                has_notes: true,
+            },
+            GalleryImportFileOutcome::ImportedWithChanges {
+                target: make_ref("C.capy"),
+                name: "C".into(),
+                summary: "Layer styles".into(),
+                has_notes: true,
+            },
+            GalleryImportFileOutcome::ImportedWithChanges {
+                target: make_ref("D.capy"),
+                name: "D".into(),
+                summary: "Text as pixels".into(),
+                has_notes: true,
+            },
+            GalleryImportFileOutcome::ImportedClean {
+                target: make_ref("Clean1.capy"),
+                name: "Clean 1".into(),
+            },
+            GalleryImportFileOutcome::ImportedClean {
+                target: make_ref("Clean2.capy"),
+                name: "Clean 2".into(),
+            },
+            GalleryImportFileOutcome::Failed {
+                file_name: "cmyk.psd".into(),
+                reason: "CMYK file without a color profile".into(),
+            },
+            GalleryImportFileOutcome::Failed {
+                file_name: "old.psd".into(),
+                reason: "The file is damaged".into(),
+            },
+            GalleryImportFileOutcome::Cancelled {
+                file_name: "late.psd".into(),
+            },
+            GalleryImportFileOutcome::Unsupported {
+                file_name: "notes.txt".into(),
+            },
+        ],
+        cancelled: true,
+    };
+
+    assert_eq!(result.imported_count(), 6);
+    assert_eq!(result.total_files(), 10);
+
+    let mut summary = GalleryImportSummaryState::new(result);
+    let view = summary.view(&en);
+    assert_eq!(view.title, "Imported 6 drawings");
+    assert_eq!(view.subtitle, "From 10 files");
+    assert_eq!(view.groups.iter().map(|g| g.count).sum::<usize>(), 10);
+
+    let with_changes = view.groups.iter().find(|g| g.kind == GalleryImportGroupKind::WithChanges).unwrap();
+    assert!(with_changes.warning);
+    assert!(with_changes.expanded);
+    assert_eq!(with_changes.count, 4);
+    assert_eq!(with_changes.items.len(), GALLERY_IMPORT_SUMMARY_COLLAPSED_LIMIT);
+    assert_eq!(with_changes.show_all_label.as_deref(), Some("Show All 4"));
+    assert!(with_changes.items.iter().all(|i| i.target.is_some() && i.open_report));
+
+    let clean = view.groups.iter().find(|g| g.kind == GalleryImportGroupKind::WithAllLayers).unwrap();
+    assert!(!clean.warning);
+    assert!(!clean.expanded);
+    assert_eq!(clean.count, 2);
+    assert!(clean.items.iter().all(|i| i.target.is_some() && !i.open_report));
+
+    let failed = view.groups.iter().find(|g| g.kind == GalleryImportGroupKind::CouldNotImport).unwrap();
+    assert!(failed.expanded);
+    assert_eq!(failed.count, 3);
+    assert!(failed.items.iter().all(|i| i.target.is_none() && !i.open_report));
+    assert_eq!(failed.items[0].detail, "CMYK file without a color profile");
+    assert_eq!(failed.items[1].detail, "The file is damaged");
+    assert!(!failed.items[2].detail.is_empty());
+
+    let unsupported = view.groups.iter().find(|g| g.kind == GalleryImportGroupKind::NotDrawingsOrImages).unwrap();
+    assert!(!unsupported.expanded);
+    assert_eq!(unsupported.count, 1);
+    assert!(unsupported.items.iter().all(|i| i.target.is_none()));
+
+    summary.show_all_group(GalleryImportGroupKind::WithChanges);
+    let expanded = summary.view(&en);
+    let with_changes = expanded.groups.iter().find(|g| g.kind == GalleryImportGroupKind::WithChanges).unwrap();
+    assert_eq!(with_changes.items.len(), 4);
+    assert!(with_changes.show_all_label.is_none());
+
+    summary.toggle_group(GalleryImportGroupKind::WithAllLayers);
+    assert!(
+        summary
+            .view(&en)
+            .groups
+            .iter()
+            .find(|g| g.kind == GalleryImportGroupKind::WithAllLayers)
+            .unwrap()
+            .expanded
+    );
+}
+
+#[test]
+fn seen_import_reports_is_lenient_deduplicates_and_enforces_cap() {
+    assert_eq!(SeenImportReports::parse_lenient(b"not json"), SeenImportReports::default());
+    assert_eq!(SeenImportReports::parse_lenient(b"{}"), SeenImportReports::default());
+    let mixed = br#"{"seen":["doc-1","",123,null,"bad\nid","doc-1","doc-2"],"future_field":true}"#;
+    let parsed = SeenImportReports::parse_lenient(mixed);
+    assert_eq!(parsed.seen, vec!["doc-1".to_string(), "doc-2".to_string()]);
+    assert!(parsed.contains("doc-1"));
+    assert!(!parsed.contains("missing"));
+
+    let mut store = parsed;
+    assert!(!store.mark_seen("doc-1"));
+    assert!(store.mark_seen("doc-3"));
+    let roundtrip = SeenImportReports::parse_lenient(&store.to_bytes().unwrap());
+    assert_eq!(roundtrip, store);
+
+    let mut capped = SeenImportReports::default();
+    for i in 0..(MAX_SEEN_IMPORT_REPORTS + 5) {
+        assert!(capped.mark_seen(format!("doc-{i}")));
+    }
+    assert_eq!(capped.seen.len(), MAX_SEEN_IMPORT_REPORTS);
+    assert!(!capped.contains("doc-0"));
+    assert!(capped.contains(&format!("doc-{}", MAX_SEEN_IMPORT_REPORTS + 4)));
+}
+
+#[test]
+fn seen_import_reports_stays_within_read_cap_at_entry_limit_and_reloads_intact() {
+    use std::io::Read;
+
+    let mut store = SeenImportReports::default();
+    let mut ids = Vec::with_capacity(MAX_SEEN_IMPORT_REPORTS);
+    for _ in 0..MAX_SEEN_IMPORT_REPORTS {
+        let id = layer_core::PortableId::random().to_string();
+        assert!(store.mark_seen(id.clone()));
+        ids.push(id);
+    }
+    assert_eq!(store.seen.len(), MAX_SEEN_IMPORT_REPORTS);
+
+    let encoded = store.to_bytes().unwrap();
+    assert!(
+        encoded.len() as u64 <= MAX_SEEN_IMPORT_REPORTS_BYTES,
+        "persisted store ({} bytes) must never exceed read cap ({} bytes)",
+        encoded.len(),
+        MAX_SEEN_IMPORT_REPORTS_BYTES
+    );
+    let mut limited_bytes = Vec::new();
+    std::io::Cursor::new(&encoded)
+        .take(MAX_SEEN_IMPORT_REPORTS_BYTES)
+        .read_to_end(&mut limited_bytes)
+        .unwrap();
+    let reloaded = SeenImportReports::parse_lenient(&limited_bytes);
+    assert_eq!(reloaded.seen.len(), MAX_SEEN_IMPORT_REPORTS);
+    assert_eq!(reloaded, store);
+    assert!(reloaded.contains(&ids[0]));
+    assert!(reloaded.contains(ids.last().unwrap()));
+
+    let extra = layer_core::PortableId::random().to_string();
+    assert!(store.mark_seen(extra.clone()));
+    assert_eq!(store.seen.len(), MAX_SEEN_IMPORT_REPORTS);
+    assert!(!store.contains(&ids[0]));
+    assert!(store.contains(&extra));
+
+    let mut overfilled = SeenImportReports::default();
+    for i in 0..(MAX_SEEN_IMPORT_REPORTS * 2) {
+        overfilled.seen.push(format!("01234567-89ab-cdef-0123-{i:012}"));
+    }
+    let bounded = overfilled.to_bytes().unwrap();
+    assert!(bounded.len() as u64 <= MAX_SEEN_IMPORT_REPORTS_BYTES);
+    let parsed_bounded = SeenImportReports::parse_lenient(&bounded);
+    assert_eq!(parsed_bounded.seen.len(), MAX_SEEN_IMPORT_REPORTS);
+    assert!(parsed_bounded.contains(&format!(
+        "01234567-89ab-cdef-0123-{:012}",
+        MAX_SEEN_IMPORT_REPORTS * 2 - 1
+    )));
+}
+
+#[test]
+fn psd_first_save_notice_raises_export_psd_action_with_new_suggested_name() {
+    let mut s = crate::session::test_support::session(Platform::Gtk);
+    s.raise_psd_first_save_notice("Drawings".into(), "Poster 2.psd".into());
+    let notice = s.state().notice.as_ref().expect("first save notice").clone();
+    assert!(notice.text.contains("Drawings"));
+    assert!(notice.text.contains("PSD"));
+    let export_action = notice
+        .actions
+        .iter()
+        .find(|a| a.id == crate::NoticeActionId::ExportPsd)
+        .expect("Export PSD action");
+    assert_eq!(export_action.label, "Export PSD…");
+
+    let _ = s
+        .dispatch(crate::UiAction::Notice {
+            id: notice.id,
+            accept: true,
+            action: Some(crate::NoticeActionId::ExportPsd),
+        })
+        .unwrap();
+    let req = s
+        .state()
+        .requests
+        .iter()
+        .find_map(|r| match s.document_request(r.id).ok()? {
+            crate::DocumentRequest::Export { name, initial_format, .. } => Some((name.clone(), *initial_format)),
+            _ => None,
+        })
+        .expect("export request from Export PSD notice action");
+    assert_eq!(req, ("Poster 2.psd".to_string(), Some(crate::ExportFormat::Psd)));
 }

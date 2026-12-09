@@ -2464,8 +2464,8 @@ pub mod import_report;
 pub use import_report::{
     IMPORT_REPORT_DIALOG_SIZE, ImportCompareBarView, ImportReportAction, ImportReportLayerEntry,
     ImportReportRowView, ImportReportSectionView, ImportReportView, LayerImportNoteView,
-    PSD_ERROR_PLACE_NO_IMAGE, PSD_ERROR_TOO_LARGE, encode_psd_import_error, localize_psd_error,
-    psd_import_error_message_id,
+    PSD_ERROR_PLACE_NO_IMAGE, PSD_ERROR_TOO_LARGE, encode_psd_import_error,
+    format_import_report_short_summary, localize_psd_error, psd_import_error_message_id,
 };
 pub use layer_color::{DocumentInfo, InspectedDocumentInfo};
 pub mod color_feature_error;

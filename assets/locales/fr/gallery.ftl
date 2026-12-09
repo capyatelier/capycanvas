@@ -82,3 +82,20 @@ gallery-sidebar-reconnect = Reconnecter
 gallery-sidebar-not-connected = Non connecté
 gallery-action-new-folder = Nouveau dossier
 gallery-action-new-folder-prompt = Nouveau dossier…
+gallery-import-progress = Importation { $current } sur { $total }
+gallery-import-tile-pending = Importation…
+gallery-import-summary-title = { $count ->
+    [one] { $count } dessin importé
+   *[other] { $count } dessins importés
+}
+gallery-import-summary-subtitle = { $count ->
+    [one] À partir de { $count } fichier
+   *[other] À partir de { $count } fichiers
+}
+gallery-import-summary-with-changes = Avec modifications
+gallery-import-summary-with-all-layers = Avec tous les calques
+gallery-import-summary-failed = Importation impossible
+gallery-import-summary-unsupported = Ni dessins ni images
+gallery-import-summary-show-all = Afficher les { $count }
+gallery-import-reason-cancelled = Annulé
+gallery-import-reason-unsupported = Ni un dessin ni une image.

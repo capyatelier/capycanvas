@@ -96,6 +96,9 @@ impl StorageRoots {
     pub fn file_dialogs(&self) -> PathBuf {
         self.state.join("file-dialogs")
     }
+    pub fn import_reports_seen(&self) -> PathBuf {
+        self.state.join("import-reports-seen.json")
+    }
     /// The latest copied image other apps read; it outlives the process that copied it.
     pub fn clipboard(&self) -> PathBuf {
         self.cache.join("clipboard")
@@ -228,6 +231,7 @@ mod tests {
             roots.papers(),
             roots.sessions(),
             roots.file_dialogs(),
+            roots.import_reports_seen(),
             roots.clipboard(),
             roots.shaders(),
             roots.thumbnails(),

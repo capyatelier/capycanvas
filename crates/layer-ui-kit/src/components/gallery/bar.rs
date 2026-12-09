@@ -16,8 +16,8 @@ use crate::metrics::gallery as gm;
 use crate::{CapyButton, CapyTheme, CapyWindowControl, GalleryTokens};
 
 use super::{
-    GalleryBannerSpec, GalleryLayoutSpec, GalleryMount, GalleryPart, GalleryScreenContent,
-    button_node, menu_button_node,
+    GalleryBannerSpec, GalleryImportProgressSpec, GalleryLayoutSpec, GalleryMount, GalleryPart,
+    GalleryScreenContent, button_node, menu_button_node,
 };
 
 struct ActionChip<'a> {
@@ -873,6 +873,119 @@ pub(crate) fn paint_trash_note<T, O>(
         .finish();
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_import_progress<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    theme: &CapyTheme,
+    tokens: &GalleryTokens,
+    rect: Rect,
+    safe_area: EdgeInsets,
+    rtl: bool,
+    above_bottom_bar: bool,
+    progress: &GalleryImportProgressSpec<'_>,
+    children: &mut Vec<NodeId>,
+) {
+    ctx.declare(rect).fill(tokens.banner_fill).finish();
+    let border_y = if above_bottom_bar { rect.y } else { rect.max_y() - 1.0 };
+    ctx.declare(Rect::new(rect.x, border_y, rect.width, 1.0))
+        .fill(tokens.bar_border)
+        .finish();
+
+    let pad_x = gm::BANNER_PAD_X;
+    let left = rect.x + safe_area.left + pad_x;
+    let right = rect.max_x() - safe_area.right - pad_x;
+    let btn_h = gm::BAR_BUTTON_HEIGHT.min((rect.height - gm::BAR_GAP).max(20.0));
+    let btn_y = rect.y + (rect.height - btn_h) * 0.5;
+    let cancel_chip = ActionChip {
+        part: GalleryPart::ImportCancel,
+        author_id: "gallery-import-cancel",
+        label: progress.cancel_label,
+        a11y_label: progress.cancel_label,
+        icon: None,
+        class: CapyButton::Standard,
+        enabled: true,
+        menu: false,
+    };
+    let cancel_w = measure_chip_width(ctx, theme, &cancel_chip, gm::BAR_BUTTON_MIN_WIDTH);
+    let (cancel_rect, content_left, content_right) = if rtl {
+        let cancel_rect = Rect::new(left, btn_y, cancel_w, btn_h);
+        (cancel_rect, cancel_rect.max_x() + gm::BANNER_GAP, right)
+    } else {
+        let cancel_rect = Rect::new(right - cancel_w, btn_y, cancel_w, btn_h);
+        (cancel_rect, left, cancel_rect.x - gm::BANNER_GAP)
+    };
+    let mut status_children = Vec::new();
+    paint_chip(ctx, controls, theme, cancel_rect, &cancel_chip, &mut status_children);
+
+    let avail_w = (content_right - content_left).max(0.0);
+    let label_natural = ctx.measure_text(progress.label, tokens.title_style, None).width.ceil();
+    let bar_room = avail_w - label_natural - gm::BANNER_GAP;
+    let label_w = if bar_room >= gm::IMPORT_PROGRESS_BAR_MIN_WIDTH {
+        label_natural
+    } else {
+        avail_w
+    };
+    let text_y = rect.y + (rect.height - tokens.title_style.line_height) * 0.5;
+    let (label_x, track_rect) = if rtl {
+        let lx = (content_right - label_w).max(content_left);
+        let track = (bar_room >= gm::IMPORT_PROGRESS_BAR_MIN_WIDTH).then(|| {
+            Rect::new(
+                content_left,
+                rect.y + (rect.height - gm::IMPORT_PROGRESS_BAR_HEIGHT) * 0.5,
+                (lx - gm::BANNER_GAP - content_left).max(0.0),
+                gm::IMPORT_PROGRESS_BAR_HEIGHT,
+            )
+        });
+        (lx, track)
+    } else {
+        let track = (bar_room >= gm::IMPORT_PROGRESS_BAR_MIN_WIDTH).then(|| {
+            let tx = content_left + label_w + gm::BANNER_GAP;
+            Rect::new(
+                tx,
+                rect.y + (rect.height - gm::IMPORT_PROGRESS_BAR_HEIGHT) * 0.5,
+                (content_right - tx).max(0.0),
+                gm::IMPORT_PROGRESS_BAR_HEIGHT,
+            )
+        });
+        (content_left, track)
+    };
+    if label_w > 0.0 {
+        let align = if rtl { TextAlign::End } else { TextAlign::Start };
+        ctx.declare(Rect::new(label_x, text_y, label_w, tokens.title_style.line_height))
+            .text(progress.label, tokens.title_style, tokens.title_color, align)
+            .max_lines(Some(1))
+            .text_truncate(TextTruncate::Ellipsis)
+            .finish();
+    }
+    if let Some(track) = track_rect
+        && track.width > 2.0
+    {
+        let r = ctk_scene::Radii::uniform(track.height * 0.5);
+        ctx.declare(track).radii(r).fill(tokens.bar_border).finish();
+        let fill_w = (track.width * progress.fraction.clamp(0.05, 1.0)).max(track.height);
+        let fill_x = if rtl { track.max_x() - fill_w } else { track.x };
+        ctx.declare(Rect::new(fill_x, track.y, fill_w.min(track.width), track.height))
+            .radii(r)
+            .fill(theme.palette.accent)
+            .finish();
+    }
+    if ctx.declares_a11y() {
+        let status_id = ctk::a11y::keyed_node(super::GALLERY_NODE_BASE, ctk::hash_key("gallery-import-progress"));
+        let label = progress.label.to_owned();
+        ctx.a11y_owned(None, status_id, controls.owner, move || {
+            ctk::a11y::container_node(
+                accesskit::Role::Status,
+                "gallery-import-progress",
+                label,
+                ctk::a11y::ak_rect(rect),
+                status_children,
+            )
+        });
+        children.push(status_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,5 +1075,47 @@ mod tests {
             let tight_widths = allocate_phone_bar_widths(&tight, Some(2), 300.0, gm::BAR_GAP, gm::PHONE_TOUCH_TARGET);
             assert_eq!(tight_widths[2], 170.0, "primary action keeps full width first on tight bar");
         });
+    }
+
+    #[test]
+    fn import_progress_bar_sits_below_top_bar_on_desktop_and_above_bottom_bar_on_phone_portrait() {
+        let desktop = GalleryLayoutSpec::compute_with_progress(
+            [1280.0, 800.0],
+            ctk::EdgeInsets::default(),
+            0.0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            4,
+            1.0,
+        );
+        let d_prog = desktop.import_progress.expect("desktop import progress rect");
+        let sidebar = desktop.sidebar.expect("desktop sidebar");
+        assert!((d_prog.x - sidebar.max_x()).abs() < 0.01);
+        assert!((d_prog.y - desktop.top_bar.max_y()).abs() < 0.01);
+        assert!((desktop.scroll_viewport.y - d_prog.max_y()).abs() < 0.01);
+        assert!(desktop.bottom_bar.is_none());
+
+        let phone = GalleryLayoutSpec::compute_with_progress(
+            [390.0, 844.0],
+            ctk::EdgeInsets::default(),
+            0.0,
+            true,
+            false,
+            true,
+            false,
+            false,
+            true,
+            4,
+            0.0,
+        );
+        let p_bar = phone.bottom_bar.expect("phone portrait bottom bar");
+        let p_prog = phone.import_progress.expect("phone portrait import progress rect");
+        assert!((p_prog.max_y() - p_bar.y).abs() < 0.01);
+        assert!((phone.scroll_viewport.max_y() - p_prog.y).abs() < 0.01);
+        assert!((phone.scroll_viewport.y - phone.top_bar.max_y()).abs() < 0.01);
     }
 }

@@ -249,6 +249,24 @@ impl ExportDialogState {
         }
         Ok(state)
     }
+    pub fn new_with_format(
+        context: ExportDialogContext,
+        library: ExportPresets,
+        initial_format: Option<ExportFormat>,
+    ) -> Result<Self, ColorFeatureError> {
+        let mut state = Self::new(context, library)?;
+        if let Some(ExportFormat::Psd) = initial_format {
+            if state.context.source.composition().color.depth.is_float()
+                && state.supports_output(ExportDialogOutput::Psd)
+            {
+                state.output = ExportDialogOutput::Psd;
+                state.recommend = false;
+            } else if state.context.capabilities.supports(ExportFormat::Psd) {
+                state.edit(ExportDraftAction::Format(ExportFormat::Psd));
+            }
+        }
+        Ok(state)
+    }
     pub fn new_psd_repeat(
         context: ExportDialogContext,
         library: ExportPresets,

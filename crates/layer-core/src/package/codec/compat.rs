@@ -75,7 +75,18 @@ fn truncated_released_files_fail_without_changing_the_source() {
         std::fs::copy(&fixture,&path).unwrap();
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(cut).unwrap();
         let original = std::fs::read(&path).unwrap();
-        let source = crate::package::transport::spool(&mut std::fs::File::open(&path).unwrap(),&directory,cut,&cancel).unwrap();
+        let source = crate::package::spool::BoundedSpool::new(
+            crate::package::spool::SpoolDestination::Temporary { directory: &directory, prefix: "package" },
+            cut,
+            crate::package::spool::SPOOL_CHUNK_BYTES,
+            crate::package::storage_budget::StorageBudget::process(),
+            crate::package::storage_budget::storage_facts_for_path,
+        )
+        .unwrap()
+        .copy(&mut std::fs::File::open(&path).unwrap(), &cancel)
+        .unwrap()
+        .into_backing()
+        .unwrap();
         assert_eq!(source.resident_bytes(),0);
         let opened = open(source,ProjectLimits::default(),&cancel);
         assert!(matches!(&opened,Err(_) | Ok(OpenOutcome::Failure {..} | OpenOutcome::RecoveredView {..})), "cut {cut}: {opened:?}");

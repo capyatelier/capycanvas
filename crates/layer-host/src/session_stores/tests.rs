@@ -1249,12 +1249,27 @@ fn compaction_yields_its_queue_position_to_restore_pressure_and_checkpoint() {
 }
 
 fn package_session(fixture:&Fixture)->layer_ui::UiSession<Photos> {
-    use layer_core::package::{codec::{PreparedPackage,OpenOutcome},transport};
+    use layer_core::package::{
+        codec::{OpenOutcome, PreparedPackage},
+        spool::{BoundedSpool, SPOOL_CHUNK_BYTES, SpoolDestination},
+        storage_budget::{StorageBudget, storage_facts_for_path},
+    };
     use std::future::Future;
     let (source,_,_,_)=capture();let cancel=AtomicBool::new(false);
     let prepared=PreparedPackage::prepare(source.artwork(),None,&cancel).unwrap();
     let mut bytes=Vec::new();prepared.write(&mut bytes,&cancel).unwrap();
-    let backing=transport::spool(&mut std::io::Cursor::new(bytes),&std::env::temp_dir(),u64::MAX,&cancel).unwrap();
+    let backing = BoundedSpool::new(
+        SpoolDestination::Temporary { directory: &std::env::temp_dir(), prefix: "package" },
+        u64::MAX,
+        SPOOL_CHUNK_BYTES,
+        StorageBudget::process(),
+        storage_facts_for_path,
+    )
+    .unwrap()
+    .copy(&mut std::io::Cursor::new(bytes), &cancel)
+    .unwrap()
+    .into_backing()
+    .unwrap();
     let OpenOutcome::Candidate {artwork,memory,..}=layer_core::package::codec::open(backing,ProjectLimits::default(),&cancel).unwrap() else {panic!("editable package")};
     let mut document=layer_core::Document::from_artwork(artwork).unwrap().with_memory(memory);
     let writer=fixture.stores.asset_writer(1).unwrap();
