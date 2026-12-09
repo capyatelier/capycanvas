@@ -25,6 +25,19 @@ pub fn thumbnail(input: &mut dyn Input, decode: Decoder, import_limits: DecodeLi
         codec_bytes: import_limits.codec_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
         dimension: import_limits.dimension.min(THUMBNAIL_MAX_DIMENSION),
     };
+    let mut magic = Vec::with_capacity(8);
+    Read::take(&mut *input, 8).read_to_end(&mut magic).map_err(|e| e.to_string())?;
+    input.rewind().map_err(|e| e.to_string())?;
+    if layer_psd::sniff_psd(&magic) || layer_psd::sniff_clip(&magic) {
+        let layered_limits = layer_psd::PsdImportLimits {
+            project: layer_core::ProjectLimits { dimension: limits.dimension, raster_bytes: limits.source_bytes as u64, ..layer_core::ProjectLimits::for_import() },
+            memory_budget: Some(layer_core::MemoryBudget::process()),
+            max_file_bytes: THUMBNAIL_MAX_FILE_BYTES,
+            ..Default::default()
+        };
+        let composite = layer_psd::import_psd_flattened_image_from_reader(&mut &mut *input, &layered_limits, cancelled).map_err(|e| e.to_string())?;
+        return preview(&composite.image, cancelled);
+    }
     preview(&decode(input, limits, cancelled)?.source, cancelled)
 }
 pub fn preview(source: &layer_core::color::source::SourceImage, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {

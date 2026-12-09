@@ -2697,7 +2697,7 @@ impl OwnerRuntime {
         for (reference, modified_ms, bytes) in requests {
             let key = layer_ui_app::gallery_thumb_key(&reference);
             let stamp = ctk::hash_key((modified_ms, bytes));
-            let image = self.gallery.state.importables.iter().find(|file| file.id == reference && !file.layered()).map(|file| (file.modified_ms, file.bytes));
+            let image = self.gallery.state.importables.iter().find(|file| file.id == reference).map(|file| (file.modified_ms, file.bytes));
             if self.gallery.uploaded_thumbs.get(&key) == Some(&stamp)
                 || self.gallery.failed_thumbs.contains(&(key, stamp))
                 || (image.is_some() && self.gallery.image_thumbs_in_flight >= IMAGE_THUMB_DECODES)
@@ -8281,6 +8281,15 @@ mod tests {
             self.inner.read_thumbnail(id, modified_ms, bytes)
         }
 
+        fn read_image_source<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> layer_host::gallery::GalleryFuture<'a, Result<ImageThumbSource, GalleryBackendError>> {
+            self.thumbnail_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_image_source(id, modified_ms, bytes)
+        }
+
+        fn put_image_thumbnail(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, preview: &Preview) {
+            self.inner.put_image_thumbnail(id, modified_ms, bytes, preview)
+        }
+
         fn open_path(&self, id: &GalleryRef) -> Option<PathBuf> {
             self.inner.open_path(id)
         }
@@ -9990,6 +9999,64 @@ mod tests {
         owner.turn();
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.in_flight_thumbs.is_empty()));
         assert_eq!(reads() - before, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listed_layered_files_show_their_embedded_picture_and_one_without_keeps_the_glyph_after_one_read() {
+        let (dir, roots) = temp_roots("listed-layered-thumbnail");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let psd = |with_composite: bool| {
+            let (width, height) = (1024u32, 256u32);
+            let mut builder = psd_format::PsdBuilder::new(width, height);
+            builder.push_layer(psd_format::LayerSpec::new("Paint", 0, 0, width, height, psd_format::PixelData::Rgba8([200, 40, 40, 255].repeat((width * height) as usize))));
+            if with_composite {
+                builder.composite(psd_format::PixelData::Rgba8([10, 200, 180, 255].repeat((width * height) as usize)));
+            }
+            builder.to_bytes().unwrap()
+        };
+        std::fs::write(primary.join("Poster.psd"), psd(true)).unwrap();
+        std::fs::write(primary.join("Layers only.psd"), psd(false)).unwrap();
+        std::fs::write(primary.join("Comic.clip"), layer_psd::clip::test_clip_sample()).unwrap();
+
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), backend.clone());
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.importables.len() == 3));
+        let reference = |name: &str| GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new(name).unwrap() };
+        let key = |name: &str| layer_ui_app::gallery_thumb_key(&reference(name));
+        let request = |name: &str| (reference(name), key(name), 1);
+        for name in ["Poster.psd", "Layers only.psd", "Comic.clip"] {
+            owner.send(OwnerMsg::RequestGalleryThumbs(vec![request(name)]));
+            owner.turn();
+            assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.in_flight_thumbs.is_empty()));
+        }
+        let gallery = &owner.runtime().gallery;
+        assert!(gallery.uploaded_thumbs.contains_key(&key("Poster.psd")) && gallery.uploaded_thumbs.contains_key(&key("Comic.clip")));
+        assert!(gallery.failed_thumbs.iter().any(|(failed, _)| *failed == key("Layers only.psd")));
+        let preview_size = |owner: &OwnerFixture, name: &str| {
+            owner.runtime().gallery.state.importables.iter().find(|file| file.id == reference(name)).and_then(|file| file.preview_size)
+        };
+        let bound = layer_core::package::preview::MAX_PREVIEW_DIMENSION;
+        assert_eq!(preview_size(&owner, "Poster.psd"), Some([bound, bound / 4]));
+        assert_eq!(preview_size(&owner, "Comic.clip"), Some([16, 16]));
+        assert_eq!(preview_size(&owner, "Layers only.psd"), None);
+        assert!(!owner.runtime().gallery.uploaded_thumbs.contains_key(&key("Layers only.psd")));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        owner.turn();
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().gallery.listing_in_flight));
+        assert_eq!(preview_size(&owner, "Poster.psd"), Some([bound, bound / 4]));
+        assert_eq!(preview_size(&owner, "Comic.clip"), Some([16, 16]));
+
+        let reads = backend.thumbnail_reads.load(Ordering::Relaxed);
+        for _ in 0..10 {
+            owner.send(OwnerMsg::RequestGalleryThumbs(vec![request("Layers only.psd")]));
+            owner.turn();
+            assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.in_flight_thumbs.is_empty()));
+        }
+        assert_eq!(backend.thumbnail_reads.load(Ordering::Relaxed), reads);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

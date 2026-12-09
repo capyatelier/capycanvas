@@ -12,7 +12,7 @@ use layer_core::package::preview::Preview;
 use layer_ui::DestinationFingerprint;
 use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE,
-    GalleryAccessState, GalleryDrawing, GalleryEntryId, GalleryFolder, GalleryImportFileKind, GalleryImportable, GalleryRef, NameError,
+    GalleryAccessState, GalleryDrawing, GalleryEntryId, GalleryFolder, GalleryImportable, GalleryRef, NameError,
     SaveConflictAction, TrashIndex, TrashRecord, conflict_copy_name, expired_trash_files,
     listed_import_kind, resolve_save_conflict, restore_target, sanitize_name, unique_name,
     validate_drawing_name, validate_stack_name,
@@ -266,13 +266,11 @@ impl<S: GalleryStore> FolderGallery<S> {
     }
 
     fn listed_importable(&self, folder: &StoreFolder, rel: String, stack: Option<&str>, child: &StoreEntry, stamp: &mut u64) -> Option<GalleryImportable> {
-        let kind = listed_import_kind(&child.name)?;
+        listed_import_kind(&child.name)?;
         let entry = GalleryEntryId::new(rel).ok()?;
         mix_entry_stamp(stamp, &entry.0, child.modified_ms, child.len);
         let id = GalleryRef { folder: folder.id.clone(), entry };
-        let preview_size = (kind == GalleryImportFileKind::Image)
-            .then(|| self.thumbs.get_exact(&id, child.modified_ms, child.len).and_then(|cached| cached.canvas_size))
-            .flatten();
+        let preview_size = self.thumbs.get_exact(&id, child.modified_ms, child.len).and_then(|cached| cached.canvas_size);
         Some(GalleryImportable {
             id,
             stack: stack.map(str::to_owned),
