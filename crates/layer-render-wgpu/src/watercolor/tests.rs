@@ -7749,11 +7749,11 @@ fn loaded_fast_wet_contact_cache_matches_uncached_at_low_tooth() {
     let uncached_sim = sim
         .replace(
             "                    if in_body {\n                        let cached = textureLoad(pops_in, at, 0);\n                        contact = cached.xy;\n                        blot = cached.w;\n                        profile = clamp(contact.y / max(dab_at(i).chisel.w, 1e-9), 0.0, 1.0);\n                    } else {",
-            "                    if in_body {\n                        let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);\n                        blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);\n                        let c = dab_contact_pair(bslot, i, cell_pos, lword, blot, w_sim).contact;\n                        contact = c.shape.xy;\n                        profile = clamp(contact.y / max(dab_at(i).chisel.w, 1e-9), 0.0, 1.0);\n                    } else {",
+            "                    if in_body {\n                        let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);\n                        blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);\n                        let c = dab_contact_pair(bslot, i, cell_pos, lword, blot, w_sim, (dab_meta.z & MIDPOINT_FLAG) != 0u).contact;\n                        contact = c.shape.xy;\n                        profile = clamp(contact.y / max(dab_at(i).chisel.w, 1e-9), 0.0, 1.0);\n                    } else {",
         )
         .replace(
-            "                if in_body {\n                    let cached = textureLoad(pops_in, at0, 0);\n                    contact = cached.xyz;\n                    blot = cached.w;\n                    if !CELL_MIDPOINT { sample_pixels = textureLoad(words_in, at0, 0).x; }\n                } else if need_exchange {",
-            "                if in_body {\n                    let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);\n                    blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);\n                    let c = dab_contact_pair(bslot, i, cell_pos, lword, blot, w_sim).contact;\n                    contact = c.shape;\n                    sample_pixels = c.pixels;\n                } else if need_exchange {",
+            "                if in_body {\n                    let cached = textureLoad(pops_in, at0, 0);\n                    contact = cached.xyz;\n                    blot = cached.w;\n                    if (dab_meta.z & MIDPOINT_FLAG) == 0u { sample_pixels = textureLoad(words_in, at0, 0).x; }\n                } else if need_exchange {",
+            "                if in_body {\n                    let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);\n                    blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);\n                    let c = dab_contact_pair(bslot, i, cell_pos, lword, blot, w_sim, (dab_meta.z & MIDPOINT_FLAG) != 0u).contact;\n                    contact = c.shape;\n                    sample_pixels = c.pixels;\n                } else if need_exchange {",
         );
     assert_ne!(uncached_sim, sim);
 
@@ -9961,7 +9961,69 @@ fn required_set_excludes_ribbon_and_interleaves_longest_first() {
         for (idx, &entry) in RIBBON_ENTRIES.iter().enumerate() {
             assert_eq!(p.deferred_kernels()[idx].identity(), p.pipelines[entry as usize].identity());
         }
-        assert_eq!(req_ids.len() + def_ids.len(), ENTRIES.len() + p.coarse.kernels().len());
+        for &entry in &COARSE_ONLY_ENTRIES {
+            let id = p.pipelines[entry as usize].identity();
+            assert_eq!(
+                req_ids.contains(&id),
+                pitch == CellPitch::Coarse,
+                "{pitch:?}: coarse-only bake entry {}",
+                ENTRIES[entry as usize].0,
+            );
+            assert!(!def_ids.contains(&id));
+        }
+        let expected_dead = if pitch == CellPitch::Fine { COARSE_ONLY_ENTRIES.len() } else { 0 };
+        assert_eq!(req_ids.len() + def_ids.len() + expected_dead, ENTRIES.len() + p.coarse.kernels().len());
+    }
+}
+
+#[test]
+fn midpoint_uniform_bit_matches_compile_time_specialization_bit_for_bit() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let sim = include_str!("sim.wgsl");
+    let specialized_sim = |cell_midpoint: bool| -> String {
+        let lit = if cell_midpoint { "true" } else { "false" };
+        let replaced = sim
+            .replace("let midpoint = (dab_meta.z & MIDPOINT_FLAG) != 0u;", &format!("let midpoint = {lit};"))
+            .replace("if (dab_meta.z & MIDPOINT_FLAG) == 0u { sample_pixels = textureLoad(words_in, at0, 0).x; }", &format!("if !{lit} {{ sample_pixels = textureLoad(words_in, at0, 0).x; }}"));
+        assert_ne!(replaced, sim);
+        replaced
+    };
+    let extent = [256, 256];
+    let tiles = [[0, 0]];
+    let brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let current_p = Arc::new(Pipelines::for_pitch(&h.r.device, &h.r.queue, pitch));
+        let mid_true_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &specialized_sim(true), pitch));
+        let mid_false_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &specialized_sim(false), pitch));
+        for p in [&current_p, &mid_true_p, &mid_false_p] {
+            crate::compile::execute(|| for kernel in p.kernels() { let _ = kernel.compile(); });
+        }
+        for (expect_mid, radius_px, sweep_cells) in [(true, 36.0f32, [0.5f32, 0.25]), (false, 8.0f32, [4.0f32, 1.0])] {
+            let mut first = crate::tests::test_dab([128.0, 128.0], [0.2, 0.35, 0.8, 1.0], 0.9);
+            first.radii = [radius_px, radius_px];
+            first.contact = [0.9, 0.0, 1.0, 0.0];
+            first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+            let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+            let (mut dab, _) = rec.advance(&first, &style).unwrap();
+            dab.sweep = sweep_cells;
+            dab.exposure = 0.4;
+            dab.release_exposure = 0.4;
+            assert_eq!(dab.uses_cell_midpoint(), expect_mid, "{pitch:?} radius={radius_px}");
+
+            let mut cur = h.layer_with(current_p.clone(), &tiles, extent);
+            let mut ref_l = h.layer_with(if expect_mid { mid_true_p.clone() } else { mid_false_p.clone() }, &tiles, extent);
+            h.run_with_uploads(|enc, u| {
+                cur.open_brush(enc, u, 0, &init, tip).unwrap();
+                ref_l.open_brush(enc, u, 0, &init, tip).unwrap();
+                cur.inject_stroke(enc, u, 0, std::slice::from_ref(&dab), true, true).unwrap();
+                ref_l.inject_stroke(enc, u, 0, std::slice::from_ref(&dab), true, true).unwrap();
+            });
+            assert_all_eight_outputs_bit_exact(&h, &cur, &ref_l, &tiles, 0, &format!("midpoint={expect_mid} {pitch:?}"));
+        }
     }
 }
 

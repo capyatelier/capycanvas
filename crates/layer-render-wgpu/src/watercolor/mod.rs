@@ -287,14 +287,8 @@ enum Entry {
     BeadSamples, BeadSolve, BeadWeights, BeadBisect, BeadApply, BeadDebit,
     ReachH, ReachV, ClearReachDirty, BakePrep, BakePrepCoarse, BakeSubcells, BakeSample, BakeSamplePacked,
     BorderValues, HaloValues, BorderWords, HaloWords, BorderLinks, HaloLinks, BorderScalar, HaloScalar, ClearHold,
-    MidpointRelMax, MidpointInject,
     RibbonGather, RibbonPrecomputeContact, RibbonCausalPlain, RibbonCausalWithShear, RibbonScatterFields, RibbonScatterAux,
 }
-const REL_MAX: (&str, &[Binding], bool) = ("dab_rel_max", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link,
-        Binding::PopsOut, Binding::WordsOut, Binding::Dabs, Binding::BrushRecords, Binding::DabMeta, Binding::RelMaxRw], true);
-const INJECT: (&str, &[Binding], bool) = ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit,
-        Binding::Words, Binding::Link, Binding::StateOut, Binding::DepositOut, Binding::Dabs, Binding::FluxBOut, Binding::DryCov, Binding::Hold,
-        Binding::BrushRecords, Binding::BrushDelta, Binding::DabMeta], true);
 const ENTRIES: [(&str, &[Binding], bool); Entry::RibbonScatterAux as usize + 1] = [
     ("fill_paper", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::PaperOut, Binding::PaperSource, Binding::PaperSampler], false),
     ("links", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::Paper, Binding::LinkOut, Binding::PaperSource, Binding::PaperSampler], true),
@@ -314,12 +308,15 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::RibbonScatterAux as usize + 1] 
         Binding::FluxAOut, Binding::ActR32Out, Binding::BrushRecords, Binding::SelectMeta,
         Binding::DispStateRw], true),
     ("compact_disp_chunk", &[Binding::Dispatch, Binding::DabMeta, Binding::DispStateRw], false),
-    REL_MAX,
+    ("dab_rel_max", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link,
+        Binding::PopsOut, Binding::WordsOut, Binding::Dabs, Binding::BrushRecords, Binding::DabMeta, Binding::RelMaxRw], true),
     ("dab_patch_rel_max", &[Binding::DabsRw, Binding::RelMaxRw, Binding::DabMeta], false),
     ("dab_belly_demand", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Link,
         Binding::Dabs, Binding::BrushRecords, Binding::BrushDelta, Binding::DabMeta], true),
     ("dab_belly_budget", &[Binding::BrushRecordsRw, Binding::BrushDelta, Binding::DabMeta], false),
-    INJECT,
+    ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit,
+        Binding::Words, Binding::Link, Binding::StateOut, Binding::DepositOut, Binding::Dabs, Binding::FluxBOut, Binding::DryCov, Binding::Hold,
+        Binding::BrushRecords, Binding::BrushDelta, Binding::DabMeta], true),
     ("dab_tip_budget", &[Binding::BrushRecordsRw, Binding::BrushDelta, Binding::DabMeta], false),
     ("dab_tip", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words, Binding::Link,
         Binding::StateOut, Binding::PopsOut, Binding::DepositOut, Binding::WordsOut, Binding::Dabs, Binding::FluxB, Binding::BrushRecords,
@@ -370,8 +367,6 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::RibbonScatterAux as usize + 1] 
     ("border_scalar", &[Binding::Slots, Binding::Dispatch, Binding::Hold, Binding::HoldOut], false),
     ("halo_scalar", &[Binding::Dispatch, Binding::Hold, Binding::HoldOut], false),
     ("clear_hold", &[Binding::Dispatch, Binding::HoldOut], false),
-    REL_MAX,
-    INJECT,
     ("ribbon_gather", &[Binding::Params, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words, Binding::Link,
         Binding::TileFlagsRo, Binding::DryCov, Binding::Hold, Binding::BrushRecords, Binding::RibbonCellsRw, Binding::RibbonMeta], true),
     ("ribbon_precompute_contact", &[Binding::Params, Binding::BrushRecords, Binding::RibbonCellsRo, Binding::RibbonGeomRw, Binding::RibbonMeta], true),
@@ -450,7 +445,6 @@ const REQUIRED_ORDER: &[KernelRef] = {
         KernelRef::Coarse(C::CarryMcHw),
         KernelRef::Sim(S::Inject),
         KernelRef::Coarse(C::CarryFwdHw),
-        KernelRef::Sim(S::MidpointInject),
         KernelRef::Sim(S::Settle),
         KernelRef::Sim(S::ShearMc),
         KernelRef::Coarse(C::CarryDisp),
@@ -463,7 +457,6 @@ const REQUIRED_ORDER: &[KernelRef] = {
         KernelRef::Sim(S::DabBellyDemand),
         KernelRef::Sim(S::FluxLbm),
         KernelRef::Sim(S::ReachH),
-        KernelRef::Sim(S::MidpointRelMax),
         KernelRef::Sim(S::DabSync),
         KernelRef::Sim(S::SelectDabGroups),
         KernelRef::Sim(S::Grow),
@@ -537,6 +530,12 @@ const RIBBON_ENTRIES: [Entry; 6] = [
     Entry::RibbonScatterFields,
 ];
 
+const COARSE_ONLY_ENTRIES: [Entry; 3] = [
+    Entry::BakePrepCoarse,
+    Entry::BakeSubcells,
+    Entry::BakeSamplePacked,
+];
+
 pub(crate) struct Pipelines {
     pitch: CellPitch,
     layouts: Vec<wgpu::BindGroupLayout>,
@@ -583,15 +582,12 @@ impl Pipelines {
             let groups = [Some(&layout), second];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name),
                 bind_group_layouts: &groups[..1 + usize::from(second.is_some())], immediate_size: 0 });
-            let constants = if index == Entry::MidpointRelMax as usize || index == Entry::MidpointInject as usize {
-                vec![("CELL_MIDPOINT", 1.0)]
-            } else {
-                Vec::new()
-            };
-            (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, constants))
+            (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, Vec::new()))
         }).unzip();
         let coarse = coarse::CoarsePipelines::new(device, pitch, carry);
-        let required_kernels: Vec<_> = REQUIRED_ORDER.iter().map(|&k| match k {
+        let required_kernels: Vec<_> = REQUIRED_ORDER.iter().filter(|&&k| {
+            pitch != CellPitch::Fine || !matches!(k, KernelRef::Sim(e) if COARSE_ONLY_ENTRIES.contains(&e))
+        }).map(|&k| match k {
             KernelRef::Sim(entry) => pipelines[entry as usize].clone(),
             KernelRef::Coarse(entry) => coarse.pipeline(entry).clone(),
         }).collect();
@@ -883,8 +879,7 @@ struct OrderedSlice<'a> {
     touched: Option<Vec<u32>>,
 }
 
-struct DabContact<'a> {
-    dab: &'a Dab,
+struct DabContact {
     run_ridge: bool,
     run_shear: bool,
     meta_offset: u32,
@@ -1567,8 +1562,8 @@ impl WetLayer {
         self.run_grid(encoder, entry, groups, offsets, workgroups, None);
     }
     fn run_grid(&self, encoder: &mut CommandEncoder, entry: Entry, groups: &[&wgpu::BindGroup], offsets: &[u32], workgroups: [u32; 3], indirect: Option<(&wgpu::Buffer, u64)>) {
-        let contacts = matches!(entry, Entry::DabFields | Entry::DabRelMax | Entry::MidpointRelMax
-            | Entry::DabBellyDemand | Entry::Inject | Entry::MidpointInject | Entry::DabTip
+        let contacts = matches!(entry, Entry::DabFields | Entry::DabRelMax
+            | Entry::DabBellyDemand | Entry::Inject | Entry::DabTip
             | Entry::RibbonCausalPlain | Entry::RibbonCausalWithShear);
         let visits = if entry == Entry::SelectDabGroups { CONTACT_TILES as u32 } else if contacts { encoder.wash_dabs } else if entry == Entry::ShearScales {
             self.tiles.len().div_ceil(64) as u32
@@ -2169,8 +2164,9 @@ impl WetLayer {
                         let flags = u32::from(dab_shear) | (u32::from(dab_ridge) << 1);
                         let clear_disp = u32::from(flags != 0) << 2;
                         let append_disp = u32::from(flags != 0 && self.span_wide_disp(count)) << 3;
+                        let midpoint = u32::from(dab.uses_cell_midpoint()) << 31;
                         let m_off = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
-                        Self::write_select_slot(mapped, cursor, [slot, ridge_cap.to_bits(), flags | clear_disp | append_disp | (count << 4), i as u32], dab);
+                        Self::write_select_slot(mapped, cursor, [slot, ridge_cap.to_bits(), flags | clear_disp | append_disp | (count << 4) | midpoint, i as u32], dab);
                         cursor += 1;
                         let s_off = if dab_shear && count > 0 {
                             let off = (base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32;
@@ -2191,7 +2187,6 @@ impl WetLayer {
                     let (dab_ridge, dab_shear) = dab_flags[i];
                     let (meta_offset, shear_offset) = meta_offsets[local_i];
                     self.run_dab_contact(encoder, DabContact {
-                        dab: &dabs[i],
                         run_ridge: dab_ridge,
                         run_shear: dab_shear,
                         meta_offset,
@@ -2231,21 +2226,22 @@ impl WetLayer {
                 let mut mid_off = None;
                 let mut last_off = None;
                 let mut ridge_compact = None;
+                let midpoint = u32::from(dab.uses_cell_midpoint()) << 31;
                 uploads.write_mapped(commands, &self.contact_meta, base_offset, slots as u64 * CONTACT_META_STRIDE, |mapped| {
                     let mut cursor = 0usize;
                     Self::write_select_slot(mapped, cursor,
-                        [slot, ridge_cap.to_bits(), flags | clear_disp | append_disp | (first_count << 4), i as u32], dab);
+                        [slot, ridge_cap.to_bits(), flags | clear_disp | append_disp | (first_count << 4) | midpoint, i as u32], dab);
                     cursor += 1;
                     if need_mid {
                         mid_off = Some((base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32);
                         Self::write_select_slot(mapped, cursor,
-                            [slot, ridge_cap.to_bits(), flags | append_disp | ((CONTACT_TILES as u32) << 4), i as u32], dab);
+                            [slot, ridge_cap.to_bits(), flags | append_disp | ((CONTACT_TILES as u32) << 4) | midpoint, i as u32], dab);
                         cursor += 1;
                     }
                     if need_last {
                         last_off = Some((base_offset + cursor as u64 * CONTACT_META_STRIDE) as u32);
                         Self::write_select_slot(mapped, cursor,
-                            [slot, ridge_cap.to_bits(), flags | append_disp | (last_count << 4), i as u32], dab);
+                            [slot, ridge_cap.to_bits(), flags | append_disp | (last_count << 4) | midpoint, i as u32], dab);
                         cursor += 1;
                     }
                     if need_ridge_compact {
@@ -2265,7 +2261,6 @@ impl WetLayer {
                 })?;
                 let meta_offset = base_offset as u32;
                 self.run_dab_contact(encoder, DabContact {
-                    dab,
                     run_ridge: dab_ridge,
                     run_shear: dab_shear,
                     meta_offset,
@@ -2279,8 +2274,8 @@ impl WetLayer {
         Ok(())
     }
 
-    fn run_dab_contact(&mut self, encoder: &mut CommandEncoder, contact: DabContact<'_>) {
-        let DabContact { dab, run_ridge, run_shear, meta_offset, mid_offset, last_offset } = contact;
+    fn run_dab_contact(&mut self, encoder: &mut CommandEncoder, contact: DabContact) {
+        let DabContact { run_ridge, run_shear, meta_offset, mid_offset, last_offset } = contact;
         let side = self.pitch().slot_cells();
         let chunks = self.inject_list.counts.len();
         for chunk in 0..chunks {
@@ -2316,26 +2311,21 @@ impl WetLayer {
                 self.run_entry(encoder, Entry::DabFields, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], offset)));
             }
         }
-        let (rel_max_entry, inject_entry) = if dab.uses_cell_midpoint() {
-            (Entry::MidpointRelMax, Entry::MidpointInject)
-        } else {
-            (Entry::DabRelMax, Entry::Inject)
-        };
         let body_off = LIST_BODY * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
         for chunk in 0..chunks {
             let count = self.inject_list.counts[chunk];
             if count == 0 { continue; }
-            let group = self.cached(rel_max_entry, chunk, |l| {
+            let group = self.cached(Entry::DabRelMax, chunk, |l| {
                 let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
                 let words_spare = &l.atlas.fields[1 - l.word_parity].words;
-                l.bound(rel_max_entry, &[
+                l.bound(Entry::DabRelMax, &[
                     l.slots.as_entire_binding(), Self::contact_keys(&l.contact_groups[chunk], LIST_BODY), l.step_params.as_entire_binding(),
                     current.state.resource(), l.atlas.link.resource(), spare.pops.resource(), words_spare.resource(),
                     l.dab_packet_buf.as_entire_binding(), l.brush_record.as_entire_binding(), l.contact_meta_binding(16),
                     l.rel_max_buf.as_entire_binding(),
                 ])
             });
-            self.run_entry(encoder, rel_max_entry, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], body_off)));
+            self.run_entry(encoder, Entry::DabRelMax, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], body_off)));
         }
         let patch_g = self.cached(Entry::DabPatchRelMax, 0, |l| l.bound(Entry::DabPatchRelMax, &[
             l.dab_packet_buf.as_entire_binding(), l.rel_max_buf.as_entire_binding(), l.contact_meta_binding(16),
@@ -2363,10 +2353,10 @@ impl WetLayer {
         for chunk in 0..chunks {
             let count = self.inject_list.counts[chunk];
             if count == 0 { continue; }
-            let group = self.cached(inject_entry, chunk, |l| {
+            let group = self.cached(Entry::Inject, chunk, |l| {
                 let (current, spare) = (&l.atlas.fields[l.parity], &l.atlas.fields[1 - l.parity]);
                 let words_spare = &l.atlas.fields[1 - l.word_parity].words;
-                l.bound(inject_entry, &[
+                l.bound(Entry::Inject, &[
                     l.slots.as_entire_binding(), Self::contact_keys(&l.contact_groups[chunk], LIST_CONTACT), l.step_params.as_entire_binding(),
                     current.state.resource(), spare.pops.resource(), current.deposit.resource(), words_spare.resource(), l.atlas.link.resource(),
                     spare.state.resource(), spare.deposit.resource(), l.dab_packet_buf.as_entire_binding(),
@@ -2374,7 +2364,7 @@ impl WetLayer {
                     l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
                 ])
             });
-            self.run_entry(encoder, inject_entry, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], contact_off)));
+            self.run_entry(encoder, Entry::Inject, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], contact_off)));
         }
         for chunk in 0..chunks {
             let count = self.inject_list.counts[chunk];

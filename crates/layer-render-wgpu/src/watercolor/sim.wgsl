@@ -11,7 +11,8 @@ const LINK_WET_SIDES_SHIFT: u32 = 17u;
 const LINK_WET_CORNERS_SHIFT: u32 = 20u;
 const LINK_TOOTH_SHIFT: u32 = 24u;
 
-override CELL_MIDPOINT: bool = false;
+const MIDPOINT_FLAG: u32 = 1u << 31u;
+const SELECT_COUNT_MASK: u32 = 0x07ffffffu;
 
 const WET: f32 = 0.03;
 const MOBILE: f32 = 6.1035156e-5;
@@ -475,7 +476,7 @@ fn tight_body_block_hit(b: BodyTest, centre: vec2<f32>) -> bool {
 @compute @workgroup_size(8, 8)
 fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
     let flags = select_meta.info.z & 15u;
-    let count = select_meta.info.z >> 4u;
+    let count = (select_meta.info.z >> 4u) & SELECT_COUNT_MASK;
     if (flags & 4u) != 0u {
         if lane == 0u {
             disp_state.shear.dim_x = 1u;
@@ -1743,7 +1744,7 @@ fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
         if (mask & 1u) != 0u {
             atomicOr(&disp_state.mask[base + word], bit);
             atomicStore(&disp_state.shear.scales_dim_z, 1u);
-            atomicStore(&disp_state.shear.sum_dim_z, select_meta.info.z >> 4u);
+            atomicStore(&disp_state.shear.sum_dim_z, (select_meta.info.z >> 4u) & SELECT_COUNT_MASK);
             if append {
                 let dst = atomicAdd(&disp_state.shear.dim_z, 1u);
                 disp_state.shear.keys[dst] = (index << 6u) | blk;
@@ -1893,9 +1894,9 @@ fn contact_at(bslot: u32, i: u32, pos: vec2<f32>, bump: f32, tip: bool) -> vec2<
     return eval_dab_shape(bslot, i, pos, bump);
 }
 
-fn swept_shape(bslot: u32, i: u32, pixel: vec2<f32>, bump: f32, sweep: vec2<f32>, half_width: f32, tip: bool) -> vec3<f32> {
+fn swept_shape(bslot: u32, i: u32, pixel: vec2<f32>, bump: f32, sweep: vec2<f32>, half_width: f32, tip: bool, midpoint: bool) -> vec3<f32> {
     let distance = length(sweep);
-    if CELL_MIDPOINT || distance <= 0.5 * max(half_width, 0.25) {
+    if midpoint || distance <= 0.5 * max(half_width, 0.25) {
         let mid = contact_at(bslot, i, pixel + 0.5 * sweep, bump, tip);
         return vec3<f32>(mid, mid.x);
     }
@@ -1928,17 +1929,17 @@ struct ContactPair {
     rel_peak: f32,
 }
 
-fn dab_contact_pair(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f32, w_sim: f32) -> ContactPair {
+fn dab_contact_pair(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f32, w_sim: f32, midpoint: bool) -> ContactPair {
     let opening = brush_records[bslot].open_wp;
     let press = dab_at(i).geom.w;
     let bump = 0.15 * (height_of(lword) - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * press) * (blot - 0.5);
     let sweep = vec2<f32>(dab_at(i).motion.w, dab_at(i).abs_col.w);
     let half_width = dab_at(i).geom.x;
-    let sample_weight = select(1.0 - smoothstep(1.5, 3.0, half_width), 0.0, CELL_MIDPOINT);
+    let sample_weight = select(1.0 - smoothstep(1.5, 3.0, half_width), 0.0, midpoint);
     let compact_tip = 1.0 - smoothstep(3.0, 4.0, brush_records[bslot].phys.x);
     let thin_contact = 1.0 - smoothstep(1.5, 2.0, 2.0 * half_width);
     let native_weight = min(sample_weight, max(compact_tip, thin_contact));
-    var shape = swept_shape(bslot, i, cell_pos, bump, sweep, half_width, false).xy;
+    var shape = swept_shape(bslot, i, cell_pos, bump, sweep, half_width, false, midpoint).xy;
     if sample_weight == 0.0 && all(shape == vec2<f32>(0.0)) {
         return ContactPair(Contact(vec3<f32>(0.0), 0u), 0.0);
     }
@@ -1977,7 +1978,7 @@ fn dab_contact_pair(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f
             if sub.x == 0u { continue; }
             let offset = (vec2<f32>(f32(bit & 3u), f32(bit >> 2u)) - 1.5) * 0.25;
             let pos = cell_pos + offset;
-            let contact = swept_shape(bslot, i, pos, bump, sweep, half_width, false);
+            let contact = swept_shape(bslot, i, pos, bump, sweep, half_width, false, midpoint);
             let weight = f32(sub.y);
             sum += contact.xy * weight;
             selected += weight;
@@ -2047,9 +2048,10 @@ fn dab_rel_max(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
     let bxy = (pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
     let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
     let w_sim = textureLoad(state_in, at, 0).x;
-    let pair = dab_contact_pair(bslot, i, pos, lword, blot, w_sim);
+    let midpoint = (dab_meta.z & MIDPOINT_FLAG) != 0u;
+    let pair = dab_contact_pair(bslot, i, pos, lword, blot, w_sim, midpoint);
     textureStore(pops_out, at, vec4<f32>(pair.contact.shape, blot));
-    if !CELL_MIDPOINT { textureStore(words_out, at, vec4<u32>(pair.contact.pixels, 0u, 0u, 0u)); }
+    if !midpoint { textureStore(words_out, at, vec4<u32>(pair.contact.pixels, 0u, 0u, 0u)); }
     let peak = bitcast<u32>(pair.rel_peak);
     if peak > atomicLoad(&rel_max_rw[i]) { atomicMax(&rel_max_rw[i], peak); }
 }
@@ -2207,7 +2209,7 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
                     let cached = textureLoad(pops_in, at0, 0);
                     contact = cached.xyz;
                     blot = cached.w;
-                    if !CELL_MIDPOINT { sample_pixels = textureLoad(words_in, at0, 0).x; }
+                    if (dab_meta.z & MIDPOINT_FLAG) == 0u { sample_pixels = textureLoad(words_in, at0, 0).x; }
                 } else if need_exchange {
                     let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
                     blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
@@ -2323,7 +2325,7 @@ fn tip_exchange_fraction(index: u32, local: vec2<i32>, w: f32) -> f32 {
     let gate = 0.25 + 0.75 * clamp(film / 0.3, 0.0, 1.0);
     let d = dab_at(i);
     let footprint = swept_shape(bslot, i, pos, 0.15 * (paper - 0.5),
-        vec2<f32>(d.motion.w, d.abs_col.w), d.geom.x, true).x * eval_sel_frac(global);
+        vec2<f32>(d.motion.w, d.abs_col.w), d.geom.x, true, false).x * eval_sel_frac(global);
     return exchange_fraction(0.3 * footprint * min(depth, 0.6) * gate / w, d.rate.w);
 }
 
