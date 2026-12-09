@@ -1924,7 +1924,7 @@ mod tests {
             ("smoothing_strength", -0.01),
             ("smoothing_strength", 1.01),
             ("flow", f32::NAN),
-            ("size", 3000.0),
+            ("size", 10_001.0),
         ] {
             assert!(edit(&brush, id, value, &Localizer::shared(UiLanguage::English)).is_err());
         }

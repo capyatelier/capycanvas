@@ -614,7 +614,7 @@ fn the_preview_strip_scales_the_standard_s_stroke_to_fit_from_2px_to_2000px() {
     assert!(s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [0., 64.], scale: 1. } }).is_err());
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
     let target = 0.55 * 64.;
-    for diameter in [2., 20., 40., 200., 2000.] {
+    for diameter in [2., 20., 40., 200., 2000., 10_000.] {
         s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: diameter }).unwrap();
         let request = pad_request(&mut s);
         assert_eq!(request.size, [536, 64]);
@@ -2863,4 +2863,30 @@ fn brush_settings_opens_centered_on_canvas_first_time_and_honors_saved_position(
     let saved = s.state.brush_settings.as_ref().unwrap().bounds;
     assert!((saved.x - 220.0).abs() <= 1.0 && (saved.y - 120.0).abs() <= 1.0,
         "remembered position must win when present, got {saved:?}");
+}
+
+#[test]
+fn saved_brush_size_above_slider_max_round_trips_through_workspace_and_pack() {
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::SetBrushSize { value: 6400.0 }).unwrap();
+    assert_eq!(s.state().brush.diameter, 6400.0);
+    assert!(s.dispatch(UiAction::SetBrushSize { value: 10_001.0 }).is_err());
+    assert!(s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 10_001.0 }).is_err());
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 10_000.0 }).unwrap();
+    assert_eq!(s.state().brush.diameter, 10_000.0);
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut restored: crate::EditingState = serde_json::from_str(&saved).unwrap();
+    restored.tools.drop_unreadable();
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(restored).unwrap();
+    assert_eq!(reopened.state().brush.diameter, 10_000.0);
+
+    let manifest = reopened.tools.capture_brush_pack(
+        &crate::BrushExportTarget::Brush { id: reopened.state().brush.preset },
+        &[],
+        &Localizer::shared(UiLanguage::English),
+    ).unwrap();
+    let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(parsed.brushes[0].settings.get("size").copied(), Some(10_000.0));
 }

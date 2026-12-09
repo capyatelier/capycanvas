@@ -3090,7 +3090,7 @@ mod tests {
     #[test]
     fn toolbar_admission_preserves_numeric_size_reason_and_cold_diagnostic() {
         let panel = PanelConfig { id: Panel::Toolbar, hide_tab: false, tile_style: Default::default(), zen: false, content: PanelContent::Toolbar { name: Some("literal {name} 🖌".into()), tiles: vec![ToolbarTile::new(1, ToolbarControl::Size { tenths: 0 })] } };
-        let expected = crate::NumericError::Range { label: MessageId::TOOL_SETTING_SIZE.into(), min: 0.5, max: 2048.0 };
+        let expected = crate::NumericError::Range { label: MessageId::TOOL_SETTING_SIZE.into(), min: 0.5, max: 10_000.0 };
         assert_eq!(panel.validate_admission(), Err(crate::WorkspaceValidationError::Numeric(expected.clone())));
         assert_eq!(panel.validate().unwrap_err(), expected.code());
         assert_eq!(ToolbarControl::Size { tenths: 0 }.validate_admission(), Err(crate::WorkspaceValidationError::Numeric(expected)));

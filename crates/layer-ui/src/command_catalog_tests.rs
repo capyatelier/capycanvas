@@ -95,7 +95,7 @@ fn command_search_ranking_disabled_reasons_parameters_and_recents() {
         "tool_setting.size"
     );
     let view = s.state.command_search.as_ref().unwrap();
-    assert!(view.results[0].description.ends_with("Range 0.5–2048 px"));
+    assert!(view.results[0].description.ends_with("Range 0.5–10000 px"));
     assert_eq!(view.detail, view.results[0].description);
     search_action(
         &mut s,

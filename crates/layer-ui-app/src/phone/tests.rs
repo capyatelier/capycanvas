@@ -1022,3 +1022,76 @@ fn phone_menu_pages_slide_beside_each_other_on_the_stack_curve_except_after_a_sw
     let start = phone.now + MS;
     assert!([0, 20, 60, 140].into_iter().all(|ms| offset(&mut phone, start + ms * MS).abs() < 0.5), "the parent page does not slide again after the finger carried it");
 }
+
+#[test]
+fn typed_brush_size_above_slider_max_works_on_phone_drawer_and_brush_settings() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+    phone.host.set_accessibility_active(true);
+    let layout = phone.layout();
+    let open = phone.tap(center(layout.settings));
+    phone.apply(open);
+    phone.now += 500_000_000;
+    phone.publish();
+    phone.settle();
+    phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+
+    let readout = phone.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        phone.host.latest_layout().parts.with_panel(*hit, |p, part| match part {
+            crate::panels::PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("size"), .. }
+                if p == layer_ui::Panel::ToolSettings => Some(*r),
+            _ => None,
+        }).flatten()
+    }).expect("phone tool settings drawer exposes brush size readout");
+    let _ = phone.tap([readout.x + readout.width * 0.5, readout.y + readout.height * 0.5]);
+    assert!(phone.host.ime_state().enabled);
+    for ch in "8200".chars() {
+        let mut buf = [0u8; 4];
+        let s_ch = ch.encode_utf8(&mut buf);
+        phone.now += 1_000_000;
+        let ev = ctk::KeyPress { keysym: ch as u32, utf8: s_ch.to_owned(), modifiers: Default::default() };
+        assert!(phone.host.key_event(&ev, phone.now).consumed);
+    }
+    phone.now += 1_000_000;
+    let commit = phone.host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() }, phone.now);
+    let actions: Vec<_> = commit.into_ui_actions().collect();
+    phone.apply(actions);
+    assert_eq!(phone.session.state().brush.diameter, 8200.0);
+
+    phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
+    phone.now += 500_000_000;
+    phone.publish();
+    phone.settle();
+    phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+    let bs_readout = crate::tests::dialog_node(DialogItem::Brush(B::Setting("size")), T::Readout);
+    let tree = phone.host.build_accessibility_tree();
+    let b = tree.nodes.iter().find(|(n, _)| *n == bs_readout).and_then(|(_, n)| n.bounds()).expect("phone brush settings size readout");
+    let _ = phone.tap([((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32]);
+    assert!(phone.host.ime_state().enabled);
+    for ch in "9500".chars() {
+        let mut buf = [0u8; 4];
+        let s_ch = ch.encode_utf8(&mut buf);
+        phone.now += 1_000_000;
+        let ev = ctk::KeyPress { keysym: ch as u32, utf8: s_ch.to_owned(), modifiers: Default::default() };
+        assert!(phone.host.key_event(&ev, phone.now).consumed);
+    }
+    phone.now += 1_000_000;
+    let commit = phone.host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() }, phone.now);
+    let actions: Vec<_> = commit.into_ui_actions().collect();
+    phone.apply(actions);
+    assert_eq!(phone.session.state().brush.diameter, 9500.0);
+    phone.session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+    phone.now += 500_000_000;
+    phone.publish();
+
+    let size = phone.layout().size;
+    let start = [size.x + size.width * 0.5, size.y + size.height * 0.5];
+    let end = [size.x + size.width + 200.0, start[1]];
+    let down = touch(&mut phone, ContactPhase::Down, start, 1_000_000);
+    let moved = touch(&mut phone, ContactPhase::Move, end, 16_000_000);
+    let up = touch(&mut phone, ContactPhase::Up, end, 16_000_000);
+    phone.apply(down.into_iter().chain(moved).chain(up));
+    assert_eq!(phone.session.state().brush.diameter, 2048.0);
+}

@@ -793,4 +793,44 @@ mod tests {
         }).expect("wheel on slider emits value");
         assert!(stepped2 < stepped1);
     }
+
+    #[test]
+    fn typed_brush_size_above_slider_max_in_tool_panel_and_slider_keeps_2048_end() {
+        let (mut s, mut host) = build_host();
+        for (text, expected, t) in [("6400", 6400.0, 100u64), ("15000", 10_000.0, 200u64)] {
+            let readout = find_readout_rect(&host, "size");
+            let up = click_center(&mut host, readout, t);
+            assert!(up.consumed && host.ime_state().enabled);
+            for (i, ch) in text.chars().enumerate() {
+                let mut buf = [0u8; 4];
+                let s_ch = ch.encode_utf8(&mut buf);
+                assert!(host.key_event(&key_press(ch as u32, s_ch), t + 10 + i as u64).consumed);
+            }
+            let done = host.key_event(&key_press(KEYSYM_RETURN, ""), t + 50);
+            assert!(done.consumed && !host.ime_state().enabled);
+            for action in done.into_ui_actions() { s.dispatch(action).unwrap(); }
+            host.update_snapshot(Arc::new(snapshot_of(&s)), t + 60);
+            host.build_scene([1440.0, 900.0], 1.0, Some(true), t + 60);
+            assert_eq!(s.state().brush.diameter, expected);
+        }
+
+        let track = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |p, part| match part {
+                PanelPart::Slider { id: SliderId::ToolSetting("size"), track_offset, .. }
+                    if p == Panel::ToolSettings => Some(track_offset.translate(rect.x, rect.y)),
+                _ => None,
+            }).flatten()
+        }).unwrap();
+        let y = track.y + track.height * 0.5;
+        let viewport = [1440.0, 900.0];
+        let drag = [
+            host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [track.x + track.width * 0.5, y], viewport, 300)),
+            host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [track.max_x() + 40.0, y], viewport, 310)),
+            host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [track.max_x() + 40.0, y], viewport, 320)),
+        ];
+        for out in drag {
+            for action in out.into_ui_actions() { s.dispatch(action).unwrap(); }
+        }
+        assert_eq!(s.state().brush.diameter, 2048.0);
+    }
 }

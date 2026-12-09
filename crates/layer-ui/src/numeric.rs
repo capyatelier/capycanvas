@@ -247,11 +247,13 @@ impl NumericControl {
     pub fn brush_size() -> Self {
         Self {
             mapping: NumericMapping::Log,
-            ..Self::number(0.5, 2048.0, 1.0, 1).unit("px")
+            soft_max: 2048.0,
+            ..Self::number(0.5, 10_000.0, 1.0, 1).unit("px")
         }
     }
     pub fn outline_width() -> Self {
         Self {
+            max: 2048.0,
             soft_max: 100.0,
             ..Self::brush_size()
         }
@@ -662,7 +664,7 @@ mod tests {
             (1200., -20., 1200., "1200 px"),
             (1200.5, 40., 1202., "1202 px"),
             (1200.5, -40., 1200., "1200 px"),
-            (2047.5, 200., 2048., "2048 px"),
+            (9999.5, 200., 10_000., "10000 px"),
         ] {
             let result = brush.resolve(origin, NumericOperation::Scrub { origin, pixels, fine: true }).unwrap();
             assert_eq!(result.value, expected, "{origin} with {pixels}px motion");
@@ -1077,5 +1079,23 @@ mod input_tests {
         assert!(control.validate(0., label).is_ok());
         assert!(control.validate(1., label).is_ok());
         assert!(control.validate(1.1, label).is_err());
+    }
+
+    #[test]
+    fn brush_size_typed_entry_clamps_at_10000_while_slider_stays_at_2048() {
+        let size = NumericControl::brush_size();
+        assert_eq!((size.min, size.soft_min, size.soft_max, size.max), (0.5, 0.5, 2048.0, 10_000.0));
+        assert_eq!(size.resolve(10., NumericOperation::Position { position: 1.0 }).unwrap().value, 2048.0);
+        assert_eq!(size.resolve(10., NumericOperation::Position { position: 0.5 }).unwrap().value, 32.0);
+        let formatted = size.resolve(6400.0, NumericOperation::Format).unwrap();
+        assert_eq!((formatted.value, formatted.text.as_str(), formatted.edit.as_str(), formatted.fill), (6400.0, "6400 px", "6400", 1.0));
+        assert_eq!(size.resolve(6400.0, NumericOperation::Position { position: 1.0 }).unwrap().value, 6400.0);
+        assert_eq!(size.resolve(10., NumericOperation::Expression { text: "6400".into() }).unwrap().value, 6400.0);
+        assert_eq!(size.resolve(10., NumericOperation::Expression { text: "10000".into() }).unwrap().value, 10_000.0);
+        assert_eq!(size.resolve(10., NumericOperation::Expression { text: "15000".into() }).unwrap().value, 10_000.0);
+        assert_eq!(size.resolve(10., NumericOperation::Expression { text: "0.1".into() }).unwrap().value, 0.5);
+        assert!(size.validate(10_000.0, MessageId::TOOL_SETTING_SIZE).is_ok());
+        assert!(size.validate(10_000.1, MessageId::TOOL_SETTING_SIZE).is_err());
+        assert!(size.validate(0.4, MessageId::TOOL_SETTING_SIZE).is_err());
     }
 }

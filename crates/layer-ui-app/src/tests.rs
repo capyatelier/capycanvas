@@ -18143,3 +18143,52 @@ fn dialog_open_zoom_keeps_rigid_uniform_transform_and_constant_interior_layout()
     }
     assert!(saw_popup_scale, "expected popup open zoom scale != 1.0");
 }
+
+#[test]
+fn typed_brush_size_above_slider_max_in_brush_settings_keeps_slider_end_at_2048() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 0);
+    for a in built.actions {
+        if matches!(a, UiAction::BrushSettings { .. }) { session.dispatch(a).unwrap(); }
+    }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+
+    let readout = node(B::Setting("size"), T::Readout);
+    let pt = node_center(&mut host, readout);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 2_000_000);
+    let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 2_010_000);
+    assert!(up.consumed && host.ime_state().enabled);
+    for (i, ch) in "7500".chars().enumerate() {
+        let mut buf = [0u8; 4];
+        let s_ch = ch.encode_utf8(&mut buf);
+        assert!(key(&mut host, ch as u32, s_ch, 2_020_000 + i as u64 * 1000).consumed);
+    }
+    let done = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "", 2_100_000);
+    for action in done.into_ui_actions() { session.dispatch(action).unwrap(); }
+    assert_eq!(session.state().brush.diameter, 7500.0);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
+
+    let slider = node(B::Setting("size"), T::Slider);
+    let tree = host.build_accessibility_tree();
+    let bounds = tree.nodes.iter().find(|(n, _)| *n == slider).and_then(|(_, n)| n.bounds()).unwrap();
+    let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
+    let mid = ((bounds.x0 + bounds.x1) * 0.5) as f32;
+    let far = bounds.x1 as f32 + 40.0;
+    for (phase, x, t) in [(ContactPhase::Down, mid, 4_000_000), (ContactPhase::Move, far, 4_010_000), (ContactPhase::Up, far, 4_020_000)] {
+        for action in host.pointer_event(phase, PointerButton::Primary, [x, y], viewport, t).into_ui_actions() {
+            session.dispatch(action).unwrap();
+        }
+    }
+    assert_eq!(session.state().brush.diameter, 2048.0);
+}

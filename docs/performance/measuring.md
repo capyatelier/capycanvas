@@ -83,7 +83,7 @@ canvas.
 
 **Brush sizes.**
 
-- Sizes are document-pixel diameters at pressure 1. The UI allows 0.5–2048 px.
+- Sizes are document-pixel diameters at pressure 1. The slider allows 0.5–2048 px and typed entry up to 10,000 px.
 - For dry media, Size is the long axis of the 40° writing pose at pressure 1.
   Report tilt and physical contact dimensions; other poses can exceed Size.
   Comparisons with the former maximum-pose convention must convert the number
