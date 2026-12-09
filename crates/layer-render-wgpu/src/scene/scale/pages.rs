@@ -2069,7 +2069,11 @@ impl Cache {
     pub(super) fn commit_window(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder)->Result<(),GpuRasterError> {
         let Some((store,cells,template))=self.cells() else {return Ok(());};
         let frame=store.expected().cloned().ok_or(GpuRasterError::Invariant("signature frame is missing or inconsistent"))?;
-        let authored=frame.authored_revision(&template.expression)?;
+        let authored=match frame.authored_revision(&template.expression) {
+            Ok(authored)=>Some(authored),
+            Err(GpuRasterError::StaleExpression)=>None,
+            Err(error)=>return Err(error),
+        };
         let mut written=vec![0u32;(self.geometry.size() as usize-32)/4];
         for (index,cell) in cells.cells.iter().enumerate() {if cell.written() {written[index/32]|=1<<(index%32);}}
         if written.iter().all(|word|*word==0) {return Ok(());}
@@ -2080,8 +2084,8 @@ impl Cache {
         let plan=self.plan;
         let mut shown=cells.cells.iter().zip(coordinates(plan.bounds,plan.level)).filter(|(cell,_)|cell.written()).map(|(cell,coordinate)|(cell,bounds(coordinate,plan.level,plan.extent).intersect(plan.bounds)));
         let keyed=shown.clone().all(|(cell,area)|cell.keyed(area).is_some());
-        let same=current.is_some() || shown.all(|(cell,area)|if cell.derived {cell.reduced_from==Some(authored)}
-            else {cell.keyed(area).is_some_and(|recorded|authored_matches(std::slice::from_ref(recorded),&frame,authored,recorded.written))});
+        let same=current.is_some() || authored.is_some_and(|authored|shown.all(|(cell,area)|if cell.derived {cell.reduced_from==Some(authored)}
+            else {cell.keyed(area).is_some_and(|recorded|authored_matches(std::slice::from_ref(recorded),&frame,authored,recorded.written))}));
         drop((cells,store));
         let count=written.iter().map(|word|word.count_ones()).sum::<u32>();
         self.complete=count as usize==cell_count;
@@ -2095,7 +2099,7 @@ impl Cache {
             mapped.slice(..32).copy_from_slice(&header);
             for (index,word) in written.iter().enumerate() {mapped.slice(32+index*4..36+index*4).copy_from_slice(&word.to_le_bytes());}
         })?;
-        self.pixels.commit_root(encoder.submission(),Vec::new(),versions,current,same.then_some(authored));
+        self.pixels.commit_root(encoder.submission(),Vec::new(),versions,current,authored.filter(|_|same));
         self.pixels.certify_root(self.complete,(self.complete && self.graph.motion.is_none()).then(||self.graph.blend_space()),keyed);
         self.pixels.carry_to_next(encoder.submission());
         #[cfg(test)]

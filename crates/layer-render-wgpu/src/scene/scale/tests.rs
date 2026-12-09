@@ -3377,3 +3377,37 @@ fn unit_plan_never_exceeds_input_plan_for_asymmetric_dependencies() {
     assert_eq!(unit.doc_bounds, input.doc_bounds, "unit={:?} input={:?}", unit.doc_bounds, input.doc_bounds);
     assert!(unit.size[0] <= 32768 && unit.size[1] <= 32768, "unit={:?}", unit.size);
 }
+
+#[test]
+fn removing_a_mask_while_changing_scale_does_not_fail_stand_in_overview_hand_over() {
+    let extent = [1033, 517];
+    let mut doc = document_at(extent);
+    let color = doc.composition().color;
+    let paint_handle = doc.scene().order()[0];
+    crate::tests::native_effects::mask(&mut doc, paint_handle, 1.);
+    let mask_id = doc.scene().mask(paint_handle).unwrap().0.source;
+    crate::test_support::materialize_mask(
+        doc.artwork.coverage.get_mut(mask_id).unwrap(),
+        layer_core::Selection::polygon(vec![
+            layer_core::Point { x: 200., y: 100. },
+            layer_core::Point { x: 600., y: 100. },
+            layer_core::Point { x: 600., y: 300. },
+            layer_core::Point { x: 200., y: 300. },
+        ]).unwrap(),
+        color,
+    );
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    fn frame_at(doc: &Document, extent: [u32; 2], scale: f32) -> FramePacket<'_> {
+        let mut frame = packet(doc.scene().with_owner(0, 0), extent);
+        frame.view.width_px = 43;
+        frame.view.height_px = 25;
+        frame.view.document_to_surface = [scale, 0., 0., scale, -610. * scale, -270. * scale];
+        frame
+    }
+    submit_published(&mut r, frame_at(&doc, extent, 1.));
+    assert!(r.scale_display.as_ref().and_then(|cache| cache.overview.as_ref()).is_some());
+    doc.artwork.occurrences.get_mut(paint_handle).unwrap().mask = None;
+    doc.artwork.coverage.remove(mask_id);
+    submit_published(&mut r, frame_at(&doc, extent, 0.5));
+    assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 1);
+}
