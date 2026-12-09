@@ -3596,8 +3596,9 @@ impl Worker {
         Duration::from_nanos(2 * self.clock.period())
     }
 
-    fn canvas_ready_for_composed(&self) -> bool {
-        self.last_view.is_some()
+    fn canvas_ready_for_composed(&self, chrome: &dyn ComposedLayer) -> bool {
+        !chrome.canvas_idle()
+            && self.last_view.is_some()
             && self.chrome.can_present()
             && self.presenter.pipelines_ready(&self.renderer)
             && self.presenter.chrome_ready()
@@ -3612,9 +3613,10 @@ impl Worker {
     }
 
     fn chrome_unshown(&self) -> bool {
-        let Some(frame) = self.composed_chrome().and_then(|chrome| chrome.latest()) else { return false; };
+        let Some(chrome) = self.composed_chrome() else { return false; };
+        let Some(frame) = chrome.latest() else { return false; };
         frame.revision != self.shown_chrome
-            && (!self.canvas_ready_for_composed()
+            && (!self.canvas_ready_for_composed(chrome.as_ref())
                 || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px])))
     }
 
@@ -3723,7 +3725,7 @@ impl Worker {
                 self.pending_present = false;
                 return Ok(());
             };
-            match self.last_view.filter(|_| self.canvas_ready_for_composed()) {
+            match self.last_view.filter(|_| self.canvas_ready_for_composed(chrome.as_ref())) {
                 Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), [view.width_px, view.height_px]) => {
                     self.present_to_surface(view, None, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                 }

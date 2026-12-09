@@ -3056,6 +3056,7 @@ const COMPOSED_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHME
 
 #[derive(Default)]
 struct PublishedLayer {
+    idle: AtomicBool,
     frame: std::sync::Mutex<Option<ComposedFrame>>,
     present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
 }
@@ -3086,6 +3087,7 @@ impl ComposedOverlay for UncoveredOverlay {
 
 impl ComposedLayer for PublishedLayer {
     fn composes(&self) -> bool { true }
+    fn canvas_idle(&self) -> bool { self.idle.load(Ordering::Acquire) }
     fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
     fn take_damage(&self) -> Vec<[u32; 4]> { Vec::new() }
     fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
@@ -3114,6 +3116,12 @@ fn a_composed_canvas_starts_and_presents_each_ui_frame_over_its_own_pixels() {
     let frame = chrome.latest().unwrap();
     assert!(frame.shows_over(1, [128, 128]) && !frame.shows_over(2, [128, 128]), "a canvas frame waits only for UI laid out for its geometry");
     assert!(!frame.shows_over(1, [64, 64]), "a mismatched canvas extent must not composite a differently sized UI frame");
+    while harness.presented_rx.try_recv().is_ok() {}
+    chrome.publish_extent(&texture, 2, [96, 64], 1.0);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_err(), "active canvas waits instead of pairing resized UI over old canvas pixels");
+    chrome.idle.store(true, Ordering::Release);
+    chrome.publish_extent(&texture, 2, [96, 64], 1.0);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "idle canvas presents resized UI alone instead of stalling");
     harness.stop();
 }
 
