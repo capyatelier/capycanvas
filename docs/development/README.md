@@ -83,6 +83,8 @@ replaced.
   per-frame work arbiter and composition pivoted on the edit target.
 - [PSD import and export](psd-import.md) plans PSD and PSB import into Drawings,
   the import report and layer notes, PSD export and the reuse of PhotoCraft's code.
+- [Vector editing roadmap](vector-roadmap.md) lists what remains of vector
+  drawing for painters and the production SVG editing milestone.
 - [Photo editing roadmap](photo-editing-roadmap.md) collects deferred inspection,
   presets, export, masking, retouching and host qualification work. Current
   measurements and remaining targets belong in the

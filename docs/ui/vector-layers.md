@@ -1,6 +1,6 @@
 # Vector layers
 
-[Workspace and UI](README.md)
+[Workspace and UI](README.md) · [Vector editing roadmap](../development/vector-roadmap.md)
 
 A vector layer stores paths instead of pixels
 ([model](../reference/authored-model.md), [rendering](../internals/rendering.md#vector-layers)).
