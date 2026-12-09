@@ -461,6 +461,47 @@ impl dyn JobRunner {
     }
 }
 
+#[derive(Default)]
+struct DrainNotice(Option<Job>);
+
+impl Drop for DrainNotice {
+    fn drop(&mut self) {
+        if let Some(notice) = self.0.take() {
+            notice();
+        }
+    }
+}
+
+struct DrainingLane {
+    lane: JobLane,
+    notice: Mutex<DrainNotice>,
+}
+
+impl JobRunner for DrainingLane {
+    fn submit(&self, job: Job) -> bool {
+        self.lane.submit(job)
+    }
+
+    fn spawn(&self, job: AsyncJob) -> bool {
+        self.lane.spawn(job)
+    }
+
+    fn turn_yielder(&self) -> TurnYielder {
+        self.lane.turn_yielder()
+    }
+}
+
+impl Drop for DrainingLane {
+    fn drop(&mut self) {
+        let notice = std::mem::take(self.notice.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner));
+        self.lane.run(move || drop(notice));
+    }
+}
+
+pub fn notify_when_drained(lane: JobLane, drained: impl FnOnce() + MaybeSend + 'static) -> JobLane {
+    Arc::new(DrainingLane { lane, notice: Mutex::new(DrainNotice(Some(Box::new(drained)))) })
+}
+
 pub trait LoopHost: Send + Sync + 'static {
     fn clock(&self) -> Arc<dyn RuntimeClock>;
     fn register(&self, stage: LoopStage, name: &'static str) -> Result<LoopSlot, String>;
@@ -849,6 +890,31 @@ mod tests {
             assert_ne!(thread, submitter);
         }
         assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Disconnected)));
+    }
+
+    #[test]
+    fn a_draining_lane_notifies_after_its_last_handle_drops_and_every_job_and_capture_is_gone() {
+        struct Capture(mpsc::Sender<&'static str>);
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                self.0.send("capture dropped").unwrap();
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let drained = tx.clone();
+        let lane = notify_when_drained(ThreadLoopHost::default().job_lane("drain-test").unwrap(), move || drained.send("drained").unwrap());
+        let (release, held) = mpsc::channel::<()>();
+        let (capture, follow_up, reply) = (Capture(tx.clone()), lane.clone(), tx);
+        lane.run(move || {
+            held.recv().unwrap();
+            let _capture = capture;
+            follow_up.run(move || reply.send("follow-up").unwrap());
+        });
+        drop(lane);
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        release.send(()).unwrap();
+        let order: Vec<_> = (0..3).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
+        assert_eq!(order, ["capture dropped", "follow-up", "drained"]);
     }
 
     #[test]

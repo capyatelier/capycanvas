@@ -4445,6 +4445,7 @@ impl ModelApp for OwnerLoopState {
             if let Some(ws) = self.rt.workspaces.as_mut() {
                 ws.stop();
             }
+            self.rt.gallery.retire_lanes();
             now_ns.saturating_add(CANVAS_RETIREMENT_LIMIT_NS)
         });
         for msg in self.rt.signals.take().into_iter().chain(std::iter::from_fn(|| inbox.next_pending())) {
@@ -4454,6 +4455,9 @@ impl ModelApp for OwnerLoopState {
         }
         if !self.rt.session.renderer_mut().stop().is_complete() && now_ns < deadline_ns {
             return ControlFlow::Continue(Some(deadline_ns));
+        }
+        if !self.rt.gallery.lanes_drained() {
+            return ControlFlow::Continue(None);
         }
         if let Some(trace) = self.rt.latency_trace.as_ref() {
             self.rt.services.on_latency_trace(trace);

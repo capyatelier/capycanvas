@@ -1166,6 +1166,34 @@ fn scripted_pen_stroke_commits_on_canvas_across_panel_without_ui_presents() {
     headless.close();
 }
 
+#[test]
+fn closing_right_after_opening_the_gallery_finishes_saving_the_painted_drawing_first() {
+    use ctk_headless::{PenPhase, PenTool};
+    let timeout = Duration::from_secs(10);
+    let directory = unique_workspaces_dir("gallery-close");
+    let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+    let gallery_dir = roots.test_gallery_override().unwrap_or_else(|| roots.fallback_gallery());
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_storage_roots(roots)).unwrap();
+    headless.open_new_drawing_from_gallery(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let ready = headless.wait_settled(timeout).unwrap();
+    let (area, revision) = (ready.work_area_logical, ready.document_revision);
+    let at = |t: f64| [(area[0] + area[2] * (0.3 + 0.4 * t)) as f32, (area[1] + area[3] * (0.3 + 0.4 * t)) as f32];
+    let pen = |phase, position_logical| headless.inject(HeadlessEvent::Pen { phase, position_logical,
+        pressure: 0.7, tilt_radians: [0.; 2], twist_radians: 0., distance: 0., tool: PenTool::Pen });
+    pen(PenPhase::Down, at(0.));
+    for step in 1..=10 { headless.advance_ms(8); pen(PenPhase::Move, at(f64::from(step) / 10.)); }
+    pen(PenPhase::Up, at(1.));
+    assert!(headless.wait_until(timeout, || app.query_owner().is_ok_and(|q| q.document_revision != revision && !q.pending_document_edits)));
+    app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
+    headless.wait_gallery_ready(timeout).unwrap();
+    headless.close();
+    let saved = std::fs::read_dir(&gallery_dir).into_iter().flatten().map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "capy")).count();
+    assert_eq!(saved, 1, "the painted drawing is saved to the gallery before close returns");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 fn unique_workspaces_dir(tag: &str) -> std::path::PathBuf {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

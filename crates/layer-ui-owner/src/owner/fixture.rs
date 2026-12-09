@@ -433,15 +433,16 @@ impl OwnerFixture {
         Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, detached_pool, clock, ui, comp, tasks: Vec::new(), keys_handled }
     }
 
-    pub(super) fn deliver(&mut self) {
+    pub(super) fn deliver(&mut self) -> ctk_runtime::platform::Handled {
         self.worker.handle_commands();
         if let Some(pool) = &self.detached_pool {
             self.worker.release_contexts(Default::default());
             self.worker.hold_contexts();
             pool.handle_commands();
         }
-        let _ = self.body.handle();
+        let handled = self.body.handle();
         self.run_browser_jobs();
+        handled
     }
 
     fn run_browser_jobs(&mut self) {
