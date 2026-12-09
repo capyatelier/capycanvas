@@ -206,6 +206,11 @@ impl IconAtlas {
         u64::from(ICON_ATLAS_SIZE) * u64::from(ICON_ATLAS_SIZE) * 4
     }
 
+    #[cfg(test)]
+    pub(crate) fn raster_count(&self) -> u64 {
+        self.raster_count
+    }
+
     pub(crate) fn get_or_rasterize(
         &mut self,
         device: &wgpu::Device,

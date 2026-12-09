@@ -831,6 +831,26 @@ impl UiRenderer {
         self.custom_cache.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn prepared_quads(&self) -> &[QuadInstance] {
+        &self.quads.raw
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_glyphs(&self) -> &[GlyphInstance] {
+        &self.glyphs.raw
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_images(&self) -> &[ImageInstance] {
+        &self.images.raw
+    }
+
+    #[cfg(test)]
+    pub(crate) fn icon_raster_count(&self) -> u64 {
+        self.icon_atlas.raster_count()
+    }
+
     pub fn register_texture(&mut self, device: &wgpu::Device, id: u64, view: &wgpu::TextureView) {
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui registered texture"),
@@ -1850,7 +1870,7 @@ impl UiRenderer {
             let wscale = tx.transforms.world_scale(*transform);
             let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
             let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
-            let bw_px = snap_thickness(*border_width * r_scale);
+            let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
             let max_r = r_px[0].max(r_px[1]).max(r_px[2]).max(r_px[3]);
             let base = if max_r <= 0.0 && bw_px <= 0.0 && is_int_rect(px_bounds) {
                 Some([
@@ -1915,7 +1935,7 @@ impl UiRenderer {
                     let wscale = tx.transforms.world_scale(*transform);
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
                     let r_px = radii.scale(r_scale).0;
-                    let bw_px = snap_thickness(*border_width * r_scale);
+                    let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
                     let fill_rgba = [fill[0], fill[1], fill[2], fill[3] * opacity];
                     let border_rgba = [
                         border_color[0],
@@ -2059,7 +2079,8 @@ impl UiRenderer {
                     let r_px = radii.scale(r_scale).0;
                     let is_circle = *shape == ShapeKind::Circle;
                     let color_rgba = [color[0], color[1], color[2], eff_alpha];
-                    if spread_px == 0.0
+                    if wscale == [1.0, 1.0]
+                        && spread_px == 0.0
                         && cutout.is_none()
                         && self.try_emit_cached_shadow(
                             px_bounds,
@@ -2166,7 +2187,7 @@ impl UiRenderer {
                     let wscale = tx.transforms.world_scale(*transform);
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
                     let r_px = radii.scale(r_scale).0;
-                    let bw_px = snap_thickness(*border_width * r_scale);
+                    let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
                     let is_circle = *shape == ShapeKind::Circle;
                     let has_neg = radii.has_negative();
                     let sample_backdrop = backdrop_pass;
@@ -2346,7 +2367,7 @@ impl UiRenderer {
                         clip_radii,
                         border_color: scale_alpha(fill.border_color, opacity),
                         fill_params,
-                        params: [kind, stop_count, snap_thickness(fill.border_width.max(0.0) * r_scale), f32::from(fill.shape == ShapeKind::Circle)],
+                        params: [kind, stop_count, scaled_thickness(&tx.transforms, fill.transform, fill.border_width, scale), f32::from(fill.shape == ShapeKind::Circle)],
                         stop_offsets_0,
                         stop_offsets_1,
                         stop_colors,
@@ -2359,7 +2380,7 @@ impl UiRenderer {
                     let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     if color_rgba[3] <= 0.0 || *width <= 0.0 || px_bounds.is_empty() { continue; }
                     let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
-                    let (w_px, off_px) = (snap_thickness(width.max(0.0) * r_scale), *offset * r_scale);
+                    let (w_px, off_px) = (scaled_thickness(&tx.transforms, *transform, *width, scale), *offset * r_scale);
                     let (d_lo, d_hi) = match align {
                         StrokeAlign::Inside => (off_px - w_px, off_px),
                         StrokeAlign::Center => (off_px - w_px * 0.5, off_px + w_px * 0.5),
@@ -2480,7 +2501,7 @@ impl UiRenderer {
                     let opacity = tx.effects.effective_opacity(*effect);
                     let (fill_rgba, border_rgba) = (scale_alpha(*fill, opacity), scale_alpha(*border_color, opacity));
                     let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
-                    let bw_px = snap_thickness(border_width.max(0.0) * r_scale);
+                    let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
                     let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     if opacity <= 0.0 || (fill_rgba[3] <= 0.0 && (bw_px <= 0.0 || border_rgba[3] <= 0.0)) || px_bounds.is_empty() {
                         continue;
@@ -2545,9 +2566,11 @@ impl UiRenderer {
 
                 DrawCmd::TextRun(run) => {
                     let opacity = tx.effects.effective_opacity(run.effect);
-                    if opacity <= 0.0 || run.text.is_empty() {
+                    let wscale = tx.transforms.world_scale(run.transform);
+                    if opacity <= 0.0 || run.text.is_empty() || wscale[0] <= 0.0 || wscale[1] <= 0.0 {
                         continue;
                     }
+                    let scaled = wscale != [1.0, 1.0];
                     let world = device_rect(&tx.transforms, run.transform, run.rect, scale);
                     let layout_px = world.scale(scale);
                     let run_px = run.rotation.bounds(layout_px);
@@ -2556,28 +2579,36 @@ impl UiRenderer {
                         continue;
                     }
                     if let Some(cull) = damage_cull {
-                        let approx = run_px.expand(run.font_size.max(8.0) * scale).to_pixel_rect(1.0, target_extent);
+                        let approx = run_px
+                            .expand(run.font_size.max(8.0) * scale * wscale[0].max(wscale[1]))
+                            .to_pixel_rect(1.0, target_extent);
                         if approx.intersect(cull).is_empty() {
                             continue;
                         }
                     }
                     let shaped = self.glyph_atlas.shape_text_run(run, scale);
-                    let baseline_shift = match run.baseline {
+                    let rest_h_px = run.rect.height * scale;
+                    let rest_baseline_shift = match run.baseline {
                         ctk_scene::TextBaseline::Natural => 0.,
-                        ctk_scene::TextBaseline::ControlCenter if layout_px.height > 0.0 && layout_px.height.is_finite() => shaped.control_shift_px + (layout_px.height - shaped.block_px) * 0.5,
+                        ctk_scene::TextBaseline::ControlCenter if rest_h_px > 0.0 && rest_h_px.is_finite() => {
+                            shaped.control_shift_px + (rest_h_px - shaped.block_px) * 0.5
+                        }
                         ctk_scene::TextBaseline::ControlCenter => shaped.control_shift_px,
-                        ctk_scene::TextBaseline::FromTop(offset) => offset * tx.transforms.world_scale(run.transform)[1] * scale - shaped.baseline_px,
+                        ctk_scene::TextBaseline::FromTop(offset) => offset * scale - shaped.baseline_px,
                     };
-                    let origin_px = [layout_px.x, layout_px.y + baseline_shift];
+                    let origin_px = [layout_px.x, layout_px.y + rest_baseline_shift * wscale[1]];
                     let glyphs = shaped.glyphs.clone();
                     let pivot = [layout_px.x + layout_px.width * 0.5, layout_px.y + layout_px.height * 0.5];
                     let run_unclipped = matches!(run_clip, ResolvedClip::Unclipped);
                     let start = self.glyphs.len() as u32;
                     let mut group_bounds = Rect::ZERO;
                     for sg in glyphs {
-                        let pen = run.rotation.about([origin_px[0] + sg.x_px, origin_px[1] + sg.y_px], pivot);
-                        let Some((mut rect, cached, rotation)) = self.glyph_atlas.placed_glyph(queue, sg.font_id, sg.glyph_id,
-                            sg.size_px, pen, run.rotation) else { continue };
+                        let pen = run.rotation.about([origin_px[0] + sg.x_px * wscale[0], origin_px[1] + sg.y_px * wscale[1]], pivot);
+                        let Some((mut rect, cached, rotation)) = (if scaled {
+                            self.glyph_atlas.scaled_glyph(queue, sg.font_id, sg.glyph_id, sg.size_px, pen, wscale, run.rotation)
+                        } else {
+                            self.glyph_atlas.placed_glyph(queue, sg.font_id, sg.glyph_id, sg.size_px, pen, run.rotation)
+                        }) else { continue };
                         let mut uv = cached.uv;
                         let ink = rotation.bounds(rect);
                         let clip = if run_unclipped { ResolvedClip::Unclipped } else {
@@ -2620,6 +2651,10 @@ impl UiRenderer {
                     }
                     let offset = device_offset(&tx.transforms, *transform, scale);
                     let wscale = tx.transforms.world_scale(*transform);
+                    if wscale[0] <= 0.0 || wscale[1] <= 0.0 {
+                        continue;
+                    }
+                    let scaled = wscale != [1.0, 1.0];
                     let Some((clip_rect, clip_radii)) = resolve_cached_clip(
                         &self.resolved_clips,
                         *clip,
@@ -2633,8 +2668,13 @@ impl UiRenderer {
                     for g in glyphs {
                         let abs_x = (g.x * wscale[0] + offset[0]) * scale;
                         let abs_y = (g.y * wscale[1] + offset[1]) * scale;
-                        let Some((glyph, cached, _)) = self.glyph_atlas.placed_glyph(queue, g.font_index, g.glyph_id,
-                            g.size_px * scale, [abs_x, abs_y], ctk_scene::Rotation::IDENTITY) else { continue };
+                        let Some((glyph, cached, _)) = (if scaled {
+                            self.glyph_atlas.scaled_glyph(queue, g.font_index, g.glyph_id, g.size_px * scale,
+                                [abs_x, abs_y], wscale, ctk_scene::Rotation::IDENTITY)
+                        } else {
+                            self.glyph_atlas.placed_glyph(queue, g.font_index, g.glyph_id, g.size_px * scale,
+                                [abs_x, abs_y], ctk_scene::Rotation::IDENTITY)
+                        }) else { continue };
                         self.glyphs.push(GlyphInstance {
                             bounds: glyph.to_array(),
                             uv: cached.uv,
@@ -2687,7 +2727,12 @@ impl UiRenderer {
                     {
                         continue;
                     }
-                    let icon_px = px_bounds.width.max(px_bounds.height).round().max(1.0) as u32;
+                    let wscale = tx.transforms.world_scale(*transform);
+                    let icon_px = if wscale != [1.0, 1.0] {
+                        (rect.width.max(rect.height) * scale).round().max(1.0) as u32
+                    } else {
+                        px_bounds.width.max(px_bounds.height).round().max(1.0) as u32
+                    };
                     let Some((entry, inked)) = self.icon_atlas.get_or_rasterize(device, queue, *icon, icon_px, *tint) else {
                         continue;
                     };
@@ -2773,8 +2818,9 @@ impl UiRenderer {
                     }
                     let wscale = tx.transforms.world_scale(draw.transform);
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
-                    let cw = px_bounds.width.ceil().max(1.0) as u32 + 2;
-                    let ch = px_bounds.height.ceil().max(1.0) as u32 + 2;
+                    let rest_px = draw.rect.scale(scale);
+                    let cw = rest_px.width.ceil().max(1.0) as u32 + 2;
+                    let ch = rest_px.height.ceil().max(1.0) as u32 + 2;
                     let cache_key = draw
                         .cache_key
                         .filter(|_| cw <= 1024 && ch <= 1024)
@@ -2782,9 +2828,9 @@ impl UiRenderer {
                             working_space: self.working_space,
                             node: draw.node,
                             group: draw.cache_group,
-                            width_bits: f32_key(px_bounds.width),
-                            height_bits: f32_key(px_bounds.height),
-                            scale_bits: f32_key(r_scale),
+                            width_bits: f32_key(rest_px.width),
+                            height_bits: f32_key(rest_px.height),
+                            scale_bits: f32_key(scale),
                             content_key,
                         });
                     if let Some(cull) = damage_cull
@@ -2816,15 +2862,15 @@ impl UiRenderer {
                             key,
                             cw,
                             ch,
-                            px_bounds,
-                            r_scale,
+                            rest_px,
+                            scale,
                             draw,
                             frame_allocs,
                         )
                     {
                         self.emit_cached_layer_blit(
                             handle,
-                            Rect::new(px_bounds.x - 1.0, px_bounds.y - 1.0, cw as f32, ch as f32),
+                            Rect::new(px_bounds.x - wscale[0], px_bounds.y - wscale[1], cw as f32 * wscale[0], ch as f32 * wscale[1]),
                             [cw, ch],
                             opacity,
                             clip_rect,
@@ -3143,6 +3189,9 @@ fn scale_alpha(c: [f32; 4], opacity: f32) -> [f32; 4] {
 const LINE_MAX_PX: f32 = 4.0;
 
 fn motion_shift(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, scale: f32) -> Option<[f32; 2]> {
+    if transforms.world_scale(id) != [1.0, 1.0] {
+        return None;
+    }
     if !transforms.is_moving(id) {
         return Some([0.0; 2]);
     }
@@ -3189,6 +3238,12 @@ fn snap_to_pixel_grid(r: Rect) -> Rect {
 }
 
 fn snap_thickness(px: f32) -> f32 { if px < 1.0 { px } else { px.round() } }
+
+fn scaled_thickness(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, width: f32, scale: f32) -> f32 {
+    let w = transforms.world_scale(id);
+    let px = width.max(0.0) * scale * (w[0] + w[1]) * 0.5;
+    if w == [1.0, 1.0] { snap_thickness(px) } else { px }
+}
 
 fn avg_world_scale(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, scale: f32) -> f32 {
     let w = transforms.world_scale(id);

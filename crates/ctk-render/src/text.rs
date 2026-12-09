@@ -412,11 +412,15 @@ impl GlyphAtlas {
         ShapedText { glyphs, baseline_px, control_shift_px, block_px }
     }
 
+    fn rotation_turn_q(rotation: Rotation) -> u16 {
+        let [cos, sin] = rotation.vector([1., 0.]);
+        (sin.atan2(cos).to_degrees().rem_euclid(360.) * TURN_STEPS_PER_DEGREE).round() as u16 % TURN_STEPS
+    }
+
     pub(crate) fn placed_glyph(
         &mut self, queue: &wgpu::Queue, font_id: u32, glyph_id: u16, size_px: f32, origin: [f32; 2], rotation: Rotation,
     ) -> Option<(Rect, CachedGlyph, Rotation)> {
-        let [cos, sin] = rotation.vector([1., 0.]);
-        let turn_q = (sin.atan2(cos).to_degrees().rem_euclid(360.) * TURN_STEPS_PER_DEGREE).round() as u16 % TURN_STEPS;
+        let turn_q = Self::rotation_turn_q(rotation);
         let quarter = |v: f32| (v * 4. + 0.5).floor() * 0.25;
         let pen = [quarter(origin[0]), if turn_q == 0 { (origin[1] + 0.5).floor() } else { quarter(origin[1]) }];
         let cell = pen.map(f32::floor);
@@ -424,6 +428,23 @@ impl GlyphAtlas {
         let image = self.rasterize_glyph(queue, font_id, glyph_id, size_px, phase, turn_q)?;
         let rect = Rect::new(cell[0] + image.bearing_x, cell[1] + image.bearing_y, image.width as f32, image.height as f32);
         if image.is_color && turn_q != 0 { return Some((rotation.move_center(rect, pen), image, rotation)); }
+        Some((rect, image, Rotation::IDENTITY))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scaled_glyph(
+        &mut self, queue: &wgpu::Queue, font_id: u32, glyph_id: u16, size_px: f32,
+        origin: [f32; 2], scale: [f32; 2], rotation: Rotation,
+    ) -> Option<(Rect, CachedGlyph, Rotation)> {
+        let turn_q = Self::rotation_turn_q(rotation);
+        let image = self.rasterize_glyph(queue, font_id, glyph_id, size_px, [0, 0], turn_q)?;
+        let rect = Rect::new(
+            origin[0] + image.bearing_x * scale[0],
+            origin[1] + image.bearing_y * scale[1],
+            image.width as f32 * scale[0],
+            image.height as f32 * scale[1],
+        );
+        if image.is_color && turn_q != 0 { return Some((rotation.move_center(rect, origin), image, rotation)); }
         Some((rect, image, Rotation::IDENTITY))
     }
 

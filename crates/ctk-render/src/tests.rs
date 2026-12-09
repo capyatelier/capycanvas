@@ -3678,3 +3678,334 @@ fn ui_coverage_is_disjoint_tiles_around_the_ui_and_leaves_the_canvas_out() {
     }
     assert!(coverage.iter().all(|r| r.intersect(ctk_scene::PixelRect { x: 0, y: 700, width: 1200, height: 100 }).is_empty()), "the canvas below the panels is not blended");
 }
+
+#[test]
+fn scaled_dialog_surface_transforms_text_glyphs_icons_and_quads_rigidly_with_frame() {
+    let (device, queue) = headless_device();
+    let mut renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let viewport = [1200.0f32, 900.0];
+    let card = Rect::new(240.0, 170.0, 720.0, 560.0);
+    let pivot = [viewport[0] * 0.5, viewport[1] * 0.5];
+
+    let build_scene = |scale: f32, zoom: f32| {
+        let mut transforms = TransformTree::new();
+        let tx = transforms.push(
+            Some(TransformId::ROOT),
+            [pivot[0] * (1.0 - zoom), pivot[1] * (1.0 - zoom)],
+            [zoom, zoom],
+        );
+        transforms.resolve();
+        let mut clips = ClipTree::new();
+        let body_clip = clips.push(ClipNode {
+            parent: None,
+            rect: Rect::new(card.x + 12.0, card.y + 52.0, card.width - 24.0, card.height - 64.0),
+            radii: Radii::uniform(12.0),
+            transform: tx,
+        });
+        let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), scale);
+        list.push(DrawCmd::ShadowSdf {
+            rect: card,
+            radii: Radii::uniform(22.0),
+            shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.25],
+            offset: [0.0, 6.0],
+            blur_radius: 16.0,
+            spread: 0.0,
+            cutout: None,
+            transform: tx,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: card,
+            radii: Radii::uniform(22.0),
+            shape: ShapeKind::Squircle,
+            fill: [0.16, 0.16, 0.18, 1.0],
+            border_color: [1.0, 1.0, 1.0, 0.15],
+            border_width: 1.0,
+            transform: tx,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(card.x + 16.0, card.y + 8.0, 88.0, 34.0),
+            radii: Radii::uniform(10.0),
+            shape: ShapeKind::Squircle,
+            fill: [0.25, 0.25, 0.29, 1.0],
+            border_color: [1.0, 1.0, 1.0, 0.12],
+            border_width: 1.0,
+            transform: tx,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(card.x + 16.0, card.y + 49.0, card.width - 32.0, 1.0),
+            radii: Radii::ZERO,
+            shape: ShapeKind::Squircle,
+            fill: [1.0, 1.0, 1.0, 0.10],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: tx,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let mut title = TextRun::new(
+            "New Drawing",
+            Rect::new(card.x, card.y + 8.0, card.width, 34.0),
+            16.0,
+            [0.95, 0.95, 0.98, 1.0],
+            tx,
+            None,
+            EffectId::ROOT,
+        );
+        title.align = ctk_scene::TextAlign::Center;
+        title.baseline = ctk_scene::TextBaseline::ControlCenter;
+        list.push(DrawCmd::TextRun(title));
+
+        let mut value = TextRun::new(
+            "2048 px",
+            Rect::new(card.x + 360.0, card.y + 80.0, 320.0, 32.0),
+            14.0,
+            [0.85, 0.85, 0.90, 1.0],
+            tx,
+            Some(body_clip),
+            EffectId::ROOT,
+        );
+        value.align = ctk_scene::TextAlign::End;
+        value.baseline = ctk_scene::TextBaseline::ControlCenter;
+        list.push(DrawCmd::TextRun(value));
+
+        let mut label = TextRun::new(
+            "Resolution",
+            Rect::new(card.x + 28.0, card.y + 132.0, 240.0, 28.0),
+            14.0,
+            [0.85, 0.85, 0.90, 1.0],
+            tx,
+            Some(body_clip),
+            EffectId::ROOT,
+        );
+        label.align = ctk_scene::TextAlign::Start;
+        label.baseline = ctk_scene::TextBaseline::FromTop(18.0);
+        list.push(DrawCmd::TextRun(label));
+
+        list.push(DrawCmd::Icon {
+            rect: Rect::new(card.x + card.width - 44.0, card.y + 13.0, 24.0, 24.0),
+            rotation: ctk_scene::Rotation::IDENTITY,
+            icon: IconId::from_static("window-maximize"),
+            tint: [0.9, 0.9, 0.95, 1.0],
+            transform: tx,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+
+        SceneTransaction {
+            display_list: Arc::new(list),
+            transforms,
+            clips,
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects: Vec::new(),
+            full_redraw: true,
+        }
+    };
+
+    let rel = |bounds: [f32; 4], frame: [f32; 4]| [
+        (bounds[0] - frame[0]) / frame[2],
+        (bounds[1] - frame[1]) / frame[3],
+        bounds[2] / frame[2],
+        bounds[3] / frame[3],
+    ];
+
+    let quad_bounds = |q: &crate::shaders::QuadInstance| {
+        if q.bounds[2] > 0.0 && q.bounds[3] > 0.0 {
+            q.bounds
+        } else {
+            [q.draw_rect[0], q.draw_rect[1], q.draw_rect[2] - q.draw_rect[0], q.draw_rect[3] - q.draw_rect[1]]
+        }
+    };
+    let named_quads = |renderer: &UiRenderer| {
+        let find = |alpha: f32, r: f32| {
+            renderer
+                .prepared_quads()
+                .iter()
+                .find(|q| (q.fill[0] - r).abs() < 1e-3 && (q.fill[3] - alpha).abs() < 1e-3 && (q.bounds[2] > 0.0 || alpha < 0.5))
+                .map(|q| (quad_bounds(q), q.params[0]))
+                .expect("expected quad")
+        };
+        [find(1.0, 0.16), find(1.0, 0.25), find(0.10, 1.0)]
+    };
+
+    for scale in [1.0f32, 2.0] {
+        let extent = [(viewport[0] * scale) as u32, (viewport[1] * scale) as u32];
+        let rest_tx = build_scene(scale, 1.0);
+        let probe_run = rest_tx
+            .display_list
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                DrawCmd::TextRun(r) => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let probe_glyphs: Vec<ctk_scene::display::PositionedGlyph> = renderer
+            .glyph_atlas
+            .shape_text_run(&probe_run, 1.0)
+            .glyphs
+            .iter()
+            .map(|sg| ctk_scene::display::PositionedGlyph {
+                glyph_id: sg.glyph_id,
+                font_index: sg.font_id,
+                x: card.x + 28.0 + sg.x_px,
+                y: card.y + 220.0 + sg.y_px,
+                size_px: sg.size_px,
+                is_color: false,
+            })
+            .collect();
+        let with_glyph_run = |mut scene: SceneTransaction| {
+            let tx_id = scene.display_list.commands[0].transform();
+            Arc::make_mut(&mut scene.display_list).push(DrawCmd::GlyphRun {
+                glyphs: probe_glyphs.clone(),
+                color: [0.9, 0.9, 0.95, 1.0],
+                transform: tx_id,
+                clip: None,
+                effect: EffectId::ROOT,
+            });
+            scene
+        };
+        let rest_tx = with_glyph_run(rest_tx);
+        renderer.prepare_scene(&device, &queue, &rest_tx, extent, None, None);
+        let rest_named = named_quads(&renderer);
+        let rest_card = rest_named[0].0;
+        let rest_quads: Vec<_> = rest_named
+            .iter()
+            .map(|(b, bw)| (rel(*b, rest_card), *bw))
+            .collect();
+        let rest_glyphs: Vec<_> = renderer
+            .prepared_glyphs()
+            .iter()
+            .filter(|g| g.color[0] > 0.5)
+            .map(|g| rel(g.bounds, rest_card))
+            .collect();
+        let rest_icons: Vec<_> = renderer
+            .prepared_images()
+            .iter()
+            .map(|i| rel(i.bounds, rest_card))
+            .collect();
+        assert!(!rest_glyphs.is_empty(), "expected shaped glyphs");
+        assert_eq!(rest_icons.len(), 1, "expected icon image instance");
+
+        let mut glyph_rasters_after_first_zoom = None;
+        let icon_rasters_at_rest = renderer.icon_raster_count();
+        for zoom in [0.80f32, 0.88, 0.96, 1.02] {
+            let scaled_tx = with_glyph_run(build_scene(scale, zoom));
+            renderer.prepare_scene(&device, &queue, &scaled_tx, extent, None, None);
+            let named = named_quads(&renderer);
+            let card_bounds = named[0].0;
+            let expected_card = [
+                (card.x * zoom + pivot[0] * (1.0 - zoom)) * scale,
+                (card.y * zoom + pivot[1] * (1.0 - zoom)) * scale,
+                card.width * zoom * scale,
+                card.height * zoom * scale,
+            ];
+            for axis in 0..4 {
+                assert!(
+                    (card_bounds[axis] - expected_card[axis]).abs() < 1e-3,
+                    "scale={scale} zoom={zoom}: card bounds snapped away from exact scaled rect: got={card_bounds:?} want={expected_card:?}"
+                );
+            }
+
+            let quads: Vec<_> = named
+                .iter()
+                .map(|(b, bw)| (rel(*b, card_bounds), *bw))
+                .collect();
+            for (idx, ((got, got_bw), (want, want_bw))) in quads.iter().zip(&rest_quads).enumerate() {
+                let err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(err < 1e-4, "scale={scale} zoom={zoom} quad#{idx}: relative rect drifted: got={got:?} want={want:?}");
+                assert!(
+                    (got_bw - want_bw * zoom).abs() < 1e-3,
+                    "scale={scale} zoom={zoom} quad#{idx}: border width snapped instead of scaling: got={got_bw} want={}",
+                    want_bw * zoom
+                );
+            }
+
+            let glyphs: Vec<_> = renderer
+                .prepared_glyphs()
+                .iter()
+                .filter(|g| g.color[0] > 0.5)
+                .map(|g| rel(g.bounds, card_bounds))
+                .collect();
+            assert_eq!(glyphs.len(), rest_glyphs.len(), "scale={scale} zoom={zoom}: glyph count changed");
+            let max_glyph_tol = 1.5 / (card.width.min(card.height) * scale);
+            for (idx, (got, want)) in glyphs.iter().zip(&rest_glyphs).enumerate() {
+                let err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(
+                    err < max_glyph_tol,
+                    "scale={scale} zoom={zoom} glyph#{idx}: shifted or did not scale rigidly with dialog frame: got={got:?} want={want:?} (err={err:.5}, tol={max_glyph_tol:.5})"
+                );
+            }
+
+            let icons: Vec<_> = renderer
+                .prepared_images()
+                .iter()
+                .map(|i| rel(i.bounds, card_bounds))
+                .collect();
+            assert_eq!(icons.len(), rest_icons.len());
+            let icon_err = icons[0].iter().zip(&rest_icons[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(icon_err < 1e-4, "scale={scale} zoom={zoom}: icon shifted relative to frame");
+            assert_eq!(
+                renderer.icon_raster_count(),
+                icon_rasters_at_rest,
+                "scale={scale} zoom={zoom}: icon re-rasterized during zoom instead of reusing resting atlas entry"
+            );
+
+            match glyph_rasters_after_first_zoom {
+                None => glyph_rasters_after_first_zoom = Some(renderer.glyph_atlas.raster_count()),
+                Some(count) => assert_eq!(
+                    renderer.glyph_atlas.raster_count(),
+                    count,
+                    "scale={scale} zoom={zoom}: glyph atlas re-rasterized during zoom"
+                ),
+            }
+        }
+    }
+
+    let extent = [viewport[0] as u32, viewport[1] as u32];
+    let zoom = 0.80f32;
+    let scene = build_scene(1.0, zoom);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scaled dialog test target"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+    let pixels = readback_rgba8(&device, &queue, &target, extent);
+    let card_x0 = (card.x * zoom + pivot[0] * (1.0 - zoom)).round() as u32;
+    let card_y0 = (card.y * zoom + pivot[1] * (1.0 - zoom)).round() as u32;
+    let card_x1 = (card_x0 as f32 + card.width * zoom).round() as u32;
+    let header_y1 = card_y0 + (42.0 * zoom).round() as u32;
+    let (mut min_x, mut max_x) = (u32::MAX, 0u32);
+    for y in card_y0 + 4..header_y1 {
+        for x in (card_x0 + 110)..(card_x1 - 60) {
+            let px = px_at(&pixels, extent[0], x, y);
+            if px[0] > 140 && px[1] > 140 && px[2] > 140 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+    }
+    assert!(min_x < max_x, "expected visible title ink in zoomed dialog header");
+    let title_center = (min_x + max_x) as f32 * 0.5;
+    let card_center = (card_x0 + card_x1) as f32 * 0.5;
+    assert!(
+        (title_center - card_center).abs() <= 2.0,
+        "zoomed dialog title ink center {title_center} drifted from card center {card_center} (ink {min_x}..{max_x})"
+    );
+}

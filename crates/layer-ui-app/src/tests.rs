@@ -17738,3 +17738,250 @@ fn every_non_bubble_circle_corner_draw_command_is_a_true_circle_or_pill() {
         }
     }
 }
+
+#[test]
+fn dialog_open_zoom_keeps_rigid_uniform_transform_and_constant_interior_layout() {
+    let viewport = [1200.0, 900.0];
+    let ms = 1_000_000u64;
+
+    let collect_relative = |scene: &ctk_scene::SceneTransaction, card_idx: usize, card_world: ctk_scene::Rect, card_scale: [f32; 2], label: &str, dt: u64| {
+        scene.display_list.commands[card_idx..]
+            .iter()
+            .filter_map(|cmd| {
+                let world = cmd.world_bounds(&scene.transforms);
+                if world.width >= viewport[0] - 1.0 && world.height >= viewport[1] - 1.0 {
+                    return None;
+                }
+                let s = scene.transforms.world_scale(cmd.transform());
+                assert!(
+                    (s[0] - card_scale[0]).abs() < 1e-4 && (s[1] - card_scale[1]).abs() < 1e-4,
+                    "{label} +{dt}ms: interior command scale {s:?} != card scale {card_scale:?} (bounds={world:?})"
+                );
+                if let Some(cid) = cmd.clip() {
+                    let cnode = scene.clips.get(cid).unwrap();
+                    let cs = scene.transforms.world_scale(cnode.transform);
+                    assert!(
+                        (cs[0] - card_scale[0]).abs() < 1e-4 && (cs[1] - card_scale[1]).abs() < 1e-4,
+                        "{label} +{dt}ms: interior clip scale {cs:?} != card scale {card_scale:?}"
+                    );
+                }
+                Some([
+                    (world.x - card_world.x) / card_world.width,
+                    (world.y - card_world.y) / card_world.height,
+                    world.width / card_world.width,
+                    world.height / card_world.height,
+                ])
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let check_open_frames = |label: &str, setup: &[UiAction], close: Option<UiAction>, expect_zoom: bool| {
+        let mut session = Box::new(test_session());
+        let mut host = Box::new(WorkspaceHost::new());
+        host.set_accessibility_active(true);
+        let snap0 = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap0, 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 0);
+
+        for action in setup {
+            session.dispatch(action.clone()).unwrap();
+        }
+        let open_ns = 100 * ms;
+        let snap1 = snap_from(&mut session, None, 2);
+        host.update_snapshot(snap1, open_ns);
+
+        let frames: Vec<_> = [0u64, 16, 48, 96, 160, 600]
+            .into_iter()
+            .map(|dt| (dt, host.build_scene(viewport, 1.0, Some(false), open_ns + dt * ms).scene))
+            .collect();
+
+        let settled = &frames.last().unwrap().1;
+        let settled_card_idx = settled
+            .display_list
+            .commands
+            .iter()
+            .rposition(|cmd| matches!(
+                cmd,
+                DrawCmd::QuadSdf { rect, fill, .. }
+                    if fill[3] >= 0.99 && rect.width >= 260.0 && rect.height >= 140.0
+                        && rect.width < viewport[0] - 10.0
+            ))
+            .unwrap_or_else(|| panic!("{label}: could not find settled dialog card"));
+        let settled_card = settled.display_list.commands[settled_card_idx].world_bounds(&settled.transforms);
+        let settled_interior = collect_relative(settled, settled_card_idx, settled_card, [1.0, 1.0], label, 600);
+        assert!(settled_interior.len() >= 3, "{label}: expected interior commands");
+
+        let assert_rigid_frame = |phase: &str, dt: u64, scene: &ctk_scene::SceneTransaction| -> [f32; 2] {
+            let (card_idx, card_rect, card_tx) = scene
+                .display_list
+                .commands
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, cmd)| match cmd {
+                    DrawCmd::QuadSdf { rect, fill, transform, .. }
+                        if fill[3] >= 0.99
+                            && (rect.width - settled_card.width).abs() < 1.0
+                            && (rect.height - settled_card.height).abs() < 1.0 =>
+                    {
+                        Some((i, *rect, *transform))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} {phase} +{dt}ms: missing dialog card at settled size {settled_card:?}"));
+            let card_scale = scene.transforms.world_scale(card_tx);
+            let card_world = scene.transforms.transform_rect(card_tx, card_rect);
+            let interior = collect_relative(scene, card_idx, card_world, card_scale, &format!("{label} {phase}"), dt);
+            assert_eq!(
+                interior.len(),
+                settled_interior.len(),
+                "{label} {phase} +{dt}ms: interior command count changed ({} vs {})",
+                interior.len(),
+                settled_interior.len()
+            );
+            for (idx, (got, want)) in interior.iter().zip(&settled_interior).enumerate() {
+                let max_err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-4,
+                    "{label} {phase} +{dt}ms cmd#{idx}: relative rect drifted! got={got:?} want={want:?}"
+                );
+            }
+            card_scale
+        };
+
+        let mut saw_scaled = false;
+        for (dt, scene) in &frames[..frames.len() - 1] {
+            let s = assert_rigid_frame("open", *dt, scene);
+            if (s[0] - 1.0).abs() > 0.01 {
+                saw_scaled = true;
+            }
+        }
+        if expect_zoom {
+            assert!(saw_scaled, "{label}: expected floating zoom scale != 1.0 during open");
+        }
+
+        if let Some(close_action) = close {
+            session.dispatch(close_action).unwrap();
+            let close_ns = open_ns + 700 * ms;
+            let snap2 = snap_from(&mut session, None, 3);
+            host.update_snapshot(snap2, close_ns);
+            let mut saw_close_scale = false;
+            for dt in [16u64, 48] {
+                let scene = host.build_scene(viewport, 1.0, Some(false), close_ns + dt * ms).scene;
+                let s = assert_rigid_frame("close", dt, &scene);
+                if (s[0] - 1.0).abs() > 0.005 {
+                    saw_close_scale = true;
+                }
+            }
+            assert!(saw_close_scale, "{label}: expected floating close scale != 1.0");
+        }
+    };
+
+    check_open_frames(
+        "NewDrawing",
+        &[
+            UiAction::Invoke { command: CommandId::NewDocument },
+            UiAction::NewDrawing {
+                action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 },
+            },
+        ],
+        Some(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Back }),
+        true,
+    );
+    check_open_frames(
+        "Preferences",
+        &[UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }],
+        None,
+        true,
+    );
+    check_open_frames(
+        "ImageSizeAlert",
+        &[UiAction::Invoke { command: CommandId::ImageSize }],
+        None,
+        true,
+    );
+    check_open_frames(
+        "FrequencySeparationSheet",
+        &[UiAction::Invoke { command: CommandId::FrequencySeparation }],
+        None,
+        false,
+    );
+    check_open_frames(
+        "BrushSettings",
+        &[UiAction::Invoke { command: CommandId::EditBrush }],
+        None,
+        true,
+    );
+    check_open_frames(
+        "CommandSearch",
+        &[UiAction::Invoke { command: CommandId::SearchCommands }],
+        None,
+        true,
+    );
+
+    let mut session = Box::new(test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator));
+    let mut host = Box::new(WorkspaceHost::new());
+    let menu_vp = [1440.0, 900.0];
+    host.update_snapshot(apply_host_measurements(&mut session, menu_vp, 1.0, 1), 0);
+    let _ = host.build_scene(menu_vp, 1.0, Some(false), 0);
+    let tab = host.target_rect(TargetQuery::Tab(Panel::Palettes)).unwrap();
+    let open_ns = 100 * ms;
+    assert!(host.secondary_click([tab.x + tab.width * 0.5, tab.y + tab.height * 0.5], open_ns).popup_changed);
+    let popup_frames: Vec<_> = [0u64, 16, 48, 400]
+        .into_iter()
+        .map(|dt| {
+            let _ = host.build_scene(menu_vp, 1.0, Some(false), open_ns + dt * ms);
+            (dt, host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.0).unwrap())
+        })
+        .collect();
+    let settled_popup = &popup_frames.last().unwrap().1;
+    let popup_frame_bounds = |scene: &ctk_scene::SceneTransaction| {
+        scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCmd::Popover { .. } => Some((cmd.world_bounds(&scene.transforms), scene.transforms.world_scale(cmd.transform()))),
+                _ => None,
+            })
+            .expect("expected popover surface command")
+    };
+    let (rest_pop_rect, rest_pop_scale) = popup_frame_bounds(settled_popup);
+    assert!((rest_pop_scale[0] - 1.0).abs() < 1e-4);
+    let rest_pop_rel: Vec<_> = settled_popup
+        .display_list
+        .commands
+        .iter()
+        .map(|cmd| {
+            let b = cmd.world_bounds(&settled_popup.transforms);
+            [
+                (b.x - rest_pop_rect.x) / rest_pop_rect.width,
+                (b.y - rest_pop_rect.y) / rest_pop_rect.height,
+                b.width / rest_pop_rect.width,
+                b.height / rest_pop_rect.height,
+            ]
+        })
+        .collect();
+    let mut saw_popup_scale = false;
+    for (dt, scene) in &popup_frames[..popup_frames.len() - 1] {
+        let (rect, scale) = popup_frame_bounds(scene);
+        if (scale[0] - 1.0).abs() > 0.005 {
+            saw_popup_scale = true;
+        }
+        assert_eq!(scene.display_list.commands.len(), rest_pop_rel.len());
+        for (idx, (cmd, want)) in scene.display_list.commands.iter().zip(&rest_pop_rel).enumerate() {
+            let s = scene.transforms.world_scale(cmd.transform());
+            assert!((s[0] - scale[0]).abs() < 1e-4 && (s[1] - scale[1]).abs() < 1e-4);
+            let b = cmd.world_bounds(&scene.transforms);
+            let got = [
+                (b.x - rect.x) / rect.width,
+                (b.y - rect.y) / rect.height,
+                b.width / rect.width,
+                b.height / rect.height,
+            ];
+            let err = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 1e-4, "Popup +{dt}ms cmd#{idx} drifted: got={got:?} want={want:?}");
+        }
+    }
+    assert!(saw_popup_scale, "expected popup open zoom scale != 1.0");
+}
