@@ -733,15 +733,42 @@ fn presentation_needed(view: Option<ViewState>, changed: bool, scene: impl FnOnc
     view.is_some_and(|view| changed || scene(view))
 }
 
+fn frame_requests_ink(dabs: &[Dab], previous: Option<&Overlays>, next: &Overlays) -> bool {
+    !dabs.is_empty()
+        || next.vector_preview.as_ref().is_some_and(|preview| {
+            previous
+                .and_then(|current| current.vector_preview.as_ref())
+                .map(|current| current.revision)
+                != Some(preview.revision)
+        })
+}
+
 struct SurfacePresentation {
     navigation_mode: wgpu::PresentMode,
     navigation_usage: wgpu::TextureUsages,
     ink_shared: bool,
+    shared: bool,
 }
 
 impl SurfacePresentation {
-    fn mode(&self, presented: Option<ViewState>, view: ViewState) -> wgpu::PresentMode {
-        if self.ink_shared && presented.is_none_or(|presented| presented == view) {
+    fn new(navigation_mode: wgpu::PresentMode, navigation_usage: wgpu::TextureUsages, ink_shared: bool) -> Self {
+        Self { navigation_mode, navigation_usage, ink_shared, shared: ink_shared }
+    }
+
+    fn request_ink(&mut self) {
+        if self.ink_shared {
+            self.shared = true;
+        }
+    }
+
+    fn mode(&mut self, presented: Option<ViewState>, view: ViewState) -> wgpu::PresentMode {
+        if !self.ink_shared {
+            return self.navigation_mode;
+        }
+        if presented.is_some_and(|presented| presented != view) {
+            self.shared = false;
+        }
+        if self.shared {
             wgpu::PresentMode::SharedDemandRefresh
         } else {
             self.navigation_mode
@@ -3103,7 +3130,7 @@ impl Worker {
             document_capture: None,
             prepared_color: None,
             color_preparation: None,
-            presentation: SurfacePresentation { navigation_mode: config.present_mode, navigation_usage: config.usage, ink_shared },
+            presentation: SurfacePresentation::new(config.present_mode, config.usage, ink_shared),
             config,
             presented_view: None,
             surface_configured: false,
@@ -3515,6 +3542,7 @@ impl Worker {
         self.renderer
             .resize_surface(frame.view.width_px, frame.view.height_px)
             .map_err(error)?;
+        let ink_draw = frame_requests_ink(&frame.dabs, self.overlays.as_deref(), &frame.overlays);
         self.apply_overlays(&frame.overlays, #[cfg(any(test, feature = "test-support"))] timing)?;
         let _presentation = self.renderer.prioritize_raster_presentation();
         #[cfg(any(test, feature = "test-support"))]
@@ -3545,6 +3573,9 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))]
         timing.mark(0);
         if !frame.present {return Ok(true);}
+        if ink_draw {
+            self.presentation.request_ink();
+        }
         self.last_canvas_draw = web_time::Instant::now();
         self.pending_present = presentation_needed(self.last_view, requested_present || self.chrome.changed() || self.geometry_changed,
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));

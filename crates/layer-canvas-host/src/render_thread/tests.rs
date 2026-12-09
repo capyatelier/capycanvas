@@ -3279,3 +3279,73 @@ fn reopened_standalone_navigator_clears_stale_image_and_publishes_refresh_on_idl
     assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "releasing geometry epoch finishes the deferred main present");
     harness.stop();
 }
+
+#[test]
+fn surface_presentation_stays_in_navigation_mode_across_pauses_until_ink_arrives() {
+    let v0 = ViewState { width_px: 1920, height_px: 1200, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let v1 = ViewState { document_to_surface: [1., 0., 0., 1., 24., -12.], ..v0 };
+    let v2 = ViewState { document_to_surface: [1., 0., 0., 1., 48., -24.], ..v0 };
+    let mut presentation = SurfacePresentation::new(wgpu::PresentMode::Fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, true);
+
+    assert_eq!(presentation.mode(None, v0), wgpu::PresentMode::SharedDemandRefresh);
+    assert_eq!(presentation.mode(Some(v0), v0), wgpu::PresentMode::SharedDemandRefresh);
+    assert_eq!(presentation.mode(Some(v0), v1), wgpu::PresentMode::Fifo);
+    assert_eq!(presentation.mode(Some(v1), v1), wgpu::PresentMode::Fifo);
+    assert_eq!(presentation.mode(Some(v1), v2), wgpu::PresentMode::Fifo);
+    assert_eq!(presentation.mode(Some(v2), v2), wgpu::PresentMode::Fifo);
+
+    presentation.request_ink();
+    assert_eq!(presentation.mode(Some(v2), v2), wgpu::PresentMode::SharedDemandRefresh);
+    assert_eq!(presentation.mode(Some(v2), v2), wgpu::PresentMode::SharedDemandRefresh);
+
+    presentation.request_ink();
+    assert_eq!(presentation.mode(Some(v2), v1), wgpu::PresentMode::Fifo);
+    assert_eq!(presentation.mode(Some(v1), v1), wgpu::PresentMode::Fifo);
+
+    let mut non_shared = SurfacePresentation::new(wgpu::PresentMode::Fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, false);
+    non_shared.request_ink();
+    assert_eq!(non_shared.mode(None, v0), wgpu::PresentMode::Fifo);
+    assert_eq!(non_shared.mode(Some(v0), v0), wgpu::PresentMode::Fifo);
+}
+
+#[test]
+fn frame_requests_ink_tracks_dabs_and_new_vector_previews() {
+    let empty = Overlays::default();
+    assert!(!frame_requests_ink(&[], None, &empty));
+    assert!(!frame_requests_ink(&[], Some(&empty), &empty));
+
+    let dab = Dab {
+        center: layer_core::Point { x: 10., y: 20. },
+        radii: [4.; 2],
+        rotation: [1., 0.],
+        motion: [0.; 2],
+        color_rgba_linear: [0., 0., 0., 1.],
+        flow: 1.,
+        hardness: 1.,
+        texture_sign: [1.; 2],
+        material: [0., 0., 1., 0.],
+        previous: [0.; 4],
+        contact: [0.; 4],
+        previous_contact: [0.; 4],
+    };
+    assert!(frame_requests_ink(&[dab], Some(&empty), &empty));
+
+    let document = layer_ui::new_drawing(64, 64, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let owner = document.scene().order()[0];
+    use layer_core::authored::vector::{Anchor, ItemId, PathGeometry, PathItem, Subpath};
+    let path = Arc::new(PathItem::new(
+        ItemId(1),
+        Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([2., 3.])], false)]).unwrap()),
+        Arc::default(),
+    ));
+    let preview = |revision| Overlays {
+        vector_preview: Some(layer_render::VectorPreview { owner, path: path.clone(), revision }),
+        ..Overlays::default()
+    };
+    let rev1 = preview(1);
+    let rev2 = preview(2);
+    assert!(frame_requests_ink(&[], Some(&empty), &rev1));
+    assert!(!frame_requests_ink(&[], Some(&rev1), &rev1));
+    assert!(frame_requests_ink(&[], Some(&rev1), &rev2));
+    assert!(!frame_requests_ink(&[], Some(&rev2), &empty));
+}
