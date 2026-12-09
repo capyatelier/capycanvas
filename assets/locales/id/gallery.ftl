@@ -8,6 +8,7 @@ gallery-select-done = Selesai
 gallery-selected-count = { $count } dipilih
 gallery-import = Impor…
 gallery-new-drawing = Baru
+gallery-new-more-sizes = Ukuran lainnya…
 gallery-stack-default-name = Folder baru
 gallery-stack-count = { $count } gambar
 gallery-recently-deleted = Baru saja dihapus

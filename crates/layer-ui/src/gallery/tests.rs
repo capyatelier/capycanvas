@@ -697,3 +697,66 @@ fn gallery_path_appends_stacks_and_recently_deleted_and_links_only_the_root() {
         [segment("Browser storage", None), segment("Capy Canvas", Some(GalleryRoute::Root)), segment("Ideas", None)]
     );
 }
+
+#[test]
+fn quick_new_uses_last_size_used_or_startup_sheet_and_menu_offers_recent_saved_and_more_sizes() {
+    let en = Localizer::shared(UiLanguage::English);
+    let screen = Some(crate::ScreenInfo { extent: [2560, 1440], ppi: Some(144) });
+
+    let empty = crate::NewDocumentSettings::default();
+    assert_eq!(
+        empty.quick_new_setup(screen),
+        crate::new_drawing::startup_setup(screen),
+        "with no history + New must use the startup sheet rather than default A4"
+    );
+
+    let mut with_history = crate::NewDocumentSettings::default();
+    let square = crate::new_drawing::built_in("square-post", screen).unwrap();
+    with_history
+        .apply(crate::NewDocumentAction::Created {
+            setup: square.clone(),
+            preset: Some(crate::PresetKey::BuiltIn("square-post".into())),
+        })
+        .unwrap();
+    assert_eq!(
+        with_history.quick_new_setup(screen),
+        square,
+        "with history + New must use the first entry in recent"
+    );
+
+    let saved_setup = crate::new_drawing::built_in("full-hd", screen).unwrap();
+    with_history.setups.push(crate::SavedSetup {
+        name: "My Poster".into(),
+        group: crate::PresetGroup::Yours,
+        setup: saved_setup,
+    });
+
+    let menu = new_drawing_menu(&with_history, screen, &[], &en);
+    let actions: Vec<&UiAction> = menu
+        .sections
+        .iter()
+        .flatten()
+        .filter_map(|item| item.action.as_ref())
+        .collect();
+    assert!(
+        actions.contains(&&UiAction::Gallery {
+            action: GalleryAction::CreateQuick {
+                preset: Some(crate::PresetKey::BuiltIn("square-post".into())),
+            },
+        }),
+        "menu must include recent setup action: {actions:?}"
+    );
+    assert!(
+        actions.contains(&&UiAction::Gallery {
+            action: GalleryAction::CreateQuick {
+                preset: Some(crate::PresetKey::Saved("My Poster".into())),
+            },
+        }),
+        "menu must include saved setup action: {actions:?}"
+    );
+    assert_eq!(
+        actions.last(),
+        Some(&&UiAction::Gallery { action: GalleryAction::CreateNew }),
+        "menu must end with More sizes… opening the New drawing dialog"
+    );
+}

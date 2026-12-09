@@ -8,6 +8,7 @@ gallery-select-done = 完了
 gallery-selected-count = { $count } 件選択中
 gallery-import = 読み込む…
 gallery-new-drawing = 新規
+gallery-new-more-sizes = その他のサイズ…
 gallery-stack-default-name = 新しいフォルダ
 gallery-stack-count = { $count } 点の作品
 gallery-recently-deleted = 最近削除した項目

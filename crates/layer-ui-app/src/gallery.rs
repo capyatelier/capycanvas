@@ -47,6 +47,7 @@ pub(crate) struct GalleryScreenComponent {
     focused_index: Option<usize>,
     item_rects: Vec<(usize, Rect, Rect)>,
     bar_parts: Vec<(GalleryPart, Rect)>,
+    bottom_bar_parts: Vec<(GalleryPart, Rect)>,
     mount: Option<ctk::MountId>,
     scrollbar_track: Option<ScrollbarTrack>,
     grid_cols: usize,
@@ -63,6 +64,7 @@ impl Default for GalleryScreenComponent {
             focused_index: None,
             item_rects: Vec::new(),
             bar_parts: Vec::new(),
+            bottom_bar_parts: Vec::new(),
             mount: None,
             scrollbar_track: None,
             grid_cols: 2,
@@ -84,7 +86,7 @@ pub(crate) fn gesture_offers(part: GalleryPart) -> Option<GestureOffers> {
 }
 
 pub(crate) fn holds_for_context(part: GalleryPart) -> bool {
-    matches!(part, GalleryPart::Item(_) | GalleryPart::ItemTitle(_))
+    matches!(part, GalleryPart::Item(_) | GalleryPart::ItemTitle(_) | GalleryPart::NewDrawing)
 }
 
 pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool {
@@ -458,6 +460,7 @@ impl GalleryScreenComponent {
 
         self.item_rects = mounted.item_rects.clone();
         self.bar_parts = mounted.bar_parts.clone();
+        self.bottom_bar_parts = mounted.bottom_bar_parts.clone();
         self.mount = Some(mount);
         self.scrollbar_track = mounted.scrollbar_track;
         self.grid_cols = mounted.spec.grid.cols().max(1);
@@ -670,7 +673,12 @@ impl GalleryScreenComponent {
             GalleryPart::More => {
                 self.open_bar_menu(part, AppPopupKey::GalleryMore, gallery.more_menu(&snap.settings.localization))
             }
-            GalleryPart::NewDrawing | GalleryPart::EmptyNew => action_update(GalleryAction::CreateNew),
+            GalleryPart::BulkMore => {
+                self.open_bar_menu(part, AppPopupKey::GalleryBulkMore, gallery.bulk_overflow_menu(&snap.settings.localization))
+            }
+            GalleryPart::NewDrawing | GalleryPart::EmptyNew => {
+                action_update(GalleryAction::CreateQuick { preset: None })
+            }
             GalleryPart::Import | GalleryPart::EmptyImport => action_update(GalleryAction::Import),
             GalleryPart::EmptyReconnect => action_update(GalleryAction::ReconnectFolder),
             GalleryPart::SelectToggle => action_update(GalleryAction::ToggleSelectMode),
@@ -717,7 +725,12 @@ impl GalleryScreenComponent {
     }
 
     fn open_bar_menu(&self, part: GalleryPart, key: AppPopupKey, menu: layer_ui::ContextMenu) -> Update<AppIntent> {
-        let Some(&(_, anchor)) = self.bar_parts.iter().find(|(placed, _)| *placed == part) else {
+        let Some(&(_, anchor)) = self
+            .bar_parts
+            .iter()
+            .chain(&self.bottom_bar_parts)
+            .find(|(placed, _)| *placed == part)
+        else {
             return Update::consumed();
         };
         let opener = self.mount.map(|mount| (mount, Some(part.node())));
@@ -794,20 +807,39 @@ impl GalleryScreenComponent {
     ) -> Update<AppIntent> {
         let Some(hit) = hit else { return Update::ignored() };
         let Some(snap) = ctx.state().snapshot.as_deref() else { return Update::ignored() };
-        let index = match ctx.parts().gallery(hit) {
-            Some(GalleryPart::Item(index) | GalleryPart::ItemTitle(index)) => index,
-            _ => return Update::ignored(),
-        };
-        let Some(menu) = snap
-            .gallery
-            .item_context_menu(index, snap.settings.platform, &snap.settings.localization)
-        else {
-            return Update::ignored();
-        };
-        let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
-        let opener = Some((hit.mount, Some(GalleryPart::Item(index).node())));
-        Update::intent(MenuSource::Frozen(AppPopupKey::GalleryItem { index }, Arc::new(menu)).open(anchor, opener))
-            .with_consumed(true)
+        match ctx.parts().gallery(hit) {
+            Some(GalleryPart::NewDrawing) => {
+                let vp = ctx.state().last_viewport;
+                let scale = ctx.state().last_scale.max(1.0);
+                let screen = (vp[0] > 0.0 && vp[1] > 0.0).then(|| layer_ui::ScreenInfo {
+                    extent: [(vp[0] * scale).round().max(1.0) as u32, (vp[1] * scale).round().max(1.0) as u32],
+                    ppi: None,
+                });
+                let menu = layer_ui::gallery::new_drawing_menu(
+                    &snap.settings.settings.new_document,
+                    screen,
+                    &[],
+                    &snap.settings.localization,
+                );
+                let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
+                let opener = Some((hit.mount, Some(GalleryPart::NewDrawing.node())));
+                Update::intent(MenuSource::Frozen(AppPopupKey::GalleryNew, Arc::new(menu)).open(anchor, opener))
+                    .with_consumed(true)
+            }
+            Some(GalleryPart::Item(index) | GalleryPart::ItemTitle(index)) => {
+                let Some(menu) = snap
+                    .gallery
+                    .item_context_menu(index, snap.settings.platform, &snap.settings.localization)
+                else {
+                    return Update::ignored();
+                };
+                let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
+                let opener = Some((hit.mount, Some(GalleryPart::Item(index).node())));
+                Update::intent(MenuSource::Frozen(AppPopupKey::GalleryItem { index }, Arc::new(menu)).open(anchor, opener))
+                    .with_consumed(true)
+            }
+            _ => Update::ignored(),
+        }
     }
 
     pub(crate) fn handle_key(&mut self, ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppIntent> {
@@ -1811,7 +1843,7 @@ mod tests {
         }
         let mut view = GalleryView {
             screen: ScreenMode::Canvas,
-            title: "Drawings".into(),
+            path: vec![layer_ui::gallery::GalleryPathSegment { label: "Drawings".into(), link: None }],
             items: vec![drawing],
             active_drawing: Some(alpha.clone()),
             active_canvas_size: Some([1920, 1080]),
@@ -1942,7 +1974,7 @@ mod tests {
             }
             let mut view = GalleryView {
                 screen: ScreenMode::Canvas,
-                title: "Drawings".into(),
+                path: vec![layer_ui::gallery::GalleryPathSegment { label: "Drawings".into(), link: None }],
                 items: vec![drawing],
                 active_drawing: Some(alpha.clone()),
                 active_canvas_size: Some([1920, 1080]),
@@ -2008,7 +2040,7 @@ mod tests {
         let alpha = sample_ref("Alpha");
         let mut view = GalleryView {
             screen: ScreenMode::Canvas,
-            title: "Drawings".into(),
+            path: vec![layer_ui::gallery::GalleryPathSegment { label: "Drawings".into(), link: None }],
             items: vec![sample_drawing("Alpha", true, false)],
             active_drawing: Some(alpha.clone()),
             active_canvas_size: Some([1920, 1080]),
@@ -2039,6 +2071,7 @@ mod tests {
             viewport,
             ctk::EdgeInsets::default(),
             0.0,
+            false,
             false,
             false,
             false,

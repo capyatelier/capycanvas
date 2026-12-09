@@ -8,6 +8,7 @@ gallery-select-done = 완료
 gallery-selected-count = { $count }개 선택됨
 gallery-import = 가져오기…
 gallery-new-drawing = 새로 만들기
+gallery-new-more-sizes = 더 많은 크기…
 gallery-stack-default-name = 새 폴더
 gallery-stack-count = 작품 { $count }개
 gallery-recently-deleted = 최근 삭제된 항목

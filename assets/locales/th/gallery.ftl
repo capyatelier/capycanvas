@@ -8,6 +8,7 @@ gallery-select-done = เสร็จสิ้น
 gallery-selected-count = เลือกแล้ว { $count } รายการ
 gallery-import = นำเข้า…
 gallery-new-drawing = ใหม่
+gallery-new-more-sizes = ขนาดเพิ่มเติม…
 gallery-stack-default-name = โฟลเดอร์ใหม่
 gallery-stack-count = { $count } ภาพวาด
 gallery-recently-deleted = เพิ่งลบ

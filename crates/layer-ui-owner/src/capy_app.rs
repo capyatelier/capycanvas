@@ -4016,7 +4016,7 @@ mod tests {
         });
         let mut gallery = layer_ui::gallery::GalleryView {
             screen: layer_ui::gallery::ScreenMode::Canvas,
-            title: "Drawings".into(),
+            path: vec![layer_ui::gallery::GalleryPathSegment { label: "Drawings".into(), link: None }],
             items: vec![item],
             active_drawing: Some(entry),
             active_canvas_size: Some([1920, 1080]),

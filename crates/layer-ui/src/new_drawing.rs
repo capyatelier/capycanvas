@@ -852,13 +852,19 @@ impl NewDocumentSettings {
             None => PresetNameCheck::Save,
         }
     }
-    pub fn opening_setup(&self, screen: Option<ScreenInfo>) -> DrawingSetup {
+    fn last_used_setup(&self, screen: Option<ScreenInfo>) -> Option<DrawingSetup> {
         match self.recent.first() {
             Some(PresetKey::BuiltIn(id)) => built_in(id, screen),
             Some(PresetKey::Saved(name)) => self.setups.iter().find(|saved| saved.name == *name).map(|saved| saved.setup.clone()),
             Some(PresetKey::Last) => self.last.clone(),
             None => None,
-        }.unwrap_or_else(default_setup)
+        }
+    }
+    pub fn opening_setup(&self, screen: Option<ScreenInfo>) -> DrawingSetup {
+        self.last_used_setup(screen).unwrap_or_else(default_setup)
+    }
+    pub fn quick_new_setup(&self, screen: Option<ScreenInfo>) -> DrawingSetup {
+        self.last_used_setup(screen).unwrap_or_else(|| startup_setup(screen))
     }
     pub fn paper_palette(&self) -> Vec<RgbColor> {
         self.paper_colors.clone().unwrap_or_else(|| PAPER_COLORS.iter().map(|(_, color)| *color).collect())

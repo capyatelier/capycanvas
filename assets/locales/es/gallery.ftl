@@ -11,6 +11,7 @@ gallery-selected-count = { $count ->
 }
 gallery-import = Importar…
 gallery-new-drawing = Nuevo
+gallery-new-more-sizes = Más tamaños…
 gallery-stack-default-name = Nueva carpeta
 gallery-stack-count = { $count ->
     [one] { $count } dibujo

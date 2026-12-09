@@ -291,3 +291,42 @@ fn secondary_bar_buttons_stand_out_from_the_gallery_bar_in_both_themes() {
         assert!(lift >= 10.0, "Select and Import… show their fill on the bar (dark: {}, lift {lift:.1})", theme.palette.dark);
     }
 }
+
+#[test]
+fn phone_selection_bar_fits_all_actions_at_360px_without_truncating_labels() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let mounted = Bar { select_mode: true, ..Bar::phone(360.0, ROOT) }.mount(&theme);
+        let bar = mounted.spec.bottom_bar.expect("phone portrait selection bar");
+        let parts = &mounted.bottom_bar_parts;
+        assert_disjoint(parts);
+        for expected in [
+            GalleryPart::BulkStack,
+            GalleryPart::BulkShare,
+            GalleryPart::BulkDelete,
+            GalleryPart::BulkMore,
+            GalleryPart::SelectToggle,
+        ] {
+            let rect = parts
+                .iter()
+                .find_map(|&(part, rect)| (part == expected).then_some(rect))
+                .unwrap_or_else(|| panic!("{expected:?} missing from {parts:?}"));
+            assert!(
+                rect.x >= bar.x - 0.01
+                    && rect.max_x() <= bar.max_x() + 0.01
+                    && rect.y >= bar.y - 0.01
+                    && rect.max_y() <= bar.max_y() + 0.01,
+                "{expected:?} {rect:?} escapes bar {bar:?}"
+            );
+            assert!(
+                rect.width >= crate::metrics::gallery::PHONE_TOUCH_TARGET - 0.01
+                    && rect.height >= crate::metrics::gallery::PHONE_TOUCH_TARGET - 0.01,
+                "{expected:?} {rect:?} smaller than 44px touch target"
+            );
+        }
+        let done_rect = parts
+            .iter()
+            .find_map(|&(part, rect)| (part == GalleryPart::SelectToggle).then_some(rect))
+            .unwrap();
+        assert!(done_rect.width >= 56.0, "Done pill must keep full unclipped width: {done_rect:?}");
+    }
+}

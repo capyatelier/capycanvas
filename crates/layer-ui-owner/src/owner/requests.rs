@@ -1302,7 +1302,10 @@ impl HostRequests {
             regions |= session.dispatch(UiAction::PalettePrompt { action: PalettePromptAction::Open { request } })?.regions;
         }
         for id in new {
-            if self.dialogs.insert(id) {
+            if session.new_drawing_order().is_some() && session.new_drawing_view().is_none() {
+                self.dialogs.remove(&id);
+                regions |= self.create(id, session)?;
+            } else if self.dialogs.insert(id) {
                 regions |= session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen, untitled } })?.regions;
             } else if session.new_drawing_view().is_none() {
                 self.dialogs.remove(&id);
@@ -1339,7 +1342,7 @@ impl HostRequests {
     }
 
     fn create(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
-        let Some(order) = session.new_drawing_order().cloned() else { return Ok(session.complete_document_request(id.request, Ok(false))?.regions) };
+        let Some(order) = session.take_new_drawing_order() else { return Ok(session.complete_document_request(id.request, Ok(false))?.regions) };
         let localization = session.localization().clone();
         self.running.insert(id, CaptureControl::default());
         let batch = OpenBatch { id, rest: Vec::new().into_iter(), error: None, name: Some(order.name.clone()) };

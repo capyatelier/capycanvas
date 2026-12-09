@@ -59,6 +59,7 @@ pub enum GalleryPart {
     BulkStack,
     BulkMoveToPrimary,
     BulkDelete,
+    BulkMore,
     EmptyTrash,
     BannerPrimary,
     BannerSecondary,
@@ -361,6 +362,7 @@ pub struct GalleryMountedLayout {
     pub prefetch_range: Range<usize>,
     pub item_rects: Vec<(usize, Rect, Rect)>,
     pub bar_parts: Vec<(GalleryPart, Rect)>,
+    pub bottom_bar_parts: Vec<(GalleryPart, Rect)>,
     pub rename_rect: Option<Rect>,
 }
 
@@ -549,7 +551,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         None
     };
 
-    if let Some(bottom_bar) = spec.bottom_bar {
+    let bottom_bar_parts = if let Some(bottom_bar) = spec.bottom_bar {
         bar::paint_bottom_bar(
             ctx,
             &mut controls,
@@ -560,8 +562,10 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             content.rtl,
             content,
             &mut root_children,
-        );
-    }
+        )
+    } else {
+        Vec::new()
+    };
 
     if let Some(ghost) = content.drag_ghost
         && let Some(item) = content.items.get(ghost.index)
@@ -636,6 +640,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         prefetch_range,
         item_rects,
         bar_parts,
+        bottom_bar_parts,
         rename_rect,
     };
     (controls.parts, mounted)

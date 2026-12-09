@@ -8,6 +8,7 @@ gallery-select-done = Bitti
 gallery-selected-count = { $count } seçildi
 gallery-import = İçe aktar…
 gallery-new-drawing = Yeni
+gallery-new-more-sizes = Daha fazla boyut…
 gallery-stack-default-name = Yeni klasör
 gallery-stack-count = { $count } çizim
 gallery-recently-deleted = Son silinenler

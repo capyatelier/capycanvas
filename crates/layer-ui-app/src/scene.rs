@@ -489,8 +489,14 @@ pub(crate) fn update_snapshot(
 
     let workspace_changed = state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
     let switched = |prev: Option<&str>, next: Option<&str>| matches!((prev, next), (Some(prev), Some(next)) if prev != next);
+    let gallery_view_changed = |prev: &UiSnapshot| {
+        prev.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
+            && next.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
+            && (prev.gallery.route != next.gallery.route || prev.gallery.path != next.gallery.path)
+    };
     if state.snapshot.as_deref().is_some_and(|prev| switched(prev.layout.workspace_id.as_deref(), next.layout.workspace_id.as_deref())
-        || switched(crate::popup::active_document_id_str(prev), crate::popup::active_document_id_str(&next)))
+        || switched(crate::popup::active_document_id_str(prev), crate::popup::active_document_id_str(&next))
+        || gallery_view_changed(prev))
     {
         state.motion.request_cross_fade(CAPY_METRICS.motion.cross_fade(), now_ns);
     }

@@ -751,6 +751,53 @@ fn workspace_and_drawing_switches_cross_fade_the_chrome_into_a_layout_that_takes
 }
 
 #[test]
+fn gallery_view_changes_cross_fade_and_respect_reduced_motion() {
+    use layer_ui::gallery::{GalleryPathSegment, GalleryRoute, GalleryView, ScreenMode};
+
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let viewport = [1440.0, 900.0];
+    let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let fast = layer_ui_kit::CAPY_METRICS.motion.fast.as_nanos() as u64;
+    let gallery_snap = |route: GalleryRoute, labels: &[&str]| {
+        let mut snap = (*base).clone();
+        snap.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Gallery,
+            route,
+            path: labels
+                .iter()
+                .map(|label| GalleryPathSegment { label: (*label).into(), link: None })
+                .collect(),
+            ..GalleryView::default()
+        });
+        Arc::new(snap)
+    };
+
+    let mut host = WorkspaceHost::new();
+    let mut compositor = ctk::CompositorMotionState::default();
+    host.update_snapshot(gallery_snap(GalleryRoute::Root, &["Documents", "Capy Canvas"]), 1);
+    assert!(!compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 1).motion));
+
+    host.update_snapshot(gallery_snap(GalleryRoute::Stack { name: "Studies".into() }, &["Documents", "Capy Canvas", "Studies"]), 10);
+    assert!(compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 10).motion), "opening a folder cross-fades");
+    compositor.begin_cross_fade(20);
+    assert!(compositor.cross_fade_opacity(20 + fast - 1).is_some());
+    assert_eq!(compositor.cross_fade_opacity(20 + fast), None);
+
+    host.update_snapshot(gallery_snap(GalleryRoute::Root, &["Documents", "Capy Canvas"]), 30);
+    assert!(compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 30).motion), "going back cross-fades");
+
+    host.update_snapshot(gallery_snap(GalleryRoute::Trash, &["Documents", "Capy Canvas", "Recently deleted"]), 40);
+    assert!(compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 40).motion), "entering Recently deleted cross-fades");
+
+    host.update_snapshot(gallery_snap(GalleryRoute::Root, &["Nextcloud", "Art"]), 50);
+    assert!(compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 50).motion), "switching location path cross-fades");
+
+    host.set_reduced_motion(true);
+    host.update_snapshot(gallery_snap(GalleryRoute::Stack { name: "Sketches".into() }, &["Nextcloud", "Art", "Sketches"]), 60);
+    assert!(!compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 60).motion), "reduced motion skips cross-fade");
+}
+
+#[test]
 fn panel_tab_secondary_click_and_long_press_open_its_contact_menu() {
     use layer_ui::{ContextTarget, MenuAnchor};
     let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);

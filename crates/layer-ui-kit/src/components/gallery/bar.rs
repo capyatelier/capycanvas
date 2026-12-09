@@ -24,9 +24,11 @@ struct ActionChip<'a> {
     part: GalleryPart,
     author_id: &'static str,
     label: &'a str,
+    a11y_label: &'a str,
     icon: Option<&'static str>,
     class: CapyButton,
     enabled: bool,
+    menu: bool,
 }
 
 pub(crate) fn measure_button_width<T, O>(
@@ -129,7 +131,13 @@ fn paint_chip<O: Copy + Eq + std::hash::Hash>(
         rect,
         chip.enabled,
         children,
-        || button_node(chip.author_id, chip.label, rect),
+        || {
+            if chip.menu {
+                menu_button_node(chip.author_id, chip.a11y_label, rect)
+            } else {
+                button_node(chip.author_id, chip.a11y_label, rect)
+            }
+        },
     );
     let mut button = Button::new(chip.class, rect).state(state);
     if !chip.label.is_empty() {
@@ -149,9 +157,11 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
                 part: GalleryPart::EmptyTrash,
                 author_id: "gallery-empty-trash",
                 label: empty_label,
+                a11y_label: empty_label,
                 icon: None,
                 class: CapyButton::Destructive,
                 enabled: content.empty_trash_enabled,
+                menu: false,
             });
         }
         return actions;
@@ -162,27 +172,33 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
                 part: GalleryPart::BulkShare,
                 author_id: "gallery-bulk-share",
                 label: share_label,
+                a11y_label: share_label,
                 icon: Some("layer-share-symbolic"),
                 class: CapyButton::Standard,
                 enabled: content.has_selection,
+                menu: false,
             });
         }
         actions.push(ActionChip {
             part: GalleryPart::BulkDuplicate,
             author_id: "gallery-bulk-duplicate",
             label: content.duplicate_label,
+            a11y_label: content.duplicate_label,
             icon: None,
             class: CapyButton::Standard,
             enabled: content.has_selection,
+            menu: false,
         });
         if content.can_stack_selection {
             actions.push(ActionChip {
                 part: GalleryPart::BulkStack,
                 author_id: "gallery-bulk-stack",
                 label: content.stack_label,
+                a11y_label: content.stack_label,
                 icon: None,
                 class: CapyButton::Standard,
                 enabled: content.has_selection,
+                menu: false,
             });
         }
         if let Some(move_label) = content.move_to_primary_label
@@ -192,34 +208,42 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
                 part: GalleryPart::BulkMoveToPrimary,
                 author_id: "gallery-bulk-move-primary",
                 label: move_label,
+                a11y_label: move_label,
                 icon: None,
                 class: CapyButton::Standard,
                 enabled: content.has_selection,
+                menu: false,
             });
         }
         actions.push(ActionChip {
             part: GalleryPart::BulkDelete,
             author_id: "gallery-bulk-delete",
             label: content.delete_label,
+            a11y_label: content.delete_label,
             icon: None,
             class: CapyButton::Destructive,
             enabled: content.has_selection,
+            menu: false,
         });
         actions.push(ActionChip {
             part: GalleryPart::SelectAll,
             author_id: "gallery-select-all",
             label: content.select_all_label,
+            a11y_label: content.select_all_label,
             icon: None,
             class: CapyButton::Standard,
             enabled: !content.items.is_empty(),
+            menu: false,
         });
         actions.push(ActionChip {
             part: GalleryPart::SelectToggle,
             author_id: "gallery-select-done",
             label: content.done_label,
+            a11y_label: content.done_label,
             icon: None,
             class: CapyButton::Suggested,
             enabled: true,
+            menu: false,
         });
         return actions;
     }
@@ -229,9 +253,11 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             part: GalleryPart::SelectToggle,
             author_id: "gallery-select",
             label: content.select_label,
+            a11y_label: content.select_label,
             icon: None,
             class: CapyButton::Secondary,
             enabled: true,
+            menu: false,
         });
     }
     if content.can_import {
@@ -239,9 +265,11 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             part: GalleryPart::Import,
             author_id: "gallery-import",
             label: content.import_label,
+            a11y_label: content.import_label,
             icon: None,
             class: CapyButton::Secondary,
             enabled: true,
+            menu: false,
         });
     }
     if content.can_create {
@@ -249,11 +277,72 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             part: GalleryPart::NewDrawing,
             author_id: "gallery-new",
             label: content.new_label,
+            a11y_label: content.new_label,
             icon: Some("list-add-symbolic"),
             class: CapyButton::Suggested,
             enabled: true,
+            menu: false,
         });
     }
+    actions
+}
+
+fn phone_selection_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>> {
+    let mut actions = Vec::new();
+    if content.can_stack_selection {
+        actions.push(ActionChip {
+            part: GalleryPart::BulkStack,
+            author_id: "gallery-bulk-stack",
+            label: "",
+            a11y_label: content.stack_label,
+            icon: Some("folder-symbolic"),
+            class: CapyButton::Standard,
+            enabled: content.has_selection,
+            menu: false,
+        });
+    }
+    if let Some(share_label) = content.share_label {
+        actions.push(ActionChip {
+            part: GalleryPart::BulkShare,
+            author_id: "gallery-bulk-share",
+            label: "",
+            a11y_label: share_label,
+            icon: Some("layer-share-symbolic"),
+            class: CapyButton::Standard,
+            enabled: content.has_selection,
+            menu: false,
+        });
+    }
+    actions.push(ActionChip {
+        part: GalleryPart::BulkDelete,
+        author_id: "gallery-bulk-delete",
+        label: "",
+        a11y_label: content.delete_label,
+        icon: Some("user-trash-symbolic"),
+        class: CapyButton::Destructive,
+        enabled: content.has_selection,
+        menu: false,
+    });
+    actions.push(ActionChip {
+        part: GalleryPart::BulkMore,
+        author_id: "gallery-bulk-more",
+        label: "",
+        a11y_label: content.more_label,
+        icon: Some("more-symbolic"),
+        class: CapyButton::Standard,
+        enabled: true,
+        menu: true,
+    });
+    actions.push(ActionChip {
+        part: GalleryPart::SelectToggle,
+        author_id: "gallery-select-done",
+        label: content.done_label,
+        a11y_label: content.done_label,
+        icon: None,
+        class: CapyButton::Suggested,
+        enabled: true,
+        menu: false,
+    });
     actions
 }
 
@@ -516,7 +605,12 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
         }
     }
     if !spec.phone_portrait && (content.select_mode || content.is_trash) {
-        for chip in bar_actions(content).iter().rev() {
+        let actions = if content.select_mode && !content.is_trash {
+            phone_selection_actions(content)
+        } else {
+            bar_actions(content)
+        };
+        for chip in actions.iter().rev() {
             let w = measure_chip_width(ctx, theme, chip, gm::PHONE_TOUCH_TARGET);
             let rect = row.take_trail(w, target, gm::BAR_GAP);
             paint_chip(ctx, controls, theme, rect, chip, children);
@@ -565,20 +659,46 @@ pub(crate) fn paint_bottom_bar<O: Copy + Eq + std::hash::Hash>(
     rtl: bool,
     content: &GalleryScreenContent<'_>,
     children: &mut Vec<NodeId>,
-) {
+) -> Vec<(GalleryPart, Rect)> {
     ctx.declare(bar).fill(tokens.bar_fill).finish();
     ctx.declare(Rect::new(bar.x, bar.y, bar.width, 1.0))
         .fill(tokens.bar_border)
         .finish();
-    let actions = bar_actions(content);
+    let actions = if content.select_mode && !content.is_trash {
+        phone_selection_actions(content)
+    } else {
+        bar_actions(content)
+    };
     if actions.is_empty() {
-        return;
+        return Vec::new();
     }
     let inner_height = (bar.height - safe_area.bottom).max(0.0);
     let btn_h = gm::PHONE_TOUCH_TARGET.min(inner_height);
     let btn_y = bar.y + (inner_height - btn_h) * 0.5;
     let left = bar.x + safe_area.left + gm::PHONE_BAR_PAD_X;
     let right = bar.max_x() - safe_area.right - gm::PHONE_BAR_PAD_X;
+    let mut parts = Vec::with_capacity(actions.len());
+    if content.select_mode && !content.is_trash {
+        let mut row = BarRow {
+            center_y: btn_y + btn_h * 0.5,
+            lead: if rtl { right } else { left },
+            trail: if rtl { left } else { right },
+            rtl,
+        };
+        if let Some((primary, icons)) = actions.split_last() {
+            let primary_w = measure_chip_width(ctx, theme, primary, gm::PHONE_TOUCH_TARGET);
+            let primary_rect = row.take_trail(primary_w, btn_h, gm::PHONE_BAR_GAP);
+            paint_chip(ctx, controls, theme, primary_rect, primary, children);
+            parts.push((primary.part, primary_rect));
+            for chip in icons {
+                let w = measure_chip_width(ctx, theme, chip, gm::PHONE_TOUCH_TARGET);
+                let rect = row.take_lead(w, btn_h, gm::PHONE_BAR_GAP);
+                paint_chip(ctx, controls, theme, rect, chip, children);
+                parts.push((chip.part, rect));
+            }
+        }
+        return parts;
+    }
     let available = (right - left).max(1.0);
     let measured: Vec<f32> = actions
         .iter()
@@ -604,8 +724,10 @@ pub(crate) fn paint_bottom_bar<O: Copy + Eq + std::hash::Hash>(
         let w = widths[idx];
         let rect = Rect::new(cursor, btn_y, w, btn_h);
         paint_chip(ctx, controls, theme, rect, &actions[idx], children);
+        parts.push((actions[idx].part, rect));
         cursor += w + gm::BAR_GAP;
     }
+    parts
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -648,24 +770,25 @@ pub(crate) fn paint_banner<O: Copy + Eq + std::hash::Hash>(
             part: GalleryPart::BannerDismiss,
             author_id: "gallery-banner-dismiss",
             label: "",
+            a11y_label: banner.dismiss_label,
             icon: Some(crate::CAPY_ICONS.window_close),
             class: CapyButton::Ghost,
             enabled: true,
+            menu: false,
         };
         let r = place_trail(btn_h);
-        let state = controls.bind_button(ctx, chip.part, r, true, children, || {
-            button_node(chip.author_id, banner.dismiss_label, r)
-        });
-        Button::new(chip.class, r).icon(crate::CAPY_ICONS.window_close).state(state).paint(ctx, theme);
+        paint_chip(ctx, controls, theme, r, &chip, children);
     }
     if let Some(secondary) = banner.secondary_label {
         let chip = ActionChip {
             part: GalleryPart::BannerSecondary,
             author_id: "gallery-banner-secondary",
             label: secondary,
+            a11y_label: secondary,
             icon: None,
             class: CapyButton::Standard,
             enabled: true,
+            menu: false,
         };
         let w = measure_chip_width(ctx, theme, &chip, gm::BAR_BUTTON_MIN_WIDTH);
         let r = place_trail(w);
@@ -676,9 +799,11 @@ pub(crate) fn paint_banner<O: Copy + Eq + std::hash::Hash>(
             part: GalleryPart::BannerPrimary,
             author_id: "gallery-banner-primary",
             label: primary,
+            a11y_label: primary,
             icon: None,
             class: CapyButton::Suggested,
             enabled: true,
+            menu: false,
         };
         let w = measure_chip_width(ctx, theme, &chip, gm::BAR_BUTTON_MIN_WIDTH);
         let r = place_trail(w);
@@ -776,9 +901,11 @@ mod tests {
                     part: GalleryPart::NewDrawing,
                     author_id: "gallery-new",
                     label: "New",
+                    a11y_label: "New",
                     icon: Some("list-add-symbolic"),
                     class: CapyButton::Suggested,
                     enabled: true,
+                    menu: false,
                 };
                 let width = measure_chip_width(ctx, &theme, &chip, gm::BAR_BUTTON_MIN_WIDTH);
                 let style = theme.button_style(chip.class, ctx.tone, Interaction::NONE);
@@ -798,9 +925,9 @@ mod tests {
         with_ctx([412.0, 891.0], |ctx| {
             let labels = ["Duplicate", "Delete", "Done"];
             let chips = [
-                ActionChip { part: GalleryPart::BulkDuplicate, author_id: "d", label: labels[0], icon: None, class: CapyButton::Standard, enabled: true },
-                ActionChip { part: GalleryPart::BulkDelete, author_id: "x", label: labels[1], icon: None, class: CapyButton::Destructive, enabled: true },
-                ActionChip { part: GalleryPart::SelectToggle, author_id: "s", label: labels[2], icon: None, class: CapyButton::Suggested, enabled: true },
+                ActionChip { part: GalleryPart::BulkDuplicate, author_id: "d", label: labels[0], a11y_label: labels[0], icon: None, class: CapyButton::Standard, enabled: true, menu: false },
+                ActionChip { part: GalleryPart::BulkDelete, author_id: "x", label: labels[1], a11y_label: labels[1], icon: None, class: CapyButton::Destructive, enabled: true, menu: false },
+                ActionChip { part: GalleryPart::SelectToggle, author_id: "s", label: labels[2], a11y_label: labels[2], icon: None, class: CapyButton::Suggested, enabled: true, menu: false },
             ];
             let measured: Vec<f32> = chips
                 .iter()

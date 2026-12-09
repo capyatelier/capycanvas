@@ -377,6 +377,10 @@ pub enum GalleryAction {
     EnterTrash,
     LeaveStack,
     CreateNew,
+    CreateQuick {
+        #[serde(default)]
+        preset: Option<crate::PresetKey>,
+    },
     Import,
     BeginRename { target: RenameTarget },
     EditRename { text: String },
@@ -461,6 +465,40 @@ impl GalleryView {
         }
     }
 
+    pub fn bulk_overflow_menu(&self, localization: &Localizer) -> ContextMenu {
+        let targets: Vec<GalleryRef> = self.selected.iter().cloned().collect();
+        let has_selection = !targets.is_empty();
+        let mut primary = vec![ContextMenuItem {
+            enabled: has_selection,
+            ..ContextMenuItem::command(
+                localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
+                UiAction::Gallery { action: GalleryAction::Duplicate { targets: targets.clone() } },
+            )
+        }];
+        if let Some(move_label) = self.move_to_primary_label.as_ref()
+            && self.bulk_actions.iter().any(|a| a.kind == GalleryBulkActionKind::MoveToPrimary)
+        {
+            primary.push(ContextMenuItem {
+                enabled: has_selection,
+                ..ContextMenuItem::command(
+                    move_label.clone(),
+                    UiAction::Gallery { action: GalleryAction::MoveToPrimary { targets } },
+                )
+            });
+        }
+        let select_all = vec![ContextMenuItem {
+            enabled: !self.items.is_empty(),
+            ..ContextMenuItem::command(
+                localization.text(MessageId::GALLERY_SELECT_ALL).to_string(),
+                UiAction::Gallery { action: GalleryAction::SelectAll },
+            )
+        }];
+        ContextMenu {
+            title: localization.text(MessageId::COMMON_MORE).to_string(),
+            sections: vec![primary, select_all],
+        }
+    }
+
     pub fn item_context_menu(
         &self,
         index: usize,
@@ -475,6 +513,69 @@ impl GalleryView {
             self.move_to_primary_label.as_deref(),
             localization,
         ))
+    }
+}
+
+pub fn new_drawing_menu(
+    settings: &crate::NewDocumentSettings,
+    screen: Option<crate::ScreenInfo>,
+    imported: &[crate::NamedPaper],
+    localization: &Localizer,
+) -> ContextMenu {
+    let catalog = crate::PresetCatalog { settings, screen, imported, localization };
+    let mut sections = Vec::new();
+    let mut seen = Vec::new();
+    let recent: Vec<ContextMenuItem> = catalog
+        .recent()
+        .into_iter()
+        .filter(|view| {
+            if seen.contains(&view.key) {
+                false
+            } else {
+                seen.push(view.key.clone());
+                true
+            }
+        })
+        .map(|view| {
+            ContextMenuItem::command(
+                format!("{} — {}", view.name, view.dimensions),
+                UiAction::Gallery {
+                    action: GalleryAction::CreateQuick { preset: Some(view.key) },
+                },
+            )
+        })
+        .collect();
+    if !recent.is_empty() {
+        sections.push(recent);
+    }
+    let saved: Vec<ContextMenuItem> = settings
+        .setups
+        .iter()
+        .filter_map(|saved| {
+            let key = crate::PresetKey::Saved(saved.name.clone());
+            if seen.contains(&key) {
+                return None;
+            }
+            seen.push(key.clone());
+            let view = catalog.get(&key)?;
+            Some(ContextMenuItem::command(
+                format!("{} — {}", view.name, view.dimensions),
+                UiAction::Gallery {
+                    action: GalleryAction::CreateQuick { preset: Some(key) },
+                },
+            ))
+        })
+        .collect();
+    if !saved.is_empty() {
+        sections.push(saved);
+    }
+    sections.push(vec![ContextMenuItem::command(
+        localization.text(MessageId::GALLERY_NEW_MORE_SIZES).to_string(),
+        UiAction::Gallery { action: GalleryAction::CreateNew },
+    )]);
+    ContextMenu {
+        title: localization.text(MessageId::GALLERY_EMPTY_NEW).to_string(),
+        sections,
     }
 }
 

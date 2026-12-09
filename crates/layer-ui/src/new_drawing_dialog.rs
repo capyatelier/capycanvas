@@ -484,6 +484,73 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn new_drawing_view(&self) -> Option<&NewDrawingDialogView> { self.state.new_drawing.as_ref() }
 
     pub fn new_drawing_order(&self) -> Option<&NewDrawingOrder> { self.new_drawing_order.as_ref() }
+    pub fn take_new_drawing_order(&mut self) -> Option<NewDrawingOrder> { self.new_drawing_order.take() }
+
+    pub fn create_quick_drawing(
+        &mut self,
+        preset: Option<PresetKey>,
+        screen: Option<ScreenInfo>,
+        name: String,
+    ) -> Result<UiChange, String> {
+        let before = self.state.settings.new_document.clone();
+        let limits = self.canvas_limits();
+        let imported = self.imported_papers();
+        let setup = {
+            let catalog = PresetCatalog {
+                settings: &self.state.settings.new_document,
+                screen,
+                imported: &imported,
+                localization: &self.state.localization,
+            };
+            preset
+                .as_ref()
+                .and_then(|key| catalog.get(key).map(|view| view.setup))
+                .unwrap_or_else(|| self.state.settings.new_document.quick_new_setup(screen))
+        };
+        setup.validate(limits).map_err(|problem| problem.error(self.localization()))?;
+        let matched = {
+            let catalog = PresetCatalog {
+                settings: &self.state.settings.new_document,
+                screen,
+                imported: &imported,
+                localization: &self.state.localization,
+            };
+            preset
+                .filter(|key| *key != PresetKey::Last)
+                .or_else(|| catalog.matching(&setup, true).map(|view| view.key).filter(|key| *key != PresetKey::Last))
+        };
+        let paper = setup.paper.texture.as_deref().map_or_else(
+            || PaperMaterial::Ready(Some(layer_core::paper::default_texture())),
+            |id| self.paper_material(id),
+        );
+        self.state
+            .settings
+            .new_document
+            .apply(NewDocumentAction::Created { setup: setup.clone(), preset: matched })
+            .map_err(|error| error.message(self.localization()))?;
+        self.new_drawing = None;
+        self.state.new_drawing = None;
+        self.new_drawing_order = Some(NewDrawingOrder {
+            artwork: layer_core::authored::PortableId::random(),
+            setup,
+            name,
+            paper,
+            limits,
+        });
+        let saved = self.state.settings.new_document != before;
+        if saved {
+            self.request(HostRequestKind::SaveSettings {
+                settings: Box::new(self.state.settings.clone()),
+            })?;
+        }
+        let opening = self.request_document_open(false)?;
+        self.state.revision += 1;
+        Ok(UiChange {
+            regions: regions::DOCUMENT | regions::HOST | opening.regions | if saved { regions::SETTINGS | regions::COMMANDS } else { 0 },
+            revision: self.state.revision,
+            ..Default::default()
+        })
+    }
 
     /// Names the drawing that `previous`'s order built.
     pub fn inherit_new_drawing_name(&mut self, previous: &Self) {

@@ -8,6 +8,7 @@ gallery-select-done = Готово
 gallery-selected-count = Выбрано: { $count }
 gallery-import = Импорт…
 gallery-new-drawing = Создать
+gallery-new-more-sizes = Другие размеры…
 gallery-stack-default-name = Новая папка
 gallery-stack-count = { $count ->
     [one] { $count } рисунок

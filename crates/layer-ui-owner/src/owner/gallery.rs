@@ -1166,6 +1166,30 @@ impl OwnerRuntime {
                 );
                 self.flush_batch_snapshot();
             }
+            GalleryAction::CreateQuick { preset } => {
+                let stack = match &self.gallery.state.route {
+                    GalleryRoute::Stack { name } => Some(name.clone()),
+                    _ => None,
+                };
+                let name = self.gallery_next_untitled_name(stack.as_deref(), None);
+                self.gallery.pending_new_stack = Some(stack);
+                self.gallery.state.rename = None;
+                self.gallery.state.select_mode = false;
+                self.gallery.state.selected.clear();
+                match self.session.create_quick_drawing(preset, self.screen, name) {
+                    Ok(mut change) => {
+                        self.dispatch_host_requests(&mut change);
+                        self.pending_regions |= change.regions;
+                        self.batch_regions |= change.regions;
+                        self.batch_force_notify = true;
+                        self.flush_batch_snapshot();
+                    }
+                    Err(error) => {
+                        self.gallery.pending_new_stack = None;
+                        self.surface_host_error(error);
+                    }
+                }
+            }
             GalleryAction::Import => {
                 let owner = self.gallery.owner.clone();
                 let request = gallery_import_chooser(&self.localization);
@@ -5987,6 +6011,102 @@ mod tests {
             assert_eq!(recovered.session().engine().document().artwork.paint.iter().count(), 3);
             drop(recovered);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_new_creates_without_dialog_in_viewed_folder_and_remembers_last_size() {
+        let (dir, roots) = temp_roots("quick-new-gallery");
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots.clone()));
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+
+        let expected_startup = layer_ui::NewDocumentSettings::default()
+            .quick_new_setup(owner.screen())
+            .extent();
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::CreateQuick { preset: None },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                && owner.session().engine().document().composition().size == expected_startup
+        }));
+        assert!(owner.session().new_drawing_view().is_none(), "+ New must not open the dialog");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                && owner.runtime().gallery.in_flight_writes.is_empty()
+                && owner.runtime().gallery.state.drawings.len() == 1
+        }));
+        let first_ref = owner.runtime().gallery.state.drawings[0].id.clone();
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::Stack {
+                targets: vec![first_ref],
+                into_stack: Some("Sketches".into()),
+            },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner
+                .runtime()
+                .gallery
+                .state
+                .drawings
+                .iter()
+                .any(|d| d.stack.as_deref() == Some("Sketches"))
+        }));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::EnterStack { name: "Sketches".into() },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.route == GalleryRoute::Stack { name: "Sketches".into() }
+        }));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::CreateQuick {
+                preset: Some(layer_ui::PresetKey::BuiltIn("square-post".into())),
+            },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                && owner.session().engine().document().composition().size == [2160, 2160]
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().state().document_file.modified
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(
+            settle_until(&mut owner, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                    && owner.runtime().gallery.in_flight_writes.is_empty()
+                    && owner
+                        .runtime()
+                        .gallery
+                        .state
+                        .drawings
+                        .iter()
+                        .filter(|d| d.stack.as_deref() == Some("Sketches"))
+                        .count()
+                        == 2
+            }),
+            "screen={:?} writes={} drawings={:?} host_error={:?}",
+            owner.runtime().gallery.state.screen,
+            owner.runtime().gallery.in_flight_writes.len(),
+            owner.runtime().gallery.state.drawings,
+            owner.host_error(),
+        );
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::CreateQuick { preset: None },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                && owner.session().engine().document().composition().size == [2160, 2160]
+        }));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

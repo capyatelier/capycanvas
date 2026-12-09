@@ -21,6 +21,8 @@ pub enum AppPopupKey {
     Dialog(crate::dialogs::DialogItem),
     GalleryItem { index: usize },
     GalleryMore,
+    GalleryNew,
+    GalleryBulkMore,
     TextEdit,
 }
 
@@ -48,7 +50,7 @@ impl AppPopupKey {
             Self::CanvasBarMenu { .. } => MenuTarget::CanvasBar,
             Self::ColorContext { target, .. } | Self::Context { target, .. } => MenuTarget::Customization { target: *target },
             Self::LayerContext { .. } => MenuTarget::LayerRow,
-            Self::PanelContext(_) | Self::BrushSettings { .. } | Self::BrushLibrary { .. } | Self::Dialog(_) | Self::GalleryItem { .. } | Self::GalleryMore | Self::TextEdit => return None,
+            Self::PanelContext(_) | Self::BrushSettings { .. } | Self::BrushLibrary { .. } | Self::Dialog(_) | Self::GalleryItem { .. } | Self::GalleryMore | Self::GalleryNew | Self::GalleryBulkMore | Self::TextEdit => return None,
         })
     }
 
