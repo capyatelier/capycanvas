@@ -255,32 +255,6 @@ impl GalleryLayoutSpec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn compute_from(
-        viewport: [f32; 2],
-        safe_area: EdgeInsets,
-        keyboard_height: f32,
-        phone: bool,
-        rtl: bool,
-        bottom_actions: bool,
-        has_banner: bool,
-        has_trash_note: bool,
-        item_count: usize,
-    ) -> Self {
-        Self::compute_with_sidebar(
-            viewport,
-            safe_area,
-            keyboard_height,
-            phone,
-            rtl,
-            bottom_actions,
-            has_banner,
-            has_trash_note,
-            item_count,
-            0.0,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn compute_with_sidebar(
         viewport: [f32; 2],
         safe_area: EdgeInsets,

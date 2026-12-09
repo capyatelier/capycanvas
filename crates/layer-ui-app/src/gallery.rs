@@ -1642,7 +1642,7 @@ mod tests {
                 .then_some(*rect)
             })
             .expect("Paint commands Gallery tile rect");
-        let grid_spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+        let grid_spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_sidebar(
             viewport,
             ctk::EdgeInsets::default(),
             0.0,
@@ -1652,6 +1652,7 @@ mod tests {
             false,
             false,
             2,
+            0.0,
         );
         let tile0_rect = grid_spec.cell_rect_in_viewport(0, 0.0);
         let tile0_center = center_of(tile0_rect);
@@ -1876,7 +1877,7 @@ mod tests {
         host.record_submitted_scene(1);
         host.ack_scene_presented(1);
 
-        let tile0_spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+        let tile0_spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_sidebar(
             viewport,
             ctk::EdgeInsets::default(),
             0.0,
@@ -1886,6 +1887,7 @@ mod tests {
             false,
             false,
             1,
+            0.0,
         );
         let tile0 = tile0_spec.cell_rect_in_viewport(0, 0.0);
         let tile0_center = [tile0.x + tile0.width * 0.5, tile0.y + tile0.height * 0.5];
@@ -1957,7 +1959,7 @@ mod tests {
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-        let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+        let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_sidebar(
             viewport,
             ctk::EdgeInsets::default(),
             0.0,
@@ -1967,6 +1969,7 @@ mod tests {
             false,
             false,
             3,
+            0.0,
         );
         let slot0_rect = spec.slot_paper_rect(0, 0.0, Some(1920.0 / 1080.0));
         let slot2_rect = spec.slot_paper_rect(2, 0.0, Some(1920.0 / 1080.0));
@@ -1990,6 +1993,68 @@ mod tests {
         assert!(
             (hero.x - slot0_rect.x).abs() < 8.0 && (hero.y - slot0_rect.y).abs() < 8.0,
             "closing hero must land at fresh slot 0 ({slot0_rect:?}), not stale slot 2 ({slot2_rect:?}); got {hero:?}"
+        );
+    }
+
+    #[test]
+    fn closing_flight_lands_on_the_painted_tile_while_the_sidebar_shifts_the_grid() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let mut view = GalleryView {
+            screen: ScreenMode::Canvas,
+            items: vec![
+                sample_drawing("Alpha", true, false),
+                sample_drawing("Gamma", false, false),
+                sample_drawing("Beta", false, false),
+            ],
+            sidebar: vec![layer_ui::gallery::GallerySidebarEntry {
+                label: "Capy Canvas".into(),
+                subtitle: None,
+                count: None,
+                active: true,
+                unavailable: false,
+                nested: false,
+                kind: layer_ui::gallery::GallerySidebarKind::Location { folder: Some(FolderId::primary()), removable: false },
+            }],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1920, 1080]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000_000);
+
+        view.screen = ScreenMode::Gallery;
+        view.items = vec![
+            sample_drawing("Gamma", false, false),
+            sample_drawing("Beta", false, false),
+            sample_drawing("Alpha", true, false),
+        ];
+        let close_start = 3_000_000_000u64;
+        host.update_snapshot(gallery_snapshot(&base, view), close_start);
+        let landing = switch_sample(&host, close_start + 480_000_000)
+            .hero_rect
+            .expect("closing hero rect near landing");
+
+        let _ = host.build_scene(viewport, 1.0, Some(true), close_start + 900_000_000);
+        assert!(host.is_gallery_settled());
+        let painted = host
+            .latest_layout()
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| {
+                matches!(host.latest_layout().parts.gallery(*hit), Some(layer_ui_kit::components::gallery::GalleryPart::Item(2))).then_some(*rect)
+            })
+            .expect("painted tile of the active drawing");
+        assert!(painted.x >= 240.0, "the open sidebar must shift the grid right of its panel: {painted:?}");
+        assert!(
+            (landing.x + landing.width * 0.5 - (painted.x + painted.width * 0.5)).abs() < 8.0,
+            "closing hero must land on the painted tile {painted:?}; got {landing:?}"
         );
     }
 
@@ -2287,7 +2352,7 @@ mod tests {
         assert!(!settled.animating);
         assert!(host.is_gallery_settled());
 
-        let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+        let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_sidebar(
             viewport,
             ctk::EdgeInsets::default(),
             0.0,
@@ -2297,6 +2362,7 @@ mod tests {
             false,
             false,
             1,
+            0.0,
         );
         let tile0 = spec.cell_rect_in_viewport(0, 0.0);
         let tile0_center = [tile0.x + tile0.width * 0.5, tile0.y + tile0.height * 0.5];

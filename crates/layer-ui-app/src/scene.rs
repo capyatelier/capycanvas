@@ -1156,7 +1156,7 @@ pub(crate) fn gallery_tile_paper_rect(
     }?;
     let chrome = state.window_chrome.chrome();
     let phone = resolved.is_some_and(|r| r.phone.is_some());
-    let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+    let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_sidebar(
         viewport,
         chrome.insets.safe_area,
         chrome.insets.keyboard.bottom,
@@ -1166,6 +1166,7 @@ pub(crate) fn gallery_tile_paper_rect(
         snap.gallery.banner.is_some(),
         snap.gallery.trash_note.is_some(),
         snap.gallery.items.len().max(slot_index + 1),
+        state.gallery_sidebar_progress,
     );
     let aspect = active_document_size(Some(snap)).map(|[w, h]| w as f32 / h as f32);
     Some(spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), aspect))

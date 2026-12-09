@@ -325,7 +325,7 @@ fn phone_gallery_bar_fits_360_with_large_targets() {
 #[test]
 fn drawing_previews_keep_their_aspect_and_sit_centred_on_the_caption_line() {
     for rtl in [false, true] {
-        let spec = GalleryLayoutSpec::compute_from([1440.0, 900.0], EdgeInsets::default(), 0.0, false, rtl, false, false, false, 3);
+        let spec = GalleryLayoutSpec::compute_with_sidebar([1440.0, 900.0], EdgeInsets::default(), 0.0, false, rtl, false, false, false, 3, 0.0);
         let cell = spec.cell_rect_in_viewport(0, 0.0);
         let area = spec.preview_rect_for_cell(cell);
         for (name, aspect) in [("portrait", 1800.0 / 2400.0), ("landscape", 4000.0 / 3000.0), ("wide", 3.0), ("square", 1.0)] {
