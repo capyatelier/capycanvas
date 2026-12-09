@@ -477,8 +477,11 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             if desc_obj(preset, "dualBrush").and_then(|d| desc_bool(d, "useDualBrush")) == Some(true) {
                 push_note(&mut notes, "Dual brushes aren't supported; their primary tip was imported.");
             }
-            if desc_bool(preset, "Wtdg") == Some(true) || desc_bool(preset, "Nose") == Some(true) {
-                push_note(&mut notes, "Wet edges and tip noise aren't supported and were left off.");
+            if desc_bool(preset, "Wtdg") == Some(true) {
+                push_note(&mut notes, "Wet edges aren't supported and were left off.");
+            }
+            if desc_bool(preset, "Nose") == Some(true) {
+                push_note(&mut notes, "Tip noise isn't supported and was left off.");
             }
             if desc_bool(preset, "Rpt ") == Some(true) {
                 settings.insert("overlap".into(), BrushAccumulation::Flow as u8 as f32);
@@ -486,6 +489,21 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             if let Some(to) = desc_obj(preset, "toolOptions") {
                 if let Some(op) = desc_pct(to, "Opct") { settings.insert("opacity".into(), op.clamp(0.0, 1.0)); }
                 if let Some(fl) = desc_pct(to, "flow") { settings.insert("flow".into(), fl.clamp(0.0, 1.0)); }
+                if let Some(wet) = desc_pct(to, "wet").filter(|v| *v > 0.0) {
+                    settings.insert("dilution".into(), wet.clamp(0.0, 1.0));
+                }
+                if let Some(load) = desc_pct(to, "load").filter(|v| *v < 1.0) {
+                    settings.insert("charge".into(), load.clamp(0.0, 1.0));
+                }
+                if let Some(mix) = desc_pct(to, "mix").filter(|v| *v > 0.0) {
+                    settings.insert("pull".into(), mix.clamp(0.0, 1.0));
+                }
+                let (_, wt_jit, _, _) = dynamic_spec(desc_obj(to, "wtVr"));
+                let (_, mx_jit, _, _) = dynamic_spec(desc_obj(to, "mxVr"));
+                let wet_jit = wt_jit.max(mx_jit).clamp(0.0, 1.0);
+                if wet_jit > 0.0 {
+                    settings.insert("wetness_jitter".into(), wet_jit);
+                }
                 if desc_bool(to, "usePressureOverridesSize") == Some(true) { settings.insert("size@pressure".into(), 1.0); }
                 if desc_bool(to, "usePressureOverridesOpacity") == Some(true) { settings.insert("opacity@pressure".into(), 1.0); }
                 if desc_bool(to, "smoothing") == Some(true) && let Some(sv) = desc_pct(to, "smoothingValue") {

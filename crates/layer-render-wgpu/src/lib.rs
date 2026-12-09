@@ -2377,7 +2377,7 @@ impl WgpuRasterizer {
         let stamp_reqs = self.stamp.packet_requirements(
             &packet,
             self.device.working_space(),
-            self.document_color.depth.is_float(),
+            self.document_color.depth,
         );
         let include_half = !self.document_color.depth.is_float();
         for mode in stamp::pool::StorageMode::ALL {
@@ -2401,6 +2401,18 @@ impl WgpuRasterizer {
         }
         if stamp_reqs.copy_slots {
             self.require_brush([&self.pipelines.stamp.copy_slots], &mut compiling.compute);
+        }
+        if stamp_reqs.wet_hdr16 {
+            self.require_brush(
+                self.pipelines.stamp.wet_pipelines(false, stamp_reqs.wet_blur),
+                &mut compiling.compute,
+            );
+        }
+        if stamp_reqs.wet_f32 {
+            self.require_brush(
+                self.pipelines.stamp.wet_pipelines(true, stamp_reqs.wet_blur),
+                &mut compiling.compute,
+            );
         }
         if !compiling.render.is_empty() || !compiling.compute.is_empty() {
             return Some(frame_demand::UnitWait::input(frame_demand::Producer::Compile(Arc::new(compiling))));
@@ -5284,7 +5296,10 @@ impl WgpuRasterizer {
                 continue;
             }
             if batch.style.is_stamp() {
-                if batch.dab_count > 0 {
+                if batch.dab_count > 0
+                    || (batch.stroke_end
+                        && self.stamp.has_pending_wet_dabs(batch.target, batch.stroke_id))
+                {
                     let color_mode = packet.scene.color_mode(batch.target);
                     let d = self.encode_stamp_batch(&mut encoder, batch, packet.dabs, false, color_mode, requested_view, false)?;
                     if !d.is_empty() {

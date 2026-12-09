@@ -552,3 +552,53 @@ fn parser_bounds_patterns_sqlite_sut_keys_folders_and_negative_cache() {
 
     assert!(!looks_like_abr(&[0, 1, 0, 2, 0, 99, 0xFF, 0xFF, 0xFF, 0xF8]));
 }
+
+#[test]
+fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
+    use layer_core::ColorMixSpace;
+    let cancel = AtomicBool::new(false);
+
+    let tool_opts = Descriptor::new("toolOptions")
+        .with("wet", unit_f(b"#Prc", 45.0))
+        .with("load", unit_f(b"#Prc", 70.0))
+        .with("mix", unit_f(b"#Prc", 60.0))
+        .with("wtVr", brvr(0, 35.0, 0.0));
+    let tip = Descriptor::new("computedBrush")
+        .with("Dmtr", unit_f(b"#Pxl", 48.0))
+        .with("Hrdn", unit_f(b"#Prc", 80.0))
+        .with("Spcn", unit_f(b"#Prc", 12.0));
+    let preset = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Mixer Round"))
+        .with("Brsh", Value::Descriptor(tip))
+        .with("Wtdg", Value::Boolean(true))
+        .with("toolOptions", Value::Descriptor(tool_opts));
+    let abr = write_v6_folders(2, &[], &[], &[preset], &[vec![]], true).unwrap();
+    let imported = read_abr(&abr, "mixer.abr", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    let b = &imported.manifest.brushes[0];
+    assert_eq!(b.settings.get("dilution"), Some(&0.45));
+    assert_eq!(b.settings.get("charge"), Some(&0.70));
+    assert_eq!(b.settings.get("pull"), Some(&0.60));
+    assert_eq!(b.settings.get("wetness_jitter"), Some(&0.35));
+    assert!(imported.notes.iter().any(|n| n.contains("Wet edges")));
+    assert!(!imported.notes.iter().any(|n| n.contains("tip noise")));
+
+    let u_root = vec![1, 1, 1, 1];
+    let u_b1 = vec![2, 2, 2, 2];
+    let sut_db = test_database(&[
+        ("Manager", "CREATE TABLE Manager(RootUuid BLOB)", vec![vec![SqlValue::Blob(u_root.clone())]]),
+        ("Node", "CREATE TABLE Node(NodeUuid BLOB, NodeName TEXT, NodeVariantID INTEGER, NodeFirstChildUuid BLOB, NodeNextUuid BLOB)", vec![
+            vec![SqlValue::Blob(u_root), SqlValue::Text("Root".into()), SqlValue::Int(0), SqlValue::Blob(u_b1.clone()), SqlValue::Blob(vec![0])],
+            vec![SqlValue::Blob(u_b1), SqlValue::Text("Running Oil".into()), SqlValue::Int(1), SqlValue::Blob(vec![0]), SqlValue::Blob(vec![0])],
+        ]),
+        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUseWaterColor INTEGER, BrushMixColor REAL, BrushMixColorExtension REAL, BrushWaterColor INTEGER, BrushBlur REAL, BrushColorMixingMode INTEGER)", vec![
+            vec![SqlValue::Int(1), SqlValue::Real(64.0), SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(75.0), SqlValue::Int(1), SqlValue::Real(30.0), SqlValue::Int(1)],
+        ]),
+    ]);
+    let sut = read_sut(&sut_db, "oil.sut", Some(300.0), &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    let sb = &sut.manifest.brushes[0];
+    assert!((sb.settings["dilution"] - 0.60).abs() < 1e-5);
+    assert!((sb.settings["charge"] - 0.40).abs() < 1e-5);
+    assert!((sb.settings["pull"] - 0.75).abs() < 1e-5);
+    assert!((sb.settings["blur"] - 0.30).abs() < 1e-5);
+    assert_eq!(sb.settings.get("color_mixing"), Some(&(ColorMixSpace::Paint as u8 as f32)));
+}

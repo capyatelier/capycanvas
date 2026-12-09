@@ -294,8 +294,22 @@ impl Needs {
         reach: dry_material::Reach, mask: bool, preview: bool,
     ) {
         if style.is_stamp() {
+            let is_float = r.document_color.depth.is_float();
+            let include_half = !mask && !is_float;
+            if style.stamp_wet_mix() && !mask {
+                let wet_f32 = r.document_color.depth != layer_core::color::SampleDepth::U8;
+                let mode = if wet_f32 {
+                    crate::stamp::pool::StorageMode::ColorF32
+                } else {
+                    crate::stamp::pool::StorageMode::ColorHdr16
+                };
+                self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, include_half, false).cloned());
+                self.compute.extend(r.pipelines.stamp.wet_pipelines(wet_f32, style.wet_mix.blur > 0.0).cloned());
+                self.compute.push(r.pipelines.stamp.copy_slots.clone());
+                return;
+            }
             let mode = if crate::stamp::binning::needs_per_dab_blend(style, mask) {
-                if r.document_color.depth.is_float()
+                if is_float
                     && crate::stamp::binning::blend_mode_may_exceed_unit(style.rendering.blend_mode)
                 {
                     crate::stamp::pool::StorageMode::ColorF32
@@ -305,7 +319,6 @@ impl Needs {
             } else {
                 crate::stamp::pool::StorageMode::Scalar
             };
-            let include_half = !mask && !r.document_color.depth.is_float();
             self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, include_half, mask).cloned());
             if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(style, mask) {
                 self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, include_half, mask).cloned());

@@ -306,6 +306,10 @@ impl DabStyle {
         layer_core::is_stamp_config(self.execution, self.contact)
     }
 
+    pub fn stamp_wet_mix(&self) -> bool {
+        self.is_stamp() && self.mode == DabMode::Paint && self.wet_mix.is_active()
+    }
+
     pub fn for_brush(brush: &layer_core::BrushSnapshot, tool: layer_core::StrokeTool) -> Self {
         let watercolor_erase = brush.execution_class() == BrushExecution::Watercolor
             && tool == layer_core::StrokeTool::Eraser;
@@ -573,6 +577,8 @@ pub const MAX_BRUSH_STAMP_CONTACTS: usize = 192;
 pub const MAX_BRUSH_PAD_DABS: usize = 2048;
 pub const MAX_BRUSH_STAMP_SIDE: u32 = 1024;
 
+pub const WET_STRIP_GROUND_LINEAR: [f32; 4] = [0.02, 0.12, 0.85, 1.0];
+
 #[derive(Clone, Debug)]
 pub struct BrushStampRequest {
     pub style: DabStyle,
@@ -580,6 +586,7 @@ pub struct BrushStampRequest {
     pub bounds: layer_core::Rect,
     pub shape_strength: Option<f32>,
     pub size: [u32; 2],
+    pub colored_ground: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

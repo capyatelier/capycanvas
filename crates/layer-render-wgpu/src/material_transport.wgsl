@@ -1,5 +1,6 @@
 const MIX_OKLAB:u32=1u;
 const MIX_CLASSIC:u32=2u;
+const MIX_PAINT:u32=3u;
 
 fn load_neighborhood(index: i32, coordinate: vec2<i32>) -> vec4<f32> {
     switch index {
@@ -81,6 +82,9 @@ fn mix_color(a: vec3<f32>, b: vec3<f32>, amount: f32) -> vec3<f32> {
     }
     if space == MIX_CLASSIC {
         return sdr_decode(mix(sdr_encode(a, WORKING_SPACE), sdr_encode(b, WORKING_SPACE), amount), WORKING_SPACE);
+    }
+    if space == MIX_PAINT {
+        return paint_mix_working(a, b, amount);
     }
     return working_mix(a, b, amount);
 }

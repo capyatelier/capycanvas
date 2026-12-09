@@ -25,7 +25,8 @@ impl GradientDefinition {
         Self { stops, interpolation: ColorMixSpace::Oklab }
     }
     pub fn validate(&self) -> Result<(), &'static str> {
-        if valid_positions(self.stops.iter().map(|stop| stop.position))
+        if self.interpolation != ColorMixSpace::Paint
+            && valid_positions(self.stops.iter().map(|stop| stop.position))
             && self.stops.iter().all(|stop| stop.color.validate_working_spaces().is_ok()) {
             Ok(())
         } else { Err("Invalid gradient") }
@@ -47,6 +48,7 @@ impl GradientDefinition {
             ColorMixSpace::LinearRgb => [r,g,b],
             ColorMixSpace::Classic => [r,g,b].map(|v| space.encode(v)),
             ColorMixSpace::Oklab => oklab::to_lab(rgb::apply(space.linear_transform(RgbSpace::Srgb), [r,g,b])),
+            ColorMixSpace::Paint => return Err("Invalid gradient".into()),
         };
         Ok((rgb,a))
     }
@@ -102,6 +104,7 @@ impl GradientDefinition {
             ColorMixSpace::LinearRgb => mixed,
             ColorMixSpace::Classic => mixed.map(|v| space.decode(v)),
             ColorMixSpace::Oklab => rgb::apply(RgbSpace::Srgb.linear_transform(space), oklab::from_lab(mixed)),
+            ColorMixSpace::Paint => return Err("Invalid gradient".into()),
         };
         RgbColor::from_linear(space, [linear[0] as f32, linear[1] as f32, linear[2] as f32, alpha as f32])
     }
@@ -280,6 +283,16 @@ mod tests {
         assert_eq!(gradient.stops.iter().map(|s|s.color).collect::<Vec<_>>(),colors);
         assert_eq!(gradient.stops[3].position,0.8);
         assert!(gradient.stops.windows(2).all(|p|p[0].position<p[1].position));
+    }
+
+    #[test]
+    fn gradient_rejects_paint_before_package() {
+        let mut gradient = pair(RgbSpace::Srgb, [0.2, 0.8]);
+        gradient.interpolation = ColorMixSpace::Paint;
+        assert!(gradient.validate().is_err());
+        assert!(gradient.sample(0.5, RgbSpace::Srgb).is_err());
+        assert!(gradient.parameters(RgbSpace::Srgb).is_err());
+        assert!(crate::package::values::encode_mix_space(ColorMixSpace::Paint).is_err());
     }
 
 }

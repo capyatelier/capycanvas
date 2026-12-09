@@ -230,6 +230,7 @@ pub struct BrushStamp {
     pub height: u32,
     pub extent: f32,
     pub view_scale: f32,
+    pub rgba: bool,
     #[serde(serialize_with = "stamp_alpha")]
     pub alpha: Vec<u8>,
 }
@@ -544,7 +545,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             StampPurpose::Pad => (1., pad_frame.1),
             StampPurpose::Swatch(_) => (1., SWATCH_FRAME),
         };
-        Ok((BrushStampRequest { style, dabs, bounds, shape_strength, size }, extent))
+        let colored_ground = matches!(purpose, StampPurpose::Pad)
+            && brush.mixes_stamp_paint()
+            && shape_strength.is_none();
+        Ok((BrushStampRequest { style, dabs, bounds, shape_strength, size, colored_ground }, extent))
     }
 
     pub(crate) fn receive_brush_stamps(&mut self) {
@@ -558,7 +562,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let Some((id, owner, key, extent)) = self.brush_stamps.flight.take_if(|(id, ..)| *id == image.request_id)
                 && key.0.kept(owner, context) {
                 self.brush_stamps.ready.retain(|(_, ready, _)| ready.0 != key.0);
-                self.brush_stamps.ready.push((owner, key, BrushStamp { request_id: id, pending: false, width: image.width, height: image.height, extent, view_scale: 1., alpha: image.bytes }));
+                self.brush_stamps.ready.push((owner, key, BrushStamp {
+                    request_id: id,
+                    pending: false,
+                    width: image.width,
+                    height: image.height,
+                    extent,
+                    view_scale: 1.,
+                    rgba: image.stride == image.width.saturating_mul(4),
+                    alpha: image.bytes,
+                }));
             }
         }
     }

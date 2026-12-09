@@ -53,11 +53,12 @@ fn encode_value(value: &EffectValue, kind: &EffectParameterKind, writer: &mut im
         },
         EffectValue::Color(v) => values::encode_rgb_color(*v)?, EffectValue::Curve(v) => json!(v),
         EffectValue::Gradient(gradient) => {
+            gradient.validate()?;
             let crate::GradientDefinition {stops,interpolation}=gradient;
             json!({"stops":stops.iter().map(|stop| {
                 let GradientStop {position,color}=stop;
                 Ok(json!({"position":position,"color":values::encode_rgb_color(*color)?}))
-            }).collect::<Result<Vec<_>,String>>()?,"interpolation":values::encode_mix_space(*interpolation)})
+            }).collect::<Result<Vec<_>,String>>()?,"interpolation":values::encode_mix_space(*interpolation)?})
         },
         EffectValue::Lut3d(None) => Value::Null, EffectValue::Lut3d(Some(resource)) => writer.lut(resource)?,
         EffectValue::Texture(None) => json!({"none":{}}),

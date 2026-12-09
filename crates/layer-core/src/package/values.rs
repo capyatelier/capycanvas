@@ -86,8 +86,13 @@ pub fn parse_mix_space(value: &Value) -> DecodeResult<ColorMixSpace> {
     Ok(match string(value)? { "classic" => ColorMixSpace::Classic, "linear_rgb" => ColorMixSpace::LinearRgb,
         "oklab" => ColorMixSpace::Oklab, name => return Err(unsupported("gradient interpolation", name)) })
 }
-pub fn encode_mix_space(value: ColorMixSpace) -> Value {
-    Value::from(match value { ColorMixSpace::Classic => "classic", ColorMixSpace::LinearRgb => "linear_rgb", ColorMixSpace::Oklab => "oklab" })
+pub fn encode_mix_space(value: ColorMixSpace) -> Result<Value, String> {
+    Ok(Value::from(match value {
+        ColorMixSpace::Classic => "classic",
+        ColorMixSpace::LinearRgb => "linear_rgb",
+        ColorMixSpace::Oklab => "oklab",
+        ColorMixSpace::Paint => return Err("Paint mixing is not valid for gradient interpolation".into()),
+    }))
 }
 pub fn parse_rgb_color(value: &Value) -> DecodeResult<RgbColor> {
     let fields = object(value, &["rgba", "linear_rgba", "space"])?;

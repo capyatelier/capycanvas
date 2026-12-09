@@ -95,7 +95,9 @@ impl BrushTextureUploads {
     }
 
     fn submit_mask(&mut self, key: TextureKey, pool: TexturePoolSpec, stamp: BrushStamp) -> Option<u64> {
-        self.submit(key, pool, [stamp.width, stamp.height], move || stamp.alpha.into_iter().flat_map(|a| [a; 4]).collect())
+        self.submit(key, pool, [stamp.width, stamp.height], move || {
+            if stamp.rgba { stamp.alpha } else { stamp.alpha.into_iter().flat_map(|a| [a; 4]).collect() }
+        })
     }
 
     pub fn queue_bundled_swatch(&mut self, id: u32, known: Option<u64>) {
@@ -219,7 +221,7 @@ mod tests {
     }
 
     fn stamp(alpha: u8, extent: f32, width: u32, height: u32) -> BrushStamp {
-        BrushStamp { request_id: 1, pending: false, width, height, extent, view_scale: 1., alpha: vec![alpha; (width * height) as usize] }
+        BrushStamp { request_id: 1, pending: false, width, height, extent, view_scale: 1., rgba: false, alpha: vec![alpha; (width * height) as usize] }
     }
 
     #[test]

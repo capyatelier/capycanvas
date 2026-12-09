@@ -985,7 +985,7 @@ pub fn paint_gradient_bar<T, O>(
         .collect();
     let interpolation = match gradient.interpolation {
         ColorMixSpace::Oklab => GradientInterpolation::Oklab,
-        ColorMixSpace::LinearRgb => GradientInterpolation::LinearRgb,
+        ColorMixSpace::LinearRgb | ColorMixSpace::Paint => GradientInterpolation::LinearRgb,
         ColorMixSpace::Classic => GradientInterpolation::Classic,
     };
     ctx.push_cmd(gradient_bar_cmd(GradientBarDraw {

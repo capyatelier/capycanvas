@@ -680,10 +680,18 @@ pub enum ColorMixSpace {
     /// Encoded values under the document's transfer curve, as Clip Studio Paint mixes.
     #[serde(rename = "Classic")]
     Classic = 2,
+    #[serde(rename = "Paint")]
+    Paint = 3,
 }
 
 impl ColorMixSpace {
-    pub const ALL: [Self; 3] = [Self::LinearRgb, Self::Oklab, Self::Classic];
+    pub const ALL: [Self; 4] = [Self::LinearRgb, Self::Oklab, Self::Classic, Self::Paint];
+    pub const GRADIENT_ALL: [Self; 3] = [Self::LinearRgb, Self::Oklab, Self::Classic];
+}
+
+fn deserialize_mix_space_lenient<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<ColorMixSpace, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -985,6 +993,7 @@ pub struct BrushWetMix {
     /// Water/material state deposited into the sparse canvas material surface.
     /// Dry brushes leave this at zero and allocate no material pages.
     pub wetness: f32,
+    #[serde(default, deserialize_with = "deserialize_mix_space_lenient")]
     pub mix_space: ColorMixSpace,
     /// How much each part of a wet brush's load mixes with the rest of the
     /// load: zero keeps the paint where the tip picked it up, one carries a
@@ -996,6 +1005,18 @@ pub struct BrushWetMix {
     /// How far an averaged load keeps its color, as a half-life in diameters
     /// travelled.
     pub stretch: f32,
+}
+
+impl BrushWetMix {
+    pub fn is_active(&self) -> bool {
+        self.dilution > 0.0
+            || self.pull > 0.0
+            || self.blur > 0.0
+            || self.charge_depletion > 0.0
+            || self.wetness_jitter > 0.0
+            || self.charge < 1.0
+            || self.attack < 1.0
+    }
 }
 
 impl Default for BrushWetMix {
@@ -1337,12 +1358,19 @@ impl BrushSnapshot {
         match self.execution_class() {
             BrushExecution::Smudge | BrushExecution::Liquify => true,
             BrushExecution::Wet => self.wet_mix.amount_of_paint == 0.0 && self.wet_mix.refill == 0.0,
+            BrushExecution::Dry if self.mixes_stamp_paint() => {
+                self.wet_mix.dilution >= 1.0 && self.wet_mix.charge == 0.0 && self.wet_mix.attack == 0.0
+            }
             _ => false,
         }
     }
 
     pub fn is_stamp(&self) -> bool {
         is_stamp_config(self.execution_class(), self.contact)
+    }
+
+    pub fn mixes_stamp_paint(&self) -> bool {
+        self.is_stamp() && self.wet_mix.is_active()
     }
 
     pub fn normalized_for_mask(&self) -> Self {
@@ -1367,9 +1395,10 @@ impl BrushSnapshot {
     pub fn execution_class(&self) -> BrushExecution {
         match self.execution {
             BrushExecution::Dry
-                if self.wet_mix.pull > 0.0
-                    || self.wet_mix.blur > 0.0
-                    || self.wet_mix.dilution > 0.0 =>
+                if self.contact.is_some()
+                    && (self.wet_mix.pull > 0.0
+                        || self.wet_mix.blur > 0.0
+                        || self.wet_mix.dilution > 0.0) =>
             {
                 BrushExecution::Wet
             }

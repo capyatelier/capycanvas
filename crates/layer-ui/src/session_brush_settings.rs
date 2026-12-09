@@ -1362,7 +1362,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 dropdown(choice.id, localization.text(choice.label), (choice.options)().into_iter().map(|(value, label)| item(choice.id, label, value, value == current)).collect())
             });
         }
-        if tool_settings::color_mixing_visible(brush) {
+        if tool_settings::color_mixing_in_settings_for(self.state.brush.base, brush) {
             let items = tool_settings::COLOR_MIXING_COMMANDS.into_iter().map(|command| {
                 let state = self.command(command);
                 state.choice_item(state.label.clone())
@@ -1427,7 +1427,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             tip_library,
             paper_library,
             document_paper_key,
-            pad_color: if crate::toolbar_preview::shape_only(self.state.brush.tool, brush) { PAD_SHAPE_COLOR } else { self.state.brush.color },
+            pad_color: if crate::toolbar_preview::shape_only(self.state.brush.tool, brush) {
+                PAD_SHAPE_COLOR
+            } else if brush.mixes_stamp_paint() {
+                [1.0, 1.0, 1.0, 1.0]
+            } else {
+                self.state.brush.color
+            },
             bounds,
         };
         let mut view = brush_settings::view(input, session, &self.brush_history, &self.state.localization);

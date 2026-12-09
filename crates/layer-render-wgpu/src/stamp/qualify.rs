@@ -184,7 +184,7 @@ fn classify_reduced_plan(
 }
 
 pub(crate) fn static_reduced_mode_for_style(style: &DabStyle, is_mask: bool) -> Option<StorageMode> {
-    if !style.is_stamp() || !matches!(style.tip, BrushTip::Mask(_)) {
+    if !style.is_stamp() || (!is_mask && style.stamp_wet_mix()) || !matches!(style.tip, BrushTip::Mask(_)) {
         return None;
     }
     let depth = style.grain.as_ref().map_or(0.0, |g| g.depth);
@@ -448,6 +448,9 @@ pub(crate) fn try_initial_reduced(
     relief: f32,
     base_rgb: [f32; 3],
 ) -> Option<ReducedCert> {
+    if style.stamp_wet_mix() {
+        return None;
+    }
     let plan = static_reduced_plan(style, tip, is_mask, is_float, color_mode, grain_depth)?;
     if !dabs.iter().any(|d| dab_is_fed(style.rendering.accumulation, d)) {
         return None;

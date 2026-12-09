@@ -4343,3 +4343,106 @@ fn brush_library_pack_backup_and_sheets_journey() {
     }
 }
 
+#[test]
+fn brush_settings_stamp_mixing_section_journey() {
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, ToolOption};
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let dir = unique_workspaces_dir(&format!("p7e-mixing-{theme:?}"));
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_workspaces_dir(dir.clone()),
+        )
+        .expect("launch headless app");
+        headless.wait_ready(Duration::from_secs(30)).expect("ready");
+        let app = headless.app();
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().settings.theme == theme
+        }));
+
+        app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        app.dispatch(UiAction::SetBrushSize { value: 64.0 }).unwrap();
+        app.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 1.0 }).unwrap();
+        app.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 1.0 }).unwrap();
+        app.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.0 }).unwrap();
+        app.dispatch(UiAction::SetColor { rgba: [0.0, 0.0, 1.0, 1.0] }).unwrap();
+
+        let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+        let center = rect_center(area.map(|v| v as f32));
+        let drag = |from: [f32; 2], to: [f32; 2]| {
+            headless.pointer_press(ctk_headless::MouseButton::Primary, from);
+            for i in 1..=12 {
+                let t = i as f32 / 12.0;
+                headless.advance_ms(16);
+                headless.pointer_move([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t]);
+            }
+            headless.advance_ms(16);
+            headless.inject(HeadlessEvent::PointerButton {
+                button: ctk_headless::MouseButton::Primary,
+                pressed: false,
+            });
+            headless.wait_idle(Duration::from_secs(10)).unwrap();
+        };
+        drag([center[0], center[1] - 60.0], [center[0], center[1] + 60.0]);
+
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        app.dispatch(UiAction::BrushSettings {
+            action: BrushSettingsAction::Section { section: BrushSettingsSection::Mixing },
+        })
+        .unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().brush_settings.as_deref().is_some_and(|v| {
+                v.section == BrushSettingsSection::Mixing
+                    && v.shown.iter().any(|g| {
+                        g.section == BrushSettingsSection::Mixing
+                            && g.rows.len() == 7
+                            && g.choices.iter().any(|c| matches!(&c.option, ToolOption::Choice { id: "color_mixing", items, .. } if items.len() == 4))
+                    })
+            })
+        }), "{theme:?}: Mixing section did not show 7 sliders and 4 color mixing choices");
+
+        app.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
+        app.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.7 }).unwrap();
+        app.dispatch(UiAction::Invoke { command: CommandId::ColorMixPaint }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().brush_settings.as_deref().is_some_and(|v| {
+                v.shown.iter().any(|g| {
+                    g.choices.iter().any(|c| {
+                        matches!(&c.option, ToolOption::Choice { id: "color_mixing", items, .. }
+                            if items.iter().any(|it| it.action == UiAction::Invoke { command: CommandId::ColorMixPaint } && it.selected))
+                    })
+                })
+            })
+        }), "{theme:?}: Paint color mixing did not become active in Mixing section");
+
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().brush_settings.is_none()
+        }));
+
+        app.dispatch(UiAction::SetColor { rgba: [1.0, 1.0, 0.0, 1.0] }).unwrap();
+        headless.wait_idle(Duration::from_secs(10)).unwrap();
+        drag([center[0] - 80.0, center[1]], [center[0] + 80.0, center[1]]);
+
+        let img = app.readback_canvas().unwrap();
+        let (x, y) = (center[0] as u32, center[1] as u32);
+        let i = (y * img.stride + x * 4) as usize;
+        let [r, g, b, _] = [img.bytes[i], img.bytes[i + 1], img.bytes[i + 2], img.bytes[i + 3]];
+        assert!(
+            g > r.saturating_add(15) && g > b.saturating_add(5),
+            "{theme:?}: wet Paint yellow over blue should mix green at center, got rgb=({r},{g},{b})"
+        );
+
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+

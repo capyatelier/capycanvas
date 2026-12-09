@@ -339,18 +339,38 @@ impl BrushArchiveManifest {
 }
 
 pub fn parse_manifest_strict(bytes: &[u8]) -> Result<BrushArchiveManifest, ManifestError> {
-    let value = layer_core::package::parse_json(bytes, MAX_BRUSH_ARCHIVE_METADATA).map_err(|e| {
+    let mut value = layer_core::package::parse_json(bytes, MAX_BRUSH_ARCHIVE_METADATA).map_err(|e| {
         let text = e.to_string();
         if text.contains("Duplicate JSON key") { ManifestError::DuplicateKey } else { ManifestError::Invalid(format!("Invalid brush manifest: {text}")) }
     })?;
-    let obj = value.as_object().ok_or_else(|| ManifestError::Invalid("Brush manifest must be a JSON object".into()))?;
+    let obj = value.as_object_mut().ok_or_else(|| ManifestError::Invalid("Brush manifest must be a JSON object".into()))?;
     if obj.get("format").and_then(|v| v.as_str()) != Some(BRUSH_ARCHIVE_FORMAT) { return Err(ManifestError::Invalid("Not a Capy Canvas brush file".into())); }
     match obj.get("version").and_then(|v| v.as_u64()) {
         Some(v) if v == u64::from(BRUSH_ARCHIVE_VERSION) => {}
         Some(_) => return Err(ManifestError::UnsupportedVersion),
         None => return Err(ManifestError::Invalid("Missing brush manifest version".into())),
     }
-    let manifest: BrushArchiveManifest = serde_json::from_value(value).map_err(|e| ManifestError::Invalid(format!("Invalid brush manifest: {e}")))?;
+    let valid_mix = |v: f32| layer_core::ColorMixSpace::ALL.iter().any(|s| f32::from(*s as u8) == v);
+    for section in ["brushes", "overrides"] {
+        if let Some(items) = obj.get_mut(section).and_then(|v| v.as_array_mut()) {
+            for item in items {
+                if let Some(settings) = item.get_mut("settings").and_then(|v| v.as_object_mut())
+                    && let Some(raw) = settings.get(crate::tool_settings::COLOR_MIXING)
+                    && !raw.as_f64().is_some_and(|n| valid_mix(n as f32))
+                {
+                    settings.remove(crate::tool_settings::COLOR_MIXING);
+                }
+            }
+        }
+    }
+    let mut manifest: BrushArchiveManifest = serde_json::from_value(value).map_err(|e| ManifestError::Invalid(format!("Invalid brush manifest: {e}")))?;
+    let drop_unknown_mix = |settings: &mut BTreeMap<String, f32>| {
+        if let Some(&v) = settings.get(crate::tool_settings::COLOR_MIXING) && !valid_mix(v) {
+            settings.remove(crate::tool_settings::COLOR_MIXING);
+        }
+    };
+    for b in &mut manifest.brushes { drop_unknown_mix(&mut b.settings); }
+    for ov in &mut manifest.overrides { drop_unknown_mix(&mut ov.settings); }
     manifest.validate()?;
     Ok(manifest)
 }

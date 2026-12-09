@@ -285,6 +285,7 @@ mod tests {
                     bounds,
                     shape_strength: (preset == DefaultBrushPreset::Eraser).then_some(1.0),
                     size: [width, height],
+                    colored_ground: false,
                 };
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
                 while !r.request_brush_stamp(req_id, &req).unwrap() {

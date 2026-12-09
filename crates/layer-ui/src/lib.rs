@@ -826,6 +826,7 @@ command_ids! {
     ColorMixOklab,
     ColorMixLinear,
     ColorMixClassic,
+    ColorMixPaint,
     TaperAuto,
     TaperOff,
     TaperFixed,
@@ -867,7 +868,7 @@ impl CommandId {
                 | Self::CropStraighten | Self::CropDeleteCroppedPixels
                 | Self::TransformSnapping | Self::TransformFree | Self::TransformUniform | Self::TransformDistort | Self::TransformPerspective
                 | Self::TransformNearest | Self::TransformBilinear | Self::TransformBicubic | Self::TransformLanczos
-                | Self::ColorMixOklab | Self::ColorMixLinear | Self::ColorMixClassic
+                | Self::ColorMixOklab | Self::ColorMixLinear | Self::ColorMixClassic | Self::ColorMixPaint
                 | Self::TaperAuto | Self::TaperOff | Self::TaperFixed | Self::TaperProportional
                 | Self::EraseTouchedPart | Self::EraseWholePaths | Self::EraseToIntersection | Self::ScaleOutlineWidths
                 | Self::SmoothPoints | Self::CornerPoints
@@ -1145,6 +1146,7 @@ impl CommandId {
             Self::ColorMixOklab => "color-mix-oklab",
             Self::ColorMixLinear => "color-mix-linear",
             Self::ColorMixClassic => "color-mix-classic",
+            Self::ColorMixPaint => "color-mix-paint",
             Self::TaperAuto => "taper-auto",
             Self::TaperOff => "none",
             Self::TaperFixed => "taper-fixed",
@@ -1482,6 +1484,7 @@ impl CommandId {
             Self::ColorMixOklab => MessageId::COMMAND_COLOR_MIX_OKLAB,
             Self::ColorMixLinear => MessageId::COMMAND_COLOR_MIX_LINEAR,
             Self::ColorMixClassic => MessageId::COMMAND_COLOR_MIX_CLASSIC,
+            Self::ColorMixPaint => MessageId::COMMAND_COLOR_MIX_PAINT,
             Self::TaperAuto => MessageId::COMMAND_TAPER_AUTO,
             Self::TaperOff => MessageId::COMMAND_TAPER_OFF,
             Self::TaperFixed => MessageId::COMMAND_TAPER_FIXED,
@@ -2422,7 +2425,7 @@ mod icon_tests {
             &[CommandId::FlipVertical, CommandId::FlipImageVertical],
             &[CommandId::CanvasSize, CommandId::ImageSize, CommandId::CropFitContent, CommandId::FitCanvas],
             &[CommandId::TransformNearest, CommandId::TransformBilinear, CommandId::TransformBicubic, CommandId::TransformLanczos],
-            &[CommandId::ColorMixOklab, CommandId::ColorMixLinear, CommandId::ColorMixClassic],
+            &[CommandId::ColorMixOklab, CommandId::ColorMixLinear, CommandId::ColorMixClassic, CommandId::ColorMixPaint],
             &[CommandId::TaperAuto, CommandId::TaperOff, CommandId::TaperFixed, CommandId::TaperProportional],
         ] {
             let icons: std::collections::BTreeSet<_> = commands.iter().map(|c| c.icon()).collect();

@@ -55,7 +55,7 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     assert_eq!(shown(&s), [BrushSettingsSection::Stroke]);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "jitter".into() } }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
-    assert_eq!(shown(&s), [BrushSettingsSection::Tip, BrushSettingsSection::Stroke, BrushSettingsSection::Color]);
+    assert_eq!(shown(&s), [BrushSettingsSection::Tip, BrushSettingsSection::Stroke, BrushSettingsSection::Color, BrushSettingsSection::Mixing]);
     assert_eq!(view.shown[0].rows.iter().map(|row| row.setting.id).collect::<Vec<_>>(), ["size_jitter", "rotation_jitter"]);
     assert!(view.group(BrushSettingsSection::Tip).unwrap().choices.iter().any(|choice| matches!(choice.option, ToolOption::Checklist { id: "initial_direction", .. })));
     assert!(view.shown[0].choices.is_empty(), "a search lists only the settings it matches");
@@ -1045,6 +1045,11 @@ fn style_only_setting(id: &str) -> bool {
             | "bristle_load"
             | "paint"
             | "dilution"
+            | "charge"
+            | "attack"
+            | "charge_depletion"
+            | "blur"
+            | "wetness_jitter"
             | "average_pickup"
             | "persistence"
             | "pressure_refill"

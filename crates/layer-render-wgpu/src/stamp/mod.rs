@@ -12,15 +12,16 @@ use crate::{
     page_coordinates, page_rect, paper, residency, resident, submission,
 };
 use binning::{
-    AccumUniform, CopyParams, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN, FLAG_INVERT_GRAIN,
+    AccumUniform, BinnedBatch, CompactDab, CopyParams, DabExtra, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN, FLAG_INVERT_GRAIN,
     FLAG_MOVING_GRAIN, FLAG_NO_AA, PodBytes, PreviewDab, PreviewParams, PromoteParams,
     PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES, RESOLVE_BEHIND, RESOLVE_ERASE,
     RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_PER_STROKE_GRAIN,
-    RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_REDUCE_PERCEPTUAL, ResolveParams, TileJob,
-    as_bytes, bin_dabs, bin_dabs_shifted, classify_batch_dabs, classify_storage,
-    classify_storage_for, dab_flow_cap, dab_is_fed, dab_moving_grain_xform, dab_pixel_bounds,
-    encode_dab_geom, encode_dab_rgb, grain_mode_code, native_quant_params, needs_per_dab_blend,
-    pack2x16unorm, rule_code, stroke_grain_transform, stroke_grain_transform_shifted,
+    RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_REDUCE_PERCEPTUAL, RESOLVE_WET_MIX, ResolveParams,
+    TileJob, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes, bin_dabs, bin_dabs_shifted,
+    classify_batch_dabs, classify_storage, classify_storage_for, dab_flow_cap, dab_is_fed,
+    dab_moving_grain_xform, dab_pixel_bounds, encode_dab_geom, encode_dab_rgb, grain_mode_code,
+    native_quant_params, needs_per_dab_blend, pack2x16unorm, rule_code, stamp_wet_dab_factors,
+    stroke_grain_transform, stroke_grain_transform_shifted,
 };
 use layer_core::{
     BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip, GrainPlacement, LayerBlend,
@@ -523,6 +524,161 @@ impl ResolveStaging {
     }
 }
 
+struct StampWetMixState {
+    reservoir: wgpu::Buffer,
+    amount_slots: IdMap<[u32; 2], u32>,
+    pending_dabs: Vec<(Dab, u8)>,
+    last_dab: Option<Dab>,
+    initialized: bool,
+    dab_counter: u32,
+}
+
+impl StampWetMixState {
+    fn new(device: &PipelineDevice) -> Self {
+        let res_bytes = (7 * SLOT_SIDE * SLOT_SIDE * 8) as u64;
+        let reservoir = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stamp wet reservoir"),
+            size: res_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        Self {
+            reservoir,
+            amount_slots: IdMap::default(),
+            pending_dabs: Vec::new(),
+            last_dab: None,
+            initialized: false,
+            dab_counter: 0,
+        }
+    }
+}
+
+fn wet_substeps(spacing: f32) -> usize {
+    if spacing > 0.06 && spacing <= 0.35 {
+        (spacing / 0.05).ceil().clamp(1.0, 4.0) as usize
+    } else {
+        1
+    }
+}
+
+fn wet_microbatch_k(style: &DabStyle) -> usize {
+    let eff_spacing = style.spacing / wet_substeps(style.spacing) as f32;
+    if eff_spacing >= 0.08 { 1 } else { 3 }
+}
+
+fn expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) -> Vec<(Dab, u8)> {
+    let sub = wet_substeps(style.spacing);
+    if sub <= 1 {
+        if let Some(&last) = slice.last() {
+            *last_dab = Some(last);
+        }
+        return slice.iter().map(|&d| (d, 1u8)).collect();
+    }
+    let scale_flow = matches!(style.rendering.accumulation, BrushAccumulation::Flow | BrushAccumulation::Gradual);
+    let mut out = Vec::with_capacity(slice.len() * sub);
+    for &dab in slice {
+        if let Some(prev) = *last_dab {
+            let dx = dab.center.x - prev.center.x;
+            let dy = dab.center.y - prev.center.y;
+            let dist = dx.hypot(dy);
+            let diam = (dab.radii[0].max(dab.radii[1]) * 2.0).max(1.0);
+            if dist > 0.05 * diam && dist <= 1.2 * diam {
+                let n = (dist / (0.05 * diam)).ceil().clamp(1.0, sub as f32) as usize;
+                let scale_f = |f: f32| {
+                    if scale_flow && f < 1.0 {
+                        1.0 - (1.0 - f.clamp(0.0, 1.0)).powf(1.0 / n as f32)
+                    } else {
+                        f
+                    }
+                };
+                for step in 1..=n {
+                    let t = step as f32 / n as f32;
+                    let lerp = |a: f32, b: f32| a + (b - a) * t;
+                    let rx = lerp(prev.rotation[0], dab.rotation[0]);
+                    let ry = lerp(prev.rotation[1], dab.rotation[1]);
+                    let rl = rx.hypot(ry).max(1e-6);
+                    let mut interp = dab;
+                    interp.center = layer_core::Point {
+                        x: lerp(prev.center.x, dab.center.x),
+                        y: lerp(prev.center.y, dab.center.y),
+                    };
+                    interp.radii = [lerp(prev.radii[0], dab.radii[0]), lerp(prev.radii[1], dab.radii[1])];
+                    interp.rotation = [rx / rl, ry / rl];
+                    interp.color_rgba_linear =
+                        std::array::from_fn(|i| lerp(prev.color_rgba_linear[i], dab.color_rgba_linear[i]));
+                    interp.flow = scale_f(lerp(prev.flow, dab.flow));
+                    interp.hardness = lerp(prev.hardness, dab.hardness);
+                    interp.material = std::array::from_fn(|i| lerp(prev.material[i], dab.material[i]));
+                    interp.contact = std::array::from_fn(|i| lerp(prev.contact[i], dab.contact[i]));
+                    out.push((interp, n as u8));
+                }
+                *last_dab = Some(dab);
+                continue;
+            }
+        }
+        out.push((dab, 1u8));
+        *last_dab = Some(dab);
+    }
+    out
+}
+
+fn prepare_wet_microbatch(
+    style: &DabStyle,
+    chunk: &[(Dab, u8)],
+    extent: [u32; 2],
+    dab_counter: &mut u32,
+    binned: &mut BinnedBatch,
+    slot_for: impl Fn([u32; 2]) -> u32,
+    amount_slot_for: impl Fn([u32; 2]) -> u32,
+) -> Option<(Vec<WetPickupDab>, WetDepositDabs)> {
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    let rule = style.rendering.accumulation;
+    let mut pickup_dabs = Vec::with_capacity(chunk.len());
+    for &(dab, sub_n) in chunk {
+        if !dab_is_fed(rule, &dab) || dab_pixel_bounds(&dab, analytic, extent).is_none() { continue; }
+        let (fresh_raw, empty_alpha) = stamp_wet_dab_factors(style, &dab, *dab_counter);
+        *dab_counter = dab_counter.wrapping_add(1);
+        let fresh = if sub_n > 1 {
+            1.0 - (1.0 - fresh_raw).powf(1.0 / f32::from(sub_n))
+        } else {
+            fresh_raw
+        };
+        let fx = if dab.texture_sign[0] < 0.0 { -1.0 } else { 1.0 };
+        let fy = if dab.texture_sign[1] < 0.0 { -1.0 } else { 1.0 };
+        pickup_dabs.push(WetPickupDab {
+            center_radii: [dab.center.x, dab.center.y, dab.radii[0] * fx, dab.radii[1] * fy],
+            rot_fresh_empty: [dab.rotation[0], dab.rotation[1], fresh, empty_alpha],
+            fg_color: [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], dab.flow],
+        });
+    }
+    if pickup_dabs.is_empty() { return None; }
+    let mut deposit_dabs = WetDepositDabs {
+        dabs: [CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }; 4],
+        extras: [DabExtra { color: [0.0; 4], params: [0.0; 4], grain_xform: [0.0; 4] }; 4],
+    };
+    for (i, ex) in binned.extras.iter().enumerate().take(4) { deposit_dabs.extras[i] = *ex; }
+    binned.jobs.clear();
+    for (slot_coord, origin, range) in &binned.sub_tiles {
+        let mut mask = 0u32;
+        for cd in &binned.dabs[range.start as usize..range.end as usize] {
+            let plot = cd.ay_packed[3] as usize;
+            if plot < 4 { deposit_dabs.dabs[plot] = *cd; mask |= 1u32 << plot; }
+        }
+        binned.jobs.push(TileJob {
+            origin_x: origin[0],
+            origin_y: origin[1],
+            slot_idx: slot_for(*slot_coord),
+            sub_origin: ((origin[0] - slot_coord[0] * SLOT_SIDE) & 0xffff)
+                | (((origin[1] - slot_coord[1] * SLOT_SIDE) & 0xffff) << 16),
+            dab_start: mask,
+            dab_count: pickup_dabs.len() as u32,
+            tile_size: binned.tile_size,
+            flags: amount_slot_for(*slot_coord),
+        });
+    }
+    Some((pickup_dabs, deposit_dabs))
+}
+
 struct StrokeResources {
     target: SourceTarget,
     stroke_id: StrokeId,
@@ -558,6 +714,7 @@ struct StrokeResources {
     edge_after_stroke: bool,
     last_submission: Option<submission::Submission>,
     last_preview_submission: Option<submission::Submission>,
+    wet_mix: Option<StampWetMixState>,
 }
 
 struct ActiveSnapshot {
@@ -565,6 +722,11 @@ struct ActiveSnapshot {
     reduced: Option<ReducedCert>,
     constant_rgb: [f32; 3],
     committed_slots: IdMap<[u32; 2], u32>,
+    wet_amount_slots: IdMap<[u32; 2], u32>,
+    wet_pending_dabs: Vec<(Dab, u8)>,
+    wet_last_dab: Option<Dab>,
+    wet_initialized: bool,
+    wet_dab_counter: u32,
     preview_slots: IdMap<[u32; 2], u32>,
     display_preview_shift: u32,
     display_preview_slots: IdMap<[u32; 2], u32>,
@@ -718,6 +880,28 @@ impl StrokeResources {
         }
         std::array::from_fn(|i| [flat[i * 4], flat[i * 4 + 1], flat[i * 4 + 2], flat[i * 4 + 3]])
     }
+
+    fn wet_amount_slot_grid(&self, page: [u32; 2]) -> [[i32; 4]; 9] {
+        let Some(wet) = self.wet_mix.as_ref() else {
+            return [[-1; 4]; 9];
+        };
+        let mut flat = [-1i32; 36];
+        let base_sx = (page[0] * 4) as i32 - 1;
+        let base_sy = (page[1] * 4) as i32 - 1;
+        for ty in 0..6i32 {
+            for tx in 0..6i32 {
+                let sx = base_sx + tx;
+                let sy = base_sy + ty;
+                if sx >= 0 && sy >= 0 {
+                    flat[(ty * 6 + tx) as usize] = wet
+                        .amount_slots
+                        .get(&[sx as u32, sy as u32])
+                        .map_or(-1, |&s| s as i32);
+                }
+            }
+        }
+        std::array::from_fn(|i| [flat[i * 4], flat[i * 4 + 1], flat[i * 4 + 2], flat[i * 4 + 3]])
+    }
 }
 
 struct MergingStampStroke {
@@ -773,6 +957,9 @@ pub(crate) struct StampPacketRequirements {
     pub promote: bool,
     pub promote_reduced: bool,
     pub copy_slots: bool,
+    pub wet_hdr16: bool,
+    pub wet_f32: bool,
+    pub wet_blur: bool,
 }
 
 impl StampEngine {
@@ -1020,6 +1207,11 @@ impl StampEngine {
                 reduced: active.reduced.clone(),
                 constant_rgb: active.constant_rgb,
                 committed_slots: active.committed_slots.clone(),
+                wet_amount_slots: active.wet_mix.as_ref().map_or_else(IdMap::default, |w| w.amount_slots.clone()),
+                wet_pending_dabs: active.wet_mix.as_ref().map_or_else(Vec::new, |w| w.pending_dabs.clone()),
+                wet_last_dab: active.wet_mix.as_ref().and_then(|w| w.last_dab),
+                wet_initialized: active.wet_mix.as_ref().is_some_and(|w| w.initialized),
+                wet_dab_counter: active.wet_mix.as_ref().map_or(0, |w| w.dab_counter),
                 preview_slots: active.preview_slots.clone(),
                 display_preview_shift: active.display_preview_shift,
                 display_preview_slots: active.display_preview_slots.clone(),
@@ -1068,6 +1260,13 @@ impl StampEngine {
                             active.reduced = snap.reduced;
                             active.constant_rgb = snap.constant_rgb;
                             active.committed_slots = snap.committed_slots;
+                            if let Some(wet) = active.wet_mix.as_mut() {
+                                wet.amount_slots = snap.wet_amount_slots;
+                                wet.pending_dabs = snap.wet_pending_dabs;
+                                wet.last_dab = snap.wet_last_dab;
+                                wet.initialized = snap.wet_initialized;
+                                wet.dab_counter = snap.wet_dab_counter;
+                            }
                             active.preview_slots = snap.preview_slots;
                             active.display_preview_shift = snap.display_preview_shift;
                             active.display_preview_slots = snap.display_preview_slots;
@@ -1341,7 +1540,7 @@ impl StampEngine {
         &self,
         packet: &layer_render::FramePacket<'_>,
         space: layer_core::color::RgbSpace,
-        is_float: bool,
+        depth: layer_core::color::SampleDepth,
     ) -> StampPacketRequirements {
         let mut reqs = StampPacketRequirements::default();
         let mark_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, is_mask: bool| {
@@ -1350,10 +1549,22 @@ impl StampEngine {
                 reqs.resolve_mask_modes[mode.index()] = true;
             }
         };
+        let mark_wet_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, blur: f32| {
+            if mode == StorageMode::ColorF32 {
+                reqs.wet_f32 = true;
+            } else {
+                reqs.wet_hdr16 = true;
+            }
+            reqs.wet_blur |= blur > 0.0;
+            reqs.copy_slots = true;
+        };
         let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources| {
             mark_mode(reqs, stroke.storage, stroke.is_mask);
             if stroke.storage.is_reduced() {
                 reqs.promote_reduced = true;
+            }
+            if !stroke.is_mask && stroke.style.stamp_wet_mix() {
+                mark_wet_mode(reqs, stroke.storage, stroke.style.wet_mix.blur);
             }
         };
         if let Some(m) = &self.merging
@@ -1381,7 +1592,8 @@ impl StampEngine {
                 stroke_id: a.stroke_id,
                 storage: a.storage,
                 constant_rgb: a.constant_rgb,
-                has_committed: !a.committed_slots.is_empty(),
+                has_committed: !a.committed_slots.is_empty()
+                    || a.wet_mix.as_ref().is_some_and(|w| !w.pending_dabs.is_empty()),
             })
         });
 
@@ -1406,7 +1618,7 @@ impl StampEngine {
                 extent,
                 is_mask,
                 space,
-                is_float,
+                depth,
                 existing,
             );
             let Some(first_rgb) = decision.first_rgb else {
@@ -1415,6 +1627,9 @@ impl StampEngine {
                 }
                 return;
             };
+            if !is_mask && batch.style.stamp_wet_mix() {
+                mark_wet_mode(&mut reqs, decision.storage, batch.style.wet_mix.blur);
+            }
             if let Some(rmode) = qualify::static_reduced_mode_for_style(&batch.style, is_mask) {
                 mark_mode(&mut reqs, rmode, is_mask);
                 reqs.promote_reduced = true;
@@ -1485,20 +1700,21 @@ impl StampEngine {
         dabs: &[Dab],
         is_mask: bool,
         space: layer_core::color::RgbSpace,
-        is_float: bool,
+        depth: layer_core::color::SampleDepth,
     ) -> (StorageMode, bool) {
         if let Some(active) = &self.active
             && active.target == target
             && active.stroke_id == stroke_id
         {
-            let empty_stroke = active.committed_slots.is_empty();
+            let empty_stroke = active.committed_slots.is_empty()
+                && active.wet_mix.as_ref().is_none_or(|w| w.pending_dabs.is_empty());
             let current = active.storage;
             let existing = (!empty_stroke).then_some((current, active.constant_rgb));
-            let target_mode = classify_storage_for(style, dabs, is_mask, space, is_float, existing);
+            let target_mode = classify_storage_for(style, dabs, is_mask, space, depth, existing);
             let promote = !empty_stroke && target_mode.rank() > current.rank();
             return (target_mode, promote);
         }
-        (classify_storage(style, dabs, is_mask, space, is_float), false)
+        (classify_storage(style, dabs, is_mask, space, depth), false)
     }
 
     fn stroke_for_target(&self, target: SourceTarget) -> Option<(&StrokeResources, bool)> {
@@ -1596,6 +1812,59 @@ impl StampEngine {
             .map(|s| s.stroke_id)
     }
 
+    pub fn has_pending_wet_dabs(&self, target: SourceTarget, stroke_id: StrokeId) -> bool {
+        self.active.as_ref().is_some_and(|s| {
+            s.target == target
+                && s.stroke_id == stroke_id
+                && s.wet_mix.as_ref().is_some_and(|w| !w.pending_dabs.is_empty())
+        })
+    }
+
+    pub fn wet_last_dab(&self, target: SourceTarget, stroke_id: StrokeId) -> Option<Dab> {
+        self.active
+            .as_ref()
+            .filter(|a| a.target == target && a.stroke_id == stroke_id)
+            .and_then(|a| a.wet_mix.as_ref())
+            .and_then(|w| w.last_dab)
+    }
+
+    pub fn wet_pending_pages(
+        &self,
+        target: SourceTarget,
+        stroke_id: StrokeId,
+        extent: [u32; 2],
+    ) -> BTreeSet<[u32; 2]> {
+        let mut pages = BTreeSet::new();
+        if let Some(active) = &self.active
+            && active.target == target
+            && active.stroke_id == stroke_id
+            && let Some(wet) = &active.wet_mix
+            && !wet.pending_dabs.is_empty()
+        {
+            let dabs: Vec<Dab> = wet.pending_dabs.iter().map(|&(d, _)| d).collect();
+            add_dab_pages(&mut pages, &active.style, &dabs, extent, 0);
+        }
+        pages
+    }
+
+    pub fn wet_batch_touched_pages(
+        &self,
+        target: SourceTarget,
+        stroke_id: StrokeId,
+        style: &DabStyle,
+        dabs: &[Dab],
+        extent: [u32; 2],
+        last_dab: &mut Option<Dab>,
+    ) -> BTreeSet<[u32; 2]> {
+        let expanded: Vec<Dab> = expand_wet_dabs(style, dabs, last_dab)
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        let mut pages = self.wet_pending_pages(target, stroke_id, extent);
+        add_dab_pages(&mut pages, style, &expanded, extent, 0);
+        pages
+    }
+
     pub fn committed_page_generations(&self, target: SourceTarget) -> Option<&IdMap<[u32; 2], u64>> {
         self.active
             .as_ref()
@@ -1630,7 +1899,14 @@ impl StampEngine {
             && active.stroke_id == stroke_id
         {
             pages.extend(active.committed_pages.iter().copied());
+            if let Some(wet) = &active.wet_mix
+                && !wet.pending_dabs.is_empty()
+            {
+                let dabs: Vec<Dab> = wet.pending_dabs.iter().map(|&(d, _)| d).collect();
+                add_dab_pages(&mut pages, &active.style, &dabs, extent, 0);
+            }
         }
+        let mut wet_last = self.wet_last_dab(target, stroke_id);
         for batch in batches {
             if batch.target != target
                 || batch.stroke_id != stroke_id
@@ -1644,6 +1920,14 @@ impl StampEngine {
             let Some(slice) = dabs.get(start..start.saturating_add(batch.dab_count as usize)) else {
                 continue;
             };
+            if batch.style.stamp_wet_mix() && !target.is_coverage() {
+                let expanded: Vec<Dab> = expand_wet_dabs(&batch.style, slice, &mut wet_last)
+                    .into_iter()
+                    .map(|(d, _)| d)
+                    .collect();
+                add_dab_pages(&mut pages, &batch.style, &expanded, extent, 0);
+                continue;
+            }
             let active_pitch = self
                 .active
                 .as_ref()
@@ -1668,6 +1952,16 @@ impl StampEngine {
         let committed: Vec<u32> = stroke.committed_slots.drain().map(|(_, s)| s).collect();
         let preview: Vec<u32> = stroke.preview_slots.drain().map(|(_, s)| s).collect();
         let display_preview: Vec<u32> = stroke.display_preview_slots.drain().map(|(_, s)| s).collect();
+        let wet_amounts: Vec<u32> = stroke
+            .wet_mix
+            .take()
+            .map(|mut w| w.amount_slots.drain().map(|(_, s)| s).collect())
+            .unwrap_or_default();
+        if !wet_amounts.is_empty()
+            && let Some(pool) = self.pools[StorageMode::Scalar.index()].as_mut()
+        {
+            pool.retire(sub.clone(), wet_amounts);
+        }
         if let Some(pool) = self.pools[stroke.storage.index()].as_mut() {
             pool.retire(sub, committed);
         }
@@ -1682,7 +1976,9 @@ impl StampEngine {
         let Some(active) = self.active.as_mut() else {
             return;
         };
-        let committed_empty = active.committed_slots.is_empty() && active.committed_pages.is_empty();
+        let committed_empty = active.committed_slots.is_empty()
+            && active.committed_pages.is_empty()
+            && active.wet_mix.as_ref().is_none_or(|w| w.pending_dabs.is_empty());
         if !committed_empty
             && active.preview_slots.is_empty()
             && active.display_preview_slots.is_empty()
@@ -1845,8 +2141,13 @@ impl StampEngine {
         let storage = stroke.storage;
         let real_pool = self.pool(storage);
         let preview_pool = self.preview_pool(storage);
+        let wet_mix = stroke.style.stamp_wet_mix() && !stroke.is_mask;
         let pool_buffer = real_pool.or(preview_pool)?.buffer().clone();
-        let preview_buffer = preview_pool.or(real_pool)?.buffer().clone();
+        let preview_buffer = if wet_mix {
+            self.pool(StorageMode::Scalar).or(real_pool).or(preview_pool)?.buffer().clone()
+        } else {
+            preview_pool.or(real_pool)?.buffer().clone()
+        };
         let reduced_cert = storage.is_reduced().then_some(stroke.reduced.as_ref()).flatten();
         let post_grain_mult =
             reduced_cert.is_some_and(|c| c.plan.post_grain_mult && stroke.grain_depth > 0.0);
@@ -1895,6 +2196,9 @@ impl StampEngine {
         if reduced_cert.is_some_and(|c| c.pitch == 4) {
             mode_flags |= RESOLVE_PITCH_4;
         }
+        if wet_mix {
+            mode_flags |= RESOLVE_WET_MIX;
+        }
 
         let [cm_code, cm_thresh, _, _] = crate::layer_color_parameters(color_mode, doc_color);
         let rendering = stroke.style.rendering;
@@ -1921,7 +2225,8 @@ impl StampEngine {
         let (grain_brightness, grain_contrast, grain_mode, _) =
             grain_tone_mode(&stroke.style, post_grain_mult);
         let half_out = !mask_out && output.texture().format() == wgpu::TextureFormat::Rgba16Float;
-        let fast = matches!(storage, StorageMode::Scalar | StorageMode::ColorSdr)
+        let fast = !wet_mix
+            && matches!(storage, StorageMode::Scalar | StorageMode::ColorSdr)
             && ((native_quant[3] & 2) == 0 || (native_quant[0] > 0 && (native_quant[3] & 1) != 0))
             && is_fast_resolve_style(
                 &stroke.style,
@@ -1967,6 +2272,11 @@ impl StampEngine {
             | ((preview_shift & 0xf) << 4)
             | (u32::from(preview_is_max) << 8);
         let slots = stroke.slot_grid(page, use_preview && !has_display_preview);
+        let amount_slots = if wet_mix {
+            stroke.wet_amount_slot_grid(page)
+        } else {
+            [[-1; 4]; 9]
+        };
         let params = ResolveParams {
             page_origin_extent: [
                 page[0] * PAGE_SIZE,
@@ -2010,6 +2320,7 @@ impl StampEngine {
                 valid_packed,
             ],
             slots,
+            amount_slots,
             preview_slots,
         };
 
@@ -2891,8 +3202,18 @@ impl WgpuRasterizer {
                 Err(err) => return Err(err),
             };
 
-        let is_float = self.document_color.depth.is_float();
-        if slice.is_empty() {
+        let doc_depth = self.document_color.depth;
+        let is_float = doc_depth.is_float();
+        if preview && style.stamp_wet_mix() {
+            return Ok(PixelRect::EMPTY);
+        }
+        let flushing_wet_pending = slice.is_empty()
+            && batch.stroke_end
+            && !preview
+            && style.stamp_wet_mix()
+            && !is_mask
+            && self.stamp.has_pending_wet_dabs(batch.target, batch.stroke_id);
+        if slice.is_empty() && !flushing_wet_pending {
             if !need_new
                 && !preview
                 && let Some(active) = self.stamp.active.as_mut()
@@ -2936,7 +3257,7 @@ impl WgpuRasterizer {
             match initial_reduced {
                 Some(cert) => (cert.plan.mode, Some(cert), false, false),
                 None => (
-                    classify_storage(&style, slice, is_mask, space, is_float),
+                    classify_storage(&style, slice, is_mask, space, doc_depth),
                     None,
                     false,
                     false,
@@ -2950,6 +3271,7 @@ impl WgpuRasterizer {
                     && active.display_preview_slots.is_empty()
             } else {
                 active.committed_slots.is_empty()
+                    && active.wet_mix.as_ref().is_none_or(|w| w.pending_dabs.is_empty())
             };
             if active_empty {
                 let first_rgb =
@@ -2970,7 +3292,7 @@ impl WgpuRasterizer {
                 ) {
                     (cert.plan.mode, Some(cert), false, true)
                 } else {
-                    let full = classify_storage(&style, slice, is_mask, space, is_float);
+                    let full = classify_storage(&style, slice, is_mask, space, doc_depth);
                     (full, None, false, true)
                 }
             } else if active.storage.is_reduced() {
@@ -3000,7 +3322,7 @@ impl WgpuRasterizer {
                         slice,
                         is_mask,
                         space,
-                        is_float,
+                        doc_depth,
                         Some((active.storage, active.constant_rgb)),
                     );
                     (full, None, true, false)
@@ -3013,7 +3335,7 @@ impl WgpuRasterizer {
                     slice,
                     is_mask,
                     space,
-                    is_float,
+                    doc_depth,
                 );
                 let planned = if promote { target_mode } else { active.storage };
                 (planned, active.reduced.clone(), promote, false)
@@ -3071,7 +3393,34 @@ impl WgpuRasterizer {
                 edge_after_stroke,
                 last_submission: None,
                 last_preview_submission: None,
+                wet_mix: (style.stamp_wet_mix() && !is_mask).then(|| StampWetMixState::new(&self.device)),
             });
+        }
+
+        if !preview && style.stamp_wet_mix() && !is_mask {
+            if !need_new {
+                if active_empty {
+                    if let Some(active) = self.stamp.active.as_mut() {
+                        active.storage = planned_storage;
+                    }
+                } else if promote_needed {
+                    self.promote_stamp_storage(encoder, planned_storage, &[])?;
+                }
+            }
+            return self.encode_wet_stamp_batch(
+                encoder,
+                batch,
+                &style,
+                slice,
+                extent,
+                space,
+                relief,
+                &grain_view,
+                &tip,
+                selection_bind_group,
+                mask_default,
+                need_new,
+            );
         }
 
         if preview {
@@ -3340,6 +3689,342 @@ impl WgpuRasterizer {
                 }
                 active.last_submission = Some(receipt);
             }
+        }
+        self.stamp.note_frame_page_damage(batch.target, &batch_page_rects);
+        self.stamp.note_frame_page_slots(batch.target, &batch_page_slots);
+        Ok(dirty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_wet_microbatch(
+        &self,
+        encoder: &mut submission::CommandEncoder,
+        style: &DabStyle,
+        extent: [u32; 2],
+        is_f32: bool,
+        grain_tile: [f32; 4],
+        grain_axes: [f32; 4],
+        grain_depth: f32,
+        grain_lod: f32,
+        grain_view: &wgpu::TextureView,
+        tip_view: &wgpu::TextureView,
+        pool_buf: &wgpu::Buffer,
+        amount_buf: &wgpu::Buffer,
+        reservoir_buf: &wgpu::Buffer,
+        pickup_dabs: &[WetPickupDab],
+        initialized: bool,
+        grid_origin_dims: [i32; 4],
+        slot_grid: &[i32],
+        binned: &BinnedBatch,
+        deposit_dabs: &WetDepositDabs,
+    ) {
+        let wet_idx = usize::from(is_f32);
+        let pull = style.wet_mix.pull.clamp(0.0, 1.0);
+        let eff_spacing = style.spacing / wet_substeps(style.spacing) as f32;
+        let carry = if pull > 0.0 { pull.powf(eff_spacing.clamp(0.01, 1.0) * 2.5) } else { 0.0 };
+        let blur = style.wet_mix.blur.clamp(0.0, 1.0);
+        let mix_space = style.wet_mix.mix_space as u32;
+        let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
+        let is_behind = style.mode == DabMode::Paint && style.rendering.blend_mode == BrushBlendMode::Behind;
+        let blend_code = if style.mode == DabMode::Paint
+            && !matches!(style.rendering.blend_mode, BrushBlendMode::Normal | BrushBlendMode::Behind)
+        {
+            resolve_blend_code(style, self.document_color)
+        } else if is_behind && style.blend_space == BlendSpace::Perceptual {
+            256
+        } else {
+            0
+        };
+        let mut dabs = [WetPickupDab::default(); 4];
+        for (i, d) in pickup_dabs.iter().enumerate().take(4) {
+            dabs[i] = *d;
+        }
+        let pu = WetPickupUniform {
+            grid_origin_dims,
+            extent_count_flags: [extent[0], extent[1], pickup_dabs.len() as u32, mix_space | (u32::from(initialized) << 8)],
+            wet_params: [carry, blur * 4.5, 0.0, 0.0],
+            dabs,
+        };
+        let pu_buf = init_buf(&self.device, "stamp wet pickup uniform", &[pu], wgpu::BufferUsages::UNIFORM);
+        let sg_buf = init_buf(&self.device, "stamp wet slot grid", slot_grid, wgpu::BufferUsages::STORAGE);
+        let pickup_bg = bindings::group(
+            &self.device,
+            "stamp wet pickup",
+            &self.pipelines.stamp.wet_pickup_layout,
+            [pool_buf.as_entire_binding(), pu_buf.as_entire_binding(), sg_buf.as_entire_binding(), reservoir_buf.as_entire_binding()],
+        );
+        let run1 = |enc: &mut submission::CommandEncoder, label, pl: &wgpu::ComputePipeline, z| {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+            pass.set_pipeline(pl);
+            pass.set_bind_group(0, &pickup_bg, &[]);
+            pass.dispatch_workgroups(8, 8, z);
+        };
+        run1(encoder, "stamp wet pickup", &self.pipelines.stamp.wet_pickup[wet_idx], 1);
+        if blur > 0.0 {
+            let k = pickup_dabs.len() as u32;
+            run1(encoder, "stamp wet blur h", &self.pipelines.stamp.wet_blur_h, k);
+            run1(encoder, "stamp wet blur v", &self.pipelines.stamp.wet_blur_v, k);
+        }
+        let mut accum_flags = 0u32;
+        if binned.has_grain { accum_flags |= FLAG_HAS_GRAIN; }
+        if style.grain.as_ref().is_some_and(|g| g.invert) { accum_flags |= FLAG_INVERT_GRAIN; }
+        if binned.has_extra { accum_flags |= FLAG_HAS_EXTRA; }
+        if !style.rendering.anti_aliasing { accum_flags |= FLAG_NO_AA; }
+        if binned.moving_grain { accum_flags |= FLAG_MOVING_GRAIN; }
+        let uniform = AccumUniform {
+            extent_rule_flags: [extent[0], extent[1], rule_code(style.rendering.accumulation), accum_flags],
+            grain_tile,
+            grain_axes,
+            grain_params: [grain_depth, grain_lod, grain_brightness, grain_contrast],
+            blend_params: [blend_code, grain_mode, u32::from(is_behind), mix_space],
+        };
+        let jobs_buf = init_buf(&self.device, "stamp wet tile jobs", &binned.jobs, wgpu::BufferUsages::STORAGE);
+        let wet_dabs_buf = init_buf(&self.device, "stamp wet deposit dabs", &[*deposit_dabs], wgpu::BufferUsages::UNIFORM);
+        let uniform_buf = init_buf(&self.device, "stamp wet accum uniform", &[uniform], wgpu::BufferUsages::UNIFORM);
+        let data_bg = bindings::group(
+            &self.device,
+            "stamp wet deposit data",
+            &self.pipelines.stamp.wet_deposit_data_layout,
+            [
+                pool_buf.as_entire_binding(),
+                jobs_buf.as_entire_binding(),
+                reservoir_buf.as_entire_binding(),
+                amount_buf.as_entire_binding(),
+                wet_dabs_buf.as_entire_binding(),
+            ],
+        );
+        let tex_bg = bindings::group(
+            &self.device,
+            "stamp wet deposit textures",
+            &self.pipelines.stamp.accum_tex_layout,
+            [
+                wgpu::BindingResource::TextureView(tip_view),
+                wgpu::BindingResource::TextureView(grain_view),
+                wgpu::BindingResource::Sampler(&self.sampler),
+                wgpu::BindingResource::Sampler(&self.brush_sampler),
+                uniform_buf.as_entire_binding(),
+            ],
+        );
+        let blocks_per_tile = (binned.tile_size / 16) * (binned.tile_size / 8);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("stamp wet deposit"), timestamp_writes: None });
+        pass.set_pipeline(&self.pipelines.stamp.wet_deposit[wet_idx]);
+        pass.set_bind_group(0, &data_bg, &[]);
+        pass.set_bind_group(1, &tex_bg, &[]);
+        pass.dispatch_workgroups(binned.jobs.len() as u32, blocks_per_tile, 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_wet_stamp_batch(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        batch: &layer_render::DabBatch,
+        style: &DabStyle,
+        slice: &[Dab],
+        extent: [u32; 2],
+        space: layer_core::color::RgbSpace,
+        relief: f32,
+        grain_view: &wgpu::TextureView,
+        tip: &TipSource,
+        selection_bind_group: wgpu::BindGroup,
+        mask_default: f32,
+        need_new: bool,
+    ) -> Result<PixelRect, GpuRasterError> {
+        let receipt = encoder.submission();
+        if !need_new && let Some(active) = self.stamp.active.as_mut() {
+            active.selection_bind_group = selection_bind_group;
+            active.mask_default = mask_default;
+            active.grain_view = grain_view.clone();
+            active.style = style.clone();
+            if active.wet_mix.is_none() {
+                active.wet_mix = Some(StampWetMixState::new(&self.device));
+            }
+        }
+        let (storage, grain_tile, grain_axes, grain_depth, grain_lod, halo) = {
+            let a = self.stamp.active.as_ref().unwrap();
+            (a.storage, a.grain_tile, a.grain_axes, a.grain_depth, a.grain_lod, a.edge_radius)
+        };
+        let is_f32 = storage == StorageMode::ColorF32;
+        let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+        let microbatch_k = wet_microbatch_k(style);
+        let (mut queue, mut last_dab) = {
+            let wet = self.stamp.active.as_mut().unwrap().wet_mix.as_mut().unwrap();
+            (std::mem::take(&mut wet.pending_dabs), wet.last_dab)
+        };
+        let rule = style.rendering.accumulation;
+        for item in expand_wet_dabs(style, slice, &mut last_dab) {
+            if dab_is_fed(rule, &item.0) && dab_pixel_bounds(&item.0, analytic, extent).is_some() {
+                queue.push(item);
+            }
+        }
+        let dispatch_len = if batch.stroke_end {
+            queue.len()
+        } else {
+            (queue.len() / microbatch_k) * microbatch_k
+        };
+        let remainder = queue.split_off(dispatch_len);
+
+        let mut total_damage = PixelRect::EMPTY;
+        let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
+        let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
+        let mut batch_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
+
+        for chunk in queue.chunks(microbatch_k) {
+            let chunk_dabs: Vec<Dab> = chunk.iter().map(|&(d, _)| d).collect();
+            let mut binned = bin_dabs(style, &chunk_dabs, extent, tip.side, space, storage, relief, grain_tile, grain_axes, None);
+            if binned.sub_tiles.is_empty() { continue; }
+            let missing_coords: Vec<[u32; 2]> = {
+                let active = self.stamp.active.as_ref().unwrap();
+                binned.touched_slots.iter().copied().filter(|c| !active.committed_slots.contains_key(c)).collect()
+            };
+            let mut missing_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
+            for &coord in &missing_coords {
+                missing_pages.insert([coord[0] / 4, coord[1] / 4]);
+            }
+            let mut page_views: IdMap<[u32; 2], Option<wgpu::TextureView>> = IdMap::default();
+            for page in missing_pages {
+                let view = self.paint_layers.iter().find(|l| l.id == batch.target)
+                    .and_then(|l| l.pages.iter().find(|p| p.coordinate == page))
+                    .and_then(|p| self.read_color_page(batch.target, p, false, Some(&receipt)).ok())
+                    .map(|read| read.value().view.clone());
+                if view.is_none() {
+                    let known_empty = self.raster.is_none()
+                        || self
+                            .raster_intent(batch.target, layer_core::raster::RasterPlane::Color, page)
+                            .ok()
+                            .is_some_and(|i| {
+                                self.empty_page(
+                                    batch.target,
+                                    layer_core::raster::RasterPlane::Color,
+                                    page,
+                                    i.version(),
+                                )
+                            });
+                    if !known_empty {
+                        return Err(GpuRasterError::NotReady);
+                    }
+                }
+                page_views.insert(page, view);
+            }
+            let allocated = self.stamp.alloc_real_slots(&self.device, &self.raster_tiers.paint, encoder, storage, missing_coords.len())?;
+            let allocated_amounts = self.stamp.alloc_real_slots(&self.device, &self.raster_tiers.paint, encoder, StorageMode::Scalar, missing_coords.len())?;
+            let mut seeded_by_page: IdMap<[u32; 2], Vec<[u32; 4]>> = IdMap::default();
+            let mut clear_empty: Vec<[u32; 2]> = Vec::new();
+            let mut clear_amounts: Vec<[u32; 2]> = Vec::with_capacity(allocated_amounts.len());
+            {
+                let active = self.stamp.active.as_mut().unwrap();
+                let wet = active.wet_mix.as_mut().unwrap();
+                for ((coord, slot), aslot) in missing_coords.into_iter().zip(allocated).zip(allocated_amounts) {
+                    active.committed_slots.insert(coord, slot);
+                    wet.amount_slots.insert(coord, aslot);
+                    clear_amounts.push([u32::MAX, aslot]);
+                    seeded_by_page.entry([coord[0] / 4, coord[1] / 4]).or_default().push([coord[0] % 4, coord[1] % 4, slot, 0]);
+                }
+            }
+            if !clear_amounts.is_empty() {
+                self.dispatch_slot_ops(encoder, StorageMode::Scalar, false, &clear_amounts);
+            }
+            let mut page_seeds = Vec::new();
+            for (page, entries) in seeded_by_page {
+                if let Some(Some(base_view)) = page_views.get(&page) {
+                    page_seeds.push((base_view.clone(), page, entries));
+                } else {
+                    clear_empty.extend(entries.into_iter().map(|e| [u32::MAX, e[2]]));
+                }
+            }
+            if !clear_empty.is_empty() {
+                self.dispatch_slot_ops(encoder, storage, false, &clear_empty);
+            }
+            if !page_seeds.is_empty() {
+                let pool_buf = self.stamp.pools[storage.index()].as_ref().expect("stamp wet pool").buffer();
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("stamp wet seed"), timestamp_writes: None });
+                pass.set_pipeline(&self.pipelines.stamp.wet_seed[usize::from(is_f32)]);
+                for (base_view, page, entries) in &page_seeds {
+                    let params_buf = init_buf(&self.device, "stamp wet seed params", &[[page[0], page[1], entries.len() as u32, 0]], wgpu::BufferUsages::UNIFORM);
+                    let slots_buf = init_buf(&self.device, "stamp wet seed slots", entries, wgpu::BufferUsages::STORAGE);
+                    let bg = bindings::group(
+                        &self.device,
+                        "stamp wet seed",
+                        &self.pipelines.stamp.wet_seed_layout,
+                        [pool_buf.as_entire_binding(), params_buf.as_entire_binding(), slots_buf.as_entire_binding(), wgpu::BindingResource::TextureView(base_view)],
+                    );
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(8, 8, entries.len() as u32);
+                }
+            }
+            let (initialized, mut dab_counter) = {
+                let wet = self.stamp.active.as_ref().unwrap().wet_mix.as_ref().unwrap();
+                (wet.initialized, wet.dab_counter)
+            };
+            let prepared = {
+                let active = self.stamp.active.as_ref().unwrap();
+                let slots = &active.committed_slots;
+                let amounts = &active.wet_mix.as_ref().unwrap().amount_slots;
+                prepare_wet_microbatch(style, chunk, extent, &mut dab_counter, &mut binned, |c| slots[&c], |c| amounts[&c])
+            };
+            let Some((pickup_dabs, deposit_dabs)) = prepared else { continue; };
+            {
+                let wet = self.stamp.active.as_mut().unwrap().wet_mix.as_mut().unwrap();
+                wet.initialized = true;
+                wet.dab_counter = dab_counter;
+            }
+            let (mut min_sx, mut min_sy, mut max_sx, mut max_sy) = (u32::MAX, u32::MAX, 0u32, 0u32);
+            for &[sx, sy] in &binned.touched_slots {
+                min_sx = min_sx.min(sx); min_sy = min_sy.min(sy); max_sx = max_sx.max(sx); max_sy = max_sy.max(sy);
+            }
+            let (gw, gh) = ((max_sx - min_sx + 1) as usize, (max_sy - min_sy + 1) as usize);
+            let mut slot_grid = vec![-1i32; gw * gh];
+            let reservoir_buf = {
+                let active = self.stamp.active.as_ref().unwrap();
+                for sy in min_sy..=max_sy {
+                    for sx in min_sx..=max_sx {
+                        if let Some(&slot) = active.committed_slots.get(&[sx, sy]) {
+                            slot_grid[(sy - min_sy) as usize * gw + (sx - min_sx) as usize] = slot as i32;
+                        }
+                    }
+                }
+                active.wet_mix.as_ref().unwrap().reservoir.clone()
+            };
+            let pool_buf = self.stamp.pools[storage.index()].as_ref().expect("stamp wet pool").buffer().clone();
+            let amount_buf = self.stamp.pools[StorageMode::Scalar.index()].as_ref().expect("stamp wet amount pool").buffer().clone();
+            self.dispatch_wet_microbatch(
+                encoder, style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, grain_view, &tip.view,
+                &pool_buf, &amount_buf, &reservoir_buf, &pickup_dabs, initialized,
+                [min_sx as i32, min_sy as i32, gw as i32, gh as i32], &slot_grid, &binned, &deposit_dabs,
+            );
+            for dab in &chunk_dabs {
+                if let Some((min_x, min_y, max_x, max_y)) = dab_pixel_bounds(dab, analytic, extent) {
+                    let rect = PixelRect::new(min_x, min_y, max_x, max_y);
+                    let expanded = if halo > 0 { rect.expand(halo, extent) } else { rect };
+                    record_rect_pages(&mut batch_page_rects, expanded);
+                    record_rect_page_slots(&mut batch_page_slots, expanded);
+                }
+            }
+            for &slot_coord in &binned.touched_slots { insert_slot_pages(&mut batch_pages, slot_coord, halo, extent); }
+            for (_, origin, _) in &binned.sub_tiles {
+                total_damage = total_damage.union(PixelRect::new(origin[0], origin[1], (origin[0] + binned.tile_size).min(extent[0]), (origin[1] + binned.tile_size).min(extent[1])));
+            }
+        }
+        let has_pending = !remainder.is_empty();
+        if let Some(wet) = self.stamp.active.as_mut().and_then(|a| a.wet_mix.as_mut()) {
+            wet.pending_dabs = remainder;
+            wet.last_dab = last_dab;
+        }
+        if total_damage.is_empty() {
+            if need_new && !has_pending { self.stamp.active = None; }
+            return Ok(PixelRect::EMPTY);
+        }
+        batch_pages.extend(batch_page_rects.keys().copied());
+        let dirty = if halo > 0 { total_damage.expand(halo, extent) } else { total_damage };
+        let generation = self.stamp.bump_generation();
+        if let Some(active) = self.stamp.active.as_mut() {
+            active.committed_pages.extend(batch_pages.iter().copied());
+            active.committed_bounds = active.committed_bounds.union(total_damage);
+            active.generation = generation;
+            for &page in &batch_pages {
+                active.committed_page_generations.insert(page, generation);
+                active.committed_page_names.insert(page, ContentName::fresh());
+            }
+            active.last_submission = Some(receipt);
         }
         self.stamp.note_frame_page_damage(batch.target, &batch_page_rects);
         self.stamp.note_frame_page_slots(batch.target, &batch_page_slots);
@@ -4036,11 +4721,200 @@ impl WgpuRasterizer {
         result
     }
 
+    fn request_wet_stamp_preview(
+        &mut self,
+        id: u64,
+        request: &BrushStampRequest,
+    ) -> Result<Option<(wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>)>, GpuRasterError> {
+        let needs_blur = request.style.wet_mix.blur > 0.0;
+        let ready = self
+            .pipelines
+            .stamp
+            .wet_pipelines(false, needs_blur)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .all(|pl| self.background_pipeline_ready(&pl));
+        if !ready
+            || !self.paper_ready(&request.style, crate::startup::OTHER)?
+            || self.missing_brush_texture(&request.style).is_some()
+        {
+            return Ok(None);
+        }
+        let [width, height] = request.size;
+        let tip = resolve_tip_source(self, &request.style)?;
+        let (grain_view, grain_extent, paper_grain, relief, _) = resolve_grain_source(self, &request.style)?;
+        let (mut grain_tile, grain_axes, _) = stroke_grain_transform(&request.style, paper_grain, grain_extent, None);
+        let doc_step_x = (request.bounds.max.x - request.bounds.min.x).abs() / width.max(1) as f32;
+        let doc_step_y = (request.bounds.max.y - request.bounds.min.y).abs() / height.max(1) as f32;
+        let preview_rate_x = ((grain_axes[0] * doc_step_x).hypot(grain_axes[2] * doc_step_y)
+            / grain_tile[0].max(1e-4))
+            * grain_extent[0].max(1) as f32;
+        let preview_rate_y = ((grain_axes[1] * doc_step_x).hypot(grain_axes[3] * doc_step_y)
+            / grain_tile[1].max(1e-4))
+            * grain_extent[1].max(1) as f32;
+        let grain_lod = preview_rate_x.max(preview_rate_y).max(1.0).log2().max(0.0);
+        let sx = width as f32 / (request.bounds.max.x - request.bounds.min.x).max(1e-4);
+        let sy = height as f32 / (request.bounds.max.y - request.bounds.min.y).max(1e-4);
+        grain_tile[0] *= sx;
+        grain_tile[1] *= sy;
+        let grain_depth = request.style.grain.as_ref().map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
+        let nx = width.div_ceil(SLOT_SIDE);
+        let ny = height.div_ceil(SLOT_SIDE);
+        let n_slots = nx * ny;
+        let work_bytes = u64::from(n_slots) * u64::from(SLOT_SIDE * SLOT_SIDE * 8);
+        let colored_ground = request.colored_ground;
+        let half_w = width / 2;
+        let ground_lin = layer_render::WET_STRIP_GROUND_LINEAR;
+        let work_buf = if colored_ground {
+            let b = u32::from(layer_core::color::f16::from_f32(ground_lin[2]).to_bits());
+            let a = (ground_lin[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+            let ground_packed = [binning::pack2x16float(ground_lin[0], ground_lin[1]), b | (a << 16)];
+            let mut init = vec![[0u32; 2]; (n_slots * 4096) as usize];
+            for y in 0..height {
+                let sy = y / SLOT_SIDE;
+                let ly = y % SLOT_SIDE;
+                for x in 0..half_w {
+                    let slot = sy * nx + (x / SLOT_SIDE);
+                    init[(slot * 4096 + ly * SLOT_SIDE + (x % SLOT_SIDE)) as usize] = ground_packed;
+                }
+            }
+            init_buf(
+                &self.device,
+                "stamp wet preview work",
+                &init,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+        } else {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stamp wet preview work"),
+                size: work_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let amount_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stamp wet preview amount"),
+            size: u64::from(n_slots) * u64::from(SLOT_SIDE * SLOT_SIDE * 2),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let reservoir_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stamp wet preview reservoir"),
+            size: (7 * SLOT_SIDE * SLOT_SIDE * 8) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let slot_grid: Vec<i32> = (0..n_slots as i32).collect();
+        let mut last_dab = None;
+        let scaled: Vec<(Dab, u8)> = expand_wet_dabs(&request.style, &request.dabs, &mut last_dab)
+            .into_iter()
+            .map(|(mut out, sub_n)| {
+                out.center.x = (out.center.x - request.bounds.min.x) * sx;
+                out.center.y = (out.center.y - request.bounds.min.y) * sy;
+                out.radii[0] *= sx;
+                out.radii[1] *= sy;
+                (out, sub_n)
+            })
+            .collect();
+        let space = self.device.working_space();
+        let microbatch_k = wet_microbatch_k(&request.style);
+        let mut encoder = submission::CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("stamp wet preview") });
+        let mut initialized = false;
+        let mut dab_counter = 0u32;
+        for chunk in scaled.chunks(microbatch_k) {
+            let chunk_dabs: Vec<Dab> = chunk.iter().map(|&(d, _)| d).collect();
+            let mut binned = bin_dabs(&request.style, &chunk_dabs, [width, height], tip.side, space, StorageMode::ColorHdr16, relief, grain_tile, grain_axes, None);
+            if binned.sub_tiles.is_empty() { continue; }
+            let Some((pickup_dabs, deposit_dabs)) = prepare_wet_microbatch(
+                &request.style, chunk, [width, height], &mut dab_counter, &mut binned, |c| c[1] * nx + c[0], |c| c[1] * nx + c[0],
+            ) else { continue; };
+            self.dispatch_wet_microbatch(
+                &mut encoder, &request.style, [width, height], false, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, &tip.view,
+                &work_buf, &amount_buf, &reservoir_buf, &pickup_dabs, initialized,
+                [0, 0, nx as i32, ny as i32], &slot_grid, &binned, &deposit_dabs,
+            );
+            initialized = true;
+        }
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stamp wet preview readback"),
+            size: work_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&work_buf, 0, &readback, 0, work_bytes);
+        self.last_submission = encoder.submit(&self.queue);
+        let opacity = request.style.opacity.clamp(0.0, 1.0);
+        let (tx, delivery) = crate::frame_demand::Delivery::channel(self.device.loss());
+        crate::raster::map_then(
+            &self.device,
+            None,
+            &readback,
+            work_bytes,
+            move |data| {
+                if colored_ground {
+                    let mut bytes = vec![0u8; (width * height * 4) as usize];
+                    for y in 0..height {
+                        let sy = y / SLOT_SIDE;
+                        let ly = y % SLOT_SIDE;
+                        for x in 0..width {
+                            let slot = sy * nx + (x / SLOT_SIDE);
+                            let off = ((slot * 4096 + ly * SLOT_SIDE + (x % SLOT_SIDE)) * 8) as usize;
+                            let r = layer_core::color::f16::from_bits(u16::from_le_bytes([data[off], data[off + 1]])).to_f32();
+                            let g = layer_core::color::f16::from_bits(u16::from_le_bytes([data[off + 2], data[off + 3]])).to_f32();
+                            let b = layer_core::color::f16::from_bits(u16::from_le_bytes([data[off + 4], data[off + 5]])).to_f32();
+                            let a = f32::from(u16::from_le_bytes([data[off + 6], data[off + 7]])) / 65535.0;
+                            let ground = if x < half_w { ground_lin } else { [0.0; 4] };
+                            let out = [
+                                ground[0] + (r - ground[0]) * opacity,
+                                ground[1] + (g - ground[1]) * opacity,
+                                ground[2] + (b - ground[2]) * opacity,
+                                (ground[3] + (a - ground[3]) * opacity).clamp(0.0, 1.0),
+                            ];
+                            let enc = |c: f32| {
+                                let s = if out[3] > 1e-5 {
+                                    layer_core::color::RgbSpace::Srgb.encode(f64::from((c / out[3]).clamp(0.0, 1.0))) as f32
+                                } else {
+                                    0.0
+                                };
+                                (s * out[3] * 255.0).round() as u8
+                            };
+                            let dst = ((y * width + x) * 4) as usize;
+                            bytes[dst] = enc(out[0]);
+                            bytes[dst + 1] = enc(out[1]);
+                            bytes[dst + 2] = enc(out[2]);
+                            bytes[dst + 3] = (out[3] * 255.0).round() as u8;
+                        }
+                    }
+                    Ok(ReadbackImage { request_id: id, width, height, stride: width * 4, bytes })
+                } else {
+                    let mut bytes = vec![0u8; (width * height) as usize];
+                    for y in 0..height {
+                        let sy = y / SLOT_SIDE;
+                        let ly = y % SLOT_SIDE;
+                        for x in 0..width {
+                            let slot = sy * nx + (x / SLOT_SIDE);
+                            let off = ((slot * 4096 + ly * SLOT_SIDE + (x % SLOT_SIDE)) * 8) as usize;
+                            let a = f32::from(u16::from_le_bytes([data[off + 6], data[off + 7]])) / 65535.0;
+                            bytes[(y * width + x) as usize] = (a * opacity * 255.0).round() as u8;
+                        }
+                    }
+                    Ok(ReadbackImage { request_id: id, width, height, stride: width, bytes })
+                }
+            },
+            move |result| { let _ = tx.send(result); },
+        );
+        Ok(Some((readback, delivery)))
+    }
+
     pub(crate) fn request_stamp_preview(
         &mut self,
         id: u64,
         request: &BrushStampRequest,
     ) -> Result<Option<(wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>)>, GpuRasterError> {
+        if request.style.stamp_wet_mix() && request.shape_strength.is_none() {
+            return self.request_wet_stamp_preview(id, request);
+        }
         let pipeline = self.pipelines.stamp.preview.clone();
         if !self.background_pipeline_ready(&pipeline)
             || !self.paper_ready(&request.style, crate::startup::OTHER)?

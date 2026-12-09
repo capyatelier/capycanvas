@@ -25,7 +25,7 @@ fn nondefault(mut instance: EffectInstance) -> EffectInstance {
             (EffectParameterKind::Gradient, EffectValue::Gradient(value)) => {
                 let mut gradient = value.clone();
                 gradient.stops[0].color = color(gradient.stops[0].color);
-                gradient.interpolation = ColorMixSpace::ALL.into_iter().find(|space| *space != value.interpolation).unwrap();
+                gradient.interpolation = ColorMixSpace::GRADIENT_ALL.into_iter().find(|space| *space != value.interpolation).unwrap();
                 vec![EffectValue::Gradient(gradient)]
             },
             (EffectParameterKind::Lut3d, _) => vec![EffectValue::Lut3d(Some(Arc::new(Lut3d::from_samples(2, [[0.;3],[1.;3]], "Exact table".into(), vec![[0.125,0.75,0.5];8].into()).unwrap())))],
@@ -70,7 +70,7 @@ pub(super) fn generate(directory: &Path) {
         for (parameter, chosen) in instance.program.parameters.iter().zip(&instance.values) {
             let alternatives = match (&parameter.kind, chosen) {
                 (EffectParameterKind::Choice {options}, EffectValue::Choice(chosen)) => (0..options.len()).filter(|index| *index != *chosen as usize).map(|index| EffectValue::Choice(index as u32)).collect::<Vec<_>>(),
-                (EffectParameterKind::Gradient, EffectValue::Gradient(chosen)) => ColorMixSpace::ALL.into_iter().filter(|space| *space != chosen.interpolation).map(|space| {
+                (EffectParameterKind::Gradient, EffectValue::Gradient(chosen)) => ColorMixSpace::GRADIENT_ALL.into_iter().filter(|space| *space != chosen.interpolation).map(|space| {
                     let EffectValue::Gradient(mut gradient) = parameter.default.clone() else { unreachable!() };
                     gradient.interpolation = space; EffectValue::Gradient(gradient)
                 }).collect(),
@@ -220,8 +220,8 @@ pub(super) fn check(directory: &Path) {
                     }
                 }
                 if parameter.kind == EffectParameterKind::Gradient {
-                    for space in ColorMixSpace::ALL {
-                        assert!(applications.iter().any(|values| values[parameter.key.as_ref()]["value"]["interpolation"] == wire::encode_mix_space(space)), "missing gradient interpolation: {}.{}={space:?}", definition.id(), parameter.key);
+                    for space in ColorMixSpace::GRADIENT_ALL {
+                        assert!(applications.iter().any(|values| values[parameter.key.as_ref()]["value"]["interpolation"] == wire::encode_mix_space(space).unwrap()), "missing gradient interpolation: {}.{}={space:?}", definition.id(), parameter.key);
                     }
                 }
             }

@@ -1040,7 +1040,8 @@ fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme,
         .border(ctk::Border::new(theme.palette.brush_pad_border, m.border.thin)).finish();
     if let Some(texture) = pad.texture {
         let [r, g, b, a] = pad.ink;
-        ctx.declare(area).image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::rgba(r, g, b, a)).finish();
+        ctx.declare(area).radii(ctk_scene::Radii::uniform(m.form.pad_radius))
+            .image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::rgba(r, g, b, a)).finish();
     }
 }
 

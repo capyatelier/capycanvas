@@ -3105,8 +3105,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::RestoreView => self.navigation_idle() && self.navigation.saved.is_some(),
             CommandId::ZoomIn => self.navigation_idle() && self.state.camera.zoom < MAX_ZOOM,
             CommandId::ZoomOut => self.navigation_idle() && self.state.camera.zoom > MIN_ZOOM,
-            CommandId::ColorMixOklab | CommandId::ColorMixLinear | CommandId::ColorMixClassic => {
-                tool_settings::color_mixing_available(self.engine.configured_brush())
+            CommandId::ColorMixOklab | CommandId::ColorMixLinear | CommandId::ColorMixClassic | CommandId::ColorMixPaint => {
+                tool_settings::color_mixing_available_for(self.state.brush.base, self.engine.configured_brush())
             }
             CommandId::TaperAuto | CommandId::TaperOff | CommandId::TaperFixed | CommandId::TaperProportional => {
                 layer_engine::can_taper(self.engine.configured_brush())
@@ -3150,7 +3150,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::MoveLeaveCopy && self.operation.leave_copy)
             || tool_settings::color_mixing(id).is_some_and(|space| {
                 let brush = self.engine.configured_brush();
-                tool_settings::color_mixing_available(brush) && brush.wet_mix.mix_space == space
+                tool_settings::color_mixing_available_for(self.state.brush.base, brush) && brush.wet_mix.mix_space == space
             })
             || tool_settings::taper(id).is_some_and(|mode| {
                 let brush = self.engine.configured_brush();
@@ -6093,7 +6093,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.toggle_transform_aspect()?;
                 Ok((BRUSH | COMMANDS, false))
             }
-            CommandId::ColorMixOklab | CommandId::ColorMixLinear | CommandId::ColorMixClassic => {
+            CommandId::ColorMixOklab | CommandId::ColorMixLinear | CommandId::ColorMixClassic | CommandId::ColorMixPaint => {
                 let space = tool_settings::color_mixing(command).expect("a color mixing choice");
                 self.edit_brush([(tool_settings::COLOR_MIXING, f32::from(space as u8))])?;
                 Ok((BRUSH, false))
@@ -7024,7 +7024,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. }
                 | UiAction::StepToolSetting { id, .. } => self.bound_brush_setting(id).is_some(),
             UiAction::Invoke { command } => tool_settings::color_mixing(*command).is_some() && self.layer_interaction.tool == LayerCanvasTool::Paint
-                && tool_settings::color_mixing_available(self.engine.configured_brush()),
+                && tool_settings::color_mixing_available_for(self.state.brush.base, self.engine.configured_brush()),
             _ => false,
         }
     }
@@ -7261,7 +7261,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let tool = self.layer_interaction.tool;
             let moving = tool == LayerCanvasTool::Move;
             let guides = matches!(tool, LayerCanvasTool::Ruler { .. }) || (moving && self.selected_ruler().is_some());
-            let mixing = tool == LayerCanvasTool::Paint && tool_settings::color_mixing_visible(self.engine.configured_brush());
+            let mixing = tool == LayerCanvasTool::Paint && tool_settings::color_mixing_visible_for(self.state.brush.base, self.engine.configured_brush());
             let editing_points = tool == LayerCanvasTool::EditPoints && self.selected_vector_items().is_some();
             let arranging = moving && self.selected_vector_items().is_some();
             let turning = arranging.then_some([CommandId::TransformFlipHorizontal, CommandId::TransformFlipVertical, CommandId::TransformRotateLeft, CommandId::TransformRotateRight]);

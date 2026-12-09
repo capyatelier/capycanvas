@@ -27,10 +27,10 @@ fn color_mixing_is_a_tool_option_of_mixing_brushes_kept_per_brush() {
     s.select_brush(blender).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
     assert_eq!(mixing_space(&s), ColorMixSpace::Classic);
-    assert_eq!(mixing.map(|c| s.command(c).selected), [false, false, true]);
+    assert_eq!(mixing.map(|c| s.command(c).selected), [false, false, true, false]);
     assert!(!s.engine.can_undo(), "brush options are not document edits");
     assert!(s.state.tool_options().iter().any(|o| matches!(o,
-        ToolOption::Choice { id: "color-mixing", label, items, .. } if label.as_ref() == "Color mixing" && items.len() == 3 && items[2].selected)));
+        ToolOption::Choice { id: "color-mixing", label, items, .. } if label.as_ref() == "Color mixing" && items.len() == 4 && items[2].selected)));
     s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
     assert!(shown(&s).is_empty(), "only the brush tool shows brush options");
     s.select_brush(DefaultBrushPreset::WetRound as u32).unwrap();
@@ -53,6 +53,101 @@ fn color_mixing_is_a_tool_option_of_mixing_brushes_kept_per_brush() {
     reopened.restore_editing(serde_json::from_value(older).unwrap()).unwrap();
     reopened.select_brush(blender).unwrap();
     assert_eq!(mixing_space(&reopened), ColorMixSpace::Oklab);
+}
+
+#[test]
+fn stamp_brush_mixing_section_paint_round_trip_and_unknown_future_mix_fallback() {
+    use layer_core::ColorMixSpace;
+    let mut s = session(Platform::Gtk);
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    s.select_brush(pb).unwrap();
+    assert!(!s.state.tool_actions.iter().any(|a| a.group() == Some(ToolActionGroup::ColorMixing)));
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Section { section: crate::BrushSettingsSection::Mixing } }).unwrap();
+    let mixing_group = s.state.brush_settings.as_ref().unwrap().shown.iter()
+        .find(|g| g.section == crate::BrushSettingsSection::Mixing)
+        .expect("stamp brush exposes Mixing section");
+    let row_ids: Vec<_> = mixing_group.rows.iter().map(|r| r.setting.id).collect();
+    assert_eq!(row_ids, ["dilution", "charge", "attack", "pull", "charge_depletion", "blur", "wetness_jitter"]);
+    assert!(mixing_group.choices.iter().any(|c| matches!(&c.option, ToolOption::Choice { id: "color_mixing", items, .. } if items.len() == 4)));
+
+    s.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.45 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.6 }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::ColorMixPaint }).unwrap();
+    assert_eq!(s.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::Paint);
+    assert!(s.engine.configured_brush().is_stamp());
+    assert!(s.engine.configured_brush().mixes_stamp_paint());
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(serde_json::from_str(&saved).unwrap()).unwrap();
+    reopened.select_brush(pb).unwrap();
+    assert_eq!(reopened.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::Paint);
+    assert!((reopened.engine.configured_brush().wet_mix.dilution - 0.45).abs() < 1e-5);
+
+    let mut future: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    future["tools"]["overrides"][pb.to_string()]["color_mixing"] = serde_json::json!(9.0);
+    let restored = crate::EditingState::restore(&future.to_string(), &Localizer::shared(UiLanguage::English));
+    let mut degraded = session(Platform::Gtk);
+    degraded.restore_editing(restored).unwrap();
+    degraded.select_brush(pb).unwrap();
+    assert_eq!(degraded.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::LinearRgb);
+    assert!((degraded.engine.configured_brush().wet_mix.dilution - 0.45).abs() < 1e-5);
+
+    let uid = layer_core::authored::PortableId::random();
+    let pack = serde_json::json!({
+        "format": "capy.brushes",
+        "version": 1,
+        "kind": "pack",
+        "brushes": [{
+            "uid": uid,
+            "base": "builtin:Paintbrush",
+            "name": "Future Mix",
+            "settings": { "dilution": 0.4, "color_mixing": 9.0 }
+        }]
+    });
+    let manifest = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&pack).unwrap()).unwrap();
+    assert_eq!(manifest.brushes.len(), 1);
+    assert!(!manifest.brushes[0].settings.contains_key("color_mixing"));
+    assert_eq!(manifest.brushes[0].settings.get("dilution"), Some(&0.4));
+}
+
+#[test]
+fn brush_pack_drops_any_unusable_color_mixing_value() {
+    for bad in [
+        serde_json::json!(-1.0),
+        serde_json::json!(1.5),
+        serde_json::json!(9.0),
+        serde_json::json!("future"),
+    ] {
+        let uid1 = layer_core::authored::PortableId::random();
+        let uid2 = layer_core::authored::PortableId::random();
+        let pack = serde_json::json!({
+            "format": "capy.brushes",
+            "version": 1,
+            "kind": "pack",
+            "brushes": [
+                {
+                    "uid": uid1,
+                    "base": "builtin:Paintbrush",
+                    "name": "Bad Mix",
+                    "settings": { "dilution": 0.4, "color_mixing": bad }
+                },
+                {
+                    "uid": uid2,
+                    "base": "builtin:Paintbrush",
+                    "name": "Good Brush",
+                    "settings": { "dilution": 0.3 }
+                }
+            ]
+        });
+        let manifest = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&pack).unwrap())
+            .unwrap_or_else(|e| panic!("unusable color_mixing {bad:?} must fall back, not reject pack: {e:?}"));
+        assert_eq!(manifest.brushes.len(), 2);
+        assert!(!manifest.brushes[0].settings.contains_key("color_mixing"), "{bad:?} must be dropped");
+        assert_eq!(manifest.brushes[0].settings.get("dilution"), Some(&0.4));
+        assert_eq!(manifest.brushes[1].settings.get("dilution"), Some(&0.3));
+    }
 }
 
 #[test]

@@ -620,6 +620,29 @@ pub fn read_sut(
             }
             settings.insert("taper_pointiness".into(), size_taper.clamp(0.0, 1.0));
         }
+        if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
+            let amt = num("brushmixcolor").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
+            let ext = num("brushmixcolorextension").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
+            settings.insert("dilution".into(), (1.0 - amt).clamp(0.0, 1.0));
+            settings.insert("charge".into(), amt);
+            if ext > 0.0 {
+                settings.insert("pull".into(), ext);
+            }
+            if num("brushwatercolor").is_some_and(|v| v == 1.0) {
+                let blur = num("brushblur").map_or(0.3, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
+                if blur > 0.0 {
+                    settings.insert("blur".into(), blur);
+                }
+            }
+            if num("brushcolormixingmode").is_some_and(|v| v == 1.0)
+                || num("brushlmslinearity").is_some_and(|v| v > 0.0)
+            {
+                settings.insert(
+                    "color_mixing".into(),
+                    f32::from(layer_core::ColorMixSpace::Paint as u8),
+                );
+            }
+        }
         let mut texture = None;
         if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
             let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, String> {

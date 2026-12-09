@@ -260,6 +260,11 @@ tool-setting-bristle-scale = Skala bulu
 tool-setting-bristle-scale-tooltip = Ukuran tekstur bulu relatif terhadap ukuran kuas yang diatur
 
 tool-setting-dilution = Pengenceran
+tool-setting-charge = Muatan cat
+tool-setting-attack = Serangan
+tool-setting-paint-fade = Pudar cat
+tool-setting-blur = Buram
+tool-setting-wetness-variation = Variasi basah
 
 tool-setting-distance = Jarak rembesan
 
@@ -585,6 +590,11 @@ tool-setting-about-bristle-load = Seberapa banyak cat yang dibawa bulu kuas sebe
 tool-setting-about-paint = Seberapa banyak warna segar yang dibawa kuas ke goresan.
 tool-setting-about-pull = Seberapa banyak warna yang diambil kuas dari kanvas.
 tool-setting-about-dilution = Mengencerkan cat agar lebih transparan.
+tool-setting-about-charge = Seberapa banyak cat yang ditahan kuas di awal goresan.
+tool-setting-about-attack = Seberapa cepat cat baru menempel saat ditekan.
+tool-setting-about-paint-fade = Seberapa cepat muatan cat habis sepanjang goresan.
+tool-setting-about-blur = Melembutkan cat yang diambil dari kanvas.
+tool-setting-about-wetness-variation = Memvariasikan kebasahan antar sapuan.
 tool-setting-about-average-pickup = Mencampur cat yang terambil di seluruh ujung menjadi satu warna.
 tool-setting-about-persistence = Seberapa lama warna yang terambil bertahan sebelum kuas bersih.
 tool-setting-about-pressure-refill = Menekan kuat mengisi ulang kuas dengan warna Anda.

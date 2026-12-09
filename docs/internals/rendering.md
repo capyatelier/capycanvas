@@ -723,6 +723,8 @@ pipeline is specialized for it:
 - **Linear light** mixes linear document RGB.
 - **Classic** mixes values encoded with the document's own transfer curve
   (`sdr_encode` and `sdr_decode` in `sdr_color.wgsl`), as Clip Studio Paint does.
+- **Paint** mixes 8-band reflectance spectra upsampled from linear sRGB via
+  two-constant Kubelka-Munk (`paint_mix.wgsl`, `layer_core::color::paint_mix`).
 
 A mix at either endpoint returns that operand exactly in every space.
 

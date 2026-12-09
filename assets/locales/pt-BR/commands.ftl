@@ -231,6 +231,7 @@ command-merge-group = Mesclar grupo
 command-color-mix-oklab = Mistura Oklab
 command-color-mix-linear = Mistura em luz linear
 command-color-mix-classic = Mistura clássica
+command-color-mix-paint = Mistura de tinta
 command-taper-auto = Afinamento automático
 command-taper-off = Sem afinamento
 command-taper-fixed = Afinamento fixo

@@ -2022,6 +2022,14 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "opacity" => &["transparency"],
         "angle" => &["rotation", "direction"],
         "smoothing_strength" => &["stabilizer", "stabilization", "streamline"],
+        "pull" => &["pull", "pickup", "smudge", "mix"],
+        "charge_depletion" => &["depletion", "fade", "run out", "charge"],
+        "wetness_jitter" => &["jitter", "wetness jitter", "random wetness"],
+        "dilution" => &["water", "thin", "wet mix"],
+        "charge" => &["load", "paint load"],
+        "attack" => &["pressure mix", "wet mix"],
+        "blur" => &["soften", "wet blur"],
+        tool_settings::COLOR_MIXING => &["paint", "pigment", "spectral", "oklab", "linear", "classic", "mix"],
         _ => &[],
     }
 }

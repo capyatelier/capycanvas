@@ -2557,6 +2557,7 @@ fn encode_gradient_map(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec
         ColorMixSpace::Classic => None,
         ColorMixSpace::LinearRgb => Some(*b"Lnr "),
         ColorMixSpace::Oklab => Some(*b"Perc"),
+        ColorMixSpace::Paint => None,
     };
     let mut out = Vec::new();
     put_u16(&mut out, if method_code.is_some() { 3 } else { 1 });
@@ -2697,6 +2698,7 @@ fn serialize_gradient_fill(
         ColorMixSpace::Classic => "Gcls",
         ColorMixSpace::LinearRgb => "Lnr ",
         ColorMixSpace::Oklab => "Perc",
+        ColorMixSpace::Paint => "Gcls",
     };
 
     let mut clrs = Vec::with_capacity(grad.stops.len());

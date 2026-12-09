@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub mod rgb;
 pub mod lab;
 pub mod oklab;
+pub mod paint_mix;
 pub use rgb::RgbSpace;
 mod value;
 pub use value::RgbColor;

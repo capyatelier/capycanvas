@@ -1432,6 +1432,7 @@ fn request_brush_stamp_serves_moved_stamp_presets() {
             bounds,
             shape_strength: None,
             size: [128, 128],
+            colored_ground: false,
         };
         let req_id = id as u64 + 1;
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -5946,6 +5947,7 @@ fn m2_review_grain_and_moving_grain_regressions() {
         bounds: layer_core::Rect::around([Point { x: 96.0, y: 96.0 }, Point { x: 160.0, y: 160.0 }]),
         shape_strength: None,
         size: [64, 64],
+        colored_ground: false,
     };
     let deadline = Instant::now() + Duration::from_secs(15);
     while !r.request_brush_stamp(9001, &preview_req).unwrap() {
@@ -6394,6 +6396,7 @@ fn m2_recheck_gate_grain_and_preview_regressions() {
         },
         shape_strength: None,
         size: [64, 64],
+        colored_ground: false,
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !r.request_brush_stamp(777, &req).unwrap() {
@@ -6886,7 +6889,7 @@ fn m3_blocker4_preflight_filters_off_canvas_dabs_and_classifies_promotion() {
         dab_batches: &combined_batches,
         ..packet(doc.scene(), extent)
     };
-    let reqs = r.stamp.packet_requirements(&combined_packet, color.space, false);
+    let reqs = r.stamp.packet_requirements(&combined_packet, color.space, color.depth);
     assert!(reqs.modes[StorageMode::ColorSdr.index()]);
     assert!(!reqs.modes[StorageMode::ColorF32.index()]);
     assert!(reqs.promote);
@@ -8938,6 +8941,7 @@ fn multi_tip_stamp_and_preview_match_and_use_each_tip_image() {
         bounds: layer_core::Rect::around([Point { x: 0.0, y: 0.0 }, Point { x: 256.0, y: 128.0 }]),
         shape_strength: None,
         size: extent,
+        colored_ground: false,
     };
     let deadline = Instant::now() + Duration::from_secs(15);
     while !r.request_brush_stamp(4242, &preview_req).unwrap() {
@@ -9159,6 +9163,7 @@ fn grain_texture_selection_changes_output_across_every_textured_brush_family() {
                 bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 192.0, y: 128.0 } },
                 shape_strength: None,
                 size: [192, 128],
+                colored_ground: false,
             };
             let id = 9001;
             loop {
@@ -9327,6 +9332,7 @@ fn paintbrush_preview_strip_matches_downsampled_canvas_stroke() {
                 bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: bw, y: bh } },
                 shape_strength: None,
                 size: [ow, oh],
+                colored_ground: false,
             };
             loop {
                 if r.request_brush_stamp(req_id, &req).unwrap() {
@@ -9361,6 +9367,1152 @@ fn paintbrush_preview_strip_matches_downsampled_canvas_stroke() {
         }
     }
 }
+
+#[test]
+fn wet_stamp_pickup_dilution_depletion_blur_and_dry_unchanged() {
+    use layer_core::{BrushSnapshot, BrushWetMix, ColorMixSpace, DefaultBrushPreset};
+    let extent = [128u32, 64u32];
+    let doc = paint_document(extent, "wet-stamp");
+    let tid = target(&doc);
+    let make_stroke_dabs = |brush: &BrushSnapshot, x0: f32, x1: f32, y: f32, steps: usize, id: u64| {
+        let pts: Vec<layer_core::StrokePoint> = (0..=steps)
+            .map(|i| {
+                let t = i as f32 / steps as f32;
+                layer_core::StrokePoint {
+                    position: Point { x: x0 + (x1 - x0) * t, y },
+                    pressure: 1.0,
+                    tilt: [0.0, 0.0],
+                    twist: 0.0,
+                    elapsed_micros: i as u32 * 8_000,
+                }
+            })
+            .collect();
+        let mut s = layer_core::Stroke::new(StrokeId(id), tid, StrokeTool::Brush, brush.clone(), pts).unwrap();
+        s.pen_up = true;
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&s, layer_core::color::RgbSpace::Srgb, &mut dabs);
+        dabs
+    };
+
+    let run_over_blue = |mut brush: BrushSnapshot| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut base = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+        base.diameter = 96.0;
+        base.opacity = 1.0;
+        base.hardness = 1.0;
+        base.grain = None;
+        base.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+        base.color_rgba_linear = [0.0, 0.0, 1.0, 1.0];
+        let base_dabs = make_stroke_dabs(&base, 24.0, 32.0, 32.0, 4, 1);
+        let base_style = DabStyle::for_brush(&base, StrokeTool::Brush);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &base_dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, base_dabs.len() as u32, base_style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        brush.diameter = 24.0;
+        brush.opacity = 1.0;
+        brush.hardness = 1.0;
+        brush.spacing = 0.15;
+        brush.grain = None;
+        brush.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+        let dabs = make_stroke_dabs(&brush, 28.0, 108.0, 32.0, 18, 2);
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        assert!(style.is_stamp());
+        submit_settled(
+            &mut r,
+            FramePacket {
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        canonical_pixels(&mut r)
+    };
+
+    let px = |buf: &[[f32; 4]], x: usize, y: usize| {
+        let p = buf[y * extent[0] as usize + x];
+        let a = p[3].clamp(0.0, 1.0);
+        let unp = if a > 1e-5 { [p[0] / a, p[1] / a, p[2] / a] } else { [0.0; 3] };
+        let to_u8 = |v: f32| (RgbSpace::Srgb.encode(f64::from(v)).clamp(0.0, 1.0) * 255.0).round() as u8;
+        [to_u8(unp[0]), to_u8(unp[1]), to_u8(unp[2]), (a * 255.0).round() as u8]
+    };
+
+    let mut pull_only = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    pull_only.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+    pull_only.wet_mix = BrushWetMix { dilution: 1.0, charge: 0.0, attack: 0.0, pull: 0.85, ..Default::default() };
+    let pulled = run_over_blue(pull_only);
+    let dragged = px(&pulled, 88, 32);
+    assert!(dragged[3] > 60 && dragged[2] > dragged[0].saturating_add(50), "expected blue paint dragged past boundary, got {dragged:?}");
+
+    let mut paint_mix = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    paint_mix.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+    paint_mix.wet_mix = BrushWetMix { dilution: 0.5, pull: 0.5, mix_space: ColorMixSpace::Paint, ..Default::default() };
+    let mixed_px = run_over_blue(paint_mix);
+    let green = px(&mixed_px, 44, 32);
+    assert!(green[1] > green[0].saturating_add(25) && green[1] > green[2].saturating_add(10), "Paint mix of yellow over blue must be green, got {green:?}");
+
+    let mut depleting = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    depleting.color_rgba_linear = [1.0, 0.0, 0.0, 1.0];
+    depleting.wet_mix = BrushWetMix { dilution: 0.35, charge: 1.0, charge_depletion: 1.0, pull: 0.0, ..Default::default() };
+    let mut steady = depleting.clone();
+    steady.wet_mix.charge_depletion = 0.0;
+    let depl_px = run_over_blue(depleting);
+    let steady_px = run_over_blue(steady);
+    let far_depl = px(&depl_px, 102, 32);
+    let far_steady = px(&steady_px, 102, 32);
+    assert!(far_steady[3] > far_depl[3].saturating_add(40), "Paint fade must deplete paint along stroke: steady={far_steady:?} depl={far_depl:?}");
+
+    let mut sharp = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    sharp.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+    sharp.wet_mix = BrushWetMix { dilution: 0.6, pull: 0.8, blur: 0.0, ..Default::default() };
+    let mut blurred = sharp.clone();
+    blurred.wet_mix.blur = 0.9;
+    let sharp_px = run_over_blue(sharp);
+    let blur_px = run_over_blue(blurred);
+    assert_ne!(sharp_px, blur_px, "Blur must visibly soften carried reservoir paint");
+
+    let dry = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    assert!(!dry.mixes_stamp_paint());
+    assert_eq!(run_over_blue(dry.clone()), run_over_blue(dry));
+}
+
+#[test]
+fn wet_stamp_golden_models_and_strip_matches_canvas() {
+    use layer_core::{BrushWetMix, ColorMixSpace, DefaultBrushPreset, color::{RgbSpace, oklab}};
+    let extent = [128u32, 64u32];
+    let doc = paint_document(extent, "wet-golden");
+    let tid = target(&doc);
+
+    for mix in ColorMixSpace::ALL {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut base = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+        base.diameter = 128.0;
+        base.opacity = 1.0;
+        base.hardness = 1.0;
+        base.grain = None;
+        base.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+        base.color_rgba_linear = [0.0, 0.0, 1.0, 1.0];
+        let mut base_dab = make_dab([64.0, 32.0], 64.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
+        base_dab.contact = [1.0, 0.0, 0.0, 1.0];
+        let base_style = DabStyle::for_brush(&base, StrokeTool::Brush);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &[base_dab],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, base_style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let mut brush = base.clone();
+        brush.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+        brush.wet_mix = BrushWetMix { dilution: 0.5, pull: 0.0, mix_space: mix, ..Default::default() };
+        let mut dab = make_dab([64.0, 32.0], 32.0, [1.0, 1.0, 0.0, 1.0], 1.0, 1.0);
+        dab.contact = [1.0, 0.0, 0.0, 1.0];
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                dabs: &[dab],
+                dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let raw = canonical_pixels(&mut r)[32 * extent[0] as usize + 64];
+        let actual = [0, 1, 2].map(|c| {
+            let v = if raw[3] > 1e-5 { raw[c] / raw[3] } else { 0.0 };
+            (RgbSpace::Srgb.encode(f64::from(v)).clamp(0.0, 1.0) * 255.0).round() as u8
+        });
+        let expected_lin = match mix {
+            ColorMixSpace::LinearRgb => [0.5, 0.5, 0.5],
+            ColorMixSpace::Oklab => {
+                let a = oklab::to_lab([0.0, 0.0, 1.0]);
+                let b = oklab::to_lab([1.0, 1.0, 0.0]);
+                oklab::from_lab(std::array::from_fn(|i| 0.5 * (a[i] + b[i])))
+            }
+            ColorMixSpace::Classic => [0.5, 0.5, 0.5].map(|v| RgbSpace::Srgb.decode(v)),
+            ColorMixSpace::Paint => layer_core::color::paint_mix::mix_linear(RgbSpace::Srgb, [0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.5),
+        };
+        let expected = expected_lin.map(|v| (RgbSpace::Srgb.encode(v).clamp(0.0, 1.0) * 255.0).round() as u8);
+        for c in 0..3 {
+            assert!(actual[c].abs_diff(expected[c]) <= 2, "{mix:?}: actual={actual:?} expected={expected:?}");
+        }
+    }
+
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 24.0;
+    brush.opacity = 1.0;
+    brush.hardness = 0.85;
+    brush.spacing = 0.15;
+    brush.grain = None;
+    brush.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+    brush.color_rgba_linear = [0.8, 0.1, 0.1, 1.0];
+    brush.wet_mix = BrushWetMix { dilution: 0.45, charge: 0.85, charge_depletion: 0.8, attack: 0.8, pull: 0.3, ..Default::default() };
+    let pts: Vec<layer_core::StrokePoint> = (0..=16)
+        .map(|i| layer_core::StrokePoint {
+            position: Point { x: 20.0 + i as f32 * 5.5, y: 32.0 },
+            pressure: 0.5 + 0.5 * (i as f32 / 16.0),
+            tilt: [0.0, 0.0],
+            twist: 0.0,
+            elapsed_micros: i as u32 * 8_000,
+        })
+        .collect();
+    let mut stroke = layer_core::Stroke::new(StrokeId(10), tid, StrokeTool::Brush, brush.clone(), pts).unwrap();
+    stroke.pen_up = true;
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 10, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let canvas_px = canonical_pixels(&mut r);
+    let req = BrushStampRequest {
+        style,
+        dabs,
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
+        shape_strength: None,
+        size: [128, 64],
+        colored_ground: false,
+    };
+    while !r.request_brush_stamp(11, &req).unwrap() {
+        r.advance_papers(true, None).unwrap();
+    }
+    let prev = loop {
+        if let Some(res) = r.take_brush_stamp() { break res.unwrap(); }
+        r.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok();
+    };
+    let mut sq = 0.0_f64;
+    let mut n = 0usize;
+    for (c, &p) in canvas_px.iter().zip(&prev.bytes) {
+        let ca = (c[3].clamp(0.0, 1.0) * 255.0).round();
+        if ca > 20.0 || p > 20 {
+            let d = f64::from(ca) - f64::from(p);
+            sq += d * d;
+            n += 1;
+        }
+    }
+    let rms_u8 = (sq / n.max(1) as f64).sqrt();
+    assert!(rms_u8 < 4.0, "wet stamp strip drifted from canvas: rms={rms_u8:.2} u8");
+}
+
+#[test]
+fn wet_stamp_defers_nonresident_base_tile_without_erasing() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::BrushWetMix;
+
+    let extent = [256u32, 256u32];
+    let mut doc = paint_document(extent, "wet-nonresident");
+    let blue = rgba8_source(extent, |_, _| [0, 0, 255, 255]);
+    paint_mut(&mut doc).base = Some(PaintBase::new(blue.into()));
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    crate::test_support::evict_published_pages(&mut r);
+    assert!(
+        r.paint_layers.iter().all(|l| l.id != tid || l.pages.is_empty()),
+        "base tile must be nonresident before stroke starts"
+    );
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 64.0;
+    brush.opacity = 1.0;
+    brush.hardness = 1.0;
+    brush.grain = None;
+    brush.rendering.accumulation = BrushAccumulation::Flow;
+    brush.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+    brush.wet_mix = BrushWetMix {
+        dilution: 1.0,
+        charge: 0.0,
+        attack: 0.0,
+        pull: 0.85,
+        ..Default::default()
+    };
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut dab = make_dab([64.0, 64.0], 32.0, [1.0, 1.0, 0.0, 1.0], 1.0, 1.0);
+    dab.contact = [1.0, 0.0, 0.0, 1.0];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let center = canonical_pixels(&mut r)[64 * extent[0] as usize + 64];
+    assert!(
+        center[2] > 0.95 && center[3] > 0.99 && center[0] < 0.05 && center[1] < 0.05,
+        "nonresident blue tile must not be erased by pickup-only wet stamp, got {center:?}"
+    );
+}
+
+#[test]
+fn wet_stamp_interpolated_dabs_request_evicted_intermediate_page() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::BrushWetMix;
+
+    let extent = [512u32, 512u32];
+    let mut doc = paint_document(extent, "wet-interp-evicted-page");
+    let blue = rgba8_source(extent, |_, _| [0, 0, 255, 255]);
+    paint_mut(&mut doc).base = Some(PaintBase::new(blue.into()));
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    crate::test_support::evict_published_pages(&mut r);
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 120.0;
+    brush.opacity = 1.0;
+    brush.hardness = 1.0;
+    brush.spacing = 0.20;
+    brush.grain = None;
+    brush.rendering.accumulation = BrushAccumulation::Flow;
+    brush.wet_mix = BrushWetMix {
+        dilution: 1.0,
+        charge: 0.0,
+        attack: 0.0,
+        pull: 0.85,
+        ..Default::default()
+    };
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut d0 = make_dab([234.0, 318.0], 20.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    d0.radii = [20.0, 60.0];
+    d0.contact = [1.0, 0.0, 0.0, 1.0];
+    let mut d1 = make_dab([278.0, 194.0], 20.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    d1.radii = [20.0, 60.0];
+    d1.contact = [1.0, 0.0, 1.1, 1.0];
+    let b0 = dab_pixel_bounds(&d0, true, extent).unwrap();
+    let b1 = dab_pixel_bounds(&d1, true, extent).unwrap();
+    assert!(b0.2 <= 256 && b0.1 >= 256, "d0 must stay strictly inside page [0, 1]: {b0:?}");
+    assert!(b1.0 >= 256 && b1.3 <= 256, "d1 must stay strictly inside page [1, 0]: {b1:?}");
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[d0, d1],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 2, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    for (x, y) in [(248usize, 248usize), (264usize, 264usize)] {
+        let p = px[y * extent[0] as usize + x];
+        assert!(
+            p[2] > 0.95 && p[3] > 0.99 && p[0] < 0.05 && p[1] < 0.05,
+            "interpolated dab on evicted third page at ({x},{y}) must load blue base, got {p:?}"
+        );
+    }
+
+    crate::test_support::evict_published_pages(&mut r);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[d0],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[d1],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px2 = canonical_pixels(&mut r);
+    let p = px2[248 * extent[0] as usize + 248];
+    assert!(
+        p[2] > 0.95 && p[3] > 0.99,
+        "multi-frame interpolated dab on evicted third page must load blue base, got {p:?}"
+    );
+}
+
+#[test]
+fn wet_stamp_prepares_f32_pipeline_for_faint_8bit_dab() {
+    use layer_core::BrushWetMix;
+
+    let extent = [128u32, 128u32];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let reference = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut r = crate::test_support::staged_renderer(&reference, color);
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 32.0;
+    brush.opacity = 1.0;
+    brush.hardness = 1.0;
+    brush.grain = None;
+    brush.rendering.accumulation = BrushAccumulation::Flow;
+    brush.color_rgba_linear = [1.0, 0.5, 0.0, 1.0];
+    brush.wet_mix = BrushWetMix { dilution: 0.5, pull: 0.5, ..Default::default() };
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut dab = make_dab([64.0, 64.0], 16.0, [1.0, 0.5, 0.0, 1.0], 0.00001, 1.0);
+    dab.contact = [1.0, 0.0, 0.0, 1.0];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let center = canonical_pixels(&mut r)[64 * extent[0] as usize + 64];
+    assert!(center[3].is_finite(), "faint 8-bit wet dab must complete cleanly, got {center:?}");
+}
+
+#[test]
+fn wet_stamp_16bit_preserves_untouched_pixels_and_uses_f32_storage() {
+    use layer_core::BrushWetMix;
+
+    let extent = [128u32, 128u32];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U16 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+
+    let gray_code = 49152u16;
+    let gray_lin = RgbSpace::Srgb.decode(f64::from(gray_code) / 65535.0) as f32;
+    let base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let base_dab = make_dab([64.0, 64.0], 128.0, [gray_lin, gray_lin, gray_lin, 1.0], 1.0, 1.0);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[base_dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, base_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let before_untouched = canonical_pixels(&mut r)[56 * extent[0] as usize + 56];
+    let before_code = (RgbSpace::Srgb.encode(f64::from(before_untouched[0])).clamp(0.0, 1.0) * 65535.0).round() as u16;
+    assert_eq!(before_code, gray_code, "baseline 16-bit gray pixel must start at code {gray_code}");
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 16.0;
+    brush.opacity = 1.0;
+    brush.hardness = 1.0;
+    brush.grain = None;
+    brush.rendering.accumulation = BrushAccumulation::Flow;
+    brush.color_rgba_linear = [1.0, 0.0, 0.0, 1.0];
+    brush.wet_mix = BrushWetMix { dilution: 0.5, pull: 0.5, ..Default::default() };
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut dab = make_dab([16.0, 16.0], 8.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    dab.contact = [1.0, 0.0, 0.0, 1.0];
+
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[dab],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.stamp.active_storage_mode(),
+        Some((StorageMode::ColorF32, None)),
+        "16-bit wet stamp must use ColorF32 storage without half-float round trip"
+    );
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let after = canonical_pixels(&mut r);
+    let untouched = after[56 * extent[0] as usize + 56];
+    let after_code = (RgbSpace::Srgb.encode(f64::from(untouched[0])).clamp(0.0, 1.0) * 65535.0).round() as u16;
+    assert_eq!(
+        after_code, gray_code,
+        "untouched 16-bit pixel in same 64x64 slot must stay at code {gray_code}, got {after_code}"
+    );
+    let covered = after[16 * extent[0] as usize + 16];
+    assert!(covered[0] > covered[1] + 0.1, "covered pixel must receive wet paint, got {covered:?}");
+}
+
+#[test]
+fn wet_stamp_honours_uniform_max_and_gradual_accumulation() {
+    use layer_core::BrushWetMix;
+
+    let extent = [128u32, 64u32];
+    let doc = paint_document(extent, "wet-accum");
+    let tid = target(&doc);
+    let run = |rule: BrushAccumulation, dabs: &[Dab], wet_mix: BrushWetMix| -> [f32; 4] {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 48.0;
+        brush.opacity = 1.0;
+        brush.hardness = 1.0;
+        brush.grain = None;
+        brush.rendering.accumulation = rule;
+        brush.color_rgba_linear = [1.0, 0.0, 0.0, 1.0];
+        brush.wet_mix = wet_mix;
+        assert!(brush.mixes_stamp_paint(), "accumulation test must run on active wet stamp path");
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        canonical_pixels(&mut r)[32 * extent[0] as usize + 64]
+    };
+
+    let mut u_dab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 0.25], 1.0, 1.0);
+    u_dab.contact = [1.0, 0.0, 0.0, 1.0];
+    let u_px = run(
+        BrushAccumulation::Uniform,
+        &[u_dab, u_dab, u_dab],
+        BrushWetMix { dilution: 0.0, charge: 1.0, attack: 1.0, pull: 0.5, ..Default::default() },
+    );
+    assert!(
+        (u_px[3] - 0.25).abs() < 0.02,
+        "Uniform wet stamp must respect 0.25 opacity cap, got alpha={}",
+        u_px[3]
+    );
+
+    let mut m_dab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 0.4, 1.0);
+    m_dab.contact = [1.0, 0.0, 0.0, 1.0];
+    let m_px = run(
+        BrushAccumulation::Max,
+        &[m_dab, m_dab],
+        BrushWetMix { dilution: 0.0, charge: 1.0, attack: 1.0, pull: 0.5, ..Default::default() },
+    );
+    assert!(
+        (m_px[3] - 0.4).abs() < 0.02,
+        "Max wet stamp must stay at 0.4 across overlapping dabs, got alpha={}",
+        m_px[3]
+    );
+
+    let mut g_dab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 0.5, 1.0);
+    g_dab.contact = [1.0, 0.0, 0.0, 1.0];
+    let g_px = run(
+        BrushAccumulation::Gradual,
+        &[g_dab, g_dab],
+        BrushWetMix { dilution: 0.0, charge: 1.0, attack: 1.0, pull: 0.5, ..Default::default() },
+    );
+    assert!(
+        (g_px[3] - 0.625).abs() < 0.02,
+        "Gradual wet stamp two 0.5 dabs must reach 0.625 (not Flow 0.75), got alpha={}",
+        g_px[3]
+    );
+}
+
+#[test]
+fn wet_stamp_honours_behind_blend_per_stroke_grain_threshold_and_edges() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::BrushWetMix;
+
+    let extent = [128u32, 64u32];
+    let mut doc = paint_document(extent, "wet-resolve-steps");
+    let half_blue = rgba8_source(extent, |x, _| if x < 64 { [0, 0, 255, 255] } else { [0, 0, 0, 0] });
+    paint_mut(&mut doc).base = Some(PaintBase::new(half_blue.into()));
+    let tid = target(&doc);
+
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut behind_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    behind_brush.diameter = 48.0;
+    behind_brush.opacity = 1.0;
+    behind_brush.hardness = 1.0;
+    behind_brush.grain = None;
+    behind_brush.rendering.accumulation = BrushAccumulation::Flow;
+    behind_brush.rendering.blend_mode = BrushBlendMode::Behind;
+    behind_brush.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+    behind_brush.wet_mix = BrushWetMix { dilution: 0.5, pull: 0.5, ..Default::default() };
+    let mut dab = make_dab([64.0, 32.0], 24.0, [1.0, 1.0, 0.0, 1.0], 1.0, 1.0);
+    dab.contact = [1.0, 0.0, 0.0, 1.0];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&behind_brush, StrokeTool::Brush), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    let opaque_side = px[32 * extent[0] as usize + 50];
+    let empty_side = px[32 * extent[0] as usize + 78];
+    assert!(
+        opaque_side[0] < 0.02 && opaque_side[1] < 0.02 && opaque_side[2] > 0.95 && opaque_side[3] > 0.99,
+        "Behind wet stamp must not paint over opaque blue, got {opaque_side:?}"
+    );
+    assert!(
+        empty_side[0] > 0.5 && empty_side[1] > 0.5 && empty_side[3] > 0.5,
+        "Behind wet stamp must paint transparent area, got {empty_side:?}"
+    );
+
+    let semi_doc = paint_document(extent, "wet-behind-semi");
+    let stid = target(&semi_doc);
+    let mut semi_r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let semi_base_dab = make_dab([64.0, 32.0], 48.0, [0.0, 0.0, 1.0, 1.0], 0.5, 1.0);
+    submit_settled(
+        &mut semi_r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[semi_base_dab],
+            dab_batches: &[make_batch(
+                stid,
+                1,
+                DabBatchKind::Persistent,
+                true,
+                true,
+                0,
+                1,
+                stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+                extent,
+            )],
+            ..packet(semi_doc.scene(), extent)
+        },
+    );
+    let mut semi_behind = default_brush(DefaultBrushPreset::Paintbrush);
+    semi_behind.diameter = 48.0;
+    semi_behind.opacity = 1.0;
+    semi_behind.hardness = 1.0;
+    semi_behind.grain = None;
+    semi_behind.rendering.accumulation = BrushAccumulation::Flow;
+    semi_behind.rendering.blend_mode = BrushBlendMode::Behind;
+    semi_behind.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+    semi_behind.wet_mix = BrushWetMix { dilution: 0.0, charge: 1.0, attack: 1.0, pull: 0.5, ..Default::default() };
+    assert!(semi_behind.mixes_stamp_paint());
+    let mut sdab = make_dab([64.0, 32.0], 24.0, [1.0, 1.0, 0.0, 1.0], 0.25, 1.0);
+    sdab.contact = [1.0, 0.0, 0.0, 1.0];
+    submit_settled(
+        &mut semi_r,
+        FramePacket {
+            dabs: &[sdab],
+            dab_batches: &[make_batch(stid, 2, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&semi_behind, StrokeTool::Brush), extent)],
+            ..packet(semi_doc.scene(), extent)
+        },
+    );
+    let semi_px = canonical_pixels(&mut semi_r)[32 * extent[0] as usize + 64];
+    assert!(
+        (semi_px[3] - 0.625).abs() < 0.015
+            && (semi_px[0] - 0.075).abs() < 0.015
+            && (semi_px[2] - 0.55).abs() < 0.015,
+        "Behind wet stamp on 0.5 base at 0.25 coverage (pull=0.5, fresh=0.6) must give ~[0.075, 0.075, 0.55, 0.625], got {semi_px:?}"
+    );
+
+    let empty_doc = paint_document(extent, "wet-resolve-empty");
+    let etid = target(&empty_doc);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let black_id = AssetId::from("test:wet-black-grain");
+    let black_bytes = vec![0u8; 32 * 32];
+    r.prepare_asset(
+        &black_id,
+        HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &black_bytes },
+    )
+    .unwrap();
+    let mut grain_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    grain_brush.diameter = 48.0;
+    grain_brush.opacity = 1.0;
+    grain_brush.hardness = 1.0;
+    grain_brush.rendering.accumulation = BrushAccumulation::Flow;
+    grain_brush.color_rgba_linear = [1.0, 0.0, 0.0, 1.0];
+    grain_brush.wet_mix = BrushWetMix { dilution: 0.3, pull: 0.0, ..Default::default() };
+    grain_brush.grain = Some(BrushGrain {
+        depth: 1.0,
+        texture: Some(black_id),
+        placement: GrainPlacement::PerStroke,
+        mode: GrainBlendMode::Multiply,
+        ..Default::default()
+    });
+    let mut gdab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    gdab.contact = [1.0, 0.0, 0.0, 1.0];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[gdab],
+            dab_batches: &[make_batch(etid, 1, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&grain_brush, StrokeTool::Brush), extent)],
+            ..packet(empty_doc.scene(), extent)
+        },
+    );
+    let grain_center = canonical_pixels(&mut r)[32 * extent[0] as usize + 64];
+    assert!(
+        grain_center[3] <= 0.01,
+        "PerStroke black Multiply grain at full depth must zero wet stamp coverage, got {grain_center:?}"
+    );
+
+    let mut thresh_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    thresh_brush.diameter = 48.0;
+    thresh_brush.opacity = 1.0;
+    thresh_brush.hardness = 0.0;
+    thresh_brush.grain = None;
+    thresh_brush.rendering.accumulation = BrushAccumulation::Flow;
+    thresh_brush.rendering.alpha_threshold = 0.5;
+    thresh_brush.rendering.anti_aliasing = false;
+    thresh_brush.color_rgba_linear = [1.0, 0.0, 0.0, 1.0];
+    thresh_brush.wet_mix = BrushWetMix { dilution: 0.2, pull: 0.0, ..Default::default() };
+    let mut tdab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 0.0);
+    tdab.contact = [1.0, 0.0, 0.0, 1.0];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[tdab],
+            dab_batches: &[make_batch(etid, 2, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&thresh_brush, StrokeTool::Brush), extent)],
+            ..packet(empty_doc.scene(), extent)
+        },
+    );
+    let tpx = canonical_pixels(&mut r);
+    let outer = tpx[32 * extent[0] as usize + 84];
+    let inner = tpx[32 * extent[0] as usize + 64];
+    assert!(outer[3] == 0.0, "Alpha threshold must clip low-coverage outer wet pixels, got {outer:?}");
+    assert!(inner[3] > 0.5, "Alpha threshold must preserve high-coverage center, got {inner:?}");
+
+    let mut plain_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    plain_brush.diameter = 48.0;
+    plain_brush.opacity = 1.0;
+    plain_brush.hardness = 0.8;
+    plain_brush.grain = None;
+    plain_brush.rendering.accumulation = BrushAccumulation::Flow;
+    plain_brush.color_rgba_linear = [0.9, 0.7, 0.5, 1.0];
+    plain_brush.wet_mix = BrushWetMix { dilution: 0.2, pull: 0.0, ..Default::default() };
+    let mut edge_brush = plain_brush.clone();
+    edge_brush.rendering.wet_edge = 0.9;
+    edge_brush.rendering.burnt_edge = 0.9;
+    edge_brush.rendering.edge_width = 4.0;
+    let mut edab = make_dab([64.0, 32.0], 24.0, [0.9, 0.7, 0.5, 1.0], 0.8, 0.8);
+    edab.contact = [1.0, 0.0, 0.0, 1.0];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[edab],
+            dab_batches: &[make_batch(etid, 3, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&plain_brush, StrokeTool::Brush), extent)],
+            ..packet(empty_doc.scene(), extent)
+        },
+    );
+    let no_edge_px = canonical_pixels(&mut r);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[edab],
+            dab_batches: &[make_batch(etid, 4, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&edge_brush, StrokeTool::Brush), extent)],
+            ..packet(empty_doc.scene(), extent)
+        },
+    );
+    let with_edge_px = canonical_pixels(&mut r);
+    let rim_plain = no_edge_px[32 * extent[0] as usize + 85];
+    let rim_edge = with_edge_px[32 * extent[0] as usize + 85];
+    let plain_luma = if rim_plain[3] > 1e-4 { rim_plain[0] / rim_plain[3] } else { 0.0 };
+    let edge_luma = if rim_edge[3] > 1e-4 { rim_edge[0] / rim_edge[3] } else { 0.0 };
+    assert!(
+        edge_luma < plain_luma - 0.05,
+        "Wet/burnt edges must darken wet stamp rim: plain={rim_plain:?} edge={rim_edge:?}"
+    );
+
+    let mut white_doc = paint_document(extent, "wet-mult");
+    let light_gray = rgba8_source(extent, |_, _| [204, 204, 204, 255]);
+    paint_mut(&mut white_doc).base = Some(PaintBase::new(light_gray.into()));
+    let wtid = target(&white_doc);
+    let mut mult_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    mult_brush.diameter = 48.0;
+    mult_brush.opacity = 1.0;
+    mult_brush.hardness = 1.0;
+    mult_brush.grain = None;
+    mult_brush.rendering.accumulation = BrushAccumulation::Uniform;
+    mult_brush.rendering.blend_mode = BrushBlendMode::Multiply;
+    mult_brush.color_rgba_linear = [1.0, 0.0, 0.0, 1.0];
+    mult_brush.wet_mix = BrushWetMix { dilution: 0.0, pull: 0.0, ..Default::default() };
+    let mut mdab = make_dab([64.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    mdab.contact = [1.0, 0.0, 0.0, 1.0];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[mdab],
+            dab_batches: &[make_batch(wtid, 5, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&mult_brush, StrokeTool::Brush), extent)],
+            ..packet(white_doc.scene(), extent)
+        },
+    );
+    let mult_px = canonical_pixels(&mut r)[32 * extent[0] as usize + 64];
+    assert!(
+        mult_px[0] > 0.5 && mult_px[0] < 0.72 && mult_px[1] < 0.02 && mult_px[2] < 0.02,
+        "Uniform Multiply wet stamp must multiply against base (~0.60, 0, 0), got {mult_px:?}"
+    );
+}
+
+#[test]
+fn wet_stamp_flipped_tip_matches_deposit_axes() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::BrushWetMix;
+
+    let extent = [128u32, 64u32];
+    let mut doc = paint_document(extent, "wet-flip-x");
+    let split = rgba8_source(extent, |x, _| if x < 64 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
+    paint_mut(&mut doc).base = Some(PaintBase::new(split.into()));
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 48.0;
+    brush.opacity = 1.0;
+    brush.hardness = 1.0;
+    brush.grain = None;
+    brush.rendering.accumulation = BrushAccumulation::Flow;
+    brush.wet_mix = BrushWetMix {
+        dilution: 1.0,
+        charge: 0.0,
+        attack: 0.0,
+        pull: 0.0,
+        blur: 0.0,
+        ..Default::default()
+    };
+    let mut dab = make_dab([64.0, 32.0], 24.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    dab.texture_sign = [-1.0, 1.0];
+    dab.contact = [1.0, 0.0, 0.0, 1.0];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&brush, StrokeTool::Brush), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    let red_side = px[32 * extent[0] as usize + 52];
+    let blue_side = px[32 * extent[0] as usize + 76];
+    assert!(
+        red_side[0] > 0.9 && red_side[2] < 0.05 && blue_side[2] > 0.9 && blue_side[0] < 0.05,
+        "horizontally flipped stationary wet dab must not mirror red/blue boundary: red_side={red_side:?} blue_side={blue_side:?}"
+    );
+}
+
+#[test]
+fn wet_stamp_frame_split_matches_single_batch() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushWetMix, ColorMixSpace};
+
+    let extent = [128u32, 64u32];
+    let mut doc = paint_document(extent, "wet-frame-split");
+    let blue = rgba8_source(extent, |_, _| [0, 0, 255, 255]);
+    paint_mut(&mut doc).base = Some(PaintBase::new(blue.into()));
+    let tid = target(&doc);
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 48.0;
+    brush.opacity = 1.0;
+    brush.hardness = 1.0;
+    brush.spacing = 0.05;
+    brush.grain = None;
+    brush.rendering.accumulation = BrushAccumulation::Flow;
+    brush.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+    brush.wet_mix = BrushWetMix {
+        dilution: 0.5,
+        charge: 1.0,
+        attack: 1.0,
+        pull: 0.0,
+        mix_space: ColorMixSpace::LinearRgb,
+        ..Default::default()
+    };
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let make_pt = |i: usize| {
+        let mut d = make_dab([48.0 + i as f32 * 2.4, 32.0], 24.0, [1.0, 1.0, 0.0, 1.0], 1.0, 1.0);
+        d.contact = [1.0, 0.0, i as f32 * 0.05, 1.0];
+        d
+    };
+    let dabs2 = [make_pt(0), make_pt(1)];
+    let dabs5 = [make_pt(0), make_pt(1), make_pt(2), make_pt(3), make_pt(4)];
+
+    let mut r_single = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(
+        &mut r_single,
+        FramePacket {
+            reset_layers: true,
+            dabs: &dabs2,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 2, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let single2 = canonical_pixels(&mut r_single);
+
+    let mut r_split = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_ready(
+        &mut r_split,
+        FramePacket {
+            reset_layers: true,
+            dabs: &dabs2[0..1],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r_split,
+        FramePacket {
+            dabs: &dabs2[1..2],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_settled(
+        &mut r_split,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let split2 = canonical_pixels(&mut r_split);
+    assert_eq!(single2, split2, "2-dab wet stroke split across frames must match single batch");
+
+    submit_settled(
+        &mut r_single,
+        FramePacket {
+            reset_layers: true,
+            dabs: &dabs5,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, 5, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let single5 = canonical_pixels(&mut r_single);
+
+    let splits: &[(usize, usize)] = &[(0, 1), (1, 3), (3, 4), (4, 5)];
+    for (idx, &(a, b)) in splits.iter().enumerate() {
+        submit_ready(
+            &mut r_split,
+            FramePacket {
+                reset_layers: idx == 0,
+                dabs: &dabs5[a..b],
+                dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, idx == 0, false, 0, (b - a) as u32, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+    }
+    submit_settled(
+        &mut r_split,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let split5 = canonical_pixels(&mut r_split);
+    assert_eq!(single5, split5, "5-dab wet stroke split across frames must match single batch");
+}
+
+#[test]
+fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushWetMix, ColorMixSpace};
+    use layer_render::WET_STRIP_GROUND_LINEAR;
+
+    let extent = [128u32, 64u32];
+    let ground_srgb = [0, 1, 2].map(|c| (RgbSpace::Srgb.encode(f64::from(WET_STRIP_GROUND_LINEAR[c])).clamp(0.0, 1.0) * 255.0).round() as u8);
+    let mut doc = paint_document(extent, "wet-strip-two-tone");
+    let two_tone = rgba8_source(extent, |x, _| {
+        if x < extent[0] / 2 { [ground_srgb[0], ground_srgb[1], ground_srgb[2], 255] } else { [0, 0, 0, 0] }
+    });
+    paint_mut(&mut doc).base = Some(PaintBase::new(two_tone.into()));
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+
+    let render_pair = |r: &mut WgpuRasterizer, req_id: u64, mix: ColorMixSpace, dilution: f32| -> (Vec<[u8; 4]>, Vec<[u8; 4]>) {
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 24.0;
+        brush.opacity = 1.0;
+        brush.hardness = 1.0;
+        brush.spacing = 0.15;
+        brush.grain = None;
+        brush.rendering.accumulation = BrushAccumulation::Flow;
+        brush.color_rgba_linear = [1.0, 1.0, 0.0, 1.0];
+        brush.wet_mix = BrushWetMix { dilution, charge: 1.0, attack: 1.0, pull: 0.4, mix_space: mix, ..Default::default() };
+        let pts: Vec<layer_core::StrokePoint> = (0..=14)
+            .map(|i| layer_core::StrokePoint {
+                position: Point { x: 20.0 + i as f32 * 6.0, y: 32.0 },
+                pressure: 1.0,
+                tilt: [0.0, 0.0],
+                twist: 0.0,
+                elapsed_micros: i as u32 * 8_000,
+            })
+            .collect();
+        let mut stroke = layer_core::Stroke::new(StrokeId(req_id), tid, StrokeTool::Brush, brush.clone(), pts).unwrap();
+        stroke.pen_up = true;
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        submit_settled(
+            r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, req_id, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let canvas_rgba: Vec<[u8; 4]> = canonical_pixels(r)
+            .into_iter()
+            .map(|p| {
+                let a = p[3].clamp(0.0, 1.0);
+                let enc = |c: f32| {
+                    let s = if a > 1e-5 { RgbSpace::Srgb.encode(f64::from((c / a).clamp(0.0, 1.0))) as f32 } else { 0.0 };
+                    (s * a * 255.0).round() as u8
+                };
+                [enc(p[0]), enc(p[1]), enc(p[2]), (a * 255.0).round() as u8]
+            })
+            .collect();
+        let req = BrushStampRequest {
+            style,
+            dabs,
+            bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
+            shape_strength: None,
+            size: extent,
+            colored_ground: true,
+        };
+        while !r.request_brush_stamp(req_id, &req).unwrap() {
+            r.advance_papers(true, None).unwrap();
+        }
+        let prev = loop {
+            if let Some(res) = r.take_brush_stamp() { break res.unwrap(); }
+            r.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok();
+        };
+        assert_eq!(prev.stride, extent[0] * 4, "colored wet strip must return RGBA8 bytes");
+        let strip_rgba: Vec<[u8; 4]> = prev.bytes.as_chunks::<4>().0.to_vec();
+        (canvas_rgba, strip_rgba)
+    };
+
+    let (paint_canvas, paint_strip) = render_pair(&mut r, 201, ColorMixSpace::Paint, 0.5);
+    let (lin_canvas, lin_strip) = render_pair(&mut r, 202, ColorMixSpace::LinearRgb, 0.5);
+    let (_, dil_low_strip) = render_pair(&mut r, 203, ColorMixSpace::Paint, 0.15);
+    let (_, dil_high_strip) = render_pair(&mut r, 204, ColorMixSpace::Paint, 0.85);
+
+    let idx = 32 * extent[0] as usize + 32;
+    let p_px = paint_strip[idx];
+    let l_px = lin_strip[idx];
+    assert!(
+        p_px[1] > p_px[0].saturating_add(20) && p_px[1] > p_px[2].saturating_add(20),
+        "Paint strip yellow over blue ground must be green, got {p_px:?}"
+    );
+    assert!(
+        p_px[1].saturating_sub(p_px[0]) > l_px[1].saturating_sub(l_px[0]).saturating_add(20),
+        "Paint strip must be visibly greener than Linear strip: paint={p_px:?} linear={l_px:?}"
+    );
+    let dil_diff = (0..3).map(|c| dil_low_strip[idx][c].abs_diff(dil_high_strip[idx][c])).max().unwrap();
+    assert!(
+        dil_diff > 40,
+        "Changing dilution must visibly change strip color: low={:?} high={:?}",
+        dil_low_strip[idx], dil_high_strip[idx]
+    );
+    for (name, c_px, s_px) in [("Paint", &paint_canvas, &paint_strip), ("Linear", &lin_canvas, &lin_strip)] {
+        let mut sq = 0.0_f64;
+        for (a, b) in c_px.iter().zip(s_px) {
+            for ch in 0..4 {
+                let d = f64::from(a[ch]) - f64::from(b[ch]);
+                sq += d * d;
+            }
+        }
+        let rms = (sq / (c_px.len() * 4) as f64).sqrt();
+        assert!(rms <= 4.0, "{name} colored wet strip must match canvas RGBA, rms={rms:.2} u8");
+    }
+
+    let mip_extent = [64u32, 64u32];
+    let mip_doc = paint_document(mip_extent, "wet-strip-grain-mip");
+    let mtid = target(&mip_doc);
+    let stripe_id = AssetId::from("test:wet-strip-4px-stripe");
+    let stripe_bytes: Vec<u8> = (0..32)
+        .flat_map(|_| (0..32).map(|x| if x % 4 == 0 { 255u8 } else { 0u8 }))
+        .collect();
+    r.prepare_asset(
+        &stripe_id,
+        HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &stripe_bytes },
+    )
+    .unwrap();
+    let mut mip_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    mip_brush.diameter = 48.0;
+    mip_brush.opacity = 1.0;
+    mip_brush.hardness = 1.0;
+    mip_brush.rendering.accumulation = BrushAccumulation::Flow;
+    mip_brush.color_rgba_linear = [1.0, 0.0, 0.0, 1.0];
+    mip_brush.wet_mix = BrushWetMix { dilution: 0.2, pull: 0.0, ..Default::default() };
+    mip_brush.grain = Some(BrushGrain {
+        depth: 1.0,
+        texture: Some(stripe_id),
+        scale: 0.25,
+        rotation_radians: 0.0,
+        placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply,
+        ..Default::default()
+    });
+    let mut mdab = make_dab([32.0, 32.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    mdab.material[0] = 1.0;
+    mdab.contact = [1.0, 0.0, 0.0, 1.0];
+    let mstyle = DabStyle::for_brush(&mip_brush, StrokeTool::Brush);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[mdab],
+            dab_batches: &[make_batch(mtid, 205, DabBatchKind::Persistent, true, true, 0, 1, mstyle.clone(), mip_extent)],
+            ..packet(mip_doc.scene(), mip_extent)
+        },
+    );
+    let canvas_center_a = (canonical_pixels(&mut r)[32 * 64 + 32][3].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mreq = BrushStampRequest {
+        style: mstyle,
+        dabs: vec![mdab],
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 64.0, y: 64.0 } },
+        shape_strength: None,
+        size: mip_extent,
+        colored_ground: false,
+    };
+    while !r.request_brush_stamp(206, &mreq).unwrap() {
+        r.advance_papers(true, None).unwrap();
+    }
+    let mprev = loop {
+        if let Some(res) = r.take_brush_stamp() { break res.unwrap(); }
+        r.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok();
+    };
+    let strip_center_a = mprev.bytes[32 * 64 + 32];
+    assert!(
+        canvas_center_a > 30 && strip_center_a.abs_diff(canvas_center_a) <= 4,
+        "1:1 wet strip must use canvas grain mip level: canvas={canvas_center_a} strip={strip_center_a}"
+    );
+}
+
+
+
 
 
 

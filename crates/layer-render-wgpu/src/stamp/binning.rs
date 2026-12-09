@@ -2,7 +2,7 @@ use super::pool::{SLOT_SIDE, StorageMode};
 use crate::{IdMap, paper};
 use layer_core::{
     BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip, GrainBlendMode, GrainPlacement,
-    color::RgbSpace,
+    color::{RgbSpace, SampleDepth},
 };
 use layer_render::{Dab, DabMode, DabStyle};
 
@@ -62,6 +62,7 @@ pub(crate) const RESOLVE_HAS_BASE: u32 = 256;
 pub(crate) const RESOLVE_MASK: u32 = 512;
 pub(crate) const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024;
 pub(crate) const RESOLVE_PITCH_4: u32 = 2048;
+pub(crate) const RESOLVE_WET_MIX: u32 = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +79,56 @@ pub(crate) struct ResolveParams {
     pub dirty_origin_size: [u32; 4],
     pub out_origin_reduce: [u32; 4],
     pub slots: [[i32; 4]; 9],
+    pub amount_slots: [[i32; 4]; 9],
     pub preview_slots: [i32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WetPickupDab {
+    pub center_radii: [f32; 4],
+    pub rot_fresh_empty: [f32; 4],
+    pub fg_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WetPickupUniform {
+    pub grid_origin_dims: [i32; 4],
+    pub extent_count_flags: [u32; 4],
+    pub wet_params: [f32; 4],
+    pub dabs: [WetPickupDab; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WetDepositDabs {
+    pub dabs: [CompactDab; 4],
+    pub extras: [DabExtra; 4],
+}
+
+pub(crate) fn stamp_wet_dab_factors(style: &DabStyle, dab: &Dab, dab_index: u32) -> (f32, f32) {
+    let wm = style.wet_mix;
+    let dil = wm.dilution.clamp(0.0, 1.0);
+    let chg = wm.charge.clamp(0.0, 1.0);
+    let depl = wm.charge_depletion.clamp(0.0, 1.0);
+    let atk = wm.attack.clamp(0.0, 1.0);
+    let pull = wm.pull.clamp(0.0, 1.0);
+    let jit = wm.wetness_jitter.clamp(0.0, 1.0);
+    let p = dab.contact[0].clamp(0.0, 1.0);
+    let dist = dab.contact[2].max(0.0);
+    let mut h = dab.contact[3].to_bits() ^ dab_index.wrapping_mul(0x9e37_79b9);
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    let r_jit = (h >> 8) as f32 / 16_777_216.0;
+    let dil_eff = (dil + (r_jit - 0.5) * jit * 0.8).clamp(0.0, 1.0);
+    let load = chg * (-depl * 0.65 * dist).exp();
+    let atk_scale = 0.15 + 0.85 * atk * p.powf(1.0 - 0.5 * atk);
+    let jit_scale = 1.0 - 0.5 * r_jit * jit;
+    let fresh = (load * atk_scale * (1.0 - dil_eff) * (1.0 - 0.8 * pull) * jit_scale).clamp(0.0, 1.0);
+    let empty_alpha = (load * atk_scale * (1.0 - 0.75 * dil_eff) * jit_scale).clamp(0.0, 1.0);
+    (fresh, empty_alpha)
 }
 
 #[repr(C)]
@@ -159,6 +209,7 @@ pub(crate) fn native_quant_params(
 /// Implementors must contain no padding or uninitialized bytes when reinterpreted as `&[u8]`.
 pub(crate) unsafe trait PodBytes: Copy {}
 unsafe impl PodBytes for u32 {}
+unsafe impl PodBytes for i32 {}
 unsafe impl PodBytes for [u32; 2] {}
 unsafe impl PodBytes for [u32; 4] {}
 unsafe impl PodBytes for [f32; 4] {}
@@ -173,6 +224,9 @@ unsafe impl PodBytes for PromoteReducedSlot {}
 unsafe impl PodBytes for CopyParams {}
 unsafe impl PodBytes for PreviewParams {}
 unsafe impl PodBytes for PreviewDab {}
+unsafe impl PodBytes for WetPickupUniform {}
+unsafe impl PodBytes for WetPickupDab {}
+unsafe impl PodBytes for WetDepositDabs {}
 
 pub(crate) fn as_bytes<T: PodBytes>(slice: &[T]) -> &[u8] {
     unsafe {
@@ -591,7 +645,7 @@ pub(crate) fn classify_storage_for(
     dabs: &[Dab],
     is_mask: bool,
     space: RgbSpace,
-    is_float: bool,
+    depth: SampleDepth,
     existing: Option<(StorageMode, [f32; 3])>,
 ) -> StorageMode {
     if dabs.is_empty() {
@@ -610,9 +664,20 @@ pub(crate) fn classify_storage_for(
             _ => StorageMode::Scalar,
         };
     }
+    if style.stamp_wet_mix() {
+        let needed = if depth != SampleDepth::U8 {
+            StorageMode::ColorF32
+        } else {
+            StorageMode::ColorHdr16
+        };
+        return match existing {
+            Some((current, _)) if current.rank() > needed.rank() => current,
+            _ => needed,
+        };
+    }
     if needs_per_dab_blend(style, is_mask) {
         let mut needed = classify_color_range(style, dabs, space, existing.map(|(_, rgb)| rgb));
-        if is_float && blend_mode_may_exceed_unit(style.rendering.blend_mode) && needed.rank() < StorageMode::ColorF32.rank() {
+        if depth.is_float() && blend_mode_may_exceed_unit(style.rendering.blend_mode) && needed.rank() < StorageMode::ColorF32.rank() {
             needed = StorageMode::ColorF32;
         }
         return match existing {
@@ -659,9 +724,9 @@ pub(crate) fn classify_storage(
     dabs: &[Dab],
     is_mask: bool,
     space: RgbSpace,
-    is_float: bool,
+    depth: SampleDepth,
 ) -> StorageMode {
-    classify_storage_for(style, dabs, is_mask, space, is_float, None)
+    classify_storage_for(style, dabs, is_mask, space, depth, None)
 }
 
 pub(crate) struct BatchDecision {
@@ -698,7 +763,7 @@ pub(crate) fn classify_batch_dabs(
     extent: [u32; 2],
     is_mask: bool,
     space: RgbSpace,
-    is_float: bool,
+    depth: SampleDepth,
     existing: Option<(StorageMode, [f32; 3])>,
 ) -> BatchDecision {
     let active_dabs = filter_active_dabs(style, dabs, extent);
@@ -708,7 +773,7 @@ pub(crate) fn classify_batch_dabs(
             first_rgb: None,
         };
     }
-    let storage = classify_storage_for(style, &active_dabs, is_mask, space, is_float, existing);
+    let storage = classify_storage_for(style, &active_dabs, is_mask, space, depth, existing);
     let first_rgb = Some(encode_dab_rgb(
         [
             active_dabs[0].color_rgba_linear[0],

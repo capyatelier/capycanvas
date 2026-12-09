@@ -13,6 +13,7 @@ struct ResolveParams {
     dirty_origin_size: vec4<u32>,
     out_origin_reduce: vec4<u32>,
     slots: array<vec4<i32>, 9>,
+    amount_slots: array<vec4<i32>, 9>,
     preview_slots: vec4<i32>,
 }
 
@@ -34,10 +35,16 @@ const RESOLVE_HAS_BASE: u32 = 256u;
 const RESOLVE_MASK: u32 = 512u;
 const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024u;
 const RESOLVE_PITCH_4: u32 = 2048u;
+const RESOLVE_WET_MIX: u32 = 4096u;
 
 fn slot_at(tx: u32, ty: u32) -> i32 {
     let idx = ty * 6u + tx;
     return params.slots[idx >> 2u][idx & 3u];
+}
+
+fn amount_slot_at(tx: u32, ty: u32) -> i32 {
+    let idx = ty * 6u + tx;
+    return params.amount_slots[idx >> 2u][idx & 3u];
 }
 
 fn preview_slot_at(local_u: vec2<u32>, preview_shift: u32) -> i32 {
@@ -97,6 +104,27 @@ fn stroke_coverage_after_grain(local_p: vec2<i32>, mode_flags: u32) -> f32 {
         return 0.0;
     }
     if (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
+        let g = resolve_grain(world, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
+        a = apply_grain_mode(a, g, params.grain_edge.x, params.flags.w >> 16u);
+    }
+    return apply_alpha_threshold(a, params.threshold_color_mode.x, (mode_flags & RESOLVE_NO_AA) != 0u);
+}
+
+fn wet_coverage_after_grain(local_p: vec2<i32>, mode_flags: u32) -> f32 {
+    let shifted = local_p + vec2<i32>(64, 64);
+    if shifted.x < 0 || shifted.y < 0 || shifted.x >= 384 || shifted.y >= 384 {
+        return 0.0;
+    }
+    let aslot = amount_slot_at(u32(shifted.x >> 6), u32(shifted.y >> 6));
+    if aslot < 0 {
+        return 0.0;
+    }
+    var a = read_wet_amount(u32(aslot), u32(shifted.x & 63), u32(shifted.y & 63));
+    if a <= 0.0 {
+        return 0.0;
+    }
+    if (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
+        let world = vec2<f32>(params.page_origin_extent.xy) + vec2<f32>(local_p) + vec2<f32>(0.5);
         let g = resolve_grain(world, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
         a = apply_grain_mode(a, g, params.grain_edge.x, params.flags.w >> 16u);
     }
@@ -190,6 +218,71 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         return untouched_value(base, mode_flags, convert_mode);
     }
     let world = vec2<f32>(world_u) + vec2<f32>(0.5);
+    if (mode_flags & RESOLVE_WET_MIX) != 0u {
+        let tx = (local_u.x >> 6u) + 1u;
+        let ty = (local_u.y >> 6u) + 1u;
+        let slot = slot_at(tx, ty);
+        let aslot = amount_slot_at(tx, ty);
+        if slot < 0 || aslot < 0 {
+            return untouched_value(base, mode_flags, convert_mode);
+        }
+        let h_raw = read_wet_amount(u32(aslot), local_u.x & 63u, local_u.y & 63u);
+        if h_raw <= 0.0 {
+            return untouched_value(base, mode_flags, convert_mode);
+        }
+        var a = h_raw;
+        if (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
+            let g = resolve_grain(world, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
+            a = apply_grain_mode(a, g, params.grain_edge.x, params.flags.w >> 16u);
+        }
+        a = apply_alpha_threshold(a, params.threshold_color_mode.x, (mode_flags & RESOLVE_NO_AA) != 0u);
+        if a <= 0.0 {
+            return untouched_value(base, mode_flags, convert_mode);
+        }
+        var work = read_stroke_texel(u32(slot), local_u.x & 63u, local_u.y & 63u);
+        let coverage_scale = clamp(a / max(h_raw, 1e-5), 0.0, 1.0);
+        if (mode_flags & RESOLVE_APPLY_EDGES) != 0u {
+            let r = clamp(params.grain_edge.w, 1.0, 16.0);
+            let ri = i32(round(r));
+            let rd = i32(round(r * 0.70710678));
+            var outside = 1.0;
+            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(ri, 0), mode_flags));
+            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(-ri, 0), mode_flags));
+            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(0, ri), mode_flags));
+            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(0, -ri), mode_flags));
+            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(rd, rd), mode_flags));
+            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(-rd, rd), mode_flags));
+            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(rd, -rd), mode_flags));
+            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(-rd, -rd), mode_flags));
+            let band = clamp(a - outside, 0.0, 1.0);
+            let added_alpha = params.grain_edge.y * band * (1.0 - work.a) * 0.45;
+            let work_a = clamp(work.a + added_alpha, 0.0, 1.0);
+            let darken = clamp((params.grain_edge.y * 0.18 + params.grain_edge.z * 0.62) * band, 0.0, 0.8);
+            var work_rgb = select(vec3<f32>(0.0), work.rgb / work.a, work.a > 1e-6);
+            work_rgb = mix(work_rgb, work_rgb * (1.0 - darken), band);
+            work = vec4<f32>(work_rgb * work_a, work_a);
+        }
+        let blend_t = clamp(coverage_scale * params.constant_color.a * brush_selection_at(world), 0.0, 1.0);
+        if blend_t <= 0.0 {
+            return untouched_value(base, mode_flags, convert_mode);
+        }
+        let alpha_locked = (mode_flags & RESOLVE_ALPHA_LOCKED) != 0u;
+        let is_behind = (mode_flags & RESOLVE_BEHIND) != 0u;
+        if is_behind && (alpha_locked || base.a >= 1.0 - 1e-5) {
+            return untouched_value(base, mode_flags, convert_mode);
+        }
+        *touched = true;
+        var out_lin = mix(base, work, blend_t);
+        if alpha_locked {
+            let rgb = select(vec3<f32>(0.0), out_lin.rgb / out_lin.a, out_lin.a > 1e-6);
+            out_lin = vec4<f32>(rgb * base.a, base.a);
+        }
+        let color_mode = params.threshold_color_mode.y;
+        let color_threshold = params.threshold_color_mode.z;
+        out_lin = layer_color(out_lin, WORKING_LUMA, color_mode, color_threshold);
+        let canon = quantize_native_color(out_lin);
+        return convert_scene_out(canon, convert_mode);
+    }
     let raw = read_stroke_sample(coord, world, mode_flags);
     var a = raw.a;
     if a > 0.0 && (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {

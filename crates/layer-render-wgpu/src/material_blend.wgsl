@@ -182,7 +182,49 @@ fn blend_sample(point: vec2<f32>) -> vec4<f32> {
     return mix_space_tap(canvas_sample(point)) * brush_selection_at(point);
 }
 
+fn disc_paint(center: vec2<f32>, radius: f32, count: u32, rotation: f32) -> vec4<f32> {
+    var ks0 = vec4<f32>(0.0);
+    var ks1 = vec4<f32>(0.0);
+    var sw = 0.0;
+    var alpha = 0.0;
+    var linear_rgb = vec3<f32>(0.0);
+    var first = vec3<f32>(0.0);
+    var has_first = false;
+    var uniform_rgb = true;
+    for (var index = 0u; index < count; index += 1u) {
+        let p = center + vogel(index, count, rotation) * radius;
+        let sel = brush_selection_at(p);
+        let tap = canvas_load(p);
+        let a = tap.a * sel;
+        alpha += a;
+        if working_has_color(a) {
+            let c = working_unassociate(tap);
+            linear_rgb += c * a;
+            if !has_first {
+                first = c;
+                has_first = true;
+            } else if any(abs(c - first) > vec3<f32>(1e-4)) {
+                uniform_rgb = false;
+            }
+            let sp = paint_working_to_ks(c);
+            let w = a * sp.scatter;
+            ks0 += sp.lo * w;
+            ks1 += sp.hi * w;
+            sw += w;
+        }
+    }
+    let avg_a = alpha / f32(count);
+    if !working_has_color(sw) || !working_has_color(avg_a) {
+        return vec4<f32>(0.0);
+    }
+    let rgb = select(paint_ks_to_working(ks0 / sw, ks1 / sw), linear_rgb / alpha, uniform_rgb);
+    return vec4<f32>(rgb * avg_a, avg_a);
+}
+
 fn disc(center: vec2<f32>, radius: f32, count: u32, rotation: f32) -> vec4<f32> {
+    if u32(style.render_mode.z) == MIX_PAINT {
+        return disc_paint(center, radius, count, rotation);
+    }
     var sum = vec4<f32>(0.0);
     for (var index = 0u; index < count; index += 1u) {
         sum += blend_tap(center + vogel(index, count, rotation) * radius);
@@ -478,9 +520,14 @@ fn blended_paint(original: vec4<f32>, paint: vec4<f32>, influence: f32) -> vec4<
     let painted = working_has_color(paint.a);
     if influence <= 0.0 || !painted { return original; }
     let dragged = paint.rgb / paint.a;
-    let own = select(dragged, to_mix_space(working_unassociate(original)), working_has_color(original.a));
     let alpha = clamp(original.a + max(paint.a - original.a, 0.0) * influence, 0.0, 1.0);
-    let color = from_mix_space(mix(own, dragged, working_ratio(influence * min(paint.a, 1.0), alpha)));
+    let share = working_ratio(influence * min(paint.a, 1.0), alpha);
+    if u32(style.render_mode.z) == MIX_PAINT {
+        let color = select(dragged, mix_color(working_unassociate(original), dragged, share), working_has_color(original.a));
+        return vec4<f32>(color * alpha, alpha);
+    }
+    let own = select(dragged, to_mix_space(working_unassociate(original)), working_has_color(original.a));
+    let color = from_mix_space(mix(own, dragged, share));
     return vec4<f32>(color * alpha, alpha);
 }
 

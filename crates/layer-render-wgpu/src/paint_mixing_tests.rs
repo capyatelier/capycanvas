@@ -20,6 +20,7 @@ fn mixed(space: RgbSpace, mix: ColorMixSpace, a: [f32; 3], b: [f32; 3]) -> [f64;
             layer_core::color::rgb::apply(RgbSpace::Srgb.linear_transform(space), oklab::from_lab(lab))
         }
         ColorMixSpace::Classic => std::array::from_fn(|i| space.decode((space.encode(a[i]) + space.encode(b[i])) / 2.)),
+        ColorMixSpace::Paint => layer_core::color::paint_mix::mix_linear(space, a, b, 0.5),
     }
 }
 
@@ -74,7 +75,7 @@ fn composite(r: &mut WgpuRasterizer) -> [f32; 3] {
 #[test]
 fn smudge_and_wet_pickups_mix_red_and_green_in_each_space() {
     for execution in [BrushExecution::Smudge, BrushExecution::Wet] {
-        for mix in [ColorMixSpace::Oklab, ColorMixSpace::LinearRgb, ColorMixSpace::Classic] {
+        for mix in ColorMixSpace::ALL {
             let mut r = pickup(DocumentColor::default(), execution, mix, BlendSpace::Linear);
             let expected = encoded8(RgbSpace::Srgb, mixed(RgbSpace::Srgb, mix, [0., 1., 0.], [1., 0., 0.]));
             let actual = pixel(&mut r, PROBE[0], PROBE[1]);

@@ -217,7 +217,12 @@ fn gradient_reference(a: [f32; 4], b: [f32; 4], t: f64, space: RgbSpace, mix: Co
     };
     let coordinates = |p: [f32; 4]| {
         let rgb = [p[0], p[1], p[2]].map(f64::from);
-        match mix { ColorMixSpace::LinearRgb => rgb, ColorMixSpace::Classic => rgb.map(|v| space.encode(v)), ColorMixSpace::Oklab => lab(rgb) }
+        match mix {
+            ColorMixSpace::LinearRgb => rgb,
+            ColorMixSpace::Classic => rgb.map(|v| space.encode(v)),
+            ColorMixSpace::Oklab => lab(rgb),
+            ColorMixSpace::Paint => unreachable!(),
+        }
     };
     let alpha = f64::from(a[3])*(1.-t)+f64::from(b[3])*t;
     let ca = coordinates(a); let cb = coordinates(b);
@@ -236,6 +241,7 @@ fn gradient_reference(a: [f32; 4], b: [f32; 4], t: f64, space: RgbSpace, mix: Co
                     -1.2684380046*l+2.6097574011*m-0.3413193965*s,
                     -0.0041960863*l-0.7034186147*m+1.7076147010*s])
         }
+        ColorMixSpace::Paint => unreachable!(),
     };
     [rgb[0]*alpha,rgb[1]*alpha,rgb[2]*alpha,alpha]
 }
@@ -244,7 +250,7 @@ fn gradient_reference(a: [f32; 4], b: [f32; 4], t: f64, space: RgbSpace, mix: Co
 fn native_gradient_mixes_weight_alpha_and_preserve_hidden_endpoint_color_independently() {
     for space in RgbSpace::ALL {
         let mut r = WgpuRasterizer::new_native_headless(DocumentColor { space, depth: SampleDepth::F32 }).unwrap();
-        for mix in ColorMixSpace::ALL {
+        for mix in ColorMixSpace::GRADIENT_ALL {
             for (a, b) in [([1.,0.,0.,1.],[0.,1.,0.,0.]),
                 ([-0.125,2.,0.3,0.2],[1.,0.25,-0.1,0.8])] {
                 let mut layer = Gradient { shape: GradientShape::Linear, reverse: false, angle: 0., scale: 100., center: [50.; 2] }.layer(space, [1.; 3]);

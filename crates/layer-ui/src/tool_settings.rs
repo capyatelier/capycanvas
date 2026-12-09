@@ -147,7 +147,7 @@ tool_action_groups! {
     CropOverlay: "crop-overlay", TOOL_ACTION_GROUP_CROP_OVERLAY, false,
         [CropOverlayThirds, CropOverlayGrid, CropOverlayDiagonal, CropOverlayGolden];
     ColorMixing: "color-mixing", TOOL_ACTION_GROUP_COLOR_MIXING, false,
-        [ColorMixOklab, ColorMixLinear, ColorMixClassic];
+        [ColorMixOklab, ColorMixLinear, ColorMixClassic, ColorMixPaint];
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -557,7 +557,7 @@ pub(crate) fn paints_color_for(base_preset: u32, brush: &BrushSnapshot) -> bool 
     if !can_paint_color(brush) {
         return false;
     }
-    if matches!(brush.execution_class(), BrushExecution::Wet | BrushExecution::Watercolor)
+    if (matches!(brush.execution_class(), BrushExecution::Wet | BrushExecution::Watercolor) || brush.is_stamp())
         && preset.is_some_and(|p| !lays_no_pigment(&layer_core::default_brush(p)))
     {
         return true;
@@ -918,6 +918,11 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "paint"
             | "pull"
             | "dilution"
+            | "charge"
+            | "attack"
+            | "charge_depletion"
+            | "blur"
+            | "wetness_jitter"
             | "water_load"
             | "watercolor_character_scale"
             | "watercolor_edge_softness"
@@ -1039,6 +1044,11 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "grain_keep_size" => MessageId::TOOL_SETTING_ABOUT_GRAIN_KEEP_SIZE,
         "taper" => MessageId::TOOL_SETTING_ABOUT_TAPER,
         "color_mixing" => MessageId::TOOL_SETTING_ABOUT_COLOR_MIXING,
+        "charge" => MessageId::TOOL_SETTING_ABOUT_CHARGE,
+        "attack" => MessageId::TOOL_SETTING_ABOUT_ATTACK,
+        "charge_depletion" => MessageId::TOOL_SETTING_ABOUT_PAINT_FADE,
+        "blur" => MessageId::TOOL_SETTING_ABOUT_BLUR,
+        "wetness_jitter" => MessageId::TOOL_SETTING_ABOUT_WETNESS_VARIATION,
         "tip_order" => MessageId::TOOL_SETTING_ABOUT_TIP_ORDER,
         "secondary_color" => MessageId::TOOL_SETTING_ABOUT_SECONDARY_COLOR,
         "tip_shape" => MessageId::TOOL_SETTING_ABOUT_TIP_SHAPE,
@@ -1107,9 +1117,17 @@ pub(crate) fn group_order(id: &str) -> usize {
 }
 
 pub(crate) fn mixes_color(b: &BrushSnapshot) -> bool {
+    b.is_stamp()
+        || matches!(
+            b.execution_class(),
+            BrushExecution::Wet | BrushExecution::Smudge | BrushExecution::Watercolor
+        )
+}
+
+pub(crate) fn is_stamp_mixing_setting(id: &str) -> bool {
     matches!(
-        b.execution_class(),
-        BrushExecution::Wet | BrushExecution::Smudge | BrushExecution::Watercolor
+        id,
+        "dilution" | "charge" | "attack" | "pull" | "charge_depletion" | "blur" | "wetness_jitter"
     )
 }
 
@@ -1117,15 +1135,36 @@ pub(crate) fn color_mixing_available(brush: &BrushSnapshot) -> bool {
     mixes_color(brush) && !(brush.execution_class() == BrushExecution::Smudge && brush.blender.kind == BlenderKind::Dither)
 }
 
-pub(crate) fn color_mixing_visible(brush: &BrushSnapshot) -> bool {
+pub(crate) fn color_mixing_available_for(base_preset: u32, brush: &BrushSnapshot) -> bool {
+    color_mixing_available(brush) && (!brush.is_stamp() || paints_color_for(base_preset, brush))
+}
+
+pub(crate) fn color_mixing_in_settings(brush: &BrushSnapshot) -> bool {
     color_mixing_available(brush) && brush.execution_class() != BrushExecution::Watercolor
+}
+
+pub(crate) fn color_mixing_in_settings_for(base_preset: u32, brush: &BrushSnapshot) -> bool {
+    color_mixing_in_settings(brush) && (!brush.is_stamp() || paints_color_for(base_preset, brush))
+}
+
+pub(crate) fn color_mixing_visible(brush: &BrushSnapshot) -> bool {
+    color_mixing_in_settings(brush)
+        && (!brush.is_stamp() || brush.mixes_stamp_paint() || brush.wet_mix.mix_space != ColorMixSpace::LinearRgb)
+}
+
+pub(crate) fn color_mixing_visible_for(base_preset: u32, brush: &BrushSnapshot) -> bool {
+    color_mixing_visible(brush) && (!brush.is_stamp() || paints_color_for(base_preset, brush))
 }
 
 /// The brush's Color mixing choice, kept with the numeric overrides as its
 /// `ColorMixSpace` discriminant.
 pub(crate) const COLOR_MIXING: &str = "color_mixing";
-pub(crate) const COLOR_MIXING_COMMANDS: [crate::CommandId; 3] =
-    [crate::CommandId::ColorMixOklab, crate::CommandId::ColorMixLinear, crate::CommandId::ColorMixClassic];
+pub(crate) const COLOR_MIXING_COMMANDS: [crate::CommandId; 4] = [
+    crate::CommandId::ColorMixOklab,
+    crate::CommandId::ColorMixLinear,
+    crate::CommandId::ColorMixClassic,
+    crate::CommandId::ColorMixPaint,
+];
 pub(crate) const NOT_MIXING: &str = "Choose a brush that mixes paint first";
 
 pub(crate) fn color_mixing(command: crate::CommandId) -> Option<ColorMixSpace> {
@@ -1134,6 +1173,7 @@ pub(crate) fn color_mixing(command: crate::CommandId) -> Option<ColorMixSpace> {
         ColorMixOklab => ColorMixSpace::Oklab,
         ColorMixLinear => ColorMixSpace::LinearRgb,
         ColorMixClassic => ColorMixSpace::Classic,
+        ColorMixPaint => ColorMixSpace::Paint,
         _ => return None,
     })
 }
@@ -1159,7 +1199,7 @@ pub(crate) fn supports(brush: &BrushSnapshot, id: &str) -> bool {
         return false;
     }
     if id == COLOR_MIXING {
-        return color_mixing_visible(brush);
+        return color_mixing_in_settings(brush);
     }
     if id == TAPER {
         return can_taper(brush);
@@ -1397,9 +1437,14 @@ const DEFINITIONS: &[Definition] = &[
         |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.texture_scale),
     ),
     Definition::field("bristle_load", MessageId::TOOL_SETTING_BRISTLE_LOAD, Some(MessageId::TOOL_SETTING_GROUP_BRISTLES), NumericControl::percent, |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.load)),
-    Definition::field("paint", MessageId::TOOL_SETTING_PAINT, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.amount_of_paint)),
-    Definition::field("pull", MessageId::TOOL_SETTING_PULL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.pull)),
+    Definition::field("paint", MessageId::TOOL_SETTING_PAINT, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (!b.is_stamp() && mixes_color(b)).then_some(&mut b.wet_mix.amount_of_paint)),
     Definition::field("dilution", MessageId::TOOL_SETTING_DILUTION, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.dilution)),
+    Definition::field("charge", MessageId::TOOL_SETTING_CHARGE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge)).editor().neutral(1.0),
+    Definition::field("attack", MessageId::TOOL_SETTING_ATTACK, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.attack)).editor().neutral(1.0),
+    Definition::field("pull", MessageId::TOOL_SETTING_PULL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.pull)),
+    Definition::field("charge_depletion", MessageId::TOOL_SETTING_PAINT_FADE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge_depletion)).editor().neutral(0.0),
+    Definition::field("blur", MessageId::TOOL_SETTING_BLUR, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.blur)).editor().neutral(0.0),
+    Definition::field("wetness_jitter", MessageId::TOOL_SETTING_WETNESS_VARIATION, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.wetness_jitter)).editor().neutral(0.0),
     Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.average)).neutral(0.0),
     Definition::field("persistence", MessageId::TOOL_SETTING_PERSISTENCE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), four_times, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.stretch)).neutral(0.0),
     Definition::field("pressure_refill", MessageId::TOOL_SETTING_PRESSURE_REFILL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.refill)).neutral(0.0),
@@ -1504,6 +1549,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
         .filter_map(|(index, d)| {
             if !d.applicable(brush) || panel && d.panel_hidden(brush) { return None; }
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
+            if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush) { return None; }
             let value = d.get(brush)?;
             let placement = profile.and_then(|profile| profile.placement(d.id));
             let rank = match d.id {
